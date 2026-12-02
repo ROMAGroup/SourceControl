@@ -54,6 +54,13 @@ Paste the `summary` block from each in the PR. `NOT RUN` is not a pass.
 - **Never lose data** (handbook, tools area): storage changes need crash and
   corruption tests and must keep old data readable.
 - **New crates**: name them in the PR with why; `cargo xtask audit` must pass.
+- **Merging: squash and merge only**, never a merge commit or rebase. Before
+  merging, review the branch's changes and what has landed on `main` since
+  it branched; resolve conflicts and fix any failing check first. After
+  merging, delete the branch. An agent merges only when Pranav has said to
+  for that work (this overrides the handbook's "agents never merge" in this
+  repo, Pranav, 2026-12-02). Why: one commit per change keeps `main`'s
+  history readable and easy to revert.
 
 ## UI work: impeccable
 Applies to any human-facing screen: the HTML report today, and any desktop,
