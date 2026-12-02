@@ -1,0 +1,60 @@
+# What lives where
+
+SourceControl repositories can be public and still hold private work. This
+page is the rule for where every kind of data lives. The code enforcing it is
+`crates/sc/src/policy.rs` (classes) and `crates/sc/src/vault.rs` (storage).
+
+## The three places
+| Place | Who can read it | What goes there |
+|-------|-----------------|-----------------|
+| **Public view** of a repository | Anyone | Files classed `public`, as plaintext, after passing the secret scan. |
+| **Server storage** | The server operator, and anyone who breaks into the server | Public objects as plaintext; private objects as ciphertext only, named by keyed hashes. Never keys. |
+| **Client only** (the machine of a person or agent) | That machine's user | Vault key files, `.env` files, TLS private keys, files classed `never`. |
+
+The server is treated as honest-but-curious at best and hostile at worst: it
+must never be able to read private files, and if it tampers with them the
+client must notice (see [threat-model.md](threat-model.md)).
+
+## Classes, from `.sc-visibility`
+```text
+# class   glob                 last matching line wins
+public    **
+private   design/**
+private   assets/unreleased/**
+never     notes/personal/**
+```
+- `public`: stored in plaintext, shown in the public view. Blocked if the
+  secret scan finds a credential; flagged for review if it finds a possible
+  server address or the file could not be scanned (binary or over 8 MiB).
+- `private`: encrypted into the vault before leaving the machine. The server
+  sees only ciphertext, sizes rounded to chunks, and how many chunks there are.
+- `never`: not stored at all, not even encrypted. Stays on the machine.
+- No matching rule: `private`. Forgetting a rule never publishes a file.
+- Always `never`, whatever the rules say: `.env` and `.env.*` (except
+  `.env.example`), `*.pem` (except `*.example.pem`), `*.key`, `*.p12`, `*.pfx`,
+  `id_rsa*`, `id_ecdsa*`, `id_ed25519*`, `*.keystore`, `*.jks`. Matched
+  case-insensitively.
+
+Check a tree with `sc check [root]` (`--json` for agents, `--html report.html`
+for people, `--strict` to fail on review items too).
+
+## What the server still learns about private data
+Encryption hides contents, not everything. Be honest about this when a file is
+sensitive:
+- That an entry exists, roughly how big it is (to the chunk), and when it changed.
+- Which chunks two private files share (dedup is per vault).
+- Who uploaded it (from the TLS client certificate) and from where.
+Entry names are inside the encrypted index, not visible to the server.
+
+## Secrets that code needs
+Secrets (API keys, tokens) are never files in the repo. Store them with
+`sc vault put <name>` and read them at runtime from the environment. A secret
+found by the scanner in a `private` file is flagged for review: it would be
+encrypted, but it belongs in the vault as its own entry.
+
+## Decided by Pranav
+- TODO(Pranav): which ROMA content is private by default in each repo (game
+  design, unreleased art, studio data). Default: everything not explicitly
+  `public` is private.
+- TODO(Pranav): where the server runs and who operates it. Server details
+  never go in this repo.

@@ -1,0 +1,9 @@
+target/
+.env
+*.key
+*.pem
+!*.example.pem
+.DS_Store
+.idea/
+.vscode/
+sc-report.html

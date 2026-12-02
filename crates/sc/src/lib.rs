@@ -1,0 +1,19 @@
+//! SourceControl: ROMA's version control system, built for AI agents first.
+//!
+//! This crate holds the security foundation the rest of the system builds on:
+//! sealing and keys ([`crypto`]), the encrypted [`vault`], the wire format
+//! ([`packet`]) and TLS [`transport`], the public/private [`policy`] with its
+//! secret [`scan`]ner, env-only [`config`], and the HTML [`report`].
+//! Design and threat model: `docs/design.md`, `docs/security/`.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+pub mod config;
+pub mod crypto;
+pub mod packet;
+pub mod policy;
+pub mod report;
+pub mod scan;
+pub mod transport;
+pub mod vault;

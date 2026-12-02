@@ -1,0 +1,4 @@
+# Visibility rules for this repository. Last matching line wins.
+# Files no rule matches are private. Keys and .env files are never stored.
+# Syntax and classes: docs/security/data-placement.md
+public **
