@@ -157,6 +157,10 @@ Closes threat T19 (server shows different history to different clients).
   configured.
 - **Done when:** permission checks happen on the server for every operation,
   with tests for each role.
+- **Model:** people, agents, roles and permissions use the names and meanings
+  in About's [org-model.md](https://github.com/ROMAGroup/About/blob/main/org-model.md),
+  coded per the Handbook's
+  [data-models.md](https://github.com/ROMAGroup/DevelopmentHandbook/blob/main/standards/data-models.md).
 
 ## 11. Git bridge
 - **Need:** import existing Git repositories (ROMA's are on GitHub today) and
