@@ -1,7 +1,9 @@
 [package]
 name = "sc"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
+publish = false
+description = "SourceControl: version control for AI agents first"
 
 [dependencies]
 blake3 = "1.8.9"
