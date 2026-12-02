@@ -1,0 +1,97 @@
+# SourceControl
+
+ROMA's own version control system, built for AI agents first and still usable
+by people. Public repositories can hold private work: private files reach the
+server only encrypted. Source-available, all rights reserved (see LICENSE).
+
+Org context: read https://github.com/ROMAGroup/About/blob/main/AGENTS.md first.
+How to work: https://github.com/ROMAGroup/DevelopmentHandbook/blob/main/AGENTS.md
+Cross-repo rules: https://github.com/ROMAGroup/About/blob/main/working-across-repos.md
+
+This file is the single source of truth for agent instructions in this repo.
+`CLAUDE.md` and `GEMINI.md` only import it. Edit this file, never those two.
+
+## Status
+Security foundation only: sealing and keys, the encrypted vault, wire
+framing, TLS 1.3 transport, the public/private/never policy, a secret scanner,
+the `sc` CLI and an HTML report. There is no commit history, server or
+review flow yet. What to build next: [BUILD.md](BUILD.md).
+
+## Build and test
+```sh
+cargo xtask check     # fmt --check, clippy -D warnings, all tests. Before every PR.
+cargo xtask redteam   # attack suite + parsers under 20,000 random inputs
+cargo xtask audit     # cargo-audit, cargo-deny, secret scan of this repo, unsafe check
+cargo run -p sc -- --help
+```
+Paste the `summary` block from each in the PR. `NOT RUN` is not a pass.
+
+## Layout
+| Path | What goes there |
+|------|-----------------|
+| `crates/sc/src/` | Library and `sc` CLI. One module per concern (`crypto`, `vault`, `packet`, `transport`, `policy`, `scan`, `config`, `report`). |
+| `crates/sc/tests/redteam.rs` | One test per attack: `t<n>_...` for threat-model ids, `rt_...` for red-team findings. |
+| `crates/sc/tests/transport.rs` | TLS tests over loopback with a throwaway CA. |
+| `xtask/` | Cross-platform repo tooling (`cargo xtask ...`). |
+| `docs/agents/` | Security workflow and role briefs for agents. |
+| `docs/security/` | Threat model, crypto choices, data placement, research, audits, red-team reports. |
+| `docs/ui/` | Product and design context for any human-facing UI. |
+| `BUILD.md` | Brief for the next build stage. No decisions in it. |
+
+## Repo-specific rules
+- **Security work follows [docs/agents/workflow.md](docs/agents/workflow.md)**:
+  research, threat model, build and test, audit, red team. The red team is a
+  fresh agent session that did not write the code. Why: this repo holds
+  keys and private data for a public studio; one missed check leaks it.
+- **No new cryptography.** Only the libraries in
+  [docs/security/crypto.md](docs/security/crypto.md). Adding one is a research
+  task first.
+- **Every mitigated threat has a test.** Update
+  [docs/security/threat-model.md](docs/security/threat-model.md) in the same PR.
+- **Private by default.** A path no `.sc-visibility` rule matches is private.
+  Never add code that publishes a file the policy did not mark `public`.
+- **`#![forbid(unsafe_code)]`** in `crates/sc`. Why: nothing here needs it.
+- **Never lose data** (handbook, tools area): storage changes need crash and
+  corruption tests and must keep old data readable.
+- **New crates**: name them in the PR with why; `cargo xtask audit` must pass.
+- **Merging: squash and merge only**, never a merge commit or rebase. Before
+  merging, review the branch's changes and what has landed on `main` since
+  it branched; resolve conflicts and fix any failing check first. After
+  merging, delete the branch. An agent merges only when Pranav has said to
+  for that work (this overrides the handbook's "agents never merge" in this
+  repo, Pranav, 2026-12-02). Why: one commit per change keeps `main`'s
+  history readable and easy to revert.
+
+## UI work: impeccable
+Applies to any human-facing screen: the HTML report today, and any desktop,
+web or development-environment UI from [BUILD.md](BUILD.md). It does not
+apply to CLI text output or JSON; those follow [docs/ui/PRODUCT.md](docs/ui/PRODUCT.md)
+principles only.
+
+Use [impeccable](https://github.com/pbakaus/impeccable) (vetted at
+`e2da060`, see [docs/ui/skills.md](docs/ui/skills.md)) **as instructions,
+in this order**:
+1. Read [docs/ui/PRODUCT.md](docs/ui/PRODUCT.md) and [docs/ui/DESIGN.md](docs/ui/DESIGN.md).
+   They are in impeccable's own format; it reads them as its context files.
+   Do not rerun impeccable `init` or `document` over them without Pranav.
+2. Mode is always **Operate**. Read impeccable's `SKILL.md`, then
+   `reference/operate.md`. A new screen also uses `reference/shape.md` to plan
+   before any code.
+3. Immediately before editing UI code, read `reference/craft-floor.md`.
+4. After building, run `critique` then `audit` (its `reference/critique.md`
+   and `reference/audit.md`) and fix what they find; finish with `harden`
+   for errors, empty states and long paths.
+5. Record any new visual rule in `docs/ui/DESIGN.md` in the same PR.
+
+Where impeccable and this repo disagree, this repo wins: no network requests
+from reports, no secrets shown, state never by colour alone, and the
+handbook's "stay inside the task" overrides impeccable's push to "finish the
+job" beyond scope.
+
+Do not install impeccable's hooks or run its launcher in a checkout of this
+repo: the launcher downloads and runs a native binary, and the hooks run it
+on every edit. If you want its detector, run it in a throwaway container on
+built HTML only.
+
+**taste-skill is not used** here: it targets marketing websites, not tools
+(Pranav's call, 2026-12-02). Reasons in [docs/ui/skills.md](docs/ui/skills.md).

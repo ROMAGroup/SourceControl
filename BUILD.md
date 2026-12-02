@@ -1,0 +1,178 @@
+# BUILD.md: what to build next
+
+A brief for the agent that builds SourceControl's next stage. It says **what**
+is needed and how to know it works. It deliberately does **not** say how:
+architecture, algorithms, formats, libraries and languages are your
+decisions. Make them, write each big one down in `docs/design.md` with the
+reason, and mark anything only Pranav can decide as `TODO(Pranav)`.
+
+## Before you start
+1. Read About's [AGENTS.md](https://github.com/ROMAGroup/About/blob/main/AGENTS.md),
+   the [DevelopmentHandbook](https://github.com/ROMAGroup/DevelopmentHandbook/blob/main/AGENTS.md)
+   and this repo's [AGENTS.md](AGENTS.md).
+2. Read what exists: `crates/sc` already has encryption, the vault, wire
+   framing, TLS transport, the public/private policy and the secret scanner.
+   Build on them; replace one only with a written reason.
+3. Anything touching security goes through
+   [docs/agents/workflow.md](docs/agents/workflow.md): research, threat model,
+   build and test, audit, red team.
+4. Pick one section below per task, one branch and one PR per section. Some
+   sections depend on others; the order below is a suggestion, not a rule.
+
+## Rules for every section
+- Never lose data. Crash, power loss and full disk must leave history readable.
+- Works on Windows, macOS and Linux. Test on all three when the code differs by OS.
+- Private by default: nothing reaches a public view unless the policy says
+  `public` and the scan passes (`crates/sc/src/policy.rs`).
+- Agents first, people still served: every action has a command with `--json`
+  output and exact exit codes, and a readable form for people.
+- Measure speed claims with a benchmark in the repo, with numbers in the PR.
+  "Fast" without a number is not done.
+- Config and secrets from the environment only. No server details in the repo.
+
+---
+
+## 0. Core version control (needed by everything below)
+The repo has storage and transport but no history yet.
+- **Need:** snapshots of a tree, history between them, named lines of work,
+  and merging. Public and private files in the same snapshot, using the
+  vault for private ones.
+- **Done when:** a repo can be created, changed, committed, branched, merged
+  and its history read back, entirely offline, with tests covering crash
+  mid-commit and corrupted objects.
+
+## 1. Many agents working at once
+- **Need:** dozens to hundreds of agents (and people) working on their own
+  tasks in the same repository at the same time, without stepping on each
+  other or waiting on each other more than needed.
+- **Must:** each agent's work stays isolated until it is ready; it is always
+  clear who (which agent, which model, which person started it) did what;
+  one agent's crash or bad output cannot corrupt another's work.
+- **Done when:** a test runs at least 100 simulated agents making concurrent
+  changes and all their work lands or is cleanly rejected, with no lost or
+  mixed-up changes. Report throughput and the slowest agent's wait time.
+
+## 2. Rapid bulk push, pull and merge
+- **Need:** very many small updates (thousands of small commits from many
+  agents) sent, received and integrated quickly.
+- **Done when:** a benchmark pushes and pulls at least 10,000 small commits
+  from 100 concurrent clients against a local server, and integrates them;
+  the PR reports the numbers and what limits them.
+
+## 3. Extremely large push, pull and merge
+- **Need:** single changes with huge files and huge file counts (game assets,
+  generated data): many gigabytes, hundreds of thousands of files. A change
+  of any size must eventually land: if it is too big to send in one go, the
+  system splits it into as many pieces as it needs, sends them (in parallel
+  where that helps), and assembles them into one change on the server.
+- **Must:** resumable after a dropped connection without resending what
+  already arrived; memory use does not grow with change size; partial data is
+  never visible as a finished change (the change appears all at once or not
+  at all); pieces already on the server are not sent again.
+- **Note:** wire frames are capped at 1 MiB on purpose (`crates/sc/src/packet.rs`):
+  the cap bounds what a hostile peer can make us allocate. It is not a limit
+  on change size. Big data travels as many frames and many objects.
+- **Done when:** a test pushes and pulls a change of at least 10 GB and
+  200,000 files on one machine, kills the connection halfway, resumes, and
+  verifies every byte. Report time, peak memory and disk overhead.
+
+## 3b. Repository size
+- **Need:** one repository can hold at least **1 TB** of content and history
+  (Pranav, 2026-12-01). Where the server runs is not decided, so storage
+  must not assume one provider.
+- **Must:** clone, fetch and status stay usable at that size (people and
+  agents don't download the whole terabyte to work on a part of it).
+- **Done when:** a test or benchmark fills a repository past 1 TB (generated
+  data is fine) and reports clone-of-a-part, fetch and commit times, and
+  server disk overhead.
+
+## 4. Code safety monitor (server side)
+- **Need:** a service an agent talks to while committing or pushing. The agent
+  can ask it for information (is this path private, has this secret been seen
+  before, what changed upstream, is this dependency known-bad) and ask it to
+  run small server-side jobs (scans, checks) instead of doing them locally.
+- **Must:** it is not an agent (it may use rules, scanners and scripts);
+  every request is authenticated and logged; it never receives private file
+  contents in plaintext unless a decision by Pranav allows it; it answers
+  fast enough to sit in the push path.
+- **Done when:** an agent can query it and get answers during a push, a
+  blocked secret is refused with a reason, and the request log shows who
+  asked what. Include a red-team pass on its API.
+
+## 5. Built-in development environment
+- **Need:** a development environment that is part of SourceControl, not an
+  add-on: people can write and test code in it, and agents can run massive
+  parallel operations (builds, tests, edits across many workspaces) quickly.
+- **Must:** Windows, macOS and Linux; connected directly to the repository
+  (workspaces come from it and changes go back to it); isolates agents from
+  each other and from secrets they were not given; usable by a person without
+  reading docs first.
+- **Done when:** a person can open a workspace, edit, build, test and commit on
+  each OS; and a test starts at least 50 parallel agent workspaces on one
+  machine, runs a build and tests in each, and reports total time and resource
+  use.
+
+## 6. Agent-first review and merge
+- **Need:** a way for changes to be proposed, checked, reviewed and merged that
+  is built for agents (fast, machine-readable, many at once) and still clear
+  for people. It does not have to look like GitHub pull requests; pick
+  whatever model fits.
+- **Must:** a person can always see what changed, why, who or what made it,
+  what checks ran, and can stop or undo a merge; rules decide which changes
+  need a person (for example anything touching security, the policy file or
+  CI); agents never approve their own work.
+- **Done when:** agents can propose, review and merge changes end to end with
+  no person for routine work; a change in a protected area waits for a
+  person; and both flows are covered by tests.
+
+## 7. Build state (scripts, no agent)
+- **Need:** every change shows whether it builds and passes tests, plus other
+  build facts (duration, warnings, test counts, artifact sizes), produced by
+  plain scripts and tools, not by an agent.
+- **Must:** the results are machine-readable and attached to the change;
+  they come from the same commands a developer runs locally; a result cannot
+  be marked passed by the change's author.
+- **Done when:** a change shows build status and the listed facts in the CLI
+  and in the review flow, and a failing build blocks merge.
+
+## 8. Large binary assets and file locking
+Not asked for by name, but a game studio needs it: art, audio and level files
+cannot be merged line by line.
+- **Need:** efficient storage and transfer of large binary files, and a way to
+  lock a file so two people or agents don't edit the same asset at once.
+- **Done when:** a second editor of a locked file is warned before they start,
+  locks survive restarts, and a stale lock can be broken with a record of who
+  broke it.
+
+## 9. Signed history and provenance
+Closes threat T19 (server shows different history to different clients).
+- **Need:** clients can verify that history came from who it says, unchanged,
+  and that everyone sees the same history; each change records the agent,
+  model and person responsible.
+- **Done when:** a test server that forks history for two clients is detected.
+
+## 10. Permissions and roles
+- **Need:** who can read, write, merge and administer each repository and
+  path, for people and agents separately, with roles that can be added and
+  configured.
+- **Done when:** permission checks happen on the server for every operation,
+  with tests for each role.
+
+## 11. Git bridge
+- **Need:** import existing Git repositories (ROMA's are on GitHub today) and
+  export back, so the studio can move over gradually.
+- **Done when:** a round trip Git -> SourceControl -> Git keeps history and
+  file contents identical for public files.
+
+## 12. Vault follow-ups
+- Remember the highest index counter per client to detect rollback (T5).
+- Garbage collection of objects no entry uses, including retired vaults.
+- Key recovery exists (primary and recovery key slots). Team-level recovery
+  is a TODO(Pranav) in `docs/security/crypto.md`.
+
+## Decided by Pranav
+- TODO(Pranav): which sections to build first.
+- TODO(Pranav): where the server runs (self-hosted or cloud) and who operates
+  it. Known so far: it must hold at least 1 TB per repository.
+- TODO(Pranav): whether the code safety monitor may ever see private contents.
+- TODO(Pranav): UI stack for the development environment and review views.

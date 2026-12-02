@@ -1,0 +1,53 @@
+# Cryptography choices
+
+Which primitives and libraries SourceControl uses, and why. Nothing here is
+new cryptography: each item is a standard construction from a maintained
+library. Adding or replacing one goes through the research stage of
+[../agents/workflow.md](../agents/workflow.md).
+
+| Job | Choice | Crate (version in Cargo.lock) | Why | Audit status |
+|-----|--------|-------------------------------|-----|--------------|
+| Seal data at rest | XChaCha20-Poly1305 AEAD, random 192-bit nonce | `chacha20poly1305` 0.11 (RustCrypto) | Fast in pure Rust on every platform, no AES hardware needed; 192-bit nonces make random nonces safe at any realistic volume. | NCC Group reviewed RustCrypto's ChaCha20Poly1305 in Feb 2020 ([report](https://www.nccgroup.com/research/public-report-rustcrypto-aesgcm-and-chacha20pluspoly1305-implementation-review/)). That covered an older version (0.4 era); 0.11 has not been re-audited as far as we know. |
+| Derive subkeys | HKDF-SHA256 (RFC 5869) | `hkdf` 0.13, `sha2` 0.11 | Standard KDF; one master key gives independent keys per job. | No standalone audit known. Small, widely used. |
+| Private object ids | BLAKE3 keyed mode | `blake3` 1.8 | Fast hashing for big game assets; keyed so a server cannot confirm a guess of a file's contents. | No third-party audit known. Reference implementation by the designers; very widely deployed. |
+| Public object ids | BLAKE3 (unkeyed) | `blake3` 1.8 | Anyone can verify public content. | As above. |
+| Transport | TLS 1.3 only, optional mutual TLS, ALPN `sc/1` | `rustls` 0.23 with the `ring` provider, `tokio-rustls` 0.26 | Standard protocol; no TLS 1.2 fallback; client certificates identify agents. | Cure53 audited rustls in 2020 ([report](https://cure53.de/pentest-report_rustls.pdf)); rustls is now widely used in production. The current version has had no full re-audit we know of. |
+| Randomness | OS CSPRNG | `getrandom` 0.4 | Direct OS source. | Small; widely used. |
+| Key memory | Wipe on drop, redacted `Debug` | `zeroize` 1.9 | Limits how long keys sit in memory. Not a guarantee: copies made by the OS or allocator are out of reach. | n/a |
+
+## Constructions
+- **Seal format:** `version(1) || nonce(24) || ciphertext || tag(16)`. The
+  AAD is not stored; the caller supplies it (object id, or a fixed role
+  label for the index), so a sealed blob cannot be moved to another role.
+- **Vault keys (key slots):** each vault has a random 256-bit data key that
+  no person sees. HKDF derives the object-encryption and object-id subkeys
+  from it. `vault.json` holds the data key sealed once per slot (`primary`,
+  `recovery`) under a subkey of that slot's user key, with the slot name in
+  the AAD. User keys are random 256-bit keys in prefixed text
+  (`sc-vault-key-v1:`, `sc-recovery-key-v1:`), from a file
+  (`SC_VAULT_KEY_FILE`) or the environment (`SC_VAULT_KEY`). Design and
+  sources: [research/key-recovery.md](research/key-recovery.md).
+- **Header MACs (format 2):** each slot stores `check`, a keyed BLAKE3 MAC
+  (key: HKDF subkey of the data key) over its length-prefixed name and
+  wrapped key; the header stores `names_mac` over the sorted slot names.
+  Whoever holds any slot's key can verify every slot and that none was
+  removed, added or renamed. Format-1 vaults (no slots) still open.
+- **Changing a key re-encrypts:** replacing a slot's key copies every entry
+  into a new data key, so an old key plus an old `vault.json` opens nothing
+  written afterwards.
+
+## Not used, and why
+- AES-GCM: fine where AES hardware exists, but nonce misuse is catastrophic
+  and 96-bit random nonces need counting. XChaCha avoids both.
+- Passphrase-derived keys (Argon2id): not needed; keys are random and live in
+  a password manager. Generated keys can't be weak.
+- Signatures (Ed25519): not needed yet. Signed commits and agent identity
+  belong to the work in [BUILD.md](../../BUILD.md).
+- Custom handshakes or "lightweight" protocols: never.
+
+## Decided by Pranav
+- Keys live in a password manager such as Bitwarden (2026-12-01).
+- A lost key is recovered with a separate recovery key; losing both loses the
+  data (2026-12-01). Implemented as key slots.
+- TODO(Pranav): whether a team-level recovery (split between people, or an
+  admin slot) is wanted once more people share vaults. Default: no.

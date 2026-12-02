@@ -1,0 +1,70 @@
+# Threat model
+
+What SourceControl protects, from whom, and how. Each threat has an id. A
+threat marked mitigated names the test that proves it; one that is not is
+listed honestly. Update this page in the same PR as any security change.
+
+## Assets
+1. Contents of private files and vault secrets.
+2. Vault key files and TLS private keys.
+3. Integrity of stored data: what you read back is what was written.
+4. The public view: it must hold only what was meant to be public.
+
+## Attackers
+| Attacker | Can | Cannot (assumed) |
+|----------|-----|------------------|
+| **Public reader** | Read everything public, forever. | Reach the server's private storage. |
+| **Network attacker** | Read, drop, change and replay traffic. | Break TLS 1.3 or forge a certificate from our CA. |
+| **Hostile or breached server** | Read, change, delete, reorder, roll back anything it stores; serve different data to different clients. | Get key files (they never leave clients). |
+| **Malicious or confused agent** with valid credentials | Commit anything it is allowed to; craft hostile file names, policy files and content. | Read other vaults without their key. |
+| **Local attacker** on a client machine | Read files its user can read. | (Out of scope: a compromised client can read that client's keys.) |
+
+## Threats
+| Id | Threat | Status | Mitigation | Test |
+|----|--------|--------|-----------|------|
+| T1 | Server flips bits in stored ciphertext | Mitigated | AEAD on every object; keyed-hash id re-checked after decrypt | `redteam::t1_every_tampered_byte_is_detected` |
+| T2 | Server swaps, truncates or reorders objects | Mitigated | Object id in AAD; manifest lists chunks in order with total length | `redteam::t2_swapped_or_truncated_objects_are_detected` |
+| T3 | Server sends huge objects to exhaust memory | Mitigated | Size caps before reading (chunk 1 MiB + overhead, metadata 64 MiB) | `redteam::t3_oversized_object_is_refused_without_reading_it_all` |
+| T4 | Wrong key, or forged `vault.json`, opens a vault | Mitigated | Key check; objects sealed under subkeys of the real master | `redteam::t4_wrong_key_and_forged_header` |
+| T5 | Server rolls the index back to an older version | **Partly**: detectable, not prevented | Index carries a write counter; a client that remembers the highest counter can detect rollback. Nothing remembers it yet. | `redteam::t5_index_rollback_is_visible_through_the_counter` |
+| T6 | Entry names escape the vault directory | Mitigated | Names live only inside the encrypted index; files are named by hash | `redteam::t6_path_like_names_stay_inside_the_vault` |
+| T7 | Policy file publishes keys, `.env` or credential files; a private rule silently matches nothing | Mitigated for the listed cases | Built-in never-list (case-insensitive, cannot be overridden); gitignore-like globs; private/never rules case-insensitive; NFC | `redteam::t7_...`, `rt_hard_never_misses_common_credential_files`, `rt_user_glob_*`, `rt_gitignore_style_*`, `rt_star_in_user_glob_*` |
+| T8 | Secret committed into a public file | **Partly** | Pattern scanner blocks known shapes, `*_PASSWORD=`-style assignments, AWS secrets and vault keys (prefixed format), in text and binary files. Misses secrets with no recognisable shape, split across lines, or encoded (base64, hex, compressed). | `redteam::t8_...`, `rt_scanner_*`, `rt_vault_key_contents_*`, `rt_nul_byte_*`, `scan::tests` |
+| T9 | Malformed policy fails open | Mitigated | Parse errors stop the check | `redteam::t9_bad_policy_is_an_error` |
+| T10 | Network attacker reads or changes traffic | Mitigated | TLS 1.3 only, our own CA roots only, server name checked | `transport::server_from_another_ca_is_refused`, `transport::wrong_server_name_is_refused` |
+| T11 | Downgrade to TLS 1.2 or older | Mitigated | Only TLS 1.3 is configured on both sides | `transport::tls12_client_is_refused` |
+| T12 | Unknown client connects | Mitigated when mTLS is on | Server requires a client certificate from our CA | `transport::client_without_certificate_is_refused` |
+| T13 | Hostile frame lengths exhaust memory or desync the stream | Mitigated | Header validated before payload allocation; 1 MiB cap; truncated frame is an error | `transport::oversized_frame_header_rejected_before_allocation`, `transport::truncated_frame_is_an_error_not_a_clean_close`, `packet::tests` (proptest) |
+| T14 | Key file readable by other users | Mitigated on Unix | Refuse key files with group/other permissions | `config::tests::world_readable_key_refused` |
+| T15 | Report page runs injected script from a file name | Mitigated | Every value HTML-escaped; CSP pins the one inline script by hash | `report::tests::escapes_hostile_paths` |
+| T16 | Secrets leak through error messages or logs | Mitigated for keys | `Key` has redacted `Debug`; findings never include the secret | `crypto::tests::debug_never_prints_key`, `report::tests::never_shows_secret_values` |
+| T17 | Two writers corrupt the index | Mitigated | Exclusive lock file; second writer is refused, not merged | `vault::tests::concurrent_writer_is_refused_not_lost` |
+| T18 | Crash mid-write leaves a half-written file | Mitigated by design | Write to temp, fsync, rename, fsync dir | Not tested by fault injection yet |
+| T19 | Server serves different data to different clients (fork attack) | **Not mitigated** | Needs signed, chained history shared between clients. See BUILD.md. | none |
+| T20 | Everyday key lost or leaked | Mitigated (lost); partly (leaked) | Key slots: recovery key issues a new everyday key and revokes the old one; `rotate` re-encrypts under a new data key. Data an attacker copied before rotation stays readable to them. | `t30_*`, `t32_*` |
+| T21 | Stored sizes reveal private file lengths | **Partly** | Padmé padding (min 256 bytes) leaks only O(log log n) bits per object. Timing and network-level sizes are not hidden. | `rt_object_size_reveals_exact_plaintext_length`, `vault::tests::padme_*` |
+| T22 | Stale lock file after a crash blocks writers | Known limitation | Error says how to clear it | none |
+| T23 | Key material copied by OS (swap, core dumps) | **Not mitigated** | `zeroize` only clears our copies (key file text is wiped after parsing) | none |
+| T24 | Hostile or confused agent edits `.sc-visibility` to publish private files | **Not mitigated** | Needs the review flow in BUILD.md section 6: a change that makes files more public must wait for a person. | none (RT-28) |
+| T25 | Server certificate forged from the shared CA by an agent certificate with no EKU | **Not mitigated in code** | Issue agent certificates with the clientAuth EKU only (tested: such a cert cannot act as server), or use separate client and server CAs. | `rt_client_auth_cert_cannot_act_as_server` (RT-26, RT-27) |
+| T26 | Many connections each sending maximum-size frame headers exhaust memory | **Not mitigated** | Each connection may allocate up to 1 MiB per frame; a server needs a connection limit. | none (RT-29) |
+| T27 | Vault store rearranged with symlinks, deleted objects, or damaged copies reused | Mitigated | Symlinks under `objects/` refused; `verify` walks the index and every object; dedup re-checks existing copies | `rt_verify_*`, `rt_put_dedup_*` |
+| T28 | `sc vault get --out` follows a symlink or keeps loose permissions | Mitigated on Unix | Write a new 0600 file and rename over the target | `rt_cli_get_out_*` |
+| T30 | Old everyday key still opens the vault after recovery, including with an older copy of `vault.json` | Mitigated for data written after recovery | `recover` re-encrypts under a new data key and keeps the recovery key; old vault kept aside until deleted. Copies made before recovery stay readable with the old key. | `redteam::t30_recover_revokes_old_primary`, `rt2_recover_revocation_undone_by_old_vault_json` |
+| T31 | Server swaps, edits, removes, adds or renames key slots | Mitigated | Slot name in the wrap's AAD; per-slot MAC and a MAC over the slot names, both under a data-key subkey, checked on open | `redteam::t31_slot_records_cannot_be_swapped_or_edited`, `rt2_server_can_strip_recovery_slot_silently`, `rt2_status_reports_broken_recovery_slot_as_set` |
+| T32 | Leaked data key keeps working after rotation | Mitigated for new data | Rotation copies into a new vault with a new data key; counter keeps rising; old vault kept until a person deletes it | `redteam::t32_rotate_re_encrypts_and_keeps_old_vault` |
+| T33 | Recovery key equal to everyday key | Mitigated | Refused at init and on key change | `redteam::t33_recovery_key_must_differ` |
+| T34 | Recovery key pasted into a public file | Mitigated | `sc-recovery-key-v1:` prefix blocked by the scanner | `redteam::t34_cli_recover_flow` |
+| T35 | Key passed in the environment leaks into errors, or two key sources confuse which is used | Mitigated | Errors never echo key text; both sources set is refused | `redteam::t35_key_from_env_text_and_ambiguity_refused` |
+| T36 | Both everyday and recovery keys lost | **Accepted** | Nobody, including the server, can open the vault. Pranav's call. | none |
+| T37 | Vault from an older build cannot be opened after a format change | Mitigated | `FORMAT` bumped to 2; format 1 still read | `rt2_vault_created_before_key_slots_still_opens` |
+| T38 | A handle opened before a rotation writes under the old data key into the new vault | Mitigated | Every write re-checks the header still unwraps to the handle's data key | `rt2_set_key_after_concurrent_rotate_breaks_new_vault`, `rt2_stale_handle_cannot_write_after_rotate` |
+| T39 | Rotation leaves debris, collides, follows symlinks, or moves new key files away | Mitigated, except a crash between the two renames | Canonical path; `.rotating` removed on failure and never followed; random retired name; roll back if the second rename fails; CLI refuses key paths inside the vault | `rt2_rotate_*`, `rt2_failed_rotate_*`, `rt2_planted_rotating_*`, `rt2_cli_rotate_*` |
+| T29 | Lookalike names (bidi overrides, zero-width characters) | Mitigated | Vault names refuse format characters; report replaces them | `rt_vault_names_*`, `rt_report_neutralises_*` |
+
+## Assumptions
+- Our dependencies in [crypto.md](crypto.md) are correct.
+- Client machines are not compromised.
+- The CA private key is kept offline and is not in any repository.
+
+Red-team results: [redteam/](redteam/). Audits: [audits/](audits/).

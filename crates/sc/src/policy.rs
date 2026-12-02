@@ -1,0 +1,414 @@
+//! Visibility policy: decides, per path, what may appear in the public view of
+//! a repository, what is stored only as ciphertext on the server, and what
+//! must never enter SourceControl at all. See `docs/security/data-placement.md`.
+//!
+//! Rules live in `.sc-visibility` at the repository root, one per line:
+//!
+//! ```text
+//! # class   glob             (last matching line wins)
+//! public    **
+//! private   design/**
+//! never     notes/personal/**
+//! ```
+//!
+//! A path no rule matches is `private`: forgetting a rule never publishes a
+//! file. A short built-in list (keys, `.env` files) is always `never`, and no
+//! rule can override it.
+
+use crate::scan::{self, Finding, Severity};
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use serde::Serialize;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use unicode_normalization::UnicodeNormalization;
+
+/// File name of the policy file at the repository root.
+pub const POLICY_FILE: &str = ".sc-visibility";
+
+/// Where a file's contents may live.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Class {
+    /// Plaintext in the public view of the repository.
+    Public,
+    /// Encrypted in the vault; the server stores ciphertext only.
+    Private,
+    /// Never stored by SourceControl, not even encrypted.
+    Never,
+}
+
+/// Paths that are always `never`, whatever the policy says.
+const HARD_NEVER: &[&str] = &[
+    "**/.env",
+    "**/.env.*",
+    "**/*.env",
+    "**/.envrc",
+    "**/.netrc",
+    "**/_netrc",
+    "**/.git-credentials",
+    "**/.aws/credentials",
+    "**/.docker/config.json",
+    "**/.npmrc",
+    "**/.pypirc",
+    "**/.pgpass",
+    "**/.htpasswd",
+    "**/*.ppk",
+    "**/*.pem",
+    "**/*.key",
+    "**/*.p12",
+    "**/*.pfx",
+    "**/id_rsa*",
+    "**/id_ecdsa*",
+    "**/id_ed25519*",
+    "**/*.keystore",
+    "**/*.jks",
+];
+/// Exceptions to [`HARD_NEVER`]: example files with fake values.
+const HARD_ALLOW: &[&str] = &["**/.env.example", "**/*.example.pem"];
+/// Directories never walked: `.git` anywhere; build output only at the root,
+/// so a `docs/target/` folder is still checked.
+const SKIP_ANYWHERE: &[&str] = &[".git"];
+const SKIP_AT_ROOT: &[&str] = &["target", "node_modules"];
+
+/// Builds a user rule with gitignore-like meaning, so a rule does what people
+/// expect instead of silently matching nothing:
+/// - `*` and `?` never cross `/`; `**` does.
+/// - A pattern with no `/` (like `*.psd`) matches at any depth.
+/// - A leading `/` anchors to the root; a trailing `/` means a directory.
+/// - A pattern also matches everything under a directory it names.
+/// - Text is NFC-normalised (macOS reports names in NFD).
+/// - `private` and `never` rules ignore case, because Windows and macOS do;
+///   `public` rules do not, so a case mismatch errs towards private.
+fn user_glob(raw: &str, class: Class) -> Result<GlobSet, globset::Error> {
+    let norm: String = raw.nfc().collect();
+    let anchored = norm.starts_with('/');
+    let mut pat = norm
+        .trim_start_matches('/')
+        .trim_end_matches('/')
+        .to_string();
+    if pat.is_empty() {
+        pat = "**".into();
+    }
+    if !anchored && !pat.contains('/') {
+        pat = format!("**/{pat}");
+    }
+    let mut b = GlobSetBuilder::new();
+    for p in [pat.clone(), format!("{pat}/**")] {
+        b.add(
+            GlobBuilder::new(&p)
+                .literal_separator(true)
+                .case_insensitive(class != Class::Public)
+                .build()?,
+        );
+    }
+    b.build()
+}
+
+/// Errors loading a policy.
+#[derive(Debug, thiserror::Error)]
+pub enum PolicyError {
+    /// I/O error.
+    #[error("{0}")]
+    Io(#[from] io::Error),
+    /// A line in the policy file is invalid.
+    #[error("{POLICY_FILE} line {line}: {msg}")]
+    Parse {
+        /// 1-based line.
+        line: usize,
+        /// What is wrong.
+        msg: String,
+    },
+}
+
+/// A parsed policy.
+pub struct Policy {
+    rules: Vec<(Class, GlobSet)>,
+    never: GlobSet,
+    allow: GlobSet,
+}
+
+fn set(globs: &[&str]) -> GlobSet {
+    let mut b = GlobSetBuilder::new();
+    for g in globs {
+        // Case-insensitive: on Windows and macOS `.ENV` is the same file as `.env`.
+        // Built-in constants, covered by tests.
+        b.add(
+            GlobBuilder::new(g)
+                .case_insensitive(true)
+                .build()
+                .expect("built-in glob must parse"),
+        );
+    }
+    b.build().expect("built-in glob set must build")
+}
+
+impl Policy {
+    /// Parses policy text.
+    pub fn parse(text: &str) -> Result<Policy, PolicyError> {
+        let mut rules = Vec::new();
+        for (i, raw) in text.lines().enumerate() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let err = |msg: String| PolicyError::Parse { line: i + 1, msg };
+            let mut parts = line.split_whitespace();
+            let class = match parts.next() {
+                Some("public") => Class::Public,
+                Some("private") => Class::Private,
+                Some("never") => Class::Never,
+                Some(other) => {
+                    return Err(err(format!(
+                        "unknown class {other:?} (use public, private or never)"
+                    )));
+                }
+                None => continue,
+            };
+            let glob = parts.next().ok_or_else(|| err("missing glob".into()))?;
+            if parts.next().is_some() {
+                return Err(err("expected `<class> <glob>`".into()));
+            }
+            let gs = user_glob(glob, class).map_err(|e| err(e.to_string()))?;
+            rules.push((class, gs));
+        }
+        Ok(Policy {
+            rules,
+            never: set(HARD_NEVER),
+            allow: set(HARD_ALLOW),
+        })
+    }
+
+    /// Loads `.sc-visibility` from `root`. A missing file means every path is
+    /// private (except the built-in `never` list).
+    pub fn load(root: &Path) -> Result<Policy, PolicyError> {
+        match fs::read_to_string(root.join(POLICY_FILE)) {
+            Ok(t) => Policy::parse(&t),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Policy::parse(""),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Class of a path relative to the repository root, with `/` separators.
+    pub fn classify(&self, rel: &str) -> Class {
+        let rel: String = rel.nfc().collect();
+        let rel = rel.as_str();
+        if self.never.is_match(rel) && !self.allow.is_match(rel) {
+            return Class::Never;
+        }
+        self.rules
+            .iter()
+            .rev()
+            .find(|(_, g)| g.is_match(rel))
+            .map_or(Class::Private, |(c, _)| *c)
+    }
+}
+
+/// What to do with one file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, PartialOrd, Ord)]
+#[serde(rename_all = "lowercase")]
+pub enum Verdict {
+    /// Fine as classified.
+    Ok,
+    /// Allowed, but a person should look (unscanned public file, possible
+    /// server detail, or a secret inside a private file).
+    Review,
+    /// Must not be committed as is.
+    Block,
+    /// Never stored. Fine to have on disk; the commit step must leave it out.
+    Excluded,
+}
+
+/// Result for one file.
+#[derive(Debug, Clone, Serialize)]
+pub struct FileReport {
+    /// Path relative to the root, `/`-separated.
+    pub path: String,
+    /// Visibility class.
+    pub class: Class,
+    /// Overall verdict.
+    pub verdict: Verdict,
+    /// Suspected secrets (never the secret itself).
+    pub findings: Vec<Finding>,
+    /// Plain-language reason for the verdict.
+    pub reason: String,
+}
+
+/// Classifies and scans one file's contents.
+pub fn check_file(policy: &Policy, rel: &str, data: Option<&[u8]>) -> FileReport {
+    let class = policy.classify(rel);
+    let (findings, skipped) = match data {
+        Some(d) => {
+            let r = scan::scan_bytes(d);
+            (r.findings, r.skipped)
+        }
+        None => (vec![], Some("not a regular file")),
+    };
+    let worst = findings.iter().map(|f| f.severity).max();
+    let (verdict, reason) = match (class, worst, skipped) {
+        (Class::Never, _, _) => (
+            Verdict::Excluded,
+            "never stored, not even encrypted; it stays on this machine only".to_string(),
+        ),
+        (Class::Public, Some(Severity::Block), _) => (
+            Verdict::Block,
+            "public file contains what looks like a secret; move it to the vault".to_string(),
+        ),
+        (Class::Public, Some(Severity::Warn), _) => (
+            Verdict::Review,
+            "public file may contain a server address".to_string(),
+        ),
+        (Class::Public, None, Some(why)) => (Verdict::Review, format!("public file not fully scanned: {why}")),
+        (Class::Private, Some(_), _) => (
+            Verdict::Review,
+            "private file contains what looks like a secret; it will be encrypted, but secrets belong in `sc vault`".to_string(),
+        ),
+        (Class::Public, None, None) => (Verdict::Ok, "public, no secrets found".to_string()),
+        (Class::Private, None, _) => (Verdict::Ok, "private, stored encrypted".to_string()),
+    };
+    FileReport {
+        path: rel.to_string(),
+        class,
+        verdict,
+        findings,
+        reason,
+    }
+}
+
+fn rel_path(root: &Path, p: &Path) -> String {
+    p.strip_prefix(root)
+        .unwrap_or(p)
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Walks `root` and checks every file. Symlinks are reported, not followed.
+pub fn check_tree(root: &Path, policy: &Policy) -> io::Result<Vec<FileReport>> {
+    let mut out = Vec::new();
+    let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let mut entries: Vec<_> = fs::read_dir(&dir)?.collect::<Result<_, _>>()?;
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let ft = e.file_type()?;
+            let path = e.path();
+            if ft.is_dir() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let skip = SKIP_ANYWHERE.contains(&name.as_str())
+                    || (dir == root && SKIP_AT_ROOT.contains(&name.as_str()));
+                if !skip {
+                    stack.push(path);
+                }
+                continue;
+            }
+            let rel = rel_path(root, &path);
+            if ft.is_file() {
+                let mut data = Vec::new();
+                use io::Read;
+                fs::File::open(&path)?
+                    .take(scan::MAX_SCAN as u64 + 1)
+                    .read_to_end(&mut data)?;
+                out.push(check_file(policy, &rel, Some(&data)));
+            } else {
+                out.push(check_file(policy, &rel, None));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(out)
+}
+
+/// Totals for a set of reports.
+#[derive(Debug, Default, Serialize, PartialEq, Eq)]
+pub struct Summary {
+    /// Files checked.
+    pub files: usize,
+    /// Public files.
+    pub public: usize,
+    /// Private files.
+    pub private: usize,
+    /// Never-store files present (excluded, not stored).
+    pub never: usize,
+    /// Files needing review.
+    pub review: usize,
+    /// Files blocked.
+    pub blocked: usize,
+}
+
+/// Counts reports by class and verdict.
+pub fn summarize(reports: &[FileReport]) -> Summary {
+    let mut s = Summary {
+        files: reports.len(),
+        ..Summary::default()
+    };
+    for r in reports {
+        match r.class {
+            Class::Public => s.public += 1,
+            Class::Private => s.private += 1,
+            Class::Never => s.never += 1,
+        }
+        match r.verdict {
+            Verdict::Ok => {}
+            Verdict::Review => s.review += 1,
+            Verdict::Block => s.blocked += 1,
+            Verdict::Excluded => {}
+        }
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_is_private_and_last_rule_wins() {
+        let p = Policy::parse("public **\nprivate design/**\n").unwrap();
+        assert_eq!(p.classify("src/main.rs"), Class::Public);
+        assert_eq!(p.classify("design/plot.md"), Class::Private);
+        let empty = Policy::parse("").unwrap();
+        assert_eq!(empty.classify("anything.rs"), Class::Private);
+    }
+
+    #[test]
+    fn hard_never_cannot_be_overridden() {
+        let p = Policy::parse("public **\npublic **/.env\n").unwrap();
+        assert_eq!(p.classify(".env"), Class::Never);
+        assert_eq!(p.classify("deploy/server.pem"), Class::Never);
+        assert_eq!(p.classify("home/.ssh/id_ed25519.pub"), Class::Never);
+        assert_eq!(p.classify(".env.example"), Class::Public);
+    }
+
+    #[test]
+    fn parse_errors_name_the_line() {
+        let e = Policy::parse("public **\nsecret x/**\n").err().unwrap();
+        assert!(e.to_string().contains("line 2"));
+        assert!(Policy::parse("public").is_err());
+        assert!(Policy::parse("public a b").is_err());
+    }
+
+    #[test]
+    fn verdicts() {
+        let p = Policy::parse("public **\nprivate private/**\n").unwrap();
+        let key = format!("ghp_{}", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
+        assert_eq!(
+            check_file(&p, "a.rs", Some(b"fn main() {}")).verdict,
+            Verdict::Ok
+        );
+        assert_eq!(
+            check_file(&p, "a.rs", Some(key.as_bytes())).verdict,
+            Verdict::Block
+        );
+        assert_eq!(
+            check_file(&p, "private/a", Some(key.as_bytes())).verdict,
+            Verdict::Review
+        );
+        assert_eq!(check_file(&p, ".env", Some(b"")).verdict, Verdict::Excluded);
+        assert_eq!(
+            check_file(&p, "big.bin", Some(&[0, 1, 2])).verdict,
+            Verdict::Review
+        );
+    }
+}
