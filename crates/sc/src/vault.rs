@@ -9,6 +9,12 @@
 //! <vault>/objects/ab/cdef...     sealed chunks and manifests, named by private id
 //! ```
 //!
+//! Key slots (like LUKS or BitLocker): objects are sealed under subkeys of a
+//! random **data key** nobody sees. `vault.json` stores the data key wrapped
+//! under each user key: `primary` (everyday, for example kept in Bitwarden)
+//! and optionally `recovery` (kept somewhere else). Losing one is
+//! recoverable with the other; see `docs/security/research/key-recovery.md`.
+//!
 //! Each blob is split into chunks of [`CHUNK_SIZE`]. Each chunk and the
 //! manifest listing them is sealed separately, with its id in the AAD, so a
 //! swapped, truncated or reordered object fails to open.
@@ -101,7 +107,62 @@ pub enum VaultError {
 #[derive(Serialize, Deserialize)]
 struct Header {
     format: u32,
-    key_check: String,
+    slots: Vec<SlotRecord>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct SlotRecord {
+    name: String,
+    /// Data key sealed under the slot key, with the slot name in the AAD.
+    wrapped: String,
+}
+
+/// Which key slot a vault was opened with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Slot {
+    /// The everyday key.
+    Primary,
+    /// The recovery key.
+    Recovery,
+}
+
+impl Slot {
+    fn name(self) -> &'static str {
+        match self {
+            Slot::Primary => "primary",
+            Slot::Recovery => "recovery",
+        }
+    }
+}
+
+fn slot_aad(name: &str) -> Vec<u8> {
+    format!("sc-keyslot-v1:{name}").into_bytes()
+}
+
+fn wrap(user: &Key, slot: Slot, data_key: &Key) -> Result<SlotRecord, VaultError> {
+    let sealed = crypto::seal(
+        &user.derive("vault keyslot wrap"),
+        &slot_aad(slot.name()),
+        data_key.expose(),
+    )?;
+    Ok(SlotRecord {
+        name: slot.name().to_string(),
+        wrapped: crypto::hex(&sealed),
+    })
+}
+
+fn unwrap_slot(user: &Key, rec: &SlotRecord) -> Option<Key> {
+    let sealed = crypto::unhex(&rec.wrapped)?;
+    let mut raw = crypto::open(
+        &user.derive("vault keyslot wrap"),
+        &slot_aad(&rec.name),
+        &sealed,
+    )
+    .ok()?;
+    let k = Key::from_slice(&raw).ok();
+    zeroize::Zeroize::zeroize(&mut raw);
+    k
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -120,8 +181,10 @@ struct Manifest {
 /// An open vault.
 pub struct Vault {
     dir: PathBuf,
+    data: Key,
     enc: Key,
     ids: Key,
+    opened_with: Slot,
 }
 
 /// One entry in [`Vault::list`].
@@ -131,13 +194,6 @@ pub struct Entry {
     pub name: String,
     /// Plaintext length in bytes.
     pub len: u64,
-}
-
-fn key_check(master: &Key) -> String {
-    crypto::hex(&crypto::private_id(
-        &master.derive("vault key check"),
-        b"sc-vault",
-    ))
 }
 
 fn check_name(name: &str) -> Result<(), VaultError> {
@@ -197,7 +253,25 @@ impl Drop for IndexLock {
 
 impl Vault {
     /// Creates a new, empty vault in `dir` (which may exist but must be empty).
-    pub fn init(dir: &Path, master: &Key) -> Result<Vault, VaultError> {
+    pub fn init(dir: &Path, primary: &Key) -> Result<Vault, VaultError> {
+        Vault::create(dir, primary, None)
+    }
+
+    /// Creates a new vault unlockable by `primary` or by `recovery`.
+    pub fn init_with_recovery(
+        dir: &Path,
+        primary: &Key,
+        recovery: &Key,
+    ) -> Result<Vault, VaultError> {
+        Vault::create(dir, primary, Some(recovery))
+    }
+
+    fn create(dir: &Path, primary: &Key, recovery: Option<&Key>) -> Result<Vault, VaultError> {
+        if recovery.is_some_and(|r| crypto::ct_eq(r.expose(), primary.expose())) {
+            return Err(VaultError::Setup(
+                "the recovery key must differ from the primary key".into(),
+            ));
+        }
         fs::create_dir_all(dir)?;
         if fs::read_dir(dir)?.next().is_some() {
             return Err(VaultError::Setup(format!(
@@ -206,21 +280,149 @@ impl Vault {
             )));
         }
         fs::create_dir(dir.join("objects"))?;
-        let header = Header {
-            format: FORMAT,
-            key_check: key_check(master),
-        };
-        let json =
-            serde_json::to_vec_pretty(&header).map_err(|e| VaultError::Setup(e.to_string()))?;
-        write_atomic(&dir.join("vault.json"), &json)?;
-        let v = Vault::from_parts(dir, master);
+        let data = Key::generate()?;
+        let mut slots = vec![wrap(primary, Slot::Primary, &data)?];
+        if let Some(r) = recovery {
+            slots.push(wrap(r, Slot::Recovery, &data)?);
+        }
+        write_header(
+            dir,
+            &Header {
+                format: FORMAT,
+                slots,
+            },
+        )?;
+        let v = Vault::from_parts(dir, data, Slot::Primary);
         v.write_index(&Index::default())?;
         Ok(v)
     }
 
-    /// Opens an existing vault. Fails with [`VaultError::WrongKey`] if the key
-    /// does not match.
-    pub fn open(dir: &Path, master: &Key) -> Result<Vault, VaultError> {
+    /// Opens an existing vault with either its primary or its recovery key.
+    /// Fails with [`VaultError::WrongKey`] if the key matches no slot.
+    pub fn open(dir: &Path, key: &Key) -> Result<Vault, VaultError> {
+        let header = read_header(dir)?;
+        for rec in &header.slots {
+            let slot = match rec.name.as_str() {
+                "primary" => Slot::Primary,
+                "recovery" => Slot::Recovery,
+                _ => continue,
+            };
+            if let Some(data) = unwrap_slot(key, rec) {
+                return Ok(Vault::from_parts(dir, data, slot));
+            }
+        }
+        Err(VaultError::WrongKey)
+    }
+
+    /// The slot this vault was opened with.
+    pub fn opened_with(&self) -> Slot {
+        self.opened_with
+    }
+
+    /// Whether the vault has a recovery slot.
+    pub fn has_recovery(&self) -> Result<bool, VaultError> {
+        Ok(read_header(&self.dir)?
+            .slots
+            .iter()
+            .any(|s| s.name == "recovery"))
+    }
+
+    /// Replaces (or adds) one slot so that `new_key` unlocks the vault there.
+    /// The old key for that slot stops working. Data is not re-encrypted: if
+    /// the old key leaked, use [`Vault::rotate`] instead.
+    pub fn set_key(&self, slot: Slot, new_key: &Key) -> Result<(), VaultError> {
+        let _lock = self.lock()?;
+        let mut header = read_header(&self.dir)?;
+        let other: Vec<&SlotRecord> = header
+            .slots
+            .iter()
+            .filter(|s| s.name != slot.name())
+            .collect();
+        if other.iter().any(|s| unwrap_slot(new_key, s).is_some()) {
+            return Err(VaultError::Setup(
+                "the primary and recovery keys must differ".into(),
+            ));
+        }
+        let rec = wrap(new_key, slot, &self.data)?;
+        header.slots.retain(|s| s.name != slot.name());
+        header.slots.push(rec);
+        header.slots.sort_by(|a, b| a.name.cmp(&b.name).reverse());
+        write_header(&self.dir, &header)
+    }
+
+    /// For a leaked key: copies every entry into a new vault under a new data
+    /// key and new primary and recovery keys, then swaps it into place. The
+    /// old vault is kept, renamed, and its path returned: delete it once the
+    /// new keys are safely stored. Anything an attacker already copied stays
+    /// readable to them; nothing can undo that.
+    pub fn rotate(
+        self,
+        new_primary: &Key,
+        new_recovery: Option<&Key>,
+    ) -> Result<(Vault, PathBuf), VaultError> {
+        let _lock = self.lock()?;
+        let name = self
+            .dir
+            .file_name()
+            .ok_or_else(|| VaultError::Setup("vault path has no name".into()))?
+            .to_string_lossy()
+            .into_owned();
+        let parent = self.dir.parent().unwrap_or(Path::new("."));
+        let tmp = parent.join(format!("{name}.rotating"));
+        if tmp.exists() {
+            return Err(VaultError::Setup(format!(
+                "{} exists from an unfinished rotation; check it and delete it, then retry",
+                tmp.display()
+            )));
+        }
+        let new = Vault::create(&tmp, new_primary, new_recovery)?;
+        let old_index = self.read_index()?;
+        for entry in old_index.entries.keys() {
+            let (r, w) = io::pipe()?;
+            let copied = std::thread::scope(|s| {
+                let reader = s.spawn(|| self.get(entry, w));
+                let put = new.put(entry, r);
+                let got = reader
+                    .join()
+                    .map_err(|_| VaultError::Corrupt("copy thread panicked".into()))?;
+                got.and(put)
+            });
+            copied?;
+        }
+        let mut idx = new.read_index()?;
+        idx.counter = idx.counter.max(old_index.counter) + 1;
+        new.write_index(&idx)?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let retired = parent.join(format!("{name}.retired-{stamp}"));
+        fs::rename(&self.dir, &retired)?;
+        fs::rename(&tmp, &self.dir)?;
+        // The lock file moved with the old vault; remove it there.
+        let _ = fs::remove_file(retired.join("index.lock"));
+        let v = Vault::open(&self.dir, new_primary)?;
+        Ok((v, retired))
+    }
+
+    fn from_parts(dir: &Path, data: Key, opened_with: Slot) -> Vault {
+        Vault {
+            dir: dir.to_path_buf(),
+            enc: data.derive("vault object encryption"),
+            ids: data.derive("vault object id"),
+            data,
+            opened_with,
+        }
+    }
+}
+
+fn write_header(dir: &Path, h: &Header) -> Result<(), VaultError> {
+    let json = serde_json::to_vec_pretty(h).map_err(|e| VaultError::Setup(e.to_string()))?;
+    write_atomic(&dir.join("vault.json"), &json)?;
+    Ok(())
+}
+
+fn read_header(dir: &Path) -> Result<Header, VaultError> {
+    {
         let raw = read_capped(&dir.join("vault.json"), 4096).map_err(|e| match e {
             VaultError::Io(io) if io.kind() == io::ErrorKind::NotFound => {
                 VaultError::Setup(format!("{} is not a vault (no vault.json)", dir.display()))
@@ -235,20 +437,11 @@ impl Vault {
                 header.format
             )));
         }
-        if !crypto::ct_eq(header.key_check.as_bytes(), key_check(master).as_bytes()) {
-            return Err(VaultError::WrongKey);
-        }
-        Ok(Vault::from_parts(dir, master))
+        Ok(header)
     }
+}
 
-    fn from_parts(dir: &Path, master: &Key) -> Vault {
-        Vault {
-            dir: dir.to_path_buf(),
-            enc: master.derive("vault object encryption"),
-            ids: master.derive("vault object id"),
-        }
-    }
-
+impl Vault {
     fn object_path(&self, id: &ObjectId) -> PathBuf {
         let h = crypto::hex(id);
         self.dir.join("objects").join(&h[..2]).join(&h[2..])

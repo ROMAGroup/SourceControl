@@ -626,7 +626,8 @@ fn cli_vault(d: &Path, secret: &[u8]) -> (PathBuf, PathBuf) {
     );
     assert!(
         sc_cmd(&env)
-            .args(["vault", "init"])
+            .args(["vault", "init", "--recovery-out"])
+            .arg(d.join("recovery.key"))
             .status()
             .unwrap()
             .success()
@@ -740,4 +741,180 @@ async fn rt_client_auth_cert_cannot_act_as_server() {
     });
     let ccfg = transport::client_config(transport::roots(&[ca_der]).unwrap(), None).unwrap();
     assert!(transport::connect(&addr, "localhost", ccfg).await.is_err());
+}
+
+// ---------------------------------------------------------------------------
+// Key recovery (docs/security/research/key-recovery.md), threats T30-T33.
+// ---------------------------------------------------------------------------
+
+fn recoverable() -> (tempfile::TempDir, PathBuf, Key, Key) {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().join("v");
+    let (p, r) = (Key::generate().unwrap(), Key::generate().unwrap());
+    Vault::init_with_recovery(&dir, &p, &r)
+        .unwrap()
+        .put("e", &b"plot twist"[..])
+        .unwrap();
+    (d, dir, p, r)
+}
+
+/// T30: after recovery, the lost (possibly found-by-someone-else) old key no
+/// longer opens the vault, and the data is intact under the new key.
+#[test]
+fn t30_recover_revokes_old_primary() {
+    use sc::vault::Slot;
+    let (_d, dir, old, rec) = recoverable();
+    let v = Vault::open(&dir, &rec).unwrap();
+    assert_eq!(v.opened_with(), Slot::Recovery);
+    let new = Key::generate().unwrap();
+    v.set_key(Slot::Primary, &new).unwrap();
+    assert!(matches!(Vault::open(&dir, &old), Err(VaultError::WrongKey)));
+    assert_eq!(get(&dir, &new).unwrap(), b"plot twist");
+    assert_eq!(get(&dir, &rec).unwrap(), b"plot twist");
+}
+
+/// T31: wrapped keys can't be moved between slots or edited.
+#[test]
+fn t31_slot_records_cannot_be_swapped_or_edited() {
+    let (_d, dir, p, r) = recoverable();
+    let raw = fs::read_to_string(dir.join("vault.json")).unwrap();
+    let mut h: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let slots = h["slots"].as_array_mut().unwrap();
+    let (a, b) = (slots[0]["wrapped"].clone(), slots[1]["wrapped"].clone());
+    slots[0]["wrapped"] = b;
+    slots[1]["wrapped"] = a;
+    fs::write(dir.join("vault.json"), serde_json::to_vec(&h).unwrap()).unwrap();
+    assert!(matches!(Vault::open(&dir, &p), Err(VaultError::WrongKey)));
+    assert!(matches!(Vault::open(&dir, &r), Err(VaultError::WrongKey)));
+    // An edited name that is not primary/recovery is ignored, not trusted.
+    fs::write(
+        dir.join("vault.json"),
+        raw.replace("\"recovery\"", "\"admin\""),
+    )
+    .unwrap();
+    assert!(matches!(Vault::open(&dir, &r), Err(VaultError::WrongKey)));
+    assert!(Vault::open(&dir, &p).is_ok());
+}
+
+/// T32: rotation (for a leaked key) moves all data to a new data key: the old
+/// keys open nothing in the new vault, ciphertext differs, and the old vault
+/// is kept, not deleted.
+#[test]
+fn t32_rotate_re_encrypts_and_keeps_old_vault() {
+    let (_d, dir, p, r) = recoverable();
+    let big: Vec<u8> = (0..CHUNK_SIZE + 99).map(|i| (i % 241) as u8).collect();
+    Vault::open(&dir, &p).unwrap().put("big", &big[..]).unwrap();
+    let old_objs: Vec<Vec<u8>> = objects(&dir).iter().map(|o| fs::read(o).unwrap()).collect();
+    let old_counter = Vault::open(&dir, &p).unwrap().counter().unwrap();
+    let (np, nr) = (Key::generate().unwrap(), Key::generate().unwrap());
+    let (v, retired) = Vault::open(&dir, &p)
+        .unwrap()
+        .rotate(&np, Some(&nr))
+        .unwrap();
+    assert!(
+        v.counter().unwrap() > old_counter,
+        "counter must keep rising"
+    );
+    for k in [&p, &r] {
+        assert!(matches!(Vault::open(&dir, k), Err(VaultError::WrongKey)));
+    }
+    let mut out = Vec::new();
+    Vault::open(&dir, &nr)
+        .unwrap()
+        .get("big", &mut out)
+        .unwrap();
+    assert_eq!(out, big);
+    for o in objects(&dir) {
+        assert!(
+            !old_objs.contains(&fs::read(&o).unwrap()),
+            "object reused after rotation"
+        );
+    }
+    assert_eq!(get(&retired, &p).unwrap(), b"plot twist");
+    assert!(!retired.join("index.lock").exists());
+}
+
+/// T33: primary and recovery must be different keys, or "recovery" is an
+/// illusion.
+#[test]
+fn t33_recovery_key_must_differ() {
+    use sc::vault::Slot;
+    let d = tempfile::tempdir().unwrap();
+    let k = Key::generate().unwrap();
+    assert!(Vault::init_with_recovery(&d.path().join("a"), &k, &k).is_err());
+    let r = Key::generate().unwrap();
+    let v = Vault::init_with_recovery(&d.path().join("b"), &k, &r).unwrap();
+    assert!(v.set_key(Slot::Primary, &r).is_err());
+}
+
+/// T34: the CLI recovery flow end to end, and recovery keys are blocked by
+/// the scanner like everyday keys.
+#[cfg(unix)]
+#[test]
+fn t34_cli_recover_flow() {
+    let d = tempfile::tempdir().unwrap();
+    let (vd, kf) = cli_vault(d.path(), b"secret");
+    let rk = d.path().join("recovery.key");
+    let nk = d.path().join("new.key");
+    let env = [("SC_VAULT_DIR", vd.as_path())];
+    let ok = sc_cmd(&env)
+        .args(["vault", "recover", "--recovery-key"])
+        .arg(&rk)
+        .arg("--new-key-out")
+        .arg(&nk)
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    let out = sc_cmd(&[
+        ("SC_VAULT_DIR", vd.as_path()),
+        ("SC_VAULT_KEY_FILE", nk.as_path()),
+    ])
+    .args(["vault", "get", "s"])
+    .output()
+    .unwrap();
+    assert_eq!(out.stdout, b"secret");
+    let old = sc_cmd(&[
+        ("SC_VAULT_DIR", vd.as_path()),
+        ("SC_VAULT_KEY_FILE", kf.as_path()),
+    ])
+    .args(["vault", "get", "s"])
+    .output()
+    .unwrap();
+    assert!(!old.status.success(), "old key still works");
+    let p = Policy::parse("public **").unwrap();
+    let text = fs::read(&rk).unwrap();
+    assert_eq!(
+        check_file(&p, "notes.txt", Some(&text)).verdict,
+        Verdict::Block
+    );
+}
+
+/// T35: a key can come from SC_VAULT_KEY (for example the Bitwarden CLI)
+/// without touching disk; setting both sources is refused so it is always
+/// clear which key is used.
+#[cfg(unix)]
+#[test]
+fn t35_key_from_env_text_and_ambiguity_refused() {
+    let d = tempfile::tempdir().unwrap();
+    let (vd, kf) = cli_vault(d.path(), b"secret");
+    let text = fs::read_to_string(&kf).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_sc"))
+        .env("SC_VAULT_DIR", &vd)
+        .env("SC_VAULT_KEY", text.trim())
+        .args(["vault", "get", "s"])
+        .output()
+        .unwrap();
+    assert_eq!(out.stdout, b"secret");
+    let both = std::process::Command::new(env!("CARGO_BIN_EXE_sc"))
+        .env("SC_VAULT_DIR", &vd)
+        .env("SC_VAULT_KEY", text.trim())
+        .env("SC_VAULT_KEY_FILE", &kf)
+        .args(["vault", "get", "s"])
+        .output()
+        .unwrap();
+    assert!(!both.status.success());
+    assert!(
+        !String::from_utf8_lossy(&both.stderr).contains(text.trim()),
+        "key echoed in error"
+    );
 }

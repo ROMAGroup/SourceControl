@@ -41,7 +41,7 @@ listed honestly. Update this page in the same PR as any security change.
 | T17 | Two writers corrupt the index | Mitigated | Exclusive lock file; second writer is refused, not merged | `vault::tests::concurrent_writer_is_refused_not_lost` |
 | T18 | Crash mid-write leaves a half-written file | Mitigated by design | Write to temp, fsync, rename, fsync dir | Not tested by fault injection yet |
 | T19 | Server serves different data to different clients (fork attack) | **Not mitigated** | Needs signed, chained history shared between clients. See BUILD.md. | none |
-| T20 | Compromised client key | **Not mitigated** | No rotation or revocation yet. See crypto.md TODO(Pranav). | none |
+| T20 | Everyday key lost or leaked | Mitigated (lost); partly (leaked) | Key slots: recovery key issues a new everyday key and revokes the old one; `rotate` re-encrypts under a new data key. Data an attacker copied before rotation stays readable to them. | `t30_*`, `t32_*` |
 | T21 | Stored sizes reveal private file lengths | **Partly** | Padmé padding (min 256 bytes) leaks only O(log log n) bits per object. Timing and network-level sizes are not hidden. | `rt_object_size_reveals_exact_plaintext_length`, `vault::tests::padme_*` |
 | T22 | Stale lock file after a crash blocks writers | Known limitation | Error says how to clear it | none |
 | T23 | Key material copied by OS (swap, core dumps) | **Not mitigated** | `zeroize` only clears our copies (key file text is wiped after parsing) | none |
@@ -50,6 +50,13 @@ listed honestly. Update this page in the same PR as any security change.
 | T26 | Many connections each sending maximum-size frame headers exhaust memory | **Not mitigated** | Each connection may allocate up to 1 MiB per frame; a server needs a connection limit. | none (RT-29) |
 | T27 | Vault store rearranged with symlinks, deleted objects, or damaged copies reused | Mitigated | Symlinks under `objects/` refused; `verify` walks the index and every object; dedup re-checks existing copies | `rt_verify_*`, `rt_put_dedup_*` |
 | T28 | `sc vault get --out` follows a symlink or keeps loose permissions | Mitigated on Unix | Write a new 0600 file and rename over the target | `rt_cli_get_out_*` |
+| T30 | Old everyday key still opens the vault after recovery | Mitigated | `recover` replaces the primary slot | `redteam::t30_recover_revokes_old_primary` |
+| T31 | Server swaps or edits key slots | Mitigated | Slot name in the wrap's AAD; unknown slot names ignored | `redteam::t31_slot_records_cannot_be_swapped_or_edited` |
+| T32 | Leaked data key keeps working after rotation | Mitigated for new data | Rotation copies into a new vault with a new data key; counter keeps rising; old vault kept until a person deletes it | `redteam::t32_rotate_re_encrypts_and_keeps_old_vault` |
+| T33 | Recovery key equal to everyday key | Mitigated | Refused at init and on key change | `redteam::t33_recovery_key_must_differ` |
+| T34 | Recovery key pasted into a public file | Mitigated | `sc-recovery-key-v1:` prefix blocked by the scanner | `redteam::t34_cli_recover_flow` |
+| T35 | Key passed in the environment leaks into errors, or two key sources confuse which is used | Mitigated | Errors never echo key text; both sources set is refused | `redteam::t35_key_from_env_text_and_ambiguity_refused` |
+| T36 | Both everyday and recovery keys lost | **Accepted** | Nobody, including the server, can open the vault. Pranav's call. | none |
 | T29 | Lookalike names (bidi overrides, zero-width characters) | Mitigated | Vault names refuse format characters; report replaces them | `rt_vault_names_*`, `rt_report_neutralises_*` |
 
 ## Assumptions

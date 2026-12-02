@@ -19,25 +19,27 @@ library. Adding or replacing one goes through the research stage of
 - **Seal format:** `version(1) || nonce(24) || ciphertext || tag(16)`. The
   AAD is not stored; the caller supplies it (object id, or a fixed role
   label for the index), so a sealed blob cannot be moved to another role.
-- **Vault keys:** one random 256-bit master key per vault, kept in a key file
-  outside the repo (`SC_VAULT_KEY_FILE`). HKDF derives separate keys for
-  object encryption, object ids and the key check.
-- **Key check:** `vault.json` stores a keyed BLAKE3 of a constant under its
-  own subkey. It tells a wrong key apart from corruption and reveals nothing
-  usable: the master key is random, so there is nothing to brute-force.
+- **Vault keys (key slots):** each vault has a random 256-bit data key that
+  no person sees. HKDF derives the object-encryption and object-id subkeys
+  from it. `vault.json` holds the data key sealed once per slot (`primary`,
+  `recovery`) under a subkey of that slot's user key, with the slot name in
+  the AAD. User keys are random 256-bit keys in prefixed text
+  (`sc-vault-key-v1:`, `sc-recovery-key-v1:`), from a file
+  (`SC_VAULT_KEY_FILE`) or the environment (`SC_VAULT_KEY`). Design and
+  sources: [research/key-recovery.md](research/key-recovery.md).
 
 ## Not used, and why
 - AES-GCM: fine where AES hardware exists, but nonce misuse is catastrophic
   and 96-bit random nonces need counting. XChaCha avoids both.
-- Passphrase-derived keys (Argon2id): not needed yet; agents use key files.
-  Add through the research stage when humans need passphrases.
+- Passphrase-derived keys (Argon2id): not needed; keys are random and live in
+  a password manager. Generated keys can't be weak.
 - Signatures (Ed25519): not needed yet. Signed commits and agent identity
   belong to the work in [BUILD.md](../../BUILD.md).
 - Custom handshakes or "lightweight" protocols: never.
 
 ## Decided by Pranav
-- TODO(Pranav): where vault keys live for people (OS keychain, hardware key,
-  or key file). Default: key file with owner-only permissions.
-- TODO(Pranav): key rotation and recovery policy (what happens if a key file
-  is lost). Default until decided: a lost key means lost private data; keep a
-  backup of the key file offline.
+- Keys live in a password manager such as Bitwarden (2026-12-01).
+- A lost key is recovered with a separate recovery key; losing both loses the
+  data (2026-12-01). Implemented as key slots.
+- TODO(Pranav): whether a team-level recovery (split between people, or an
+  admin slot) is wanted once more people share vaults. Default: no.

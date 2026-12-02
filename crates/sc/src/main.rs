@@ -55,8 +55,43 @@ enum KeyCmd {
 
 #[derive(Subcommand)]
 enum VaultCmd {
-    /// Create an empty vault in SC_VAULT_DIR.
-    Init,
+    /// Create an empty vault in SC_VAULT_DIR, plus a recovery key.
+    Init {
+        /// Write the new recovery key here (owner-only). Store it apart from the
+        /// everyday key, then delete this file.
+        #[arg(long, required_unless_present = "no_recovery")]
+        recovery_out: Option<PathBuf>,
+        /// Create the vault without a recovery key: losing the key loses the data.
+        #[arg(long, conflicts_with = "recovery_out")]
+        no_recovery: bool,
+    },
+    /// Lost the everyday key: unlock with the recovery key and issue a new everyday key.
+    Recover {
+        /// Recovery key file.
+        #[arg(long)]
+        recovery_key: PathBuf,
+        /// Where to write the new everyday key (owner-only).
+        #[arg(long)]
+        new_key_out: PathBuf,
+    },
+    /// Leaked key: re-encrypt everything under new keys. Uses the current
+    /// everyday key (or --recovery-key). Keeps the old vault until you delete it.
+    Rotate {
+        /// Use this recovery key instead of the everyday key to open the vault.
+        #[arg(long)]
+        recovery_key: Option<PathBuf>,
+        /// Where to write the new everyday key.
+        #[arg(long)]
+        new_key_out: PathBuf,
+        /// Where to write the new recovery key.
+        #[arg(long)]
+        recovery_out: PathBuf,
+    },
+    /// Show which key slots the vault has.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
     /// Store FILE (or standard input) under NAME.
     Put { name: String, file: Option<PathBuf> },
     /// Write NAME to standard output, or to --out.
@@ -115,7 +150,7 @@ fn key_new(path: &Path) -> Res {
 
 fn open_vault(create: bool) -> Result<vault::Vault, Box<dyn std::error::Error>> {
     let dir = config::path_var(config::VAULT_DIR)?;
-    let key = config::load_key(&config::path_var(config::VAULT_KEY_FILE)?)?;
+    let key = config::vault_key_from_env()?;
     Ok(if create {
         vault::Vault::init(&dir, &key)?
     } else {
@@ -123,11 +158,110 @@ fn open_vault(create: bool) -> Result<vault::Vault, Box<dyn std::error::Error>> 
     })
 }
 
+const RECOVERY_ADVICE: &str = "Store the recovery key somewhere other than the everyday key \
+(printed and locked away, or a separate password-manager account), then delete the file. \
+If both keys are lost, the vault cannot be opened by anyone.";
+
 fn vault_cmd(cmd: VaultCmd) -> Res {
     match cmd {
-        VaultCmd::Init => {
-            open_vault(true)?;
-            println!("vault created");
+        VaultCmd::Init {
+            recovery_out,
+            no_recovery,
+        } => {
+            let dir = config::path_var(config::VAULT_DIR)?;
+            let key = config::vault_key_from_env()?;
+            if no_recovery {
+                vault::Vault::init(&dir, &key)?;
+                println!("vault created WITHOUT a recovery key: losing the key loses the data");
+            } else if let Some(out) = recovery_out {
+                let rk = config::write_new_key_kind(&out, config::KeyKind::Recovery)?;
+                if let Err(e) = vault::Vault::init_with_recovery(&dir, &key, &rk) {
+                    let _ = std::fs::remove_file(&out);
+                    return Err(e.into());
+                }
+                println!("vault created; recovery key written to {}", out.display());
+                println!("{RECOVERY_ADVICE}");
+            }
+        }
+        VaultCmd::Recover {
+            recovery_key,
+            new_key_out,
+        } => {
+            let dir = config::path_var(config::VAULT_DIR)?;
+            let rk = config::load_key_kind(&recovery_key, config::KeyKind::Recovery)?;
+            let v = vault::Vault::open(&dir, &rk)?;
+            if v.opened_with() != vault::Slot::Recovery {
+                return Err("that key is not this vault's recovery key".into());
+            }
+            let nk = config::write_new_key_kind(&new_key_out, config::KeyKind::Vault)?;
+            if let Err(e) = v.set_key(vault::Slot::Primary, &nk) {
+                let _ = std::fs::remove_file(&new_key_out);
+                return Err(e.into());
+            }
+            println!(
+                "new everyday key written to {}; the old one no longer opens this vault.",
+                new_key_out.display()
+            );
+            println!(
+                "If the old key may have leaked rather than been lost, run `sc vault rotate` too."
+            );
+        }
+        VaultCmd::Rotate {
+            recovery_key,
+            new_key_out,
+            recovery_out,
+        } => {
+            let dir = config::path_var(config::VAULT_DIR)?;
+            let key = match recovery_key {
+                Some(p) => config::load_key_kind(&p, config::KeyKind::Recovery)?,
+                None => config::vault_key_from_env()?,
+            };
+            let v = vault::Vault::open(&dir, &key)?;
+            let nk = config::write_new_key_kind(&new_key_out, config::KeyKind::Vault)?;
+            let nr = match config::write_new_key_kind(&recovery_out, config::KeyKind::Recovery) {
+                Ok(k) => k,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&new_key_out);
+                    return Err(e.into());
+                }
+            };
+            match v.rotate(&nk, Some(&nr)) {
+                Ok((_, retired)) => {
+                    println!("vault re-encrypted under new keys:");
+                    println!("  everyday key: {}", new_key_out.display());
+                    println!("  recovery key: {}", recovery_out.display());
+                    println!(
+                        "old vault kept at {}. Delete it once the new keys are stored safely.",
+                        retired.display()
+                    );
+                    println!("{RECOVERY_ADVICE}");
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&new_key_out);
+                    let _ = std::fs::remove_file(&recovery_out);
+                    return Err(e.into());
+                }
+            }
+        }
+        VaultCmd::Status { json } => {
+            let v = open_vault(false)?;
+            let rec = v.has_recovery()?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({ "opened_with": v.opened_with(), "has_recovery": rec, "counter": v.counter()? })
+                );
+            } else {
+                println!("opened with: {:?} key", v.opened_with());
+                println!(
+                    "recovery key: {}",
+                    if rec {
+                        "set"
+                    } else {
+                        "NOT SET (losing the key loses the data)"
+                    }
+                );
+            }
         }
         VaultCmd::Put { name, file } => {
             let v = open_vault(false)?;
