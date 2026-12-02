@@ -69,5 +69,5 @@ encrypted, but it belongs in the vault as its own entry.
 - TODO(Pranav): which ROMA content is private by default in each repo (game
   design, unreleased art, studio data). Default: everything not explicitly
   `public` is private.
-- TODO(Pranav): where the server runs and who operates it. Server details
-  never go in this repo.
+- TODO(Pranav): where the server runs and who operates it (it must hold at
+  least 1 TB per repository). Server details never go in this repo.

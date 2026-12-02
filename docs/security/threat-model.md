@@ -50,13 +50,16 @@ listed honestly. Update this page in the same PR as any security change.
 | T26 | Many connections each sending maximum-size frame headers exhaust memory | **Not mitigated** | Each connection may allocate up to 1 MiB per frame; a server needs a connection limit. | none (RT-29) |
 | T27 | Vault store rearranged with symlinks, deleted objects, or damaged copies reused | Mitigated | Symlinks under `objects/` refused; `verify` walks the index and every object; dedup re-checks existing copies | `rt_verify_*`, `rt_put_dedup_*` |
 | T28 | `sc vault get --out` follows a symlink or keeps loose permissions | Mitigated on Unix | Write a new 0600 file and rename over the target | `rt_cli_get_out_*` |
-| T30 | Old everyday key still opens the vault after recovery | Mitigated | `recover` replaces the primary slot | `redteam::t30_recover_revokes_old_primary` |
-| T31 | Server swaps or edits key slots | Mitigated | Slot name in the wrap's AAD; unknown slot names ignored | `redteam::t31_slot_records_cannot_be_swapped_or_edited` |
+| T30 | Old everyday key still opens the vault after recovery, including with an older copy of `vault.json` | Mitigated for data written after recovery | `recover` re-encrypts under a new data key and keeps the recovery key; old vault kept aside until deleted. Copies made before recovery stay readable with the old key. | `redteam::t30_recover_revokes_old_primary`, `rt2_recover_revocation_undone_by_old_vault_json` |
+| T31 | Server swaps, edits, removes, adds or renames key slots | Mitigated | Slot name in the wrap's AAD; per-slot MAC and a MAC over the slot names, both under a data-key subkey, checked on open | `redteam::t31_slot_records_cannot_be_swapped_or_edited`, `rt2_server_can_strip_recovery_slot_silently`, `rt2_status_reports_broken_recovery_slot_as_set` |
 | T32 | Leaked data key keeps working after rotation | Mitigated for new data | Rotation copies into a new vault with a new data key; counter keeps rising; old vault kept until a person deletes it | `redteam::t32_rotate_re_encrypts_and_keeps_old_vault` |
 | T33 | Recovery key equal to everyday key | Mitigated | Refused at init and on key change | `redteam::t33_recovery_key_must_differ` |
 | T34 | Recovery key pasted into a public file | Mitigated | `sc-recovery-key-v1:` prefix blocked by the scanner | `redteam::t34_cli_recover_flow` |
 | T35 | Key passed in the environment leaks into errors, or two key sources confuse which is used | Mitigated | Errors never echo key text; both sources set is refused | `redteam::t35_key_from_env_text_and_ambiguity_refused` |
 | T36 | Both everyday and recovery keys lost | **Accepted** | Nobody, including the server, can open the vault. Pranav's call. | none |
+| T37 | Vault from an older build cannot be opened after a format change | Mitigated | `FORMAT` bumped to 2; format 1 still read | `rt2_vault_created_before_key_slots_still_opens` |
+| T38 | A handle opened before a rotation writes under the old data key into the new vault | Mitigated | Every write re-checks the header still unwraps to the handle's data key | `rt2_set_key_after_concurrent_rotate_breaks_new_vault`, `rt2_stale_handle_cannot_write_after_rotate` |
+| T39 | Rotation leaves debris, collides, follows symlinks, or moves new key files away | Mitigated, except a crash between the two renames | Canonical path; `.rotating` removed on failure and never followed; random retired name; roll back if the second rename fails; CLI refuses key paths inside the vault | `rt2_rotate_*`, `rt2_failed_rotate_*`, `rt2_planted_rotating_*`, `rt2_cli_rotate_*` |
 | T29 | Lookalike names (bidi overrides, zero-width characters) | Mitigated | Vault names refuse format characters; report replaces them | `rt_vault_names_*`, `rt_report_neutralises_*` |
 
 ## Assumptions

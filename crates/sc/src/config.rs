@@ -129,10 +129,13 @@ pub fn vault_key_from_env() -> Result<Key, ConfigError> {
     let text = std::env::var(VAULT_KEY).ok().filter(|v| !v.is_empty());
     let file = std::env::var_os(VAULT_KEY_FILE).filter(|v| !v.is_empty());
     match (text, file) {
-        (Some(_), Some(_)) => Err(ConfigError::KeyFile {
-            path: PathBuf::from(VAULT_KEY),
-            msg: format!("set {VAULT_KEY} or {VAULT_KEY_FILE}, not both"),
-        }),
+        (Some(mut t), Some(_)) => {
+            zeroize::Zeroize::zeroize(&mut t);
+            Err(ConfigError::KeyFile {
+                path: PathBuf::from(VAULT_KEY),
+                msg: format!("set {VAULT_KEY} or {VAULT_KEY_FILE}, not both"),
+            })
+        }
         (Some(mut t), None) => {
             let r = parse_key(&t, KeyKind::Vault).map_err(|m| ConfigError::KeyFile {
                 path: PathBuf::from(VAULT_KEY),
@@ -163,7 +166,9 @@ pub fn write_new_key_kind(path: &Path, kind: KeyKind) -> Result<Key, ConfigError
         opts.mode(0o600);
     }
     let mut f = opts.open(path).map_err(|e| key_err(path, e.to_string()))?;
-    let mut hex = format!("{}{}\n", kind.prefix(), crypto::hex(key.expose()));
+    let mut body = crypto::hex(key.expose());
+    let mut hex = format!("{}{}\n", kind.prefix(), body);
+    zeroize::Zeroize::zeroize(&mut body);
     let res = f.write_all(hex.as_bytes()).and_then(|_| f.sync_all());
     zeroize::Zeroize::zeroize(&mut hex);
     res.map_err(|e| key_err(path, e.to_string()))?;

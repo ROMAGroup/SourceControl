@@ -786,14 +786,15 @@ fn t31_slot_records_cannot_be_swapped_or_edited() {
     fs::write(dir.join("vault.json"), serde_json::to_vec(&h).unwrap()).unwrap();
     assert!(matches!(Vault::open(&dir, &p), Err(VaultError::WrongKey)));
     assert!(matches!(Vault::open(&dir, &r), Err(VaultError::WrongKey)));
-    // An edited name that is not primary/recovery is ignored, not trusted.
+    // An edited name that is not primary/recovery is never trusted, and the
+    // rename itself is caught by the MAC over the slot names (RK-3).
     fs::write(
         dir.join("vault.json"),
         raw.replace("\"recovery\"", "\"admin\""),
     )
     .unwrap();
     assert!(matches!(Vault::open(&dir, &r), Err(VaultError::WrongKey)));
-    assert!(Vault::open(&dir, &p).is_ok());
+    assert!(matches!(Vault::open(&dir, &p), Err(VaultError::Corrupt(_))));
 }
 
 /// T32: rotation (for a leaked key) moves all data to a new data key: the old
@@ -917,4 +918,378 @@ fn t35_key_from_env_text_and_ambiguity_refused() {
         !String::from_utf8_lossy(&both.stderr).contains(text.trim()),
         "key echoed in error"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Red-team pass 2026-12-02 on key recovery (docs/security/redteam/2026-12-02-key-recovery.md).
+// ---------------------------------------------------------------------------
+
+fn get_named(dir: &Path, k: &Key, name: &str) -> Result<Vec<u8>, VaultError> {
+    let mut out = Vec::new();
+    Vault::open(dir, k)?.get(name, &mut out)?;
+    Ok(out)
+}
+
+fn edit_slots(dir: &Path, f: impl FnOnce(&mut Vec<serde_json::Value>)) {
+    let raw = fs::read_to_string(dir.join("vault.json")).unwrap();
+    let mut h: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    f(h["slots"].as_array_mut().unwrap());
+    fs::write(dir.join("vault.json"), serde_json::to_vec(&h).unwrap()).unwrap();
+}
+
+/// RK-1: the key-slot change rewrote vault.json (`key_check` -> `slots`)
+/// without bumping FORMAT or migrating. A vault made by the previous build is
+/// reported as "corrupt or tampered" and cannot be opened with its own key.
+#[test]
+fn rt2_vault_created_before_key_slots_still_opens() {
+    use sc::crypto;
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().join("v");
+    fs::create_dir_all(dir.join("objects")).unwrap();
+    let master = Key::generate().unwrap();
+    // Exactly what `Vault::init` wrote before commit b170084.
+    let check = crypto::hex(&crypto::private_id(
+        &master.derive("vault key check"),
+        b"sc-vault",
+    ));
+    let header = serde_json::json!({ "format": 1, "key_check": check });
+    fs::write(
+        dir.join("vault.json"),
+        serde_json::to_vec_pretty(&header).unwrap(),
+    )
+    .unwrap();
+    let idx = serde_json::to_vec(&serde_json::json!({ "counter": 3, "entries": {} })).unwrap();
+    let sealed = crypto::seal(
+        &master.derive("vault object encryption"),
+        b"sc-index-v1",
+        &idx,
+    )
+    .unwrap();
+    fs::write(dir.join("index"), sealed).unwrap();
+    let r = Vault::open(&dir, &master).and_then(|v| v.counter());
+    assert!(
+        matches!(r, Ok(3)),
+        "vault from the previous build is unreadable: {:?}",
+        r.err()
+    );
+}
+
+/// RK-2: `recover` only replaces the primary slot; the data key is unchanged.
+/// Anyone holding the old key and any older copy of vault.json (the server,
+/// a backup, Git history of a public repo) still unwraps the data key and
+/// reads data written *after* recovery. The CLI says "the old one no longer
+/// opens this vault". Partly inherent to slot-only revocation (LUKS has the
+/// same limit); the bug is claiming revocation for a key someone else found.
+#[test]
+fn rt2_recover_revocation_undone_by_old_vault_json() {
+    use sc::vault::Slot;
+    let (_d, dir, old, rec) = recoverable();
+    let before = fs::read(dir.join("vault.json")).unwrap();
+    let new = Key::generate().unwrap();
+    Vault::open(&dir, &rec)
+        .unwrap()
+        .set_key(Slot::Primary, &new)
+        .unwrap();
+    Vault::open(&dir, &new)
+        .unwrap()
+        .put("after", &b"written after recovery"[..])
+        .unwrap();
+    // Server (or anyone with history) serves / keeps the pre-recovery header.
+    fs::write(dir.join("vault.json"), &before).unwrap();
+    assert!(
+        get_named(&dir, &old, "after").is_err(),
+        "revoked key reads data written after recovery"
+    );
+}
+
+/// RK-3: the slot list is not authenticated. A server deletes the recovery
+/// slot; the vault keeps opening with the primary key with no error or
+/// warning, and the user only learns recovery is gone when they need it.
+#[test]
+fn rt2_server_can_strip_recovery_slot_silently() {
+    let (_d, dir, p, _r) = recoverable();
+    edit_slots(&dir, |s| s.retain(|x| x["name"] != "recovery"));
+    assert!(
+        Vault::open(&dir, &p).is_err(),
+        "removed recovery slot went unnoticed"
+    );
+}
+
+/// RK-4: `has_recovery` (and so `sc vault status`) only checks that a slot is
+/// *named* "recovery". A damaged or replaced recovery slot is reported as
+/// "set" while the recovery key no longer opens the vault.
+#[test]
+fn rt2_status_reports_broken_recovery_slot_as_set() {
+    let (_d, dir, p, r) = recoverable();
+    let junk = sc::crypto::seal(&Key::generate().unwrap(), b"x", &[0u8; 32]).unwrap();
+    edit_slots(&dir, |s| {
+        for x in s.iter_mut().filter(|x| x["name"] == "recovery") {
+            x["wrapped"] = serde_json::Value::String(sc::crypto::hex(&junk));
+        }
+    });
+    let says_set = Vault::open(&dir, &p).unwrap().has_recovery().unwrap();
+    let works = Vault::open(&dir, &r).is_ok();
+    assert!(
+        !says_set || works,
+        "status says recovery is set but the recovery key no longer opens the vault"
+    );
+}
+
+/// RK-5: a handle opened before a rotation (for example `sc vault recover`
+/// racing `sc vault rotate`) still holds the OLD data key. After the rename,
+/// its `set_key` takes the lock in the NEW directory (rotate's lock moved
+/// with the old one) and writes a primary slot wrapping the old data key into
+/// the new vault. The new "everyday key" then opens to an unreadable index.
+#[test]
+fn rt2_set_key_after_concurrent_rotate_breaks_new_vault() {
+    use sc::vault::Slot;
+    let (_d, dir, p, r) = recoverable();
+    let stale = Vault::open(&dir, &r).unwrap();
+    let (np, nr) = (Key::generate().unwrap(), Key::generate().unwrap());
+    Vault::open(&dir, &p)
+        .unwrap()
+        .rotate(&np, Some(&nr))
+        .unwrap();
+    let nk = Key::generate().unwrap();
+    let res = stale.set_key(Slot::Primary, &nk);
+    let readable = Vault::open(&dir, &nk).and_then(|v| v.list()).is_ok();
+    assert!(
+        res.is_err() || readable,
+        "set_key from a stale handle installed a key that opens to garbage"
+    );
+}
+
+/// RK-6: `sc vault rotate` accepts --new-key-out / --recovery-out inside
+/// SC_VAULT_DIR. The key files are written into the old vault directory,
+/// which is then renamed to `<vault>.retired-<time>`; the printed paths no
+/// longer exist, and the advice "delete the old vault" deletes both new keys
+/// (data loss). Keys inside the vault dir would also be copied to the server
+/// in plaintext.
+#[cfg(unix)]
+#[test]
+fn rt2_cli_rotate_moves_new_keys_into_retired_dir() {
+    let d = tempfile::tempdir().unwrap();
+    let (vd, kf) = cli_vault(d.path(), b"secret");
+    let (nk, nr) = (vd.join("new.key"), vd.join("new-recovery.key"));
+    let st = sc_cmd(&[
+        ("SC_VAULT_DIR", vd.as_path()),
+        ("SC_VAULT_KEY_FILE", kf.as_path()),
+    ])
+    .args(["vault", "rotate", "--new-key-out"])
+    .arg(&nk)
+    .arg("--recovery-out")
+    .arg(&nr)
+    .output()
+    .unwrap();
+    assert!(
+        !st.status.success() || (nk.exists() && nr.exists()),
+        "rotate reported success but the new key files are gone from the printed paths"
+    );
+}
+
+/// RK-7: rotating a vault whose path is a symlink renames the symlink, not the
+/// directory. The new vault lands next to the symlink (possibly another disk
+/// or an unsynced folder) and the real directory keeps the old vault.
+#[cfg(unix)]
+#[test]
+fn rt2_rotate_through_symlinked_vault_dir() {
+    let d = tempfile::tempdir().unwrap();
+    let real = d.path().join("store").join("v");
+    fs::create_dir_all(&real).unwrap();
+    let link = d.path().join("v");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let (p, r) = (Key::generate().unwrap(), Key::generate().unwrap());
+    Vault::init_with_recovery(&link, &p, &r)
+        .unwrap()
+        .put("e", &b"x"[..])
+        .unwrap();
+    let (np, nr) = (Key::generate().unwrap(), Key::generate().unwrap());
+    let res = Vault::open(&link, &p).unwrap().rotate(&np, Some(&nr));
+    assert!(
+        res.is_err() || Vault::open(&real, &np).is_ok(),
+        "rotated vault is not where the symlink pointed; {} is now a plain dir: {}",
+        link.display(),
+        !fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}
+
+/// RK-8: two rotations in the same second pick the same `<vault>.retired-<secs>`
+/// name; the rename fails after the whole vault was copied, and the
+/// `.rotating` copy is left behind, blocking every later rotation until a
+/// person deletes it. (Extra retired dirs for the next seconds only keep the
+/// test deterministic.)
+#[test]
+fn rt2_rotate_twice_in_one_second() {
+    let (_d, dir, p, _r) = recoverable();
+    let (np, nr) = (Key::generate().unwrap(), Key::generate().unwrap());
+    let (v, retired) = Vault::open(&dir, &p)
+        .unwrap()
+        .rotate(&np, Some(&nr))
+        .unwrap();
+    let name = retired.file_name().unwrap().to_string_lossy().into_owned();
+    let stamp: u64 = name.rsplit('-').next().unwrap().parse().unwrap();
+    for s in stamp + 1..=stamp + 5 {
+        let x = dir.with_file_name(format!("v.retired-{s}"));
+        fs::create_dir_all(&x).unwrap();
+        fs::write(x.join("keep"), b"x").unwrap();
+    }
+    let (np2, nr2) = (Key::generate().unwrap(), Key::generate().unwrap());
+    let res = v.rotate(&np2, Some(&nr2));
+    assert!(res.is_ok(), "second rotation failed: {:?}", res.err());
+}
+
+/// RK-9: a rotation that fails part way (here: one damaged object) leaves the
+/// partly-filled `<vault>.rotating` directory behind. The CLI then deletes the
+/// new key files, so that copy is unreadable junk that blocks every later
+/// rotation (of a possibly leaked key) until a person deletes it.
+#[test]
+fn rt2_failed_rotate_leaves_rotating_dir() {
+    let (_d, dir, p, _r) = recoverable();
+    Vault::open(&dir, &p)
+        .unwrap()
+        .put("f", &b"second"[..])
+        .unwrap();
+    let objs = objects(&dir);
+    fs::write(objs.last().unwrap(), b"damaged").unwrap();
+    let (np, nr) = (Key::generate().unwrap(), Key::generate().unwrap());
+    assert!(
+        Vault::open(&dir, &p)
+            .unwrap()
+            .rotate(&np, Some(&nr))
+            .is_err()
+    );
+    assert!(
+        !dir.with_file_name("v.rotating").exists(),
+        "failed rotation left v.rotating behind"
+    );
+}
+
+/// RK-10 (refuted): a pre-planted dangling `<vault>.rotating` symlink is not
+/// followed; rotation fails and nothing is written outside.
+#[cfg(unix)]
+#[test]
+fn rt2_planted_rotating_symlink_is_not_followed() {
+    let (d, dir, p, _r) = recoverable();
+    let outside = d.path().join("outside");
+    std::os::unix::fs::symlink(&outside, dir.with_file_name("v.rotating")).unwrap();
+    let (np, nr) = (Key::generate().unwrap(), Key::generate().unwrap());
+    assert!(
+        Vault::open(&dir, &p)
+            .unwrap()
+            .rotate(&np, Some(&nr))
+            .is_err()
+    );
+    assert!(!outside.exists());
+    assert_eq!(get(&dir, &p).unwrap(), b"plot twist");
+}
+
+/// RK-11 (refuted): rotation while another writer holds the lock is refused
+/// before anything is created.
+#[test]
+fn rt2_rotate_refused_while_locked() {
+    let (_d, dir, p, _r) = recoverable();
+    fs::write(dir.join("index.lock"), b"").unwrap();
+    let (np, nr) = (Key::generate().unwrap(), Key::generate().unwrap());
+    assert!(matches!(
+        Vault::open(&dir, &p).unwrap().rotate(&np, Some(&nr)),
+        Err(VaultError::Locked(_))
+    ));
+    assert!(!dir.with_file_name("v.rotating").exists());
+}
+
+/// RK-12 (refuted): set_key refuses a new recovery key equal to the primary.
+#[test]
+fn rt2_set_recovery_equal_to_primary_refused() {
+    use sc::vault::Slot;
+    let (_d, dir, p, _r) = recoverable();
+    let v = Vault::open(&dir, &p).unwrap();
+    assert!(v.set_key(Slot::Recovery, &p).is_err());
+    assert_eq!(get(&dir, &p).unwrap(), b"plot twist");
+}
+
+/// RK-13 (refuted): the everyday key relabelled as a recovery key is refused by
+/// `recover` (opened via primary), the vault is unchanged and no new key file
+/// is left behind.
+#[cfg(unix)]
+#[test]
+fn rt2_cli_recover_refuses_relabelled_primary_key() {
+    use sc::config::{KEY_PREFIX, RECOVERY_PREFIX};
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let d = tempfile::tempdir().unwrap();
+    let (vd, kf) = cli_vault(d.path(), b"secret");
+    let text = fs::read_to_string(&kf)
+        .unwrap()
+        .replace(KEY_PREFIX, RECOVERY_PREFIX);
+    let fake = d.path().join("fake-recovery.key");
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&fake)
+        .unwrap()
+        .write_all(text.as_bytes())
+        .unwrap();
+    let nk = d.path().join("new.key");
+    let out = sc_cmd(&[("SC_VAULT_DIR", vd.as_path())])
+        .args(["vault", "recover", "--recovery-key"])
+        .arg(&fake)
+        .arg("--new-key-out")
+        .arg(&nk)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(!nk.exists());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains(text.trim()), "key echoed");
+    let ok = sc_cmd(&[
+        ("SC_VAULT_DIR", vd.as_path()),
+        ("SC_VAULT_KEY_FILE", kf.as_path()),
+    ])
+    .args(["vault", "get", "s"])
+    .output()
+    .unwrap();
+    assert_eq!(ok.stdout, b"secret");
+}
+
+/// RK-14 (refuted): a recovery key in SC_VAULT_KEY is refused for everyday
+/// commands and not echoed.
+#[cfg(unix)]
+#[test]
+fn rt2_recovery_key_in_env_refused_not_echoed() {
+    let d = tempfile::tempdir().unwrap();
+    let (vd, _kf) = cli_vault(d.path(), b"secret");
+    let rk = fs::read_to_string(d.path().join("recovery.key")).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_sc"))
+        .env_remove("SC_VAULT_KEY_FILE")
+        .env("SC_VAULT_DIR", &vd)
+        .env("SC_VAULT_KEY", rk.trim())
+        .args(["vault", "get", "s"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&out.stderr).contains(rk.trim()));
+}
+
+/// RK-5 follow-up: a handle opened before a rotation cannot write or delete
+/// in the rotated vault, and an intact recovery slot is reported as set.
+#[test]
+fn rt2_stale_handle_cannot_write_after_rotate() {
+    let (_d, dir, p, r) = recoverable();
+    let stale = Vault::open(&dir, &r).unwrap();
+    assert!(stale.has_recovery().unwrap());
+    let (np, nr) = (Key::generate().unwrap(), Key::generate().unwrap());
+    Vault::open(&dir, &p)
+        .unwrap()
+        .rotate(&np, Some(&nr))
+        .unwrap();
+    assert!(stale.put("x", &b"stale"[..]).is_err());
+    assert!(stale.remove("e").is_err());
+    let v = Vault::open(&dir, &np).unwrap();
+    assert!(v.has_recovery().unwrap());
+    assert_eq!(v.list().unwrap().len(), 1);
 }

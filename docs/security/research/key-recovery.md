@@ -49,8 +49,12 @@ What they share:
   everyday key, kept in Bitwarden) and **recovery** (a second random key,
   shown once, kept somewhere else: printed, or a separate Bitwarden account
   or organisation).
-- `sc vault recover` uses the recovery key to issue a new primary key and
-  replace the primary slot. Data is untouched.
+- `sc vault recover` uses the recovery key to issue a new primary key. It
+  also re-encrypts every entry under a new data key, because a lost key may
+  be found by someone else, and replacing only the slot does not stop anyone
+  holding an older copy of `vault.json` (the server, a backup). The red team
+  showed this (RK-2). Vaults hold secrets and small files, so the copy is
+  cheap. The old vault is kept beside the new one until a person deletes it.
 - `sc vault rotate` is for a **leaked** key. It re-encrypts everything under
   a new data key and issues new primary and recovery keys. The old vault is
   kept beside it until a person deletes it (never lose data).
@@ -58,8 +62,11 @@ What they share:
   `sc-recovery-key-v1:`) so the secret scanner blocks them anywhere public.
 - Keys can come from `SC_VAULT_KEY` (the key text, for example from the
   Bitwarden CLI) instead of a file, so a key never has to touch disk.
+- `vault.json` is authenticated: each slot carries a MAC under a data-key
+  subkey, and the list of slot names has one too, so a server cannot drop,
+  add or rename a slot without the next open failing (RK-3, RK-4).
 - Built from the same audited primitives as before: XChaCha20-Poly1305
-  wraps, HKDF subkeys. No new cryptography.
+  wraps, HKDF subkeys, keyed BLAKE3 MACs. No new cryptography.
 
 What would change this: more than a few people sharing one vault (then
 consider D, plus per-person slots), or a legal need for the company to recover

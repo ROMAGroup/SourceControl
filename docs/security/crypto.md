@@ -27,6 +27,14 @@ library. Adding or replacing one goes through the research stage of
   (`sc-vault-key-v1:`, `sc-recovery-key-v1:`), from a file
   (`SC_VAULT_KEY_FILE`) or the environment (`SC_VAULT_KEY`). Design and
   sources: [research/key-recovery.md](research/key-recovery.md).
+- **Header MACs (format 2):** each slot stores `check`, a keyed BLAKE3 MAC
+  (key: HKDF subkey of the data key) over its length-prefixed name and
+  wrapped key; the header stores `names_mac` over the sorted slot names.
+  Whoever holds any slot's key can verify every slot and that none was
+  removed, added or renamed. Format-1 vaults (no slots) still open.
+- **Changing a key re-encrypts:** replacing a slot's key copies every entry
+  into a new data key, so an old key plus an old `vault.json` opens nothing
+  written afterwards.
 
 ## Not used, and why
 - AES-GCM: fine where AES hardware exists, but nonce misuse is catastrophic

@@ -162,6 +162,38 @@ const RECOVERY_ADVICE: &str = "Store the recovery key somewhere other than the e
 (printed and locked away, or a separate password-manager account), then delete the file. \
 If both keys are lost, the vault cannot be opened by anyone.";
 
+/// Refuses a key output path inside the vault directory, or inside a
+/// `<vault>.*` sibling (the rotation copy or a retired vault): the file would
+/// be moved or deleted with that directory, and synced to the server with it.
+fn refuse_key_inside_vault(vault_dir: &Path, out: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let vdir = std::fs::canonicalize(vault_dir)?;
+    let name = vdir
+        .file_name()
+        .map(|n| format!("{}.", n.to_string_lossy()));
+    let parent = out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let out_parent = std::fs::canonicalize(parent)?;
+    for a in out_parent.ancestors() {
+        let sibling = a.parent() == vdir.parent()
+            && name.as_deref().is_some_and(|n| {
+                a.file_name()
+                    .is_some_and(|f| f.to_string_lossy().starts_with(n))
+            });
+        if a == vdir || sibling {
+            return Err(format!(
+                "refusing to write a key to {}: it is inside the vault directory (or a copy of it), \
+which is moved during rotation and synced to the server. Choose a path outside {}.",
+                out.display(),
+                vault_dir.display()
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
 fn vault_cmd(cmd: VaultCmd) -> Res {
     match cmd {
         VaultCmd::Init {
@@ -193,18 +225,30 @@ fn vault_cmd(cmd: VaultCmd) -> Res {
             if v.opened_with() != vault::Slot::Recovery {
                 return Err("that key is not this vault's recovery key".into());
             }
+            refuse_key_inside_vault(&dir, &new_key_out)?;
             let nk = config::write_new_key_kind(&new_key_out, config::KeyKind::Vault)?;
-            if let Err(e) = v.set_key(vault::Slot::Primary, &nk) {
-                let _ = std::fs::remove_file(&new_key_out);
-                return Err(e.into());
-            }
+            let retired = match v.set_key(vault::Slot::Primary, &nk) {
+                Ok(r) => r,
+                Err(e) => {
+                    // Delete the new key only if the old vault is still the
+                    // one in place; otherwise it may be the only way in.
+                    if vault::Vault::open(&dir, &rk).is_ok() {
+                        let _ = std::fs::remove_file(&new_key_out);
+                    }
+                    return Err(e.into());
+                }
+            };
+            println!("new everyday key written to {}.", new_key_out.display());
             println!(
-                "new everyday key written to {}; the old one no longer opens this vault.",
-                new_key_out.display()
+                "Every entry was re-encrypted, so the old everyday key no longer opens this vault, \
+even with an older copy of vault.json. The recovery key still works."
             );
             println!(
-                "If the old key may have leaked rather than been lost, run `sc vault rotate` too."
+                "The old vault is kept at {} and still opens with the old key: delete it once the \
+new key is stored. Copies already made elsewhere (server, backups) stay readable with the old key.",
+                retired.display()
             );
+            println!("If the recovery key may also have leaked, run `sc vault rotate`.");
         }
         VaultCmd::Rotate {
             recovery_key,
@@ -217,6 +261,8 @@ fn vault_cmd(cmd: VaultCmd) -> Res {
                 None => config::vault_key_from_env()?,
             };
             let v = vault::Vault::open(&dir, &key)?;
+            refuse_key_inside_vault(&dir, &new_key_out)?;
+            refuse_key_inside_vault(&dir, &recovery_out)?;
             let nk = config::write_new_key_kind(&new_key_out, config::KeyKind::Vault)?;
             let nr = match config::write_new_key_kind(&recovery_out, config::KeyKind::Recovery) {
                 Ok(k) => k,
@@ -237,8 +283,12 @@ fn vault_cmd(cmd: VaultCmd) -> Res {
                     println!("{RECOVERY_ADVICE}");
                 }
                 Err(e) => {
-                    let _ = std::fs::remove_file(&new_key_out);
-                    let _ = std::fs::remove_file(&recovery_out);
+                    // Delete the new keys only if the old vault is still the
+                    // one in place; otherwise they may be the only way in.
+                    if vault::Vault::open(&dir, &key).is_ok() {
+                        let _ = std::fs::remove_file(&new_key_out);
+                        let _ = std::fs::remove_file(&recovery_out);
+                    }
                     return Err(e.into());
                 }
             }

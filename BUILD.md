@@ -61,12 +61,30 @@ The repo has storage and transport but no history yet.
 
 ## 3. Extremely large push, pull and merge
 - **Need:** single changes with huge files and huge file counts (game assets,
-  generated data): many gigabytes, hundreds of thousands of files.
-- **Must:** resumable after a dropped connection; memory use does not grow
-  with change size; partial data is never visible as a finished change.
+  generated data): many gigabytes, hundreds of thousands of files. A change
+  of any size must eventually land: if it is too big to send in one go, the
+  system splits it into as many pieces as it needs, sends them (in parallel
+  where that helps), and assembles them into one change on the server.
+- **Must:** resumable after a dropped connection without resending what
+  already arrived; memory use does not grow with change size; partial data is
+  never visible as a finished change (the change appears all at once or not
+  at all); pieces already on the server are not sent again.
+- **Note:** wire frames are capped at 1 MiB on purpose (`crates/sc/src/packet.rs`):
+  the cap bounds what a hostile peer can make us allocate. It is not a limit
+  on change size. Big data travels as many frames and many objects.
 - **Done when:** a test pushes and pulls a change of at least 10 GB and
   200,000 files on one machine, kills the connection halfway, resumes, and
   verifies every byte. Report time, peak memory and disk overhead.
+
+## 3b. Repository size
+- **Need:** one repository can hold at least **1 TB** of content and history
+  (Pranav, 2026-12-01). Where the server runs is not decided, so storage
+  must not assume one provider.
+- **Must:** clone, fetch and status stay usable at that size (people and
+  agents don't download the whole terabyte to work on a part of it).
+- **Done when:** a test or benchmark fills a repository past 1 TB (generated
+  data is fine) and reports clone-of-a-part, fetch and commit times, and
+  server disk overhead.
 
 ## 4. Code safety monitor (server side)
 - **Need:** a service an agent talks to while committing or pushing. The agent
@@ -148,12 +166,13 @@ Closes threat T19 (server shows different history to different clients).
 
 ## 12. Vault follow-ups
 - Remember the highest index counter per client to detect rollback (T5).
-- Key rotation, revocation and recovery (T20), once Pranav decides the policy
-  in `docs/security/crypto.md`.
-- Garbage collection of objects no entry uses.
+- Garbage collection of objects no entry uses, including retired vaults.
+- Key recovery exists (primary and recovery key slots). Team-level recovery
+  is a TODO(Pranav) in `docs/security/crypto.md`.
 
 ## Decided by Pranav
 - TODO(Pranav): which sections to build first.
-- TODO(Pranav): where the server runs (self-hosted or cloud) and who operates it.
+- TODO(Pranav): where the server runs (self-hosted or cloud) and who operates
+  it. Known so far: it must hold at least 1 TB per repository.
 - TODO(Pranav): whether the code safety monitor may ever see private contents.
 - TODO(Pranav): UI stack for the development environment and review views.
