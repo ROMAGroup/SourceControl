@@ -27,13 +27,24 @@ never     notes/personal/**
   secret scan finds a credential; flagged for review if it finds a possible
   server address or the file could not be scanned (binary or over 8 MiB).
 - `private`: encrypted into the vault before leaving the machine. The server
-  sees only ciphertext, sizes rounded to chunks, and how many chunks there are.
+  sees only ciphertext, sizes padded with Padmé (at most about 12% overhead,
+  minimum 256 bytes), and how many chunks there are.
 - `never`: not stored at all, not even encrypted. Stays on the machine.
-- No matching rule: `private`. Forgetting a rule never publishes a file.
-- Always `never`, whatever the rules say: `.env` and `.env.*` (except
-  `.env.example`), `*.pem` (except `*.example.pem`), `*.key`, `*.p12`, `*.pfx`,
-  `id_rsa*`, `id_ecdsa*`, `id_ed25519*`, `*.keystore`, `*.jks`. Matched
-  case-insensitively.
+- No matching rule: `private`. Forgetting a rule never publishes a file,
+  but a broad `public **` line makes every later private rule matter: check
+  with `sc check` that private files show as private.
+- Globs work like `.gitignore`: `*` stays inside one directory and `**`
+  crosses them; a pattern with no `/` matches at any depth; a leading `/`
+  anchors to the root; a trailing `/` or a directory name covers everything
+  inside. `private` and `never` rules ignore case (Windows and macOS do);
+  `public` rules do not, so a case mismatch errs towards private. Rules and
+  paths are compared in Unicode NFC.
+- Always `never`, whatever the rules say: `.env`, `.env.*` and `*.env`
+  (except `.env.example`), `.envrc`, `.netrc`, `_netrc`, `.git-credentials`,
+  `.aws/credentials`, `.docker/config.json`, `.npmrc`, `.pypirc`, `.pgpass`,
+  `.htpasswd`, `*.pem` (except `*.example.pem`), `*.key`, `*.p12`, `*.pfx`,
+  `*.ppk`, `id_rsa*`, `id_ecdsa*`, `id_ed25519*`, `*.keystore`, `*.jks`.
+  Matched case-insensitively.
 
 Check a tree with `sc check [root]` (`--json` for agents, `--html report.html`
 for people, `--strict` to fail on review items too).
@@ -41,13 +52,15 @@ for people, `--strict` to fail on review items too).
 ## What the server still learns about private data
 Encryption hides contents, not everything. Be honest about this when a file is
 sensitive:
-- That an entry exists, roughly how big it is (to the chunk), and when it changed.
+- That an entry exists, roughly how big it is (Padmé-rounded), and when it changed.
 - Which chunks two private files share (dedup is per vault).
-- Who uploaded it (from the TLS client certificate) and from where.
+- Where the upload came from (network address). Once uploads are tied to
+  TLS client certificates (not built yet), also which agent or person sent it.
 Entry names are inside the encrypted index, not visible to the server.
 
 ## Secrets that code needs
-Secrets (API keys, tokens) are never files in the repo. Store them with
+Vault key files start with `sc-vault-key-v1:` so the scanner blocks a key
+pasted anywhere public. Secrets (API keys, tokens) are never files in the repo. Store them with
 `sc vault put <name>` and read them at runtime from the environment. A secret
 found by the scanner in a `private` file is flagged for review: it would be
 encrypted, but it belongs in the vault as its own entry.

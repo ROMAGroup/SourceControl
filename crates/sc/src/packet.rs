@@ -86,6 +86,9 @@ pub enum PacketError {
     /// Declared payload is larger than allowed.
     #[error("payload of {0} bytes exceeds the limit")]
     TooLarge(u32),
+    /// More bytes fed than one maximum frame; drain frames between feeds.
+    #[error("decoder buffer full")]
+    BufferFull,
     /// Object frame shorter than its 32-byte id.
     #[error("object frame missing its id")]
     ShortObject,
@@ -189,9 +192,15 @@ impl Decoder {
         Decoder::default()
     }
 
-    /// Adds received bytes.
-    pub fn feed(&mut self, bytes: &[u8]) {
+    /// Adds received bytes. Refuses to hold more than one maximum frame
+    /// (header plus [`MAX_PAYLOAD`]); call [`Decoder::next_frame`] until it
+    /// returns `Ok(None)` before feeding more.
+    pub fn feed(&mut self, bytes: &[u8]) -> Result<(), PacketError> {
+        if self.buf.len() + bytes.len() > HEADER_LEN + MAX_PAYLOAD {
+            return Err(PacketError::BufferFull);
+        }
         self.buf.extend_from_slice(bytes);
+        Ok(())
     }
 
     /// Returns the next whole frame, `Ok(None)` if more bytes are needed, or
@@ -239,7 +248,7 @@ mod tests {
         let mut d = Decoder::new();
         let mut got = Vec::new();
         for byte in bytes {
-            d.feed(&[byte]);
+            d.feed(&[byte]).unwrap();
             while let Some(f) = d.next_frame().unwrap() {
                 got.push(f);
             }
@@ -274,7 +283,7 @@ mod tests {
 
     fn decode_one(b: &[u8]) -> Result<Option<Frame>, PacketError> {
         let mut d = Decoder::new();
-        d.feed(b);
+        d.feed(b).unwrap();
         d.next_frame()
     }
 
@@ -282,7 +291,7 @@ mod tests {
         #[test]
         fn decoder_never_panics(data in proptest::collection::vec(any::<u8>(), 0..4096)) {
             let mut d = Decoder::new();
-            d.feed(&data);
+            d.feed(&data).unwrap();
             for _ in 0..data.len() + 1 {
                 match d.next_frame() {
                     Ok(Some(f)) => prop_assert!(f.payload.len() <= MAX_PAYLOAD),

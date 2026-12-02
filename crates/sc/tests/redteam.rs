@@ -190,3 +190,554 @@ fn t9_bad_policy_is_an_error() {
     assert!(Policy::parse("pubic **").is_err());
     assert!(Policy::parse("public [").is_err());
 }
+
+// ---------------------------------------------------------------------------
+// Red-team pass 2026-12-02. Report: docs/security/redteam/2026-12-02-initial.md
+// A test that FAILS demonstrates a CONFIRMED finding. A test that passes is a
+// regression test for an attack that was tried and REFUTED.
+// Every fake credential is assembled at run time so this file does not look
+// like it holds secrets to scanners (including our own).
+// ---------------------------------------------------------------------------
+
+use sc::policy::{check_tree, summarize};
+use sc::scan::{self, Severity};
+
+/// Deterministic fake token body of `n` characters from `alphabet`.
+fn fake_body(n: usize, seed: u64, alphabet: &[u8]) -> String {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            alphabet[(x % alphabet.len() as u64) as usize] as char
+        })
+        .collect()
+}
+
+const ALNUM: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+
+fn chunk_objects(dir: &Path) -> Vec<PathBuf> {
+    // Sealed chunk of a short entry: the smallest object (the manifest is JSON).
+    let mut objs = objects(dir);
+    objs.sort_by_key(|p| fs::metadata(p).unwrap().len());
+    objs
+}
+
+/// RT-1: `verify` only looks at files that exist; it never checks that the
+/// objects the index points to are present. A server that deletes objects
+/// gets "all objects verified".
+#[test]
+fn rt_verify_misses_deleted_objects() {
+    let (_d, dir, k) = vault_with(b"level 3 boss layout");
+    let chunk = chunk_objects(&dir).remove(0);
+    fs::remove_file(&chunk).unwrap();
+    assert!(get(&dir, &k).is_err(), "entry is now unreadable");
+    let bad = Vault::open(&dir, &k).unwrap().verify().unwrap();
+    assert!(
+        !bad.is_empty(),
+        "verify reported a clean vault although an indexed object is missing"
+    );
+}
+
+/// RT-2: `verify` skips a shard directory that is a symlink (file_type does
+/// not follow links) while `get` reads through it, so corruption behind a
+/// symlinked shard is invisible to verify.
+#[cfg(unix)]
+#[test]
+fn rt_verify_skips_symlinked_shard() {
+    let (d, dir, k) = vault_with(b"level 4 boss layout");
+    let chunk = chunk_objects(&dir).remove(0);
+    let shard = chunk.parent().unwrap().to_path_buf();
+    let elsewhere = d.path().join("elsewhere");
+    fs::rename(&shard, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &shard).unwrap();
+    let moved = elsewhere.join(chunk.file_name().unwrap());
+    let mut bytes = fs::read(&moved).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    fs::write(&moved, &bytes).unwrap();
+    assert!(matches!(get(&dir, &k), Err(VaultError::Corrupt(_))));
+    let bad = Vault::open(&dir, &k).unwrap().verify().unwrap();
+    assert!(
+        !bad.is_empty(),
+        "verify reported a clean vault although an object behind a symlinked shard is corrupt"
+    );
+}
+
+/// RT-3: `put` deduplicates on `path.exists()` without checking the existing
+/// object. If the server (or disk) corrupted a chunk, storing the same
+/// content again reports success but the new entry is unreadable.
+#[test]
+fn rt_put_dedup_trusts_corrupt_existing_object() {
+    let data = b"unreleased character sheet v7";
+    let (_d, dir, k) = vault_with(data);
+    for obj in objects(&dir) {
+        let mut b = fs::read(&obj).unwrap();
+        b[30] ^= 0x40;
+        fs::write(&obj, &b).unwrap();
+    }
+    let v = Vault::open(&dir, &k).unwrap();
+    v.put("again", &data[..])
+        .expect("put reports success after re-storing the same content");
+    let mut out = Vec::new();
+    let r = v.get("again", &mut out);
+    assert!(
+        r.is_ok(),
+        "put returned Ok but the entry it wrote cannot be read back: {r:?}"
+    );
+}
+
+/// RT-4: data-placement.md says the server sees "sizes rounded to chunks".
+/// Chunks are not padded: a sealed object is exactly plaintext + 41 bytes,
+/// so the server learns the exact length of every private file and secret.
+#[test]
+fn rt_object_size_reveals_exact_plaintext_length() {
+    let secret = fake_body(23, 4, ALNUM);
+    let (_d, dir, _k) = vault_with(secret.as_bytes());
+    let sizes: Vec<u64> = objects(&dir)
+        .iter()
+        .map(|p| fs::metadata(p).unwrap().len())
+        .collect();
+    let exact = (secret.len() + sc::crypto::SEAL_OVERHEAD) as u64;
+    assert!(
+        !sizes.contains(&exact),
+        "an object of exactly {exact} bytes reveals the {}-byte secret length",
+        secret.len()
+    );
+}
+
+/// RT-5 (refuted): oversized vault.json is refused without reading it all.
+#[test]
+fn rt_oversized_vault_json_is_refused() {
+    let (_d, dir, k) = vault_with(b"x");
+    let mut big = b"{\"format\":1,\"key_check\":\"".to_vec();
+    big.extend(std::iter::repeat_n(b'a', 8 << 20));
+    big.extend_from_slice(b"\"}");
+    fs::write(dir.join("vault.json"), &big).unwrap();
+    assert!(matches!(Vault::open(&dir, &k), Err(VaultError::Corrupt(_))));
+}
+
+/// RT-6 (refuted): many writers in parallel. Every write that returns Ok is
+/// in the final index; the others get `Locked`, never a lost update.
+#[test]
+fn rt_parallel_writers_never_lose_acknowledged_writes() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().join("v");
+    let k = Key::generate().unwrap();
+    Vault::init(&dir, &k).unwrap();
+    let ok: Vec<String> = std::thread::scope(|s| {
+        let hs: Vec<_> = (0..16)
+            .map(|i| {
+                let (dir, k) = (dir.clone(), k.clone());
+                s.spawn(move || {
+                    let v = Vault::open(&dir, &k).unwrap();
+                    let name = format!("w{i}");
+                    for _ in 0..2000 {
+                        match v.put(&name, &b"data"[..]) {
+                            Ok(_) => return Some(name),
+                            Err(VaultError::Locked(_)) => std::thread::yield_now(),
+                            Err(e) => panic!("{e}"),
+                        }
+                    }
+                    None
+                })
+            })
+            .collect();
+        hs.into_iter().filter_map(|h| h.join().unwrap()).collect()
+    });
+    let v = Vault::open(&dir, &k).unwrap();
+    let names: Vec<String> = v.list().unwrap().into_iter().map(|e| e.name).collect();
+    for n in &ok {
+        assert!(names.contains(n), "acknowledged write {n} was lost");
+    }
+    assert_eq!(v.counter().unwrap(), ok.len() as u64);
+}
+
+/// RT-7: entry names may contain bidi overrides and other invisible format
+/// characters (only Cc controls are refused), so `sc vault list` can show a
+/// name that reads differently from what it is.
+#[test]
+fn rt_vault_names_reject_bidi_and_invisible_characters() {
+    let d = tempfile::tempdir().unwrap();
+    let v = Vault::init(&d.path().join("v"), &Key::generate().unwrap()).unwrap();
+    for name in ["prod\u{202E}gnits", "api\u{200B}key"] {
+        assert!(
+            matches!(v.put(name, &b"x"[..]), Err(VaultError::BadName)),
+            "{name:?} was accepted"
+        );
+    }
+}
+
+/// RT-8: user rules are case-sensitive while the filesystem on macOS and
+/// Windows is not. `private Design/**` does not cover `design/plot.md`, so
+/// the file falls through to `public **`.
+#[test]
+fn rt_user_glob_case_mismatch_publishes_private_file() {
+    let p = Policy::parse("public **\nprivate Design/**\n").unwrap();
+    assert_eq!(p.classify("design/plot.md"), Class::Private);
+}
+
+/// RT-9: a rule written in NFC does not match the NFD name macOS (HFS+)
+/// reports, so the file falls through to `public **`.
+#[test]
+fn rt_user_glob_unicode_normalisation_publishes_private_file() {
+    let p = Policy::parse("public **\nprivate caf\u{e9}/**\n").unwrap();
+    assert_eq!(p.classify("cafe\u{301}/menu.md"), Class::Private);
+}
+
+/// RT-10: gitignore-style rules silently match nothing: `design/` and
+/// `/design/**` never match the relative paths `classify` receives. The
+/// rule fails open to the earlier `public **`.
+#[test]
+fn rt_gitignore_style_directory_rules_fail_open() {
+    for rule in ["private design/", "private /design/**"] {
+        let p = Policy::parse(&format!("public **\n{rule}\n")).unwrap();
+        assert_eq!(p.classify("design/plot.md"), Class::Private, "{rule}");
+    }
+}
+
+/// RT-11: `*` in user globs crosses `/` (globset default), so
+/// `public docs/*.md` also publishes `docs/internal/plan.md`.
+#[test]
+fn rt_star_in_user_glob_crosses_directories() {
+    let p = Policy::parse("private **\npublic docs/*.md\n").unwrap();
+    assert_eq!(p.classify("docs/README.md"), Class::Public);
+    assert_eq!(p.classify("docs/internal/plan.md"), Class::Private);
+}
+
+/// RT-12: the built-in never-list misses common credential files.
+#[test]
+fn rt_hard_never_misses_common_credential_files() {
+    let p = Policy::parse("public **").unwrap();
+    for path in [
+        "deploy/prod.env",
+        ".envrc",
+        ".netrc",
+        ".git-credentials",
+        ".aws/credentials",
+        ".npmrc",
+        "keys/server.ppk",
+    ] {
+        assert_eq!(p.classify(path), Class::Never, "{path}");
+    }
+}
+
+/// RT-13: a copy of the vault key file under a name not on the never-list
+/// (here `config/sc-vault-key`) passes the check as "public, no secrets
+/// found": 64 hex characters match no scanner rule.
+#[test]
+fn rt_vault_key_contents_in_public_file_pass_check() {
+    let d = tempfile::tempdir().unwrap();
+    let key_path = d.path().join("k");
+    sc::config::write_new_key(&key_path).unwrap();
+    let key_text = fs::read(&key_path).unwrap();
+    let p = Policy::parse("public **").unwrap();
+    let r = check_file(&p, "config/sc-vault-key", Some(&key_text));
+    assert_ne!(
+        r.verdict,
+        Verdict::Ok,
+        "vault master key would be published: {}",
+        r.reason
+    );
+}
+
+/// RT-14: `\b` before keywords means `DB_PASSWORD=...`, `POSTGRES_PASSWORD:`
+/// and `AWS_SECRET_ACCESS_KEY=...` (the usual env/compose shape) never match
+/// the assigned-secret rule, and an AWS secret key has no shape rule.
+#[test]
+fn rt_scanner_misses_prefixed_secret_names() {
+    let p = Policy::parse("public **").unwrap();
+    let pw = format!("{}{}", "k9#Fq2!z", "Lp0@xW7v");
+    let aws = fake_body(
+        40,
+        9,
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
+    );
+    let cases = [
+        format!("DB_{}={pw}", "PASSWORD"),
+        format!("    POSTGRES_{}: \"{pw}\"", "PASSWORD"),
+        format!("AWS_{}_ACCESS_KEY={aws}", "SECRET"),
+    ];
+    for c in cases {
+        assert_eq!(
+            check_file(&p, "docker-compose.yml", Some(c.as_bytes())).verdict,
+            Verdict::Block,
+            "{c:?}"
+        );
+    }
+}
+
+/// RT-15: the fixed 3.5 bits/char entropy floor is above what most random
+/// 12-13 character passwords reach (a single repeated character drops a
+/// 12-char value to ~3.42), so they are not reported.
+#[test]
+fn rt_scanner_misses_short_random_passwords() {
+    let line = format!("password = \"{}{}\"", "k9Fq2zLp", "0xWk");
+    let f = scan::scan_text(&line);
+    assert!(
+        f.iter().any(|f| f.severity == Severity::Block),
+        "12-char random password not detected"
+    );
+}
+
+/// RT-16: one NUL byte in the first 8 KiB turns a text file into "binary",
+/// which is only checked for PEM keys: a known token shape gets Review, not
+/// Block, and `sc check` without `--strict` exits 0.
+#[test]
+fn rt_nul_byte_downgrades_known_secret_from_block_to_review() {
+    let p = Policy::parse("public **").unwrap();
+    let tok = format!(
+        "AKIA{}",
+        fake_body(16, 3, b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0234567")
+    );
+    let data = format!("\0\naws_key_id = {tok}\n");
+    assert_eq!(
+        check_file(&p, "notes.txt", Some(data.as_bytes())).verdict,
+        Verdict::Block
+    );
+}
+
+/// RT-17: server details other than IPv4 are never flagged (IPv6 here; a
+/// unique-local address, not a real host).
+#[test]
+fn rt_scanner_ignores_ipv6_server_addresses() {
+    let line = format!("server = \"[{}:3456:789a::10]:7000\"", "fd12");
+    assert!(
+        !scan::scan_text(&line).is_empty(),
+        "IPv6 server address not flagged"
+    );
+}
+
+/// RT-18: directories named `target` or `node_modules` are skipped at any
+/// depth, so `sc check` never scans or counts files under e.g.
+/// `docs/target/`. A secret there is reported nowhere.
+#[test]
+fn rt_check_skips_nested_target_dirs() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    fs::write(root.join(".sc-visibility"), "public **\n").unwrap();
+    fs::create_dir_all(root.join("docs/target")).unwrap();
+    let tok = format!(
+        "AKIA{}",
+        fake_body(16, 5, b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0234567")
+    );
+    fs::write(root.join("docs/target/audience.md"), format!("key {tok}\n")).unwrap();
+    let pol = Policy::load(root).unwrap();
+    let s = summarize(&check_tree(root, &pol).unwrap());
+    assert!(
+        s.blocked >= 1,
+        "secret under docs/target/ was not checked: {s:?}"
+    );
+}
+
+/// RT-19 (refuted): a symlink in a public area is not followed; it is
+/// reported for review rather than passed as OK.
+#[cfg(unix)]
+#[test]
+fn rt_check_reports_symlink_for_review() {
+    let d = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let tok = format!(
+        "AKIA{}",
+        fake_body(16, 6, b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0234567")
+    );
+    fs::write(outside.path().join("creds"), tok).unwrap();
+    fs::write(d.path().join(".sc-visibility"), "public **\n").unwrap();
+    std::os::unix::fs::symlink(outside.path().join("creds"), d.path().join("notes.txt")).unwrap();
+    let pol = Policy::load(d.path()).unwrap();
+    let r = check_tree(d.path(), &pol).unwrap();
+    let n = r.iter().find(|r| r.path == "notes.txt").unwrap();
+    assert_eq!(n.verdict, Verdict::Review);
+}
+
+/// RT-20: the report escapes markup but leaves bidi overrides, so a file
+/// name can display as something else in the report (`.env` look-alike
+/// rows, reversed extensions).
+#[test]
+fn rt_report_neutralises_bidi_overrides_in_paths() {
+    let p = Policy::parse("public **").unwrap();
+    let r = vec![check_file(&p, "docs/read\u{202E}dm.vne", Some(b"x"))];
+    let html = sc::report::render("t", &r, &summarize(&r));
+    assert!(!html.contains('\u{202E}'), "raw RLO in report");
+}
+
+/// RT-21 (refuted): HTML injection through the report title and paths.
+#[test]
+fn rt_report_escapes_title_and_attribute_breakouts() {
+    let p = Policy::parse("public **").unwrap();
+    let r = vec![check_file(
+        &p,
+        "a\" onmouseover=\"alert(1)<img src=x onerror=alert(1)>",
+        Some(b"x"),
+    )];
+    let html = sc::report::render("</title><script>alert(1)</script>", &r, &summarize(&r));
+    assert!(!html.contains("<img"));
+    assert!(!html.contains("</title><script>"));
+    assert!(!html.contains("\" onmouseover"));
+    assert_eq!(html.matches("<script").count(), 1, "only the pinned script");
+}
+
+/// RT-22: `unhex` accepts a `+` sign (from_str_radix allows it), so "+f"
+/// parses as 0x0f. Key files and object ids are parsed leniently.
+#[test]
+fn rt_unhex_rejects_sign_characters() {
+    assert!(sc::crypto::unhex("+f").is_none());
+    assert!(sc::crypto::unhex(&"+a".repeat(32)).is_none());
+}
+
+/// RT-23: `Decoder` doc says it buffers at most one header plus one maximum
+/// payload, but `feed` appends without limit.
+#[test]
+fn rt_decoder_buffer_is_bounded() {
+    use sc::packet::{Decoder, HEADER_LEN, MAX_PAYLOAD};
+    let mut d = Decoder::new();
+    assert!(d.feed(&vec![0x53; 3 * MAX_PAYLOAD]).is_err());
+    assert!(
+        d.pending() <= HEADER_LEN + MAX_PAYLOAD,
+        "decoder holds {} bytes",
+        d.pending()
+    );
+}
+
+fn sc_cmd(env: &[(&str, &Path)]) -> std::process::Command {
+    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_sc"));
+    for (k, v) in env {
+        c.env(k, v);
+    }
+    c
+}
+
+/// Sets up a vault through the CLI holding `secret` under "s".
+#[cfg(unix)]
+fn cli_vault(d: &Path, secret: &[u8]) -> (PathBuf, PathBuf) {
+    let (vd, kf) = (d.join("vault"), d.join("vault.key"));
+    let env = [
+        ("SC_VAULT_DIR", vd.as_path()),
+        ("SC_VAULT_KEY_FILE", kf.as_path()),
+    ];
+    assert!(
+        sc_cmd(&env)
+            .args(["key", "new"])
+            .arg(&kf)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        sc_cmd(&env)
+            .args(["vault", "init"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let src = d.join("src");
+    fs::write(&src, secret).unwrap();
+    assert!(
+        sc_cmd(&env)
+            .args(["vault", "put", "s"])
+            .arg(&src)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::remove_file(&src).unwrap();
+    (vd, kf)
+}
+
+/// RT-24: `sc vault get --out FILE` sets 0600 only when it creates the file.
+/// An existing world-readable file keeps its mode, so the decrypted secret
+/// becomes readable by every local user.
+#[cfg(unix)]
+#[test]
+fn rt_cli_get_out_keeps_existing_world_readable_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    let secret = fake_body(32, 11, ALNUM);
+    let (vd, kf) = cli_vault(d.path(), secret.as_bytes());
+    let out = d.path().join("out.txt");
+    fs::write(&out, b"old").unwrap();
+    fs::set_permissions(&out, fs::Permissions::from_mode(0o644)).unwrap();
+    let env = [
+        ("SC_VAULT_DIR", vd.as_path()),
+        ("SC_VAULT_KEY_FILE", kf.as_path()),
+    ];
+    assert!(
+        sc_cmd(&env)
+            .args(["vault", "get", "s", "--out"])
+            .arg(&out)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(fs::read(&out).unwrap(), secret.as_bytes());
+    let mode = fs::metadata(&out).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        mode & 0o077,
+        0,
+        "plaintext secret written with mode {mode:o}"
+    );
+}
+
+/// RT-25: `sc vault get --out PATH` follows a symlink at PATH and truncates
+/// and overwrites its target.
+#[cfg(unix)]
+#[test]
+fn rt_cli_get_out_follows_symlink() {
+    let d = tempfile::tempdir().unwrap();
+    let secret = fake_body(32, 12, ALNUM);
+    let (vd, kf) = cli_vault(d.path(), secret.as_bytes());
+    let victim = d.path().join("victim.txt");
+    fs::write(&victim, b"precious").unwrap();
+    let out = d.path().join("out.txt");
+    std::os::unix::fs::symlink(&victim, &out).unwrap();
+    let env = [
+        ("SC_VAULT_DIR", vd.as_path()),
+        ("SC_VAULT_KEY_FILE", kf.as_path()),
+    ];
+    let _ = sc_cmd(&env)
+        .args(["vault", "get", "s", "--out"])
+        .arg(&out)
+        .status()
+        .unwrap();
+    assert_eq!(
+        fs::read(&victim).unwrap(),
+        b"precious",
+        "symlink target was overwritten with the decrypted secret"
+    );
+}
+
+/// RT-26 (refuted for EKU-restricted certs): an agent certificate from the
+/// shared CA that names the server host but carries only the clientAuth EKU
+/// cannot impersonate the server.
+#[tokio::test]
+async fn rt_client_auth_cert_cannot_act_as_server() {
+    use rcgen::{
+        BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa,
+        KeyPair,
+    };
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+    use sc::transport;
+    let mut p = CertificateParams::new(vec![]).unwrap();
+    p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca = CertifiedIssuer::self_signed(p, KeyPair::generate().unwrap()).unwrap();
+    let ca_der = ca.as_ref().der().clone();
+    let kp = KeyPair::generate().unwrap();
+    let mut lp = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+    lp.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    let cert = lp.signed_by(&kp, &ca).unwrap();
+    let scfg = transport::server_config(
+        vec![cert.der().clone()],
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(kp.serialize_der())),
+        None,
+    )
+    .unwrap();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        let (tcp, _) = l.accept().await.unwrap();
+        let _ = transport::accept(tcp, scfg).await;
+    });
+    let ccfg = transport::client_config(transport::roots(&[ca_der]).unwrap(), None).unwrap();
+    assert!(transport::connect(&addr, "localhost", ccfg).await.is_err());
+}

@@ -9,8 +9,12 @@ use std::path::{Path, PathBuf};
 
 /// Directory of the local vault.
 pub const VAULT_DIR: &str = "SC_VAULT_DIR";
-/// Path to the vault key file (64 hex characters).
+/// Path to the vault key file.
 pub const VAULT_KEY_FILE: &str = "SC_VAULT_KEY_FILE";
+/// Key files hold this prefix then 64 hex characters. The prefix lets the
+/// secret scanner recognise a key pasted anywhere else.
+pub const KEY_PREFIX: &str = "sc-vault-key-v1:";
+const MAX_KEY_FILE: u64 = 256;
 
 /// Configuration errors. Messages name the variable, never its secret value.
 #[derive(Debug, thiserror::Error)]
@@ -56,9 +60,29 @@ pub fn load_key(path: &Path) -> Result<Key, ConfigError> {
             ));
         }
     }
-    let text = fs::read_to_string(path).map_err(|e| key_err(path, e.to_string()))?;
-    let bytes = crypto::unhex(&text).ok_or_else(|| key_err(path, "not hex"))?;
-    Key::from_slice(&bytes).map_err(|_| key_err(path, "must be 64 hex characters"))
+    let mut raw = Vec::new();
+    {
+        use std::io::Read;
+        fs::File::open(path)
+            .and_then(|f| f.take(MAX_KEY_FILE + 1).read_to_end(&mut raw))
+            .map_err(|e| key_err(path, e.to_string()))?;
+    }
+    let result = (|| {
+        if raw.len() as u64 > MAX_KEY_FILE {
+            return Err(key_err(path, "too large to be a key file"));
+        }
+        let text = std::str::from_utf8(&raw).map_err(|_| key_err(path, "not text"))?;
+        let hex = text
+            .trim()
+            .strip_prefix(KEY_PREFIX)
+            .ok_or_else(|| key_err(path, format!("does not start with {KEY_PREFIX}")))?;
+        let mut bytes = crypto::unhex(hex).ok_or_else(|| key_err(path, "not hex"))?;
+        let key = Key::from_slice(&bytes).map_err(|_| key_err(path, "must be 64 hex characters"));
+        zeroize::Zeroize::zeroize(&mut bytes);
+        key
+    })();
+    zeroize::Zeroize::zeroize(&mut raw);
+    result
 }
 
 /// Writes a new random key file readable only by its owner. Refuses to
@@ -73,8 +97,7 @@ pub fn write_new_key(path: &Path) -> Result<Key, ConfigError> {
         opts.mode(0o600);
     }
     let mut f = opts.open(path).map_err(|e| key_err(path, e.to_string()))?;
-    let mut hex = crypto::hex(key.expose());
-    hex.push('\n');
+    let mut hex = format!("{KEY_PREFIX}{}\n", crypto::hex(key.expose()));
     let res = f.write_all(hex.as_bytes()).and_then(|_| f.sync_all());
     zeroize::Zeroize::zeroize(&mut hex);
     res.map_err(|e| key_err(path, e.to_string()))?;

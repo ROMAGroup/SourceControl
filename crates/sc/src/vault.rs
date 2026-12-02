@@ -29,7 +29,45 @@ pub const MAX_NAME: usize = 256;
 /// Largest manifest or index we will decrypt and parse, in bytes.
 const MAX_META: u64 = 64 << 20;
 /// Largest sealed chunk we will read.
-const MAX_SEALED_CHUNK: u64 = (CHUNK_SIZE + crypto::SEAL_OVERHEAD) as u64;
+const MAX_SEALED_CHUNK: u64 = (padme(CHUNK_SIZE + 4) + crypto::SEAL_OVERHEAD) as u64;
+
+/// Padmé padding length (Nikitin et al., "Reducing Metadata Leakage from
+/// Encrypted Files and Communication with PURBs", PETS 2019): rounds a length
+/// up so the stored size leaks only O(log log n) bits, with at most about 12%
+/// overhead. Applied to `4-byte length || plaintext`.
+pub const fn padme(len: usize) -> usize {
+    if len < 2 {
+        return len;
+    }
+    let e = usize::BITS - 1 - len.leading_zeros(); // floor(log2 len)
+    let s = u32::BITS - 1 - e.leading_zeros() + 1; // floor(log2 e) + 1
+    let last_bits = e - s;
+    let mask = (1usize << last_bits) - 1;
+    (len + mask) & !mask
+}
+
+/// Smallest padded object, so tiny secrets all look the same size.
+const MIN_PADDED: usize = 256;
+
+fn pad(plain: &[u8]) -> Vec<u8> {
+    let target = padme(plain.len() + 4).max(MIN_PADDED);
+    let mut v = Vec::with_capacity(target);
+    // Object plaintext is at most MAX_META (64 MiB), so its length fits in u32.
+    v.extend_from_slice(&(plain.len() as u32).to_be_bytes());
+    v.extend_from_slice(plain);
+    v.resize(target, 0);
+    v
+}
+
+fn unpad(mut padded: Vec<u8>) -> Option<Vec<u8>> {
+    let len = u32::from_be_bytes(padded.get(..4)?.try_into().ok()?) as usize;
+    if 4 + len > padded.len() {
+        return None;
+    }
+    padded.truncate(4 + len);
+    padded.drain(..4);
+    Some(padded)
+}
 
 /// Errors from vault operations.
 #[derive(Debug, thiserror::Error)]
@@ -103,7 +141,12 @@ fn key_check(master: &Key) -> String {
 }
 
 fn check_name(name: &str) -> Result<(), VaultError> {
-    if name.is_empty() || name.len() > MAX_NAME || name.chars().any(char::is_control) {
+    if name.is_empty()
+        || name.len() > MAX_NAME
+        || name
+            .chars()
+            .any(|c| c.is_control() || crate::text::is_format_char(c))
+    {
         return Err(VaultError::BadName);
     }
     Ok(())
@@ -217,14 +260,16 @@ impl Vault {
         a
     }
 
-    /// Stores one object and returns its id. Identical plaintext is stored once.
+    /// Stores one object and returns its id. Identical plaintext is stored
+    /// once, but an existing copy is only trusted after it opens and matches;
+    /// a damaged copy is replaced.
     fn put_object(&self, plain: &[u8]) -> Result<ObjectId, VaultError> {
         let id = crypto::private_id(&self.ids, plain);
         let path = self.object_path(&id);
-        if path.exists() {
+        if path.exists() && self.get_object(&id, MAX_META).is_ok() {
             return Ok(id);
         }
-        let sealed = crypto::seal(&self.enc, &Self::aad(&id), plain)?;
+        let sealed = crypto::seal(&self.enc, &Self::aad(&id), &pad(plain))?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -233,9 +278,18 @@ impl Vault {
     }
 
     fn get_object(&self, id: &ObjectId, cap: u64) -> Result<Vec<u8>, VaultError> {
-        let sealed = read_capped(&self.object_path(id), cap)?;
-        let plain = crypto::open(&self.enc, &Self::aad(id), &sealed)
-            .map_err(|_| VaultError::Corrupt(format!("object {}", crypto::hex(id))))?;
+        let path = self.object_path(id);
+        // Objects and shard directories are always plain files and directories
+        // we created. A symlink means someone rearranged the store.
+        for p in [path.parent().unwrap_or(&path), path.as_path()] {
+            if fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(VaultError::Corrupt(format!("{} is a symlink", p.display())));
+            }
+        }
+        let sealed = read_capped(&path, cap)?;
+        let corrupt = || VaultError::Corrupt(format!("object {}", crypto::hex(id)));
+        let padded = crypto::open(&self.enc, &Self::aad(id), &sealed).map_err(|_| corrupt())?;
+        let plain = unpad(padded).ok_or_else(corrupt)?;
         if !crypto::ct_eq(&crypto::private_id(&self.ids, &plain), id) {
             return Err(VaultError::Corrupt(format!(
                 "object {} id mismatch",
@@ -371,17 +425,38 @@ impl Vault {
         Ok(self.read_index()?.counter)
     }
 
-    /// Opens every object in the vault and returns the ids that fail.
+    /// Checks the whole vault: every entry in the index can be read back in
+    /// full (catches deleted objects), and every stored object opens (catches
+    /// damage to objects no entry uses yet). Returns a description of each
+    /// problem; empty means healthy.
     pub fn verify(&self) -> Result<Vec<String>, VaultError> {
         let mut bad = Vec::new();
-        self.read_index()?;
+        let index = self.read_index()?;
+        for name in index.entries.keys() {
+            if let Err(e) = self.get(name, io::sink()) {
+                bad.push(format!("entry {name:?}: {e}"));
+            }
+        }
         for shard in fs::read_dir(self.dir.join("objects"))? {
             let shard = shard?;
-            if !shard.file_type()?.is_dir() {
+            let ft = shard.file_type()?;
+            if !ft.is_dir() {
+                bad.push(format!(
+                    "objects/{}: not a plain directory",
+                    shard.file_name().to_string_lossy()
+                ));
                 continue;
             }
             for obj in fs::read_dir(shard.path())? {
                 let obj = obj?;
+                if !obj.file_type()?.is_file() {
+                    bad.push(format!(
+                        "objects/{}/{}: not a plain file",
+                        shard.file_name().to_string_lossy(),
+                        obj.file_name().to_string_lossy()
+                    ));
+                    continue;
+                }
                 let name = format!(
                     "{}{}",
                     shard.file_name().to_string_lossy(),
@@ -497,6 +572,20 @@ mod tests {
         let (_d, _k, v) = setup();
         let _held = v.lock().unwrap();
         assert!(matches!(v.put("a", &b"x"[..]), Err(VaultError::Locked(_))));
+    }
+
+    #[test]
+    fn padme_overhead_is_bounded_and_pad_round_trips() {
+        for len in [0usize, 1, 5, 255, 256, 1000, 4097, 1 << 20, (1 << 20) + 4] {
+            let p = padme(len);
+            assert!(
+                p >= len && p as f64 <= len as f64 * 1.13 + 1.0,
+                "{len} -> {p}"
+            );
+            let data = vec![7u8; len.min(5000)];
+            assert_eq!(unpad(pad(&data)).unwrap(), data);
+        }
+        assert_eq!(pad(b"a").len(), pad(&[1u8; 200]).len());
     }
 
     pub(crate) fn walk(p: &Path) -> Vec<PathBuf> {

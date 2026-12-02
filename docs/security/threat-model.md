@@ -28,8 +28,8 @@ listed honestly. Update this page in the same PR as any security change.
 | T4 | Wrong key, or forged `vault.json`, opens a vault | Mitigated | Key check; objects sealed under subkeys of the real master | `redteam::t4_wrong_key_and_forged_header` |
 | T5 | Server rolls the index back to an older version | **Partly**: detectable, not prevented | Index carries a write counter; a client that remembers the highest counter can detect rollback. Nothing remembers it yet. | `redteam::t5_index_rollback_is_visible_through_the_counter` |
 | T6 | Entry names escape the vault directory | Mitigated | Names live only inside the encrypted index; files are named by hash | `redteam::t6_path_like_names_stay_inside_the_vault` |
-| T7 | Policy file publishes keys or `.env` files | Mitigated | Built-in never-list, case-insensitive, cannot be overridden | `redteam::t7_policy_cannot_publish_hard_never_paths` |
-| T8 | Secret committed into a public file | **Partly** | Pattern scanner blocks known shapes. Misses secrets with no recognisable shape, split across lines, or encoded (base64, hex). | `redteam::t8_secret_shapes_in_public_files_block`, `scan::tests` |
+| T7 | Policy file publishes keys, `.env` or credential files; a private rule silently matches nothing | Mitigated for the listed cases | Built-in never-list (case-insensitive, cannot be overridden); gitignore-like globs; private/never rules case-insensitive; NFC | `redteam::t7_...`, `rt_hard_never_misses_common_credential_files`, `rt_user_glob_*`, `rt_gitignore_style_*`, `rt_star_in_user_glob_*` |
+| T8 | Secret committed into a public file | **Partly** | Pattern scanner blocks known shapes, `*_PASSWORD=`-style assignments, AWS secrets and vault keys (prefixed format), in text and binary files. Misses secrets with no recognisable shape, split across lines, or encoded (base64, hex, compressed). | `redteam::t8_...`, `rt_scanner_*`, `rt_vault_key_contents_*`, `rt_nul_byte_*`, `scan::tests` |
 | T9 | Malformed policy fails open | Mitigated | Parse errors stop the check | `redteam::t9_bad_policy_is_an_error` |
 | T10 | Network attacker reads or changes traffic | Mitigated | TLS 1.3 only, our own CA roots only, server name checked | `transport::server_from_another_ca_is_refused`, `transport::wrong_server_name_is_refused` |
 | T11 | Downgrade to TLS 1.2 or older | Mitigated | Only TLS 1.3 is configured on both sides | `transport::tls12_client_is_refused` |
@@ -42,9 +42,15 @@ listed honestly. Update this page in the same PR as any security change.
 | T18 | Crash mid-write leaves a half-written file | Mitigated by design | Write to temp, fsync, rename, fsync dir | Not tested by fault injection yet |
 | T19 | Server serves different data to different clients (fork attack) | **Not mitigated** | Needs signed, chained history shared between clients. See BUILD.md. | none |
 | T20 | Compromised client key | **Not mitigated** | No rotation or revocation yet. See crypto.md TODO(Pranav). | none |
-| T21 | Traffic analysis: sizes and timing of private uploads | **Not mitigated** | Accepted for now; see data-placement.md | none |
+| T21 | Stored sizes reveal private file lengths | **Partly** | Padmé padding (min 256 bytes) leaks only O(log log n) bits per object. Timing and network-level sizes are not hidden. | `rt_object_size_reveals_exact_plaintext_length`, `vault::tests::padme_*` |
 | T22 | Stale lock file after a crash blocks writers | Known limitation | Error says how to clear it | none |
-| T23 | Key material copied by OS (swap, core dumps) | **Not mitigated** | `zeroize` only clears our copies | none |
+| T23 | Key material copied by OS (swap, core dumps) | **Not mitigated** | `zeroize` only clears our copies (key file text is wiped after parsing) | none |
+| T24 | Hostile or confused agent edits `.sc-visibility` to publish private files | **Not mitigated** | Needs the review flow in BUILD.md section 6: a change that makes files more public must wait for a person. | none (RT-28) |
+| T25 | Server certificate forged from the shared CA by an agent certificate with no EKU | **Not mitigated in code** | Issue agent certificates with the clientAuth EKU only (tested: such a cert cannot act as server), or use separate client and server CAs. | `rt_client_auth_cert_cannot_act_as_server` (RT-26, RT-27) |
+| T26 | Many connections each sending maximum-size frame headers exhaust memory | **Not mitigated** | Each connection may allocate up to 1 MiB per frame; a server needs a connection limit. | none (RT-29) |
+| T27 | Vault store rearranged with symlinks, deleted objects, or damaged copies reused | Mitigated | Symlinks under `objects/` refused; `verify` walks the index and every object; dedup re-checks existing copies | `rt_verify_*`, `rt_put_dedup_*` |
+| T28 | `sc vault get --out` follows a symlink or keeps loose permissions | Mitigated on Unix | Write a new 0600 file and rename over the target | `rt_cli_get_out_*` |
+| T29 | Lookalike names (bidi overrides, zero-width characters) | Mitigated | Vault names refuse format characters; report replaces them | `rt_vault_names_*`, `rt_report_neutralises_*` |
 
 ## Assumptions
 - Our dependencies in [crypto.md](crypto.md) are correct.

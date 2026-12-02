@@ -17,7 +17,7 @@ pub fn escape(s: &str) -> String {
             '>' => o.push_str("&gt;"),
             '"' => o.push_str("&quot;"),
             '\'' => o.push_str("&#39;"),
-            c if c.is_control() => o.push('\u{FFFD}'),
+            c if c.is_control() || crate::text::is_format_char(c) => o.push('\u{FFFD}'),
             c => o.push(c),
         }
     }
@@ -71,7 +71,7 @@ table{width:100%;border-collapse:collapse;font-size:.875rem}
 th{text-align:left;font-weight:600;color:var(--muted);padding:10px 12px;border-bottom:1px solid var(--line);white-space:nowrap}
 td{padding:9px 12px;border-bottom:1px solid var(--line);vertical-align:top}
 tr:last-child td{border-bottom:0}
-td.path{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.8125rem;word-break:break-all}
+td.path{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.8125rem;overflow-wrap:anywhere;min-width:12ch}
 tr.v-block{background:var(--block-bg)}tr.v-review{background:var(--review-bg)}
 .badge{display:inline-block;padding:1px 8px;border-radius:10px;border:1px solid currentColor;font-size:.75rem;font-weight:600;white-space:nowrap}
 .c-public{color:var(--public)}.c-private{color:var(--private)}.c-never{color:var(--never)}
@@ -80,7 +80,7 @@ tr.v-block{background:var(--block-bg)}tr.v-review{background:var(--review-bg)}
 .finding{display:block;color:var(--muted);font-size:.8125rem}
 .empty{padding:32px 12px;text-align:center;color:var(--muted)}
 .foot{color:var(--muted);font-size:.8125rem;margin-top:16px;max-width:75ch}
-@media (max-width:640px){main{padding:16px}header{padding:16px 16px 0}th:nth-child(4),td:nth-child(4){display:none}}
+@media (max-width:640px){main{padding:16px}header{padding:16px 16px 0}th:nth-child(2),td:nth-child(2){display:none}}
 "#;
 
 const SCRIPT: &str = r#"
@@ -168,7 +168,8 @@ pub fn render(title: &str, reports: &[FileReport], s: &Summary) -> String {
         h.push_str(&format!(
             "<tr class=\"v-{v}\" data-v=\"{v}\" data-c=\"{c}\"{}><td class=\"path\">{}</td><td><span class=\"badge c-{c}\">{}</span></td><td class=\"verdict\">{vlabel}</td><td>{}",
             if hidden { " hidden" } else { "" },
-            escape(&r.path),
+            // Let long paths wrap after a `/` rather than mid-name.
+            escape(&r.path).replace('/', "/<wbr>"),
             if c == "never" { "not stored" } else { c },
             escape(&r.reason)
         ));
@@ -211,7 +212,7 @@ mod tests {
         )];
         let html = render("t<b>", &r, &summarize(&r));
         assert!(!html.contains("<script>alert"));
-        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;&quot;&#39;.rs"));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/<wbr>script&gt;&quot;&#39;.rs"));
         assert!(html.contains("t&lt;b&gt;"));
     }
 

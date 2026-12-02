@@ -15,5 +15,6 @@ pub mod packet;
 pub mod policy;
 pub mod report;
 pub mod scan;
+pub mod text;
 pub mod transport;
 pub mod vault;

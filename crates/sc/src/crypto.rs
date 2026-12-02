@@ -161,7 +161,7 @@ pub fn hex(bytes: &[u8]) -> String {
 /// Parses lower- or upper-case hex. Returns `None` on any bad character.
 pub fn unhex(s: &str) -> Option<Vec<u8>> {
     let s = s.trim();
-    if !s.len().is_multiple_of(2) {
+    if !s.len().is_multiple_of(2) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     (0..s.len())
@@ -231,5 +231,6 @@ mod tests {
         );
         assert!(unhex("zz").is_none());
         assert!(unhex("abc").is_none());
+        assert!(unhex("+f").is_none());
     }
 }

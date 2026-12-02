@@ -71,10 +71,20 @@ fn rules() -> &'static [Rule] {
             r(
                 "assigned-secret",
                 Block,
-                r#"(?i)\b(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?key|auth[_-]?token|access[_-]?token|client[_-]?secret|private[_-]?key)\b["']?\s*[:=]\s*["']?([^\s"',;]{12,})"#,
+                // Keyword may follow `_` (DB_PASSWORD) and carry a suffix (SECRET_ACCESS_KEY).
+                r#"(?i)(?:\b|_)(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?key|auth[_-]?token|access[_-]?token|client[_-]?secret|private[_-]?key)[a-z0-9_]*["']?\s*(?:==?|:\s|:["'])\s*["']?([^\s"',;]{12,})"#,
                 Some(1),
                 3.5,
             ),
+            r("sc-vault-key", Block, r"sc-vault-key-v1:[0-9a-fA-F]{64}", None, 0.0),
+            r(
+                "aws-secret-key",
+                Block,
+                r#"(?i)aws.{0,20}secret.{0,20}[:=]\s*["']?([A-Za-z0-9/+]{40})\b"#,
+                Some(1),
+                0.0,
+            ),
+            r("ipv6-address", Warn, r"\[?[0-9A-Fa-f:]*:[0-9A-Fa-f:]*:[0-9A-Fa-f:]*\]?", Some(0), 0.0),
             r("ipv4-address", Warn, r"\b(?:\d{1,3}\.){3}\d{1,3}\b", Some(0), 0.0),
         ]
     })
@@ -113,6 +123,29 @@ fn is_safe_ip(v: &str) -> bool {
     )
 }
 
+/// IPv6 addresses that could be a real server: parses, at least three
+/// non-empty groups (so `a::b` in code does not count), and not loopback,
+/// unspecified, or the documentation range 2001:db8::/32 (RFC 3849).
+fn is_server_ipv6(v: &str) -> bool {
+    let v = v.trim_start_matches('[').trim_end_matches(']');
+    if v.split(':').filter(|g| !g.is_empty()).count() < 3 {
+        return false;
+    }
+    match v.parse::<std::net::Ipv6Addr>() {
+        Ok(a) => {
+            let s = a.segments();
+            !(a.is_loopback() || a.is_unspecified() || (s[0] == 0x2001 && s[1] == 0x0db8))
+        }
+        Err(_) => false,
+    }
+}
+
+/// Required entropy for a value: the rule's floor, scaled down for short
+/// values (a 12-character random string cannot reach 3.5 bits per char).
+fn entropy_floor(rule_floor: f64, v: &str) -> f64 {
+    rule_floor.min(0.8 * (v.len() as f64).log2())
+}
+
 /// Shannon entropy in bits per character.
 fn entropy(s: &str) -> f64 {
     let mut counts = [0u32; 256];
@@ -148,7 +181,11 @@ pub fn scan_text(text: &str) -> Vec<Finding> {
                         if is_safe_ip(v) {
                             continue;
                         }
-                    } else if is_placeholder(v) || entropy(v) < rule.min_entropy {
+                    } else if rule.kind == "ipv6-address" {
+                        if !is_server_ipv6(v) {
+                            continue;
+                        }
+                    } else if is_placeholder(v) || entropy(v) < entropy_floor(rule.min_entropy, v) {
                         continue;
                     }
                 }
@@ -188,15 +225,11 @@ pub fn scan_bytes(data: &[u8]) -> ScanResult {
         };
     }
     if data[..data.len().min(8192)].contains(&0) {
-        // Still catch PEM keys embedded in binary containers.
-        let text = String::from_utf8_lossy(data);
-        let findings = scan_text(&text)
-            .into_iter()
-            .filter(|f| f.kind == "private-key")
-            .collect();
+        // Binary: still run every rule over the readable text, so one NUL byte
+        // cannot hide a known token. Encoded or compressed secrets are missed.
         return ScanResult {
-            findings,
-            skipped: Some("binary file: only checked for private keys"),
+            findings: scan_text(&String::from_utf8_lossy(data)),
+            skipped: Some("binary file: only readable text was checked"),
         };
     }
     ScanResult {
@@ -247,6 +280,9 @@ mod tests {
         assert!(kinds("api_key = \"your-api-key-here\"").is_empty());
         assert!(kinds("password = aaaaaaaaaaaaaaaa").is_empty());
         assert!(kinds("let password = read_password_from_env();").is_empty());
+        assert!(
+            kinds("PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(kp.serialize_der()))").is_empty()
+        );
     }
 
     #[test]
@@ -264,11 +300,11 @@ mod tests {
     }
 
     #[test]
-    fn binary_only_checked_for_keys() {
+    fn binary_checked_as_text() {
         let mut data = vec![0u8, 1, 2];
         data.extend_from_slice(fake("AKIA", 16).as_bytes());
         let r = scan_bytes(&data);
-        assert!(r.findings.is_empty() && r.skipped.is_some());
+        assert!(r.findings.len() == 1 && r.skipped.is_some());
         let mut key = vec![0u8];
         key.extend_from_slice(format!("-----BEGIN {}-----", "PRIVATE KEY").as_bytes());
         assert_eq!(scan_bytes(&key).findings.len(), 1);

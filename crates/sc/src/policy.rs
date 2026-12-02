@@ -16,11 +16,12 @@
 //! rule can override it.
 
 use crate::scan::{self, Finding, Severity};
-use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::Serialize;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use unicode_normalization::UnicodeNormalization;
 
 /// File name of the policy file at the repository root.
 pub const POLICY_FILE: &str = ".sc-visibility";
@@ -41,6 +42,18 @@ pub enum Class {
 const HARD_NEVER: &[&str] = &[
     "**/.env",
     "**/.env.*",
+    "**/*.env",
+    "**/.envrc",
+    "**/.netrc",
+    "**/_netrc",
+    "**/.git-credentials",
+    "**/.aws/credentials",
+    "**/.docker/config.json",
+    "**/.npmrc",
+    "**/.pypirc",
+    "**/.pgpass",
+    "**/.htpasswd",
+    "**/*.ppk",
     "**/*.pem",
     "**/*.key",
     "**/*.p12",
@@ -53,8 +66,44 @@ const HARD_NEVER: &[&str] = &[
 ];
 /// Exceptions to [`HARD_NEVER`]: example files with fake values.
 const HARD_ALLOW: &[&str] = &["**/.env.example", "**/*.example.pem"];
-/// Directories never walked.
-const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules"];
+/// Directories never walked: `.git` anywhere; build output only at the root,
+/// so a `docs/target/` folder is still checked.
+const SKIP_ANYWHERE: &[&str] = &[".git"];
+const SKIP_AT_ROOT: &[&str] = &["target", "node_modules"];
+
+/// Builds a user rule with gitignore-like meaning, so a rule does what people
+/// expect instead of silently matching nothing:
+/// - `*` and `?` never cross `/`; `**` does.
+/// - A pattern with no `/` (like `*.psd`) matches at any depth.
+/// - A leading `/` anchors to the root; a trailing `/` means a directory.
+/// - A pattern also matches everything under a directory it names.
+/// - Text is NFC-normalised (macOS reports names in NFD).
+/// - `private` and `never` rules ignore case, because Windows and macOS do;
+///   `public` rules do not, so a case mismatch errs towards private.
+fn user_glob(raw: &str, class: Class) -> Result<GlobSet, globset::Error> {
+    let norm: String = raw.nfc().collect();
+    let anchored = norm.starts_with('/');
+    let mut pat = norm
+        .trim_start_matches('/')
+        .trim_end_matches('/')
+        .to_string();
+    if pat.is_empty() {
+        pat = "**".into();
+    }
+    if !anchored && !pat.contains('/') {
+        pat = format!("**/{pat}");
+    }
+    let mut b = GlobSetBuilder::new();
+    for p in [pat.clone(), format!("{pat}/**")] {
+        b.add(
+            GlobBuilder::new(&p)
+                .literal_separator(true)
+                .case_insensitive(class != Class::Public)
+                .build()?,
+        );
+    }
+    b.build()
+}
 
 /// Errors loading a policy.
 #[derive(Debug, thiserror::Error)]
@@ -120,11 +169,7 @@ impl Policy {
             if parts.next().is_some() {
                 return Err(err("expected `<class> <glob>`".into()));
             }
-            let g = Glob::new(glob).map_err(|e| err(e.to_string()))?;
-            let gs = GlobSetBuilder::new()
-                .add(g)
-                .build()
-                .map_err(|e| err(e.to_string()))?;
+            let gs = user_glob(glob, class).map_err(|e| err(e.to_string()))?;
             rules.push((class, gs));
         }
         Ok(Policy {
@@ -146,6 +191,8 @@ impl Policy {
 
     /// Class of a path relative to the repository root, with `/` separators.
     pub fn classify(&self, rel: &str) -> Class {
+        let rel: String = rel.nfc().collect();
+        let rel = rel.as_str();
         if self.never.is_match(rel) && !self.allow.is_match(rel) {
             return Class::Never;
         }
@@ -248,7 +295,10 @@ pub fn check_tree(root: &Path, policy: &Policy) -> io::Result<Vec<FileReport>> {
             let ft = e.file_type()?;
             let path = e.path();
             if ft.is_dir() {
-                if !SKIP_DIRS.contains(&e.file_name().to_string_lossy().as_ref()) {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let skip = SKIP_ANYWHERE.contains(&name.as_str())
+                    || (dir == root && SKIP_AT_ROOT.contains(&name.as_str()));
+                if !skip {
                     stack.push(path);
                 }
                 continue;
