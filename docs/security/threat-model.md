@@ -67,4 +67,4 @@ listed honestly. Update this page in the same PR as any security change.
 - Client machines are not compromised.
 - The CA private key is kept offline and is not in any repository.
 
-Red-team results: [redteam/](redteam/). Audits: [audits/](audits/).
+Red-team results: [redteam/](redteam/). Audits: none yet; add them under `audits/` here.
