@@ -307,6 +307,9 @@ impl Governance {
 pub struct Approval {
     /// Format.
     pub format: u32,
+    /// Repository the approval is for, so it cannot be replayed in a fork
+    /// that holds the same commit.
+    pub repository: String,
     /// The approved commit (the tip being merged).
     pub commit: String,
     /// Approver's name, as in `.sc-governance`.
@@ -333,6 +336,7 @@ impl Approval {
         serde_json::to_vec(&(
             "sc-approval-v1",
             self.format,
+            &self.repository,
             &self.commit,
             &self.name,
             &self.key,
@@ -346,6 +350,7 @@ impl Approval {
     /// Signs a new approval with the approver's 32-byte seed.
     pub fn sign(
         seed: &crypto::Key,
+        repository: &str,
         commit: &str,
         name: &str,
         time: u64,
@@ -356,6 +361,7 @@ impl Approval {
             .map_err(|_| "bad approver key".to_string())?;
         let mut a = Approval {
             format: 1,
+            repository: repository.to_string(),
             commit: commit.to_string(),
             name: name.to_string(),
             key: crypto::hex(kp.public_key().as_ref()),
@@ -370,9 +376,12 @@ impl Approval {
 
     /// Checks the signature against the key `.sc-governance` lists for this
     /// approver, and that it approves `commit`. Returns why not, if not.
-    pub fn verify(&self, gov: &Governance, commit: &str) -> Result<(), String> {
+    pub fn verify(&self, gov: &Governance, repository: &str, commit: &str) -> Result<(), String> {
         if self.commit != commit {
             return Err("approves a different commit".into());
+        }
+        if self.repository != repository {
+            return Err("approves a commit in another repository".into());
         }
         let listed = gov
             .approver_key(&self.name)
@@ -446,16 +455,23 @@ mod tests {
         let g = Governance::parse(&format!("approver alice {}\n", public_key_hex(&k).unwrap()))
             .unwrap();
         let c = "a".repeat(64);
-        let a = Approval::sign(&k, &c, "alice", 1, false, "").unwrap();
-        assert!(a.verify(&g, &c).is_ok());
-        assert!(a.verify(&g, &"b".repeat(64)).is_err());
+        let a = Approval::sign(&k, "r", &c, "alice", 1, false, "").unwrap();
+        assert!(a.verify(&g, "r", &c).is_ok());
+        assert!(a.verify(&g, "r", &"b".repeat(64)).is_err());
         let mut t = a.clone();
         t.override_freeze = true;
-        assert!(t.verify(&g, &c).is_err(), "edited approval must fail");
-        let forged = Approval::sign(&other, &c, "alice", 1, false, "").unwrap();
-        assert!(forged.verify(&g, &c).is_err(), "unlisted key must fail");
+        assert!(t.verify(&g, "r", &c).is_err(), "edited approval must fail");
+        let forged = Approval::sign(&other, "r", &c, "alice", 1, false, "").unwrap();
+        assert!(
+            forged.verify(&g, "r", &c).is_err(),
+            "unlisted key must fail"
+        );
         let mut renamed = a.clone();
         renamed.name = "bob".into();
-        assert!(renamed.verify(&g, &c).is_err());
+        assert!(renamed.verify(&g, "r", &c).is_err());
+        assert!(
+            a.verify(&g, "fork", &c).is_err(),
+            "replay in another repository must fail"
+        );
     }
 }

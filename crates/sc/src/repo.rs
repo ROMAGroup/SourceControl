@@ -352,15 +352,32 @@ fn check_stored_path(p: &str) -> Result<()> {
         || p.contains(':')
         || p.chars()
             .any(|c| c.is_control() || crate::text::is_format_char(c))
-        || p.split('/').any(|c| c.is_empty() || c == "." || c == "..")
-        || p.split('/')
-            .next()
-            .is_some_and(|c| c.eq_ignore_ascii_case(DIR) || c.eq_ignore_ascii_case(".git"));
+        || p.split('/').any(bad_component);
     if bad {
         Err(RepoError::Corrupt(format!("unsafe path in tree: {p:?}")))
     } else {
         Ok(())
     }
+}
+
+/// A path part that is unsafe or would mean something else on some OS:
+/// empty, `.`/`..`, `.sc`/`.git` in any case (and with Windows' ignored
+/// trailing dots and spaces), a trailing dot or space, or a Windows device
+/// name such as `CON` or `nul.txt`. Refused everywhere so a tree that is
+/// safe on one OS is safe on all of them.
+fn bad_component(c: &str) -> bool {
+    if c.is_empty() || c == "." || c == ".." || c.ends_with('.') || c.ends_with(' ') {
+        return true;
+    }
+    let lower = c.to_ascii_lowercase();
+    if lower == DIR || lower == ".git" {
+        return true;
+    }
+    let stem = lower.split('.').next().unwrap_or("");
+    matches!(stem, "con" | "prn" | "aux" | "nul")
+        || ((stem.starts_with("com") || stem.starts_with("lpt"))
+            && stem.len() == 4
+            && stem.as_bytes()[3].is_ascii_digit())
 }
 
 fn blob_name(repo_id: &str, hash: &str) -> String {
@@ -931,6 +948,12 @@ impl Repo {
             let class = pol.classify(&f.rel);
             if class == Class::Never {
                 continue;
+            }
+            if check_stored_path(&f.rel).is_err() {
+                return Err(RepoError::Usage(format!(
+                    "{:?} cannot be stored: the name is not usable on every OS (Windows device names like CON, a trailing dot or space, ':' or '\\'). Rename it, or mark it `never` in .sc-visibility",
+                    f.rel
+                )));
             }
             let data = fs::read(&f.abs)?;
             out.push((f.rel, class, data));
@@ -1940,7 +1963,7 @@ impl Repo {
         let valid: Vec<Approval> = self
             .approvals(theirs)?
             .into_iter()
-            .filter(|a| a.verify(gov, theirs).is_ok() && !authors.contains(&a.name))
+            .filter(|a| a.verify(gov, &self.id, theirs).is_ok() && !authors.contains(&a.name))
             .collect();
         let names: BTreeSet<&str> = valid.iter().map(|a| a.name.as_str()).collect();
         let short = &theirs[..12];
@@ -2029,7 +2052,7 @@ impl Repo {
                 "{name} made this commit; someone else must approve it"
             )));
         }
-        let a = Approval::sign(seed, &commit, name, now(), override_freeze, note)
+        let a = Approval::sign(seed, &self.id, &commit, name, now(), override_freeze, note)
             .map_err(RepoError::Usage)?;
         let _lock = self.lock()?;
         let p = self.approvals_path(&commit);
@@ -2102,7 +2125,7 @@ impl Repo {
                     match c.parents.get(1) {
                         Some(theirs) => {
                             for a in self.approvals(theirs)? {
-                                let check = a.verify(&gov, theirs);
+                                let check = a.verify(&gov, &self.id, theirs);
                                 item.approvals.push(ApprovalCheck {
                                     name: a.name.clone(),
                                     valid: check.is_ok(),

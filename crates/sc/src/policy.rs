@@ -68,9 +68,10 @@ const HARD_NEVER: &[&str] = &[
 const HARD_ALLOW: &[&str] = &["**/.env.example", "**/*.example.pem"];
 /// Directories never walked: `.git` anywhere; build output only at the root,
 /// so a `docs/target/` folder is still checked.
-/// `.sc` at the root is SourceControl's own repository data.
-pub(crate) const SKIP_ANYWHERE: &[&str] = &[".git"];
-pub(crate) const SKIP_AT_ROOT: &[&str] = &["target", "node_modules", ".sc"];
+/// `.sc` is SourceControl's own repository data (a nested one is another
+/// repository, like a nested `.git`).
+pub(crate) const SKIP_ANYWHERE: &[&str] = &[".git", ".sc"];
+pub(crate) const SKIP_AT_ROOT: &[&str] = &["target", "node_modules"];
 
 /// Builds a user rule with gitignore-like meaning, so a rule does what people
 /// expect instead of silently matching nothing:

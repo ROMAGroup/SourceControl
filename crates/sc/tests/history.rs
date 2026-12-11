@@ -246,6 +246,13 @@ fn t42_hostile_tree_paths_cannot_escape() {
         "C:/x",
         "a\\..\\x",
         ".git/hooks/pre-commit",
+        "sub/.GIT/config",
+        ".sc./refs.json",
+        ".SC /x",
+        "CON",
+        "dir/nul.txt",
+        "com1.rs",
+        "x/trail.",
     ] {
         let e = env("public **\n");
         put(&e, "a", "1");
