@@ -600,6 +600,8 @@ fn rt_decoder_buffer_is_bounded() {
     );
 }
 
+// Only the unix-only CLI tests use it; without this, clippy fails on Windows.
+#[cfg(unix)]
 fn sc_cmd(env: &[(&str, &Path)]) -> std::process::Command {
     let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_sc"));
     for (k, v) in env {
