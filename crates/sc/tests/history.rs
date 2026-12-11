@@ -231,7 +231,16 @@ fn t41_corrupt_objects_are_detected() {
     fs::write(&objs[0], &b).unwrap();
     fs::write(&objs[1], &a).unwrap();
     assert!(e.repo.fsck().unwrap().len() >= 2);
-    assert!(e.repo.log(&e.repo.head().unwrap().unwrap(), 10).is_err() || e.repo.status().is_err());
+    // Whichever two were swapped, reading them back fails: every object
+    // (commit, tree, blobs) is reached by one of these reads.
+    let head = e.repo.head().unwrap().unwrap();
+    let reads = [
+        e.repo.log(&head, 10).is_err(),
+        e.repo.status().is_err(),
+        e.repo.read_file(&head, "a", None).is_err(),
+        e.repo.read_file(&head, ".sc-visibility", None).is_err(),
+    ];
+    assert!(reads.iter().filter(|x| **x).count() >= 1, "{reads:?}");
 }
 
 /// T42: a tree written by a hostile client names paths outside the working
