@@ -1,0 +1,499 @@
+//! Governance: business control over who may change what, and proof that
+//! the rules were followed. Rules live in `.sc-governance` at the repository
+//! root; see `docs/governance.md` for the reasons behind each rule and the
+//! products and standards it mirrors.
+//!
+//! ```text
+//! branch     main                         # protected branch
+//! protect    build/**                     # changes here need approval on protected branches
+//! owner      src/net/**  alice bob        # owners must approve changes here (implies protect)
+//! approver   alice  <64 hex public key>   # who may approve, and their signing key
+//! approvals  2                            # approvals needed (default 1)
+//! agent-deny *  .github/**                # agents may not change these paths
+//! freeze     main  2026-12-20  2027-01-05 # no changes to main these days (UTC, inclusive)
+//! hold                                    # legal hold: history may not be rewound
+//! ```
+//!
+//! On a protected branch, `.sc-visibility` and `.sc-governance` are always
+//! protected, so neither can be weakened without a person's approval.
+//! Governance is always read from the protected branch itself, never from
+//! the branch being merged, so a change cannot approve its own rules.
+
+use crate::crypto;
+use globset::{Glob, GlobBuilder, GlobMatcher};
+use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// File name of the governance file at the repository root.
+pub const GOV_FILE: &str = ".sc-governance";
+/// Paths protected on every protected branch, whatever the file says.
+pub const ALWAYS_PROTECTED: &[&str] = &[crate::policy::POLICY_FILE, GOV_FILE];
+
+/// Errors parsing a governance file.
+#[derive(Debug, thiserror::Error)]
+#[error("{GOV_FILE} line {line}: {msg}")]
+pub struct GovError {
+    /// 1-based line.
+    pub line: usize,
+    /// What is wrong.
+    pub msg: String,
+}
+
+fn path_glob(raw: &str) -> Result<GlobMatcher, globset::Error> {
+    let anchored = raw.starts_with('/');
+    let mut pat = raw
+        .trim_start_matches('/')
+        .trim_end_matches('/')
+        .to_string();
+    if pat.is_empty() {
+        pat = "**".into();
+    }
+    if !anchored && !pat.contains('/') {
+        pat = format!("**/{pat}");
+    }
+    // A rule naming a directory covers everything inside it.
+    let pat = format!("{{{pat},{pat}/**}}");
+    // Case-insensitive: Windows and macOS treat Build/ and build/ as one
+    // folder, so a rule must not be dodged by changing case.
+    Ok(GlobBuilder::new(&pat)
+        .literal_separator(true)
+        .case_insensitive(true)
+        .build()?
+        .compile_matcher())
+}
+
+struct PathRule {
+    glob: GlobMatcher,
+    line: usize,
+}
+
+struct OwnerRule {
+    glob: GlobMatcher,
+    owners: Vec<String>,
+    line: usize,
+}
+
+struct AgentDeny {
+    agent: GlobMatcher,
+    path: GlobMatcher,
+    line: usize,
+}
+
+/// A freeze window on one branch, in whole UTC days.
+#[derive(Debug, Clone, Serialize)]
+pub struct Freeze {
+    /// Branch.
+    pub branch: String,
+    /// First day frozen, as days since 1970-01-01.
+    pub from_day: i64,
+    /// Last day frozen.
+    pub to_day: i64,
+    /// Line in the file.
+    pub line: usize,
+}
+
+/// A parsed governance file.
+#[derive(Default)]
+pub struct Governance {
+    branches: Vec<String>,
+    protect: Vec<PathRule>,
+    owners: Vec<OwnerRule>,
+    approvers: BTreeMap<String, [u8; 32]>,
+    agent_deny: Vec<AgentDeny>,
+    freezes: Vec<Freeze>,
+    /// Approvals needed on a protected change.
+    pub min_approvals: usize,
+    /// Legal hold: history may not be rewound on any branch.
+    pub hold: bool,
+    /// BLAKE3 of the file text, so evidence names the exact rules used.
+    pub hash: String,
+}
+
+/// Days since 1970-01-01 for a `YYYY-MM-DD` date.
+pub fn parse_day(s: &str) -> Option<i64> {
+    let mut it = s.split('-');
+    let y: i64 = it.next()?.parse().ok()?;
+    let m: i64 = it.next()?.parse().ok()?;
+    let d: i64 = it.next()?.parse().ok()?;
+    if it.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&d) || s.len() != 10 {
+        return None;
+    }
+    // Days from civil (Howard Hinnant's algorithm).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe - 719_468)
+}
+
+/// True if `name` matches a glob (used for agent names).
+fn name_glob(raw: &str) -> Result<GlobMatcher, globset::Error> {
+    Ok(Glob::new(raw)?.compile_matcher())
+}
+
+/// A person's name as used in governance and approvals.
+pub fn check_person_name(n: &str) -> bool {
+    !n.is_empty()
+        && n.len() <= 64
+        && n.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-@".contains(&b))
+}
+
+impl Governance {
+    /// Parses governance text. An empty text means no rules: nothing is protected.
+    pub fn parse(text: &str) -> Result<Governance, GovError> {
+        let mut g = Governance {
+            min_approvals: 1,
+            hash: crypto::hex(blake3::hash(text.as_bytes()).as_bytes()),
+            ..Governance::default()
+        };
+        for (i, raw) in text.lines().enumerate() {
+            let line = raw.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            let err = |msg: String| GovError { line: i + 1, msg };
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            let globerr = |e: globset::Error| err(e.to_string());
+            match parts.as_slice() {
+                ["branch", names @ ..] if !names.is_empty() => {
+                    for n in names {
+                        crate::repo::check_branch_name(n).map_err(|e| err(e.to_string()))?;
+                        g.branches.push((*n).to_string());
+                    }
+                }
+                ["protect", globs @ ..] if !globs.is_empty() => {
+                    for p in globs {
+                        g.protect.push(PathRule {
+                            glob: path_glob(p).map_err(globerr)?,
+                            line: i + 1,
+                        });
+                    }
+                }
+                ["owner", glob, owners @ ..] if !owners.is_empty() => {
+                    for o in owners {
+                        if !check_person_name(o) {
+                            return Err(err(format!("bad owner name {o:?}")));
+                        }
+                    }
+                    g.owners.push(OwnerRule {
+                        glob: path_glob(glob).map_err(globerr)?,
+                        owners: owners.iter().map(|s| (*s).to_string()).collect(),
+                        line: i + 1,
+                    });
+                }
+                ["approver", name, key] => {
+                    if !check_person_name(name) {
+                        return Err(err(format!("bad approver name {name:?}")));
+                    }
+                    let k: [u8; 32] = crypto::unhex(key)
+                        .and_then(|v| v.try_into().ok())
+                        .ok_or_else(|| err("approver key must be 64 hex characters (from `sc approver keygen`)".into()))?;
+                    if g.approvers.insert((*name).to_string(), k).is_some() {
+                        return Err(err(format!("approver {name} listed twice")));
+                    }
+                }
+                ["approvals", n] => {
+                    g.min_approvals = n
+                        .parse()
+                        .ok()
+                        .filter(|n| (1..=20).contains(n))
+                        .ok_or_else(|| err("approvals must be a number from 1 to 20".into()))?;
+                }
+                ["agent-deny", agent, paths @ ..] if !paths.is_empty() => {
+                    for p in paths {
+                        g.agent_deny.push(AgentDeny {
+                            agent: name_glob(agent).map_err(globerr)?,
+                            path: path_glob(p).map_err(globerr)?,
+                            line: i + 1,
+                        });
+                    }
+                }
+                ["freeze", branch, from, to] => {
+                    let (Some(a), Some(b)) = (parse_day(from), parse_day(to)) else {
+                        return Err(err("freeze dates must be YYYY-MM-DD".into()));
+                    };
+                    if b < a {
+                        return Err(err("freeze ends before it starts".into()));
+                    }
+                    g.freezes.push(Freeze {
+                        branch: (*branch).to_string(),
+                        from_day: a,
+                        to_day: b,
+                        line: i + 1,
+                    });
+                }
+                ["hold"] => g.hold = true,
+                _ => {
+                    return Err(err(format!(
+                        "unknown or incomplete rule {:?} (use branch, protect, owner, approver, approvals, agent-deny, freeze, hold)",
+                        parts.first().unwrap_or(&"")
+                    )));
+                }
+            }
+        }
+        Ok(g)
+    }
+
+    /// Whether `branch` is protected.
+    pub fn is_protected_branch(&self, branch: &str) -> bool {
+        self.branches.iter().any(|b| b == branch)
+    }
+
+    /// Protected branches.
+    pub fn protected_branches(&self) -> &[String] {
+        &self.branches
+    }
+
+    /// Owners of a path (last matching owner rule wins), if any.
+    pub fn owners_of(&self, path: &str) -> Option<(&[String], usize)> {
+        self.owners
+            .iter()
+            .rev()
+            .find(|o| o.glob.is_match(path))
+            .map(|o| (o.owners.as_slice(), o.line))
+    }
+
+    /// Whether a change to `path` on a protected branch needs approval, and why.
+    pub fn protection(&self, path: &str) -> Option<String> {
+        if ALWAYS_PROTECTED
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(path))
+        {
+            return Some("always protected: it controls what is public or who may approve".into());
+        }
+        if let Some((o, line)) = self.owners_of(path) {
+            return Some(format!("owned by {} (line {line})", o.join(", ")));
+        }
+        self.protect
+            .iter()
+            .rev()
+            .find(|r| r.glob.is_match(path))
+            .map(|r| format!("protected (line {})", r.line))
+    }
+
+    /// The deny rule stopping `agent` from changing `path`, if any.
+    pub fn agent_denied(&self, agent: &str, path: &str) -> Option<usize> {
+        self.agent_deny
+            .iter()
+            .find(|d| d.agent.is_match(agent) && d.path.is_match(path))
+            .map(|d| d.line)
+    }
+
+    /// The freeze covering `branch` on `day`, if any.
+    pub fn frozen(&self, branch: &str, day: i64) -> Option<&Freeze> {
+        self.freezes
+            .iter()
+            .find(|f| f.branch == branch && (f.from_day..=f.to_day).contains(&day))
+    }
+
+    /// An approver's public key.
+    pub fn approver_key(&self, name: &str) -> Option<&[u8; 32]> {
+        self.approvers.get(name)
+    }
+
+    /// Approver names.
+    pub fn approver_names(&self) -> Vec<String> {
+        self.approvers.keys().cloned().collect()
+    }
+}
+
+/// A person's signed approval of one exact commit. A new commit needs a new
+/// approval, as GitHub dismisses approvals on push.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Approval {
+    /// Format.
+    pub format: u32,
+    /// Repository the approval is for, so it cannot be replayed in a fork
+    /// that holds the same commit.
+    pub repository: String,
+    /// The approved commit (the tip being merged).
+    pub commit: String,
+    /// The branch it may be merged into: an approval for `release` does
+    /// not let the same change onto `main` (RT-H10).
+    pub branch: String,
+    /// Approver's name, as in `.sc-governance`.
+    pub name: String,
+    /// Approver's public key, hex.
+    pub key: String,
+    /// Seconds since the Unix epoch.
+    pub time: u64,
+    /// The approver allows this change through a freeze window.
+    #[serde(default)]
+    pub override_freeze: bool,
+    /// Optional note.
+    #[serde(default)]
+    pub note: String,
+    /// Ed25519 signature over [`Approval::signed_bytes`], hex.
+    pub sig: String,
+}
+
+impl Approval {
+    /// Exactly what is signed: every field but the signature, in a fixed
+    /// order with a domain label, so a signature cannot be reused for
+    /// anything else.
+    pub fn signed_bytes(&self) -> Vec<u8> {
+        serde_json::to_vec(&(
+            "sc-approval-v1",
+            self.format,
+            &self.repository,
+            &self.commit,
+            &self.branch,
+            &self.name,
+            &self.key,
+            self.time,
+            self.override_freeze,
+            &self.note,
+        ))
+        .expect("tuple serializes")
+    }
+
+    /// Signs a new approval with the approver's 32-byte seed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign(
+        seed: &crypto::Key,
+        repository: &str,
+        commit: &str,
+        branch: &str,
+        name: &str,
+        time: u64,
+        override_freeze: bool,
+        note: &str,
+    ) -> Result<Approval, String> {
+        let kp = Ed25519KeyPair::from_seed_unchecked(seed.expose())
+            .map_err(|_| "bad approver key".to_string())?;
+        let mut a = Approval {
+            format: 1,
+            repository: repository.to_string(),
+            commit: commit.to_string(),
+            branch: branch.to_string(),
+            name: name.to_string(),
+            key: crypto::hex(kp.public_key().as_ref()),
+            time,
+            override_freeze,
+            note: note.to_string(),
+            sig: String::new(),
+        };
+        a.sig = crypto::hex(kp.sign(&a.signed_bytes()).as_ref());
+        Ok(a)
+    }
+
+    /// Checks the signature against the key `.sc-governance` lists for this
+    /// approver, and that it approves `commit`. Returns why not, if not.
+    pub fn verify(
+        &self,
+        gov: &Governance,
+        repository: &str,
+        commit: &str,
+        branch: &str,
+    ) -> Result<(), String> {
+        if self.branch != branch {
+            return Err(format!(
+                "approves merging into {}, not {branch}",
+                self.branch
+            ));
+        }
+        if self.commit != commit {
+            return Err("approves a different commit".into());
+        }
+        if self.repository != repository {
+            return Err("approves a commit in another repository".into());
+        }
+        let listed = gov
+            .approver_key(&self.name)
+            .ok_or_else(|| format!("{} is not an approver in {GOV_FILE}", self.name))?;
+        if crypto::hex(listed) != self.key {
+            return Err(format!(
+                "signed with a key {GOV_FILE} does not list for {}",
+                self.name
+            ));
+        }
+        let sig = crypto::unhex(&self.sig).ok_or("bad signature encoding")?;
+        UnparsedPublicKey::new(&ED25519, listed)
+            .verify(&self.signed_bytes(), &sig)
+            .map_err(|_| "signature does not verify".to_string())
+    }
+}
+
+/// Public key (hex) for an approver seed.
+pub fn public_key_hex(seed: &crypto::Key) -> Result<String, String> {
+    Ed25519KeyPair::from_seed_unchecked(seed.expose())
+        .map(|kp| crypto::hex(kp.public_key().as_ref()))
+        .map_err(|_| "bad approver key".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_every_rule_and_names_bad_lines() {
+        let k = crypto::Key::generate().unwrap();
+        let pk = public_key_hex(&k).unwrap();
+        let g = Governance::parse(&format!(
+            "branch main release\nprotect build/\nowner src/net/** alice bob\napprover alice {pk}\napprovals 2\nagent-deny * .github/**\nfreeze main 2026-12-20 2027-01-05\nhold\n"
+        ))
+        .unwrap();
+        assert!(g.is_protected_branch("release") && !g.is_protected_branch("dev"));
+        assert!(g.protection("build/out.bin").is_some());
+        assert!(
+            g.protection("BUILD/out.bin").is_some(),
+            "case must not dodge a rule"
+        );
+        assert!(g.protection(".sc-visibility").is_some());
+        assert!(g.protection("src/main.rs").is_none());
+        assert_eq!(g.owners_of("src/net/tcp.rs").unwrap().0, ["alice", "bob"]);
+        assert_eq!(
+            g.agent_denied("claude", ".github/workflows/ci.yml"),
+            Some(6)
+        );
+        assert!(g.frozen("main", parse_day("2026-12-25").unwrap()).is_some());
+        assert!(g.frozen("main", parse_day("2027-01-06").unwrap()).is_none());
+        assert!(g.hold && g.min_approvals == 2);
+        let e = Governance::parse("branch main\nprotec x\n").err().unwrap();
+        assert_eq!(e.line, 2);
+        assert!(Governance::parse("approver alice abcd").is_err());
+        assert!(Governance::parse("freeze main 2027-01-05 2026-12-20").is_err());
+    }
+
+    #[test]
+    fn days_match_the_calendar() {
+        assert_eq!(parse_day("1970-01-01"), Some(0));
+        assert_eq!(parse_day("2000-03-01"), Some(11_017));
+        assert_eq!(parse_day("2026-12-11"), Some(20_798));
+        assert!(parse_day("2026-13-01").is_none() && parse_day("26-1-1").is_none());
+    }
+
+    #[test]
+    fn approvals_verify_only_for_the_listed_key_and_commit() {
+        let k = crypto::Key::generate().unwrap();
+        let other = crypto::Key::generate().unwrap();
+        let g = Governance::parse(&format!("approver alice {}\n", public_key_hex(&k).unwrap()))
+            .unwrap();
+        let c = "a".repeat(64);
+        let a = Approval::sign(&k, "r", &c, "main", "alice", 1, false, "").unwrap();
+        assert!(a.verify(&g, "r", &c, "main").is_ok());
+        assert!(a.verify(&g, "r", &"b".repeat(64), "main").is_err());
+        let mut t = a.clone();
+        t.override_freeze = true;
+        assert!(
+            t.verify(&g, "r", &c, "main").is_err(),
+            "edited approval must fail"
+        );
+        let forged = Approval::sign(&other, "r", &c, "main", "alice", 1, false, "").unwrap();
+        assert!(
+            forged.verify(&g, "r", &c, "main").is_err(),
+            "unlisted key must fail"
+        );
+        let mut renamed = a.clone();
+        renamed.name = "bob".into();
+        assert!(renamed.verify(&g, "r", &c, "main").is_err());
+        assert!(
+            a.verify(&g, "fork", &c, "main").is_err() && a.verify(&g, "r", &c, "release").is_err(),
+            "replay in another repository must fail"
+        );
+    }
+}

@@ -12,6 +12,7 @@ library. Adding or replacing one goes through the research stage of
 | Private object ids | BLAKE3 keyed mode | `blake3` 1.8 | Fast hashing for big game assets; keyed so a server cannot confirm a guess of a file's contents. | No third-party audit known. Reference implementation by the designers; very widely deployed. |
 | Public object ids | BLAKE3 (unkeyed) | `blake3` 1.8 | Anyone can verify public content. | As above. |
 | Transport | TLS 1.3 only, optional mutual TLS, ALPN `sc/1` | `rustls` 0.23 with the `ring` provider, `tokio-rustls` 0.26 | Standard protocol; no TLS 1.2 fallback; client certificates identify agents. | Cure53 audited rustls in 2020 ([report](https://cure53.de/pentest-report_rustls.pdf)); rustls is now widely used in production. The current version has had no full re-audit we know of. |
+| Approval signatures | Ed25519 (RFC 8032) | `ring` 0.17 (already the rustls crypto provider) | Standard signatures, deterministic, small keys; already in the dependency tree, so no new library. A person's approver key is a 32-byte seed in `sc-approver-key-v1:` text. | `ring`'s Ed25519 comes from BoringSSL; no audit of ring itself known. Research: [research/business-control.md](research/business-control.md). |
 | Randomness | OS CSPRNG | `getrandom` 0.4 | Direct OS source. | Small; widely used. |
 | Key memory | Wipe on drop, redacted `Debug` | `zeroize` 1.9 | Limits how long keys sit in memory. Not a guarantee: copies made by the OS or allocator are out of reach. | n/a |
 

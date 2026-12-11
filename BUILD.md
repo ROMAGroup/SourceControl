@@ -33,7 +33,8 @@ reason, and mark anything only Pranav can decide as `TODO(Pranav)`.
 ---
 
 ## 0. Core version control (needed by everything below)
-The repo has storage and transport but no history yet.
+**Built (offline)**: see "History" in docs/design.md. Left: streaming
+large files (section 3) and a commit index for very long histories.
 - **Need:** snapshots of a tree, history between them, named lines of work,
   and merging. Public and private files in the same snapshot, using the
   vault for private ones.
@@ -113,6 +114,9 @@ The repo has storage and transport but no history yet.
   use.
 
 ## 6. Agent-first review and merge
+**Partly built (client side)**: protected paths, owners, signed person-only
+approvals, freezes and evidence (docs/governance.md). Left: server
+enforcement, a review view for people, and attaching build results (section 7).
 - **Need:** a way for changes to be proposed, checked, reviewed and merged that
   is built for agents (fast, machine-readable, many at once) and still clear
   for people. It does not have to look like GitHub pull requests; pick
@@ -145,6 +149,8 @@ cannot be merged line by line.
   broke it.
 
 ## 9. Signed history and provenance
+**Partly built**: every commit records person, agent and model; the
+journal is hash-chained. Left: signed commits and fork detection.
 Closes threat T19 (server shows different history to different clients).
 - **Need:** clients can verify that history came from who it says, unchanged,
   and that everyone sees the same history; each change records the agent,
@@ -163,6 +169,7 @@ Closes threat T19 (server shows different history to different clients).
   [data-models.md](https://github.com/ROMAGroup/DevelopmentHandbook/blob/main/standards/data-models.md).
 
 ## 11. Git bridge
+**Started**: `sc guard` and `sc hook install` protect Git commits today.
 - **Need:** import existing Git repositories (ROMA's are on GitHub today) and
   export back, so the studio can move over gradually.
 - **Done when:** a round trip Git -> SourceControl -> Git keeps history and

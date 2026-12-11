@@ -1,0 +1,2460 @@
+//! Repository history: snapshots, commits, branches, merging, and the safety
+//! net around them. Design: `docs/design.md` ("History").
+//!
+//! Layout of `.sc/` at the repository root:
+//!
+//! ```text
+//! config.json     format and a random repository id
+//! refs.json       current branch and every branch's commit (one atomic file)
+//! journal.jsonl   every branch move ever made, appended, never rewritten
+//! objects/ab/cd…  public objects (blobs, trees, commits), named by BLAKE3
+//! local/          client-only state; never synced (private hashes, merge state)
+//! lock            held while a command changes anything
+//! ```
+//!
+//! Public files are stored here as plaintext. Private files go to the vault
+//! (encrypted) together with a manifest of their paths, so the public history
+//! shows neither their contents nor their names: a commit only carries a
+//! random token naming that manifest. `never` files are not stored at all.
+
+use crate::crypto;
+use crate::gov::{self, Approval, Governance};
+use crate::policy::{self, Class, Policy, Verdict};
+use crate::vault::{self, Vault, VaultError};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Directory holding repository data, at the repository root.
+pub const DIR: &str = ".sc";
+/// Repository format written by this build.
+pub const FORMAT: u32 = 1;
+/// Largest object read back (public blobs are whole files for now).
+const MAX_OBJECT: u64 = 1 << 31;
+/// Largest metadata file read (refs, config, local state).
+const MAX_META: u64 = 64 << 20;
+
+/// Errors from repository operations. [`RepoError::exit_code`] maps them to
+/// the CLI's exit codes: 1 means "refused for a reason you can fix", 2 means
+/// usage or setup.
+#[derive(Debug, thiserror::Error)]
+pub enum RepoError {
+    /// File system error.
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
+    /// Vault error.
+    #[error(transparent)]
+    Vault(#[from] VaultError),
+    /// Policy error.
+    #[error(transparent)]
+    Policy(#[from] policy::PolicyError),
+    /// Stored data failed its check.
+    #[error("repository data is corrupt: {0}. Run `sc fsck` to see everything that is damaged")]
+    Corrupt(String),
+    /// Not inside a repository, or one already exists.
+    #[error("{0}")]
+    Setup(String),
+    /// Another command is changing the repository.
+    #[error(
+        "the repository is locked by another command ({0}); retry, or delete that file if no sc command is running"
+    )]
+    Locked(PathBuf),
+    /// Bad argument (unknown branch, bad name...).
+    #[error("{0}")]
+    Usage(String),
+    /// Public files contain secrets.
+    #[error("commit refused: {} public file(s) contain what looks like a secret: {}. Move the secret to `sc vault put`, or make the file private in .sc-visibility", .0.len(), .0.join(", "))]
+    Blocked(Vec<String>),
+    /// A policy change would make files public.
+    #[error("commit refused: this change to .sc-visibility makes {} file(s) public that were not: {}. A person must confirm with --allow-exposure", .0.len(), .0.join(", "))]
+    Exposure(Vec<String>),
+    /// Private files exist but no vault is configured.
+    #[error(
+        "{0} private file(s) need the vault: set SC_VAULT_DIR and SC_VAULT_KEY_FILE (see README), or pass --skip-private to leave them out of this commit"
+    )]
+    NeedVault(usize),
+    /// Nothing changed.
+    #[error("nothing to commit: the working tree matches {0}")]
+    NothingToCommit(String),
+    /// Uncommitted changes would be lost.
+    #[error("refused: uncommitted changes in {}. Commit them first", .0.join(", "))]
+    Dirty(Vec<String>),
+    /// A governance rule refused the action.
+    #[error("refused by .sc-governance: {0}")]
+    Governance(String),
+    /// A merge has conflicts to resolve.
+    #[error("merge has {} conflict(s): {}. Fix the files, then `sc commit`; or `sc merge --abort`", .0.len(), .0.join(", "))]
+    Conflicts(Vec<String>),
+}
+
+impl RepoError {
+    /// CLI exit code: 1 for refusals the caller can fix, 2 otherwise.
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            RepoError::Blocked(_)
+            | RepoError::Exposure(_)
+            | RepoError::NothingToCommit(_)
+            | RepoError::Dirty(_)
+            | RepoError::Conflicts(_)
+            | RepoError::Governance(_) => 1,
+            _ => 2,
+        }
+    }
+}
+
+type Result<T> = std::result::Result<T, RepoError>;
+
+/// Who made a change. People and agents are recorded separately so it is
+/// always clear which agent, which model and which person was responsible.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct By {
+    /// The person responsible (who did it, or who the agent works for).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub person: Option<String>,
+    /// The agent that made it, if any.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub agent: Option<String>,
+    /// The agent's model, if any.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub model: Option<String>,
+}
+
+impl By {
+    /// Short human form: "agent (model) for person".
+    pub fn display(&self) -> String {
+        let mut s = String::new();
+        if let Some(a) = &self.agent {
+            s.push_str(a);
+            if let Some(m) = &self.model {
+                s.push_str(&format!(" ({m})"));
+            }
+            if let Some(p) = &self.person {
+                s.push_str(&format!(" for {p}"));
+            }
+        } else if let Some(p) = &self.person {
+            s.push_str(p);
+        } else {
+            s.push_str("unknown");
+        }
+        s
+    }
+}
+
+/// A commit as stored.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Commit {
+    /// Format version.
+    pub format: u32,
+    /// Parent commit ids (two for a merge).
+    pub parents: Vec<String>,
+    /// Id of the public tree.
+    pub tree: String,
+    /// Random token naming this commit's private manifest in the vault.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub private: Option<String>,
+    /// Message.
+    pub message: String,
+    /// Who made it.
+    pub by: By,
+    /// Seconds since the Unix epoch.
+    pub time: u64,
+    /// Paths this commit made public through a policy change, confirmed by a person.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub exposed: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct Tree {
+    /// Path to blob id, public files only.
+    files: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct PrivateManifest {
+    /// Path to BLAKE3 of contents; contents live in the vault under [`blob_name`].
+    files: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Config {
+    format: u32,
+    id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct Refs {
+    head: String,
+    branches: BTreeMap<String, String>,
+}
+
+/// One line of the journal: a branch moved.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JournalEntry {
+    /// Seconds since the Unix epoch.
+    pub time: u64,
+    /// Branch that moved.
+    pub branch: String,
+    /// Commit before (none: the branch did not exist).
+    pub old: Option<String>,
+    /// Commit after (none: the branch was removed).
+    pub new: Option<String>,
+    /// What happened: commit, merge, branch, undo, approve...
+    pub action: String,
+    /// Who.
+    pub by: By,
+    /// BLAKE3 of the previous journal line: the chain that makes the
+    /// journal tamper-evident (`sc audit`).
+    #[serde(default)]
+    pub prev: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct LocalMerge {
+    theirs: String,
+    branch: String,
+    /// Protected paths this merge was approved to change, with the approved
+    /// content key (none: approved deletion).
+    #[serde(default)]
+    approved: BTreeMap<String, Option<String>>,
+    /// An approval allows this merge through a freeze.
+    #[serde(default)]
+    freeze_override: bool,
+}
+
+/// One file in a snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Entry {
+    /// Visibility class when stored.
+    pub class: Class,
+    /// Public: blob id. Private: BLAKE3 of the contents.
+    pub key: String,
+}
+
+/// A whole tree at one point: path to entry.
+pub type Snapshot = BTreeMap<String, Entry>;
+
+/// One changed path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Change {
+    /// Path.
+    pub path: String,
+    /// `added`, `modified`, `deleted`, or `reclassified` (same contents, new class).
+    pub change: &'static str,
+    /// Class now (or before, for a deletion).
+    pub class: Class,
+}
+
+/// Options for [`Repo::commit`].
+#[derive(Debug, Clone, Default)]
+pub struct CommitOpts {
+    /// Message.
+    pub message: String,
+    /// Who.
+    pub by: By,
+    /// A person confirmed that a policy change may make files public.
+    pub allow_exposure: bool,
+    /// Leave private files out instead of failing without a vault.
+    pub skip_private: bool,
+}
+
+/// What [`Repo::commit`] did.
+#[derive(Debug, Clone, Serialize)]
+pub struct CommitResult {
+    /// New commit id.
+    pub id: String,
+    /// Branch it went on.
+    pub branch: String,
+    /// What changed against the first parent.
+    pub changes: Vec<Change>,
+    /// Public files a person should look at (not blocked).
+    pub review: Vec<String>,
+    /// Private files left out because of --skip-private.
+    pub skipped_private: usize,
+    /// Paths made public by a confirmed policy change.
+    pub exposed: Vec<String>,
+}
+
+/// What [`Repo::merge`] did.
+#[derive(Debug, Clone, Serialize)]
+pub struct MergeResult {
+    /// `up-to-date`, `fast-forward`, `merged` or `conflicts`.
+    pub outcome: &'static str,
+    /// Commit now at the branch, when the merge finished.
+    pub commit: Option<String>,
+    /// Paths with conflicts.
+    pub conflicts: Vec<String>,
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn random_hex(n: usize) -> Result<String> {
+    let mut b = vec![0u8; n];
+    getrandom::fill(&mut b).map_err(|_| io::Error::other("random failed"))?;
+    Ok(crypto::hex(&b))
+}
+
+fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    vault::retry_io(|| fs::File::open(path))?
+        .take(cap + 1)
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > cap {
+        return Err(RepoError::Corrupt(format!(
+            "{} is larger than allowed",
+            path.display()
+        )));
+    }
+    Ok(buf)
+}
+
+fn is_id(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+/// Checks a branch name: letters, digits, `.`, `_`, `-`, `/` between parts.
+pub fn check_branch_name(name: &str) -> Result<()> {
+    let ok = !name.is_empty()
+        && name.len() <= 100
+        && !name.starts_with('-')
+        && name.split('/').all(|p| {
+            !p.is_empty()
+                && p != "."
+                && p != ".."
+                && p.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        });
+    if ok {
+        Ok(())
+    } else {
+        Err(RepoError::Usage(format!(
+            "invalid branch name {name:?}: use letters, digits, '.', '_', '-' and '/' between parts"
+        )))
+    }
+}
+
+/// Checks a stored path: relative, `/`-separated, no `.`/`..`/empty parts,
+/// no control or invisible format characters, not inside `.sc`. Paths come
+/// from trees another client wrote, so a hostile tree must not be able to
+/// write outside the working tree.
+fn check_stored_path(p: &str) -> Result<()> {
+    let bad = p.is_empty()
+        || p.len() > 4096
+        || p.starts_with('/')
+        || p.contains('\\')
+        || p.contains(':')
+        || p.chars()
+            .any(|c| c.is_control() || crate::text::is_format_char(c))
+        || p.split('/').any(bad_component);
+    if bad {
+        Err(RepoError::Corrupt(format!("unsafe path in tree: {p:?}")))
+    } else {
+        Ok(())
+    }
+}
+
+/// A path part that is unsafe or would mean something else on some OS:
+/// empty, `.`/`..`, `.sc`/`.git` in any case (and with Windows' ignored
+/// trailing dots and spaces), a trailing dot or space, or a Windows device
+/// name such as `CON` or `nul.txt`. Refused everywhere so a tree that is
+/// safe on one OS is safe on all of them.
+fn bad_component(c: &str) -> bool {
+    if c.is_empty() || c == "." || c == ".." || c.ends_with('.') || c.ends_with(' ') {
+        return true;
+    }
+    let lower = c.to_ascii_lowercase();
+    if lower == DIR || lower == ".git" {
+        return true;
+    }
+    // Windows 8.3 short names (`GIT~1` is `.git`) (RT-H3b).
+    let b = lower.as_bytes();
+    if b.windows(2).any(|w| w[0] == b'~' && w[1].is_ascii_digit()) {
+        return true;
+    }
+    let stem = lower.split('.').next().unwrap_or("");
+    matches!(stem, "con" | "prn" | "aux" | "nul")
+        || ((stem.starts_with("com") || stem.starts_with("lpt"))
+            && stem.len() == 4
+            && stem.as_bytes()[3].is_ascii_digit())
+}
+
+fn blob_name(repo_id: &str, hash: &str) -> String {
+    format!("sc-repo/{repo_id}/blob/{hash}")
+}
+
+fn manifest_name(repo_id: &str, token: &str) -> String {
+    format!("sc-repo/{repo_id}/snap/{token}")
+}
+
+/// Object id of a public blob with these contents.
+pub fn blob_id(data: &[u8]) -> String {
+    crypto::hex(&crypto::public_id(&framed("blob", data)))
+}
+
+fn framed(kind: &str, data: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(data.len() + 16);
+    v.extend_from_slice(b"sc-");
+    v.extend_from_slice(kind.as_bytes());
+    v.push(b'\n');
+    v.extend_from_slice(data);
+    v
+}
+
+fn content_hash(data: &[u8]) -> String {
+    crypto::hex(blake3::hash(data).as_bytes())
+}
+
+/// Lock held while a command changes the repository.
+struct RepoLock(PathBuf);
+impl Drop for RepoLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// An open repository.
+pub struct Repo {
+    root: PathBuf,
+    dir: PathBuf,
+    id: String,
+}
+
+/// A file in the working tree.
+struct WorkFile {
+    rel: String,
+    abs: PathBuf,
+}
+
+impl Repo {
+    /// Creates a repository at `root` with an empty `main` branch.
+    pub fn init(root: &Path) -> Result<Repo> {
+        let dir = root.join(DIR);
+        if dir.exists() {
+            return Err(RepoError::Setup(format!(
+                "{} already exists: this is already a repository",
+                dir.display()
+            )));
+        }
+        fs::create_dir_all(dir.join("objects"))?;
+        fs::create_dir_all(dir.join("local"))?;
+        let id = random_hex(16)?;
+        let cfg = serde_json::to_vec_pretty(&Config {
+            format: FORMAT,
+            id: id.clone(),
+        })
+        .map_err(|e| RepoError::Corrupt(e.to_string()))?;
+        vault::write_atomic(&dir.join("config.json"), &cfg)?;
+        let repo = Repo {
+            root: root.to_path_buf(),
+            dir,
+            id,
+        };
+        repo.write_refs(&Refs {
+            head: "main".into(),
+            branches: BTreeMap::new(),
+        })?;
+        Ok(repo)
+    }
+
+    /// Opens the repository containing `start` (it or any parent directory).
+    pub fn discover(start: &Path) -> Result<Repo> {
+        let abs = fs::canonicalize(start)?;
+        for dir in abs.ancestors() {
+            if dir.join(DIR).join("config.json").is_file() {
+                return Repo::open(dir);
+            }
+        }
+        Err(RepoError::Setup(format!(
+            "not inside a SourceControl repository ({} or any parent). Create one with `sc init`",
+            start.display()
+        )))
+    }
+
+    /// Opens the repository at `root`.
+    pub fn open(root: &Path) -> Result<Repo> {
+        let dir = root.join(DIR);
+        let raw = read_capped(&dir.join("config.json"), MAX_META)?;
+        let cfg: Config =
+            serde_json::from_slice(&raw).map_err(|e| RepoError::Corrupt(format!("config: {e}")))?;
+        if cfg.format > FORMAT {
+            return Err(RepoError::Setup(format!(
+                "this repository uses format {}, newer than this sc understands ({FORMAT}); update sc",
+                cfg.format
+            )));
+        }
+        if cfg.id.len() != 32 || !cfg.id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(RepoError::Corrupt("config: bad repository id".into()));
+        }
+        Ok(Repo {
+            root: root.to_path_buf(),
+            dir,
+            id: cfg.id,
+        })
+    }
+
+    /// Repository root (the working tree).
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn lock(&self) -> Result<RepoLock> {
+        let p = self.dir.join("lock");
+        match OpenOptions::new().write(true).create_new(true).open(&p) {
+            Ok(mut f) => {
+                let _ = writeln!(f, "pid {}", std::process::id());
+                Ok(RepoLock(p))
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(RepoError::Locked(p)),
+            // Windows: the last holder's lock file is still being deleted.
+            Err(e) if cfg!(windows) && e.raw_os_error() == Some(5) => Err(RepoError::Locked(p)),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    // ---- refs and journal ----
+
+    fn read_refs(&self) -> Result<Refs> {
+        let raw = read_capped(&self.dir.join("refs.json"), MAX_META)?;
+        let r: Refs =
+            serde_json::from_slice(&raw).map_err(|e| RepoError::Corrupt(format!("refs: {e}")))?;
+        check_branch_name(&r.head).map_err(|_| RepoError::Corrupt("refs: bad head".into()))?;
+        for (name, id) in &r.branches {
+            if check_branch_name(name).is_err() || !is_id(id) {
+                return Err(RepoError::Corrupt(format!("refs: bad branch {name:?}")));
+            }
+        }
+        Ok(r)
+    }
+
+    fn write_refs(&self, r: &Refs) -> Result<()> {
+        let data = serde_json::to_vec_pretty(r).map_err(|e| RepoError::Corrupt(e.to_string()))?;
+        vault::write_atomic(&self.dir.join("refs.json"), &data)?;
+        Ok(())
+    }
+
+    fn journal(&self, e: &JournalEntry) -> Result<()> {
+        let mut e = e.clone();
+        e.prev = self.journal_tip()?;
+        let mut line = serde_json::to_vec(&e).map_err(|e| RepoError::Corrupt(e.to_string()))?;
+        line.push(b'\n');
+        let path = self.dir.join("journal.jsonl");
+        // After a crash mid-append the file may end without a newline:
+        // start on a fresh line so the torn entry stays on its own.
+        if fs::metadata(&path).is_ok_and(|m| m.len() > 0) {
+            let raw = read_capped(&path, MAX_OBJECT)?;
+            if raw.last() != Some(&b'\n') {
+                line.insert(0, b'\n');
+            }
+        }
+        let mut f = OpenOptions::new().create(true).append(true).open(&path)?;
+        f.write_all(&line)?;
+        f.sync_all()?;
+        Ok(())
+    }
+
+    /// Hash of the last complete journal line ("" for an empty journal).
+    fn journal_tip(&self) -> Result<String> {
+        let p = self.dir.join("journal.jsonl");
+        if !p.exists() {
+            return Ok(String::new());
+        }
+        let raw = read_capped(&p, MAX_OBJECT)?;
+        Ok(raw
+            .split(|&b| b == b'\n')
+            .rfind(|l| !l.is_empty() && serde_json::from_slice::<JournalEntry>(l).is_ok())
+            .map_or(String::new(), content_hash))
+    }
+
+    /// Checks the journal's hash chain: every line names the hash of the one
+    /// before. Editing, deleting or reordering any past line breaks the
+    /// chain from there on. Returns the tip hash and any problems.
+    pub fn audit(&self) -> Result<Audit> {
+        let p = self.dir.join("journal.jsonl");
+        let raw = if p.exists() {
+            read_capped(&p, MAX_OBJECT)?
+        } else {
+            vec![]
+        };
+        let mut prev = String::new();
+        let mut problems = Vec::new();
+        let mut entries = 0;
+        let lines: Vec<&[u8]> = raw.split(|&b| b == b'\n').collect();
+        let last = lines.len().saturating_sub(1);
+        for (i, l) in lines.iter().enumerate() {
+            if l.is_empty() {
+                continue;
+            }
+            match serde_json::from_slice::<JournalEntry>(l) {
+                Ok(e) => {
+                    if e.prev != prev {
+                        problems.push(format!(
+                            "line {}: chain broken (an earlier line was edited, removed or reordered)",
+                            i + 1
+                        ));
+                    }
+                    entries += 1;
+                    prev = content_hash(l);
+                }
+                Err(_) if i == last => problems.push(format!(
+                    "line {}: incomplete (a crash while writing); later entries chain past it",
+                    i + 1
+                )),
+                Err(_) => problems.push(format!("line {}: not a journal entry", i + 1)),
+            }
+        }
+        Ok(Audit {
+            ok: problems.is_empty(),
+            entries,
+            tip: prev,
+            problems,
+        })
+    }
+
+    /// Every branch move, oldest first. A torn last line (crash while
+    /// appending) is skipped, not an error.
+    pub fn journal_entries(&self) -> Result<Vec<JournalEntry>> {
+        let p = self.dir.join("journal.jsonl");
+        if !p.exists() {
+            return Ok(vec![]);
+        }
+        let raw = read_capped(&p, MAX_OBJECT)?;
+        Ok(String::from_utf8_lossy(&raw)
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect())
+    }
+
+    /// Moves `branch` and records it in the journal. Journal first: if we
+    /// crash between the two, the journal names a move that did not happen,
+    /// which `undo` handles; the other order could lose the old commit id.
+    fn move_branch(
+        &self,
+        refs: &mut Refs,
+        branch: &str,
+        new: Option<String>,
+        action: &str,
+        by: &By,
+    ) -> Result<()> {
+        let old = refs.branches.get(branch).cloned();
+        self.journal(&JournalEntry {
+            time: now(),
+            branch: branch.to_string(),
+            old,
+            new: new.clone(),
+            action: action.to_string(),
+            by: by.clone(),
+            prev: String::new(),
+        })?;
+        match new {
+            Some(id) => refs.branches.insert(branch.to_string(), id),
+            None => refs.branches.remove(branch),
+        };
+        self.write_refs(refs)
+    }
+
+    /// Current branch name.
+    pub fn current_branch(&self) -> Result<String> {
+        Ok(self.read_refs()?.head)
+    }
+
+    /// Commit at the current branch, if it has any.
+    pub fn head(&self) -> Result<Option<String>> {
+        let r = self.read_refs()?;
+        Ok(r.branches.get(&r.head).cloned())
+    }
+
+    /// Branches and their commits.
+    pub fn branches(&self) -> Result<BTreeMap<String, String>> {
+        Ok(self.read_refs()?.branches)
+    }
+
+    /// Resolves a branch name, a full commit id or a unique id prefix (at
+    /// least 6 characters) to a commit id. `HEAD` is the current commit.
+    pub fn resolve(&self, rev: &str) -> Result<String> {
+        let refs = self.read_refs()?;
+        if rev == "HEAD" {
+            return refs
+                .branches
+                .get(&refs.head)
+                .cloned()
+                .ok_or_else(|| RepoError::Usage("no commits yet".into()));
+        }
+        if let Some(id) = refs.branches.get(rev) {
+            return Ok(id.clone());
+        }
+        let lower = rev.to_ascii_lowercase();
+        if lower.len() >= 6 && lower.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let mut found = Vec::new();
+            let shard = self.dir.join("objects").join(&lower[..2]);
+            if let Ok(rd) = fs::read_dir(&shard) {
+                for e in rd.flatten() {
+                    let id = format!("{}{}", &lower[..2], e.file_name().to_string_lossy());
+                    if id.starts_with(&lower) && is_id(&id) && self.read_commit(&id).is_ok() {
+                        found.push(id);
+                    }
+                }
+            }
+            match found.len() {
+                1 => return Ok(found.remove(0)),
+                n if n > 1 => {
+                    return Err(RepoError::Usage(format!(
+                        "{rev:?} matches {n} commits; give more characters"
+                    )));
+                }
+                _ => {}
+            }
+        }
+        Err(RepoError::Usage(format!(
+            "no branch or commit named {rev:?}. List branches with `sc branch`"
+        )))
+    }
+
+    // ---- objects ----
+
+    fn object_path(&self, id: &str) -> PathBuf {
+        self.dir.join("objects").join(&id[..2]).join(&id[2..])
+    }
+
+    fn put_object(&self, kind: &str, data: &[u8]) -> Result<String> {
+        let full = framed(kind, data);
+        let id = crypto::hex(&crypto::public_id(&full));
+        let path = self.object_path(&id);
+        if path.exists() && self.get_object(kind, &id).is_ok() {
+            return Ok(id);
+        }
+        fs::create_dir_all(path.parent().expect("object path has a parent"))?;
+        vault::write_atomic(&path, &full)?;
+        Ok(id)
+    }
+
+    /// Reads an object, checking its id and kind, so a damaged or swapped
+    /// object is an error rather than wrong data.
+    fn get_object(&self, kind: &str, id: &str) -> Result<Vec<u8>> {
+        if !is_id(id) {
+            return Err(RepoError::Corrupt(format!("bad object id {id:?}")));
+        }
+        let path = self.object_path(id);
+        if fs::symlink_metadata(&path).is_ok_and(|m| !m.file_type().is_file()) {
+            return Err(RepoError::Corrupt(format!(
+                "object {id} is not a plain file"
+            )));
+        }
+        let full = read_capped(&path, MAX_OBJECT).map_err(|e| match e {
+            RepoError::Io(io) if io.kind() == io::ErrorKind::NotFound => {
+                RepoError::Corrupt(format!("object {id} is missing"))
+            }
+            other => other,
+        })?;
+        if crypto::hex(&crypto::public_id(&full)) != id {
+            return Err(RepoError::Corrupt(format!(
+                "object {id} does not match its id"
+            )));
+        }
+        let prefix = format!("sc-{kind}\n");
+        full.strip_prefix(prefix.as_bytes())
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| RepoError::Corrupt(format!("object {id} is not a {kind}")))
+    }
+
+    /// Reads a commit.
+    pub fn read_commit(&self, id: &str) -> Result<Commit> {
+        let raw = self.get_object("commit", id)?;
+        let c: Commit = serde_json::from_slice(&raw)
+            .map_err(|e| RepoError::Corrupt(format!("commit {id}: {e}")))?;
+        if c.parents.iter().any(|p| !is_id(p)) || !is_id(&c.tree) {
+            return Err(RepoError::Corrupt(format!("commit {id}: bad ids")));
+        }
+        if c.private
+            .as_deref()
+            .is_some_and(|t| t.len() != 32 || !t.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(RepoError::Corrupt(format!(
+                "commit {id}: bad private token"
+            )));
+        }
+        Ok(c)
+    }
+
+    fn read_tree(&self, id: &str) -> Result<Tree> {
+        let raw = self.get_object("tree", id)?;
+        let t: Tree = serde_json::from_slice(&raw)
+            .map_err(|e| RepoError::Corrupt(format!("tree {id}: {e}")))?;
+        for (p, b) in &t.files {
+            check_stored_path(p)?;
+            if !is_id(b) {
+                return Err(RepoError::Corrupt(format!("tree {id}: bad blob id")));
+            }
+        }
+        Ok(t)
+    }
+
+    // ---- local (client-only) state ----
+
+    fn local_private_path(&self, commit: &str) -> PathBuf {
+        self.dir.join("local").join("private").join(commit)
+    }
+
+    fn save_local_private(&self, commit: &str, m: &PrivateManifest) -> Result<()> {
+        let p = self.local_private_path(commit);
+        fs::create_dir_all(p.parent().expect("has parent"))?;
+        let data = serde_json::to_vec(m).map_err(|e| RepoError::Corrupt(e.to_string()))?;
+        vault::write_atomic(&p, &data)?;
+        Ok(())
+    }
+
+    fn read_private(
+        &self,
+        c: &Commit,
+        commit_id: &str,
+        v: Option<&Vault>,
+    ) -> Result<PrivateManifest> {
+        let Some(token) = &c.private else {
+            return Ok(PrivateManifest::default());
+        };
+        if let Ok(raw) = read_capped(&self.local_private_path(commit_id), MAX_META)
+            && let Ok(m) = serde_json::from_slice::<PrivateManifest>(&raw)
+        {
+            return Ok(m);
+        }
+        let v = v.ok_or(RepoError::NeedVault(1))?;
+        let mut raw = Vec::new();
+        v.get(&manifest_name(&self.id, token), &mut raw)?;
+        let m: PrivateManifest = serde_json::from_slice(&raw)
+            .map_err(|e| RepoError::Corrupt(format!("private manifest: {e}")))?;
+        for (p, h) in &m.files {
+            check_stored_path(p)?;
+            if !is_id(h) {
+                return Err(RepoError::Corrupt("private manifest: bad hash".into()));
+            }
+        }
+        self.save_local_private(commit_id, &m)?;
+        Ok(m)
+    }
+
+    fn read_merge_state(&self) -> Option<LocalMerge> {
+        let raw = read_capped(&self.dir.join("local").join("merge.json"), MAX_META).ok()?;
+        serde_json::from_slice(&raw).ok()
+    }
+
+    /// The branch being merged, if a merge with conflicts is in progress.
+    pub fn merging(&self) -> Option<String> {
+        self.read_merge_state().map(|m| m.branch)
+    }
+
+    // ---- snapshots ----
+
+    /// Snapshot of a commit. Private entries come from the local cache or,
+    /// failing that, the vault.
+    pub fn snapshot(&self, commit: &str, v: Option<&Vault>) -> Result<Snapshot> {
+        let c = self.read_commit(commit)?;
+        let tree = self.read_tree(&c.tree)?;
+        let mut s: Snapshot = tree
+            .files
+            .into_iter()
+            .map(|(p, id)| {
+                (
+                    p,
+                    Entry {
+                        class: Class::Public,
+                        key: id,
+                    },
+                )
+            })
+            .collect();
+        for (p, h) in self.read_private(&c, commit, v)?.files {
+            s.insert(
+                p,
+                Entry {
+                    class: Class::Private,
+                    key: h,
+                },
+            );
+        }
+        Ok(s)
+    }
+
+    fn head_snapshot(&self, v: Option<&Vault>) -> Result<Snapshot> {
+        match self.head()? {
+            Some(h) => self.snapshot(&h, v),
+            None => Ok(Snapshot::new()),
+        }
+    }
+
+    /// Contents of one file in a commit.
+    pub fn read_file(&self, commit: &str, path: &str, v: Option<&Vault>) -> Result<Vec<u8>> {
+        let s = self.snapshot(commit, v)?;
+        let e = s.get(path).ok_or_else(|| {
+            RepoError::Usage(format!("{path:?} is not in commit {}", &commit[..12]))
+        })?;
+        self.read_entry(e, v)
+    }
+
+    fn read_entry(&self, e: &Entry, v: Option<&Vault>) -> Result<Vec<u8>> {
+        match e.class {
+            Class::Public => self.get_object("blob", &e.key),
+            _ => {
+                let v = v.ok_or(RepoError::NeedVault(1))?;
+                let mut out = Vec::new();
+                v.get(&blob_name(&self.id, &e.key), &mut out)?;
+                if content_hash(&out) != e.key {
+                    return Err(RepoError::Corrupt(
+                        "private blob does not match its hash".into(),
+                    ));
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    fn walk(&self) -> Result<Vec<WorkFile>> {
+        let mut out = Vec::new();
+        let mut stack = vec![self.root.clone()];
+        while let Some(dir) = stack.pop() {
+            for e in fs::read_dir(&dir)? {
+                let e = e?;
+                let ft = e.file_type()?;
+                let name = e.file_name().to_string_lossy().into_owned();
+                if ft.is_dir() {
+                    let skip = policy::SKIP_ANYWHERE.contains(&name.as_str())
+                        || (dir == self.root && policy::SKIP_AT_ROOT.contains(&name.as_str()));
+                    if !skip {
+                        stack.push(e.path());
+                    }
+                } else if ft.is_file() {
+                    let abs = e.path();
+                    let rel = abs
+                        .strip_prefix(&self.root)
+                        .unwrap_or(&abs)
+                        .components()
+                        .map(|c| c.as_os_str().to_string_lossy())
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    out.push(WorkFile { rel, abs });
+                }
+                // Symlinks and other special files are not stored.
+            }
+        }
+        out.sort_by(|a, b| a.rel.cmp(&b.rel));
+        Ok(out)
+    }
+
+    /// Snapshot of the working tree as it would be committed now, without
+    /// writing anything. Returns the snapshot and each file's contents.
+    fn working(&self, pol: &Policy) -> Result<Vec<(String, Class, Vec<u8>)>> {
+        let mut out = Vec::new();
+        for f in self.walk()? {
+            let class = pol.classify(&f.rel);
+            if class == Class::Never {
+                continue;
+            }
+            if check_stored_path(&f.rel).is_err() {
+                return Err(RepoError::Usage(format!(
+                    "{:?} cannot be stored: the name is not usable on every OS (Windows device names like CON, a trailing dot or space, ':' or '\\'). Rename it, or mark it `never` in .sc-visibility",
+                    f.rel
+                )));
+            }
+            let data = fs::read(&f.abs)?;
+            out.push((f.rel, class, data));
+        }
+        Ok(out)
+    }
+
+    fn working_snapshot(&self, pol: &Policy) -> Result<Snapshot> {
+        Ok(self
+            .working(pol)?
+            .into_iter()
+            .map(|(p, class, data)| {
+                let key = match class {
+                    Class::Public => blob_id(&data),
+                    _ => content_hash(&data),
+                };
+                (p, Entry { class, key })
+            })
+            .collect())
+    }
+
+    /// Changes in the working tree against the current commit. Needs no
+    /// vault: private hashes come from the local cache.
+    pub fn status(&self) -> Result<Vec<Change>> {
+        let pol = Policy::load(&self.root)?;
+        let head = self.head_snapshot(None).or_else(|e| match e {
+            RepoError::NeedVault(_) => self.head_public_only(),
+            e => Err(e),
+        })?;
+        Ok(diff_snapshots(&head, &self.working_snapshot(&pol)?))
+    }
+
+    fn head_public_only(&self) -> Result<Snapshot> {
+        let Some(h) = self.head()? else {
+            return Ok(Snapshot::new());
+        };
+        let c = self.read_commit(&h)?;
+        Ok(self
+            .read_tree(&c.tree)?
+            .files
+            .into_iter()
+            .map(|(p, id)| {
+                (
+                    p,
+                    Entry {
+                        class: Class::Public,
+                        key: id,
+                    },
+                )
+            })
+            .collect())
+    }
+
+    /// Changes from a commit to the working tree.
+    pub fn diff_to_working(&self, from: &str, v: Option<&Vault>) -> Result<Vec<Change>> {
+        let pol = Policy::load(&self.root)?;
+        Ok(diff_snapshots(
+            &self.snapshot(from, v)?,
+            &self.working_snapshot(&pol)?,
+        ))
+    }
+
+    /// Changes between two commits (`from` none: everything is added).
+    pub fn diff(&self, from: Option<&str>, to: &str, v: Option<&Vault>) -> Result<Vec<Change>> {
+        let a = match from {
+            Some(f) => self.snapshot(f, v)?,
+            None => Snapshot::new(),
+        };
+        Ok(diff_snapshots(&a, &self.snapshot(to, v)?))
+    }
+
+    // ---- commit ----
+
+    /// Records the working tree as a new commit on the current branch.
+    pub fn commit(&self, opts: &CommitOpts, v: Option<&Vault>) -> Result<CommitResult> {
+        let _lock = self.lock()?;
+        let mut refs = self.read_refs()?;
+        let parent = refs.branches.get(&refs.head).cloned();
+        let merge = self.read_merge_state();
+        let pol = Policy::load(&self.root)?;
+        let files = self.working(&pol)?;
+        let mut folded = HashSet::new();
+        for (p, _, _) in &files {
+            if !folded.insert(p.to_lowercase()) {
+                return Err(RepoError::Usage(format!(
+                    "{p:?} differs from another file only in case; that is one file on Windows and macOS. Rename one of them"
+                )));
+            }
+        }
+
+        // Secrets in public files: refuse, naming every file.
+        let mut blocked = Vec::new();
+        let mut review = Vec::new();
+        for (p, class, data) in &files {
+            if *class == Class::Public {
+                match policy::check_file(&pol, p, Some(data)).verdict {
+                    Verdict::Block => blocked.push(p.clone()),
+                    Verdict::Review => review.push(p.clone()),
+                    _ => {}
+                }
+            }
+        }
+        if !blocked.is_empty() {
+            return Err(RepoError::Blocked(blocked));
+        }
+
+        let parent_snap = match &parent {
+            Some(p) => self.snapshot(p, v)?,
+            None => Snapshot::new(),
+        };
+
+        // A policy change that makes files public needs a person.
+        let exposed = match &parent {
+            Some(_) => self.exposure(&parent_snap, &pol, &files, v)?,
+            None => vec![],
+        };
+        if !exposed.is_empty() && !opts.allow_exposure {
+            return Err(RepoError::Exposure(exposed));
+        }
+        if !exposed.is_empty() && opts.by.agent.is_some() {
+            return Err(RepoError::Governance(
+                "an agent cannot confirm making files public; a person must run this commit".into(),
+            ));
+        }
+
+        let n_private = files.iter().filter(|f| f.1 == Class::Private).count();
+        if n_private > 0 && v.is_none() && !opts.skip_private {
+            return Err(RepoError::NeedVault(n_private));
+        }
+
+        // Public objects.
+        let mut tree = Tree::default();
+        let mut manifest = PrivateManifest::default();
+        let mut private_items: Vec<(String, &[u8])> = Vec::new();
+        let mut skipped_private = 0;
+        for (p, class, data) in &files {
+            match class {
+                Class::Public => {
+                    tree.files.insert(p.clone(), self.put_object("blob", data)?);
+                }
+                Class::Private => match v {
+                    Some(v) => {
+                        let h = content_hash(data);
+                        let name = blob_name(&self.id, &h);
+                        if !v.contains(&name)? {
+                            private_items.push((name, data));
+                        }
+                        manifest.files.insert(p.clone(), h);
+                    }
+                    None => skipped_private += 1,
+                },
+                Class::Never => {}
+            }
+        }
+        let mut new_snap: Snapshot = tree
+            .files
+            .iter()
+            .map(|(p, id)| {
+                (
+                    p.clone(),
+                    Entry {
+                        class: Class::Public,
+                        key: id.clone(),
+                    },
+                )
+            })
+            .collect();
+        for (p, h) in &manifest.files {
+            new_snap.insert(
+                p.clone(),
+                Entry {
+                    class: Class::Private,
+                    key: h.clone(),
+                },
+            );
+        }
+        let changes = diff_snapshots(&parent_snap, &new_snap);
+        if changes.is_empty() && merge.is_none() {
+            return Err(RepoError::NothingToCommit(
+                parent
+                    .as_deref()
+                    .map_or("an empty tree".into(), |p| p[..12].to_string()),
+            ));
+        }
+        self.enforce_commit_rules(
+            &refs,
+            parent.as_deref(),
+            &changes,
+            &new_snap,
+            &opts.by,
+            merge.as_ref(),
+            v,
+        )?;
+
+        // Private data first, all in one vault index write.
+        let token = if manifest.files.is_empty() {
+            None
+        } else {
+            let v = v.expect("checked above");
+            let t = random_hex(16)?;
+            let raw =
+                serde_json::to_vec(&manifest).map_err(|e| RepoError::Corrupt(e.to_string()))?;
+            private_items.push((manifest_name(&self.id, &t), &raw));
+            v.put_many(&private_items)?;
+            Some(t)
+        };
+
+        let tree_raw = serde_json::to_vec(&tree).map_err(|e| RepoError::Corrupt(e.to_string()))?;
+        let tree_id = self.put_object("tree", &tree_raw)?;
+        let mut parents: Vec<String> = parent.iter().cloned().collect();
+        if let Some(m) = &merge {
+            parents.push(m.theirs.clone());
+        }
+        let commit = Commit {
+            format: FORMAT,
+            parents,
+            tree: tree_id,
+            private: token,
+            message: opts.message.clone(),
+            by: opts.by.clone(),
+            time: now(),
+            exposed: exposed.clone(),
+        };
+        let raw = serde_json::to_vec(&commit).map_err(|e| RepoError::Corrupt(e.to_string()))?;
+        let id = self.put_object("commit", &raw)?;
+        self.save_local_private(&id, &manifest)?;
+        let branch = refs.head.clone();
+        let action = if merge.is_some() { "merge" } else { "commit" };
+        self.move_branch(&mut refs, &branch, Some(id.clone()), action, &opts.by)?;
+        let _ = fs::remove_file(self.dir.join("local").join("merge.json"));
+        Ok(CommitResult {
+            id,
+            branch,
+            changes,
+            review,
+            skipped_private,
+            exposed,
+        })
+    }
+
+    /// Paths that the working policy makes public but the parent's policy
+    /// did not. Looks at every path in the parent and the working tree.
+    fn exposure(
+        &self,
+        parent_snap: &Snapshot,
+        pol: &Policy,
+        files: &[(String, Class, Vec<u8>)],
+        v: Option<&Vault>,
+    ) -> Result<Vec<String>> {
+        let old_text = match parent_snap.get(policy::POLICY_FILE) {
+            Some(e) => String::from_utf8_lossy(&self.read_entry(e, v)?).into_owned(),
+            None => String::new(),
+        };
+        let new_text = fs::read_to_string(self.root.join(policy::POLICY_FILE)).unwrap_or_default();
+        let old = Policy::parse(&old_text)?;
+        // Contents that were private in the parent, so moving or copying a
+        // private file to a public path counts too (RT-H11).
+        let private_hashes: HashSet<&str> = parent_snap
+            .values()
+            .filter(|e| e.class == Class::Private)
+            .map(|e| e.key.as_str())
+            .collect();
+        let mut out = Vec::new();
+        for (p, class, data) in files {
+            if *class != Class::Public || p == policy::POLICY_FILE {
+                continue;
+            }
+            // Only files present now: naming deleted private files in a
+            // public commit would leak their names (RT-H7).
+            let by_rule = old_text != new_text && old.classify(p) != Class::Public;
+            let by_move = !data.is_empty()
+                && private_hashes.contains(content_hash(data).as_str())
+                && parent_snap.get(p).is_none_or(|e| e.class != Class::Public);
+            if by_rule || by_move {
+                out.push(p.clone());
+            }
+        }
+        let _ = pol;
+        Ok(out)
+    }
+
+    // ---- history ----
+
+    /// Commits reachable from `start`, newest first, at most `limit`. A
+    /// commit is never listed before one of its children, even when clocks
+    /// disagree or commits share a second.
+    pub fn log(&self, start: &str, limit: usize) -> Result<Vec<(String, Commit)>> {
+        let mut all: BTreeMap<String, Commit> = BTreeMap::new();
+        let mut q = VecDeque::from([start.to_string()]);
+        while let Some(id) = q.pop_front() {
+            if all.contains_key(&id) {
+                continue;
+            }
+            let c = self.read_commit(&id)?;
+            q.extend(c.parents.iter().cloned());
+            all.insert(id, c);
+        }
+        let mut children: BTreeMap<&str, usize> = all.keys().map(|k| (k.as_str(), 0)).collect();
+        for c in all.values() {
+            for p in &c.parents {
+                *children.get_mut(p.as_str()).expect("parent was read") += 1;
+            }
+        }
+        let mut ready: Vec<&str> = vec![start];
+        let mut out = Vec::new();
+        while out.len() < limit {
+            let Some(i) = (0..ready.len()).max_by(|&x, &y| {
+                (all[ready[x]].time, ready[x]).cmp(&(all[ready[y]].time, ready[y]))
+            }) else {
+                break;
+            };
+            let id = ready.swap_remove(i);
+            let c = &all[id];
+            for p in &c.parents {
+                let n = children.get_mut(p.as_str()).expect("parent was read");
+                *n -= 1;
+                if *n == 0 {
+                    ready.push(p.as_str());
+                }
+            }
+            out.push((id.to_string(), c.clone()));
+        }
+        Ok(out)
+    }
+
+    fn ancestors(&self, start: &str) -> Result<HashSet<String>> {
+        let mut seen = HashSet::new();
+        let mut q = VecDeque::from([start.to_string()]);
+        while let Some(id) = q.pop_front() {
+            if seen.insert(id.clone()) {
+                q.extend(self.read_commit(&id)?.parents);
+            }
+        }
+        Ok(seen)
+    }
+
+    /// Best common ancestor: the common ancestor no other common ancestor descends from,
+    /// newest first when there are several.
+    fn merge_base(&self, a: &str, b: &str) -> Result<Option<String>> {
+        let aa = self.ancestors(a)?;
+        let bb = self.ancestors(b)?;
+        let common: Vec<&String> = aa.intersection(&bb).collect();
+        let mut best: Option<(u64, String)> = None;
+        for c in &common {
+            let mut is_best = true;
+            for d in &common {
+                if d != c && self.ancestors(d)?.contains(*c) {
+                    is_best = false;
+                    break;
+                }
+            }
+            if is_best {
+                let t = self.read_commit(c)?.time;
+                if best
+                    .as_ref()
+                    .is_none_or(|(bt, bid)| (t, (*c).clone()) > (*bt, bid.clone()))
+                {
+                    best = Some((t, (*c).clone()));
+                }
+            }
+        }
+        Ok(best.map(|b| b.1))
+    }
+
+    /// Commits that changed `path`, newest first: who touched this file,
+    /// which agent, which model, for whom.
+    pub fn who(
+        &self,
+        path: &str,
+        limit: usize,
+        v: Option<&Vault>,
+    ) -> Result<Vec<(String, Commit, &'static str)>> {
+        let Some(head) = self.head()? else {
+            return Ok(vec![]);
+        };
+        let mut out = Vec::new();
+        for (id, c) in self.log(&head, usize::MAX)? {
+            if out.len() >= limit {
+                break;
+            }
+            let now = self.snapshot(&id, v)?.get(path).cloned();
+            let before = match c.parents.first() {
+                Some(p) => self.snapshot(p, v)?.get(path).cloned(),
+                None => None,
+            };
+            let change = match (&before, &now) {
+                (None, Some(_)) => "added",
+                (Some(_), None) => "deleted",
+                (Some(a), Some(b)) if a != b => "modified",
+                _ => continue,
+            };
+            out.push((id, c, change));
+        }
+        Ok(out)
+    }
+
+    /// Re-scans every public file in history with today's scanner. Rules
+    /// improve; a secret committed last month may only be caught now.
+    pub fn leaks(&self) -> Result<Vec<Leak>> {
+        let mut out = Vec::new();
+        let mut seen_blobs = HashSet::new();
+        let mut starts: Vec<String> = self.branches()?.into_values().collect();
+        starts.sort();
+        starts.dedup();
+        let mut seen_commits = HashSet::new();
+        for s in starts {
+            for (id, c) in self.log(&s, usize::MAX)? {
+                if !seen_commits.insert(id.clone()) {
+                    continue;
+                }
+                for (path, blob) in self.read_tree(&c.tree)?.files {
+                    if !seen_blobs.insert(blob.clone()) {
+                        continue;
+                    }
+                    let data = self.get_object("blob", &blob)?;
+                    let findings: Vec<_> = crate::scan::scan_bytes(&data)
+                        .findings
+                        .into_iter()
+                        .filter(|f| f.severity == crate::scan::Severity::Block)
+                        .collect();
+                    if !findings.is_empty() {
+                        out.push(Leak {
+                            commit: id.clone(),
+                            path,
+                            findings,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Checks every object, ref and reachable commit. Empty means healthy.
+    pub fn fsck(&self) -> Result<Vec<String>> {
+        let mut bad = Vec::new();
+        let objects = self.dir.join("objects");
+        for shard in fs::read_dir(&objects)? {
+            let shard = shard?;
+            if !shard.file_type()?.is_dir() {
+                bad.push(format!(
+                    "objects/{}: not a directory",
+                    shard.file_name().to_string_lossy()
+                ));
+                continue;
+            }
+            for obj in fs::read_dir(shard.path())? {
+                let obj = obj?;
+                let name = format!(
+                    "{}{}",
+                    shard.file_name().to_string_lossy(),
+                    obj.file_name().to_string_lossy()
+                );
+                if obj.file_name().to_string_lossy().starts_with(".tmp-") {
+                    continue; // left by a crash mid-write; harmless
+                }
+                if !is_id(&name) || !obj.file_type()?.is_file() {
+                    bad.push(format!("objects/{name}: unexpected entry"));
+                    continue;
+                }
+                let full = read_capped(&obj.path(), MAX_OBJECT)?;
+                if crypto::hex(&crypto::public_id(&full)) != name {
+                    bad.push(format!("object {name}: contents do not match its id"));
+                }
+            }
+        }
+        let refs = match self.read_refs() {
+            Ok(r) => r,
+            Err(e) => {
+                bad.push(e.to_string());
+                return Ok(bad);
+            }
+        };
+        let mut seen = HashSet::new();
+        for (branch, id) in &refs.branches {
+            let mut q = VecDeque::from([id.clone()]);
+            while let Some(c) = q.pop_front() {
+                if !seen.insert(c.clone()) {
+                    continue;
+                }
+                match self.read_commit(&c) {
+                    Ok(commit) => {
+                        match self.read_tree(&commit.tree) {
+                            Ok(t) => {
+                                for (p, b) in t.files {
+                                    if let Err(e) = self.get_object("blob", &b) {
+                                        bad.push(format!("{p} in commit {}: {e}", &c[..12]));
+                                    }
+                                }
+                            }
+                            Err(e) => bad.push(format!("commit {}: {e}", &c[..12])),
+                        }
+                        q.extend(commit.parents);
+                    }
+                    Err(e) => bad.push(format!("branch {branch}: {e}")),
+                }
+            }
+        }
+        bad.sort();
+        bad.dedup();
+        Ok(bad)
+    }
+
+    // ---- branches ----
+
+    /// Creates a branch at `at` (default: the current commit).
+    pub fn create_branch(&self, name: &str, at: Option<&str>, by: &By) -> Result<String> {
+        check_branch_name(name)?;
+        if name.len() >= 6 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
+            // It would shadow commits whose id starts with it (RT-H9).
+            return Err(RepoError::Usage(format!(
+                "{name:?} looks like a commit id; pick a branch name with a letter outside a-f"
+            )));
+        }
+        let _lock = self.lock()?;
+        let mut refs = self.read_refs()?;
+        if refs.branches.contains_key(name) {
+            return Err(RepoError::Usage(format!("branch {name:?} already exists")));
+        }
+        let id = match at {
+            Some(r) => self.resolve(r)?,
+            None => refs.branches.get(&refs.head).cloned().ok_or_else(|| {
+                RepoError::Usage("commit something first: a branch needs a commit".into())
+            })?,
+        };
+        self.check_new_protected_branch(&refs, name, &id)?;
+        self.move_branch(&mut refs, name, Some(id.clone()), "branch", by)?;
+        Ok(id)
+    }
+
+    /// Switches the working tree to another branch. Refuses with uncommitted
+    /// changes, and never overwrites a file the repository does not track.
+    pub fn switch(&self, name: &str, v: Option<&Vault>, create: bool, by: &By) -> Result<()> {
+        if create {
+            self.create_branch(name, None, by)?;
+        }
+        let _lock = self.lock()?;
+        let mut refs = self.read_refs()?;
+        let target = refs.branches.get(name).cloned().ok_or_else(|| {
+            RepoError::Usage(format!(
+                "no branch named {name:?}; create it with `sc switch -c {name}`"
+            ))
+        })?;
+        if self.read_merge_state().is_some() {
+            return Err(RepoError::Usage(
+                "a merge is in progress: commit or `sc merge --abort` first".into(),
+            ));
+        }
+        // Same commit (for example a branch just made here): nothing in the
+        // working tree changes, so uncommitted work simply comes along.
+        if refs.branches.get(&refs.head) == Some(&target) {
+            refs.head = name.to_string();
+            return self.write_refs(&refs);
+        }
+        let dirty = self.dirty_paths()?;
+        if !dirty.is_empty() {
+            return Err(RepoError::Dirty(dirty));
+        }
+        let cur = self.head_snapshot(v)?;
+        let next = self.snapshot(&target, v)?;
+        self.checkout(&cur, &next, v)?;
+        refs.head = name.to_string();
+        self.write_refs(&refs)?;
+        Ok(())
+    }
+
+    fn dirty_paths(&self) -> Result<Vec<String>> {
+        Ok(self.status()?.into_iter().map(|c| c.path).collect())
+    }
+
+    /// Makes the working tree go from `cur` to `next`: writes changed files,
+    /// removes files `next` does not have. Checks everything before writing.
+    fn checkout(&self, cur: &Snapshot, next: &Snapshot, v: Option<&Vault>) -> Result<()> {
+        // Two paths that differ only in case are one file on Windows and
+        // macOS: refuse such a tree everywhere (RT-H12b).
+        let folded = case_folded(next)?;
+        let mut writes = Vec::new();
+        for (p, e) in next {
+            check_stored_path(p)?;
+            if cur.get(p) == Some(e) {
+                continue;
+            }
+            let abs = self.root.join(p);
+            if !cur.contains_key(p) && abs.exists() {
+                // Untracked file in the way: only fine if identical.
+                let data = fs::read(&abs)?;
+                let same = match e.class {
+                    Class::Public => blob_id(&data) == e.key,
+                    _ => content_hash(&data) == e.key,
+                };
+                if !same {
+                    return Err(RepoError::Usage(format!(
+                        "refused: {p} is not tracked here and would be overwritten. Move it away first"
+                    )));
+                }
+                continue;
+            }
+            // A parent that is a symlink could redirect the write outside the tree.
+            let mut a = self.root.clone();
+            for part in p.split('/').take(p.split('/').count() - 1) {
+                a.push(part);
+                if fs::symlink_metadata(&a).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return Err(RepoError::Usage(format!(
+                        "refused: {} is a symlink",
+                        a.display()
+                    )));
+                }
+            }
+            writes.push((abs, self.read_entry(e, v)?));
+        }
+        for (abs, data) in writes {
+            if let Some(d) = abs.parent() {
+                fs::create_dir_all(d)?;
+            }
+            if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink()) {
+                fs::remove_file(&abs)?;
+            }
+            vault::write_atomic(&abs, &data)?;
+        }
+        for p in cur.keys() {
+            // A case-only rename: on Windows and macOS the new name is the
+            // same file, already written above, so do not delete it (RT-H12c).
+            if !next.contains_key(p) && !folded.contains(&p.to_lowercase()) {
+                check_stored_path(p)?;
+                let abs = self.root.join(p);
+                match fs::remove_file(&abs) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+                let mut d = abs.parent().map(Path::to_path_buf);
+                while let Some(dir) = d {
+                    if dir == self.root || fs::remove_dir(&dir).is_err() {
+                        break;
+                    }
+                    d = dir.parent().map(Path::to_path_buf);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // ---- merge ----
+
+    /// Merges `branch` into the current branch. Clean merges commit at once;
+    /// conflicts are written into the files with markers and wait for a
+    /// `sc commit`.
+    pub fn merge(&self, branch: &str, by: &By, v: Option<&Vault>) -> Result<MergeResult> {
+        let theirs = self.resolve(branch)?;
+        let ours = self
+            .head()?
+            .ok_or_else(|| RepoError::Usage("commit something first".into()))?;
+        if self.read_merge_state().is_some() {
+            return Err(RepoError::Usage(
+                "a merge is already in progress: commit or `sc merge --abort`".into(),
+            ));
+        }
+        let dirty = self.dirty_paths()?;
+        if !dirty.is_empty() {
+            return Err(RepoError::Dirty(dirty));
+        }
+        if self.ancestors(&ours)?.contains(&theirs) {
+            return Ok(MergeResult {
+                outcome: "up-to-date",
+                commit: Some(ours),
+                conflicts: vec![],
+            });
+        }
+        let base = self.merge_base(&ours, &theirs)?;
+        let o = self.snapshot(&ours, v)?;
+        let t = self.snapshot(&theirs, v)?;
+        let here = self.current_branch()?;
+        let gov = self.governance_at(Some(&ours), v)?;
+        let protected_branch = gov.is_protected_branch(&here);
+        // Agent rules and freezes apply to every branch; approvals of
+        // protected paths only on protected ones (RT-H6, RT-H8).
+        let (approved_paths, freeze_override) = self.check_merge(
+            &gov,
+            &here,
+            &ours,
+            &theirs,
+            base.as_deref(),
+            protected_branch,
+            v,
+        )?;
+        let approved: BTreeMap<String, Option<String>> = approved_paths
+            .into_iter()
+            .map(|p| {
+                let k = t.get(&p).map(|e| e.key.clone());
+                (p, k)
+            })
+            .collect();
+        // A protected branch always gets a merge commit, so its first-parent
+        // history shows every change that landed and the approvals for it.
+        if base.as_deref() == Some(ours.as_str()) && !protected_branch {
+            let _lock = self.lock()?;
+            let mut refs = self.read_refs()?;
+            self.checkout(&o, &t, v)?;
+            let head = refs.head.clone();
+            self.move_branch(&mut refs, &head, Some(theirs.clone()), "fast-forward", by)?;
+            return Ok(MergeResult {
+                outcome: "fast-forward",
+                commit: Some(theirs),
+                conflicts: vec![],
+            });
+        }
+        let b = match &base {
+            Some(b) => self.snapshot(b, v)?,
+            None => Snapshot::new(),
+        };
+        let mut result = o.clone();
+        let mut contents: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut conflicts = Vec::new();
+        let paths: BTreeSet<&String> = o.keys().chain(t.keys()).chain(b.keys()).collect();
+        for p in paths {
+            let (eb, eo, et) = (b.get(p), o.get(p), t.get(p));
+            if eo == et || eb == et {
+                continue; // same on both sides, or only ours changed
+            }
+            if eb == eo {
+                // Only theirs changed: take theirs.
+                match et {
+                    Some(e) => {
+                        result.insert(p.clone(), e.clone());
+                    }
+                    None => {
+                        result.remove(p);
+                    }
+                }
+                continue;
+            }
+            // Both changed differently.
+            match (eo, et) {
+                (Some(x), Some(y)) => {
+                    let bo = match eb {
+                        Some(e) => self.read_entry(e, v)?,
+                        None => vec![],
+                    };
+                    let xo = self.read_entry(x, v)?;
+                    let yo = self.read_entry(y, v)?;
+                    let text = |d: &[u8]| {
+                        std::str::from_utf8(d)
+                            .ok()
+                            .filter(|_| !d.contains(&0))
+                            .map(str::to_string)
+                    };
+                    match (text(&bo), text(&xo), text(&yo)) {
+                        (Some(bs), Some(xs), Some(ys)) => {
+                            let (merged, n) = crate::merge::merge3(&bs, &xs, &ys, branch);
+                            if n > 0 {
+                                conflicts.push(p.clone());
+                            }
+                            contents.insert(p.clone(), merged.into_bytes());
+                        }
+                        _ => conflicts.push(format!(
+                            "{p} (binary: kept ours; theirs is `sc cat {branch} {p}`)"
+                        )),
+                    }
+                }
+                _ => conflicts.push(format!(
+                    "{p} (deleted on one side, changed on the other: kept the changed copy)"
+                )),
+            }
+            if eo.is_none()
+                && let Some(e) = et
+            {
+                result.insert(p.clone(), e.clone());
+            }
+        }
+        let _lock = self.lock()?;
+        // Write the merged tree.
+        let mut merged_snap = result.clone();
+        for p in contents.keys() {
+            merged_snap.remove(p);
+        }
+        self.checkout(&o, &merged_snap, v)?;
+        for (p, data) in &contents {
+            check_stored_path(p)?;
+            let abs = self.root.join(p);
+            if let Some(d) = abs.parent() {
+                fs::create_dir_all(d)?;
+            }
+            vault::write_atomic(&abs, data)?;
+        }
+        let state = serde_json::to_vec(&LocalMerge {
+            theirs: theirs.clone(),
+            branch: branch.to_string(),
+            approved,
+            freeze_override,
+        })
+        .map_err(|e| RepoError::Corrupt(e.to_string()))?;
+        vault::write_atomic(&self.dir.join("local").join("merge.json"), &state)?;
+        drop(_lock);
+        if !conflicts.is_empty() {
+            return Ok(MergeResult {
+                outcome: "conflicts",
+                commit: None,
+                conflicts,
+            });
+        }
+        let r = self.commit(
+            &CommitOpts {
+                message: format!("Merge {branch}"),
+                by: by.clone(),
+                allow_exposure: false,
+                skip_private: false,
+            },
+            v,
+        );
+        match r {
+            Ok(c) => Ok(MergeResult {
+                outcome: "merged",
+                commit: Some(c.id),
+                conflicts: vec![],
+            }),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Abandons a merge in progress: tracked files go back to the current
+    /// commit, and files the merge brought in are removed (only if they are
+    /// still exactly as the merge wrote them, so nothing you typed is lost).
+    pub fn merge_abort(&self, v: Option<&Vault>) -> Result<()> {
+        let _lock = self.lock()?;
+        let state = self
+            .read_merge_state()
+            .ok_or_else(|| RepoError::Usage("no merge in progress".into()))?;
+        let head = self.head_snapshot(v)?;
+        let theirs = self.snapshot(&state.theirs, v)?;
+        let pol = Policy::load(&self.root)?;
+        let work = self.working_snapshot(&pol)?;
+        for (p, e) in &head {
+            if work.get(p) != Some(e) {
+                check_stored_path(p)?;
+                let abs = self.root.join(p);
+                if let Some(d) = abs.parent() {
+                    fs::create_dir_all(d)?;
+                }
+                vault::write_atomic(&abs, &self.read_entry(e, v)?)?;
+            }
+        }
+        for (p, e) in &work {
+            if !head.contains_key(p) && theirs.get(p) == Some(e) {
+                fs::remove_file(self.root.join(p))?;
+            }
+        }
+        fs::remove_file(self.dir.join("local").join("merge.json"))?;
+        Ok(())
+    }
+
+    // ---- undo ----
+
+    /// Undoes the last move of the current branch (a commit, merge or undo).
+    /// The working tree is not touched, so nothing typed is lost; the undone
+    /// commit stays in the journal and can be brought back with another undo.
+    pub fn undo(&self, by: &By, v: Option<&Vault>) -> Result<JournalEntry> {
+        let _lock = self.lock()?;
+        let mut refs = self.read_refs()?;
+        let branch = refs.head.clone();
+        let current = refs.branches.get(&branch).cloned();
+        // Fail closed: rules that cannot be read (for example a private
+        // .sc-governance without the vault) stop the undo (RT-H1).
+        let gov = self.governance_at(current.as_deref(), v)?;
+        if gov.hold {
+            return Err(RepoError::Governance(
+                "a legal hold is on: history may not be rewound. Commit a fix instead".into(),
+            ));
+        }
+        if gov.is_protected_branch(&branch) {
+            return Err(RepoError::Governance(format!(
+                "{branch} is protected: its history only moves forward. Commit a fix instead"
+            )));
+        }
+        let last = self
+            .journal_entries()?
+            .into_iter()
+            .rev()
+            .find(|e| e.branch == branch && e.new == current)
+            .ok_or_else(|| RepoError::Usage(format!("nothing to undo on {branch}")))?;
+        if let Some(old) = &last.old {
+            self.read_commit(old)?;
+        }
+        self.move_branch(&mut refs, &branch, last.old.clone(), "undo", by)?;
+        Ok(last)
+    }
+}
+
+impl Repo {
+    /// Governance rules as of a commit (from its `.sc-governance`), or the
+    /// working tree's file when there is no commit yet.
+    pub fn governance_at(&self, commit: Option<&str>, v: Option<&Vault>) -> Result<Governance> {
+        let text = match commit {
+            // Fail closed: if the rules cannot be read, nothing proceeds
+            // as if there were none (RT-H1).
+            Some(c) => match self.snapshot(c, v)?.get(gov::GOV_FILE) {
+                Some(e) if e.class == Class::Public || v.is_some() => {
+                    String::from_utf8_lossy(&self.read_entry(e, v)?).into_owned()
+                }
+                Some(_) => return Err(RepoError::NeedVault(1)),
+                None => String::new(),
+            },
+            None => fs::read_to_string(self.root.join(gov::GOV_FILE)).unwrap_or_default(),
+        };
+        Governance::parse(&text).map_err(|e| RepoError::Usage(e.to_string()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enforce_commit_rules(
+        &self,
+        refs: &Refs,
+        parent: Option<&str>,
+        changes: &[Change],
+        new_snap: &Snapshot,
+        by: &By,
+        merge: Option<&LocalMerge>,
+        v: Option<&Vault>,
+    ) -> Result<()> {
+        let branch = refs.head.as_str();
+        let gov = self.governance_at(parent, v)?;
+        if let Some(agent) = &by.agent {
+            for c in changes {
+                if let Some(line) = gov.agent_denied(agent, &c.path) {
+                    return Err(RepoError::Governance(format!(
+                        "agent {agent} may not change {} (line {line}); a person must make this change",
+                        c.path
+                    )));
+                }
+            }
+        }
+        if parent.is_none() {
+            // The very first commit of a repository sets up its rules. A
+            // protected branch that is unborn later (for example after
+            // its history was lost) cannot be restarted by a plain commit (RT-H1b).
+            if !refs.branches.is_empty() && self.governance_at(None, v)?.is_protected_branch(branch)
+            {
+                return Err(RepoError::Governance(format!(
+                    "{branch} is protected and has no commits here; create it from an existing protected branch instead"
+                )));
+            }
+            return Ok(());
+        }
+        let today = (now() / 86_400) as i64;
+        if let Some(f) = gov.frozen(branch, today)
+            && !merge.is_some_and(|m| m.freeze_override)
+        {
+            return Err(RepoError::Governance(format!(
+                "{branch} is frozen (line {}). An approver can let one change through with `sc approve --override-freeze`, then merge it",
+                f.line
+            )));
+        }
+        if !gov.is_protected_branch(branch) {
+            return Ok(());
+        }
+        // A merge approval covers exactly the contents that were approved,
+        // not whatever a conflict resolution puts at those paths (RT-H2).
+        let approved = |c: &Change| {
+            merge.is_some_and(|m| {
+                m.approved
+                    .get(&c.path)
+                    .is_some_and(|want| *want == new_snap.get(&c.path).map(|e| e.key.clone()))
+            })
+        };
+        let needs: Vec<String> = changes
+            .iter()
+            .filter(|c| gov.protection(&c.path).is_some() && !approved(c))
+            .map(|c| c.path.clone())
+            .collect();
+        if !needs.is_empty() {
+            return Err(RepoError::Governance(format!(
+                "{branch} is protected and these paths need a person's approval of exactly this content: {}. Commit on another branch (`sc switch -c <name>`), have a person run `sc approve <branch>`, then `sc merge <branch>` here. If a merge conflict touched them, resolve it on that branch instead and get it approved",
+                needs.join(", ")
+            )));
+        }
+        Ok(())
+    }
+
+    /// A new protected branch must start from history that is already on a
+    /// protected branch, so unapproved work cannot become its history (RT-H5).
+    fn check_new_protected_branch(&self, refs: &Refs, name: &str, at: &str) -> Result<()> {
+        let gov = self.governance_at(Some(at), None)?;
+        let here = match refs.branches.get(&refs.head) {
+            Some(h) => self.governance_at(Some(h), None)?,
+            None => Governance::default(),
+        };
+        if !gov.is_protected_branch(name) && !here.is_protected_branch(name) {
+            return Ok(());
+        }
+        for (b, tip) in &refs.branches {
+            if self.governance_at(Some(tip), None)?.is_protected_branch(b)
+                && self.ancestors(tip)?.contains(at)
+            {
+                return Ok(());
+            }
+        }
+        Err(RepoError::Governance(format!(
+            "{name} is a protected branch: create it from a commit already on a protected branch, then merge approved work into it"
+        )))
+    }
+
+    /// Range of commits `theirs` brings that `ours` lacks.
+    fn range(&self, ours: &str, theirs: &str) -> Result<Vec<String>> {
+        let have = self.ancestors(ours)?;
+        let mut r: Vec<String> = self
+            .ancestors(theirs)?
+            .into_iter()
+            .filter(|c| !have.contains(c))
+            .collect();
+        r.sort();
+        Ok(r)
+    }
+
+    /// Checks a merge into a protected branch against its governance (read
+    /// from the protected branch, never from the branch being merged).
+    /// Returns the protected paths it is approved to change and whether an
+    /// approval overrides a freeze.
+    #[allow(clippy::too_many_arguments)]
+    fn check_merge(
+        &self,
+        gov: &Governance,
+        branch: &str,
+        ours: &str,
+        theirs: &str,
+        base: Option<&str>,
+        protected_branch: bool,
+        v: Option<&Vault>,
+    ) -> Result<(Vec<String>, bool)> {
+        let range = self.range(ours, theirs)?;
+        for id in &range {
+            let c = self.read_commit(id)?;
+            if let Some(agent) = &c.by.agent {
+                let before = match c.parents.first() {
+                    Some(p) => self.snapshot(p, v)?,
+                    None => Snapshot::new(),
+                };
+                for ch in diff_snapshots(&before, &self.snapshot(id, v)?) {
+                    if let Some(line) = gov.agent_denied(agent, &ch.path) {
+                        return Err(RepoError::Governance(format!(
+                            "commit {} by agent {agent} changes {}, which {branch}'s rules (line {line}) reserve for people",
+                            &id[..12],
+                            ch.path
+                        )));
+                    }
+                }
+            }
+        }
+        let b = match base {
+            Some(b) => self.snapshot(b, v)?,
+            None => Snapshot::new(),
+        };
+        let protected: Vec<String> = if protected_branch {
+            diff_snapshots(&b, &self.snapshot(theirs, v)?)
+                .into_iter()
+                .filter(|c| gov.protection(&c.path).is_some())
+                .map(|c| c.path)
+                .collect()
+        } else {
+            vec![]
+        };
+        let day = (now() / 86_400) as i64;
+        match self.approval_problem(gov, branch, &range, theirs, &protected, day)? {
+            (None, over) => Ok((protected, over)),
+            (Some(p), _) => Err(RepoError::Governance(p)),
+        }
+    }
+
+    /// The rule a set of approvals fails, if any: enough distinct approvers
+    /// who wrote none of the commits, an owner for every owned path, and a
+    /// freeze override during a freeze. Shared by merge and `sc evidence`.
+    fn approval_problem(
+        &self,
+        gov: &Governance,
+        branch: &str,
+        range: &[String],
+        theirs: &str,
+        protected: &[String],
+        day: i64,
+    ) -> Result<(Option<String>, bool)> {
+        let frozen = gov.frozen(branch, day);
+        if protected.is_empty() && frozen.is_none() {
+            return Ok((None, false));
+        }
+        let mut authors = HashSet::new();
+        for id in range {
+            let c = self.read_commit(id)?;
+            authors.extend(c.by.person);
+            authors.extend(c.by.agent);
+        }
+        let valid: Vec<Approval> = self
+            .approvals(theirs)?
+            .into_iter()
+            .filter(|a| {
+                a.verify(gov, &self.id, theirs, branch).is_ok() && !authors.contains(&a.name)
+            })
+            .collect();
+        let names: BTreeSet<&str> = valid.iter().map(|a| a.name.as_str()).collect();
+        let short = &theirs[..12];
+        if !protected.is_empty() && names.len() < gov.min_approvals {
+            return Ok((
+                Some(format!(
+                    "{short} changes protected paths on {branch} ({}); it needs {} approval(s) from people who wrote none of it, and has {}. A person runs `sc approve {short}` with their approver key",
+                    protected.join(", "),
+                    gov.min_approvals,
+                    names.len()
+                )),
+                false,
+            ));
+        }
+        for p in protected {
+            if let Some((owners, line)) = gov.owners_of(p)
+                && !owners.iter().any(|o| names.contains(o.as_str()))
+            {
+                return Ok((
+                    Some(format!(
+                        "{p} needs approval from one of its owners ({}, line {line})",
+                        owners.join(", ")
+                    )),
+                    false,
+                ));
+            }
+        }
+        if let Some(f) = frozen {
+            if !valid.iter().any(|a| a.override_freeze) {
+                return Ok((
+                    Some(format!(
+                        "{branch} is frozen (line {}); an approver must approve with --override-freeze",
+                        f.line
+                    )),
+                    false,
+                ));
+            }
+            return Ok((None, true));
+        }
+        Ok((None, false))
+    }
+
+    fn approvals_path(&self, commit: &str) -> PathBuf {
+        self.dir.join("approvals").join(format!("{commit}.jsonl"))
+    }
+
+    /// Approvals recorded for a commit (signatures not yet checked).
+    pub fn approvals(&self, commit: &str) -> Result<Vec<Approval>> {
+        if !is_id(commit) {
+            return Err(RepoError::Usage("bad commit id".into()));
+        }
+        let p = self.approvals_path(commit);
+        if !p.exists() {
+            return Ok(vec![]);
+        }
+        let raw = read_capped(&p, MAX_META)?;
+        Ok(String::from_utf8_lossy(&raw)
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect())
+    }
+
+    /// Records a person's signed approval of one commit. Agents never
+    /// approve: approvals need a person's approver key.
+    #[allow(clippy::too_many_arguments)]
+    pub fn approve(
+        &self,
+        rev: &str,
+        into: &str,
+        seed: &crypto::Key,
+        name: &str,
+        override_freeze: bool,
+        note: &str,
+        by: &By,
+    ) -> Result<Approval> {
+        if by.agent.is_some() {
+            return Err(RepoError::Governance(
+                "agents never approve; an approval is a person's decision, signed with their own key".into(),
+            ));
+        }
+        if !gov::check_person_name(name) {
+            return Err(RepoError::Usage(format!("bad approver name {name:?}")));
+        }
+        check_branch_name(into)?;
+        let commit = self.resolve(rev)?;
+        let c = self.read_commit(&commit)?;
+        if c.by.person.as_deref() == Some(name) {
+            return Err(RepoError::Governance(format!(
+                "{name} made this commit; someone else must approve it"
+            )));
+        }
+        let a = Approval::sign(
+            seed,
+            &self.id,
+            &commit,
+            into,
+            name,
+            now(),
+            override_freeze,
+            note,
+        )
+        .map_err(RepoError::Usage)?;
+        let _lock = self.lock()?;
+        let p = self.approvals_path(&commit);
+        fs::create_dir_all(p.parent().expect("has parent"))?;
+        let mut line = serde_json::to_vec(&a).map_err(|e| RepoError::Corrupt(e.to_string()))?;
+        line.push(b'\n');
+        let mut f = OpenOptions::new().create(true).append(true).open(&p)?;
+        f.write_all(&line)?;
+        f.sync_all()?;
+        self.journal(&JournalEntry {
+            time: a.time,
+            branch: String::new(),
+            old: None,
+            new: Some(commit),
+            action: if override_freeze {
+                "approve+freeze-override".into()
+            } else {
+                "approve".into()
+            },
+            by: By {
+                person: Some(name.to_string()),
+                agent: None,
+                model: None,
+            },
+            prev: String::new(),
+        })?;
+        Ok(a)
+    }
+
+    /// Change-management evidence for a branch: every change that landed
+    /// (first-parent history), who made it, which protected paths it
+    /// touched, the approvals and whether they hold, plus the audit chain,
+    /// storage health and leak scan. For SOC 2 CC8.1 / ISO 27001 8.32 style
+    /// reviews; see docs/governance.md.
+    pub fn evidence(&self, branch: &str, since: u64, v: Option<&Vault>) -> Result<Evidence> {
+        let head = self.branches()?.get(branch).cloned();
+        let mut commits = Vec::new();
+        let mut cur = head.clone();
+        while let Some(id) = cur {
+            let c = self.read_commit(&id)?;
+            if c.time < since {
+                break;
+            }
+            let p1 = c.parents.first().cloned();
+            let mut item = EvidenceCommit {
+                id: id.clone(),
+                time: c.time,
+                by: c.by.clone(),
+                message: c.message.clone(),
+                kind: match c.parents.len() {
+                    0 => "initial",
+                    1 => "commit",
+                    _ => "merge",
+                },
+                protected_changes: vec![],
+                approvals: vec![],
+                ok: true,
+                problem: None,
+            };
+            if let Some(p1) = &p1 {
+                let gov = self.governance_at(Some(p1), v)?;
+                if gov.is_protected_branch(branch) {
+                    let changed: Vec<Change> = self
+                        .diff(Some(p1), &id, v)?
+                        .into_iter()
+                        .filter(|ch| gov.protection(&ch.path).is_some())
+                        .collect();
+                    let protected: Vec<String> = changed.iter().map(|ch| ch.path.clone()).collect();
+                    let day = (c.time / 86_400) as i64;
+                    match c.parents.get(1) {
+                        Some(theirs) => {
+                            for a in self.approvals(theirs)? {
+                                let check = a.verify(&gov, &self.id, theirs, branch);
+                                item.approvals.push(ApprovalCheck {
+                                    name: a.name.clone(),
+                                    valid: check.is_ok(),
+                                    reason: check.err(),
+                                    override_freeze: a.override_freeze,
+                                });
+                            }
+                            let range = self.range(p1, theirs)?;
+                            if let (Some(p), _) = self
+                                .approval_problem(&gov, branch, &range, theirs, &protected, day)?
+                            {
+                                item.ok = false;
+                                item.problem = Some(p);
+                            }
+                        }
+                        None => {
+                            if !protected.is_empty() {
+                                item.ok = false;
+                                item.problem = Some(
+                                    "changed protected paths directly, without an approved merge"
+                                        .into(),
+                                );
+                            } else if let Some(f) = gov.frozen(branch, day) {
+                                item.ok = false;
+                                item.problem =
+                                    Some(format!("committed during a freeze (line {})", f.line));
+                            }
+                        }
+                    }
+                    // Evidence may go to outside auditors: private names stay hidden.
+                    item.protected_changes = changed
+                        .iter()
+                        .map(|ch| match ch.class {
+                            Class::Public => ch.path.clone(),
+                            _ => "(private file)".to_string(),
+                        })
+                        .collect();
+                }
+            }
+            commits.push(item);
+            cur = p1;
+        }
+        let gov = self.governance_at(head.as_deref(), v)?;
+        let summary = EvidenceSummary {
+            changes: commits.len(),
+            by_agents: commits.iter().filter(|c| c.by.agent.is_some()).count(),
+            by_people_only: commits.iter().filter(|c| c.by.agent.is_none()).count(),
+            protected_changes: commits
+                .iter()
+                .filter(|c| !c.protected_changes.is_empty())
+                .count(),
+            violations: commits.iter().filter(|c| !c.ok).count(),
+        };
+        let audit = self.audit()?;
+        let fsck = self.fsck()?;
+        let leaks = self.leaks()?.len();
+        Ok(Evidence {
+            ok: summary.violations == 0 && audit.ok && fsck.is_empty() && leaks == 0,
+            generated: now(),
+            repository: self.id.clone(),
+            branch: branch.to_string(),
+            head,
+            protected: gov.is_protected_branch(branch),
+            governance_hash: gov.hash.clone(),
+            approvers: gov.approver_names(),
+            summary,
+            audit,
+            storage_problems: fsck,
+            leaked_secrets: leaks,
+            commits,
+        })
+    }
+}
+
+/// Result of [`Repo::audit`].
+#[derive(Debug, Clone, Serialize)]
+pub struct Audit {
+    /// Chain intact.
+    pub ok: bool,
+    /// Entries read.
+    pub entries: usize,
+    /// Hash of the last entry: write it down (or into a ticket) and a later
+    /// audit can show nothing before it changed.
+    pub tip: String,
+    /// What is wrong.
+    pub problems: Vec<String>,
+}
+
+/// One approval as checked for evidence.
+#[derive(Debug, Clone, Serialize)]
+pub struct ApprovalCheck {
+    /// Approver.
+    pub name: String,
+    /// Signature valid against the governance of the time.
+    pub valid: bool,
+    /// Why not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Let the change through a freeze.
+    pub override_freeze: bool,
+}
+
+/// One landed change, as checked for evidence.
+#[derive(Debug, Clone, Serialize)]
+pub struct EvidenceCommit {
+    /// Commit id.
+    pub id: String,
+    /// Time.
+    pub time: u64,
+    /// Who.
+    pub by: By,
+    /// Message.
+    pub message: String,
+    /// initial, commit or merge.
+    pub kind: &'static str,
+    /// Protected paths it changed.
+    pub protected_changes: Vec<String>,
+    /// Approvals found for it.
+    pub approvals: Vec<ApprovalCheck>,
+    /// Followed the rules.
+    pub ok: bool,
+    /// Which rule it broke.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+/// Totals for [`Evidence`].
+#[derive(Debug, Clone, Serialize)]
+pub struct EvidenceSummary {
+    /// Changes that landed.
+    pub changes: usize,
+    /// Made by an agent.
+    pub by_agents: usize,
+    /// Made by people with no agent.
+    pub by_people_only: usize,
+    /// Touched protected paths.
+    pub protected_changes: usize,
+    /// Broke a rule.
+    pub violations: usize,
+}
+
+/// Change-management evidence for one branch.
+#[derive(Debug, Clone, Serialize)]
+pub struct Evidence {
+    /// No violations, audit chain intact, storage healthy, no leaks.
+    pub ok: bool,
+    /// When generated.
+    pub generated: u64,
+    /// Repository id.
+    pub repository: String,
+    /// Branch.
+    pub branch: String,
+    /// Its commit.
+    pub head: Option<String>,
+    /// Whether it is protected now.
+    pub protected: bool,
+    /// BLAKE3 of the governance file in force at the head.
+    pub governance_hash: String,
+    /// Approvers listed now.
+    pub approvers: Vec<String>,
+    /// Totals.
+    pub summary: EvidenceSummary,
+    /// Journal chain check.
+    pub audit: Audit,
+    /// `sc fsck` problems.
+    pub storage_problems: Vec<String>,
+    /// Public files in history with secrets.
+    pub leaked_secrets: usize,
+    /// Every landed change, newest first.
+    pub commits: Vec<EvidenceCommit>,
+}
+
+/// A secret found in a public file somewhere in history.
+#[derive(Debug, Clone, Serialize)]
+pub struct Leak {
+    /// First commit (newest first walk) found holding it.
+    pub commit: String,
+    /// Path.
+    pub path: String,
+    /// What was found (never the value).
+    pub findings: Vec<crate::scan::Finding>,
+}
+
+/// Lower-cased paths of a snapshot; an error if two paths collide.
+fn case_folded(s: &Snapshot) -> Result<HashSet<String>> {
+    let mut seen = HashSet::new();
+    for p in s.keys() {
+        if !seen.insert(p.to_lowercase()) {
+            return Err(RepoError::Corrupt(format!(
+                "two paths differ only in case ({p:?}); they would be one file on Windows and macOS"
+            )));
+        }
+    }
+    Ok(seen)
+}
+
+/// Differences from `a` to `b`.
+pub fn diff_snapshots(a: &Snapshot, b: &Snapshot) -> Vec<Change> {
+    let mut out = Vec::new();
+    for (p, eb) in b {
+        match a.get(p) {
+            None => out.push(Change {
+                path: p.clone(),
+                change: "added",
+                class: eb.class,
+            }),
+            Some(ea) if ea == eb => {}
+            Some(ea) if ea.class != eb.class => out.push(Change {
+                path: p.clone(),
+                change: "reclassified",
+                class: eb.class,
+            }),
+            Some(_) => out.push(Change {
+                path: p.clone(),
+                change: "modified",
+                class: eb.class,
+            }),
+        }
+    }
+    for (p, ea) in a {
+        if !b.contains_key(p) {
+            out.push(Change {
+                path: p.clone(),
+                change: "deleted",
+                class: ea.class,
+            });
+        }
+    }
+    out.sort_by(|x, y| x.path.cmp(&y.path));
+    out
+}

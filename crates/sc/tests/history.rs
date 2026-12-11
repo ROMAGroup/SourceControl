@@ -1,0 +1,698 @@
+//! History and governance: functional tests plus attacks (`t4x_...` names
+//! match threat ids in docs/security/threat-model.md).
+
+use sc::crypto::Key;
+use sc::gov;
+use sc::repo::{By, CommitOpts, Repo, RepoError};
+use sc::vault::Vault;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+struct Env {
+    _d: tempfile::TempDir,
+    root: PathBuf,
+    vault: Vault,
+    repo: Repo,
+}
+
+fn env(policy: &str) -> Env {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("w");
+    fs::create_dir_all(&root).unwrap();
+    let vault = Vault::init(&d.path().join("v"), &Key::generate().unwrap()).unwrap();
+    let repo = Repo::init(&root).unwrap();
+    fs::write(root.join(".sc-visibility"), policy).unwrap();
+    Env {
+        _d: d,
+        root,
+        vault,
+        repo,
+    }
+}
+
+fn put(e: &Env, p: &str, s: &str) {
+    let f = e.root.join(p);
+    fs::create_dir_all(f.parent().unwrap()).unwrap();
+    fs::write(f, s).unwrap();
+}
+
+fn person(n: &str) -> By {
+    By {
+        person: Some(n.into()),
+        agent: None,
+        model: None,
+    }
+}
+
+fn agent(a: &str, p: &str) -> By {
+    By {
+        person: Some(p.into()),
+        agent: Some(a.into()),
+        model: Some("m".into()),
+    }
+}
+
+fn commit(e: &Env, msg: &str, by: By) -> Result<String, RepoError> {
+    e.repo
+        .commit(
+            &CommitOpts {
+                message: msg.into(),
+                by,
+                ..Default::default()
+            },
+            Some(&e.vault),
+        )
+        .map(|r| r.id)
+}
+
+fn all_files(p: &Path) -> Vec<PathBuf> {
+    let mut out = vec![];
+    for e in fs::read_dir(p).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_dir() {
+            out.extend(all_files(&p));
+        } else {
+            out.push(p);
+        }
+    }
+    out
+}
+
+#[test]
+fn commit_branch_merge_and_history_round_trip() {
+    let e = env("public **\nprivate design/**\n");
+    put(&e, "src/a.rs", "1\n2\n3\n4\n5\n");
+    put(&e, "design/plot.md", "plan\n");
+    let c1 = commit(&e, "first", person("p")).unwrap();
+    e.repo
+        .switch("feat", Some(&e.vault), true, &person("p"))
+        .unwrap();
+    put(&e, "src/a.rs", "1\n2\n3\n4\nFIVE\n");
+    put(&e, "design/plot.md", "plan v2\n");
+    commit(&e, "feat", agent("claude", "p")).unwrap();
+    e.repo
+        .switch("main", Some(&e.vault), false, &person("p"))
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(e.root.join("design/plot.md")).unwrap(),
+        "plan\n"
+    );
+    put(&e, "src/a.rs", "ONE\n2\n3\n4\n5\n");
+    commit(&e, "main edit", person("p")).unwrap();
+    let m = e.repo.merge("feat", &person("p"), Some(&e.vault)).unwrap();
+    assert_eq!(m.outcome, "merged");
+    assert_eq!(
+        fs::read_to_string(e.root.join("src/a.rs")).unwrap(),
+        "ONE\n2\n3\n4\nFIVE\n"
+    );
+    assert_eq!(
+        fs::read_to_string(e.root.join("design/plot.md")).unwrap(),
+        "plan v2\n"
+    );
+    let log = e.repo.log(&e.repo.head().unwrap().unwrap(), 100).unwrap();
+    assert_eq!(log.len(), 4);
+    assert_eq!(log.last().unwrap().0, c1);
+    assert!(e.repo.status().unwrap().is_empty());
+    assert!(e.repo.fsck().unwrap().is_empty());
+}
+
+#[test]
+fn conflicting_edits_wait_for_a_person_and_abort_restores() {
+    let e = env("public **\n");
+    put(&e, "a.txt", "x\n");
+    commit(&e, "1", person("p")).unwrap();
+    e.repo.switch("b", None, true, &person("p")).unwrap();
+    put(&e, "a.txt", "theirs\n");
+    put(&e, "new.txt", "from b\n");
+    commit(&e, "b", person("p")).unwrap();
+    e.repo.switch("main", None, false, &person("p")).unwrap();
+    put(&e, "a.txt", "ours\n");
+    commit(&e, "main", person("p")).unwrap();
+    let m = e.repo.merge("b", &person("p"), None).unwrap();
+    assert_eq!(m.outcome, "conflicts");
+    assert!(
+        fs::read_to_string(e.root.join("a.txt"))
+            .unwrap()
+            .contains("<<<<<<< ours")
+    );
+    e.repo.merge_abort(None).unwrap();
+    assert_eq!(fs::read_to_string(e.root.join("a.txt")).unwrap(), "ours\n");
+    assert!(!e.root.join("new.txt").exists());
+    assert!(e.repo.status().unwrap().is_empty());
+}
+
+#[test]
+fn undo_moves_the_branch_back_and_again_redoes_without_touching_files() {
+    let e = env("public **\n");
+    put(&e, "a", "1");
+    let c1 = commit(&e, "1", person("p")).unwrap();
+    put(&e, "a", "2");
+    let c2 = commit(&e, "2", person("p")).unwrap();
+    e.repo.undo(&person("p"), None).unwrap();
+    assert_eq!(e.repo.head().unwrap().unwrap(), c1);
+    assert_eq!(fs::read_to_string(e.root.join("a")).unwrap(), "2");
+    e.repo.undo(&person("p"), None).unwrap();
+    assert_eq!(e.repo.head().unwrap().unwrap(), c2);
+    assert!(e.repo.audit().unwrap().ok);
+}
+
+/// T40: a crash mid-commit (objects written, branch not moved, temp files
+/// left behind) leaves the old history readable and healthy.
+#[test]
+fn t40_crash_mid_commit_keeps_history_readable() {
+    let e = env("public **\n");
+    put(&e, "a", "1");
+    let c1 = commit(&e, "1", person("p")).unwrap();
+    // Simulate the crash: new objects exist (a later commit was being
+    // written), a half-written temp file sits next to them, refs unchanged.
+    let shard = e.root.join(".sc/objects/00");
+    fs::create_dir_all(&shard).unwrap();
+    fs::write(shard.join(".tmp-deadbeef"), b"half").unwrap();
+    let refs_before = fs::read(e.root.join(".sc/refs.json")).unwrap();
+    put(&e, "a", "2");
+    // A commit that fails after writing objects: a public secret is checked
+    // before objects, so use the vault-less private path instead.
+    put(&e, "private.bin", "p");
+    fs::write(
+        e.root.join(".sc-visibility"),
+        "public **\nprivate private.bin\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        e.repo.commit(
+            &CommitOpts {
+                message: "x".into(),
+                by: person("p"),
+                ..Default::default()
+            },
+            None
+        ),
+        Err(RepoError::NeedVault(_))
+    ));
+    assert_eq!(fs::read(e.root.join(".sc/refs.json")).unwrap(), refs_before);
+    assert_eq!(e.repo.head().unwrap().unwrap(), c1);
+    assert!(e.repo.fsck().unwrap().is_empty(), "{:?}", e.repo.fsck());
+    // A torn journal line (crash while appending) is reported, and the
+    // next entry starts on its own line so the chain continues.
+    let j = e.root.join(".sc/journal.jsonl");
+    let mut raw = fs::read(&j).unwrap();
+    raw.extend_from_slice(b"{\"time\":1,\"bra");
+    fs::write(&j, raw).unwrap();
+    fs::write(e.root.join(".sc-visibility"), "public **\n").unwrap();
+    commit(&e, "after crash", person("p")).unwrap();
+    let a = e.repo.audit().unwrap();
+    assert_eq!(a.entries, 2);
+    assert_eq!(a.problems.len(), 1, "{:?}", a.problems);
+    assert!(a.problems[0].contains("not a journal entry"));
+}
+
+/// T41: a damaged or swapped object is an error, never wrong data.
+#[test]
+fn t41_corrupt_objects_are_detected() {
+    let e = env("public **\n");
+    put(&e, "a", "hello");
+    commit(&e, "1", person("p")).unwrap();
+    let objs = all_files(&e.root.join(".sc/objects"));
+    for o in &objs {
+        let orig = fs::read(o).unwrap();
+        let mut bad = orig.clone();
+        let n = bad.len() - 1;
+        bad[n] ^= 1;
+        fs::write(o, &bad).unwrap();
+        assert!(
+            !e.repo.fsck().unwrap().is_empty(),
+            "{} damage missed",
+            o.display()
+        );
+        fs::write(o, &orig).unwrap();
+    }
+    // Swap two objects: ids no longer match contents.
+    let (a, b) = (fs::read(&objs[0]).unwrap(), fs::read(&objs[1]).unwrap());
+    fs::write(&objs[0], &b).unwrap();
+    fs::write(&objs[1], &a).unwrap();
+    assert!(e.repo.fsck().unwrap().len() >= 2);
+    // Whichever two were swapped, reading them back fails: every object
+    // (commit, tree, blobs) is reached by one of these reads.
+    let head = e.repo.head().unwrap().unwrap();
+    let reads = [
+        e.repo.log(&head, 10).is_err(),
+        e.repo.status().is_err(),
+        e.repo.read_file(&head, "a", None).is_err(),
+        e.repo.read_file(&head, ".sc-visibility", None).is_err(),
+    ];
+    assert!(reads.iter().filter(|x| **x).count() >= 1, "{reads:?}");
+}
+
+/// T42: a tree written by a hostile client names paths outside the working
+/// tree (`..`, absolute, `.sc`); switching to it refuses and writes nothing.
+#[test]
+fn t42_hostile_tree_paths_cannot_escape() {
+    for bad in [
+        "../escape",
+        "/abs",
+        ".sc/refs.json",
+        "a/../../x",
+        "C:/x",
+        "a\\..\\x",
+        ".git/hooks/pre-commit",
+        "sub/.GIT/config",
+        ".sc./refs.json",
+        ".SC /x",
+        "CON",
+        "dir/nul.txt",
+        "com1.rs",
+        "x/trail.",
+    ] {
+        let e = env("public **\n");
+        put(&e, "a", "1");
+        commit(&e, "1", person("p")).unwrap();
+        // Forge a tree and commit by hand, as another client could.
+        let tree = serde_json::json!({ "files": { bad: sc::repo::blob_id(b"pwn") } }).to_string();
+        let tid = write_obj(&e.root, "tree", tree.as_bytes());
+        write_obj(&e.root, "blob", b"pwn");
+        let c = serde_json::json!({ "format": 1, "parents": [], "tree": tid, "message": "evil", "by": {}, "time": 1 }).to_string();
+        let cid = write_obj(&e.root, "commit", c.as_bytes());
+        let mut refs: serde_json::Value =
+            serde_json::from_slice(&fs::read(e.root.join(".sc/refs.json")).unwrap()).unwrap();
+        refs["branches"]["evil"] = cid.into();
+        fs::write(e.root.join(".sc/refs.json"), refs.to_string()).unwrap();
+        let r = e.repo.switch("evil", None, false, &person("p"));
+        assert!(matches!(r, Err(RepoError::Corrupt(_))), "{bad}: {r:?}");
+        assert!(!e.root.parent().unwrap().join("escape").exists());
+        let refs: serde_json::Value =
+            serde_json::from_slice(&fs::read(e.root.join(".sc/refs.json")).unwrap()).unwrap();
+        assert_eq!(refs["head"], "main", "{bad}");
+    }
+}
+
+fn write_obj(root: &Path, kind: &str, data: &[u8]) -> String {
+    let mut full = format!("sc-{kind}\n").into_bytes();
+    full.extend_from_slice(data);
+    let id = sc::crypto::hex(blake3::hash(&full).as_bytes());
+    let p = root.join(".sc/objects").join(&id[..2]);
+    fs::create_dir_all(&p).unwrap();
+    fs::write(p.join(&id[2..]), full).unwrap();
+    id
+}
+
+/// T43: private files' contents and names never reach public objects or
+/// the journal; never files are not stored at all.
+#[test]
+fn t43_private_contents_and_names_stay_out_of_public_storage() {
+    let e = env("public **\nprivate design/**\n");
+    put(
+        &e,
+        "design/boss-secret-plan.md",
+        "the dragon is the king's brother",
+    );
+    put(&e, ".env", "TOKEN=zzz-never-stored");
+    put(&e, "src/a.rs", "fn main() {}");
+    commit(&e, "1", person("p")).unwrap();
+    for f in all_files(&e.root.join(".sc")) {
+        if f.components().any(|c| c.as_os_str() == "local") {
+            continue; // client-only by design (never synced)
+        }
+        let raw = fs::read(&f).unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        for needle in ["dragon", "boss-secret-plan", "zzz-never-stored", ".env"] {
+            assert!(!text.contains(needle), "{needle} found in {}", f.display());
+        }
+    }
+}
+
+/// T44: a public file with a secret cannot be committed.
+#[test]
+fn t44_secret_in_public_file_is_refused() {
+    let e = env("public **\n");
+    put(
+        &e,
+        "config.py",
+        &format!(
+            "TOKEN = \"{}\"\n",
+            ["ghp_", "aB3dE5fG7hJ9kL1mN3pQ5rS7tV9wX1yZ3bC5"].concat()
+        ),
+    );
+    assert!(
+        matches!(commit(&e, "x", person("p")), Err(RepoError::Blocked(f)) if f == ["config.py"])
+    );
+    assert!(e.repo.head().unwrap().is_none());
+}
+
+/// T24 / T45: a change to .sc-visibility that makes files public is
+/// refused unless a person confirms; the commit records what was exposed.
+#[test]
+fn t45_policy_change_exposing_files_needs_confirmation() {
+    let e = env("public **\nprivate design/**\n");
+    put(&e, "design/a.md", "x");
+    put(&e, "src/a.rs", "x");
+    commit(&e, "1", person("p")).unwrap();
+    fs::write(e.root.join(".sc-visibility"), "public **\n").unwrap();
+    assert!(
+        matches!(commit(&e, "expose", agent("claude", "p")), Err(RepoError::Exposure(f)) if f == ["design/a.md"])
+    );
+    let r = e
+        .repo
+        .commit(
+            &CommitOpts {
+                message: "expose".into(),
+                by: person("p"),
+                allow_exposure: true,
+                ..Default::default()
+            },
+            Some(&e.vault),
+        )
+        .unwrap();
+    assert_eq!(r.exposed, ["design/a.md"]);
+    assert_eq!(e.repo.read_commit(&r.id).unwrap().exposed, ["design/a.md"]);
+}
+
+// ---- governance ----
+
+struct Gov {
+    e: Env,
+    alice: Key,
+    bob: Key,
+}
+
+fn governed(extra: &str) -> Gov {
+    let e = env("public **\n");
+    let alice = Key::generate().unwrap();
+    let bob = Key::generate().unwrap();
+    put(
+        &e,
+        ".sc-governance",
+        &format!(
+            "branch main\nowner net/** bob\nprotect build/\nagent-deny * .github/**\napprover alice {}\napprover bob {}\n{extra}",
+            gov::public_key_hex(&alice).unwrap(),
+            gov::public_key_hex(&bob).unwrap()
+        ),
+    );
+    put(&e, "net/a.rs", "a\n");
+    put(&e, "src/s.rs", "s\n");
+    commit(&e, "init", person("alice")).unwrap();
+    Gov { e, alice, bob }
+}
+
+fn feature(g: &Gov, path: &str, by: By) -> String {
+    g.e.repo.switch("feat", None, true, &person("x")).unwrap();
+    put(&g.e, path, "changed\n");
+    let id = commit(&g.e, "change", by).unwrap();
+    g.e.repo.switch("main", None, false, &person("x")).unwrap();
+    id
+}
+
+#[test]
+fn routine_changes_land_without_a_person() {
+    let g = governed("");
+    put(&g.e, "src/s.rs", "routine\n");
+    commit(&g.e, "routine", agent("claude", "p")).unwrap();
+    let f = feature(&g, "src/t.rs", agent("claude", "p"));
+    assert_eq!(
+        g.e.repo
+            .merge("feat", &agent("claude", "p"), None)
+            .unwrap()
+            .outcome,
+        "merged"
+    );
+    let ev = g.e.repo.evidence("main", 0, None).unwrap();
+    assert!(ev.ok && ev.summary.violations == 0, "{ev:?}");
+    let _ = f;
+}
+
+/// T46: protected paths need a person; agents never approve; authors do
+/// not count; the right owner must approve.
+#[test]
+fn t46_protected_change_needs_an_owner_who_did_not_write_it() {
+    let g = governed("");
+    put(&g.e, "net/a.rs", "direct\n");
+    assert!(matches!(
+        commit(&g.e, "direct", person("bob")),
+        Err(RepoError::Governance(_))
+    ));
+    put(&g.e, "net/a.rs", "a\n");
+    let tip = feature(&g, "net/a.rs", agent("claude", "bob"));
+    assert!(matches!(
+        g.e.repo.merge("feat", &person("x"), None),
+        Err(RepoError::Governance(_))
+    ));
+    // An agent cannot approve, even holding a key.
+    assert!(
+        g.e.repo
+            .approve(
+                &tip,
+                "main",
+                &g.bob,
+                "bob",
+                false,
+                "",
+                &agent("claude", "bob")
+            )
+            .is_err()
+    );
+    // Alice is an approver but not an owner of net/.
+    g.e.repo
+        .approve(&tip, "main", &g.alice, "alice", false, "", &person("alice"))
+        .unwrap();
+    let err =
+        g.e.repo
+            .merge("feat", &person("x"), None)
+            .unwrap_err()
+            .to_string();
+    assert!(err.contains("owners"), "{err}");
+    // Bob owns net/ but the commit is on his behalf: an author's approval does not count.
+    g.e.repo
+        .approve(
+            &tip,
+            "main",
+            &g.bob,
+            "bob",
+            false,
+            "",
+            &person("bob-reviewer"),
+        )
+        .ok();
+    assert!(g.e.repo.merge("feat", &person("x"), None).is_err());
+}
+
+#[test]
+fn owner_approval_lets_a_protected_change_land_and_evidence_shows_it() {
+    let g = governed("");
+    let tip = feature(&g, "net/a.rs", agent("claude", "carol"));
+    g.e.repo
+        .approve(
+            &tip,
+            "main",
+            &g.bob,
+            "bob",
+            false,
+            "read it",
+            &person("bob"),
+        )
+        .unwrap();
+    assert_eq!(
+        g.e.repo
+            .merge("feat", &person("carol"), None)
+            .unwrap()
+            .outcome,
+        "merged"
+    );
+    let ev = g.e.repo.evidence("main", 0, None).unwrap();
+    assert!(ev.ok, "{ev:?}");
+    let m = &ev.commits[0];
+    assert_eq!(
+        (m.kind, m.protected_changes.as_slice()),
+        ("merge", ["net/a.rs".to_string()].as_slice())
+    );
+    assert!(m.approvals.iter().any(|a| a.name == "bob" && a.valid));
+}
+
+/// T47: an edited or forged approval does not count.
+#[test]
+fn t47_forged_or_edited_approvals_do_not_count() {
+    let g = governed("");
+    let tip = feature(&g, "net/a.rs", agent("claude", "carol"));
+    let mallory = Key::generate().unwrap();
+    g.e.repo
+        .approve(&tip, "main", &mallory, "bob", false, "", &person("mallory"))
+        .unwrap();
+    assert!(g.e.repo.merge("feat", &person("x"), None).is_err());
+    // Edit a real approval for another commit to name this one.
+    let other = g.e.repo.resolve("main").unwrap();
+    let a =
+        g.e.repo
+            .approve(&other, "main", &g.bob, "bob", false, "", &person("bob"))
+            .unwrap();
+    let mut forged = a.clone();
+    forged.commit = tip.clone();
+    let p = g.e.root.join(".sc/approvals").join(format!("{tip}.jsonl"));
+    let mut raw = fs::read(&p).unwrap();
+    raw.extend_from_slice(format!("{}\n", serde_json::to_string(&forged).unwrap()).as_bytes());
+    fs::write(&p, raw).unwrap();
+    assert!(g.e.repo.merge("feat", &person("x"), None).is_err());
+}
+
+/// T48: an approval is for one exact commit; a later commit needs a new one.
+#[test]
+fn t48_new_commit_after_approval_needs_a_new_approval() {
+    let g = governed("");
+    let tip = feature(&g, "net/a.rs", agent("claude", "carol"));
+    g.e.repo
+        .approve(&tip, "main", &g.bob, "bob", false, "", &person("bob"))
+        .unwrap();
+    g.e.repo.switch("feat", None, false, &person("x")).unwrap();
+    put(&g.e, "net/a.rs", "sneaky extra\n");
+    commit(&g.e, "after approval", agent("claude", "carol")).unwrap();
+    g.e.repo.switch("main", None, false, &person("x")).unwrap();
+    assert!(g.e.repo.merge("feat", &person("x"), None).is_err());
+}
+
+/// T49: a branch that weakens .sc-governance cannot use its own weaker
+/// rules: the protected branch's rules decide, and the governance file is
+/// itself protected.
+#[test]
+fn t49_a_branch_cannot_approve_its_own_rules() {
+    let g = governed("");
+    g.e.repo.switch("feat", None, true, &person("x")).unwrap();
+    let gtext = fs::read_to_string(g.e.root.join(".sc-governance")).unwrap();
+    put(
+        &g.e,
+        ".sc-governance",
+        &gtext
+            .replace("branch main\n", "")
+            .replace("owner net/** bob\n", ""),
+    );
+    put(&g.e, "net/a.rs", "pwn\n");
+    commit(&g.e, "weaken", agent("claude", "carol")).unwrap();
+    g.e.repo.switch("main", None, false, &person("x")).unwrap();
+    let err =
+        g.e.repo
+            .merge("feat", &person("x"), None)
+            .unwrap_err()
+            .to_string();
+    assert!(
+        err.contains(".sc-governance") || err.contains("net/a.rs"),
+        "{err}"
+    );
+}
+
+/// T50: editing, removing or reordering journal lines breaks the chain.
+#[test]
+fn t50_journal_tampering_is_detected() {
+    let g = governed("");
+    put(&g.e, "src/s.rs", "2\n");
+    commit(&g.e, "2", person("alice")).unwrap();
+    put(&g.e, "src/s.rs", "3\n");
+    commit(&g.e, "3", person("alice")).unwrap();
+    let j = g.e.root.join(".sc/journal.jsonl");
+    let orig = fs::read_to_string(&j).unwrap();
+    assert!(g.e.repo.audit().unwrap().ok);
+    let lines: Vec<&str> = orig.lines().collect();
+    let edited = orig.replacen("alice", "mallory", 1);
+    let removed = format!("{}\n{}\n", lines[0], lines[2]);
+    let reordered = format!("{}\n{}\n{}\n", lines[1], lines[0], lines[2]);
+    for t in [edited, removed, reordered] {
+        fs::write(&j, t).unwrap();
+        assert!(!g.e.repo.audit().unwrap().ok);
+    }
+}
+
+/// T51: an agent-deny rule cannot be dodged by committing on a branch whose
+/// governance drops the rule: the merge re-checks every commit.
+#[test]
+fn t51_agent_deny_is_rechecked_at_merge() {
+    let g = governed("");
+    g.e.repo.switch("feat", None, true, &person("x")).unwrap();
+    put(&g.e, ".github/ci.yml", "x");
+    assert!(matches!(
+        commit(&g.e, "ci", agent("claude", "p")),
+        Err(RepoError::Governance(_))
+    ));
+    let gtext = fs::read_to_string(g.e.root.join(".sc-governance")).unwrap();
+    fs::remove_file(g.e.root.join(".github/ci.yml")).unwrap();
+    put(
+        &g.e,
+        ".sc-governance",
+        &gtext.replace("agent-deny * .github/**\n", ""),
+    );
+    commit(&g.e, "drop rule", person("p")).unwrap();
+    put(&g.e, ".github/ci.yml", "x");
+    commit(&g.e, "ci", agent("claude", "p")).unwrap();
+    g.e.repo.switch("main", None, false, &person("x")).unwrap();
+    g.e.repo
+        .approve("feat", "main", &g.bob, "bob", false, "", &person("bob"))
+        .unwrap();
+    let err =
+        g.e.repo
+            .merge("feat", &person("x"), None)
+            .unwrap_err()
+            .to_string();
+    assert!(err.contains("reserve for people"), "{err}");
+}
+
+/// T52: protected history only moves forward; a legal hold stops undo anywhere.
+#[test]
+fn t52_protected_history_and_holds_cannot_be_rewound() {
+    let g = governed("");
+    put(&g.e, "src/s.rs", "2\n");
+    commit(&g.e, "2", person("alice")).unwrap();
+    assert!(matches!(
+        g.e.repo.undo(&person("alice"), None),
+        Err(RepoError::Governance(_))
+    ));
+    let h = governed("hold\n");
+    h.e.repo.switch("dev", None, true, &person("x")).unwrap();
+    put(&h.e, "src/s.rs", "2\n");
+    commit(&h.e, "2", person("alice")).unwrap();
+    assert!(matches!(
+        h.e.repo.undo(&person("alice"), None),
+        Err(RepoError::Governance(_))
+    ));
+}
+
+/// T53: a freeze stops changes to its branch; an approver's override lets one through.
+#[test]
+fn t53_freeze_windows_hold_until_overridden() {
+    let g = governed("freeze main 2000-01-01 2999-12-31\n");
+    put(&g.e, "src/s.rs", "2\n");
+    assert!(matches!(
+        commit(&g.e, "2", person("alice")),
+        Err(RepoError::Governance(_))
+    ));
+    put(&g.e, "src/s.rs", "s\n");
+    let tip = feature(&g, "src/t.rs", agent("claude", "carol"));
+    assert!(g.e.repo.merge("feat", &person("x"), None).is_err());
+    g.e.repo
+        .approve(&tip, "main", &g.alice, "alice", false, "", &person("alice"))
+        .unwrap();
+    assert!(g.e.repo.merge("feat", &person("x"), None).is_err());
+    g.e.repo
+        .approve(
+            &tip,
+            "main",
+            &g.alice,
+            "alice",
+            true,
+            "hotfix",
+            &person("alice"),
+        )
+        .unwrap();
+    assert_eq!(
+        g.e.repo.merge("feat", &person("x"), None).unwrap().outcome,
+        "merged"
+    );
+}
+
+/// Evidence flags a protected change that landed without approval (for
+/// example by someone editing .sc directly to get around the local check).
+#[test]
+fn evidence_flags_changes_that_skipped_approval() {
+    let g = governed("");
+    let tip = feature(&g, "net/a.rs", agent("claude", "carol"));
+    // Bypass: move main straight to the feature commit by hand.
+    let p = g.e.root.join(".sc/refs.json");
+    let mut refs: serde_json::Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+    refs["branches"]["main"] = tip.into();
+    fs::write(&p, refs.to_string()).unwrap();
+    let ev = g.e.repo.evidence("main", 0, None).unwrap();
+    assert!(!ev.ok && ev.summary.violations == 1, "{ev:?}");
+}

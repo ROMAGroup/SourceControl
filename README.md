@@ -6,18 +6,58 @@ encrypted before they leave your machine, so the server only ever stores
 ciphertext. Keys and `.env` files are never stored at all.
 
 ## Status
-Early. The security foundation works and is tested; commit history, the
-server and the review flow are not built yet. See [BUILD.md](BUILD.md).
+Working offline version control with business controls; no server yet.
+- **History.** Commit, branch, switch, three-way merge, log, diff and undo.
+  Public and private files live in the same commit: private ones (names
+  included) go only to the encrypted vault.
+- **Agent-first.** Every commit records the person, agent and model
+  responsible, and every command has `--json` and exact exit codes.
+- **Safety nets.**
+  - A public file with a secret cannot be committed.
+  - A policy change that makes files public needs confirmation.
+  - `sc undo` reverses any branch move.
+  - `sc leaks` re-scans all of history with today's rules.
+  - `sc why` explains any file's visibility.
+  - `sc who` shows which agent changed a file.
+- **Business control.** Protected branches and paths, owners, approvals
+  signed by people (agents never approve), freeze windows, agent deny rules,
+  legal hold, a tamper-evident journal (`sc audit`) and auditor-ready
+  evidence (`sc evidence`). See [docs/governance.md](docs/governance.md).
+- **Works with Git today.** `sc hook install` makes every `git commit` run
+  `sc guard`, which blocks secrets and key files.
+
+Not built yet: the server, sync, and the rest of [BUILD.md](BUILD.md).
 
 ## Try it
 ```sh
-cargo run -p sc -- check .                       # what would this repo publish?
-cargo run -p sc -- check . --html report.html    # same, as a page
+cargo install --path crates/sc                   # puts `sc` on your PATH
+sc check .                                       # what would this repo publish?
+sc check . --html report.html                    # same, as a page
+
+# History (offline). Private files need the vault (below).
+sc init demo && cd demo
+printf 'public **\nprivate design/**\n' > .sc-visibility
+echo 'fn main() {}' > main.rs
+sc commit -m "first" --agent claude --model opus   # who did it is recorded
+sc switch -c feature && echo '// more' >> main.rs && sc commit -m "more"
+sc switch main && sc merge feature && sc log
+sc why design/plan.md                            # why is this private?
+sc undo                                          # changed your mind? (again to redo)
+
+# Governance: see docs/governance.md
+sc approver keygen ~/me.key --as me              # a person's approval key
+sc approve feature --as me --key ~/me.key
+sc audit && sc evidence --out evidence.json
+
+# Existing Git repositories
+sc hook install                                  # every git commit runs `sc guard`
+
+# The vault
 export SC_VAULT_DIR=/tmp/sc-vault SC_VAULT_KEY_FILE=/tmp/sc-vault.key
-cargo run -p sc -- key new "$SC_VAULT_KEY_FILE"
-cargo run -p sc -- vault init --recovery-out /tmp/sc-recovery.key
-echo "fake value" | cargo run -p sc -- vault put demo-token
-cargo run -p sc -- vault list
+sc key new "$SC_VAULT_KEY_FILE"
+sc vault init --recovery-out /tmp/sc-recovery.key
+echo "fake value" | sc vault put demo-token
+sc vault list
 ```
 
 ## Keys
@@ -29,6 +69,7 @@ leaked: `sc vault rotate`. Lose both and nobody can open the vault, by design.
 ## Docs
 - [AGENTS.md](AGENTS.md): build, test and repo rules
 - [docs/design.md](docs/design.md): how it works
+- [docs/governance.md](docs/governance.md): approvals, owners, freezes, audit and evidence
 - [docs/security/](docs/security/): threat model, crypto, what lives where
 - [docs/agents/workflow.md](docs/agents/workflow.md): research, test, audit and red-team workflow
 

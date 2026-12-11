@@ -76,7 +76,7 @@ fn rules() -> &'static [Rule] {
                 Some(1),
                 3.5,
             ),
-            r("sc-vault-key", Block, r"sc-(?:vault|recovery)-key-v1:[0-9a-fA-F]{64}", None, 0.0),
+            r("sc-vault-key", Block, r"sc-(?:vault|recovery|approver)-key-v1:[0-9a-fA-F]{64}", None, 0.0),
             r(
                 "aws-secret-key",
                 Block,
@@ -291,6 +291,12 @@ mod tests {
         assert_eq!(f[0].severity, Severity::Warn);
         assert!(kinds("bind 127.0.0.1 and 192.0.2.10").is_empty());
         assert!(kinds("version 1.2.300.4").is_empty());
+    }
+
+    #[test]
+    fn approver_keys_are_blocked() {
+        let k = format!("{}{}", "sc-approver-key-v1:", "ab".repeat(32));
+        assert_eq!(kinds(&k), ["sc-vault-key"]);
     }
 
     #[test]

@@ -260,6 +260,29 @@ fn check_name(name: &str) -> Result<(), VaultError> {
     Ok(())
 }
 
+/// Runs a file operation, retrying briefly on Windows when another handle is
+/// in the way. On Windows, replacing a file that another thread or process
+/// has open, or opening one that is being replaced, fails with "access
+/// denied" (os error 5) or a sharing violation (32) for a moment; on Unix
+/// both just work. Without the retry, parallel readers and writers of one
+/// vault fail at random on Windows (`rt_parallel_writers_*`).
+pub(crate) fn retry_io<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let mut attempt = 0u64;
+    loop {
+        match op() {
+            Err(e)
+                if cfg!(windows)
+                    && attempt < 200
+                    && matches!(e.raw_os_error(), Some(5 | 32 | 33)) =>
+            {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(attempt.min(10)));
+            }
+            r => return r,
+        }
+    }
+}
+
 /// Writes `data` to `path` so that a crash leaves either the old file or the
 /// new one, never a partial file.
 pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
@@ -271,7 +294,8 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
         let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         f.write_all(data)?;
         f.sync_all()?;
-        fs::rename(&tmp, path)?;
+        drop(f);
+        retry_io(|| fs::rename(&tmp, path))?;
         #[cfg(unix)]
         File::open(dir)?.sync_all()?;
         Ok(())
@@ -283,7 +307,7 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
 }
 
 fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>, VaultError> {
-    let f = File::open(path)?;
+    let f = retry_io(|| File::open(path))?;
     let mut buf = Vec::new();
     f.take(cap + 1).read_to_end(&mut buf)?;
     if buf.len() as u64 > cap {
@@ -728,17 +752,16 @@ impl Vault {
         match OpenOptions::new().write(true).create_new(true).open(&p) {
             Ok(_) => Ok(IndexLock(p)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(VaultError::Locked(p)),
+            // Windows: the last holder's lock file is still being deleted,
+            // so for this instant it is held.
+            Err(e) if cfg!(windows) && e.raw_os_error() == Some(5) => Err(VaultError::Locked(p)),
             Err(e) => Err(e.into()),
         }
     }
 
-    /// Stores everything `reader` yields under `name`, replacing any old entry.
-    /// Returns the index counter after the write.
-    pub fn put(&self, name: &str, mut reader: impl Read) -> Result<u64, VaultError> {
-        check_name(name)?;
-        // Checked again under the lock; this one avoids writing objects
-        // under a stale key.
-        self.ensure_current()?;
+    /// Writes an entry's chunks and manifest; returns the manifest id. The
+    /// entry is not visible until the index names it.
+    fn store(&self, mut reader: impl Read) -> Result<ObjectId, VaultError> {
         let mut chunks = Vec::new();
         let mut len = 0u64;
         let mut buf = vec![0u8; CHUNK_SIZE];
@@ -762,7 +785,17 @@ impl Vault {
         }
         let manifest = serde_json::to_vec(&Manifest { len, chunks })
             .map_err(|e| VaultError::Corrupt(e.to_string()))?;
-        let mid = self.put_object(&manifest)?;
+        self.put_object(&manifest)
+    }
+
+    /// Stores everything `reader` yields under `name`, replacing any old entry.
+    /// Returns the index counter after the write.
+    pub fn put(&self, name: &str, reader: impl Read) -> Result<u64, VaultError> {
+        check_name(name)?;
+        // Checked again under the lock; this one avoids writing objects
+        // under a stale key.
+        self.ensure_current()?;
+        let mid = self.store(reader)?;
         let _lock = self.lock()?;
         self.ensure_current()?;
         let mut index = self.read_index()?;
@@ -770,6 +803,33 @@ impl Vault {
         index.entries.insert(name.to_string(), crypto::hex(&mid));
         self.write_index(&index)?;
         Ok(index.counter)
+    }
+
+    /// Stores many entries with one index write: all of them appear
+    /// together, or (on any error) none do. Returns the index counter.
+    pub fn put_many(&self, items: &[(String, &[u8])]) -> Result<u64, VaultError> {
+        for (name, _) in items {
+            check_name(name)?;
+        }
+        self.ensure_current()?;
+        let mut ids = Vec::with_capacity(items.len());
+        for (name, data) in items {
+            ids.push((name.clone(), self.store(*data)?));
+        }
+        let _lock = self.lock()?;
+        self.ensure_current()?;
+        let mut index = self.read_index()?;
+        index.counter += 1;
+        for (name, mid) in ids {
+            index.entries.insert(name, crypto::hex(&mid));
+        }
+        self.write_index(&index)?;
+        Ok(index.counter)
+    }
+
+    /// Whether an entry with this name exists.
+    pub fn contains(&self, name: &str) -> Result<bool, VaultError> {
+        Ok(self.read_index()?.entries.contains_key(name))
     }
 
     fn manifest(&self, name: &str) -> Result<Manifest, VaultError> {

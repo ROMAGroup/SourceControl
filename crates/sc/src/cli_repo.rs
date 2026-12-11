@@ -1,0 +1,1059 @@
+//! `sc` history commands. Each prints text for people, or one JSON document
+//! with `--json`. Exit codes: 0 ok, 1 refused for a reason the caller can fix
+//! (secret, exposure, conflict, dirty tree, nothing to commit), 2 usage or setup.
+
+use clap::Subcommand;
+use sc::repo::{By, CommitOpts, Repo, RepoError};
+use sc::{config, merge, policy, vault};
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+/// Who is acting, from flags or `SC_PERSON`, `SC_AGENT`, `SC_MODEL`.
+#[derive(clap::Args, Clone, Default)]
+pub struct Who {
+    /// Person responsible (default: SC_PERSON, then the OS user name).
+    #[arg(long, global = true)]
+    person: Option<String>,
+    /// Agent making the change (default: SC_AGENT).
+    #[arg(long, global = true)]
+    agent: Option<String>,
+    /// The agent's model (default: SC_MODEL).
+    #[arg(long, global = true)]
+    model: Option<String>,
+}
+
+impl Who {
+    pub fn by(&self) -> By {
+        let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+        let clean = |s: String| -> String {
+            s.chars()
+                .filter(|c| !c.is_control() && !sc::text::is_format_char(*c))
+                .take(200)
+                .collect()
+        };
+        By {
+            person: self
+                .person
+                .clone()
+                .or_else(|| env("SC_PERSON"))
+                .or_else(|| env("USERNAME"))
+                .or_else(|| env("USER"))
+                .map(clean),
+            agent: self.agent.clone().or_else(|| env("SC_AGENT")).map(clean),
+            model: self.model.clone().or_else(|| env("SC_MODEL")).map(clean),
+        }
+    }
+}
+
+#[derive(Subcommand)]
+pub enum RepoCmd {
+    /// Create a repository here (a `.sc` directory) with an empty `main` branch.
+    Init {
+        #[arg(default_value = ".")]
+        root: PathBuf,
+    },
+    /// What changed since the last commit, by visibility class.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Record the working tree. Refuses public files with secrets, and policy
+    /// changes that make files public unless a person confirms.
+    Commit {
+        #[arg(short, long)]
+        message: String,
+        /// A person confirms this .sc-visibility change may make files public.
+        #[arg(long)]
+        allow_exposure: bool,
+        /// Leave private files out when no vault is configured.
+        #[arg(long)]
+        skip_private: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// History, newest first, with who did each change (agent, model, person).
+    Log {
+        /// Branch or commit to start from (default: current).
+        rev: Option<String>,
+        #[arg(short = 'n', long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// One commit: who, why, what changed.
+    Show {
+        #[arg(default_value = "HEAD")]
+        rev: String,
+        /// Include line diffs of text files.
+        #[arg(short, long)]
+        patch: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Line diff: working tree against the last commit, or between two revisions.
+    Diff {
+        from: Option<String>,
+        to: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print one file from a commit.
+    Cat { rev: String, path: String },
+    /// List branches, or create one at the current commit.
+    Branch {
+        name: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Switch the working tree to another branch (refuses with uncommitted changes).
+    Switch {
+        name: String,
+        /// Create the branch first.
+        #[arg(short, long)]
+        create: bool,
+    },
+    /// Merge a branch into the current one. Clean merges commit at once.
+    Merge {
+        #[arg(required_unless_present = "abort")]
+        branch: Option<String>,
+        /// Abandon a merge with conflicts and restore the files.
+        #[arg(long)]
+        abort: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Undo the last move of the current branch. Files are not touched;
+    /// running it again redoes.
+    Undo {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Every branch move ever made: the safety net behind `undo`.
+    Journal {
+        #[arg(short = 'n', long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Explain why a path is public, private or never stored.
+    Why {
+        path: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Who changed a file: each commit with its agent, model and person.
+    Who {
+        path: String,
+        #[arg(short = 'n', long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Re-scan every public file in history with today's secret rules.
+    Leaks {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check every object and branch for damage.
+    Fsck {
+        #[arg(long)]
+        json: bool,
+    },
+    /// For Git repositories today: check the files staged for a Git commit.
+    /// Blocks secrets in files and key or .env files; warns when a file
+    /// .sc-visibility marks private is about to be published in plaintext.
+    Guard {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Git hooks that run `sc guard` before every Git commit.
+    Hook {
+        #[command(subcommand)]
+        cmd: HookCmd,
+    },
+    /// Approver keys for people (agents are never given one).
+    Approver {
+        #[command(subcommand)]
+        cmd: ApproverCmd,
+    },
+    /// Sign your approval of one exact commit (a branch tip) so it may merge
+    /// into a protected branch. A new commit needs a new approval.
+    Approve {
+        /// Branch or commit to approve.
+        rev: String,
+        /// The branch it may be merged into (default: the current branch).
+        #[arg(long)]
+        into: Option<String>,
+        /// Your name as listed in .sc-governance.
+        #[arg(long = "as")]
+        name: String,
+        /// Your approver key file (default: SC_APPROVER_KEY_FILE).
+        #[arg(long)]
+        key: Option<PathBuf>,
+        /// Allow this change through a freeze window.
+        #[arg(long)]
+        override_freeze: bool,
+        /// Why you approve, or what you checked.
+        #[arg(long, default_value = "")]
+        note: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Who owns a path, whether changing it needs approval, and whether agents may.
+    Rules {
+        path: String,
+        /// Check against this branch's rules (default: current branch).
+        #[arg(long)]
+        branch: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify the journal's hash chain: nothing in it was edited, removed or reordered.
+    Audit {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Change-management evidence for auditors: every change that landed on a
+    /// branch, who made it, approvals and whether they hold. Always JSON.
+    Evidence {
+        /// Branch (default: current).
+        #[arg(long)]
+        branch: Option<String>,
+        /// Only changes on or after this day (YYYY-MM-DD, UTC).
+        #[arg(long)]
+        since: Option<String>,
+        /// Write to this file instead of standard output.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HookCmd {
+    /// Install a Git pre-commit hook that runs `sc guard` in this Git repository.
+    Install {
+        /// Replace an existing pre-commit hook.
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum ApproverCmd {
+    /// Write a new approver key to PATH (owner-only; never overwrites) and
+    /// print the line to add to .sc-governance.
+    Keygen {
+        path: PathBuf,
+        /// Your name, as it will appear in .sc-governance.
+        #[arg(long = "as")]
+        name: String,
+    },
+}
+
+fn vault_opt() -> Result<Option<vault::Vault>, Box<dyn std::error::Error>> {
+    if std::env::var_os(config::VAULT_DIR).is_none() {
+        return Ok(None);
+    }
+    let dir = config::path_var(config::VAULT_DIR)?;
+    let key = config::vault_key_from_env()?;
+    Ok(Some(vault::Vault::open(&dir, &key)?))
+}
+
+fn short(id: &str) -> &str {
+    &id[..12.min(id.len())]
+}
+
+fn time(t: u64) -> String {
+    // UTC date and time without a date library (civil-from-days).
+    let days = (t / 86400) as i64;
+    let secs = t % 86400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02} UTC",
+        secs / 3600,
+        secs % 3600 / 60
+    )
+}
+
+fn changes_text(changes: &[sc::repo::Change]) {
+    for c in changes {
+        let mark = match c.change {
+            "added" => "A",
+            "deleted" => "D",
+            "reclassified" => "R",
+            _ => "M",
+        };
+        let class = match c.class {
+            policy::Class::Public => "public ",
+            policy::Class::Private => "private",
+            policy::Class::Never => "never  ",
+        };
+        println!("  {mark} {class} {}", c.path);
+    }
+}
+
+type Res = Result<ExitCode, Box<dyn std::error::Error>>;
+
+/// Runs one history command. Repository errors keep their exit code.
+pub fn run(cmd: RepoCmd, who: &Who) -> ExitCode {
+    match run_inner(cmd, who) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("sc: {e}");
+            let code = e
+                .downcast_ref::<RepoError>()
+                .map_or(2, RepoError::exit_code);
+            ExitCode::from(code)
+        }
+    }
+}
+
+fn here() -> Result<Repo, RepoError> {
+    Repo::discover(Path::new("."))
+}
+
+fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
+    let by = who.by();
+    match cmd {
+        RepoCmd::Init { root } => {
+            std::fs::create_dir_all(&root)?;
+            Repo::init(&root)?;
+            println!(
+                "created a repository in {}. Add a .sc-visibility file to say what is public (everything else is private), then `sc commit -m \"first\"`.",
+                root.display()
+            );
+            if !root.join(policy::POLICY_FILE).exists() {
+                println!(
+                    "No .sc-visibility yet: every file is private, so commits need the vault (see README)."
+                );
+            }
+        }
+        RepoCmd::Status { json } => {
+            let r = here()?;
+            let changes = r.status()?;
+            let branch = r.current_branch()?;
+            let merging = r.merging();
+            if json {
+                println!(
+                    "{}",
+                    json!({ "branch": branch, "head": r.head()?, "merging": merging, "changes": changes })
+                );
+            } else {
+                println!("on branch {branch}");
+                if let Some(m) = merging {
+                    println!(
+                        "merging {m}: fix conflicts, then `sc commit` (or `sc merge --abort`)"
+                    );
+                }
+                if changes.is_empty() {
+                    println!("nothing changed");
+                } else {
+                    changes_text(&changes);
+                }
+            }
+        }
+        RepoCmd::Commit {
+            message,
+            allow_exposure,
+            skip_private,
+            json,
+        } => {
+            if message.trim().is_empty() {
+                return Err("give a message with -m: say why, not just what".into());
+            }
+            let r = here()?;
+            let v = vault_opt()?;
+            let res = r.commit(
+                &CommitOpts {
+                    message,
+                    by,
+                    allow_exposure,
+                    skip_private,
+                },
+                v.as_ref(),
+            )?;
+            if json {
+                println!("{}", serde_json::to_string(&res)?);
+            } else {
+                println!(
+                    "[{} {}] {} change(s)",
+                    res.branch,
+                    short(&res.id),
+                    res.changes.len()
+                );
+                changes_text(&res.changes);
+                for p in &res.review {
+                    println!(
+                        "  review: {p} (public; a person should look: possible server address or not fully scanned)"
+                    );
+                }
+                if res.skipped_private > 0 {
+                    println!(
+                        "  left out {} private file(s): no vault configured",
+                        res.skipped_private
+                    );
+                }
+                for p in &res.exposed {
+                    println!("  now public (confirmed): {p}");
+                }
+            }
+        }
+        RepoCmd::Log { rev, limit, json } => {
+            let r = here()?;
+            let start = match rev {
+                Some(x) => r.resolve(&x)?,
+                None => match r.head()? {
+                    Some(h) => h,
+                    None => {
+                        if json {
+                            println!("[]");
+                        } else {
+                            println!("no commits yet");
+                        }
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                },
+            };
+            let log = r.log(&start, limit)?;
+            if json {
+                let v: Vec<_> = log
+                    .iter()
+                    .map(|(id, c)| json!({ "id": id, "commit": c }))
+                    .collect();
+                println!("{}", serde_json::to_string(&v)?);
+            } else {
+                for (id, c) in log {
+                    let merge = if c.parents.len() > 1 { " (merge)" } else { "" };
+                    println!(
+                        "{}  {}  {}{merge}",
+                        short(&id),
+                        time(c.time),
+                        c.by.display()
+                    );
+                    println!("    {}", c.message.lines().next().unwrap_or(""));
+                    if !c.exposed.is_empty() {
+                        println!("    made public: {}", c.exposed.join(", "));
+                    }
+                }
+            }
+        }
+        RepoCmd::Show { rev, patch, json } => {
+            let r = here()?;
+            let v = vault_opt()?;
+            let id = r.resolve(&rev)?;
+            let c = r.read_commit(&id)?;
+            let changes = r.diff(c.parents.first().map(String::as_str), &id, v.as_ref())?;
+            if json {
+                println!("{}", json!({ "id": id, "commit": c, "changes": changes }));
+            } else {
+                println!("commit {id}");
+                println!("by     {}", c.by.display());
+                println!("date   {}", time(c.time));
+                if c.parents.len() > 1 {
+                    println!(
+                        "merge  {}",
+                        c.parents
+                            .iter()
+                            .map(|p| short(p))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    );
+                }
+                println!("\n    {}\n", c.message.replace('\n', "\n    "));
+                changes_text(&changes);
+                if patch {
+                    print_patches(
+                        &r,
+                        c.parents.first().map(String::as_str),
+                        Some(&id),
+                        &changes,
+                        v.as_ref(),
+                    )?;
+                }
+            }
+        }
+        RepoCmd::Diff { from, to, json } => {
+            let r = here()?;
+            let v = vault_opt()?;
+            let (a, b, changes) = match (from, to) {
+                (None, _) => (r.head()?, None, r.status()?),
+                (Some(f), None) => {
+                    let f = r.resolve(&f)?;
+                    let mut ch = r.status()?;
+                    // From a revision to the working tree: status against that revision.
+                    let head = r.head()?;
+                    if head.as_deref() != Some(f.as_str()) {
+                        ch = r.diff_to_working(&f, v.as_ref())?;
+                    }
+                    (Some(f), None, ch)
+                }
+                (Some(f), Some(t)) => {
+                    let f = r.resolve(&f)?;
+                    let t = r.resolve(&t)?;
+                    let ch = r.diff(Some(&f), &t, v.as_ref())?;
+                    (Some(f), Some(t), ch)
+                }
+            };
+            if json {
+                println!("{}", json!({ "from": a, "to": b, "changes": changes }));
+            } else {
+                print_patches(&r, a.as_deref(), b.as_deref(), &changes, v.as_ref())?;
+            }
+        }
+        RepoCmd::Cat { rev, path } => {
+            let r = here()?;
+            let v = vault_opt()?;
+            let id = r.resolve(&rev)?;
+            let data = r.read_file(&id, &path, v.as_ref())?;
+            use std::io::Write;
+            std::io::stdout().lock().write_all(&data)?;
+        }
+        RepoCmd::Branch { name, json } => {
+            let r = here()?;
+            match name {
+                Some(n) => {
+                    let id = r.create_branch(&n, None, &by)?;
+                    println!(
+                        "created branch {n} at {}. Switch with `sc switch {n}`",
+                        short(&id)
+                    );
+                }
+                None => {
+                    let cur = r.current_branch()?;
+                    let all = r.branches()?;
+                    if json {
+                        println!("{}", json!({ "current": cur, "branches": all }));
+                    } else if all.is_empty() {
+                        println!("* {cur} (no commits yet)");
+                    } else {
+                        for (b, id) in all {
+                            let mark = if b == cur { "*" } else { " " };
+                            println!("{mark} {b}  {}", short(&id));
+                        }
+                    }
+                }
+            }
+        }
+        RepoCmd::Switch { name, create } => {
+            let r = here()?;
+            let v = vault_opt()?;
+            r.switch(&name, v.as_ref(), create, &by)?;
+            println!("switched to {name}");
+        }
+        RepoCmd::Merge {
+            branch,
+            abort,
+            json,
+        } => {
+            let r = here()?;
+            let v = vault_opt()?;
+            if abort {
+                r.merge_abort(v.as_ref())?;
+                println!("merge abandoned; tracked files restored");
+                return Ok(ExitCode::SUCCESS);
+            }
+            let branch = branch.expect("clap requires it");
+            let res = r.merge(&branch, &by, v.as_ref())?;
+            if json {
+                println!("{}", serde_json::to_string(&res)?);
+            } else {
+                match res.outcome {
+                    "up-to-date" => println!("already up to date with {branch}"),
+                    "fast-forward" => println!(
+                        "fast-forwarded to {}",
+                        short(res.commit.as_deref().unwrap_or(""))
+                    ),
+                    "merged" => println!(
+                        "merged {branch}: {}",
+                        short(res.commit.as_deref().unwrap_or(""))
+                    ),
+                    _ => {
+                        println!(
+                            "{} conflict(s); fix them, then `sc commit` (or `sc merge --abort`):",
+                            res.conflicts.len()
+                        );
+                        for c in &res.conflicts {
+                            println!("  {c}");
+                        }
+                    }
+                }
+            }
+            if res.outcome == "conflicts" {
+                return Ok(ExitCode::from(1));
+            }
+        }
+        RepoCmd::Undo { json } => {
+            let r = here()?;
+            let v = vault_opt()?;
+            let e = r.undo(&by, v.as_ref())?;
+            if json {
+                println!(
+                    "{}",
+                    json!({ "branch": e.branch, "now": e.old, "was": e.new, "undid": e.action })
+                );
+            } else {
+                println!(
+                    "undid {} on {}: now at {} (was {}). Files were not touched; `sc status` shows what that commit held. Run `sc undo` again to redo.",
+                    e.action,
+                    e.branch,
+                    e.old.as_deref().map_or("no commits", short),
+                    e.new.as_deref().map_or("none", short)
+                );
+            }
+        }
+        RepoCmd::Journal { limit, json } => {
+            let r = here()?;
+            let mut j = r.journal_entries()?;
+            let skip = j.len().saturating_sub(limit);
+            j.drain(..skip);
+            if json {
+                println!("{}", serde_json::to_string(&j)?);
+            } else {
+                for e in j.iter().rev() {
+                    println!(
+                        "{}  {:<12} {:<14} {} -> {}  {}",
+                        time(e.time),
+                        e.action,
+                        e.branch,
+                        e.old.as_deref().map_or("-", short),
+                        e.new.as_deref().map_or("-", short),
+                        e.by.display()
+                    );
+                }
+            }
+        }
+        RepoCmd::Why { path, json } => {
+            let root = here()
+                .map(|r| r.root().to_path_buf())
+                .unwrap_or_else(|_| PathBuf::from("."));
+            let pol = policy::Policy::load(&root)?;
+            let rel = path.replace('\\', "/");
+            let rel = rel.trim_start_matches("./");
+            let e = pol.explain(rel);
+            if json {
+                println!("{}", serde_json::to_string(&e)?);
+            } else {
+                println!("{}: {:?}", e.path, e.class);
+                println!("  because: {}", e.reason);
+                if let Some(rule) = &e.rule {
+                    println!("  rule:    {rule}");
+                }
+                if !e.overridden.is_empty() && e.source != "default" {
+                    let lines: Vec<String> = e.overridden.iter().map(|l| l.to_string()).collect();
+                    println!(
+                        "  also matched, but overridden: line(s) {}",
+                        lines.join(", ")
+                    );
+                }
+            }
+        }
+        RepoCmd::Who { path, limit, json } => {
+            let r = here()?;
+            let v = vault_opt()?;
+            let hits = r.who(&path, limit, v.as_ref())?;
+            if json {
+                let out: Vec<_> = hits
+                    .iter()
+                    .map(|(id, c, ch)| json!({ "id": id, "change": ch, "by": c.by, "time": c.time, "message": c.message }))
+                    .collect();
+                println!("{}", serde_json::to_string(&out)?);
+            } else if hits.is_empty() {
+                println!("no commit changed {path}");
+            } else {
+                for (id, c, ch) in hits {
+                    println!(
+                        "{}  {:<8} {}  {}  {}",
+                        short(&id),
+                        ch,
+                        time(c.time),
+                        c.by.display(),
+                        c.message.lines().next().unwrap_or("")
+                    );
+                }
+            }
+        }
+        RepoCmd::Leaks { json } => {
+            let r = here()?;
+            let leaks = r.leaks()?;
+            if json {
+                println!("{}", json!({ "ok": leaks.is_empty(), "leaks": leaks }));
+            } else if leaks.is_empty() {
+                println!("no secrets found in any public file in history");
+            } else {
+                for l in &leaks {
+                    for f in &l.findings {
+                        println!(
+                            "LEAK {} in commit {}: {} at {}:{}",
+                            l.path,
+                            short(&l.commit),
+                            f.kind,
+                            f.line,
+                            f.column
+                        );
+                    }
+                }
+                println!(
+                    "These are already public in history. Rotate each secret now (assume it is known), then store the new one with `sc vault put`."
+                );
+            }
+            if !leaks.is_empty() {
+                return Ok(ExitCode::from(1));
+            }
+        }
+        RepoCmd::Guard { json } => return guard(json),
+        RepoCmd::Hook {
+            cmd: HookCmd::Install { force },
+        } => {
+            let dir = git(&["rev-parse", "--git-path", "hooks"])?;
+            let dir = PathBuf::from(String::from_utf8_lossy(&dir).trim());
+            std::fs::create_dir_all(&dir)?;
+            let hook = dir.join("pre-commit");
+            if hook.exists() && !force {
+                return Err(format!(
+                    "{} already exists; add `sc guard` to it yourself, or pass --force to replace it",
+                    hook.display()
+                )
+                .into());
+            }
+            let exe = std::env::current_exe()?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let body = format!(
+                "#!/bin/sh\n# Installed by `sc hook install`: blocks secrets and key files before they reach Git.\nexec \"{}\" guard\n",
+                exe.replace('"', "\\\"")
+            );
+            std::fs::write(&hook, body)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))?;
+            }
+            println!(
+                "installed {}: every `git commit` now runs `sc guard` first",
+                hook.display()
+            );
+        }
+        RepoCmd::Approver {
+            cmd: ApproverCmd::Keygen { path, name },
+        } => {
+            if !sc::gov::check_person_name(&name) {
+                return Err(
+                    format!("bad name {name:?}: letters, digits, '.', '_', '-', '@'").into(),
+                );
+            }
+            let k = config::write_new_key_kind(&path, config::KeyKind::Approver)?;
+            let pk = sc::gov::public_key_hex(&k)?;
+            println!(
+                "wrote your approver key to {} (owner-only). Keep it to yourself: never give it to an agent, never commit it.",
+                path.display()
+            );
+            println!("Add this line to .sc-governance (it is safe to publish):\n");
+            println!("approver {name} {pk}");
+        }
+        RepoCmd::Approve {
+            rev,
+            into,
+            name,
+            key,
+            override_freeze,
+            note,
+            json,
+        } => {
+            let r = here()?;
+            let key = match key {
+                Some(k) => k,
+                None => config::path_var("SC_APPROVER_KEY_FILE")?,
+            };
+            let seed = config::load_key_kind(&key, config::KeyKind::Approver)?;
+            let v = vault_opt()?;
+            let commit = r.resolve(&rev)?;
+            let c = r.read_commit(&commit)?;
+            let parent = c.parents.first().cloned();
+            let changes = r
+                .diff(parent.as_deref(), &commit, v.as_ref())
+                .unwrap_or_default();
+            let into = match into {
+                Some(b) => b,
+                None => r.current_branch()?,
+            };
+            let a = r.approve(&commit, &into, &seed, &name, override_freeze, &note, &by)?;
+            if json {
+                println!("{}", serde_json::to_string(&a)?);
+            } else {
+                println!(
+                    "approved {} ({}) as {name}",
+                    short(&commit),
+                    c.message.lines().next().unwrap_or("")
+                );
+                println!("by {}; last commit changes:", c.by.display());
+                changes_text(&changes);
+                if override_freeze {
+                    println!("this approval lets it through a freeze window");
+                }
+            }
+        }
+        RepoCmd::Rules { path, branch, json } => {
+            let r = here()?;
+            let v = vault_opt()?;
+            let branch = match branch {
+                Some(b) => b,
+                None => r.current_branch()?,
+            };
+            let at = r.branches()?.get(&branch).cloned();
+            let g = r.governance_at(at.as_deref(), v.as_ref())?;
+            let rel = path.replace('\\', "/");
+            let rel = rel.trim_start_matches("./").to_string();
+            let owners = g.owners_of(&rel).map(|(o, _)| o.to_vec());
+            let protection = g.protection(&rel);
+            let agent = by.agent.clone();
+            let denied = agent.as_deref().and_then(|a| g.agent_denied(a, &rel));
+            let pol = policy::Policy::load(r.root())?;
+            let vis = pol.explain(&rel);
+            if json {
+                println!(
+                    "{}",
+                    json!({
+                        "path": rel, "branch": branch, "protected_branch": g.is_protected_branch(&branch),
+                        "visibility": vis, "owners": owners, "needs_approval": protection,
+                        "approvals_required": g.min_approvals, "agent": agent, "agent_denied_line": denied,
+                    })
+                );
+            } else {
+                println!(
+                    "{rel} on {branch}{}",
+                    if g.is_protected_branch(&branch) {
+                        " (protected branch)"
+                    } else {
+                        ""
+                    }
+                );
+                println!("  visibility: {:?} ({})", vis.class, vis.reason);
+                match &owners {
+                    Some(o) => println!("  owners:     {}", o.join(", ")),
+                    None => println!("  owners:     none listed"),
+                }
+                match (&protection, g.is_protected_branch(&branch)) {
+                    (Some(why), true) => {
+                        println!("  changes:    need {} approval(s): {why}", g.min_approvals)
+                    }
+                    (Some(why), false) => println!(
+                        "  changes:    free here; need approval to reach a protected branch: {why}"
+                    ),
+                    (None, _) => println!("  changes:    no approval needed"),
+                }
+                if let Some(a) = &agent {
+                    match denied {
+                        Some(l) => println!("  agent {a}:  may NOT change it (line {l})"),
+                        None => println!("  agent {a}:  may change it"),
+                    }
+                }
+            }
+        }
+        RepoCmd::Audit { json } => {
+            let r = here()?;
+            let a = r.audit()?;
+            if json {
+                println!("{}", serde_json::to_string(&a)?);
+            } else if a.ok {
+                println!("journal intact: {} entries, chain tip {}", a.entries, a.tip);
+                println!(
+                    "Record the tip somewhere outside this machine; a later `sc audit` can then prove nothing before it changed."
+                );
+            } else {
+                for p in &a.problems {
+                    println!("problem: {p}");
+                }
+            }
+            if !a.ok {
+                return Ok(ExitCode::from(1));
+            }
+        }
+        RepoCmd::Evidence { branch, since, out } => {
+            let r = here()?;
+            let v = vault_opt()?;
+            let branch = match branch {
+                Some(b) => b,
+                None => r.current_branch()?,
+            };
+            let since = match since {
+                Some(d) => {
+                    let day = sc::gov::parse_day(&d).ok_or("--since must be YYYY-MM-DD")?;
+                    u64::try_from(day * 86_400).unwrap_or(0)
+                }
+                None => 0,
+            };
+            let e = r.evidence(&branch, since, v.as_ref())?;
+            let text = serde_json::to_string_pretty(&e)?;
+            match out {
+                Some(p) => {
+                    std::fs::write(&p, text)?;
+                    eprintln!(
+                        "evidence for {branch} written to {}: {} change(s), {} violation(s), audit chain {}",
+                        p.display(),
+                        e.summary.changes,
+                        e.summary.violations,
+                        if e.audit.ok { "intact" } else { "BROKEN" }
+                    );
+                }
+                None => println!("{text}"),
+            }
+            if !e.ok {
+                return Ok(ExitCode::from(1));
+            }
+        }
+        RepoCmd::Fsck { json } => {
+            let r = here()?;
+            let bad = r.fsck()?;
+            if json {
+                println!("{}", json!({ "ok": bad.is_empty(), "problems": bad }));
+            } else if bad.is_empty() {
+                println!(
+                    "repository healthy: every object matches its id and every branch is complete"
+                );
+            } else {
+                for b in &bad {
+                    println!("problem: {b}");
+                }
+            }
+            if !bad.is_empty() {
+                return Ok(ExitCode::from(1));
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn print_patches(
+    r: &Repo,
+    from: Option<&str>,
+    to: Option<&str>,
+    changes: &[sc::repo::Change],
+    v: Option<&vault::Vault>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    for c in changes {
+        let old = match from {
+            Some(f) if c.change != "added" => r.read_file(f, &c.path, v).ok(),
+            _ => None,
+        };
+        let new = match to {
+            Some(t) if c.change != "deleted" => r.read_file(t, &c.path, v).ok(),
+            None if c.change != "deleted" => std::fs::read(r.root().join(&c.path)).ok(),
+            _ => None,
+        };
+        let text = |d: &Option<Vec<u8>>| -> Option<String> {
+            match d {
+                None => Some(String::new()),
+                Some(b) if !b.contains(&0) => String::from_utf8(b.clone()).ok(),
+                _ => None,
+            }
+        };
+        match (text(&old), text(&new)) {
+            (Some(a), Some(b)) => print!(
+                "{}",
+                merge::unified(&a, &b, &format!("a/{}", c.path), &format!("b/{}", c.path))
+            ),
+            _ => println!("binary file {} {}", c.path, c.change),
+        }
+    }
+    Ok(())
+}
+
+fn git(args: &[&str]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .output()
+        .map_err(|e| format!("could not run git: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )
+        .into());
+    }
+    Ok(out.stdout)
+}
+
+/// `sc guard`: the policy and secret scan over what Git is about to commit
+/// (the staged contents, not the working files).
+fn guard(json: bool) -> Res {
+    let names = git(&[
+        "diff",
+        "--cached",
+        "--name-only",
+        "-z",
+        "--diff-filter=ACMR",
+    ])?;
+    let policy_text = git(&["show", &format!(":{}", policy::POLICY_FILE)]).ok();
+    let has_policy = policy_text.is_some();
+    let pol = policy::Policy::parse(&String::from_utf8_lossy(&policy_text.unwrap_or_default()))?;
+    let mut blocked = Vec::new();
+    let mut warned = Vec::new();
+    for name in names.split(|&b| b == 0).filter(|n| !n.is_empty()) {
+        let path = String::from_utf8_lossy(name).into_owned();
+        let data = git(&["show", &format!(":{path}")])?;
+        let r = policy::check_file(&pol, &path, Some(&data));
+        // In Git everything is plaintext, so judge each file as if public,
+        // except that never-stored files are refused outright.
+        let as_public =
+            policy::check_file(&policy::Policy::parse("public **")?, &path, Some(&data));
+        match (r.class, as_public.verdict) {
+            (policy::Class::Never, _) => blocked.push(json!({ "path": path, "reason": "key, .env or credential file: never commit it" })),
+            (_, policy::Verdict::Block) => blocked.push(json!({ "path": path, "reason": as_public.reason, "findings": as_public.findings })),
+            (policy::Class::Private, _) if has_policy => warned.push(json!({ "path": path, "reason": ".sc-visibility marks it private, but Git stores it in plaintext" })),
+            _ => {}
+        }
+    }
+    if json {
+        println!(
+            "{}",
+            json!({ "ok": blocked.is_empty(), "blocked": blocked, "warnings": warned })
+        );
+    } else {
+        for b in &blocked {
+            println!(
+                "BLOCK  {}: {}",
+                b["path"].as_str().unwrap_or(""),
+                b["reason"].as_str().unwrap_or("")
+            );
+            if let Some(fs) = b["findings"].as_array() {
+                for f in fs {
+                    println!(
+                        "         {} at {}:{}",
+                        f["kind"].as_str().unwrap_or(""),
+                        f["line"],
+                        f["column"]
+                    );
+                }
+            }
+        }
+        for w in &warned {
+            println!(
+                "WARN   {}: {}",
+                w["path"].as_str().unwrap_or(""),
+                w["reason"].as_str().unwrap_or("")
+            );
+        }
+        if blocked.is_empty() {
+            println!("sc guard: staged files look safe to commit");
+        } else {
+            println!(
+                "sc guard: commit stopped. Unstage with `git restore --staged <file>`, move secrets to `sc vault put`, then commit again."
+            );
+        }
+    }
+    Ok(if blocked.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
+}
