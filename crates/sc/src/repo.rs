@@ -166,10 +166,68 @@ pub struct Commit {
     pub exposed: Vec<String>,
 }
 
+/// One directory of public files. Unchanged directories keep their id from
+/// commit to commit, so a commit writes only the directories on the path to
+/// what changed. (Format 1 stored one flat tree with whole paths as names;
+/// it is still read.)
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct Tree {
-    /// Path to blob id, public files only.
+    /// File name to blob id.
     files: BTreeMap<String, String>,
+    /// Directory name to tree id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    dirs: BTreeMap<String, String>,
+}
+
+/// Deepest directory nesting read from a tree.
+const MAX_DEPTH: usize = 128;
+
+/// What the working tree looked like when it was last hashed, so unchanged
+/// files (same size and modification time) are not read again. Client-only.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct StatIndex {
+    /// When the index was written, in nanoseconds since the Unix epoch.
+    saved_ns: u128,
+    /// BLAKE3 of the `.sc-visibility` text the classes below came from.
+    #[serde(default)]
+    policy: String,
+    /// Path to (size, modification time in ns, is public, key).
+    files: BTreeMap<String, (u64, u128, bool, String)>,
+}
+
+/// A file in the working tree, hashed (or taken from the stat index).
+struct WorkEntry {
+    rel: String,
+    abs: PathBuf,
+    class: Class,
+    key: String,
+}
+
+/// Runs `f` over `items` on a few threads, keeping order. Small inputs run inline.
+fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    par_map_min(items, 8, f)
+}
+
+/// [`par_map`] that goes parallel from `min` items (for slow per-item work
+/// such as flushing a file to disk).
+fn par_map_min<T: Sync, R: Send>(items: &[T], min: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .clamp(1, 8)
+        .min(items.len().max(1));
+    if items.len() < min || threads < 2 {
+        return items.iter().map(f).collect();
+    }
+    let chunk = items.len().div_ceil(threads);
+    std::thread::scope(|s| {
+        let hs: Vec<_> = items
+            .chunks(chunk)
+            .map(|c| s.spawn(|| c.iter().map(&f).collect::<Vec<R>>()))
+            .collect();
+        hs.into_iter()
+            .flat_map(|h| h.join().expect("worker thread panicked"))
+            .collect()
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -425,12 +483,18 @@ pub struct Repo {
     root: PathBuf,
     dir: PathBuf,
     id: String,
+    /// Snapshots already read in this process, by commit id (public part).
+    trees: std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<Snapshot>>>,
+    /// Commits already read (and checked against their id) in this process.
+    commits: std::sync::Mutex<std::collections::HashMap<String, Commit>>,
 }
 
 /// A file in the working tree.
 struct WorkFile {
     rel: String,
     abs: PathBuf,
+    size: u64,
+    mtime_ns: u128,
 }
 
 impl Repo {
@@ -456,6 +520,8 @@ impl Repo {
             root: root.to_path_buf(),
             dir,
             id,
+            trees: Default::default(),
+            commits: Default::default(),
         };
         repo.write_refs(&Refs {
             head: "main".into(),
@@ -497,6 +563,8 @@ impl Repo {
             root: root.to_path_buf(),
             dir,
             id: cfg.id,
+            trees: Default::default(),
+            commits: Default::default(),
         })
     }
 
@@ -541,36 +609,50 @@ impl Repo {
     }
 
     fn journal(&self, e: &JournalEntry) -> Result<()> {
+        let path = self.dir.join("journal.jsonl");
+        let len = fs::metadata(&path).map_or(0, |m| m.len());
+        let (prev, ends_clean) = self.journal_tip(len)?;
         let mut e = e.clone();
-        e.prev = self.journal_tip()?;
+        e.prev = prev;
         let mut line = serde_json::to_vec(&e).map_err(|e| RepoError::Corrupt(e.to_string()))?;
         line.push(b'\n');
-        let path = self.dir.join("journal.jsonl");
+        let tip = content_hash(&line[..line.len() - 1]);
         // After a crash mid-append the file may end without a newline:
         // start on a fresh line so the torn entry stays on its own.
-        if fs::metadata(&path).is_ok_and(|m| m.len() > 0) {
-            let raw = read_capped(&path, MAX_OBJECT)?;
-            if raw.last() != Some(&b'\n') {
-                line.insert(0, b'\n');
-            }
+        if !ends_clean {
+            line.insert(0, b'\n');
         }
         let mut f = OpenOptions::new().create(true).append(true).open(&path)?;
         f.write_all(&line)?;
         f.sync_all()?;
+        // Remember the tip so the next append need not read the journal.
+        let _ = fs::write(
+            self.dir.join("local").join("journal-tip"),
+            format!("{} {tip}", len + line.len() as u64),
+        );
         Ok(())
     }
 
-    /// Hash of the last complete journal line ("" for an empty journal).
-    fn journal_tip(&self) -> Result<String> {
-        let p = self.dir.join("journal.jsonl");
-        if !p.exists() {
-            return Ok(String::new());
+    /// Hash of the last complete journal line ("" for an empty journal) and
+    /// whether the file ends with a newline. `len` is the journal's size;
+    /// a cached tip is used only if it was recorded at exactly that size.
+    fn journal_tip(&self, len: u64) -> Result<(String, bool)> {
+        if len == 0 {
+            return Ok((String::new(), true));
         }
-        let raw = read_capped(&p, MAX_OBJECT)?;
-        Ok(raw
+        if let Ok(c) = fs::read_to_string(self.dir.join("local").join("journal-tip"))
+            && let Some((l, h)) = c.split_once(' ')
+            && l.parse() == Ok(len)
+            && is_id(h)
+        {
+            return Ok((h.to_string(), true));
+        }
+        let raw = read_capped(&self.dir.join("journal.jsonl"), MAX_OBJECT)?;
+        let tip = raw
             .split(|&b| b == b'\n')
             .rfind(|l| !l.is_empty() && serde_json::from_slice::<JournalEntry>(l).is_ok())
-            .map_or(String::new(), content_hash))
+            .map_or(String::new(), content_hash);
+        Ok((tip, raw.last() == Some(&b'\n')))
     }
 
     /// Checks the journal's hash chain: every line names the hash of the one
@@ -723,16 +805,30 @@ impl Repo {
         self.dir.join("objects").join(&id[..2]).join(&id[2..])
     }
 
-    fn put_object(&self, kind: &str, data: &[u8]) -> Result<String> {
-        let full = framed(kind, data);
-        let id = crypto::hex(&crypto::public_id(&full));
-        let path = self.object_path(&id);
-        if path.exists() && self.get_object(kind, &id).is_ok() {
-            return Ok(id);
+    /// Writes a batch of prepared objects in parallel. Each is still
+    /// written atomically and flushed before this returns, so the caller
+    /// may then move a branch to them; doing them together costs about one
+    /// flush instead of one per object.
+    fn write_batch(&self, batch: &[(String, Vec<u8>)]) -> Result<()> {
+        let missing: Vec<&(String, Vec<u8>)> = batch
+            .iter()
+            .filter(|(id, _)| !self.object_path(id).is_file())
+            .collect();
+        let mut shards: Vec<PathBuf> = missing
+            .iter()
+            .map(|(id, _)| self.dir.join("objects").join(&id[..2]))
+            .collect();
+        shards.sort();
+        shards.dedup();
+        for d in shards {
+            fs::create_dir_all(d)?;
         }
-        fs::create_dir_all(path.parent().expect("object path has a parent"))?;
-        vault::write_atomic(&path, &full)?;
-        Ok(id)
+        par_map_min(&missing, 2, |(id, full)| {
+            vault::write_atomic(&self.object_path(id), full)
+        })
+        .into_iter()
+        .collect::<io::Result<Vec<()>>>()?;
+        Ok(())
     }
 
     /// Reads an object, checking its id and kind, so a damaged or swapped
@@ -766,6 +862,18 @@ impl Repo {
 
     /// Reads a commit.
     pub fn read_commit(&self, id: &str) -> Result<Commit> {
+        if let Some(c) = self.commits.lock().expect("cache lock").get(id) {
+            return Ok(c.clone());
+        }
+        let c = self.read_commit_uncached(id)?;
+        self.commits
+            .lock()
+            .expect("cache lock")
+            .insert(id.to_string(), c.clone());
+        Ok(c)
+    }
+
+    fn read_commit_uncached(&self, id: &str) -> Result<Commit> {
         let raw = self.get_object("commit", id)?;
         let c: Commit = serde_json::from_slice(&raw)
             .map_err(|e| RepoError::Corrupt(format!("commit {id}: {e}")))?;
@@ -783,17 +891,105 @@ impl Repo {
         Ok(c)
     }
 
-    fn read_tree(&self, id: &str) -> Result<Tree> {
+    fn read_tree_node(&self, id: &str) -> Result<Tree> {
         let raw = self.get_object("tree", id)?;
         let t: Tree = serde_json::from_slice(&raw)
             .map_err(|e| RepoError::Corrupt(format!("tree {id}: {e}")))?;
-        for (p, b) in &t.files {
-            check_stored_path(p)?;
-            if !is_id(b) {
-                return Err(RepoError::Corrupt(format!("tree {id}: bad blob id")));
-            }
+        if t.files.values().chain(t.dirs.values()).any(|b| !is_id(b)) {
+            return Err(RepoError::Corrupt(format!("tree {id}: bad object id")));
         }
         Ok(t)
+    }
+
+    /// Reads a whole tree as path to blob id, checking every path.
+    fn read_tree(&self, id: &str) -> Result<BTreeMap<String, String>> {
+        let mut out = BTreeMap::new();
+        self.read_tree_into(id, "", 0, &mut out)?;
+        for p in out.keys() {
+            check_stored_path(p)?;
+        }
+        Ok(out)
+    }
+
+    fn read_tree_into(
+        &self,
+        id: &str,
+        prefix: &str,
+        depth: usize,
+        out: &mut BTreeMap<String, String>,
+    ) -> Result<()> {
+        if depth > MAX_DEPTH {
+            return Err(RepoError::Corrupt(format!("tree {id}: nested too deeply")));
+        }
+        let t = self.read_tree_node(id)?;
+        for (name, blob) in t.files {
+            // A name is one path part, except in format-1 flat trees (which
+            // have no `dirs`); a `/` inside a nested tree is refused.
+            if name.contains('/') && (depth > 0 || !t.dirs.is_empty()) {
+                return Err(RepoError::Corrupt(format!("tree {id}: bad name {name:?}")));
+            }
+            if out.insert(format!("{prefix}{name}"), blob).is_some() {
+                return Err(RepoError::Corrupt(format!("tree {id}: duplicate path")));
+            }
+        }
+        for (name, sub) in t.dirs {
+            if name.contains('/') {
+                return Err(RepoError::Corrupt(format!("tree {id}: bad name {name:?}")));
+            }
+            let before = out.len();
+            self.read_tree_into(&sub, &format!("{prefix}{name}/"), depth + 1, out)?;
+            if out.len() == before {
+                return Err(RepoError::Corrupt(format!("tree {id}: empty directory")));
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes the trees for `files` (path to blob id) and returns the root
+    /// id. Directories that did not change already exist and cost nothing.
+    fn write_tree(
+        &self,
+        files: &BTreeMap<String, String>,
+        batch: &mut Vec<(String, Vec<u8>)>,
+    ) -> Result<String> {
+        fn build(batch: &mut Vec<(String, Vec<u8>)>, items: &[(&str, &String)]) -> Result<String> {
+            let mut t = Tree::default();
+            let mut i = 0;
+            while i < items.len() {
+                let (path, blob) = items[i];
+                match path.split_once('/') {
+                    None => {
+                        t.files.insert(path.to_string(), blob.clone());
+                        i += 1;
+                    }
+                    Some((dir, _)) => {
+                        // Paths are sorted, so one directory's files are adjacent.
+                        let mut j = i;
+                        while j < items.len()
+                            && items[j].0.split_once('/').is_some_and(|(d, _)| d == dir)
+                        {
+                            j += 1;
+                        }
+                        let sub: Vec<(&str, &String)> = items[i..j]
+                            .iter()
+                            .map(|(p, b)| (&p[dir.len() + 1..], *b))
+                            .collect();
+                        t.dirs.insert(dir.to_string(), build(batch, &sub)?);
+                        i = j;
+                    }
+                }
+            }
+            let raw = serde_json::to_vec(&t).map_err(|e| RepoError::Corrupt(e.to_string()))?;
+            let full = framed("tree", &raw);
+            let id = crypto::hex(&crypto::public_id(&full));
+            batch.push((id.clone(), full));
+            Ok(id)
+        }
+        // BTreeMap order puts `a/b` and `a/c` together but `a.txt` may sort
+        // between `a/` entries' siblings; group by first component instead.
+        let mut items: Vec<(&str, &String)> = files.iter().map(|(p, b)| (p.as_str(), b)).collect();
+        items.sort_by(|x, y| x.0.split('/').cmp(y.0.split('/')));
+        build(batch, &items)
     }
 
     // ---- local (client-only) state ----
@@ -806,7 +1002,11 @@ impl Repo {
         let p = self.local_private_path(commit);
         fs::create_dir_all(p.parent().expect("has parent"))?;
         let data = serde_json::to_vec(m).map_err(|e| RepoError::Corrupt(e.to_string()))?;
-        vault::write_atomic(&p, &data)?;
+        // A cache of what the vault holds: written whole then renamed, but
+        // not flushed (after a crash it is read from the vault again).
+        let tmp = p.with_extension(format!("tmp{}", std::process::id()));
+        fs::write(&tmp, &data)?;
+        vault::retry_io(|| fs::rename(&tmp, &p))?;
         Ok(())
     }
 
@@ -855,9 +1055,26 @@ impl Repo {
     /// failing that, the vault.
     pub fn snapshot(&self, commit: &str, v: Option<&Vault>) -> Result<Snapshot> {
         let c = self.read_commit(commit)?;
-        let tree = self.read_tree(&c.tree)?;
-        let mut s: Snapshot = tree
-            .files
+        let mut s: Snapshot = (*self.public_snapshot(commit, &c)?).clone();
+        for (p, h) in self.read_private(&c, commit, v)?.files {
+            s.insert(
+                p,
+                Entry {
+                    class: Class::Private,
+                    key: h,
+                },
+            );
+        }
+        Ok(s)
+    }
+
+    /// The public files of a commit, read once per process.
+    fn public_snapshot(&self, commit: &str, c: &Commit) -> Result<std::sync::Arc<Snapshot>> {
+        if let Some(s) = self.trees.lock().expect("cache lock").get(commit) {
+            return Ok(s.clone());
+        }
+        let s: Snapshot = self
+            .read_tree(&c.tree)?
             .into_iter()
             .map(|(p, id)| {
                 (
@@ -869,15 +1086,11 @@ impl Repo {
                 )
             })
             .collect();
-        for (p, h) in self.read_private(&c, commit, v)?.files {
-            s.insert(
-                p,
-                Entry {
-                    class: Class::Private,
-                    key: h,
-                },
-            );
-        }
+        let s = std::sync::Arc::new(s);
+        self.trees
+            .lock()
+            .expect("cache lock")
+            .insert(commit.to_string(), s.clone());
         Ok(s)
     }
 
@@ -914,19 +1127,23 @@ impl Repo {
         }
     }
 
+    /// Every regular file under the root, sorted by path. Directories are
+    /// listed level by level, several at a time. Symlinks and other special
+    /// files are not stored.
     fn walk(&self) -> Result<Vec<WorkFile>> {
-        let mut out = Vec::new();
-        let mut stack = vec![self.root.clone()];
-        while let Some(dir) = stack.pop() {
-            for e in fs::read_dir(&dir)? {
+        type Listing = (Vec<WorkFile>, Vec<PathBuf>);
+        let list = |dir: &PathBuf| -> Result<Listing> {
+            let mut files = Vec::new();
+            let mut dirs = Vec::new();
+            for e in fs::read_dir(dir)? {
                 let e = e?;
                 let ft = e.file_type()?;
                 let name = e.file_name().to_string_lossy().into_owned();
                 if ft.is_dir() {
                     let skip = policy::SKIP_ANYWHERE.contains(&name.as_str())
-                        || (dir == self.root && policy::SKIP_AT_ROOT.contains(&name.as_str()));
+                        || (*dir == self.root && policy::SKIP_AT_ROOT.contains(&name.as_str()));
                     if !skip {
-                        stack.push(e.path());
+                        dirs.push(e.path());
                     }
                 } else if ft.is_file() {
                     let abs = e.path();
@@ -937,20 +1154,68 @@ impl Repo {
                         .map(|c| c.as_os_str().to_string_lossy())
                         .collect::<Vec<_>>()
                         .join("/");
-                    out.push(WorkFile { rel, abs });
+                    let meta = e.metadata()?;
+                    let mtime_ns = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map_or(0, |d| d.as_nanos());
+                    files.push(WorkFile {
+                        rel,
+                        abs,
+                        size: meta.len(),
+                        mtime_ns,
+                    });
                 }
-                // Symlinks and other special files are not stored.
             }
+            Ok((files, dirs))
+        };
+        let mut out = Vec::new();
+        let mut level = vec![self.root.clone()];
+        while !level.is_empty() {
+            let mut next = Vec::new();
+            for r in par_map_min(&level, 4, list) {
+                let (files, dirs) = r?;
+                out.extend(files);
+                next.extend(dirs);
+            }
+            level = next;
         }
         out.sort_by(|a, b| a.rel.cmp(&b.rel));
         Ok(out)
     }
 
-    /// Snapshot of the working tree as it would be committed now, without
-    /// writing anything. Returns the snapshot and each file's contents.
-    fn working(&self, pol: &Policy) -> Result<Vec<(String, Class, Vec<u8>)>> {
-        let mut out = Vec::new();
+    fn index_path(&self) -> PathBuf {
+        self.dir.join("local").join("index.json")
+    }
+
+    fn read_index(&self) -> StatIndex {
+        read_capped(&self.index_path(), MAX_OBJECT)
+            .ok()
+            .and_then(|raw| serde_json::from_slice(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    /// Every storable file in the working tree with its class and key.
+    /// A file whose size and modification time match the stat index is not
+    /// read again. The index is only trusted for files last modified more
+    /// than two seconds before it was saved, so an edit in the same clock
+    /// tick as the save is never missed.
+    fn working_entries(&self, pol: &Policy) -> Result<Vec<WorkEntry>> {
+        const SLACK_NS: u128 = 2_000_000_000;
+        let index = self.read_index();
+        let policy_hash =
+            content_hash(&fs::read(self.root.join(policy::POLICY_FILE)).unwrap_or_default());
+        let same_policy = index.policy == policy_hash;
+        let mut files = Vec::new();
         for f in self.walk()? {
+            // Same policy text, same path: same class, and the name was
+            // already checked.
+            if same_policy && let Some(e) = index.files.get(&f.rel) {
+                let class = if e.2 { Class::Public } else { Class::Private };
+                files.push((f, class));
+                continue;
+            }
             let class = pol.classify(&f.rel);
             if class == Class::Never {
                 continue;
@@ -961,22 +1226,74 @@ impl Repo {
                     f.rel
                 )));
             }
+            files.push((f, class));
+        }
+        let keys = par_map(&files, |(f, class)| -> Result<String> {
+            let public = *class == Class::Public;
+            if let Some((size, mtime, was_public, key)) = index.files.get(&f.rel)
+                && *size == f.size
+                && *mtime == f.mtime_ns
+                && *was_public == public
+                && f.mtime_ns != 0
+                && f.mtime_ns + SLACK_NS < index.saved_ns
+            {
+                return Ok(key.clone());
+            }
             let data = fs::read(&f.abs)?;
-            out.push((f.rel, class, data));
+            Ok(if public {
+                blob_id(&data)
+            } else {
+                content_hash(&data)
+            })
+        });
+        let mut out = Vec::with_capacity(files.len());
+        let mut fresh = StatIndex {
+            saved_ns: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+            policy: policy_hash,
+            files: BTreeMap::new(),
+        };
+        let mut dirty = index.files.len() != files.len() || !same_policy;
+        for ((f, class), key) in files.into_iter().zip(keys) {
+            let key = key?;
+            let entry = (f.size, f.mtime_ns, class == Class::Public, key.clone());
+            dirty |= index.files.get(&f.rel) != Some(&entry);
+            fresh.files.insert(f.rel.clone(), entry);
+            out.push(WorkEntry {
+                rel: f.rel,
+                abs: f.abs,
+                class,
+                key,
+            });
+        }
+        // A cache: losing it only costs a re-read, so no flush to disk.
+        // Rewritten when something changed, or when recently edited files
+        // have aged enough to be trusted next time.
+        let aging = fresh
+            .files
+            .values()
+            .any(|e| e.1 + SLACK_NS >= index.saved_ns);
+        if (dirty || aging)
+            && let Ok(raw) = serde_json::to_vec(&fresh)
+        {
+            let _ = fs::write(self.index_path(), raw);
         }
         Ok(out)
     }
 
     fn working_snapshot(&self, pol: &Policy) -> Result<Snapshot> {
         Ok(self
-            .working(pol)?
+            .working_entries(pol)?
             .into_iter()
-            .map(|(p, class, data)| {
-                let key = match class {
-                    Class::Public => blob_id(&data),
-                    _ => content_hash(&data),
-                };
-                (p, Entry { class, key })
+            .map(|e| {
+                (
+                    e.rel,
+                    Entry {
+                        class: e.class,
+                        key: e.key,
+                    },
+                )
             })
             .collect())
     }
@@ -997,20 +1314,7 @@ impl Repo {
             return Ok(Snapshot::new());
         };
         let c = self.read_commit(&h)?;
-        Ok(self
-            .read_tree(&c.tree)?
-            .files
-            .into_iter()
-            .map(|(p, id)| {
-                (
-                    p,
-                    Entry {
-                        class: Class::Public,
-                        key: id,
-                    },
-                )
-            })
-            .collect())
+        Ok((*self.public_snapshot(&h, &c)?).clone())
     }
 
     /// Changes from a commit to the working tree.
@@ -1040,36 +1344,54 @@ impl Repo {
         let parent = refs.branches.get(&refs.head).cloned();
         let merge = self.read_merge_state();
         let pol = Policy::load(&self.root)?;
-        let files = self.working(&pol)?;
+        let entries = self.working_entries(&pol)?;
         let mut folded = HashSet::new();
-        for (p, _, _) in &files {
-            if !folded.insert(p.to_lowercase()) {
+        for e in &entries {
+            if !folded.insert(e.rel.to_lowercase()) {
                 return Err(RepoError::Usage(format!(
-                    "{p:?} differs from another file only in case; that is one file on Windows and macOS. Rename one of them"
+                    "{:?} differs from another file only in case; that is one file on Windows and macOS. Rename one of them",
+                    e.rel
                 )));
             }
         }
+        let parent_snap = match &parent {
+            Some(p) => self.snapshot(p, v)?,
+            None => Snapshot::new(),
+        };
+
+        // Only files that differ from the parent are read: an unchanged
+        // file was scanned and stored when it was committed. Their contents
+        // are read here, once, and everything below uses that copy.
+        let changed: Vec<&WorkEntry> = entries
+            .iter()
+            .filter(|e| {
+                parent_snap
+                    .get(&e.rel)
+                    .is_none_or(|p| p.class != e.class || p.key != e.key)
+            })
+            .collect();
+        let read: Vec<io::Result<Vec<u8>>> = par_map(&changed, |e| fs::read(&e.abs));
+        let mut files: Vec<(String, Class, Vec<u8>)> = Vec::with_capacity(changed.len());
+        for (e, data) in changed.iter().zip(read) {
+            files.push((e.rel.clone(), e.class, data?));
+        }
 
         // Secrets in public files: refuse, naming every file.
+        let verdicts = par_map(&files, |(p, class, data)| {
+            (*class == Class::Public).then(|| policy::check_file(&pol, p, Some(data)).verdict)
+        });
         let mut blocked = Vec::new();
         let mut review = Vec::new();
-        for (p, class, data) in &files {
-            if *class == Class::Public {
-                match policy::check_file(&pol, p, Some(data)).verdict {
-                    Verdict::Block => blocked.push(p.clone()),
-                    Verdict::Review => review.push(p.clone()),
-                    _ => {}
-                }
+        for ((p, _, _), verdict) in files.iter().zip(verdicts) {
+            match verdict {
+                Some(Verdict::Block) => blocked.push(p.clone()),
+                Some(Verdict::Review) => review.push(p.clone()),
+                _ => {}
             }
         }
         if !blocked.is_empty() {
             return Err(RepoError::Blocked(blocked));
         }
-
-        let parent_snap = match &parent {
-            Some(p) => self.snapshot(p, v)?,
-            None => Snapshot::new(),
-        };
 
         // A policy change that makes files public needs a person.
         let exposed = match &parent {
@@ -1085,56 +1407,80 @@ impl Repo {
             ));
         }
 
-        let n_private = files.iter().filter(|f| f.1 == Class::Private).count();
+        let n_private = entries.iter().filter(|e| e.class == Class::Private).count();
         if n_private > 0 && v.is_none() && !opts.skip_private {
             return Err(RepoError::NeedVault(n_private));
         }
 
-        // Public objects.
-        let mut tree = Tree::default();
-        let mut manifest = PrivateManifest::default();
-        let mut private_items: Vec<(String, &[u8])> = Vec::new();
+        // The new snapshot: unchanged files keep their key; changed files
+        // are keyed from the bytes just read (not from the stat index).
+        let mut new_snap = Snapshot::new();
         let mut skipped_private = 0;
-        for (p, class, data) in &files {
-            match class {
-                Class::Public => {
-                    tree.files.insert(p.clone(), self.put_object("blob", data)?);
-                }
-                Class::Private => match v {
-                    Some(v) => {
-                        let h = content_hash(data);
-                        let name = blob_name(&self.id, &h);
-                        if !v.contains(&name)? {
-                            private_items.push((name, data));
-                        }
-                        manifest.files.insert(p.clone(), h);
-                    }
-                    None => skipped_private += 1,
-                },
-                Class::Never => {}
+        let is_changed: HashSet<&str> = files.iter().map(|f| f.0.as_str()).collect();
+        for e in &entries {
+            if is_changed.contains(e.rel.as_str()) {
+                continue;
             }
-        }
-        let mut new_snap: Snapshot = tree
-            .files
-            .iter()
-            .map(|(p, id)| {
-                (
-                    p.clone(),
-                    Entry {
-                        class: Class::Public,
-                        key: id.clone(),
-                    },
-                )
-            })
-            .collect();
-        for (p, h) in &manifest.files {
+            if e.class == Class::Private && v.is_none() {
+                skipped_private += 1;
+                continue;
+            }
             new_snap.insert(
-                p.clone(),
+                e.rel.clone(),
                 Entry {
-                    class: Class::Private,
-                    key: h.clone(),
+                    class: e.class,
+                    key: e.key.clone(),
                 },
             );
+        }
+        let public: Vec<&(String, Class, Vec<u8>)> =
+            files.iter().filter(|f| f.1 == Class::Public).collect();
+        // Objects are prepared in memory and written together, in parallel,
+        // just before the branch moves.
+        let mut batch: Vec<(String, Vec<u8>)> = par_map(&public, |f| {
+            let full = framed("blob", &f.2);
+            (crypto::hex(&crypto::public_id(&full)), full)
+        });
+        let ids: Vec<String> = batch.iter().map(|b| b.0.clone()).collect();
+        for (f, id) in public.iter().zip(ids) {
+            new_snap.insert(
+                f.0.clone(),
+                Entry {
+                    class: Class::Public,
+                    key: id,
+                },
+            );
+        }
+        let mut private_items: Vec<(String, &[u8])> = Vec::new();
+        for (p, class, data) in &files {
+            if *class != Class::Private {
+                continue;
+            }
+            match v {
+                Some(v) => {
+                    let h = content_hash(data);
+                    let name = blob_name(&self.id, &h);
+                    if !v.contains(&name)? {
+                        private_items.push((name, data));
+                    }
+                    new_snap.insert(
+                        p.clone(),
+                        Entry {
+                            class: Class::Private,
+                            key: h,
+                        },
+                    );
+                }
+                None => skipped_private += 1,
+            }
+        }
+        let mut manifest = PrivateManifest::default();
+        let mut tree_files = BTreeMap::new();
+        for (p, e) in &new_snap {
+            match e.class {
+                Class::Public => tree_files.insert(p.clone(), e.key.clone()),
+                _ => manifest.files.insert(p.clone(), e.key.clone()),
+            };
         }
         let changes = diff_snapshots(&parent_snap, &new_snap);
         if changes.is_empty() && merge.is_none() {
@@ -1167,8 +1513,7 @@ impl Repo {
             Some(t)
         };
 
-        let tree_raw = serde_json::to_vec(&tree).map_err(|e| RepoError::Corrupt(e.to_string()))?;
-        let tree_id = self.put_object("tree", &tree_raw)?;
+        let tree_id = self.write_tree(&tree_files, &mut batch)?;
         let mut parents: Vec<String> = parent.iter().cloned().collect();
         if let Some(m) = &merge {
             parents.push(m.theirs.clone());
@@ -1184,11 +1529,34 @@ impl Repo {
             exposed: exposed.clone(),
         };
         let raw = serde_json::to_vec(&commit).map_err(|e| RepoError::Corrupt(e.to_string()))?;
-        let id = self.put_object("commit", &raw)?;
-        self.save_local_private(&id, &manifest)?;
+        let full = framed("commit", &raw);
+        let id = crypto::hex(&crypto::public_id(&full));
+        batch.push((id.clone(), full));
         let branch = refs.head.clone();
         let action = if merge.is_some() { "merge" } else { "commit" };
-        self.move_branch(&mut refs, &branch, Some(id.clone()), action, &opts.by)?;
+        // The objects and the journal line are flushed at the same time;
+        // the branch moves only after both are on disk. A crash in between
+        // leaves a journal line for a move that did not happen, which
+        // `undo` and `audit` already tolerate.
+        let entry = JournalEntry {
+            time: commit.time,
+            branch: branch.clone(),
+            old: parent.clone(),
+            new: Some(id.clone()),
+            action: action.to_string(),
+            by: opts.by.clone(),
+            prev: String::new(),
+        };
+        let (wrote, journaled) = std::thread::scope(|s| {
+            let w = s.spawn(|| self.write_batch(&batch));
+            let j = self.journal(&entry);
+            (w.join().expect("writer thread panicked"), j)
+        });
+        wrote?;
+        journaled?;
+        self.save_local_private(&id, &manifest)?;
+        refs.branches.insert(branch.clone(), id.clone());
+        self.write_refs(&refs)?;
         let _ = fs::remove_file(self.dir.join("local").join("merge.json"));
         Ok(CommitResult {
             id,
@@ -1301,24 +1669,27 @@ impl Repo {
     fn merge_base(&self, a: &str, b: &str) -> Result<Option<String>> {
         let aa = self.ancestors(a)?;
         let bb = self.ancestors(b)?;
-        let common: Vec<&String> = aa.intersection(&bb).collect();
-        let mut best: Option<(u64, String)> = None;
+        let common: HashSet<&String> = aa.intersection(&bb).collect();
+        // A common ancestor reachable from another common ancestor is not
+        // the best one: mark everything below any common ancestor's parents.
+        let mut below: HashSet<String> = HashSet::new();
+        let mut q: VecDeque<String> = VecDeque::new();
         for c in &common {
-            let mut is_best = true;
-            for d in &common {
-                if d != c && self.ancestors(d)?.contains(*c) {
-                    is_best = false;
-                    break;
-                }
+            q.extend(self.read_commit(c)?.parents);
+        }
+        while let Some(id) = q.pop_front() {
+            if below.insert(id.clone()) {
+                q.extend(self.read_commit(&id)?.parents);
             }
-            if is_best {
-                let t = self.read_commit(c)?.time;
-                if best
-                    .as_ref()
-                    .is_none_or(|(bt, bid)| (t, (*c).clone()) > (*bt, bid.clone()))
-                {
-                    best = Some((t, (*c).clone()));
-                }
+        }
+        let mut best: Option<(u64, String)> = None;
+        for c in common {
+            if below.contains(c) {
+                continue;
+            }
+            let cand = (self.read_commit(c)?.time, c.clone());
+            if best.as_ref().is_none_or(|b| cand > *b) {
+                best = Some(cand);
             }
         }
         Ok(best.map(|b| b.1))
@@ -1370,7 +1741,7 @@ impl Repo {
                 if !seen_commits.insert(id.clone()) {
                     continue;
                 }
-                for (path, blob) in self.read_tree(&c.tree)?.files {
+                for (path, blob) in self.read_tree(&c.tree)? {
                     if !seen_blobs.insert(blob.clone()) {
                         continue;
                     }
@@ -1397,6 +1768,7 @@ impl Repo {
     pub fn fsck(&self) -> Result<Vec<String>> {
         let mut bad = Vec::new();
         let objects = self.dir.join("objects");
+        let mut found: Vec<(String, PathBuf)> = Vec::new();
         for shard in fs::read_dir(&objects)? {
             let shard = shard?;
             if !shard.file_type()?.is_dir() {
@@ -1420,10 +1792,21 @@ impl Repo {
                     bad.push(format!("objects/{name}: unexpected entry"));
                     continue;
                 }
-                let full = read_capped(&obj.path(), MAX_OBJECT)?;
-                if crypto::hex(&crypto::public_id(&full)) != name {
-                    bad.push(format!("object {name}: contents do not match its id"));
-                }
+                found.push((name, obj.path()));
+            }
+        }
+        // Every object is read and hashed once, in parallel.
+        let checked = par_map(&found, |(name, path)| {
+            read_capped(path, MAX_OBJECT)
+                .map(|full| crypto::hex(&crypto::public_id(&full)) == *name)
+                .unwrap_or(false)
+        });
+        let mut good: HashSet<&str> = HashSet::new();
+        for ((name, _), ok) in found.iter().zip(checked) {
+            if ok {
+                good.insert(name);
+            } else {
+                bad.push(format!("object {name}: contents do not match its id"));
             }
         }
         let refs = match self.read_refs() {
@@ -1433,7 +1816,9 @@ impl Repo {
                 return Ok(bad);
             }
         };
+        // Then every branch must reach only objects that passed.
         let mut seen = HashSet::new();
+        let mut trees_seen: HashSet<String> = HashSet::new();
         for (branch, id) in &refs.branches {
             let mut q = VecDeque::from([id.clone()]);
             while let Some(c) = q.pop_front() {
@@ -1442,15 +1827,28 @@ impl Repo {
                 }
                 match self.read_commit(&c) {
                     Ok(commit) => {
-                        match self.read_tree(&commit.tree) {
-                            Ok(t) => {
-                                for (p, b) in t.files {
-                                    if let Err(e) = self.get_object("blob", &b) {
-                                        bad.push(format!("{p} in commit {}: {e}", &c[..12]));
-                                    }
-                                }
+                        let mut stack = vec![commit.tree.clone()];
+                        while let Some(t) = stack.pop() {
+                            if !trees_seen.insert(t.clone()) {
+                                continue;
                             }
-                            Err(e) => bad.push(format!("commit {}: {e}", &c[..12])),
+                            match self.read_tree_node(&t) {
+                                Ok(node) => {
+                                    for (name, b) in &node.files {
+                                        if !good.contains(b.as_str()) {
+                                            bad.push(format!(
+                                                "{name} in commit {}: object {b} is missing or damaged",
+                                                &c[..12]
+                                            ));
+                                        }
+                                    }
+                                    stack.extend(node.dirs.into_values());
+                                }
+                                Err(e) => bad.push(format!("commit {}: {e}", &c[..12])),
+                            }
+                        }
+                        if let Err(e) = self.read_tree(&commit.tree) {
+                            bad.push(format!("commit {}: {e}", &c[..12]));
                         }
                         q.extend(commit.parents);
                     }
