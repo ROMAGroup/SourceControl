@@ -12,10 +12,18 @@ This file is the single source of truth for agent instructions in this repo.
 `CLAUDE.md` and `GEMINI.md` only import it. Edit this file, never those two.
 
 ## Status
-Security foundation only: sealing and keys, the encrypted vault, wire
-framing, TLS 1.3 transport, the public/private/never policy, a secret scanner,
-the `sc` CLI and an HTML report. There is no commit history, server or
-review flow yet. What to build next: [BUILD.md](BUILD.md).
+Offline version control with business controls, on top of the security
+foundation.
+- **History** (`repo`, `merge`): commits, branches, three-way merge, undo,
+  and a hash-chained journal.
+- **Governance** (`gov`): protected branches and paths, owners, signed human
+  approvals, freezes, agent deny rules, legal hold and evidence export.
+- **Foundation:** sealing and keys, the encrypted vault, wire framing, TLS
+  1.3 transport, the public/private/never policy, the secret scanner, the
+  `sc` CLI and the HTML report.
+
+There is no server, sync or review UI yet. What to build next:
+[BUILD.md](BUILD.md).
 
 ## Build and test
 ```sh
@@ -29,9 +37,11 @@ Paste the `summary` block from each in the PR. `NOT RUN` is not a pass.
 ## Layout
 | Path | What goes there |
 |------|-----------------|
-| `crates/sc/src/` | Library and `sc` CLI. One module per concern (`crypto`, `vault`, `packet`, `transport`, `policy`, `scan`, `config`, `report`). |
+| `crates/sc/src/` | Library and `sc` CLI. One module per concern (`crypto`, `vault`, `packet`, `transport`, `policy`, `scan`, `config`, `report`, `repo`, `merge`, `gov`); history commands in `cli_repo.rs`. |
 | `crates/sc/tests/redteam.rs` | One test per attack: `t<n>_...` for threat-model ids, `rt_...` for red-team findings. |
 | `crates/sc/tests/transport.rs` | TLS tests over loopback with a throwaway CA. |
+| `crates/sc/tests/history.rs` | History and governance tests; attacks named `t4x_...`/`t5x_...` after threat ids. |
+| `docs/governance.md` | How business control works and its limits. |
 | `xtask/` | Cross-platform repo tooling (`cargo xtask ...`). |
 | `docs/agents/` | Security workflow and role briefs for agents. |
 | `docs/security/` | Threat model, crypto choices, data placement, research, audits, red-team reports. |
@@ -54,6 +64,9 @@ Paste the `summary` block from each in the PR. `NOT RUN` is not a pass.
 - **Never lose data** (handbook, tools area): storage changes need crash and
   corruption tests and must keep old data readable.
 - **New crates**: name them in the PR with why; `cargo xtask audit` must pass.
+- **Agents never approve.** Never create, hold or use an approver key
+  (`sc-approver-key-v1:`), and never run `sc approve`. Approvals are a
+  person's decision (docs/governance.md).
 - **Merging: squash and merge only**, never a merge commit or rebase. Before
   merging, review the branch's changes and what has landed on `main` since
   it branched; resolve conflicts and fix any failing check first. After

@@ -4,7 +4,7 @@
 //!
 //!   cargo xtask check     fmt, clippy, all tests (run before every PR)
 //!   cargo xtask audit     dependency advisories and licences, secret scan of this repo, unsafe check
-//!   cargo xtask redteam   red-team and transport suites, then parsers under 20,000 random inputs each
+//!   cargo xtask redteam   red-team, transport and history suites, then parsers under 20,000 random inputs each
 //!   cargo xtask all       all three
 
 use std::process::{Command, ExitCode};
@@ -116,6 +116,8 @@ fn redteam() -> Vec<Step> {
                 "redteam",
                 "--test",
                 "transport",
+                "--test",
+                "history",
             ],
             &[],
         ),

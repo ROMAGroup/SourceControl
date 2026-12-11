@@ -68,8 +68,9 @@ const HARD_NEVER: &[&str] = &[
 const HARD_ALLOW: &[&str] = &["**/.env.example", "**/*.example.pem"];
 /// Directories never walked: `.git` anywhere; build output only at the root,
 /// so a `docs/target/` folder is still checked.
-const SKIP_ANYWHERE: &[&str] = &[".git"];
-const SKIP_AT_ROOT: &[&str] = &["target", "node_modules"];
+/// `.sc` at the root is SourceControl's own repository data.
+pub(crate) const SKIP_ANYWHERE: &[&str] = &[".git"];
+pub(crate) const SKIP_AT_ROOT: &[&str] = &["target", "node_modules", ".sc"];
 
 /// Builds a user rule with gitignore-like meaning, so a rule does what people
 /// expect instead of silently matching nothing:
@@ -121,9 +122,35 @@ pub enum PolicyError {
     },
 }
 
+struct Rule {
+    class: Class,
+    set: GlobSet,
+    line: usize,
+    text: String,
+}
+
+/// Why a path has the class it has: the answer to `sc why <path>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Explanation {
+    /// Path as asked, `/`-separated.
+    pub path: String,
+    /// The class that applies.
+    pub class: Class,
+    /// `builtin-never`, `rule` or `default`.
+    pub source: &'static str,
+    /// 1-based line in `.sc-visibility` of the deciding rule, if a rule decided.
+    pub line: Option<usize>,
+    /// The deciding rule as written, if a rule decided.
+    pub rule: Option<String>,
+    /// Earlier rules that also matched but were overridden (line numbers).
+    pub overridden: Vec<usize>,
+    /// Plain-language reason.
+    pub reason: String,
+}
+
 /// A parsed policy.
 pub struct Policy {
-    rules: Vec<(Class, GlobSet)>,
+    rules: Vec<Rule>,
     never: GlobSet,
     allow: GlobSet,
 }
@@ -170,7 +197,12 @@ impl Policy {
                 return Err(err("expected `<class> <glob>`".into()));
             }
             let gs = user_glob(glob, class).map_err(|e| err(e.to_string()))?;
-            rules.push((class, gs));
+            rules.push(Rule {
+                class,
+                set: gs,
+                line: i + 1,
+                text: line.to_string(),
+            });
         }
         Ok(Policy {
             rules,
@@ -199,8 +231,54 @@ impl Policy {
         self.rules
             .iter()
             .rev()
-            .find(|(_, g)| g.is_match(rel))
-            .map_or(Class::Private, |(c, _)| *c)
+            .find(|r| r.set.is_match(rel))
+            .map_or(Class::Private, |r| r.class)
+    }
+
+    /// Explains [`Policy::classify`]: which rule decided, and which it overrode.
+    pub fn explain(&self, rel: &str) -> Explanation {
+        let norm: String = rel.nfc().collect();
+        let class = self.classify(&norm);
+        let matched: Vec<&Rule> = self
+            .rules
+            .iter()
+            .filter(|r| r.set.is_match(&norm))
+            .collect();
+        let base = Explanation {
+            path: rel.to_string(),
+            class,
+            source: "default",
+            line: None,
+            rule: None,
+            overridden: matched.iter().map(|r| r.line).collect(),
+            reason: String::new(),
+        };
+        if self.never.is_match(&norm) && !self.allow.is_match(&norm) {
+            return Explanation {
+                source: "builtin-never",
+                reason:
+                    "built-in never list (keys, .env and credential files); no rule can change this"
+                        .into(),
+                ..base
+            };
+        }
+        match matched.split_last() {
+            Some((last, earlier)) => Explanation {
+                source: "rule",
+                line: Some(last.line),
+                rule: Some(last.text.clone()),
+                overridden: earlier.iter().map(|r| r.line).collect(),
+                reason: format!(
+                    "{POLICY_FILE} line {} is the last rule that matches",
+                    last.line
+                ),
+                ..base
+            },
+            None => Explanation {
+                reason: format!("no rule in {POLICY_FILE} matches, so it is private by default"),
+                ..base
+            },
+        }
     }
 }
 
@@ -379,6 +457,21 @@ mod tests {
         assert_eq!(p.classify("deploy/server.pem"), Class::Never);
         assert_eq!(p.classify("home/.ssh/id_ed25519.pub"), Class::Never);
         assert_eq!(p.classify(".env.example"), Class::Public);
+    }
+
+    #[test]
+    fn explain_names_the_deciding_line() {
+        let p = Policy::parse("# c\npublic **\nprivate design/**\n").unwrap();
+        let e = p.explain("design/a.md");
+        assert_eq!(
+            (e.class, e.source, e.line),
+            (Class::Private, "rule", Some(3))
+        );
+        assert_eq!(e.overridden, vec![2]);
+        assert_eq!(p.explain("src/a.rs").line, Some(2));
+        assert_eq!(p.explain(".env").source, "builtin-never");
+        let empty = Policy::parse("").unwrap();
+        assert_eq!(empty.explain("x").source, "default");
     }
 
     #[test]

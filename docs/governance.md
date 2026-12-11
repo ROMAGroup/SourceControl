@@ -1,0 +1,84 @@
+# Governance: business control
+
+Who may change what, who must approve it, and evidence that the rules were
+kept. Rules live in `.sc-governance` at the repository root. The products
+and standards behind each rule are in
+[security/research/business-control.md](security/research/business-control.md).
+
+## The file
+```text
+branch     main release            # protected branches
+protect    build/ tools/release/** # changes here need approval on protected branches
+owner      src/net/**  bob dana    # owners must approve changes here (also protects)
+approver   bob   <public key hex>  # people who may approve, from `sc approver keygen`
+approver   dana  <public key hex>
+approvals  2                       # approvals needed per protected change (default 1)
+agent-deny *       .github/**      # no agent may change CI
+agent-deny intern-* src/net/**     # agents named intern-* may not touch the network code
+freeze     main  2026-12-20  2027-01-05   # nothing lands on main (UTC days, inclusive)
+hold                               # legal hold: no branch may be rewound
+```
+- Globs work as in `.sc-visibility`. They ignore case, so `Build/` cannot
+  dodge a `build/` rule.
+- On a protected branch, `.sc-visibility` and `.sc-governance` are always
+  protected. Making files public, or loosening a rule, therefore always
+  needs a person.
+- Rules are read **from the protected branch itself**, never from the
+  branch being merged. A branch that deletes a rule still meets the rule.
+
+## How work flows
+1. **Routine work lands without a person.** Commits and merges that touch
+   no protected path go straight in, even on `main`. This is the
+   agent-first default from BUILD.md section 6.
+2. **Protected work waits for a person.**
+   - A commit straight onto a protected branch that touches a protected
+     path is refused.
+   - The work goes on a branch (`sc switch -c fix-tcp`).
+   - A person reviews it (`sc show fix-tcp -p`) and signs:
+     `sc approve fix-tcp --as bob --key ~/bob.key --note "read it"`.
+   - Then anyone merges it with `sc merge fix-tcp`.
+3. **What counts as an approval.**
+   - It is signed with a key `.sc-governance` lists for that name.
+   - It is for the exact commit being merged. A later commit needs a new
+     approval.
+   - The approver is not the person or agent behind any commit in the
+     change.
+   - Each owned path needs at least one approval from one of its owners.
+   - During a freeze, at least one approval must say `--override-freeze`.
+4. **Agents never approve.** Approval keys belong to people, and
+   `sc approve` refuses to run as an agent. People create a key with
+   `sc approver keygen ~/bob.key --as bob` and never hand it to an agent.
+5. **Protected history only moves forward.**
+   - `sc undo` is refused on protected branches.
+   - With `hold`, it is refused on every branch.
+   - Merges into a protected branch always create a merge commit, so the
+     first-parent history lists every change that landed.
+
+## Checking it afterwards
+- `sc audit` checks the journal. Every branch move and approval is one line
+  that carries the hash of the line before it, so an edit, deletion or
+  reordering breaks the chain. Record the printed tip hash somewhere else
+  (a ticket, a chat): a later audit can then prove nothing before it changed.
+- `sc evidence --branch main --since 2026-10-01 --out q4.json` writes JSON
+  an auditor can use. It holds:
+  - every change that landed and who made it (person, agent, model);
+  - the protected paths it touched;
+  - each approval, and whether its signature holds;
+  - the rule it broke, if any;
+  - the audit chain, storage health and the leak scan.
+  It re-checks everything from history, so a change that skipped the local
+  check (for example by someone editing `.sc` by hand) shows up as a
+  violation.
+- `sc rules <path>` says who owns a path, whether changing it needs
+  approval, and whether the current agent may change it.
+
+## Limits, honestly
+- **Local checks are not enforcement.** Until the server exists (BUILD.md
+  4 and 10), every check runs on the client. Someone who edits `.sc` by
+  hand can get past them. What they cannot do is forge an approval: they
+  have no approver key, and `sc evidence` and `sc audit` show what they did.
+- **Agent names are self-reported** (`--agent`, `SC_AGENT`). The server
+  stage ties them to TLS client certificates.
+- **The journal chain detects edits, but not a rewrite of the whole file
+  from scratch.** That is why the tip should be recorded outside the
+  machine.

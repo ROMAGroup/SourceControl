@@ -11,8 +11,11 @@
 
 pub mod config;
 pub mod crypto;
+pub mod gov;
+pub mod merge;
 pub mod packet;
 pub mod policy;
+pub mod repo;
 pub mod report;
 pub mod scan;
 pub mod text;

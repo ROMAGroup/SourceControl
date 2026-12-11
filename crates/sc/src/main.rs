@@ -1,6 +1,8 @@
 //! `sc`: command-line interface. Human-readable output by default, `--json`
 //! for agents. Exit codes: 0 ok, 1 check failed, 2 usage or setup error.
 
+mod cli_repo;
+
 use clap::{Parser, Subcommand};
 use sc::{config, policy, report, vault};
 use std::io::{self, Read, Write};
@@ -16,10 +18,14 @@ use std::process::ExitCode;
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
+    #[command(flatten)]
+    who: cli_repo::Who,
 }
 
 #[derive(Subcommand)]
 enum Cmd {
+    #[command(flatten)]
+    Repo(cli_repo::RepoCmd),
     /// Create key files.
     Key {
         #[command(subcommand)]
@@ -119,6 +125,7 @@ type Res = Result<ExitCode, Box<dyn std::error::Error>>;
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let r = match cli.cmd {
+        Cmd::Repo(cmd) => return cli_repo::run(cmd, &cli.who),
         Cmd::Key {
             cmd: KeyCmd::New { path },
         } => key_new(&path),

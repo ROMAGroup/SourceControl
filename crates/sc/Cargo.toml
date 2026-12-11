@@ -13,9 +13,11 @@ getrandom = "0.4.3"
 globset = "0.4.22"
 hkdf = "0.13.0"
 regex = "1.13.2"
+ring = "0.17.14"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+similar = "2.7.0"
 sha2 = "0.11.3"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["net", "io-util", "rt", "macros", "time"] }

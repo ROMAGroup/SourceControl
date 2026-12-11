@@ -56,6 +56,9 @@ pub enum KeyKind {
     Vault,
     /// Recovery key (`sc-recovery-key-v1:`), kept apart from the everyday key.
     Recovery,
+    /// A person's approval signing key (`sc-approver-key-v1:`): the Ed25519
+    /// seed behind `sc approve`. Agents are never given one.
+    Approver,
 }
 
 impl KeyKind {
@@ -64,10 +67,13 @@ impl KeyKind {
         match self {
             KeyKind::Vault => KEY_PREFIX,
             KeyKind::Recovery => RECOVERY_PREFIX,
+            KeyKind::Approver => APPROVER_PREFIX,
         }
     }
 }
 
+/// Prefix of approver key files.
+pub const APPROVER_PREFIX: &str = "sc-approver-key-v1:";
 /// Prefix of recovery key files.
 pub const RECOVERY_PREFIX: &str = "sc-recovery-key-v1:";
 /// The vault key as text (for example from `bw get notes ...`), instead of a

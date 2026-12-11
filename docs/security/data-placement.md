@@ -15,6 +15,17 @@ The server is treated as honest-but-curious at best and hostile at worst: it
 must never be able to read private files, and if it tampers with them the
 client must notice (see [threat-model.md](threat-model.md)).
 
+## Repository history (`.sc/`)
+- `objects/`, `refs.json`, `journal.jsonl`, `approvals/`: public metadata
+  and public file contents. Approvals hold names and public keys only.
+- Private file contents and their paths: in the vault (see "History" in
+  [../design.md](../design.md)). A commit only names a random token.
+- `local/`: client only. It caches each commit's private path list and
+  hashes so `sc status` works without the key. It is never synced, and a
+  server must refuse it.
+- Approver keys (`sc-approver-key-v1:`): client only, kept by one person.
+  The scanner blocks them in public files.
+
 ## Classes, from `.sc-visibility`
 ```text
 # class   glob                 last matching line wins
