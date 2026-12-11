@@ -14,7 +14,7 @@ How SourceControl works today and why. Security detail lives in
 | `scan` | Secret scanner | Pattern + entropy rules for known token shapes; findings never carry the value. A safety net, not a proof. |
 | `config` | Env-only settings, key files | Nothing secret in the repo; key files must be owner-only on Unix. |
 | `repo` | History: commits, branches, merge, journal | See "History" below. |
-| `merge` | Three-way line merge, unified diffs | `similar` (Myers diff) finds each side's edits; overlapping edits become conflict markers. |
+| `merge` | Three-way line merge, unified diffs | Our own longest-common-subsequence line diff, exact by construction (`similar` 2.7 misreported positions, see RT-H13); overlapping edits become conflict markers. |
 | `gov` | Governance rules, signed approvals | See [governance.md](governance.md). Ed25519 from `ring`. |
 | `report` | HTML report | Self-contained, CSP-locked, escapes everything. Design rules in [ui/DESIGN.md](ui/DESIGN.md). |
 
@@ -50,9 +50,12 @@ A repository is a `.sc/` directory at the root.
   conflicting one writes markers and waits for `sc commit`.
 - **Log order.** Newest first, and a parent is never listed before its
   children.
-- **Paths from trees** are checked before any file is written. Paths with
-  `..`, absolute paths, drive letters, backslashes, `.sc` and `.git` are
-  refused (`t42_*`).
+- **Paths from trees** are checked before any file is written. A path is
+  refused if it contains `..`, is absolute, has a drive letter or a
+  backslash, or contains `.sc`/`.git` (in any case, at any depth, including
+  8.3 short names like `GIT~1`). Device names, a trailing dot or space, and
+  paths that collide by case are refused too. Commit applies the same rules,
+  so a tree that works on one OS works on every OS (`t42_*`, `rt_h3*`).
 
 Measured on one Windows 11 laptop, debug build: commit, branch, switch and
 merge of a small tree each take under 50 ms. Larger trees are the subject

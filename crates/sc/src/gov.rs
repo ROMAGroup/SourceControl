@@ -312,6 +312,9 @@ pub struct Approval {
     pub repository: String,
     /// The approved commit (the tip being merged).
     pub commit: String,
+    /// The branch it may be merged into: an approval for `release` does
+    /// not let the same change onto `main` (RT-H10).
+    pub branch: String,
     /// Approver's name, as in `.sc-governance`.
     pub name: String,
     /// Approver's public key, hex.
@@ -338,6 +341,7 @@ impl Approval {
             self.format,
             &self.repository,
             &self.commit,
+            &self.branch,
             &self.name,
             &self.key,
             self.time,
@@ -348,10 +352,12 @@ impl Approval {
     }
 
     /// Signs a new approval with the approver's 32-byte seed.
+    #[allow(clippy::too_many_arguments)]
     pub fn sign(
         seed: &crypto::Key,
         repository: &str,
         commit: &str,
+        branch: &str,
         name: &str,
         time: u64,
         override_freeze: bool,
@@ -363,6 +369,7 @@ impl Approval {
             format: 1,
             repository: repository.to_string(),
             commit: commit.to_string(),
+            branch: branch.to_string(),
             name: name.to_string(),
             key: crypto::hex(kp.public_key().as_ref()),
             time,
@@ -376,7 +383,19 @@ impl Approval {
 
     /// Checks the signature against the key `.sc-governance` lists for this
     /// approver, and that it approves `commit`. Returns why not, if not.
-    pub fn verify(&self, gov: &Governance, repository: &str, commit: &str) -> Result<(), String> {
+    pub fn verify(
+        &self,
+        gov: &Governance,
+        repository: &str,
+        commit: &str,
+        branch: &str,
+    ) -> Result<(), String> {
+        if self.branch != branch {
+            return Err(format!(
+                "approves merging into {}, not {branch}",
+                self.branch
+            ));
+        }
         if self.commit != commit {
             return Err("approves a different commit".into());
         }
@@ -455,22 +474,25 @@ mod tests {
         let g = Governance::parse(&format!("approver alice {}\n", public_key_hex(&k).unwrap()))
             .unwrap();
         let c = "a".repeat(64);
-        let a = Approval::sign(&k, "r", &c, "alice", 1, false, "").unwrap();
-        assert!(a.verify(&g, "r", &c).is_ok());
-        assert!(a.verify(&g, "r", &"b".repeat(64)).is_err());
+        let a = Approval::sign(&k, "r", &c, "main", "alice", 1, false, "").unwrap();
+        assert!(a.verify(&g, "r", &c, "main").is_ok());
+        assert!(a.verify(&g, "r", &"b".repeat(64), "main").is_err());
         let mut t = a.clone();
         t.override_freeze = true;
-        assert!(t.verify(&g, "r", &c).is_err(), "edited approval must fail");
-        let forged = Approval::sign(&other, "r", &c, "alice", 1, false, "").unwrap();
         assert!(
-            forged.verify(&g, "r", &c).is_err(),
+            t.verify(&g, "r", &c, "main").is_err(),
+            "edited approval must fail"
+        );
+        let forged = Approval::sign(&other, "r", &c, "main", "alice", 1, false, "").unwrap();
+        assert!(
+            forged.verify(&g, "r", &c, "main").is_err(),
             "unlisted key must fail"
         );
         let mut renamed = a.clone();
         renamed.name = "bob".into();
-        assert!(renamed.verify(&g, "r", &c).is_err());
+        assert!(renamed.verify(&g, "r", &c, "main").is_err());
         assert!(
-            a.verify(&g, "fork", &c).is_err(),
+            a.verify(&g, "fork", &c, "main").is_err() && a.verify(&g, "r", &c, "release").is_err(),
             "replay in another repository must fail"
         );
     }

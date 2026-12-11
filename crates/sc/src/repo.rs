@@ -215,9 +215,10 @@ pub struct JournalEntry {
 struct LocalMerge {
     theirs: String,
     branch: String,
-    /// Protected paths this merge was approved to change.
+    /// Protected paths this merge was approved to change, with the approved
+    /// content key (none: approved deletion).
     #[serde(default)]
-    approved: Vec<String>,
+    approved: BTreeMap<String, Option<String>>,
     /// An approval allows this merge through a freeze.
     #[serde(default)]
     freeze_override: bool,
@@ -371,6 +372,11 @@ fn bad_component(c: &str) -> bool {
     }
     let lower = c.to_ascii_lowercase();
     if lower == DIR || lower == ".git" {
+        return true;
+    }
+    // Windows 8.3 short names (`GIT~1` is `.git`) (RT-H3b).
+    let b = lower.as_bytes();
+    if b.windows(2).any(|w| w[0] == b'~' && w[1].is_ascii_digit()) {
         return true;
     }
     let stem = lower.split('.').next().unwrap_or("");
@@ -1035,6 +1041,14 @@ impl Repo {
         let merge = self.read_merge_state();
         let pol = Policy::load(&self.root)?;
         let files = self.working(&pol)?;
+        let mut folded = HashSet::new();
+        for (p, _, _) in &files {
+            if !folded.insert(p.to_lowercase()) {
+                return Err(RepoError::Usage(format!(
+                    "{p:?} differs from another file only in case; that is one file on Windows and macOS. Rename one of them"
+                )));
+            }
+        }
 
         // Secrets in public files: refuse, naming every file.
         let mut blocked = Vec::new();
@@ -1064,6 +1078,11 @@ impl Repo {
         };
         if !exposed.is_empty() && !opts.allow_exposure {
             return Err(RepoError::Exposure(exposed));
+        }
+        if !exposed.is_empty() && opts.by.agent.is_some() {
+            return Err(RepoError::Governance(
+                "an agent cannot confirm making files public; a person must run this commit".into(),
+            ));
         }
 
         let n_private = files.iter().filter(|f| f.1 == Class::Private).count();
@@ -1126,9 +1145,10 @@ impl Repo {
             ));
         }
         self.enforce_commit_rules(
-            &refs.head,
+            &refs,
             parent.as_deref(),
             &changes,
+            &new_snap,
             &opts.by,
             merge.as_ref(),
             v,
@@ -1194,18 +1214,31 @@ impl Repo {
             None => String::new(),
         };
         let new_text = fs::read_to_string(self.root.join(policy::POLICY_FILE)).unwrap_or_default();
-        if old_text == new_text {
-            return Ok(vec![]);
-        }
         let old = Policy::parse(&old_text)?;
-        let mut paths: BTreeSet<&str> = parent_snap.keys().map(String::as_str).collect();
-        paths.extend(files.iter().map(|f| f.0.as_str()));
-        Ok(paths
-            .into_iter()
-            .filter(|p| *p != policy::POLICY_FILE)
-            .filter(|p| pol.classify(p) == Class::Public && old.classify(p) != Class::Public)
-            .map(str::to_string)
-            .collect())
+        // Contents that were private in the parent, so moving or copying a
+        // private file to a public path counts too (RT-H11).
+        let private_hashes: HashSet<&str> = parent_snap
+            .values()
+            .filter(|e| e.class == Class::Private)
+            .map(|e| e.key.as_str())
+            .collect();
+        let mut out = Vec::new();
+        for (p, class, data) in files {
+            if *class != Class::Public || p == policy::POLICY_FILE {
+                continue;
+            }
+            // Only files present now: naming deleted private files in a
+            // public commit would leak their names (RT-H7).
+            let by_rule = old_text != new_text && old.classify(p) != Class::Public;
+            let by_move = !data.is_empty()
+                && private_hashes.contains(content_hash(data).as_str())
+                && parent_snap.get(p).is_none_or(|e| e.class != Class::Public);
+            if by_rule || by_move {
+                out.push(p.clone());
+            }
+        }
+        let _ = pol;
+        Ok(out)
     }
 
     // ---- history ----
@@ -1435,6 +1468,12 @@ impl Repo {
     /// Creates a branch at `at` (default: the current commit).
     pub fn create_branch(&self, name: &str, at: Option<&str>, by: &By) -> Result<String> {
         check_branch_name(name)?;
+        if name.len() >= 6 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
+            // It would shadow commits whose id starts with it (RT-H9).
+            return Err(RepoError::Usage(format!(
+                "{name:?} looks like a commit id; pick a branch name with a letter outside a-f"
+            )));
+        }
         let _lock = self.lock()?;
         let mut refs = self.read_refs()?;
         if refs.branches.contains_key(name) {
@@ -1446,6 +1485,7 @@ impl Repo {
                 RepoError::Usage("commit something first: a branch needs a commit".into())
             })?,
         };
+        self.check_new_protected_branch(&refs, name, &id)?;
         self.move_branch(&mut refs, name, Some(id.clone()), "branch", by)?;
         Ok(id)
     }
@@ -1493,6 +1533,9 @@ impl Repo {
     /// Makes the working tree go from `cur` to `next`: writes changed files,
     /// removes files `next` does not have. Checks everything before writing.
     fn checkout(&self, cur: &Snapshot, next: &Snapshot, v: Option<&Vault>) -> Result<()> {
+        // Two paths that differ only in case are one file on Windows and
+        // macOS: refuse such a tree everywhere (RT-H12b).
+        let folded = case_folded(next)?;
         let mut writes = Vec::new();
         for (p, e) in next {
             check_stored_path(p)?;
@@ -1537,7 +1580,9 @@ impl Repo {
             vault::write_atomic(&abs, &data)?;
         }
         for p in cur.keys() {
-            if !next.contains_key(p) {
+            // A case-only rename: on Windows and macOS the new name is the
+            // same file, already written above, so do not delete it (RT-H12c).
+            if !next.contains_key(p) && !folded.contains(&p.to_lowercase()) {
                 check_stored_path(p)?;
                 let abs = self.root.join(p);
                 match fs::remove_file(&abs) {
@@ -1589,11 +1634,24 @@ impl Repo {
         let here = self.current_branch()?;
         let gov = self.governance_at(Some(&ours), v)?;
         let protected_branch = gov.is_protected_branch(&here);
-        let (approved, freeze_override) = if protected_branch {
-            self.check_merge(&gov, &here, &ours, &theirs, base.as_deref(), v)?
-        } else {
-            (vec![], false)
-        };
+        // Agent rules and freezes apply to every branch; approvals of
+        // protected paths only on protected ones (RT-H6, RT-H8).
+        let (approved_paths, freeze_override) = self.check_merge(
+            &gov,
+            &here,
+            &ours,
+            &theirs,
+            base.as_deref(),
+            protected_branch,
+            v,
+        )?;
+        let approved: BTreeMap<String, Option<String>> = approved_paths
+            .into_iter()
+            .map(|p| {
+                let k = t.get(&p).map(|e| e.key.clone());
+                (p, k)
+            })
+            .collect();
         // A protected branch always gets a merge commit, so its first-parent
         // history shows every change that landed and the approvals for it.
         if base.as_deref() == Some(ours.as_str()) && !protected_branch {
@@ -1757,14 +1815,14 @@ impl Repo {
     /// Undoes the last move of the current branch (a commit, merge or undo).
     /// The working tree is not touched, so nothing typed is lost; the undone
     /// commit stays in the journal and can be brought back with another undo.
-    pub fn undo(&self, by: &By) -> Result<JournalEntry> {
+    pub fn undo(&self, by: &By, v: Option<&Vault>) -> Result<JournalEntry> {
         let _lock = self.lock()?;
         let mut refs = self.read_refs()?;
         let branch = refs.head.clone();
         let current = refs.branches.get(&branch).cloned();
-        let gov = self
-            .governance_at(current.as_deref(), None)
-            .unwrap_or_default();
+        // Fail closed: rules that cannot be read (for example a private
+        // .sc-governance without the vault) stop the undo (RT-H1).
+        let gov = self.governance_at(current.as_deref(), v)?;
         if gov.hold {
             return Err(RepoError::Governance(
                 "a legal hold is on: history may not be rewound. Commit a fix instead".into(),
@@ -1794,14 +1852,9 @@ impl Repo {
     /// working tree's file when there is no commit yet.
     pub fn governance_at(&self, commit: Option<&str>, v: Option<&Vault>) -> Result<Governance> {
         let text = match commit {
-            Some(c) => match self
-                .snapshot(c, v)
-                .or_else(|e| match e {
-                    RepoError::NeedVault(_) => self.public_snapshot(c),
-                    e => Err(e),
-                })?
-                .get(gov::GOV_FILE)
-            {
+            // Fail closed: if the rules cannot be read, nothing proceeds
+            // as if there were none (RT-H1).
+            Some(c) => match self.snapshot(c, v)?.get(gov::GOV_FILE) {
                 Some(e) if e.class == Class::Public || v.is_some() => {
                     String::from_utf8_lossy(&self.read_entry(e, v)?).into_owned()
                 }
@@ -1813,33 +1866,18 @@ impl Repo {
         Governance::parse(&text).map_err(|e| RepoError::Usage(e.to_string()))
     }
 
-    fn public_snapshot(&self, commit: &str) -> Result<Snapshot> {
-        let c = self.read_commit(commit)?;
-        Ok(self
-            .read_tree(&c.tree)?
-            .files
-            .into_iter()
-            .map(|(p, id)| {
-                (
-                    p,
-                    Entry {
-                        class: Class::Public,
-                        key: id,
-                    },
-                )
-            })
-            .collect())
-    }
-
+    #[allow(clippy::too_many_arguments)]
     fn enforce_commit_rules(
         &self,
-        branch: &str,
+        refs: &Refs,
         parent: Option<&str>,
         changes: &[Change],
+        new_snap: &Snapshot,
         by: &By,
         merge: Option<&LocalMerge>,
         v: Option<&Vault>,
     ) -> Result<()> {
+        let branch = refs.head.as_str();
         let gov = self.governance_at(parent, v)?;
         if let Some(agent) = &by.agent {
             for c in changes {
@@ -1851,20 +1889,17 @@ impl Repo {
                 }
             }
         }
-        if parent.is_none() || !gov.is_protected_branch(branch) {
+        if parent.is_none() {
+            // The very first commit of a repository sets up its rules. A
+            // protected branch that is unborn later (for example after
+            // its history was lost) cannot be restarted by a plain commit (RT-H1b).
+            if !refs.branches.is_empty() && self.governance_at(None, v)?.is_protected_branch(branch)
+            {
+                return Err(RepoError::Governance(format!(
+                    "{branch} is protected and has no commits here; create it from an existing protected branch instead"
+                )));
+            }
             return Ok(());
-        }
-        let approved: &[String] = merge.map_or(&[], |m| m.approved.as_slice());
-        let needs: Vec<String> = changes
-            .iter()
-            .filter(|c| gov.protection(&c.path).is_some() && !approved.contains(&c.path))
-            .map(|c| c.path.clone())
-            .collect();
-        if !needs.is_empty() {
-            return Err(RepoError::Governance(format!(
-                "{branch} is protected and these paths need a person's approval: {}. Commit on another branch (`sc switch -c <name>`), have a person run `sc approve <branch>`, then `sc merge <branch>` here",
-                needs.join(", ")
-            )));
         }
         let today = (now() / 86_400) as i64;
         if let Some(f) = gov.frozen(branch, today)
@@ -1875,7 +1910,53 @@ impl Repo {
                 f.line
             )));
         }
+        if !gov.is_protected_branch(branch) {
+            return Ok(());
+        }
+        // A merge approval covers exactly the contents that were approved,
+        // not whatever a conflict resolution puts at those paths (RT-H2).
+        let approved = |c: &Change| {
+            merge.is_some_and(|m| {
+                m.approved
+                    .get(&c.path)
+                    .is_some_and(|want| *want == new_snap.get(&c.path).map(|e| e.key.clone()))
+            })
+        };
+        let needs: Vec<String> = changes
+            .iter()
+            .filter(|c| gov.protection(&c.path).is_some() && !approved(c))
+            .map(|c| c.path.clone())
+            .collect();
+        if !needs.is_empty() {
+            return Err(RepoError::Governance(format!(
+                "{branch} is protected and these paths need a person's approval of exactly this content: {}. Commit on another branch (`sc switch -c <name>`), have a person run `sc approve <branch>`, then `sc merge <branch>` here. If a merge conflict touched them, resolve it on that branch instead and get it approved",
+                needs.join(", ")
+            )));
+        }
         Ok(())
+    }
+
+    /// A new protected branch must start from history that is already on a
+    /// protected branch, so unapproved work cannot become its history (RT-H5).
+    fn check_new_protected_branch(&self, refs: &Refs, name: &str, at: &str) -> Result<()> {
+        let gov = self.governance_at(Some(at), None)?;
+        let here = match refs.branches.get(&refs.head) {
+            Some(h) => self.governance_at(Some(h), None)?,
+            None => Governance::default(),
+        };
+        if !gov.is_protected_branch(name) && !here.is_protected_branch(name) {
+            return Ok(());
+        }
+        for (b, tip) in &refs.branches {
+            if self.governance_at(Some(tip), None)?.is_protected_branch(b)
+                && self.ancestors(tip)?.contains(at)
+            {
+                return Ok(());
+            }
+        }
+        Err(RepoError::Governance(format!(
+            "{name} is a protected branch: create it from a commit already on a protected branch, then merge approved work into it"
+        )))
     }
 
     /// Range of commits `theirs` brings that `ours` lacks.
@@ -1894,6 +1975,7 @@ impl Repo {
     /// from the protected branch, never from the branch being merged).
     /// Returns the protected paths it is approved to change and whether an
     /// approval overrides a freeze.
+    #[allow(clippy::too_many_arguments)]
     fn check_merge(
         &self,
         gov: &Governance,
@@ -1901,6 +1983,7 @@ impl Repo {
         ours: &str,
         theirs: &str,
         base: Option<&str>,
+        protected_branch: bool,
         v: Option<&Vault>,
     ) -> Result<(Vec<String>, bool)> {
         let range = self.range(ours, theirs)?;
@@ -1926,11 +2009,15 @@ impl Repo {
             Some(b) => self.snapshot(b, v)?,
             None => Snapshot::new(),
         };
-        let protected: Vec<String> = diff_snapshots(&b, &self.snapshot(theirs, v)?)
-            .into_iter()
-            .filter(|c| gov.protection(&c.path).is_some())
-            .map(|c| c.path)
-            .collect();
+        let protected: Vec<String> = if protected_branch {
+            diff_snapshots(&b, &self.snapshot(theirs, v)?)
+                .into_iter()
+                .filter(|c| gov.protection(&c.path).is_some())
+                .map(|c| c.path)
+                .collect()
+        } else {
+            vec![]
+        };
         let day = (now() / 86_400) as i64;
         match self.approval_problem(gov, branch, &range, theirs, &protected, day)? {
             (None, over) => Ok((protected, over)),
@@ -1963,7 +2050,9 @@ impl Repo {
         let valid: Vec<Approval> = self
             .approvals(theirs)?
             .into_iter()
-            .filter(|a| a.verify(gov, &self.id, theirs).is_ok() && !authors.contains(&a.name))
+            .filter(|a| {
+                a.verify(gov, &self.id, theirs, branch).is_ok() && !authors.contains(&a.name)
+            })
             .collect();
         let names: BTreeSet<&str> = valid.iter().map(|a| a.name.as_str()).collect();
         let short = &theirs[..12];
@@ -2028,9 +2117,11 @@ impl Repo {
 
     /// Records a person's signed approval of one commit. Agents never
     /// approve: approvals need a person's approver key.
+    #[allow(clippy::too_many_arguments)]
     pub fn approve(
         &self,
         rev: &str,
+        into: &str,
         seed: &crypto::Key,
         name: &str,
         override_freeze: bool,
@@ -2045,6 +2136,7 @@ impl Repo {
         if !gov::check_person_name(name) {
             return Err(RepoError::Usage(format!("bad approver name {name:?}")));
         }
+        check_branch_name(into)?;
         let commit = self.resolve(rev)?;
         let c = self.read_commit(&commit)?;
         if c.by.person.as_deref() == Some(name) {
@@ -2052,8 +2144,17 @@ impl Repo {
                 "{name} made this commit; someone else must approve it"
             )));
         }
-        let a = Approval::sign(seed, &self.id, &commit, name, now(), override_freeze, note)
-            .map_err(RepoError::Usage)?;
+        let a = Approval::sign(
+            seed,
+            &self.id,
+            &commit,
+            into,
+            name,
+            now(),
+            override_freeze,
+            note,
+        )
+        .map_err(RepoError::Usage)?;
         let _lock = self.lock()?;
         let p = self.approvals_path(&commit);
         fs::create_dir_all(p.parent().expect("has parent"))?;
@@ -2115,17 +2216,17 @@ impl Repo {
             if let Some(p1) = &p1 {
                 let gov = self.governance_at(Some(p1), v)?;
                 if gov.is_protected_branch(branch) {
-                    let protected: Vec<String> = self
+                    let changed: Vec<Change> = self
                         .diff(Some(p1), &id, v)?
                         .into_iter()
                         .filter(|ch| gov.protection(&ch.path).is_some())
-                        .map(|ch| ch.path)
                         .collect();
+                    let protected: Vec<String> = changed.iter().map(|ch| ch.path.clone()).collect();
                     let day = (c.time / 86_400) as i64;
                     match c.parents.get(1) {
                         Some(theirs) => {
                             for a in self.approvals(theirs)? {
-                                let check = a.verify(&gov, &self.id, theirs);
+                                let check = a.verify(&gov, &self.id, theirs, branch);
                                 item.approvals.push(ApprovalCheck {
                                     name: a.name.clone(),
                                     valid: check.is_ok(),
@@ -2155,7 +2256,14 @@ impl Repo {
                             }
                         }
                     }
-                    item.protected_changes = protected;
+                    // Evidence may go to outside auditors: private names stay hidden.
+                    item.protected_changes = changed
+                        .iter()
+                        .map(|ch| match ch.class {
+                            Class::Public => ch.path.clone(),
+                            _ => "(private file)".to_string(),
+                        })
+                        .collect();
                 }
             }
             commits.push(item);
@@ -2300,6 +2408,19 @@ pub struct Leak {
     pub path: String,
     /// What was found (never the value).
     pub findings: Vec<crate::scan::Finding>,
+}
+
+/// Lower-cased paths of a snapshot; an error if two paths collide.
+fn case_folded(s: &Snapshot) -> Result<HashSet<String>> {
+    let mut seen = HashSet::new();
+    for p in s.keys() {
+        if !seen.insert(p.to_lowercase()) {
+            return Err(RepoError::Corrupt(format!(
+                "two paths differ only in case ({p:?}); they would be one file on Windows and macOS"
+            )));
+        }
+    }
+    Ok(seen)
 }
 
 /// Differences from `a` to `b`.

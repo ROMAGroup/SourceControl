@@ -118,6 +118,8 @@ fn redteam() -> Vec<Step> {
                 "transport",
                 "--test",
                 "history",
+                "--test",
+                "redteam_history",
             ],
             &[],
         ),

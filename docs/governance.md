@@ -35,12 +35,15 @@ hold                               # legal hold: no branch may be rewound
      path is refused.
    - The work goes on a branch (`sc switch -c fix-tcp`).
    - A person reviews it (`sc show fix-tcp -p`) and signs:
-     `sc approve fix-tcp --as bob --key ~/bob.key --note "read it"`.
+     `sc approve fix-tcp --into main --as bob --key ~/bob.key --note "read it"`.
    - Then anyone merges it with `sc merge fix-tcp`.
 3. **What counts as an approval.**
    - It is signed with a key `.sc-governance` lists for that name.
-   - It is for the exact commit being merged. A later commit needs a new
-     approval.
+   - It is for the exact commit being merged, in this repository, into
+     the named branch. A later commit needs a new approval.
+   - If a merge conflict changes the approved contents of a protected
+     file, the approval no longer covers it. Resolve conflicts on the
+     branch and get that approved instead.
    - The approver is not the person or agent behind any commit in the
      change.
    - Each owned path needs at least one approval from one of its owners.
@@ -48,11 +51,19 @@ hold                               # legal hold: no branch may be rewound
 4. **Agents never approve.** Approval keys belong to people, and
    `sc approve` refuses to run as an agent. People create a key with
    `sc approver keygen ~/bob.key --as bob` and never hand it to an agent.
-5. **Protected history only moves forward.**
+5. **Agent rules and freezes apply to every branch**, and every merge
+   re-checks the incoming commits, fast-forwards included.
+6. **Rules that cannot be read stop the action.** If `.sc-governance` is
+   private and the vault is not set up, `undo`, `commit` and `merge` refuse.
+   They never act as if there were no rules. Make it public (it holds only
+   names and public keys): `public .sc-governance`.
+7. **Protected history only moves forward.**
    - `sc undo` is refused on protected branches.
    - With `hold`, it is refused on every branch.
    - Merges into a protected branch always create a merge commit, so the
      first-parent history lists every change that landed.
+   - A protected branch can only be created from a commit already on a
+     protected branch.
 
 ## Checking it afterwards
 - `sc audit` checks the journal. Every branch move and approval is one line
@@ -66,7 +77,7 @@ hold                               # legal hold: no branch may be rewound
   - each approval, and whether its signature holds;
   - the rule it broke, if any;
   - the audit chain, storage health and the leak scan.
-  It re-checks everything from history, so a change that skipped the local
+  Private file names appear as `(private file)`. It re-checks everything from history, so a change that skipped the local
   check (for example by someone editing `.sc` by hand) shows up as a
   violation.
 - `sc rules <path>` says who owns a path, whether changing it needs

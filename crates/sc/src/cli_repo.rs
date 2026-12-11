@@ -182,6 +182,9 @@ pub enum RepoCmd {
     Approve {
         /// Branch or commit to approve.
         rev: String,
+        /// The branch it may be merged into (default: the current branch).
+        #[arg(long)]
+        into: Option<String>,
         /// Your name as listed in .sc-governance.
         #[arg(long = "as")]
         name: String,
@@ -590,7 +593,8 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
         }
         RepoCmd::Undo { json } => {
             let r = here()?;
-            let e = r.undo(&by)?;
+            let v = vault_opt()?;
+            let e = r.undo(&by, v.as_ref())?;
             if json {
                 println!(
                     "{}",
@@ -757,6 +761,7 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
         }
         RepoCmd::Approve {
             rev,
+            into,
             name,
             key,
             override_freeze,
@@ -776,7 +781,11 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             let changes = r
                 .diff(parent.as_deref(), &commit, v.as_ref())
                 .unwrap_or_default();
-            let a = r.approve(&commit, &seed, &name, override_freeze, &note, &by)?;
+            let into = match into {
+                Some(b) => b,
+                None => r.current_branch()?,
+            };
+            let a = r.approve(&commit, &into, &seed, &name, override_freeze, &note, &by)?;
             if json {
                 println!("{}", serde_json::to_string(&a)?);
             } else {

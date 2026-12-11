@@ -148,10 +148,10 @@ fn undo_moves_the_branch_back_and_again_redoes_without_touching_files() {
     let c1 = commit(&e, "1", person("p")).unwrap();
     put(&e, "a", "2");
     let c2 = commit(&e, "2", person("p")).unwrap();
-    e.repo.undo(&person("p")).unwrap();
+    e.repo.undo(&person("p"), None).unwrap();
     assert_eq!(e.repo.head().unwrap().unwrap(), c1);
     assert_eq!(fs::read_to_string(e.root.join("a")).unwrap(), "2");
-    e.repo.undo(&person("p")).unwrap();
+    e.repo.undo(&person("p"), None).unwrap();
     assert_eq!(e.repo.head().unwrap().unwrap(), c2);
     assert!(e.repo.audit().unwrap().ok);
 }
@@ -429,12 +429,20 @@ fn t46_protected_change_needs_an_owner_who_did_not_write_it() {
     // An agent cannot approve, even holding a key.
     assert!(
         g.e.repo
-            .approve(&tip, &g.bob, "bob", false, "", &agent("claude", "bob"))
+            .approve(
+                &tip,
+                "main",
+                &g.bob,
+                "bob",
+                false,
+                "",
+                &agent("claude", "bob")
+            )
             .is_err()
     );
     // Alice is an approver but not an owner of net/.
     g.e.repo
-        .approve(&tip, &g.alice, "alice", false, "", &person("alice"))
+        .approve(&tip, "main", &g.alice, "alice", false, "", &person("alice"))
         .unwrap();
     let err =
         g.e.repo
@@ -444,7 +452,15 @@ fn t46_protected_change_needs_an_owner_who_did_not_write_it() {
     assert!(err.contains("owners"), "{err}");
     // Bob owns net/ but the commit is on his behalf: an author's approval does not count.
     g.e.repo
-        .approve(&tip, &g.bob, "bob", false, "", &person("bob-reviewer"))
+        .approve(
+            &tip,
+            "main",
+            &g.bob,
+            "bob",
+            false,
+            "",
+            &person("bob-reviewer"),
+        )
         .ok();
     assert!(g.e.repo.merge("feat", &person("x"), None).is_err());
 }
@@ -454,7 +470,15 @@ fn owner_approval_lets_a_protected_change_land_and_evidence_shows_it() {
     let g = governed("");
     let tip = feature(&g, "net/a.rs", agent("claude", "carol"));
     g.e.repo
-        .approve(&tip, &g.bob, "bob", false, "read it", &person("bob"))
+        .approve(
+            &tip,
+            "main",
+            &g.bob,
+            "bob",
+            false,
+            "read it",
+            &person("bob"),
+        )
         .unwrap();
     assert_eq!(
         g.e.repo
@@ -480,14 +504,14 @@ fn t47_forged_or_edited_approvals_do_not_count() {
     let tip = feature(&g, "net/a.rs", agent("claude", "carol"));
     let mallory = Key::generate().unwrap();
     g.e.repo
-        .approve(&tip, &mallory, "bob", false, "", &person("mallory"))
+        .approve(&tip, "main", &mallory, "bob", false, "", &person("mallory"))
         .unwrap();
     assert!(g.e.repo.merge("feat", &person("x"), None).is_err());
     // Edit a real approval for another commit to name this one.
     let other = g.e.repo.resolve("main").unwrap();
     let a =
         g.e.repo
-            .approve(&other, &g.bob, "bob", false, "", &person("bob"))
+            .approve(&other, "main", &g.bob, "bob", false, "", &person("bob"))
             .unwrap();
     let mut forged = a.clone();
     forged.commit = tip.clone();
@@ -504,7 +528,7 @@ fn t48_new_commit_after_approval_needs_a_new_approval() {
     let g = governed("");
     let tip = feature(&g, "net/a.rs", agent("claude", "carol"));
     g.e.repo
-        .approve(&tip, &g.bob, "bob", false, "", &person("bob"))
+        .approve(&tip, "main", &g.bob, "bob", false, "", &person("bob"))
         .unwrap();
     g.e.repo.switch("feat", None, false, &person("x")).unwrap();
     put(&g.e, "net/a.rs", "sneaky extra\n");
@@ -586,7 +610,7 @@ fn t51_agent_deny_is_rechecked_at_merge() {
     commit(&g.e, "ci", agent("claude", "p")).unwrap();
     g.e.repo.switch("main", None, false, &person("x")).unwrap();
     g.e.repo
-        .approve("feat", &g.bob, "bob", false, "", &person("bob"))
+        .approve("feat", "main", &g.bob, "bob", false, "", &person("bob"))
         .unwrap();
     let err =
         g.e.repo
@@ -603,7 +627,7 @@ fn t52_protected_history_and_holds_cannot_be_rewound() {
     put(&g.e, "src/s.rs", "2\n");
     commit(&g.e, "2", person("alice")).unwrap();
     assert!(matches!(
-        g.e.repo.undo(&person("alice")),
+        g.e.repo.undo(&person("alice"), None),
         Err(RepoError::Governance(_))
     ));
     let h = governed("hold\n");
@@ -611,7 +635,7 @@ fn t52_protected_history_and_holds_cannot_be_rewound() {
     put(&h.e, "src/s.rs", "2\n");
     commit(&h.e, "2", person("alice")).unwrap();
     assert!(matches!(
-        h.e.repo.undo(&person("alice")),
+        h.e.repo.undo(&person("alice"), None),
         Err(RepoError::Governance(_))
     ));
 }
@@ -629,11 +653,19 @@ fn t53_freeze_windows_hold_until_overridden() {
     let tip = feature(&g, "src/t.rs", agent("claude", "carol"));
     assert!(g.e.repo.merge("feat", &person("x"), None).is_err());
     g.e.repo
-        .approve(&tip, &g.alice, "alice", false, "", &person("alice"))
+        .approve(&tip, "main", &g.alice, "alice", false, "", &person("alice"))
         .unwrap();
     assert!(g.e.repo.merge("feat", &person("x"), None).is_err());
     g.e.repo
-        .approve(&tip, &g.alice, "alice", true, "hotfix", &person("alice"))
+        .approve(
+            &tip,
+            "main",
+            &g.alice,
+            "alice",
+            true,
+            "hotfix",
+            &person("alice"),
+        )
         .unwrap();
     assert_eq!(
         g.e.repo.merge("feat", &person("x"), None).unwrap().outcome,
