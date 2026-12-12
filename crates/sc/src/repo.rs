@@ -1824,7 +1824,7 @@ impl Repo {
                     .map_or("an empty tree".into(), |p| p[..12].to_string()),
             ));
         }
-        let gov = self.governance_at(parent.as_deref(), v)?;
+        let gov = self.branch_rules(&refs.head, parent.as_deref(), v)?;
         let mut merged_checks: Option<Vec<CheckRun>> = None;
         if merge.as_ref().is_some_and(|m| m.needs_checks) {
             let dir = scratch_dir("merged")?;
@@ -2616,7 +2616,7 @@ impl Repo {
         let o = self.snapshot_visible(&ours, v)?;
         let t = self.snapshot_visible(&theirs, v)?;
         let here = self.current_branch()?;
-        let gov = self.governance_at(Some(&ours), v)?;
+        let gov = self.branch_rules(&here, Some(&ours), v)?;
         let protected_branch = gov.is_protected_branch(&here);
         // Agent rules and freezes apply to every branch; approvals of
         // protected paths only on protected ones (RT-H6, RT-H8).
@@ -3164,7 +3164,7 @@ impl Repo {
         let current = refs.branches.get(&branch).cloned();
         // Fail closed: rules that cannot be read (for example a private
         // .sc-governance without the vault) stop the undo (RT-H1).
-        let gov = self.governance_at(current.as_deref(), v)?;
+        let gov = self.branch_rules(&branch, current.as_deref(), v)?;
         if gov.hold {
             return Err(RepoError::Governance(
                 "a legal hold is on: history may not be rewound. Commit a fix instead".into(),
@@ -3213,6 +3213,28 @@ impl Repo {
             None => fs::read_to_string(self.root.join(gov::GOV_FILE)).unwrap_or_default(),
         };
         Governance::parse(&text).map_err(|e| RepoError::Usage(e.to_string()))
+    }
+
+    /// The rules that bind `branch` at `commit`: the commit's own rules
+    /// file, or, when it carries none, `main`'s (studio lead's decision on
+    /// issue #42). A branch that drops or never had a rules file cannot
+    /// leave the rules `main` sets for it; before, it was judged by no
+    /// rules at all (RH-16). `main` itself, and a repository with no `main`,
+    /// keep the plain reading.
+    pub(crate) fn branch_rules(
+        &self,
+        branch: &str,
+        commit: Option<&str>,
+        v: Option<&Vault>,
+    ) -> Result<Governance> {
+        if let Some(c) = commit
+            && branch != "main"
+            && !self.snapshot_visible(c, v)?.contains_key(gov::GOV_FILE)
+            && let Some(m) = self.read_refs()?.branches.get("main")
+        {
+            return self.governance_at(Some(m), v);
+        }
+        self.governance_at(commit, v)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3656,7 +3678,7 @@ impl Repo {
     /// A new protected branch must start from history that is already on a
     /// protected branch, so unapproved work cannot become its history (RT-H5).
     fn check_new_protected_branch(&self, refs: &Refs, name: &str, at: &str) -> Result<()> {
-        let gov = self.governance_at(Some(at), None)?;
+        let gov = self.branch_rules(name, Some(at), None)?;
         let here = match refs.branches.get(&refs.head) {
             Some(h) => self.governance_at(Some(h), None)?,
             None => Governance::default(),
@@ -3665,7 +3687,9 @@ impl Repo {
             return Ok(());
         }
         for (b, tip) in &refs.branches {
-            if self.governance_at(Some(tip), None)?.is_protected_branch(b)
+            if self
+                .branch_rules(b, Some(tip), None)?
+                .is_protected_branch(b)
                 && self.ancestors(tip)?.contains(at)
             {
                 return Ok(());
@@ -3965,7 +3989,7 @@ impl Repo {
             problem: None,
         };
         if let Some(p1) = &p1 {
-            let gov = self.governance_at(Some(p1), v)?;
+            let gov = self.branch_rules(branch, Some(p1), v)?;
             let day = today.unwrap_or((c.time / 86_400) as i64);
             let protected_branch = gov.is_protected_branch(branch);
             // While frozen, any branch is judged like a protected one, and
@@ -4942,7 +4966,7 @@ impl Repo {
                 // binds the new branch (RV-2).
                 let today = (now() / 86_400) as i64;
                 let line = |at: &str| -> Result<Option<usize>> {
-                    let gov = self.governance_at(Some(at), v)?;
+                    let gov = self.branch_rules(branch, Some(at), v)?;
                     Ok(gov.frozen(branch, today).map(|f| f.line))
                 };
                 let mut freeze = line(tip)?;
@@ -4994,7 +5018,7 @@ impl Repo {
                         "the remote's {branch} has commits yours does not. Pull first (`sc pull`), then push again"
                     )));
                 }
-                let gov = self.governance_at(Some(old), v)?;
+                let gov = self.branch_rules(branch, Some(old), v)?;
                 // A freeze applies to every branch (governance.md rule 6):
                 // a frozen branch is judged like a protected one while the
                 // freeze lasts, by today's date, not the commits' own.
@@ -5078,7 +5102,7 @@ impl Repo {
         // A protected or held branch is a person's call, even when the
         // change would fast-forward: landing is a merge, and merges into
         // protected branches go through approvals.
-        let gov = self.governance_at(Some(&cur), v)?;
+        let gov = self.branch_rules(onto, Some(&cur), v)?;
         if gov.hold || gov.is_protected_branch(onto) {
             return Err(RepoError::Governance(format!(
                 "{onto} is protected: the remote does not merge into it by itself. Merge {from} locally, get the approvals it needs, and push"

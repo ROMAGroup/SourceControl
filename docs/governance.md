@@ -35,6 +35,12 @@ holdout    hidden-tests/**         # held-out tests: always run from the protect
   needs a person.
 - Rules are read **from the protected branch itself**, never from the
   branch being merged. A branch that deletes a rule still meets the rule.
+- **A branch whose commit carries no `.sc-governance` follows `main`'s.**
+  Deleting the file, or never having one, does not leave a branch without
+  rules: commits, merges, undo, pushes, landings and the shared
+  repository all judge it by the rules on `main` (studio lead's decision,
+  issue #42). `main` itself, and a repository with no `main`, read only
+  their own file.
 
 ## How work flows
 1. **Routine work lands without a person.** Commits and merges that touch
