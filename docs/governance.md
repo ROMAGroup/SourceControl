@@ -104,6 +104,11 @@ own** rules to what arrives:
 - On a protected branch, every change that would land is judged again:
   approvals, check results, freezes. A change that got onto someone's local
   `main` by editing `.sc` by hand is refused at the remote.
+- On any frozen branch, protected or not, the remote takes only what a
+  person approved with `--override-freeze`: an approved tip, or merges of
+  approved commits.
+- Approvals and check results travel with every push, including for a tip
+  the remote already has (approved after it was first pushed).
 - Unsafe file names in a tree are refused before anything is written.
 - `sc land` (the remote merges a branch by itself) refuses protected and
   held branches, and runs agent rules and freezes like any merge,

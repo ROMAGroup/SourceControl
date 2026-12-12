@@ -4718,6 +4718,41 @@ impl Repo {
                     )));
                 }
                 let gov = self.governance_at(Some(old), v)?;
+                // A freeze applies to every branch (governance.md rule 6),
+                // not only protected ones. Here nothing moves the branch
+                // during one, except merges a person approved with
+                // `--override-freeze`, as a local commit or merge requires.
+                // Protected and held branches get this in `judge` below.
+                if !(gov.hold || gov.is_protected_branch(branch))
+                    && let Some(f) = gov.frozen(branch, (now() / 86_400) as i64)
+                {
+                    let overridden = |id: &str| {
+                        self.approvals(id).is_ok_and(|list| {
+                            list.iter().any(|a| {
+                                a.override_freeze && a.verify(&gov, &self.id, id, branch).is_ok()
+                            })
+                        })
+                    };
+                    // An approved tip covers the commits up to it (a local
+                    // merge of it fast-forwards); otherwise each new commit
+                    // must be a merge of an approved one.
+                    let mut cur = tip.to_string();
+                    while cur != *old && !overridden(tip) {
+                        let c = self.read_commit(&cur)?;
+                        if !c.parents.get(1).is_some_and(|t| overridden(t)) {
+                            return Err(RepoError::Governance(format!(
+                                "the remote refuses commit {} on {branch}: {branch} is frozen (line {}); only a merge a person approved with --override-freeze lands during a freeze",
+                                &cur[..12],
+                                f.line
+                            )));
+                        }
+                        cur = c.parents.first().cloned().ok_or_else(|| {
+                            RepoError::Governance(format!(
+                                "the remote refuses this history: {branch} is frozen and must continue from its current commit"
+                            ))
+                        })?;
+                    }
+                }
                 if gov.hold || gov.is_protected_branch(branch) {
                     // Walk what would land, newest first, along first parents.
                     let mut cur = tip.to_string();
@@ -4932,7 +4967,14 @@ impl Repo {
             .cloned()
             .ok_or_else(|| RepoError::Usage(format!("no branch named {branch:?} here")))?;
         let (commits, objects) = self.send_objects(&to, &tip)?;
-        self.send_records(&to, &commits)?;
+        // Records for the tip too, even when the remote already has its
+        // objects: an approval given after an earlier push (or after a
+        // refused one) must still reach the remote.
+        let mut with_tip = commits.clone();
+        if !with_tip.contains(&tip) {
+            with_tip.push(tip.clone());
+        }
+        self.send_records(&to, &with_tip)?;
         let (private, private_skipped) = self.send_private(&commits, v, remote_vault)?;
         let outcome = to.receive(branch, &tip, by, remote_vault)?;
         Ok(SyncResult {
