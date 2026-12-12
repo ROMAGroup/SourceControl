@@ -82,7 +82,11 @@ holdout    hidden-tests/**         # held-out tests: always run from the protect
    - Merges into a protected branch always create a merge commit, so the
      first-parent history lists every change that landed.
    - A protected branch can only be created from a commit already on a
-     protected branch.
+     protected branch: on its first-parent line, and brought there by a
+     move that was judged (the journal shows the branch was protected
+     before that move, or was created protected). A branch made protected
+     by its own unreviewed commit is not a source until a judged commit
+     lands on it (T127).
 
 ## Checking it afterwards
 - `sc audit` checks the journal. Every branch move and approval is one line

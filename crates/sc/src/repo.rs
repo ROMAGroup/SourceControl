@@ -3735,11 +3735,23 @@ impl Repo {
         if !gov.is_protected_branch(name) && !here.is_protected_branch(name) {
             return Ok(());
         }
+        // Read once for every branch (RP-10).
+        let mut journal: BTreeMap<String, Vec<(Option<String>, String)>> = BTreeMap::new();
+        for e in self.journal_entries()? {
+            if let Some(n) = e.new {
+                journal.entry(e.branch).or_default().push((e.old, n));
+            }
+        }
         for (b, tip) in &refs.branches {
             if self
                 .branch_rules(b, Some(tip), None)?
                 .is_protected_branch(b)
-                && self.ancestors(tip)?.contains(at)
+                && self.arrived_protected(
+                    b,
+                    tip,
+                    at,
+                    journal.get(b).map(Vec::as_slice).unwrap_or(&[]),
+                )?
             {
                 return Ok(());
             }
@@ -3747,6 +3759,71 @@ impl Repo {
         Err(RepoError::Governance(format!(
             "{name} is a protected branch: create it from a commit already on a protected branch, then merge approved work into it"
         )))
+    }
+
+    /// Whether `at` reached branch `b` while `b` was protected, so the move
+    /// that brought it was judged. The protection a branch's tip states is
+    /// not enough: an unprotected `main` can be pushed to commits whose own
+    /// rules protect `main`, unjudged (T127, issue #35).
+    ///
+    /// The journal (`moves`: `b`'s lines, oldest first) names the move that
+    /// brought `at` onto `b`'s first-parent line. It counts if the rules at
+    /// that move's old commit protected `b`, or if `b` was created there
+    /// already protected, which `check_new_protected_branch` itself allowed
+    /// (or it was the repository's first branch). Only the first-parent
+    /// line is judged when a branch moves, so a commit that came in under a
+    /// merge's second parent does not count (RP-5). A tip the journal has
+    /// not reached counts as a move from the last journaled commit only
+    /// while it is pending in this process, as an import's branches are; a
+    /// tip already on disk with no journal line is not trusted (RP-7).
+    fn arrived_protected(
+        &self,
+        b: &str,
+        tip: &str,
+        at: &str,
+        moves: &[(Option<String>, String)],
+    ) -> Result<bool> {
+        // `at` must still be on `b`'s own line: a move that brought it can
+        // since have been undone.
+        let mut cur = Some(tip.to_string());
+        while cur.as_deref() != Some(at) {
+            match cur {
+                Some(c) => cur = self.read_commit(&c)?.parents.into_iter().next(),
+                None => return Ok(false),
+            }
+        }
+        let mut moves = moves.to_vec();
+        if moves.last().map(|(_, n)| n.as_str()) != Some(tip) {
+            let on_disk = self.read_refs()?.branches.get(b).cloned();
+            if on_disk.as_deref() == Some(tip) {
+                return Ok(false);
+            }
+            let last = moves.last().map(|(_, n)| n.clone());
+            moves.push((last, tip.to_string()));
+        }
+        for (old, new) in moves.iter().rev() {
+            // Walk the move's first-parent line from `new` down to `old`.
+            let mut cur = Some(new.clone());
+            let mut found = false;
+            while let Some(c) = cur {
+                if Some(&c) == old.as_ref() {
+                    break;
+                }
+                if c == at {
+                    found = true;
+                    break;
+                }
+                cur = self.read_commit(&c)?.parents.into_iter().next();
+            }
+            if !found {
+                continue;
+            }
+            return Ok(match old {
+                Some(old) => self.governance_at(Some(old), None)?.is_protected_branch(b),
+                None => self.governance_at(Some(new), None)?.is_protected_branch(b),
+            });
+        }
+        Ok(false)
     }
 
     /// Range of commits `theirs` brings that `ours` lacks.
