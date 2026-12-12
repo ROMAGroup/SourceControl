@@ -2319,6 +2319,11 @@ impl Repo {
             })?,
         };
         self.check_new_protected_branch(&refs, name, &id)?;
+        // In the repository that holds the locks, a branch at a commit no
+        // branch has (an undone one, say) is checked like a push (RV-6).
+        if self.remote().is_none() {
+            self.check_received_locks(&refs, None, &id)?;
+        }
         self.move_branch(&mut refs, name, Some(id.clone()), "branch", by)?;
         Ok(id)
     }
@@ -2517,6 +2522,12 @@ impl Repo {
             protected_branch,
             v,
         )?;
+        // In the repository that holds the locks, what a merge brings in is
+        // checked like a push: no push will check it later (a commit made
+        // before the lock would otherwise land through a merge here).
+        if self.remote().is_none() {
+            self.check_received_locks(&self.read_refs()?, Some(&ours), &theirs)?;
+        }
         let approved: BTreeMap<String, Option<String>> = approved_paths
             .into_iter()
             .map(|p| {
@@ -3065,6 +3076,11 @@ impl Repo {
             .ok_or_else(|| RepoError::Usage(format!("nothing to undo on {branch}")))?;
         if let Some(old) = &last.old {
             self.read_commit(old)?;
+            // In the repository that holds the locks, an undo of an undo
+            // brings commits back like a push would: check them (RV-6).
+            if self.remote().is_none() {
+                self.check_received_locks(&refs, current.as_deref(), old)?;
+            }
         }
         self.move_branch(&mut refs, &branch, last.old.clone(), "undo", by)?;
         Ok(last)
@@ -5127,6 +5143,12 @@ impl Repo {
             return Ok(res);
         }
         let current = refs.head == branch && !self.bare;
+        // A repository that holds the locks itself (the hub) checks what a
+        // pull brings like a push, before anything moves: otherwise a pull
+        // there moves its branches past a lock its push side refuses.
+        if self.remote().is_none() {
+            self.check_received_locks(&refs, old.as_deref(), &tip)?;
+        }
         if let Some(old) = &old {
             if self.ancestors(old)?.contains(&tip) {
                 res.tip = Some(old.clone());
