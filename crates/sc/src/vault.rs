@@ -331,10 +331,34 @@ fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>, VaultError> {
 /// The vault's index lock (`index.lock`; see [`crate::lockfile`]).
 type IndexLock = crate::lockfile::Held;
 
-/// Takes the index lock of the vault in `dir`, waiting up to `SC_LOCK_WAIT`.
+/// Where the lock of the vault in `dir` lives: next to the vault, as
+/// `<vault>.lock`, not inside it. A rotation renames the vault directory
+/// while holding the lock; Windows refuses to rename a directory with a
+/// file open inside it (RV-17), and a writer waiting through a rotation
+/// must wait on the same lock as writers after it. The real path is used,
+/// so a vault reached through a symlink has one lock.
+pub fn lock_path(dir: &Path) -> Result<PathBuf, VaultError> {
+    let real = fs::canonicalize(dir)?;
+    let name = real
+        .file_name()
+        .ok_or_else(|| VaultError::Setup("vault path has no name".into()))?
+        .to_string_lossy()
+        .into_owned();
+    Ok(real
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join(format!("{name}.lock")))
+}
+
+/// Takes the lock of the vault in `dir`, waiting up to `max`.
+fn lock_dir_for(dir: &Path, max: std::time::Duration) -> Result<Option<IndexLock>, VaultError> {
+    Ok(crate::lockfile::lock(&lock_path(dir)?, max)?)
+}
+
+/// Takes the lock of the vault in `dir`, waiting up to `SC_LOCK_WAIT`.
 fn lock_dir(dir: &Path) -> Result<IndexLock, VaultError> {
-    let p = dir.join("index.lock");
-    crate::lockfile::lock(&p, crate::lockfile::wait())?.ok_or(VaultError::Locked(p))
+    let wait = crate::lockfile::wait()?;
+    lock_dir_for(dir, wait)?.ok_or_else(|| VaultError::Locked(lock_path(dir).unwrap_or_default()))
 }
 
 impl Vault {
@@ -384,7 +408,7 @@ impl Vault {
     pub fn open(dir: &Path, key: &Key) -> Result<Vault, VaultError> {
         let (data, slot, legacy) = unlock(dir, key)?;
         if !legacy {
-            upgrade_header(dir, &data)?;
+            upgrade_if_free(dir, &data);
         }
         Ok(Vault::from_parts(dir, key.clone(), data, slot, legacy))
     }
@@ -544,10 +568,13 @@ impl Vault {
                 }
             )));
         }
-        // Our lock moved with the old vault; release it. A writer that was
-        // waiting on it then finds a changed vault (`ensure_current`) and
-        // stops before writing.
+        // The lock lives next to the vault, so it covered the swap; release
+        // it. A writer that was waiting on it then finds a changed vault
+        // (`ensure_current`) and stops before writing.
         drop(lock);
+        // The copy was built at `tmp` and locked as `<name>.rotating.lock`;
+        // nobody else knew that name, so its lock file can go.
+        let _ = fs::remove_file(parent.join(format!("{name}.rotating.lock")));
         new.dir = self.dir.clone();
         Ok((new, retired))
     }
@@ -653,22 +680,19 @@ fn read_header(dir: &Path) -> Result<Header, VaultError> {
 
 /// Finds the data key `key` unlocks in the vault at `dir`, checking that the
 /// slot list is the one the data key's holder wrote.
+fn format_of(dir: &Path) -> Result<u32, VaultError> {
+    let raw = read_capped(&dir.join("vault.json"), 4096)?;
+    Ok(serde_json::from_slice::<FormatOnly>(&raw)
+        .map_err(|e| VaultError::Corrupt(format!("vault.json: {e}")))?
+        .format)
+}
+
 /// Marks a format 2 vault as format 3, so an older `sc` (which used the
-/// lock file's existence as the lock) refuses it instead of racing. Done
-/// under the index lock and only if the header still holds the data key
-/// this caller unlocked: a rotation may have replaced the vault meanwhile,
-/// and its header must never be overwritten with the old one.
-fn upgrade_header(dir: &Path, data: &Key) -> Result<(), VaultError> {
-    let format_of = |dir: &Path| -> Result<u32, VaultError> {
-        let raw = read_capped(&dir.join("vault.json"), 4096)?;
-        Ok(serde_json::from_slice::<FormatOnly>(&raw)
-            .map_err(|e| VaultError::Corrupt(format!("vault.json: {e}")))?
-            .format)
-    };
-    if format_of(dir)? != SLOTS_FORMAT_2 {
-        return Ok(());
-    }
-    let _lock = lock_dir(dir)?;
+/// lock file's existence as the lock) refuses it instead of racing. The
+/// caller holds the lock. Only if the header still holds the data key this
+/// caller unlocked: a rotation may have replaced the vault meanwhile, and
+/// its header must never be overwritten with the old one.
+fn upgrade_locked(dir: &Path, data: &Key) -> Result<(), VaultError> {
     if format_of(dir)? != SLOTS_FORMAT_2 {
         return Ok(());
     }
@@ -685,6 +709,18 @@ fn upgrade_header(dir: &Path, data: &Key) -> Result<(), VaultError> {
         return Ok(()); // not the vault this caller opened; leave it alone
     }
     write_header(dir, data, slots)
+}
+
+/// On open: the same upgrade, but only if it costs nothing. Opening to read
+/// must not wait for a writer or fail on a read-only copy (RV-5); every
+/// write does the upgrade under its own lock before writing.
+fn upgrade_if_free(dir: &Path, data: &Key) {
+    if !matches!(format_of(dir), Ok(SLOTS_FORMAT_2)) {
+        return;
+    }
+    if let Ok(Some(_lock)) = lock_dir_for(dir, std::time::Duration::ZERO) {
+        let _ = upgrade_locked(dir, data);
+    }
 }
 
 fn unlock(dir: &Path, key: &Key) -> Result<(Key, Slot, bool), VaultError> {
@@ -743,12 +779,13 @@ impl Vault {
     /// Stores one object and returns its id. Identical plaintext is stored
     /// once, but an existing copy is only trusted after it opens and matches;
     /// a damaged copy is replaced.
-    fn put_object(&self, plain: &[u8]) -> Result<ObjectId, VaultError> {
+    fn put_object(&self, plain: &[u8], made: &mut Vec<PathBuf>) -> Result<ObjectId, VaultError> {
         let id = crypto::private_id(&self.ids, plain);
         let path = self.object_path(&id);
         if path.exists() && self.get_object(&id, MAX_META).is_ok() {
             return Ok(id);
         }
+        made.push(path.clone());
         let sealed = crypto::seal(&self.enc, &Self::aad(&id), &pad(plain))?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -797,9 +834,32 @@ impl Vault {
         lock_dir(&self.dir)
     }
 
+    /// Takes the lock for a write, then checks the vault on disk is still
+    /// the one this handle opened and is in this build's format. A format 1
+    /// vault is not written: an older build reads it and locks it the old
+    /// way, so the two could both write (RV-2).
+    fn lock_for_write(&self) -> Result<IndexLock, VaultError> {
+        if self.legacy {
+            return Err(VaultError::Setup(format!(
+                "{} uses vault format 1, which older sc builds lock differently. Move it to format 3 first: `sc vault rotate` (keeps a copy of the old vault)",
+                self.dir.display()
+            )));
+        }
+        let lock = self.lock()?;
+        self.ensure_current()?;
+        upgrade_locked(&self.dir, &self.data)?;
+        Ok(lock)
+    }
+
     /// Writes an entry's chunks and manifest; returns the manifest id. The
     /// entry is not visible until the index names it.
-    fn store(&self, mut reader: impl Read) -> Result<ObjectId, VaultError> {
+    /// Writes an entry's objects; `made` collects the paths this call
+    /// created, so a write that turns out stale can take them back.
+    fn store(
+        &self,
+        mut reader: impl Read,
+        made: &mut Vec<PathBuf>,
+    ) -> Result<ObjectId, VaultError> {
         let mut chunks = Vec::new();
         let mut len = 0u64;
         let mut buf = vec![0u8; CHUNK_SIZE];
@@ -816,14 +876,33 @@ impl Vault {
                 break;
             }
             len += filled as u64;
-            chunks.push(crypto::hex(&self.put_object(&buf[..filled])?));
+            chunks.push(crypto::hex(&self.put_object(&buf[..filled], made)?));
             if filled < CHUNK_SIZE {
                 break;
             }
         }
         let manifest = serde_json::to_vec(&Manifest { len, chunks })
             .map_err(|e| VaultError::Corrupt(e.to_string()))?;
-        self.put_object(&manifest)
+        self.put_object(&manifest, made)
+    }
+
+    /// [`Vault::lock_for_write`] after objects were written outside the
+    /// lock. If the vault was rotated meanwhile, the objects just written
+    /// are sealed under the retired key: they are removed, so the rotated
+    /// vault holds nothing it cannot read (RV-1). Their ids are keyed by the
+    /// old key, so they cannot be any object the new vault uses.
+    fn locked_or_clean(&self, made: &[PathBuf]) -> Result<IndexLock, VaultError> {
+        match self.lock_for_write() {
+            Ok(l) => Ok(l),
+            Err(e) => {
+                if matches!(e, VaultError::Setup(ref m) if m.contains("open it again")) {
+                    for p in made {
+                        let _ = fs::remove_file(p);
+                    }
+                }
+                Err(e)
+            }
+        }
     }
 
     /// Stores everything `reader` yields under `name`, replacing any old entry.
@@ -833,9 +912,9 @@ impl Vault {
         // Checked again under the lock; this one avoids writing objects
         // under a stale key.
         self.ensure_current()?;
-        let mid = self.store(reader)?;
-        let _lock = self.lock()?;
-        self.ensure_current()?;
+        let mut made = Vec::new();
+        let mid = self.store(reader, &mut made)?;
+        let _lock = self.locked_or_clean(&made)?;
         let mut index = self.read_index()?;
         index.counter += 1;
         index.entries.insert(name.to_string(), crypto::hex(&mid));
@@ -851,11 +930,11 @@ impl Vault {
         }
         self.ensure_current()?;
         let mut ids = Vec::with_capacity(items.len());
+        let mut made = Vec::new();
         for (name, data) in items {
-            ids.push((name.clone(), self.store(*data)?));
+            ids.push((name.clone(), self.store(*data, &mut made)?));
         }
-        let _lock = self.lock()?;
-        self.ensure_current()?;
+        let _lock = self.locked_or_clean(&made)?;
         let mut index = self.read_index()?;
         index.counter += 1;
         for (name, mid) in ids {
@@ -906,8 +985,7 @@ impl Vault {
     /// Removes an entry from the index. Its objects stay until a future
     /// garbage collection, so an entry removed by mistake can be recovered.
     pub fn remove(&self, name: &str) -> Result<u64, VaultError> {
-        let _lock = self.lock()?;
-        self.ensure_current()?;
+        let _lock = self.lock_for_write()?;
         let mut index = self.read_index()?;
         if index.entries.remove(name).is_none() {
             return Err(VaultError::NotFound(name.to_string()));

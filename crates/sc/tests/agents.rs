@@ -570,7 +570,7 @@ fn t95_a_writer_waiting_through_a_rotation_writes_nothing_stale() {
     Vault::init(&dir, &k).unwrap().put("a", &b"1"[..]).unwrap();
     let writer = Vault::open(&dir, &k).unwrap();
     let rotator = Vault::open(&dir, &k).unwrap();
-    let held = sc::lockfile::lock(&dir.join("index.lock"), Duration::ZERO)
+    let held = sc::lockfile::lock(&sc::vault::lock_path(&dir).unwrap(), Duration::ZERO)
         .unwrap()
         .unwrap();
     // The writer queues behind the held lock (on the old vault's file).
@@ -597,6 +597,8 @@ fn t95_a_writer_waiting_through_a_rotation_writes_nothing_stale() {
     let mut out = Vec::new();
     v.get("a", &mut out).unwrap();
     assert_eq!(out, b"1", "the rotated vault is intact");
+    // Nothing sealed under the retired key was left in it (RV-1).
+    assert_eq!(v.verify().unwrap(), Vec::<String>::new());
 }
 
 /// A vault written by the previous format (2) opens, is marked format 3 so
@@ -663,7 +665,7 @@ fn t97_a_command_gives_up_after_sc_lock_wait_and_changes_nothing() {
             .status
             .success()
     );
-    let held = sc::lockfile::lock(&dir.join("index.lock"), Duration::ZERO)
+    let held = sc::lockfile::lock(&sc::vault::lock_path(&dir).unwrap(), Duration::ZERO)
         .unwrap()
         .unwrap();
     let t0 = Instant::now();

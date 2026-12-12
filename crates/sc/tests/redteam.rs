@@ -143,8 +143,14 @@ fn t6_path_like_names_stay_inside_the_vault() {
         v.put(name, &b"x"[..]).unwrap();
     }
     assert!(!d.path().join("escape").exists());
+    // Everything is inside the vault, except its lock, which sits next to
+    // it under a fixed name that no entry name changes (format 3, RV-17).
+    let lock = d.path().join("v.lock");
     let all = files(d.path());
-    assert!(all.iter().all(|p| p.starts_with(&dir)), "{all:?}");
+    assert!(
+        all.iter().all(|p| p.starts_with(&dir) || *p == lock),
+        "{all:?}"
+    );
     assert_eq!(v.list().unwrap().len(), 4);
 }
 
@@ -839,9 +845,12 @@ fn t32_rotate_re_encrypts_and_keeps_old_vault() {
     // The rotation's lock was released, not left held on the retired copy
     // (format 3 keeps the lock file; what matters is that nobody holds it).
     assert!(
-        sc::lockfile::lock(&retired.join("index.lock"), std::time::Duration::ZERO)
-            .unwrap()
-            .is_some(),
+        sc::lockfile::lock(
+            &sc::vault::lock_path(&retired).unwrap(),
+            std::time::Duration::ZERO
+        )
+        .unwrap()
+        .is_some(),
         "the retired vault is still locked"
     );
 }
@@ -1204,9 +1213,12 @@ fn rt2_planted_rotating_symlink_is_not_followed() {
 #[test]
 fn rt2_rotate_waits_while_locked() {
     let (_d, dir, p, _r) = recoverable();
-    let held = sc::lockfile::lock(&dir.join("index.lock"), std::time::Duration::ZERO)
-        .unwrap()
-        .unwrap();
+    let held = sc::lockfile::lock(
+        &sc::vault::lock_path(&dir).unwrap(),
+        std::time::Duration::ZERO,
+    )
+    .unwrap()
+    .unwrap();
     let (np, nr) = (Key::generate().unwrap(), Key::generate().unwrap());
     let v = Vault::open(&dir, &p).unwrap();
     let rotating = dir.with_file_name("v.rotating");

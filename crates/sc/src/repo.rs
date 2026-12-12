@@ -728,7 +728,7 @@ impl Repo {
     /// another command to finish.
     fn lock(&self) -> Result<RepoLock> {
         let p = self.dir.join("lock");
-        crate::lockfile::lock(&p, crate::lockfile::wait())?.ok_or(RepoError::Locked(p))
+        crate::lockfile::lock(&p, crate::lockfile::wait()?)?.ok_or(RepoError::Locked(p))
     }
 
     // ---- refs and journal ----
