@@ -176,7 +176,7 @@ fn partial_clone_with_missing_blob(src: &Path, url: &str) {
 
 /// RG-1: a hostile Git repository set up as a partial clone makes the
 /// import's `cat-file --batch` lazily fetch a missing blob, which runs the
-/// repository's own `core.sshCommand`. T104 says the repo's config runs no code.
+/// repository's own `core.sshCommand`. T114 says the repo's config runs no code.
 #[cfg(unix)]
 #[test]
 

@@ -1,6 +1,6 @@
 //! Git bridge (BUILD.md section 11): Git -> SourceControl -> Git keeps
 //! history and public file contents identical; private files never reach
-//! Git; hostile Git history is refused. Attacks are named `t10x_...` after
+//! Git; hostile Git history is refused. Attacks are named `t11x_...` after
 //! threat ids in docs/security/threat-model.md. Needs `git` on PATH.
 
 use sc::crypto::Key;
@@ -257,7 +257,7 @@ fn a_branch_that_moved_here_is_not_overwritten() {
 }
 
 #[test]
-fn t100_private_files_are_encrypted_and_never_exported() {
+fn t110_private_files_are_encrypted_and_never_exported() {
     let e = env("public **\nprivate secret/**\nnever notes/**\n");
     put(&e.src, "game.txt", b"public\n");
     put(
@@ -337,7 +337,7 @@ fn skip_private_leaves_private_files_out_and_says_so() {
 }
 
 #[test]
-fn t101_a_secret_anywhere_in_git_history_refuses_the_import() {
+fn t111_a_secret_anywhere_in_git_history_refuses_the_import() {
     let e = env("public **\n");
     let token = ["ghp_", "aB3dE5fG7hJ9kL1mN3pQ5rS7tV9wX1yZ3bC5"].concat();
     put(
@@ -367,7 +367,7 @@ fn t101_a_secret_anywhere_in_git_history_refuses_the_import() {
 }
 
 #[test]
-fn t102_unsafe_paths_in_git_trees_are_refused() {
+fn t112_unsafe_paths_in_git_trees_are_refused() {
     for bad in [
         ".sc/config.json",
         "a/.SC/x",
@@ -424,7 +424,7 @@ fn symlinks_and_submodules_are_reported_not_imported() {
 }
 
 #[test]
-fn t103_export_cannot_be_steered_by_names_or_messages() {
+fn t113_export_cannot_be_steered_by_names_or_messages() {
     // A commit made here, not imported: its author line is built from `By`.
     let e = env("public **\n");
     put(&e.root, "f.txt", b"x\n");
