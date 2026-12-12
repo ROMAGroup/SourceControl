@@ -942,9 +942,11 @@ impl Repo {
     /// may then move a branch to them; doing them together costs about one
     /// flush instead of one per object.
     fn write_batch(&self, batch: &[(String, Vec<u8>)]) -> Result<()> {
+        // Two files with the same contents are one object: write it once.
+        let mut once = HashSet::new();
         let missing: Vec<&(String, Vec<u8>)> = batch
             .iter()
-            .filter(|(id, _)| !self.object_path(id).is_file())
+            .filter(|(id, _)| once.insert(id.as_str()) && !self.object_path(id).is_file())
             .collect();
         let mut shards: Vec<PathBuf> = missing
             .iter()
@@ -1131,6 +1133,11 @@ impl Repo {
     }
 
     fn save_local_private(&self, commit: &str, m: &PrivateManifest) -> Result<()> {
+        // A bare repository is the shared side: it never holds private
+        // names or hashes in plaintext, not even as a cache.
+        if self.bare {
+            return Ok(());
+        }
         let p = self.local_private_path(commit);
         fs::create_dir_all(p.parent().expect("has parent"))?;
         let data = serde_json::to_vec(m).map_err(|e| RepoError::Corrupt(e.to_string()))?;
@@ -4111,9 +4118,11 @@ impl Repo {
     /// before it: all are written and flushed under temporary names in
     /// parallel, then renamed into place one by one in the given order.
     fn write_in_order(&self, batch: &[(String, Vec<u8>)]) -> Result<()> {
+        // Two files with the same contents are one object: write it once.
+        let mut once = HashSet::new();
         let missing: Vec<&(String, Vec<u8>)> = batch
             .iter()
-            .filter(|(id, _)| !self.object_path(id).is_file())
+            .filter(|(id, _)| once.insert(id.as_str()) && !self.object_path(id).is_file())
             .collect();
         for (id, _) in &missing {
             fs::create_dir_all(self.dir.join("objects").join(&id[..2]))?;
