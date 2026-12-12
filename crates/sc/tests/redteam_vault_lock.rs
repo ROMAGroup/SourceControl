@@ -331,7 +331,7 @@ fn rv_8_directory_at_the_lock_path_still_excludes() {
 /// new file and locks that: two holders at once. After locking, compare the
 /// open file's (dev, inode) with the path's, and retry if they differ.
 #[test]
-#[ignore = "RV-9 CONFIRMED, not fixed (named reason): a holder cannot notice its lock file being deleted on every OS; waiters are protected (lockfile::tests::a_waiter_never_locks_a_deleted_lock_file). Deleting a held lock is tampering, like editing .sc by hand (T55, T94). See docs/security/redteam/2026-12-12-vault-lock.md"]
+#[ignore = "RV-9 CONFIRMED, not fixed (named reason): a holder cannot notice its lock file being deleted on every OS; waiters are protected (lockfile::tests::a_waiter_never_locks_a_deleted_lock_file). Deleting a held lock is tampering, like editing .sc by hand (T55, T94, T101). See docs/security/redteam/2026-12-12-vault-lock.md"]
 fn rv_9_deleting_the_lock_file_gives_two_holders() {
     let (_d, dir, _k) = new_vault();
     let p = sc::vault::lock_path(&dir).unwrap();

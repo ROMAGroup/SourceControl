@@ -521,15 +521,18 @@ fn rg_11_hostile_names_and_modes() {
         assert!(import(&e, None).is_err(), "{name:?} {mode}");
         assert!(e.repo.branches().unwrap().is_empty());
     }
-    // A `"` in a name round-trips through the fast-import quoting.
-    let e = env("public **\n");
-    put(&e.src, "q\" evil.txt", b"x\n");
-    commit_all(&e.src, "quote");
-    import(&e, None).unwrap();
-    let out = e.d.path().join("out.git");
-    e.repo.export_git(&out, &[]).unwrap();
-    let files = git(&out, &["ls-tree", "-r", "--name-only", "main"]);
-    assert!(files.lines().any(|l| l == "\"q\\\" evil.txt\""), "{files}");
+    // A `"` in a name: refused, like `:`, because Windows cannot check it
+    // out (design.md: a tree made on one OS checks out on every OS). Was
+    // "round-trips through the fast-import quoting" before that rule.
+    #[cfg(not(windows))]
+    {
+        let e = env("public **\n");
+        put(&e.src, "q\" evil.txt", b"x\n");
+        commit_all(&e.src, "quote");
+        let err = import(&e, None).unwrap_err();
+        assert!(err.to_string().contains("Windows"), "{err}");
+        assert!(e.repo.branches().unwrap().is_empty());
+    }
 }
 
 /// `.sc-visibility` as a symlink or a directory in Git does not become the
