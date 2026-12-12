@@ -13,7 +13,8 @@
 //! The summary shows how long each step took, so a step that gets slow is
 //! seen the day it happens.
 
-use std::process::{Command, ExitCode};
+use std::io::{BufRead, BufReader};
+use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
 
 #[derive(PartialEq)]
@@ -38,10 +39,14 @@ fn run(name: &'static str, prog: &str, args: &[&str], env: &[(&str, &str)]) -> S
         c.env(k, v);
     }
     let started = Instant::now();
-    let outcome = match c.status() {
-        Ok(s) if s.success() => Outcome::Pass,
-        Ok(_) => Outcome::Fail,
-        Err(e) => Outcome::NotRun(format!("could not start {prog}: {e}")),
+    let outcome = if args.first() == Some(&"test") {
+        run_tests(c, prog)
+    } else {
+        match c.status() {
+            Ok(s) if s.success() => Outcome::Pass,
+            Ok(_) => Outcome::Fail,
+            Err(e) => Outcome::NotRun(format!("could not start {prog}: {e}")),
+        }
     };
     let secs = match outcome {
         Outcome::NotRun(_) => None,
@@ -52,6 +57,54 @@ fn run(name: &'static str, prog: &str, args: &[&str], env: &[(&str, &str)]) -> S
         outcome,
         secs,
     }
+}
+
+/// Runs `cargo test`, echoing its output, and fails it if a test binary
+/// ran nothing because a filter dropped every test. A test name given
+/// without `--test` in front is a filter, so every suite ran 0 tests and
+/// the step still passed (found 2026-12-12 after a merge).
+fn run_tests(mut c: Command, prog: &str) -> Outcome {
+    c.stdout(Stdio::piped());
+    let mut child = match c.spawn() {
+        Ok(child) => child,
+        Err(e) => return Outcome::NotRun(format!("could not start {prog}: {e}")),
+    };
+    let mut emptied = 0;
+    if let Some(out) = child.stdout.take() {
+        for line in BufReader::new(out).lines().map_while(Result::ok) {
+            println!("{line}");
+            if filtered_to_nothing(&line) {
+                emptied += 1;
+            }
+        }
+    }
+    match child.wait() {
+        Ok(s) if s.success() && emptied == 0 => Outcome::Pass,
+        Ok(s) if s.success() => {
+            println!(
+                "\n{emptied} test binar{} ran no test: every test was filtered out. A name meant as `--test <name>` is missing its `--test`?",
+                if emptied == 1 { "y" } else { "ies" }
+            );
+            Outcome::Fail
+        }
+        Ok(_) => Outcome::Fail,
+        Err(e) => Outcome::NotRun(format!("{prog} did not finish: {e}")),
+    }
+}
+
+/// A `test result:` line for a binary whose tests were all filtered out.
+fn filtered_to_nothing(line: &str) -> bool {
+    let Some(rest) = line.trim().strip_prefix("test result: ") else {
+        return false;
+    };
+    let count = |what: &str| -> u64 {
+        rest.split(';')
+            .find_map(|part| part.trim().strip_suffix(what))
+            .and_then(|n| n.trim().rsplit(' ').next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0)
+    };
+    count("passed") + count("failed") + count("ignored") == 0 && count("filtered out") > 0
 }
 
 fn cargo_subcommand_installed(sub: &str) -> bool {
@@ -218,5 +271,30 @@ fn main() -> ExitCode {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::filtered_to_nothing;
+
+    #[test]
+    fn a_binary_filtered_to_nothing_is_seen() {
+        assert!(filtered_to_nothing(
+            "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 61 filtered out; finished in 0.00s"
+        ));
+    }
+
+    #[test]
+    fn normal_results_are_not() {
+        for l in [
+            "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 66 filtered out; finished in 0.41s",
+            "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+            "test result: ok. 0 passed; 0 failed; 2 ignored; 0 measured; 3 filtered out; finished in 0.00s",
+            "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 9 filtered out; finished in 0.1s",
+            "running 3 tests",
+        ] {
+            assert!(!filtered_to_nothing(l), "{l}");
+        }
     }
 }
