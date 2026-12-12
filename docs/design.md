@@ -44,6 +44,16 @@ A repository is a `.sc/` directory at the root.
 - **Journal.** `journal.jsonl` is append-only and is written before refs
   move, so `sc undo` can always find the previous tip. Each line carries the
   BLAKE3 hash of the line before it (`sc audit`).
+- **Lock.** A command that changes the repository holds an OS lock on
+  `.sc/lock` (format 3). Another command waits for it, polling with a
+  jittered pause of 1 to 25 ms, for up to `SC_LOCK_WAIT` seconds (default
+  60), then refuses with a clear message. The OS drops the lock when its
+  holder exits or crashes, so a dead command never blocks anyone, and the
+  file is never deleted, so two commands can never lock two different
+  files. Format 2 used the file's existence as the lock; it is ignored now,
+  and an older `sc` refuses a format 3 repository instead of racing. On a
+  network drive this relies on the drive's lock support (SMB and NFS with
+  locking have it). `t80_*` to `t82_*`.
 - **Crash safety.** Writes go to a temp file, then fsync, then rename
   (`vault::write_atomic`). A crash before the refs update leaves the old
   history as it was, and orphan objects are harmless. Covered by
@@ -102,6 +112,19 @@ machine. `sc clone`, `sc push`, `sc pull`.
   plaintext.
 - **The receiver applies its own rules** (see governance.md): branches only
   move forward, and protected branches re-judge every change.
+- **Landing (`sc land`).** Pushes a branch, then asks the remote to merge
+  it into another branch (default `main`) under one hold of the remote's
+  lock. Many agents can land on one branch at once without racing: the
+  merge is a short step on the remote instead of a pull, merge and push
+  that loses whenever someone else got there first. The remote only does
+  merges that need no judgment and no key: a fast-forward, or changes to
+  different files. It refuses, so the agent merges locally as before, when
+  a file changed on both sides, a `.sc-` file (visibility, rules) changed,
+  private files changed, the branch is protected or held, or the result
+  cannot be checked out on every OS. Agent rules and freezes apply as for
+  any merge, fast-forwards included. A landing writes no new file
+  contents, only directories and a merge commit by the agent that asked,
+  and is journaled as `land`. `t83_*` to `t89_*`.
 - **Both sides moved:** `sc pull` changes nothing and says so;
   `sc pull --take-remote` takes the remote's version and keeps yours on a
   `backup/...` branch.
@@ -134,6 +157,15 @@ for anything that must survive a power cut.
 | Push everything to an empty remote | | 3,704 ms |
 | Clone | | 4,950 ms |
 
+Many agents at once (BUILD.md section 1), measured on the Linux cloud
+container (4 cores), release build, 100 agents each in its own clone
+landing a branch on `main` at the same moment:
+
+| 100 agents land on `main` at once | Total | Per second | Slowest agent |
+|---|---|---|---|
+| Pull, merge, push, retry when another agent won | 10,046 ms | 10 | 10,041 ms |
+| `sc land` | 320 ms | 312 | 312 ms |
+
 The PC was busy with other builds during this run, which hurts the old
 version most (it re-read every object on each commit). On a quiet run
 earlier the same day the old version took 629 ms for a one-file commit and
@@ -159,7 +191,12 @@ not hashing or scanning. See "Choices worth revisiting".
   section 3 (huge assets). Chunked, streamed blobs come with that work.
 - Moves are followed only when the contents are identical.
 - `log`, `who` and `evidence` walk the whole history. An index of commits
-  will be needed at scale.
+  will be needed at scale. A landing that merges (not a fast-forward)
+  also walks both histories to find the merge base while it holds the
+  remote's lock, so landing time grows with history length; generation
+  numbers in commits would bound it.
+- Lock waiters poll; there is no queue, so under heavy load one waiter can
+  lose many times in a row. 100 agents at once showed no starvation.
 - Governance is enforced on the client only until the server exists (see
   [governance.md](governance.md) "Limits").
 - One vault per key. Sharing private data between people needs key sharing,

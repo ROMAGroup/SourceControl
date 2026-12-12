@@ -105,6 +105,9 @@ own** rules to what arrives:
   approvals, check results, freezes. A change that got onto someone's local
   `main` by editing `.sc` by hand is refused at the remote.
 - Unsafe file names in a tree are refused before anything is written.
+- `sc land` (the remote merges a branch by itself) refuses protected and
+  held branches, and runs agent rules and freezes like any merge,
+  fast-forwards included.
 So the remote is where the rules cannot be skipped by one client. See
 "Sync" in [design.md](design.md).
 
