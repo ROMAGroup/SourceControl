@@ -41,6 +41,14 @@ inside a SourceControl repository.
 - **Again** imports only Git commits not imported before (found through
   the origin each commit remembers); branches only move forward. The branch
   move is journaled as `import`, by whoever ran it.
+- **Branch rules apply as for a push:** a protected, held or frozen branch
+  takes only imported commits that would pass there, and an agent that
+  runs the import cannot bring in a change to `.sc-governance` or to a
+  path `agent-deny` keeps from it (the commits name their Git authors, so
+  the importer is held to its own rules). A branch new here is compared
+  with where its history meets a branch already here, under that commit's
+  rules; history that shares nothing with this repository counts every
+  file as added, under the rules of every branch here.
 - A repository with no commits takes Git's current branch and checks it
   out. An untracked file in the way is only fine if identical.
 - The source must be the repository itself: Git never looks in the folders
