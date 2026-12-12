@@ -941,6 +941,13 @@ impl Repo {
             };
             self.write_refs(&refs)?;
         }
+        // Imported history is checked against the file locks like a push,
+        // every branch before any moves (RL-15).
+        for (_, old, new) in &moves {
+            if old.as_deref() != Some(new.as_str()) {
+                self.check_received_locks(&refs, old.as_deref(), new)?;
+            }
+        }
         for (b, old, new) in moves {
             if old.as_deref() == Some(new.as_str()) {
                 res.branches.push(BridgedBranch {

@@ -121,6 +121,40 @@ pub enum RepoCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Lock files (art, audio, levels: anything that cannot be merged) so
+    /// nobody else commits a change to them until you unlock. Locks live in
+    /// the remote, so every clone sees them. Public files only for now.
+    Lock {
+        /// Paths from the repository root, `/`-separated.
+        #[arg(required = true)]
+        paths: Vec<String>,
+        /// Why, for others to read.
+        #[arg(long, default_value = "")]
+        note: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Unlock files you locked. A person can break someone else's stale
+    /// lock with --break and a reason; the break is recorded.
+    Unlock {
+        #[arg(required = true)]
+        paths: Vec<String>,
+        /// Break someone else's lock (a person only, never an agent).
+        #[arg(long = "break")]
+        break_lock: bool,
+        /// Why the lock is broken (required with --break).
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show who has locked what; --log for every lock, unlock and break.
+    Locks {
+        #[arg(long)]
+        log: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Git bridge: import a Git repository's history, or export to Git.
     #[command(subcommand)]
     Git(GitCmd),
@@ -408,23 +442,7 @@ fn short(id: &str) -> &str {
 }
 
 fn time(t: u64) -> String {
-    // UTC date and time without a date library (civil-from-days).
-    let days = (t / 86400) as i64;
-    let secs = t % 86400;
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    format!(
-        "{y:04}-{m:02}-{d:02} {:02}:{:02} UTC",
-        secs / 3600,
-        secs % 3600 / 60
-    )
+    sc::repo::utc_time(t)
 }
 
 fn changes_text(changes: &[sc::repo::Change]) {
@@ -458,6 +476,34 @@ pub fn run(cmd: RepoCmd, who: &Who) -> ExitCode {
             ExitCode::from(code)
         }
     }
+}
+
+/// A path from the command line as stored: `/`-separated, no leading `./`.
+/// A path as typed, from the current directory, as a repository path
+/// (RL-7). `..` that leaves the repository is kept, so it is refused.
+fn repo_path(r: &Repo, p: &str) -> String {
+    let p = p.replace('\\', "/");
+    if p.starts_with('/') || p.is_empty() {
+        return p;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if let (Ok(cwd), Ok(root)) = (
+        std::env::current_dir().and_then(std::fs::canonicalize),
+        std::fs::canonicalize(r.root()),
+    ) && let Ok(rel) = cwd.strip_prefix(&root)
+    {
+        parts.extend(rel.iter().map(|c| c.to_string_lossy().into_owned()));
+    }
+    for c in p.split('/') {
+        match c {
+            "" | "." => {}
+            ".." if parts.last().is_some_and(|l| l != "..") => {
+                parts.pop();
+            }
+            _ => parts.push(c.to_string()),
+        }
+    }
+    parts.join("/")
 }
 
 fn here() -> Result<Repo, RepoError> {
@@ -530,6 +576,85 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 match res.outcome {
                     "up-to-date" => println!("{onto} on the remote already has {branch} ({tip})"),
                     o => println!("{o}: {branch} is on the remote's {onto}, now at {tip}"),
+                }
+            }
+        }
+        RepoCmd::Lock { paths, note, json } => {
+            let r = here()?;
+            let paths: Vec<String> = paths.iter().map(|p| repo_path(&r, p)).collect();
+            let locks = r.lock_files(&paths, &note, &by)?;
+            if json {
+                println!("{}", serde_json::to_string(&locks)?);
+            } else {
+                for l in &locks {
+                    println!("locked {} for {}", l.path, l.by.display());
+                }
+            }
+        }
+        RepoCmd::Unlock {
+            paths,
+            break_lock,
+            reason,
+            json,
+        } => {
+            let r = here()?;
+            let paths: Vec<String> = paths.iter().map(|p| repo_path(&r, p)).collect();
+            if break_lock && reason.as_deref().is_none_or(|x| x.trim().is_empty()) {
+                return Err("--break needs --reason \"why\"".into());
+            }
+            let reason = if break_lock { reason } else { None };
+            let done = r.unlock_files(&paths, &by, reason.as_deref())?;
+            if json {
+                println!("{}", json!({ "unlocked": done }));
+            } else if done.is_empty() {
+                println!("nothing was locked");
+            } else {
+                for p in &done {
+                    println!("unlocked {p}");
+                }
+            }
+        }
+        RepoCmd::Locks { log, json } => {
+            let r = here()?;
+            if log {
+                let ev = r.lock_events()?;
+                if json {
+                    println!("{}", serde_json::to_string(&ev)?);
+                } else {
+                    for e in &ev {
+                        let extra = match &e.holder {
+                            Some(h) => format!(" (held by {}; {})", h.display(), e.reason),
+                            None => String::new(),
+                        };
+                        println!(
+                            "{}  {:<6} {} by {}{extra}",
+                            time(e.time),
+                            e.action,
+                            e.path,
+                            e.by.display()
+                        );
+                    }
+                }
+            } else {
+                let locks = r.file_locks()?;
+                if json {
+                    println!("{}", serde_json::to_string(&locks)?);
+                } else if locks.is_empty() {
+                    println!("no files are locked");
+                } else {
+                    for l in &locks {
+                        let note = if l.note.is_empty() {
+                            String::new()
+                        } else {
+                            format!(": {}", l.note)
+                        };
+                        println!(
+                            "{}  {} since {}{note}",
+                            l.path,
+                            l.by.display(),
+                            time(l.since)
+                        );
+                    }
                 }
             }
         }
@@ -673,6 +798,23 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                     println!("nothing changed");
                 } else {
                     changes_text(&changes);
+                }
+                // Warn now, not at commit time: someone else holds these.
+                if !changes.is_empty()
+                    && let Ok(locks) = r.file_locks()
+                {
+                    for c in &changes {
+                        if let Some(l) = locks.iter().find(|l| l.path == c.path)
+                            && !(l.by.person == by.person && l.by.agent == by.agent)
+                        {
+                            println!(
+                                "warning: {} is locked by {} since {}; your change cannot be committed until they unlock it",
+                                c.path,
+                                l.by.display(),
+                                time(l.since)
+                            );
+                        }
+                    }
                 }
             }
         }

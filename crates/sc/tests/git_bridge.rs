@@ -525,3 +525,30 @@ fn import_again_after_a_policy_change_still_builds_on_what_was_imported() {
     assert_eq!(res.commits, 1);
     assert_eq!(res.never, vec!["b.log".to_string()]);
 }
+
+/// T121 (RL-15): importing Git history checks the file locks like a push;
+/// nothing moves when an imported commit changes a locked file.
+#[test]
+fn t121_an_import_that_changes_a_locked_file_is_refused() {
+    let e = env("public **\n");
+    put(&e.src, "a.txt", b"1\n");
+    git(&e.src, &["add", "-A"]);
+    git(&e.src, &["commit", "-q", "-m", "one"]);
+    let by = importer();
+    e.repo
+        .import_git(&e.src, &ImportOpts::default(), &by, None)
+        .unwrap();
+    let before = e.repo.branches().unwrap()["main"].clone();
+    let ann = By {
+        person: Some("ann".into()),
+        agent: None,
+        model: None,
+    };
+    e.repo.lock_files(&["a.txt".into()], "", &ann).unwrap();
+    put(&e.src, "a.txt", b"2\n");
+    git(&e.src, &["commit", "-q", "-am", "two"]);
+    let r = e.repo.import_git(&e.src, &ImportOpts::default(), &by, None);
+    assert!(matches!(r, Err(RepoError::FileLocked(_))), "{r:?}");
+    assert_eq!(e.repo.branches().unwrap()["main"], before);
+    assert_eq!(fs::read(e.root.join("a.txt")).unwrap(), b"1\n");
+}

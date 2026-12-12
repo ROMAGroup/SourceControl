@@ -153,6 +153,10 @@ Left: warnings, test counts and artifact sizes as recorded facts.
   and in the review flow, and a failing build blocks merge.
 
 ## 8. Large binary assets and file locking
+**File locks built (offline)**: `sc lock`, `sc unlock`, `sc locks`; the
+shared repository refuses commits and pushes over someone else's lock
+(docs/locks.md). Left: large binary storage and transfer; locks for
+private files; identities checked by a server.
 Not asked for by name, but a game studio needs it: art, audio and level files
 cannot be merged line by line.
 - **Need:** efficient storage and transfer of large binary files, and a way to

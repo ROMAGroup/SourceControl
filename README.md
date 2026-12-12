@@ -46,6 +46,10 @@ Working offline version control with business controls; no server yet.
   come out as the very same Git commits. `sc hook install` makes every
   `git commit` run `sc guard`, which blocks secrets and key files.
   See [docs/git-bridge.md](docs/git-bridge.md).
+- **File locks.** `sc lock art/hero.png` claims a file nobody can merge;
+  until `sc unlock`, nobody else can commit or push a change to it. A
+  person can break a stale lock, with the reason recorded.
+  See [docs/locks.md](docs/locks.md).
 
 Not built yet: sync over the network, and the rest of [BUILD.md](BUILD.md).
 
@@ -109,6 +113,7 @@ leaked: `sc vault rotate`. Lose both and nobody can open the vault, by design.
 - [docs/integrity.md](docs/integrity.md): how test cheating is detected and prevented
 - [docs/merge.md](docs/merge.md): how merging works and why
 - [docs/git-bridge.md](docs/git-bridge.md): importing from and exporting to Git
+- [docs/locks.md](docs/locks.md): file locks for files that cannot be merged
 - [docs/security/](docs/security/): threat model, crypto, what lives where
 - [docs/agents/workflow.md](docs/agents/workflow.md): research, test, audit and red-team workflow
 
