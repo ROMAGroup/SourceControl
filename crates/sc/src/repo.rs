@@ -5364,6 +5364,24 @@ impl Repo {
         v: Option<&Vault>,
         remote_vault: Option<&Vault>,
     ) -> Result<SyncResult> {
+        self.pull_inner(remote, branch, take_remote, by, v, remote_vault, true)
+    }
+
+    /// [`Repo::pull`]. `judge`: in a repository that holds the rules itself
+    /// (no remote: the shared one), judge the move like a push (T124).
+    /// Off only while `clone_from` fills a new clone, before it has its
+    /// remote: the source already judged those branches.
+    #[allow(clippy::too_many_arguments)]
+    fn pull_inner(
+        &self,
+        remote: &Path,
+        branch: &str,
+        take_remote: bool,
+        by: &By,
+        v: Option<&Vault>,
+        remote_vault: Option<&Vault>,
+        judge: bool,
+    ) -> Result<SyncResult> {
         let from = Repo::open(remote)?;
         if from.id != self.id {
             return Err(RepoError::Usage(
@@ -5395,10 +5413,13 @@ impl Repo {
             return Ok(res);
         }
         let current = refs.head == branch && !self.bare;
-        // A repository that holds the locks itself (the hub) checks what a
-        // pull brings like a push, before anything moves: otherwise a pull
-        // there moves its branches past a lock its push side refuses.
-        if self.remote().is_none() {
+        // A repository that holds the locks and rules itself (the hub)
+        // checks what a pull brings like a push, before anything moves:
+        // otherwise a pull there moves its branches past a lock or a branch
+        // rule its push side refuses (T124).
+        let hub = judge && self.remote().is_none();
+        let mut replaced = false;
+        if hub {
             self.check_received_locks(&refs, old.as_deref(), &tip)?;
             // And the names a push would be refused (RN2-12).
             self.check_received_names(&refs, old.as_deref(), &tip)?;
@@ -5414,11 +5435,31 @@ impl Repo {
                     res.tip = Some(old.clone());
                     return Ok(res);
                 }
+                // Replacing a branch's history in the hub: never for one
+                // the rules guard, as a push of it is refused too.
+                if hub {
+                    let gov = self.governance_at(Some(old), v)?;
+                    let today = (now() / 86_400) as i64;
+                    if gov.hold
+                        || gov.is_protected_branch(branch)
+                        || gov.frozen(branch, today).is_some()
+                    {
+                        return Err(RepoError::Governance(format!(
+                            "{branch} is protected, held or frozen here: its history is not replaced by a pull"
+                        )));
+                    }
+                }
+                replaced = true;
                 let backup = format!("backup/{branch}-{}", &old[..8]);
                 if !refs.branches.contains_key(&backup) {
                     self.move_branch(&mut refs, &backup, Some(old.clone()), "backup", by)?;
                 }
             }
+        }
+        // A forward move or a new branch, judged as a push would be. A
+        // replaced history was settled above.
+        if hub && !replaced {
+            self.check_received_rules(&refs, branch, old.as_deref(), &tip, v)?;
         }
         if current {
             if self.read_merge_state().is_some() {
@@ -5474,7 +5515,7 @@ impl Repo {
         repo.write_refs(&refs)?;
         let mut out = Vec::new();
         for b in src_refs.branches.keys() {
-            out.push(repo.pull(src, b, false, by, v, remote_vault)?);
+            out.push(repo.pull_inner(src, b, false, by, v, remote_vault, false)?);
         }
         repo.set_remote(src)?;
         Ok((repo, out))
