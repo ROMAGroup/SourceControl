@@ -58,9 +58,9 @@ fn read(path: &Path) -> Result<Vec<(String, u64)>, VaultError> {
     if lines.next() != Some(HEADER) {
         return Ok(Vec::new());
     }
-    let mut out: Vec<(String, u64)> = Vec::new();
-    let mut at: HashMap<String, usize> = HashMap::new();
-    for line in lines {
+    // id -> (highest counter, place of its last line). Linear in lines.
+    let mut best: HashMap<&str, (u64, usize)> = HashMap::new();
+    for (place, line) in lines.enumerate() {
         let Some((id, n)) = line.split_once(' ') else {
             continue;
         };
@@ -68,20 +68,15 @@ fn read(path: &Path) -> Result<Vec<(String, u64)>, VaultError> {
             continue;
         };
         // A repeated id keeps its highest counter, at its last place.
-        if let Some(i) = at.remove(id) {
-            let (_, old) = out.remove(i);
-            for v in at.values_mut() {
-                if *v > i {
-                    *v -= 1;
-                }
-            }
-            at.insert(id.to_owned(), out.len());
-            out.push((id.to_owned(), n.max(old)));
-        } else {
-            at.insert(id.to_owned(), out.len());
-            out.push((id.to_owned(), n));
-        }
+        let e = best.entry(id).or_insert((n, place));
+        *e = (e.0.max(n), place);
     }
+    let mut out: Vec<(usize, String, u64)> = best
+        .into_iter()
+        .map(|(id, (n, place))| (place, id.to_owned(), n))
+        .collect();
+    out.sort_unstable_by_key(|e| e.0);
+    let out = out.into_iter().map(|(_, id, n)| (id, n)).collect();
     Ok(out)
 }
 
@@ -89,7 +84,70 @@ fn is_id(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Refuses a counter file inside the vault directory or a `<vault>.*`
+/// sibling (rotation copies, retired vaults, the lock): whoever stores the
+/// vault could roll the file back with it (RB-9).
+pub(super) fn refuse_inside(vault: &Path, path: &Path) -> Result<(), VaultError> {
+    let vdir = fs::canonicalize(vault)?;
+    let prefix = vdir
+        .file_name()
+        .map(|n| format!("{}.", n.to_string_lossy()));
+    // The deepest existing directory above the file, resolved. The file's
+    // own name is not checked: `vault.key.seen` next to `vault/` is fine.
+    let Some(mut probe) = path.parent() else {
+        return Ok(());
+    };
+    let real = loop {
+        match fs::canonicalize(probe) {
+            Ok(r) => break r,
+            Err(_) => match probe.parent() {
+                Some(p) => probe = p,
+                None => return Ok(()),
+            },
+        }
+    };
+    for a in real.ancestors() {
+        let sibling = a.parent() == vdir.parent()
+            && prefix.as_deref().is_some_and(|n| {
+                a.file_name()
+                    .is_some_and(|f| f.to_string_lossy().starts_with(n))
+            });
+        if a == vdir || sibling {
+            return Err(VaultError::Setup(format!(
+                "the vault counter file {} is inside the vault directory {} (or a copy of it), which the vault's storage controls. Set SC_VAULT_SEEN to a path outside it",
+                path.display(),
+                vault.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl Seen {
+    /// Where updates go: the target of a symlinked file, so the link stays
+    /// a link (RB-10).
+    fn target(&self) -> PathBuf {
+        match fs::symlink_metadata(&self.path) {
+            Ok(m) if m.file_type().is_symlink() => {
+                fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone())
+            }
+            _ => self.path.clone(),
+        }
+    }
+
+    /// Fails unless the file can be updated now: its directory exists and
+    /// its lock can be taken.
+    pub(super) fn writable(&self) -> Result<(), VaultError> {
+        let target = self.target();
+        if let Some(dir) = target.parent().filter(|d| !d.as_os_str().is_empty()) {
+            fs::create_dir_all(dir)?;
+        }
+        let lock = lock_path(&self.path);
+        let wait = crate::lockfile::wait()?;
+        crate::lockfile::lock(&lock, wait)?.ok_or(VaultError::Locked(lock))?;
+        Ok(())
+    }
+
     /// The highest counter remembered for `id`, or 0.
     pub(super) fn get(&self, id: &str) -> Result<u64, VaultError> {
         Ok(read(&self.path)?
@@ -102,7 +160,8 @@ impl Seen {
     /// Returns the highest now remembered (another process may have raised
     /// it past `counter`).
     pub(super) fn raise(&self, id: &str, counter: u64) -> Result<u64, VaultError> {
-        if let Some(dir) = self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        let target = self.target();
+        if let Some(dir) = target.parent().filter(|d| !d.as_os_str().is_empty()) {
             fs::create_dir_all(dir)?;
         }
         let lock = lock_path(&self.path);
@@ -125,7 +184,7 @@ impl Seen {
         for (i, n) in &all[skip..] {
             text.push_str(&format!("{i} {n}\n"));
         }
-        super::write_atomic(&self.path, text.as_bytes())?;
+        super::write_atomic(&target, text.as_bytes())?;
         Ok(counter)
     }
 }
@@ -148,10 +207,14 @@ mod tests {
         assert_eq!(s.raise(&id(1), 5).unwrap(), 5);
         assert_eq!(s.raise(&id(1), 3).unwrap(), 5, "never lowered");
         assert_eq!(s.get(&id(1)).unwrap(), 5);
-        for n in 2..=(MAX_VAULTS as u32 + 1) {
-            let i = format!("{:064x}", n);
-            s.raise(&i, 1).unwrap();
+        // Fill to the cap by hand (thousands of synced writes are slow),
+        // then one more raise.
+        let mut text = format!("{HEADER}\n{} 5\n", id(1));
+        for n in 2..=(MAX_VAULTS as u32) {
+            text.push_str(&format!("{:064x} 1\n", n));
         }
+        fs::write(&s.path, text).unwrap();
+        s.raise(&format!("{:064x}", MAX_VAULTS + 1), 1).unwrap();
         assert_eq!(
             s.get(&id(1)).unwrap(),
             0,

@@ -157,7 +157,7 @@ authenticates (threat T5). Every index write raises a counter; the client
 remembers the highest counter per vault and refuses a lower one.
 - **Where it is remembered:** `SC_VAULT_SEEN`, else `<key file>.seen` next
   to the everyday key, else `~/.sc/vault-seen`. One line per vault,
-  `<vault id> <counter>`, at most 4,096 vaults (least recently raised
+  `<vault id> <counter>`, at most 4,096 vaults (least recently written
   forgotten first). The id is a MAC under the vault's data key.
 - **Checked on every index read and write.** A low read is read once more,
   against the highest seen before that read began: a reader that raced a
@@ -166,8 +166,17 @@ remembers the highest counter per vault and refuses a lower one.
   to delete from the file.
 - **Cost:** one extra small synced write per vault write (0.48 to 0.81 ms
   per put on the cloud test machine); reads add about 5 µs.
-- **Not caught:** first contact, forks (T19), a lost counter file, the last
-  copy from before a rotation ([research](security/research/vault-rollback.md)).
+- **Writes refuse** unless the counter file can be updated; reads still
+  check when it cannot. The file must be outside the vault and its
+  `<vault>.*` siblings, and `SC_VAULT_SEEN` must be absolute.
+- **Not caught:** first contact; forks (T19); a lost counter file; the last
+  copy from before a rotation ([research](security/research/vault-rollback.md));
+  a crash between the index write and remembering it, followed by a
+  rollback of exactly that write (RB-5: remembering first would turn every
+  such crash into a false alarm); a vault only read while 4,096 others were
+  written (RB-6); a wiped remote vault re-created by the next push (RB-1);
+  a client with no key file and no home directory (RB-22). Red team:
+  [2026-12-12-vault-rollback](security/redteam/2026-12-12-vault-rollback.md).
 
 ## Speed
 `cargo xtask bench` prints the numbers below (release build). They come

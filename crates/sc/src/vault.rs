@@ -339,6 +339,13 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     result
 }
 
+/// The counter after `c`. Only a key holder can write the index, so a
+/// counter at the top means a damaged or hostile index, not a busy vault.
+fn next_counter(c: u64) -> Result<u64, VaultError> {
+    c.checked_add(1)
+        .ok_or_else(|| VaultError::Corrupt("index counter is at its maximum".into()))
+}
+
 fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>, VaultError> {
     let f = retry_io(|| File::open(path))?;
     let mut buf = Vec::new();
@@ -654,10 +661,14 @@ impl Vault {
     /// client keeps outside every vault, and checks the vault against it now
     /// and on every later read (threat T5). Without it, a handle still
     /// catches a rollback between its own reads, but not between runs.
+    ///
+    /// The file must be outside the vault and its `<vault>.*` siblings,
+    /// which the storage controls (RB-9). Writes refuse to start unless the
+    /// file can be updated; reads still check when it cannot (RB-3, RB-4).
     pub fn remember_in(mut self, path: &Path) -> Result<Vault, VaultError> {
-        self.seen = Some(seen::Seen {
-            path: path.to_path_buf(),
-        });
+        let path = std::path::absolute(path)?;
+        seen::refuse_inside(&self.dir, &path)?;
+        self.seen = Some(seen::Seen { path });
         self.read_index()?;
         Ok(self)
     }
@@ -688,10 +699,14 @@ impl Vault {
             });
         }
         *high = (*high).max(counter);
+        // Best effort: the check above already ran. Writes made sure the
+        // file can be updated before they changed anything (RB-3); a read
+        // that cannot update it still checked against it (RB-4). A failed
+        // update is tried again on the next read or write.
         if let Some(s) = &self.seen
             && counter > remembered
         {
-            s.raise(&self.id, counter)?;
+            let _ = s.raise(&self.id, counter);
         }
         Ok(())
     }
@@ -921,6 +936,12 @@ impl Vault {
     }
 
     fn write_index(&self, index: &Index) -> Result<(), VaultError> {
+        // A write must be remembered, or the index from before it passes:
+        // refuse before changing anything if the counter file cannot be
+        // updated (RB-3).
+        if let Some(s) = &self.seen {
+            s.writable()?;
+        }
         let json = serde_json::to_vec(index).map_err(|e| VaultError::Corrupt(e.to_string()))?;
         let sealed = crypto::seal(&self.enc, b"sc-index-v1", &json)?;
         write_atomic(&self.dir.join("index"), &sealed)?;
@@ -1015,7 +1036,7 @@ impl Vault {
         let mid = self.store(reader, &mut made)?;
         let _lock = self.locked_or_clean(&made)?;
         let mut index = self.read_index()?;
-        index.counter += 1;
+        index.counter = next_counter(index.counter)?;
         index.entries.insert(name.to_string(), crypto::hex(&mid));
         self.write_index(&index)?;
         Ok(index.counter)
@@ -1035,7 +1056,7 @@ impl Vault {
         }
         let _lock = self.locked_or_clean(&made)?;
         let mut index = self.read_index()?;
-        index.counter += 1;
+        index.counter = next_counter(index.counter)?;
         for (name, mid) in ids {
             index.entries.insert(name, crypto::hex(&mid));
         }
@@ -1089,7 +1110,7 @@ impl Vault {
         if index.entries.remove(name).is_none() {
             return Err(VaultError::NotFound(name.to_string()));
         }
-        index.counter += 1;
+        index.counter = next_counter(index.counter)?;
         self.write_index(&index)?;
         Ok(index.counter)
     }

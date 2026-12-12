@@ -52,7 +52,17 @@ pub fn vault_seen_file() -> Option<PathBuf> {
 }
 
 /// Attaches the client's counter file to `v` (see [`vault_seen_file`]).
+/// A relative `SC_VAULT_SEEN` is refused: it would name a different file in
+/// each working directory, and each would remember less (RB-23).
 pub fn remember(v: crate::vault::Vault) -> Result<crate::vault::Vault, crate::vault::VaultError> {
+    if let Ok(p) = path_var(VAULT_SEEN)
+        && p.is_relative()
+    {
+        return Err(crate::vault::VaultError::Setup(format!(
+            "{VAULT_SEEN} must be an absolute path, not {}",
+            p.display()
+        )));
+    }
     match vault_seen_file() {
         Some(p) => v.remember_in(&p),
         None => Ok(v),
