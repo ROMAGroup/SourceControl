@@ -40,7 +40,10 @@ fn commit(r: &Repo, msg: &str, by: By) -> String {
     .id
 }
 fn rules(k: &Key, extra: &str) -> String {
-    format!("{extra}approver alice {}\n", gov::public_key_hex(k).unwrap())
+    format!(
+        "{extra}approver alice {}\n",
+        gov::public_key_hex(k).unwrap()
+    )
 }
 fn set_ref(root: &Path, b: &str, id: &str) {
     let p = root.join(".sc/refs.json");
@@ -103,7 +106,11 @@ fn review2_evidence_on_a_clone_judges_follower_by_no_rules() {
     put(&root, "a", "1\n");
     commit(&r, "init", person("p"));
     r.create_branch("legacy", None, &person("p")).unwrap();
-    put(&root, ".sc-governance", &rules(&alice, "branch legacy\nprotect q\n"));
+    put(
+        &root,
+        ".sc-governance",
+        &rules(&alice, "branch legacy\nprotect q\n"),
+    );
     commit(&r, "main protects legacy", person("p"));
     // A change to protected `q` with no approval, put on `legacy` by
     // editing refs: exactly what evidence exists to catch. It is made on a
@@ -168,7 +175,10 @@ fn review2_integrity_of_depends_on_the_checked_out_branch() {
             .collect()
     };
     let from_legacy = rules_of(&r);
-    assert!(!from_legacy.is_empty(), "setup: main's tests line not applied");
+    assert!(
+        !from_legacy.is_empty(),
+        "setup: main's tests line not applied"
+    );
     r.switch("main", None, false, &person("p")).unwrap();
     assert_eq!(
         rules_of(&r),
