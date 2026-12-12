@@ -196,7 +196,8 @@ Git LFS, symlinks and submodules; files over 2 GiB.
   file contents identical for public files.
 
 ## 12. Vault follow-ups
-- Remember the highest index counter per client to detect rollback (T5).
+- Built: each client remembers the highest index counter per vault and
+  refuses a rolled-back vault (T5, docs/design.md "Vault rollback").
 - Garbage collection of objects no entry uses, including retired vaults.
 - Key recovery exists (primary and recovery key slots). Team-level recovery
   is a TODO(lead) in `docs/security/crypto.md`.

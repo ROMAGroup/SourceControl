@@ -157,6 +157,8 @@ fn suites() -> Step {
             "redteam_rules_index",
             "--test",
             "redteam_commit_graph",
+            "--test",
+            "redteam_vault_rollback",
         ],
         &[],
     )

@@ -106,6 +106,11 @@ Keep the everyday key in a password manager (it is one line of text; set
 key somewhere else. Lost the everyday key: `sc vault recover`. Think a key
 leaked: `sc vault rotate`. Lose both and nobody can open the vault, by design.
 
+`sc` remembers each vault's highest write counter in `<key file>.seen` (or
+`SC_VAULT_SEEN`), so a server that serves an older copy of the vault is
+caught on your next command. Keep that file with the key; deleting it only
+forgets.
+
 ## Docs
 - [AGENTS.md](AGENTS.md): build, test and repo rules
 - [docs/design.md](docs/design.md): how it works
