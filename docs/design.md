@@ -46,8 +46,15 @@ A repository is a `.sc/` directory at the root.
   move, so `sc undo` can always find the previous tip. Each line carries the
   BLAKE3 hash of the line before it (`sc audit`).
 - **Lock.** A command that changes the repository holds an OS lock on
-  `.sc/lock` (format 3); the vault does the same on `index.lock` (vault
-  format 3). Both use `lockfile.rs`. Another command waits for it, polling with a
+  `.sc/lock` (format 3); the vault does the same on `<vault>.lock`, next
+  to the vault directory, not inside it (vault format 3): a rotation
+  renames the directory while holding the lock, which Windows refuses
+  with a file open inside, and writers waiting through a rotation must
+  wait on the same lock. Both use `lockfile.rs`, which takes only a plain
+  file (never a link, directory or pipe). Reading a vault never needs the
+  lock; a format 2 vault is upgraded on open only if the lock is free,
+  and always before a write. A format 1 vault is not written until
+  `sc vault rotate` moves it to format 3. Another command waits for it, polling with a
   jittered pause of 1 to 25 ms, for up to `SC_LOCK_WAIT` seconds (default
   60), then refuses with a clear message. The OS drops the lock when its
   holder exits or crashes, so a dead command never blocks anyone, and the

@@ -62,3 +62,17 @@ Threads share one process but each lock opens its own file description, so flock
 - Environment values as input beyond overflow (RV-11): malformed values silently change a safety timeout.
 - Fairness and starvation of the polling lock (RV-13): no bound is promised or measured under many writers; T97 only covers the give-up path.
 - Readers: T95 to T97 do not say that opening a format 2 vault is no longer read-only (RV-5).
+
+## Fixes (build stage, same PR)
+
+| # | Result | Fix |
+|---|--------|-----|
+| RV-17 | Fixed (by design; not run on Windows) | The vault's lock moved out of the vault directory to `<vault>.lock` next to it, so a rotation holds no file open inside the directory it renames. Waiters through a rotation now wait on the same lock as everyone after it. CI runs on Linux only; a Windows run is still owed. |
+| RV-1 | Fixed | A writer that finds the vault rotated under its lock removes the objects it wrote before taking the lock (their ids are keyed by the retired key, so they cannot be the new vault's). `agents::t95_*` now also calls `verify()`. Not new with this change: the window existed before. |
+| RV-2 | Fixed | A format 1 vault is not written: the error says to run `sc vault rotate`, which makes a format 3 vault. Test adapted to assert that. |
+| RV-5 | Fixed | Opening upgrades a format 2 vault only if the lock is free and the write succeeds; every write upgrades under its own lock. |
+| RV-6, RV-7, RV-8 | Fixed | `lockfile::lock` takes only a plain file: checked before opening, created with `create_new`. A FIFO or directory is refused, not opened. Tests adapted: `rv_7` only unblocks the FIFO when stuck; `rv_8` expects the refusal. |
+| RV-9 | **Partly, named reason** | A waiter re-checks (Unix) that the file it locked is still the one at the path, so it never holds a deleted file while someone locks the new one. A holder whose file is deleted cannot notice on every OS; deleting a held lock is tampering, like editing `.sc` by hand. `rv_9_*` ignored with that reason; threat T101. |
+| RV-11 | Fixed | A malformed `SC_LOCK_WAIT` is an error, not 60 s. |
+| RV-18 | Open | NFS behaviour unchanged; documented. |
+| RV-19 | Open | Unchanged: the vault path is briefly absent during the swap. |

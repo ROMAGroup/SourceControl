@@ -149,6 +149,8 @@ fn suites() -> Step {
             "redteam_agents",
             "--test",
             "redteam_freeze",
+            "--test",
+            "redteam_vault_lock",
         ],
         &[],
     )
