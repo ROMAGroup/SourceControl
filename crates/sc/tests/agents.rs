@@ -500,13 +500,11 @@ fn t89_a_freeze_stops_landings_even_fast_forwards() {
     );
 }
 
-/// RA-8 for the common case: a landing that fast-forwards should cost the
-/// new commits, not `main`'s whole history. It does not yet: the merge
-/// checks' commit range reads both full histories (2.7 ms on 5 commits,
-/// 31 ms on 1,500). A branch that left `main` long ago must walk back to
-/// where it left whatever is done; a fast-forward need not.
+/// RA-8 for the common case: a landing that fast-forwards costs the new
+/// commits, not `main`'s whole history (generation numbers, repo/graph.rs).
+/// A branch that left `main` long ago must still walk back to where it left
+/// (`redteam_agents::ra_8_*`, inherent).
 #[test]
-#[ignore = "RA-8 CONFIRMED, not fixed in this PR: needs a commit-graph index with generation numbers. See docs/security/redteam/2026-12-12-agents-landing.md"]
 fn t90_a_fast_forward_landing_does_not_walk_the_whole_history() {
     fn run(n: usize) -> Duration {
         let t = two("public **\n", &[("x", "1\n")]);

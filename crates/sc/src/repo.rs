@@ -30,6 +30,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod git;
+mod graph;
 mod locks;
 pub use git::{BridgedBranch, ExportResult, GitOrigin, ImportOpts, ImportResult};
 pub use locks::{FileLock, LockEvent};
@@ -715,6 +716,8 @@ pub struct Repo {
     bare: bool,
     /// Directory objects already read (and checked) in this process.
     nodes: std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<Tree>>>,
+    /// Commit generations (`repo/graph.rs`).
+    graph: std::sync::Mutex<graph::Graph>,
 }
 
 /// A file in the working tree.
@@ -753,6 +756,7 @@ impl Repo {
             commits: Default::default(),
             bare: false,
             nodes: Default::default(),
+            graph: Default::default(),
         };
         repo.write_refs(&Refs {
             head: "main".into(),
@@ -810,6 +814,7 @@ impl Repo {
             commits: Default::default(),
             bare: cfg.bare,
             nodes: Default::default(),
+            graph: Default::default(),
         })
     }
 
@@ -1017,6 +1022,8 @@ impl Repo {
             Some(id) => refs.branches.insert(branch.to_string(), id),
             None => refs.branches.remove(branch),
         };
+        // Every caller holds the lock: remember the generations worked out.
+        self.save_graph();
         self.write_refs(refs)
     }
 
@@ -2182,17 +2189,7 @@ impl Repo {
     /// meets `anc`, so checking a push that only adds commits reads just
     /// those commits, not the whole history.
     fn is_ancestor(&self, anc: &str, desc: &str) -> Result<bool> {
-        let mut seen = HashSet::new();
-        let mut q = VecDeque::from([desc.to_string()]);
-        while let Some(id) = q.pop_front() {
-            if id == anc {
-                return Ok(true);
-            }
-            if seen.insert(id.clone()) {
-                q.extend(self.read_commit(&id)?.parents);
-            }
-        }
-        Ok(false)
+        self.is_ancestor_fast(anc, desc)
     }
 
     fn ancestors(&self, start: &str) -> Result<HashSet<String>> {
@@ -2209,6 +2206,11 @@ impl Repo {
     /// Best common ancestor: the common ancestor no other common ancestor descends from,
     /// newest first when there are several.
     fn merge_base(&self, a: &str, b: &str) -> Result<Option<String>> {
+        self.merge_base_fast(a, b)
+    }
+
+    /// [`Repo::merge_base`] from the commits alone, reading both histories.
+    fn merge_base_slow(&self, a: &str, b: &str) -> Result<Option<String>> {
         let aa = self.ancestors(a)?;
         let bb = self.ancestors(b)?;
         let common: HashSet<&String> = aa.intersection(&bb).collect();
@@ -2224,11 +2226,15 @@ impl Repo {
                 q.extend(self.read_commit(&id)?.parents);
             }
         }
+        let best: Vec<&String> = common.into_iter().filter(|c| !below.contains(*c)).collect();
+        self.newest_of(best)
+    }
+
+    /// Of several best common ancestors, the newest by commit time (then by
+    /// id): one rule for both ways of finding them.
+    fn newest_of<'a>(&self, cands: impl IntoIterator<Item = &'a String>) -> Result<Option<String>> {
         let mut best: Option<(u64, String)> = None;
-        for c in common {
-            if below.contains(c) {
-                continue;
-            }
+        for c in cands {
             let cand = (self.read_commit(c)?.time, c.clone());
             if best.as_ref().is_none_or(|b| cand > *b) {
                 best = Some(cand);
@@ -3678,14 +3684,7 @@ impl Repo {
 
     /// Range of commits `theirs` brings that `ours` lacks.
     fn range(&self, ours: &str, theirs: &str) -> Result<Vec<String>> {
-        let have = self.ancestors(ours)?;
-        let mut r: Vec<String> = self
-            .ancestors(theirs)?
-            .into_iter()
-            .filter(|c| !have.contains(c))
-            .collect();
-        r.sort();
-        Ok(r)
+        self.range_fast(ours, theirs)
     }
 
     /// Checks a merge into a protected branch against its governance (read
