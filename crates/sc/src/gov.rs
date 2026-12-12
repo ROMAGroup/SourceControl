@@ -336,6 +336,9 @@ impl Governance {
         if self.is_holdout(path) {
             return Some("a held-out test: changing it needs a person".into());
         }
+        if self.is_check_script(path) {
+            return Some("a check command runs it: changing it needs a person".into());
+        }
         if let Some((o, line)) = self.owners_of(path) {
             return Some(format!("owned by {} (line {line})", o.join(", ")));
         }
@@ -364,6 +367,63 @@ impl Governance {
     /// Whether `.sc-governance` names this path as a test file (`tests` lines).
     pub fn is_listed_test(&self, path: &str) -> bool {
         self.tests.iter().any(|g| g.is_match(path))
+    }
+
+    /// Whether a check command names this path, or runs a tool that is
+    /// steered by it (`make` reads the Makefile). Whoever can edit such a
+    /// file decides what the check does, so it is protected, and a replay
+    /// puts it back.
+    pub fn is_check_script(&self, path: &str) -> bool {
+        let p = path.to_ascii_lowercase();
+        self.checks.iter().any(|(_, cmd)| {
+            let words: Vec<String> = cmd
+                .split_whitespace()
+                .map(|w| {
+                    w.trim_matches(['"', '\''])
+                        .replace('\\', "/")
+                        .trim_start_matches("./")
+                        .to_ascii_lowercase()
+                })
+                .collect();
+            let tool = words.first().map(String::as_str).unwrap_or("");
+            let implied: &[&str] = match tool {
+                "make" | "gmake" => &["makefile", "gnumakefile"],
+                "npm" | "yarn" | "pnpm" | "npx" => &["package.json"],
+                "just" => &["justfile"],
+                "tox" => &["tox.ini"],
+                "nox" => &["noxfile.py"],
+                _ => &[],
+            };
+            // The program itself, or the script handed to an interpreter.
+            // Other arguments are data, not code that decides the result.
+            let interpreters = [
+                "python",
+                "python3",
+                "py",
+                "node",
+                "deno",
+                "bun",
+                "bash",
+                "sh",
+                "zsh",
+                "pwsh",
+                "powershell",
+                "ruby",
+                "perl",
+                "php",
+                "cmd",
+                "call",
+            ];
+            let script = if interpreters.contains(&tool) {
+                words
+                    .iter()
+                    .skip(1)
+                    .find(|w| !w.starts_with('-') && !w.starts_with('/'))
+            } else {
+                words.first()
+            };
+            script.is_some_and(|w| *w == p) || implied.contains(&p.as_str())
+        })
     }
 
     /// Whether a path is a held-out test: always taken from the protected

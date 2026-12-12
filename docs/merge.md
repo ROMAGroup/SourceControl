@@ -11,7 +11,9 @@ follows five ideas. Background and sources:
 - **Moves are followed.** If one side moved a file and the other edited it
   at its old path, the edit lands in the moved file. A line merge would
   bring the old path back as a second copy. (Exact-content moves only: a
-  file moved and edited by the same side is treated as delete plus add.)
+  file moved and edited by the same side is treated as delete plus add,
+  and empty or tiny files are never treated as moved.) If one side moved a
+  file and the other deleted it, that is a conflict for a person.
 - **Words, not only lines.** When both sides edit the same lines, the merge
   retries word by word. Two edits to different words of one line merge;
   two edits to the same word are still a conflict. This is only tried for
@@ -35,7 +37,10 @@ Text that merges cleanly can still be a broken program: one side renames a
 function, the other adds a call to the old name. On a branch with `check`
 lines, when both sides brought changes, the checks run on the **merged
 result** before the merge commit exists. If they fail, nothing lands; the
-merge waits, like a conflict, with the failing check named.
+merge waits, like a conflict, with the failing check named. The result is
+stored with the merge commit, and a shared remote asks for it: an approval
+or check result for one commit does not cover a merge that holds different
+files.
 
 ## 4. Seen coming
 - `sc merge <branch> --preview` says what a merge would do and changes

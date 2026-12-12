@@ -115,7 +115,29 @@ files, measured back to back with the previous version. This machine takes
 2 to 3.6 ms to write, flush and rename one small file, which is the floor
 for anything that must survive a power cut.
 
-BENCH_TABLE
+| Operation (2,000 files) | Before | After |
+|---|---|---|
+| First commit, every file new | 21,083 ms | 4,607 ms |
+| `status`, nothing changed | 179 ms | 14 ms |
+| `status`, one file changed | 208 ms | 20 ms |
+| Commit, one file changed | 16,425 ms | 52 ms |
+| 100 commits of one file each | 87,823 ms | 5,501 ms |
+| `log` of 102 commits | 32 ms | 0.6 ms |
+| Branch and switch | 40 ms | 21 ms |
+| Merge, two sides, no conflict | 5,851 ms | 92 ms |
+| `fsck`, every object | 37,863 ms | 600 ms |
+| Push, nothing new | (no sync) | 4 ms |
+| Pull, nothing new | | 2 ms |
+| Push one small commit | | 66 ms |
+| Pull one small commit, files updated | | 137 ms |
+| Push 20 small commits | | 258 ms |
+| Push everything to an empty remote | | 3,704 ms |
+| Clone | | 4,950 ms |
+
+The PC was busy with other builds during this run, which hurts the old
+version most (it re-read every object on each commit). On a quiet run
+earlier the same day the old version took 629 ms for a one-file commit and
+the new one 37 ms; `status` went from 147 ms to 16 ms.
 
 What limits a commit now is the number of file operations (about fifteen),
 not hashing or scanning. See "Choices worth revisiting".

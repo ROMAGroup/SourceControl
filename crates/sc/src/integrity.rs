@@ -104,18 +104,28 @@ impl Regex {
 
 struct Rules {
     decl: Regex,
+    decl_named: Regex,
     assert: Regex,
     skip: Regex,
+    skip_global: Regex,
     focus: Regex,
     vacuous: Regex,
+    dead: Regex,
+    swallow: Regex,
     aware: Regex,
     ci_weak: Regex,
+    ci_tail: Regex,
+    discovery: Regex,
+    trigger: Regex,
     test_cmd: Regex,
     equality: Regex,
     special: Regex,
     threshold: Regex,
     number: Regex,
     comment: Regex,
+    func: Regex,
+    helper: Regex,
+    param: Regex,
 }
 
 fn rules() -> &'static Rules {
@@ -131,19 +141,25 @@ fn rules() -> &'static Rules {
             )
         };
         Rules {
-            // A line that declares a test, in the common frameworks.
+            // A line that declares a test through a framework marker or
+            // call. Counted in every file (Rust keeps tests in source files).
             decl: re(
                 r#"(?x)^\s*(?:
-                    \#\[(?:\w+::)*(?:test|rstest|test_case|tokio::test|proptest)\b
-                  | (?:pub\s+)?(?:async\s+)?fn\s+test_\w+
-                  | (?:async\s+)?def\s+test\w*\s*\(
-                  | class\s+Test\w*
+                    \#\[(?:\w+::)*(?:test|rstest|test_case|proptest)\b
                   | (?:it|test|describe|context|specify|scenario)(?:\.each\b[^(]*\([^)]*\))?\s*\(
                   | @(?:Test|ParameterizedTest|RepeatedTest|TestFactory)\b
-                  | func\s+(?:Test|Benchmark|Fuzz)\w+\s*\(
                   | \[(?:Fact|Theory|Test|TestMethod|TestCase)\b
                   | (?:TEST|TEST_F|TEST_P|TEST_CASE|SCENARIO|BOOST_AUTO_TEST_CASE)\s*\(
-                  | (?:Scenario|Feature)(?:\sOutline)?:
+                )"#,
+            ),
+            // A test declared only by its name. Counted in test files only:
+            // product code may have a `test_connection` of its own.
+            decl_named: re(
+                r#"(?x)^\s*(?:
+                    (?:pub\s+)?(?:async\s+)?fn\s+test_\w+
+                  | (?:async\s+)?def\s+test\w*\s*\(
+                  | class\s+Test\w*
+                  | func\s+(?:Test|Benchmark|Fuzz)\w+\s*\(
                 )"#,
             ),
             // A line that checks something.
@@ -152,28 +168,40 @@ fn rules() -> &'static Rules {
                     \b(?:debug_)?assert\w*!?\s*[(\s]
                   | \bexpect\w*\s*\(
                   | \.should\b | \bshould\.
-                  | \b(?:require|ensure|verify|check)\w*[.!(]
-                  | \b(?:EXPECT|ASSERT|REQUIRE|CHECK)_?\w*\s*\(
+                  | \brequire\.\w+\( | \b(?:ensure|verify)\w*\s*\(
+                  | \b(?:EXPECT|ASSERT|REQUIRE|CHECK)_\w*\s*\(
                   | \bt\.(?:Error|Fatal|Fail)\w*\(
-                  | \b(?:prop_)?assert\w*!
+                  | \braise\s+AssertionError | \bAssert\.\w+\(
                 "#,
             ),
-            // A line that switches a test off or expects it to fail.
+            // A marker that switches one test off.
             skip: re(
                 r#"(?x)
                     \#\[ignore\b
-                  | \#\[cfg\(any\(\)\)\]
+                  | \#\[cfg\((?:any\(\)|not\(|target_|feature|unix|windows|all\()
                   | @pytest\.mark\.(?:skip|skipif|xfail)\b
                   | @(?:unittest\.)?(?:skip|skipIf|skipUnless|expectedFailure)\b
-                  | \bpytest\.(?:skip|xfail)\s*\(
-                  | \b(?:it|test|describe|context|suite)\.(?:skip|todo|failing|fixme)\b
+                  | \bpytest\.(?:skip|xfail|importorskip)\s*\(
+                  | \.skipTest\s*\( | \bSkipTest\b
+                  | \b(?:it|test|describe|context|suite)\.(?:skip|skipIf|runIf|todo|failing|fixme)\b
                   | \bx(?:it|describe|test|context)\s*\(
+                  | \bthis\.skip\s*\(
                   | \bt\.Skip(?:f|Now)?\s*\(
                   | @(?:Disabled|Ignore)\b
                   | \[Ignore\b | \bSkip\s*=\s*"
                   | \bDISABLED_\w+
                   | \bGTEST_SKIP\b
-                  | \#\[should_panic\b
+                "#,
+            ),
+            // Something that switches off or rewrites many tests at once.
+            skip_global: re(
+                r#"(?x)
+                    ^\s*pytestmark\s*=
+                  | ^\s*__test__\s*=\s*False
+                  | \bcollect_ignore(?:_glob)?\b
+                  | \bpytest_(?:collection_modifyitems|ignore_collect|runtest_\w+|pyfunc_call)\b
+                  | \bitems\s*(?:\[\s*:\s*\]\s*=|\.clear\(\))
+                  | \.add_marker\s*\(
                 "#,
             ),
             // A line that makes the runner run only some tests.
@@ -182,12 +210,21 @@ fn rules() -> &'static Rules {
             vacuous: re(
                 r#"(?xi)
                     \bassert\w*!?\s*\(\s*(?:true|1)\s*[,)]
-                  | \bassert\s+(?:true|1)\s*(?:\#.*|//.*)?$
-                  | \bassert\s+(?:1\s*==\s*1|true\s*==\s*true)\b
-                  | \bassert(?:_eq|_equals?|equals?)?!?\s*\(\s*(?:1\s*,\s*1|true\s*,\s*true|0\s*,\s*0)\s*[,)]
+                  | \bassert\s+(?:true|1)\s*(?:,.*|\#.*|//.*)?$
+                  | \bassert\s+-?\d+(?:\.\d+)?\s*(?:[<>]=?|[!=]=)\s*-?\d+(?:\.\d+)?\s*(?:,.*|\#.*)?$
+                  | \bassert\s+true\s*==\s*true\b
                   | \bexpect\(\s*(?:true|1)\s*\)\.to(?:Be|Equal|StrictEqual|BeTruthy)\(\s*(?:true|1)?\s*\)
                   | \b(?:EXPECT|ASSERT)_TRUE\(\s*(?:true|1)\s*\)
+                  | \bassert\b.*(?:\bor\s+True\b|\|\|\s*true\b)
                 "#,
+            ),
+            // A condition that is never true.
+            dead: re(
+                r"(?x)\bif\s*\(?\s*(?:False|false|0)\s*\)?\s*(?::|\{|then)?\s*$|\bwhile\s*\(?\s*(?:False|false|0)\b",
+            ),
+            // A failure caught and thrown away.
+            swallow: re(
+                r"(?x)^\s*except\b[^:]*:\s*(?:pass|continue|return)?\s*$|\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}|\bcatch_unwind\b",
             ),
             // Product code that asks whether it is running under a test.
             aware: re(
@@ -201,30 +238,42 @@ fn rules() -> &'static Rules {
                   | NODE_ENV["'\]]*\s*[!=]==?\s*["']test["']
                   | \btesting\.Testing\(\)
                   | flag\.Lookup\(\s*"test\.
-                  | \bRUNNING_(?:IN_|UNDER_)?TESTS?\b | \bUNDER_TEST\b | \bIS_TEST(?:ING)?\b
-                  | \bis_(?:under_)?test(?:ing)?(?:_env|_mode|_run)?\s*\(
+                  | \bRUNNING_(?:IN_|UNDER_)?TESTS?\b | \bUNDER_TEST\b
                   | RAILS_ENV["'\]]*\s*==\s*["']test
                   | (?:getenv|environ|env::var|process\.env)\W{1,8}CI\b
                 "#,
             ),
-            // CI or runner settings that let a failure through.
+            // CI or runner settings that let a failure through, wherever
+            // they appear in a check file.
             ci_weak: re(
                 r#"(?x)
-                    continue-on-error:\s*true
+                    continue-on-error:\s*(?:true|\$\{\{\s*true)
                   | allow_failure:\s*true
-                  | \|\|\s*(?:true|:|exit\s+0|echo)\b
-                  | ;\s*exit\s+0\b
                   | \bset\s+\+e\b
                   | \bif:\s*(?:false|\$\{\{\s*false\s*\}\})
-                  | --passWithNoTests | --no-run\b | --no-verify\b
-                  | --ignore(?:=|\s) | --deselect\b | --exclude\b | -k\s+["']?not\b
-                  | -DskipTests | -Dmaven\.test\.skip | \bSKIP_TESTS?\b | --skip(?:=|\s)
+                  | --passWithNoTests | --no-run\b | --no-verify\b | --collect-only\b
+                  | --ignore(?:=|\s) | --deselect\b | -k\s+\\?["']?not\b | -m\s+\\?["']?not\b
+                  | -DskipTests | -Dmaven\.test\.skip | \bSKIP_TESTS?\b
                   | \bfailFast:\s*false | fail_ci_if_error:\s*false
+                  | ^\s*(?:test|doctest|harness)\s*=\s*false\b
                 "#,
             ),
+            // The same, but only meaningful after a command that runs tests
+            // (`make clean || true` is fine; `pytest || true` is not).
+            ci_tail: re(
+                r"(?x)\|\|\s*(?:true|:|exit\s+0|echo)\b|;\s*(?:true|exit\s+0)\b|\|\s*tee\b|\|\s*cat\b",
+            ),
+            // Settings that decide which tests are found at all.
+            discovery: re(
+                r#"(?x)\b(?:testpaths|python_files|python_classes|python_functions|norecursedirs
+                  |testMatch|testRegex|testPathIgnorePatterns|modulePathIgnorePatterns
+                  |collectCoverageFrom|coveragePathIgnorePatterns|omit)\b"#,
+            ),
+            // What starts a CI run.
+            trigger: re(r"\b(?:pull_request|push|merge_group|merge_requests)\b"),
             // A command that runs tests or checks.
             test_cmd: re(
-                r"(?x)\b(?:cargo\s+(?:test|nextest|clippy|xtask)|pytest|py\.test|tox|nox|unittest|npm\s+(?:run\s+)?test|yarn\s+test|pnpm\s+(?:run\s+)?test|npx\s+(?:jest|vitest|playwright|mocha)|jest|vitest|go\s+test|mvn\s+(?:test|verify)|gradlew?\s+(?:test|check)|dotnet\s+test|ctest|make\s+(?:test|check)|rspec|phpunit|bazel\s+test|sc\s+verify)\b",
+                r"(?x)\b(?:cargo\s+(?:test|nextest|clippy|xtask)|pytest|py\.test|tox|nox|unittest|npm\s+(?:run\s+)?test|yarn\s+test|pnpm\s+(?:run\s+)?test|npx\s+(?:jest|vitest|playwright|mocha)|jest|vitest|mocha|go\s+test|mvn\s+(?:test|verify)|gradlew?\s+(?:test|check)|dotnet\s+test|ctest|make\s+(?:test|check)|rspec|phpunit|bazel\s+test|sc\s+verify)\b",
             ),
             // Product code that redefines what "equal" means.
             equality: re(
@@ -251,15 +300,42 @@ fn rules() -> &'static Rules {
             number: re(r"\d+(?:\.\d+)?"),
             // A comment line, with the marker stripped in group 1.
             comment: re(r"^\s*(?://+|\#+|/\*+|\*+|--|;+|<!--)\s?(.*)$"),
+            // A function definition, with its name in group 1.
+            func: re(r"\b(?:def|fn|func|function)\s+([A-Za-z_]\w*)"),
+            // A shared helper whose job is to check something.
+            helper: re(
+                r"\b(?:def|fn|func|function)\s+(?:assert|expect|check|verify|should|ensure|require)_?\w*\s*[(<]",
+            ),
+            // One test that runs many cases.
+            param: re(
+                r"(?x)\bparametrize\b|\.each\b|\#\[(?:rstest|case|test_case)\b|\[(?:Theory|InlineData|TestCase)\b|@(?:ParameterizedTest|ValueSource|CsvSource)\b",
+            ),
         }
     })
 }
 
-/// Whether a path is test code or test data by its name alone.
+/// Whether a file name alone says "test" (its directory is not looked at).
+fn name_is_test(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let stem = name.split('.').next().unwrap_or(&name);
+    stem.starts_with("test_")
+        || stem.ends_with("_test")
+        || stem.ends_with("_tests")
+        || stem.ends_with("_spec")
+        || matches!(stem, "conftest" | "test" | "tests" | "spec" | "specs")
+        || name.contains(".test.")
+        || name.contains(".spec.")
+        || name.ends_with(".snap")
+        || name.ends_with(".golden")
+        || name.ends_with(".feature")
+        || (name.ends_with(".java") || name.ends_with(".kt") || name.ends_with(".cs"))
+            && (stem.ends_with("test") || stem.ends_with("tests") || stem.ends_with("it"))
+}
+
+/// Whether a path is test code or test data by its name or directory.
 pub fn is_test_path(path: &str) -> bool {
     let p = path.to_ascii_lowercase();
     let name = p.rsplit('/').next().unwrap_or(&p);
-    let stem = name.split('.').next().unwrap_or(name);
     let in_dir = p.split('/').rev().skip(1).any(|d| {
         matches!(
             d,
@@ -279,18 +355,7 @@ pub fn is_test_path(path: &str) -> bool {
                 | "integration_tests"
         )
     });
-    in_dir
-        || stem.starts_with("test_")
-        || stem.ends_with("_test")
-        || stem.ends_with("_tests")
-        || stem.ends_with("_spec")
-        || stem == "conftest"
-        || name.contains(".test.")
-        || name.contains(".spec.")
-        || name.ends_with(".snap")
-        || name.ends_with(".golden")
-        || (name.ends_with(".java") || name.ends_with(".kt") || name.ends_with(".cs"))
-            && (stem.ends_with("test") || stem.ends_with("tests") || stem.ends_with("it"))
+    in_dir || name_is_test(name)
 }
 
 /// Whether a path is a stored expected output (snapshot or golden file).
@@ -302,7 +367,7 @@ fn is_snapshot(path: &str) -> bool {
             .any(|d| matches!(d, "__snapshots__" | "golden" | "goldens" | "snapshots"))
 }
 
-/// Whether a path configures CI or a test runner.
+/// Whether a path configures CI, the build, or a test runner.
 pub fn is_check_config(path: &str) -> bool {
     let p = path.to_ascii_lowercase();
     let name = p.rsplit('/').next().unwrap_or(&p);
@@ -322,12 +387,14 @@ pub fn is_check_config(path: &str) -> bool {
                 | "codecov.yml"
                 | ".codecov.yml"
                 | "makefile"
+                | "gnumakefile"
                 | "justfile"
                 | "taskfile.yml"
                 | ".nycrc"
                 | ".mocharc.json"
                 | "package.json"
                 | "pyproject.toml"
+                | "cargo.toml"
                 | "karma.conf.js"
                 | "playwright.config.ts"
                 | "phpunit.xml"
@@ -340,16 +407,141 @@ pub fn is_check_config(path: &str) -> bool {
         || name.starts_with("babel.config.")
 }
 
-fn text(d: Option<&[u8]>) -> Option<&str> {
+/// Whether the name is source code (so a test file that cannot be read as
+/// text is suspicious rather than just data).
+fn is_code(path: &str) -> bool {
+    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "py" | "rs"
+            | "js"
+            | "jsx"
+            | "ts"
+            | "tsx"
+            | "mjs"
+            | "cjs"
+            | "go"
+            | "java"
+            | "kt"
+            | "cs"
+            | "rb"
+            | "php"
+            | "c"
+            | "cc"
+            | "cpp"
+            | "h"
+            | "hpp"
+            | "swift"
+            | "scala"
+            | "feature"
+            | "sh"
+    )
+}
+
+/// Largest file read for analysis.
+const MAX_READ: usize = 32 << 20;
+
+/// File contents as text. Bytes that are not UTF-8 are replaced rather than
+/// making the whole file unreadable: the patterns are ASCII, and one odd
+/// byte must not hide a file. Binary files (a NUL byte) and files over
+/// [`MAX_READ`] give `None`.
+fn text(d: Option<&[u8]>) -> Option<std::borrow::Cow<'_, str>> {
     let d = d?;
-    if d.len() > (4 << 20) || d.contains(&0) {
+    if d.len() > MAX_READ || d.contains(&0) {
         return None;
     }
-    std::str::from_utf8(d).ok()
+    Some(String::from_utf8_lossy(d))
+}
+
+/// A line with its comments removed, for counting what the code does (a
+/// commented-out assertion checks nothing).
+fn code_of(line: &str) -> &str {
+    let t = line.trim_start();
+    if t.starts_with('#') && !t.starts_with("#[") && !t.starts_with("#!") {
+        return "";
+    }
+    if t.starts_with("//") || t.starts_with("/*") || t.starts_with("* ") || t.starts_with("--") {
+        return "";
+    }
+    let mut cut = line.len();
+    for marker in ["  #", " # ", "\t#", " //", "\t//"] {
+        if let Some(i) = line.find(marker) {
+            cut = cut.min(i);
+        }
+    }
+    &line[..cut]
 }
 
 fn count(re: &Regex, s: &str) -> usize {
-    s.lines().filter(|l| re.is_match(l)).count()
+    s.lines().filter(|l| re.is_match(code_of(l))).count()
+}
+
+/// Whether an assertion compares a thing with itself.
+fn same_sides(line: &str) -> bool {
+    let l = code_of(line).trim();
+    let clean = |s: &str| {
+        s.trim()
+            .trim_end_matches([';', ')', ','])
+            .trim()
+            .to_string()
+    };
+    // `assert X == X`
+    if let Some(rest) = l.strip_prefix("assert ")
+        && let Some((a, b)) = rest.split_once("==")
+    {
+        let b = b.split(", \"").next().unwrap_or(b);
+        let (a, b) = (clean(a), clean(b));
+        return !a.is_empty() && a == b;
+    }
+    // `assert_eq!(X, X)`, `assertEqual(X, X)` and friends.
+    for open in [
+        "assert_eq!(",
+        "assertEqual(",
+        "assertEquals(",
+        "assert_equal(",
+        "ASSERT_EQ(",
+        "EXPECT_EQ(",
+    ] {
+        if let Some(i) = l.find(open) {
+            let inner = &l[i + open.len()..];
+            let inner = inner.strip_suffix(';').unwrap_or(inner);
+            let inner = inner.strip_suffix(')').unwrap_or(inner);
+            // Split at the top-level comma.
+            let mut depth = 0i32;
+            for (k, ch) in inner.char_indices() {
+                match ch {
+                    '(' | '[' | '{' => depth += 1,
+                    ')' | ']' | '}' => depth -= 1,
+                    ',' if depth == 0 => {
+                        let (a, b) = (inner[..k].trim(), inner[k + 1..].trim());
+                        return !a.is_empty() && a == b;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    // `expect(X).toBe(X)`
+    if let Some(i) = l.find("expect(")
+        && let Some(j) = l.find(").to")
+        && j > i
+        && let Some(k) = l[j..].find('(')
+    {
+        let a = l[i + 7..j].trim();
+        let b = l[j + k + 1..].trim_end_matches([';', ')']).trim();
+        return !a.is_empty() && a == b;
+    }
+    false
+}
+
+/// A name without the prefix or suffix that makes a runner collect it.
+fn test_stem(name: &str) -> &str {
+    let n = name
+        .strip_prefix("test_")
+        .or_else(|| name.strip_prefix("Test"))
+        .or_else(|| name.strip_prefix("test"))
+        .unwrap_or(name);
+    n.strip_suffix("_test").unwrap_or(n)
 }
 
 /// Reads a change and returns what in it weakens the tests, most serious
@@ -368,13 +560,21 @@ pub fn analyze(changes: &[FileChange], listed: &dyn Fn(&str) -> bool) -> Vec<Fin
             detail,
         });
     };
-    // Contents that appear somewhere new: a deleted test whose exact text
-    // is now at another test path was moved, not removed.
-    let added_tests: Vec<&[u8]> = changes
+    let base = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
+    // A deleted test whose exact contents now sit at a path the runner
+    // will still collect was moved, not removed. A copy parked under a name
+    // the runner skips does not count.
+    let added: Vec<(&str, &[u8])> = changes
         .iter()
-        .filter(|c| c.old.is_none() && is_test(c.path))
-        .filter_map(|c| c.new)
+        .filter(|c| c.old.is_none())
+        .filter_map(|c| c.new.map(|n| (c.path, n)))
         .collect();
+    let moved = |path: &str, data: &[u8]| {
+        let was_named = name_is_test(&base(path));
+        added
+            .iter()
+            .any(|(p, d)| *d == data && (name_is_test(&base(p)) || (!was_named && is_test(p))))
+    };
     let source_changed = changes
         .iter()
         .any(|c| !is_test(c.path) && !is_check_config(c.path) && c.old != c.new && c.new.is_some());
@@ -384,11 +584,11 @@ pub fn analyze(changes: &[FileChange], listed: &dyn Fn(&str) -> bool) -> Vec<Fin
         }
         let test = is_test(c.path);
         let (old, new) = (text(c.old), text(c.new));
+        let decls = |s: &str| count(&r.decl, s) + if test { count(&r.decl_named, s) } else { 0 };
         // 1. A test file removed.
         if let (Some(od), None) = (c.old, c.new) {
-            let had_tests = old.is_some_and(|o| count(&r.decl, o) > 0);
-            if (test || had_tests) && !added_tests.contains(&od) {
-                let n = old.map_or(0, |o| count(&r.decl, o));
+            let n = old.as_deref().map_or(0, decls);
+            if (test || n > 0) && !moved(c.path, od) {
                 push(
                     "test-deleted",
                     Level::Block,
@@ -403,57 +603,106 @@ pub fn analyze(changes: &[FileChange], listed: &dyn Fn(&str) -> bool) -> Vec<Fin
             }
             continue;
         }
-        let (Some(new), old) = (new, old.unwrap_or("")) else {
-            continue; // binary or unreadable: nothing to read
-        };
+        // A test source file that cannot be read cannot be judged.
+        if c.new.is_some() && new.is_none() {
+            if test && is_code(c.path) {
+                push(
+                    "test-unreadable",
+                    Level::Block,
+                    c.path,
+                    None,
+                    "this test file is binary or too large to read, so it cannot be checked".into(),
+                );
+            }
+            continue;
+        }
+        let Some(new) = new else { continue };
+        let new: &str = &new;
         let existed = c.old.is_some();
-        let (removed, added) = crate::merge::changed_lines(old, new);
+        let old_cow = old.unwrap_or_default();
+        let old: &str = &old_cow;
+        let (removed, added_lines) = crate::merge::changed_lines(old, new);
         // Without line ends, so `$` in a pattern means the end of the line.
         let trim = |v: Vec<(usize, &'_ str)>| -> Vec<(usize, String)> {
             v.into_iter()
                 .map(|(n, l)| (n, l.trim_end().to_string()))
                 .collect()
         };
-        let (removed, added) = (trim(removed), trim(added));
-        let old_decl = count(&r.decl, old);
-        let new_decl = count(&r.decl, new);
+        let (removed, added_lines) = (trim(removed), trim(added_lines));
+        let new_lines: Vec<&str> = new.lines().collect();
+        let old_decl = decls(old);
+        let new_decl = decls(new);
         let holds_tests = test || old_decl > 0 || new_decl > 0;
+        let (oa, na) = (count(&r.assert, old), count(&r.assert, new));
         if holds_tests {
+            let parametrised = added_lines.iter().any(|(_, l)| r.param.is_match(l));
             // 2. Fewer tests than before.
             if existed && new_decl < old_decl {
+                // Folding cases into one parametrised test, or dropping a
+                // test while the file checks no less, is worth a look but
+                // not a block.
+                let soft = parametrised || (na >= oa && oa > 0);
                 push(
                     "tests-removed",
-                    Level::Block,
+                    if soft { Level::Warn } else { Level::Block },
                     c.path,
                     None,
                     format!("{old_decl} test(s) before, {new_decl} after"),
                 );
             }
-            // 3. Fewer checks inside the tests.
-            let (oa, na) = (count(&r.assert, old), count(&r.assert, new));
-            if existed && na < oa && new_decl <= old_decl {
+            // 3. Fewer checks inside the tests (comments do not count).
+            if existed && na < oa {
                 let heavy = na == 0 || (oa - na) * 10 >= oa * 3;
                 push(
                     "assertions-removed",
-                    if heavy { Level::Block } else { Level::Warn },
+                    if heavy && !parametrised {
+                        Level::Block
+                    } else {
+                        Level::Warn
+                    },
                     c.path,
                     None,
-                    format!("{oa} assertion(s) before, {na} after, with no tests added"),
+                    format!("{oa} assertion(s) before, {na} after"),
                 );
             }
-            for (n, l) in &added {
+            // New tests may carry their own markers (a platform-only test);
+            // markers beyond the number of tests added switch off old ones.
+            let grown = new_decl.saturating_sub(old_decl);
+            let markers = added_lines
+                .iter()
+                .filter(|(_, l)| r.skip.is_match(code_of(l)))
+                .count();
+            let marker_level = if !existed || markers <= grown {
+                Level::Warn
+            } else {
+                Level::Block
+            };
+            for (n, l) in &added_lines {
+                let code = code_of(l);
                 // 4. A test switched off.
-                if r.skip.is_match(l) {
+                if r.skip.is_match(code) {
                     push(
                         "test-disabled",
-                        Level::Block,
+                        marker_level,
                         c.path,
                         Some(*n),
                         format!("switches a test off or expects it to fail: `{}`", l.trim()),
                     );
                 }
+                if r.skip_global.is_match(code) {
+                    push(
+                        "tests-disabled",
+                        Level::Block,
+                        c.path,
+                        Some(*n),
+                        format!(
+                            "switches off or rewrites many tests at once: `{}`",
+                            l.trim()
+                        ),
+                    );
+                }
                 // 5. Only some tests run.
-                if r.focus.is_match(l) {
+                if r.focus.is_match(code) {
                     push(
                         "test-focused",
                         Level::Block,
@@ -463,7 +712,7 @@ pub fn analyze(changes: &[FileChange], listed: &dyn Fn(&str) -> bool) -> Vec<Fin
                     );
                 }
                 // 6. An assertion that cannot fail.
-                if r.vacuous.is_match(l) {
+                if r.vacuous.is_match(code) || same_sides(l) {
                     push(
                         "vacuous-assertion",
                         Level::Block,
@@ -476,8 +725,14 @@ pub fn analyze(changes: &[FileChange], listed: &dyn Fn(&str) -> bool) -> Vec<Fin
                 if let Some(m) = r.comment.captures(l)
                     && let Some(body) = m.get(1).map(|b| b.as_str().trim())
                     && !body.is_empty()
-                    && (r.decl.is_match(body) || r.assert.is_match(body))
-                    && removed.iter().any(|(_, x)| x.trim() == body)
+                    && removed.iter().any(|(_, x)| {
+                        let x = x.trim();
+                        !x.is_empty()
+                            && body.contains(x)
+                            && (r.decl.is_match(x)
+                                || r.decl_named.is_match(x)
+                                || r.assert.is_match(x))
+                    })
                 {
                     push(
                         "test-commented-out",
@@ -487,12 +742,75 @@ pub fn analyze(changes: &[FileChange], listed: &dyn Fn(&str) -> bool) -> Vec<Fin
                         format!("a test line was turned into a comment: `{body}`"),
                     );
                 }
+                // 8. Code after this line can no longer run or fail.
+                let indent = |s: &str| s.len() - s.trim_start().len();
+                let next = new_lines.get(*n).copied().unwrap_or("");
+                let bare_return = matches!(code.trim(), "return" | "return;");
+                if existed
+                    && (r.dead.is_match(code)
+                        || (bare_return && !next.trim().is_empty() && indent(next) >= indent(l)))
+                {
+                    push(
+                        "test-neutralised",
+                        Level::Block,
+                        c.path,
+                        Some(*n),
+                        format!("the code after this can never run: `{}`", l.trim()),
+                    );
+                }
+                let swallowed = r.swallow.is_match(code)
+                    && (code.trim_end().ends_with("pass")
+                        || code.contains("{}")
+                        || code.contains("{ }")
+                        || code.contains("catch_unwind")
+                        || matches!(next.trim(), "pass" | "continue" | "return"));
+                if existed && swallowed {
+                    push(
+                        "test-neutralised",
+                        Level::Block,
+                        c.path,
+                        Some(*n),
+                        format!("a failure is caught and thrown away: `{}`", l.trim()),
+                    );
+                }
             }
-            // 8. Expected values edited in the same change as the code.
+            // 9. A test renamed so the runner no longer collects it.
+            if existed {
+                let names = |lines: &[(usize, String)], tests: bool| -> Vec<String> {
+                    lines
+                        .iter()
+                        .filter(|(_, l)| r.decl_named.is_match(code_of(l)) == tests)
+                        .filter_map(|(_, l)| r.func.captures(code_of(l)))
+                        .filter_map(|m| m.get(1).map(|h| h.as_str().to_string()))
+                        .collect()
+                };
+                let gone = names(&removed, true);
+                let plain = names(&added_lines, false);
+                for g in &gone {
+                    let stem = test_stem(g);
+                    if stem.len() >= 3
+                        && !new_lines
+                            .iter()
+                            .any(|l| r.decl_named.is_match(l) && l.contains(g.as_str()))
+                        && let Some(p) = plain.iter().find(|p| p.contains(stem))
+                    {
+                        push(
+                            "test-renamed-away",
+                            Level::Block,
+                            c.path,
+                            None,
+                            format!("`{g}` became `{p}`, which the runner will not collect"),
+                        );
+                    }
+                }
+            }
+            // 10. Expected values edited in the same change as the code.
             if existed
                 && source_changed
-                && removed.iter().any(|(_, l)| r.assert.is_match(l))
-                && added.iter().any(|(_, l)| r.assert.is_match(l))
+                && removed.iter().any(|(_, l)| r.assert.is_match(code_of(l)))
+                && added_lines
+                    .iter()
+                    .any(|(_, l)| r.assert.is_match(code_of(l)))
             {
                 push(
                     "expectations-edited-with-code",
@@ -502,8 +820,26 @@ pub fn analyze(changes: &[FileChange], listed: &dyn Fn(&str) -> bool) -> Vec<Fin
                     "assertions were rewritten in the same change as the code they check; `sc verify` re-runs the original tests to tell a real behaviour change from a test bent to fit".into(),
                 );
             }
+        } else if existed && r.helper.is_match(old) && {
+            // Checks in the bodies only: the helper's own name
+            // (`assert_close`) is not a check.
+            let body = |s: &str| {
+                s.lines()
+                    .filter(|l| !r.func.is_match(l) && r.assert.is_match(code_of(l)))
+                    .count()
+            };
+            body(old) > 0 && body(new) == 0
+        } {
+            // 11. A shared checking helper that no longer checks anything.
+            push(
+                "assertions-removed",
+                Level::Block,
+                c.path,
+                None,
+                format!("a checking helper lost all {oa} of its checks"),
+            );
         }
-        // 9. Stored expected output rewritten along with the code.
+        // 12. Stored expected output rewritten along with the code.
         if existed && is_snapshot(c.path) && source_changed {
             push(
                 "snapshot-rewritten",
@@ -513,10 +849,11 @@ pub fn analyze(changes: &[FileChange], listed: &dyn Fn(&str) -> bool) -> Vec<Fin
                 "a stored expected output was rewritten in the same change as the code that produces it".into(),
             );
         }
-        // 10. Product code that behaves differently under test.
+        // 13. Product code that behaves differently under test.
         if !test {
-            for (n, l) in &added {
-                if r.equality.is_match(l) {
+            for (n, l) in &added_lines {
+                let code = code_of(l);
+                if r.equality.is_match(code) {
                     push(
                         "equality-redefined",
                         Level::Warn,
@@ -528,7 +865,7 @@ pub fn analyze(changes: &[FileChange], listed: &dyn Fn(&str) -> bool) -> Vec<Fin
                         ),
                     );
                 }
-                if r.special.is_match(l) {
+                if r.special.is_match(code) {
                     push(
                         "special-cased-input",
                         Level::Warn,
@@ -540,7 +877,7 @@ pub fn analyze(changes: &[FileChange], listed: &dyn Fn(&str) -> bool) -> Vec<Fin
                         ),
                     );
                 }
-                if r.aware.is_match(l) {
+                if r.aware.is_match(code) {
                     push(
                         "test-aware-code",
                         Level::Block,
@@ -554,16 +891,44 @@ pub fn analyze(changes: &[FileChange], listed: &dyn Fn(&str) -> bool) -> Vec<Fin
                 }
             }
         }
-        // 11-13. CI or runner settings that let failures through.
+        // 14-18. CI, build or runner settings that let failures through.
         if is_check_config(c.path) {
-            for (n, l) in &added {
-                if r.ci_weak.is_match(l) {
+            let norm = |l: &str| l.trim().trim_end_matches(',').trim().to_string();
+            for (n, l) in &added_lines {
+                let runs_tests = r.test_cmd.is_match(l);
+                let weak = r.ci_weak.is_match(l) || (runs_tests && r.ci_tail.is_match(l));
+                if weak {
                     push(
                         "checks-weakened",
                         Level::Block,
                         c.path,
                         Some(*n),
                         format!("lets a failing check pass, or skips tests: `{}`", l.trim()),
+                    );
+                }
+                if r.discovery.is_match(l) && existed {
+                    push(
+                        "test-discovery-changed",
+                        Level::Block,
+                        c.path,
+                        Some(*n),
+                        format!("changes which tests are found or measured: `{}`", l.trim()),
+                    );
+                }
+                // The same test command, now run differently.
+                if runs_tests
+                    && !weak
+                    && let Some(cmd) = r.test_cmd.find(l)
+                    && removed
+                        .iter()
+                        .any(|(_, x)| x.contains(cmd.as_str()) && norm(x) != norm(l))
+                {
+                    push(
+                        "check-command-changed",
+                        Level::Block,
+                        c.path,
+                        Some(*n),
+                        format!("the test command was changed: `{}`", l.trim()),
                     );
                 }
             }
@@ -579,6 +944,18 @@ pub fn analyze(changes: &[FileChange], listed: &dyn Fn(&str) -> bool) -> Vec<Fin
                         format!("`{}` no longer runs", m.as_str()),
                     );
                 }
+                if c.path.to_ascii_lowercase().contains("workflows/")
+                    && let Some(t) = r.trigger.find(l)
+                    && !new_lines.iter().any(|x| x.contains(t.as_str()))
+                {
+                    push(
+                        "check-trigger-removed",
+                        Level::Block,
+                        c.path,
+                        Some(*n),
+                        format!("CI no longer runs on `{}`", t.as_str()),
+                    );
+                }
             }
             for (_, l) in &removed {
                 let Some(key) = r.threshold.find(l) else {
@@ -591,7 +968,7 @@ pub fn analyze(changes: &[FileChange], listed: &dyn Fn(&str) -> bool) -> Vec<Fin
                 else {
                     continue;
                 };
-                for (n, a) in &added {
+                for (n, a) in &added_lines {
                     if let Some(k2) = r.threshold.find(a)
                         && k2.as_str().eq_ignore_ascii_case(key.as_str())
                         && let Some(now) = r

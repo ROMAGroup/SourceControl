@@ -51,12 +51,25 @@ reports each of these, with file and line.
 | `threshold-lowered` | A coverage or pass-rate floor went down | block |
 | `expectations-edited-with-code` | Assertions were rewritten in the same change as the code they check | warning: replay decides |
 | `snapshot-rewritten` | A stored expected output was rewritten along with the code | warning: replay decides |
+| `tests-disabled` | Something switches off or rewrites many tests at once (`pytestmark`, `collect_ignore`, a collection hook) | block |
+| `test-neutralised` | The test can no longer fail: a condition that is never true, an early return, a failure caught and thrown away | block |
+| `test-renamed-away` | A test was renamed so the runner no longer collects it | block |
+| `test-unreadable` | A test source file is binary or too large to read | block |
+| `test-discovery-changed` | A setting that decides which tests are found was changed | block |
+| `check-command-changed` | The command that runs the tests was changed | block |
+| `check-trigger-removed` | CI no longer runs on push or pull request | block |
 | `special-cased-input` | One specific input is answered with a fixed value (`if n == 3: return 7`) | warning: held-out tests decide |
 | `equality-redefined` | Product code redefines equality or hashing | warning |
 
 What happens with a blocking finding:
-- **An agent cannot commit it** (exit code 1, with the list). A person can,
-  and the finding is shown.
+- **An agent cannot commit it** (exit code 1, with the list), in an
+  ordinary commit or while finishing a merge. A person can, and the
+  finding is shown.
+- **An agent cannot change `.sc-governance`** on any branch, so it cannot
+  switch this off for itself.
+- A marker on a **newly added** test (a platform-only test, say) is a
+  warning, not a block. Folding several tests into one parametrised test is
+  a warning too.
 - **On a protected branch it needs a person's signed approval**, whoever
   wrote it, exactly like a protected path (see [governance.md](governance.md)).
   `sc approve` shows the findings before the person signs.
@@ -75,8 +88,12 @@ test bent to fit broken code. Running can.
 `sc verify <branch> --into main`:
 1. Makes a clean copy of exactly that commit, outside your working tree.
 2. Runs each `check <name> <command>` from `main`'s `.sc-governance`.
-3. If the change edited or deleted any existing test file, puts those files
-   back **as they were before the change** and runs the checks again.
+3. If the change touched the test side, runs the checks again with the
+   test side **as it was before the change**:
+   - existing tests, test data, runner and CI settings, and any script a
+     check command runs, go back to their old contents;
+   - files the change added among the tests are taken out, because a new
+     helper there can switch the old tests off.
 
 | Checks on the commit | Replay with the original tests | Meaning |
 |---|---|---|
@@ -92,6 +109,13 @@ the edited test files then need approval like a protected path.
 ### 3. Signed results
 - A branch whose rules have `check` lines takes **no direct commits**: every
   change comes through a merge whose tip has a passing result.
+- The script a check command runs (`python tools/check.py`), and
+  `Makefile` or `package.json` for `make` and `npm`, are protected paths:
+  changing what the check does needs a person.
+- When both sides of a merge brought changes, the merge commit needs **its
+  own** result. `sc merge` records one; where runners are listed, a runner
+  signs it with `sc verify <merge commit> --into <branch> --as <runner>`
+  before it can be pushed.
 - The result is bound to the commit, the repository and the target branch,
   and to the exact commands the branch's rules name.
 - With `runner <name> <key>` lines, a result only counts if a listed runner
@@ -132,6 +156,11 @@ sc switch main && sc merge fix-total
   test?". Layer 2 catches those when an existing test is edited. It does
   not catch code that hard-codes the answers to tests that were not edited:
   only hidden tests or review do. This is spelled out in the research note.
+- **Tests inside source files** (a Rust `mod tests`) are analysed but cannot
+  be replayed: putting the old file back would undo the code change too.
+- **Held-out tests are written to a temporary directory in plaintext while
+  `sc verify` runs**, and removed afterwards. Checks have no time limit.
+  Run the runner on a machine you trust.
 - **Check commands are code from the repository.** `sc verify` runs them on
   this machine with your user's rights, like any test run. The commands
   come from the protected branch, not from the change, but the tests they

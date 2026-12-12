@@ -58,17 +58,19 @@ holdout    hidden-tests/**         # held-out tests: always run from the protect
      change.
    - Each owned path needs at least one approval from one of its owners.
    - During a freeze, at least one approval must say `--override-freeze`.
-4. **Agents never approve.** Approval keys belong to people, and
+4. **Agents never change the rules.** A commit by an agent that changes
+   `.sc-governance` is refused on every branch.
+5. **Agents never approve.** Approval keys belong to people, and
    `sc approve` refuses to run as an agent. People create a key with
    `sc approver keygen ~/bob.key --as bob` and never hand it to an agent.
-5. **Agent rules and freezes apply to every branch**, and every merge
+6. **Agent rules and freezes apply to every branch**, and every merge
    re-checks the incoming commits, fast-forwards included.
-6. **The rules are always readable.** `.sc-governance` must be public
+7. **The rules are always readable.** `.sc-governance` must be public
    (`public .sc-governance` in `.sc-visibility`); a commit that would make
    it private is refused. An old commit that stored it privately still
    stops `undo`, `commit` and `merge` when the vault is not set up: they
    never act as if there were no rules.
-7. **Protected history only moves forward.**
+8. **Protected history only moves forward.**
    - `sc undo` is refused on protected branches.
    - With `hold`, it is refused on every branch.
    - Merges into a protected branch always create a merge commit, so the

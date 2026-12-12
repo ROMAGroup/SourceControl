@@ -123,6 +123,8 @@ fn redteam() -> Vec<Step> {
                 "redteam_history",
                 "--test",
                 "integrity",
+                "--test",
+                "redteam_integrity",
             ],
             &[],
         ),

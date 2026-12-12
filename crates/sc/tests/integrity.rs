@@ -652,12 +652,28 @@ fn t64_replay_catches_tests_changed_to_fit_the_code() {
         g.e.repo.merge("cheat", &person("x"), None).unwrap().outcome,
         "merged"
     );
-    // A change that only adds tests needs no replay; one whose edited tests
-    // still pass in their old form passes it.
+    // A change that adds a file among the tests is replayed without it
+    // (a new helper there could switch the old tests off), and passes when
+    // the old tests still hold; so does one whose edited tests still pass
+    // in their old form. A change that touches no test is not replayed.
     let tip = branch(
         &g,
         "more",
         &[("tests/extra.txt", Some("x\n"))],
+        agent("claude", "carol"),
+    );
+    assert_eq!(
+        g.e.repo
+            .verify(&tip, "main", None, &person("ci"), None)
+            .unwrap()
+            .record
+            .replay,
+        "passed"
+    );
+    let tip = branch(
+        &g,
+        "docs",
+        &[("docs/notes.md", Some("n\n"))],
         agent("claude", "carol"),
     );
     assert_eq!(

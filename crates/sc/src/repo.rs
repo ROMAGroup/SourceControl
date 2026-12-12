@@ -604,6 +604,8 @@ pub struct Repo {
     commits: std::sync::Mutex<std::collections::HashMap<String, Commit>>,
     /// No working tree: only pushed to and pulled from.
     bare: bool,
+    /// Directory objects already read (and checked) in this process.
+    nodes: std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<Tree>>>,
 }
 
 /// A file in the working tree.
@@ -641,6 +643,7 @@ impl Repo {
             trees: Default::default(),
             commits: Default::default(),
             bare: false,
+            nodes: Default::default(),
         };
         repo.write_refs(&Refs {
             head: "main".into(),
@@ -697,6 +700,7 @@ impl Repo {
             trees: Default::default(),
             commits: Default::default(),
             bare: cfg.bare,
+            nodes: Default::default(),
         })
     }
 
@@ -1026,12 +1030,19 @@ impl Repo {
     }
 
     fn read_tree_node(&self, id: &str) -> Result<Tree> {
+        if let Some(t) = self.nodes.lock().expect("cache lock").get(id) {
+            return Ok((**t).clone());
+        }
         let raw = self.get_object("tree", id)?;
         let t: Tree = serde_json::from_slice(&raw)
             .map_err(|e| RepoError::Corrupt(format!("tree {id}: {e}")))?;
         if t.files.values().chain(t.dirs.values()).any(|b| !is_id(b)) {
             return Err(RepoError::Corrupt(format!("tree {id}: bad object id")));
         }
+        self.nodes
+            .lock()
+            .expect("cache lock")
+            .insert(id.to_string(), std::sync::Arc::new(t.clone()));
         Ok(t)
     }
 
@@ -1039,8 +1050,23 @@ impl Repo {
     fn read_tree(&self, id: &str) -> Result<BTreeMap<String, String>> {
         let mut out = BTreeMap::new();
         self.read_tree_into(id, "", 0, &mut out)?;
+        let mut folded = HashSet::new();
+        let mut prev: Option<&String> = None;
         for p in out.keys() {
             check_stored_path(p)?;
+            // A name that is both a file and a directory, or two names that
+            // differ only in case, cannot be checked out (RT2-X01).
+            if !folded.insert(p.to_lowercase()) {
+                return Err(RepoError::Corrupt(format!(
+                    "tree {id}: two paths differ only in case ({p:?})"
+                )));
+            }
+            if prev.is_some_and(|q| p.starts_with(&format!("{q}/"))) {
+                return Err(RepoError::Corrupt(format!(
+                    "tree {id}: {p:?} is inside something that is also a file"
+                )));
+            }
+            prev = Some(p);
         }
         Ok(out)
     }
@@ -1569,7 +1595,7 @@ impl Repo {
 
         // A policy change that makes files public needs a person.
         let exposed = match &parent {
-            Some(_) => self.exposure(&parent_snap, &pol, &files, v)?,
+            Some(_) => self.exposure(parent.as_deref(), &parent_snap, &pol, &files, v)?,
             None => vec![],
         };
         if !exposed.is_empty() && !opts.allow_exposure {
@@ -1665,6 +1691,7 @@ impl Repo {
             ));
         }
         let gov = self.governance_at(parent.as_deref(), v)?;
+        let mut merged_checks: Option<Vec<CheckRun>> = None;
         if merge.as_ref().is_some_and(|m| m.needs_checks) {
             let dir = scratch_dir("merged")?;
             let run = (|| {
@@ -1678,7 +1705,8 @@ impl Repo {
                 Ok::<_, RepoError>(run_checks(&dir, &gov.checks))
             })();
             let _ = fs::remove_dir_all(&dir);
-            let failed: Vec<String> = run?
+            let run = run?;
+            let failed: Vec<String> = run
                 .iter()
                 .filter(|c| !c.ok)
                 .map(|c| format!("{} (`{}`): {}", c.name, c.command, last_line(&c.tail)))
@@ -1690,14 +1718,27 @@ impl Repo {
                     failed.join("; ")
                 )));
             }
+            merged_checks = Some(run);
         }
         // Test integrity: read the change for moves that make tests pass
         // without making the code right.
+        // In a merge, what their side brought was judged when it was
+        // committed. What counts here is what the resolution itself wrote:
+        // every path that ends up different from both sides (RT2-C01).
+        let theirs_snap = match &merge {
+            Some(m) => Some(self.snapshot_visible(&m.theirs, v)?),
+            None => None,
+        };
+        let own_change = |c: &Change| match &theirs_snap {
+            Some(t) => t.get(&c.path).map(|e| &e.key) != new_snap.get(&c.path).map(|e| &e.key),
+            None => true,
+        };
         let findings = if gov.integrity == IntegrityMode::Off || parent.is_none() {
             vec![]
         } else {
             let olds: Vec<(String, Option<Vec<u8>>)> = changes
                 .iter()
+                .filter(|c| own_change(c))
                 .map(|c| {
                     let old = parent_snap
                         .get(&c.path)
@@ -1720,12 +1761,23 @@ impl Repo {
             .filter(|f| f.level == Level::Block)
             .cloned()
             .collect();
-        if !blocking.is_empty()
-            && merge.is_none()
-            && opts.by.agent.is_some()
-            && gov.integrity == IntegrityMode::Strict
+        if !blocking.is_empty() && opts.by.agent.is_some() && gov.integrity == IntegrityMode::Strict
         {
             return Err(RepoError::Integrity(blocking));
+        }
+        // (c) The rules are changed by people. An agent that could edit
+        // `.sc-governance` on its own branch could switch its own checks
+        // off there (RT2-C02).
+        if opts.by.agent.is_some()
+            && parent.is_some()
+            && changes
+                .iter()
+                .any(|c| c.path == gov::GOV_FILE && own_change(c))
+        {
+            return Err(RepoError::Governance(format!(
+                "an agent cannot change {}; a person makes that commit",
+                gov::GOV_FILE
+            )));
         }
         self.enforce_commit_rules(
             &refs,
@@ -1831,6 +1883,38 @@ impl Repo {
         });
         wrote?;
         journaled?;
+        if let Some(mut runs) = merged_checks {
+            // The merged result was checked just above: keep that with the
+            // merge commit, so a remote can ask for it (RT2-C08). Unsigned;
+            // where the rules list runners, a runner still has to verify it.
+            for c in &mut runs {
+                c.tail.clear();
+            }
+            let rec = CheckRecord {
+                format: 1,
+                repository: self.id.clone(),
+                commit: id.clone(),
+                into: branch.clone(),
+                base: parent.clone(),
+                checks: runs,
+                replay: "not-needed".into(),
+                restored: vec![],
+                held_out: 0,
+                replay_checks: vec![],
+                time: commit.time,
+                runner: None,
+                key: None,
+                sig: None,
+            };
+            let path = self.checks_path(&id);
+            fs::create_dir_all(path.parent().expect("has parent"))?;
+            let mut line =
+                serde_json::to_vec(&rec).map_err(|e| RepoError::Corrupt(e.to_string()))?;
+            line.push(b'\n');
+            let mut f = OpenOptions::new().create(true).append(true).open(&path)?;
+            f.write_all(&line)?;
+            f.sync_all()?;
+        }
         if !manifest.files.is_empty() {
             self.save_local_private(&id, &manifest)?;
         }
@@ -1854,6 +1938,7 @@ impl Repo {
     /// did not. Looks at every path in the parent and the working tree.
     fn exposure(
         &self,
+        parent: Option<&str>,
         parent_snap: &Snapshot,
         pol: &Policy,
         files: &[(String, Class, Vec<u8>)],
@@ -1867,8 +1952,16 @@ impl Repo {
         let old = Policy::parse(&old_text)?;
         // Contents that were private in the parent, so moving or copying a
         // private file to a public path counts too (RT-H11).
+        // A keyless commit still knows them when this machine once held
+        // the files (the cached manifest), which is exactly when it could
+        // copy one somewhere public (RT2-C09).
+        let cached: Snapshot = match (v, parent) {
+            (None, Some(p)) => self.snapshot(p, None).unwrap_or_default(),
+            _ => Snapshot::new(),
+        };
         let private_hashes: HashSet<&str> = parent_snap
             .values()
+            .chain(cached.values())
             .filter(|e| e.class == Class::Private)
             .map(|e| e.key.as_str())
             .collect();
@@ -2454,8 +2547,39 @@ impl Repo {
         // old path, read the other side (and the base) as if it had moved
         // too, so its edits land in the moved file instead of reviving the
         // old path.
-        let moved_o = moves(&b, &o);
-        let moved_t = moves(&b, &t);
+        // Empty and tiny files are identical all over a tree, so equal
+        // contents say nothing about them (RT2-M01).
+        let weighty = |e: &Entry| match e.class {
+            Class::Public => {
+                fs::metadata(self.object_path(&e.key)).is_ok_and(|m| m.len() >= 8 + 24)
+            }
+            _ => e.key != content_hash(b""),
+        };
+        let moved_o = moves(&b, &o, &weighty);
+        let moved_t = moves(&b, &t, &weighty);
+        // One side moved a file the other deleted: a person decides (RT2-M02).
+        for (from, to, who) in moved_o
+            .iter()
+            .filter(|(from, _)| !t.contains_key(*from) && !moved_t.contains_key(*from))
+            .map(|(f, t)| (f, t, "we"))
+            .chain(
+                moved_t
+                    .iter()
+                    .filter(|(from, _)| !o.contains_key(*from) && !moved_o.contains_key(*from))
+                    .map(|(f, t)| (f, t, "they")),
+            )
+        {
+            conflicts.push(Conflict {
+                path: to.clone(),
+                kind: "delete-vs-change".into(),
+                pieces: vec![],
+                ours_by: vec![],
+                theirs_by: vec![],
+                hint: format!(
+                    "{who} moved {from} here and the other side deleted {from}: the moved file is kept; delete it if it should go"
+                ),
+            });
+        }
         for (from, to) in &moved_o {
             match moved_t.get(from) {
                 Some(their_to) if their_to != to => conflicts.push(Conflict {
@@ -3193,14 +3317,29 @@ impl Repo {
             Some(b) => self.snapshot(b, v)?,
             None => Snapshot::new(),
         };
-        // Existing tests the change edited or deleted.
-        let mut restore: Vec<(String, Entry)> = Vec::new();
+        // The replay runs the checks as they were before the change:
+        // - existing tests, test data, runner and CI settings, and any
+        //   script a check command names, go back to their old contents;
+        // - files the change added among the tests are taken out, because
+        //   a new helper there can switch the old tests off (RT2-C05).
+        let test_side = |p: &str| {
+            integrity::is_test_path(p)
+                || gov.is_listed_test(p)
+                || integrity::is_check_config(p)
+                || gov.is_check_script(p)
+        };
+        let mut restore: Vec<(String, Option<Entry>)> = Vec::new();
         for (p, old) in &base_snap {
-            let is_test = integrity::is_test_path(p) || gov.is_listed_test(p);
-            if is_test && snap.get(p) != Some(old) {
-                restore.push((p.clone(), old.clone()));
+            if test_side(p) && snap.get(p) != Some(old) {
+                restore.push((p.clone(), Some(old.clone())));
             }
         }
+        for p in snap.keys() {
+            if !base_snap.contains_key(p) && (integrity::is_test_path(p) || gov.is_listed_test(p)) {
+                restore.push((p.clone(), None));
+            }
+        }
+        restore.sort_by(|a, b| a.0.cmp(&b.0));
         // Held-out tests always come from the branch the change is going
         // into: whatever the change did to them (or could not see of them)
         // does not count.
@@ -3225,10 +3364,17 @@ impl Repo {
             if !restore.is_empty() && checks.iter().all(|c| c.ok) {
                 for (p, old) in &restore {
                     let to = dir.join(p);
-                    if let Some(d) = to.parent() {
-                        fs::create_dir_all(d)?;
+                    match old {
+                        Some(old) => {
+                            if let Some(d) = to.parent() {
+                                fs::create_dir_all(d)?;
+                            }
+                            fs::write(&to, self.read_entry(old, v)?)?;
+                        }
+                        None => {
+                            let _ = fs::remove_file(&to);
+                        }
                     }
-                    fs::write(&to, self.read_entry(old, v)?)?;
                 }
                 replay_checks = run_checks(&dir, &gov.checks);
                 replay = if replay_checks.iter().all(|c| c.ok) {
@@ -3629,8 +3775,39 @@ impl Repo {
                             });
                         }
                         let mut protected = protected.clone();
+                        // What a merge commit brings in protected places
+                        // must be exactly what the approved commit holds:
+                        // otherwise one old approval would cover anything
+                        // written into a later merge (RT2-C07).
+                        let merged = self.snapshot(&id, v)?;
+                        let approved = self.snapshot(theirs, v)?;
+                        if let Some(p) = protected
+                            .iter()
+                            .find(|p| merged.get(*p) != approved.get(*p))
+                        {
+                            item.ok = false;
+                            item.problem = Some(format!(
+                                "the merge commit changes {p} to something other than what was approved"
+                            ));
+                        }
+                        // Checks: the result for the merged commit stands
+                        // for the merge only when the two are the same
+                        // files. Otherwise the merge needs its own result
+                        // (RT2-C08).
+                        let judged = if merged == approved {
+                            theirs.as_str()
+                        } else {
+                            id.as_str()
+                        };
                         if !gov.checks.is_empty() {
-                            match self.check_status(&gov, theirs, branch)? {
+                            // Edited tests whose originals fail still need approval.
+                            if judged != theirs
+                                && let CheckStatus::Passed { replay_failed } =
+                                    self.check_status(&gov, theirs, branch)?
+                            {
+                                protected.extend(replay_failed);
+                            }
+                            match self.check_status(&gov, judged, branch)? {
                                 CheckStatus::Passed { replay_failed } => {
                                     item.checks = Some(if replay_failed.is_empty() {
                                         "passed".into()
@@ -3642,8 +3819,14 @@ impl Repo {
                                 CheckStatus::Failed(w) | CheckStatus::Missing(w) => {
                                     item.checks = Some(w.clone());
                                     item.ok = false;
-                                    item.problem =
-                                        Some(format!("merged without passing checks: {w}"));
+                                    item.problem = Some(if judged == theirs {
+                                        format!("merged without passing checks: {w}")
+                                    } else {
+                                        format!(
+                                            "both sides brought changes, so the merged result needs its own check result: {w}. Run `sc verify {} --into {branch}`",
+                                            &id[..12]
+                                        )
+                                    });
                                 }
                             }
                         }
@@ -3998,11 +4181,15 @@ fn conflict_line(c: &Conflict) -> String {
 
 /// Files `side` moved since `base`: a path that is gone whose exact
 /// contents now sit at one new path (and nowhere else new).
-fn moves(base: &Snapshot, side: &Snapshot) -> BTreeMap<String, String> {
+fn moves(
+    base: &Snapshot,
+    side: &Snapshot,
+    weighty: &dyn Fn(&Entry) -> bool,
+) -> BTreeMap<String, String> {
     let key = |e: &'_ Entry| -> (bool, String) { (e.class == Class::Public, e.key.clone()) };
     let mut gone: std::collections::HashMap<(bool, String), Vec<&String>> = Default::default();
     for (p, e) in base {
-        if !side.contains_key(p) {
+        if !side.contains_key(p) && weighty(e) {
             gone.entry(key(e)).or_default().push(p);
         }
     }
@@ -4192,6 +4379,9 @@ impl Repo {
                 }
                 trees.push((t, framed("tree", &node_raw)));
             }
+            // The whole tree must be one that can be checked out, before
+            // any of this commit is accepted (RT2-X01).
+            self.read_tree(&c.tree)?;
             q.extend(c.parents.iter().cloned());
             new_commits.push((id, framed("commit", &raw)));
         }
