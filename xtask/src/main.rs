@@ -147,6 +147,8 @@ fn suites() -> Step {
             "agents",
             "--test",
             "redteam_agents",
+            "--test",
+            "redteam_freeze",
         ],
         &[],
     )

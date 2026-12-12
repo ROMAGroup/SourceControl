@@ -720,3 +720,70 @@ fn t42_file_and_directory_differing_in_case_cannot_be_committed() {
         other => panic!("expected a refusal, got {other:?}"),
     }
 }
+
+/// T53 at a shared remote: a freeze holds on a branch that is not protected
+/// too. A commit that reached the frozen branch locally (here by editing
+/// `.sc` by hand) is refused by the remote; a merge a person approved with
+/// `--override-freeze` lands.
+#[test]
+fn t53_a_remote_holds_a_freeze_on_an_unprotected_branch() {
+    let e = env("public **\n");
+    let alice = Key::generate().unwrap();
+    put(
+        &e,
+        ".sc-governance",
+        &format!(
+            "freeze dev 2000-01-01 2999-12-31\napprover alice {}\n",
+            gov::public_key_hex(&alice).unwrap()
+        ),
+    );
+    put(&e, "a", "1\n");
+    commit(&e, "init", person("alice")).unwrap();
+    let h = e._d.path().join("hub");
+    Repo::init_bare(&h, None).unwrap();
+    e.repo.push(&h, "main", &person("p"), None, None).unwrap();
+    e.repo.create_branch("dev", None, &person("p")).unwrap();
+    e.repo.push(&h, "dev", &person("p"), None, None).unwrap();
+    e.repo.switch("work", None, true, &person("p")).unwrap();
+    put(&e, "a", "2\n");
+    let work = commit(&e, "work", agent("claude", "p")).unwrap();
+    // Get the commit onto dev without the local freeze check.
+    let p = e.root.join(".sc/refs.json");
+    let mut refs: serde_json::Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+    let dev_before = refs["branches"]["dev"].clone();
+    refs["branches"]["dev"] = work.clone().into();
+    fs::write(&p, refs.to_string()).unwrap();
+    let r = e.repo.push(&h, "dev", &person("p"), None, None);
+    assert!(
+        matches!(r, Err(RepoError::Governance(ref m)) if m.contains("frozen")),
+        "{r:?}"
+    );
+    assert_eq!(
+        Repo::open(&h).unwrap().branches().unwrap()["dev"],
+        dev_before.as_str().unwrap()
+    );
+    // Put dev back, then merge with an approved override: that lands.
+    refs["branches"]["dev"] = dev_before;
+    fs::write(&p, refs.to_string()).unwrap();
+    e.repo
+        .approve(
+            &work,
+            "dev",
+            &alice,
+            "alice",
+            true,
+            "hotfix",
+            &person("alice"),
+        )
+        .unwrap();
+    e.repo.switch("dev", None, false, &person("p")).unwrap();
+    // During a freeze a merge always makes a merge commit, so the remote
+    // can check that it holds exactly what was approved; it lands.
+    let m = e.repo.merge("work", &person("p"), None).unwrap();
+    assert_eq!(m.outcome, "merged");
+    e.repo.push(&h, "dev", &person("p"), None, None).unwrap();
+    assert_eq!(
+        Repo::open(&h).unwrap().branches().unwrap()["dev"],
+        m.commit.unwrap()
+    );
+}

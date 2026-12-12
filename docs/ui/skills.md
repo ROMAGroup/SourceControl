@@ -1,6 +1,6 @@
 # UI skills: vetting record
 
-Pranav asked for two third-party agent skills for SourceControl's UI. This
+The studio lead asked for two third-party agent skills for SourceControl's UI. This
 page records what they are, what was checked, and the decision. Re-vet when
 pinning a newer commit.
 
@@ -40,5 +40,5 @@ pinning a newer commit.
   `node scripts/gate.mjs` (up to 600 s) from several possible locations,
   including the home directory; its scripts start a headless browser, a local
   web server, and fetch icons from a CDN.
-- Decision: dropped. Pranav said to stop using it if it is only for websites
+- Decision: dropped. The studio lead said to stop using it if it is only for websites
   (Dashboard thread, 2026-12-02). SourceControl has no marketing site.

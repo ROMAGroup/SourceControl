@@ -46,13 +46,13 @@ library. Adding or replacing one goes through the research stage of
   belong to the work in [BUILD.md](../../BUILD.md).
 - Custom handshakes or "lightweight" protocols: never.
 
-## Decided by Pranav
+## Decisions
 - Keys live in a password manager such as Bitwarden (2026-12-01).
 - A lost key is recovered with a separate recovery key; losing both loses the
   data (2026-12-01). Implemented as key slots.
-- TODO(Pranav): switch the TLS provider from `ring` to one with
+- TODO(lead): switch the TLS provider from `ring` to one with
   post-quantum key exchange (`aws-lc-rs`)? rustls 0.23.48 deprecated ring's
   provider for lacking it. Default: stay on `ring` (deprecation allowed in
   `transport.rs`) until decided; switching adds a C/assembly dependency.
-- TODO(Pranav): whether a team-level recovery (split between people, or an
+- TODO(lead): whether a team-level recovery (split between people, or an
   admin slot) is wanted once more people share vaults. Default: no.
