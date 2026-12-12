@@ -190,11 +190,10 @@ fn r3_merge_that_creates_a_file_dir_clash_is_refused() {
     assert!(r.is_err(), "file/dir clash accepted on a new branch: {r:?}");
 }
 
-/// `COM¹.txt` came in as legacy history on main; `stale` forked there and
-/// later removed it too; main removed it. No branch tip here holds it. A new
-/// branch from main that re-adds it adds a name nothing here has, as a
-/// move of main would, yet `stale`'s old merge base still holds it.
-///
+// `COM¹.txt` came in as legacy history on main; `stale` forked there and
+// later removed it too; main removed it. No branch tip here holds it. A new
+// branch from main that re-adds it adds a name nothing here has, as a
+// move of main would, yet `stale`'s old merge base still holds it.
 // ---- probes ----
 
 fn merge_case(a: &str, b: &str) -> (Result<(), String>, Result<(), String>) {
