@@ -96,6 +96,42 @@ fn main() {
     for n in [10, 300, 1200] {
         branches_bench(d.path(), n);
     }
+    for n in [10, 1500, 6000] {
+        history_bench(d.path(), n);
+    }
+}
+
+/// RA-8 / T92: landing one change that fast-forwards `main`, which has `n`
+/// commits of history. Median of 9.
+fn history_bench(dir: &Path, n: usize) {
+    let base = dir.join(format!("history-{n}"));
+    let seed = base.join("seed");
+    fs::create_dir_all(&seed).unwrap();
+    let r = Repo::init(&seed).unwrap();
+    fs::write(seed.join(".sc-visibility"), "public **\n").unwrap();
+    for i in 0..n {
+        fs::write(seed.join("h.txt"), format!("{i}\n")).unwrap();
+        commit(&r, "h");
+    }
+    let hub = base.join("hub");
+    Repo::init_bare(&hub, None).unwrap();
+    r.push(&hub, "main", &by(), None, None).unwrap();
+    let mut times = Vec::new();
+    for i in 0..9 {
+        let b = format!("next/{i}");
+        r.switch(&b, None, true, &by()).unwrap();
+        fs::write(seed.join(format!("n{i}.txt")), "next\n").unwrap();
+        commit(&r, "next");
+        let t0 = Instant::now();
+        let res = r.land(&hub, &b, "main", &by(), None, None).unwrap();
+        times.push(t0.elapsed());
+        assert_eq!(res.outcome, "fast-forward");
+        r.switch("main", None, false, &by()).unwrap();
+        r.pull(&hub, "main", false, &by(), None, None).unwrap();
+    }
+    times.sort();
+    let label = format!("land 1 change, {n} commits of history (median of 9)");
+    println!("{label:<55}{:>10.2} ms", times[4].as_secs_f64() * 1e3);
 }
 
 /// Issue #30: landing one small change on a remote that already holds `n`
