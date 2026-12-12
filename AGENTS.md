@@ -90,7 +90,7 @@ The summary times each step; CI fails a job that breaks the handbook's
   it branched; resolve conflicts and fix any failing check first. After
   merging, delete the branch. The agent that opened the PR merges it itself
   once CI is green (and, for security work, the red-team review is done):
-  no asking Pranav, no human review of the GitHub PR (About's AGENTS.md,
+  no asking the studio lead, no human review of the GitHub PR (About's AGENTS.md,
   2026-12-12). This is separate from "Agents never approve" above, which
   is about `sc`'s own signed approvals and still holds. Why squash: one commit per change
   keeps `main`'s history readable and easy to revert.
@@ -106,7 +106,7 @@ Use [impeccable](https://github.com/pbakaus/impeccable) (vetted at
 in this order**:
 1. Read [docs/ui/PRODUCT.md](docs/ui/PRODUCT.md) and [docs/ui/DESIGN.md](docs/ui/DESIGN.md).
    They are in impeccable's own format; it reads them as its context files.
-   Do not rerun impeccable `init` or `document` over them without Pranav.
+   Do not rerun impeccable `init` or `document` over them without the studio lead.
 2. Mode is always **Operate**. Read impeccable's `SKILL.md`, then
    `reference/operate.md`. A new screen also uses `reference/shape.md` to plan
    before any code.
@@ -127,4 +127,4 @@ on every edit. If you want its detector, run it in a throwaway container on
 built HTML only.
 
 **taste-skill is not used** here: it targets marketing websites, not tools
-(Pranav's call, 2026-12-02). Reasons in [docs/ui/skills.md](docs/ui/skills.md).
+(studio lead's call, 2026-12-02). Reasons in [docs/ui/skills.md](docs/ui/skills.md).

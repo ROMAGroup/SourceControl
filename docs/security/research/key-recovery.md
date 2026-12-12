@@ -1,12 +1,12 @@
 # Research: recovering from a lost vault key
 
-Question (Pranav, 2026-12-01): people keep vault keys in a password manager
+Question (studio lead, 2026-12-01): people keep vault keys in a password manager
 such as Bitwarden. If a key is lost, there should be a way to recover or
 reset it, checked by some master key; losing that master key means the data
 is gone. Is that good security, and what should we build?
 
 ## Short answer
-Yes. Pranav's idea is the standard design, often called envelope encryption
+Yes. The proposed idea is the standard design, often called envelope encryption
 with key slots. It is how LUKS, BitLocker and 1Password handle the same
 problem. We build it with one change: the "master key" is a **recovery key**
 that the tool generates. People don't choose it, and it is kept somewhere
@@ -40,7 +40,7 @@ What they share:
 |--------|-----|---------|
 | A. No recovery (today) | Simplest | One lost Bitwarden entry loses the vault |
 | B. Server-side escrow (server can reset) | Easy for people | The server could then read private data, which breaks our main promise |
-| **C. Key slots: everyday key + generated recovery key** | Proven (LUKS, BitLocker, 1Password); server still never reads data; recovery is offline | Lose both keys and the data is gone (Pranav accepts this) |
+| **C. Key slots: everyday key + generated recovery key** | Proven (LUKS, BitLocker, 1Password); server still never reads data; recovery is offline | Lose both keys and the data is gone (the studio lead accepts this) |
 | D. C plus split recovery (Shamir, for example 2 of 3 people) | No single person can recover alone, and one lost share is survivable | Needs a vetted secret-sharing library and a team process. Later, if the team grows. |
 | E. Recovery passphrase instead of a generated key | Memorable | People pick weak ones; needs Argon2id and still loses to offline guessing. Not now. |
 
@@ -70,7 +70,7 @@ What they share:
 
 What would change this: more than a few people sharing one vault (then
 consider D, plus per-person slots), or a legal need for the company to recover
-a departed person's vault (then an admin slot, which Pranav decides).
+a departed person's vault (then an admin slot, which the studio lead decides).
 
 ## Not verified
 - I did not re-read the full 1Password and BitLocker papers. The table
