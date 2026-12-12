@@ -27,6 +27,8 @@ Threats T117 to T122 in [security/threat-model.md](security/threat-model.md).
   (exit 1), and so is **a push, a landing (`sc land`) or a Git import**
   carrying such a commit: the shared repository checks every new commit
   itself, so a client that skips its own check cannot get around a lock.
+  A pull or a merge run in the shared repository itself is checked the
+  same way, since no push will check it later.
   A plain commit changes a file when it differs from its parent; a merge
   changes it when it differs from what a clean three-way merge of its
   parents gives. So merging the holder's own work is fine, and a crafted

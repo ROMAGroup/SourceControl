@@ -503,3 +503,57 @@ fn merging_and_landing_the_holders_work_is_accepted() {
         "honest merge refused: {r:?}"
     );
 }
+
+/// The shared repository holds the locks, so whatever moves its branches
+/// is checked like a push: a pull run in the hub from a clone that has a
+/// commit over someone else's lock is refused, and nothing moves.
+#[test]
+fn t121_a_pull_into_the_shared_repository_is_checked_like_a_push() {
+    let e = started();
+    let h = hub(&e);
+    e.repo.push(&h, "main", &person("ann"), None, None).unwrap();
+    let b_root = e.d.path().join("b");
+    let (b, _) = Repo::clone_from(&h, &b_root, &person("bea"), None, None).unwrap();
+    put(&b_root, "art/hero.png", "bea's version");
+    commit(&b, "bea", person("bea")).unwrap();
+    e.repo.set_remote(&h).unwrap();
+    e.repo
+        .lock_files(&paths(&["art/hero.png"]), "", &person("ann"))
+        .unwrap();
+    assert!(is_locked(b.push(&h, "main", &person("bea"), None, None)));
+    let hub_repo = Repo::open(&h).unwrap();
+    let before = hub_repo.branches().unwrap()["main"].clone();
+    let r = hub_repo.pull(&b_root, "main", false, &person("bea"), None, None);
+    assert!(is_locked(r), "the hub must refuse a pull too");
+    assert_eq!(hub_repo.branches().unwrap()["main"], before);
+    // A clone (whose locks live in the hub) still pulls as before.
+    e.repo
+        .unlock_files(&paths(&["art/hero.png"]), &person("ann"), None)
+        .unwrap();
+    b.push(&h, "main", &person("bea"), None, None).unwrap();
+    e.repo
+        .lock_files(&paths(&["art/hero.png"]), "", &person("ann"))
+        .unwrap();
+    e.repo
+        .pull(&h, "main", false, &person("ann"), None, None)
+        .unwrap();
+}
+
+/// The same in a repository that holds its own locks (no remote): a
+/// fast-forward merge brings a commit made before the lock onto the branch,
+/// and nothing would ever check it again.
+#[test]
+fn t121_a_merge_in_the_shared_repository_is_checked_like_a_push() {
+    let e = started();
+    e.repo.switch("side", None, true, &person("bea")).unwrap();
+    put(&e.root, "art/hero.png", "bea's version");
+    commit(&e.repo, "bea", person("bea")).unwrap();
+    e.repo.switch("main", None, false, &person("bea")).unwrap();
+    e.repo
+        .lock_files(&paths(&["art/hero.png"]), "", &person("ann"))
+        .unwrap();
+    let before = e.repo.branches().unwrap()["main"].clone();
+    assert!(is_locked(e.repo.merge("side", &person("bea"), None)));
+    assert_eq!(e.repo.branches().unwrap()["main"], before);
+    assert_eq!(fs::read(e.root.join("art/hero.png")).unwrap(), b"v1");
+}
