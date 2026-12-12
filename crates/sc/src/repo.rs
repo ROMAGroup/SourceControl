@@ -4744,7 +4744,34 @@ impl Repo {
         if old.as_deref() == Some(tip) {
             return Ok("up-to-date");
         }
-        match &old {
+        self.check_received_rules(refs, branch, old.as_deref(), tip, v)?;
+        if !self.bare && refs.head == branch && old.is_some() {
+            return Err(RepoError::Usage(format!(
+                "{} has a working tree on {branch}; pushing would leave its files behind. Push to a repository made with `sc init --bare`, or pull from that side instead",
+                self.root.display()
+            )));
+        }
+        // File locks live here: commits that change a file someone else
+        // has locked are refused on this side too, so a client that skips
+        // its own check cannot get around a lock (docs/locks.md).
+        self.check_received_locks(refs, old.as_deref(), tip)?;
+        self.move_branch(refs, branch, Some(tip.to_string()), "push", by)?;
+        Ok(if old.is_some() { "pushed" } else { "created" })
+    }
+
+    /// The rules of the receiving side for moving `branch` from `old` to
+    /// `tip`: a protected, held or frozen branch takes only what judges
+    /// well, and a frozen branch is not created from new commits. Shared by
+    /// a push and a Git import, which moves branches the same way.
+    fn check_received_rules(
+        &self,
+        refs: &Refs,
+        branch: &str,
+        old: Option<&str>,
+        tip: &str,
+        v: Option<&Vault>,
+    ) -> Result<()> {
+        match old {
             // The first branch of an empty repository sets up its rules.
             None if refs.branches.is_empty() => {}
             None => {
@@ -4821,18 +4848,7 @@ impl Repo {
                 }
             }
         }
-        if !self.bare && refs.head == branch && old.is_some() {
-            return Err(RepoError::Usage(format!(
-                "{} has a working tree on {branch}; pushing would leave its files behind. Push to a repository made with `sc init --bare`, or pull from that side instead",
-                self.root.display()
-            )));
-        }
-        // File locks live here: commits that change a file someone else
-        // has locked are refused on this side too, so a client that skips
-        // its own check cannot get around a lock (docs/locks.md).
-        self.check_received_locks(refs, old.as_deref(), tip)?;
-        self.move_branch(refs, branch, Some(tip.to_string()), "push", by)?;
-        Ok(if old.is_some() { "pushed" } else { "created" })
+        Ok(())
     }
 
     /// Lands `tip` (just pushed here as branch `from`) on `onto`, as the
