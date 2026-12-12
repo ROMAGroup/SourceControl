@@ -4582,57 +4582,58 @@ fn check_checkout_paths<'a>(
     Ok(())
 }
 
-/// [`check_checkout_paths`] for a tree that replaces `before`. When
-/// `before` passes, the whole new tree is checked. When it does not (names
-/// an older build accepted), only the paths the new tree adds are judged,
-/// each on its own and against every path in the new tree (a case or
-/// Unicode twin, a file where another path needs a directory, or the
-/// reverse), so the branch can still move but nothing new gets in (RN2-2,
-/// RN2-3). A tree that adds no path is not checked again.
+/// [`check_checkout_paths`] for a tree that replaces the trees in
+/// `befores` (none: a new tree, checked whole). A path no old tree has is
+/// judged on its own, and every clash in the new tree (a case or Unicode
+/// twin, a file where another path needs a directory) is refused unless one
+/// single old tree already held both of its paths: names an older build
+/// accepted stay pushable (RN2-2, RN2-3), and a merge of two trees cannot
+/// make a clash neither had (review 3 of #43). A single old tree and no new
+/// path: nothing to check.
 fn check_tree_against<V, W>(
     what: &str,
     new: &BTreeMap<String, V>,
-    before: Option<&BTreeMap<String, W>>,
+    befores: &[&BTreeMap<String, W>],
 ) -> std::result::Result<(), String> {
-    let Some(before) = before else {
+    if befores.is_empty() {
         return check_checkout_paths(what, new.keys(), true);
-    };
-    let added: Vec<&String> = new.keys().filter(|p| !before.contains_key(*p)).collect();
-    if added.is_empty() {
+    }
+    let old = |p: &String| befores.iter().any(|b| b.contains_key(p));
+    let added: Vec<&String> = new.keys().filter(|p| !old(p)).collect();
+    if added.is_empty() && befores.len() == 1 {
         return Ok(());
     }
-    if check_checkout_paths(what, before.keys(), true).is_ok() {
-        return check_checkout_paths(what, new.keys(), true);
-    }
     check_checkout_paths(what, added.iter().copied(), true)?;
-    let mut files: std::collections::HashMap<String, &String> = std::collections::HashMap::new();
-    let mut dirs: HashSet<String> = HashSet::new();
+    let together = |a: &String, b: &String| {
+        befores
+            .iter()
+            .any(|t| t.contains_key(a) && t.contains_key(b))
+    };
+    let mut by_fold: std::collections::HashMap<String, Vec<&String>> =
+        std::collections::HashMap::new();
     for p in new.keys() {
-        files.insert(fold_name(p), p);
-        for (i, _) in p.match_indices('/') {
-            dirs.insert(fold_name(&p[..i]));
+        by_fold.entry(fold_name(p)).or_default().push(p);
+    }
+    for group in by_fold.values().filter(|g| g.len() > 1) {
+        if !group.iter().all(|a| group.iter().all(|b| together(a, b))) {
+            return Err(format!(
+                "{what}: two paths differ only in case or Unicode form ({:?})",
+                group[0]
+            ));
         }
     }
-    for p in added {
-        let f = fold_name(p);
-        if new.keys().any(|q| q != p && fold_name(q) == f) {
-            return Err(format!(
-                "{what}: two paths differ only in case or Unicode form ({p:?})"
-            ));
-        }
-        if dirs.contains(&f) {
-            return Err(format!(
-                "{what}: {p:?} is a file where another path needs a directory"
-            ));
-        }
-        if let Some((i, _)) = p
-            .match_indices('/')
-            .find(|(i, _)| files.contains_key(&fold_name(&p[..*i])))
-        {
-            return Err(format!(
-                "{what}: {p:?} is inside {:?}, which is also a file",
-                &p[..i]
-            ));
+    for p in new.keys() {
+        for (i, _) in p.match_indices('/') {
+            if let Some(files) = by_fold.get(&fold_name(&p[..i])) {
+                for f in files {
+                    if !together(p, f) {
+                        return Err(format!(
+                            "{what}: {p:?} is inside {:?}, which is also a file",
+                            &p[..i]
+                        ));
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -5060,31 +5061,26 @@ impl Repo {
             self.public_snapshot(id, &c)
         };
         let new = snap(tip)?;
-        let before: Option<Snapshot> = match old {
-            Some(o) => Some((*snap(o)?).clone()),
-            // A new branch (and `land`, which sends its branch as a new one
-            // first) is judged on what it adds to what is here: a path
-            // counts as added only if none of its merge bases with the
-            // branches here has it (reviews of #43). One base chosen in
-            // branch-name order made the verdict depend on the names.
+        // A new branch (and `land`, which sends its branch as a new one
+        // first) is judged against every merge base it has with a branch
+        // here (reviews of #43): one base chosen in branch-name order made
+        // the verdict depend on the names.
+        let mut befores: Vec<std::sync::Arc<Snapshot>> = Vec::new();
+        match old {
+            Some(o) => befores.push(snap(o)?),
             None => {
                 let mut seen: HashSet<String> = HashSet::new();
-                let mut union: Option<Snapshot> = None;
                 for t in refs.branches.values() {
                     if let Some(mb) = self.merge_base(t, tip)?
                         && seen.insert(mb.clone())
                     {
-                        let u = union.get_or_insert_with(Snapshot::new);
-                        for (p, e) in snap(&mb)?.iter() {
-                            u.entry(p.clone()).or_insert_with(|| e.clone());
-                        }
+                        befores.push(snap(&mb)?);
                     }
                 }
-                union
             }
-        };
-        check_tree_against("the remote refuses this tree", &new, before.as_ref())
-            .map_err(RepoError::Usage)
+        }
+        let refs_: Vec<&Snapshot> = befores.iter().map(|b| &**b).collect();
+        check_tree_against("the remote refuses this tree", &new, &refs_).map_err(RepoError::Usage)
     }
 
     /// The rules of the receiving side for moving `branch` from `old` to
@@ -5340,7 +5336,7 @@ impl Repo {
         if !both.is_empty() {
             return Err(local(format!("both sides changed {}", both.join(", "))));
         }
-        check_tree_against("the landed tree", &files, Some(&*so)).map_err(local)?;
+        check_tree_against("the landed tree", &files, &[&*so]).map_err(local)?;
         let mut batch = Vec::new();
         let tree = self.write_tree(&files, &mut batch)?;
         let commit = Commit {
