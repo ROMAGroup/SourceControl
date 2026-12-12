@@ -4389,12 +4389,18 @@ const WINDOWS_FORBIDDEN: [char; 6] = ['"', '<', '>', '|', '?', '*'];
 /// letters both systems join: final and medial sigma, long s and `s`, the
 /// micro sign and mu (RA-5c); going through upper case joins them, and
 /// per character so the final-sigma rule of `str::to_lowercase` does not
-/// split them again.
+/// split them again. The step runs twice: capital sharp s `ẞ` only reaches
+/// `ß` on the first pass, while `ß` goes to `ss` (RV-8). NFC runs again at
+/// the end, because a case change can leave a string NFC would compose
+/// (`Ϊ́` lower-cases to `ϊ` plus an accent, which is `ΐ`, RV-9).
 fn fold_name(s: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
     s.nfc()
         .flat_map(char::to_uppercase)
         .flat_map(char::to_lowercase)
+        .flat_map(char::to_uppercase)
+        .flat_map(char::to_lowercase)
+        .nfc()
         .collect()
 }
 
