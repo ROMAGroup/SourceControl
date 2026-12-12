@@ -216,6 +216,8 @@ fn suites() -> Step {
             "redteam_vault_review_notes",
             "--test",
             "redteam_rules_follow_main",
+            "--test",
+            "review_pr45_rules_follow_main",
         ],
         &[],
     )

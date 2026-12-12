@@ -3221,6 +3221,43 @@ impl Repo {
         Governance::parse(&text).map_err(|e| RepoError::Usage(e.to_string()))
     }
 
+    /// [`Repo::branch_rules`] as they were when `landed` reached `branch`:
+    /// `main` as the journal had it just before the move that brought
+    /// `landed` there, not as it is now (review of #45). For `sc evidence`,
+    /// which judges past commits. On a clone the journal records when
+    /// commits arrived there, so this is approximate. With no such move
+    /// found it falls back to `main` as it is now.
+    pub fn branch_rules_when(
+        &self,
+        branch: &str,
+        commit: Option<&str>,
+        landed: &str,
+        v: Option<&Vault>,
+    ) -> Result<Governance> {
+        let Some(c) = commit else {
+            return self.governance_at(None, v);
+        };
+        if branch == "main" || self.snapshot_visible(c, v)?.contains_key(gov::GOV_FILE) {
+            return self.governance_at(Some(c), v);
+        }
+        let mut main: Option<String> = None;
+        for e in self.journal_entries()? {
+            if e.branch == branch
+                && let Some(n) = &e.new
+                && (n == landed || self.is_ancestor(landed, n)?)
+            {
+                return match main {
+                    Some(m) => self.governance_at(Some(&m), v),
+                    None => Ok(Governance::default()),
+                };
+            }
+            if e.branch == "main" {
+                main = e.new.clone();
+            }
+        }
+        self.branch_rules(branch, commit, v)
+    }
+
     /// The rules that bind `branch` at `commit`: the commit's own rules
     /// file, or, when it carries none, `main`'s (studio lead's decision on
     /// issue #42). A branch that drops or never had a rules file cannot
@@ -3367,7 +3404,7 @@ impl Repo {
             Some(f) => self.snapshot(f, v)?,
             None => Snapshot::new(),
         };
-        let gov = self.governance_at(from.as_deref(), v)?;
+        let gov = self.branch_rules(&self.current_branch()?, from.as_deref(), v)?;
         Ok(self.integrity_between(&gov, &a, &self.snapshot(to, v)?, v))
     }
 
@@ -3988,7 +4025,12 @@ impl Repo {
             problem: None,
         };
         if let Some(p1) = &p1 {
-            let gov = self.branch_rules(branch, Some(p1), v)?;
+            // Judging now (a push): the rules as they are. Judging the
+            // past (`sc evidence`): as they were when this commit landed.
+            let gov = match today {
+                Some(_) => self.branch_rules(branch, Some(p1), v)?,
+                None => self.branch_rules_when(branch, Some(p1), &id, v)?,
+            };
             let day = today.unwrap_or((c.time / 86_400) as i64);
             let protected_branch = gov.is_protected_branch(branch);
             // While frozen, any branch is judged like a protected one, and
