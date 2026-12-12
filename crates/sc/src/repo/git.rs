@@ -969,11 +969,18 @@ impl Repo {
         // The commits name their Git authors, so an agent that runs the
         // import is held to what it may change itself: `agent-deny` paths
         // and the rules file.
+        // Each branch is judged as if the ones before it had already been
+        // pushed: into an empty repository only the first (HEAD's) sets up
+        // the rules, as a first push does, and the rest are judged by them
+        // (review of #28). HEAD's branch goes first.
+        moves.sort_by_key(|(b, _, _)| *b != refs.head);
+        let mut seen = refs.clone();
         for (b, old, new) in &moves {
             if old.as_deref() == Some(new.as_str()) {
                 continue;
             }
-            self.check_received_rules(&refs, b, old.as_deref(), new, v)?;
+            let refs = &seen;
+            self.check_received_rules(refs, b, old.as_deref(), new, v)?;
             // A branch new here is compared with where it forks from what
             // is already here, under that commit's rules (RV-4). With no
             // such commit, every file counts as added, under the rules of
@@ -983,7 +990,7 @@ impl Repo {
             let base = match old {
                 Some(o) => Some(Some(o.clone())),
                 None if refs.branches.is_empty() => None,
-                None => Some(self.fork_point(&refs, new)?),
+                None => Some(self.fork_point(refs, new)?),
             };
             if let (Some(agent), Some(base)) = (&by.agent, base) {
                 let (before, govs) = match &base {
@@ -1014,7 +1021,8 @@ impl Repo {
                     }
                 }
             }
-            self.check_received_locks(&refs, old.as_deref(), new)?;
+            self.check_received_locks(refs, old.as_deref(), new)?;
+            seen.branches.insert(b.clone(), new.clone());
         }
         for (b, old, new) in moves {
             if old.as_deref() == Some(new.as_str()) {
