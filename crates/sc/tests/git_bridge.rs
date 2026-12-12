@@ -757,3 +757,49 @@ fn rv_4b_an_agent_imports_a_denied_path_on_unrelated_history() {
     );
     assert!(!e.repo.branches().unwrap().contains_key("other"));
 }
+
+/// Independent review of #28: into an empty repository, a push sets up the
+/// rules with its first branch only; every later branch is judged by them
+/// (a protected branch must start from a commit already on a protected
+/// branch). An import of several branches at once must not exempt them all.
+#[test]
+fn an_import_into_an_empty_repository_judges_every_branch_after_the_first() {
+    let e = env("public **\n");
+    put(&e.src, ".sc-governance", b"branch main\nbranch rel\n");
+    put(&e.src, "a", b"1\n");
+    git(&e.src, &["add", "-A"]);
+    git(&e.src, &["commit", "-q", "-m", "one"]);
+    git(&e.src, &["checkout", "-q", "-b", "rel"]);
+    put(&e.src, "a", b"unreviewed\n");
+    git(
+        &e.src,
+        &["commit", "-q", "-am", "straight onto a protected branch"],
+    );
+    git(&e.src, &["checkout", "-q", "main"]);
+    // What a push does: `main` first sets up the rules, then `rel` (a
+    // protected branch starting from commits no protected branch has) is
+    // refused.
+    let seed = e.d.path().join("seed");
+    fs::create_dir_all(&seed).unwrap();
+    let s = Repo::init(&seed).unwrap();
+    s.import_git(&e.src, &ImportOpts::default(), &person_by("ann"), None)
+        .ok();
+    if s.branches().unwrap().contains_key("rel") {
+        let hub = e.d.path().join("hub");
+        Repo::init_bare(&hub, None).unwrap();
+        s.push(&hub, "main", &person_by("ann"), None, None).unwrap();
+        let r = s.push(&hub, "rel", &person_by("ann"), None, None);
+        assert!(
+            matches!(r, Err(RepoError::Governance(_))),
+            "a push of rel after main is refused: {r:?}"
+        );
+    }
+    e.repo
+        .import_git(&e.src, &ImportOpts::default(), &person_by("ann"), None)
+        .ok();
+    let imported = e.repo.branches().unwrap();
+    assert!(
+        !imported.contains_key("rel"),
+        "an import into an empty repository created protected branch rel from unreviewed commits; a push of rel after main is refused"
+    );
+}

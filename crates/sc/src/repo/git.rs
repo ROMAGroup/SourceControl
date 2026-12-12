@@ -950,7 +950,9 @@ impl Repo {
             moves.push((b.clone(), old, new));
         }
         // A repository with no commits yet takes Git's current branch.
-        if refs.branches.is_empty() && !branches.contains(&refs.head) {
+        // Git's current branch even when this repository's default name
+        // (`main`) is imported too (RI-3).
+        if refs.branches.is_empty() {
             let head = run(
                 git(src).args(["symbolic-ref", "--short", "-q", "HEAD"]),
                 "symbolic-ref",
@@ -959,6 +961,8 @@ impl Repo {
             .unwrap_or_default();
             refs.head = if branches.contains(&head) {
                 head
+            } else if branches.contains(&refs.head) {
+                refs.head.clone()
             } else {
                 branches[0].clone()
             };
@@ -969,11 +973,22 @@ impl Repo {
         // The commits name their Git authors, so an agent that runs the
         // import is held to what it may change itself: `agent-deny` paths
         // and the rules file.
+        // Every branch is judged against the branches here before this
+        // import, never against others it brings in: those carry the
+        // incoming rules and commits, which must not decide their own
+        // protection or freezes (RI-1, RI-2). The one exception is an empty
+        // repository: its first branch (this repository's HEAD branch, put
+        // first) sets up the rules, as a first push does, and the rest are
+        // judged by that branch alone (review of #28).
+        moves.sort_by_key(|(b, _, _)| *b != refs.head);
+        let empty = refs.branches.is_empty();
+        let mut seen = refs.clone();
         for (b, old, new) in &moves {
             if old.as_deref() == Some(new.as_str()) {
                 continue;
             }
-            self.check_received_rules(&refs, b, old.as_deref(), new, v)?;
+            let refs = &seen;
+            self.check_received_rules(refs, b, old.as_deref(), new, v)?;
             // A branch new here is compared with where it forks from what
             // is already here, under that commit's rules (RV-4). With no
             // such commit, every file counts as added, under the rules of
@@ -983,7 +998,7 @@ impl Repo {
             let base = match old {
                 Some(o) => Some(Some(o.clone())),
                 None if refs.branches.is_empty() => None,
-                None => Some(self.fork_point(&refs, new)?),
+                None => Some(self.fork_point(refs, new)?),
             };
             if let (Some(agent), Some(base)) = (&by.agent, base) {
                 let (before, govs) = match &base {
@@ -1014,7 +1029,10 @@ impl Repo {
                     }
                 }
             }
-            self.check_received_locks(&refs, old.as_deref(), new)?;
+            self.check_received_locks(refs, old.as_deref(), new)?;
+            if empty && seen.branches.is_empty() {
+                seen.branches.insert(b.clone(), new.clone());
+            }
         }
         for (b, old, new) in moves {
             if old.as_deref() == Some(new.as_str()) {
