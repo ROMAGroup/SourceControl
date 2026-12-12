@@ -3254,11 +3254,44 @@ impl Repo {
         // looser one. When that move created the branch, the commit came
         // with it from elsewhere: it is judged from its first arrival on any
         // branch (review 2 of #45).
+        // The latest move on the judged branch that put the commit on its
+        // first-parent line, and only while it is still there (review 4 of
+        // #45): a commit that came in under a second parent, or was moved
+        // there and undone, and was then put back by hand, has no such move.
+        let first_parent_reaches = |from: &str, stop: Option<&str>| -> Result<bool> {
+            let mut cur = Some(from.to_string());
+            while let Some(c) = cur {
+                if Some(c.as_str()) == stop {
+                    return Ok(false);
+                }
+                if c == landed {
+                    return Ok(true);
+                }
+                cur = self.read_commit(&c)?.parents.into_iter().next();
+            }
+            Ok(false)
+        };
+        // "Still there" by the journal's own last word on the branch, not
+        // the refs file, which a hand edit (T55) can set back.
+        let journaled_tip = journal
+            .iter()
+            .rev()
+            .find(|e| e.branch == branch)
+            .and_then(|e| e.new.clone());
+        let standing = match &journaled_tip {
+            Some(t) => first_parent_reaches(t, None)?,
+            None => false,
+        };
         let mut own = None;
-        for (i, e) in journal.iter().enumerate() {
-            if e.branch == branch && holds(e)? {
-                own = Some(i);
-                break;
+        if standing {
+            for (i, e) in journal.iter().enumerate().rev() {
+                if e.branch == branch
+                    && let Some(n) = &e.new
+                    && first_parent_reaches(n, e.old.as_deref())?
+                {
+                    own = Some(i);
+                    break;
+                }
             }
         }
         let at = match own {
