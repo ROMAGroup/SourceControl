@@ -104,7 +104,12 @@ impl Lab {
         fs::create_dir_all(&hub).unwrap();
         Repo::init_bare(&hub, None).unwrap();
         repo.push(&hub, "main", &person("p"), None, None).unwrap();
-        Lab { _d: d, root, hub, repo }
+        Lab {
+            _d: d,
+            root,
+            hub,
+            repo,
+        }
     }
 
     fn head(&self) -> String {
