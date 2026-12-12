@@ -13,6 +13,7 @@ pub mod config;
 pub mod crypto;
 pub mod gov;
 pub mod integrity;
+pub mod lockfile;
 pub mod merge;
 pub mod packet;
 pub mod policy;

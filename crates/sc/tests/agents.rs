@@ -555,3 +555,131 @@ fn t91_a_read_only_lock_file_still_locks() {
     fs::write(root.join("a"), "2").unwrap();
     commit(&r, "with a read-only lock file", agent(1));
 }
+
+// ---- the vault's lock (format 3) ----
+
+/// A writer that was waiting for the vault while another process rotated
+/// it must not write with the old key into the new vault: it stops with
+/// "open it again" and the rotated vault stays readable.
+#[test]
+fn t95_a_writer_waiting_through_a_rotation_writes_nothing_stale() {
+    use sc::vault::{Vault, VaultError};
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().join("v");
+    let k = sc::crypto::Key::generate().unwrap();
+    Vault::init(&dir, &k).unwrap().put("a", &b"1"[..]).unwrap();
+    let writer = Vault::open(&dir, &k).unwrap();
+    let rotator = Vault::open(&dir, &k).unwrap();
+    let held = sc::lockfile::lock(&sc::vault::lock_path(&dir).unwrap(), Duration::ZERO)
+        .unwrap()
+        .unwrap();
+    // The writer queues behind the held lock (on the old vault's file).
+    let w = std::thread::spawn(move || writer.put("b", &b"stale"[..]));
+    std::thread::sleep(Duration::from_millis(200));
+    let nk = sc::crypto::Key::generate().unwrap();
+    let r = std::thread::spawn(move || rotator.rotate(&nk, None).map(|_| nk));
+    std::thread::sleep(Duration::from_millis(200));
+    drop(held);
+    let nk = r.join().unwrap().unwrap();
+    let res = w.join().unwrap();
+    // Either the writer got in before the rotation (then "b" was copied
+    // into the new vault) or after it (then it must refuse).
+    let v = Vault::open(&dir, &nk).unwrap();
+    let names: Vec<String> = v.list().unwrap().into_iter().map(|e| e.name).collect();
+    match res {
+        Ok(_) => assert!(names.contains(&"b".to_string()), "acknowledged write lost"),
+        Err(VaultError::Setup(m)) => {
+            assert!(m.contains("open it again"), "{m}");
+            assert!(!names.contains(&"b".to_string()));
+        }
+        Err(e) => panic!("{e}"),
+    }
+    let mut out = Vec::new();
+    v.get("a", &mut out).unwrap();
+    assert_eq!(out, b"1", "the rotated vault is intact");
+    // Nothing sealed under the retired key was left in it (RV-1).
+    assert_eq!(v.verify().unwrap(), Vec::<String>::new());
+}
+
+/// A vault written by the previous format (2) opens, is marked format 3 so
+/// an older `sc` refuses it instead of racing on the lock, and keeps its
+/// entries.
+#[test]
+fn t96_a_format_2_vault_is_upgraded_and_keeps_its_entries() {
+    use sc::vault::Vault;
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().join("v");
+    let k = sc::crypto::Key::generate().unwrap();
+    Vault::init(&dir, &k)
+        .unwrap()
+        .put("a", &b"kept"[..])
+        .unwrap();
+    let hdr = dir.join("vault.json");
+    let mut h: serde_json::Value = serde_json::from_slice(&fs::read(&hdr).unwrap()).unwrap();
+    assert_eq!(h["format"], 3);
+    h["format"] = 2.into();
+    fs::write(&hdr, serde_json::to_vec_pretty(&h).unwrap()).unwrap();
+    fs::write(dir.join("index.lock"), "pid 999999\n").unwrap(); // stale, old style
+    let v = Vault::open(&dir, &k).unwrap();
+    let h: serde_json::Value = serde_json::from_slice(&fs::read(&hdr).unwrap()).unwrap();
+    assert_eq!(h["format"], 3, "upgraded on open");
+    let mut out = Vec::new();
+    v.get("a", &mut out).unwrap();
+    assert_eq!(out, b"kept");
+    v.put("b", &b"new"[..]).unwrap();
+}
+
+/// After `SC_LOCK_WAIT` seconds a waiting command gives up with a clear
+/// message and changes nothing. Run as a separate `sc` process, so the
+/// setting is that process's own.
+#[test]
+fn t97_a_command_gives_up_after_sc_lock_wait_and_changes_nothing() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().join("v");
+    let key = d.path().join("k");
+    let sc = env!("CARGO_BIN_EXE_sc");
+    let run = |args: &[&str], wait: &str| {
+        let mut c = std::process::Command::new(sc);
+        c.args(args)
+            .env("SC_VAULT_DIR", &dir)
+            .env("SC_VAULT_KEY_FILE", &key)
+            .env("SC_LOCK_WAIT", wait)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = c.spawn().unwrap();
+        {
+            use std::io::Write;
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(b"value").unwrap();
+        }
+        child.wait_with_output().unwrap()
+    };
+    assert!(
+        run(&["key", "new", key.to_str().unwrap()], "1")
+            .status
+            .success()
+    );
+    assert!(
+        run(&["vault", "init", "--no-recovery"], "1")
+            .status
+            .success()
+    );
+    let held = sc::lockfile::lock(&sc::vault::lock_path(&dir).unwrap(), Duration::ZERO)
+        .unwrap()
+        .unwrap();
+    let t0 = Instant::now();
+    let out = run(&["vault", "put", "x"], "1");
+    let waited = t0.elapsed();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("SC_LOCK_WAIT"), "{err}");
+    assert!(waited >= Duration::from_millis(900), "waited {waited:?}");
+    drop(held);
+    let list = run(&["vault", "list"], "1");
+    assert!(
+        !String::from_utf8_lossy(&list.stdout).contains('x'),
+        "nothing was written"
+    );
+    assert!(run(&["vault", "put", "x"], "1").status.success());
+}
