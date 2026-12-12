@@ -4982,12 +4982,22 @@ impl Repo {
             Some(o) => Some(o.to_string()),
             // A new branch made from an existing one (and `land`, which
             // sends its branch as a new one first): judged on what it adds.
+            // A branch made from an older commit of one here is judged
+            // against where it forks from it (review of #43): its merge
+            // base with an existing branch.
             None => {
-                let mut found = None;
+                // The newest such base: an unrelated branch's older one
+                // would count names already here as added.
+                let mut found: Option<String> = None;
                 for t in refs.branches.values() {
-                    if self.is_ancestor(t, tip)? {
-                        found = Some(t.clone());
-                        break;
+                    if let Some(mb) = self.merge_base(t, tip)? {
+                        let newer = match &found {
+                            None => true,
+                            Some(f) => f != &mb && self.is_ancestor(f, &mb)?,
+                        };
+                        if newer {
+                            found = Some(mb);
+                        }
                     }
                 }
                 found
