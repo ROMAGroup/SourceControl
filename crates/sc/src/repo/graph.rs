@@ -653,4 +653,63 @@ mod tests {
         let truth = r.generation(id).unwrap();
         assert_eq!(fresh.generation(id).unwrap(), truth);
     }
+
+    /// Review of PR #36: the strongest wrong cache is one bad number with
+    /// every other number consistent with it (1 + the largest parent), so
+    /// only one edge in the whole graph fails its check. `is_ancestor` must
+    /// still never answer a wrong no, the merge base must stay exact and a
+    /// range must never lose a commit.
+    #[test]
+    fn one_wrong_generation_never_changes_an_answer() {
+        for seed in 1..=12u64 {
+            let (d, r) = repo();
+            let mut rng = Rng(seed.wrapping_mul(0xA076_1D64_78BD_642F));
+            let ids = history(&r, &mut rng, 50);
+            for _ in 0..20 {
+                let bad = rng.below(ids.len());
+                let val = 1 + rng.below(60) as u64;
+                let mut gens: std::collections::HashMap<&String, u64> = Default::default();
+                let mut text = String::new();
+                for (i, id) in ids.iter().enumerate() {
+                    let g = if i == bad {
+                        val
+                    } else {
+                        1 + r
+                            .read_commit(id)
+                            .unwrap()
+                            .parents
+                            .iter()
+                            .map(|p| gens[p])
+                            .max()
+                            .unwrap_or(0)
+                    };
+                    gens.insert(id, g);
+                    text.push_str(&format!("{id} {g} {}\n", super::check(id, g)));
+                }
+                plant(d.path(), &text);
+                for _ in 0..15 {
+                    let a = &ids[rng.below(ids.len())];
+                    let b = &ids[rng.below(ids.len())];
+                    let fresh = Repo::open(d.path()).unwrap();
+                    assert_eq!(
+                        fresh.is_ancestor_fast(a, b).unwrap(),
+                        r.is_ancestor_slow(a, b).unwrap(),
+                        "seed {seed}: is_ancestor({a}, {b}), commit {bad} planted as {val}"
+                    );
+                    let fresh = Repo::open(d.path()).unwrap();
+                    assert_eq!(
+                        fresh.merge_base_fast(a, b).unwrap(),
+                        r.merge_base_slow(a, b).unwrap(),
+                        "seed {seed}: merge_base({a}, {b}), commit {bad} planted as {val}"
+                    );
+                    let fresh = Repo::open(d.path()).unwrap();
+                    let got = fresh.range_fast(a, b).unwrap();
+                    for c in r.range_slow(a, b).unwrap() {
+                        assert!(got.contains(&c), "seed {seed}: range({a}, {b}) lost {c}");
+                    }
+                    plant(d.path(), &text);
+                }
+            }
+        }
+    }
 }

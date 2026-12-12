@@ -526,3 +526,47 @@ fn rg2_10_cold_cache_landing_cost() {
     }
     eprintln!("RG2-10 cold {cold:?}\nRG2-10 warm {warm:?}");
 }
+
+/// Review of PR #36: RG2-4's fix checks only the two endpoints. A cache that
+/// deflates one commit in the middle of the pushed line (and numbers the
+/// commits above it consistently) passes both endpoint checks, so the fast
+/// walk prunes the real path and the hub refuses a plain fast-forward push
+/// as "Behind", in every process, for good. Same reach as RG2-4: write
+/// access to the hub's `.sc/local`.
+#[test]
+fn review_deflated_middle_commit_refuses_every_fast_forward_push() {
+    let (d, a_repo, c1) = seeded();
+    let a = root_of(&d);
+    let hub = d.path().join("hub");
+    Repo::init_bare(&hub, None).unwrap();
+    write(&a, "x", "2\n");
+    let c2 = commit(&a_repo, "c2");
+    a_repo.push(&hub, "main", &person(), None, None).unwrap();
+    let mut line = Vec::new();
+    for i in 3..=5 {
+        write(&a, "x", &format!("{i}\n"));
+        line.push(commit(&a_repo, "c"));
+    }
+    // c1=1, c2=2 are true; c3 (child of c2) is planted as 1, and c4, c5
+    // are numbered 1 + their parent, so each checks out locally.
+    plant(
+        &hub,
+        &[
+            (c1, 1),
+            (c2, 2),
+            (line[0].clone(), 1),
+            (line[1].clone(), 2),
+            (line[2].clone(), 3),
+        ],
+    );
+    write(&a, "x", "6\n");
+    commit(&a_repo, "c6");
+    for _ in 0..2 {
+        let res = a_repo.push(&hub, "main", &person(), None, None);
+        assert!(
+            res.is_ok(),
+            "a plain fast-forward push was refused by a damaged cache on the hub: {:?}",
+            res.err()
+        );
+    }
+}
