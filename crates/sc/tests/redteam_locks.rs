@@ -1,4 +1,4 @@
-//! Red team of file locks (docs/locks.md, threats T116 to T121). Report:
+//! Red team of file locks (docs/locks.md, threats T117 to T122). Report:
 //! docs/security/redteam/2026-12-12-file-locks.md. Every test asserts the
 //! safe behaviour. RL-1 to RL-14 were confirmed findings, now fixed; the
 //! others show a defence that held.
@@ -120,7 +120,7 @@ fn rl_1_land_brings_a_change_to_a_locked_file_onto_main() {
 /// whose second parent is an old commit of the branch itself puts any
 /// earlier version of the locked file back, past the client and the hub.
 /// Writing `.sc/local/merge.json` by hand stands in for a client that
-/// skips its own check (T120).
+/// skips its own check (T121).
 #[test]
 fn rl_2_crafted_merge_with_an_old_parent_reverts_a_locked_file() {
     let e = started();

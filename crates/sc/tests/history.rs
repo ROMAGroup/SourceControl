@@ -709,7 +709,9 @@ fn evidence_flags_changes_that_skipped_approval() {
 /// T42: a file and a directory whose names differ only in case (`Notes` and
 /// `notes/a.md`) can sit side by side on Linux but are one name on Windows
 /// and macOS. Commit refuses them, so history never holds a tree that half
-/// the team cannot check out.
+/// the team cannot check out. Linux only: elsewhere the file system itself
+/// refuses to make the pair, which is the point.
+#[cfg(target_os = "linux")]
 #[test]
 fn t42_file_and_directory_differing_in_case_cannot_be_committed() {
     let e = env("public **\n");
@@ -786,4 +788,19 @@ fn t53_a_remote_holds_a_freeze_on_an_unprotected_branch() {
         Repo::open(&h).unwrap().branches().unwrap()["dev"],
         m.commit.unwrap()
     );
+}
+
+/// Names Windows cannot write (`"`, `<`, `>`, `|`, `?`, `*`) are refused in
+/// new commits, so a tree made on Linux or macOS checks out on Windows.
+#[cfg(not(windows))]
+#[test]
+fn t42_names_windows_cannot_write_cannot_be_committed() {
+    for bad in ["a\"b.txt", "x<y", "x>y", "p|q", "what?", "star*"] {
+        let e = env("public **\n");
+        put(&e, bad, "x\n");
+        match commit(&e, "c", person("p")) {
+            Err(RepoError::Usage(m)) => assert!(m.contains("Windows"), "{bad}: {m}"),
+            other => panic!("{bad}: expected a refusal, got {other:?}"),
+        }
+    }
 }

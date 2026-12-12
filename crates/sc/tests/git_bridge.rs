@@ -27,6 +27,10 @@ fn git_at(dir: &Path, args: &[&str], date: &str) -> String {
             "init.defaultBranch=main",
             "-c",
             "core.filemode=true",
+            // Git for Windows refuses to stage names like `CON.txt`; the
+            // tests build such trees on purpose to check sc refuses them.
+            "-c",
+            "core.protectNTFS=false",
         ])
         .args(args)
         .env("GIT_AUTHOR_NAME", "Ada Example")
@@ -111,7 +115,7 @@ fn importer() -> By {
 fn rich_history(src: &Path) {
     put(src, "README.md", b"hello\n");
     put(src, "src/main.rs", b"fn main() {}\n");
-    put(src, "art/café \"q\".txt", b"unicode name\n");
+    put(src, "art/café 'q'.txt", b"unicode name\n");
     git(src, &["add", "-A"]);
     stage(src, "tools/build.sh", "100755", b"#!/bin/sh\necho hi\n");
     git(src, &["commit", "-q", "-m", "first"]);
@@ -522,10 +526,10 @@ fn import_again_after_a_policy_change_still_builds_on_what_was_imported() {
     assert_eq!(res.never, vec!["b.log".to_string()]);
 }
 
-/// T120 (RL-15): importing Git history checks the file locks like a push;
+/// T121 (RL-15): importing Git history checks the file locks like a push;
 /// nothing moves when an imported commit changes a locked file.
 #[test]
-fn t120_an_import_that_changes_a_locked_file_is_refused() {
+fn t121_an_import_that_changes_a_locked_file_is_refused() {
     let e = env("public **\n");
     put(&e.src, "a.txt", b"1\n");
     git(&e.src, &["add", "-A"]);

@@ -4345,6 +4345,14 @@ fn check_checkout_paths<'a>(
     };
     let mut folded: HashSet<String> = HashSet::with_capacity(paths.len());
     for p in &paths {
+        // Characters Windows cannot use in a name: a tree holding one cannot
+        // be checked out there. New data only, like the folds above.
+        if fold_dirs && p.contains(WINDOWS_FORBIDDEN) {
+            return Err(format!(
+                "{what}: {p:?} has a character Windows cannot use in a file name ({})",
+                WINDOWS_FORBIDDEN.iter().collect::<String>()
+            ));
+        }
         if !folded.insert(fold(p)) {
             return Err(format!(
                 "{what}: two paths differ only in case or Unicode form ({p:?})"
@@ -4369,6 +4377,11 @@ fn check_checkout_paths<'a>(
     }
     Ok(())
 }
+
+/// Characters a Windows file name cannot contain, beyond those every stored
+/// path refuses (`\\`, `:`, controls). Refused in new commits, landings and
+/// imports, so a tree made on one OS checks out on every OS (design.md).
+const WINDOWS_FORBIDDEN: [char; 6] = ['"', '<', '>', '|', '?', '*'];
 
 /// A name as Windows and macOS compare it, near enough: Unicode NFC, then
 /// lower case. Two names with the same fold are one file there.

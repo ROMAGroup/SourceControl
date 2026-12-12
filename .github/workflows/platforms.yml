@@ -25,4 +25,5 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # Every test, red-team suites included; format and lint are the same
       # on every OS and already run on Linux before merge.
-      - run: cargo test --workspace
+      # --no-fail-fast: one failing test file must not hide the others.
+      - run: cargo test --workspace --no-fail-fast

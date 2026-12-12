@@ -4,7 +4,7 @@ Art, audio and level files cannot be merged line by line, so two people
 editing one at once means one of them loses their work. `sc lock` lets
 whoever edits such a file claim it first (BUILD.md section 8). Code:
 `crates/sc/src/repo/locks.rs`. Tests: `crates/sc/tests/locks.rs`.
-Threats T116 to T121 in [security/threat-model.md](security/threat-model.md).
+Threats T117 to T122 in [security/threat-model.md](security/threat-model.md).
 
 ## Commands
 - `sc lock <path>... [--note "why"]`: lock files for you. All or nothing:
@@ -64,7 +64,7 @@ Threats T116 to T121 in [security/threat-model.md](security/threat-model.md).
   server identifies people and agents (BUILD.md): anyone who can write the
   shared repository can claim another person's name and commit through
   their lock, or edit `.sc/locks.json` directly. Locks prevent accidents
-  between honest collaborators; they are not access control (T121).
+  between honest collaborators; they are not access control (T122).
 - A commit made before a file was locked is refused at push time once the
   lock exists. Wait for the unlock, pull, and make the change again on top
   of the holder's version.

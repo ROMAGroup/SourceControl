@@ -172,7 +172,7 @@ fn a_person_breaks_a_stale_lock_with_a_reason_and_it_is_logged() {
 }
 
 #[test]
-fn t116_an_agent_cannot_break_or_commit_through_anothers_lock() {
+fn t117_an_agent_cannot_break_or_commit_through_anothers_lock() {
     let e = started();
     e.repo
         .lock_files(&paths(&["art/hero.png"]), "", &person("ann"))
@@ -209,7 +209,7 @@ fn t116_an_agent_cannot_break_or_commit_through_anothers_lock() {
 }
 
 #[test]
-fn t117_private_and_never_paths_cannot_be_locked() {
+fn t118_private_and_never_paths_cannot_be_locked() {
     let e = env("public **\nprivate secret/**\nnever **/*.key\n");
     for p in ["secret/plot.md", "a/b.key"] {
         assert!(
@@ -228,7 +228,7 @@ fn t117_private_and_never_paths_cannot_be_locked() {
 }
 
 #[test]
-fn t118_paths_outside_the_repo_are_refused() {
+fn t119_paths_outside_the_repo_are_refused() {
     let e = env("public **\n");
     for p in [
         "../x",
@@ -247,7 +247,7 @@ fn t118_paths_outside_the_repo_are_refused() {
 }
 
 #[test]
-fn t119_the_locks_log_is_chained_and_edits_are_detected() {
+fn t120_the_locks_log_is_chained_and_edits_are_detected() {
     let e = started();
     let by = person("ann");
     e.repo
@@ -375,7 +375,7 @@ fn notes_are_cleaned_and_capped() {
 }
 
 #[test]
-fn t120_the_remote_refuses_pushed_commits_that_change_a_locked_file() {
+fn t121_the_remote_refuses_pushed_commits_that_change_a_locked_file() {
     let e = started();
     let h = hub(&e);
     e.repo.push(&h, "main", &person("ann"), None, None).unwrap();
@@ -421,7 +421,7 @@ fn t120_the_remote_refuses_pushed_commits_that_change_a_locked_file() {
 /// on an old parent (which itself leaves the file alone) is still a change
 /// at the hub: the merge is judged against a clean three-way merge.
 #[test]
-fn t120_a_crafted_merge_through_a_fresh_side_commit_is_refused() {
+fn t121_a_crafted_merge_through_a_fresh_side_commit_is_refused() {
     let e = started();
     let c1 = e.repo.branches().unwrap()["main"].clone();
     let h = hub(&e);
