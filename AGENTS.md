@@ -85,10 +85,12 @@ Paste the `summary` block from each in the PR. `NOT RUN` is not a pass.
 - **Merging: squash and merge only**, never a merge commit or rebase. Before
   merging, review the branch's changes and what has landed on `main` since
   it branched; resolve conflicts and fix any failing check first. After
-  merging, delete the branch. An agent merges only when Pranav has said to
-  for that work (this overrides the handbook's "agents never merge" in this
-  repo, Pranav, 2026-12-02). Why: one commit per change keeps `main`'s
-  history readable and easy to revert.
+  merging, delete the branch. The agent that opened the PR merges it itself
+  once CI is green (and, for security work, the red-team review is done):
+  no asking Pranav, no human review of the GitHub PR (About's AGENTS.md,
+  2026-12-12). This is separate from "Agents never approve" above, which
+  is about `sc`'s own signed approvals and still holds. Why squash: one commit per change keeps
+  `main`'s history readable and easy to revert.
 
 ## UI work: impeccable
 Applies to any human-facing screen: the HTML report today, and any desktop,
