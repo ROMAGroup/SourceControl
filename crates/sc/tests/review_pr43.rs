@@ -160,7 +160,10 @@ fn pr43_new_branch_from_an_older_legacy_main_is_not_refused_for_old_names() {
     // A feature branch made from `old`, before main moved.
     let feat = l.forge(&[&old], &with(legacy_paths(), &["new.txt"]));
     let r = l.push("feature", &feat);
-    assert!(r.is_ok(), "new branch off an older legacy main refused: {r:?}");
+    assert!(
+        r.is_ok(),
+        "new branch off an older legacy main refused: {r:?}"
+    );
 }
 
 /// Same, through `sc land` (merge commit): `land` first sends the branch as
@@ -179,5 +182,8 @@ fn pr43_land_of_a_branch_behind_a_legacy_main_is_not_refused_for_old_names() {
         .repo
         .land(&l.hub, "w", "main", &person("p"), None, None)
         .map(|r| r.outcome);
-    assert!(r.is_ok(), "land of a branch behind a legacy main refused: {r:?}");
+    assert!(
+        r.is_ok(),
+        "land of a branch behind a legacy main refused: {r:?}"
+    );
 }
