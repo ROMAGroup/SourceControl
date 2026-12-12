@@ -109,4 +109,4 @@ listed honestly. Update this page in the same PR as any security change.
 - Client machines are not compromised.
 - The CA private key is kept offline and is not in any repository.
 
-Red-team results: [redteam/](redteam/) (history and governance: [2026-12-11-history-governance.md](redteam/2026-12-11-history-governance.md); integrity, merge and sync: [2026-12-11-integrity-merge-sync.md](redteam/2026-12-11-integrity-merge-sync.md)). Audits: none yet; add them under `audits/` here.
+Red-team results: [redteam/](redteam/) (history and governance: [2026-12-11-history-governance.md](redteam/2026-12-11-history-governance.md); integrity, merge and sync: [2026-12-11-integrity-merge-sync.md](redteam/2026-12-11-integrity-merge-sync.md)). Audits: [audits/](audits/) (many agents at once: [2026-12-12-agents-landing.md](audits/2026-12-12-agents-landing.md)).
