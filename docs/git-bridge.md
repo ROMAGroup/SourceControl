@@ -3,7 +3,7 @@
 `sc git import` and `sc git export` move history between Git and
 SourceControl, so the studio can move over one repository at a time
 (BUILD.md section 11). Code: `crates/sc/src/repo/git.rs`. Tests:
-`crates/sc/tests/git_bridge.rs`. Threats T100 to T104 in
+`crates/sc/tests/git_bridge.rs`. Threats T110 to T114 in
 [security/threat-model.md](security/threat-model.md).
 
 ## Import
@@ -68,7 +68,7 @@ folder inside another Git repository that is not one itself (RG-5).
   `cat-file --batch` for reading, `fast-import` for writing. No Git
   library crate; Git parses its own formats.
 - Every git call assumes the repository's own config may try to run code,
-  and closes the known ways (T104): hooks point at an empty directory (Git
+  and closes the known ways (T114): hooks point at an empty directory (Git
   runs a `reference-transaction` hook on any ref update, RG-3); fetching is
   off (`protocol.allow=never`, `GIT_NO_LAZY_FETCH`), so a partial clone
   cannot fetch a missing object through its own `core.sshCommand` or
@@ -77,7 +77,7 @@ folder inside another Git repository that is not one itself (RG-5).
   is off; Git does not search above the given folder.
 - Nothing written to the fast-import stream can be read as a command:
   messages and files are length-prefixed, paths quoted, branch names
-  checked, author lines checked or rebuilt (T103).
+  checked, author lines checked or rebuilt (T113).
 - Git trees are flattened once per tree id, files scanned once per blob id,
   and path checks run once per path. The check pass reads every new public
   file once and the store pass again: the price of writing nothing until
