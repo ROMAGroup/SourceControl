@@ -589,6 +589,29 @@ impl Planner {
 }
 
 impl Repo {
+    /// Where the history of `tip` meets what this repository's branches
+    /// already have: the nearest ancestor of `tip` (fewest steps back) that
+    /// some branch here contains. `None` when they share nothing.
+    fn fork_point(&self, refs: &Refs, tip: &str) -> Result<Option<String>> {
+        let mut known: HashSet<String> = HashSet::new();
+        for b in refs.branches.values() {
+            if !known.contains(b) {
+                known.extend(self.ancestors(b)?);
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut q = VecDeque::from([tip.to_string()]);
+        while let Some(id) = q.pop_front() {
+            if known.contains(&id) {
+                return Ok(Some(id));
+            }
+            if seen.insert(id.clone()) {
+                q.extend(self.read_commit(&id)?.parents);
+            }
+        }
+        Ok(None)
+    }
+
     /// Imports a Git repository's branches, with their whole history, into
     /// this repository. Each Git commit becomes one commit here, and
     /// remembers its Git origin. A file is classified by the stricter of
@@ -951,9 +974,31 @@ impl Repo {
                 continue;
             }
             self.check_received_rules(&refs, b, old.as_deref(), new, v)?;
-            if let (Some(agent), Some(o)) = (&by.agent, old) {
-                let gov = self.governance_at(Some(o), v)?;
-                let before = self.snapshot_visible(o, v)?;
+            // A branch new here is compared with where it forks from what
+            // is already here, under that commit's rules (RV-4). With no
+            // such commit, every file counts as added, under the rules of
+            // every branch here (not the working tree's file, which the
+            // agent can edit). An empty repository has no rules yet: its
+            // first import sets them up, as its first push does.
+            let base = match old {
+                Some(o) => Some(Some(o.clone())),
+                None if refs.branches.is_empty() => None,
+                None => Some(self.fork_point(&refs, new)?),
+            };
+            if let (Some(agent), Some(base)) = (&by.agent, base) {
+                let (before, govs) = match &base {
+                    Some(o) => (
+                        self.snapshot_visible(o, v)?,
+                        vec![self.governance_at(Some(o), v)?],
+                    ),
+                    None => (
+                        Snapshot::new(),
+                        refs.branches
+                            .values()
+                            .map(|t| self.governance_at(Some(t), v))
+                            .collect::<Result<Vec<_>>>()?,
+                    ),
+                };
                 for ch in diff_snapshots(&before, &self.snapshot_visible(new, v)?) {
                     if ch.path == gov::GOV_FILE {
                         return Err(RepoError::Governance(format!(
@@ -961,7 +1006,7 @@ impl Repo {
                             gov::GOV_FILE
                         )));
                     }
-                    if let Some(line) = gov.agent_denied(agent, &ch.path) {
+                    if let Some(line) = govs.iter().find_map(|g| g.agent_denied(agent, &ch.path)) {
                         return Err(RepoError::Governance(format!(
                             "agent {agent} may not change {} on {b} (line {line}), by import either; a person runs this import",
                             ch.path
