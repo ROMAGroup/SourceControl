@@ -4545,7 +4545,9 @@ fn check_tree_against<V, W>(
             ));
         }
         if dirs.contains(&f) {
-            return Err(format!("{what}: {p:?} is a file where another path needs a directory"));
+            return Err(format!(
+                "{what}: {p:?} is a file where another path needs a directory"
+            ));
         }
         if let Some((i, _)) = p
             .match_indices('/')
@@ -5421,8 +5423,6 @@ impl Repo {
         let mut replaced = false;
         if hub {
             self.check_received_locks(&refs, old.as_deref(), &tip)?;
-            // And the names a push would be refused (RN2-12).
-            self.check_received_names(&refs, old.as_deref(), &tip)?;
         }
         if let Some(old) = &old {
             if self.ancestors(old)?.contains(&tip) {
@@ -5458,8 +5458,12 @@ impl Repo {
         }
         // A forward move or a new branch, judged as a push would be. A
         // replaced history was settled above.
-        if hub && !replaced {
-            self.check_received_rules(&refs, branch, old.as_deref(), &tip, v)?;
+        if hub {
+            if !replaced {
+                self.check_received_rules(&refs, branch, old.as_deref(), &tip, v)?;
+            }
+            // And the names a push would be refused (RN2-12).
+            self.check_received_names(&refs, old.as_deref(), &tip)?;
         }
         if current {
             if self.read_merge_state().is_some() {

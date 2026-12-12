@@ -1156,3 +1156,39 @@ fn rv_10b_old_bad_names_do_not_block_pushes_but_new_ones_are_refused() {
     let r = e.repo.push(&h, "main", &person("p"), None, None);
     assert!(r.is_err(), "a new device name was accepted: {r:?}");
 }
+
+/// RV-10 fix: a hub whose history already holds such a name still clones
+/// (filling a new clone is not judged) and still takes a new branch made
+/// from it (RN2-8).
+#[test]
+fn rv_10c_a_hub_with_old_bad_names_still_clones_and_takes_new_branches() {
+    let e = env("public **\n");
+    put(&e.root, "a", "1");
+    commit(&e, "1", person("p")).unwrap();
+    let h = hub(&e);
+    e.repo.push(&h, "main", &person("p"), None, None).unwrap();
+    let head = e.repo.head().unwrap().unwrap();
+    let blob = write_obj(&e.root, "blob", b"data");
+    let tree = serde_json::json!({ "files": { "a": sc::repo::blob_id(b"1"), ".sc-visibility": sc::repo::blob_id(b"public **\n"), "COM\u{b9}.txt": blob }, "dirs": {} }).to_string();
+    let tid = write_obj(&e.root, "tree", tree.as_bytes());
+    let c = serde_json::json!({ "format": 2, "parents": [head], "tree": tid, "message": "m", "by": {"person": "p"}, "time": 9 }).to_string();
+    let old = write_obj(&e.root, "commit", c.as_bytes());
+    for root in [&e.root, &h] {
+        let p = root.join(".sc/refs.json");
+        let mut refs: serde_json::Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+        refs["branches"]["main"] = old.clone().into();
+        fs::write(&p, refs.to_string()).unwrap();
+    }
+    let _ = e.repo.push(&h, "main", &person("p"), None, None);
+    let other = e.d.path().join("c");
+    let r = Repo::clone_from(&h, &other, &person("bea"), None, None);
+    assert!(
+        r.is_ok(),
+        "a hub with an old bad name no longer clones: {:?}",
+        r.err()
+    );
+    let (c, _) = r.unwrap();
+    c.create_branch("topic", None, &person("bea")).unwrap();
+    let r = c.push(&h, "topic", &person("bea"), None, None);
+    assert!(r.is_ok(), "a new branch from it was refused: {r:?}");
+}

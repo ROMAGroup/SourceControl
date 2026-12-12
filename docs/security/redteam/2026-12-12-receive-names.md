@@ -43,3 +43,21 @@ confirmed hole or regression; a passing one is refuted. Run:
   likely refused for old names (the RN2-8 class).
 - Private names in a real encrypted manifest (a forged client hiding a bad name
   there is unreadable on the hub by design), Windows or macOS behaviour, and release-build timings.
+
+## Fixes (build stage, same PR)
+
+| # | Result | Fix | Test |
+|---|--------|-----|------|
+| RN2-8, RN2-9 | Fixed | A new branch (and `land`, which sends its branch as a new one first) is judged against an existing branch it extends, as a move of that branch. | `rn2_8_*`, `rn2_9_*`, new `rv_10c_*` |
+| RN2-2, RN2-3 | Fixed | When the old tree already fails the check, each added path is still checked against every path in the new tree: case and Unicode twins, a file where another path needs a directory, and the reverse (`check_tree_against`). | `rn2_2_*`, `rn2_3_*` |
+| RN2-10 | Fixed | A landing's merge commit is judged the same way against `main`'s current tree, so a legacy `main` can take merges. | `rn2_10_*` |
+| RN2-12 | Fixed | A pull in the hub checks names, with the T124 change in this PR, which also judges such a pull by the branch rules. Filling a new clone is not judged. | `rn2_12_*`, `rv_10c_*`, `redteam_freeze::rv_3c_*` |
+| RN2-14 | Accepted | A push that adds paths reads the whole tree (about 2.5 s at 100,000 files in a debug build); a push that only changes files skips the check. | `rn2_14_*` |
+
+Each fix removed on purpose fails a test:
+- no base for a new branch (`rv_10c`);
+- no twin check (`rn2_3`);
+- no file/directory checks (`rn2_2`);
+- whole-tree landing (`rn2_10`);
+- no pull name check (`rn2_12`);
+- clone judged (`rv_3c`).
