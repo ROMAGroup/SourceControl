@@ -88,20 +88,76 @@ fn is_id(s: &str) -> bool {
 /// sibling (rotation copies, retired vaults, the lock): whoever stores the
 /// vault could roll the file back with it (RB-9).
 pub(super) fn refuse_inside(vault: &Path, path: &Path) -> Result<(), VaultError> {
-    refuse_inside_one(vault, path)?;
-    // Updates follow a symlinked file to its target (RB-10), so the target
-    // must be outside the vault too (#37 review).
-    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
-        let target = match fs::canonicalize(path) {
-            Ok(t) => t,
-            Err(_) => {
-                let link = fs::read_link(path)?;
-                path.parent().map_or(link.clone(), |p| p.join(&link))
+    // Updates follow a symlinked file to its target (RB-10), so every hop
+    // of a link chain must be outside the vault too, including hops that do
+    // not exist yet (#37 review; RN-1 in the follow-up red team).
+    let mut hop = path.to_path_buf();
+    for _ in 0..MAX_HOPS {
+        refuse_inside_one(vault, &hop)?;
+        match fs::symlink_metadata(&hop) {
+            Ok(m) if m.file_type().is_symlink() => {
+                let link = fs::read_link(&hop)?;
+                hop = hop.parent().map_or(link.clone(), |p| p.join(&link));
             }
-        };
-        refuse_inside_one(vault, &target)?;
+            Ok(m) => return refuse_shared(&m, path),
+            Err(_) => return Ok(()),
+        }
+    }
+    Err(VaultError::Setup(format!(
+        "the vault counter file {} is a chain of more than {MAX_HOPS} links",
+        path.display()
+    )))
+}
+
+/// Links followed before giving up, as an OS would.
+const MAX_HOPS: usize = 40;
+
+/// A counter file with a second hard link could be one the vault's storage
+/// also reaches, and could empty in place (RN-8).
+#[cfg(unix)]
+fn refuse_shared(m: &fs::Metadata, path: &Path) -> Result<(), VaultError> {
+    use std::os::unix::fs::MetadataExt;
+    if m.nlink() > 1 {
+        return Err(VaultError::Setup(format!(
+            "the vault counter file {} has {} hard links; it must have one, so nothing else can change it. Set SC_VAULT_SEEN to a fresh path",
+            path.display(),
+            m.nlink()
+        )));
     }
     Ok(())
+}
+
+#[cfg(not(unix))]
+fn refuse_shared(_: &fs::Metadata, _: &Path) -> Result<(), VaultError> {
+    Ok(())
+}
+
+/// `path` with `.` and `..` worked out by name, from its deepest existing
+/// folder resolved on disk. A `..` after a folder that does not exist yet
+/// would otherwise be skipped by the check and later created (RN-7).
+fn resolved(path: &Path) -> Option<PathBuf> {
+    let mut rest = Vec::new();
+    let mut probe = path;
+    let mut out = loop {
+        match fs::canonicalize(probe) {
+            Ok(r) => break r,
+            Err(_) => {
+                rest.push(probe.file_name().map(|n| n.to_os_string()));
+                probe = probe.parent()?;
+            }
+        }
+    };
+    for part in rest.into_iter().rev() {
+        match part {
+            // `file_name` is None only for a trailing `..`.
+            None => {
+                out.pop();
+            }
+            Some(n) if n == "." => {}
+            Some(n) => out.push(n),
+        }
+    }
+    Some(out)
 }
 
 fn refuse_inside_one(vault: &Path, path: &Path) -> Result<(), VaultError> {
@@ -109,19 +165,14 @@ fn refuse_inside_one(vault: &Path, path: &Path) -> Result<(), VaultError> {
     let prefix = vdir
         .file_name()
         .map(|n| format!("{}.", n.to_string_lossy()));
-    // The deepest existing directory above the file, resolved. The file's
-    // own name is not checked: `vault.key.seen` next to `vault/` is fine.
-    let Some(mut probe) = path.parent() else {
+    // The folders above the file, resolved, existing or not (RN-13). The
+    // file's own name is not checked: `vault.key.seen` next to `vault/` is
+    // fine.
+    let Some(parent) = path.parent() else {
         return Ok(());
     };
-    let real = loop {
-        match fs::canonicalize(probe) {
-            Ok(r) => break r,
-            Err(_) => match probe.parent() {
-                Some(p) => probe = p,
-                None => return Ok(()),
-            },
-        }
+    let Some(real) = resolved(parent) else {
+        return Ok(());
     };
     for a in real.ancestors() {
         let sibling = a.parent() == vdir.parent()
