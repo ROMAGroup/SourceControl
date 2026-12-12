@@ -542,3 +542,67 @@ fn rf_20_records_for_unrelated_commits_do_not_travel() {
     );
     let _ = (&x, &w.d);
 }
+
+// ---- red team of the review fixes (2026-12-12) ----
+
+/// RV-1 (#25): the hub's HEAD names a branch it does not have. `sc init
+/// --bare` leaves HEAD on `main`; a team whose only branch is `trunk` never
+/// pushes `main`. RF-6b reads the remote's rules from HEAD, finds none, and
+/// the pushed tip's own rules (written by the pusher) decide alone.
+#[test]
+fn rv_1_new_frozen_branch_when_the_hub_head_names_a_missing_branch() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("w");
+    fs::create_dir_all(&root).unwrap();
+    let repo = Repo::init(&root).unwrap();
+    let h = d.path().join("hub");
+    Repo::init_bare(&h, None).unwrap();
+    let w = W {
+        d,
+        root,
+        repo,
+        h,
+        alice: Key::generate().unwrap(),
+    };
+    put(&w, ".sc-visibility", "public **\n");
+    put(&w, ".sc-governance", "freeze later 2000-01-01 2999-12-31\n");
+    put(&w, "a", "1\n");
+    commit(&w, "init", person("root"));
+    w.repo.create_branch("trunk", None, &person("p")).unwrap();
+    push(&w, "trunk").unwrap();
+    assert_eq!(remote(&w, "main"), None, "the hub has no main");
+    w.repo.switch("work", None, true, &person("p")).unwrap();
+    put(&w, ".sc-governance", "");
+    put(&w, "a", "2\n");
+    let x = commit(&w, "drop the freeze", person("p"));
+    set_ref(&w, "later", &x);
+    let r = push(&w, "later");
+    assert!(
+        refused(&r),
+        "frozen branch created at a hub whose HEAD names a missing branch: {r:?}"
+    );
+}
+
+/// RV-2 (#25, RF-22): the freeze is written in another branch's rules
+/// (`dev` freezes `later`), not in HEAD's. Only HEAD's rules are read.
+#[test]
+fn rv_2_new_frozen_branch_frozen_only_in_a_non_head_branch() {
+    let w = world("", "");
+    w.repo.switch("dev", None, false, &person("p")).unwrap();
+    let rules = fs::read_to_string(w.root.join(".sc-governance")).unwrap();
+    put(
+        &w,
+        ".sc-governance",
+        &format!("{rules}freeze later 2000-01-01 2999-12-31\n"),
+    );
+    commit(&w, "freeze later", person("root"));
+    push(&w, "dev").unwrap();
+    w.repo.switch("main", None, false, &person("p")).unwrap();
+    let x = on(&w, "work", true, "a", "2\n", agent("claude", "p"));
+    set_ref(&w, "later", &x);
+    let r = push(&w, "later");
+    assert!(
+        refused(&r),
+        "frozen (in dev's rules) branch created from unapproved commits: {r:?}"
+    );
+}
