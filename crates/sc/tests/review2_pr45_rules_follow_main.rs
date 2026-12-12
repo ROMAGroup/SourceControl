@@ -76,6 +76,11 @@ fn review2_evidence_commit_from_before_branch_existed_judged_by_later_main() {
         &rules(&alice, "branch main\nbranch dev\nprotect q\n"),
     );
     commit(&r, "main gets rules", person("p"));
+    // Build stage: since T127 (#40), a protected branch is made only from a
+    // commit that reached a protected branch judged; one ordinary commit
+    // on the now-protected main gives that (RP-9).
+    put(&root, "a", "2\n");
+    commit(&r, "first judged commit on main", person("p"));
     r.create_branch("dev", None, &person("p")).unwrap();
 
     let on_main = r.evidence("main", 0, None).unwrap();
