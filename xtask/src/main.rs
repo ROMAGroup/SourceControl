@@ -220,6 +220,8 @@ fn suites() -> Step {
             "redteam_hub_pull",
             "--test",
             "review_pr43",
+            "--test",
+            "review2_pr43",
         ],
         &[],
     )

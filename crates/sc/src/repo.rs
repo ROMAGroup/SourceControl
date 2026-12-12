@@ -4978,38 +4978,35 @@ impl Repo {
     /// extends, as a move of that branch. See [`check_tree_against`] for
     /// history an older build accepted.
     fn check_received_names(&self, refs: &Refs, old: Option<&str>, tip: &str) -> Result<()> {
-        let base = match old {
-            Some(o) => Some(o.to_string()),
-            // A new branch made from an existing one (and `land`, which
-            // sends its branch as a new one first): judged on what it adds.
-            // A branch made from an older commit of one here is judged
-            // against where it forks from it (review of #43): its merge
-            // base with an existing branch.
-            None => {
-                // The newest such base: an unrelated branch's older one
-                // would count names already here as added.
-                let mut found: Option<String> = None;
-                for t in refs.branches.values() {
-                    if let Some(mb) = self.merge_base(t, tip)? {
-                        let newer = match &found {
-                            None => true,
-                            Some(f) => f != &mb && self.is_ancestor(f, &mb)?,
-                        };
-                        if newer {
-                            found = Some(mb);
-                        }
-                    }
-                }
-                found
-            }
-        };
         let snap = |id: &str| -> Result<std::sync::Arc<Snapshot>> {
             let c = self.read_commit(id)?;
             self.public_snapshot(id, &c)
         };
         let new = snap(tip)?;
-        let before = base.as_deref().map(snap).transpose()?;
-        check_tree_against("the remote refuses this tree", &new, before.as_deref())
+        let before: Option<Snapshot> = match old {
+            Some(o) => Some((*snap(o)?).clone()),
+            // A new branch (and `land`, which sends its branch as a new one
+            // first) is judged on what it adds to what is here: a path
+            // counts as added only if none of its merge bases with the
+            // branches here has it (reviews of #43). One base chosen in
+            // branch-name order made the verdict depend on the names.
+            None => {
+                let mut seen: HashSet<String> = HashSet::new();
+                let mut union: Option<Snapshot> = None;
+                for t in refs.branches.values() {
+                    if let Some(mb) = self.merge_base(t, tip)?
+                        && seen.insert(mb.clone())
+                    {
+                        let u = union.get_or_insert_with(Snapshot::new);
+                        for (p, e) in snap(&mb)?.iter() {
+                            u.entry(p.clone()).or_insert_with(|| e.clone());
+                        }
+                    }
+                }
+                union
+            }
+        };
+        check_tree_against("the remote refuses this tree", &new, before.as_ref())
             .map_err(RepoError::Usage)
     }
 
