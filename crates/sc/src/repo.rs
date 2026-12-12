@@ -4760,7 +4760,34 @@ impl Repo {
         if old.as_deref() == Some(tip) {
             return Ok("up-to-date");
         }
-        match &old {
+        self.check_received_rules(refs, branch, old.as_deref(), tip, v)?;
+        if !self.bare && refs.head == branch && old.is_some() {
+            return Err(RepoError::Usage(format!(
+                "{} has a working tree on {branch}; pushing would leave its files behind. Push to a repository made with `sc init --bare`, or pull from that side instead",
+                self.root.display()
+            )));
+        }
+        // File locks live here: commits that change a file someone else
+        // has locked are refused on this side too, so a client that skips
+        // its own check cannot get around a lock (docs/locks.md).
+        self.check_received_locks(refs, old.as_deref(), tip)?;
+        self.move_branch(refs, branch, Some(tip.to_string()), "push", by)?;
+        Ok(if old.is_some() { "pushed" } else { "created" })
+    }
+
+    /// The rules of the receiving side for moving `branch` from `old` to
+    /// `tip`: a protected, held or frozen branch takes only what judges
+    /// well, and a frozen branch is not created from new commits. Shared by
+    /// a push and a Git import, which moves branches the same way.
+    fn check_received_rules(
+        &self,
+        refs: &Refs,
+        branch: &str,
+        old: Option<&str>,
+        tip: &str,
+        v: Option<&Vault>,
+    ) -> Result<()> {
+        match old {
             // The first branch of an empty repository sets up its rules.
             None if refs.branches.is_empty() => {}
             None => {
@@ -4768,16 +4795,32 @@ impl Repo {
                 // A branch that is frozen today cannot be created from
                 // commits nobody approved (RF-6): only from a commit
                 // another branch here already has.
-                let gov = self.governance_at(Some(tip), v)?;
+                // The freeze is read from the rules of every branch already
+                // here as well as from the tip: the pusher wrote the tip's
+                // rules and could drop the freeze from them (RF-6b). Not
+                // only HEAD's: HEAD can name a branch the remote does not
+                // have (RV-1), and a freeze written in any branch's rules
+                // binds the new branch (RV-2).
+                let today = (now() / 86_400) as i64;
+                let line = |at: &str| -> Result<Option<usize>> {
+                    let gov = self.governance_at(Some(at), v)?;
+                    Ok(gov.frozen(branch, today).map(|f| f.line))
+                };
+                let mut freeze = line(tip)?;
+                for b in refs.branches.values() {
+                    if freeze.is_some() {
+                        break;
+                    }
+                    freeze = line(b)?;
+                }
                 let known = refs.branches.values().try_fold(false, |seen, b| {
                     Ok::<bool, RepoError>(seen || self.is_ancestor(tip, b)?)
                 })?;
-                if let Some(f) = gov.frozen(branch, (now() / 86_400) as i64)
+                if let Some(l) = freeze
                     && !known
                 {
                     return Err(RepoError::Governance(format!(
-                        "the remote refuses to create {branch} from new commits: it is frozen (line {}). Create it from a commit the remote already has, or after the freeze",
-                        f.line
+                        "the remote refuses to create {branch} from new commits: it is frozen (line {l}). Create it from a commit the remote already has, or after the freeze"
                     )));
                 }
             }
@@ -4821,18 +4864,7 @@ impl Repo {
                 }
             }
         }
-        if !self.bare && refs.head == branch && old.is_some() {
-            return Err(RepoError::Usage(format!(
-                "{} has a working tree on {branch}; pushing would leave its files behind. Push to a repository made with `sc init --bare`, or pull from that side instead",
-                self.root.display()
-            )));
-        }
-        // File locks live here: commits that change a file someone else
-        // has locked are refused on this side too, so a client that skips
-        // its own check cannot get around a lock (docs/locks.md).
-        self.check_received_locks(refs, old.as_deref(), tip)?;
-        self.move_branch(refs, branch, Some(tip.to_string()), "push", by)?;
-        Ok(if old.is_some() { "pushed" } else { "created" })
+        Ok(())
     }
 
     /// Lands `tip` (just pushed here as branch `from`) on `onto`, as the
