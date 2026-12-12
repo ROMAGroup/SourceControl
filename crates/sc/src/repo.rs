@@ -3221,7 +3221,7 @@ impl Repo {
     /// leave the rules `main` sets for it; before, it was judged by no
     /// rules at all (RH-16). `main` itself, and a repository with no `main`,
     /// keep the plain reading.
-    pub(crate) fn branch_rules(
+    pub fn branch_rules(
         &self,
         branch: &str,
         commit: Option<&str>,
@@ -3377,7 +3377,7 @@ impl Repo {
         let Some(tip) = self.branches()?.get(into).cloned() else {
             return Ok(vec![]);
         };
-        let gov = self.governance_at(Some(&tip), v)?;
+        let gov = self.branch_rules(into, Some(&tip), v)?;
         let base = match self.merge_base(&tip, &commit)? {
             Some(b) => self.snapshot(&b, v)?,
             None => Snapshot::new(),
@@ -3388,7 +3388,7 @@ impl Repo {
     /// Test-integrity findings for the uncommitted changes.
     pub fn integrity_working(&self, v: Option<&Vault>) -> Result<Vec<Finding>> {
         let head = self.head()?;
-        let gov = self.governance_at(head.as_deref(), v)?;
+        let gov = self.branch_rules(&self.current_branch()?, head.as_deref(), v)?;
         let a = self.head_snapshot(v)?;
         let pol = Policy::load(&self.root)?;
         let entries = self.working_entries(&pol)?;
@@ -3528,7 +3528,7 @@ impl Repo {
         let into_tip = self.branches()?.get(into).cloned().ok_or_else(|| {
             RepoError::Usage(format!("no branch named {into:?} to take the checks from"))
         })?;
-        let gov = self.governance_at(Some(&into_tip), v)?;
+        let gov = self.branch_rules(into, Some(&into_tip), v)?;
         if gov.checks.is_empty() {
             return Err(RepoError::Usage(format!(
                 "{} on {into} has no `check <name> <command>` lines, so there is nothing to run",
@@ -4144,7 +4144,7 @@ impl Repo {
             commits.push(item);
             cur = p1;
         }
-        let gov = self.governance_at(head.as_deref(), v)?;
+        let gov = self.branch_rules(branch, head.as_deref(), v)?;
         let summary = EvidenceSummary {
             changes: commits.len(),
             by_agents: commits.iter().filter(|c| c.by.agent.is_some()).count(),
