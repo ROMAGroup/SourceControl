@@ -2319,6 +2319,11 @@ impl Repo {
             })?,
         };
         self.check_new_protected_branch(&refs, name, &id)?;
+        // In the repository that holds the locks, a branch at a commit no
+        // branch has (an undone one, say) is checked like a push (RV-6).
+        if self.remote().is_none() {
+            self.check_received_locks(&refs, None, &id)?;
+        }
         self.move_branch(&mut refs, name, Some(id.clone()), "branch", by)?;
         Ok(id)
     }
@@ -3071,6 +3076,11 @@ impl Repo {
             .ok_or_else(|| RepoError::Usage(format!("nothing to undo on {branch}")))?;
         if let Some(old) = &last.old {
             self.read_commit(old)?;
+            // In the repository that holds the locks, an undo of an undo
+            // brings commits back like a push would: check them (RV-6).
+            if self.remote().is_none() {
+                self.check_received_locks(&refs, current.as_deref(), old)?;
+            }
         }
         self.move_branch(&mut refs, &branch, last.old.clone(), "undo", by)?;
         Ok(last)
