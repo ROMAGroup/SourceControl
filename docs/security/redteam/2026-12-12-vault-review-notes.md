@@ -26,3 +26,15 @@ Suggested fix for RN-1, RN-7, RN-13: normalize the path lexically (resolve `..`)
 
 Not tested: case-insensitive and Unicode-normalizing file systems (macOS, Windows): the `<vault>.` prefix is compared byte for byte against names from `canonicalize`, so a differently normalized sibling name could slip by; and Windows (symlinks need privilege, junctions are not `is_symlink`, `\\?\` paths from `canonicalize`), reasoned only.
 Not tested: a counter at `u64::MAX` through the public API (needs the data key; only the unit test covers it), network file systems, and bind mounts.
+
+## Fixes (build stage, same PR)
+
+| # | Result | Fix | Test |
+|---|--------|-----|------|
+| RN-1 | Fixed | `refuse_inside` follows a link chain hop by hop (up to 40), checking every hop, existing or not. RN-2 is now refused at open, before any write; that test was changed to expect the refusal. | `rn_1_*`, `rn_2_*` |
+| RN-7 | Fixed | The folders above the file are resolved from the deepest existing one on disk, with `.` and `..` worked out by name. | `rn_7_*` |
+| RN-13 | Fixed | Folders that do not exist yet are compared by name too. | `rn_13_*` |
+| RN-8 | Partly fixed | On Unix, a counter file with more than one hard link is refused at open. The window between the client making the link and its next open stays: the original test is ignored as an accepted limit, with that reason. | new `rn_8b_hard_linked_counter_file_is_refused_at_open`; `rn_8_*` ignored |
+
+Each fix was removed on purpose and a test failed: one hop only (RN-1, 2, 5), no hard-link check (RN-8b), `..` ignored (RN-7), existing folders only (RN-3, 7, 13).
+Still not covered: case-insensitive and Unicode-normalizing file systems, and Windows (see above).
