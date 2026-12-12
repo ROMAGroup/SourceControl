@@ -1057,3 +1057,102 @@ fn z_sanity_checks_fail_on_the_wrong_value_alone() {
             .passed()
     );
 }
+
+/// RV-10 (#27): a commit holding `COM¹.txt` made by a client that skips the
+/// new check (an older `sc` during rollout, or T55) reaches the shared
+/// repository by push, and by `sc land` when the landing fast-forwards:
+/// the landed-tree check runs only when the remote makes a merge commit.
+#[test]
+fn rv_10_superscript_device_name_reaches_the_remote_by_push_and_ff_land() {
+    let mut got = Vec::new();
+    for how in ["push", "land"] {
+        let e = env("public **\n");
+        put(&e.root, "a", "1");
+        commit(&e, "1", person("p")).unwrap();
+        let h = hub(&e);
+        e.repo.push(&h, "main", &person("p"), None, None).unwrap();
+        let blob = write_obj(&e.root, "blob", b"data");
+        let tree = serde_json::json!({ "files": { "a": sc::repo::blob_id(b"1"), ".sc-visibility": sc::repo::blob_id(b"public **\n"), "COM\u{b9}.txt": blob }, "dirs": {} }).to_string();
+        let tid = write_obj(&e.root, "tree", tree.as_bytes());
+        let head = e.repo.head().unwrap().unwrap();
+        let c = serde_json::json!({ "format": 2, "parents": [head], "tree": tid, "message": "m", "by": {"person": "p"}, "time": 9 }).to_string();
+        let cid = write_obj(&e.root, "commit", c.as_bytes());
+        let p = e.root.join(".sc/refs.json");
+        let mut refs: serde_json::Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+        let b = if how == "push" { "main" } else { "w" };
+        refs["branches"][b] = cid.clone().into();
+        fs::write(&p, refs.to_string()).unwrap();
+        let r = if how == "push" {
+            e.repo
+                .push(&h, "main", &person("p"), None, None)
+                .map(|r| r.outcome)
+        } else {
+            e.repo
+                .land(&h, "w", "main", &person("p"), None, None)
+                .map(|r| r.outcome)
+        };
+        if let Ok(o) = r {
+            got.push(format!("{how}: {o}"));
+            // Such history stays readable (RV-11, legitimate use): a clone
+            // on this OS works.
+            let other = e.d.path().join("b");
+            Repo::clone_from(&h, &other, &person("bea"), None, None).unwrap();
+            assert!(other.join("COM\u{b9}.txt").exists());
+        }
+    }
+    assert!(
+        got.is_empty(),
+        "COM\u{b9}.txt reached the shared main: {got:?}"
+    );
+}
+
+/// RV-10 fix, the other side: a shared branch whose history already holds
+/// such a name (accepted by an older build) can still be pushed to; only
+/// the names a push adds are judged then, and a new bad name is refused.
+#[test]
+fn rv_10b_old_bad_names_do_not_block_pushes_but_new_ones_are_refused() {
+    let e = env("public **\n");
+    put(&e.root, "a", "1");
+    commit(&e, "1", person("p")).unwrap();
+    let h = hub(&e);
+    e.repo.push(&h, "main", &person("p"), None, None).unwrap();
+    // A commit an older build made, already on the hub's main.
+    let legacy = |parent: &str, extra: &[(&str, &str)]| {
+        let mut files = serde_json::json!({
+            "a": sc::repo::blob_id(b"1"),
+            ".sc-visibility": sc::repo::blob_id(b"public **\n"),
+            "COM\u{b9}.txt": write_obj(&e.root, "blob", b"data"),
+        });
+        for (p, c) in extra {
+            files[*p] = write_obj(&e.root, "blob", c.as_bytes()).into();
+        }
+        let tree = serde_json::json!({ "files": files, "dirs": {} }).to_string();
+        let tid = write_obj(&e.root, "tree", tree.as_bytes());
+        let c = serde_json::json!({ "format": 2, "parents": [parent], "tree": tid, "message": "m", "by": {"person": "p"}, "time": 9 }).to_string();
+        write_obj(&e.root, "commit", c.as_bytes())
+    };
+    let set = |root: &Path, id: &str| {
+        let p = root.join(".sc/refs.json");
+        let mut refs: serde_json::Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+        refs["branches"]["main"] = id.into();
+        fs::write(&p, refs.to_string()).unwrap();
+    };
+    let head = e.repo.head().unwrap().unwrap();
+    let old = legacy(&head, &[]);
+    set(&e.root, &old);
+    let _ = e.repo.push(&h, "main", &person("p"), None, None); // copies the objects
+    set(&h, &old);
+    // Adds a good file on top: accepted.
+    let good = legacy(&old, &[("b.txt", "2")]);
+    set(&e.root, &good);
+    let r = e.repo.push(&h, "main", &person("p"), None, None);
+    assert!(
+        r.is_ok(),
+        "a push to a branch with old bad names was refused: {r:?}"
+    );
+    // Adds a new bad name: refused.
+    let bad = legacy(&good, &[("LPT\u{b2}", "3")]);
+    set(&e.root, &bad);
+    let r = e.repo.push(&h, "main", &person("p"), None, None);
+    assert!(r.is_err(), "a new device name was accepted: {r:?}");
+}

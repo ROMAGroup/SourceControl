@@ -4900,6 +4900,7 @@ impl Repo {
             return Ok("up-to-date");
         }
         self.check_received_rules(refs, branch, old.as_deref(), tip, v)?;
+        self.check_received_names(old.as_deref(), tip)?;
         if !self.bare && refs.head == branch && old.is_some() {
             return Err(RepoError::Usage(format!(
                 "{} has a working tree on {branch}; pushing would leave its files behind. Push to a repository made with `sc init --bare`, or pull from that side instead",
@@ -4912,6 +4913,42 @@ impl Repo {
         self.check_received_locks(refs, old.as_deref(), tip)?;
         self.move_branch(refs, branch, Some(tip.to_string()), "push", by)?;
         Ok(if old.is_some() { "pushed" } else { "created" })
+    }
+
+    /// Names in the tree a branch moves to must check out on every OS, as
+    /// in a new commit or a landing that makes a merge commit (T116). A
+    /// client that skips its own check (an older `sc`, T55) could otherwise
+    /// push `COM¹.txt`, or land it as a fast-forward (RV-10). Public paths
+    /// only: private names are not readable here. A branch whose old tree
+    /// already fails the check (history an older build accepted) is judged
+    /// on the paths the move adds, so it can still be pushed to. A move
+    /// that adds no path (most pushes change files that exist) is not
+    /// re-checked: the names are the old tree's.
+    fn check_received_names(&self, old: Option<&str>, tip: &str) -> Result<()> {
+        let snap = |id: &str| -> Result<std::sync::Arc<Snapshot>> {
+            let c = self.read_commit(id)?;
+            self.public_snapshot(id, &c)
+        };
+        let new = snap(tip)?;
+        let what = "the remote refuses this tree";
+        let checked = match old.map(snap).transpose()? {
+            Some(before) => {
+                if new.keys().all(|p| before.contains_key(p)) {
+                    return Ok(());
+                }
+                if check_checkout_paths(what, before.keys(), true).is_err() {
+                    check_checkout_paths(
+                        what,
+                        new.keys().filter(|p| !before.contains_key(*p)),
+                        true,
+                    )
+                } else {
+                    check_checkout_paths(what, new.keys(), true)
+                }
+            }
+            None => check_checkout_paths(what, new.keys(), true),
+        };
+        checked.map_err(RepoError::Usage)
     }
 
     /// The rules of the receiving side for moving `branch` from `old` to
