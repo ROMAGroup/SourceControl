@@ -120,8 +120,30 @@ pub enum RepoCmd {
         /// Abandon a merge with conflicts and restore the files.
         #[arg(long)]
         abort: bool,
+        /// Show what the merge would do without changing anything.
+        #[arg(long, conflicts_with = "abort")]
+        preview: bool,
         #[arg(long)]
         json: bool,
+    },
+    /// Forecast: how each other branch would merge into this one right now,
+    /// so collisions show up while they are still cheap to avoid.
+    Overlap {
+        #[arg(long)]
+        json: bool,
+    },
+    /// The conflicts of the merge in progress, as data: each region's base,
+    /// ours and theirs, and who changed the file on each side and why.
+    Conflicts {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Settle one conflicting file by taking ours, theirs or both.
+    Resolve {
+        path: String,
+        /// ours, theirs or both.
+        #[arg(long)]
+        take: String,
     },
     /// Undo the last move of the current branch. Files are not touched;
     /// running it again redoes.
@@ -552,6 +574,7 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
         RepoCmd::Merge {
             branch,
             abort,
+            preview,
             json,
         } => {
             let r = here()?;
@@ -562,7 +585,11 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 return Ok(ExitCode::SUCCESS);
             }
             let branch = branch.expect("clap requires it");
-            let res = r.merge(&branch, &by, v.as_ref())?;
+            let res = if preview {
+                r.merge_preview(&branch, v.as_ref())?
+            } else {
+                r.merge(&branch, &by, v.as_ref())?
+            };
             if json {
                 println!("{}", serde_json::to_string(&res)?);
             } else {
@@ -576,9 +603,17 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                         "merged {branch}: {}",
                         short(res.commit.as_deref().unwrap_or(""))
                     ),
+                    "would-fast-forward" => println!("would fast-forward to {branch}"),
+                    "would-merge" => println!("would merge {branch} cleanly"),
+                    "would-conflict" => {
+                        println!("would conflict in {} file(s):", res.conflicts.len());
+                        for c in &res.conflicts {
+                            println!("  {c}");
+                        }
+                    }
                     _ => {
                         println!(
-                            "{} conflict(s); fix them, then `sc commit` (or `sc merge --abort`):",
+                            "{} conflict(s). See them with `sc conflicts`; settle each with `sc resolve <path> --take ours|theirs|both` or by editing; then `sc commit` (or `sc merge --abort`):",
                             res.conflicts.len()
                         );
                         for c in &res.conflicts {
@@ -586,9 +621,95 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                         }
                     }
                 }
+                for a in &res.auto {
+                    println!(
+                        "  settled automatically, worth a look: {} ({})",
+                        a.path, a.detail
+                    );
+                }
             }
-            if res.outcome == "conflicts" {
+            if res.outcome == "conflicts" || res.outcome == "would-conflict" {
                 return Ok(ExitCode::from(1));
+            }
+        }
+        RepoCmd::Overlap { json } => {
+            let r = here()?;
+            let v = vault_opt()?;
+            let f = r.overlap(v.as_ref())?;
+            if json {
+                println!("{}", serde_json::to_string(&f)?);
+            } else if f.is_empty() {
+                println!("no other branches");
+            } else {
+                for b in &f {
+                    let what = match b.outcome {
+                        "up-to-date" => "already merged here".to_string(),
+                        "would-fast-forward" => "ahead of this branch, merges cleanly".to_string(),
+                        "would-merge" => format!(
+                            "merges cleanly ({} file(s) changed on both sides)",
+                            b.shared_files.len()
+                        ),
+                        _ => format!("WOULD CONFLICT in {}", b.conflicts.join(", ")),
+                    };
+                    println!("{:<24} {}  [{}]", b.branch, what, b.by);
+                }
+            }
+            if f.iter().any(|b| b.outcome == "would-conflict") {
+                return Ok(ExitCode::from(1));
+            }
+        }
+        RepoCmd::Conflicts { json } => {
+            let r = here()?;
+            let c = r.conflicts();
+            if json {
+                println!("{}", serde_json::to_string(&c)?);
+            } else if c.is_empty() {
+                println!("no recorded conflicts");
+            } else {
+                for c in &c {
+                    println!("{} ({})", c.path, c.kind);
+                    println!("  {}", c.hint);
+                    for (side, list) in [("ours", &c.ours_by), ("theirs", &c.theirs_by)] {
+                        for i in list.iter() {
+                            println!(
+                                "  {side}: {} by {}: {}",
+                                short(&i.commit),
+                                i.by,
+                                i.message.lines().next().unwrap_or("")
+                            );
+                        }
+                    }
+                    let n = c
+                        .pieces
+                        .iter()
+                        .filter(|p| matches!(p, merge::Piece::Conflict { .. }))
+                        .count();
+                    if n > 0 {
+                        println!(
+                            "  {n} conflicting region(s); `--json` has each one's base, ours and theirs"
+                        );
+                    }
+                }
+            }
+            if !c.is_empty() {
+                return Ok(ExitCode::from(1));
+            }
+        }
+        RepoCmd::Resolve { path, take } => {
+            let r = here()?;
+            let v = vault_opt()?;
+            let take = match take.as_str() {
+                "ours" => merge::Take::Ours,
+                "theirs" => merge::Take::Theirs,
+                "both" => merge::Take::Both,
+                _ => return Err("--take must be ours, theirs or both".into()),
+            };
+            let rel = path.replace('\\', "/");
+            let left = r.resolve_conflict(rel.trim_start_matches("./"), take, v.as_ref())?;
+            if left == 0 {
+                println!("settled; no conflicts left. Finish with `sc commit -m \"...\"`");
+            } else {
+                println!("settled; {left} file(s) still in conflict (`sc conflicts`)");
             }
         }
         RepoCmd::Undo { json } => {

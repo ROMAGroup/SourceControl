@@ -124,19 +124,52 @@ fn push_block(out: &mut String, s: &str) {
     }
 }
 
-/// Merges `ours` and `theirs`, both edited from `base`. Returns the result
-/// and how many conflicts it holds; each conflict is written between
-/// `<<<<<<< ours` / `=======` / `>>>>>>> <theirs_name>` markers.
-pub fn merge3(base: &str, ours: &str, theirs: &str, theirs_name: &str) -> (String, usize) {
-    let b = lines(base);
-    let o = lines(ours);
-    let t = lines(theirs);
-    let ho = hunks(&b, &o);
-    let ht = hunks(&b, &t);
+/// One stretch of a merged file.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Piece {
+    /// Text both sides agree on (or only one side changed).
+    Clean(String),
+    /// Both sides changed the same place differently.
+    Conflict {
+        /// The text before either change.
+        base: String,
+        /// Our version.
+        ours: String,
+        /// Their version.
+        theirs: String,
+    },
+}
+
+/// A merged file as data: clean stretches and conflicts, in order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Merged {
+    /// The file, piece by piece.
+    pub pieces: Vec<Piece>,
+    /// Places where both sides edited the same lines but different words,
+    /// merged word by word instead of raising a conflict.
+    pub word_merges: usize,
+}
+
+impl Merged {
+    /// Number of conflicts left.
+    pub fn conflicts(&self) -> usize {
+        self.pieces
+            .iter()
+            .filter(|p| matches!(p, Piece::Conflict { .. }))
+            .count()
+    }
+}
+
+/// A three-way merge over any sequence (lines, or words within lines).
+/// Returns clean runs and conflicts as `(base, ours, theirs)` texts.
+fn merge_seq(b: &[&str], o: &[&str], t: &[&str]) -> Vec<Piece> {
+    let ho = hunks(b, o);
+    let ht = hunks(b, t);
     let (mut i, mut j) = (0, 0);
     let mut pos = 0;
-    let mut out = String::new();
-    let mut conflicts = 0;
+    let mut out: Vec<Piece> = Vec::new();
+    let mut clean = String::new();
     while i < ho.len() || j < ht.len() {
         // Start a cluster at the earliest hunk.
         let take_ours = j >= ht.len() || (i < ho.len() && ho[i].start <= ht[j].start);
@@ -167,28 +200,163 @@ pub fn merge3(base: &str, ours: &str, theirs: &str, theirs_name: &str) -> (Strin
             }
         }
         for l in &b[pos..s] {
-            out.push_str(l);
+            clean.push_str(l);
         }
-        let ro = apply(&b, &co, s, e);
-        let rt = apply(&b, &ct, s, e);
+        let ro = apply(b, &co, s, e);
+        let rt = apply(b, &ct, s, e);
         if ct.is_empty() {
-            out.push_str(&ro);
+            clean.push_str(&ro);
         } else if co.is_empty() || ro == rt {
-            out.push_str(&rt);
+            clean.push_str(&rt);
         } else {
-            conflicts += 1;
-            out.push_str("<<<<<<< ours\n");
-            push_block(&mut out, &ro);
-            out.push_str("=======\n");
-            push_block(&mut out, &rt);
-            out.push_str(&format!(">>>>>>> {theirs_name}\n"));
+            if !clean.is_empty() {
+                out.push(Piece::Clean(std::mem::take(&mut clean)));
+            }
+            out.push(Piece::Conflict {
+                base: b[s..e].concat(),
+                ours: ro,
+                theirs: rt,
+            });
         }
         pos = e;
     }
     for l in &b[pos..] {
-        out.push_str(l);
+        clean.push_str(l);
     }
-    (out, conflicts)
+    if !clean.is_empty() {
+        out.push(Piece::Clean(clean));
+    }
+    out
+}
+
+/// Splits text into words, runs of white space and single symbols.
+fn tokens(s: &str) -> Vec<&str> {
+    #[derive(PartialEq, Clone, Copy)]
+    enum K {
+        Word,
+        Space,
+        Sym,
+    }
+    let kind = |c: char| {
+        if c.is_alphanumeric() || c == '_' {
+            K::Word
+        } else if c.is_whitespace() {
+            K::Space
+        } else {
+            K::Sym
+        }
+    };
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut prev: Option<K> = None;
+    for (i, c) in s.char_indices() {
+        let k = kind(c);
+        if let Some(p) = prev
+            && (p != k || k == K::Sym)
+        {
+            out.push(&s[start..i]);
+            start = i;
+        }
+        prev = Some(k);
+    }
+    if start < s.len() {
+        out.push(&s[start..]);
+    }
+    out
+}
+
+/// Tries to settle a line conflict word by word. Only for edits in place
+/// (the same number of lines on all three sides, none empty), and only if
+/// the two sides touched different words; otherwise the conflict stands.
+fn word_merge(base: &str, ours: &str, theirs: &str) -> Option<String> {
+    let n = lines(base).len();
+    if n == 0 || n > 200 || lines(ours).len() != n || lines(theirs).len() != n {
+        return None;
+    }
+    let (b, o, t) = (tokens(base), tokens(ours), tokens(theirs));
+    if (b.len() + 1).saturating_mul(o.len().max(t.len()) + 1) > MAX_CELLS {
+        return None;
+    }
+    let pieces = merge_seq(&b, &o, &t);
+    let mut out = String::new();
+    for p in pieces {
+        match p {
+            Piece::Clean(s) => out.push_str(&s),
+            Piece::Conflict { .. } => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Merges `ours` and `theirs`, both edited from `base`, into pieces. Works
+/// line by line; where both sides edited the same lines it then tries word
+/// by word, so two edits to different words of one line do not conflict.
+pub fn merge_pieces(base: &str, ours: &str, theirs: &str) -> Merged {
+    let (b, o, t) = (lines(base), lines(ours), lines(theirs));
+    let mut m = Merged::default();
+    for p in merge_seq(&b, &o, &t) {
+        match p {
+            Piece::Conflict { base, ours, theirs } => match word_merge(&base, &ours, &theirs) {
+                Some(s) => {
+                    m.word_merges += 1;
+                    m.pieces.push(Piece::Clean(s));
+                }
+                None => m.pieces.push(Piece::Conflict { base, ours, theirs }),
+            },
+            clean => m.pieces.push(clean),
+        }
+    }
+    m
+}
+
+/// How to settle a conflict when rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Take {
+    /// Leave conflict markers.
+    Markers,
+    /// Our version.
+    Ours,
+    /// Their version.
+    Theirs,
+    /// Ours, then theirs.
+    Both,
+}
+
+/// Renders pieces as file text. With [`Take::Markers`], each conflict is
+/// written between `<<<<<<< ours` / `=======` / `>>>>>>> <theirs_name>`.
+pub fn render(pieces: &[Piece], theirs_name: &str, take: Take) -> String {
+    let mut out = String::new();
+    for p in pieces {
+        match p {
+            Piece::Clean(s) => out.push_str(s),
+            Piece::Conflict { ours, theirs, .. } => match take {
+                Take::Ours => out.push_str(ours),
+                Take::Theirs => out.push_str(theirs),
+                Take::Both => {
+                    push_block(&mut out, ours);
+                    out.push_str(theirs);
+                }
+                Take::Markers => {
+                    if !out.is_empty() && !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    out.push_str("<<<<<<< ours\n");
+                    push_block(&mut out, ours);
+                    out.push_str("=======\n");
+                    push_block(&mut out, theirs);
+                    out.push_str(&format!(">>>>>>> {theirs_name}\n"));
+                }
+            },
+        }
+    }
+    out
+}
+
+/// Merges and renders with conflict markers. Returns the text and how many
+/// conflicts it holds.
+pub fn merge3(base: &str, ours: &str, theirs: &str, theirs_name: &str) -> (String, usize) {
+    let m = merge_pieces(base, ours, theirs);
+    (render(&m.pieces, theirs_name, Take::Markers), m.conflicts())
 }
 
 /// Unified diff of two texts with three lines of context.
@@ -326,6 +494,41 @@ mod tests {
         let d = unified("a\nb\nc\n", "a\nB\nc\n", "a/f", "b/f");
         assert_eq!(d, "--- a/f\n+++ b/f\n@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n");
         assert_eq!(unified("same\n", "same\n", "a", "b"), "");
+    }
+
+    #[test]
+    fn edits_to_different_words_of_one_line_merge() {
+        let base = "let total = price * count;\n";
+        let ours = "let total = unit_price * count;\n";
+        let theirs = "let total = price * quantity;\n";
+        let m = merge_pieces(base, ours, theirs);
+        assert_eq!((m.conflicts(), m.word_merges), (0, 1));
+        assert_eq!(
+            render(&m.pieces, "t", Take::Markers),
+            "let total = unit_price * quantity;\n"
+        );
+        // The same word changed two ways is still a conflict.
+        let m = merge_pieces("a = 1;\n", "a = 2;\n", "a = 3;\n");
+        assert_eq!(m.conflicts(), 1);
+        // Adding or removing lines is never settled by words.
+        let m = merge_pieces("x\n", "x1\nmore\n", "x2\n");
+        assert_eq!(m.conflicts(), 1);
+    }
+
+    #[test]
+    fn conflicts_are_data_and_can_be_taken_either_way() {
+        let m = merge_pieces("a\nb\nc\n", "a\nO\nc\n", "a\nT T\nc\n");
+        assert_eq!(
+            m.pieces[1],
+            Piece::Conflict {
+                base: "b\n".into(),
+                ours: "O\n".into(),
+                theirs: "T T\n".into()
+            }
+        );
+        assert_eq!(render(&m.pieces, "t", Take::Ours), "a\nO\nc\n");
+        assert_eq!(render(&m.pieces, "t", Take::Theirs), "a\nT T\nc\n");
+        assert_eq!(render(&m.pieces, "t", Take::Both), "a\nO\nT T\nc\n");
     }
 
     #[test]

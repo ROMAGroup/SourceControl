@@ -31,7 +31,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Directory holding repository data, at the repository root.
 pub const DIR: &str = ".sc";
 /// Repository format written by this build.
-pub const FORMAT: u32 = 1;
+pub const FORMAT: u32 = 2;
 /// Largest object read back (public blobs are whole files for now).
 const MAX_OBJECT: u64 = 1 << 31;
 /// Largest metadata file read (refs, config, local state).
@@ -280,6 +280,9 @@ struct LocalMerge {
     /// An approval allows this merge through a freeze.
     #[serde(default)]
     freeze_override: bool,
+    /// Conflicts still to settle, as data (`sc conflicts`, `sc resolve`).
+    #[serde(default)]
+    conflicts: Vec<Conflict>,
 }
 
 /// One file in a snapshot.
@@ -335,15 +338,95 @@ pub struct CommitResult {
     pub exposed: Vec<String>,
 }
 
-/// What [`Repo::merge`] did.
+/// What [`Repo::merge`] did (or, for a preview, would do).
 #[derive(Debug, Clone, Serialize)]
 pub struct MergeResult {
-    /// `up-to-date`, `fast-forward`, `merged` or `conflicts`.
+    /// `up-to-date`, `fast-forward`, `merged` or `conflicts`; a preview
+    /// says `would-fast-forward`, `would-merge` or `would-conflict`.
     pub outcome: &'static str,
     /// Commit now at the branch, when the merge finished.
     pub commit: Option<String>,
-    /// Paths with conflicts.
+    /// Paths with conflicts, one line each, for people.
     pub conflicts: Vec<String>,
+    /// The same conflicts as data: every region with base, ours and
+    /// theirs, and who changed the file on each side and why.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub details: Vec<Conflict>,
+    /// What the merge settled by itself beyond plain line merging (a file
+    /// one side moved, edits to different words of one line), so it can be
+    /// checked rather than trusted.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub auto: Vec<AutoNote>,
+}
+
+/// Why a commit touched a file: used to explain each side of a conflict.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Intent {
+    /// Commit id.
+    pub commit: String,
+    /// Who (agent, model, person).
+    pub by: String,
+    /// The commit message.
+    pub message: String,
+}
+
+/// One conflict, as data an agent can resolve without parsing markers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Conflict {
+    /// Path.
+    pub path: String,
+    /// `text`, `binary`, `delete-vs-change` or `both-moved`.
+    pub kind: String,
+    /// For text: the merged file piece by piece (clean runs and conflicts).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pieces: Vec<crate::merge::Piece>,
+    /// Commits on our side that changed this file, newest first.
+    pub ours_by: Vec<Intent>,
+    /// Commits on their side that changed this file, newest first.
+    pub theirs_by: Vec<Intent>,
+    /// What was left in the working tree, and how to settle it.
+    pub hint: String,
+}
+
+/// Something a merge settled by itself that a plain line merge would not.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AutoNote {
+    /// Path (the new path, for a move).
+    pub path: String,
+    /// `moved` (one side moved the file, the other's edit followed it) or
+    /// `words` (both edited the same lines, different words).
+    pub how: String,
+    /// Detail for people.
+    pub detail: String,
+}
+
+/// How one other branch would merge into the current one right now.
+#[derive(Debug, Clone, Serialize)]
+pub struct Forecast {
+    /// The other branch.
+    pub branch: String,
+    /// Its commit.
+    pub tip: String,
+    /// Who made its last commit.
+    pub by: String,
+    /// `up-to-date`, `would-fast-forward`, `would-merge` or `would-conflict`.
+    pub outcome: &'static str,
+    /// Files both branches changed since they split.
+    pub shared_files: Vec<String>,
+    /// Paths that would conflict.
+    pub conflicts: Vec<String>,
+}
+
+/// A merge worked out in memory, before anything is written.
+struct MergePlan {
+    /// Entries taken as they are from one side.
+    result: Snapshot,
+    /// Files the merge wrote itself (merged text, possibly with markers).
+    contents: BTreeMap<String, Vec<u8>>,
+    conflicts: Vec<Conflict>,
+    auto: Vec<AutoNote>,
+    /// Files both sides changed since the base.
+    shared: Vec<String>,
 }
 
 fn now() -> u64 {
@@ -558,6 +641,17 @@ impl Repo {
         }
         if cfg.id.len() != 32 || !cfg.id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(RepoError::Corrupt("config: bad repository id".into()));
+        }
+        if cfg.format < FORMAT {
+            // Format 2 writes one tree per directory. Mark the repository
+            // so an older sc, which would misread those, refuses it.
+            // Everything format 1 wrote is still read.
+            let up = serde_json::to_vec_pretty(&Config {
+                format: FORMAT,
+                id: cfg.id.clone(),
+            })
+            .map_err(|e| RepoError::Corrupt(e.to_string()))?;
+            vault::write_atomic(&dir.join("config.json"), &up)?;
         }
         Ok(Repo {
             root: root.to_path_buf(),
@@ -2024,6 +2118,8 @@ impl Repo {
                 outcome: "up-to-date",
                 commit: Some(ours),
                 conflicts: vec![],
+                details: vec![],
+                auto: vec![],
             });
         }
         let base = self.merge_base(&ours, &theirs)?;
@@ -2062,18 +2158,149 @@ impl Repo {
                 outcome: "fast-forward",
                 commit: Some(theirs),
                 conflicts: vec![],
+                details: vec![],
+                auto: vec![],
             });
         }
-        let b = match &base {
+        let plan = self.plan_merge(&ours, &theirs, base.as_deref(), branch, v)?;
+        let lines: Vec<String> = plan.conflicts.iter().map(conflict_line).collect();
+        let _lock = self.lock()?;
+        // Write the merged tree.
+        let mut merged_snap = plan.result.clone();
+        for p in plan.contents.keys() {
+            merged_snap.remove(p);
+        }
+        self.checkout(&o, &merged_snap, v)?;
+        for (p, data) in &plan.contents {
+            check_stored_path(p)?;
+            let abs = self.root.join(p);
+            if let Some(d) = abs.parent() {
+                fs::create_dir_all(d)?;
+            }
+            vault::write_atomic(&abs, data)?;
+        }
+        let state = serde_json::to_vec(&LocalMerge {
+            theirs: theirs.clone(),
+            branch: branch.to_string(),
+            approved,
+            freeze_override,
+            conflicts: plan.conflicts.clone(),
+        })
+        .map_err(|e| RepoError::Corrupt(e.to_string()))?;
+        vault::write_atomic(&self.dir.join("local").join("merge.json"), &state)?;
+        drop(_lock);
+        if !plan.conflicts.is_empty() {
+            return Ok(MergeResult {
+                outcome: "conflicts",
+                commit: None,
+                conflicts: lines,
+                details: plan.conflicts,
+                auto: plan.auto,
+            });
+        }
+        let c = self.commit(
+            &CommitOpts {
+                message: format!("Merge {branch}"),
+                by: by.clone(),
+                allow_exposure: false,
+                skip_private: false,
+            },
+            v,
+        )?;
+        Ok(MergeResult {
+            outcome: "merged",
+            commit: Some(c.id),
+            conflicts: vec![],
+            details: vec![],
+            auto: plan.auto,
+        })
+    }
+
+    /// Works out a merge in memory. Beyond a line merge it follows files
+    /// one side moved, and settles edits to different words of one line.
+    fn plan_merge(
+        &self,
+        ours: &str,
+        theirs: &str,
+        base: Option<&str>,
+        branch: &str,
+        v: Option<&Vault>,
+    ) -> Result<MergePlan> {
+        let mut o = self.snapshot(ours, v)?;
+        let mut t = self.snapshot(theirs, v)?;
+        let mut b = match base {
             Some(b) => self.snapshot(b, v)?,
             None => Snapshot::new(),
         };
+        let mut auto = Vec::new();
+        let mut conflicts: Vec<Conflict> = Vec::new();
+        // Moves: if one side moved a file and the other still has it at the
+        // old path, read the other side (and the base) as if it had moved
+        // too, so its edits land in the moved file instead of reviving the
+        // old path.
+        let moved_o = moves(&b, &o);
+        let moved_t = moves(&b, &t);
+        for (from, to) in &moved_o {
+            match moved_t.get(from) {
+                Some(their_to) if their_to != to => conflicts.push(Conflict {
+                    path: from.clone(),
+                    kind: "both-moved".into(),
+                    pieces: vec![],
+                    ours_by: vec![],
+                    theirs_by: vec![],
+                    hint: format!(
+                        "moved to {to} on our side and to {their_to} on theirs: both copies are kept; delete one"
+                    ),
+                }),
+                Some(_) => {}
+                None if t.contains_key(from) && !t.contains_key(to) && !b.contains_key(to) => {
+                    let e = t.remove(from).expect("checked");
+                    let changed = Some(&e) != b.get(from);
+                    t.insert(to.clone(), e);
+                    let be = b.remove(from).expect("a moved file was in the base");
+                    b.insert(to.clone(), be);
+                    if changed {
+                        auto.push(AutoNote {
+                            path: to.clone(),
+                            how: "moved".into(),
+                            detail: format!("we moved {from} here; their edit to {from} was applied to it"),
+                        });
+                    }
+                }
+                None => {}
+            }
+        }
+        for (from, to) in &moved_t {
+            if !moved_o.contains_key(from)
+                && o.contains_key(from)
+                && !o.contains_key(to)
+                && !b.contains_key(to)
+            {
+                let e = o.remove(from).expect("checked");
+                let changed = Some(&e) != b.get(from);
+                o.insert(to.clone(), e);
+                let be = b.remove(from).expect("a moved file was in the base");
+                b.insert(to.clone(), be);
+                if changed {
+                    auto.push(AutoNote {
+                        path: to.clone(),
+                        how: "moved".into(),
+                        detail: format!(
+                            "they moved {from} here; our edit to {from} was applied to it"
+                        ),
+                    });
+                }
+            }
+        }
         let mut result = o.clone();
         let mut contents: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-        let mut conflicts = Vec::new();
+        let mut shared = Vec::new();
         let paths: BTreeSet<&String> = o.keys().chain(t.keys()).chain(b.keys()).collect();
         for p in paths {
             let (eb, eo, et) = (b.get(p), o.get(p), t.get(p));
+            if eb != eo && eb != et {
+                shared.push(p.clone());
+            }
             if eo == et || eb == et {
                 continue; // same on both sides, or only ours changed
             }
@@ -2090,6 +2317,14 @@ impl Repo {
                 continue;
             }
             // Both changed differently.
+            let conflict = |kind: &str, pieces, hint: String| Conflict {
+                path: p.clone(),
+                kind: kind.into(),
+                pieces,
+                ours_by: vec![],
+                theirs_by: vec![],
+                hint,
+            };
             match (eo, et) {
                 (Some(x), Some(y)) => {
                     let bo = match eb {
@@ -2106,19 +2341,42 @@ impl Repo {
                     };
                     match (text(&bo), text(&xo), text(&yo)) {
                         (Some(bs), Some(xs), Some(ys)) => {
-                            let (merged, n) = crate::merge::merge3(&bs, &xs, &ys, branch);
-                            if n > 0 {
-                                conflicts.push(p.clone());
+                            let m = crate::merge::merge_pieces(&bs, &xs, &ys);
+                            if m.word_merges > 0 {
+                                auto.push(AutoNote {
+                                    path: p.clone(),
+                                    how: "words".into(),
+                                    detail: format!(
+                                        "{} place(s) where both sides edited the same lines but different words",
+                                        m.word_merges
+                                    ),
+                                });
                             }
-                            contents.insert(p.clone(), merged.into_bytes());
+                            let text = crate::merge::render(
+                                &m.pieces,
+                                branch,
+                                crate::merge::Take::Markers,
+                            );
+                            if m.conflicts() > 0 {
+                                conflicts.push(conflict(
+                                    "text",
+                                    m.pieces,
+                                    "conflict markers are in the file; edit it, or `sc resolve <path> --take ours|theirs|both`".into(),
+                                ));
+                            }
+                            contents.insert(p.clone(), text.into_bytes());
                         }
-                        _ => conflicts.push(format!(
-                            "{p} (binary: kept ours; theirs is `sc cat {branch} {p}`)"
+                        _ => conflicts.push(conflict(
+                            "binary",
+                            vec![],
+                            "binary file changed on both sides: ours is kept; `sc resolve <path> --take theirs` for theirs".into(),
                         )),
                     }
                 }
-                _ => conflicts.push(format!(
-                    "{p} (deleted on one side, changed on the other: kept the changed copy)"
+                _ => conflicts.push(conflict(
+                    "delete-vs-change",
+                    vec![],
+                    "deleted on one side, changed on the other: the changed copy is kept; delete the file if it should go".into(),
                 )),
             }
             if eo.is_none()
@@ -2127,54 +2385,203 @@ impl Repo {
                 result.insert(p.clone(), e.clone());
             }
         }
-        let _lock = self.lock()?;
-        // Write the merged tree.
-        let mut merged_snap = result.clone();
-        for p in contents.keys() {
-            merged_snap.remove(p);
-        }
-        self.checkout(&o, &merged_snap, v)?;
-        for (p, data) in &contents {
-            check_stored_path(p)?;
-            let abs = self.root.join(p);
-            if let Some(d) = abs.parent() {
-                fs::create_dir_all(d)?;
-            }
-            vault::write_atomic(&abs, data)?;
-        }
-        let state = serde_json::to_vec(&LocalMerge {
-            theirs: theirs.clone(),
-            branch: branch.to_string(),
-            approved,
-            freeze_override,
-        })
-        .map_err(|e| RepoError::Corrupt(e.to_string()))?;
-        vault::write_atomic(&self.dir.join("local").join("merge.json"), &state)?;
-        drop(_lock);
+        // Say who touched each conflicting file on each side, and why.
         if !conflicts.is_empty() {
-            return Ok(MergeResult {
-                outcome: "conflicts",
-                commit: None,
-                conflicts,
-            });
+            let ours_by = self.touched(theirs, ours, v)?;
+            let theirs_by = self.touched(ours, theirs, v)?;
+            for c in &mut conflicts {
+                c.ours_by = ours_by.get(&c.path).cloned().unwrap_or_default();
+                c.theirs_by = theirs_by.get(&c.path).cloned().unwrap_or_default();
+            }
         }
-        let r = self.commit(
-            &CommitOpts {
-                message: format!("Merge {branch}"),
-                by: by.clone(),
-                allow_exposure: false,
-                skip_private: false,
+        Ok(MergePlan {
+            result,
+            contents,
+            conflicts,
+            auto,
+            shared,
+        })
+    }
+
+    /// For each path, the commits `tip` has that `other` lacks which
+    /// changed it, newest first (at most five per path).
+    fn touched(
+        &self,
+        other: &str,
+        tip: &str,
+        v: Option<&Vault>,
+    ) -> Result<BTreeMap<String, Vec<Intent>>> {
+        let mut commits: Vec<(String, Commit)> = Vec::new();
+        for id in self.range(other, tip)? {
+            let c = self.read_commit(&id)?;
+            commits.push((id, c));
+        }
+        commits.sort_by(|a, b| (b.1.time, &b.0).cmp(&(a.1.time, &a.0)));
+        let mut out: BTreeMap<String, Vec<Intent>> = BTreeMap::new();
+        for (id, c) in commits {
+            let before = match c.parents.first() {
+                Some(p) => self.snapshot(p, v)?,
+                None => Snapshot::new(),
+            };
+            for ch in diff_snapshots(&before, &self.snapshot(&id, v)?) {
+                let list = out.entry(ch.path).or_default();
+                if list.len() < 5 {
+                    list.push(Intent {
+                        commit: id.clone(),
+                        by: c.by.display(),
+                        message: c.message.clone(),
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// What merging `branch` would do, without touching anything.
+    pub fn merge_preview(&self, branch: &str, v: Option<&Vault>) -> Result<MergeResult> {
+        let theirs = self.resolve(branch)?;
+        let ours = self
+            .head()?
+            .ok_or_else(|| RepoError::Usage("commit something first".into()))?;
+        let simple = |outcome| MergeResult {
+            outcome,
+            commit: None,
+            conflicts: vec![],
+            details: vec![],
+            auto: vec![],
+        };
+        if self.ancestors(&ours)?.contains(&theirs) {
+            return Ok(simple("up-to-date"));
+        }
+        let base = self.merge_base(&ours, &theirs)?;
+        if base.as_deref() == Some(ours.as_str()) {
+            return Ok(simple("would-fast-forward"));
+        }
+        let plan = self.plan_merge(&ours, &theirs, base.as_deref(), branch, v)?;
+        Ok(MergeResult {
+            outcome: if plan.conflicts.is_empty() {
+                "would-merge"
+            } else {
+                "would-conflict"
             },
-            v,
-        );
-        match r {
-            Ok(c) => Ok(MergeResult {
-                outcome: "merged",
-                commit: Some(c.id),
+            commit: None,
+            conflicts: plan.conflicts.iter().map(conflict_line).collect(),
+            details: plan.conflicts,
+            auto: plan.auto,
+        })
+    }
+
+    /// Forecast: how every other branch would merge into the current one
+    /// right now. With many agents at work, this shows collisions while
+    /// they are still cheap to avoid.
+    pub fn overlap(&self, v: Option<&Vault>) -> Result<Vec<Forecast>> {
+        let refs = self.read_refs()?;
+        let Some(ours) = refs.branches.get(&refs.head).cloned() else {
+            return Ok(vec![]);
+        };
+        let mine = self.ancestors(&ours)?;
+        let mut out = Vec::new();
+        for (name, tip) in &refs.branches {
+            if *name == refs.head {
+                continue;
+            }
+            let by = self.read_commit(tip)?.by.display();
+            let mut f = Forecast {
+                branch: name.clone(),
+                tip: tip.clone(),
+                by,
+                outcome: "up-to-date",
+                shared_files: vec![],
                 conflicts: vec![],
-            }),
-            Err(e) => Err(e),
+            };
+            if !mine.contains(tip) {
+                let base = self.merge_base(&ours, tip)?;
+                if base.as_deref() == Some(ours.as_str()) {
+                    f.outcome = "would-fast-forward";
+                } else {
+                    let plan = self.plan_merge(&ours, tip, base.as_deref(), name, v)?;
+                    f.outcome = if plan.conflicts.is_empty() {
+                        "would-merge"
+                    } else {
+                        "would-conflict"
+                    };
+                    f.conflicts = plan.conflicts.iter().map(|c| c.path.clone()).collect();
+                    f.shared_files = plan.shared;
+                }
+            }
+            out.push(f);
         }
+        Ok(out)
+    }
+
+    /// Conflicts of the merge in progress, as data.
+    pub fn conflicts(&self) -> Vec<Conflict> {
+        self.read_merge_state().map_or(vec![], |m| m.conflicts)
+    }
+
+    /// Settles one conflicting file of the merge in progress by taking
+    /// ours, theirs or both for every conflict in it. Returns how many
+    /// files still have conflicts.
+    pub fn resolve_conflict(
+        &self,
+        path: &str,
+        take: crate::merge::Take,
+        v: Option<&Vault>,
+    ) -> Result<usize> {
+        let _lock = self.lock()?;
+        let mut state = self
+            .read_merge_state()
+            .ok_or_else(|| RepoError::Usage("no merge in progress".into()))?;
+        let i = state
+            .conflicts
+            .iter()
+            .position(|c| c.path == path)
+            .ok_or_else(|| {
+                RepoError::Usage(format!(
+                    "{path:?} has no recorded conflict. List them with `sc conflicts`"
+                ))
+            })?;
+        let c = state.conflicts.remove(i);
+        check_stored_path(&c.path)?;
+        let abs = self.root.join(&c.path);
+        match c.kind.as_str() {
+            "text" => {
+                if take == crate::merge::Take::Markers {
+                    return Err(RepoError::Usage("take ours, theirs or both".into()));
+                }
+                let text = crate::merge::render(&c.pieces, &state.branch, take);
+                vault::write_atomic(&abs, text.as_bytes())?;
+            }
+            "both-moved" => {}
+            _ => {
+                let side = match take {
+                    crate::merge::Take::Ours => self.head_snapshot(v)?,
+                    crate::merge::Take::Theirs => self.snapshot(&state.theirs, v)?,
+                    _ => {
+                        return Err(RepoError::Usage(
+                            "this file is not text: take ours or theirs".into(),
+                        ));
+                    }
+                };
+                match side.get(&c.path) {
+                    Some(e) => {
+                        if let Some(d) = abs.parent() {
+                            fs::create_dir_all(d)?;
+                        }
+                        vault::write_atomic(&abs, &self.read_entry(e, v)?)?;
+                    }
+                    None => match fs::remove_file(&abs) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e.into()),
+                    },
+                }
+            }
+        }
+        let left = state.conflicts.len();
+        let raw = serde_json::to_vec(&state).map_err(|e| RepoError::Corrupt(e.to_string()))?;
+        vault::write_atomic(&self.dir.join("local").join("merge.json"), &raw)?;
+        Ok(left)
     }
 
     /// Abandons a merge in progress: tracked files go back to the current
@@ -2806,6 +3213,41 @@ pub struct Leak {
     pub path: String,
     /// What was found (never the value).
     pub findings: Vec<crate::scan::Finding>,
+}
+
+/// One line for people about a conflict.
+fn conflict_line(c: &Conflict) -> String {
+    match c.kind.as_str() {
+        "text" => c.path.clone(),
+        _ => format!("{} ({})", c.path, c.hint),
+    }
+}
+
+/// Files `side` moved since `base`: a path that is gone whose exact
+/// contents now sit at one new path (and nowhere else new).
+fn moves(base: &Snapshot, side: &Snapshot) -> BTreeMap<String, String> {
+    let key = |e: &'_ Entry| -> (bool, String) { (e.class == Class::Public, e.key.clone()) };
+    let mut gone: std::collections::HashMap<(bool, String), Vec<&String>> = Default::default();
+    for (p, e) in base {
+        if !side.contains_key(p) {
+            gone.entry(key(e)).or_default().push(p);
+        }
+    }
+    let mut new: std::collections::HashMap<(bool, String), Vec<&String>> = Default::default();
+    for (p, e) in side {
+        if !base.contains_key(p) {
+            new.entry(key(e)).or_default().push(p);
+        }
+    }
+    let mut out = BTreeMap::new();
+    for (e, from) in gone {
+        if let (1, Some(to)) = (from.len(), new.get(&e))
+            && to.len() == 1
+        {
+            out.insert(from[0].clone(), to[0].clone());
+        }
+    }
+    out
 }
 
 /// Lower-cased paths of a snapshot; an error if two paths collide.
