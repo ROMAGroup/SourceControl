@@ -3667,6 +3667,7 @@ impl Repo {
         for (b, tip) in &refs.branches {
             if self.governance_at(Some(tip), None)?.is_protected_branch(b)
                 && self.ancestors(tip)?.contains(at)
+                && self.arrived_protected(b, tip, at)?
             {
                 return Ok(());
             }
@@ -3674,6 +3675,43 @@ impl Repo {
         Err(RepoError::Governance(format!(
             "{name} is a protected branch: create it from a commit already on a protected branch, then merge approved work into it"
         )))
+    }
+
+    /// Whether `at` reached branch `b` while `b` was protected, so the move
+    /// that brought it was judged. The protection a branch's tip states is
+    /// not enough: an unprotected `main` can be pushed to commits whose own
+    /// rules protect `main`, unjudged (issue #35). The journal names the
+    /// move that last brought `at` onto `b`. It counts if the rules at that
+    /// move's old commit protected `b`, or if `b` was created there already
+    /// protected, which `check_new_protected_branch` itself allowed (or it
+    /// was the repository's first branch). No such move found: not trusted.
+    /// `tip` is where `b` is now; an import judges branches against ones it
+    /// accepted earlier in the same run, before their journal lines exist,
+    /// so a tip the journal has not reached yet counts as a move from the
+    /// last journaled commit.
+    fn arrived_protected(&self, b: &str, tip: &str, at: &str) -> Result<bool> {
+        let mut moves: Vec<(Option<String>, String)> = self
+            .journal_entries()?
+            .into_iter()
+            .filter(|e| e.branch == b)
+            .map(|e| (e.old, e.new))
+            .filter_map(|(old, new)| new.map(|n| (old, n)))
+            .collect();
+        if moves.last().map(|(_, n)| n.as_str()) != Some(tip) {
+            let last = moves.last().map(|(_, n)| n.clone());
+            moves.push((last, tip.to_string()));
+        }
+        for (old, new) in moves.iter().rev() {
+            if !self.is_ancestor(at, new)? {
+                continue;
+            }
+            return match old {
+                Some(old) if self.is_ancestor(at, old)? => continue,
+                Some(old) => Ok(self.governance_at(Some(old), None)?.is_protected_branch(b)),
+                None => Ok(self.governance_at(Some(new), None)?.is_protected_branch(b)),
+            };
+        }
+        Ok(false)
     }
 
     /// Range of commits `theirs` brings that `ours` lacks.
