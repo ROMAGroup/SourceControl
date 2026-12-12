@@ -71,14 +71,14 @@ fn skip_local_check_branch(root: &Path, name: &str) {
     fs::write(&p, serde_json::to_vec_pretty(&refs).unwrap()).unwrap();
 }
 
-/// #35: `rel` is protected by the rules already on the hub; `main` is not.
+/// T127 (issue #35): `rel` is protected by the rules already on the hub; `main` is not.
 /// Push 1 moves `main` (unprotected, so not judged) to a commit whose own
 /// rules also protect `main`. Push 2 creates `rel` at that commit. `main`
 /// now counts as a protected branch by its tip's rules, the very rules
 /// push 1 brought unreviewed, so `rel` would pass as "created from a
 /// commit already on a protected branch".
 #[test]
-fn t35_protected_branch_from_commits_that_made_main_protected_themselves() {
+fn t127_protected_branch_from_commits_that_made_main_protected_themselves() {
     let t = two(
         "public **\n",
         &[(".sc-governance", "branch rel\n"), ("a", "1\n")],
