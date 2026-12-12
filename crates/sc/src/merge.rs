@@ -359,6 +359,27 @@ pub fn merge3(base: &str, ours: &str, theirs: &str, theirs_name: &str) -> (Strin
     (render(&m.pieces, theirs_name, Take::Markers), m.conflicts())
 }
 
+/// Lines removed from `old` and lines added in `new`, each with its
+/// 1-based line number in its own file.
+pub fn changed_lines<'a>(
+    old: &'a str,
+    new: &'a str,
+) -> (Vec<(usize, &'a str)>, Vec<(usize, &'a str)>) {
+    let a = lines(old);
+    let b = lines(new);
+    let mut removed = Vec::new();
+    let mut added = Vec::new();
+    for h in hunks(&a, &b) {
+        for i in h.start..h.end {
+            removed.push((i + 1, a[i]));
+        }
+        for j in h.new_start..h.new_end {
+            added.push((j + 1, b[j]));
+        }
+    }
+    (removed, added)
+}
+
 /// Unified diff of two texts with three lines of context.
 pub fn unified(old: &str, new: &str, old_name: &str, new_name: &str) -> String {
     let a = lines(old);

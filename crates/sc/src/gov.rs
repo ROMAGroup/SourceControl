@@ -108,6 +108,27 @@ pub struct Governance {
     pub hold: bool,
     /// BLAKE3 of the file text, so evidence names the exact rules used.
     pub hash: String,
+    /// How test-integrity findings are handled.
+    pub integrity: IntegrityMode,
+    /// Named check commands (build, tests) that prove a change works.
+    pub checks: Vec<(String, String)>,
+    runners: BTreeMap<String, [u8; 32]>,
+    tests: Vec<GlobMatcher>,
+}
+
+/// How findings that a change weakens tests are handled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IntegrityMode {
+    /// Agents cannot commit a change with blocking findings at all, and on
+    /// a protected branch it needs a person's approval. The default.
+    #[default]
+    Strict,
+    /// Agents may commit it on their own branches; it still needs a
+    /// person's approval to reach a protected branch.
+    Review,
+    /// Findings are reported but never block.
+    Off,
 }
 
 /// Days since 1970-01-01 for a `YYYY-MM-DD` date.
@@ -227,9 +248,50 @@ impl Governance {
                     });
                 }
                 ["hold"] => g.hold = true,
+                ["integrity", mode] => {
+                    g.integrity = match *mode {
+                        "strict" => IntegrityMode::Strict,
+                        "review" => IntegrityMode::Review,
+                        "off" => IntegrityMode::Off,
+                        _ => return Err(err("integrity must be strict, review or off".into())),
+                    };
+                }
+                ["check", name, cmd @ ..] if !cmd.is_empty() => {
+                    if !check_person_name(name) || g.checks.iter().any(|c| c.0 == *name) {
+                        return Err(err(format!("bad or repeated check name {name:?}")));
+                    }
+                    // The command is everything after the name, as written.
+                    let rest = line
+                        .splitn(3, char::is_whitespace)
+                        .nth(2)
+                        .unwrap_or("")
+                        .trim();
+                    g.checks.push(((*name).to_string(), rest.to_string()));
+                }
+                ["runner", name, key] => {
+                    if !check_person_name(name) {
+                        return Err(err(format!("bad runner name {name:?}")));
+                    }
+                    let k: [u8; 32] = crypto::unhex(key)
+                        .and_then(|v| v.try_into().ok())
+                        .ok_or_else(|| {
+                            err(
+                                "runner key must be 64 hex characters (from `sc runner keygen`)"
+                                    .into(),
+                            )
+                        })?;
+                    if g.runners.insert((*name).to_string(), k).is_some() {
+                        return Err(err(format!("runner {name} listed twice")));
+                    }
+                }
+                ["tests", globs @ ..] if !globs.is_empty() => {
+                    for p in globs {
+                        g.tests.push(path_glob(p).map_err(globerr)?);
+                    }
+                }
                 _ => {
                     return Err(err(format!(
-                        "unknown or incomplete rule {:?} (use branch, protect, owner, approver, approvals, agent-deny, freeze, hold)",
+                        "unknown or incomplete rule {:?} (use branch, protect, owner, approver, approvals, agent-deny, freeze, hold, integrity, tests, check, runner)",
                         parts.first().unwrap_or(&"")
                     )));
                 }
@@ -288,6 +350,21 @@ impl Governance {
         self.freezes
             .iter()
             .find(|f| f.branch == branch && (f.from_day..=f.to_day).contains(&day))
+    }
+
+    /// Whether `.sc-governance` names this path as a test file (`tests` lines).
+    pub fn is_listed_test(&self, path: &str) -> bool {
+        self.tests.iter().any(|g| g.is_match(path))
+    }
+
+    /// A runner's public key.
+    pub fn runner_key(&self, name: &str) -> Option<&[u8; 32]> {
+        self.runners.get(name)
+    }
+
+    /// Whether check results must be signed by a listed runner.
+    pub fn has_runners(&self) -> bool {
+        !self.runners.is_empty()
     }
 
     /// An approver's public key.
@@ -412,6 +489,144 @@ impl Approval {
             ));
         }
         let sig = crypto::unhex(&self.sig).ok_or("bad signature encoding")?;
+        UnparsedPublicKey::new(&ED25519, listed)
+            .verify(&self.signed_bytes(), &sig)
+            .map_err(|_| "signature does not verify".to_string())
+    }
+}
+
+/// The result of one check command.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CheckRun {
+    /// Check name from `.sc-governance`.
+    pub name: String,
+    /// The command that ran.
+    pub command: String,
+    /// Exit status was success.
+    pub ok: bool,
+    /// Exit code, if the process exited normally.
+    pub exit: Option<i32>,
+    /// Wall time in milliseconds.
+    pub ms: u64,
+    /// BLAKE3 of everything it printed.
+    pub output_hash: String,
+    /// The end of what it printed.
+    pub tail: String,
+}
+
+/// What `sc verify` found for one commit: the checks run on a clean copy of
+/// exactly that commit, and the same checks with the tests put back as
+/// they were before the change ("replay").
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CheckRecord {
+    /// Format.
+    pub format: u32,
+    /// Repository id.
+    pub repository: String,
+    /// The commit checked.
+    pub commit: String,
+    /// The branch it is meant for (whose rules named the checks).
+    pub into: String,
+    /// Where the change started (the common ancestor with `into`).
+    pub base: Option<String>,
+    /// Each check on the commit as it is.
+    pub checks: Vec<CheckRun>,
+    /// `not-needed` (no existing test was changed), `passed` or `failed`.
+    pub replay: String,
+    /// Test files put back to their earlier contents for the replay.
+    pub restored: Vec<String>,
+    /// Each check during the replay.
+    pub replay_checks: Vec<CheckRun>,
+    /// Seconds since the Unix epoch.
+    pub time: u64,
+    /// Runner name, when signed.
+    pub runner: Option<String>,
+    /// Runner public key, hex, when signed.
+    pub key: Option<String>,
+    /// Ed25519 signature over [`CheckRecord::signed_bytes`], hex.
+    pub sig: Option<String>,
+}
+
+impl CheckRecord {
+    /// Every check passed on the commit as it is.
+    pub fn passed(&self) -> bool {
+        !self.checks.is_empty() && self.checks.iter().all(|c| c.ok)
+    }
+
+    /// Exactly what a runner signs: everything but the signature.
+    pub fn signed_bytes(&self) -> Vec<u8> {
+        serde_json::to_vec(&(
+            "sc-check-v1",
+            self.format,
+            &self.repository,
+            &self.commit,
+            &self.into,
+            &self.base,
+            &self.checks,
+            &self.replay,
+            &self.restored,
+            &self.replay_checks,
+            self.time,
+            &self.runner,
+            &self.key,
+        ))
+        .expect("tuple serializes")
+    }
+
+    /// Signs the record as `name`.
+    pub fn sign(&mut self, seed: &crypto::Key, name: &str) -> Result<(), String> {
+        let kp = Ed25519KeyPair::from_seed_unchecked(seed.expose())
+            .map_err(|_| "bad runner key".to_string())?;
+        self.runner = Some(name.to_string());
+        self.key = Some(crypto::hex(kp.public_key().as_ref()));
+        self.sig = Some(crypto::hex(kp.sign(&self.signed_bytes()).as_ref()));
+        Ok(())
+    }
+
+    /// Whether the rules accept this record for `commit` going into
+    /// `branch`: right commit, repository and branch, and, when the rules
+    /// list runners, signed by one of them. Returns why not, if not.
+    pub fn verify(
+        &self,
+        gov: &Governance,
+        repository: &str,
+        commit: &str,
+        branch: &str,
+    ) -> Result<(), String> {
+        if self.commit != commit || self.repository != repository {
+            return Err("is for another commit or repository".into());
+        }
+        if self.into != branch {
+            return Err(format!("was run for {}, not {branch}", self.into));
+        }
+        let want: Vec<&str> = gov.checks.iter().map(|c| c.0.as_str()).collect();
+        let got: Vec<&str> = self.checks.iter().map(|c| c.name.as_str()).collect();
+        if want != got
+            || gov
+                .checks
+                .iter()
+                .zip(&self.checks)
+                .any(|(w, g)| w.1 != g.command)
+        {
+            return Err(format!(
+                "ran different checks than {GOV_FILE} on {branch} names"
+            ));
+        }
+        if !gov.has_runners() {
+            return Ok(());
+        }
+        let (Some(name), Some(key), Some(sig)) = (&self.runner, &self.key, &self.sig) else {
+            return Err(format!("is not signed, and {GOV_FILE} lists runners"));
+        };
+        let listed = gov
+            .runner_key(name)
+            .ok_or_else(|| format!("{name} is not a runner in {GOV_FILE}"))?;
+        if crypto::hex(listed) != *key {
+            return Err(format!(
+                "signed with a key {GOV_FILE} does not list for {name}"
+            ));
+        }
+        let sig = crypto::unhex(sig).ok_or("bad signature encoding")?;
         UnparsedPublicKey::new(&ED25519, listed)
             .verify(&self.signed_bytes(), &sig)
             .map_err(|_| "signature does not verify".to_string())

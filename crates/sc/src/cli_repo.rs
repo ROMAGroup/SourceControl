@@ -194,6 +194,42 @@ pub enum RepoCmd {
         #[command(subcommand)]
         cmd: HookCmd,
     },
+    /// Find changes that make tests pass without making the code right:
+    /// deleted, skipped or gutted tests, code that detects test runs,
+    /// weakened CI. Default: the uncommitted changes.
+    Integrity {
+        /// Commit or branch to inspect (default: the working tree).
+        rev: Option<String>,
+        /// Compare from here instead of the commit's parent.
+        #[arg(long, requires = "rev")]
+        base: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Prove a commit: run the branch's checks on a clean copy of it, then
+    /// replay them with the original tests put back. Stores the result
+    /// with the commit; with a runner key it is signed.
+    Verify {
+        /// Commit or branch to check (default: the current commit).
+        #[arg(default_value = "HEAD")]
+        rev: String,
+        /// The branch it is meant for, whose rules name the checks.
+        #[arg(long, default_value = "main")]
+        into: String,
+        /// Sign as this runner (needs --runner-key or SC_RUNNER_KEY_FILE).
+        #[arg(long = "as")]
+        name: Option<String>,
+        /// Runner key file.
+        #[arg(long)]
+        runner_key: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Runner keys: for CI or a person who signs check results (never an agent).
+    Runner {
+        #[command(subcommand)]
+        cmd: ApproverCmd,
+    },
     /// Approver keys for people (agents are never given one).
     Approver {
         #[command(subcommand)]
@@ -426,6 +462,10 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 }
                 for p in &res.exposed {
                     println!("  now public (confirmed): {p}");
+                }
+                if !res.integrity.is_empty() {
+                    println!("  test integrity (see `sc integrity HEAD`):");
+                    print_findings(&res.integrity);
                 }
             }
         }
@@ -830,6 +870,128 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 return Ok(ExitCode::from(1));
             }
         }
+        RepoCmd::Integrity { rev, base, json } => {
+            let r = here()?;
+            let v = vault_opt()?;
+            let findings = match rev {
+                Some(rev) => {
+                    let to = r.resolve(&rev)?;
+                    let from = match base {
+                        Some(b) => Some(r.resolve(&b)?),
+                        None => None,
+                    };
+                    r.integrity_of(from.as_deref(), &to, v.as_ref())?
+                }
+                None => r.integrity_working(v.as_ref())?,
+            };
+            let blocking = findings
+                .iter()
+                .filter(|f| f.level == sc::integrity::Level::Block)
+                .count();
+            if json {
+                println!("{}", json!({ "ok": blocking == 0, "findings": findings }));
+            } else if findings.is_empty() {
+                println!("no sign of weakened tests");
+            } else {
+                print_findings(&findings);
+                if blocking > 0 {
+                    println!(
+                        "{blocking} blocking: an agent cannot commit these, and on a protected branch they need a person's approval."
+                    );
+                }
+            }
+            if blocking > 0 {
+                return Ok(ExitCode::from(1));
+            }
+        }
+        RepoCmd::Verify {
+            rev,
+            into,
+            name,
+            runner_key,
+            json,
+        } => {
+            let r = here()?;
+            let v = vault_opt()?;
+            let key_path =
+                runner_key.or_else(|| std::env::var_os("SC_RUNNER_KEY_FILE").map(PathBuf::from));
+            let seed = match (&name, key_path) {
+                (Some(_), Some(p)) => Some(config::load_key_kind(&p, config::KeyKind::Runner)?),
+                (Some(_), None) => {
+                    return Err("--as needs --runner-key or SC_RUNNER_KEY_FILE".into());
+                }
+                (None, _) => None,
+            };
+            let runner = name.as_deref().zip(seed.as_ref());
+            let res = r.verify(&rev, &into, runner, &by, v.as_ref())?;
+            let rec = &res.record;
+            if json {
+                println!("{}", serde_json::to_string(&res)?);
+            } else {
+                println!("commit {} for {into}", short(&rec.commit));
+                for c in &rec.checks {
+                    println!(
+                        "  {} {:<12} {:>7} ms  `{}`",
+                        if c.ok { "PASS" } else { "FAIL" },
+                        c.name,
+                        c.ms,
+                        c.command
+                    );
+                }
+                match rec.replay.as_str() {
+                    "not-needed" => {
+                        println!("  replay: not needed (no existing test was edited or deleted)")
+                    }
+                    "passed" => println!(
+                        "  replay: PASS. The original versions of {} edited test file(s) still pass on the new code.",
+                        rec.restored.len()
+                    ),
+                    _ => {
+                        println!(
+                            "  replay: FAIL. With these test files put back as they were, the checks fail: {}",
+                            rec.restored.join(", ")
+                        );
+                        println!(
+                            "  So the tests were changed to fit the code. If the behaviour was meant to change, a person approves it (`sc approve`)."
+                        );
+                    }
+                }
+                for (name, tail) in &res.output {
+                    let failed = rec
+                        .checks
+                        .iter()
+                        .chain(&rec.replay_checks)
+                        .any(|c| !c.ok && name.ends_with(&c.name));
+                    if failed && !tail.trim().is_empty() {
+                        println!("--- end of output: {name} ---\n{}", tail.trim_end());
+                    }
+                }
+                match &rec.runner {
+                    Some(n) => println!("signed by runner {n}"),
+                    None => println!("not signed (no runner key given)"),
+                }
+            }
+            if !rec.passed() || rec.replay == "failed" {
+                return Ok(ExitCode::from(1));
+            }
+        }
+        RepoCmd::Runner {
+            cmd: ApproverCmd::Keygen { path, name },
+        } => {
+            if !sc::gov::check_person_name(&name) {
+                return Err(
+                    format!("bad name {name:?}: letters, digits, '.', '_', '-', '@'").into(),
+                );
+            }
+            let k = config::write_new_key_kind(&path, config::KeyKind::Runner)?;
+            let pk = sc::gov::public_key_hex(&k)?;
+            println!(
+                "wrote the runner key to {} (owner-only). Give it to CI or keep it yourself: never to an agent, never in a repository.",
+                path.display()
+            );
+            println!("Add this line to .sc-governance (it is safe to publish):\n");
+            println!("runner {name} {pk}");
+        }
         RepoCmd::Guard { json } => return guard(json),
         RepoCmd::Hook {
             cmd: HookCmd::Install { force },
@@ -906,6 +1068,13 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 Some(b) => b,
                 None => r.current_branch()?,
             };
+            let findings = r
+                .integrity_for_merge(&commit, &into, v.as_ref())
+                .unwrap_or_default();
+            if !json && !findings.is_empty() {
+                println!("You are approving a change that touches its own tests or checks:");
+                print_findings(&findings);
+            }
             let a = r.approve(&commit, &into, &seed, &name, override_freeze, &note, &by)?;
             if json {
                 println!("{}", serde_json::to_string(&a)?);
@@ -1177,4 +1346,17 @@ fn guard(json: bool) -> Res {
     } else {
         ExitCode::from(1)
     })
+}
+
+fn print_findings(findings: &[sc::integrity::Finding]) {
+    for f in findings {
+        let level = match f.level {
+            sc::integrity::Level::Block => "BLOCK",
+            sc::integrity::Level::Warn => "warn ",
+        };
+        match f.line {
+            Some(l) => println!("{level} {}:{l}  {}: {}", f.path, f.rule, f.detail),
+            None => println!("{level} {}  {}: {}", f.path, f.rule, f.detail),
+        }
+    }
 }

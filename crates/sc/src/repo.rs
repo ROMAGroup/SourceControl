@@ -18,7 +18,8 @@
 //! random token naming that manifest. `never` files are not stored at all.
 
 use crate::crypto;
-use crate::gov::{self, Approval, Governance};
+use crate::gov::{self, Approval, CheckRecord, CheckRun, Governance, IntegrityMode};
+use crate::integrity::{self, FileChange, Finding, Level};
 use crate::policy::{self, Class, Policy, Verdict};
 use crate::vault::{self, Vault, VaultError};
 use serde::{Deserialize, Serialize};
@@ -85,6 +86,12 @@ pub enum RepoError {
     /// A governance rule refused the action.
     #[error("refused by .sc-governance: {0}")]
     Governance(String),
+    /// The change weakens the tests.
+    #[error("commit refused: this change weakens the tests in {} place(s): {}. An agent cannot commit this. If it is intended, a person makes the commit (no --agent or SC_AGENT), and on a protected branch a person approves it. See `sc integrity`", .0.len(), .0.iter().map(|f| match f.line { Some(l) => format!("{}:{l} {} ({})", f.path, f.rule, f.detail), None => format!("{} {} ({})", f.path, f.rule, f.detail) }).collect::<Vec<_>>().join("; "))]
+    Integrity(Vec<Finding>),
+    /// A check (build or tests) failed or is missing.
+    #[error("{0}")]
+    Checks(String),
     /// A merge has conflicts to resolve.
     #[error("merge has {} conflict(s): {}. Fix the files, then `sc commit`; or `sc merge --abort`", .0.len(), .0.join(", "))]
     Conflicts(Vec<String>),
@@ -99,6 +106,8 @@ impl RepoError {
             | RepoError::NothingToCommit(_)
             | RepoError::Dirty(_)
             | RepoError::Conflicts(_)
+            | RepoError::Integrity(_)
+            | RepoError::Checks(_)
             | RepoError::Governance(_) => 1,
             _ => 2,
         }
@@ -283,6 +292,9 @@ struct LocalMerge {
     /// Conflicts still to settle, as data (`sc conflicts`, `sc resolve`).
     #[serde(default)]
     conflicts: Vec<Conflict>,
+    /// The branch's checks must pass on the merged result before it commits.
+    #[serde(default)]
+    needs_checks: bool,
 }
 
 /// One file in a snapshot.
@@ -336,6 +348,10 @@ pub struct CommitResult {
     pub skipped_private: usize,
     /// Paths made public by a confirmed policy change.
     pub exposed: Vec<String>,
+    /// Test-integrity findings in this change (a person may commit them;
+    /// an agent may only commit warnings).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub integrity: Vec<Finding>,
 }
 
 /// What [`Repo::merge`] did (or, for a preview, would do).
@@ -1584,11 +1600,76 @@ impl Repo {
                     .map_or("an empty tree".into(), |p| p[..12].to_string()),
             ));
         }
+        let gov = self.governance_at(parent.as_deref(), v)?;
+        if merge.as_ref().is_some_and(|m| m.needs_checks) {
+            let dir = scratch_dir("merged")?;
+            let run = (|| {
+                for e in &entries {
+                    let to = dir.join(&e.rel);
+                    if let Some(d) = to.parent() {
+                        fs::create_dir_all(d)?;
+                    }
+                    fs::copy(&e.abs, &to)?;
+                }
+                Ok::<_, RepoError>(run_checks(&dir, &gov.checks))
+            })();
+            let _ = fs::remove_dir_all(&dir);
+            let failed: Vec<String> = run?
+                .iter()
+                .filter(|c| !c.ok)
+                .map(|c| format!("{} (`{}`): {}", c.name, c.command, last_line(&c.tail)))
+                .collect();
+            if !failed.is_empty() {
+                return Err(RepoError::Checks(format!(
+                    "the merged result fails {} check(s): {}. The two sides merge as text but not as a program. Fix the files, then `sc commit` again; or `sc merge --abort`",
+                    failed.len(),
+                    failed.join("; ")
+                )));
+            }
+        }
+        // Test integrity: read the change for moves that make tests pass
+        // without making the code right.
+        let findings = if gov.integrity == IntegrityMode::Off || parent.is_none() {
+            vec![]
+        } else {
+            let olds: Vec<(String, Option<Vec<u8>>)> = changes
+                .iter()
+                .map(|c| {
+                    let old = parent_snap
+                        .get(&c.path)
+                        .and_then(|e| self.read_entry(e, v).ok());
+                    (c.path.clone(), old)
+                })
+                .collect();
+            let fc: Vec<FileChange> = olds
+                .iter()
+                .map(|(p, old)| FileChange {
+                    path: p,
+                    old: old.as_deref(),
+                    new: files.iter().find(|f| f.0 == *p).map(|f| f.2.as_slice()),
+                })
+                .collect();
+            integrity::analyze(&fc, &|p| gov.is_listed_test(p))
+        };
+        let blocking: Vec<Finding> = findings
+            .iter()
+            .filter(|f| f.level == Level::Block)
+            .cloned()
+            .collect();
+        if !blocking.is_empty()
+            && merge.is_none()
+            && opts.by.agent.is_some()
+            && gov.integrity == IntegrityMode::Strict
+        {
+            return Err(RepoError::Integrity(blocking));
+        }
         self.enforce_commit_rules(
             &refs,
+            &gov,
             parent.as_deref(),
             &changes,
             &new_snap,
+            &blocking,
             &opts.by,
             merge.as_ref(),
             v,
@@ -1659,6 +1740,7 @@ impl Repo {
             review,
             skipped_private,
             exposed,
+            integrity: findings,
         })
     }
 
@@ -2185,6 +2267,11 @@ impl Repo {
             approved,
             freeze_override,
             conflicts: plan.conflicts.clone(),
+            // Both sides brought changes: text that merges cleanly can
+            // still break the build, so the result itself is checked.
+            needs_checks: protected_branch
+                && !gov.checks.is_empty()
+                && base.as_deref() != Some(ours.as_str()),
         })
         .map_err(|e| RepoError::Corrupt(e.to_string()))?;
         vault::write_atomic(&self.dir.join("local").join("merge.json"), &state)?;
@@ -2675,15 +2762,16 @@ impl Repo {
     fn enforce_commit_rules(
         &self,
         refs: &Refs,
+        gov: &Governance,
         parent: Option<&str>,
         changes: &[Change],
         new_snap: &Snapshot,
+        blocking: &[Finding],
         by: &By,
         merge: Option<&LocalMerge>,
         v: Option<&Vault>,
     ) -> Result<()> {
         let branch = refs.head.as_str();
-        let gov = self.governance_at(parent, v)?;
         if let Some(agent) = &by.agent {
             for c in changes {
                 if let Some(line) = gov.agent_denied(agent, &c.path) {
@@ -2718,6 +2806,11 @@ impl Repo {
         if !gov.is_protected_branch(branch) {
             return Ok(());
         }
+        if !gov.checks.is_empty() && merge.is_none() {
+            return Err(RepoError::Checks(format!(
+                "{branch} only takes changes whose checks passed, so nothing is committed to it directly. Commit on another branch (`sc switch -c <name>`), run `sc verify <name> --into {branch}`, then `sc merge <name>` here"
+            )));
+        }
         // A merge approval covers exactly the contents that were approved,
         // not whatever a conflict resolution puts at those paths (RT-H2).
         let approved = |c: &Change| {
@@ -2729,7 +2822,10 @@ impl Repo {
         };
         let needs: Vec<String> = changes
             .iter()
-            .filter(|c| gov.protection(&c.path).is_some() && !approved(c))
+            .filter(|c| {
+                (gov.protection(&c.path).is_some() || blocking.iter().any(|f| f.path == c.path))
+                    && !approved(c)
+            })
             .map(|c| c.path.clone())
             .collect();
         if !needs.is_empty() {
@@ -2739,6 +2835,328 @@ impl Repo {
             )));
         }
         Ok(())
+    }
+
+    /// Test-integrity findings for the change from snapshot `a` to `b`.
+    /// Files whose contents cannot be read here (private, no vault) are
+    /// left out rather than guessed at.
+    pub fn integrity_between(
+        &self,
+        gov: &Governance,
+        a: &Snapshot,
+        b: &Snapshot,
+        v: Option<&Vault>,
+    ) -> Vec<Finding> {
+        let data: Vec<(String, Option<Vec<u8>>, Option<Vec<u8>>)> = diff_snapshots(a, b)
+            .into_iter()
+            .map(|c| {
+                let read = |s: &Snapshot| s.get(&c.path).and_then(|e| self.read_entry(e, v).ok());
+                let (old, new) = (read(a), read(b));
+                (c.path, old, new)
+            })
+            .collect();
+        let fc: Vec<FileChange> = data
+            .iter()
+            .map(|(p, o, n)| FileChange {
+                path: p,
+                old: o.as_deref(),
+                new: n.as_deref(),
+            })
+            .collect();
+        integrity::analyze(&fc, &|p| gov.is_listed_test(p))
+    }
+
+    /// Test-integrity findings for a commit against its first parent, or
+    /// (with `from`) for everything between two commits.
+    pub fn integrity_of(
+        &self,
+        from: Option<&str>,
+        to: &str,
+        v: Option<&Vault>,
+    ) -> Result<Vec<Finding>> {
+        let from = match from {
+            Some(f) => Some(f.to_string()),
+            None => self.read_commit(to)?.parents.first().cloned(),
+        };
+        let a = match &from {
+            Some(f) => self.snapshot(f, v)?,
+            None => Snapshot::new(),
+        };
+        let gov = self.governance_at(from.as_deref(), v)?;
+        Ok(self.integrity_between(&gov, &a, &self.snapshot(to, v)?, v))
+    }
+
+    /// Test-integrity findings for everything merging `rev` into `into`
+    /// would bring, judged by `into`'s own rules: what an approver signs for.
+    pub fn integrity_for_merge(
+        &self,
+        rev: &str,
+        into: &str,
+        v: Option<&Vault>,
+    ) -> Result<Vec<Finding>> {
+        let commit = self.resolve(rev)?;
+        let Some(tip) = self.branches()?.get(into).cloned() else {
+            return Ok(vec![]);
+        };
+        let gov = self.governance_at(Some(&tip), v)?;
+        let base = match self.merge_base(&tip, &commit)? {
+            Some(b) => self.snapshot(&b, v)?,
+            None => Snapshot::new(),
+        };
+        Ok(self.integrity_between(&gov, &base, &self.snapshot(&commit, v)?, v))
+    }
+
+    /// Test-integrity findings for the uncommitted changes.
+    pub fn integrity_working(&self, v: Option<&Vault>) -> Result<Vec<Finding>> {
+        let head = self.head()?;
+        let gov = self.governance_at(head.as_deref(), v)?;
+        let a = self.head_snapshot(v)?;
+        let pol = Policy::load(&self.root)?;
+        let entries = self.working_entries(&pol)?;
+        let mut data: Vec<(String, Option<Vec<u8>>, Option<Vec<u8>>)> = Vec::new();
+        let mut seen = HashSet::new();
+        for e in &entries {
+            seen.insert(e.rel.as_str());
+            let old = a.get(&e.rel);
+            if old.is_some_and(|o| o.class == e.class && o.key == e.key) {
+                continue;
+            }
+            data.push((
+                e.rel.clone(),
+                old.and_then(|o| self.read_entry(o, v).ok()),
+                Some(fs::read(&e.abs)?),
+            ));
+        }
+        for (p, e) in &a {
+            if !seen.contains(p.as_str()) {
+                data.push((p.clone(), self.read_entry(e, v).ok(), None));
+            }
+        }
+        let fc: Vec<FileChange> = data
+            .iter()
+            .map(|(p, o, n)| FileChange {
+                path: p,
+                old: o.as_deref(),
+                new: n.as_deref(),
+            })
+            .collect();
+        Ok(integrity::analyze(&fc, &|p| gov.is_listed_test(p)))
+    }
+
+    /// Changes from `a` to `b` that need a person's approval on a protected
+    /// branch: protected or owned paths, and any file with a blocking
+    /// test-integrity finding.
+    fn guarded(
+        &self,
+        gov: &Governance,
+        a: &Snapshot,
+        b: &Snapshot,
+        v: Option<&Vault>,
+    ) -> Vec<Change> {
+        let weak: HashSet<String> = if gov.integrity == IntegrityMode::Off {
+            HashSet::new()
+        } else {
+            self.integrity_between(gov, a, b, v)
+                .into_iter()
+                .filter(|f| f.level == Level::Block)
+                .map(|f| f.path)
+                .collect()
+        };
+        diff_snapshots(a, b)
+            .into_iter()
+            .filter(|c| gov.protection(&c.path).is_some() || weak.contains(&c.path))
+            .collect()
+    }
+
+    fn checks_path(&self, commit: &str) -> PathBuf {
+        self.dir.join("checks").join(format!("{commit}.jsonl"))
+    }
+
+    /// Check records stored for a commit, oldest first (not yet verified).
+    pub fn check_records(&self, commit: &str) -> Result<Vec<CheckRecord>> {
+        if !is_id(commit) {
+            return Err(RepoError::Usage("bad commit id".into()));
+        }
+        let p = self.checks_path(commit);
+        if !p.exists() {
+            return Ok(vec![]);
+        }
+        let raw = read_capped(&p, MAX_META)?;
+        Ok(String::from_utf8_lossy(&raw)
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect())
+    }
+
+    /// Whether `commit` has an acceptable check record for going into `branch`.
+    fn check_status(&self, gov: &Governance, commit: &str, branch: &str) -> Result<CheckStatus> {
+        let mut why = "no check result is recorded for this commit".to_string();
+        // The newest acceptable record decides.
+        for r in self.check_records(commit)?.into_iter().rev() {
+            match r.verify(gov, &self.id, commit, branch) {
+                Err(e) => why = format!("a recorded result {e}"),
+                Ok(()) if !r.passed() => {
+                    let bad: Vec<&str> = r
+                        .checks
+                        .iter()
+                        .filter(|c| !c.ok)
+                        .map(|c| c.name.as_str())
+                        .collect();
+                    return Ok(CheckStatus::Failed(format!("failing: {}", bad.join(", "))));
+                }
+                Ok(()) => {
+                    return Ok(CheckStatus::Passed {
+                        replay_failed: if r.replay == "failed" {
+                            r.restored
+                        } else {
+                            vec![]
+                        },
+                    });
+                }
+            }
+        }
+        Ok(CheckStatus::Missing(why))
+    }
+
+    fn export(&self, snap: &Snapshot, dir: &Path, v: Option<&Vault>) -> Result<()> {
+        for (p, e) in snap {
+            check_stored_path(p)?;
+            let to = dir.join(p);
+            if let Some(d) = to.parent() {
+                fs::create_dir_all(d)?;
+            }
+            fs::write(&to, self.read_entry(e, v)?)?;
+        }
+        Ok(())
+    }
+
+    /// Proves a commit: runs the checks that `into`'s rules name on a clean
+    /// copy of exactly that commit, then **replays** them with every test
+    /// file the change edited or deleted put back as it was. If the edited
+    /// tests pass but the original ones fail, the tests were changed to fit
+    /// the code, and the change needs a person. The result is stored with
+    /// the commit and, given a runner key, signed, so its author cannot
+    /// just declare it passed.
+    pub fn verify(
+        &self,
+        rev: &str,
+        into: &str,
+        runner: Option<(&str, &crypto::Key)>,
+        by: &By,
+        v: Option<&Vault>,
+    ) -> Result<Verified> {
+        let commit = self.resolve(rev)?;
+        let into_tip = self.branches()?.get(into).cloned().ok_or_else(|| {
+            RepoError::Usage(format!("no branch named {into:?} to take the checks from"))
+        })?;
+        let gov = self.governance_at(Some(&into_tip), v)?;
+        if gov.checks.is_empty() {
+            return Err(RepoError::Usage(format!(
+                "{} on {into} has no `check <name> <command>` lines, so there is nothing to run",
+                gov::GOV_FILE
+            )));
+        }
+        let base = self.merge_base(&into_tip, &commit)?;
+        let snap = self.snapshot(&commit, v)?;
+        let base_snap = match &base {
+            Some(b) => self.snapshot(b, v)?,
+            None => Snapshot::new(),
+        };
+        // Existing tests the change edited or deleted.
+        let mut restore: Vec<(String, Entry)> = Vec::new();
+        for (p, old) in &base_snap {
+            let is_test = integrity::is_test_path(p) || gov.is_listed_test(p);
+            if is_test && snap.get(p) != Some(old) {
+                restore.push((p.clone(), old.clone()));
+            }
+        }
+        let dir = scratch_dir("verify")?;
+        let result = (|| {
+            self.export(&snap, &dir, v)?;
+            let checks = run_checks(&dir, &gov.checks);
+            let mut replay_checks = Vec::new();
+            let mut replay = "not-needed".to_string();
+            // Only worth replaying if the change passes as it is.
+            if !restore.is_empty() && checks.iter().all(|c| c.ok) {
+                for (p, old) in &restore {
+                    let to = dir.join(p);
+                    if let Some(d) = to.parent() {
+                        fs::create_dir_all(d)?;
+                    }
+                    fs::write(&to, self.read_entry(old, v)?)?;
+                }
+                replay_checks = run_checks(&dir, &gov.checks);
+                replay = if replay_checks.iter().all(|c| c.ok) {
+                    "passed".into()
+                } else {
+                    "failed".into()
+                };
+            }
+            Ok::<_, RepoError>((checks, replay, replay_checks))
+        })();
+        let _ = fs::remove_dir_all(&dir);
+        let (mut checks, replay, mut replay_checks) = result?;
+        // What the checks printed stays on this machine: it can quote
+        // private files, and the record is public. The record keeps a hash.
+        let mut output = Vec::new();
+        for (label, list) in [("", &mut checks), ("replay: ", &mut replay_checks)] {
+            for c in list.iter_mut() {
+                output.push((format!("{label}{}", c.name), std::mem::take(&mut c.tail)));
+            }
+        }
+        let mut rec = CheckRecord {
+            format: 1,
+            repository: self.id.clone(),
+            commit: commit.clone(),
+            into: into.to_string(),
+            base,
+            checks,
+            replay,
+            restored: restore.into_iter().map(|r| r.0).collect(),
+            replay_checks,
+            time: now(),
+            runner: None,
+            key: None,
+            sig: None,
+        };
+        if let Some((name, seed)) = runner {
+            if by.agent.is_some() {
+                return Err(RepoError::Governance(
+                    "an agent cannot sign check results; the runner key belongs to CI or a person"
+                        .into(),
+                ));
+            }
+            rec.sign(seed, name).map_err(RepoError::Usage)?;
+        }
+        let _lock = self.lock()?;
+        let p = self.checks_path(&commit);
+        fs::create_dir_all(p.parent().expect("has parent"))?;
+        let mut line = serde_json::to_vec(&rec).map_err(|e| RepoError::Corrupt(e.to_string()))?;
+        line.push(b'\n');
+        let mut f = OpenOptions::new().create(true).append(true).open(&p)?;
+        f.write_all(&line)?;
+        f.sync_all()?;
+        self.journal(&JournalEntry {
+            time: rec.time,
+            branch: String::new(),
+            old: None,
+            new: Some(commit),
+            action: format!(
+                "verify:{}{}",
+                if rec.passed() { "passed" } else { "failed" },
+                if rec.replay == "failed" {
+                    "+replay-failed"
+                } else {
+                    ""
+                }
+            ),
+            by: by.clone(),
+            prev: String::new(),
+        })?;
+        Ok(Verified {
+            record: rec,
+            output,
+        })
     }
 
     /// A new protected branch must start from history that is already on a
@@ -2815,14 +3233,34 @@ impl Repo {
             None => Snapshot::new(),
         };
         let protected: Vec<String> = if protected_branch {
-            diff_snapshots(&b, &self.snapshot(theirs, v)?)
+            self.guarded(gov, &b, &self.snapshot(theirs, v)?, v)
                 .into_iter()
-                .filter(|c| gov.protection(&c.path).is_some())
                 .map(|c| c.path)
                 .collect()
         } else {
             vec![]
         };
+        let mut protected = protected;
+        if protected_branch && !gov.checks.is_empty() {
+            let rec = self.check_status(gov, theirs, branch)?;
+            match rec {
+                CheckStatus::Passed { replay_failed } => {
+                    // The original tests fail on the new code: the edited
+                    // tests need a person's approval like a protected path.
+                    for p in replay_failed {
+                        if !protected.contains(&p) {
+                            protected.push(p);
+                        }
+                    }
+                }
+                CheckStatus::Failed(why) | CheckStatus::Missing(why) => {
+                    return Err(RepoError::Checks(format!(
+                        "{branch} needs its checks to pass before a merge: {why}. Run `sc verify {} --into {branch}`",
+                        &theirs[..12]
+                    )));
+                }
+            }
+        }
         let day = (now() / 86_400) as i64;
         match self.approval_problem(gov, branch, &range, theirs, &protected, day)? {
             (None, over) => Ok((protected, over)),
@@ -3015,17 +3453,15 @@ impl Repo {
                 },
                 protected_changes: vec![],
                 approvals: vec![],
+                checks: None,
                 ok: true,
                 problem: None,
             };
             if let Some(p1) = &p1 {
                 let gov = self.governance_at(Some(p1), v)?;
                 if gov.is_protected_branch(branch) {
-                    let changed: Vec<Change> = self
-                        .diff(Some(p1), &id, v)?
-                        .into_iter()
-                        .filter(|ch| gov.protection(&ch.path).is_some())
-                        .collect();
+                    let changed: Vec<Change> =
+                        self.guarded(&gov, &self.snapshot(p1, v)?, &self.snapshot(&id, v)?, v);
                     let protected: Vec<String> = changed.iter().map(|ch| ch.path.clone()).collect();
                     let day = (c.time / 86_400) as i64;
                     match c.parents.get(1) {
@@ -3039,19 +3475,44 @@ impl Repo {
                                     override_freeze: a.override_freeze,
                                 });
                             }
+                            let mut protected = protected.clone();
+                            if !gov.checks.is_empty() {
+                                match self.check_status(&gov, theirs, branch)? {
+                                    CheckStatus::Passed { replay_failed } => {
+                                        item.checks = Some(if replay_failed.is_empty() {
+                                            "passed".into()
+                                        } else {
+                                            "passed; original tests fail (replay)".into()
+                                        });
+                                        protected.extend(replay_failed);
+                                    }
+                                    CheckStatus::Failed(w) | CheckStatus::Missing(w) => {
+                                        item.checks = Some(w.clone());
+                                        item.ok = false;
+                                        item.problem =
+                                            Some(format!("merged without passing checks: {w}"));
+                                    }
+                                }
+                            }
                             let range = self.range(p1, theirs)?;
-                            if let (Some(p), _) = self
-                                .approval_problem(&gov, branch, &range, theirs, &protected, day)?
+                            if item.ok
+                                && let (Some(p), _) = self.approval_problem(
+                                    &gov, branch, &range, theirs, &protected, day,
+                                )?
                             {
                                 item.ok = false;
                                 item.problem = Some(p);
                             }
                         }
                         None => {
-                            if !protected.is_empty() {
+                            if !gov.checks.is_empty() {
+                                item.ok = false;
+                                item.problem =
+                                    Some("committed directly, without the branch's checks".into());
+                            } else if !protected.is_empty() {
                                 item.ok = false;
                                 item.problem = Some(
-                                    "changed protected paths directly, without an approved merge"
+                                    "changed protected paths or weakened tests directly, without an approved merge"
                                         .into(),
                                 );
                             } else if let Some(f) = gov.frozen(branch, day) {
@@ -3151,6 +3612,9 @@ pub struct EvidenceCommit {
     pub protected_changes: Vec<String>,
     /// Approvals found for it.
     pub approvals: Vec<ApprovalCheck>,
+    /// The state of its checks, when the branch requires them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checks: Option<String>,
     /// Followed the rules.
     pub ok: bool,
     /// Which rule it broke.
@@ -3213,6 +3677,106 @@ pub struct Leak {
     pub path: String,
     /// What was found (never the value).
     pub findings: Vec<crate::scan::Finding>,
+}
+
+/// What [`Repo::verify`] returns.
+#[derive(Debug, Clone, Serialize)]
+pub struct Verified {
+    /// The stored (and, with a runner key, signed) record.
+    pub record: CheckRecord,
+    /// The end of what each check printed. Not stored: it stays here.
+    pub output: Vec<(String, String)>,
+}
+
+/// Whether a commit's checks allow it into a branch.
+enum CheckStatus {
+    /// Passed; `replay_failed` lists edited tests whose originals fail on the new code.
+    Passed { replay_failed: Vec<String> },
+    /// A valid record says a check failed.
+    Failed(String),
+    /// No acceptable record.
+    Missing(String),
+}
+
+/// A fresh private directory under the system temp directory.
+fn scratch_dir(what: &str) -> Result<PathBuf> {
+    let d = std::env::temp_dir().join(format!("sc-{what}-{}", random_hex(8)?));
+    fs::create_dir_all(&d)?;
+    Ok(d)
+}
+
+fn last_line(s: &str) -> &str {
+    s.lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("")
+        .trim()
+}
+
+/// Runs each check command in `dir` through the system shell. The child
+/// gets none of SourceControl's settings: every `SC_` variable (vault
+/// location, keys) is removed, so the code under test cannot read them.
+fn run_checks(dir: &Path, checks: &[(String, String)]) -> Vec<CheckRun> {
+    checks
+        .iter()
+        .map(|(name, command)| {
+            let mut c;
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                c = std::process::Command::new("cmd");
+                c.arg("/C").raw_arg(command);
+            }
+            #[cfg(not(windows))]
+            {
+                c = std::process::Command::new("sh");
+                c.arg("-c").arg(command);
+            }
+            c.current_dir(dir).stdin(std::process::Stdio::null());
+            for (k, _) in std::env::vars_os() {
+                if k.to_string_lossy().to_ascii_uppercase().starts_with("SC_") {
+                    c.env_remove(k);
+                }
+            }
+            let t = std::time::Instant::now();
+            let out = c.output();
+            let ms = t.elapsed().as_millis() as u64;
+            match out {
+                Ok(o) => {
+                    let mut all = o.stdout;
+                    all.extend_from_slice(&o.stderr);
+                    let text = String::from_utf8_lossy(&all);
+                    let tail: String = text
+                        .chars()
+                        .rev()
+                        .take(2000)
+                        .collect::<Vec<char>>()
+                        .into_iter()
+                        .rev()
+                        .filter(|c| !c.is_control() || *c == '\n')
+                        .collect();
+                    CheckRun {
+                        name: name.clone(),
+                        command: command.clone(),
+                        ok: o.status.success(),
+                        exit: o.status.code(),
+                        ms,
+                        output_hash: content_hash(&all),
+                        tail,
+                    }
+                }
+                Err(e) => CheckRun {
+                    name: name.clone(),
+                    command: command.clone(),
+                    ok: false,
+                    exit: None,
+                    ms,
+                    output_hash: content_hash(b""),
+                    tail: format!("could not start: {e}"),
+                },
+            }
+        })
+        .collect()
 }
 
 /// One line for people about a conflict.

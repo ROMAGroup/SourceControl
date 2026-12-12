@@ -76,7 +76,7 @@ fn rules() -> &'static [Rule] {
                 Some(1),
                 3.5,
             ),
-            r("sc-vault-key", Block, r"sc-(?:vault|recovery|approver)-key-v1:[0-9a-fA-F]{64}", None, 0.0),
+            r("sc-vault-key", Block, r"sc-(?:vault|recovery|approver|runner)-key-v1:[0-9a-fA-F]{64}", None, 0.0),
             r(
                 "aws-secret-key",
                 Block,
