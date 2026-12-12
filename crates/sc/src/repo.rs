@@ -29,6 +29,9 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod git;
+pub use git::{BridgedBranch, ExportResult, GitOrigin, ImportOpts, ImportResult};
+
 /// Directory holding repository data, at the repository root.
 pub const DIR: &str = ".sc";
 /// Repository format written by this build.
@@ -190,6 +193,9 @@ pub struct Commit {
     /// Paths this commit made public through a policy change, confirmed by a person.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub exposed: Vec<String>,
+    /// The Git commit this one was imported from (`sc git import`).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub git: Option<GitOrigin>,
 }
 
 /// One directory of public files. Unchanged directories keep their id from
@@ -1906,6 +1912,7 @@ impl Repo {
             by: opts.by.clone(),
             time: now(),
             exposed: exposed.clone(),
+            git: None,
         };
         let raw = serde_json::to_vec(&commit).map_err(|e| RepoError::Corrupt(e.to_string()))?;
         let full = framed("commit", &raw);
@@ -4893,6 +4900,7 @@ impl Repo {
             by: by.clone(),
             time: now(),
             exposed: vec![],
+            git: None,
         };
         let raw = serde_json::to_vec(&commit).map_err(|e| RepoError::Corrupt(e.to_string()))?;
         let full = framed("commit", &raw);

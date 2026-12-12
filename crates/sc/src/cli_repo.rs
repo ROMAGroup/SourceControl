@@ -46,6 +46,39 @@ impl Who {
     }
 }
 
+/// `sc git ...`: move between Git and SourceControl.
+#[derive(Subcommand)]
+pub enum GitCmd {
+    /// Import the history of the Git repository at SRC into this repository.
+    /// Files are classified by each commit's .sc-visibility, or by this
+    /// repository's when the commit has none. Refuses public files that look
+    /// like secrets anywhere in the history, and unsafe paths. Running it
+    /// again imports only new commits; branches only move forward.
+    Import {
+        src: PathBuf,
+        /// Git branch to import (repeat for more; default: every branch).
+        #[arg(long = "branch")]
+        branches: Vec<String>,
+        /// Leave private files out when no vault is configured.
+        #[arg(long)]
+        skip_private: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Write branches and their history to the Git repository at DST
+    /// (created, bare, if missing). Only public files go out. Commits that
+    /// came from Git come out as the same Git commits when all their files
+    /// were public. Git refuses to rewrite a branch that moved on.
+    Export {
+        dst: PathBuf,
+        /// Branch to export (repeat for more; default: every branch).
+        #[arg(long = "branch")]
+        branches: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 #[derive(Subcommand)]
 pub enum RepoCmd {
     /// Create a repository here (a `.sc` directory) with an empty `main` branch.
@@ -88,6 +121,9 @@ pub enum RepoCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Git bridge: import a Git repository's history, or export to Git.
+    #[command(subcommand)]
+    Git(GitCmd),
     /// Bring a branch from the remote.
     Pull {
         /// Branch (default: current).
@@ -494,6 +530,82 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 match res.outcome {
                     "up-to-date" => println!("{onto} on the remote already has {branch} ({tip})"),
                     o => println!("{o}: {branch} is on the remote's {onto}, now at {tip}"),
+                }
+            }
+        }
+        RepoCmd::Git(GitCmd::Import {
+            src,
+            branches,
+            skip_private,
+            json,
+        }) => {
+            let r = here()?;
+            let v = vault_opt()?;
+            let opts = sc::repo::ImportOpts {
+                branches,
+                skip_private,
+            };
+            let res = r.import_git(&src, &opts, &by, v.as_ref())?;
+            if json {
+                println!("{}", serde_json::to_string(&res)?);
+            } else {
+                println!(
+                    "imported {} Git commit(s) ({} already here)",
+                    res.commits, res.known
+                );
+                for b in &res.branches {
+                    println!("  {:<11} {} at {}", b.outcome, b.name, short(&b.tip));
+                }
+                let lists = [
+                    ("never stored (policy says never)", &res.never),
+                    ("private, left out (--skip-private)", &res.private_skipped),
+                    ("symbolic links, not imported", &res.symlinks),
+                    ("submodules, not imported", &res.submodules),
+                    ("public, look at these (scanner warning)", &res.review),
+                ];
+                for (what, list) in lists {
+                    if !list.is_empty() {
+                        println!("{what}: {}", list.join(", "));
+                    }
+                }
+                if res.signatures_dropped > 0 {
+                    println!(
+                        "{} signed commit(s): imported, signatures not kept",
+                        res.signatures_dropped
+                    );
+                }
+            }
+        }
+        RepoCmd::Git(GitCmd::Export {
+            dst,
+            branches,
+            json,
+        }) => {
+            let r = here()?;
+            let res = r.export_git(&dst, &branches)?;
+            if json {
+                println!("{}", serde_json::to_string(&res)?);
+            } else {
+                println!(
+                    "exported {} commit(s) to {}{}; {} of {} from Git came out identical",
+                    res.commits,
+                    dst.display(),
+                    if res.created {
+                        " (new bare repository)"
+                    } else {
+                        ""
+                    },
+                    res.identical,
+                    res.from_git
+                );
+                for b in &res.branches {
+                    println!("  {} at {}", b.name, short(&b.tip));
+                }
+                if res.private_left_out > 0 {
+                    println!(
+                        "{} commit(s) had private files: those files stay out of Git",
+                        res.private_left_out
+                    );
                 }
             }
         }

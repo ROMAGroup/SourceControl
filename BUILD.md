@@ -181,7 +181,9 @@ Closes threat T19 (server shows different history to different clients).
   [data-models.md](https://github.com/ROMAGroup/DevelopmentHandbook/blob/main/standards/data-models.md).
 
 ## 11. Git bridge
-**Started**: `sc guard` and `sc hook install` protect Git commits today.
+**Built (offline)**: `sc git import` and `sc git export`; a round trip
+keeps every all-public Git commit identical (docs/git-bridge.md). Left:
+Git LFS, symlinks and submodules; files over 2 GiB.
 - **Need:** import existing Git repositories (ROMA's are on GitHub today) and
   export back, so the studio can move over gradually.
 - **Done when:** a round trip Git -> SourceControl -> Git keeps history and
