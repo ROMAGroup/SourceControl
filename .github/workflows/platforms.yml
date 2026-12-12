@@ -1,0 +1,28 @@
+name: platforms
+# Tier 3 (handbook speed.md): other platforms run after merge, nightly and
+# by hand, not on pull requests. The lock, vault and path code differ by
+# OS (BUILD.md: "test on all three when the code differs by OS"), and the
+# studio's development PC runs Windows. A failure here is fixed first,
+# like red CI on main.
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 7 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Every test, red-team suites included; format and lint are the same
+      # on every OS and already run on Linux before merge.
+      - run: cargo test --workspace
