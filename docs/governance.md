@@ -108,7 +108,10 @@ own** rules to what arrives:
   like one on a protected branch, by the day it arrives: only a merge
   commit of a commit a person approved with `--override-freeze`, holding
   exactly what was approved, by someone who wrote none of it. A frozen
-  branch is not created at the remote from new commits. Locally, merging
+  branch is not created at the remote from new commits; a freeze for it in
+  the rules of any branch the remote has, or of the pushed tip, counts
+  (the pusher writes the tip's rules, so the remote's own decide too).
+  Locally, merging
   into a frozen branch always makes a merge commit.
 - Approvals and check results travel with every push, including for a tip
   the remote already has (approved after it was first pushed).

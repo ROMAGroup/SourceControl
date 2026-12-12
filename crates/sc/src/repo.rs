@@ -4779,16 +4779,32 @@ impl Repo {
                 // A branch that is frozen today cannot be created from
                 // commits nobody approved (RF-6): only from a commit
                 // another branch here already has.
-                let gov = self.governance_at(Some(tip), v)?;
+                // The freeze is read from the rules of every branch already
+                // here as well as from the tip: the pusher wrote the tip's
+                // rules and could drop the freeze from them (RF-6b). Not
+                // only HEAD's: HEAD can name a branch the remote does not
+                // have (RV-1), and a freeze written in any branch's rules
+                // binds the new branch (RV-2).
+                let today = (now() / 86_400) as i64;
+                let line = |at: &str| -> Result<Option<usize>> {
+                    let gov = self.governance_at(Some(at), v)?;
+                    Ok(gov.frozen(branch, today).map(|f| f.line))
+                };
+                let mut freeze = line(tip)?;
+                for b in refs.branches.values() {
+                    if freeze.is_some() {
+                        break;
+                    }
+                    freeze = line(b)?;
+                }
                 let known = refs.branches.values().try_fold(false, |seen, b| {
                     Ok::<bool, RepoError>(seen || self.is_ancestor(tip, b)?)
                 })?;
-                if let Some(f) = gov.frozen(branch, (now() / 86_400) as i64)
+                if let Some(l) = freeze
                     && !known
                 {
                     return Err(RepoError::Governance(format!(
-                        "the remote refuses to create {branch} from new commits: it is frozen (line {}). Create it from a commit the remote already has, or after the freeze",
-                        f.line
+                        "the remote refuses to create {branch} from new commits: it is frozen (line {l}). Create it from a commit the remote already has, or after the freeze"
                     )));
                 }
             }
