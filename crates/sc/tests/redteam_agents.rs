@@ -202,6 +202,31 @@ fn ra_5_unicode_normalisation_twins_are_accepted() {
     );
 }
 
+/// RA-5c: names whose lower case differs but which Windows (upper-case
+/// table) and macOS (Unicode case folding) hold as one file: final and
+/// medial sigma, long s, micro sign. `to_lowercase` keeps each pair apart.
+// Linux only, as RA-5.
+#[cfg(target_os = "linux")]
+#[test]
+fn ra_5c_case_twins_that_lowercase_keeps_apart_are_accepted() {
+    for (a, b) in [
+        ("\u{3b1}\u{3c2}", "\u{3b1}\u{3c3}"),
+        ("\u{17f}.txt", "s.txt"),
+        ("\u{b5}", "\u{3bc}"),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let r = Repo::init(d.path()).unwrap();
+        fs::write(d.path().join(".sc-visibility"), "public **\n").unwrap();
+        write(d.path(), a, "one\n");
+        write(d.path(), b, "two\n");
+        let got = commit(&r, "twins", person());
+        assert!(
+            got.is_err(),
+            "committed {a:?} and {b:?}, one file on Windows and macOS"
+        );
+    }
+}
+
 /// RA-5b: the same twins through a landing (landed trees get the strict
 /// check; here a directory twin: `caf\u{e9}/x` against file `cafe\u{301}`).
 #[test]

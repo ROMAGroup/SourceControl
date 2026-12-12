@@ -4384,10 +4384,18 @@ fn check_checkout_paths<'a>(
 const WINDOWS_FORBIDDEN: [char; 6] = ['"', '<', '>', '|', '?', '*'];
 
 /// A name as Windows and macOS compare it, near enough: Unicode NFC, then
-/// lower case. Two names with the same fold are one file there.
+/// each character upper-cased and then lower-cased on its own. Two names
+/// with the same fold are one file there. Lower case alone keeps apart
+/// letters both systems join: final and medial sigma, long s and `s`, the
+/// micro sign and mu (RA-5c); going through upper case joins them, and
+/// per character so the final-sigma rule of `str::to_lowercase` does not
+/// split them again.
 fn fold_name(s: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
-    s.nfc().collect::<String>().to_lowercase()
+    s.nfc()
+        .flat_map(char::to_uppercase)
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 /// Lower-cased paths of a snapshot; an error if two paths collide.
