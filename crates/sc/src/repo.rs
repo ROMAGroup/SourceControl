@@ -44,6 +44,9 @@ const LOCK_WAIT_SECS: u64 = 60;
 const MAX_OBJECT: u64 = 1 << 31;
 /// Largest metadata file read (refs, config, local state).
 const MAX_META: u64 = 64 << 20;
+/// Largest approval or check record sent to another repository, in bytes.
+/// Real records are well under 4 KiB.
+const MAX_RECORD: usize = 64 << 10;
 
 /// Errors from repository operations. [`RepoError::exit_code`] maps them to
 /// the CLI's exit codes: 1 means "refused for a reason you can fix", 2 means
@@ -2535,7 +2538,10 @@ impl Repo {
             .collect();
         // A protected branch always gets a merge commit, so its first-parent
         // history shows every change that landed and the approvals for it.
-        if base.as_deref() == Some(ours.as_str()) && !protected_branch {
+        // ...and so does a frozen one, so a remote can bind what lands to
+        // the approved commit.
+        let frozen_here = gov.frozen(&here, (now() / 86_400) as i64).is_some();
+        if base.as_deref() == Some(ours.as_str()) && !protected_branch && !frozen_here {
             let _lock = self.lock()?;
             let mut refs = self.read_refs()?;
             self.still_at(&refs, &ours)?;
@@ -3818,12 +3824,16 @@ impl Repo {
     /// Judges one landed change on `branch` against the rules in force
     /// just before it (its first parent's): approvals, checks, freezes.
     /// Shared by `sc evidence` and by the receiving side of a push.
+    /// `today` is the day a remote judges a push (freezes are by the day a
+    /// change lands); evidence passes `None` to judge each commit by its own
+    /// day.
     fn judge(
         &self,
         branch: &str,
         id: &str,
         c: &Commit,
         v: Option<&Vault>,
+        today: Option<i64>,
     ) -> Result<EvidenceCommit> {
         let id = id.to_string();
         let p1 = c.parents.first().cloned();
@@ -3845,11 +3855,28 @@ impl Repo {
         };
         if let Some(p1) = &p1 {
             let gov = self.governance_at(Some(p1), v)?;
-            if gov.is_protected_branch(branch) {
-                let changed: Vec<Change> =
-                    self.guarded(&gov, &self.snapshot(p1, v)?, &self.snapshot(&id, v)?, v);
+            let day = today.unwrap_or((c.time / 86_400) as i64);
+            let protected_branch = gov.is_protected_branch(branch);
+            // While frozen, any branch is judged like a protected one, and
+            // every path it changes counts as protected: a merge commit
+            // must then hold exactly what the approved commit holds
+            // (RF-3, RF-4).
+            let frozen = gov.frozen(branch, day).is_some();
+            if protected_branch || frozen {
+                let before = self.snapshot(p1, v)?;
+                let after = self.snapshot(&id, v)?;
+                let changed: Vec<Change> = if protected_branch {
+                    self.guarded(&gov, &before, &after, v)
+                } else {
+                    diff_snapshots(&before, &after)
+                };
                 let protected: Vec<String> = changed.iter().map(|ch| ch.path.clone()).collect();
-                let day = (c.time / 86_400) as i64;
+                if c.parents.len() > 2 {
+                    // sc makes merges of two; a third parent would bring in
+                    // work nothing here judges (RF-21).
+                    item.ok = false;
+                    item.problem = Some("a merge must have exactly two parents".into());
+                }
                 match c.parents.get(1) {
                     Some(theirs) => {
                         for a in self.approvals(theirs)? {
@@ -3927,7 +3954,13 @@ impl Repo {
                         }
                     }
                     None => {
-                        if !gov.checks.is_empty() {
+                        if let Some(f) = gov.frozen(branch, day).filter(|_| !protected_branch) {
+                            item.ok = false;
+                            item.problem = Some(format!(
+                                "committed during a freeze (line {}); {branch} is frozen, so only a merge a person approved with --override-freeze lands",
+                                f.line
+                            ));
+                        } else if !gov.checks.is_empty() {
                             item.ok = false;
                             item.problem =
                                 Some("committed directly, without the branch's checks".into());
@@ -3972,7 +4005,7 @@ impl Repo {
                 break;
             }
             let p1 = c.parents.first().cloned();
-            let item = self.judge(branch, &id, &c, v)?;
+            let item = self.judge(branch, &id, &c, v, None)?;
             commits.push(item);
             cur = p1;
         }
@@ -4611,15 +4644,18 @@ impl Repo {
                 } else {
                     String::new()
                 };
-                let have: HashSet<&str> = have.lines().collect();
+                let mut have: HashSet<&str> = have.lines().collect();
                 let raw = read_capped(&from, MAX_META)?;
                 let text = String::from_utf8_lossy(&raw);
                 let mut add = String::new();
                 for l in text.lines() {
-                    // Only well-formed records travel.
-                    let ok = serde_json::from_str::<Approval>(l).is_ok()
-                        || serde_json::from_str::<CheckRecord>(l).is_ok();
-                    if ok && !have.contains(l) {
+                    // Only well-formed records of a sane size travel, each
+                    // once: a junk record cannot fill the receiver's file
+                    // until a real approval no longer fits (RF-17, RF-18).
+                    let ok = l.len() <= MAX_RECORD
+                        && (serde_json::from_str::<Approval>(l).is_ok()
+                            || serde_json::from_str::<CheckRecord>(l).is_ok());
+                    if ok && have.insert(l) {
                         add.push_str(l);
                         add.push('\n');
                     }
@@ -4710,7 +4746,24 @@ impl Repo {
         match &old {
             // The first branch of an empty repository sets up its rules.
             None if refs.branches.is_empty() => {}
-            None => self.check_new_protected_branch(refs, branch, tip)?,
+            None => {
+                self.check_new_protected_branch(refs, branch, tip)?;
+                // A branch that is frozen today cannot be created from
+                // commits nobody approved (RF-6): only from a commit
+                // another branch here already has.
+                let gov = self.governance_at(Some(tip), v)?;
+                let known = refs.branches.values().try_fold(false, |seen, b| {
+                    Ok::<bool, RepoError>(seen || self.is_ancestor(tip, b)?)
+                })?;
+                if let Some(f) = gov.frozen(branch, (now() / 86_400) as i64)
+                    && !known
+                {
+                    return Err(RepoError::Governance(format!(
+                        "the remote refuses to create {branch} from new commits: it is frozen (line {}). Create it from a commit the remote already has, or after the freeze",
+                        f.line
+                    )));
+                }
+            }
             Some(old) => {
                 if !self.is_ancestor(old, tip)? {
                     return Err(RepoError::Behind(format!(
@@ -4718,51 +4771,22 @@ impl Repo {
                     )));
                 }
                 let gov = self.governance_at(Some(old), v)?;
-                // A freeze applies to every branch (governance.md rule 6),
-                // not only protected ones. Here nothing moves the branch
-                // during one, except merges a person approved with
-                // `--override-freeze`, as a local commit or merge requires.
-                // Protected and held branches get this in `judge` below.
-                if !(gov.hold || gov.is_protected_branch(branch))
-                    && let Some(f) = gov.frozen(branch, (now() / 86_400) as i64)
-                {
-                    let overridden = |id: &str| {
-                        self.approvals(id).is_ok_and(|list| {
-                            list.iter().any(|a| {
-                                a.override_freeze && a.verify(&gov, &self.id, id, branch).is_ok()
-                            })
-                        })
-                    };
-                    // An approved tip covers the commits up to it (a local
-                    // merge of it fast-forwards); otherwise each new commit
-                    // must be a merge of an approved one.
-                    let mut cur = tip.to_string();
-                    while cur != *old && !overridden(tip) {
-                        let c = self.read_commit(&cur)?;
-                        if !c.parents.get(1).is_some_and(|t| overridden(t)) {
-                            return Err(RepoError::Governance(format!(
-                                "the remote refuses commit {} on {branch}: {branch} is frozen (line {}); only a merge a person approved with --override-freeze lands during a freeze",
-                                &cur[..12],
-                                f.line
-                            )));
-                        }
-                        cur = c.parents.first().cloned().ok_or_else(|| {
-                            RepoError::Governance(format!(
-                                "the remote refuses this history: {branch} is frozen and must continue from its current commit"
-                            ))
-                        })?;
-                    }
-                }
-                if gov.hold || gov.is_protected_branch(branch) {
+                // A freeze applies to every branch (governance.md rule 6):
+                // a frozen branch is judged like a protected one while the
+                // freeze lasts, by today's date, not the commits' own.
+                let today = (now() / 86_400) as i64;
+                let frozen = gov.frozen(branch, today).is_some();
+                if gov.hold || gov.is_protected_branch(branch) || frozen {
                     // Walk what would land, newest first, along first parents.
                     let mut cur = tip.to_string();
                     while cur != *old {
                         let c = self.read_commit(&cur)?;
-                        let verdict = self.judge(branch, &cur, &c, v)?;
+                        let verdict = self.judge(branch, &cur, &c, v, Some(today))?;
                         if !verdict.ok {
                             return Err(RepoError::Governance(format!(
-                                "the remote refuses commit {} on {branch}: {}",
+                                "the remote refuses commit {} on {branch}{}: {}",
                                 &cur[..12],
+                                if frozen { " (frozen today)" } else { "" },
                                 verdict.problem.unwrap_or_default()
                             )));
                         }

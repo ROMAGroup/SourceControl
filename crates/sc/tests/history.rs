@@ -777,11 +777,13 @@ fn t53_a_remote_holds_a_freeze_on_an_unprotected_branch() {
         )
         .unwrap();
     e.repo.switch("dev", None, false, &person("p")).unwrap();
-    // Not protected, so the approved merge fast-forwards; it still lands.
-    assert_eq!(
-        e.repo.merge("work", &person("p"), None).unwrap().outcome,
-        "fast-forward"
-    );
+    // During a freeze a merge always makes a merge commit, so the remote
+    // can check that it holds exactly what was approved; it lands.
+    let m = e.repo.merge("work", &person("p"), None).unwrap();
+    assert_eq!(m.outcome, "merged");
     e.repo.push(&h, "dev", &person("p"), None, None).unwrap();
-    assert_eq!(Repo::open(&h).unwrap().branches().unwrap()["dev"], work);
+    assert_eq!(
+        Repo::open(&h).unwrap().branches().unwrap()["dev"],
+        m.commit.unwrap()
+    );
 }

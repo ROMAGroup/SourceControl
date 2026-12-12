@@ -104,9 +104,12 @@ own** rules to what arrives:
 - On a protected branch, every change that would land is judged again:
   approvals, check results, freezes. A change that got onto someone's local
   `main` by editing `.sc` by hand is refused at the remote.
-- On any frozen branch, protected or not, the remote takes only what a
-  person approved with `--override-freeze`: an approved tip, or merges of
-  approved commits.
+- On any frozen branch, protected or not, the remote judges every change
+  like one on a protected branch, by the day it arrives: only a merge
+  commit of a commit a person approved with `--override-freeze`, holding
+  exactly what was approved, by someone who wrote none of it. A frozen
+  branch is not created at the remote from new commits. Locally, merging
+  into a frozen branch always makes a merge commit.
 - Approvals and check results travel with every push, including for a tip
   the remote already has (approved after it was first pushed).
 - Unsafe file names in a tree are refused before anything is written.
