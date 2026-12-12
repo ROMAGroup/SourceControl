@@ -86,10 +86,11 @@ fn cli_vault() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path().join("v");
     let key = d.path().join("k");
+    let out = sc_run(&dir, &key, "5", &["key", "new", key.to_str().unwrap()]);
     assert!(
-        sc_run(&dir, &key, "5", &["key", "new", key.to_str().unwrap()])
-            .status
-            .success()
+        out.status.success(),
+        "sc key new: {}",
+        String::from_utf8_lossy(&out.stderr)
     );
     assert!(
         sc_run(&dir, &key, "5", &["vault", "init", "--no-recovery"])
