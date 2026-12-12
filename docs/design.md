@@ -105,7 +105,10 @@ A repository is a `.sc/` directory at the root.
   refused if it contains `..`, is absolute, has a drive letter or a
   backslash, or contains `.sc`/`.git` (in any case, at any depth, including
   8.3 short names like `GIT~1`). Device names, a trailing dot or space, and
-  paths that collide by case are refused too. Commit applies the same rules,
+  paths that collide by case are refused too. New commits, landings and Git
+  imports also refuse `" < > | ? *` (Windows cannot write them) and names
+  equal under Unicode NFC plus case; reading history does not, so trees an
+  older build stored stay readable. Commit applies the same rules,
   so a tree that works on one OS works on every OS (`t42_*`, `rt_h3*`).
 
 ## Sync
