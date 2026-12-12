@@ -4,7 +4,7 @@ A brief for the agent that builds SourceControl's next stage. It says **what**
 is needed and how to know it works. It deliberately does **not** say how:
 architecture, algorithms, formats, libraries and languages are your
 decisions. Make them, write each big one down in `docs/design.md` with the
-reason, and mark anything only Pranav can decide as `TODO(Pranav)`.
+reason, and mark anything only the studio lead can decide as `TODO(lead)`.
 
 ## Before you start
 1. Read About's [AGENTS.md](https://github.com/ROMAGroup/About/blob/main/AGENTS.md),
@@ -89,7 +89,7 @@ the network, the 100-client benchmark, and packing objects.
 
 ## 3b. Repository size
 - **Need:** one repository can hold at least **1 TB** of content and history
-  (Pranav, 2026-12-01). Where the server runs is not decided, so storage
+  (studio lead, 2026-12-01). Where the server runs is not decided, so storage
   must not assume one provider.
 - **Must:** clone, fetch and status stay usable at that size (people and
   agents don't download the whole terabyte to work on a part of it).
@@ -104,7 +104,8 @@ the network, the 100-client benchmark, and packing objects.
   run small server-side jobs (scans, checks) instead of doing them locally.
 - **Must:** it is not an agent (it may use rules, scanners and scripts);
   every request is authenticated and logged; it never receives private file
-  contents in plaintext unless a decision by Pranav allows it; it answers
+  contents in plaintext unless a decision by the studio lead allows
+  it; it answers
   fast enough to sit in the push path.
 - **Done when:** an agent can query it and get answers during a push, a
   blocked secret is refused with a reason, and the request log shows who
@@ -194,11 +195,11 @@ Git LFS, symlinks and submodules; files over 2 GiB.
 - Remember the highest index counter per client to detect rollback (T5).
 - Garbage collection of objects no entry uses, including retired vaults.
 - Key recovery exists (primary and recovery key slots). Team-level recovery
-  is a TODO(Pranav) in `docs/security/crypto.md`.
+  is a TODO(lead) in `docs/security/crypto.md`.
 
-## Decided by Pranav
-- TODO(Pranav): which sections to build first.
-- TODO(Pranav): where the server runs (self-hosted or cloud) and who operates
+## Open decisions
+- TODO(lead): which sections to build first.
+- TODO(lead): where the server runs (self-hosted or cloud) and who operates
   it. Known so far: it must hold at least 1 TB per repository.
-- TODO(Pranav): whether the code safety monitor may ever see private contents.
-- TODO(Pranav): UI stack for the development environment and review views.
+- TODO(lead): whether the code safety monitor may ever see private contents.
+- TODO(lead): UI stack for the development environment and review views.
