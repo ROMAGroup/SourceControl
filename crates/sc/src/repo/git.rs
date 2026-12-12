@@ -941,12 +941,35 @@ impl Repo {
             };
             self.write_refs(&refs)?;
         }
-        // Imported history is checked against the file locks like a push,
-        // every branch before any moves (RL-15).
-        for (_, old, new) in &moves {
-            if old.as_deref() != Some(new.as_str()) {
-                self.check_received_locks(&refs, old.as_deref(), new)?;
+        // Imported history is checked against the branch rules and the
+        // file locks like a push, every branch before any moves (RL-15).
+        // The commits name their Git authors, so an agent that runs the
+        // import is held to what it may change itself: `agent-deny` paths
+        // and the rules file.
+        for (b, old, new) in &moves {
+            if old.as_deref() == Some(new.as_str()) {
+                continue;
             }
+            self.check_received_rules(&refs, b, old.as_deref(), new, v)?;
+            if let (Some(agent), Some(o)) = (&by.agent, old) {
+                let gov = self.governance_at(Some(o), v)?;
+                let before = self.snapshot_visible(o, v)?;
+                for ch in diff_snapshots(&before, &self.snapshot_visible(new, v)?) {
+                    if ch.path == gov::GOV_FILE {
+                        return Err(RepoError::Governance(format!(
+                            "an agent cannot change {} on {b}, by import either; a person runs this import",
+                            gov::GOV_FILE
+                        )));
+                    }
+                    if let Some(line) = gov.agent_denied(agent, &ch.path) {
+                        return Err(RepoError::Governance(format!(
+                            "agent {agent} may not change {} on {b} (line {line}), by import either; a person runs this import",
+                            ch.path
+                        )));
+                    }
+                }
+            }
+            self.check_received_locks(&refs, old.as_deref(), new)?;
         }
         for (b, old, new) in moves {
             if old.as_deref() == Some(new.as_str()) {
