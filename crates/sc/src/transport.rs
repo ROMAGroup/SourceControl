@@ -37,6 +37,10 @@ fn tls_err(e: impl std::fmt::Display) -> TransportError {
 }
 
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    // rustls 0.23.48 deprecates ring's provider because ring has no
+    // post-quantum key exchange. ring stays the documented choice
+    // (docs/security/crypto.md) until switching providers is decided.
+    #[allow(deprecated)]
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
