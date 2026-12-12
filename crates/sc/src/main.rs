@@ -122,7 +122,29 @@ enum VaultCmd {
 
 type Res = Result<ExitCode, Box<dyn std::error::Error>>;
 
+/// Stack for the thread that runs a command. Windows gives a program's main
+/// thread 1 MiB, Linux and macOS 8 MiB; a debug build of this CLI overflowed
+/// 1 MiB once it had enough commands (found by the first Windows CI run, see
+/// tests/cli_stack.rs). Running on a thread with a stack of known size makes
+/// every OS behave the same.
+const STACK_BYTES: usize = 16 << 20;
+
 fn main() -> ExitCode {
+    match std::thread::Builder::new()
+        .name("sc".into())
+        .stack_size(STACK_BYTES)
+        .spawn(run)
+    {
+        // A panic has already printed its message; exit as Rust does.
+        Ok(h) => h.join().unwrap_or(ExitCode::from(101)),
+        Err(e) => {
+            eprintln!("sc: could not start: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run() -> ExitCode {
     let cli = Cli::parse();
     let r = match cli.cmd {
         Cmd::Repo(cmd) => return cli_repo::run(cmd, &cli.who),
