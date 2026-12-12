@@ -4952,6 +4952,9 @@ impl Repo {
         // The commit object goes last, after everything beneath it.
         batch.push((id.clone(), full));
         self.write_in_order(&batch)?;
+        // The landed branch was pushed before a lock may have been taken:
+        // check what it brings onto `onto` now (RL-1).
+        self.check_received_locks(&refs, Some(&cur), &id)?;
         self.move_branch(&mut refs, onto, Some(id.clone()), "land", by)?;
         Ok(("landed", id))
     }

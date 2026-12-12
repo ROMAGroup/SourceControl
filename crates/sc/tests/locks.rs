@@ -416,3 +416,90 @@ fn t120_the_remote_refuses_pushed_commits_that_change_a_locked_file() {
         "created"
     );
 }
+
+/// A crafted merge that takes an old version through a fresh commit built
+/// on an old parent (which itself leaves the file alone) is still a change
+/// at the hub: the merge is judged against a clean three-way merge.
+#[test]
+fn t120_a_crafted_merge_through_a_fresh_side_commit_is_refused() {
+    let e = started();
+    let c1 = e.repo.branches().unwrap()["main"].clone();
+    let h = hub(&e);
+    e.repo.push(&h, "main", &person("ann"), None, None).unwrap();
+    e.repo.set_remote(&h).unwrap();
+    let b_root = e.d.path().join("b");
+    let (b, _) = Repo::clone_from(&h, &b_root, &person("bea"), None, None).unwrap();
+    put(&e.root, "art/hero.png", "ann's v2");
+    commit(&e.repo, "ann v2", person("ann")).unwrap();
+    e.repo.push(&h, "main", &person("ann"), None, None).unwrap();
+    e.repo
+        .lock_files(&paths(&["art/hero.png"]), "", &person("ann"))
+        .unwrap();
+    b.pull(&h, "main", false, &person("bea"), None, None)
+        .unwrap();
+    // A side commit on the old base that leaves the file alone.
+    b.create_branch("old", Some(&c1), &person("bea")).unwrap();
+    b.switch("old", None, false, &person("bea")).unwrap();
+    put(&b_root, "src/c.rs", "fn c() {}\n");
+    let x = commit(&b, "x", person("bea")).unwrap();
+    b.switch("main", None, false, &person("bea")).unwrap();
+    // A hand-made merge of it that takes the old version of the file.
+    fs::write(
+        b_root.join(".sc").join("local").join("merge.json"),
+        format!(r#"{{"theirs":"{x}","branch":"old"}}"#),
+    )
+    .unwrap();
+    put(&b_root, "art/hero.png", "v1");
+    put(&b_root, "src/c.rs", "fn c() {}\n");
+    if commit(&b, "sneaky", person("bea")).is_ok() {
+        assert!(is_locked(b.push(&h, "main", &person("bea"), None, None)));
+    }
+    let hub_repo = Repo::open(&h).unwrap();
+    let tip = hub_repo.branches().unwrap()["main"].clone();
+    assert_eq!(
+        hub_repo.read_file(&tip, "art/hero.png", None).unwrap(),
+        b"ann's v2"
+    );
+}
+
+/// Honest work around a lock still flows: Bea merges Ann's locked-file
+/// work with her own and pushes, and Ann lands her own branch.
+#[test]
+fn merging_and_landing_the_holders_work_is_accepted() {
+    let e = started();
+    let h = hub(&e);
+    e.repo.push(&h, "main", &person("ann"), None, None).unwrap();
+    e.repo.set_remote(&h).unwrap();
+    let b_root = e.d.path().join("b");
+    let (b, _) = Repo::clone_from(&h, &b_root, &person("bea"), None, None).unwrap();
+    e.repo
+        .lock_files(&paths(&["art/hero.png"]), "", &person("ann"))
+        .unwrap();
+    // Ann works on a branch and lands it while main moves on.
+    e.repo.switch("paint", None, true, &person("ann")).unwrap();
+    put(&e.root, "art/hero.png", "ann's v2");
+    commit(&e.repo, "ann v2", person("ann")).unwrap();
+    put(&b_root, "src/b.rs", "fn b() {}\n");
+    commit(&b, "bea b", person("bea")).unwrap();
+    b.push(&h, "main", &person("bea"), None, None).unwrap();
+    let r = e
+        .repo
+        .land(&h, "paint", "main", &person("ann"), None, None)
+        .unwrap();
+    assert_eq!(r.outcome, "landed");
+    // Bea brings it in with her own new work and pushes: fine.
+    put(&b_root, "src/d.rs", "fn d() {}\n");
+    commit(&b, "bea d", person("bea")).unwrap();
+    b.pull(&h, "paint", false, &person("bea"), None, None).ok();
+    let m = b.merge("paint", &person("bea"), None).unwrap();
+    assert!(
+        m.outcome == "merged" || m.outcome == "fast-forward",
+        "{m:?}"
+    );
+    b.pull(&h, "main", false, &person("bea"), None, None).ok();
+    let r = b.push(&h, "main", &person("bea"), None, None);
+    assert!(
+        !matches!(r, Err(RepoError::FileLocked(_))),
+        "honest merge refused: {r:?}"
+    );
+}

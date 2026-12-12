@@ -479,9 +479,31 @@ pub fn run(cmd: RepoCmd, who: &Who) -> ExitCode {
 }
 
 /// A path from the command line as stored: `/`-separated, no leading `./`.
-fn norm_path(p: &str) -> String {
+/// A path as typed, from the current directory, as a repository path
+/// (RL-7). `..` that leaves the repository is kept, so it is refused.
+fn repo_path(r: &Repo, p: &str) -> String {
     let p = p.replace('\\', "/");
-    p.trim_start_matches("./").to_string()
+    if p.starts_with('/') || p.is_empty() {
+        return p;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if let (Ok(cwd), Ok(root)) = (
+        std::env::current_dir().and_then(std::fs::canonicalize),
+        std::fs::canonicalize(r.root()),
+    ) && let Ok(rel) = cwd.strip_prefix(&root)
+    {
+        parts.extend(rel.iter().map(|c| c.to_string_lossy().into_owned()));
+    }
+    for c in p.split('/') {
+        match c {
+            "" | "." => {}
+            ".." if parts.last().is_some_and(|l| l != "..") => {
+                parts.pop();
+            }
+            _ => parts.push(c.to_string()),
+        }
+    }
+    parts.join("/")
 }
 
 fn here() -> Result<Repo, RepoError> {
@@ -559,7 +581,7 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
         }
         RepoCmd::Lock { paths, note, json } => {
             let r = here()?;
-            let paths: Vec<String> = paths.iter().map(|p| norm_path(p)).collect();
+            let paths: Vec<String> = paths.iter().map(|p| repo_path(&r, p)).collect();
             let locks = r.lock_files(&paths, &note, &by)?;
             if json {
                 println!("{}", serde_json::to_string(&locks)?);
@@ -576,7 +598,7 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             json,
         } => {
             let r = here()?;
-            let paths: Vec<String> = paths.iter().map(|p| norm_path(p)).collect();
+            let paths: Vec<String> = paths.iter().map(|p| repo_path(&r, p)).collect();
             if break_lock && reason.as_deref().is_none_or(|x| x.trim().is_empty()) {
                 return Err("--break needs --reason \"why\"".into());
             }

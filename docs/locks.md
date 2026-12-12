@@ -19,28 +19,45 @@ Threats T116 to T121 in [security/threat-model.md](security/threat-model.md).
   spend time on them.
 
 ## Rules
-- **Locks live in the shared repository**: the remote when one is set,
-  otherwise this repository. Every clone reads and writes the same table,
+- **Locks live in the shared repository**: the end of the chain of
+  remotes (a clone of a clone uses the hub's), otherwise this repository. Every clone reads and writes the same table,
   under that repository's own lock, so two people cannot take one file at
   the same moment. Locks survive restarts.
 - **A commit that changes a file someone else has locked is refused**
-  (exit 1), and so is **a push** carrying such a commit: the shared
-  repository checks every new commit itself, so a client that skips its
-  own check cannot get around a lock. A change counts when the file
-  differs from every parent, so merging the holder's own work is fine.
+  (exit 1), and so is **a push, a landing (`sc land`) or a Git import**
+  carrying such a commit: the shared repository checks every new commit
+  itself, so a client that skips its own check cannot get around a lock.
+  A plain commit changes a file when it differs from its parent; a merge
+  changes it when it differs from what a clean three-way merge of its
+  parents gives. So merging the holder's own work is fine, and a crafted
+  merge cannot bring back an older version. Deleting or renaming a locked
+  file, even only its case, is a change.
+- **One file, one lock, however it is spelled.** Paths are compared the
+  way Windows and macOS compare them (case and Unicode form), so
+  `art/Hero.png` is the lock on `art/hero.png`. A directory cannot be
+  locked; lock its files. Paths given to the CLI are relative to the
+  current directory.
 - **Holder means the same person and the same agent.** A person's lock
   does not cover an agent working for them: the person may be editing the
   file by hand.
 - **Agents never break a lock.** Only a person does, with a reason.
 - **Public files only, for now.** A lock names its file in the shared
-  repository in plaintext; a private file's name must never be there. Locks
+  repository in plaintext; a private file's name, or a private
+  directory's, must never be there. Locks
   for private files wait for name keys shared between clones (vault
   follow-ups).
-- **The log is append-only and hash-chained** (`.sc/locks.jsonl`): every
-  line names the BLAKE3 hash of the line before it, so an edited or removed
-  line is reported as corruption. The table (`.sc/locks.json`) is written
-  after the log, so a crash never hides a change. A damaged table stops
-  commits instead of being read as "no locks".
+- **Agents cannot lock the rules files** (`.sc-governance`,
+  `.sc-visibility` and other `.sc-` files): people change those.
+- **The log is the record** (`.sc/locks.jsonl`): append-only, every line
+  names the BLAKE3 hash of the line before it. The table
+  (`.sc/locks.json`) is a copy that names the last log line it includes.
+  If the log has lines past it (a crash between the two writes) or the
+  table is missing, the table is rebuilt from the log; if the table names
+  a line the log does not have (the log was cut short, or the table
+  edited), that is corruption. A torn last line from a crash is not part
+  of the record and is cut off at the next write. A damaged table or log
+  stops commits instead of being read as "no locks".
+- **Limits:** 1,000 paths per command; a table over 8 MiB is refused.
 
 ## Limits
 - **Who you are is what you say**, as everywhere in `sc` until the network
@@ -52,5 +69,11 @@ Threats T116 to T121 in [security/threat-model.md](security/threat-model.md).
   lock exists. Wait for the unlock, pull, and make the change again on top
   of the holder's version.
 - Locks are not tied to a branch: a locked file is locked on every branch.
+- The shared repository compares public files only: if the holder makes a
+  locked file private, only clients check later changes to it (RL-17).
+- While a file is locked, a push walks every new commit and builds its
+  file lists; the cost on very large pushes is not measured yet (RL-19).
+- If the shared repository cannot be reached, commits are refused rather
+  than ignoring locks.
 - Large binary storage and transfer (the other half of section 8) is not
   built yet.
