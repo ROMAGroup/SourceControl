@@ -804,3 +804,46 @@ fn t42_names_windows_cannot_write_cannot_be_committed() {
         }
     }
 }
+
+/// Issue #30: the remote remembers each commit's rules file between pushes
+/// (`local/rules-index`). A branch whose rules gain a freeze after the index
+/// was filled must still stop a new frozen branch: entries are per commit,
+/// and a commit's rules never change. Junk in the index is ignored.
+#[test]
+fn t53_a_warm_rules_index_still_sees_a_new_freeze() {
+    let e = env("public **\n");
+    put(&e, ".sc-governance", "\n");
+    put(&e, "a", "1\n");
+    commit(&e, "init", person("p")).unwrap();
+    let h = e._d.path().join("hub");
+    Repo::init_bare(&h, None).unwrap();
+    e.repo.push(&h, "main", &person("p"), None, None).unwrap();
+    e.repo.create_branch("dev", None, &person("p")).unwrap();
+    e.repo.push(&h, "dev", &person("p"), None, None).unwrap();
+    // Fill the index: a new branch push reads every branch's rules.
+    e.repo.switch("warm", None, true, &person("p")).unwrap();
+    put(&e, "w", "w\n");
+    commit(&e, "warm", person("p")).unwrap();
+    e.repo.push(&h, "warm", &person("p"), None, None).unwrap();
+    let index = h.join(".sc/local/rules-index");
+    assert!(index.exists(), "the push filled the index");
+    // Junk and a torn line are skipped.
+    let mut text = fs::read_to_string(&index).unwrap();
+    text.push_str("not an id at all\nabc");
+    fs::write(&index, text).unwrap();
+    // Now dev freezes `later`, by a person, pushed to the remote.
+    e.repo.switch("dev", None, false, &person("p")).unwrap();
+    put(&e, ".sc-governance", "freeze later 2000-01-01 2999-12-31\n");
+    commit(&e, "freeze later", person("p")).unwrap();
+    e.repo.push(&h, "dev", &person("p"), None, None).unwrap();
+    // A new `later` from new commits is refused.
+    e.repo.switch("main", None, false, &person("p")).unwrap();
+    e.repo.switch("later", None, true, &person("p")).unwrap();
+    put(&e, "b", "2\n");
+    commit(&e, "work", agent("claude", "p")).unwrap();
+    let r = e.repo.push(&h, "later", &person("p"), None, None);
+    assert!(
+        matches!(r, Err(RepoError::Governance(ref m)) if m.contains("frozen")),
+        "{r:?}"
+    );
+}

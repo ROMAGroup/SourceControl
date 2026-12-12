@@ -93,6 +93,48 @@ fn main() {
     git_bench(&r, d.path());
     timed("fsck (every object)", || r.fsck().unwrap());
     agents_bench(d.path(), 100);
+    for n in [10, 300, 1200] {
+        branches_bench(d.path(), n);
+    }
+}
+
+/// Issue #30: landing one small change on a remote that already holds `n`
+/// branches (one per finished agent task, each with its own commit). Median
+/// of 9 landings.
+fn branches_bench(dir: &Path, n: usize) {
+    let base = dir.join(format!("branches-{n}"));
+    let seed = base.join("seed");
+    fs::create_dir_all(&seed).unwrap();
+    let r = Repo::init(&seed).unwrap();
+    fs::write(seed.join(".sc-visibility"), "public **\n").unwrap();
+    fs::write(seed.join("README"), "start\n").unwrap();
+    commit(&r, "start");
+    let hub = base.join("hub");
+    Repo::init_bare(&hub, None).unwrap();
+    r.push(&hub, "main", &by(), None, None).unwrap();
+    for i in 0..n {
+        let b = format!("task/{i}");
+        r.switch(&b, None, true, &by()).unwrap();
+        fs::write(seed.join(format!("t{i}.txt")), "done\n").unwrap();
+        commit(&r, "task");
+        r.push(&hub, &b, &by(), None, None).unwrap();
+        r.switch("main", None, false, &by()).unwrap();
+    }
+    let mut times = Vec::new();
+    for i in 0..9 {
+        let b = format!("next/{i}");
+        r.switch(&b, None, true, &by()).unwrap();
+        fs::write(seed.join(format!("n{i}.txt")), "next\n").unwrap();
+        commit(&r, "next");
+        let t0 = Instant::now();
+        r.land(&hub, &b, "main", &by(), None, None).unwrap();
+        times.push(t0.elapsed());
+        r.switch("main", None, false, &by()).unwrap();
+        r.pull(&hub, "main", false, &by(), None, None).unwrap();
+    }
+    times.sort();
+    let label = format!("land 1 change, {n} branches on the remote (median of 9)");
+    println!("{label:<55}{:>10.2} ms", times[4].as_secs_f64() * 1e3);
 }
 
 /// BUILD.md section 1: `n` agents, each with its own clone of a small
