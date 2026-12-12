@@ -40,8 +40,12 @@ Working offline version control with business controls; no server yet.
   push). Anything that needs judgment is refused and merged locally.
 - **Fast.** On 2,000 files: status in about 16 ms, a one-file commit in
   tens of milliseconds. Numbers and limits: [docs/design.md](docs/design.md).
-- **Works with Git today.** `sc hook install` makes every `git commit` run
-  `sc guard`, which blocks secrets and key files.
+- **Works with Git today.** `sc git import` brings a Git repository's whole
+  history in (secrets anywhere in it are refused, private files go to the
+  vault) and `sc git export` writes it back: commits that were all public
+  come out as the very same Git commits. `sc hook install` makes every
+  `git commit` run `sc guard`, which blocks secrets and key files.
+  See [docs/git-bridge.md](docs/git-bridge.md).
 
 Not built yet: sync over the network, and the rest of [BUILD.md](BUILD.md).
 
@@ -79,6 +83,9 @@ sc land my-branch --onto main                    # push and merge there, in one 
 sc clone /shared/demo ../demo-copy
 
 # Existing Git repositories
+sc init game && cd game && printf 'public **\n' > .sc-visibility
+sc git import ../game-git                        # whole history; again for new commits
+sc git export ../game-out.git                    # back to Git (public files only)
 sc hook install                                  # every git commit runs `sc guard`
 
 # The vault
@@ -101,6 +108,7 @@ leaked: `sc vault rotate`. Lose both and nobody can open the vault, by design.
 - [docs/governance.md](docs/governance.md): approvals, owners, freezes, audit and evidence
 - [docs/integrity.md](docs/integrity.md): how test cheating is detected and prevented
 - [docs/merge.md](docs/merge.md): how merging works and why
+- [docs/git-bridge.md](docs/git-bridge.md): importing from and exporting to Git
 - [docs/security/](docs/security/): threat model, crypto, what lives where
 - [docs/agents/workflow.md](docs/agents/workflow.md): research, test, audit and red-team workflow
 

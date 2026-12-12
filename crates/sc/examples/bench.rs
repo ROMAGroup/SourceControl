@@ -90,6 +90,7 @@ fn main() {
         r.merge("feature", &by(), None).unwrap()
     });
     sync_bench(&r, d.path());
+    git_bench(&r, d.path());
     timed("fsck (every object)", || r.fsck().unwrap());
     agents_bench(d.path(), 100);
 }
@@ -202,4 +203,44 @@ fn sync_bench(r: &Repo, dir: &Path) {
     timed("pull 20 small commits at once", || {
         c.pull(&hub, "main", false, &by(), None, None).unwrap()
     });
+}
+
+/// BUILD.md section 11: this history out to Git, back in, and out again.
+/// Skipped when `git` is not installed.
+fn git_bench(r: &Repo, dir: &Path) {
+    let has_git = std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !has_git {
+        println!("git bridge: skipped (git not installed)");
+        return;
+    }
+    let n = r
+        .log(&r.head().unwrap().unwrap(), usize::MAX)
+        .unwrap()
+        .len();
+    let g1 = dir.join("bench-export.git");
+    timed(&format!("git export, {n} commits, new repository"), || {
+        r.export_git(&g1, &[]).unwrap()
+    });
+    let root = dir.join("bench-import");
+    fs::create_dir_all(&root).unwrap();
+    let r2 = Repo::init(&root).unwrap();
+    fs::write(root.join(".sc-visibility"), "public **\n").unwrap();
+    let opts = sc::repo::ImportOpts::default();
+    timed(&format!("git import, {n} commits, with checkout"), || {
+        r2.import_git(&g1, &opts, &by(), None).unwrap()
+    });
+    timed("git import again, nothing new", || {
+        r2.import_git(&g1, &opts, &by(), None).unwrap()
+    });
+    let g2 = dir.join("bench-export2.git");
+    let res = timed("git export of the imported history", || {
+        r2.export_git(&g2, &[]).unwrap()
+    });
+    println!(
+        "  round trip: {} of {} commits identical in Git",
+        res.identical, res.commits
+    );
 }
