@@ -13,23 +13,29 @@ inside a SourceControl repository.
   becomes one commit here with the same parents, message, author name and
   time, and remembers where it came from (`git` in the commit: Git id,
   author and committer lines, executable files).
-- **Classified per commit.** A commit is classified by the `.sc-visibility`
-  in its own Git tree. A commit without one is classified by this
-  repository's `.sc-visibility`, and that file is added to the commit's
-  tree, so the history records which rules made each file public (and a
-  later policy change is judged against them, like any commit).
+- **Classified by the stricter rules.** Each file gets the stricter class
+  of this repository's `.sc-visibility` and the one in its Git commit (if
+  any): in Git anyone can edit that file in any commit, so it can make a
+  file more private, never more public (RG-4). A commit without one gets
+  this repository's `.sc-visibility` added to its tree, so the history
+  records the rules that classified it.
 - **Private files** go to the vault, encrypted, with their names in the
   vault too. Without a vault the import is refused, or with
   `--skip-private` they are left out and listed. `never` files are never
   stored and are listed.
 - **Refused, with nothing moved:**
   - a public file that looks like a secret in any commit, even one deleted
-    later. It is caught before anything is written. Fix the history in
+    later. A first pass reads and checks every new commit and writes
+    nothing; only then does a second pass store them. Fix the history in
     Git (or make the path private) and import again;
   - a path that is unsafe on any OS (`.sc`, device names, trailing dots,
     names that clash by case or Unicode form);
   - a shallow clone (a parent is missing);
-  - a branch here that has commits the Git branch does not.
+  - a branch here that has commits the Git branch does not;
+  - a commit here that claims to come from a Git commit but differs from
+    it (parents, message, author, or any file it holds). Every commit an
+    import builds on is checked against Git first, whatever the policy
+    is now, so a forged origin cannot steer a re-import (RG-7).
 - **Not imported, and listed:** symbolic links and submodules. Signed
   commits are imported without their signature.
 - **Again** imports only Git commits not imported before (found through
@@ -37,10 +43,16 @@ inside a SourceControl repository.
   move is journaled as `import`, by whoever ran it.
 - A repository with no commits takes Git's current branch and checks it
   out. An untracked file in the way is only fine if identical.
+- The source must be the repository itself: Git never looks in the folders
+  above it (RG-6).
+- If the checkout is refused (an untracked file in the way), objects that
+  passed every check stay on disk unreferenced; nothing moved.
 
 ## Export
 `sc git export <dir> [--branch b]... [--json]`. `<dir>` is created as a
-bare Git repository if it is not a Git repository yet.
+bare Git repository if it does not exist or is empty. A folder that holds
+other files and is not a Git repository is refused (RG-8), and so is a
+folder inside another Git repository that is not one itself (RG-5).
 - **Public files only.** The export reads public trees and never opens the
   vault, so private files and their names cannot reach Git. A `.sc-visibility`
   the import added is left out again.
@@ -55,16 +67,21 @@ bare Git repository if it is not a Git repository yet.
 - Git's own plumbing does the Git side: `rev-list`, one long-running
   `cat-file --batch` for reading, `fast-import` for writing. No Git
   library crate; Git parses its own formats.
-- Only plumbing that runs no hooks. Every `GIT_*` variable is removed, the
-  system config is off, `core.fsmonitor` is off and replace refs are
-  ignored, so neither the caller's environment nor a hostile repository's
-  config runs code (T104).
+- Every git call assumes the repository's own config may try to run code,
+  and closes the known ways (T104): hooks point at an empty directory (Git
+  runs a `reference-transaction` hook on any ref update, RG-3); fetching is
+  off (`protocol.allow=never`, `GIT_NO_LAZY_FETCH`), so a partial clone
+  cannot fetch a missing object through its own `core.sshCommand` or
+  `uploadpack` (RG-1, RG-2); `core.fsmonitor` is off; replace refs are
+  ignored; every `GIT_*` variable of the caller is removed; system config
+  is off; Git does not search above the given folder.
 - Nothing written to the fast-import stream can be read as a command:
   messages and files are length-prefixed, paths quoted, branch names
   checked, author lines checked or rebuilt (T103).
-- Git trees are flattened once per tree id, files read once per blob id,
-  and path checks run once per path, so an import costs about what the same
-  commits cost made here. Objects are flushed in batches of up to 64 MiB.
+- Git trees are flattened once per tree id, files scanned once per blob id,
+  and path checks run once per path. The check pass reads every new public
+  file once and the store pass again: the price of writing nothing until
+  the whole history passed. Objects are flushed in batches of up to 64 MiB.
 
 ## Speed
 `cargo xtask bench`, release build, Linux cloud container (4 cores),
@@ -72,10 +89,10 @@ bare Git repository if it is not a Git repository yet.
 
 | Operation | Time |
 |---|---|
-| Export to a new Git repository | 288 ms |
-| Import, with checkout of 2,000 files | 930 ms |
-| Import again, nothing new | 14 ms |
-| Export of the imported history | 382 ms (126 of 126 identical) |
+| Export to a new Git repository | 297 ms |
+| Import, with checkout of 2,000 files | 913 ms |
+| Import again, nothing new | 145 ms (checks the tip against Git: reads its 2,000 files) |
+| Export of the imported history | 394 ms (126 of 126 identical) |
 
 ## Limits
 - Files over 2 GiB, Git LFS pointers (imported as the pointer file),

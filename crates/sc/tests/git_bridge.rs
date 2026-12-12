@@ -496,3 +496,28 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
     }
     out
 }
+
+#[test]
+fn import_again_after_a_policy_change_still_builds_on_what_was_imported() {
+    let e = env("public **\n");
+    put(&e.src, "a.txt", b"1\n");
+    put(&e.src, "b.log", b"x\n");
+    git(&e.src, &["add", "-A"]);
+    git(&e.src, &["commit", "-q", "-m", "one"]);
+    let by = importer();
+    e.repo
+        .import_git(&e.src, &ImportOpts::default(), &by, None)
+        .unwrap();
+    // Work happens on another branch; `main` mirrors Git. The rules got
+    // stricter here; the first commit is still Git's.
+    e.repo.switch("work", None, true, &by).unwrap();
+    fs::write(e.root.join(".sc-visibility"), "public **\nnever **/*.log\n").unwrap();
+    put(&e.src, "a.txt", b"2\n");
+    git(&e.src, &["commit", "-q", "-am", "two"]);
+    let res = e
+        .repo
+        .import_git(&e.src, &ImportOpts::default(), &by, None)
+        .unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(res.commits, 1);
+    assert_eq!(res.never, vec!["b.log".to_string()]);
+}

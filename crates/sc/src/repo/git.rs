@@ -101,7 +101,24 @@ const IMPORT_POLICY: &str = "import-policy";
 /// Most paths listed in each part of an import report.
 const LIST_CAP: usize = 200;
 
-/// A `git` command for `dir` with a clean environment.
+/// An empty directory used as `core.hooksPath`, so no hook ever runs.
+/// Made once per process with a random name, so nobody can plant one.
+fn no_hooks() -> Result<&'static Path> {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    if let Some(d) = DIR.get() {
+        return Ok(d);
+    }
+    let d = scratch_dir("no-hooks")?;
+    Ok(DIR.get_or_init(|| d))
+}
+
+/// A `git` command for `dir` with a clean environment. Assumes any git
+/// call can be steered by the repository's own config, and closes the
+/// ways that run code: hooks (an empty hooks directory), fetching from
+/// anywhere (`protocol.allow=never`, no lazy fetch in partial clones:
+/// RG-1, RG-2), the file-system monitor, replace refs, and the caller's
+/// `GIT_*` variables. Git does not look above `dir` for a repository
+/// (RG-5, RG-6).
 fn git(dir: &Path) -> Command {
     let mut c = Command::new("git");
     for (k, _) in std::env::vars_os() {
@@ -109,12 +126,25 @@ fn git(dir: &Path) -> Command {
             c.env_remove(k);
         }
     }
+    let abs = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if let Some(parent) = abs.parent() {
+        c.env("GIT_CEILING_DIRECTORIES", parent);
+    }
+    // An unwritable hooks path still runs no hook: Git finds nothing there.
+    let hooks = no_hooks().map_or_else(
+        |_| std::env::temp_dir().join("sc-no-hooks-unavailable"),
+        Path::to_path_buf,
+    );
     c.env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_PROTOCOL_FROM_USER", "0")
         .arg("--no-replace-objects")
         .arg("-C")
-        .arg(dir)
-        .args(["-c", "core.fsmonitor=false"]);
+        .arg(&abs)
+        .args(["-c", "core.fsmonitor=false", "-c", "protocol.allow=never"])
+        .arg("-c")
+        .arg(format!("core.hooksPath={}", hooks.display()));
     c
 }
 
@@ -239,10 +269,11 @@ fn parse_commit(id: &str, raw: &[u8], hex_len: usize) -> Result<GitCommit> {
         }
         let (k, v) = line.split_once(' ').unwrap_or((line, ""));
         match k {
-            "tree" => c.tree = v.to_string(),
+            // Git reads the first `tree` line; so does this.
+            "tree" if c.tree.is_empty() => c.tree = v.to_string(),
             "parent" => c.parents.push(v.to_string()),
-            "author" => c.author = v.to_string(),
-            "committer" => c.committer = v.to_string(),
+            "author" if c.author.is_empty() => c.author = v.to_string(),
+            "committer" if c.committer.is_empty() => c.committer = v.to_string(),
             "gpgsig" | "gpgsig-sha256" => c.signed = true,
             _ => {}
         }
@@ -328,7 +359,7 @@ fn valid_ident(s: &str) -> bool {
         return false;
     };
     !secs.is_empty()
-        && secs.len() <= 19
+        && secs.len() <= 12
         && secs.bytes().all(|b| b.is_ascii_digit())
         && tz.len() == 5
         && (tz.starts_with('+') || tz.starts_with('-'))
@@ -373,19 +404,200 @@ fn quote(p: &str) -> String {
     s
 }
 
-fn push_list(list: &mut Vec<String>, seen: &mut HashSet<String>, p: &str) {
-    if list.len() < LIST_CAP && seen.insert(p.to_string()) {
-        list.push(p.to_string());
+/// Stricter of two classes: never, then private, then public.
+fn stricter(a: Class, b: Class) -> Class {
+    let rank = |c: Class| match c {
+        Class::Public => 0,
+        Class::Private => 1,
+        Class::Never => 2,
+    };
+    if rank(a) >= rank(b) { a } else { b }
+}
+
+/// Which list in [`ImportResult`] a path goes to.
+#[derive(Clone, Copy)]
+enum List {
+    Review,
+    Never,
+    PrivateSkipped,
+    Symlink,
+    Submodule,
+}
+
+/// One file of a Git commit, classified.
+struct PlannedFile {
+    path: String,
+    class: Class,
+    /// Git blob id, or [`IMPORT_POLICY`].
+    blob: String,
+    exec: bool,
+}
+
+/// One Git commit, read, classified and its paths checked.
+struct Plan {
+    gc: GitCommit,
+    files: Vec<PlannedFile>,
+    policy_added: bool,
+}
+
+/// Reads Git commits and classifies their files, with caches shared by
+/// both passes of an import.
+struct Planner {
+    cat: CatFile,
+    hash_len: usize,
+    hex_len: usize,
+    import_text: Option<Vec<u8>>,
+    import_pol: Arc<Policy>,
+    trees: HashMap<String, Arc<Vec<GitFile>>>,
+    policies: HashMap<String, Arc<Policy>>,
+    classes: HashMap<(String, String), Class>,
+    safe_paths: HashSet<String>,
+    have_vault: bool,
+    skip_private: bool,
+    res: ImportResult,
+    listed: HashSet<String>,
+    /// Fill the report lists (the first pass only).
+    report: bool,
+}
+
+impl Planner {
+    fn list(&mut self, which: List, p: &str) {
+        if !self.report || !self.listed.insert(p.to_string()) {
+            return;
+        }
+        let list = match which {
+            List::Review => &mut self.res.review,
+            List::Never => &mut self.res.never,
+            List::PrivateSkipped => &mut self.res.private_skipped,
+            List::Symlink => &mut self.res.symlinks,
+            List::Submodule => &mut self.res.submodules,
+        };
+        if list.len() < LIST_CAP {
+            list.push(p.to_string());
+        }
+    }
+
+    fn blob(&mut self, id: &str) -> Result<Vec<u8>> {
+        if id == IMPORT_POLICY {
+            Ok(self.import_text.clone().unwrap_or_default())
+        } else {
+            self.cat.get(id, "blob")
+        }
+    }
+
+    /// Reads and classifies one Git commit. Each file gets the stricter of
+    /// this repository's class and the commit's own `.sc-visibility` class:
+    /// in Git anyone can change that file in any commit, so it can narrow
+    /// what is public but never widen it (RG-4).
+    fn plan(&mut self, sha: &str) -> Result<Plan> {
+        let short_sha = &sha[..12];
+        let raw = self.cat.get(sha, "commit")?;
+        let gc = parse_commit(sha, &raw, self.hex_len)?;
+        let mut files: Vec<GitFile> =
+            (*flatten(&mut self.cat, &mut self.trees, &gc.tree, self.hash_len, 0)?).clone();
+        let own = files
+            .iter()
+            .find(|f| f.0 == policy::POLICY_FILE && matches!(f.1, 0o100644 | 0o100755 | 0o100664))
+            .map(|f| f.2.clone());
+        let policy_added = own.is_none()
+            && self.import_text.is_some()
+            && !files.iter().any(|f| f.0 == policy::POLICY_FILE);
+        if policy_added {
+            files.push((policy::POLICY_FILE.into(), 0o100644, IMPORT_POLICY.into()));
+        }
+        let pol_key = own.unwrap_or_else(|| IMPORT_POLICY.into());
+        if pol_key != IMPORT_POLICY && !self.policies.contains_key(&pol_key) {
+            let text = self.cat.get(&pol_key, "blob")?;
+            let parsed = Policy::parse(&String::from_utf8_lossy(&text)).map_err(|e| {
+                RepoError::Usage(format!(
+                    "Git commit {short_sha}: its {} does not parse: {e}",
+                    policy::POLICY_FILE
+                ))
+            })?;
+            self.policies.insert(pol_key.clone(), Arc::new(parsed));
+        }
+        let mut out = Vec::with_capacity(files.len());
+        let mut need_vault = 0;
+        for (path, mode, blob) in files {
+            match mode {
+                0o120000 => {
+                    self.list(List::Symlink, &path);
+                    continue;
+                }
+                0o160000 => {
+                    self.list(List::Submodule, &path);
+                    continue;
+                }
+                0o100644 | 0o100755 | 0o100664 => {}
+                m => {
+                    return Err(RepoError::Usage(format!(
+                        "Git commit {short_sha}: {path:?} has an unknown mode {m:o}"
+                    )));
+                }
+            }
+            if !self.safe_paths.contains(&path) {
+                check_stored_path(&path).map_err(|_| {
+                    RepoError::Usage(format!(
+                        "Git commit {short_sha} has the path {path:?}, which is not safe on every OS (or names .sc/.git). Rename it in Git first"
+                    ))
+                })?;
+                self.safe_paths.insert(path.clone());
+            }
+            let ck = (pol_key.clone(), path.clone());
+            let class = match self.classes.get(&ck) {
+                Some(c) => *c,
+                None => {
+                    let mut c = self.import_pol.classify(&path);
+                    if let Some(own) = self.policies.get(&pol_key) {
+                        c = stricter(c, own.classify(&path));
+                    }
+                    self.classes.insert(ck, c);
+                    c
+                }
+            };
+            match class {
+                Class::Never => {
+                    self.list(List::Never, &path);
+                    continue;
+                }
+                Class::Private if !self.have_vault => {
+                    if self.skip_private {
+                        self.list(List::PrivateSkipped, &path);
+                    } else {
+                        need_vault += 1;
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            out.push(PlannedFile {
+                exec: mode == 0o100755,
+                path,
+                class,
+                blob,
+            });
+        }
+        if need_vault > 0 {
+            return Err(RepoError::NeedVault(need_vault));
+        }
+        Ok(Plan {
+            gc,
+            files: out,
+            policy_added,
+        })
     }
 }
 
 impl Repo {
     /// Imports a Git repository's branches, with their whole history, into
-    /// this repository. Each Git commit becomes one commit here, classified
-    /// by this repository's `.sc-visibility`, and remembers its Git origin.
+    /// this repository. Each Git commit becomes one commit here, and
+    /// remembers its Git origin. A file is classified by the stricter of
+    /// this repository's `.sc-visibility` and the one in the Git commit.
     /// Running it again imports only what is new; a branch only moves
-    /// forward. Refuses, with nothing moved, a public file that looks like a
-    /// secret anywhere in the history, and a path that is unsafe here.
+    /// forward. Two passes: the first reads and checks every new commit and
+    /// writes nothing, so a public file that looks like a secret anywhere in
+    /// the history, or an unsafe path, refuses the import with nothing
+    /// written; the second stores them.
     pub fn import_git(
         &self,
         src: &Path,
@@ -393,6 +605,12 @@ impl Repo {
         by: &By,
         v: Option<&Vault>,
     ) -> Result<ImportResult> {
+        if !src.is_dir() {
+            return Err(RepoError::Usage(format!(
+                "{} is not a directory",
+                src.display()
+            )));
+        }
         let fmt = run(
             git(src).args(["rev-parse", "--show-object-format"]),
             "rev-parse",
@@ -446,6 +664,9 @@ impl Repo {
         }
 
         // Git commits imported earlier, from the origin each one remembers.
+        // A commit's origin is only a claim (anyone who can add a commit
+        // can write one), so every one this import builds on is checked
+        // against Git below before it is trusted (RG-7).
         let mut map: HashMap<String, String> = HashMap::new();
         let mut seen = HashSet::new();
         let mut q: VecDeque<String> = self.branches()?.into_values().collect();
@@ -454,8 +675,10 @@ impl Repo {
                 continue;
             }
             let c = self.read_commit(&id)?;
-            if let Some(o) = &c.git {
-                map.insert(o.sha.clone(), id.clone());
+            if let Some(o) = &c.git
+                && is_hex_id(&o.sha, hex_len)
+            {
+                map.entry(o.sha.clone()).or_insert(id.clone());
             }
             q.extend(c.parents);
         }
@@ -468,33 +691,103 @@ impl Repo {
             .lines()
             .map(str::to_string)
             .collect();
+        let fresh: Vec<&String> = order.iter().filter(|s| !map.contains_key(*s)).collect();
 
-        // Each commit is classified by the policy in its own tree; one
-        // without a policy gets this repository's, added to its tree, so
-        // the history says which rules made each file public.
         let import_text: Option<Vec<u8>> = match fs::read(self.root.join(policy::POLICY_FILE)) {
             Ok(t) => Some(t),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
-        let mut policies: HashMap<String, Arc<Policy>> = HashMap::new();
-        policies.insert(
-            IMPORT_POLICY.into(),
-            Arc::new(Policy::parse(&String::from_utf8_lossy(
+        let mut pl = Planner {
+            cat: CatFile::new(src)?,
+            hash_len,
+            hex_len,
+            import_pol: Arc::new(Policy::parse(&String::from_utf8_lossy(
                 import_text.as_deref().unwrap_or_default(),
             ))?),
-        );
-        let mut res = ImportResult::default();
-        let mut listed: HashSet<String> = HashSet::new();
-        let mut cat = CatFile::new(src)?;
-        let mut trees: HashMap<String, Arc<Vec<GitFile>>> = HashMap::new();
-        let mut classes: HashMap<(String, String), Class> = HashMap::new();
-        // (Git blob, class) to key here; public blobs also scanned once.
-        let mut keys: HashMap<(String, bool), String> = HashMap::new();
-        // Paths already found safe, and each imported commit's path set (as
-        // a hash), so the whole-tree checks run only when the paths change.
-        let mut safe_paths: HashSet<String> = HashSet::new();
+            import_text,
+            trees: HashMap::new(),
+            policies: HashMap::new(),
+            classes: HashMap::new(),
+            safe_paths: HashSet::new(),
+            have_vault: v.is_some(),
+            skip_private: opts.skip_private,
+            res: ImportResult::default(),
+            listed: HashSet::new(),
+            report: true,
+        };
+        pl.res.known = order.len() - fresh.len();
+
+        // Pass 1: check everything, write nothing.
+        let in_run: HashSet<&str> = fresh.iter().map(|s| s.as_str()).collect();
+        let mut scanned: HashSet<String> = HashSet::new();
         let mut path_sets: HashMap<String, [u8; 32]> = HashMap::new();
+        let mut boundary: BTreeSet<String> = BTreeSet::new();
+        for t in &tips {
+            if map.contains_key(t) {
+                boundary.insert(t.clone());
+            }
+        }
+        for sha in &fresh {
+            let plan = pl.plan(sha)?;
+            let short_sha = &sha[..12];
+            for p in &plan.gc.parents {
+                if map.contains_key(p) {
+                    boundary.insert(p.clone());
+                } else if !in_run.contains(p.as_str()) {
+                    return Err(RepoError::Usage(format!(
+                        "Git commit {short_sha} has a parent {p} that is not in the history (a shallow clone?). Import from a full clone"
+                    )));
+                }
+            }
+            let mut blocked = Vec::new();
+            for f in &plan.files {
+                if f.class != Class::Public || f.blob == IMPORT_POLICY || scanned.contains(&f.blob)
+                {
+                    continue;
+                }
+                let data = pl.cat.get(&f.blob, "blob")?;
+                match policy::check_file(&pl.import_pol, &f.path, Some(&data)).verdict {
+                    Verdict::Block => {
+                        blocked.push(format!("{} (Git commit {short_sha})", f.path));
+                        continue;
+                    }
+                    Verdict::Review => {
+                        let path = f.path.clone();
+                        pl.list(List::Review, &path);
+                    }
+                    _ => {}
+                }
+                scanned.insert(f.blob.clone());
+            }
+            if !blocked.is_empty() {
+                return Err(RepoError::Blocked(blocked));
+            }
+            let mut set = blake3::Hasher::new();
+            for f in &plan.files {
+                set.update(f.path.as_bytes());
+                set.update(&[0]);
+            }
+            let set: [u8; 32] = set.finalize().into();
+            if plan.gc.parents.first().and_then(|p| path_sets.get(p)) != Some(&set) {
+                let all: Vec<String> = plan.files.iter().map(|f| f.path.clone()).collect();
+                check_checkout_paths(&format!("Git commit {short_sha}"), &all, true).map_err(
+                    |e| RepoError::Usage(format!("{e}. Rename one of them in Git first")),
+                )?;
+            }
+            path_sets.insert(sha.to_string(), set);
+            if plan.gc.signed {
+                pl.res.signatures_dropped += 1;
+            }
+        }
+        pl.report = false;
+        for sha in &boundary {
+            self.verify_origin(&mut pl, sha, &map[sha], &map, v)?;
+        }
+
+        // Pass 2: store. Objects go to disk in batches; each commit object
+        // only after everything beneath it, and after its private manifest.
+        let mut keys: HashMap<(String, bool), String> = HashMap::new();
         let mut manifests: HashMap<String, (Option<String>, PrivateManifest)> = HashMap::new();
         let mut pending: Vec<(String, Vec<u8>)> = Vec::new();
         let mut pending_bytes = 0usize;
@@ -504,8 +797,6 @@ impl Repo {
                      private: &mut Vec<(String, Vec<u8>)>,
                      local: &mut Vec<(String, PrivateManifest)>|
          -> Result<()> {
-            // Private data first: a commit object is never on disk before
-            // the manifest it names.
             if !private.is_empty() {
                 let items: Vec<(String, &[u8])> = private
                     .iter()
@@ -521,115 +812,20 @@ impl Repo {
             }
             Ok(())
         };
-
-        for sha in &order {
-            if map.contains_key(sha) {
-                res.known += 1;
-                continue;
-            }
-            let short_sha = &sha[..12];
-            let gc = parse_commit(sha, &cat.get(sha, "commit")?, hex_len)?;
-            if gc.signed {
-                res.signatures_dropped += 1;
-            }
-            let mut parents = Vec::new();
-            for p in &gc.parents {
-                parents.push(map.get(p).cloned().ok_or_else(|| {
-                    RepoError::Usage(format!(
-                        "Git commit {short_sha} has a parent {p} that is not in the history (a shallow clone?). Import from a full clone"
-                    ))
-                })?);
-            }
-            let mut files: Vec<GitFile> =
-                (*flatten(&mut cat, &mut trees, &gc.tree, hash_len, 0)?).clone();
-            let own = files
-                .iter()
-                .find(|f| f.0 == policy::POLICY_FILE && f.1 != 0o120000 && f.1 != 0o160000)
-                .map(|f| f.2.clone());
-            let policy_added = own.is_none() && import_text.is_some();
-            if policy_added {
-                files.push((policy::POLICY_FILE.into(), 0o100644, IMPORT_POLICY.into()));
-            }
-            let pol_key = own.unwrap_or_else(|| IMPORT_POLICY.into());
-            if !policies.contains_key(&pol_key) {
-                let text = cat.get(&pol_key, "blob")?;
-                let parsed = Policy::parse(&String::from_utf8_lossy(&text)).map_err(|e| {
-                    RepoError::Usage(format!(
-                        "Git commit {short_sha}: its {} does not parse: {e}",
-                        policy::POLICY_FILE
-                    ))
-                })?;
-                policies.insert(pol_key.clone(), Arc::new(parsed));
-            }
-            let pol = policies[&pol_key].clone();
-            let mut snap: Vec<(String, Class, String)> = Vec::with_capacity(files.len());
+        for sha in &fresh {
+            let plan = pl.plan(sha)?;
+            let parents: Vec<String> = plan.gc.parents.iter().map(|p| map[p].clone()).collect();
+            let mut tree_files = BTreeMap::new();
+            let mut manifest = PrivateManifest::default();
             let mut exec = Vec::new();
-            let mut blocked = Vec::new();
-            let mut need_vault = 0;
-            for (path, mode, blob) in files.iter() {
-                match mode {
-                    0o120000 => {
-                        push_list(&mut res.symlinks, &mut listed, path);
-                        continue;
-                    }
-                    0o160000 => {
-                        push_list(&mut res.submodules, &mut listed, path);
-                        continue;
-                    }
-                    0o100644 | 0o100755 | 0o100664 => {}
-                    m => {
-                        return Err(RepoError::Usage(format!(
-                            "Git commit {short_sha}: {path:?} has an unknown mode {m:o}"
-                        )));
-                    }
-                }
-                if !safe_paths.contains(path) {
-                    check_stored_path(path).map_err(|_| {
-                        RepoError::Usage(format!(
-                            "Git commit {short_sha} has the path {path:?}, which is not safe on every OS (or names .sc/.git). Rename it in Git first"
-                        ))
-                    })?;
-                    safe_paths.insert(path.clone());
-                }
-                let class = *classes
-                    .entry((pol_key.clone(), path.clone()))
-                    .or_insert_with(|| pol.classify(path));
-                match class {
-                    Class::Never => {
-                        push_list(&mut res.never, &mut listed, path);
-                        continue;
-                    }
-                    Class::Private if v.is_none() => {
-                        if opts.skip_private {
-                            push_list(&mut res.private_skipped, &mut listed, path);
-                        } else {
-                            need_vault += 1;
-                        }
-                        continue;
-                    }
-                    _ => {}
-                }
-                let public = class == Class::Public;
-                let ck = (blob.clone(), public);
+            for f in &plan.files {
+                let public = f.class == Class::Public;
+                let ck = (f.blob.clone(), public);
                 let key = match keys.get(&ck) {
                     Some(k) => k.clone(),
                     None => {
-                        let data = if blob == IMPORT_POLICY {
-                            import_text.clone().unwrap_or_default()
-                        } else {
-                            cat.get(blob, "blob")?
-                        };
+                        let data = pl.blob(&f.blob)?;
                         let key = if public {
-                            match policy::check_file(&pol, path, Some(&data)).verdict {
-                                Verdict::Block => {
-                                    blocked.push(format!("{path} (Git commit {short_sha})"));
-                                    continue;
-                                }
-                                Verdict::Review => {
-                                    push_list(&mut res.review, &mut listed, path);
-                                }
-                                _ => {}
-                            }
                             let full = framed("blob", &data);
                             let id = crypto::hex(&crypto::public_id(&full));
                             pending_bytes += full.len();
@@ -638,8 +834,7 @@ impl Repo {
                         } else {
                             let h = content_hash(&data);
                             let name = blob_name(&self.id, &h);
-                            let vault = v.expect("checked above");
-                            if !vault.contains(&name)? {
+                            if !v.expect("checked in pass 1").contains(&name)? {
                                 pending_bytes += data.len();
                                 pending_private.push((name, data));
                             }
@@ -649,37 +844,14 @@ impl Repo {
                         key
                     }
                 };
-                if public && *mode == 0o100755 {
-                    exec.push(path.clone());
+                if public {
+                    if f.exec {
+                        exec.push(f.path.clone());
+                    }
+                    tree_files.insert(f.path.clone(), key);
+                } else {
+                    manifest.files.insert(f.path.clone(), key);
                 }
-                snap.push((path.clone(), class, key));
-            }
-            if need_vault > 0 {
-                return Err(RepoError::NeedVault(need_vault));
-            }
-            if !blocked.is_empty() {
-                return Err(RepoError::Blocked(blocked));
-            }
-            let mut set = blake3::Hasher::new();
-            for (p, _, _) in &snap {
-                set.update(p.as_bytes());
-                set.update(&[0]);
-            }
-            let set: [u8; 32] = set.finalize().into();
-            if parents.first().and_then(|p| path_sets.get(p)) != Some(&set) {
-                let all: Vec<String> = snap.iter().map(|s| s.0.clone()).collect();
-                check_checkout_paths(&format!("Git commit {short_sha}"), &all, true).map_err(
-                    |e| RepoError::Usage(format!("{e}. Rename one of them in Git first")),
-                )?;
-            }
-
-            let mut tree_files = BTreeMap::new();
-            let mut manifest = PrivateManifest::default();
-            for (p, class, key) in snap {
-                match class {
-                    Class::Public => tree_files.insert(p, key),
-                    _ => manifest.files.insert(p, key),
-                };
             }
             let token = if manifest.files.is_empty() {
                 None
@@ -701,20 +873,20 @@ impl Repo {
                 parents,
                 tree,
                 private: token.clone(),
-                message: gc.message,
+                message: plan.gc.message,
                 by: By {
-                    person: Some(ident_name(&gc.author)),
+                    person: Some(ident_name(&plan.gc.author)),
                     agent: None,
                     model: None,
                 },
-                time: ident_time(&gc.author),
+                time: ident_time(&plan.gc.author),
                 exposed: vec![],
                 git: Some(GitOrigin {
-                    sha: sha.clone(),
-                    author: gc.author,
-                    committer: gc.committer,
+                    sha: sha.to_string(),
+                    author: plan.gc.author,
+                    committer: plan.gc.committer,
                     exec,
-                    policy_added,
+                    policy_added: plan.policy_added,
                 }),
             };
             let raw = serde_json::to_vec(&commit).map_err(|e| RepoError::Corrupt(e.to_string()))?;
@@ -726,16 +898,16 @@ impl Repo {
                 pending_local.push((id.clone(), manifest.clone()));
                 manifests.insert(id.clone(), (token, manifest));
             }
-            path_sets.insert(id.clone(), set);
-            map.insert(sha.clone(), id);
-            res.commits += 1;
+            map.insert(sha.to_string(), id);
+            pl.res.commits += 1;
             if pending_bytes >= FLUSH_BYTES || pending.len() >= FLUSH_OBJECTS {
                 flush(&mut pending, &mut pending_private, &mut pending_local)?;
                 pending_bytes = 0;
             }
         }
         flush(&mut pending, &mut pending_private, &mut pending_local)?;
-        drop(cat);
+        let mut res = std::mem::take(&mut pl.res);
+        drop(pl);
 
         // Branches move last, under the lock, and only forward.
         let _lock = self.lock()?;
@@ -806,6 +978,79 @@ impl Repo {
         Ok(res)
     }
 
+    /// Checks that commit `id` here really is Git commit `sha`, before an
+    /// import builds on it: same parents, message, author and committer,
+    /// and every file it holds (public, or private when the vault is open)
+    /// has Git's contents at that path. Independent of the policy, which
+    /// may have changed since. A forged origin cannot make a re-import
+    /// adopt other contents (RG-7).
+    fn verify_origin(
+        &self,
+        pl: &mut Planner,
+        sha: &str,
+        id: &str,
+        map: &HashMap<String, String>,
+        v: Option<&Vault>,
+    ) -> Result<()> {
+        let c = self.read_commit(id)?;
+        let o = c.git.clone().expect("found through its origin");
+        let raw = pl.cat.get(sha, "commit")?;
+        let gc = parse_commit(sha, &raw, pl.hex_len)?;
+        let files = flatten(&mut pl.cat, &mut pl.trees, &gc.tree, pl.hash_len, 0)?;
+        let in_git: HashMap<&str, &str> = files
+            .iter()
+            .filter(|f| matches!(f.1, 0o100644 | 0o100755 | 0o100664))
+            .map(|f| (f.0.as_str(), f.2.as_str()))
+            .collect();
+        let differs = |what: &str| {
+            RepoError::Usage(format!(
+                "commit {} here says it was imported from Git commit {}, but its {what} differs from Git's. Nothing was imported; find out where that commit came from",
+                &id[..12],
+                &sha[..12]
+            ))
+        };
+        let parents: Option<Vec<String>> = gc.parents.iter().map(|p| map.get(p).cloned()).collect();
+        if parents.as_ref() != Some(&c.parents) {
+            return Err(differs("parents"));
+        }
+        if c.message != gc.message || o.author != gc.author || o.committer != gc.committer {
+            return Err(differs("message or author"));
+        }
+        let public = self.public_snapshot(id, &c)?;
+        let mut check = |path: &str, key: &str, private: bool| -> Result<()> {
+            if o.policy_added && path == policy::POLICY_FILE && !private {
+                return Ok(());
+            }
+            let Some(blob) = in_git.get(path) else {
+                return Err(differs(&format!("file list ({path:?} is not in Git)")));
+            };
+            let data = pl.cat.get(blob, "blob")?;
+            let want = if private {
+                content_hash(&data)
+            } else {
+                blob_id(&data)
+            };
+            if want != key {
+                return Err(differs(&format!("contents of {path:?}")));
+            }
+            Ok(())
+        };
+        for (p, e) in public.iter() {
+            check(p, &e.key, false)?;
+        }
+        if v.is_some() {
+            for (p, h) in self.read_private(&c, id, v)?.files {
+                check(&p, &h, true)?;
+            }
+        }
+        for p in &o.exec {
+            if !files.iter().any(|f| f.0 == *p && f.1 == 0o100755) {
+                return Err(differs("executable files"));
+            }
+        }
+        Ok(())
+    }
+
     /// Writes branches and their history to a Git repository at `dst`
     /// (created, bare, if it does not exist). Only public files go out:
     /// private and `never` files are never exported. Commits that came from
@@ -842,6 +1087,14 @@ impl Repo {
         let is_git =
             dst.exists() && run(git(dst).args(["rev-parse", "--git-dir"]), "rev-parse").is_ok();
         if !is_git {
+            // Never mix Git's files into a folder that holds others: a
+            // `config` file there would become Git's config (RG-8).
+            if dst.exists() && fs::read_dir(dst)?.next().is_some() {
+                return Err(RepoError::Usage(format!(
+                    "{} is not empty and not a Git repository; export to a new folder or an existing Git repository",
+                    dst.display()
+                )));
+            }
             fs::create_dir_all(dst)?;
             run(git(dst).args(["init", "--bare", "-q"]), "init")?;
             res.created = true;
