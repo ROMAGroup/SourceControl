@@ -88,6 +88,23 @@ fn is_id(s: &str) -> bool {
 /// sibling (rotation copies, retired vaults, the lock): whoever stores the
 /// vault could roll the file back with it (RB-9).
 pub(super) fn refuse_inside(vault: &Path, path: &Path) -> Result<(), VaultError> {
+    refuse_inside_one(vault, path)?;
+    // Updates follow a symlinked file to its target (RB-10), so the target
+    // must be outside the vault too (#37 review).
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        let target = match fs::canonicalize(path) {
+            Ok(t) => t,
+            Err(_) => {
+                let link = fs::read_link(path)?;
+                path.parent().map_or(link.clone(), |p| p.join(&link))
+            }
+        };
+        refuse_inside_one(vault, &target)?;
+    }
+    Ok(())
+}
+
+fn refuse_inside_one(vault: &Path, path: &Path) -> Result<(), VaultError> {
     let vdir = fs::canonicalize(vault)?;
     let prefix = vdir
         .file_name()

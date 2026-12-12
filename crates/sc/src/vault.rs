@@ -637,7 +637,7 @@ impl Vault {
             copied?;
         }
         let mut idx = new.read_index()?;
-        idx.counter = idx.counter.max(old_index.counter) + 1;
+        idx.counter = next_counter(idx.counter.max(old_index.counter))?;
         new.write_index(&idx)?;
         Ok(new)
     }
@@ -1203,6 +1203,23 @@ mod tests {
         let k = Key::generate().unwrap();
         let v = Vault::init(&d.path().join("v"), &k).unwrap();
         (d, k, v)
+    }
+
+    /// RB-21 on rotation (#37 review): a counter at its maximum is a
+    /// corrupt index there too, not a wrap to 0 or a panic.
+    #[test]
+    fn rotation_refuses_a_counter_at_its_maximum() {
+        let (_d, _k, v) = setup();
+        v.put("a", &b"1"[..]).unwrap();
+        let mut idx = v.read_index().unwrap();
+        idx.counter = u64::MAX;
+        v.write_index(&idx).unwrap();
+        let r = v.rotate(&Key::generate().unwrap(), None);
+        assert!(
+            matches!(r, Err(VaultError::Corrupt(ref m)) if m.contains("maximum")),
+            "{:?}",
+            r.err()
+        );
     }
 
     #[test]
