@@ -598,3 +598,22 @@ fn rb_23_relative_seen_path_is_refused() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("absolute"));
 }
+
+/// RB-9 by a symlink (#37 review): the counter file is outside the vault,
+/// but it is a link to a file inside it. Updates follow the link (RB-10),
+/// so the vault's storage would control the counter: refused.
+#[cfg(unix)]
+#[test]
+fn rb_9c_seen_file_linked_into_the_vault_is_refused() {
+    let (d, dir, k) = vault_with(b"v1");
+    let link = d.path().join("seen-link");
+    std::os::unix::fs::symlink(dir.join("seen"), &link).unwrap();
+    let r = Vault::open(&dir, &k).unwrap().remember_in(&link);
+    assert!(matches!(r, Err(VaultError::Setup(_))), "{:?}", r.err());
+    // A link to a file outside the vault is still fine.
+    let out = d.path().join("elsewhere");
+    fs::create_dir(&out).unwrap();
+    let ok_link = d.path().join("ok-link");
+    std::os::unix::fs::symlink(out.join("seen"), &ok_link).unwrap();
+    assert!(Vault::open(&dir, &k).unwrap().remember_in(&ok_link).is_ok());
+}
