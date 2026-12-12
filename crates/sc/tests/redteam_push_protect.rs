@@ -98,3 +98,36 @@ fn t127_protected_branch_from_commits_that_made_main_protected_themselves() {
         "protected rel was created on the hub from unreviewed commits ({r:?})"
     );
 }
+
+/// T127, the move that brought `at`: `main` is pushed (unprotected) to C,
+/// whose rules protect `main`; later a judged push brings a merge whose
+/// second parent descends from C. Only the first push put C on `main`'s
+/// line, and it was not judged, so `rel` at C is still refused. Crediting
+/// the later move because C is under its merge's second parent would let
+/// it through (build stage, after the red team's RP-5).
+#[test]
+fn t127_a_later_merge_does_not_vouch_for_an_earlier_unjudged_commit() {
+    let t = two(
+        "public **\n",
+        &[(".sc-governance", "branch rel\n"), ("a", "1\n")],
+    );
+    write(&t.ra, ".sc-governance", "branch rel\nbranch main\n");
+    write(&t.ra, "a", "unreviewed\n");
+    let c = commit(&t.a, "C, unreviewed", person()).unwrap();
+    t.a.push(&t.h, "main", &person(), None, None).unwrap();
+    t.a.switch("f", None, true, &person()).unwrap();
+    write(&t.ra, "b", "feature\n");
+    commit(&t.a, "F", person()).unwrap();
+    t.a.switch("main", None, false, &person()).unwrap();
+    write(&t.ra, "c", "on main\n");
+    commit(&t.a, "G", person()).unwrap();
+    t.a.merge("f", &person(), None).unwrap();
+    t.a.push(&t.h, "main", &person(), None, None).unwrap();
+    // `rel` at C, made by a client that skips its own check.
+    let p = t.ra.join(".sc/refs.json");
+    let mut refs: serde_json::Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+    refs["branches"]["rel"] = c.clone().into();
+    fs::write(&p, serde_json::to_vec_pretty(&refs).unwrap()).unwrap();
+    let r = t.a.push(&t.h, "rel", &person(), None, None);
+    assert!(r.is_err(), "rel was created at an unjudged commit: {r:?}");
+}
