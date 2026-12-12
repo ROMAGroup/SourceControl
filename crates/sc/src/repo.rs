@@ -643,14 +643,18 @@ enum RulesAt {
     MaybePrivate,
 }
 
-/// What each commit's rules file is, remembered between commands in
+/// What each branch tip's rules file is, remembered between commands in
 /// `local/rules-index` (one `<commit> <blob>|-|?` per line). A commit's
 /// tree never changes, so a line never goes stale. Without it, every push
 /// of a new branch read every branch's commit and top directory from disk
-/// (issue #30). A torn or foreign line is ignored and worked out again.
+/// (issue #30). The file holds only the current branch tips: it is
+/// rewritten (atomically, under the repository lock) whenever it learns
+/// something or holds dead tips, so it stays as small as `refs.json`
+/// (RR-9 to RR-11). A torn or foreign line is ignored and worked out again.
 struct RulesIndex {
     known: std::collections::HashMap<String, RulesAt>,
-    added: Vec<(String, RulesAt)>,
+    changed: bool,
+    lines_on_disk: usize,
 }
 
 impl RulesIndex {
@@ -665,29 +669,32 @@ impl RulesIndex {
             None => RulesAt::MaybePrivate,
         };
         self.known.insert(commit.to_string(), r.clone());
-        self.added.push((commit.to_string(), r.clone()));
+        self.changed = true;
         Ok(r)
     }
 
-    /// Appends what was learned. Best effort: losing it only costs time.
-    fn save(&self, repo: &Repo) {
-        if self.added.is_empty() {
+    /// Rewrites the file with the live tips only, when it learned something
+    /// or holds lines for tips that are gone. Best effort: losing it only
+    /// costs time.
+    fn save(&self, repo: &Repo, live: &BTreeMap<String, String>) {
+        let wanted: BTreeSet<&String> = live
+            .values()
+            .filter(|c| self.known.contains_key(*c))
+            .collect();
+        if !self.changed && self.lines_on_disk <= wanted.len() {
             return;
         }
         let mut text = String::new();
-        for (c, r) in &self.added {
-            let v = match r {
+        for c in wanted {
+            let v = match &self.known[c] {
                 RulesAt::Public(b) => b.as_str(),
                 RulesAt::None => "-",
                 RulesAt::MaybePrivate => "?",
             };
             text.push_str(&format!("{c} {v}\n"));
         }
-        let path = repo.dir.join("local").join("rules-index");
         let _ = fs::create_dir_all(repo.dir.join("local"));
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
-            let _ = f.write_all(text.as_bytes());
-        }
+        let _ = vault::write_atomic(&repo.dir.join("local").join("rules-index"), text.as_bytes());
     }
 }
 
@@ -815,8 +822,13 @@ impl Repo {
     /// two well-formed ids are skipped, so a torn write costs only time.
     fn rules_index(&self) -> RulesIndex {
         let mut known = std::collections::HashMap::new();
-        if let Ok(raw) = read_capped(&self.dir.join("local").join("rules-index"), MAX_META) {
+        let mut lines_on_disk = 0;
+        // Never more than a line per branch when this build wrote it; a
+        // file far past that is not ours to trust or worth parsing (RR-10,
+        // RR-11): it is dropped and rewritten.
+        if let Ok(raw) = read_capped(&self.dir.join("local").join("rules-index"), 16 << 20) {
             for l in String::from_utf8_lossy(&raw).lines() {
+                lines_on_disk += 1;
                 let Some((c, v)) = l.split_once(' ') else {
                     continue;
                 };
@@ -833,7 +845,16 @@ impl Repo {
         }
         RulesIndex {
             known,
-            added: Vec::new(),
+            changed: false,
+            // A file too big to read counts as full of dead lines.
+            lines_on_disk: if lines_on_disk == 0
+                && fs::metadata(self.dir.join("local").join("rules-index"))
+                    .is_ok_and(|m| m.len() > 0)
+            {
+                usize::MAX
+            } else {
+                lines_on_disk
+            },
         }
     }
 
@@ -4906,10 +4927,20 @@ impl Repo {
                     match index.rules_of(self, b)? {
                         RulesAt::Public(blob) if !rules_seen.insert(blob.clone()) => continue,
                         RulesAt::None => continue,
-                        _ => freeze = line(b)?,
+                        // A public rules file is read straight from its blob,
+                        // not through the whole tree (RR-12).
+                        RulesAt::Public(blob) => {
+                            let text = String::from_utf8_lossy(&self.get_object("blob", &blob)?)
+                                .into_owned();
+                            freeze = Governance::parse(&text)
+                                .map_err(|e| RepoError::Usage(e.to_string()))?
+                                .frozen(branch, today)
+                                .map(|f| f.line);
+                        }
+                        RulesAt::MaybePrivate => freeze = line(b)?,
                     }
                 }
-                index.save(self);
+                index.save(self, &refs.branches);
                 // Only when frozen: whether the tip is already on a branch
                 // here walks every branch's history (issue #30).
                 let known = || {
