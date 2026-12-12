@@ -966,7 +966,8 @@ impl Repo {
             } else {
                 branches[0].clone()
             };
-            self.write_refs(&refs)?;
+            // Not written yet: the moves below write it with the first
+            // branch, and a refused import leaves HEAD as it was.
         }
         // Imported history is checked against the branch rules and the
         // file locks like a push, every branch before any moves (RL-15).

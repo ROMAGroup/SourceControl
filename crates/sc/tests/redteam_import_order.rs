@@ -278,3 +278,30 @@ fn ri_8_a_locked_file_changed_on_shared_commits_is_refused() {
     let b = e.repo.branches().unwrap();
     assert!(!b.contains_key("m1") && !b.contains_key("m2"));
 }
+
+/// Review of #32: a refused import moves nothing, HEAD included. Into an
+/// empty repository whose Git side is on `dev`, an import that is refused
+/// (here: protected `rel` from unreviewed commits) must not leave the
+/// repository's current branch renamed to `dev`; the next `sc commit`
+/// would otherwise start `dev`, not `main`.
+#[test]
+fn rv_a_refused_import_into_an_empty_repository_keeps_its_head() {
+    let e = env();
+    put(&e.src, ".sc-governance", b"branch rel\n");
+    put(&e.src, "f", b"1\n");
+    commit(&e.src, "one");
+    git(&e.src, &["checkout", "-q", "-b", "rel"]);
+    put(&e.src, "f", b"unreviewed\n");
+    commit(&e.src, "straight onto a protected branch");
+    git(&e.src, &["checkout", "-q", "-b", "dev", "main"]);
+    let before = e.repo.current_branch().unwrap();
+    let r = import(&e, &ImportOpts::default(), &person("ann"));
+    assert!(matches!(r, Err(RepoError::Governance(_))), "{r:?}");
+    assert!(e.repo.branches().unwrap().is_empty());
+    let reopened = Repo::open(e.repo.root()).unwrap();
+    assert_eq!(
+        reopened.current_branch().unwrap(),
+        before,
+        "a refused import changed the current branch"
+    );
+}
