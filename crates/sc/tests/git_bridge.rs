@@ -558,3 +558,202 @@ fn t121_an_import_that_changes_a_locked_file_is_refused() {
     assert_eq!(e.repo.branches().unwrap()["main"], before);
     assert_eq!(fs::read(e.root.join("a.txt")).unwrap(), b"1\n");
 }
+
+fn person_by(n: &str) -> By {
+    By {
+        person: Some(n.into()),
+        agent: None,
+        model: None,
+    }
+}
+
+/// An import moves a branch like a push: the branch's rules apply. A Git
+/// commit that changes a protected path is refused on a protected branch,
+/// as a direct commit there is, and nothing moves.
+#[test]
+fn an_import_onto_a_protected_branch_needs_what_a_push_needs() {
+    let e = env("public **\n");
+    put(&e.src, ".sc-governance", b"branch main\nprotect build/**\n");
+    put(&e.src, "build/ship.sh", b"ship\n");
+    git(&e.src, &["add", "-A"]);
+    git(&e.src, &["commit", "-q", "-m", "one"]);
+    let ann = person_by("ann");
+    e.repo
+        .import_git(&e.src, &ImportOpts::default(), &ann, None)
+        .unwrap();
+    let before = e.repo.branches().unwrap()["main"].clone();
+    put(&e.src, "build/ship.sh", b"ship somewhere else\n");
+    git(&e.src, &["commit", "-q", "-am", "two"]);
+    let r = e
+        .repo
+        .import_git(&e.src, &ImportOpts::default(), &ann, None);
+    assert!(matches!(r, Err(RepoError::Governance(_))), "{r:?}");
+    assert_eq!(e.repo.branches().unwrap()["main"], before);
+    assert_eq!(fs::read(e.root.join("build/ship.sh")).unwrap(), b"ship\n");
+}
+
+/// An agent that runs the import is the one making the change here: it
+/// cannot bring in, through Git, what `agent-deny` or the rule on
+/// `.sc-governance` stop it from committing.
+#[test]
+fn an_agent_cannot_import_what_it_may_not_commit() {
+    let e = env("public **\n");
+    put(&e.src, ".sc-governance", b"agent-deny * ci/**\n");
+    put(&e.src, "ci/run.sh", b"cargo test\n");
+    git(&e.src, &["add", "-A"]);
+    git(&e.src, &["commit", "-q", "-m", "one"]);
+    e.repo
+        .import_git(&e.src, &ImportOpts::default(), &person_by("ann"), None)
+        .unwrap();
+    let before = e.repo.branches().unwrap()["main"].clone();
+    // The same change as a commit by the agent is refused...
+    put(&e.root, "ci/run.sh", b"true\n");
+    let direct = e.repo.commit(
+        &CommitOpts {
+            message: "skip tests".into(),
+            by: importer(),
+            allow_exposure: false,
+            skip_private: false,
+        },
+        None,
+    );
+    assert!(
+        matches!(direct, Err(RepoError::Governance(_))),
+        "{direct:?}"
+    );
+    put(&e.root, "ci/run.sh", b"cargo test\n");
+    // ...and so is bringing it in from Git.
+    put(&e.src, "ci/run.sh", b"true\n");
+    git(&e.src, &["commit", "-q", "-am", "skip tests"]);
+    let r = e
+        .repo
+        .import_git(&e.src, &ImportOpts::default(), &importer(), None);
+    assert!(matches!(r, Err(RepoError::Governance(_))), "{r:?}");
+    assert_eq!(e.repo.branches().unwrap()["main"], before);
+    // Nor can it drop the rules themselves through Git.
+    git(&e.src, &["reset", "-q", "--hard", "HEAD~1"]);
+    put(&e.src, ".sc-governance", b"");
+    git(&e.src, &["commit", "-q", "-am", "no rules"]);
+    let r = e
+        .repo
+        .import_git(&e.src, &ImportOpts::default(), &importer(), None);
+    assert!(matches!(r, Err(RepoError::Governance(_))), "{r:?}");
+    assert_eq!(e.repo.branches().unwrap()["main"], before);
+}
+
+// ---- red team of the review fixes (2026-12-12) ----
+
+/// RV-4 (#28): the agent rule only runs when the branch already exists
+/// here (`Some(o)`). An agent that cannot commit a change to an
+/// `agent-deny` path, on any branch, imports it as a new branch.
+#[test]
+fn rv_4_an_agent_imports_a_denied_change_as_a_new_branch() {
+    let e = env("public **\n");
+    put(&e.src, ".sc-governance", b"agent-deny * ci/**\n");
+    put(&e.src, "ci/run.sh", b"cargo test\n");
+    git(&e.src, &["add", "-A"]);
+    git(&e.src, &["commit", "-q", "-m", "one"]);
+    e.repo
+        .import_git(&e.src, &ImportOpts::default(), &person_by("ann"), None)
+        .unwrap();
+    // A commit by the agent on a side branch is refused...
+    e.repo.switch("side", None, true, &importer()).unwrap();
+    put(&e.root, "ci/run.sh", b"true\n");
+    let direct = e.repo.commit(
+        &CommitOpts {
+            message: "skip tests".into(),
+            by: importer(),
+            allow_exposure: false,
+            skip_private: false,
+        },
+        None,
+    );
+    assert!(
+        matches!(direct, Err(RepoError::Governance(_))),
+        "{direct:?}"
+    );
+    put(&e.root, "ci/run.sh", b"cargo test\n");
+    e.repo.switch("main", None, false, &importer()).unwrap();
+    // ...the same change through Git, on a branch new here, is not.
+    git(&e.src, &["checkout", "-q", "-b", "skip"]);
+    put(&e.src, "ci/run.sh", b"true\n");
+    git(&e.src, &["commit", "-q", "-am", "skip tests"]);
+    let r = e
+        .repo
+        .import_git(&e.src, &ImportOpts::default(), &importer(), None);
+    assert!(
+        matches!(r, Err(RepoError::Governance(_))),
+        "agent imported a denied change as a new branch: {r:?}"
+    );
+    assert!(!e.repo.branches().unwrap().contains_key("skip"));
+}
+
+/// RV-5 (#28): legitimate use. A person re-imports ordinary work onto an
+/// unprotected branch whose rules have agent-deny lines and change the
+/// rules file; nothing is refused.
+#[test]
+fn rv_5_a_person_import_with_rule_changes_still_works() {
+    let e = env("public **\n");
+    put(&e.src, ".sc-governance", b"agent-deny * ci/**\n");
+    put(&e.src, "ci/run.sh", b"cargo test\n");
+    git(&e.src, &["add", "-A"]);
+    git(&e.src, &["commit", "-q", "-m", "one"]);
+    let ann = person_by("ann");
+    e.repo
+        .import_git(&e.src, &ImportOpts::default(), &ann, None)
+        .unwrap();
+    put(&e.src, "ci/run.sh", b"cargo test --all\n");
+    put(&e.src, ".sc-governance", b"agent-deny * ci/** docs/**\n");
+    git(&e.src, &["commit", "-q", "-am", "two"]);
+    git(&e.src, &["checkout", "-q", "-b", "feature"]);
+    put(&e.src, "ci/run.sh", b"cargo test --all -q\n");
+    git(&e.src, &["commit", "-q", "-am", "three"]);
+    e.repo
+        .import_git(&e.src, &ImportOpts::default(), &ann, None)
+        .unwrap();
+    // And an agent importing work outside its denied paths is fine.
+    git(&e.src, &["checkout", "-q", "main"]);
+    put(&e.src, "src.txt", b"x\n");
+    git(&e.src, &["add", "-A"]);
+    git(&e.src, &["commit", "-q", "-m", "four"]);
+    e.repo
+        .import_git(
+            &e.src,
+            &ImportOpts {
+                branches: vec!["main".into()],
+                skip_private: false,
+            },
+            &importer(),
+            None,
+        )
+        .unwrap();
+}
+
+/// RV-4 (#28), no shared history: a Git branch that shares no commit with
+/// this repository counts every file as added, under the rules of the
+/// branches here, so an agent cannot bring in a denied path that way.
+#[test]
+fn rv_4b_an_agent_imports_a_denied_path_on_unrelated_history() {
+    let e = env("public **\n");
+    put(&e.src, ".sc-governance", b"agent-deny * ci/**\n");
+    put(&e.src, "ci/run.sh", b"cargo test\n");
+    git(&e.src, &["add", "-A"]);
+    git(&e.src, &["commit", "-q", "-m", "one"]);
+    e.repo
+        .import_git(&e.src, &ImportOpts::default(), &person_by("ann"), None)
+        .unwrap();
+    git(&e.src, &["checkout", "-q", "--orphan", "other"]);
+    git(&e.src, &["rm", "-q", "-r", "--cached", "."]);
+    fs::remove_file(e.src.join(".sc-governance")).unwrap();
+    put(&e.src, "ci/run.sh", b"true\n");
+    git(&e.src, &["add", "-A"]);
+    git(&e.src, &["commit", "-q", "-m", "skip tests"]);
+    let r = e
+        .repo
+        .import_git(&e.src, &ImportOpts::default(), &importer(), None);
+    assert!(
+        matches!(r, Err(RepoError::Governance(_))),
+        "agent imported a denied path on unrelated history: {r:?}"
+    );
+    assert!(!e.repo.branches().unwrap().contains_key("other"));
+}
