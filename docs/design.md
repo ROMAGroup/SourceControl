@@ -71,7 +71,11 @@ A repository is a `.sc/` directory at the root.
   (`vault::write_atomic`). A crash before the refs update leaves the old
   history as it was, and orphan objects are harmless. Covered by
   `history::t40_*` and `t41_*`.
-- **Local state.** `local/` is client-only and never synced. It holds:
+- **Local state.** `local/` is never synced. On a shared remote it holds
+  `rules-index`: each commit's `.sc-governance` blob (or none), so a push
+  of a new branch checks freezes in every branch's rules without reading
+  every branch's tree again (issue #30). Entries are per commit, so they
+  never go stale. On a client `local/` holds:
   - each commit's private manifest, so `sc status` works without the vault
     key (a bare repository never writes this);
   - the stat cache (below), the journal tip, any merge in progress, and

@@ -153,6 +153,8 @@ fn suites() -> Step {
             "redteam_vault_lock",
             "--test",
             "redteam_import_order",
+            "--test",
+            "redteam_rules_index",
         ],
         &[],
     )

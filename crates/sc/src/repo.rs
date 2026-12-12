@@ -631,6 +631,73 @@ fn content_hash(data: &[u8]) -> String {
     crypto::hex(blake3::hash(data).as_bytes())
 }
 
+/// Where a commit keeps its rules (`.sc-governance`), as far as the public
+/// tree shows.
+#[derive(Debug, Clone, PartialEq)]
+enum RulesAt {
+    /// A public rules file: its blob id.
+    Public(String),
+    /// No public rules file, and no private files that could hold one.
+    None,
+    /// No public rules file, but private files: only a full read can tell.
+    MaybePrivate,
+}
+
+/// What each branch tip's rules file is, remembered between commands in
+/// `local/rules-index` (one `<commit> <blob>|-|?` per line). A commit's
+/// tree never changes, so a line never goes stale. Without it, every push
+/// of a new branch read every branch's commit and top directory from disk
+/// (issue #30). The file holds only the current branch tips: it is
+/// rewritten (atomically, under the repository lock) whenever it learns
+/// something or holds dead tips, so it stays as small as `refs.json`
+/// (RR-9 to RR-11). A torn or foreign line is ignored and worked out again.
+struct RulesIndex {
+    known: std::collections::HashMap<String, RulesAt>,
+    changed: bool,
+    lines_on_disk: usize,
+}
+
+impl RulesIndex {
+    fn rules_of(&mut self, repo: &Repo, commit: &str) -> Result<RulesAt> {
+        if let Some(r) = self.known.get(commit) {
+            return Ok(r.clone());
+        }
+        let c = repo.read_commit(commit)?;
+        let r = match repo.read_tree_node(&c.tree)?.files.get(gov::GOV_FILE) {
+            Some(blob) => RulesAt::Public(blob.clone()),
+            None if c.private.is_none() => RulesAt::None,
+            None => RulesAt::MaybePrivate,
+        };
+        self.known.insert(commit.to_string(), r.clone());
+        self.changed = true;
+        Ok(r)
+    }
+
+    /// Rewrites the file with the live tips only, when it learned something
+    /// or holds lines for tips that are gone. Best effort: losing it only
+    /// costs time.
+    fn save(&self, repo: &Repo, live: &BTreeMap<String, String>) {
+        let wanted: BTreeSet<&String> = live
+            .values()
+            .filter(|c| self.known.contains_key(*c))
+            .collect();
+        if !self.changed && self.lines_on_disk <= wanted.len() {
+            return;
+        }
+        let mut text = String::new();
+        for c in wanted {
+            let v = match &self.known[c] {
+                RulesAt::Public(b) => b.as_str(),
+                RulesAt::None => "-",
+                RulesAt::MaybePrivate => "?",
+            };
+            text.push_str(&format!("{c} {v}\n"));
+        }
+        let _ = fs::create_dir_all(repo.dir.join("local"));
+        let _ = vault::write_atomic(&repo.dir.join("local").join("rules-index"), text.as_bytes());
+    }
+}
+
 /// Lock held while a command changes the repository (`.sc/lock`; see
 /// [`crate::lockfile`]).
 type RepoLock = crate::lockfile::Held;
@@ -749,6 +816,46 @@ impl Repo {
     /// Repository root (the working tree).
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Loads `local/rules-index` (see [`RulesIndex`]). Lines that are not
+    /// two well-formed ids are skipped, so a torn write costs only time.
+    fn rules_index(&self) -> RulesIndex {
+        let mut known = std::collections::HashMap::new();
+        let mut lines_on_disk = 0;
+        // Never more than a line per branch when this build wrote it; a
+        // file far past that is not ours to trust or worth parsing (RR-10,
+        // RR-11): it is dropped and rewritten.
+        if let Ok(raw) = read_capped(&self.dir.join("local").join("rules-index"), 16 << 20) {
+            for l in String::from_utf8_lossy(&raw).lines() {
+                lines_on_disk += 1;
+                let Some((c, v)) = l.split_once(' ') else {
+                    continue;
+                };
+                let r = match v {
+                    "-" => RulesAt::None,
+                    "?" => RulesAt::MaybePrivate,
+                    b if is_id(b) => RulesAt::Public(b.to_string()),
+                    _ => continue,
+                };
+                if is_id(c) {
+                    known.insert(c.to_string(), r);
+                }
+            }
+        }
+        RulesIndex {
+            known,
+            changed: false,
+            // A file too big to read counts as full of dead lines.
+            lines_on_disk: if lines_on_disk == 0
+                && fs::metadata(self.dir.join("local").join("rules-index"))
+                    .is_ok_and(|m| m.len() > 0)
+            {
+                usize::MAX
+            } else {
+                lines_on_disk
+            },
+        }
     }
 
     /// Takes the repository lock, waiting up to `SC_LOCK_WAIT` seconds for
@@ -4839,17 +4946,42 @@ impl Repo {
                     Ok(gov.frozen(branch, today).map(|f| f.line))
                 };
                 let mut freeze = line(tip)?;
+                // Every push of a new branch reads this, so it must not cost
+                // a whole tree per branch (issue #30): branches with the
+                // same rules file are read once, and a branch with no
+                // public rules file and no private files has none.
+                let mut index = self.rules_index();
+                let mut rules_seen: HashSet<String> = HashSet::new();
                 for b in refs.branches.values() {
                     if freeze.is_some() {
                         break;
                     }
-                    freeze = line(b)?;
+                    match index.rules_of(self, b)? {
+                        RulesAt::Public(blob) if !rules_seen.insert(blob.clone()) => continue,
+                        RulesAt::None => continue,
+                        // A public rules file is read straight from its blob,
+                        // not through the whole tree (RR-12).
+                        RulesAt::Public(blob) => {
+                            let text = String::from_utf8_lossy(&self.get_object("blob", &blob)?)
+                                .into_owned();
+                            freeze = Governance::parse(&text)
+                                .map_err(|e| RepoError::Usage(e.to_string()))?
+                                .frozen(branch, today)
+                                .map(|f| f.line);
+                        }
+                        RulesAt::MaybePrivate => freeze = line(b)?,
+                    }
                 }
-                let known = refs.branches.values().try_fold(false, |seen, b| {
-                    Ok::<bool, RepoError>(seen || self.is_ancestor(tip, b)?)
-                })?;
+                index.save(self, &refs.branches);
+                // Only when frozen: whether the tip is already on a branch
+                // here walks every branch's history (issue #30).
+                let known = || {
+                    refs.branches.values().try_fold(false, |seen, b| {
+                        Ok::<bool, RepoError>(seen || self.is_ancestor(tip, b)?)
+                    })
+                };
                 if let Some(l) = freeze
-                    && !known
+                    && !known()?
                 {
                     return Err(RepoError::Governance(format!(
                         "the remote refuses to create {branch} from new commits: it is frozen (line {l}). Create it from a commit the remote already has, or after the freeze"
