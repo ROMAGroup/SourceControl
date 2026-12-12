@@ -89,8 +89,8 @@ Paste the `summary` block from each in the PR. `NOT RUN` is not a pass.
   once CI is green (and, for security work, the red-team review is done):
   no asking Pranav, no human review of the GitHub PR (About's AGENTS.md,
   2026-12-12). This is separate from "Agents never approve" above, which
-  is about `sc`'s own signed approvals and still holds. Why squash: one commit per change keeps
-  `main`'s history readable and easy to revert.
+  is about `sc`'s own signed approvals and still holds. Why squash: one commit per change
+  keeps `main`'s history readable and easy to revert.
 
 ## UI work: impeccable
 Applies to any human-facing screen: the HTML report today, and any desktop,
