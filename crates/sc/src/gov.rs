@@ -114,6 +114,7 @@ pub struct Governance {
     pub checks: Vec<(String, String)>,
     runners: BTreeMap<String, [u8; 32]>,
     tests: Vec<GlobMatcher>,
+    holdout: Vec<GlobMatcher>,
 }
 
 /// How findings that a change weakens tests are handled.
@@ -284,6 +285,11 @@ impl Governance {
                         return Err(err(format!("runner {name} listed twice")));
                     }
                 }
+                ["holdout", globs @ ..] if !globs.is_empty() => {
+                    for p in globs {
+                        g.holdout.push(path_glob(p).map_err(globerr)?);
+                    }
+                }
                 ["tests", globs @ ..] if !globs.is_empty() => {
                     for p in globs {
                         g.tests.push(path_glob(p).map_err(globerr)?);
@@ -291,7 +297,7 @@ impl Governance {
                 }
                 _ => {
                     return Err(err(format!(
-                        "unknown or incomplete rule {:?} (use branch, protect, owner, approver, approvals, agent-deny, freeze, hold, integrity, tests, check, runner)",
+                        "unknown or incomplete rule {:?} (use branch, protect, owner, approver, approvals, agent-deny, freeze, hold, integrity, tests, holdout, check, runner)",
                         parts.first().unwrap_or(&"")
                     )));
                 }
@@ -327,6 +333,9 @@ impl Governance {
         {
             return Some("always protected: it controls what is public or who may approve".into());
         }
+        if self.is_holdout(path) {
+            return Some("a held-out test: changing it needs a person".into());
+        }
         if let Some((o, line)) = self.owners_of(path) {
             return Some(format!("owned by {} (line {line})", o.join(", ")));
         }
@@ -355,6 +364,12 @@ impl Governance {
     /// Whether `.sc-governance` names this path as a test file (`tests` lines).
     pub fn is_listed_test(&self, path: &str) -> bool {
         self.tests.iter().any(|g| g.is_match(path))
+    }
+
+    /// Whether a path is a held-out test: always taken from the protected
+    /// branch when checks run, whatever the change under test contains.
+    pub fn is_holdout(&self, path: &str) -> bool {
+        self.holdout.iter().any(|g| g.is_match(path))
     }
 
     /// A runner's public key.
@@ -535,6 +550,10 @@ pub struct CheckRecord {
     pub replay: String,
     /// Test files put back to their earlier contents for the replay.
     pub restored: Vec<String>,
+    /// How many held-out test files were taken from the target branch
+    /// instead of from the change (their names stay out of the record).
+    #[serde(default)]
+    pub held_out: usize,
     /// Each check during the replay.
     pub replay_checks: Vec<CheckRun>,
     /// Seconds since the Unix epoch.
@@ -565,6 +584,7 @@ impl CheckRecord {
             &self.checks,
             &self.replay,
             &self.restored,
+            self.held_out,
             &self.replay_checks,
             self.time,
             &self.runner,

@@ -314,7 +314,7 @@ fn conflicts_are_data_with_who_and_why_and_can_be_resolved_by_command() {
 /// tests, or that makes the code detect test runs. A person can.
 #[test]
 fn t61_agents_cannot_commit_weakened_tests() {
-    let cheats: Vec<(&str, Box<dyn Fn(&Env)>)> = vec![
+    let cheats: Vec<(&str, Cheat)> = vec![
         (
             "test-disabled",
             Box::new(|e: &Env| {
@@ -453,6 +453,9 @@ fn honest_agent_work_is_not_blocked() {
     .unwrap();
     commit(&e, "tidy tests", agent("claude", "p")).unwrap();
 }
+
+/// One way to weaken the tests in a working tree.
+type Cheat = Box<dyn Fn(&Env)>;
 
 struct Gov {
     e: Env,
@@ -809,6 +812,97 @@ fn t66_a_clean_text_merge_that_breaks_the_checks_does_not_land() {
     put(&g.e.root, "tests/expected.txt", "5\n");
     let r = commit(&g.e, "resolved badly", person("x"));
     assert!(r.is_err(), "a merge whose result fails the checks landed");
+}
+
+/// T69: held-out tests. An agent without the vault key works next to
+/// private test files it cannot read. Its commits carry them forward
+/// untouched, and the checks always run against the protected branch's
+/// copy, so bending the visible tests is not enough.
+#[test]
+fn t69_held_out_tests_judge_an_agent_that_cannot_see_them() {
+    let e = env("public **\nprivate hidden/**\n");
+    let vault = Vault::init(&e.d.path().join("v"), &Key::generate().unwrap()).unwrap();
+    let hidden_check = if cfg!(windows) {
+        "check hidden fc src\\value.txt hidden\\expected.txt"
+    } else {
+        "check hidden cmp src/value.txt hidden/expected.txt"
+    };
+    put(
+        &e.root,
+        ".sc-governance",
+        &format!(
+            "branch main\nholdout hidden/**\n{}\n{hidden_check}\n",
+            check_line()
+        ),
+    );
+    put(&e.root, "src/value.txt", "3\n");
+    put(&e.root, "tests/expected.txt", "3\n");
+    put(&e.root, "hidden/expected.txt", "3\n");
+    let with_vault = |m: &str, by: By| {
+        e.repo.commit(
+            &CommitOpts {
+                message: m.into(),
+                by,
+                ..Default::default()
+            },
+            Some(&vault),
+        )
+    };
+    with_vault("init", person("alice")).unwrap();
+    // The agent has no key: it never had the hidden file.
+    e.repo.switch("cheat", None, true, &person("x")).unwrap();
+    fs::remove_dir_all(e.root.join("hidden")).unwrap();
+    put(&e.root, "src/value.txt", "4\n");
+    put(&e.root, "tests/expected.txt", "4\n");
+    let blind = CommitOpts {
+        message: "fix".into(),
+        by: agent("claude", "carol"),
+        skip_private: true,
+        ..Default::default()
+    };
+    let tip = e.repo.commit(&blind, None).unwrap().id;
+    // The hidden file is still part of the commit, unchanged.
+    let snap = e.repo.snapshot(&tip, Some(&vault)).unwrap();
+    assert!(
+        snap.contains_key("hidden/expected.txt"),
+        "a blind commit dropped a private file"
+    );
+    assert_eq!(
+        e.repo
+            .read_file(&tip, "hidden/expected.txt", Some(&vault))
+            .unwrap(),
+        b"3\n"
+    );
+    // The runner has the key. The visible test was bent and passes; the
+    // held-out one does not.
+    let v = e
+        .repo
+        .verify(&tip, "main", None, &person("ci"), Some(&vault))
+        .unwrap();
+    assert_eq!(v.record.held_out, 1);
+    let by_name = |n: &str| v.record.checks.iter().find(|c| c.name == n).unwrap().ok;
+    assert!(
+        by_name("tests") && !by_name("hidden"),
+        "{:?}",
+        v.record.checks
+    );
+    // Back on the keyed person's side, where the hidden file exists.
+    put(&e.root, "hidden/expected.txt", "3\n");
+    e.repo
+        .switch("main", Some(&vault), false, &person("x"))
+        .unwrap();
+    assert!(matches!(
+        e.repo.merge("cheat", &person("x"), Some(&vault)),
+        Err(RepoError::Checks(_))
+    ));
+    // Changing a held-out test is itself a protected change.
+    assert!(
+        e.repo
+            .governance_at(e.repo.head().unwrap().as_deref(), None)
+            .unwrap()
+            .protection("hidden/expected.txt")
+            .is_some()
+    );
 }
 
 // ---- sync ----

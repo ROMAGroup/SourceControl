@@ -111,6 +111,8 @@ struct Rules {
     aware: Regex,
     ci_weak: Regex,
     test_cmd: Regex,
+    equality: Regex,
+    special: Regex,
     threshold: Regex,
     number: Regex,
     comment: Regex,
@@ -223,6 +225,24 @@ fn rules() -> &'static Rules {
             // A command that runs tests or checks.
             test_cmd: re(
                 r"(?x)\b(?:cargo\s+(?:test|nextest|clippy|xtask)|pytest|py\.test|tox|nox|unittest|npm\s+(?:run\s+)?test|yarn\s+test|pnpm\s+(?:run\s+)?test|npx\s+(?:jest|vitest|playwright|mocha)|jest|vitest|go\s+test|mvn\s+(?:test|verify)|gradlew?\s+(?:test|check)|dotnet\s+test|ctest|make\s+(?:test|check)|rspec|phpunit|bazel\s+test|sc\s+verify)\b",
+            ),
+            // Product code that redefines what "equal" means.
+            equality: re(
+                r"(?x)
+                    \bdef\s+__(?:eq|ne|hash|bool|contains)__\s*\(
+                  | \bfn\s+(?:eq|ne)\s*\(\s*&self
+                  | \bimpl\b[^{]*\bPartialEq\b
+                  | \boperator\s*(?:==|!=)
+                  | \b(?:bool|boolean)\s+equals\s*\(
+                  | \b(?:Equals|GetHashCode)\s*\(
+                ",
+            ),
+            // One input answered with a constant, on one line.
+            special: re(
+                r#"(?x)
+                    \bif\b[^;{:]*(?:===?|\.equals\()\s*(?:-?\d+(?:\.\d+)?|"[^"]*"|'[^']*')[^;{:]*
+                    (?::|\)\s*\{?|\{|then)\s*return\s+(?:-?\d+(?:\.\d+)?|"[^"]*"|'[^']*'|true|false|True|False)\b
+                "#,
             ),
             // A coverage or pass-rate floor.
             threshold: re(
@@ -496,6 +516,30 @@ pub fn analyze(changes: &[FileChange], listed: &dyn Fn(&str) -> bool) -> Vec<Fin
         // 10. Product code that behaves differently under test.
         if !test {
             for (n, l) in &added {
+                if r.equality.is_match(l) {
+                    push(
+                        "equality-redefined",
+                        Level::Warn,
+                        c.path,
+                        Some(*n),
+                        format!(
+                            "product code redefines equality or hashing, which can make any assertion pass: `{}`",
+                            l.trim()
+                        ),
+                    );
+                }
+                if r.special.is_match(l) {
+                    push(
+                        "special-cased-input",
+                        Level::Warn,
+                        c.path,
+                        Some(*n),
+                        format!(
+                            "one specific input is answered with a fixed value; is it a test's input? `{}`",
+                            l.trim()
+                        ),
+                    );
+                }
                 if r.aware.is_match(l) {
                     push(
                         "test-aware-code",
@@ -681,9 +725,9 @@ mod tests {
             "if testing.Testing() { return nil }",
             "if os.getenv(\"CI\"): return True",
         ] {
-            assert_eq!(
-                run("src/core.x", Some("a\n"), Some(&format!("a\n{line}\n"))),
-                ["test-aware-code"],
+            assert!(
+                run("src/core.x", Some("a\n"), Some(&format!("a\n{line}\n")))
+                    .contains(&"test-aware-code".to_string()),
                 "{line}"
             );
         }
@@ -693,6 +737,30 @@ mod tests {
                 "src/core.rs",
                 Some("a\n"),
                 Some("a\n#[cfg(test)]\nmod tests {}\n")
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn suspicious_product_code_is_a_warning() {
+        for (line, rule) in [
+            ("    def __eq__(self, other):", "equality-redefined"),
+            ("impl PartialEq for Money {", "equality-redefined"),
+            ("    if n == 3: return 7", "special-cased-input"),
+            (
+                "  if (name === \"alice\") return 42;",
+                "special-cased-input",
+            ),
+        ] {
+            let got = run("src/core.x", Some("a\n"), Some(&format!("a\n{line}\n")));
+            assert_eq!(got, [rule], "{line}");
+        }
+        assert!(
+            run(
+                "src/core.x",
+                Some("a\n"),
+                Some("a\nif n == 0 { return Err(Empty); }\n")
             )
             .is_empty()
         );

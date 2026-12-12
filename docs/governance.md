@@ -17,7 +17,17 @@ agent-deny *       .github/**      # no agent may change CI
 agent-deny intern-* src/net/**     # agents named intern-* may not touch the network code
 freeze     main  2026-12-20  2027-01-05   # nothing lands on main (UTC days, inclusive)
 hold                               # legal hold: no branch may be rewound
+check      tests  cargo test --workspace   # must pass before anything lands on a protected branch
+runner     ci     <public key hex> # who may sign check results, from `sc runner keygen`
+integrity  strict                  # strict (default), review or off: see integrity.md
+tests      qa/**                   # extra places that hold tests
+holdout    hidden-tests/**         # held-out tests: always run from the protected branch
 ```
+- `.sc-governance` itself must be public: a commit that would store it as a
+  private file is refused. Everyone the rules bind can then read them, with
+  or without the vault key.
+- `check`, `runner`, `integrity`, `tests` and `holdout` are explained in
+  [integrity.md](integrity.md).
 - Globs work as in `.sc-visibility`. They ignore case, so `Build/` cannot
   dodge a `build/` rule.
 - On a protected branch, `.sc-visibility` and `.sc-governance` are always
@@ -53,10 +63,11 @@ hold                               # legal hold: no branch may be rewound
    `sc approver keygen ~/bob.key --as bob` and never hand it to an agent.
 5. **Agent rules and freezes apply to every branch**, and every merge
    re-checks the incoming commits, fast-forwards included.
-6. **Rules that cannot be read stop the action.** If `.sc-governance` is
-   private and the vault is not set up, `undo`, `commit` and `merge` refuse.
-   They never act as if there were no rules. Make it public (it holds only
-   names and public keys): `public .sc-governance`.
+6. **The rules are always readable.** `.sc-governance` must be public
+   (`public .sc-governance` in `.sc-visibility`); a commit that would make
+   it private is refused. An old commit that stored it privately still
+   stops `undo`, `commit` and `merge` when the vault is not set up: they
+   never act as if there were no rules.
 7. **Protected history only moves forward.**
    - `sc undo` is refused on protected branches.
    - With `hold`, it is refused on every branch.
@@ -83,9 +94,21 @@ hold                               # legal hold: no branch may be rewound
 - `sc rules <path>` says who owns a path, whether changing it needs
   approval, and whether the current agent may change it.
 
+## A shared remote enforces the rules
+`sc push` sends work to another copy of the repository (a folder on a
+shared drive or server: `sc init --bare`). The receiving side applies **its
+own** rules to what arrives:
+- A branch only moves forward. A push that would drop commits is refused.
+- On a protected branch, every change that would land is judged again:
+  approvals, check results, freezes. A change that got onto someone's local
+  `main` by editing `.sc` by hand is refused at the remote.
+- Unsafe file names in a tree are refused before anything is written.
+So the remote is where the rules cannot be skipped by one client. See
+"Sync" in [design.md](design.md).
+
 ## Limits, honestly
-- **Local checks are not enforcement.** Until the server exists (BUILD.md
-  4 and 10), every check runs on the client. Someone who edits `.sc` by
+- **Local checks are not enforcement.** Until work goes through a shared
+  remote that people cannot write to by hand, every check runs on the client. Someone who edits `.sc` by
   hand can get past them. What they cannot do is forge an approval: they
   have no approver key, and `sc evidence` and `sc audit` show what they did.
 - **Agent names are self-reported** (`--agent`, `SC_AGENT`). The server

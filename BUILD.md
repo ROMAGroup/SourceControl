@@ -54,6 +54,9 @@ large files (section 3) and a commit index for very long histories.
   mixed-up changes. Report throughput and the slowest agent's wait time.
 
 ## 2. Rapid bulk push, pull and merge
+**Started**: push, pull and clone between directories, sending only what is
+missing (docs/design.md "Sync" and "Speed" have the numbers). Left: sync over
+the network, the 100-client benchmark, and packing objects.
 - **Need:** very many small updates (thousands of small commits from many
   agents) sent, received and integrated quickly.
 - **Done when:** a benchmark pushes and pulls at least 10,000 small commits
@@ -114,9 +117,9 @@ large files (section 3) and a commit index for very long histories.
   use.
 
 ## 6. Agent-first review and merge
-**Partly built (client side)**: protected paths, owners, signed person-only
-approvals, freezes and evidence (docs/governance.md). Left: server
-enforcement, a review view for people, and attaching build results (section 7).
+**Partly built**: protected paths, owners, signed person-only approvals,
+freezes and evidence (docs/governance.md); the receiving side of a push
+enforces them. Left: a review view for people.
 - **Need:** a way for changes to be proposed, checked, reviewed and merged that
   is built for agents (fast, machine-readable, many at once) and still clear
   for people. It does not have to look like GitHub pull requests; pick
@@ -130,6 +133,9 @@ enforcement, a review view for people, and attaching build results (section 7).
   person; and both flows are covered by tests.
 
 ## 7. Build state (scripts, no agent)
+**Mostly built**: `check` lines, `sc verify`, results stored with the
+commit, signed by a runner and required before a merge (docs/integrity.md).
+Left: warnings, test counts and artifact sizes as recorded facts.
 - **Need:** every change shows whether it builds and passes tests, plus other
   build facts (duration, warnings, test counts, artifact sizes), produced by
   plain scripts and tools, not by an agent.

@@ -1233,6 +1233,20 @@ impl Repo {
         Ok(s)
     }
 
+    /// The snapshot as far as this side can see it: everything with the
+    /// vault (or a cached manifest); only the public files without. For
+    /// work that must go on without the key. Checks that decide whether a
+    /// change may land use [`Repo::snapshot`], which refuses instead.
+    fn snapshot_visible(&self, commit: &str, v: Option<&Vault>) -> Result<Snapshot> {
+        match self.snapshot(commit, v) {
+            Err(RepoError::NeedVault(_)) if v.is_none() => {
+                let c = self.read_commit(commit)?;
+                Ok((*self.public_snapshot(commit, &c)?).clone())
+            }
+            r => r,
+        }
+    }
+
     fn head_snapshot(&self, v: Option<&Vault>) -> Result<Snapshot> {
         match self.head()? {
             Some(h) => self.snapshot(&h, v),
@@ -1493,9 +1507,30 @@ impl Repo {
                 )));
             }
         }
-        let parent_snap = match &parent {
-            Some(p) => self.snapshot(p, v)?,
-            None => Snapshot::new(),
+        if entries
+            .iter()
+            .any(|e| e.rel == gov::GOV_FILE && e.class != Class::Public)
+        {
+            return Err(RepoError::Governance(format!(
+                "{} must be public, so everyone the rules bind can read them (it holds only names and public keys). Add `public {}` to .sc-visibility",
+                gov::GOV_FILE,
+                gov::GOV_FILE
+            )));
+        }
+        // "Blind": committing without the vault, leaving private files
+        // alone. Private files this side cannot see are carried forward
+        // unchanged, never dropped: the commit keeps its parent's private
+        // manifest. This is how an agent without the key works next to
+        // private files, including hidden tests.
+        let blind = v.is_none() && opts.skip_private;
+        let parent_commit = match &parent {
+            Some(p) => Some(self.read_commit(p)?),
+            None => None,
+        };
+        let parent_snap = match (&parent, &parent_commit) {
+            (Some(p), Some(c)) if blind => (*self.public_snapshot(p, c)?).clone(),
+            (Some(p), _) => self.snapshot(p, v)?,
+            _ => Snapshot::new(),
         };
 
         // Only files that differ from the parent are read: an unchanged
@@ -1705,8 +1740,44 @@ impl Repo {
         )?;
 
         // Private data first, all in one vault index write.
-        let token = if manifest.files.is_empty() {
+        let parent_private: BTreeMap<&String, &String> = parent_snap
+            .iter()
+            .filter(|(_, e)| e.class == Class::Private)
+            .map(|(p, e)| (p, &e.key))
+            .collect();
+        let parent_token = parent_commit.as_ref().and_then(|c| c.private.clone());
+        let token = if blind {
+            match &merge {
+                None => parent_token,
+                // A blind merge can only keep one side's private files
+                // whole: whichever side changed them since the base.
+                Some(m) => {
+                    let theirs = self.read_commit(&m.theirs)?.private;
+                    let base = match self.merge_base(parent.as_deref().unwrap_or(""), &m.theirs) {
+                        Ok(Some(b)) => self.read_commit(&b)?.private,
+                        _ => None,
+                    };
+                    if theirs == parent_token || theirs == base {
+                        parent_token
+                    } else if parent_token == base {
+                        theirs
+                    } else {
+                        return Err(RepoError::NeedVault(1));
+                    }
+                }
+            }
+        } else if manifest.files.is_empty() {
             None
+        } else if parent_token.is_some()
+            && merge.is_none()
+            && manifest
+                .files
+                .iter()
+                .eq(parent_private.iter().map(|(p, h)| (*p, *h)))
+        {
+            // Private files unchanged: the parent's manifest is this
+            // commit's too, and the vault is not written at all.
+            parent_token
         } else {
             let v = v.expect("checked above");
             let t = random_hex(16)?;
@@ -2127,8 +2198,12 @@ impl Repo {
         if !dirty.is_empty() {
             return Err(RepoError::Dirty(dirty));
         }
-        let cur = self.head_snapshot(v)?;
-        let next = self.snapshot(&target, v)?;
+        // Without the vault, private files are left exactly as they are.
+        let cur = match self.head()? {
+            Some(h) => self.snapshot_visible(&h, v)?,
+            None => Snapshot::new(),
+        };
+        let next = self.snapshot_visible(&target, v)?;
         self.checkout(&cur, &next, v)?;
         refs.head = name.to_string();
         self.write_refs(&refs)?;
@@ -2259,8 +2334,8 @@ impl Repo {
             });
         }
         let base = self.merge_base(&ours, &theirs)?;
-        let o = self.snapshot(&ours, v)?;
-        let t = self.snapshot(&theirs, v)?;
+        let o = self.snapshot_visible(&ours, v)?;
+        let t = self.snapshot_visible(&theirs, v)?;
         let here = self.current_branch()?;
         let gov = self.governance_at(Some(&ours), v)?;
         let protected_branch = gov.is_protected_branch(&here);
@@ -2367,10 +2442,10 @@ impl Repo {
         branch: &str,
         v: Option<&Vault>,
     ) -> Result<MergePlan> {
-        let mut o = self.snapshot(ours, v)?;
-        let mut t = self.snapshot(theirs, v)?;
+        let mut o = self.snapshot_visible(ours, v)?;
+        let mut t = self.snapshot_visible(theirs, v)?;
         let mut b = match base {
-            Some(b) => self.snapshot(b, v)?,
+            Some(b) => self.snapshot_visible(b, v)?,
             None => Snapshot::new(),
         };
         let mut auto = Vec::new();
@@ -2798,9 +2873,11 @@ impl Repo {
     /// working tree's file when there is no commit yet.
     pub fn governance_at(&self, commit: Option<&str>, v: Option<&Vault>) -> Result<Governance> {
         let text = match commit {
-            // Fail closed: if the rules cannot be read, nothing proceeds
-            // as if there were none (RT-H1).
-            Some(c) => match self.snapshot(c, v)?.get(gov::GOV_FILE) {
+            // The rules file is always public (a commit that would make it
+            // private is refused), so everyone they bind can read them,
+            // with or without the vault. An older commit that did store it
+            // privately still fails closed without the vault (RT-H1).
+            Some(c) => match self.snapshot_visible(c, v)?.get(gov::GOV_FILE) {
                 Some(e) if e.class == Class::Public || v.is_some() => {
                     String::from_utf8_lossy(&self.read_entry(e, v)?).into_owned()
                 }
@@ -3124,6 +3201,20 @@ impl Repo {
                 restore.push((p.clone(), old.clone()));
             }
         }
+        // Held-out tests always come from the branch the change is going
+        // into: whatever the change did to them (or could not see of them)
+        // does not count.
+        let mut snap = snap;
+        let into_snap = self.snapshot(&into_tip, v)?;
+        snap.retain(|p, _| !gov.is_holdout(p));
+        restore.retain(|(p, _)| !gov.is_holdout(p));
+        let mut held_out = 0;
+        for (p, e) in &into_snap {
+            if gov.is_holdout(p) {
+                snap.insert(p.clone(), e.clone());
+                held_out += 1;
+            }
+        }
         let dir = scratch_dir("verify")?;
         let result = (|| {
             self.export(&snap, &dir, v)?;
@@ -3167,6 +3258,7 @@ impl Repo {
             checks,
             replay,
             restored: restore.into_iter().map(|r| r.0).collect(),
+            held_out,
             replay_checks,
             time: now(),
             runner: None,
@@ -3267,11 +3359,21 @@ impl Repo {
         for id in &range {
             let c = self.read_commit(id)?;
             if let Some(agent) = &c.by.agent {
+                // On a protected branch every file must be readable to be
+                // judged; elsewhere an agent without the vault can merge
+                // what it can see.
+                let snap = |id: &str| {
+                    if protected_branch {
+                        self.snapshot(id, v)
+                    } else {
+                        self.snapshot_visible(id, v)
+                    }
+                };
                 let before = match c.parents.first() {
-                    Some(p) => self.snapshot(p, v)?,
+                    Some(p) => snap(p)?,
                     None => Snapshot::new(),
                 };
-                for ch in diff_snapshots(&before, &self.snapshot(id, v)?) {
+                for ch in diff_snapshots(&before, &snap(id)?) {
                     if let Some(line) = gov.agent_denied(agent, &ch.path) {
                         return Err(RepoError::Governance(format!(
                             "commit {} by agent {agent} changes {}, which {branch}'s rules (line {line}) reserve for people",
@@ -4417,10 +4519,10 @@ impl Repo {
                 return Err(RepoError::Dirty(dirty));
             }
             let cur = match &old {
-                Some(o) => self.snapshot(o, v)?,
+                Some(o) => self.snapshot_visible(o, v)?,
                 None => Snapshot::new(),
             };
-            self.checkout(&cur, &self.snapshot(&tip, v)?, v)?;
+            self.checkout(&cur, &self.snapshot_visible(&tip, v)?, v)?;
         }
         self.move_branch(&mut refs, branch, Some(tip), "pull", by)?;
         res.outcome = if old.is_some() { "pulled" } else { "created" };

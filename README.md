@@ -23,10 +23,23 @@ Working offline version control with business controls; no server yet.
   signed by people (agents never approve), freeze windows, agent deny rules,
   legal hold, a tamper-evident journal (`sc audit`) and auditor-ready
   evidence (`sc evidence`). See [docs/governance.md](docs/governance.md).
+- **Test integrity.** An agent cannot commit a change that deletes, skips
+  or guts tests, makes code detect test runs, or weakens CI. `sc verify`
+  re-runs the original tests against new code to catch tests bent to fit,
+  supports hidden tests agents cannot read, and signs the result. See
+  [docs/integrity.md](docs/integrity.md).
+- **A different merge.** Follows moved files, merges word by word,
+  keeps conflicts as data with who changed what and why, forecasts
+  conflicts across branches (`sc overlap`), and checks the merged result
+  before it lands. See [docs/merge.md](docs/merge.md).
+- **Sync.** `sc clone`, `sc push`, `sc pull` between directories (a shared
+  drive or a bare repository). The receiving side applies its own rules.
+- **Fast.** On 2,000 files: status in about 16 ms, a one-file commit in
+  tens of milliseconds. Numbers and limits: [docs/design.md](docs/design.md).
 - **Works with Git today.** `sc hook install` makes every `git commit` run
   `sc guard`, which blocks secrets and key files.
 
-Not built yet: the server, sync, and the rest of [BUILD.md](BUILD.md).
+Not built yet: sync over the network, and the rest of [BUILD.md](BUILD.md).
 
 ## Try it
 ```sh
@@ -49,6 +62,17 @@ sc approver keygen ~/me.key --as me              # a person's approval key
 sc approve feature --as me --key ~/me.key
 sc audit && sc evidence --out evidence.json
 
+# Test integrity and a merge that proves itself: docs/integrity.md, docs/merge.md
+sc integrity                                     # does my change weaken the tests?
+sc verify feature --into main                    # run main's checks, replay the original tests
+sc overlap                                       # which branches would conflict with mine?
+sc merge feature --preview                       # what would this merge do?
+
+# Share: a bare repository on a shared drive, or any folder
+sc init --bare /shared/demo && sc remote /shared/demo
+sc push && sc pull
+sc clone /shared/demo ../demo-copy
+
 # Existing Git repositories
 sc hook install                                  # every git commit runs `sc guard`
 
@@ -70,6 +94,8 @@ leaked: `sc vault rotate`. Lose both and nobody can open the vault, by design.
 - [AGENTS.md](AGENTS.md): build, test and repo rules
 - [docs/design.md](docs/design.md): how it works
 - [docs/governance.md](docs/governance.md): approvals, owners, freezes, audit and evidence
+- [docs/integrity.md](docs/integrity.md): how test cheating is detected and prevented
+- [docs/merge.md](docs/merge.md): how merging works and why
 - [docs/security/](docs/security/): threat model, crypto, what lives where
 - [docs/agents/workflow.md](docs/agents/workflow.md): research, test, audit and red-team workflow
 

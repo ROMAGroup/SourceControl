@@ -246,11 +246,23 @@ fn tokens(s: &str) -> Vec<&str> {
             K::Sym
         }
     };
+    let chars: Vec<(usize, char)> = s.char_indices().collect();
     let mut out = Vec::new();
     let mut start = 0;
     let mut prev: Option<K> = None;
-    for (i, c) in s.char_indices() {
-        let k = kind(c);
+    for (n, &(i, c)) in chars.iter().enumerate() {
+        let mut k = kind(c);
+        // A dot or dash between letters or digits belongs to the word, so
+        // `23.6.0`, `a.b` and `x-y` are one token each. Merging inside a
+        // version number would invent a version neither side wrote
+        // (23.6.0 -> 23.7.0 and -> 23.6.1 must not become 23.7.1).
+        if (c == '.' || c == '-')
+            && n > 0
+            && chars[n - 1].1.is_alphanumeric()
+            && chars.get(n + 1).is_some_and(|x| x.1.is_alphanumeric())
+        {
+            k = K::Word;
+        }
         if let Some(p) = prev
             && (p != k || k == K::Sym)
         {
@@ -529,6 +541,13 @@ mod tests {
         );
         // The same word changed two ways is still a conflict.
         let m = merge_pieces("a = 1;\n", "a = 2;\n", "a = 3;\n");
+        assert_eq!(m.conflicts(), 1);
+        // A version number is one word: no invented versions.
+        let m = merge_pieces(
+            "dep = \"23.6.0\"\n",
+            "dep = \"23.7.0\"\n",
+            "dep = \"23.6.1\"\n",
+        );
         assert_eq!(m.conflicts(), 1);
         // Adding or removing lines is never settled by words.
         let m = merge_pieces("x\n", "x1\nmore\n", "x2\n");
