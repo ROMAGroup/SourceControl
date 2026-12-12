@@ -17,7 +17,9 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo xtask check
-      - run: cargo xtask redteam
+      # `check` already ran the red-team suites with every other test; `fuzz`
+      # adds the part it lacks, so the suites don't run twice (handbook: speed.md).
+      - run: cargo xtask fuzz
   audit:
     runs-on: ubuntu-latest
     steps:
@@ -29,3 +31,11 @@ jobs:
         with:
           tool: cargo-audit,cargo-deny
       - run: cargo xtask audit
+  budget:
+    # Fails a run that breaks the time budgets (handbook: speed.md).
+    needs: [repo-standard, check, audit]
+    if: ${{ !cancelled() }}
+    permissions:
+      actions: read
+      contents: read
+    uses: ROMAGroup/DevelopmentHandbook/.github/workflows/ci-budget.yml@main

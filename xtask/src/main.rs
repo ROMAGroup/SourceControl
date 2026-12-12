@@ -5,10 +5,16 @@
 //!   cargo xtask check     fmt, clippy, all tests (run before every PR)
 //!   cargo xtask audit     dependency advisories and licences, secret scan of this repo, unsafe check
 //!   cargo xtask redteam   red-team, transport and history suites, then parsers under 20,000 random inputs each
+//!   cargo xtask fuzz      only the parsers under random inputs (CI runs this after `check`,
+//!                         which already ran the suites, so they don't run twice)
 //!   cargo xtask bench     speed benchmark with numbers (release build)
-//!   cargo xtask all       all three
+//!   cargo xtask all       check, audit and redteam
+//!
+//! The summary shows how long each step took, so a step that gets slow is
+//! seen the day it happens.
 
 use std::process::{Command, ExitCode};
+use std::time::Instant;
 
 #[derive(PartialEq)]
 enum Outcome {
@@ -20,6 +26,8 @@ enum Outcome {
 struct Step {
     name: &'static str,
     outcome: Outcome,
+    /// Whole seconds the step ran; `None` if it never started.
+    secs: Option<u64>,
 }
 
 fn run(name: &'static str, prog: &str, args: &[&str], env: &[(&str, &str)]) -> Step {
@@ -29,12 +37,21 @@ fn run(name: &'static str, prog: &str, args: &[&str], env: &[(&str, &str)]) -> S
     for (k, v) in env {
         c.env(k, v);
     }
+    let started = Instant::now();
     let outcome = match c.status() {
         Ok(s) if s.success() => Outcome::Pass,
         Ok(_) => Outcome::Fail,
         Err(e) => Outcome::NotRun(format!("could not start {prog}: {e}")),
     };
-    Step { name, outcome }
+    let secs = match outcome {
+        Outcome::NotRun(_) => None,
+        _ => Some(started.elapsed().as_secs()),
+    };
+    Step {
+        name,
+        outcome,
+        secs,
+    }
 }
 
 fn cargo_subcommand_installed(sub: &str) -> bool {
@@ -52,6 +69,7 @@ fn optional(name: &'static str, sub: &'static str, args: &[&str]) -> Step {
             outcome: Outcome::NotRun(format!(
                 "cargo-{sub} not installed (cargo install --locked cargo-{sub})"
             )),
+            secs: None,
         };
     }
     let mut a = vec![sub];
@@ -100,41 +118,47 @@ fn audit() -> Vec<Step> {
         } else {
             Outcome::Fail
         },
+        secs: Some(0),
     });
     steps
 }
 
+fn suites() -> Step {
+    run(
+        "red-team suite",
+        "cargo",
+        &[
+            "test",
+            "-p",
+            "sc",
+            "--test",
+            "redteam",
+            "--test",
+            "transport",
+            "--test",
+            "history",
+            "--test",
+            "redteam_history",
+            "--test",
+            "integrity",
+            "--test",
+            "redteam_integrity",
+        ],
+        &[],
+    )
+}
+
+fn fuzz() -> Step {
+    run(
+        "parsers under random input",
+        "cargo",
+        &["test", "-p", "sc", "--lib", "--release", "packet::"],
+        &[("PROPTEST_CASES", "20000")],
+    )
+}
+
 fn redteam() -> Vec<Step> {
-    vec![
-        run(
-            "red-team suite",
-            "cargo",
-            &[
-                "test",
-                "-p",
-                "sc",
-                "--test",
-                "redteam",
-                "--test",
-                "transport",
-                "--test",
-                "history",
-                "--test",
-                "redteam_history",
-                "--test",
-                "integrity",
-                "--test",
-                "redteam_integrity",
-            ],
-            &[],
-        ),
-        run(
-            "parsers under random input",
-            "cargo",
-            &["test", "-p", "sc", "--lib", "--release", "packet::"],
-            &[("PROPTEST_CASES", "20000")],
-        ),
-    ]
+    vec![suites(), fuzz()]
 }
 
 fn main() -> ExitCode {
@@ -143,6 +167,7 @@ fn main() -> ExitCode {
         "check" => check(),
         "audit" => audit(),
         "redteam" => redteam(),
+        "fuzz" => vec![fuzz()],
         "bench" => vec![run(
             "benchmark (release build)",
             "cargo",
@@ -154,22 +179,25 @@ fn main() -> ExitCode {
             .flatten()
             .collect(),
         _ => {
-            eprintln!("usage: cargo xtask <check|audit|redteam|bench|all>");
+            eprintln!("usage: cargo xtask <check|audit|redteam|fuzz|bench|all>");
             return ExitCode::from(2);
         }
     };
     println!("\n---- summary ({task}) ----");
     let mut failed = false;
     for s in &steps {
+        let took = s.secs.map(|t| format!(" ({t}s)")).unwrap_or_default();
         match &s.outcome {
-            Outcome::Pass => println!("PASS     {}", s.name),
+            Outcome::Pass => println!("PASS     {}{took}", s.name),
             Outcome::Fail => {
                 failed = true;
-                println!("FAIL     {}", s.name)
+                println!("FAIL     {}{took}", s.name)
             }
             Outcome::NotRun(why) => println!("NOT RUN  {} ({why})", s.name),
         }
     }
+    let total: u64 = steps.iter().filter_map(|s| s.secs).sum();
+    println!("TIME     {total}s");
     if failed {
         ExitCode::from(1)
     } else {
