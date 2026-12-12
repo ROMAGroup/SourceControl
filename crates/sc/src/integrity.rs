@@ -13,7 +13,7 @@
 //! edited ones pass, the tests were changed to fit the code. See
 //! `docs/integrity.md`.
 
-use regex::Regex;
+use regex::bytes::RegexBuilder;
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 
@@ -54,6 +54,54 @@ pub struct FileChange<'a> {
     pub new: Option<&'a [u8]>,
 }
 
+/// A byte pattern without Unicode tables, used on text. Source-code
+/// keywords are ASCII, and this compiles many times faster than a Unicode
+/// pattern, which matters because every commit pays for it. Matches are
+/// handed back as text; a match that does not fall on character boundaries
+/// (it cannot, for these ASCII patterns) counts as no match.
+struct Regex(regex::bytes::Regex);
+
+/// One match.
+struct Hit<'a> {
+    text: &'a str,
+    end: usize,
+}
+
+impl<'a> Hit<'a> {
+    fn as_str(&self) -> &'a str {
+        self.text
+    }
+    fn end(&self) -> usize {
+        self.end
+    }
+}
+
+/// The groups of one match.
+struct Caps<'a>(regex::bytes::Captures<'a>, &'a str);
+
+impl<'a> Caps<'a> {
+    fn get(&self, i: usize) -> Option<Hit<'a>> {
+        let m = self.0.get(i)?;
+        self.1
+            .get(m.start()..m.end())
+            .map(|text| Hit { text, end: m.end() })
+    }
+}
+
+impl Regex {
+    fn is_match(&self, s: &str) -> bool {
+        self.0.is_match(s.as_bytes())
+    }
+    fn find<'a>(&self, s: &'a str) -> Option<Hit<'a>> {
+        let m = self.0.find(s.as_bytes())?;
+        s.get(m.start()..m.end())
+            .map(|text| Hit { text, end: m.end() })
+    }
+    fn captures<'a>(&self, s: &'a str) -> Option<Caps<'a>> {
+        self.0.captures(s.as_bytes()).map(|c| Caps(c, s))
+    }
+}
+
 struct Rules {
     decl: Regex,
     assert: Regex,
@@ -72,7 +120,14 @@ fn rules() -> &'static Rules {
     static R: OnceLock<Rules> = OnceLock::new();
     R.get_or_init(|| {
         // Built-in constants covered by the tests below; a typo is a programmer error.
-        let re = |p: &str| Regex::new(p).expect("built-in integrity pattern must compile");
+        let re = |p: &str| {
+            Regex(
+                RegexBuilder::new(p)
+                    .unicode(false)
+                    .build()
+                    .expect("built-in integrity pattern must compile"),
+            )
+        };
         Rules {
             // A line that declares a test, in the common frameworks.
             decl: re(

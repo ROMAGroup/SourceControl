@@ -52,6 +52,37 @@ pub enum RepoCmd {
     Init {
         #[arg(default_value = ".")]
         root: PathBuf,
+        /// No working tree: a shared place to push to and pull from.
+        #[arg(long)]
+        bare: bool,
+    },
+    /// Make a working copy of the repository in directory SRC at DST.
+    Clone { src: PathBuf, dst: PathBuf },
+    /// Show the remote directory, or set it.
+    Remote { path: Option<PathBuf> },
+    /// Send a branch to the remote. The remote applies its own rules.
+    Push {
+        /// Branch (default: current).
+        branch: Option<String>,
+        /// Remote directory (default: the one set with `sc remote`).
+        #[arg(long)]
+        to: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Bring a branch from the remote.
+    Pull {
+        /// Branch (default: current).
+        branch: Option<String>,
+        /// Remote directory (default: the one set with `sc remote`).
+        #[arg(long)]
+        from: Option<PathBuf>,
+        /// Both sides moved: take the remote's version here and keep the
+        /// local commits on a `backup/...` branch.
+        #[arg(long)]
+        take_remote: bool,
+        #[arg(long)]
+        json: bool,
     },
     /// What changed since the last commit, by visibility class.
     Status {
@@ -382,8 +413,77 @@ fn here() -> Result<Repo, RepoError> {
 fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
     let by = who.by();
     match cmd {
-        RepoCmd::Init { root } => {
+        RepoCmd::Clone { src, dst } => {
+            let v = vault_opt()?;
+            let rv = remote_vault(&src, false)?;
+            let (r, res) = Repo::clone_from(&src, &dst, &by, v.as_ref(), rv.as_ref())?;
+            let objects: usize = res.iter().map(|x| x.objects).sum();
+            println!(
+                "cloned into {}: {} branch(es), {objects} object(s); on {}",
+                dst.display(),
+                res.len(),
+                r.current_branch()?
+            );
+        }
+        RepoCmd::Remote { path } => {
+            let r = here()?;
+            match path {
+                Some(p) => {
+                    r.set_remote(&p)?;
+                    println!("remote set to {}", p.display());
+                }
+                None => match r.remote() {
+                    Some(p) => println!("{}", p.display()),
+                    None => println!("no remote set. Set one with `sc remote <directory>`"),
+                },
+            }
+        }
+        RepoCmd::Push { branch, to, json } => {
+            let r = here()?;
+            let remote = to
+                .or_else(|| r.remote())
+                .ok_or("no remote: pass --to <directory> or set one with `sc remote`")?;
+            let branch = match branch {
+                Some(b) => b,
+                None => r.current_branch()?,
+            };
+            let v = vault_opt()?;
+            let rv = remote_vault(&remote, true)?;
+            let res = r.push(&remote, &branch, &by, v.as_ref(), rv.as_ref())?;
+            sync_report(&res, json, "to")?;
+        }
+        RepoCmd::Pull {
+            branch,
+            from,
+            take_remote,
+            json,
+        } => {
+            let r = here()?;
+            let remote = from
+                .or_else(|| r.remote())
+                .ok_or("no remote: pass --from <directory> or set one with `sc remote`")?;
+            let branch = match branch {
+                Some(b) => b,
+                None => r.current_branch()?,
+            };
+            let v = vault_opt()?;
+            let rv = remote_vault(&remote, false)?;
+            let res = r.pull(&remote, &branch, take_remote, &by, v.as_ref(), rv.as_ref())?;
+            sync_report(&res, json, "from")?;
+            if res.outcome == "diverged" {
+                return Ok(ExitCode::from(1));
+            }
+        }
+        RepoCmd::Init { root, bare } => {
             std::fs::create_dir_all(&root)?;
+            if bare {
+                Repo::init_bare(&root, None)?;
+                println!(
+                    "created a bare repository in {}: push to it and pull from it; nobody works in it.",
+                    root.display()
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
             Repo::init(&root)?;
             println!(
                 "created a repository in {}. Add a .sc-visibility file to say what is public (everything else is private), then `sc commit -m \"first\"`.",
@@ -1359,4 +1459,61 @@ fn print_findings(findings: &[sc::integrity::Finding]) {
             None => println!("{level} {}  {}: {}", f.path, f.rule, f.detail),
         }
     }
+}
+
+/// The vault that travels with a remote: `<remote>/vault`, opened with the
+/// same key as the local one. It holds only ciphertext. Created on the
+/// first push when the local vault is configured.
+fn remote_vault(
+    remote: &Path,
+    create: bool,
+) -> Result<Option<vault::Vault>, Box<dyn std::error::Error>> {
+    if std::env::var_os(config::VAULT_DIR).is_none() {
+        return Ok(None);
+    }
+    let key = config::vault_key_from_env()?;
+    let dir = remote.join("vault");
+    if dir.join("vault.json").is_file() {
+        Ok(Some(vault::Vault::open(&dir, &key)?))
+    } else if create {
+        Ok(Some(vault::Vault::init(&dir, &key)?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn sync_report(
+    res: &sc::repo::SyncResult,
+    json: bool,
+    word: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if json {
+        println!("{}", serde_json::to_string(res)?);
+        return Ok(());
+    }
+    let tip = res.tip.as_deref().map_or("-", short);
+    match res.outcome {
+        "up-to-date" => println!("{} is up to date ({tip})", res.branch),
+        "diverged" => println!(
+            "{} moved both here and on the remote. Your commits are safe. Either merge your work on a branch, or run `sc pull --take-remote` to take the remote's {} here (your version is kept as a backup/ branch).",
+            res.branch, res.branch
+        ),
+        o => println!(
+            "{o} {} {word} the remote: {} commit(s), {} object(s); now at {tip}",
+            res.branch, res.commits, res.objects
+        ),
+    }
+    if res.private > 0 {
+        println!(
+            "  {} private item(s) copied between vaults (ciphertext only)",
+            res.private
+        );
+    }
+    if res.private_skipped > 0 {
+        println!(
+            "  {} commit(s) have private files that were NOT copied: set SC_VAULT_DIR and the key on this side and sync again",
+            res.private_skipped
+        );
+    }
+    Ok(())
 }

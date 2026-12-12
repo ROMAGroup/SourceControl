@@ -93,4 +93,39 @@ fn main() {
     timed("fsck (every object)", || r.fsck().unwrap());
 }
 
-fn sync_bench(_r: &Repo, _dir: &Path) {}
+fn sync_bench(r: &Repo, dir: &Path) {
+    let hub = dir.join("hub");
+    fs::create_dir_all(&hub).unwrap();
+    Repo::init_bare(&hub, Some(r.id())).unwrap();
+    timed("push everything to an empty remote", || {
+        r.push(&hub, "main", &by(), None, None).unwrap()
+    });
+    timed("push again, nothing new", || {
+        r.push(&hub, "main", &by(), None, None).unwrap()
+    });
+    let other = dir.join("clone");
+    let (c, _) = timed("clone from the remote", || {
+        Repo::clone_from(&hub, &other, &by(), None, None).unwrap()
+    });
+    fs::write(r.root().join("src/m04/f4.rs"), "fn pushed() {}\n").unwrap();
+    commit(r, "to push");
+    timed("push 1 small commit", || {
+        r.push(&hub, "main", &by(), None, None).unwrap()
+    });
+    timed("pull 1 small commit (updates the files)", || {
+        c.pull(&hub, "main", false, &by(), None, None).unwrap()
+    });
+    timed("pull again, nothing new", || {
+        c.pull(&hub, "main", false, &by(), None, None).unwrap()
+    });
+    for i in 0..20 {
+        fs::write(r.root().join("src/m05/f5.rs"), format!("fn v{i}() {{}}\n")).unwrap();
+        commit(r, "burst");
+    }
+    timed("push 20 small commits at once", || {
+        r.push(&hub, "main", &by(), None, None).unwrap()
+    });
+    timed("pull 20 small commits at once", || {
+        c.pull(&hub, "main", false, &by(), None, None).unwrap()
+    });
+}
