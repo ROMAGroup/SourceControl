@@ -321,7 +321,7 @@ fn ra_7_merge_fast_forward_loses_a_concurrent_commit() {
 /// `is_ancestor(tip, cur)` up-to-date test is a full walk whenever the tip is
 /// new). Compare a landing on a short and a long history.
 #[test]
-#[ignore = "RA-8 CONFIRMED, not fixed in this PR: ancestry checks (range, merge base) walk the whole history; needs a commit-graph index with generation numbers. See docs/security/redteam/2026-12-12-agents-landing.md"]
+#[ignore = "RA-8: the common cases (fast-forward, merge with a recent fork point) no longer walk the whole history (generation numbers, repo/graph.rs). This test lands a branch that forked at the first commit, so any exact merge base walks all 1,500 commits: inherent, named reason. See docs/security/redteam/2026-12-12-agents-landing.md"]
 fn ra_8_land_time_grows_with_history() {
     fn run(n: usize) -> Duration {
         let t = two("public **\n", &[("x", "1\n"), ("y", "1\n")]);
