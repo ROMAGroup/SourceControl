@@ -41,6 +41,8 @@ cargo run -p sc -- --help
 Paste the `summary` block from each in the PR. `NOT RUN` is not a pass.
 The summary times each step; CI fails a job that breaks the handbook's
 [speed budgets](https://github.com/ROMAGroup/DevelopmentHandbook/blob/main/standards/speed.md)).
+After merge, `.github/workflows/platforms.yml` runs every test on Windows and
+macOS (tier 3); a red run there is fixed before anything else merges.
 
 ## Layout
 | Path | What goes there |
