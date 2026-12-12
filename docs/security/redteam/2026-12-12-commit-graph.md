@@ -51,7 +51,7 @@ Headline: the three author claims hold (RG2-6, RG2-7 and the reading in RG2-11 t
 
 | # | Result | Fix |
 |---|--------|-----|
-| RG2-4 | Fixed | A "no" from the fast walk is believed only if both commits' generations match their parents'; otherwise the old walk from `desc` (stopping at `anc`) decides, and a contradiction removes the file. |
+| RG2-4 | Fixed | Every "no" from the fast walk is confirmed by the old walk from `desc` (stopping at `anc`); a contradiction removes the file. The first fix believed a "no" when both endpoints' generations matched their parents'. The independent review of PR #36 showed that is not enough: one commit in the middle of the line, planted too low with the commits above it consistent, passes every check the walk makes (`review_deflated_middle_commit_refuses_every_fast_forward_push`, `graph::tests::one_wrong_generation_never_changes_an_answer`). `rg2_4b_contradicted_cache_is_removed` checks that the file is dropped. `land` takes the fast "no" unconfirmed and checks it against the exact merge base it computes anyway (base = its own commit: a fast-forward after all); `review_deflated_middle_commit_keeps_landings_fast_forward`. Cost: only a refused push pays the old walk. Merge landings stay at 2.5 ms at 6,000 commits (52 ms if `land` confirmed every "no"). |
 | RG2-5 | Fixed | When generations cannot be worked out (a missing old object), `is_ancestor` answers with the old walk, which never reads below `anc`, as on main. |
 | RG2-1 | Fixed | Generations over 2^40 are not believed; arithmetic saturates. |
 | RG2-2 | Fixed | A shard over the read cap is started again, not appended to. |

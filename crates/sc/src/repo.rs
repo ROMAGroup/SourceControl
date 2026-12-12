@@ -5088,17 +5088,27 @@ impl Repo {
         }
         let local = |why: String| RepoError::NeedsLocalMerge(why);
         // Fast-forward first: the common case, and a walk over only the new
-        // commits. "Already landed" walks all of `onto`'s history, so it is
-        // asked only when the change does not fast-forward (RA-8).
-        let ff = self.is_ancestor(&cur, tip)?;
-        if !ff && self.is_ancestor(tip, &cur)? {
-            return Ok(("up-to-date", cur));
-        }
+        // commits. Its "no" is not confirmed by a whole-history walk (RA-8):
+        // the exact merge base, needed for the merge anyway, settles it. A
+        // base equal to `cur` means it was a fast-forward after all (a
+        // tampered commit-graph file; PR #36 review), and a base equal to
+        // `tip` means the change has already landed.
+        let mut ff = self.is_ancestor_unconfirmed(&cur, tip)?;
         let base = if ff {
             cur.clone()
         } else {
-            self.merge_base(&cur, tip)?
-                .ok_or_else(|| local(format!("{from} and {onto} share no history")))?
+            let b = self
+                .merge_base(&cur, tip)?
+                .ok_or_else(|| local(format!("{from} and {onto} share no history")))?;
+            if b == *tip {
+                return Ok(("up-to-date", cur));
+            }
+            if b == cur {
+                // Updating the branch below checks `cur` against `tip`
+                // with a confirmed walk, which drops the file.
+                ff = true;
+            }
+            b
         };
         // Agent rules and freezes, as any merge applies them, fast-forwards
         // included (governance.md rule 6).

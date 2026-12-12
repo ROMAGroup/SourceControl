@@ -213,16 +213,18 @@ impl Repo {
     /// commit older (by generation) than `anc`.
     ///
     /// A "yes" is always found by walking real parent links, so it is
-    /// believed. A "no" from the fast walk is believed only if the
-    /// generations of the two commits check out against their parents;
-    /// otherwise, or if working generations out fails (a missing old
-    /// object, RG2-5), the walk from `desc` without generations decides,
-    /// stopping at `anc` as before. A contradiction distrusts the file, so a
-    /// tampered one cannot refuse pushes for good (RG2-4).
+    /// believed. A "no" is never taken from the numbers: the walk from
+    /// `desc` without generations, stopping at `anc` as before, confirms
+    /// it. Checking only the two commits was not enough: one commit in the
+    /// middle of a line with too low a number, and the ones above it
+    /// consistent with it, gave a wrong "no" that every check passed (PR
+    /// #36 review). A contradiction distrusts the file, so a tampered one
+    /// cannot refuse pushes for good (RG2-4). The cost is the old walk, and
+    /// only where the answer is "no": refused pushes and landings that are
+    /// not fast-forwards.
     pub(super) fn is_ancestor_fast(&self, anc: &str, desc: &str) -> Result<bool> {
         match self.try_is_ancestor(anc, desc) {
             Ok(Ok(true)) => Ok(true),
-            Ok(Ok(false)) if self.endpoints_check_out(anc, desc) => Ok(false),
             Ok(Err(Inconsistent)) => {
                 self.distrust_graph();
                 self.is_ancestor_walk(anc, desc)
@@ -237,31 +239,19 @@ impl Repo {
         }
     }
 
-    /// Whether the generations of `anc` and `desc` match their parents'.
-    fn endpoints_check_out(&self, anc: &str, desc: &str) -> bool {
-        [anc, desc]
-            .iter()
-            .all(|c| matches!(self.checked_parents(c), Ok(Ok(_))))
-            && self.generation_is_exact(anc)
-            && self.generation_is_exact(desc)
-    }
-
-    /// A commit's generation equals 1 + the largest of its parents'.
-    fn generation_is_exact(&self, id: &str) -> bool {
-        let Ok(n) = self.generation(id) else {
-            return false;
-        };
-        let Ok(c) = self.read_commit(id) else {
-            return false;
-        };
-        let mut top = 0;
-        for p in &c.parents {
-            match self.generation(p) {
-                Ok(g) => top = top.max(g),
-                Err(_) => return false,
+    /// `is_ancestor_fast` without confirming a "no": a "yes" is still
+    /// proven, but a "no" can be wrong if the file was tampered with. Only
+    /// for callers that check a "no" another way: `land` compares it with
+    /// the exact merge base it needs anyway.
+    pub(super) fn is_ancestor_unconfirmed(&self, anc: &str, desc: &str) -> Result<bool> {
+        match self.try_is_ancestor(anc, desc) {
+            Ok(Ok(answer)) => Ok(answer),
+            Ok(Err(Inconsistent)) => {
+                self.distrust_graph();
+                self.is_ancestor_walk(anc, desc)
             }
+            Err(_) => self.is_ancestor_walk(anc, desc),
         }
-        n == top.saturating_add(1)
     }
 
     /// The walk `is_ancestor` did before generations: from `desc`, stopping

@@ -570,3 +570,82 @@ fn review_deflated_middle_commit_refuses_every_fast_forward_push() {
         );
     }
 }
+
+/// The review case again: the push that contradicts the cache also removes
+/// it, so later pushes go back to the fast path instead of confirming
+/// every answer with the slow walk forever.
+#[test]
+fn rg2_4b_contradicted_cache_is_removed() {
+    let (d, a_repo, c1) = seeded();
+    let a = root_of(&d);
+    let hub = d.path().join("hub");
+    Repo::init_bare(&hub, None).unwrap();
+    write(&a, "x", "2\n");
+    let c2 = commit(&a_repo, "c2");
+    a_repo.push(&hub, "main", &person(), None, None).unwrap();
+    let mut line = Vec::new();
+    for i in 3..=5 {
+        write(&a, "x", &format!("{i}\n"));
+        line.push(commit(&a_repo, "c"));
+    }
+    let planted = plant_line(&line[0], 1);
+    plant(
+        &hub,
+        &[
+            (c1, 1),
+            (c2, 2),
+            (line[0].clone(), 1),
+            (line[1].clone(), 2),
+            (line[2].clone(), 3),
+        ],
+    );
+    assert!(read_graph(&hub).contains(&planted));
+    write(&a, "x", "6\n");
+    commit(&a_repo, "c6");
+    a_repo.push(&hub, "main", &person(), None, None).unwrap();
+    assert!(
+        !read_graph(&hub).contains(&planted),
+        "the wrong number is still cached after a push contradicted it"
+    );
+}
+
+/// The review case on `land`: the deflated middle commit must not turn a
+/// fast-forward landing into a merge. `land` does not confirm the fast "no"
+/// with a whole-history walk; the merge base (here the hub's own commit)
+/// shows it was a fast-forward, and the cache is dropped.
+#[test]
+fn review_deflated_middle_commit_keeps_landings_fast_forward() {
+    let (d, a_repo, c1) = seeded();
+    let a = root_of(&d);
+    let hub = d.path().join("hub");
+    Repo::init_bare(&hub, None).unwrap();
+    write(&a, "x", "2\n");
+    let c2 = commit(&a_repo, "c2");
+    a_repo.push(&hub, "main", &person(), None, None).unwrap();
+    a_repo.switch("fb", None, true, &person()).unwrap();
+    let mut line = Vec::new();
+    for i in 3..=5 {
+        write(&a, "x", &format!("{i}\n"));
+        line.push(commit(&a_repo, "c"));
+    }
+    let planted = plant_line(&line[0], 1);
+    plant(
+        &hub,
+        &[
+            (c1, 1),
+            (c2, 2),
+            (line[0].clone(), 1),
+            (line[1].clone(), 2),
+            (line[2].clone(), 3),
+        ],
+    );
+    write(&a, "x", "6\n");
+    let c6 = commit(&a_repo, "c6");
+    let res = a_repo
+        .land(&hub, "fb", "main", &person(), None, None)
+        .unwrap();
+    assert_eq!(res.outcome, "fast-forward");
+    let h = Repo::open(&hub).unwrap();
+    assert_eq!(h.resolve("main").unwrap(), c6);
+    assert!(!read_graph(&hub).contains(&planted));
+}
