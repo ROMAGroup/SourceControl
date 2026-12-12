@@ -83,9 +83,9 @@ pasted anywhere public. Secrets (API keys, tokens) are never files in the repo. 
 found by the scanner in a `private` file is flagged for review: it would be
 encrypted, but it belongs in the vault as its own entry.
 
-## Decided by Pranav
-- TODO(Pranav): which ROMA content is private by default in each repo (game
+## Open decisions
+- TODO(lead): which ROMA content is private by default in each repo (game
   design, unreleased art, studio data). Default: everything not explicitly
   `public` is private.
-- TODO(Pranav): where the server runs and who operates it (it must hold at
+- TODO(lead): where the server runs and who operates it (it must hold at
   least 1 TB per repository). Server details never go in this repo.

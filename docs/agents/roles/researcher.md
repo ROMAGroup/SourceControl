@@ -19,7 +19,7 @@ A question, for example "how should agents authenticate to the server?".
 4. List the attacks the feature must resist and add them to the threat model
    as T-ids with "not mitigated" until built.
 5. Recommend one option and say what would change your mind. Mark anything
-   only Pranav can decide as `TODO(Pranav)`.
+   only the studio lead can decide as `TODO(lead)`.
 
 ## Output
 `docs/security/research/<topic>.md`: question, options table, recommendation,
