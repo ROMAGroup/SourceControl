@@ -649,3 +649,77 @@ fn review_deflated_middle_commit_keeps_landings_fast_forward() {
     assert_eq!(h.resolve("main").unwrap(), c6);
     assert!(!read_graph(&hub).contains(&planted));
 }
+
+/// Second review of PR #36: `range` stops as soon as nothing reachable only
+/// from `theirs` is queued, so a commit below the merge base can be taken
+/// as "new" before the mark from `ours` reaches it, and the edge that would
+/// expose the wrong number is never checked. The merge base walk here ends
+/// (every queued commit below the candidate) before it reads that edge too,
+/// so nothing distrusts the file. An old agent commit, made before the rule
+/// that now denies its path, is then judged as if the landing brought it,
+/// and a clean landing is refused, every time.
+#[test]
+fn review2_inflated_range_refuses_a_clean_landing() {
+    let (d, a_repo, c1) = seeded();
+    let a = root_of(&d);
+    let hub = d.path().join("hub");
+    Repo::init_bare(&hub, None).unwrap();
+    // X: an agent changes secret/x while no rule forbids it.
+    write(&a, "secret/x", "1\n");
+    let x = a_repo
+        .commit(
+            &CommitOpts {
+                message: "agent work".into(),
+                by: By {
+                    person: Some("pat".into()),
+                    agent: Some("claude".into()),
+                    model: None,
+                },
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap()
+        .id;
+    // fb forks at X: Q changes y.
+    a_repo.switch("fb", None, true, &person()).unwrap();
+    write(&a, "y", "1\n");
+    let q = commit(&a_repo, "q");
+    // main: C adds the rule, D moves on; the hub gets main at D.
+    a_repo.switch("main", None, false, &person()).unwrap();
+    write(&a, ".sc-governance", "agent-deny * secret/**\n");
+    let c = commit(&a_repo, "rule");
+    write(&a, "x", "2\n");
+    let dd = commit(&a_repo, "d");
+    a_repo.push(&hub, "main", &person(), None, None).unwrap();
+    // fb takes main in: M = merge(Q, D).
+    a_repo.switch("fb", None, false, &person()).unwrap();
+    let m = a_repo.merge("main", &person(), None).unwrap();
+    assert_eq!(m.outcome, "merged");
+    let m = m.commit.unwrap();
+    // main moves on to G on the hub, so landing fb is a real merge whose
+    // base is D and whose new commits are only Q and M.
+    a_repo.switch("main", None, false, &person()).unwrap();
+    write(&a, "x", "3\n");
+    let g = commit(&a_repo, "g");
+    a_repo.push(&hub, "main", &person(), None, None).unwrap();
+    // Honest: c1=1 X=2 C=3 D=4 G=5 Q=3 M=5. Planted: X, Q, M and c1
+    // inflated; every edge the walks read still checks out.
+    plant(
+        &hub,
+        &[(c1, 6), (x, 10), (c, 3), (dd, 4), (g, 5), (q, 11), (m, 12)],
+    );
+    a_repo.switch("fb", None, false, &person()).unwrap();
+    // Today the first landing is refused, the cache is kept, and the next
+    // one is refused the same way (checked by hand), so the branch can
+    // never land while the file stays.
+    let res = a_repo
+        .land(&hub, "fb", "main", &person(), None, None)
+        .map(|r| r.outcome);
+    assert!(
+        res.is_ok(),
+        "a clean landing was refused because of a damaged cache on the hub: {:?}",
+        res.err()
+    );
+    assert_eq!(res.unwrap(), "landed");
+}
