@@ -26,9 +26,10 @@ without a named reason.
 cargo xtask check     # fmt, clippy -D warnings, all tests. Before every PR.
 cargo xtask audit     # cargo-audit, cargo-deny, secret scan of this repo, unsafe check
 cargo xtask redteam   # red-team + transport suites, parsers under 20,000 random inputs
+cargo xtask fuzz      # only the random inputs (what CI runs after check)
 cargo xtask all       # everything
 ```
-Each prints `PASS`, `FAIL` or `NOT RUN (<why>)` per step. Paste the summary
+Each prints `PASS`, `FAIL` or `NOT RUN (<why>)` per step, with its seconds. Paste the summary
 in the PR. A `NOT RUN` is never reported as a pass.
 
 ## Running stages in parallel

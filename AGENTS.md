@@ -33,11 +33,14 @@ There is no network server or review UI yet. What to build next:
 ```sh
 cargo xtask check     # fmt --check, clippy -D warnings, all tests. Before every PR.
 cargo xtask redteam   # attack suite + parsers under 20,000 random inputs
+cargo xtask fuzz      # only those random inputs; CI runs check + fuzz so no test runs twice
 cargo xtask audit     # cargo-audit, cargo-deny, secret scan of this repo, unsafe check
 cargo xtask bench     # speed numbers (release build); paste them with any speed claim
 cargo run -p sc -- --help
 ```
 Paste the `summary` block from each in the PR. `NOT RUN` is not a pass.
+The summary times each step; CI fails a job over 5 minutes (handbook
+[speed.md](https://github.com/ROMAGroup/DevelopmentHandbook/blob/main/standards/speed.md)).
 
 ## Layout
 | Path | What goes there |
