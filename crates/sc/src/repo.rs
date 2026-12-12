@@ -3242,20 +3242,45 @@ impl Repo {
             return self.governance_at(Some(c), v);
         }
         let journal = self.journal_entries()?;
-        let mut main_before: Option<String> = None;
-        let mut arrived = None;
+        let holds = |e: &JournalEntry| -> Result<bool> {
+            Ok(match &e.new {
+                Some(n) => n == landed || self.is_ancestor(landed, n)?,
+                None => false,
+            })
+        };
+        // The move on the judged branch itself that brought the commit
+        // (review 3 of #45): a commit put there by editing refs (T55) has
+        // none and is judged by `main` as it is now, never by an older and
+        // looser one. When that move created the branch, the commit came
+        // with it from elsewhere: it is judged from its first arrival on any
+        // branch (review 2 of #45).
+        let mut own = None;
         for (i, e) in journal.iter().enumerate() {
-            if let Some(n) = &e.new
-                && (n == landed || self.is_ancestor(landed, n)?)
-            {
-                arrived = Some(i);
+            if e.branch == branch && holds(e)? {
+                own = Some(i);
                 break;
             }
-            if e.branch == "main" {
-                main_before = e.new.clone();
-            }
         }
-        let main = arrived.and(main_before);
+        let at = match own {
+            Some(i) if journal[i].old.is_none() => {
+                let mut first = i;
+                for (k, e) in journal[..i].iter().enumerate() {
+                    if holds(e)? {
+                        first = k;
+                        break;
+                    }
+                }
+                Some(first)
+            }
+            other => other,
+        };
+        let main = at.and_then(|i| {
+            journal[..i]
+                .iter()
+                .rev()
+                .find(|e| e.branch == "main")
+                .and_then(|e| e.new.clone())
+        });
         match main {
             Some(m) => self.governance_at(Some(&m), v),
             None => self.branch_rules(branch, commit, v),
@@ -3819,8 +3844,12 @@ impl Repo {
                 continue;
             }
             return Ok(match old {
-                Some(old) => self.governance_at(Some(old), None)?.is_protected_branch(b),
-                None => self.governance_at(Some(new), None)?.is_protected_branch(b),
+                Some(old) => self
+                    .branch_rules(b, Some(old), None)?
+                    .is_protected_branch(b),
+                None => self
+                    .branch_rules(b, Some(new), None)?
+                    .is_protected_branch(b),
             });
         }
         Ok(false)
