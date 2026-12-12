@@ -109,10 +109,12 @@ in this order**:
 1. Read [docs/ui/PRODUCT.md](docs/ui/PRODUCT.md) and [docs/ui/DESIGN.md](docs/ui/DESIGN.md).
    They are in impeccable's own format; it reads them as its context files.
    Do not rerun impeccable `init` or `document` over them without the studio lead.
-2. Mode is always **Operate**. Read impeccable's `SKILL.md`, then
-   `reference/operate.md`. A new screen also uses `reference/shape.md` to plan
-   before any code.
-3. Immediately before editing UI code, read `reference/craft-floor.md`.
+   impeccable's files are not in this repo: read them upstream at the
+   vetted commit (`https://github.com/pbakaus/impeccable/tree/e2da060`).
+2. Mode is always **Operate**. Read impeccable's `SKILL.md`, then its
+   `reference/operate.md`. A new screen also uses its `reference/shape.md`
+   to plan before any code.
+3. Immediately before editing UI code, read its `reference/craft-floor.md`.
 4. After building, run `critique` then `audit` (its `reference/critique.md`
    and `reference/audit.md`) and fix what they find; finish with `harden`
    for errors, empty states and long paths.
