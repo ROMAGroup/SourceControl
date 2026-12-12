@@ -18,7 +18,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo xtask check
       # `check` already ran the red-team suites with every other test; `fuzz`
-      # adds the part it lacks, so no test runs twice (handbook: speed.md).
+      # adds the part it lacks, so the suites don't run twice (handbook: speed.md).
       - run: cargo xtask fuzz
   audit:
     runs-on: ubuntu-latest
@@ -32,9 +32,9 @@ jobs:
           tool: cargo-audit,cargo-deny
       - run: cargo xtask audit
   budget:
-    # Fails the run when a job passes 5 minutes or the run passes 10.
+    # Fails a run that breaks the time budgets (handbook: speed.md).
     needs: [repo-standard, check, audit]
-    if: always()
+    if: ${{ !cancelled() }}
     permissions:
       actions: read
       contents: read

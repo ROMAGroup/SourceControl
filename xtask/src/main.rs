@@ -6,7 +6,7 @@
 //!   cargo xtask audit     dependency advisories and licences, secret scan of this repo, unsafe check
 //!   cargo xtask redteam   red-team, transport and history suites, then parsers under 20,000 random inputs each
 //!   cargo xtask fuzz      only the parsers under random inputs (CI runs this after `check`,
-//!                         which already ran the suites; no test runs twice)
+//!                         which already ran the suites, so they don't run twice)
 //!   cargo xtask bench     speed benchmark with numbers (release build)
 //!   cargo xtask all       check, audit and redteam
 //!
