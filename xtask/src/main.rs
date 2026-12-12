@@ -5,6 +5,7 @@
 //!   cargo xtask check     fmt, clippy, all tests (run before every PR)
 //!   cargo xtask audit     dependency advisories and licences, secret scan of this repo, unsafe check
 //!   cargo xtask redteam   red-team, transport and history suites, then parsers under 20,000 random inputs each
+//!   cargo xtask bench     speed benchmark with numbers (release build)
 //!   cargo xtask all       all three
 
 use std::process::{Command, ExitCode};
@@ -120,6 +121,10 @@ fn redteam() -> Vec<Step> {
                 "history",
                 "--test",
                 "redteam_history",
+                "--test",
+                "integrity",
+                "--test",
+                "redteam_integrity",
             ],
             &[],
         ),
@@ -138,12 +143,18 @@ fn main() -> ExitCode {
         "check" => check(),
         "audit" => audit(),
         "redteam" => redteam(),
+        "bench" => vec![run(
+            "benchmark (release build)",
+            "cargo",
+            &["run", "--release", "-q", "-p", "sc", "--example", "bench"],
+            &[],
+        )],
         "all" => [check(), audit(), redteam()]
             .into_iter()
             .flatten()
             .collect(),
         _ => {
-            eprintln!("usage: cargo xtask <check|audit|redteam|all>");
+            eprintln!("usage: cargo xtask <check|audit|redteam|bench|all>");
             return ExitCode::from(2);
         }
     };

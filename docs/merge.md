@@ -1,0 +1,77 @@
+# Merging: a verified claim, not a text operation
+
+Most version control treats a merge as joining two texts line by line, and
+calls it done when the lines do not collide. With many agents changing one
+repository at once, that fails in both directions: it raises conflicts that
+are not real, and it passes merges that are broken. SourceControl's merge
+follows five ideas. Background and sources:
+[security/research/test-integrity.md](security/research/test-integrity.md), part B.
+
+## 1. Finer than lines
+- **Moves are followed.** If one side moved a file and the other edited it
+  at its old path, the edit lands in the moved file. A line merge would
+  bring the old path back as a second copy. (Exact-content moves only: a
+  file moved and edited by the same side is treated as delete plus add,
+  and empty or tiny files are never treated as moved.) If one side moved a
+  file and the other deleted it, that is a conflict for a person.
+- **Words, not only lines.** When both sides edit the same lines, the merge
+  retries word by word. Two edits to different words of one line merge;
+  two edits to the same word are still a conflict. This is only tried for
+  edits in place (same number of lines on all three sides).
+- Everything settled this way is **reported** (`auto` in the JSON, "settled
+  automatically, worth a look" for people), never applied silently.
+
+## 2. Conflicts are data
+A conflict is not just markers in a file. `sc conflicts --json` gives, for
+each conflicting file:
+- every conflicting region with its **base, ours and theirs** text;
+- the **commits on each side that changed the file**: who (agent, model,
+  person) and their message, so a resolver knows what each side wanted;
+- what is in the working tree now and how to settle it.
+
+`sc resolve <path> --take ours|theirs|both` settles a file from that data
+without editing markers. Editing the file by hand still works.
+
+## 3. Proven, not assumed
+Text that merges cleanly can still be a broken program: one side renames a
+function, the other adds a call to the old name. On a branch with `check`
+lines, when both sides brought changes, the checks run on the **merged
+result** before the merge commit exists. If they fail, nothing lands; the
+merge waits, like a conflict, with the failing check named. The result is
+stored with the merge commit, and a shared remote asks for it: an approval
+or check result for one commit does not cover a merge that holds different
+files.
+
+## 4. Seen coming
+- `sc merge <branch> --preview` says what a merge would do and changes
+  nothing.
+- `sc overlap` does that for **every other branch** at once: which would
+  merge cleanly, which would conflict and in which files. An agent can run
+  it before starting work on a file, or a person before a release.
+
+## 5. Nothing lands that the rules refuse
+A merge into a protected branch needs approvals for protected paths and
+for weakened tests, a passing signed check result, and no freeze; a shared
+remote checks the same things again when the merge is pushed
+([governance.md](governance.md), [integrity.md](integrity.md)).
+
+## Commands
+| Command | Does |
+|---------|------|
+| `sc merge <branch>` | Merges; commits at once if clean and checks pass |
+| `sc merge <branch> --preview` | Says what would happen |
+| `sc overlap` | Forecast for every other branch |
+| `sc conflicts [--json]` | The conflicts of the merge in progress, as data |
+| `sc resolve <path> --take ours\|theirs\|both` | Settles one file |
+| `sc merge --abort` | Restores the files |
+
+Exit code 1 means conflicts (or a would-be conflict); 0 means clean.
+
+## Limits
+- Word-level merging can produce a line neither side wrote and that does
+  not compile. It is reported, and the checks in idea 3 are the safety net;
+  without `check` lines, look at what `auto` lists.
+- No understanding of syntax trees: two functions added at the same place
+  still conflict.
+- The correctness of the line merge itself is covered by 20,000 generated
+  cases (`redteam_history::fuzz`).

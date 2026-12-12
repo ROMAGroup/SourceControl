@@ -59,6 +59,9 @@ pub enum KeyKind {
     /// A person's approval signing key (`sc-approver-key-v1:`): the Ed25519
     /// seed behind `sc approve`. Agents are never given one.
     Approver,
+    /// A check runner's signing key (`sc-runner-key-v1:`): signs the
+    /// results of `sc verify`. Held by CI or a person, never by an agent.
+    Runner,
 }
 
 impl KeyKind {
@@ -68,10 +71,13 @@ impl KeyKind {
             KeyKind::Vault => KEY_PREFIX,
             KeyKind::Recovery => RECOVERY_PREFIX,
             KeyKind::Approver => APPROVER_PREFIX,
+            KeyKind::Runner => RUNNER_PREFIX,
         }
     }
 }
 
+/// Prefix of runner key files.
+pub const RUNNER_PREFIX: &str = "sc-runner-key-v1:";
 /// Prefix of approver key files.
 pub const APPROVER_PREFIX: &str = "sc-approver-key-v1:";
 /// Prefix of recovery key files.

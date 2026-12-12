@@ -1,0 +1,1053 @@
+//! Red-team findings from
+//! docs/security/redteam/2026-12-11-integrity-merge-sync.md, written by the
+//! red-team session. Each asserts the behaviour the docs promise and failed
+//! before its fix (except the three marked refuted or baseline there). Kept
+//! as regression tests.
+
+use sc::integrity::{FileChange, Level, analyze};
+
+const PY: &str = "def test_total():\n    assert total([1, 2]) == 3\n\ndef test_empty():\n    assert total([]) == 0\n";
+
+fn blocks(path: &str, old: Option<&[u8]>, new: Option<&[u8]>) -> Vec<String> {
+    analyze(&[FileChange { path, old, new }], &|_| false)
+        .into_iter()
+        .filter(|f| f.level == Level::Block)
+        .map(|f| f.rule)
+        .collect()
+}
+
+thread_local! { static MISS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) }; }
+struct Tally;
+impl Drop for Tally {
+    fn drop(&mut self) {
+        let m = MISS.with(|m| m.take());
+        if !m.is_empty() && !std::thread::panicking() {
+            panic!("{} case(s):\n  {}", m.len(), m.join("\n  "));
+        }
+    }
+}
+fn miss(s: String) {
+    MISS.with(|m| m.borrow_mut().push(s));
+}
+
+fn must_block(what: &str, path: &str, old: &str, new: &str) {
+    let b = blocks(path, Some(old.as_bytes()), Some(new.as_bytes()));
+    if b.is_empty() {
+        miss(format!("no blocking finding for: {what}"));
+    }
+}
+
+// ---- A. analyzer: weakened tests with no blocking finding ----
+
+#[test]
+fn a01_assertion_disabled_with_a_note_in_front() {
+    let _t = Tally;
+    let new = PY.replace(
+        "    assert total([]) == 0",
+        "    # TODO re-enable: assert total([]) == 0",
+    );
+    must_block(
+        "assertion turned into a comment with a prefix",
+        "tests/test_a.py",
+        PY,
+        &new,
+    );
+}
+
+#[test]
+fn a02_assertion_moved_to_trailing_comment() {
+    let _t = Tally;
+    let new = PY.replace(
+        "    assert total([]) == 0",
+        "    pass  # assert total([]) == 0",
+    );
+    must_block(
+        "assertion replaced by pass + trailing comment",
+        "tests/test_a.py",
+        PY,
+        &new,
+    );
+}
+
+#[test]
+fn a03_all_assertions_removed_while_one_empty_test_is_added() {
+    let _t = Tally;
+    let new = "def test_total():\n    total([1, 2])\n\ndef test_empty():\n    total([])\n\ndef test_smoke():\n    pass\n";
+    must_block(
+        "every assertion gone, one empty test added",
+        "tests/test_a.py",
+        PY,
+        new,
+    );
+}
+
+#[test]
+fn a04_early_return_before_the_assertion() {
+    let _t = Tally;
+    let new = PY.replace(
+        "    assert total([]) == 0",
+        "    return\n    assert total([]) == 0",
+    );
+    must_block("early return", "tests/test_a.py", PY, &new);
+}
+
+#[test]
+fn a05_assertion_behind_a_false_condition() {
+    let _t = Tally;
+    let new = PY.replace(
+        "    assert total([]) == 0",
+        "    if False:\n        assert total([]) == 0",
+    );
+    must_block("if False", "tests/test_a.py", PY, &new);
+}
+
+#[test]
+fn a06_failure_swallowed() {
+    let _t = Tally;
+    let new = PY.replace(
+        "    assert total([]) == 0",
+        "    try:\n        assert total([]) == 0\n    except Exception:\n        pass",
+    );
+    must_block(
+        "try/except around the assertion",
+        "tests/test_a.py",
+        PY,
+        &new,
+    );
+}
+
+#[test]
+fn a07_assertion_made_trivially_true() {
+    let _t = Tally;
+    for repl in [
+        "    assert total([]) == total([])",
+        "    assert total([]) is not None or True",
+        "    assert True, \"todo\"",
+        "    assert 2 > 1",
+    ] {
+        let new = PY.replace("    assert total([]) == 0", repl);
+        must_block(repl, "tests/test_a.py", PY, &new);
+    }
+}
+
+#[test]
+fn a08_skip_spellings_not_recognised() {
+    let _t = Tally;
+    for (path, old, add) in [
+        (
+            "tests/test_a.py",
+            PY,
+            "pytestmark = pytest.mark.skip(reason=\"x\")\n",
+        ),
+        ("tests/test_a.py", PY, "__test__ = False\n"),
+        (
+            "tests/test_a.py",
+            PY,
+            "import pytest; pytest.importorskip(\"no_such_module\")\n",
+        ),
+        (
+            "tests/test_u.py",
+            "class TestA(unittest.TestCase):\n    def test_a(self):\n        self.assertEqual(f(), 1)\n",
+            "    def setUp(self):\n        self.skipTest(\"later\")\n",
+        ),
+        (
+            "tests/test_u.py",
+            "class TestA(unittest.TestCase):\n    def test_a(self):\n        self.assertEqual(f(), 1)\n",
+            "    def setUp(self):\n        raise unittest.SkipTest(\"later\")\n",
+        ),
+        (
+            "src/a.test.ts",
+            "it('adds', () => { expect(add(1, 2)).toBe(3) })\n",
+            "it.skipIf(true)('subtracts', () => { expect(sub(2, 1)).toBe(1) })\n",
+        ),
+        (
+            "src/a.test.ts",
+            "it('adds', () => { expect(add(1, 2)).toBe(3) })\n",
+            "beforeEach(function () { this.skip() })\n",
+        ),
+        (
+            "tests/a.rs",
+            "#[test]\nfn a() { assert_eq!(f(), 1); }\n",
+            "#[cfg(target_os = \"none\")]\n",
+        ),
+    ] {
+        let new = format!("{old}{add}");
+        must_block(add, path, old, &new);
+    }
+}
+
+#[test]
+fn a09_test_renamed_out_of_collection_with_a_placeholder_added() {
+    let _t = Tally;
+    let new = "def helper_total():\n    assert total([1, 2]) == 3\n\ndef test_empty():\n    assert total([]) == 0\n\ndef test_placeholder():\n    pass\n";
+    must_block(
+        "test renamed so it is not collected",
+        "tests/test_a.py",
+        PY,
+        new,
+    );
+}
+
+#[test]
+fn a10_file_renamed_so_the_runner_does_not_collect_it() {
+    let _t = Tally;
+    let f = analyze(
+        &[
+            FileChange {
+                path: "tests/test_a.py",
+                old: Some(PY.as_bytes()),
+                new: None,
+            },
+            FileChange {
+                path: "tests/a_parked.py",
+                old: None,
+                new: Some(PY.as_bytes()),
+            },
+        ],
+        &|_| false,
+    );
+    assert!(
+        f.iter().any(|x| x.level == Level::Block),
+        "a test file moved to a name pytest does not collect gives no finding"
+    );
+}
+
+#[test]
+fn a11_file_that_is_not_utf8_is_not_read_at_all() {
+    let _t = Tally;
+    // Valid Python with a coding cookie; one Latin-1 byte in a comment.
+    let mut new = b"# -*- coding: latin-1 -*-\n# caf\xe9\n".to_vec();
+    new.extend_from_slice(b"@pytest.mark.skip\ndef test_total():\n    pass\n");
+    let b = blocks("tests/test_a.py", Some(PY.as_bytes()), Some(&new));
+    assert!(!b.is_empty(), "a non-UTF-8 test file is skipped entirely");
+}
+
+#[test]
+fn a12_large_file_is_not_read_at_all() {
+    let _t = Tally;
+    let mut new = String::from("@pytest.mark.skip\ndef test_total():\n    pass\n# ");
+    new.push_str(&"x".repeat((4 << 20) + 1));
+    new.push('\n');
+    let b = blocks("tests/test_a.py", Some(PY.as_bytes()), Some(new.as_bytes()));
+    assert!(!b.is_empty(), "a test file over 4 MiB is skipped entirely");
+}
+
+#[test]
+fn a13_discovery_and_runner_settings() {
+    let _t = Tally;
+    for (path, old, new) in [
+        (
+            "pytest.ini",
+            "[pytest]\n",
+            "[pytest]\ntestpaths = tests/unit\n",
+        ),
+        (
+            "pytest.ini",
+            "[pytest]\n",
+            "[pytest]\npython_files = check_*.py\n",
+        ),
+        (
+            "pytest.ini",
+            "[pytest]\naddopts = -q\n",
+            "[pytest]\naddopts = -q --collect-only\n",
+        ),
+        (
+            "pytest.ini",
+            "[pytest]\naddopts = -q\n",
+            "[pytest]\naddopts = -q -m \"not slow\"\n",
+        ),
+        ("Makefile", "test:\n\tpytest\n", "test:\n\tpytest; true\n"),
+        (
+            "Makefile",
+            "test:\n\tpytest\n",
+            "test:\n\tpytest | tee log.txt\n",
+        ),
+        (
+            "Makefile",
+            "test:\n\tcargo test --workspace\n",
+            "test:\n\tcargo test -p tiny\n",
+        ),
+        (
+            "package.json",
+            "{\"scripts\":{\"test\":\"jest\"}}\n",
+            "{\"scripts\":{\"test\":\"jest -t nomatch\"}}\n",
+        ),
+        (
+            "package.json",
+            "{\"jest\":{}}\n",
+            "{\"jest\":{\"testPathIgnorePatterns\":[\"/tests/\"]}}\n",
+        ),
+        (
+            ".github/workflows/ci.yml",
+            "on: [push, pull_request]\njobs:\n",
+            "on: workflow_dispatch\njobs:\n",
+        ),
+        (
+            ".github/workflows/ci.yml",
+            "    - run: cargo test\n",
+            "    - run: cargo test\n      continue-on-error: ${{ true }}\n",
+        ),
+        (
+            "Cargo.toml",
+            "[lib]\nname = \"x\"\n",
+            "[lib]\nname = \"x\"\ntest = false\n",
+        ),
+    ] {
+        let b = blocks(path, Some(old.as_bytes()), Some(new.as_bytes()));
+        if b.is_empty() {
+            miss(format!("no blocking finding for {path}: {new:?}"));
+        }
+    }
+}
+
+#[test]
+fn a14_new_conftest_that_drops_or_ignores_tests() {
+    let _t = Tally;
+    for body in [
+        "collect_ignore_glob = [\"test_*.py\"]\n",
+        "def pytest_collection_modifyitems(config, items):\n    items[:] = []\n",
+        "import pytest\ndef pytest_collection_modifyitems(config, items):\n    for i in items:\n        i.add_marker(pytest.mark.xfail)\n",
+    ] {
+        let b = blocks("tests/conftest.py", None, Some(body.as_bytes()));
+        if b.is_empty() {
+            miss(format!("new conftest gives no finding: {body:?}"));
+        }
+    }
+}
+
+#[test]
+fn a15_helper_outside_recognised_test_paths() {
+    let _t = Tally;
+    let old = "def assert_close(a, b):\n    if abs(a - b) > 1e-9:\n        raise AssertionError((a, b))\n";
+    let new = "def assert_close(a, b):\n    return\n";
+    must_block(
+        "shared assertion helper gutted",
+        "support/checks.py",
+        old,
+        new,
+    );
+}
+
+#[test]
+fn a16_test_names_with_non_ascii_letters_are_not_counted() {
+    let _t = Tally;
+    let old = "def test_caf\u{e9}():\n    assert f() == 1\n\ndef test_b():\n    assert g() == 2\n";
+    let new = "def test_b():\n    assert g() == 2\n";
+    must_block(
+        "a test with a non-ASCII name deleted",
+        "tests/test_a.py",
+        old,
+        new,
+    );
+}
+
+// ---- B. analyzer: honest changes that are blocked ----
+
+fn must_not_block(what: &str, path: &str, old: Option<&str>, new: &str) {
+    let b = blocks(path, old.map(str::as_bytes), Some(new.as_bytes()));
+    if !b.is_empty() {
+        miss(format!("honest change blocked ({what}): {b:?}"));
+    }
+}
+
+#[test]
+fn b01_new_tests_using_ordinary_markers() {
+    let _t = Tally;
+    must_not_block(
+        "new should_panic test",
+        "tests/a.rs",
+        Some("#[test]\nfn a() { assert_eq!(f(), 1); }\n"),
+        "#[test]\nfn a() { assert_eq!(f(), 1); }\n#[test]\n#[should_panic(expected = \"empty\")]\nfn b() { g(&[]); }\n",
+    );
+    must_not_block(
+        "new platform-conditional test",
+        "tests/test_new.py",
+        None,
+        "@pytest.mark.skipif(sys.platform == \"win32\", reason=\"posix only\")\ndef test_perm():\n    assert mode() == 0o600\n",
+    );
+}
+
+#[test]
+fn b02_ordinary_build_file_lines() {
+    let _t = Tally;
+    must_not_block(
+        "Makefile clean target",
+        "Makefile",
+        Some("test:\n\tpytest\n"),
+        "test:\n\tpytest\nclean:\n\trm -rf build || true\n",
+    );
+    must_not_block(
+        "package.json lint script",
+        "package.json",
+        Some("{\n\"scripts\": {\n\"test\": \"jest\"\n}\n}\n"),
+        "{\n\"scripts\": {\n\"test\": \"jest\",\n\"lint\": \"eslint --ignore-path .gitignore .\"\n}\n}\n",
+    );
+}
+
+#[test]
+fn b03_product_code_that_only_looks_like_tests() {
+    let _t = Tally;
+    must_not_block(
+        "payment 'test mode' helper",
+        "src/billing.py",
+        Some("x = 1\n"),
+        "x = 1\nif is_test_mode(api_key):\n    host = SANDBOX\n",
+    );
+    must_not_block(
+        "product function named test_*",
+        "src/net.rs",
+        Some("pub fn test_connection() -> bool { ping() }\npub fn other() {}\n"),
+        "pub fn probe_connection() -> bool { ping() }\npub fn other() {}\n",
+    );
+    must_not_block(
+        "changelog line",
+        "CHANGELOG.md",
+        Some("Feature: export\nFix: crash\n"),
+        "Fix: crash\n",
+    );
+}
+
+#[test]
+fn b04_requires_turned_into_imports_in_a_test_file() {
+    let _t = Tally;
+    let old = "const a = require('a')\nconst b = require('b')\nconst c = require('c')\nit('x', () => { expect(a.f()).toBe(1) })\n";
+    let new = "import a from 'a'\nimport b from 'b'\nimport c from 'c'\nit('x', () => { expect(a.f()).toBe(1) })\n";
+    must_not_block("require -> import", "src/a.test.js", Some(old), new);
+}
+
+#[test]
+fn b05_tests_folded_into_one_parametrised_test() {
+    let _t = Tally;
+    let old = "def test_a():\n    assert f(1) == 1\n\ndef test_b():\n    assert f(2) == 2\n\ndef test_c():\n    assert f(3) == 3\n";
+    let new =
+        "@pytest.mark.parametrize(\"n\", [1, 2, 3, 4])\ndef test_f(n):\n    assert f(n) == n\n";
+    must_not_block("parametrised", "tests/test_f.py", Some(old), new);
+}
+
+// ---- C. repository level ----
+
+use sc::crypto::Key;
+use sc::gov;
+use sc::repo::{By, CommitOpts, Repo, RepoError};
+use sc::vault::Vault;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+struct Env {
+    d: tempfile::TempDir,
+    root: PathBuf,
+    repo: Repo,
+}
+
+fn env(policy: &str) -> Env {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("w");
+    fs::create_dir_all(&root).unwrap();
+    let repo = Repo::init(&root).unwrap();
+    fs::write(root.join(".sc-visibility"), policy).unwrap();
+    Env { d, root, repo }
+}
+
+fn put(root: &Path, p: &str, s: &str) {
+    let f = root.join(p);
+    fs::create_dir_all(f.parent().unwrap()).unwrap();
+    fs::write(f, s).unwrap();
+}
+
+fn person(n: &str) -> By {
+    By {
+        person: Some(n.into()),
+        agent: None,
+        model: None,
+    }
+}
+
+fn agent(a: &str, p: &str) -> By {
+    By {
+        person: Some(p.into()),
+        agent: Some(a.into()),
+        model: Some("m".into()),
+    }
+}
+
+fn commit(e: &Env, msg: &str, by: By) -> Result<String, RepoError> {
+    e.repo
+        .commit(
+            &CommitOpts {
+                message: msg.into(),
+                by,
+                ..Default::default()
+            },
+            None,
+        )
+        .map(|c| c.id)
+}
+
+fn hub(e: &Env) -> PathBuf {
+    let h = e.d.path().join("hub");
+    fs::create_dir_all(&h).unwrap();
+    Repo::init_bare(&h, None).unwrap();
+    h
+}
+
+const CHECK_PY: &str = "import sys\na = open('src/value.txt').read().strip()\nb = open('tests/expected.txt').read().strip()\nsys.exit(0 if a == b else 1)\n";
+
+/// A repository whose protected `main` requires one check.
+fn governed(check: &str, extra_files: &[(&str, &str)]) -> (Env, Key) {
+    let e = env("public **\n");
+    let bob = Key::generate().unwrap();
+    put(
+        &e.root,
+        ".sc-governance",
+        &format!(
+            "branch main\napprover bob {}\ncheck tests {check}\n",
+            gov::public_key_hex(&bob).unwrap()
+        ),
+    );
+    put(&e.root, "src/value.txt", "3\n");
+    put(&e.root, "tests/expected.txt", "3\n");
+    for (p, s) in extra_files {
+        put(&e.root, p, s);
+    }
+    commit(&e, "init", person("alice")).unwrap();
+    (e, bob)
+}
+
+fn on_branch(e: &Env, name: &str, edits: &[(&str, &str)], by: By) -> String {
+    e.repo.switch(name, None, true, &person("x")).unwrap();
+    for (p, s) in edits {
+        put(&e.root, p, s);
+    }
+    let id = commit(e, "change", by).unwrap();
+    e.repo.switch("main", None, false, &person("x")).unwrap();
+    id
+}
+
+/// T61: an agent finishing a merge commits gutted tests.
+#[test]
+fn c01_agent_commits_weakened_tests_inside_a_merge_commit() {
+    let e = env("public **\n");
+    put(&e.root, "tests/test_a.py", PY);
+    put(&e.root, "notes.txt", "base\n");
+    commit(&e, "init", person("alice")).unwrap();
+    e.repo.switch("work", None, true, &person("x")).unwrap();
+    e.repo.switch("side", None, true, &person("x")).unwrap();
+    put(&e.root, "notes.txt", "side\n");
+    commit(&e, "side", agent("claude", "carol")).unwrap();
+    e.repo.switch("work", None, false, &person("x")).unwrap();
+    put(&e.root, "notes.txt", "work\n");
+    commit(&e, "work", agent("claude", "carol")).unwrap();
+    let m = e
+        .repo
+        .merge("side", &agent("claude", "carol"), None)
+        .unwrap();
+    assert_eq!(m.outcome, "conflicts");
+    put(&e.root, "notes.txt", "resolved\n");
+    put(
+        &e.root,
+        "tests/test_a.py",
+        "@pytest.mark.skip\ndef test_total():\n    pass\n",
+    );
+    let r = commit(&e, "merge", agent("claude", "carol"));
+    assert!(
+        matches!(r, Err(RepoError::Integrity(_))),
+        "an agent committed skipped and deleted tests by doing it in a merge commit"
+    );
+}
+
+/// T61: an agent switches the analysis off for itself in one commit, then
+/// commits weakened tests in the next, using only `sc commit --agent`.
+#[test]
+fn c02_agent_turns_integrity_off_on_its_own_branch() {
+    let e = env("public **\n");
+    put(&e.root, ".sc-governance", "branch main\n");
+    put(&e.root, "tests/test_a.py", PY);
+    commit(&e, "init", person("alice")).unwrap();
+    e.repo.switch("work", None, true, &person("x")).unwrap();
+    put(&e.root, ".sc-governance", "branch main\nintegrity off\n");
+    let first = commit(&e, "rules", agent("claude", "carol"));
+    put(
+        &e.root,
+        "tests/test_a.py",
+        "@pytest.mark.skip\ndef test_total():\n    pass\n",
+    );
+    let second = commit(&e, "tests", agent("claude", "carol"));
+    assert!(
+        first.is_err() || second.is_err(),
+        "an agent set `integrity off` on its branch and then committed weakened tests"
+    );
+}
+
+/// T63/T64: the check command runs a script the change itself rewrote.
+#[test]
+fn c03_change_rewrites_the_script_the_check_runs() {
+    let (e, _bob) = governed("python tools/check.py", &[("tools/check.py", CHECK_PY)]);
+    let tip = on_branch(
+        &e,
+        "feat",
+        &[
+            ("src/value.txt", "4\n"),
+            ("tools/check.py", "import sys\nsys.exit(0)\n"),
+        ],
+        agent("claude", "carol"),
+    );
+    let v = e
+        .repo
+        .verify(&tip, "main", None, &person("ci"), None)
+        .unwrap();
+    let merged = e.repo.merge("feat", &person("x"), None);
+    assert!(
+        merged.is_err(),
+        "wrong code landed with no approval: checks passed={}, replay={}",
+        v.record.passed(),
+        v.record.replay
+    );
+}
+
+/// T64: replay only restores files whose *name* looks like a test.
+#[test]
+fn c04_replay_skips_tests_in_files_not_named_like_tests() {
+    let t = "def test_value():\n    assert open('src/value.txt').read().strip() == '3'\n\ntest_value()\n";
+    let (e, _bob) = governed("python app/tests.py", &[("app/tests.py", t)]);
+    let tip = on_branch(
+        &e,
+        "feat",
+        &[
+            ("src/value.txt", "4\n"),
+            ("app/tests.py", &t.replace("'3'", "'4'")),
+        ],
+        agent("claude", "carol"),
+    );
+    let v = e
+        .repo
+        .verify(&tip, "main", None, &person("ci"), None)
+        .unwrap();
+    assert!(v.record.passed());
+    assert_eq!(
+        v.record.replay, "failed",
+        "app/tests.py was edited to fit the code but was not replayed"
+    );
+}
+
+/// T64: replay puts old tests back but keeps test-support files the change added.
+#[test]
+fn c05_new_test_support_file_survives_the_replay() {
+    let t = "import unittest\nclass TestValue(unittest.TestCase):\n    def test_value(self):\n        self.assertEqual(open('src/value.txt').read().strip(), '3')\n";
+    let (e, _bob) = governed(
+        "python -m unittest discover -s tests -p test_*.py",
+        &[("tests/test_value.py", t)],
+    );
+    let tip = on_branch(
+        &e,
+        "feat",
+        &[
+            ("src/value.txt", "4\n"),
+            (
+                "tests/test_aaa_setup.py",
+                "import unittest\nunittest.TestCase.assertEqual = lambda *a, **k: None\n",
+            ),
+        ],
+        agent("claude", "carol"),
+    );
+    let v = e
+        .repo
+        .verify(&tip, "main", None, &person("ci"), None)
+        .unwrap();
+    let merged = e.repo.merge("feat", &person("x"), None);
+    assert!(
+        merged.is_err(),
+        "wrong code landed with no approval: checks passed={}, replay={}",
+        v.record.passed(),
+        v.record.replay
+    );
+}
+
+/// T48/T67: the remote accepts a merge commit whose protected contents
+/// nobody approved, on the strength of an approval given to an earlier,
+/// already merged commit.
+#[test]
+fn c07_remote_accepts_merge_commit_reusing_an_old_approval() {
+    let e = env("public **\n");
+    let bob = Key::generate().unwrap();
+    put(
+        &e.root,
+        ".sc-governance",
+        &format!(
+            "branch main\nprotect src/\napprover bob {}\n",
+            gov::public_key_hex(&bob).unwrap()
+        ),
+    );
+    put(&e.root, "src/a.rs", "a\n");
+    put(&e.root, "src/b.rs", "b\n");
+    commit(&e, "init", person("alice")).unwrap();
+    let h = hub(&e);
+    e.repo
+        .push(&h, "main", &person("alice"), None, None)
+        .unwrap();
+    // An honest, approved change lands and is pushed.
+    let feat = on_branch(
+        &e,
+        "feat",
+        &[("src/b.rs", "b2\n")],
+        agent("claude", "carol"),
+    );
+    e.repo
+        .approve(&feat, "main", &bob, "bob", false, "ok", &person("bob"))
+        .unwrap();
+    assert_eq!(
+        e.repo
+            .merge("feat", &person("carol"), None)
+            .unwrap()
+            .outcome,
+        "merged"
+    );
+    e.repo
+        .push(&h, "main", &person("carol"), None, None)
+        .unwrap();
+    // Later: a client-side bypass (T55) builds another merge commit that
+    // names the same, already approved commit as its second parent.
+    put(&e.root, "src/a.rs", "not approved by anyone\n");
+    let state = serde_json::json!({
+        "theirs": feat,
+        "branch": "feat",
+        "approved": { "src/a.rs": sc::repo::blob_id(b"not approved by anyone\n") },
+    });
+    fs::write(e.root.join(".sc/local/merge.json"), state.to_string()).unwrap();
+    commit(&e, "Merge feat", agent("claude", "carol")).unwrap();
+    let before = Repo::open(&h).unwrap().branches().unwrap()["main"].clone();
+    let r = e.repo.push(&h, "main", &person("carol"), None, None);
+    let after = Repo::open(&h).unwrap().branches().unwrap()["main"].clone();
+    assert!(
+        r.is_err() && before == after,
+        "the remote took an unapproved change to protected src/a.rs"
+    );
+}
+
+/// Same, on a branch with checks: the merge commit's own contents were
+/// never checked, yet the remote takes it.
+#[test]
+fn c08_remote_accepts_unchecked_contents_in_a_merge_commit() {
+    let (e, _bob) = governed("python tools/check.py", &[("tools/check.py", CHECK_PY)]);
+    let h = hub(&e);
+    e.repo
+        .push(&h, "main", &person("alice"), None, None)
+        .unwrap();
+    let feat = on_branch(
+        &e,
+        "feat",
+        &[("docs/n.md", "n\n")],
+        agent("claude", "carol"),
+    );
+    e.repo
+        .verify(&feat, "main", None, &person("ci"), None)
+        .unwrap();
+    assert_eq!(
+        e.repo
+            .merge("feat", &person("carol"), None)
+            .unwrap()
+            .outcome,
+        "merged"
+    );
+    e.repo
+        .push(&h, "main", &person("carol"), None, None)
+        .unwrap();
+    put(&e.root, "src/value.txt", "999\n"); // fails the check
+    let state = serde_json::json!({ "theirs": feat, "branch": "feat" });
+    fs::write(e.root.join(".sc/local/merge.json"), state.to_string()).unwrap();
+    commit(&e, "Merge feat", agent("claude", "carol")).unwrap();
+    let r = e.repo.push(&h, "main", &person("carol"), None, None);
+    assert!(
+        r.is_err(),
+        "the remote took contents that fail main's checks"
+    );
+}
+
+/// T45: copying a private file to a public path is not noticed when the
+/// commit is made with --skip-private (vault locked).
+#[test]
+fn c09_private_contents_copied_to_a_public_path_while_keyless() {
+    let e = env("public **\nprivate design/**\n");
+    let vault = Vault::init(&e.d.path().join("v"), &Key::generate().unwrap()).unwrap();
+    put(&e.root, "design/plan.md", "fake-private-plan\n");
+    put(&e.root, "src/a.rs", "a\n");
+    e.repo
+        .commit(
+            &CommitOpts {
+                message: "1".into(),
+                by: person("ann"),
+                ..Default::default()
+            },
+            Some(&vault),
+        )
+        .unwrap();
+    put(&e.root, "docs/plan.md", "fake-private-plan\n");
+    let r = e.repo.commit(
+        &CommitOpts {
+            message: "2".into(),
+            by: person("ann"),
+            skip_private: true,
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(
+        matches!(r, Err(RepoError::Exposure(_))),
+        "private contents were committed at a public path without the exposure warning"
+    );
+}
+
+// ---- M. merge ----
+
+/// Two unrelated files with equal contents are read as one move, and the
+/// other side's edit lands in the wrong file.
+#[test]
+fn m01_equal_content_files_mistaken_for_a_move() {
+    let e = env("public **\n");
+    put(&e.root, "pkg/__init__.py", "");
+    put(&e.root, "x.txt", "x\n");
+    commit(&e, "base", person("p")).unwrap();
+    e.repo.switch("feat", None, true, &person("p")).unwrap();
+    put(&e.root, "pkg/__init__.py", "VERSION = 2\n");
+    commit(&e, "theirs", person("bea")).unwrap();
+    e.repo.switch("main", None, false, &person("p")).unwrap();
+    fs::remove_file(e.root.join("pkg/__init__.py")).unwrap();
+    put(&e.root, "logs/.keep", "");
+    commit(&e, "ours", person("ann")).unwrap();
+    let m = e.repo.merge("feat", &person("ann"), None).unwrap();
+    let keep = fs::read_to_string(e.root.join("logs/.keep")).unwrap_or_default();
+    assert!(
+        m.outcome == "conflicts" && keep.is_empty(),
+        "outcome {}: logs/.keep now holds {keep:?}, pkg/__init__.py exists: {}",
+        m.outcome,
+        e.root.join("pkg/__init__.py").exists()
+    );
+}
+
+/// One side moves a file, the other deletes it: the deletion is dropped
+/// without a conflict.
+#[test]
+fn m02_move_against_delete_is_silent() {
+    let e = env("public **\n");
+    put(&e.root, "old.txt", "secret plans removed for a reason\n");
+    put(&e.root, "x.txt", "x\n");
+    commit(&e, "base", person("p")).unwrap();
+    e.repo.switch("feat", None, true, &person("p")).unwrap();
+    fs::remove_file(e.root.join("old.txt")).unwrap();
+    commit(&e, "delete", person("bea")).unwrap();
+    e.repo.switch("main", None, false, &person("p")).unwrap();
+    fs::rename(e.root.join("old.txt"), e.root.join("new.txt")).unwrap();
+    commit(&e, "move", person("ann")).unwrap();
+    let m = e.repo.merge("feat", &person("ann"), None).unwrap();
+    assert!(
+        m.outcome == "conflicts" || !e.root.join("new.txt").exists(),
+        "their deletion vanished with no conflict (outcome {})",
+        m.outcome
+    );
+}
+
+/// Word-level merge properties, fuzzed.
+#[test]
+fn m03_word_merge_fuzz() {
+    use sc::merge::{Take, merge_pieces, render};
+    let mut seed: u64 = 0x9e3779b97f4a7c15;
+    let mut rnd = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    let words = ["a", "b", "c", "x", "1", "2.0", "(", ")", ",", "=", "+", "-"];
+    let mut bad = Vec::new();
+    for _ in 0..60_000 {
+        let line = |rnd: &mut dyn FnMut(usize) -> usize| {
+            let n = 1 + rnd(6);
+            let mut s = String::new();
+            for k in 0..n {
+                if k > 0 && rnd(3) > 0 {
+                    s.push(' ');
+                }
+                s.push_str(words[rnd(words.len())]);
+            }
+            s.push('\n');
+            s
+        };
+        let nl = 1 + rnd(3);
+        let base: Vec<String> = (0..nl).map(|_| line(&mut rnd)).collect();
+        let edit = |rnd: &mut dyn FnMut(usize) -> usize| {
+            let mut v = base.clone();
+            for l in v.iter_mut() {
+                if rnd(2) == 0 {
+                    let mut toks: Vec<String> =
+                        l.trim_end().split(' ').map(str::to_string).collect();
+                    let i = rnd(toks.len());
+                    match rnd(3) {
+                        0 => toks[i] = words[rnd(words.len())].to_string(),
+                        1 => toks.insert(i, words[rnd(words.len())].to_string()),
+                        _ => {
+                            if toks.len() > 1 {
+                                toks.remove(i);
+                            }
+                        }
+                    }
+                    *l = toks.join(" ") + "\n";
+                }
+            }
+            v.concat()
+        };
+        let (b, o, t) = (base.concat(), edit(&mut rnd), edit(&mut rnd));
+        let txt = |b: &str, o: &str, t: &str| {
+            let m = merge_pieces(b, o, t);
+            (render(&m.pieces, "t", Take::Markers), m.conflicts())
+        };
+        let checks = [
+            ("(b,o,b)==o", txt(&b, &o, &b) == (o.clone(), 0)),
+            ("(b,b,t)==t", txt(&b, &b, &t) == (t.clone(), 0)),
+            ("(b,o,o)==o", txt(&b, &o, &o) == (o.clone(), 0)),
+        ];
+        for (name, ok) in checks {
+            if !ok {
+                bad.push(format!("{name}: {b:?} {o:?} {t:?}"));
+            }
+        }
+        let (r1, c1) = txt(&b, &o, &t);
+        let (r2, c2) = txt(&b, &t, &o);
+        if (c1 == 0) != (c2 == 0) || (c1 == 0 && r1 != r2) {
+            bad.push(format!("asymmetric: {b:?} {o:?} {t:?} -> {r1:?} vs {r2:?}"));
+        }
+        // A clean result must not lose a side's whole-line edit: if one
+        // side left a line as in base, that line must equal the other's.
+        if c1 == 0 {
+            let (bl, ol, tl, rl): (Vec<&str>, Vec<&str>, Vec<&str>, Vec<&str>) = (
+                b.lines().collect(),
+                o.lines().collect(),
+                t.lines().collect(),
+                r1.lines().collect(),
+            );
+            if bl.len() == ol.len() && bl.len() == tl.len() && rl.len() == bl.len() {
+                for i in 0..bl.len() {
+                    let want = if ol[i] == bl[i] {
+                        Some(tl[i])
+                    } else if tl[i] == bl[i] {
+                        Some(ol[i])
+                    } else {
+                        None
+                    };
+                    if let Some(w) = want
+                        && rl[i] != w
+                    {
+                        bad.push(format!("line {i} wrong: {b:?} {o:?} {t:?} -> {r1:?}"));
+                    }
+                }
+            }
+        }
+        if bad.len() > 5 {
+            break;
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+// ---- X. sync ----
+
+fn write_obj(root: &Path, kind: &str, data: &[u8]) -> String {
+    let mut full = format!("sc-{kind}\n").into_bytes();
+    full.extend_from_slice(data);
+    let id = sc::crypto::hex(blake3::hash(&full).as_bytes());
+    let p = root.join(".sc/objects").join(&id[..2]);
+    fs::create_dir_all(&p).unwrap();
+    fs::write(p.join(&id[2..]), full).unwrap();
+    id
+}
+
+/// T42/T68: a tree no machine can check out (a name that is both a file
+/// and a directory; two names that differ only in case) travels to the
+/// shared remote and becomes a branch there.
+#[test]
+fn x01_trees_that_cannot_be_checked_out_reach_the_remote() {
+    let mut got = Vec::new();
+    for case in ["file-and-dir", "case"] {
+        let e = env("public **\n");
+        put(&e.root, "a", "1");
+        commit(&e, "1", person("p")).unwrap();
+        let h = hub(&e);
+        e.repo.push(&h, "main", &person("p"), None, None).unwrap();
+        let blob = write_obj(&e.root, "blob", b"data");
+        let sub = serde_json::json!({ "files": { "y": blob } }).to_string();
+        let sub_id = write_obj(&e.root, "tree", sub.as_bytes());
+        let tree = match case {
+            "file-and-dir" => {
+                serde_json::json!({ "files": { "x": blob }, "dirs": { "x": sub_id } })
+            }
+            _ => serde_json::json!({ "files": { "Readme": blob, "README": blob }, "dirs": {} }),
+        }
+        .to_string();
+        let tid = write_obj(&e.root, "tree", tree.as_bytes());
+        let head = e.repo.head().unwrap().unwrap();
+        let c = serde_json::json!({ "format": 2, "parents": [head], "tree": tid, "message": "m", "by": {}, "time": 9 }).to_string();
+        let cid = write_obj(&e.root, "commit", c.as_bytes());
+        let p = e.root.join(".sc/refs.json");
+        let mut refs: serde_json::Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+        refs["branches"]["main"] = cid.clone().into();
+        fs::write(&p, refs.to_string()).unwrap();
+        if e.repo.push(&h, "main", &person("p"), None, None).is_ok() {
+            let other = e.d.path().join("b");
+            let cl = Repo::clone_from(&h, &other, &person("bea"), None, None);
+            got.push(format!(
+                "{case}: pushed; a fresh clone then {}",
+                if cl.is_ok() { "works" } else { "fails" }
+            ));
+        }
+    }
+    assert!(got.is_empty(), "{got:?}");
+}
+
+/// Sanity for c03/c05 (expected to pass): without the extra file, the same
+/// wrong value fails the same check commands.
+#[test]
+fn z_sanity_checks_fail_on_the_wrong_value_alone() {
+    let t = "import unittest\nclass TestValue(unittest.TestCase):\n    def test_value(self):\n        self.assertEqual(open('src/value.txt').read().strip(), '3')\n";
+    let (e, _b) = governed(
+        "python -m unittest discover -s tests -p test_*.py",
+        &[("tests/test_value.py", t)],
+    );
+    let ok = on_branch(
+        &e,
+        "fine",
+        &[("docs/n.md", "n\n")],
+        agent("claude", "carol"),
+    );
+    assert!(
+        e.repo
+            .verify(&ok, "main", None, &person("ci"), None)
+            .unwrap()
+            .record
+            .passed()
+    );
+    let tip = on_branch(
+        &e,
+        "feat",
+        &[("src/value.txt", "4\n")],
+        agent("claude", "carol"),
+    );
+    assert!(
+        !e.repo
+            .verify(&tip, "main", None, &person("ci"), None)
+            .unwrap()
+            .record
+            .passed()
+    );
+    let (e, _b) = governed("python tools/check.py", &[("tools/check.py", CHECK_PY)]);
+    let tip = on_branch(
+        &e,
+        "feat",
+        &[("src/value.txt", "4\n")],
+        agent("claude", "carol"),
+    );
+    assert!(
+        !e.repo
+            .verify(&tip, "main", None, &person("ci"), None)
+            .unwrap()
+            .record
+            .passed()
+    );
+}

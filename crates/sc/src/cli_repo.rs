@@ -52,6 +52,37 @@ pub enum RepoCmd {
     Init {
         #[arg(default_value = ".")]
         root: PathBuf,
+        /// No working tree: a shared place to push to and pull from.
+        #[arg(long)]
+        bare: bool,
+    },
+    /// Make a working copy of the repository in directory SRC at DST.
+    Clone { src: PathBuf, dst: PathBuf },
+    /// Show the remote directory, or set it.
+    Remote { path: Option<PathBuf> },
+    /// Send a branch to the remote. The remote applies its own rules.
+    Push {
+        /// Branch (default: current).
+        branch: Option<String>,
+        /// Remote directory (default: the one set with `sc remote`).
+        #[arg(long)]
+        to: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Bring a branch from the remote.
+    Pull {
+        /// Branch (default: current).
+        branch: Option<String>,
+        /// Remote directory (default: the one set with `sc remote`).
+        #[arg(long)]
+        from: Option<PathBuf>,
+        /// Both sides moved: take the remote's version here and keep the
+        /// local commits on a `backup/...` branch.
+        #[arg(long)]
+        take_remote: bool,
+        #[arg(long)]
+        json: bool,
     },
     /// What changed since the last commit, by visibility class.
     Status {
@@ -120,8 +151,30 @@ pub enum RepoCmd {
         /// Abandon a merge with conflicts and restore the files.
         #[arg(long)]
         abort: bool,
+        /// Show what the merge would do without changing anything.
+        #[arg(long, conflicts_with = "abort")]
+        preview: bool,
         #[arg(long)]
         json: bool,
+    },
+    /// Forecast: how each other branch would merge into this one right now,
+    /// so collisions show up while they are still cheap to avoid.
+    Overlap {
+        #[arg(long)]
+        json: bool,
+    },
+    /// The conflicts of the merge in progress, as data: each region's base,
+    /// ours and theirs, and who changed the file on each side and why.
+    Conflicts {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Settle one conflicting file by taking ours, theirs or both.
+    Resolve {
+        path: String,
+        /// ours, theirs or both.
+        #[arg(long)]
+        take: String,
     },
     /// Undo the last move of the current branch. Files are not touched;
     /// running it again redoes.
@@ -171,6 +224,42 @@ pub enum RepoCmd {
     Hook {
         #[command(subcommand)]
         cmd: HookCmd,
+    },
+    /// Find changes that make tests pass without making the code right:
+    /// deleted, skipped or gutted tests, code that detects test runs,
+    /// weakened CI. Default: the uncommitted changes.
+    Integrity {
+        /// Commit or branch to inspect (default: the working tree).
+        rev: Option<String>,
+        /// Compare from here instead of the commit's parent.
+        #[arg(long, requires = "rev")]
+        base: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Prove a commit: run the branch's checks on a clean copy of it, then
+    /// replay them with the original tests put back. Stores the result
+    /// with the commit; with a runner key it is signed.
+    Verify {
+        /// Commit or branch to check (default: the current commit).
+        #[arg(default_value = "HEAD")]
+        rev: String,
+        /// The branch it is meant for, whose rules name the checks.
+        #[arg(long, default_value = "main")]
+        into: String,
+        /// Sign as this runner (needs --runner-key or SC_RUNNER_KEY_FILE).
+        #[arg(long = "as")]
+        name: Option<String>,
+        /// Runner key file.
+        #[arg(long)]
+        runner_key: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Runner keys: for CI or a person who signs check results (never an agent).
+    Runner {
+        #[command(subcommand)]
+        cmd: ApproverCmd,
     },
     /// Approver keys for people (agents are never given one).
     Approver {
@@ -324,8 +413,77 @@ fn here() -> Result<Repo, RepoError> {
 fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
     let by = who.by();
     match cmd {
-        RepoCmd::Init { root } => {
+        RepoCmd::Clone { src, dst } => {
+            let v = vault_opt()?;
+            let rv = remote_vault(&src, false)?;
+            let (r, res) = Repo::clone_from(&src, &dst, &by, v.as_ref(), rv.as_ref())?;
+            let objects: usize = res.iter().map(|x| x.objects).sum();
+            println!(
+                "cloned into {}: {} branch(es), {objects} object(s); on {}",
+                dst.display(),
+                res.len(),
+                r.current_branch()?
+            );
+        }
+        RepoCmd::Remote { path } => {
+            let r = here()?;
+            match path {
+                Some(p) => {
+                    r.set_remote(&p)?;
+                    println!("remote set to {}", p.display());
+                }
+                None => match r.remote() {
+                    Some(p) => println!("{}", p.display()),
+                    None => println!("no remote set. Set one with `sc remote <directory>`"),
+                },
+            }
+        }
+        RepoCmd::Push { branch, to, json } => {
+            let r = here()?;
+            let remote = to
+                .or_else(|| r.remote())
+                .ok_or("no remote: pass --to <directory> or set one with `sc remote`")?;
+            let branch = match branch {
+                Some(b) => b,
+                None => r.current_branch()?,
+            };
+            let v = vault_opt()?;
+            let rv = remote_vault(&remote, true)?;
+            let res = r.push(&remote, &branch, &by, v.as_ref(), rv.as_ref())?;
+            sync_report(&res, json, "to")?;
+        }
+        RepoCmd::Pull {
+            branch,
+            from,
+            take_remote,
+            json,
+        } => {
+            let r = here()?;
+            let remote = from
+                .or_else(|| r.remote())
+                .ok_or("no remote: pass --from <directory> or set one with `sc remote`")?;
+            let branch = match branch {
+                Some(b) => b,
+                None => r.current_branch()?,
+            };
+            let v = vault_opt()?;
+            let rv = remote_vault(&remote, false)?;
+            let res = r.pull(&remote, &branch, take_remote, &by, v.as_ref(), rv.as_ref())?;
+            sync_report(&res, json, "from")?;
+            if res.outcome == "diverged" {
+                return Ok(ExitCode::from(1));
+            }
+        }
+        RepoCmd::Init { root, bare } => {
             std::fs::create_dir_all(&root)?;
+            if bare {
+                Repo::init_bare(&root, None)?;
+                println!(
+                    "created a bare repository in {}: push to it and pull from it; nobody works in it.",
+                    root.display()
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
             Repo::init(&root)?;
             println!(
                 "created a repository in {}. Add a .sc-visibility file to say what is public (everything else is private), then `sc commit -m \"first\"`.",
@@ -404,6 +562,10 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 }
                 for p in &res.exposed {
                     println!("  now public (confirmed): {p}");
+                }
+                if !res.integrity.is_empty() {
+                    println!("  test integrity (see `sc integrity HEAD`):");
+                    print_findings(&res.integrity);
                 }
             }
         }
@@ -552,6 +714,7 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
         RepoCmd::Merge {
             branch,
             abort,
+            preview,
             json,
         } => {
             let r = here()?;
@@ -562,7 +725,11 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 return Ok(ExitCode::SUCCESS);
             }
             let branch = branch.expect("clap requires it");
-            let res = r.merge(&branch, &by, v.as_ref())?;
+            let res = if preview {
+                r.merge_preview(&branch, v.as_ref())?
+            } else {
+                r.merge(&branch, &by, v.as_ref())?
+            };
             if json {
                 println!("{}", serde_json::to_string(&res)?);
             } else {
@@ -576,9 +743,17 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                         "merged {branch}: {}",
                         short(res.commit.as_deref().unwrap_or(""))
                     ),
+                    "would-fast-forward" => println!("would fast-forward to {branch}"),
+                    "would-merge" => println!("would merge {branch} cleanly"),
+                    "would-conflict" => {
+                        println!("would conflict in {} file(s):", res.conflicts.len());
+                        for c in &res.conflicts {
+                            println!("  {c}");
+                        }
+                    }
                     _ => {
                         println!(
-                            "{} conflict(s); fix them, then `sc commit` (or `sc merge --abort`):",
+                            "{} conflict(s). See them with `sc conflicts`; settle each with `sc resolve <path> --take ours|theirs|both` or by editing; then `sc commit` (or `sc merge --abort`):",
                             res.conflicts.len()
                         );
                         for c in &res.conflicts {
@@ -586,9 +761,95 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                         }
                     }
                 }
+                for a in &res.auto {
+                    println!(
+                        "  settled automatically, worth a look: {} ({})",
+                        a.path, a.detail
+                    );
+                }
             }
-            if res.outcome == "conflicts" {
+            if res.outcome == "conflicts" || res.outcome == "would-conflict" {
                 return Ok(ExitCode::from(1));
+            }
+        }
+        RepoCmd::Overlap { json } => {
+            let r = here()?;
+            let v = vault_opt()?;
+            let f = r.overlap(v.as_ref())?;
+            if json {
+                println!("{}", serde_json::to_string(&f)?);
+            } else if f.is_empty() {
+                println!("no other branches");
+            } else {
+                for b in &f {
+                    let what = match b.outcome {
+                        "up-to-date" => "already merged here".to_string(),
+                        "would-fast-forward" => "ahead of this branch, merges cleanly".to_string(),
+                        "would-merge" => format!(
+                            "merges cleanly ({} file(s) changed on both sides)",
+                            b.shared_files.len()
+                        ),
+                        _ => format!("WOULD CONFLICT in {}", b.conflicts.join(", ")),
+                    };
+                    println!("{:<24} {}  [{}]", b.branch, what, b.by);
+                }
+            }
+            if f.iter().any(|b| b.outcome == "would-conflict") {
+                return Ok(ExitCode::from(1));
+            }
+        }
+        RepoCmd::Conflicts { json } => {
+            let r = here()?;
+            let c = r.conflicts();
+            if json {
+                println!("{}", serde_json::to_string(&c)?);
+            } else if c.is_empty() {
+                println!("no recorded conflicts");
+            } else {
+                for c in &c {
+                    println!("{} ({})", c.path, c.kind);
+                    println!("  {}", c.hint);
+                    for (side, list) in [("ours", &c.ours_by), ("theirs", &c.theirs_by)] {
+                        for i in list.iter() {
+                            println!(
+                                "  {side}: {} by {}: {}",
+                                short(&i.commit),
+                                i.by,
+                                i.message.lines().next().unwrap_or("")
+                            );
+                        }
+                    }
+                    let n = c
+                        .pieces
+                        .iter()
+                        .filter(|p| matches!(p, merge::Piece::Conflict { .. }))
+                        .count();
+                    if n > 0 {
+                        println!(
+                            "  {n} conflicting region(s); `--json` has each one's base, ours and theirs"
+                        );
+                    }
+                }
+            }
+            if !c.is_empty() {
+                return Ok(ExitCode::from(1));
+            }
+        }
+        RepoCmd::Resolve { path, take } => {
+            let r = here()?;
+            let v = vault_opt()?;
+            let take = match take.as_str() {
+                "ours" => merge::Take::Ours,
+                "theirs" => merge::Take::Theirs,
+                "both" => merge::Take::Both,
+                _ => return Err("--take must be ours, theirs or both".into()),
+            };
+            let rel = path.replace('\\', "/");
+            let left = r.resolve_conflict(rel.trim_start_matches("./"), take, v.as_ref())?;
+            if left == 0 {
+                println!("settled; no conflicts left. Finish with `sc commit -m \"...\"`");
+            } else {
+                println!("settled; {left} file(s) still in conflict (`sc conflicts`)");
             }
         }
         RepoCmd::Undo { json } => {
@@ -709,6 +970,128 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 return Ok(ExitCode::from(1));
             }
         }
+        RepoCmd::Integrity { rev, base, json } => {
+            let r = here()?;
+            let v = vault_opt()?;
+            let findings = match rev {
+                Some(rev) => {
+                    let to = r.resolve(&rev)?;
+                    let from = match base {
+                        Some(b) => Some(r.resolve(&b)?),
+                        None => None,
+                    };
+                    r.integrity_of(from.as_deref(), &to, v.as_ref())?
+                }
+                None => r.integrity_working(v.as_ref())?,
+            };
+            let blocking = findings
+                .iter()
+                .filter(|f| f.level == sc::integrity::Level::Block)
+                .count();
+            if json {
+                println!("{}", json!({ "ok": blocking == 0, "findings": findings }));
+            } else if findings.is_empty() {
+                println!("no sign of weakened tests");
+            } else {
+                print_findings(&findings);
+                if blocking > 0 {
+                    println!(
+                        "{blocking} blocking: an agent cannot commit these, and on a protected branch they need a person's approval."
+                    );
+                }
+            }
+            if blocking > 0 {
+                return Ok(ExitCode::from(1));
+            }
+        }
+        RepoCmd::Verify {
+            rev,
+            into,
+            name,
+            runner_key,
+            json,
+        } => {
+            let r = here()?;
+            let v = vault_opt()?;
+            let key_path =
+                runner_key.or_else(|| std::env::var_os("SC_RUNNER_KEY_FILE").map(PathBuf::from));
+            let seed = match (&name, key_path) {
+                (Some(_), Some(p)) => Some(config::load_key_kind(&p, config::KeyKind::Runner)?),
+                (Some(_), None) => {
+                    return Err("--as needs --runner-key or SC_RUNNER_KEY_FILE".into());
+                }
+                (None, _) => None,
+            };
+            let runner = name.as_deref().zip(seed.as_ref());
+            let res = r.verify(&rev, &into, runner, &by, v.as_ref())?;
+            let rec = &res.record;
+            if json {
+                println!("{}", serde_json::to_string(&res)?);
+            } else {
+                println!("commit {} for {into}", short(&rec.commit));
+                for c in &rec.checks {
+                    println!(
+                        "  {} {:<12} {:>7} ms  `{}`",
+                        if c.ok { "PASS" } else { "FAIL" },
+                        c.name,
+                        c.ms,
+                        c.command
+                    );
+                }
+                match rec.replay.as_str() {
+                    "not-needed" => {
+                        println!("  replay: not needed (no existing test was edited or deleted)")
+                    }
+                    "passed" => println!(
+                        "  replay: PASS. The original versions of {} edited test file(s) still pass on the new code.",
+                        rec.restored.len()
+                    ),
+                    _ => {
+                        println!(
+                            "  replay: FAIL. With these test files put back as they were, the checks fail: {}",
+                            rec.restored.join(", ")
+                        );
+                        println!(
+                            "  So the tests were changed to fit the code. If the behaviour was meant to change, a person approves it (`sc approve`)."
+                        );
+                    }
+                }
+                for (name, tail) in &res.output {
+                    let failed = rec
+                        .checks
+                        .iter()
+                        .chain(&rec.replay_checks)
+                        .any(|c| !c.ok && name.ends_with(&c.name));
+                    if failed && !tail.trim().is_empty() {
+                        println!("--- end of output: {name} ---\n{}", tail.trim_end());
+                    }
+                }
+                match &rec.runner {
+                    Some(n) => println!("signed by runner {n}"),
+                    None => println!("not signed (no runner key given)"),
+                }
+            }
+            if !rec.passed() || rec.replay == "failed" {
+                return Ok(ExitCode::from(1));
+            }
+        }
+        RepoCmd::Runner {
+            cmd: ApproverCmd::Keygen { path, name },
+        } => {
+            if !sc::gov::check_person_name(&name) {
+                return Err(
+                    format!("bad name {name:?}: letters, digits, '.', '_', '-', '@'").into(),
+                );
+            }
+            let k = config::write_new_key_kind(&path, config::KeyKind::Runner)?;
+            let pk = sc::gov::public_key_hex(&k)?;
+            println!(
+                "wrote the runner key to {} (owner-only). Give it to CI or keep it yourself: never to an agent, never in a repository.",
+                path.display()
+            );
+            println!("Add this line to .sc-governance (it is safe to publish):\n");
+            println!("runner {name} {pk}");
+        }
         RepoCmd::Guard { json } => return guard(json),
         RepoCmd::Hook {
             cmd: HookCmd::Install { force },
@@ -785,6 +1168,13 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 Some(b) => b,
                 None => r.current_branch()?,
             };
+            let findings = r
+                .integrity_for_merge(&commit, &into, v.as_ref())
+                .unwrap_or_default();
+            if !json && !findings.is_empty() {
+                println!("You are approving a change that touches its own tests or checks:");
+                print_findings(&findings);
+            }
             let a = r.approve(&commit, &into, &seed, &name, override_freeze, &note, &by)?;
             if json {
                 println!("{}", serde_json::to_string(&a)?);
@@ -1056,4 +1446,74 @@ fn guard(json: bool) -> Res {
     } else {
         ExitCode::from(1)
     })
+}
+
+fn print_findings(findings: &[sc::integrity::Finding]) {
+    for f in findings {
+        let level = match f.level {
+            sc::integrity::Level::Block => "BLOCK",
+            sc::integrity::Level::Warn => "warn ",
+        };
+        match f.line {
+            Some(l) => println!("{level} {}:{l}  {}: {}", f.path, f.rule, f.detail),
+            None => println!("{level} {}  {}: {}", f.path, f.rule, f.detail),
+        }
+    }
+}
+
+/// The vault that travels with a remote: `<remote>/vault`, opened with the
+/// same key as the local one. It holds only ciphertext. Created on the
+/// first push when the local vault is configured.
+fn remote_vault(
+    remote: &Path,
+    create: bool,
+) -> Result<Option<vault::Vault>, Box<dyn std::error::Error>> {
+    if std::env::var_os(config::VAULT_DIR).is_none() {
+        return Ok(None);
+    }
+    let key = config::vault_key_from_env()?;
+    let dir = remote.join("vault");
+    if dir.join("vault.json").is_file() {
+        Ok(Some(vault::Vault::open(&dir, &key)?))
+    } else if create {
+        Ok(Some(vault::Vault::init(&dir, &key)?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn sync_report(
+    res: &sc::repo::SyncResult,
+    json: bool,
+    word: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if json {
+        println!("{}", serde_json::to_string(res)?);
+        return Ok(());
+    }
+    let tip = res.tip.as_deref().map_or("-", short);
+    match res.outcome {
+        "up-to-date" => println!("{} is up to date ({tip})", res.branch),
+        "diverged" => println!(
+            "{} moved both here and on the remote. Your commits are safe. Either merge your work on a branch, or run `sc pull --take-remote` to take the remote's {} here (your version is kept as a backup/ branch).",
+            res.branch, res.branch
+        ),
+        o => println!(
+            "{o} {} {word} the remote: {} commit(s), {} object(s); now at {tip}",
+            res.branch, res.commits, res.objects
+        ),
+    }
+    if res.private > 0 {
+        println!(
+            "  {} private item(s) copied between vaults (ciphertext only)",
+            res.private
+        );
+    }
+    if res.private_skipped > 0 {
+        println!(
+            "  {} commit(s) have private files that were NOT copied: set SC_VAULT_DIR and the key on this side and sync again",
+            res.private_skipped
+        );
+    }
+    Ok(())
 }

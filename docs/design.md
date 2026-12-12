@@ -15,6 +15,7 @@ How SourceControl works today and why. Security detail lives in
 | `config` | Env-only settings, key files | Nothing secret in the repo; key files must be owner-only on Unix. |
 | `repo` | History: commits, branches, merge, journal | See "History" below. |
 | `merge` | Three-way line merge, unified diffs | Our own longest-common-subsequence line diff, exact by construction (`similar` 2.7 misreported positions, see RT-H13); overlapping edits become conflict markers. |
+| `integrity` | Finds changes that weaken tests | Byte patterns over old and new text of each changed file. See [integrity.md](integrity.md). |
 | `gov` | Governance rules, signed approvals | See [governance.md](governance.md). Ed25519 from `ring`. |
 | `report` | HTML report | Self-contained, CSP-locked, escapes everything. Design rules in [ui/DESIGN.md](ui/DESIGN.md). |
 
@@ -24,7 +25,12 @@ A repository is a `.sc/` directory at the root.
   `objects/`. Each is named by the BLAKE3 hash of `sc-<kind>\n` plus its
   bytes, and the hash and kind are checked again on every read, so a
   damaged or swapped object is an error, never wrong data.
-- **Trees.** A tree lists public files only.
+- **Trees.** One tree object per directory, listing public files and
+  sub-directories. A directory that did not change keeps its id, so a
+  commit writes only the directories on the path to what changed. (Format 1
+  wrote one flat tree per commit. It is still read; a repository is marked
+  format 2 the first time this version opens it, so an older `sc` refuses it
+  instead of misreading it.)
 - **Private files.** These go into the vault: their contents as
   `sc-repo/<id>/blob/<hash>`, and a manifest of their paths as
   `sc-repo/<id>/snap/<token>`. All of them are written in one index update
@@ -42,12 +48,35 @@ A repository is a `.sc/` directory at the root.
   (`vault::write_atomic`). A crash before the refs update leaves the old
   history as it was, and orphan objects are harmless. Covered by
   `history::t40_*` and `t41_*`.
-- **Local state.** `local/` is client-only and never synced. It holds each
-  commit's private manifest (so `sc status` works without the vault key)
-  and any merge in progress.
-- **Merge.** Merges are three-way from the best common ancestor, file by
-  file, then line by line for text. A clean merge commits at once. A
-  conflicting one writes markers and waits for `sc commit`.
+- **Local state.** `local/` is client-only and never synced. It holds:
+  - each commit's private manifest, so `sc status` works without the vault
+    key (a bare repository never writes this);
+  - the stat cache (below), the journal tip, any merge in progress, and
+    the remote's location.
+- **Stat cache.** `local/index.json` remembers each file's size,
+  modification time and hash. A file whose size and time are unchanged is
+  not read again, so `status` and `commit` cost a directory listing, not a
+  re-hash of the tree.
+  - A file is trusted only once it is two seconds older than the cache, so
+    an edit in the same clock tick is never missed (`t60_*`).
+  - Files that differ from the parent are always re-read at commit, and the
+    commit is keyed from those bytes.
+  - Like Git's index, it cannot see an edit that keeps both the size and
+    the modification time. Delete the file to force a full re-read.
+- **Writes.** A commit prepares all its objects in memory, then writes them
+  in parallel under temporary names, flushes them, and renames them into
+  place with the commit object last. The journal line is flushed at the
+  same time, and the branch moves after both. So wherever a commit object
+  exists on disk, everything beneath it does too.
+- **Private files without the key.** A commit made with `--skip-private`
+  and no vault keeps its parent's private manifest: private files the
+  committer cannot see are carried forward, never dropped. A commit whose
+  private files did not change reuses the parent's manifest and does not
+  write to the vault at all.
+- **Merge.** Three-way from the best common ancestor: file by file
+  (following moves), line by line, then word by word. Conflicts are kept as
+  data. On a branch with checks, the merged result is checked before it
+  commits. See [merge.md](merge.md).
 - **Log order.** Newest first, and a parent is never listed before its
   children.
 - **Paths from trees** are checked before any file is written. A path is
@@ -57,18 +86,78 @@ A repository is a `.sc/` directory at the root.
   paths that collide by case are refused too. Commit applies the same rules,
   so a tree that works on one OS works on every OS (`t42_*`, `rt_h3*`).
 
-Measured on one Windows 11 laptop, debug build: commit, branch, switch and
-merge of a small tree each take under 50 ms. Larger trees are the subject
-of BUILD.md 2, 3 and 3b.
+## Sync
+A remote is another copy of the repository reachable as a directory: a
+folder on a shared drive, a mounted server path, or `sc init --bare` on this
+machine. `sc clone`, `sc push`, `sc pull`.
+- **Only what is missing travels.** The sender walks from the branch tip
+  and stops at any commit or directory the receiver already has.
+- **Checked on the way.** Every object is checked against its id as it is
+  read, and every new directory's names are checked before it is accepted.
+- **Order.** Files, then directories, then commits oldest first; the branch
+  moves last. A crash leaves extra objects, never a branch pointing at
+  missing ones.
+- **Private files** travel vault to vault (`<remote>/vault`), as ciphertext
+  the remote cannot read. The remote never holds private names in
+  plaintext.
+- **The receiver applies its own rules** (see governance.md): branches only
+  move forward, and protected branches re-judge every change.
+- **Both sides moved:** `sc pull` changes nothing and says so;
+  `sc pull --take-remote` takes the remote's version and keeps yours on a
+  `backup/...` branch.
+- **Not built yet:** sync over the network (the TLS transport and wire
+  framing exist but are not connected to this), and partial clones.
+
+## Speed
+`cargo xtask bench` prints the numbers below (release build). They come
+from the development PC (Windows 11, NTFS, antivirus on), a tree of 2,000
+files, measured back to back with the previous version. This machine takes
+2 to 3.6 ms to write, flush and rename one small file, which is the floor
+for anything that must survive a power cut.
+
+| Operation (2,000 files) | Before | After |
+|---|---|---|
+| First commit, every file new | 21,083 ms | 4,607 ms |
+| `status`, nothing changed | 179 ms | 14 ms |
+| `status`, one file changed | 208 ms | 20 ms |
+| Commit, one file changed | 16,425 ms | 52 ms |
+| 100 commits of one file each | 87,823 ms | 5,501 ms |
+| `log` of 102 commits | 32 ms | 0.6 ms |
+| Branch and switch | 40 ms | 21 ms |
+| Merge, two sides, no conflict | 5,851 ms | 92 ms |
+| `fsck`, every object | 37,863 ms | 600 ms |
+| Push, nothing new | (no sync) | 4 ms |
+| Pull, nothing new | | 2 ms |
+| Push one small commit | | 66 ms |
+| Pull one small commit, files updated | | 137 ms |
+| Push 20 small commits | | 258 ms |
+| Push everything to an empty remote | | 3,704 ms |
+| Clone | | 4,950 ms |
+
+The PC was busy with other builds during this run, which hurts the old
+version most (it re-read every object on each commit). On a quiet run
+earlier the same day the old version took 629 ms for a one-file commit and
+the new one 37 ms; `status` went from 147 ms to 16 ms.
+
+What limits a commit now is the number of file operations (about fifteen),
+not hashing or scanning. See "Choices worth revisiting".
 
 ## Choices worth revisiting
 - Chunks are fixed-size. Content-defined chunking would dedupe edited large
   files better; decide with the large-commit work in BUILD.md.
 - The packet decoder copies payloads; zero-copy may matter at bulk scale.
   Measure first.
-- Trees are flat path maps and commits read whole files into memory: fine
-  for code, not for BUILD.md section 3 (huge assets). Chunked, streamed blobs
-  come with that work.
+- **One file per object.** A small commit writes a file, two or three
+  directory objects and the commit as separate files. Packing a commit's
+  objects into one file would cut its file operations by about two thirds.
+  It changes storage, so it needs its own crash and corruption tests.
+- **The first commit or clone of a big tree** writes one file per object
+  (about 0.7 ms each here, in parallel).
+- **`status` lists every directory** each time (about 8 ms for 2,000
+  files). A file-system watcher would make it independent of tree size.
+- Commits read whole files into memory: fine for code, not for BUILD.md
+  section 3 (huge assets). Chunked, streamed blobs come with that work.
+- Moves are followed only when the contents are identical.
 - `log`, `who` and `evidence` walk the whole history. An index of commits
   will be needed at scale.
 - Governance is enforced on the client only until the server exists (see

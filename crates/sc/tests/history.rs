@@ -233,12 +233,15 @@ fn t41_corrupt_objects_are_detected() {
     assert!(e.repo.fsck().unwrap().len() >= 2);
     // Whichever two were swapped, reading them back fails: every object
     // (commit, tree, blobs) is reached by one of these reads.
-    let head = e.repo.head().unwrap().unwrap();
+    // A fresh handle: one that already read these objects keeps the
+    // checked copies it read.
+    let fresh = Repo::open(&e.root).unwrap();
+    let head = fresh.head().unwrap().unwrap();
     let reads = [
-        e.repo.log(&head, 10).is_err(),
-        e.repo.status().is_err(),
-        e.repo.read_file(&head, "a", None).is_err(),
-        e.repo.read_file(&head, ".sc-visibility", None).is_err(),
+        fresh.log(&head, 10).is_err(),
+        fresh.status().is_err(),
+        fresh.read_file(&head, "a", None).is_err(),
+        fresh.read_file(&head, ".sc-visibility", None).is_err(),
     ];
     assert!(reads.iter().filter(|x| **x).count() >= 1, "{reads:?}");
 }
@@ -562,7 +565,13 @@ fn t49_a_branch_cannot_approve_its_own_rules() {
             .replace("owner net/** bob\n", ""),
     );
     put(&g.e, "net/a.rs", "pwn\n");
-    commit(&g.e, "weaken", agent("claude", "carol")).unwrap();
+    // An agent cannot change the rules file at all, on any branch.
+    assert!(matches!(
+        commit(&g.e, "weaken", agent("claude", "carol")),
+        Err(RepoError::Governance(_))
+    ));
+    // Even when a person does, the protected branch's own rules decide.
+    commit(&g.e, "weaken", person("carol")).unwrap();
     g.e.repo.switch("main", None, false, &person("x")).unwrap();
     let err =
         g.e.repo

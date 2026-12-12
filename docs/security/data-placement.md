@@ -20,6 +20,13 @@ client must notice (see [threat-model.md](threat-model.md)).
   and public file contents. Approvals hold names and public keys only.
 - Private file contents and their paths: in the vault (see "History" in
   [../design.md](../design.md)). A commit only names a random token.
+- `checks/`: public. Check results: commands, pass or fail, timings and a
+  hash of the output. What the checks printed is **not** stored, because it
+  can quote private files.
+- A shared remote (`sc init --bare`) holds the same public parts, plus a
+  vault of ciphertext beside it. It never holds `local/` data.
+- Runner keys (`sc-runner-key-v1:`): held by CI or one person, never by an
+  agent. The scanner blocks them in public files.
 - `local/`: client only. It caches each commit's private path list and
   hashes so `sc status` works without the key. It is never synced, and a
   server must refuse it.

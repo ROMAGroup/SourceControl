@@ -18,11 +18,15 @@ foundation.
   and a hash-chained journal.
 - **Governance** (`gov`): protected branches and paths, owners, signed human
   approvals, freezes, agent deny rules, legal hold and evidence export.
+- **Test integrity** (`integrity`): detects weakened tests, replays the
+  original tests, signed check results, held-out tests.
+- **Sync**: clone, push and pull between directories; the receiving side
+  applies its own rules.
 - **Foundation:** sealing and keys, the encrypted vault, wire framing, TLS
   1.3 transport, the public/private/never policy, the secret scanner, the
   `sc` CLI and the HTML report.
 
-There is no server, sync or review UI yet. What to build next:
+There is no network server or review UI yet. What to build next:
 [BUILD.md](BUILD.md).
 
 ## Build and test
@@ -30,6 +34,7 @@ There is no server, sync or review UI yet. What to build next:
 cargo xtask check     # fmt --check, clippy -D warnings, all tests. Before every PR.
 cargo xtask redteam   # attack suite + parsers under 20,000 random inputs
 cargo xtask audit     # cargo-audit, cargo-deny, secret scan of this repo, unsafe check
+cargo xtask bench     # speed numbers (release build); paste them with any speed claim
 cargo run -p sc -- --help
 ```
 Paste the `summary` block from each in the PR. `NOT RUN` is not a pass.
@@ -37,11 +42,15 @@ Paste the `summary` block from each in the PR. `NOT RUN` is not a pass.
 ## Layout
 | Path | What goes there |
 |------|-----------------|
-| `crates/sc/src/` | Library and `sc` CLI. One module per concern (`crypto`, `vault`, `packet`, `transport`, `policy`, `scan`, `config`, `report`, `repo`, `merge`, `gov`); history commands in `cli_repo.rs`. |
+| `crates/sc/src/` | Library and `sc` CLI. One module per concern (`crypto`, `vault`, `packet`, `transport`, `policy`, `scan`, `config`, `report`, `repo`, `merge`, `gov`, `integrity`); history commands in `cli_repo.rs`. |
 | `crates/sc/tests/redteam.rs` | One test per attack: `t<n>_...` for threat-model ids, `rt_...` for red-team findings. |
 | `crates/sc/tests/transport.rs` | TLS tests over loopback with a throwaway CA. |
 | `crates/sc/tests/history.rs` | History and governance tests; attacks named `t4x_...`/`t5x_...` after threat ids. |
+| `crates/sc/tests/integrity.rs` | Test integrity, checks, the new merge and sync; attacks named `t6x_...`. |
+| `crates/sc/examples/bench.rs` | The benchmark behind `cargo xtask bench`. |
 | `docs/governance.md` | How business control works and its limits. |
+| `docs/integrity.md` | How test cheating is detected and prevented, and what it misses. |
+| `docs/merge.md` | How merging works and why. |
 | `xtask/` | Cross-platform repo tooling (`cargo xtask ...`). |
 | `docs/agents/` | Security workflow and role briefs for agents. |
 | `docs/security/` | Threat model, crypto choices, data placement, research, audits, red-team reports. |
@@ -67,6 +76,12 @@ Paste the `summary` block from each in the PR. `NOT RUN` is not a pass.
 - **Agents never approve.** Never create, hold or use an approver key
   (`sc-approver-key-v1:`), and never run `sc approve`. Approvals are a
   person's decision (docs/governance.md).
+- **Agents never sign check results.** Never hold or use a runner key
+  (`sc-runner-key-v1:`). Run `sc verify` without `--as`.
+- **Never weaken a test to get green.** If a test is wrong, say so and let
+  a person change it. `sc integrity` shows what counts (docs/integrity.md).
+- **Speed claims need numbers** from `cargo xtask bench`, before and after,
+  measured at the same time on the same machine.
 - **Merging: squash and merge only**, never a merge commit or rebase. Before
   merging, review the branch's changes and what has landed on `main` since
   it branched; resolve conflicts and fix any failing check first. After
