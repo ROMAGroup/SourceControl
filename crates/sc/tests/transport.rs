@@ -144,6 +144,7 @@ async fn wrong_server_name_is_refused() {
 }
 
 #[tokio::test]
+#[allow(deprecated)] // ring provider: see transport::provider
 async fn tls12_client_is_refused() {
     let p = pki();
     let scfg = transport::server_config(p.server.0, p.server.1, None).unwrap();
