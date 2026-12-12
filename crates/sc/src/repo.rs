@@ -5419,11 +5419,11 @@ impl Repo {
         // checks what a pull brings like a push, before anything moves:
         // otherwise a pull there moves its branches past a lock or a branch
         // rule its push side refuses (T124).
-        let hub = judge && self.remote().is_none();
-        let mut replaced = false;
-        if hub {
-            self.check_received_locks(&refs, old.as_deref(), &tip)?;
-        }
+        // The shared repository: bare, or with no remote. Bare counts
+        // whatever its remote setting says, so `sc remote` run there cannot
+        // turn the judging off (RH-1, RH-2).
+        let hub = judge && (self.bare || self.remote().is_none());
+        let mut backup = None;
         if let Some(old) = &old {
             if self.ancestors(old)?.contains(&tip) {
                 res.tip = Some(old.clone());
@@ -5435,33 +5435,40 @@ impl Repo {
                     res.tip = Some(old.clone());
                     return Ok(res);
                 }
-                // Replacing a branch's history in the hub: never for one
-                // the rules guard, as a push of it is refused too.
                 if hub {
-                    let gov = self.governance_at(Some(old), v)?;
+                    // A bare shared repository never replaces history by
+                    // pull, as a push never does. A working repository
+                    // with no remote (it may be a person's own) does,
+                    // unless the branch is guarded by the rules at its old
+                    // commit or at the current branch's (RH-15).
+                    if self.bare {
+                        return Err(RepoError::Behind(format!(
+                            "{branch} here has commits the other side does not: the shared repository does not replace a branch's history by pull"
+                        )));
+                    }
                     let today = (now() / 86_400) as i64;
-                    if gov.hold
-                        || gov.is_protected_branch(branch)
-                        || gov.frozen(branch, today).is_some()
-                    {
+                    let mut rules = vec![self.governance_at(Some(old), v)?];
+                    if let Some(h) = refs.branches.get(&refs.head) {
+                        rules.push(self.governance_at(Some(h), v)?);
+                    }
+                    if rules.iter().any(|g| {
+                        g.hold || g.is_protected_branch(branch) || g.frozen(branch, today).is_some()
+                    }) {
                         return Err(RepoError::Governance(format!(
                             "{branch} is protected, held or frozen here: its history is not replaced by a pull"
                         )));
                     }
                 }
-                replaced = true;
-                let backup = format!("backup/{branch}-{}", &old[..8]);
-                if !refs.branches.contains_key(&backup) {
-                    self.move_branch(&mut refs, &backup, Some(old.clone()), "backup", by)?;
-                }
+                backup = Some(old.clone());
             }
         }
-        // A forward move or a new branch, judged as a push would be. A
-        // replaced history was settled above.
+        // A forward move or a new branch, judged as a push would be.
+        if hub && backup.is_none() {
+            self.check_received_rules(&refs, branch, old.as_deref(), &tip, v)?;
+        }
         if hub {
-            if !replaced {
-                self.check_received_rules(&refs, branch, old.as_deref(), &tip, v)?;
-            }
+            // File locks bind every move here, a replacement included.
+            self.check_received_locks(&refs, old.as_deref(), &tip)?;
             // And the names a push would be refused (RN2-12).
             self.check_received_names(&refs, old.as_deref(), &tip)?;
         }
@@ -5475,6 +5482,28 @@ impl Repo {
             if !dirty.is_empty() {
                 return Err(RepoError::Dirty(dirty));
             }
+        }
+        // The replaced history is kept on a backup branch, made only now
+        // that nothing else can refuse the pull (RH-18). A name already
+        // taken is never reused or skipped: a branch pushed under the
+        // expected name would otherwise leave the old commits on no branch
+        // (RH-13).
+        if let Some(old) = &backup {
+            let base = format!("backup/{branch}-{}", &old[..8]);
+            let mut name = base.clone();
+            let mut n = 1;
+            while let Some(t) = refs.branches.get(&name) {
+                if t == old {
+                    break;
+                }
+                n += 1;
+                name = format!("{base}-{n}");
+            }
+            if !refs.branches.contains_key(&name) {
+                self.move_branch(&mut refs, &name, Some(old.clone()), "backup", by)?;
+            }
+        }
+        if current {
             let cur = match &old {
                 Some(o) => self.snapshot_visible(o, v)?,
                 None => Snapshot::new(),
