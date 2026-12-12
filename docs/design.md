@@ -151,6 +151,24 @@ machine. `sc clone`, `sc push`, `sc pull`.
 - **Not built yet:** sync over the network (the TLS transport and wire
   framing exist but are not connected to this), and partial clones.
 
+## Vault rollback
+The server stores the vault, so it can serve an older copy that still
+authenticates (threat T5). Every index write raises a counter; the client
+remembers the highest counter per vault and refuses a lower one.
+- **Where it is remembered:** `SC_VAULT_SEEN`, else `<key file>.seen` next
+  to the everyday key, else `~/.sc/vault-seen`. One line per vault,
+  `<vault id> <counter>`, at most 4,096 vaults (least recently raised
+  forgotten first). The id is a MAC under the vault's data key.
+- **Checked on every index read and write.** A low read is read once more,
+  against the highest seen before that read began: a reader that raced a
+  writer is not a rollback.
+- **When a person restored a backup on purpose,** the error names the line
+  to delete from the file.
+- **Cost:** one extra small synced write per vault write (0.48 to 0.81 ms
+  per put on the cloud test machine); reads add about 5 µs.
+- **Not caught:** first contact, forks (T19), a lost counter file, the last
+  copy from before a rotation ([research](security/research/vault-rollback.md)).
+
 ## Speed
 `cargo xtask bench` prints the numbers below (release build). They come
 from the development PC (Windows 11, NTFS, antivirus on), a tree of 2,000
