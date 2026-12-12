@@ -950,7 +950,9 @@ impl Repo {
             moves.push((b.clone(), old, new));
         }
         // A repository with no commits yet takes Git's current branch.
-        if refs.branches.is_empty() && !branches.contains(&refs.head) {
+        // Git's current branch even when this repository's default name
+        // (`main`) is imported too (RI-3).
+        if refs.branches.is_empty() {
             let head = run(
                 git(src).args(["symbolic-ref", "--short", "-q", "HEAD"]),
                 "symbolic-ref",
@@ -959,6 +961,8 @@ impl Repo {
             .unwrap_or_default();
             refs.head = if branches.contains(&head) {
                 head
+            } else if branches.contains(&refs.head) {
+                refs.head.clone()
             } else {
                 branches[0].clone()
             };
@@ -969,11 +973,15 @@ impl Repo {
         // The commits name their Git authors, so an agent that runs the
         // import is held to what it may change itself: `agent-deny` paths
         // and the rules file.
-        // Each branch is judged as if the ones before it had already been
-        // pushed: into an empty repository only the first (HEAD's) sets up
-        // the rules, as a first push does, and the rest are judged by them
-        // (review of #28). HEAD's branch goes first.
+        // Every branch is judged against the branches here before this
+        // import, never against others it brings in: those carry the
+        // incoming rules and commits, which must not decide their own
+        // protection or freezes (RI-1, RI-2). The one exception is an empty
+        // repository: its first branch (this repository's HEAD branch, put
+        // first) sets up the rules, as a first push does, and the rest are
+        // judged by that branch alone (review of #28).
         moves.sort_by_key(|(b, _, _)| *b != refs.head);
+        let empty = refs.branches.is_empty();
         let mut seen = refs.clone();
         for (b, old, new) in &moves {
             if old.as_deref() == Some(new.as_str()) {
@@ -1022,7 +1030,9 @@ impl Repo {
                 }
             }
             self.check_received_locks(refs, old.as_deref(), new)?;
-            seen.branches.insert(b.clone(), new.clone());
+            if empty && seen.branches.is_empty() {
+                seen.branches.insert(b.clone(), new.clone());
+            }
         }
         for (b, old, new) in moves {
             if old.as_deref() == Some(new.as_str()) {
