@@ -4752,11 +4752,20 @@ impl Repo {
                 // A branch that is frozen today cannot be created from
                 // commits nobody approved (RF-6): only from a commit
                 // another branch here already has.
+                // The freeze is read from the rules already here (the
+                // current branch's, as for a new protected branch) as well
+                // as from the tip: the pusher wrote the tip's rules and
+                // could drop the freeze from them (RF-6b).
                 let gov = self.governance_at(Some(tip), v)?;
+                let here = match refs.branches.get(&refs.head) {
+                    Some(h) => self.governance_at(Some(h), v)?,
+                    None => Governance::default(),
+                };
                 let known = refs.branches.values().try_fold(false, |seen, b| {
                     Ok::<bool, RepoError>(seen || self.is_ancestor(tip, b)?)
                 })?;
-                if let Some(f) = gov.frozen(branch, (now() / 86_400) as i64)
+                let today = (now() / 86_400) as i64;
+                if let Some(f) = gov.frozen(branch, today).or(here.frozen(branch, today))
                     && !known
                 {
                     return Err(RepoError::Governance(format!(

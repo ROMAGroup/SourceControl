@@ -266,6 +266,31 @@ fn rf_6_new_branch_with_a_frozen_name_is_created_during_the_freeze() {
     );
 }
 
+/// RF-6b: the same, with the freeze line removed from the pushed tip's own
+/// `.sc-governance`. The remote must not read the freeze for a branch it
+/// is about to create from the commit being pushed: the pusher wrote it.
+#[test]
+fn rf_6b_new_frozen_branch_with_the_freeze_dropped_from_its_own_rules() {
+    let w = world("freeze later 2000-01-01 2999-12-31", "");
+    w.repo.switch("work", None, true, &person("p")).unwrap();
+    let rules = fs::read_to_string(w.root.join(".sc-governance")).unwrap();
+    let without: String = rules
+        .lines()
+        .filter(|l| !l.starts_with("freeze"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    put(&w, ".sc-governance", &without);
+    put(&w, "a", "2\n");
+    let x = commit(&w, "drop the freeze", person("p"));
+    set_ref(&w, "later", &x);
+    let r = push(&w, "later");
+    assert!(
+        refused(&r),
+        "a frozen branch name was created at the remote by dropping the freeze from the pushed rules: {r:?}"
+    );
+    assert_eq!(remote(&w, "later"), None);
+}
+
 /// RF-7: an approval for another branch does not count.
 #[test]
 fn rf_7_approval_for_another_branch_is_refused() {
