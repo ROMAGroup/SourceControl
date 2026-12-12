@@ -740,13 +740,22 @@ impl Repo {
     fn lock(&self) -> Result<RepoLock> {
         use std::time::{Duration, Instant};
         let p = self.dir.join("lock");
-        let f = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&p)?;
-        let deadline = Instant::now() + lock_wait();
+        // A lock needs only read access, so people sharing a remote can
+        // all take it whoever created the file (RA-17). Create it once.
+        let f = match fs::File::open(&p) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(&p)?;
+                fs::File::open(&p)?
+            }
+            Err(e) => return Err(e.into()),
+        };
+        // A wait too long to represent means "wait as long as it takes".
+        let deadline = Instant::now().checked_add(lock_wait());
         let mut pause_us: u64 = 1_000;
         loop {
             match f.try_lock() {
@@ -755,7 +764,7 @@ impl Repo {
                 Err(fs::TryLockError::Error(e)) => return Err(e.into()),
             }
             let now = Instant::now();
-            if now >= deadline {
+            if deadline.is_some_and(|d| now >= d) {
                 return Err(RepoError::Locked(p));
             }
             // Jitter from the clock and this thread's stack is enough: it
@@ -765,7 +774,10 @@ impl Repo {
                 .map_or(0, |d| d.subsec_nanos());
             let here = &pause_us as *const u64 as usize as u64;
             let jitter = (u64::from(clock) ^ here ^ u64::from(std::process::id())) % pause_us;
-            let nap = Duration::from_micros(pause_us / 2 + jitter / 2).min(deadline - now);
+            let mut nap = Duration::from_micros(pause_us / 2 + jitter / 2);
+            if let Some(d) = deadline {
+                nap = nap.min(d - now);
+            }
             std::thread::sleep(nap);
             pause_us = (pause_us * 2).min(25_000);
         }
@@ -2457,6 +2469,20 @@ impl Repo {
 
     // ---- merge ----
 
+    /// Refuses when the current branch is no longer at `ours`: another
+    /// command moved it after this one read it and before it took the lock
+    /// (RA-7). Acting on the old tip would drop that command's commit.
+    fn still_at(&self, refs: &Refs, ours: &str) -> Result<()> {
+        if refs.branches.get(&refs.head).map(String::as_str) == Some(ours) {
+            Ok(())
+        } else {
+            Err(RepoError::Usage(format!(
+                "{} moved while this merge was being worked out (another command committed). Nothing was changed; run the merge again",
+                refs.head
+            )))
+        }
+    }
+
     /// Merges `branch` into the current branch. Clean merges commit at once;
     /// conflicts are written into the files with markers and wait for a
     /// `sc commit`.
@@ -2512,6 +2538,7 @@ impl Repo {
         if base.as_deref() == Some(ours.as_str()) && !protected_branch {
             let _lock = self.lock()?;
             let mut refs = self.read_refs()?;
+            self.still_at(&refs, &ours)?;
             self.checkout(&o, &t, v)?;
             let head = refs.head.clone();
             self.move_branch(&mut refs, &head, Some(theirs.clone()), "fast-forward", by)?;
@@ -2526,6 +2553,7 @@ impl Repo {
         let plan = self.plan_merge(&ours, &theirs, base.as_deref(), branch, v)?;
         let lines: Vec<String> = plan.conflicts.iter().map(conflict_line).collect();
         let _lock = self.lock()?;
+        self.still_at(&self.read_refs()?, &ours)?;
         // Write the merged tree.
         let mut merged_snap = plan.result.clone();
         for p in plan.contents.keys() {
@@ -4284,19 +4312,33 @@ fn check_checkout_paths<'a>(
     fold_dirs: bool,
 ) -> std::result::Result<(), String> {
     let paths: Vec<&String> = paths.into_iter().collect();
+    // New commits also fold Unicode normalisation (macOS treats NFC and NFD
+    // spellings of `café` as one name, RA-5). Reading history keeps the old
+    // case-only fold so trees an older build accepted stay readable.
+    let fold = |s: &str| {
+        if fold_dirs {
+            fold_name(s)
+        } else {
+            s.to_lowercase()
+        }
+    };
     let mut folded: HashSet<String> = HashSet::with_capacity(paths.len());
     for p in &paths {
-        if !folded.insert(p.to_lowercase()) {
-            return Err(format!("{what}: two paths differ only in case ({p:?})"));
+        if !folded.insert(fold(p)) {
+            return Err(format!(
+                "{what}: two paths differ only in case or Unicode form ({p:?})"
+            ));
         }
     }
     let exact: HashSet<&str> = paths.iter().map(|p| p.as_str()).collect();
     for p in &paths {
-        let low = p.to_lowercase();
+        // Each directory above `p` is folded on its own: folding can change
+        // a string's length, so an index into the folded whole path would
+        // cut in the wrong place or inside a character (RA-3, RA-4).
         let clash = p
             .match_indices('/')
             .map(|(i, _)| i)
-            .find(|&i| exact.contains(&p[..i]) || (fold_dirs && folded.contains(&low[..i])));
+            .find(|&i| exact.contains(&p[..i]) || (fold_dirs && folded.contains(&fold(&p[..i]))));
         if let Some(i) = clash {
             return Err(format!(
                 "{what}: {p:?} is inside {:?}, which is also a file",
@@ -4305,6 +4347,13 @@ fn check_checkout_paths<'a>(
         }
     }
     Ok(())
+}
+
+/// A name as Windows and macOS compare it, near enough: Unicode NFC, then
+/// lower case. Two names with the same fold are one file there.
+fn fold_name(s: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    s.nfc().collect::<String>().to_lowercase()
 }
 
 /// Lower-cased paths of a snapshot; an error if two paths collide.
@@ -4542,6 +4591,9 @@ impl Repo {
     /// Copies approvals and check results for `commits` (and the tips they
     /// merged) that `to` does not have yet.
     fn send_records(&self, to: &Repo, commits: &[String]) -> Result<()> {
+        // Read-check-append on the receiver's record files: under its lock,
+        // so two senders cannot interleave or duplicate lines (RA-20).
+        let _lock = to.lock()?;
         let mut ids: BTreeSet<String> = commits.iter().cloned().collect();
         for c in commits {
             ids.extend(self.read_commit(c)?.parents);
@@ -4739,6 +4791,14 @@ impl Repo {
                 "the remote has no branch named {onto:?} to land on"
             )));
         };
+        if !self.bare && refs.head == onto {
+            // Moving a checked-out branch would leave its files behind
+            // (RA-1); `receive` refuses the same for a push.
+            return Err(RepoError::Usage(format!(
+                "{} has a working tree on {onto}; landing would leave its files behind. Land on a repository made with `sc init --bare`",
+                self.root.display()
+            )));
+        }
         // A protected or held branch is a person's call, even when the
         // change would fast-forward: landing is a merge, and merges into
         // protected branches go through approvals.
@@ -4748,13 +4808,17 @@ impl Repo {
                 "{onto} is protected: the remote does not merge into it by itself. Merge {from} locally, get the approvals it needs, and push"
             )));
         }
-        if cur == tip || self.is_ancestor(tip, &cur)? {
+        if cur == tip {
             return Ok(("up-to-date", cur));
         }
         let local = |why: String| RepoError::NeedsLocalMerge(why);
-        // A fast-forward (the common case, and a cheap check) has `cur` as
-        // its base.
+        // Fast-forward first: the common case, and a walk over only the new
+        // commits. "Already landed" walks all of `onto`'s history, so it is
+        // asked only when the change does not fast-forward (RA-8).
         let ff = self.is_ancestor(&cur, tip)?;
+        if !ff && self.is_ancestor(tip, &cur)? {
+            return Ok(("up-to-date", cur));
+        }
         let base = if ff {
             cur.clone()
         } else {
@@ -4764,10 +4828,6 @@ impl Repo {
         // Agent rules and freezes, as any merge applies them, fast-forwards
         // included (governance.md rule 6).
         self.check_merge(&gov, onto, &cur, tip, Some(&base), false, v)?;
-        if ff {
-            self.receive_locked(&mut refs, onto, tip, by, v)?;
-            return Ok(("fast-forward", tip.to_string()));
-        }
         let (cb, co, ct) = (
             self.read_commit(&base)?,
             self.read_commit(&cur)?,
@@ -4781,17 +4841,31 @@ impl Repo {
         let sb = self.public_snapshot(&base, &cb)?;
         let so = self.public_snapshot(&cur, &co)?;
         let st = self.public_snapshot(tip, &ct)?;
+        // What is public and the rules themselves are never landed by the
+        // remote, fast-forward or not (RA-2).
+        let rules: BTreeSet<&String> = sb
+            .keys()
+            .chain(so.keys())
+            .chain(st.keys())
+            .filter(|p| p.starts_with(".sc-"))
+            .collect();
+        for p in rules {
+            if !(sb.get(p) == so.get(p) && sb.get(p) == st.get(p)) {
+                return Err(local(format!(
+                    "{p} changed: what is public and the rules are merged by a person or an agent on its own side"
+                )));
+            }
+        }
+        if ff {
+            self.receive_locked(&mut refs, onto, tip, by, v)?;
+            return Ok(("fast-forward", tip.to_string()));
+        }
         let mut files: BTreeMap<String, String> =
             so.iter().map(|(p, e)| (p.clone(), e.key.clone())).collect();
         let mut both = Vec::new();
         let paths: BTreeSet<&String> = sb.keys().chain(so.keys()).chain(st.keys()).collect();
         for p in paths {
             let (eb, eo, et) = (sb.get(p), so.get(p), st.get(p));
-            if p.starts_with(".sc-") && !(eb == eo && eb == et) {
-                return Err(local(format!(
-                    "{p} changed: what is public and the rules are merged by a person or an agent on its own side"
-                )));
-            }
             if eo == et || eb == et {
                 continue; // the same on both sides, or only ours changed
             }

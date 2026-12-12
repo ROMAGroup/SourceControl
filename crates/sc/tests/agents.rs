@@ -367,13 +367,24 @@ fn t84_the_remote_will_not_land_a_change_to_what_is_public() {
         matches!(r, Err(RepoError::NeedsLocalMerge(ref m)) if m.contains(".sc-visibility")),
         "{r:?}"
     );
-    // Nor when the other side changed it.
+    // Nor when the other side changed it. Landing that change is refused
+    // too (RA-2), so it reaches main by a plain push.
     let t = two("public **\n", &[("x", "1\n")]);
-    let r = race(
-        &t,
+    work(
+        &t.a,
+        &t.ra,
+        "fa",
+        1,
         &[(".sc-visibility", "public **\nprivate y\n")],
-        &[("x", "2\n")],
     );
+    let r = t.a.land(&t.h, "fa", "main", &agent(1), None, None);
+    assert!(matches!(r, Err(RepoError::NeedsLocalMerge(_))), "{r:?}");
+    t.a.push(&t.h, "fa", &agent(1), None, None).unwrap();
+    t.a.switch("main", None, false, &agent(1)).unwrap();
+    t.a.merge("fa", &agent(1), None).unwrap();
+    t.a.push(&t.h, "main", &agent(1), None, None).unwrap();
+    work(&t.b, &t.rb, "fb", 2, &[("x", "2\n")]);
+    let r = t.b.land(&t.h, "fb", "main", &agent(2), None, None);
     assert!(matches!(r, Err(RepoError::NeedsLocalMerge(_))), "{r:?}");
 }
 
@@ -483,5 +494,64 @@ fn t89_a_freeze_stops_landings_even_fast_forwards() {
     let t = two("public **\n", &[("x", "1\n"), (".sc-governance", gov)]);
     work(&t.b, &t.rb, "fb", 2, &[("y", "1\n")]);
     let r = t.b.land(&t.h, "fb", "main", &agent(2), None, None);
-    assert!(matches!(r, Err(RepoError::Governance(ref m)) if m.contains("freeze")), "{r:?}");
+    assert!(
+        matches!(r, Err(RepoError::Governance(ref m)) if m.contains("freeze")),
+        "{r:?}"
+    );
+}
+
+/// RA-8 for the common case: a landing that fast-forwards should cost the
+/// new commits, not `main`'s whole history. It does not yet: the merge
+/// checks' commit range reads both full histories (2.7 ms on 5 commits,
+/// 31 ms on 1,500). A branch that left `main` long ago must walk back to
+/// where it left whatever is done; a fast-forward need not.
+#[test]
+#[ignore = "RA-8 CONFIRMED, not fixed in this PR: needs a commit-graph index with generation numbers. See docs/security/redteam/2026-12-12-agents-landing.md"]
+fn t90_a_fast_forward_landing_does_not_walk_the_whole_history() {
+    fn run(n: usize) -> Duration {
+        let t = two("public **\n", &[("x", "1\n")]);
+        for i in 0..n {
+            fs::write(t.ra.join("x"), format!("{i}\n")).unwrap();
+            commit(&t.a, "h", agent(1));
+        }
+        t.a.push(&t.h, "main", &agent(1), None, None).unwrap();
+        t.a.switch("next", None, true, &agent(1)).unwrap();
+        fs::write(t.ra.join("y"), "y\n").unwrap();
+        commit(&t.a, "y", agent(1));
+        // Warm this process's caches the same way for both sizes.
+        let hub = Repo::open(&t.h).unwrap();
+        hub.branches().unwrap();
+        let s = Instant::now();
+        let r =
+            t.a.land(&t.h, "next", "main", &agent(1), None, None)
+                .unwrap();
+        assert_eq!(r.outcome, "fast-forward");
+        s.elapsed()
+    }
+    let short = run(5);
+    let long = run(1500);
+    println!("fast-forward landing: {short:?} on 5 commits, {long:?} on 1500");
+    assert!(
+        long < short * 4 + Duration::from_millis(10),
+        "fast-forward landing took {long:?} on 1500 commits vs {short:?} on 5"
+    );
+}
+
+/// RA-17 (part): someone who can only read the remote's lock file can
+/// still take the lock, so one person's file mode cannot lock others out.
+#[cfg(unix)]
+#[test]
+fn t91_a_read_only_lock_file_still_locks() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("w");
+    fs::create_dir_all(&root).unwrap();
+    let r = Repo::init(&root).unwrap();
+    fs::write(root.join(".sc-visibility"), "public **\n").unwrap();
+    fs::write(root.join("a"), "1").unwrap();
+    commit(&r, "first", agent(1));
+    let lock = root.join(".sc/lock");
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o444)).unwrap();
+    fs::write(root.join("a"), "2").unwrap();
+    commit(&r, "with a read-only lock file", agent(1));
 }

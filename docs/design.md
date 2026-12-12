@@ -53,7 +53,10 @@ A repository is a `.sc/` directory at the root.
   files. Format 2 used the file's existence as the lock; it is ignored now,
   and an older `sc` refuses a format 3 repository instead of racing. On a
   network drive this relies on the drive's lock support (SMB and NFS with
-  locking have it). `t80_*` to `t82_*`.
+  locking have it; some NFS mounts silently do not, RA-18). The file is
+  opened read-only, so whoever created it, everyone can lock it.
+  Commands that read state before locking re-check it under the lock
+  (`merge`: RA-7). `t80_*` to `t82_*`.
 - **Crash safety.** Writes go to a temp file, then fsync, then rename
   (`vault::write_atomic`). A crash before the refs update leaves the old
   history as it was, and orphan objects are harmless. Covered by
