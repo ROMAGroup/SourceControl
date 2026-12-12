@@ -116,6 +116,28 @@ A repository is a `.sc/` directory at the root.
   older build stored stay readable. Commit applies the same rules,
   so a tree that works on one OS works on every OS (`t42_*`, `rt_h3*`).
 
+## Commit graph
+Ancestry questions (`is_ancestor`, the commit range governance judges, the
+merge base) use generation numbers (`repo/graph.rs`): 1 for a root, else 1
++ the largest of the parents'. They let a walk skip everything older than
+what it looks for, and visit commits newest first so each commit's marks
+are final when it is read.
+- **Worked out, never received.** A pusher writes commit objects, so
+  generations are computed from parents on the side that asks, and kept in
+  `local/commit-graph` (`<commit> <generation> <check>`, appended under the
+  lock; a torn line fails its check and is skipped).
+- **Wrong numbers cannot loosen a rule.** Every commit a walk reads is
+  checked against its parents' numbers; a mismatch drops the cache and the
+  answer comes from the commits. Even numbers that pass those checks can
+  only make a range larger (more commits judged), make `is_ancestor` say
+  no, or add merge-base candidates, which an exact check then reduces.
+  Property tests compare every answer with the slow one on random
+  histories with merges, and with random wrong numbers.
+- Landing one change that fast-forwards `main` (release, median of 9): 1.9
+  / 10.0 / 40-44 ms at 10 / 1,500 / 6,000 commits before; 2.1-2.7 / 3.1-3.8
+  / 5.9-6.4 ms after. Loading the file still grows with history (about
+  0.7 us a commit).
+
 ## Sync
 A remote is another copy of the repository reachable as a directory: a
 folder on a shared drive, a mounted server path, or `sc init --bare` on this

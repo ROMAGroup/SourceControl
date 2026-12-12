@@ -1,0 +1,529 @@
+//! Generation numbers, so ancestry questions stop early instead of reading
+//! whole histories (red-team RA-8, threat T92). Design: docs/design.md
+//! ("Commit graph").
+//!
+//! A commit's generation is 1 for a root, else 1 + the largest of its
+//! parents'. Every ancestor of a commit has a smaller generation, so a walk
+//! looking for `anc` below `desc` can skip anything older than `anc`, and a
+//! walk ordered newest generation first sees every descendant of a commit
+//! before the commit itself.
+//!
+//! Generations are worked out here, on the side that asks, from the
+//! commits' parents; they are never taken from commit objects, which a
+//! pusher writes. They are remembered in `local/commit-graph`, one
+//! `<commit> <generation> <check>` line each, where `<check>` binds the
+//! two so a torn line is skipped, not misread. Every commit a walk reads is
+//! checked against its parents' generations; any mismatch (a damaged or
+//! edited file) drops what was remembered and the question is answered the
+//! slow way, from the commits alone.
+
+use super::{Repo, Result};
+use crate::crypto;
+use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+
+/// Generations known in this process, and those not yet saved.
+#[derive(Default)]
+pub(super) struct Graph {
+    loaded: bool,
+    gens: HashMap<String, u64>,
+    unsaved: Vec<(String, u64)>,
+    /// Set when a check failed: the remembered numbers are not trusted for
+    /// the rest of this process.
+    distrusted: bool,
+}
+
+/// Largest `local/commit-graph` read (about 1.3 million commits).
+const MAX_GRAPH: u64 = 128 << 20;
+
+fn check(id: &str, g: u64) -> String {
+    crypto::hex(&blake3::hash(format!("sc-gen\n{id} {g}").as_bytes()).as_bytes()[..6])
+}
+
+/// A sign the remembered generations cannot be trusted.
+struct Inconsistent;
+
+/// A commit's parents with their generations, or a failed check.
+type Parents = std::result::Result<(u64, Vec<(String, u64)>), Inconsistent>;
+
+impl Repo {
+    fn graph_path(&self) -> std::path::PathBuf {
+        self.dir.join("local").join("commit-graph")
+    }
+
+    fn load_graph(&self, g: &mut Graph) {
+        if g.loaded {
+            return;
+        }
+        g.loaded = true;
+        let Ok(raw) = super::read_capped(&self.graph_path(), MAX_GRAPH) else {
+            return;
+        };
+        for l in String::from_utf8_lossy(&raw).lines() {
+            let mut it = l.split(' ');
+            let (Some(id), Some(n), Some(c), None) = (it.next(), it.next(), it.next(), it.next())
+            else {
+                continue;
+            };
+            let Ok(n) = n.parse::<u64>() else { continue };
+            if n > 0 && super::is_id(id) && c == check(id, n) {
+                g.gens.insert(id.to_string(), n);
+            }
+        }
+    }
+
+    /// The generation of `id`, working out (and remembering) those of its
+    /// ancestors not known yet.
+    pub(super) fn generation(&self, id: &str) -> Result<u64> {
+        let mut g = self.graph.lock().expect("graph lock");
+        self.load_graph(&mut g);
+        if let Some(n) = g.gens.get(id) {
+            return Ok(*n);
+        }
+        // Iterative, children after parents: histories are deep.
+        let mut stack = vec![(id.to_string(), false)];
+        while let Some((c, parents_done)) = stack.pop() {
+            if g.gens.contains_key(&c) {
+                continue;
+            }
+            let parents = self.read_commit(&c)?.parents;
+            if parents_done {
+                let n = 1 + parents
+                    .iter()
+                    .map(|p| g.gens.get(p).copied().unwrap_or(0))
+                    .max()
+                    .unwrap_or(0);
+                g.gens.insert(c.clone(), n);
+                g.unsaved.push((c, n));
+            } else {
+                stack.push((c, true));
+                for p in parents {
+                    if !g.gens.contains_key(&p) {
+                        stack.push((p, false));
+                    }
+                }
+            }
+        }
+        Ok(g.gens[id])
+    }
+
+    /// Appends the generations worked out in this process. Called while the
+    /// repository lock is held, so appends never interleave. Best effort:
+    /// losing them only costs time.
+    pub(super) fn save_graph(&self) {
+        let mut g = self.graph.lock().expect("graph lock");
+        if g.unsaved.is_empty() || g.distrusted {
+            return;
+        }
+        let mut text = String::new();
+        for (id, n) in g.unsaved.drain(..) {
+            text.push_str(&format!("{id} {n} {}\n", check(&id, n)));
+        }
+        let _ = fs::create_dir_all(self.dir.join("local"));
+        if let Ok(mut f) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.graph_path())
+        {
+            let _ = f.write_all(text.as_bytes());
+        }
+    }
+
+    /// Forgets every remembered generation (after a failed check) so the
+    /// rest of this process works from the commits alone.
+    fn distrust_graph(&self) {
+        let mut g = self.graph.lock().expect("graph lock");
+        g.gens.clear();
+        g.unsaved.clear();
+        g.loaded = true;
+        g.distrusted = true;
+    }
+
+    /// Generation of `id`, or `Inconsistent` when a parent's generation is
+    /// not smaller than its child's.
+    fn checked_parents(&self, id: &str) -> Result<Parents> {
+        let n = self.generation(id)?;
+        let mut out = Vec::new();
+        for p in self.read_commit(id)?.parents {
+            let pn = self.generation(&p)?;
+            if pn >= n {
+                return Ok(Err(Inconsistent));
+            }
+            out.push((p, pn));
+        }
+        Ok(Ok((n, out)))
+    }
+
+    /// Whether `anc` is `desc` or one of its ancestors, skipping every
+    /// commit older (by generation) than `anc`.
+    pub(super) fn is_ancestor_fast(&self, anc: &str, desc: &str) -> Result<bool> {
+        match self.try_is_ancestor(anc, desc)? {
+            Ok(b) => Ok(b),
+            Err(Inconsistent) => {
+                self.distrust_graph();
+                self.is_ancestor_slow(anc, desc)
+            }
+        }
+    }
+
+    fn try_is_ancestor(
+        &self,
+        anc: &str,
+        desc: &str,
+    ) -> Result<std::result::Result<bool, Inconsistent>> {
+        if anc == desc {
+            return Ok(Ok(true));
+        }
+        let target = self.generation(anc)?;
+        if self.generation(desc)? <= target {
+            return Ok(Ok(false));
+        }
+        let mut seen = HashSet::new();
+        let mut stack = vec![desc.to_string()];
+        while let Some(c) = stack.pop() {
+            if c == anc {
+                return Ok(Ok(true));
+            }
+            if !seen.insert(c.clone()) {
+                continue;
+            }
+            let (_, parents) = match self.checked_parents(&c)? {
+                Ok(x) => x,
+                Err(e) => return Ok(Err(e)),
+            };
+            for (p, pn) in parents {
+                if pn >= target {
+                    stack.push(p);
+                }
+            }
+        }
+        Ok(Ok(false))
+    }
+
+    /// Commits reachable from `theirs` but not from `ours`, sorted. Paints
+    /// both sides newest generation first, so a commit's marks are final
+    /// when it is taken; stops once nothing reachable only from `theirs` is
+    /// left to visit.
+    pub(super) fn range_fast(&self, ours: &str, theirs: &str) -> Result<Vec<String>> {
+        match self.try_range(ours, theirs)? {
+            Ok(r) => Ok(r),
+            Err(Inconsistent) => {
+                self.distrust_graph();
+                self.range_slow(ours, theirs)
+            }
+        }
+    }
+
+    fn try_range(
+        &self,
+        ours: &str,
+        theirs: &str,
+    ) -> Result<std::result::Result<Vec<String>, Inconsistent>> {
+        const OURS: u8 = 1;
+        const THEIRS: u8 = 2;
+        let mut marks: HashMap<String, u8> = HashMap::new();
+        let mut done: HashSet<String> = HashSet::new();
+        let mut heap: BinaryHeap<(u64, String)> = BinaryHeap::new();
+        // How many queued commits carry only THEIRS; the walk ends at zero.
+        let mut only_theirs = 0usize;
+        for (id, m) in [(ours, OURS), (theirs, THEIRS)] {
+            let e = marks.entry(id.to_string()).or_insert(0);
+            let before = *e;
+            *e |= m;
+            if before == 0 {
+                heap.push((self.generation(id)?, id.to_string()));
+            }
+        }
+        if marks[theirs] == THEIRS {
+            only_theirs += 1;
+        }
+        let mut out = Vec::new();
+        while let Some((_, c)) = heap.pop() {
+            if only_theirs == 0 {
+                break;
+            }
+            if !done.insert(c.clone()) {
+                continue;
+            }
+            let m = marks[&c];
+            if m == THEIRS {
+                only_theirs -= 1;
+                out.push(c.clone());
+            }
+            let (_, parents) = match self.checked_parents(&c)? {
+                Ok(x) => x,
+                Err(e) => return Ok(Err(e)),
+            };
+            for (p, pn) in parents {
+                let e = marks.entry(p.clone()).or_insert(0);
+                let before = *e;
+                *e |= m;
+                let after = *e;
+                if before == 0 {
+                    heap.push((pn, p));
+                }
+                if after == THEIRS && before != THEIRS {
+                    only_theirs += 1;
+                } else if before == THEIRS && after != THEIRS {
+                    only_theirs -= 1;
+                }
+            }
+        }
+        out.sort();
+        Ok(Ok(out))
+    }
+
+    /// Best common ancestor, painting both sides newest generation first.
+    /// A commit marked from both sides is a candidate; everything below a
+    /// candidate is stale (not best). Candidates are always real common
+    /// ancestors, and the best ones are always among them, whatever the
+    /// generations say; with several (criss-cross history, or generations
+    /// that are wrong), those below another candidate are removed with the
+    /// exact check, so an edited `commit-graph` cannot change the result.
+    pub(super) fn merge_base_fast(&self, a: &str, b: &str) -> Result<Option<String>> {
+        match self.try_candidates(a, b)? {
+            Ok(cands) if cands.len() <= 1 => Ok(cands.into_iter().next()),
+            Ok(cands) => {
+                let mut best = Vec::new();
+                for c in &cands {
+                    let mut below_another = false;
+                    for o in &cands {
+                        if o != c && self.is_ancestor_slow(c, o)? {
+                            below_another = true;
+                            break;
+                        }
+                    }
+                    if !below_another {
+                        best.push(c);
+                    }
+                }
+                self.newest_of(best)
+            }
+            Err(Inconsistent) => {
+                self.distrust_graph();
+                self.merge_base_slow(a, b)
+            }
+        }
+    }
+
+    fn try_candidates(
+        &self,
+        a: &str,
+        b: &str,
+    ) -> Result<std::result::Result<Vec<String>, Inconsistent>> {
+        const A: u8 = 1;
+        const B: u8 = 2;
+        const STALE: u8 = 4;
+        let mut marks: HashMap<String, u8> = HashMap::new();
+        let mut done: HashSet<String> = HashSet::new();
+        let mut heap: BinaryHeap<(u64, String)> = BinaryHeap::new();
+        for (id, m) in [(a, A), (b, B)] {
+            let e = marks.entry(id.to_string()).or_insert(0);
+            let before = *e;
+            *e |= m;
+            if before == 0 {
+                heap.push((self.generation(id)?, id.to_string()));
+            }
+        }
+        let mut cands = Vec::new();
+        // Queued commits not yet below a candidate; done when none are left.
+        let mut live = heap.len();
+        while live > 0 {
+            let Some((_, c)) = heap.pop() else { break };
+            if !done.insert(c.clone()) {
+                continue;
+            }
+            let mut m = marks[&c];
+            if m & STALE == 0 {
+                live -= 1;
+            }
+            if m & (A | B) == A | B && m & STALE == 0 {
+                cands.push(c.clone());
+                m |= STALE;
+            }
+            let (_, parents) = match self.checked_parents(&c)? {
+                Ok(x) => x,
+                Err(e) => return Ok(Err(e)),
+            };
+            for (p, pn) in parents {
+                let e = marks.entry(p.clone()).or_insert(0);
+                let before = *e;
+                *e |= m;
+                let after = *e;
+                if before == 0 {
+                    heap.push((pn, p));
+                    if after & STALE == 0 {
+                        live += 1;
+                    }
+                } else if !done.contains(&p) && before & STALE == 0 && after & STALE != 0 {
+                    live -= 1;
+                }
+            }
+        }
+        Ok(Ok(cands))
+    }
+
+    fn is_ancestor_slow(&self, anc: &str, desc: &str) -> Result<bool> {
+        Ok(self.ancestors(desc)?.contains(anc))
+    }
+
+    fn range_slow(&self, ours: &str, theirs: &str) -> Result<Vec<String>> {
+        let have = self.ancestors(ours)?;
+        let mut r: Vec<String> = self
+            .ancestors(theirs)?
+            .into_iter()
+            .filter(|c| !have.contains(c))
+            .collect();
+        r.sort();
+        Ok(r)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{By, Commit, FORMAT, Repo, framed};
+    use crate::crypto;
+    use std::collections::BTreeMap;
+
+    /// A small deterministic generator, so failures reproduce.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    /// A random history of `n` commits: chains, branches, merges and
+    /// criss-cross merges (two parents picked from anything earlier).
+    fn history(repo: &Repo, rng: &mut Rng, n: usize) -> Vec<String> {
+        let mut batch = Vec::new();
+        let tree = repo.write_tree(&BTreeMap::new(), &mut batch).unwrap();
+        repo.write_batch(&batch).unwrap();
+        let mut ids: Vec<String> = Vec::new();
+        for i in 0..n {
+            let parents: Vec<String> = match (i, rng.below(10)) {
+                (0, _) => vec![],
+                (_, 0) if i > 2 => {
+                    let a = rng.below(i);
+                    let mut b = rng.below(i);
+                    if a == b {
+                        b = (b + 1) % i;
+                    }
+                    vec![ids[a].clone(), ids[b].clone()]
+                }
+                (_, 1..=3) => vec![ids[rng.below(i)].clone()],
+                _ => vec![ids[i - 1].clone()],
+            };
+            let c = Commit {
+                format: FORMAT,
+                parents,
+                tree: tree.clone(),
+                private: None,
+                message: format!("c{i}"),
+                by: By::default(),
+                time: i as u64,
+                exposed: vec![],
+                git: None,
+            };
+            let full = framed("commit", &serde_json::to_vec(&c).unwrap());
+            let id = crypto::hex(&crypto::public_id(&full));
+            repo.write_batch(&[(id.clone(), full)]).unwrap();
+            ids.push(id);
+        }
+        ids
+    }
+
+    fn repo() -> (tempfile::TempDir, Repo) {
+        let d = tempfile::tempdir().unwrap();
+        let r = Repo::init(d.path()).unwrap();
+        (d, r)
+    }
+
+    #[test]
+    fn fast_answers_equal_the_slow_ones_on_random_histories() {
+        for seed in 1..=12u64 {
+            let (_d, r) = repo();
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let ids = history(&r, &mut rng, 60);
+            for _ in 0..300 {
+                let a = &ids[rng.below(ids.len())];
+                let b = &ids[rng.below(ids.len())];
+                assert_eq!(
+                    r.is_ancestor_fast(a, b).unwrap(),
+                    r.is_ancestor_slow(a, b).unwrap(),
+                    "seed {seed}: is_ancestor({a}, {b})"
+                );
+                assert_eq!(
+                    r.range_fast(a, b).unwrap(),
+                    r.range_slow(a, b).unwrap(),
+                    "seed {seed}: range({a}, {b})"
+                );
+                assert_eq!(
+                    r.merge_base_fast(a, b).unwrap(),
+                    r.merge_base_slow(a, b).unwrap(),
+                    "seed {seed}: merge_base({a}, {b})"
+                );
+            }
+        }
+    }
+
+    /// Generations read from an edited `local/commit-graph` (well-formed,
+    /// with valid checks, but wrong) can only make answers stricter: a range
+    /// never loses a commit (so no commit escapes the rules that judge it),
+    /// and `is_ancestor` never says yes wrongly.
+    #[test]
+    fn wrong_generations_only_ever_make_answers_stricter() {
+        for seed in 1..=12u64 {
+            let (d, r) = repo();
+            let mut rng = Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03));
+            let ids = history(&r, &mut rng, 50);
+            let mut text = String::new();
+            for id in &ids {
+                let g = 1 + rng.below(80) as u64;
+                text.push_str(&format!("{id} {g} {}\n", super::check(id, g)));
+            }
+            std::fs::write(d.path().join(".sc/local/commit-graph"), &text).unwrap();
+            for _ in 0..300 {
+                let a = &ids[rng.below(ids.len())];
+                let b = &ids[rng.below(ids.len())];
+                let fresh = Repo::open(d.path()).unwrap();
+                let truth = r.range_slow(a, b).unwrap();
+                let got = fresh.range_fast(a, b).unwrap();
+                for c in &truth {
+                    assert!(got.contains(c), "seed {seed}: range({a}, {b}) lost {c}");
+                }
+                let fresh = Repo::open(d.path()).unwrap();
+                assert_eq!(
+                    fresh.merge_base_fast(a, b).unwrap(),
+                    r.merge_base_slow(a, b).unwrap(),
+                    "seed {seed}: merge_base({a}, {b}) with wrong generations"
+                );
+                let fresh = Repo::open(d.path()).unwrap();
+                if fresh.is_ancestor_fast(a, b).unwrap() {
+                    assert!(r.is_ancestor_slow(a, b).unwrap(), "seed {seed}: false yes");
+                }
+            }
+        }
+    }
+
+    /// A torn last line, or one whose check does not match, is skipped.
+    #[test]
+    fn torn_or_unchecked_lines_are_skipped() {
+        let (d, r) = repo();
+        let mut rng = Rng(7);
+        let ids = history(&r, &mut rng, 10);
+        let id = &ids[3];
+        let text = format!("{id} 999 0000\n{id} 99");
+        std::fs::write(d.path().join(".sc/local/commit-graph"), text).unwrap();
+        let fresh = Repo::open(d.path()).unwrap();
+        let truth = r.generation(id).unwrap();
+        assert_eq!(fresh.generation(id).unwrap(), truth);
+    }
+}
