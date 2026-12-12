@@ -2319,6 +2319,11 @@ impl Repo {
             })?,
         };
         self.check_new_protected_branch(&refs, name, &id)?;
+        // In the repository that holds the locks, a branch at a commit no
+        // branch has (an undone one, say) is checked like a push (RV-6).
+        if self.remote().is_none() {
+            self.check_received_locks(&refs, None, &id)?;
+        }
         self.move_branch(&mut refs, name, Some(id.clone()), "branch", by)?;
         Ok(id)
     }
@@ -2517,6 +2522,12 @@ impl Repo {
             protected_branch,
             v,
         )?;
+        // In the repository that holds the locks, what a merge brings in is
+        // checked like a push: no push will check it later (a commit made
+        // before the lock would otherwise land through a merge here).
+        if self.remote().is_none() {
+            self.check_received_locks(&self.read_refs()?, Some(&ours), &theirs)?;
+        }
         let approved: BTreeMap<String, Option<String>> = approved_paths
             .into_iter()
             .map(|p| {
@@ -3065,6 +3076,11 @@ impl Repo {
             .ok_or_else(|| RepoError::Usage(format!("nothing to undo on {branch}")))?;
         if let Some(old) = &last.old {
             self.read_commit(old)?;
+            // In the repository that holds the locks, an undo of an undo
+            // brings commits back like a push would: check them (RV-6).
+            if self.remote().is_none() {
+                self.check_received_locks(&refs, current.as_deref(), old)?;
+            }
         }
         self.move_branch(&mut refs, &branch, last.old.clone(), "undo", by)?;
         Ok(last)
@@ -4762,7 +4778,34 @@ impl Repo {
         if old.as_deref() == Some(tip) {
             return Ok("up-to-date");
         }
-        match &old {
+        self.check_received_rules(refs, branch, old.as_deref(), tip, v)?;
+        if !self.bare && refs.head == branch && old.is_some() {
+            return Err(RepoError::Usage(format!(
+                "{} has a working tree on {branch}; pushing would leave its files behind. Push to a repository made with `sc init --bare`, or pull from that side instead",
+                self.root.display()
+            )));
+        }
+        // File locks live here: commits that change a file someone else
+        // has locked are refused on this side too, so a client that skips
+        // its own check cannot get around a lock (docs/locks.md).
+        self.check_received_locks(refs, old.as_deref(), tip)?;
+        self.move_branch(refs, branch, Some(tip.to_string()), "push", by)?;
+        Ok(if old.is_some() { "pushed" } else { "created" })
+    }
+
+    /// The rules of the receiving side for moving `branch` from `old` to
+    /// `tip`: a protected, held or frozen branch takes only what judges
+    /// well, and a frozen branch is not created from new commits. Shared by
+    /// a push and a Git import, which moves branches the same way.
+    fn check_received_rules(
+        &self,
+        refs: &Refs,
+        branch: &str,
+        old: Option<&str>,
+        tip: &str,
+        v: Option<&Vault>,
+    ) -> Result<()> {
+        match old {
             // The first branch of an empty repository sets up its rules.
             None if refs.branches.is_empty() => {}
             None => {
@@ -4770,16 +4813,32 @@ impl Repo {
                 // A branch that is frozen today cannot be created from
                 // commits nobody approved (RF-6): only from a commit
                 // another branch here already has.
-                let gov = self.governance_at(Some(tip), v)?;
+                // The freeze is read from the rules of every branch already
+                // here as well as from the tip: the pusher wrote the tip's
+                // rules and could drop the freeze from them (RF-6b). Not
+                // only HEAD's: HEAD can name a branch the remote does not
+                // have (RV-1), and a freeze written in any branch's rules
+                // binds the new branch (RV-2).
+                let today = (now() / 86_400) as i64;
+                let line = |at: &str| -> Result<Option<usize>> {
+                    let gov = self.governance_at(Some(at), v)?;
+                    Ok(gov.frozen(branch, today).map(|f| f.line))
+                };
+                let mut freeze = line(tip)?;
+                for b in refs.branches.values() {
+                    if freeze.is_some() {
+                        break;
+                    }
+                    freeze = line(b)?;
+                }
                 let known = refs.branches.values().try_fold(false, |seen, b| {
                     Ok::<bool, RepoError>(seen || self.is_ancestor(tip, b)?)
                 })?;
-                if let Some(f) = gov.frozen(branch, (now() / 86_400) as i64)
+                if let Some(l) = freeze
                     && !known
                 {
                     return Err(RepoError::Governance(format!(
-                        "the remote refuses to create {branch} from new commits: it is frozen (line {}). Create it from a commit the remote already has, or after the freeze",
-                        f.line
+                        "the remote refuses to create {branch} from new commits: it is frozen (line {l}). Create it from a commit the remote already has, or after the freeze"
                     )));
                 }
             }
@@ -4823,18 +4882,7 @@ impl Repo {
                 }
             }
         }
-        if !self.bare && refs.head == branch && old.is_some() {
-            return Err(RepoError::Usage(format!(
-                "{} has a working tree on {branch}; pushing would leave its files behind. Push to a repository made with `sc init --bare`, or pull from that side instead",
-                self.root.display()
-            )));
-        }
-        // File locks live here: commits that change a file someone else
-        // has locked are refused on this side too, so a client that skips
-        // its own check cannot get around a lock (docs/locks.md).
-        self.check_received_locks(refs, old.as_deref(), tip)?;
-        self.move_branch(refs, branch, Some(tip.to_string()), "push", by)?;
-        Ok(if old.is_some() { "pushed" } else { "created" })
+        Ok(())
     }
 
     /// Lands `tip` (just pushed here as branch `from`) on `onto`, as the
@@ -5113,6 +5161,12 @@ impl Repo {
             return Ok(res);
         }
         let current = refs.head == branch && !self.bare;
+        // A repository that holds the locks itself (the hub) checks what a
+        // pull brings like a push, before anything moves: otherwise a pull
+        // there moves its branches past a lock its push side refuses.
+        if self.remote().is_none() {
+            self.check_received_locks(&refs, old.as_deref(), &tip)?;
+        }
         if let Some(old) = &old {
             if self.ancestors(old)?.contains(&tip) {
                 res.tip = Some(old.clone());

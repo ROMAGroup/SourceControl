@@ -503,3 +503,144 @@ fn merging_and_landing_the_holders_work_is_accepted() {
         "honest merge refused: {r:?}"
     );
 }
+
+/// The shared repository holds the locks, so whatever moves its branches
+/// is checked like a push: a pull run in the hub from a clone that has a
+/// commit over someone else's lock is refused, and nothing moves.
+#[test]
+fn t121_a_pull_into_the_shared_repository_is_checked_like_a_push() {
+    let e = started();
+    let h = hub(&e);
+    e.repo.push(&h, "main", &person("ann"), None, None).unwrap();
+    let b_root = e.d.path().join("b");
+    let (b, _) = Repo::clone_from(&h, &b_root, &person("bea"), None, None).unwrap();
+    put(&b_root, "art/hero.png", "bea's version");
+    commit(&b, "bea", person("bea")).unwrap();
+    e.repo.set_remote(&h).unwrap();
+    e.repo
+        .lock_files(&paths(&["art/hero.png"]), "", &person("ann"))
+        .unwrap();
+    assert!(is_locked(b.push(&h, "main", &person("bea"), None, None)));
+    let hub_repo = Repo::open(&h).unwrap();
+    let before = hub_repo.branches().unwrap()["main"].clone();
+    let r = hub_repo.pull(&b_root, "main", false, &person("bea"), None, None);
+    assert!(is_locked(r), "the hub must refuse a pull too");
+    assert_eq!(hub_repo.branches().unwrap()["main"], before);
+    // A clone (whose locks live in the hub) still pulls as before.
+    e.repo
+        .unlock_files(&paths(&["art/hero.png"]), &person("ann"), None)
+        .unwrap();
+    b.push(&h, "main", &person("bea"), None, None).unwrap();
+    e.repo
+        .lock_files(&paths(&["art/hero.png"]), "", &person("ann"))
+        .unwrap();
+    e.repo
+        .pull(&h, "main", false, &person("ann"), None, None)
+        .unwrap();
+}
+
+/// The same in a repository that holds its own locks (no remote): a
+/// fast-forward merge brings a commit made before the lock onto the branch,
+/// and nothing would ever check it again.
+#[test]
+fn t121_a_merge_in_the_shared_repository_is_checked_like_a_push() {
+    let e = started();
+    e.repo.switch("side", None, true, &person("bea")).unwrap();
+    put(&e.root, "art/hero.png", "bea's version");
+    commit(&e.repo, "bea", person("bea")).unwrap();
+    e.repo.switch("main", None, false, &person("bea")).unwrap();
+    e.repo
+        .lock_files(&paths(&["art/hero.png"]), "", &person("ann"))
+        .unwrap();
+    let before = e.repo.branches().unwrap()["main"].clone();
+    assert!(is_locked(e.repo.merge("side", &person("bea"), None)));
+    assert_eq!(e.repo.branches().unwrap()["main"], before);
+    assert_eq!(fs::read(e.root.join("art/hero.png")).unwrap(), b"v1");
+}
+
+// ---- red team of the review fixes (2026-12-12) ----
+
+/// RV-6 (#29): `sc undo` run twice in the hub (undo, then undo the undo)
+/// puts back a commit made before the lock. Undo moves branches in the
+/// repository that holds the locks and is never checked.
+#[test]
+fn rv_6_undo_of_an_undo_in_the_hub_brings_back_a_change_over_a_lock() {
+    let e = started();
+    let h = hub(&e);
+    e.repo.push(&h, "main", &person("ann"), None, None).unwrap();
+    e.repo.set_remote(&h).unwrap();
+    let b_root = e.d.path().join("b");
+    let (b, _) = Repo::clone_from(&h, &b_root, &person("bea"), None, None).unwrap();
+    put(&b_root, "art/hero.png", "bea's version");
+    commit(&b, "bea", person("bea")).unwrap();
+    b.push(&h, "main", &person("bea"), None, None).unwrap();
+    let hub_repo = Repo::open(&h).unwrap();
+    let with_bea = hub_repo.branches().unwrap()["main"].clone();
+    hub_repo.undo(&person("ops"), None).unwrap();
+    let before = hub_repo.branches().unwrap()["main"].clone();
+    assert_ne!(before, with_bea);
+    e.repo
+        .lock_files(&paths(&["art/hero.png"]), "", &person("ann"))
+        .unwrap();
+    // A push of the same commit is refused now...
+    assert!(is_locked(b.push(&h, "main", &person("bea"), None, None)));
+    // ...an undo of the undo in the hub is not.
+    let r = hub_repo.undo(&person("ops"), None);
+    assert!(
+        is_locked(r) && hub_repo.branches().unwrap()["main"] == before,
+        "undo in the hub moved main over ann's lock"
+    );
+}
+
+/// RV-7 (#29): legitimate use. Cloning a hub that has locks, with a branch
+/// whose commits (by others, from before the lock) change a locked file:
+/// the clone pulls every branch before its remote is set, so it runs the
+/// new check on its own (empty) table and must not refuse.
+#[test]
+fn rv_7_cloning_a_hub_with_locks_and_old_changes_still_works() {
+    let e = started();
+    let h = hub(&e);
+    e.repo.push(&h, "main", &person("ann"), None, None).unwrap();
+    e.repo.set_remote(&h).unwrap();
+    e.repo.switch("side", None, true, &person("bea")).unwrap();
+    put(&e.root, "art/hero.png", "bea's version");
+    commit(&e.repo, "bea", person("bea")).unwrap();
+    e.repo.push(&h, "side", &person("bea"), None, None).unwrap();
+    e.repo
+        .lock_files(&paths(&["art/hero.png"]), "", &person("ann"))
+        .unwrap();
+    let c_root = e.d.path().join("c");
+    let (c, out) = Repo::clone_from(&h, &c_root, &person("cy"), None, None).unwrap();
+    assert_eq!(out.len(), 2);
+    // A clone pulls as before, and sees the hub's lock.
+    assert_eq!(c.file_locks().unwrap().len(), 1);
+    c.pull(&h, "side", false, &person("cy"), None, None)
+        .unwrap();
+}
+
+/// RV-6 (#29), second path: in the hub, a new branch at a commit no branch
+/// has (here an undone one) brings back a change over a lock.
+#[test]
+fn rv_6b_a_branch_at_an_undone_commit_in_the_hub_is_checked_against_locks() {
+    let e = started();
+    let h = hub(&e);
+    e.repo.push(&h, "main", &person("ann"), None, None).unwrap();
+    e.repo.set_remote(&h).unwrap();
+    let b_root = e.d.path().join("b");
+    let (b, _) = Repo::clone_from(&h, &b_root, &person("bea"), None, None).unwrap();
+    put(&b_root, "art/hero.png", "bea's version");
+    commit(&b, "bea", person("bea")).unwrap();
+    b.push(&h, "main", &person("bea"), None, None).unwrap();
+    let hub_repo = Repo::open(&h).unwrap();
+    let with_bea = hub_repo.branches().unwrap()["main"].clone();
+    hub_repo.undo(&person("ops"), None).unwrap();
+    e.repo
+        .lock_files(&paths(&["art/hero.png"]), "", &person("ann"))
+        .unwrap();
+    let r = hub_repo.create_branch("again", Some(&with_bea), &person("ops"));
+    assert!(
+        is_locked(r),
+        "a branch in the hub brought bea's change back over ann's lock"
+    );
+    assert!(!hub_repo.branches().unwrap().contains_key("again"));
+}
