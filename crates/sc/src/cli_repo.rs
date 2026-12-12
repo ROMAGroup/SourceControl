@@ -70,6 +70,24 @@ pub enum RepoCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Send a branch to the remote and merge it into another branch there,
+    /// in one step. Built for many agents landing on one branch at once:
+    /// the remote merges under its own lock, so nobody races to push. It
+    /// refuses (exit 1) anything that needs judgment: a file changed on both
+    /// sides, rule or visibility changes, private files, protected branches.
+    /// Then merge on your side as usual.
+    Land {
+        /// Branch to land (default: current).
+        branch: Option<String>,
+        /// Branch to land it on.
+        #[arg(long, default_value = "main")]
+        onto: String,
+        /// Remote directory (default: the one set with `sc remote`).
+        #[arg(long)]
+        to: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Bring a branch from the remote.
     Pull {
         /// Branch (default: current).
@@ -451,6 +469,33 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             let rv = remote_vault(&remote, true)?;
             let res = r.push(&remote, &branch, &by, v.as_ref(), rv.as_ref())?;
             sync_report(&res, json, "to")?;
+        }
+        RepoCmd::Land {
+            branch,
+            onto,
+            to,
+            json,
+        } => {
+            let r = here()?;
+            let remote = to
+                .or_else(|| r.remote())
+                .ok_or("no remote: pass --to <directory> or set one with `sc remote`")?;
+            let branch = match branch {
+                Some(b) => b,
+                None => r.current_branch()?,
+            };
+            let v = vault_opt()?;
+            let rv = remote_vault(&remote, true)?;
+            let res = r.land(&remote, &branch, &onto, &by, v.as_ref(), rv.as_ref())?;
+            if json {
+                println!("{}", serde_json::to_string(&res)?);
+            } else {
+                let tip = res.tip.as_deref().map_or("-", short);
+                match res.outcome {
+                    "up-to-date" => println!("{onto} on the remote already has {branch} ({tip})"),
+                    o => println!("{o}: {branch} is on the remote's {onto}, now at {tip}"),
+                }
+            }
         }
         RepoCmd::Pull {
             branch,

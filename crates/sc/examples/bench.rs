@@ -91,6 +91,80 @@ fn main() {
     });
     sync_bench(&r, d.path());
     timed("fsck (every object)", || r.fsck().unwrap());
+    agents_bench(d.path(), 100);
+}
+
+/// BUILD.md section 1: `n` agents, each with its own clone of a small
+/// repository, land a branch on `main` at the same moment: once with
+/// `sc land` (the remote merges), once the old way (pull, merge, push,
+/// retry on a race). Prints total time, landings per second, and the
+/// slowest agent's wait.
+fn agents_bench(dir: &Path, n: usize) {
+    use std::sync::{Arc, Barrier};
+    for how in ["land", "pull+merge+push"] {
+        let base = dir.join(format!("agents-{}", how.len()));
+        let seed = base.join("seed");
+        fs::create_dir_all(&seed).unwrap();
+        let r = Repo::init(&seed).unwrap();
+        fs::write(seed.join(".sc-visibility"), "public **\n").unwrap();
+        fs::write(seed.join("README"), "start\n").unwrap();
+        commit(&r, "start");
+        let hub = base.join("hub");
+        Repo::init_bare(&hub, None).unwrap();
+        r.push(&hub, "main", &by(), None, None).unwrap();
+        let clones: Vec<_> = (0..n)
+            .map(|i| {
+                let dst = base.join(format!("a{i}"));
+                let (c, _) = Repo::clone_from(&hub, &dst, &by(), None, None).unwrap();
+                c.switch(&format!("agent/{i}"), None, true, &by()).unwrap();
+                fs::write(dst.join(format!("w{i}.txt")), "work\n").unwrap();
+                commit(&c, "work");
+                c
+            })
+            .collect();
+        let gate = Arc::new(Barrier::new(n));
+        let start = Instant::now();
+        let waits: Vec<_> = std::thread::scope(|s| {
+            let hs: Vec<_> = clones
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    let gate = gate.clone();
+                    let hub = hub.clone();
+                    s.spawn(move || {
+                        let b = format!("agent/{i}");
+                        gate.wait();
+                        let t0 = Instant::now();
+                        if how == "land" {
+                            c.land(&hub, &b, "main", &by(), None, None).unwrap();
+                        } else {
+                            c.push(&hub, &b, &by(), None, None).unwrap();
+                            c.switch("main", None, false, &by()).unwrap();
+                            loop {
+                                c.pull(&hub, "main", true, &by(), None, None).unwrap();
+                                c.merge(&b, &by(), None).unwrap();
+                                if c.push(&hub, "main", &by(), None, None).is_ok() {
+                                    break;
+                                }
+                            }
+                        }
+                        t0.elapsed()
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let total = start.elapsed();
+        let slowest = waits.iter().max().unwrap();
+        println!(
+            "{n} agents land at once ({how}){:>width$}{:>10.2} ms  ({:.1}/s, slowest agent {:.0} ms)",
+            "",
+            total.as_secs_f64() * 1e3,
+            n as f64 / total.as_secs_f64(),
+            slowest.as_secs_f64() * 1e3,
+            width = 34usize.saturating_sub(how.len()),
+        );
+    }
 }
 
 fn sync_bench(r: &Repo, dir: &Path) {

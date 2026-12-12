@@ -34,6 +34,10 @@ Working offline version control with business controls; no server yet.
   before it lands. See [docs/merge.md](docs/merge.md).
 - **Sync.** `sc clone`, `sc push`, `sc pull` between directories (a shared
   drive or a bare repository). The receiving side applies its own rules.
+- **Many agents at once.** `sc land` pushes a branch and has the shared
+  repository merge it into `main` in one step, so 100 agents can land at
+  the same moment without racing (about 30 times faster than pull, merge,
+  push). Anything that needs judgment is refused and merged locally.
 - **Fast.** On 2,000 files: status in about 16 ms, a one-file commit in
   tens of milliseconds. Numbers and limits: [docs/design.md](docs/design.md).
 - **Works with Git today.** `sc hook install` makes every `git commit` run
@@ -71,6 +75,7 @@ sc merge feature --preview                       # what would this merge do?
 # Share: a bare repository on a shared drive, or any folder
 sc init --bare /shared/demo && sc remote /shared/demo
 sc push && sc pull
+sc land my-branch --onto main                    # push and merge there, in one step
 sc clone /shared/demo ../demo-copy
 
 # Existing Git repositories

@@ -705,3 +705,18 @@ fn evidence_flags_changes_that_skipped_approval() {
     let ev = g.e.repo.evidence("main", 0, None).unwrap();
     assert!(!ev.ok && ev.summary.violations == 1, "{ev:?}");
 }
+
+/// T42: a file and a directory whose names differ only in case (`Notes` and
+/// `notes/a.md`) can sit side by side on Linux but are one name on Windows
+/// and macOS. Commit refuses them, so history never holds a tree that half
+/// the team cannot check out.
+#[test]
+fn t42_file_and_directory_differing_in_case_cannot_be_committed() {
+    let e = env("public **\n");
+    put(&e, "Notes", "file\n");
+    put(&e, "notes/a.md", "in a directory\n");
+    match commit(&e, "both", person("p")) {
+        Err(RepoError::Usage(m)) => assert!(m.contains("which is also a file"), "{m}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}

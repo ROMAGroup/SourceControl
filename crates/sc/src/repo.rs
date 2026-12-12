@@ -9,7 +9,7 @@
 //! journal.jsonl   every branch move ever made, appended, never rewritten
 //! objects/ab/cd…  public objects (blobs, trees, commits), named by BLAKE3
 //! local/          client-only state; never synced (private hashes, merge state)
-//! lock            held while a command changes anything
+//! lock            OS-locked while a command changes anything (never deleted)
 //! ```
 //!
 //! Public files are stored here as plaintext. Private files go to the vault
@@ -32,7 +32,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Directory holding repository data, at the repository root.
 pub const DIR: &str = ".sc";
 /// Repository format written by this build.
-pub const FORMAT: u32 = 2;
+///
+/// 3: the repository lock is an OS lock on `.sc/lock`, and the file stays.
+/// Format 2 treated that file's existence as the lock, so an older `sc`
+/// must refuse a format 3 repository instead of racing with this one.
+pub const FORMAT: u32 = 3;
+/// How long a command waits for another to finish changing the repository
+/// before giving up, unless `SC_LOCK_WAIT` (whole seconds) says otherwise.
+const LOCK_WAIT_SECS: u64 = 60;
 /// Largest object read back (public blobs are whole files for now).
 const MAX_OBJECT: u64 = 1 << 31;
 /// Largest metadata file read (refs, config, local state).
@@ -58,9 +65,9 @@ pub enum RepoError {
     /// Not inside a repository, or one already exists.
     #[error("{0}")]
     Setup(String),
-    /// Another command is changing the repository.
+    /// Another command kept the repository locked for the whole wait.
     #[error(
-        "the repository is locked by another command ({0}); retry, or delete that file if no sc command is running"
+        "another sc command is still changing the repository ({0}) after waiting SC_LOCK_WAIT seconds (default 60). It is running: a command that stops releases the lock by itself. Retry, or set SC_LOCK_WAIT higher"
     )]
     Locked(PathBuf),
     /// Bad argument (unknown branch, bad name...).
@@ -95,6 +102,11 @@ pub enum RepoError {
     /// The remote has commits this side lacks.
     #[error("{0}")]
     Behind(String),
+    /// The remote will not land this by itself; merge on your own side.
+    #[error(
+        "the remote cannot land this by itself: {0}. Merge on your side instead: `sc pull`, `sc merge <branch>`, `sc push`"
+    )]
+    NeedsLocalMerge(String),
     /// A merge has conflicts to resolve.
     #[error("merge has {} conflict(s): {}. Fix the files, then `sc commit`; or `sc merge --abort`", .0.len(), .0.join(", "))]
     Conflicts(Vec<String>),
@@ -111,6 +123,7 @@ impl RepoError {
             | RepoError::Conflicts(_)
             | RepoError::Integrity(_)
             | RepoError::Behind(_)
+            | RepoError::NeedsLocalMerge(_)
             | RepoError::Checks(_)
             | RepoError::Governance(_) => 1,
             _ => 2,
@@ -585,12 +598,24 @@ fn content_hash(data: &[u8]) -> String {
     crypto::hex(blake3::hash(data).as_bytes())
 }
 
-/// Lock held while a command changes the repository.
-struct RepoLock(PathBuf);
+/// Lock held while a command changes the repository: an OS lock on
+/// `.sc/lock`. The OS releases it when the holder exits or crashes, so a
+/// stopped command can never leave the repository locked. The file itself
+/// stays; deleting it would let two commands lock two different files.
+struct RepoLock(fs::File);
 impl Drop for RepoLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        let _ = self.0.unlock();
     }
+}
+
+/// Seconds to wait for the repository lock: `SC_LOCK_WAIT`, else 60.
+fn lock_wait() -> std::time::Duration {
+    let secs = std::env::var("SC_LOCK_WAIT")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(LOCK_WAIT_SECS);
+    std::time::Duration::from_secs(secs)
 }
 
 /// An open repository.
@@ -709,17 +734,52 @@ impl Repo {
         &self.root
     }
 
+    /// Takes the repository lock, waiting up to `SC_LOCK_WAIT` seconds for
+    /// another command to finish. Waiters poll with a growing, jittered
+    /// pause (1 to 25 ms) so many agents do not wake in lockstep.
     fn lock(&self) -> Result<RepoLock> {
+        use std::time::{Duration, Instant};
         let p = self.dir.join("lock");
-        match OpenOptions::new().write(true).create_new(true).open(&p) {
-            Ok(mut f) => {
-                let _ = writeln!(f, "pid {}", std::process::id());
-                Ok(RepoLock(p))
+        // A lock needs only read access, so people sharing a remote can
+        // all take it whoever created the file (RA-17). Create it once.
+        let f = match fs::File::open(&p) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(&p)?;
+                fs::File::open(&p)?
             }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(RepoError::Locked(p)),
-            // Windows: the last holder's lock file is still being deleted.
-            Err(e) if cfg!(windows) && e.raw_os_error() == Some(5) => Err(RepoError::Locked(p)),
-            Err(e) => Err(e.into()),
+            Err(e) => return Err(e.into()),
+        };
+        // A wait too long to represent means "wait as long as it takes".
+        let deadline = Instant::now().checked_add(lock_wait());
+        let mut pause_us: u64 = 1_000;
+        loop {
+            match f.try_lock() {
+                Ok(()) => return Ok(RepoLock(f)),
+                Err(fs::TryLockError::WouldBlock) => {}
+                Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+            }
+            let now = Instant::now();
+            if deadline.is_some_and(|d| now >= d) {
+                return Err(RepoError::Locked(p));
+            }
+            // Jitter from the clock and this thread's stack is enough: it
+            // only spreads wake-ups, it guards nothing.
+            let clock = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.subsec_nanos());
+            let here = &pause_us as *const u64 as usize as u64;
+            let jitter = (u64::from(clock) ^ here ^ u64::from(std::process::id())) % pause_us;
+            let mut nap = Duration::from_micros(pause_us / 2 + jitter / 2);
+            if let Some(d) = deadline {
+                nap = nap.min(d - now);
+            }
+            std::thread::sleep(nap);
+            pause_us = (pause_us * 2).min(25_000);
         }
     }
 
@@ -1050,24 +1110,11 @@ impl Repo {
     fn read_tree(&self, id: &str) -> Result<BTreeMap<String, String>> {
         let mut out = BTreeMap::new();
         self.read_tree_into(id, "", 0, &mut out)?;
-        let mut folded = HashSet::new();
-        let mut prev: Option<&String> = None;
         for p in out.keys() {
             check_stored_path(p)?;
-            // A name that is both a file and a directory, or two names that
-            // differ only in case, cannot be checked out (RT2-X01).
-            if !folded.insert(p.to_lowercase()) {
-                return Err(RepoError::Corrupt(format!(
-                    "tree {id}: two paths differ only in case ({p:?})"
-                )));
-            }
-            if prev.is_some_and(|q| p.starts_with(&format!("{q}/"))) {
-                return Err(RepoError::Corrupt(format!(
-                    "tree {id}: {p:?} is inside something that is also a file"
-                )));
-            }
-            prev = Some(p);
         }
+        check_checkout_paths(&format!("tree {id}"), out.keys(), false)
+            .map_err(RepoError::Corrupt)?;
         Ok(out)
     }
 
@@ -1533,6 +1580,11 @@ impl Repo {
                 )));
             }
         }
+        // `X` next to a directory `x/` works here but not on Windows or
+        // macOS, where it is one name.
+        check_checkout_paths("working tree", entries.iter().map(|e| &e.rel), true).map_err(
+            |e| RepoError::Usage(format!("{e} on Windows and macOS. Rename one of them")),
+        )?;
         if entries
             .iter()
             .any(|e| e.rel == gov::GOV_FILE && e.class != Class::Public)
@@ -2028,6 +2080,23 @@ impl Repo {
         Ok(out)
     }
 
+    /// Whether `anc` is `desc` or one of its ancestors. Stops as soon as it
+    /// meets `anc`, so checking a push that only adds commits reads just
+    /// those commits, not the whole history.
+    fn is_ancestor(&self, anc: &str, desc: &str) -> Result<bool> {
+        let mut seen = HashSet::new();
+        let mut q = VecDeque::from([desc.to_string()]);
+        while let Some(id) = q.pop_front() {
+            if id == anc {
+                return Ok(true);
+            }
+            if seen.insert(id.clone()) {
+                q.extend(self.read_commit(&id)?.parents);
+            }
+        }
+        Ok(false)
+    }
+
     fn ancestors(&self, start: &str) -> Result<HashSet<String>> {
         let mut seen = HashSet::new();
         let mut q = VecDeque::from([start.to_string()]);
@@ -2400,6 +2469,20 @@ impl Repo {
 
     // ---- merge ----
 
+    /// Refuses when the current branch is no longer at `ours`: another
+    /// command moved it after this one read it and before it took the lock
+    /// (RA-7). Acting on the old tip would drop that command's commit.
+    fn still_at(&self, refs: &Refs, ours: &str) -> Result<()> {
+        if refs.branches.get(&refs.head).map(String::as_str) == Some(ours) {
+            Ok(())
+        } else {
+            Err(RepoError::Usage(format!(
+                "{} moved while this merge was being worked out (another command committed). Nothing was changed; run the merge again",
+                refs.head
+            )))
+        }
+    }
+
     /// Merges `branch` into the current branch. Clean merges commit at once;
     /// conflicts are written into the files with markers and wait for a
     /// `sc commit`.
@@ -2455,6 +2538,7 @@ impl Repo {
         if base.as_deref() == Some(ours.as_str()) && !protected_branch {
             let _lock = self.lock()?;
             let mut refs = self.read_refs()?;
+            self.still_at(&refs, &ours)?;
             self.checkout(&o, &t, v)?;
             let head = refs.head.clone();
             self.move_branch(&mut refs, &head, Some(theirs.clone()), "fast-forward", by)?;
@@ -2469,6 +2553,7 @@ impl Repo {
         let plan = self.plan_merge(&ours, &theirs, base.as_deref(), branch, v)?;
         let lines: Vec<String> = plan.conflicts.iter().map(conflict_line).collect();
         let _lock = self.lock()?;
+        self.still_at(&self.read_refs()?, &ours)?;
         // Write the merged tree.
         let mut merged_snap = plan.result.clone();
         for p in plan.contents.keys() {
@@ -3530,11 +3615,13 @@ impl Repo {
                 }
             }
         }
-        let b = match base {
-            Some(b) => self.snapshot(b, v)?,
-            None => Snapshot::new(),
-        };
         let protected: Vec<String> = if protected_branch {
+            // Read only here: off a protected branch the base is not
+            // needed, and a remote without the vault cannot read it all.
+            let b = match base {
+                Some(b) => self.snapshot(b, v)?,
+                None => Snapshot::new(),
+            };
             self.guarded(gov, &b, &self.snapshot(theirs, v)?, v)
                 .into_iter()
                 .map(|c| c.path)
@@ -4038,7 +4125,8 @@ pub struct Leak {
 pub struct SyncResult {
     /// Branch.
     pub branch: String,
-    /// `up-to-date`, `pushed`, `pulled`, `created` or `diverged`.
+    /// `up-to-date`, `pushed`, `pulled`, `created` or `diverged`; for a
+    /// land, `fast-forward` or `landed`.
     pub outcome: &'static str,
     /// The branch's commit after the operation.
     pub tip: Option<String>,
@@ -4208,6 +4296,64 @@ fn moves(
         }
     }
     out
+}
+
+/// Checks that a set of file paths can all be checked out together (each
+/// path on its own is [`check_stored_path`]'s job): no two differ only in case, and no path is inside another
+/// that is a file (RT2-X01). Every directory above each path is looked up,
+/// not just the neighbouring path in sorted order: `x.txt` sorts between
+/// `x` and `x/y`. With `fold_dirs`, a file and a directory that differ only
+/// in case (`X` and `x/y`) are refused too: that is for new commits, which
+/// must work on Windows and macOS. Reading history leaves it off, so a tree
+/// an older build accepted stays readable.
+fn check_checkout_paths<'a>(
+    what: &str,
+    paths: impl IntoIterator<Item = &'a String>,
+    fold_dirs: bool,
+) -> std::result::Result<(), String> {
+    let paths: Vec<&String> = paths.into_iter().collect();
+    // New commits also fold Unicode normalisation (macOS treats NFC and NFD
+    // spellings of `café` as one name, RA-5). Reading history keeps the old
+    // case-only fold so trees an older build accepted stay readable.
+    let fold = |s: &str| {
+        if fold_dirs {
+            fold_name(s)
+        } else {
+            s.to_lowercase()
+        }
+    };
+    let mut folded: HashSet<String> = HashSet::with_capacity(paths.len());
+    for p in &paths {
+        if !folded.insert(fold(p)) {
+            return Err(format!(
+                "{what}: two paths differ only in case or Unicode form ({p:?})"
+            ));
+        }
+    }
+    let exact: HashSet<&str> = paths.iter().map(|p| p.as_str()).collect();
+    for p in &paths {
+        // Each directory above `p` is folded on its own: folding can change
+        // a string's length, so an index into the folded whole path would
+        // cut in the wrong place or inside a character (RA-3, RA-4).
+        let clash = p
+            .match_indices('/')
+            .map(|(i, _)| i)
+            .find(|&i| exact.contains(&p[..i]) || (fold_dirs && folded.contains(&fold(&p[..i]))));
+        if let Some(i) = clash {
+            return Err(format!(
+                "{what}: {p:?} is inside {:?}, which is also a file",
+                &p[..i]
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A name as Windows and macOS compare it, near enough: Unicode NFC, then
+/// lower case. Two names with the same fold are one file there.
+fn fold_name(s: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    s.nfc().collect::<String>().to_lowercase()
 }
 
 /// Lower-cased paths of a snapshot; an error if two paths collide.
@@ -4445,6 +4591,9 @@ impl Repo {
     /// Copies approvals and check results for `commits` (and the tips they
     /// merged) that `to` does not have yet.
     fn send_records(&self, to: &Repo, commits: &[String]) -> Result<()> {
+        // Read-check-append on the receiver's record files: under its lock,
+        // so two senders cannot interleave or duplicate lines (RA-20).
+        let _lock = to.lock()?;
         let mut ids: BTreeSet<String> = commits.iter().cloned().collect();
         for c in commits {
             ids.extend(self.read_commit(c)?.parents);
@@ -4542,6 +4691,18 @@ impl Repo {
         check_branch_name(branch)?;
         let _lock = self.lock()?;
         let mut refs = self.read_refs()?;
+        self.receive_locked(&mut refs, branch, tip, by, v)
+    }
+
+    /// [`Repo::receive`] for a caller that already holds the lock.
+    fn receive_locked(
+        &self,
+        refs: &mut Refs,
+        branch: &str,
+        tip: &str,
+        by: &By,
+        v: Option<&Vault>,
+    ) -> Result<&'static str> {
         let old = refs.branches.get(branch).cloned();
         if old.as_deref() == Some(tip) {
             return Ok("up-to-date");
@@ -4549,9 +4710,9 @@ impl Repo {
         match &old {
             // The first branch of an empty repository sets up its rules.
             None if refs.branches.is_empty() => {}
-            None => self.check_new_protected_branch(&refs, branch, tip)?,
+            None => self.check_new_protected_branch(refs, branch, tip)?,
             Some(old) => {
-                if !self.ancestors(tip)?.contains(old) {
+                if !self.is_ancestor(old, tip)? {
                     return Err(RepoError::Behind(format!(
                         "the remote's {branch} has commits yours does not. Pull first (`sc pull`), then push again"
                     )));
@@ -4575,7 +4736,7 @@ impl Repo {
                                 "the remote refuses this history: {branch} is protected and must continue from its current commit"
                             ))
                         })?;
-                        if cur != *old && !self.ancestors(&cur)?.contains(old) {
+                        if cur != *old && !self.is_ancestor(old, &cur)? {
                             return Err(RepoError::Governance(format!(
                                 "the remote refuses this history: {branch} is protected and its own line of commits must continue from its current commit"
                             )));
@@ -4590,8 +4751,157 @@ impl Repo {
                 self.root.display()
             )));
         }
-        self.move_branch(&mut refs, branch, Some(tip.to_string()), "push", by)?;
+        self.move_branch(refs, branch, Some(tip.to_string()), "push", by)?;
         Ok(if old.is_some() { "pushed" } else { "created" })
+    }
+
+    /// Lands `tip` (just pushed here as branch `from`) on `onto`, as the
+    /// receiving side, under one hold of this repository's lock: the
+    /// shared repository merges instead of every agent pulling, merging and
+    /// racing to push. That turns a landing into one short step, so many
+    /// agents can land on one branch without retry storms.
+    ///
+    /// It only does what needs no judgment and no secrets; anything else is
+    /// refused with [`RepoError::NeedsLocalMerge`] and the agent merges on
+    /// its own side as before:
+    /// - protected or held branches (a person approves those merges),
+    /// - a file changed differently on both sides (no line merging here),
+    /// - a change on either side to `.sc-visibility`, `.sc-governance` or
+    ///   any other `.sc-` file (what is public, and the rules themselves),
+    /// - private files changed on either side (the shared repository may
+    ///   not be able to read them, so it cannot see their names collide),
+    /// - a result that cannot be checked out on every OS.
+    ///
+    /// Agent rules and freezes are checked as for a local merge,
+    /// fast-forwards included. No new file contents are made, so nothing
+    /// new needs a secret scan.
+    fn land_here(
+        &self,
+        from: &str,
+        tip: &str,
+        onto: &str,
+        by: &By,
+        v: Option<&Vault>,
+    ) -> Result<(&'static str, String)> {
+        check_branch_name(onto)?;
+        let _lock = self.lock()?;
+        let mut refs = self.read_refs()?;
+        let Some(cur) = refs.branches.get(onto).cloned() else {
+            return Err(RepoError::Usage(format!(
+                "the remote has no branch named {onto:?} to land on"
+            )));
+        };
+        if !self.bare && refs.head == onto {
+            // Moving a checked-out branch would leave its files behind
+            // (RA-1); `receive` refuses the same for a push.
+            return Err(RepoError::Usage(format!(
+                "{} has a working tree on {onto}; landing would leave its files behind. Land on a repository made with `sc init --bare`",
+                self.root.display()
+            )));
+        }
+        // A protected or held branch is a person's call, even when the
+        // change would fast-forward: landing is a merge, and merges into
+        // protected branches go through approvals.
+        let gov = self.governance_at(Some(&cur), v)?;
+        if gov.hold || gov.is_protected_branch(onto) {
+            return Err(RepoError::Governance(format!(
+                "{onto} is protected: the remote does not merge into it by itself. Merge {from} locally, get the approvals it needs, and push"
+            )));
+        }
+        if cur == tip {
+            return Ok(("up-to-date", cur));
+        }
+        let local = |why: String| RepoError::NeedsLocalMerge(why);
+        // Fast-forward first: the common case, and a walk over only the new
+        // commits. "Already landed" walks all of `onto`'s history, so it is
+        // asked only when the change does not fast-forward (RA-8).
+        let ff = self.is_ancestor(&cur, tip)?;
+        if !ff && self.is_ancestor(tip, &cur)? {
+            return Ok(("up-to-date", cur));
+        }
+        let base = if ff {
+            cur.clone()
+        } else {
+            self.merge_base(&cur, tip)?
+                .ok_or_else(|| local(format!("{from} and {onto} share no history")))?
+        };
+        // Agent rules and freezes, as any merge applies them, fast-forwards
+        // included (governance.md rule 6).
+        self.check_merge(&gov, onto, &cur, tip, Some(&base), false, v)?;
+        let (cb, co, ct) = (
+            self.read_commit(&base)?,
+            self.read_commit(&cur)?,
+            self.read_commit(tip)?,
+        );
+        if co.private != cb.private || ct.private != cb.private {
+            return Err(local(format!(
+                "private files changed since {from} left {onto}"
+            )));
+        }
+        let sb = self.public_snapshot(&base, &cb)?;
+        let so = self.public_snapshot(&cur, &co)?;
+        let st = self.public_snapshot(tip, &ct)?;
+        // What is public and the rules themselves are never landed by the
+        // remote, fast-forward or not (RA-2).
+        let rules: BTreeSet<&String> = sb
+            .keys()
+            .chain(so.keys())
+            .chain(st.keys())
+            .filter(|p| p.starts_with(".sc-"))
+            .collect();
+        for p in rules {
+            if !(sb.get(p) == so.get(p) && sb.get(p) == st.get(p)) {
+                return Err(local(format!(
+                    "{p} changed: what is public and the rules are merged by a person or an agent on its own side"
+                )));
+            }
+        }
+        if ff {
+            self.receive_locked(&mut refs, onto, tip, by, v)?;
+            return Ok(("fast-forward", tip.to_string()));
+        }
+        let mut files: BTreeMap<String, String> =
+            so.iter().map(|(p, e)| (p.clone(), e.key.clone())).collect();
+        let mut both = Vec::new();
+        let paths: BTreeSet<&String> = sb.keys().chain(so.keys()).chain(st.keys()).collect();
+        for p in paths {
+            let (eb, eo, et) = (sb.get(p), so.get(p), st.get(p));
+            if eo == et || eb == et {
+                continue; // the same on both sides, or only ours changed
+            }
+            if eb == eo {
+                match et {
+                    Some(e) => files.insert(p.clone(), e.key.clone()),
+                    None => files.remove(p),
+                };
+            } else {
+                both.push(p.clone());
+            }
+        }
+        if !both.is_empty() {
+            return Err(local(format!("both sides changed {}", both.join(", "))));
+        }
+        check_checkout_paths("the landed tree", files.keys(), true).map_err(local)?;
+        let mut batch = Vec::new();
+        let tree = self.write_tree(&files, &mut batch)?;
+        let commit = Commit {
+            format: FORMAT,
+            parents: vec![cur.clone(), tip.to_string()],
+            tree,
+            private: co.private.clone(),
+            message: format!("Land {from} on {onto}"),
+            by: by.clone(),
+            time: now(),
+            exposed: vec![],
+        };
+        let raw = serde_json::to_vec(&commit).map_err(|e| RepoError::Corrupt(e.to_string()))?;
+        let full = framed("commit", &raw);
+        let id = crypto::hex(&crypto::public_id(&full));
+        // The commit object goes last, after everything beneath it.
+        batch.push((id.clone(), full));
+        self.write_in_order(&batch)?;
+        self.move_branch(&mut refs, onto, Some(id.clone()), "land", by)?;
+        Ok(("landed", id))
     }
 
     /// Sends `branch` to the repository at `remote`.
@@ -4634,6 +4944,35 @@ impl Repo {
             private,
             private_skipped,
         })
+    }
+
+    /// Sends `branch` to the repository at `remote` and lands it on `onto`
+    /// there in one step (see [`Repo::land_here`] for what the remote will
+    /// and will not merge by itself). The outcome is `up-to-date`,
+    /// `fast-forward` or `landed`, and `tip` is `onto`'s new commit there.
+    /// This repository's own `onto` is not moved: pull it when needed.
+    pub fn land(
+        &self,
+        remote: &Path,
+        branch: &str,
+        onto: &str,
+        by: &By,
+        v: Option<&Vault>,
+        remote_vault: Option<&Vault>,
+    ) -> Result<SyncResult> {
+        if branch == onto {
+            return Err(RepoError::Usage(format!(
+                "land a branch on another one: {branch:?} onto itself is a push"
+            )));
+        }
+        let mut res = self.push(remote, branch, by, v, remote_vault)?;
+        let tip = res.tip.clone().expect("push reports its tip");
+        let to = Repo::open(remote)?;
+        let (outcome, new_tip) = to.land_here(branch, &tip, onto, by, remote_vault)?;
+        res.branch = onto.to_string();
+        res.outcome = outcome;
+        res.tip = Some(new_tip);
+        Ok(res)
     }
 
     /// Brings `branch` from the repository at `remote`. If only the remote

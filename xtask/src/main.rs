@@ -143,6 +143,10 @@ fn suites() -> Step {
             "integrity",
             "--test",
             "redteam_integrity",
+            "--test",
+            "agents",
+            "--test",
+            "redteam_agents",
         ],
         &[],
     )

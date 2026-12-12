@@ -965,7 +965,9 @@ fn write_obj(root: &Path, kind: &str, data: &[u8]) -> String {
 #[test]
 fn x01_trees_that_cannot_be_checked_out_reach_the_remote() {
     let mut got = Vec::new();
-    for case in ["file-and-dir", "case"] {
+    // "file-and-dir-sibling": `x.txt` sorts between `x` and `x/y` (`.` is
+    // before `/`), which hid the clash from a neighbour-only check.
+    for case in ["file-and-dir", "file-and-dir-sibling", "case"] {
         let e = env("public **\n");
         put(&e.root, "a", "1");
         commit(&e, "1", person("p")).unwrap();
@@ -978,6 +980,10 @@ fn x01_trees_that_cannot_be_checked_out_reach_the_remote() {
             "file-and-dir" => {
                 serde_json::json!({ "files": { "x": blob }, "dirs": { "x": sub_id } })
             }
+            "file-and-dir-sibling" => serde_json::json!({
+                "files": { "x": blob, "x.txt": blob },
+                "dirs": { "x": sub_id }
+            }),
             _ => serde_json::json!({ "files": { "Readme": blob, "README": blob }, "dirs": {} }),
         }
         .to_string();
