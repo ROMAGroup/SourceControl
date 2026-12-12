@@ -804,3 +804,19 @@ fn t42_names_windows_cannot_write_cannot_be_committed() {
         }
     }
 }
+
+/// T116: Windows also reserves `COM` and `LPT` with a superscript 1, 2 or 3
+/// (Microsoft's "Naming Files" list), with or without an extension; the
+/// device check only knows ASCII digits.
+#[cfg(not(windows))]
+#[test]
+fn t42_names_windows_reserves_superscript_devices_cannot_be_committed() {
+    for bad in ["COM\u{b9}", "com\u{b2}.txt", "dir/LPT\u{b3}.log"] {
+        let e = env("public **\n");
+        put(&e, bad, "x\n");
+        match commit(&e, "c", person("p")) {
+            Err(RepoError::Usage(m)) => assert!(m.contains("Windows"), "{bad}: {m}"),
+            other => panic!("{bad}: expected a refusal, got {other:?}"),
+        }
+    }
+}
