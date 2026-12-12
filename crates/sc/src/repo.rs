@@ -4476,6 +4476,11 @@ fn check_checkout_paths<'a>(
                 WINDOWS_FORBIDDEN.iter().collect::<String>()
             ));
         }
+        if fold_dirs && p.split('/').any(superscript_device) {
+            return Err(format!(
+                "{what}: {p:?} uses a name Windows reserves for a device (COM or LPT with a superscript digit)"
+            ));
+        }
         if !folded.insert(fold(p)) {
             return Err(format!(
                 "{what}: two paths differ only in case or Unicode form ({p:?})"
@@ -4506,11 +4511,38 @@ fn check_checkout_paths<'a>(
 /// imports, so a tree made on one OS checks out on every OS (design.md).
 const WINDOWS_FORBIDDEN: [char; 6] = ['"', '<', '>', '|', '?', '*'];
 
+/// `COM¹`-`COM³` and `LPT¹`-`LPT³`, with or without an extension: Windows
+/// reserves them like `COM1` (Microsoft, "Naming Files, Paths, and
+/// Namespaces"). [`bad_component`] knows only ASCII digits and also guards
+/// reading history, so these are refused in new data only.
+fn superscript_device(c: &str) -> bool {
+    let stem = c.split('.').next().unwrap_or("").to_ascii_lowercase();
+    ["com", "lpt"].iter().any(|d| {
+        ["\u{b9}", "\u{b2}", "\u{b3}"]
+            .iter()
+            .any(|n| stem == format!("{d}{n}"))
+    })
+}
+
 /// A name as Windows and macOS compare it, near enough: Unicode NFC, then
-/// lower case. Two names with the same fold are one file there.
+/// each character upper-cased and then lower-cased on its own. Two names
+/// with the same fold are one file there. Lower case alone keeps apart
+/// letters both systems join: final and medial sigma, long s and `s`, the
+/// micro sign and mu (RA-5c); going through upper case joins them, and
+/// per character so the final-sigma rule of `str::to_lowercase` does not
+/// split them again. The step runs twice: capital sharp s `ẞ` only reaches
+/// `ß` on the first pass, while `ß` goes to `ss` (RV-8). NFC runs again at
+/// the end, because a case change can leave a string NFC would compose
+/// (`Ϊ́` lower-cases to `ϊ` plus an accent, which is `ΐ`, RV-9).
 fn fold_name(s: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
-    s.nfc().collect::<String>().to_lowercase()
+    s.nfc()
+        .flat_map(char::to_uppercase)
+        .flat_map(char::to_lowercase)
+        .flat_map(char::to_uppercase)
+        .flat_map(char::to_lowercase)
+        .nfc()
+        .collect()
 }
 
 /// Lower-cased paths of a snapshot; an error if two paths collide.
