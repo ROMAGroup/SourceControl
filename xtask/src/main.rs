@@ -225,6 +225,8 @@ fn suites() -> Step {
             "--test",
             "review4_pr45_rules_follow_main",
             "--test",
+            "rules_then",
+            "--test",
             "redteam_push_protect",
             "--test",
             "redteam_t127",

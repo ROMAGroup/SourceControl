@@ -290,6 +290,10 @@ struct Refs {
     branches: BTreeMap<String, String>,
 }
 
+/// A branch move for [`Repo::arrived_protected`]: old tip, new tip, and
+/// `main`'s tip just before the move.
+type Move = (Option<String>, String, Option<String>);
+
 /// One line of the journal: a branch moved.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JournalEntry {
@@ -3794,10 +3798,17 @@ impl Repo {
             return Ok(());
         }
         // Read once for every branch (RP-10).
-        let mut journal: BTreeMap<String, Vec<(Option<String>, String)>> = BTreeMap::new();
+        // Each move with `main` as it stood just before it: whether a move
+        // was judged depends on the rules then, not now (#45 follow-up).
+        let mut journal: BTreeMap<String, Vec<Move>> = BTreeMap::new();
+        let mut main_tip: Option<String> = None;
         for e in self.journal_entries()? {
             if let Some(n) = e.new {
-                journal.entry(e.branch).or_default().push((e.old, n));
+                let was = main_tip.clone();
+                if e.branch == "main" {
+                    main_tip = Some(n.clone());
+                }
+                journal.entry(e.branch).or_default().push((e.old, n, was));
             }
         }
         for (b, tip) in &refs.branches {
@@ -3834,13 +3845,8 @@ impl Repo {
     /// not reached counts as a move from the last journaled commit only
     /// while it is pending in this process, as an import's branches are; a
     /// tip already on disk with no journal line is not trusted (RP-7).
-    fn arrived_protected(
-        &self,
-        b: &str,
-        tip: &str,
-        at: &str,
-        moves: &[(Option<String>, String)],
-    ) -> Result<bool> {
+    #[allow(clippy::type_complexity)]
+    fn arrived_protected(&self, b: &str, tip: &str, at: &str, moves: &[Move]) -> Result<bool> {
         // `at` must still be on `b`'s own line: a move that brought it can
         // since have been undone.
         let mut cur = Some(tip.to_string());
@@ -3851,15 +3857,16 @@ impl Repo {
             }
         }
         let mut moves = moves.to_vec();
-        if moves.last().map(|(_, n)| n.as_str()) != Some(tip) {
+        if moves.last().map(|(_, n, _)| n.as_str()) != Some(tip) {
             let on_disk = self.read_refs()?.branches.get(b).cloned();
             if on_disk.as_deref() == Some(tip) {
                 return Ok(false);
             }
-            let last = moves.last().map(|(_, n)| n.clone());
-            moves.push((last, tip.to_string()));
+            let last = moves.last().map(|(_, n, _)| n.clone());
+            let main_now = self.read_refs()?.branches.get("main").cloned();
+            moves.push((last, tip.to_string(), main_now));
         }
-        for (old, new) in moves.iter().rev() {
+        for (old, new, main_then) in moves.iter().rev() {
             // Walk the move's first-parent line from `new` down to `old`.
             let mut cur = Some(new.clone());
             let mut found = false;
@@ -3876,14 +3883,23 @@ impl Repo {
             if !found {
                 continue;
             }
-            return Ok(match old {
-                Some(old) => self
-                    .branch_rules(b, Some(old), None)?
-                    .is_protected_branch(b),
-                None => self
-                    .branch_rules(b, Some(new), None)?
-                    .is_protected_branch(b),
-            });
+            // The rules then: the commit's own file, or `main` as it was
+            // just before this move. Today's `main` would count a move made
+            // while nothing protected `b` as judged.
+            let at_commit = old.as_deref().unwrap_or(new);
+            let rules = if b == "main"
+                || self
+                    .snapshot_visible(at_commit, None)?
+                    .contains_key(gov::GOV_FILE)
+            {
+                self.governance_at(Some(at_commit), None)?
+            } else {
+                match main_then {
+                    Some(m) => self.governance_at(Some(m), None)?,
+                    None => Governance::default(),
+                }
+            };
+            return Ok(rules.is_protected_branch(b));
         }
         Ok(false)
     }
