@@ -26,7 +26,13 @@ fn git_at(dir: &Path, args: &[&str], date: &str) -> String {
             "-c",
             "init.defaultBranch=main",
             "-c",
-            "core.filemode=true",
+            // Windows cannot store the executable bit, so with filemode on,
+            // every 100755 file staged by `stage` looks changed on disk.
+            if cfg!(windows) {
+                "core.filemode=false"
+            } else {
+                "core.filemode=true"
+            },
             // Git for Windows refuses to stage names like `CON.txt`; the
             // tests build such trees on purpose to check sc refuses them.
             "-c",

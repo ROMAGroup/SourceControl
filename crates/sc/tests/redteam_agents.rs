@@ -153,6 +153,9 @@ fn ra_3_commit_panics_on_a_name_whose_lowercase_is_longer() {
 /// from the original path. Where lowercasing changes the byte length the
 /// slice is wrong: a real file/dir clash (`\u{130}x` and `\u{130}X/a`, one
 /// name on Windows and macOS) is missed.
+// Linux only: the setup makes names a case- or normalisation-insensitive
+// file system (Windows, macOS) holds as one, which is the point of the check.
+#[cfg(target_os = "linux")]
 #[test]
 fn ra_4_length_changing_lowercase_hides_a_file_dir_clash() {
     let d = tempfile::tempdir().unwrap();
@@ -182,6 +185,9 @@ fn ra_4b_valid_kelvin_sign_directory_is_refused() {
 }
 
 /// RA-5: macOS treats NFC and NFD spellings as one name.
+// Linux only: the setup makes names a case- or normalisation-insensitive
+// file system (Windows, macOS) holds as one, which is the point of the check.
+#[cfg(target_os = "linux")]
 #[test]
 fn ra_5_unicode_normalisation_twins_are_accepted() {
     let d = tempfile::tempdir().unwrap();
@@ -469,6 +475,9 @@ fn ra_13_landing_refuses_file_dir_and_case_clashes() {
 
 /// RA-14: existing valid history that an old build accepted (a case-only
 /// directory twin `X` and `x/y`) must stay readable after the change.
+// Linux only: the setup makes names a case- or normalisation-insensitive
+// file system (Windows, macOS) holds as one, which is the point of the check.
+#[cfg(target_os = "linux")]
 #[test]
 fn ra_14_old_history_with_dir_case_twin_stays_readable() {
     // The strict check is off for reading history; make sure a tree with
