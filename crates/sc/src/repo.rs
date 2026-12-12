@@ -3221,12 +3221,13 @@ impl Repo {
         Governance::parse(&text).map_err(|e| RepoError::Usage(e.to_string()))
     }
 
-    /// [`Repo::branch_rules`] as they were when `landed` reached `branch`:
-    /// `main` as the journal had it just before the move that brought
-    /// `landed` there, not as it is now (review of #45). For `sc evidence`,
-    /// which judges past commits. On a clone the journal records when
-    /// commits arrived there, so this is approximate. With no such move
-    /// found it falls back to `main` as it is now.
+    /// [`Repo::branch_rules`] as they were when `landed` first came into
+    /// this repository, on any branch: `main` as the journal had it just
+    /// before that move, not as it is now (reviews of #45). If `main` was
+    /// not journaled yet then (a clone fills its branches in name order), or
+    /// there is no such move, `main` as it is now: never no rules. For `sc evidence`, which
+    /// judges past commits. On a clone the journal records when commits
+    /// arrived there, so the answer is approximate.
     pub fn branch_rules_when(
         &self,
         branch: &str,
@@ -3240,22 +3241,25 @@ impl Repo {
         if branch == "main" || self.snapshot_visible(c, v)?.contains_key(gov::GOV_FILE) {
             return self.governance_at(Some(c), v);
         }
-        let mut main: Option<String> = None;
-        for e in self.journal_entries()? {
-            if e.branch == branch
-                && let Some(n) = &e.new
+        let journal = self.journal_entries()?;
+        let mut main_before: Option<String> = None;
+        let mut arrived = None;
+        for (i, e) in journal.iter().enumerate() {
+            if let Some(n) = &e.new
                 && (n == landed || self.is_ancestor(landed, n)?)
             {
-                return match main {
-                    Some(m) => self.governance_at(Some(&m), v),
-                    None => Ok(Governance::default()),
-                };
+                arrived = Some(i);
+                break;
             }
             if e.branch == "main" {
-                main = e.new.clone();
+                main_before = e.new.clone();
             }
         }
-        self.branch_rules(branch, commit, v)
+        let main = arrived.and(main_before);
+        match main {
+            Some(m) => self.governance_at(Some(&m), v),
+            None => self.branch_rules(branch, commit, v),
+        }
     }
 
     /// The rules that bind `branch` at `commit`: the commit's own rules
@@ -3404,7 +3408,9 @@ impl Repo {
             Some(f) => self.snapshot(f, v)?,
             None => Snapshot::new(),
         };
-        let gov = self.branch_rules(&self.current_branch()?, from.as_deref(), v)?;
+        // Not tied to the checked-out branch: the commit's own rules, or
+        // `main`'s when it has none (review 2 of #45).
+        let gov = self.branch_rules("", from.as_deref(), v)?;
         Ok(self.integrity_between(&gov, &a, &self.snapshot(to, v)?, v))
     }
 

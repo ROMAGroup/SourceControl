@@ -231,7 +231,7 @@ fn rm_1_empty_rules_file_on_a_protected_branch_needs_approval() {
 /// rules file. From then on the branch is judged by that file, not by main's
 /// `agent-deny`. The agent then changes a path main reserves for people.
 #[test]
-#[ignore = "decision needed (any rules file replaces main's): issue #44"]
+#[ignore = "decided in #44: an own rules file adds to main's; built by the rules-layer consolidation"]
 fn rm_2_empty_rules_file_on_an_unprotected_branch_drops_mains_agent_deny() {
     let w = setup("agent-deny * secret/**\n");
     w.repo.switch("legacy", None, false, &person("p")).unwrap();
@@ -254,7 +254,7 @@ fn rm_2_empty_rules_file_on_an_unprotected_branch_drops_mains_agent_deny() {
 /// RM-2b: the same with a harmless-looking rule (`approvals 1`) instead of an
 /// empty file.
 #[test]
-#[ignore = "decision needed (any rules file replaces main's): issue #44"]
+#[ignore = "decided in #44: an own rules file adds to main's; built by the rules-layer consolidation"]
 fn rm_2b_harmless_rules_file_drops_mains_agent_deny() {
     let w = setup("agent-deny * secret/**\n");
     w.repo.switch("legacy", None, false, &person("p")).unwrap();
@@ -272,7 +272,7 @@ fn rm_2b_harmless_rules_file_drops_mains_agent_deny() {
 /// side branch that carries one into a branch that follows main. The merge
 /// is not "its own change", and the branch leaves main's rules.
 #[test]
-#[ignore = "decision needed (main's rules change unreviewed while main is unprotected): issue #44"]
+#[ignore = "accepted in #44 by the studio lead: main's rules file needs no approval beyond main's own protection"]
 fn rm_3_agent_merges_a_side_branch_that_brings_an_empty_rules_file() {
     let w = setup("agent-deny * secret/**\n");
     w.repo.switch("legacy", None, false, &person("p")).unwrap();
@@ -385,7 +385,7 @@ fn rm_6_branch_named_main_in_capitals_follows_main() {
 /// RM-7: the hub's `main` is gone (someone with a shell on the hub, T55
 /// class). Every branch without a rules file silently loses main's rules.
 #[test]
-#[ignore = "decision needed (no main: followers have no rules): issue #44"]
+#[ignore = "accepted limit: a repository with no main gives followers no rules (needs shell access to the hub, T55)"]
 fn rm_7_hub_without_main_fails_open() {
     let w = setup("branch legacy\nprotect q\n");
     let p = w.h.join(".sc/refs.json");
@@ -408,7 +408,7 @@ fn rm_7_hub_without_main_fails_open() {
 /// follows main loses it at once. The push is judged by main's own rules,
 /// which do not protect main.
 #[test]
-#[ignore = "decision needed (main's rules change unreviewed while main is unprotected): issue #44"]
+#[ignore = "accepted in #44 by the studio lead: main's rules file needs no approval beyond main's own protection"]
 fn rm_8_unprotected_main_can_be_rewritten_to_strip_followers() {
     let w = setup("branch legacy\nprotect q\n");
     w.repo.switch("main", None, false, &person("p")).unwrap();
@@ -465,7 +465,7 @@ fn rm_9c_protected_main_refuses_an_agent_merge_that_deletes_its_rules() {
 /// an unprotected `main`. A merge is not the agent's "own change", so main
 /// loses its rules, and with it every branch that follows main.
 #[test]
-#[ignore = "decision needed (main's rules change unreviewed while main is unprotected): issue #44"]
+#[ignore = "accepted in #44 by the studio lead: main's rules file needs no approval beyond main's own protection"]
 fn rm_9_agent_merge_deletes_mains_rules_file() {
     let w = world("", "agent-deny * secret/**\n");
     w.repo.create_branch("legacy", None, &person("p")).unwrap();
@@ -486,7 +486,7 @@ fn rm_9_agent_merge_deletes_mains_rules_file() {
 /// RM-9b: the same through the hub: an agent-made merge commit that deletes
 /// main's rules file is pushed to an unprotected main.
 #[test]
-#[ignore = "decision needed (main's rules change unreviewed while main is unprotected): issue #44"]
+#[ignore = "accepted in #44 by the studio lead: main's rules file needs no approval beyond main's own protection"]
 fn rm_9b_hub_takes_an_agent_merge_that_deletes_mains_rules() {
     let w = setup("agent-deny * secret/**\n");
     let before = remote(&w, "main");

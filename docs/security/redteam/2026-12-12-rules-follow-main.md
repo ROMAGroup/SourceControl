@@ -41,6 +41,16 @@ Not tested: concurrent pushes of `main` and a follower in one moment (read of `m
 | RM-10 | Fixed | `verify` reads the branch's rules through `branch_rules`, as do `integrity_for_merge`, `integrity_working` and the evidence summary (same class, untested). | `rm_10_*` |
 | RM-11 | Fixed | `sc rules --branch` reports the rules the branch follows. | `rm_11_*` |
 | RM-16 | Fixed | A Git import judges an agent's changes by `branch_rules`, for an existing branch and for each branch a new one is compared with. | `rm_16_*` |
-| RM-2, 2b, 3, 7, 8, 9, 9b | Decision needed | The implementation follows the decision as worded ("no rules file"). Issue #44 asks the studio lead: should a branch's own file add to `main`'s rather than replace it, and should `main`'s rules file always be protected? The tests are ignored with that issue number. | `rm_2*`, `rm_3`, `rm_7`, `rm_8`, `rm_9*` (ignored) |
+| RM-2, 2b | Decided (#44), not yet built | An own rules file adds to `main`'s instead of replacing it; built by the rules-layer consolidation. | `rm_2*` (ignored with that reason) |
+| RM-3, 8, 9, 9b | Accepted (#44) | `main`'s rules file needs no approval beyond `main`'s own protection. | `rm_3`, `rm_8`, `rm_9*` (ignored with that reason) |
+| RM-7 | Accepted limit | No `main`: followers have no rules. Getting there needs shell access to the hub (T55). | `rm_7` (ignored) |
 
 Each fix removed on purpose fails its test: `verify` (`rm_10`), `sc rules` (`rm_11`), import (`rm_16`).
+
+## Review 2 of #45 (build stage)
+
+| Finding | Fix | Test |
+|---------|-----|------|
+| `sc evidence` judged a follower by no rules in a clone (branches journaled before `main`), fail-open | `branch_rules_when` never returns no rules: with no journaled `main` before the commit arrived, it uses `main` as it is now | `review2_evidence_on_a_clone_*` |
+| A commit that landed on `main` before a branch existed was judged by `main` as of the branch's creation | It is judged by `main` just before the commit first came into the repository, on any branch | `review2_evidence_commit_from_before_*` |
+| `sc integrity <rev>` depended on the checked-out branch | It reads the commit's own rules, or `main`'s | `review2_integrity_of_*` |
