@@ -4506,6 +4506,60 @@ fn check_checkout_paths<'a>(
     Ok(())
 }
 
+/// [`check_checkout_paths`] for a tree that replaces `before`. When
+/// `before` passes, the whole new tree is checked. When it does not (names
+/// an older build accepted), only the paths the new tree adds are judged,
+/// each on its own and against every path in the new tree (a case or
+/// Unicode twin, a file where another path needs a directory, or the
+/// reverse), so the branch can still move but nothing new gets in (RN2-2,
+/// RN2-3). A tree that adds no path is not checked again.
+fn check_tree_against<V, W>(
+    what: &str,
+    new: &BTreeMap<String, V>,
+    before: Option<&BTreeMap<String, W>>,
+) -> std::result::Result<(), String> {
+    let Some(before) = before else {
+        return check_checkout_paths(what, new.keys(), true);
+    };
+    let added: Vec<&String> = new.keys().filter(|p| !before.contains_key(*p)).collect();
+    if added.is_empty() {
+        return Ok(());
+    }
+    if check_checkout_paths(what, before.keys(), true).is_ok() {
+        return check_checkout_paths(what, new.keys(), true);
+    }
+    check_checkout_paths(what, added.iter().copied(), true)?;
+    let mut files: std::collections::HashMap<String, &String> = std::collections::HashMap::new();
+    let mut dirs: HashSet<String> = HashSet::new();
+    for p in new.keys() {
+        files.insert(fold_name(p), p);
+        for (i, _) in p.match_indices('/') {
+            dirs.insert(fold_name(&p[..i]));
+        }
+    }
+    for p in added {
+        let f = fold_name(p);
+        if new.keys().any(|q| q != p && fold_name(q) == f) {
+            return Err(format!(
+                "{what}: two paths differ only in case or Unicode form ({p:?})"
+            ));
+        }
+        if dirs.contains(&f) {
+            return Err(format!("{what}: {p:?} is a file where another path needs a directory"));
+        }
+        if let Some((i, _)) = p
+            .match_indices('/')
+            .find(|(i, _)| files.contains_key(&fold_name(&p[..*i])))
+        {
+            return Err(format!(
+                "{what}: {p:?} is inside {:?}, which is also a file",
+                &p[..i]
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Characters a Windows file name cannot contain, beyond those every stored
 /// path refuses (`\\`, `:`, controls). Refused in new commits, landings and
 /// imports, so a tree made on one OS checks out on every OS (design.md).
@@ -4900,7 +4954,7 @@ impl Repo {
             return Ok("up-to-date");
         }
         self.check_received_rules(refs, branch, old.as_deref(), tip, v)?;
-        self.check_received_names(old.as_deref(), tip)?;
+        self.check_received_names(refs, old.as_deref(), tip)?;
         if !self.bare && refs.head == branch && old.is_some() {
             return Err(RepoError::Usage(format!(
                 "{} has a working tree on {branch}; pushing would leave its files behind. Push to a repository made with `sc init --bare`, or pull from that side instead",
@@ -4916,39 +4970,36 @@ impl Repo {
     }
 
     /// Names in the tree a branch moves to must check out on every OS, as
-    /// in a new commit or a landing that makes a merge commit (T116). A
-    /// client that skips its own check (an older `sc`, T55) could otherwise
-    /// push `COM¹.txt`, or land it as a fast-forward (RV-10). Public paths
-    /// only: private names are not readable here. A branch whose old tree
-    /// already fails the check (history an older build accepted) is judged
-    /// on the paths the move adds, so it can still be pushed to. A move
-    /// that adds no path (most pushes change files that exist) is not
-    /// re-checked: the names are the old tree's.
-    fn check_received_names(&self, old: Option<&str>, tip: &str) -> Result<()> {
+    /// in a new commit (T116). A client that skips its own check (an older
+    /// `sc`, T55) could otherwise push `COM¹.txt`, or land it as a
+    /// fast-forward (RV-10). Public paths only: private names are not
+    /// readable here. A new branch is judged against an existing branch it
+    /// extends, as a move of that branch. See [`check_tree_against`] for
+    /// history an older build accepted.
+    fn check_received_names(&self, refs: &Refs, old: Option<&str>, tip: &str) -> Result<()> {
+        let base = match old {
+            Some(o) => Some(o.to_string()),
+            // A new branch made from an existing one (and `land`, which
+            // sends its branch as a new one first): judged on what it adds.
+            None => {
+                let mut found = None;
+                for t in refs.branches.values() {
+                    if self.is_ancestor(t, tip)? {
+                        found = Some(t.clone());
+                        break;
+                    }
+                }
+                found
+            }
+        };
         let snap = |id: &str| -> Result<std::sync::Arc<Snapshot>> {
             let c = self.read_commit(id)?;
             self.public_snapshot(id, &c)
         };
         let new = snap(tip)?;
-        let what = "the remote refuses this tree";
-        let checked = match old.map(snap).transpose()? {
-            Some(before) => {
-                if new.keys().all(|p| before.contains_key(p)) {
-                    return Ok(());
-                }
-                if check_checkout_paths(what, before.keys(), true).is_err() {
-                    check_checkout_paths(
-                        what,
-                        new.keys().filter(|p| !before.contains_key(*p)),
-                        true,
-                    )
-                } else {
-                    check_checkout_paths(what, new.keys(), true)
-                }
-            }
-            None => check_checkout_paths(what, new.keys(), true),
-        };
-        checked.map_err(RepoError::Usage)
+        let before = base.as_deref().map(snap).transpose()?;
+        check_tree_against("the remote refuses this tree", &new, before.as_deref())
+            .map_err(RepoError::Usage)
     }
 
     /// The rules of the receiving side for moving `branch` from `old` to
@@ -5194,7 +5245,7 @@ impl Repo {
         if !both.is_empty() {
             return Err(local(format!("both sides changed {}", both.join(", "))));
         }
-        check_checkout_paths("the landed tree", files.keys(), true).map_err(local)?;
+        check_tree_against("the landed tree", &files, Some(&*so)).map_err(local)?;
         let mut batch = Vec::new();
         let tree = self.write_tree(&files, &mut batch)?;
         let commit = Commit {
@@ -5349,6 +5400,8 @@ impl Repo {
         // there moves its branches past a lock its push side refuses.
         if self.remote().is_none() {
             self.check_received_locks(&refs, old.as_deref(), &tip)?;
+            // And the names a push would be refused (RN2-12).
+            self.check_received_names(&refs, old.as_deref(), &tip)?;
         }
         if let Some(old) = &old {
             if self.ancestors(old)?.contains(&tip) {
