@@ -651,7 +651,12 @@ fn t97_a_command_gives_up_after_sc_lock_wait_and_changes_nothing() {
         {
             use std::io::Write;
             let mut stdin = child.stdin.take().unwrap();
-            stdin.write_all(b"value").unwrap();
+            // Commands that never read stdin (`key new`, `vault init`)
+            // may exit before this write: a broken pipe then is expected,
+            // not a failure of the test.
+            if let Err(e) = stdin.write_all(b"value") {
+                assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}");
+            }
         }
         child.wait_with_output().unwrap()
     };
