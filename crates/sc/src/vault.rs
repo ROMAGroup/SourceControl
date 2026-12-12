@@ -25,6 +25,9 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+mod seen;
 
 /// Plaintext bytes per chunk.
 pub const CHUNK_SIZE: usize = 1 << 20;
@@ -111,6 +114,21 @@ pub enum VaultError {
     /// Crypto failure other than authentication.
     #[error(transparent)]
     Crypto(#[from] CryptoError),
+    /// The index counter is lower than one this client saw before: the
+    /// storage served an older copy of the vault (T5).
+    #[error(
+        "vault {dir} went back in time: its index counter is {found}, but this client already saw {seen}. Whoever stores it served an older copy, so entries written since may be missing. Do not write to it until you know why. {fix}"
+    )]
+    RolledBack {
+        /// The vault directory.
+        dir: PathBuf,
+        /// Highest counter seen before.
+        seen: u64,
+        /// Counter on disk now.
+        found: u64,
+        /// What to do if the older copy is wanted.
+        fix: String,
+    },
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -246,6 +264,12 @@ pub struct Vault {
     opened_with: Slot,
     /// Opened from a format-1 header (no slots yet).
     legacy: bool,
+    /// Names this vault (a MAC under the data key) in the seen file.
+    id: String,
+    /// Highest index counter this handle has read or written (T5).
+    high: Mutex<u64>,
+    /// The client's file of highest counters, if attached.
+    seen: Option<seen::Seen>,
 }
 
 /// One entry in [`Vault::list`].
@@ -313,6 +337,13 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
         let _ = fs::remove_file(&tmp);
     }
     result
+}
+
+/// The counter after `c`. Only a key holder can write the index, so a
+/// counter at the top means a damaged or hostile index, not a busy vault.
+fn next_counter(c: u64) -> Result<u64, VaultError> {
+    c.checked_add(1)
+        .ok_or_else(|| VaultError::Corrupt("index counter is at its maximum".into()))
 }
 
 fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>, VaultError> {
@@ -576,6 +607,10 @@ impl Vault {
         // nobody else knew that name, so its lock file can go.
         let _ = fs::remove_file(parent.join(format!("{name}.rotating.lock")));
         new.dir = self.dir.clone();
+        // The new vault has a new id; it is remembered from its next read.
+        new.seen = self.seen.as_ref().map(|s| seen::Seen {
+            path: s.path.clone(),
+        });
         Ok((new, retired))
     }
 
@@ -613,10 +648,67 @@ impl Vault {
             user,
             enc: data.derive("vault object encryption"),
             ids: data.derive("vault object id"),
+            id: mac(&data, "vault id", &[]),
             data,
             opened_with,
             legacy,
+            high: Mutex::new(0),
+            seen: None,
         }
+    }
+
+    /// Remembers this vault's highest index counter in `path`, a file the
+    /// client keeps outside every vault, and checks the vault against it now
+    /// and on every later read (threat T5). Without it, a handle still
+    /// catches a rollback between its own reads, but not between runs.
+    ///
+    /// The file must be outside the vault and its `<vault>.*` siblings,
+    /// which the storage controls (RB-9). Writes refuse to start unless the
+    /// file can be updated; reads still check when it cannot (RB-3, RB-4).
+    pub fn remember_in(mut self, path: &Path) -> Result<Vault, VaultError> {
+        let path = std::path::absolute(path)?;
+        seen::refuse_inside(&self.dir, &path)?;
+        self.seen = Some(seen::Seen { path });
+        self.read_index()?;
+        Ok(self)
+    }
+
+    /// Checks `counter` against the highest seen (or against `floor`, a
+    /// highest seen earlier; see [`Vault::read_index`]) and raises the
+    /// highest seen. Called with every counter read from or written to disk.
+    fn note_counter(&self, counter: u64, floor: Option<u64>) -> Result<(), VaultError> {
+        let mut high = self.high.lock().unwrap_or_else(|p| p.into_inner());
+        let remembered = match &self.seen {
+            Some(s) => s.get(&self.id)?,
+            None => 0,
+        };
+        let seen = floor.unwrap_or((*high).max(remembered));
+        if counter < seen {
+            return Err(VaultError::RolledBack {
+                dir: self.dir.clone(),
+                seen,
+                found: counter,
+                fix: match &self.seen {
+                    Some(s) => format!(
+                        "If you restored it from a backup on purpose, delete the line starting with {} from {}.",
+                        self.id,
+                        s.path.display()
+                    ),
+                    None => "If you restored it on purpose, open it again.".into(),
+                },
+            });
+        }
+        *high = (*high).max(counter);
+        // Best effort: the check above already ran. Writes made sure the
+        // file can be updated before they changed anything (RB-3); a read
+        // that cannot update it still checked against it (RB-4). A failed
+        // update is tried again on the next read or write.
+        if let Some(s) = &self.seen
+            && counter > remembered
+        {
+            let _ = s.raise(&self.id, counter);
+        }
+        Ok(())
     }
 }
 
@@ -816,7 +908,27 @@ impl Vault {
         Ok(plain)
     }
 
+    /// Reads the index and checks its counter against the highest seen. A
+    /// reader can lose a race: it reads counter n, another process writes
+    /// n + 1 and remembers it, then this check sees n < n + 1. So a low
+    /// counter is read once more, and that read is held only to the highest
+    /// seen before it began: that much was on disk by then, and a counter
+    /// on disk only goes up unless the storage goes back in time. (Held to
+    /// a fresh highest instead, a busy vault fails it again.)
     fn read_index(&self) -> Result<Index, VaultError> {
+        let index = self.load_index()?;
+        match self.note_counter(index.counter, None) {
+            Ok(()) => Ok(index),
+            Err(VaultError::RolledBack { seen, .. }) => {
+                let again = self.load_index()?;
+                self.note_counter(again.counter, Some(seen))?;
+                Ok(again)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn load_index(&self) -> Result<Index, VaultError> {
         let sealed = read_capped(&self.dir.join("index"), MAX_META)?;
         let plain = crypto::open(&self.enc, b"sc-index-v1", &sealed)
             .map_err(|_| VaultError::Corrupt("index".into()))?;
@@ -824,10 +936,18 @@ impl Vault {
     }
 
     fn write_index(&self, index: &Index) -> Result<(), VaultError> {
+        // A write must be remembered, or the index from before it passes:
+        // refuse before changing anything if the counter file cannot be
+        // updated (RB-3).
+        if let Some(s) = &self.seen {
+            s.writable()?;
+        }
         let json = serde_json::to_vec(index).map_err(|e| VaultError::Corrupt(e.to_string()))?;
         let sealed = crypto::seal(&self.enc, b"sc-index-v1", &json)?;
         write_atomic(&self.dir.join("index"), &sealed)?;
-        Ok(())
+        // Remember the counter just written: a server that serves the index
+        // from before this write must not pass for current.
+        self.note_counter(index.counter, None)
     }
 
     fn lock(&self) -> Result<IndexLock, VaultError> {
@@ -916,7 +1036,7 @@ impl Vault {
         let mid = self.store(reader, &mut made)?;
         let _lock = self.locked_or_clean(&made)?;
         let mut index = self.read_index()?;
-        index.counter += 1;
+        index.counter = next_counter(index.counter)?;
         index.entries.insert(name.to_string(), crypto::hex(&mid));
         self.write_index(&index)?;
         Ok(index.counter)
@@ -936,7 +1056,7 @@ impl Vault {
         }
         let _lock = self.locked_or_clean(&made)?;
         let mut index = self.read_index()?;
-        index.counter += 1;
+        index.counter = next_counter(index.counter)?;
         for (name, mid) in ids {
             index.entries.insert(name, crypto::hex(&mid));
         }
@@ -990,7 +1110,7 @@ impl Vault {
         if index.entries.remove(name).is_none() {
             return Err(VaultError::NotFound(name.to_string()));
         }
-        index.counter += 1;
+        index.counter = next_counter(index.counter)?;
         self.write_index(&index)?;
         Ok(index.counter)
     }

@@ -32,6 +32,43 @@ pub enum ConfigError {
     },
 }
 
+/// Where this client remembers each vault's highest index counter (T5).
+pub const VAULT_SEEN: &str = "SC_VAULT_SEEN";
+
+/// The client's file of vault counters: `SC_VAULT_SEEN`, else next to the
+/// everyday key file as `<key file>.seen` (the key never goes to the server,
+/// so neither does this), else `~/.sc/vault-seen`. `None` when there is no
+/// key file and no home directory.
+pub fn vault_seen_file() -> Option<PathBuf> {
+    if let Ok(p) = path_var(VAULT_SEEN) {
+        return Some(p);
+    }
+    if let Ok(k) = path_var(VAULT_KEY_FILE) {
+        let mut name = k.file_name()?.to_os_string();
+        name.push(".seen");
+        return Some(k.with_file_name(name));
+    }
+    std::env::home_dir().map(|h| h.join(".sc").join("vault-seen"))
+}
+
+/// Attaches the client's counter file to `v` (see [`vault_seen_file`]).
+/// A relative `SC_VAULT_SEEN` is refused: it would name a different file in
+/// each working directory, and each would remember less (RB-23).
+pub fn remember(v: crate::vault::Vault) -> Result<crate::vault::Vault, crate::vault::VaultError> {
+    if let Ok(p) = path_var(VAULT_SEEN)
+        && p.is_relative()
+    {
+        return Err(crate::vault::VaultError::Setup(format!(
+            "{VAULT_SEEN} must be an absolute path, not {}",
+            p.display()
+        )));
+    }
+    match vault_seen_file() {
+        Some(p) => v.remember_in(&p),
+        None => Ok(v),
+    }
+}
+
 /// Reads a required path from the environment.
 pub fn path_var(name: &'static str) -> Result<PathBuf, ConfigError> {
     std::env::var_os(name)

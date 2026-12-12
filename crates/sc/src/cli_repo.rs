@@ -434,7 +434,7 @@ fn vault_opt() -> Result<Option<vault::Vault>, Box<dyn std::error::Error>> {
     }
     let dir = config::path_var(config::VAULT_DIR)?;
     let key = config::vault_key_from_env()?;
-    Ok(Some(vault::Vault::open(&dir, &key)?))
+    Ok(Some(config::remember(vault::Vault::open(&dir, &key)?)?))
 }
 
 fn short(id: &str) -> &str {
@@ -1773,9 +1773,9 @@ fn remote_vault(
     let key = config::vault_key_from_env()?;
     let dir = remote.join("vault");
     if dir.join("vault.json").is_file() {
-        Ok(Some(vault::Vault::open(&dir, &key)?))
+        Ok(Some(config::remember(vault::Vault::open(&dir, &key)?)?))
     } else if create {
-        Ok(Some(vault::Vault::init(&dir, &key)?))
+        Ok(Some(config::remember(vault::Vault::init(&dir, &key)?)?))
     } else {
         Ok(None)
     }

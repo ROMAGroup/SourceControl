@@ -112,8 +112,8 @@ fn t4_wrong_key_and_forged_header() {
     assert!(v.get("e", Vec::new()).is_err());
 }
 
-/// T5: a server rolls the index back to an older version. The vault cannot
-/// stop this alone; the counter lets a client that remembers it notice.
+/// T5: a server rolls the index back to an older version. The counter
+/// drops, and a handle that saw the higher one refuses the older index.
 #[test]
 fn t5_index_rollback_is_visible_through_the_counter() {
     let (_d, dir, k) = vault_with(b"v1");
@@ -121,9 +121,158 @@ fn t5_index_rollback_is_visible_through_the_counter() {
     let old_index = fs::read(dir.join("index")).unwrap();
     let seen = v.put("e", &b"v2"[..]).unwrap();
     fs::write(dir.join("index"), old_index).unwrap();
+    let fresh = Vault::open(&dir, &k).unwrap();
     assert!(
-        v.counter().unwrap() < seen,
+        fresh.counter().unwrap() < seen,
         "rollback must lower the counter"
+    );
+    assert!(
+        rolled_back(v.counter()),
+        "the handle that saw it must refuse"
+    );
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for e in fs::read_dir(from).unwrap() {
+        let e = e.unwrap().path();
+        let t = to.join(e.file_name().unwrap());
+        if e.is_dir() {
+            copy_tree(&e, &t)
+        } else {
+            fs::copy(&e, &t).unwrap();
+        }
+    }
+}
+
+fn rolled_back<T>(r: Result<T, VaultError>) -> bool {
+    matches!(r, Err(VaultError::RolledBack { .. }))
+}
+
+/// T5: a client that remembers counters catches a rolled-back index in a
+/// later session, including the index from just before its own last write.
+#[test]
+fn t5_rollback_is_caught_across_sessions() {
+    let (d, dir, k) = vault_with(b"v1");
+    let seen = d.path().join("client").join("seen");
+    let v = Vault::open(&dir, &k).unwrap().remember_in(&seen).unwrap();
+    let before_last_write = fs::read(dir.join("index")).unwrap();
+    v.put("e", &b"v2"[..]).unwrap();
+    drop(v);
+    fs::write(dir.join("index"), &before_last_write).unwrap();
+    // A fresh handle in a new session: only the file remembers.
+    let r = Vault::open(&dir, &k).unwrap().remember_in(&seen);
+    assert!(
+        rolled_back(r),
+        "the index from before the last write passed"
+    );
+    // Without the file nothing is remembered, as before.
+    assert!(Vault::open(&dir, &k).unwrap().counter().is_ok());
+}
+
+/// T5: the whole vault directory swapped for an older copy (header, index
+/// and objects together) is caught too: the id comes from the data key,
+/// which the copy shares.
+#[test]
+fn t5_whole_vault_rollback_is_caught() {
+    let (d, dir, k) = vault_with(b"v1");
+    let seen = d.path().join("seen");
+    let old = d.path().join("old-copy");
+    copy_tree(&dir, &old);
+    let v = Vault::open(&dir, &k).unwrap().remember_in(&seen).unwrap();
+    v.put("e", &b"v2"[..]).unwrap();
+    v.put("f", &b"new"[..]).unwrap();
+    drop(v);
+    fs::remove_dir_all(&dir).unwrap();
+    copy_tree(&old, &dir);
+    let r = Vault::open(&dir, &k).unwrap().remember_in(&seen);
+    assert!(rolled_back(r));
+}
+
+/// T5: a handle with no file still catches a rollback between its own
+/// reads, and refuses to write over it.
+#[test]
+fn t5_one_handle_catches_rollback_between_reads() {
+    let (_d, dir, k) = vault_with(b"v1");
+    let v = Vault::open(&dir, &k).unwrap();
+    let old = fs::read(dir.join("index")).unwrap();
+    v.put("e", &b"v2"[..]).unwrap();
+    fs::write(dir.join("index"), old).unwrap();
+    assert!(rolled_back(v.get("e", Vec::new())));
+    assert!(rolled_back(v.put("g", &b"x"[..])), "wrote over a rollback");
+    assert!(rolled_back(v.list()));
+}
+
+/// T5: legitimate use raises no alarm: two clients sharing one counter
+/// file and writing in turn, many threads reading while others write, a
+/// rotation, and a second vault tracked in the same file.
+#[test]
+fn t5_no_false_alarm_for_concurrent_writers_or_rotation() {
+    let (d, dir, k) = vault_with(b"v1");
+    let seen = d.path().join("seen");
+    let a = Vault::open(&dir, &k).unwrap().remember_in(&seen).unwrap();
+    let b = Vault::open(&dir, &k).unwrap().remember_in(&seen).unwrap();
+    std::thread::scope(|s| {
+        for w in [&a, &b] {
+            s.spawn(move || {
+                for i in 0..20 {
+                    w.put(&format!("k{i}"), &b"x"[..]).unwrap();
+                }
+            });
+        }
+        for _ in 0..4 {
+            s.spawn(|| {
+                let r = Vault::open(&dir, &k).unwrap().remember_in(&seen).unwrap();
+                for _ in 0..40 {
+                    r.list().unwrap();
+                    r.get("e", Vec::new()).unwrap();
+                }
+            });
+        }
+    });
+    let (other_d, other, ok) = vault_with(b"o");
+    let o = Vault::open(&other, &ok)
+        .unwrap()
+        .remember_in(&seen)
+        .unwrap();
+    o.put("e", &b"o2"[..]).unwrap();
+    drop(other_d);
+    let (nk, nr) = (Key::generate().unwrap(), Key::generate().unwrap());
+    let (rotated, _) = a.rotate(&nk, Some(&nr)).unwrap();
+    rotated.put("after", &b"y"[..]).unwrap();
+    let again = Vault::open(&dir, &nk).unwrap().remember_in(&seen).unwrap();
+    assert_eq!(again.list().unwrap().len(), 22);
+}
+
+/// T5: through the CLI. The counter file sits next to the key file by
+/// default, so a rolled-back vault is refused on the next command.
+#[cfg(unix)]
+#[test]
+fn t5_cli_refuses_a_rolled_back_vault() {
+    let d = tempfile::tempdir().unwrap();
+    let (vd, kf) = cli_vault(d.path(), b"secret");
+    let env = [
+        ("SC_VAULT_DIR", vd.as_path()),
+        ("SC_VAULT_KEY_FILE", kf.as_path()),
+    ];
+    let old = fs::read(vd.join("index")).unwrap();
+    let put = sc_cmd(&env)
+        .args(["vault", "put", "s"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap()
+        .wait_with_output()
+        .unwrap();
+    assert!(put.status.success());
+    assert!(d.path().join("vault.key.seen").is_file());
+    fs::write(vd.join("index"), old).unwrap();
+    let out = sc_cmd(&env).args(["vault", "get", "s"]).output().unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("went back in time"), "{err}");
+    assert!(
+        err.contains("vault.key.seen"),
+        "names the file to edit: {err}"
     );
 }
 
@@ -922,6 +1071,8 @@ fn t35_key_from_env_text_and_ambiguity_refused() {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_sc"))
         .env("SC_VAULT_DIR", &vd)
         .env("SC_VAULT_KEY", text.trim())
+        // No key file, so the counter file would go to the home directory.
+        .env("SC_VAULT_SEEN", d.path().join("seen"))
         .args(["vault", "get", "s"])
         .output()
         .unwrap();

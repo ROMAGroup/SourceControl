@@ -180,11 +180,11 @@ fn key_new(path: &Path) -> Res {
 fn open_vault(create: bool) -> Result<vault::Vault, Box<dyn std::error::Error>> {
     let dir = config::path_var(config::VAULT_DIR)?;
     let key = config::vault_key_from_env()?;
-    Ok(if create {
+    Ok(config::remember(if create {
         vault::Vault::init(&dir, &key)?
     } else {
         vault::Vault::open(&dir, &key)?
-    })
+    })?)
 }
 
 const RECOVERY_ADVICE: &str = "Store the recovery key somewhere other than the everyday key \
@@ -250,7 +250,7 @@ fn vault_cmd(cmd: VaultCmd) -> Res {
         } => {
             let dir = config::path_var(config::VAULT_DIR)?;
             let rk = config::load_key_kind(&recovery_key, config::KeyKind::Recovery)?;
-            let v = vault::Vault::open(&dir, &rk)?;
+            let v = config::remember(vault::Vault::open(&dir, &rk)?)?;
             if v.opened_with() != vault::Slot::Recovery {
                 return Err("that key is not this vault's recovery key".into());
             }
@@ -289,7 +289,7 @@ new key is stored. Copies already made elsewhere (server, backups) stay readable
                 Some(p) => config::load_key_kind(&p, config::KeyKind::Recovery)?,
                 None => config::vault_key_from_env()?,
             };
-            let v = vault::Vault::open(&dir, &key)?;
+            let v = config::remember(vault::Vault::open(&dir, &key)?)?;
             refuse_key_inside_vault(&dir, &new_key_out)?;
             refuse_key_inside_vault(&dir, &recovery_out)?;
             let nk = config::write_new_key_kind(&new_key_out, config::KeyKind::Vault)?;
