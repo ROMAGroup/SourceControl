@@ -26,7 +26,8 @@ use std::io::Write;
 /// Generations known in this process, and those not yet saved.
 #[derive(Default)]
 pub(super) struct Graph {
-    loaded: bool,
+    /// Shards (first two hex digits of commit ids) already read.
+    loaded: HashSet<String>,
     gens: HashMap<String, u64>,
     unsaved: Vec<(String, u64)>,
     /// Set when a check failed: the remembered numbers are not trusted for
@@ -34,8 +35,15 @@ pub(super) struct Graph {
     distrusted: bool,
 }
 
-/// Largest `local/commit-graph` read (about 1.3 million commits).
-const MAX_GRAPH: u64 = 128 << 20;
+/// Largest shard read: `local/commit-graph/<ab>` holds the commits whose
+/// ids start with `ab`, so a command reads only the shards its (now short)
+/// walks touch, never one big file (RG2-9). 4 MiB is about 45,000 commits
+/// a shard, 11 million in all. A shard past it is replaced, not appended to
+/// forever (RG2-2).
+const MAX_SHARD: u64 = 4 << 20;
+/// Largest generation believed from the file: no history is that deep, and
+/// it keeps `1 + max` far from overflow (RG2-1).
+const MAX_GEN: u64 = 1 << 40;
 
 fn check(id: &str, g: u64) -> String {
     crypto::hex(&blake3::hash(format!("sc-gen\n{id} {g}").as_bytes()).as_bytes()[..6])
@@ -48,58 +56,72 @@ struct Inconsistent;
 type Parents = std::result::Result<(u64, Vec<(String, u64)>), Inconsistent>;
 
 impl Repo {
-    fn graph_path(&self) -> std::path::PathBuf {
+    fn graph_dir(&self) -> std::path::PathBuf {
         self.dir.join("local").join("commit-graph")
     }
 
-    fn load_graph(&self, g: &mut Graph) {
-        if g.loaded {
-            return;
+    fn shard_path(&self, shard: &str) -> std::path::PathBuf {
+        self.graph_dir().join(shard)
+    }
+
+    /// The remembered generation of `id`, reading its shard the first time.
+    fn known(&self, g: &mut Graph, id: &str) -> Option<u64> {
+        if let Some(n) = g.gens.get(id) {
+            return Some(*n);
         }
-        g.loaded = true;
-        let Ok(raw) = super::read_capped(&self.graph_path(), MAX_GRAPH) else {
-            return;
-        };
-        for l in String::from_utf8_lossy(&raw).lines() {
-            let mut it = l.split(' ');
-            let (Some(id), Some(n), Some(c), None) = (it.next(), it.next(), it.next(), it.next())
-            else {
-                continue;
-            };
-            let Ok(n) = n.parse::<u64>() else { continue };
-            if n > 0 && super::is_id(id) && c == check(id, n) {
-                g.gens.insert(id.to_string(), n);
+        let shard = id.get(..2)?;
+        if g.distrusted || !g.loaded.insert(shard.to_string()) {
+            return None;
+        }
+        if let Ok(raw) = super::read_capped(&self.shard_path(shard), MAX_SHARD) {
+            for l in String::from_utf8_lossy(&raw).lines() {
+                let mut it = l.split(' ');
+                let (Some(c), Some(n), Some(k), None) =
+                    (it.next(), it.next(), it.next(), it.next())
+                else {
+                    continue;
+                };
+                let Ok(n) = n.parse::<u64>() else { continue };
+                if n > 0
+                    && n <= MAX_GEN
+                    && super::is_id(c)
+                    && c.starts_with(shard)
+                    && k == check(c, n)
+                {
+                    g.gens.insert(c.to_string(), n);
+                }
             }
         }
+        g.gens.get(id).copied()
     }
 
     /// The generation of `id`, working out (and remembering) those of its
     /// ancestors not known yet.
     pub(super) fn generation(&self, id: &str) -> Result<u64> {
         let mut g = self.graph.lock().expect("graph lock");
-        self.load_graph(&mut g);
-        if let Some(n) = g.gens.get(id) {
-            return Ok(*n);
+        if let Some(n) = self.known(&mut g, id) {
+            return Ok(n);
         }
         // Iterative, children after parents: histories are deep.
         let mut stack = vec![(id.to_string(), false)];
         while let Some((c, parents_done)) = stack.pop() {
-            if g.gens.contains_key(&c) {
+            if self.known(&mut g, &c).is_some() {
                 continue;
             }
             let parents = self.read_commit(&c)?.parents;
             if parents_done {
-                let n = 1 + parents
+                let n = parents
                     .iter()
-                    .map(|p| g.gens.get(p).copied().unwrap_or(0))
+                    .map(|p| self.known(&mut g, p).unwrap_or(0))
                     .max()
-                    .unwrap_or(0);
+                    .unwrap_or(0)
+                    .saturating_add(1);
                 g.gens.insert(c.clone(), n);
                 g.unsaved.push((c, n));
             } else {
                 stack.push((c, true));
                 for p in parents {
-                    if !g.gens.contains_key(&p) {
+                    if self.known(&mut g, &p).is_none() {
                         stack.push((p, false));
                     }
                 }
@@ -116,17 +138,47 @@ impl Repo {
         if g.unsaved.is_empty() || g.distrusted {
             return;
         }
-        let mut text = String::new();
+        let mut shards: HashMap<String, String> = HashMap::new();
         for (id, n) in g.unsaved.drain(..) {
-            text.push_str(&format!("{id} {n} {}\n", check(&id, n)));
+            shards
+                .entry(id[..2].to_string())
+                .or_default()
+                .push_str(&format!("{id} {n} {}\n", check(&id, n)));
         }
-        let _ = fs::create_dir_all(self.dir.join("local"));
-        if let Ok(mut f) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.graph_path())
-        {
-            let _ = f.write_all(text.as_bytes());
+        let dir = self.graph_dir();
+        // An older build of this branch kept one file at this path.
+        if dir.is_file() {
+            let _ = fs::remove_file(&dir);
+        }
+        let _ = fs::create_dir_all(&dir);
+        for (shard, mut text) in shards {
+            let path = self.shard_path(&shard);
+            match fs::metadata(&path) {
+                // Too big to be read: start again rather than grow forever.
+                Ok(m) if m.len() > MAX_SHARD => {
+                    let _ = crate::vault::write_atomic(&path, b"");
+                }
+                // A torn last line: start on a fresh line, so the new
+                // entries are not glued onto it (RG2-8).
+                Ok(m) if m.len() > 0 => {
+                    let ends_clean = fs::File::open(&path)
+                        .and_then(|mut f| {
+                            use std::io::{Read, Seek, SeekFrom};
+                            f.seek(SeekFrom::End(-1))?;
+                            let mut b = [0u8; 1];
+                            f.read_exact(&mut b)?;
+                            Ok(b[0] == b'\n')
+                        })
+                        .unwrap_or(true);
+                    if !ends_clean {
+                        text.insert(0, '\n');
+                    }
+                }
+                _ => {}
+            }
+            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+                let _ = f.write_all(text.as_bytes());
+            }
         }
     }
 
@@ -136,8 +188,10 @@ impl Repo {
         let mut g = self.graph.lock().expect("graph lock");
         g.gens.clear();
         g.unsaved.clear();
-        g.loaded = true;
         g.distrusted = true;
+        // Remove it, so the next process rebuilds it instead of paying for
+        // the failed check again (RG2-3). Only a cache: losing it is safe.
+        let _ = fs::remove_dir_all(self.graph_dir());
     }
 
     /// Generation of `id`, or `Inconsistent` when a parent's generation is
@@ -157,14 +211,73 @@ impl Repo {
 
     /// Whether `anc` is `desc` or one of its ancestors, skipping every
     /// commit older (by generation) than `anc`.
+    ///
+    /// A "yes" is always found by walking real parent links, so it is
+    /// believed. A "no" from the fast walk is believed only if the
+    /// generations of the two commits check out against their parents;
+    /// otherwise, or if working generations out fails (a missing old
+    /// object, RG2-5), the walk from `desc` without generations decides,
+    /// stopping at `anc` as before. A contradiction distrusts the file, so a
+    /// tampered one cannot refuse pushes for good (RG2-4).
     pub(super) fn is_ancestor_fast(&self, anc: &str, desc: &str) -> Result<bool> {
-        match self.try_is_ancestor(anc, desc)? {
-            Ok(b) => Ok(b),
-            Err(Inconsistent) => {
+        match self.try_is_ancestor(anc, desc) {
+            Ok(Ok(true)) => Ok(true),
+            Ok(Ok(false)) if self.endpoints_check_out(anc, desc) => Ok(false),
+            Ok(Err(Inconsistent)) => {
                 self.distrust_graph();
-                self.is_ancestor_slow(anc, desc)
+                self.is_ancestor_walk(anc, desc)
+            }
+            _ => {
+                let truth = self.is_ancestor_walk(anc, desc)?;
+                if truth {
+                    self.distrust_graph();
+                }
+                Ok(truth)
             }
         }
+    }
+
+    /// Whether the generations of `anc` and `desc` match their parents'.
+    fn endpoints_check_out(&self, anc: &str, desc: &str) -> bool {
+        [anc, desc]
+            .iter()
+            .all(|c| matches!(self.checked_parents(c), Ok(Ok(_))))
+            && self.generation_is_exact(anc)
+            && self.generation_is_exact(desc)
+    }
+
+    /// A commit's generation equals 1 + the largest of its parents'.
+    fn generation_is_exact(&self, id: &str) -> bool {
+        let Ok(n) = self.generation(id) else {
+            return false;
+        };
+        let Ok(c) = self.read_commit(id) else {
+            return false;
+        };
+        let mut top = 0;
+        for p in &c.parents {
+            match self.generation(p) {
+                Ok(g) => top = top.max(g),
+                Err(_) => return false,
+            }
+        }
+        n == top.saturating_add(1)
+    }
+
+    /// The walk `is_ancestor` did before generations: from `desc`, stopping
+    /// as soon as it meets `anc`, never below it.
+    fn is_ancestor_walk(&self, anc: &str, desc: &str) -> Result<bool> {
+        let mut seen = HashSet::new();
+        let mut q = std::collections::VecDeque::from([desc.to_string()]);
+        while let Some(id) = q.pop_front() {
+            if id == anc {
+                return Ok(true);
+            }
+            if seen.insert(id.clone()) {
+                q.extend(self.read_commit(&id)?.parents);
+            }
+        }
+        Ok(false)
     }
 
     fn try_is_ancestor(
@@ -440,6 +553,20 @@ mod tests {
         ids
     }
 
+    /// Writes cache lines into the shards they belong to.
+    fn plant(root: &std::path::Path, text: &str) {
+        let dir = root.join(".sc/local/commit-graph");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut shards: BTreeMap<String, String> = BTreeMap::new();
+        for l in text.split_inclusive('\n') {
+            shards.entry(l[..2].to_string()).or_default().push_str(l);
+        }
+        for (k, v) in shards {
+            std::fs::write(dir.join(k), v).unwrap();
+        }
+    }
+
     fn repo() -> (tempfile::TempDir, Repo) {
         let d = tempfile::tempdir().unwrap();
         let r = Repo::init(d.path()).unwrap();
@@ -489,7 +616,7 @@ mod tests {
                 let g = 1 + rng.below(80) as u64;
                 text.push_str(&format!("{id} {g} {}\n", super::check(id, g)));
             }
-            std::fs::write(d.path().join(".sc/local/commit-graph"), &text).unwrap();
+            plant(d.path(), &text);
             for _ in 0..300 {
                 let a = &ids[rng.below(ids.len())];
                 let b = &ids[rng.below(ids.len())];
@@ -521,7 +648,7 @@ mod tests {
         let ids = history(&r, &mut rng, 10);
         let id = &ids[3];
         let text = format!("{id} 999 0000\n{id} 99");
-        std::fs::write(d.path().join(".sc/local/commit-graph"), text).unwrap();
+        plant(d.path(), &text);
         let fresh = Repo::open(d.path()).unwrap();
         let truth = r.generation(id).unwrap();
         assert_eq!(fresh.generation(id).unwrap(), truth);

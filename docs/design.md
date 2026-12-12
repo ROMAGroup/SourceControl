@@ -124,8 +124,16 @@ what it looks for, and visit commits newest first so each commit's marks
 are final when it is read.
 - **Worked out, never received.** A pusher writes commit objects, so
   generations are computed from parents on the side that asks, and kept in
-  `local/commit-graph` (`<commit> <generation> <check>`, appended under the
-  lock; a torn line fails its check and is skipped).
+  `local/commit-graph/<ab>`, one file per first two hex digits of the id
+  (`<commit> <generation> <check>`, appended under the lock; a torn line
+  fails its check and is skipped, and the next append starts a new line).
+  A command reads only the shards its walks touch; a shard over 4 MiB is
+  started again. A file found inconsistent is removed and rebuilt.
+- **A "no" is confirmed.** A "no" from the fast walk is believed only if
+  the two commits' generations match their parents'; otherwise, or when
+  generations cannot be worked out (a missing old object), the old walk
+  from the newer commit decides. A tampered file cannot refuse pushes for
+  good.
 - **Wrong numbers cannot loosen a rule.** Every commit a walk reads is
   checked against its parents' numbers; a mismatch drops the cache and the
   answer comes from the commits. Even numbers that pass those checks can

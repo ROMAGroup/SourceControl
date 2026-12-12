@@ -155,6 +155,8 @@ fn suites() -> Step {
             "redteam_import_order",
             "--test",
             "redteam_rules_index",
+            "--test",
+            "redteam_commit_graph",
         ],
         &[],
     )
