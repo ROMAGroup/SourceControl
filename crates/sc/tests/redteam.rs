@@ -319,7 +319,8 @@ fn rt_oversized_vault_json_is_refused() {
 }
 
 /// RT-6 (refuted): many writers in parallel. Every write that returns Ok is
-/// in the final index; the others get `Locked`, never a lost update.
+/// in the final index, never a lost update. (Since format 3 writers wait for
+/// the lock, so all of them succeed; `Locked` only after `SC_LOCK_WAIT`.)
 #[test]
 fn rt_parallel_writers_never_lose_acknowledged_writes() {
     let d = tempfile::tempdir().unwrap();
@@ -352,6 +353,7 @@ fn rt_parallel_writers_never_lose_acknowledged_writes() {
         assert!(names.contains(n), "acknowledged write {n} was lost");
     }
     assert_eq!(v.counter().unwrap(), ok.len() as u64);
+    assert_eq!(ok.len(), 16, "every writer waits its turn and succeeds");
 }
 
 /// RT-7: entry names may contain bidi overrides and other invisible format
@@ -834,7 +836,14 @@ fn t32_rotate_re_encrypts_and_keeps_old_vault() {
         );
     }
     assert_eq!(get(&retired, &p).unwrap(), b"plot twist");
-    assert!(!retired.join("index.lock").exists());
+    // The rotation's lock was released, not left held on the retired copy
+    // (format 3 keeps the lock file; what matters is that nobody holds it).
+    assert!(
+        sc::lockfile::lock(&retired.join("index.lock"), std::time::Duration::ZERO)
+            .unwrap()
+            .is_some(),
+        "the retired vault is still locked"
+    );
 }
 
 /// T33: primary and recovery must be different keys, or "recovery" is an
@@ -1188,18 +1197,36 @@ fn rt2_planted_rotating_symlink_is_not_followed() {
     assert_eq!(get(&dir, &p).unwrap(), b"plot twist");
 }
 
-/// RK-11 (refuted): rotation while another writer holds the lock is refused
-/// before anything is created.
+/// RK-11 (refuted): rotation while another writer holds the lock creates
+/// nothing until that writer is done (format 3: it waits for the lock
+/// instead of failing), then rotates. A stale `index.lock` file left by a
+/// crashed writer of the old format does not count as held.
 #[test]
-fn rt2_rotate_refused_while_locked() {
+fn rt2_rotate_waits_while_locked() {
     let (_d, dir, p, _r) = recoverable();
-    fs::write(dir.join("index.lock"), b"").unwrap();
+    let held = sc::lockfile::lock(&dir.join("index.lock"), std::time::Duration::ZERO)
+        .unwrap()
+        .unwrap();
     let (np, nr) = (Key::generate().unwrap(), Key::generate().unwrap());
-    assert!(matches!(
-        Vault::open(&dir, &p).unwrap().rotate(&np, Some(&nr)),
-        Err(VaultError::Locked(_))
-    ));
-    assert!(!dir.with_file_name("v.rotating").exists());
+    let v = Vault::open(&dir, &p).unwrap();
+    let rotating = dir.with_file_name("v.rotating");
+    let watcher = {
+        let rotating = rotating.clone();
+        std::thread::spawn(move || {
+            // While the lock is held, the rotation must not have started.
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            let early = rotating.exists();
+            drop(held);
+            early
+        })
+    };
+    v.rotate(&np, Some(&nr)).unwrap();
+    assert!(!watcher.join().unwrap(), "rotation started while locked");
+    assert_eq!(get(&dir, &nr).unwrap(), b"plot twist");
+    // A leftover lock file from a crashed writer is not a held lock.
+    fs::write(dir.join("index.lock"), b"pid 999999\n").unwrap();
+    let v = Vault::open(&dir, &np).unwrap();
+    v.put("after", &b"x"[..]).unwrap();
 }
 
 /// RK-12 (refuted): set_key refuses a new recovery key equal to the primary.

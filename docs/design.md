@@ -46,7 +46,8 @@ A repository is a `.sc/` directory at the root.
   move, so `sc undo` can always find the previous tip. Each line carries the
   BLAKE3 hash of the line before it (`sc audit`).
 - **Lock.** A command that changes the repository holds an OS lock on
-  `.sc/lock` (format 3). Another command waits for it, polling with a
+  `.sc/lock` (format 3); the vault does the same on `index.lock` (vault
+  format 3). Both use `lockfile.rs`. Another command waits for it, polling with a
   jittered pause of 1 to 25 ms, for up to `SC_LOCK_WAIT` seconds (default
   60), then refuses with a clear message. The OS drops the lock when its
   holder exits or crashes, so a dead command never blocks anyone, and the

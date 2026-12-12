@@ -40,9 +40,6 @@ pub const DIR: &str = ".sc";
 /// Format 2 treated that file's existence as the lock, so an older `sc`
 /// must refuse a format 3 repository instead of racing with this one.
 pub const FORMAT: u32 = 3;
-/// How long a command waits for another to finish changing the repository
-/// before giving up, unless `SC_LOCK_WAIT` (whole seconds) says otherwise.
-const LOCK_WAIT_SECS: u64 = 60;
 /// Largest object read back (public blobs are whole files for now).
 const MAX_OBJECT: u64 = 1 << 31;
 /// Largest metadata file read (refs, config, local state).
@@ -607,25 +604,9 @@ fn content_hash(data: &[u8]) -> String {
     crypto::hex(blake3::hash(data).as_bytes())
 }
 
-/// Lock held while a command changes the repository: an OS lock on
-/// `.sc/lock`. The OS releases it when the holder exits or crashes, so a
-/// stopped command can never leave the repository locked. The file itself
-/// stays; deleting it would let two commands lock two different files.
-struct RepoLock(fs::File);
-impl Drop for RepoLock {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
-}
-
-/// Seconds to wait for the repository lock: `SC_LOCK_WAIT`, else 60.
-fn lock_wait() -> std::time::Duration {
-    let secs = std::env::var("SC_LOCK_WAIT")
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(LOCK_WAIT_SECS);
-    std::time::Duration::from_secs(secs)
-}
+/// Lock held while a command changes the repository (`.sc/lock`; see
+/// [`crate::lockfile`]).
+type RepoLock = crate::lockfile::Held;
 
 /// An open repository.
 pub struct Repo {
@@ -744,52 +725,10 @@ impl Repo {
     }
 
     /// Takes the repository lock, waiting up to `SC_LOCK_WAIT` seconds for
-    /// another command to finish. Waiters poll with a growing, jittered
-    /// pause (1 to 25 ms) so many agents do not wake in lockstep.
+    /// another command to finish.
     fn lock(&self) -> Result<RepoLock> {
-        use std::time::{Duration, Instant};
         let p = self.dir.join("lock");
-        // A lock needs only read access, so people sharing a remote can
-        // all take it whoever created the file (RA-17). Create it once.
-        let f = match fs::File::open(&p) {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(&p)?;
-                fs::File::open(&p)?
-            }
-            Err(e) => return Err(e.into()),
-        };
-        // A wait too long to represent means "wait as long as it takes".
-        let deadline = Instant::now().checked_add(lock_wait());
-        let mut pause_us: u64 = 1_000;
-        loop {
-            match f.try_lock() {
-                Ok(()) => return Ok(RepoLock(f)),
-                Err(fs::TryLockError::WouldBlock) => {}
-                Err(fs::TryLockError::Error(e)) => return Err(e.into()),
-            }
-            let now = Instant::now();
-            if deadline.is_some_and(|d| now >= d) {
-                return Err(RepoError::Locked(p));
-            }
-            // Jitter from the clock and this thread's stack is enough: it
-            // only spreads wake-ups, it guards nothing.
-            let clock = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.subsec_nanos());
-            let here = &pause_us as *const u64 as usize as u64;
-            let jitter = (u64::from(clock) ^ here ^ u64::from(std::process::id())) % pause_us;
-            let mut nap = Duration::from_micros(pause_us / 2 + jitter / 2);
-            if let Some(d) = deadline {
-                nap = nap.min(d - now);
-            }
-            std::thread::sleep(nap);
-            pause_us = (pause_us * 2).min(25_000);
-        }
+        crate::lockfile::lock(&p, crate::lockfile::wait())?.ok_or(RepoError::Locked(p))
     }
 
     // ---- refs and journal ----
