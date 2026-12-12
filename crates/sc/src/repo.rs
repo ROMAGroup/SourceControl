@@ -30,7 +30,9 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod git;
+mod locks;
 pub use git::{BridgedBranch, ExportResult, GitOrigin, ImportOpts, ImportResult};
+pub use locks::{FileLock, LockEvent};
 
 /// Directory holding repository data, at the repository root.
 pub const DIR: &str = ".sc";
@@ -96,6 +98,9 @@ pub enum RepoError {
     /// A governance rule refused the action.
     #[error("refused by .sc-governance: {0}")]
     Governance(String),
+    /// A file lock refused the action (docs/locks.md).
+    #[error("refused: {0}")]
+    FileLocked(String),
     /// The change weakens the tests.
     #[error("commit refused: this change weakens the tests in {} place(s): {}. An agent cannot commit this. If it is intended, a person makes the commit (no --agent or SC_AGENT), and on a protected branch a person approves it. See `sc integrity`", .0.len(), .0.iter().map(|f| match f.line { Some(l) => format!("{}:{l} {} ({})", f.path, f.rule, f.detail), None => format!("{} {} ({})", f.path, f.rule, f.detail) }).collect::<Vec<_>>().join("; "))]
     Integrity(Vec<Finding>),
@@ -128,7 +133,8 @@ impl RepoError {
             | RepoError::Behind(_)
             | RepoError::NeedsLocalMerge(_)
             | RepoError::Checks(_)
-            | RepoError::Governance(_) => 1,
+            | RepoError::Governance(_)
+            | RepoError::FileLocked(_) => 1,
             _ => 2,
         }
     }
@@ -469,6 +475,27 @@ struct MergePlan {
     auto: Vec<AutoNote>,
     /// Files both sides changed since the base.
     shared: Vec<String>,
+}
+
+/// Seconds since the Unix epoch as `YYYY-MM-DD HH:MM UTC`.
+pub fn utc_time(t: u64) -> String {
+    // UTC date and time without a date library (civil-from-days).
+    let days = (t / 86400) as i64;
+    let secs = t % 86400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02} UTC",
+        secs / 3600,
+        secs % 3600 / 60
+    )
 }
 
 fn now() -> u64 {
@@ -1777,6 +1804,21 @@ impl Repo {
             return Err(RepoError::Governance(format!(
                 "an agent cannot change {}; a person makes that commit",
                 gov::GOV_FILE
+            )));
+        }
+        // File locks (docs/locks.md): a change this commit makes itself to a
+        // file someone else has locked is refused. What a merge brings from
+        // the other side was committed under its author's lock.
+        let own: Vec<&str> = changes
+            .iter()
+            .filter(|c| own_change(c))
+            .map(|c| c.path.as_str())
+            .collect();
+        let held = self.locked_by_others(&own, &opts.by)?;
+        if !held.is_empty() {
+            return Err(RepoError::FileLocked(format!(
+                "someone else has locked {}. Ask them to `sc unlock`, or keep your copy aside until they do (`sc locks`)",
+                held.join(", ")
             )));
         }
         self.enforce_commit_rules(
@@ -4756,6 +4798,10 @@ impl Repo {
                 self.root.display()
             )));
         }
+        // File locks live here: commits that change a file someone else
+        // has locked are refused on this side too, so a client that skips
+        // its own check cannot get around a lock (docs/locks.md).
+        self.check_received_locks(refs, old.as_deref(), tip)?;
         self.move_branch(refs, branch, Some(tip.to_string()), "push", by)?;
         Ok(if old.is_some() { "pushed" } else { "created" })
     }
