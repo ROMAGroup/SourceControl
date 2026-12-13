@@ -3262,18 +3262,32 @@ impl Repo {
         // first-parent line, and only while it is still there (review 4 of
         // #45): a commit that came in under a second parent, or was moved
         // there and undone, and was then put back by hand, has no such move.
-        let first_parent_reaches = |from: &str, stop: Option<&str>| -> Result<bool> {
+        // Whether `landed` is on a commit's first-parent line, remembered
+        // for every commit a walk passes, so the scan below reads each
+        // commit once instead of walking to the root per move (review 6 of
+        // #45: cubic before, 1,000 commits took 43 s).
+        let memo: std::cell::RefCell<std::collections::HashMap<String, bool>> = Default::default();
+        let first_parent_reaches = |from: &str, _stop: Option<&str>| -> Result<bool> {
+            let mut path = Vec::new();
             let mut cur = Some(from.to_string());
-            while let Some(c) = cur {
-                if Some(c.as_str()) == stop {
-                    return Ok(false);
+            let found = loop {
+                let Some(c) = cur else { break false };
+                if let Some(&known) = memo.borrow().get(&c) {
+                    break known;
                 }
                 if c == landed {
-                    return Ok(true);
+                    path.push(c);
+                    break true;
                 }
-                cur = self.read_commit(&c)?.parents.into_iter().next();
+                let next = self.read_commit(&c)?.parents.into_iter().next();
+                path.push(c);
+                cur = next;
+            };
+            let mut m = memo.borrow_mut();
+            for c in path {
+                m.insert(c, found);
             }
-            Ok(false)
+            Ok(found)
         };
         // Scanning the branch's moves from the newest: a move brought the
         // commit if the commit is on its new tip's first-parent line and not
