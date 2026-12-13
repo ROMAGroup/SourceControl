@@ -4732,6 +4732,63 @@ fn check_checkout_paths<'a>(
     Ok(())
 }
 
+/// [`check_checkout_paths`] for a tree that replaces the trees in
+/// `befores` (none: a new tree, checked whole). A path no old tree has is
+/// judged on its own, and every clash in the new tree (a case or Unicode
+/// twin, a file where another path needs a directory) is refused unless one
+/// single old tree already held both of its paths: names an older build
+/// accepted stay pushable (RN2-2, RN2-3), and a merge of two trees cannot
+/// make a clash neither had (review 3 of #43). A single old tree and no new
+/// path: nothing to check.
+fn check_tree_against<V, W>(
+    what: &str,
+    new: &BTreeMap<String, V>,
+    befores: &[&BTreeMap<String, W>],
+) -> std::result::Result<(), String> {
+    if befores.is_empty() {
+        return check_checkout_paths(what, new.keys(), true);
+    }
+    let old = |p: &String| befores.iter().any(|b| b.contains_key(p));
+    let added: Vec<&String> = new.keys().filter(|p| !old(p)).collect();
+    if added.is_empty() && befores.len() == 1 {
+        return Ok(());
+    }
+    check_checkout_paths(what, added.iter().copied(), true)?;
+    let together = |a: &String, b: &String| {
+        befores
+            .iter()
+            .any(|t| t.contains_key(a) && t.contains_key(b))
+    };
+    let mut by_fold: std::collections::HashMap<String, Vec<&String>> =
+        std::collections::HashMap::new();
+    for p in new.keys() {
+        by_fold.entry(fold_name(p)).or_default().push(p);
+    }
+    for group in by_fold.values().filter(|g| g.len() > 1) {
+        if !group.iter().all(|a| group.iter().all(|b| together(a, b))) {
+            return Err(format!(
+                "{what}: two paths differ only in case or Unicode form ({:?})",
+                group[0]
+            ));
+        }
+    }
+    for p in new.keys() {
+        for (i, _) in p.match_indices('/') {
+            if let Some(files) = by_fold.get(&fold_name(&p[..i])) {
+                for f in files {
+                    if !together(p, f) {
+                        return Err(format!(
+                            "{what}: {p:?} is inside {:?}, which is also a file",
+                            &p[..i]
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Characters a Windows file name cannot contain, beyond those every stored
 /// path refuses (`\\`, `:`, controls). Refused in new commits, landings and
 /// imports, so a tree made on one OS checks out on every OS (design.md).
@@ -5126,6 +5183,7 @@ impl Repo {
             return Ok("up-to-date");
         }
         self.check_received_rules(refs, branch, old.as_deref(), tip, v)?;
+        self.check_received_names(refs, old.as_deref(), tip)?;
         if !self.bare && refs.head == branch && old.is_some() {
             return Err(RepoError::Usage(format!(
                 "{} has a working tree on {branch}; pushing would leave its files behind. Push to a repository made with `sc init --bare`, or pull from that side instead",
@@ -5138,6 +5196,41 @@ impl Repo {
         self.check_received_locks(refs, old.as_deref(), tip)?;
         self.move_branch(refs, branch, Some(tip.to_string()), "push", by)?;
         Ok(if old.is_some() { "pushed" } else { "created" })
+    }
+
+    /// Names in the tree a branch moves to must check out on every OS, as
+    /// in a new commit (T116). A client that skips its own check (an older
+    /// `sc`, T55) could otherwise push `COM¹.txt`, or land it as a
+    /// fast-forward (RV-10). Public paths only: private names are not
+    /// readable here. A new branch is judged against an existing branch it
+    /// extends, as a move of that branch. See [`check_tree_against`] for
+    /// history an older build accepted.
+    fn check_received_names(&self, refs: &Refs, old: Option<&str>, tip: &str) -> Result<()> {
+        let snap = |id: &str| -> Result<std::sync::Arc<Snapshot>> {
+            let c = self.read_commit(id)?;
+            self.public_snapshot(id, &c)
+        };
+        let new = snap(tip)?;
+        // A new branch (and `land`, which sends its branch as a new one
+        // first) is judged against every merge base it has with a branch
+        // here (reviews of #43): one base chosen in branch-name order made
+        // the verdict depend on the names.
+        let mut befores: Vec<std::sync::Arc<Snapshot>> = Vec::new();
+        match old {
+            Some(o) => befores.push(snap(o)?),
+            None => {
+                let mut seen: HashSet<String> = HashSet::new();
+                for t in refs.branches.values() {
+                    if let Some(mb) = self.merge_base(t, tip)?
+                        && seen.insert(mb.clone())
+                    {
+                        befores.push(snap(&mb)?);
+                    }
+                }
+            }
+        }
+        let refs_: Vec<&Snapshot> = befores.iter().map(|b| &**b).collect();
+        check_tree_against("the remote refuses this tree", &new, &refs_).map_err(RepoError::Usage)
     }
 
     /// The rules of the receiving side for moving `branch` from `old` to
@@ -5393,7 +5486,7 @@ impl Repo {
         if !both.is_empty() {
             return Err(local(format!("both sides changed {}", both.join(", "))));
         }
-        check_checkout_paths("the landed tree", files.keys(), true).map_err(local)?;
+        check_tree_against("the landed tree", &files, &[&*so]).map_err(local)?;
         let mut batch = Vec::new();
         let tree = self.write_tree(&files, &mut batch)?;
         let commit = Commit {
@@ -5512,6 +5605,24 @@ impl Repo {
         v: Option<&Vault>,
         remote_vault: Option<&Vault>,
     ) -> Result<SyncResult> {
+        self.pull_inner(remote, branch, take_remote, by, v, remote_vault, true)
+    }
+
+    /// [`Repo::pull`]. `judge`: in a repository that holds the rules itself
+    /// (no remote: the shared one), judge the move like a push (T124).
+    /// Off only while `clone_from` fills a new clone, before it has its
+    /// remote: the source already judged those branches.
+    #[allow(clippy::too_many_arguments)]
+    fn pull_inner(
+        &self,
+        remote: &Path,
+        branch: &str,
+        take_remote: bool,
+        by: &By,
+        v: Option<&Vault>,
+        remote_vault: Option<&Vault>,
+        judge: bool,
+    ) -> Result<SyncResult> {
         let from = Repo::open(remote)?;
         if from.id != self.id {
             return Err(RepoError::Usage(
@@ -5543,12 +5654,15 @@ impl Repo {
             return Ok(res);
         }
         let current = refs.head == branch && !self.bare;
-        // A repository that holds the locks itself (the hub) checks what a
-        // pull brings like a push, before anything moves: otherwise a pull
-        // there moves its branches past a lock its push side refuses.
-        if self.remote().is_none() {
-            self.check_received_locks(&refs, old.as_deref(), &tip)?;
-        }
+        // A repository that holds the locks and rules itself (the hub)
+        // checks what a pull brings like a push, before anything moves:
+        // otherwise a pull there moves its branches past a lock or a branch
+        // rule its push side refuses (T124).
+        // The shared repository: bare, or with no remote. Bare counts
+        // whatever its remote setting says, so `sc remote` run there cannot
+        // turn the judging off (RH-1, RH-2).
+        let hub = judge && (self.bare || self.remote().is_none());
+        let mut backup = None;
         if let Some(old) = &old {
             if self.ancestors(old)?.contains(&tip) {
                 res.tip = Some(old.clone());
@@ -5560,11 +5674,42 @@ impl Repo {
                     res.tip = Some(old.clone());
                     return Ok(res);
                 }
-                let backup = format!("backup/{branch}-{}", &old[..8]);
-                if !refs.branches.contains_key(&backup) {
-                    self.move_branch(&mut refs, &backup, Some(old.clone()), "backup", by)?;
+                if hub {
+                    // A bare shared repository never replaces history by
+                    // pull, as a push never does. A working repository
+                    // with no remote (it may be a person's own) does,
+                    // unless the branch is guarded by the rules at its old
+                    // commit or at the current branch's (RH-15).
+                    if self.bare {
+                        return Err(RepoError::Behind(format!(
+                            "{branch} here has commits the other side does not: the shared repository does not replace a branch's history by pull"
+                        )));
+                    }
+                    let today = (now() / 86_400) as i64;
+                    let mut rules = vec![self.governance_at(Some(old), v)?];
+                    if let Some(h) = refs.branches.get(&refs.head) {
+                        rules.push(self.governance_at(Some(h), v)?);
+                    }
+                    if rules.iter().any(|g| {
+                        g.hold || g.is_protected_branch(branch) || g.frozen(branch, today).is_some()
+                    }) {
+                        return Err(RepoError::Governance(format!(
+                            "{branch} is protected, held or frozen here: its history is not replaced by a pull"
+                        )));
+                    }
                 }
+                backup = Some(old.clone());
             }
+        }
+        // A forward move or a new branch, judged as a push would be.
+        if hub && backup.is_none() {
+            self.check_received_rules(&refs, branch, old.as_deref(), &tip, v)?;
+        }
+        if hub {
+            // File locks bind every move here, a replacement included.
+            self.check_received_locks(&refs, old.as_deref(), &tip)?;
+            // And the names a push would be refused (RN2-12).
+            self.check_received_names(&refs, old.as_deref(), &tip)?;
         }
         if current {
             if self.read_merge_state().is_some() {
@@ -5576,6 +5721,28 @@ impl Repo {
             if !dirty.is_empty() {
                 return Err(RepoError::Dirty(dirty));
             }
+        }
+        // The replaced history is kept on a backup branch, made only now
+        // that nothing else can refuse the pull (RH-18). A name already
+        // taken is never reused or skipped: a branch pushed under the
+        // expected name would otherwise leave the old commits on no branch
+        // (RH-13).
+        if let Some(old) = &backup {
+            let base = format!("backup/{branch}-{}", &old[..8]);
+            let mut name = base.clone();
+            let mut n = 1;
+            while let Some(t) = refs.branches.get(&name) {
+                if t == old {
+                    break;
+                }
+                n += 1;
+                name = format!("{base}-{n}");
+            }
+            if !refs.branches.contains_key(&name) {
+                self.move_branch(&mut refs, &name, Some(old.clone()), "backup", by)?;
+            }
+        }
+        if current {
             let cur = match &old {
                 Some(o) => self.snapshot_visible(o, v)?,
                 None => Snapshot::new(),
@@ -5620,7 +5787,7 @@ impl Repo {
         repo.write_refs(&refs)?;
         let mut out = Vec::new();
         for b in src_refs.branches.keys() {
-            out.push(repo.pull(src, b, false, by, v, remote_vault)?);
+            out.push(repo.pull_inner(src, b, false, by, v, remote_vault, false)?);
         }
         repo.set_remote(src)?;
         Ok((repo, out))

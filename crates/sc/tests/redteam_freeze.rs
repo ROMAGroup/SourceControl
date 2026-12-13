@@ -607,6 +607,85 @@ fn rv_2_new_frozen_branch_frozen_only_in_a_non_head_branch() {
     );
 }
 
+/// RV-3 (pre-existing, same class as #29): a pull run in the hub moves a
+/// frozen branch with no judging at all; only a push is judged.
+#[test]
+fn rv_3_a_pull_in_the_hub_moves_a_frozen_branch_unjudged() {
+    let w = world(ALWAYS, "");
+    let x = on(&w, "work", true, "a", "unapproved\n", agent("claude", "p"));
+    set_ref(&w, "dev", &x);
+    let before = remote(&w, "dev");
+    assert!(refused(&push(&w, "dev")), "the push is refused");
+    let hub = Repo::open(&w.h).unwrap();
+    let r = hub.pull(&w.root, "dev", false, &person("ops"), None, None);
+    assert!(
+        r.is_err() && remote(&w, "dev") == before,
+        "a pull in the hub put {x} on frozen dev: {r:?}"
+    );
+}
+
+/// T124 fix: a pull with `--take-remote` in the hub does not replace the
+/// history of a branch its rules guard (here a freeze the branch's own
+/// tip added, pushed while the branch was not yet frozen).
+#[test]
+fn rv_3b_a_take_remote_pull_in_the_hub_does_not_replace_a_frozen_branch() {
+    let w = world("", "");
+    let init = w.repo.head().unwrap().unwrap();
+    // dev moves on to x1, whose rules freeze dev from now on.
+    put(
+        &w,
+        ".sc-governance",
+        &format!(
+            "{ALWAYS}\napprover alice {}\n",
+            gov::public_key_hex(&w.alice).unwrap()
+        ),
+    );
+    let x1 = on(&w, "dev", false, "a", "x1\n", person("p"));
+    push(&w, "dev").unwrap();
+    assert_eq!(remote(&w, "dev").as_deref(), Some(x1.as_str()));
+    // Another line from init.
+    w.repo.switch("main", None, false, &person("p")).unwrap();
+    w.repo
+        .create_branch("other", Some(&init), &person("p"))
+        .unwrap();
+    let x2 = on(&w, "other", false, "a", "x2\n", person("p"));
+    set_ref(&w, "dev", &x2);
+    let hub = Repo::open(&w.h).unwrap();
+    let r = hub.pull(&w.root, "dev", true, &person("ops"), None, None);
+    assert!(
+        r.is_err() && remote(&w, "dev").as_deref() == Some(x1.as_str()),
+        "a take-remote pull replaced frozen dev: {r:?}"
+    ); // And this hub still clones: frozen dev's commit is on no other
+    // branch, which a judged fill of the new clone would refuse.
+    let dst = w.d.path().join("clone");
+    assert!(Repo::clone_from(&w.h, &dst, &person("bea"), None, None).is_ok());
+}
+
+/// T124 fix, the other side: cloning a hub still works when a frozen
+/// branch sits on commits no other branch has and sorts after `main`.
+/// Filling a new clone is not judged (the source judged those branches);
+/// judged, `zdev` would be refused as a frozen branch made from new
+/// commits.
+#[test]
+fn rv_3c_cloning_a_hub_with_a_frozen_branch_still_works() {
+    let w = world("", "");
+    w.repo.create_branch("zdev", None, &person("p")).unwrap();
+    push(&w, "zdev").unwrap();
+    put(
+        &w,
+        ".sc-governance",
+        &format!(
+            "freeze zdev 2000-01-01 2999-12-31\napprover alice {}\n",
+            gov::public_key_hex(&w.alice).unwrap()
+        ),
+    );
+    on(&w, "zdev", false, "a", "z\n", person("p"));
+    push(&w, "zdev").unwrap();
+    let dst = w.d.path().join("clone");
+    let r = Repo::clone_from(&w.h, &dst, &person("bea"), None, None);
+    assert!(r.is_ok(), "the hub no longer clones: {:?}", r.err());
+}
+
 /// Issue #42 (studio lead: yes): a branch whose commit carries no rules
 /// file follows `main`'s. `legacy` dropped its rules file; `main` protects
 /// `legacy`. An agent's unapproved change pushed to it is refused, as it
