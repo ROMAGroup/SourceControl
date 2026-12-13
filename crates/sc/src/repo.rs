@@ -3275,27 +3275,31 @@ impl Repo {
             }
             Ok(false)
         };
-        // "Still there" by the journal's own last word on the branch, not
-        // the refs file, which a hand edit (T55) can set back.
-        let journaled_tip = journal
-            .iter()
-            .rev()
-            .find(|e| e.branch == branch)
-            .and_then(|e| e.new.clone());
-        let standing = match &journaled_tip {
-            Some(t) => first_parent_reaches(t, None)?,
-            None => false,
-        };
+        // Scanning the branch's moves from the newest: a move brought the
+        // commit if the commit is on its new tip's first-parent line and not
+        // on its old tip's; a move whose new tip lacks it ends the scan, as
+        // the commit is not there by the journal's account (an undo, a
+        // backward move, a deletion), and anything that put it back since
+        // left no journal line (review 5 of #45).
         let mut own = None;
-        if standing {
-            for (i, e) in journal.iter().enumerate().rev() {
-                if e.branch == branch
-                    && let Some(n) = &e.new
-                    && first_parent_reaches(n, e.old.as_deref())?
-                {
-                    own = Some(i);
-                    break;
-                }
+        for (i, e) in journal.iter().enumerate().rev() {
+            if e.branch != branch {
+                continue;
+            }
+            let on_new = match &e.new {
+                Some(n) => first_parent_reaches(n, None)?,
+                None => false,
+            };
+            if !on_new {
+                break;
+            }
+            let on_old = match &e.old {
+                Some(o) => first_parent_reaches(o, None)?,
+                None => false,
+            };
+            if !on_old {
+                own = Some(i);
+                break;
             }
         }
         let at = match own {
