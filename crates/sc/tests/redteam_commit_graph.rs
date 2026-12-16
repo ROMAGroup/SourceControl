@@ -860,7 +860,15 @@ fn review3_confirmed_refusal_drops_the_damaged_cache() {
     // inflated; every edge the walks read still checks out.
     plant(
         &hub,
-        &[(c1, 6), (x.clone(), 10), (c, 3), (dd, 4), (g, 5), (q, 11), (m, 12)],
+        &[
+            (c1, 6),
+            (x.clone(), 10),
+            (c, 3),
+            (dd, 4),
+            (g, 5),
+            (q, 11),
+            (m, 12),
+        ],
     );
     a_repo.switch("fb", None, false, &person()).unwrap();
     // Today the first landing is refused, the cache is kept, and the next
@@ -882,4 +890,3 @@ fn review3_confirmed_refusal_drops_the_damaged_cache() {
         "the hub still caches the wrong number after a refusal was contradicted"
     );
 }
-
