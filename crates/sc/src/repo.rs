@@ -3943,7 +3943,34 @@ impl Repo {
         v: Option<&Vault>,
     ) -> Result<(Vec<String>, bool)> {
         let range = self.range(ours, theirs)?;
-        for id in &range {
+        match self.judge_merge(gov, branch, &range, theirs, base, protected_branch, v) {
+            // A refusal can rest on a range a damaged `commit-graph`
+            // enlarged: confirm it with the exact range first (#46).
+            Err(RepoError::Governance(why)) => {
+                match self.exact_range_if_different(ours, theirs, &range)? {
+                    Some(exact) => {
+                        self.judge_merge(gov, branch, &exact, theirs, base, protected_branch, v)
+                    }
+                    None => Err(RepoError::Governance(why)),
+                }
+            }
+            r => r,
+        }
+    }
+
+    /// `check_merge` for a given range of new commits.
+    #[allow(clippy::too_many_arguments)]
+    fn judge_merge(
+        &self,
+        gov: &Governance,
+        branch: &str,
+        range: &[String],
+        theirs: &str,
+        base: Option<&str>,
+        protected_branch: bool,
+        v: Option<&Vault>,
+    ) -> Result<(Vec<String>, bool)> {
+        for id in range {
             let c = self.read_commit(id)?;
             if let Some(agent) = &c.by.agent {
                 // On a protected branch every file must be readable to be
@@ -4007,7 +4034,7 @@ impl Repo {
             }
         }
         let day = (now() / 86_400) as i64;
-        match self.approval_problem(gov, branch, &range, theirs, &protected, day)? {
+        match self.approval_problem(gov, branch, range, theirs, &protected, day)? {
             (None, over) => Ok((protected, over)),
             (Some(p), _) => Err(RepoError::Governance(p)),
         }
@@ -4299,13 +4326,26 @@ impl Repo {
                                 }
                             }
                         }
-                        let range = self.range(p1, theirs)?;
-                        if item.ok
-                            && let (Some(p), _) = self
+                        if item.ok {
+                            let range = self.range(p1, theirs)?;
+                            let mut problem = self
                                 .approval_problem(&gov, branch, &range, theirs, &protected, day)?
-                        {
-                            item.ok = false;
-                            item.problem = Some(p);
+                                .0;
+                            // Confirm a problem with the exact range (#46).
+                            if problem.is_some()
+                                && let Some(exact) =
+                                    self.exact_range_if_different(p1, theirs, &range)?
+                            {
+                                problem = self
+                                    .approval_problem(
+                                        &gov, branch, &exact, theirs, &protected, day,
+                                    )?
+                                    .0;
+                            }
+                            if let Some(p) = problem {
+                                item.ok = false;
+                                item.problem = Some(p);
+                            }
                         }
                     }
                     None => {
