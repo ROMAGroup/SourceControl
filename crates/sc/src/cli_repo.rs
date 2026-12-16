@@ -1498,7 +1498,7 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 None => r.current_branch()?,
             };
             let at = r.branches()?.get(&branch).cloned();
-            let g = r.governance_at(at.as_deref(), v.as_ref())?;
+            let g = r.branch_rules(&branch, at.as_deref(), v.as_ref())?;
             let rel = path.replace('\\', "/");
             let rel = rel.trim_start_matches("./").to_string();
             let owners = g.owners_of(&rel).map(|(o, _)| o.to_vec());

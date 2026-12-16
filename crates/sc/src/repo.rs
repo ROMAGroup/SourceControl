@@ -290,6 +290,10 @@ struct Refs {
     branches: BTreeMap<String, String>,
 }
 
+/// A branch move for [`Repo::arrived_protected`]: old tip, new tip, and
+/// `main`'s tip just before the move.
+type Move = (Option<String>, String, Option<String>);
+
 /// One line of the journal: a branch moved.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JournalEntry {
@@ -1831,7 +1835,7 @@ impl Repo {
                     .map_or("an empty tree".into(), |p| p[..12].to_string()),
             ));
         }
-        let gov = self.governance_at(parent.as_deref(), v)?;
+        let gov = self.branch_rules(&refs.head, parent.as_deref(), v)?;
         let mut merged_checks: Option<Vec<CheckRun>> = None;
         if merge.as_ref().is_some_and(|m| m.needs_checks) {
             let dir = scratch_dir("merged")?;
@@ -2622,7 +2626,7 @@ impl Repo {
         let o = self.snapshot_visible(&ours, v)?;
         let t = self.snapshot_visible(&theirs, v)?;
         let here = self.current_branch()?;
-        let gov = self.governance_at(Some(&ours), v)?;
+        let gov = self.branch_rules(&here, Some(&ours), v)?;
         let protected_branch = gov.is_protected_branch(&here);
         // Agent rules and freezes apply to every branch; approvals of
         // protected paths only on protected ones (RT-H6, RT-H8).
@@ -3170,7 +3174,7 @@ impl Repo {
         let current = refs.branches.get(&branch).cloned();
         // Fail closed: rules that cannot be read (for example a private
         // .sc-governance without the vault) stop the undo (RT-H1).
-        let gov = self.governance_at(current.as_deref(), v)?;
+        let gov = self.branch_rules(&branch, current.as_deref(), v)?;
         if gov.hold {
             return Err(RepoError::Governance(
                 "a legal hold is on: history may not be rewound. Commit a fix instead".into(),
@@ -3219,6 +3223,145 @@ impl Repo {
             None => fs::read_to_string(self.root.join(gov::GOV_FILE)).unwrap_or_default(),
         };
         Governance::parse(&text).map_err(|e| RepoError::Usage(e.to_string()))
+    }
+
+    /// [`Repo::branch_rules`] as they were when `landed` first came into
+    /// this repository, on any branch: `main` as the journal had it just
+    /// before that move, not as it is now (reviews of #45). If `main` was
+    /// not journaled yet then (a clone fills its branches in name order), or
+    /// there is no such move, `main` as it is now: never no rules. For `sc evidence`, which
+    /// judges past commits. On a clone the journal records when commits
+    /// arrived there, so the answer is approximate.
+    pub fn branch_rules_when(
+        &self,
+        branch: &str,
+        commit: Option<&str>,
+        landed: &str,
+        v: Option<&Vault>,
+    ) -> Result<Governance> {
+        let Some(c) = commit else {
+            return self.governance_at(None, v);
+        };
+        if branch == "main" || self.snapshot_visible(c, v)?.contains_key(gov::GOV_FILE) {
+            return self.governance_at(Some(c), v);
+        }
+        let journal = self.journal_entries()?;
+        let holds = |e: &JournalEntry| -> Result<bool> {
+            Ok(match &e.new {
+                Some(n) => n == landed || self.is_ancestor(landed, n)?,
+                None => false,
+            })
+        };
+        // The move on the judged branch itself that brought the commit
+        // (review 3 of #45): a commit put there by editing refs (T55) has
+        // none and is judged by `main` as it is now, never by an older and
+        // looser one. When that move created the branch, the commit came
+        // with it from elsewhere: it is judged from its first arrival on any
+        // branch (review 2 of #45).
+        // The latest move on the judged branch that put the commit on its
+        // first-parent line, and only while it is still there (review 4 of
+        // #45): a commit that came in under a second parent, or was moved
+        // there and undone, and was then put back by hand, has no such move.
+        // Whether `landed` is on a commit's first-parent line, remembered
+        // for every commit a walk passes, so the scan below reads each
+        // commit once instead of walking to the root per move (review 6 of
+        // #45: cubic before, 1,000 commits took 43 s).
+        let memo: std::cell::RefCell<std::collections::HashMap<String, bool>> = Default::default();
+        let first_parent_reaches = |from: &str, _stop: Option<&str>| -> Result<bool> {
+            let mut path = Vec::new();
+            let mut cur = Some(from.to_string());
+            let found = loop {
+                let Some(c) = cur else { break false };
+                if let Some(&known) = memo.borrow().get(&c) {
+                    break known;
+                }
+                if c == landed {
+                    path.push(c);
+                    break true;
+                }
+                let next = self.read_commit(&c)?.parents.into_iter().next();
+                path.push(c);
+                cur = next;
+            };
+            let mut m = memo.borrow_mut();
+            for c in path {
+                m.insert(c, found);
+            }
+            Ok(found)
+        };
+        // Scanning the branch's moves from the newest: a move brought the
+        // commit if the commit is on its new tip's first-parent line and not
+        // on its old tip's; a move whose new tip lacks it ends the scan, as
+        // the commit is not there by the journal's account (an undo, a
+        // backward move, a deletion), and anything that put it back since
+        // left no journal line (review 5 of #45).
+        let mut own = None;
+        for (i, e) in journal.iter().enumerate().rev() {
+            if e.branch != branch {
+                continue;
+            }
+            let on_new = match &e.new {
+                Some(n) => first_parent_reaches(n, None)?,
+                None => false,
+            };
+            if !on_new {
+                break;
+            }
+            let on_old = match &e.old {
+                Some(o) => first_parent_reaches(o, None)?,
+                None => false,
+            };
+            if !on_old {
+                own = Some(i);
+                break;
+            }
+        }
+        let at = match own {
+            Some(i) if journal[i].old.is_none() => {
+                let mut first = i;
+                for (k, e) in journal[..i].iter().enumerate() {
+                    if holds(e)? {
+                        first = k;
+                        break;
+                    }
+                }
+                Some(first)
+            }
+            other => other,
+        };
+        let main = at.and_then(|i| {
+            journal[..i]
+                .iter()
+                .rev()
+                .find(|e| e.branch == "main")
+                .and_then(|e| e.new.clone())
+        });
+        match main {
+            Some(m) => self.governance_at(Some(&m), v),
+            None => self.branch_rules(branch, commit, v),
+        }
+    }
+
+    /// The rules that bind `branch` at `commit`: the commit's own rules
+    /// file, or, when it carries none, `main`'s (studio lead's decision on
+    /// issue #42). A branch that drops or never had a rules file cannot
+    /// leave the rules `main` sets for it; before, it was judged by no
+    /// rules at all (RH-16). `main` itself, and a repository with no `main`,
+    /// keep the plain reading.
+    pub fn branch_rules(
+        &self,
+        branch: &str,
+        commit: Option<&str>,
+        v: Option<&Vault>,
+    ) -> Result<Governance> {
+        if let Some(c) = commit
+            && branch != "main"
+            && !self.snapshot_visible(c, v)?.contains_key(gov::GOV_FILE)
+            && let Some(m) = self.read_refs()?.branches.get("main")
+        {
+            return self.governance_at(Some(m), v);
+        }
+        self.governance_at(commit, v)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3345,7 +3488,9 @@ impl Repo {
             Some(f) => self.snapshot(f, v)?,
             None => Snapshot::new(),
         };
-        let gov = self.governance_at(from.as_deref(), v)?;
+        // Not tied to the checked-out branch: the commit's own rules, or
+        // `main`'s when it has none (review 2 of #45).
+        let gov = self.branch_rules("", from.as_deref(), v)?;
         Ok(self.integrity_between(&gov, &a, &self.snapshot(to, v)?, v))
     }
 
@@ -3361,7 +3506,7 @@ impl Repo {
         let Some(tip) = self.branches()?.get(into).cloned() else {
             return Ok(vec![]);
         };
-        let gov = self.governance_at(Some(&tip), v)?;
+        let gov = self.branch_rules(into, Some(&tip), v)?;
         let base = match self.merge_base(&tip, &commit)? {
             Some(b) => self.snapshot(&b, v)?,
             None => Snapshot::new(),
@@ -3372,7 +3517,7 @@ impl Repo {
     /// Test-integrity findings for the uncommitted changes.
     pub fn integrity_working(&self, v: Option<&Vault>) -> Result<Vec<Finding>> {
         let head = self.head()?;
-        let gov = self.governance_at(head.as_deref(), v)?;
+        let gov = self.branch_rules(&self.current_branch()?, head.as_deref(), v)?;
         let a = self.head_snapshot(v)?;
         let pol = Policy::load(&self.root)?;
         let entries = self.working_entries(&pol)?;
@@ -3512,7 +3657,7 @@ impl Repo {
         let into_tip = self.branches()?.get(into).cloned().ok_or_else(|| {
             RepoError::Usage(format!("no branch named {into:?} to take the checks from"))
         })?;
-        let gov = self.governance_at(Some(&into_tip), v)?;
+        let gov = self.branch_rules(into, Some(&into_tip), v)?;
         if gov.checks.is_empty() {
             return Err(RepoError::Usage(format!(
                 "{} on {into} has no `check <name> <command>` lines, so there is nothing to run",
@@ -3662,7 +3807,7 @@ impl Repo {
     /// A new protected branch must start from history that is already on a
     /// protected branch, so unapproved work cannot become its history (RT-H5).
     fn check_new_protected_branch(&self, refs: &Refs, name: &str, at: &str) -> Result<()> {
-        let gov = self.governance_at(Some(at), None)?;
+        let gov = self.branch_rules(name, Some(at), None)?;
         let here = match refs.branches.get(&refs.head) {
             Some(h) => self.governance_at(Some(h), None)?,
             None => Governance::default(),
@@ -3671,14 +3816,23 @@ impl Repo {
             return Ok(());
         }
         // Read once for every branch (RP-10).
-        let mut journal: BTreeMap<String, Vec<(Option<String>, String)>> = BTreeMap::new();
+        // Each move with `main` as it stood just before it: whether a move
+        // was judged depends on the rules then, not now (#45 follow-up).
+        let mut journal: BTreeMap<String, Vec<Move>> = BTreeMap::new();
+        let mut main_tip: Option<String> = None;
         for e in self.journal_entries()? {
             if let Some(n) = e.new {
-                journal.entry(e.branch).or_default().push((e.old, n));
+                let was = main_tip.clone();
+                if e.branch == "main" {
+                    main_tip = Some(n.clone());
+                }
+                journal.entry(e.branch).or_default().push((e.old, n, was));
             }
         }
         for (b, tip) in &refs.branches {
-            if self.governance_at(Some(tip), None)?.is_protected_branch(b)
+            if self
+                .branch_rules(b, Some(tip), None)?
+                .is_protected_branch(b)
                 && self.arrived_protected(
                     b,
                     tip,
@@ -3709,13 +3863,8 @@ impl Repo {
     /// not reached counts as a move from the last journaled commit only
     /// while it is pending in this process, as an import's branches are; a
     /// tip already on disk with no journal line is not trusted (RP-7).
-    fn arrived_protected(
-        &self,
-        b: &str,
-        tip: &str,
-        at: &str,
-        moves: &[(Option<String>, String)],
-    ) -> Result<bool> {
+    #[allow(clippy::type_complexity)]
+    fn arrived_protected(&self, b: &str, tip: &str, at: &str, moves: &[Move]) -> Result<bool> {
         // `at` must still be on `b`'s own line: a move that brought it can
         // since have been undone.
         let mut cur = Some(tip.to_string());
@@ -3726,15 +3875,16 @@ impl Repo {
             }
         }
         let mut moves = moves.to_vec();
-        if moves.last().map(|(_, n)| n.as_str()) != Some(tip) {
+        if moves.last().map(|(_, n, _)| n.as_str()) != Some(tip) {
             let on_disk = self.read_refs()?.branches.get(b).cloned();
             if on_disk.as_deref() == Some(tip) {
                 return Ok(false);
             }
-            let last = moves.last().map(|(_, n)| n.clone());
-            moves.push((last, tip.to_string()));
+            let last = moves.last().map(|(_, n, _)| n.clone());
+            let main_now = self.read_refs()?.branches.get("main").cloned();
+            moves.push((last, tip.to_string(), main_now));
         }
-        for (old, new) in moves.iter().rev() {
+        for (old, new, main_then) in moves.iter().rev() {
             // Walk the move's first-parent line from `new` down to `old`.
             let mut cur = Some(new.clone());
             let mut found = false;
@@ -3751,10 +3901,23 @@ impl Repo {
             if !found {
                 continue;
             }
-            return Ok(match old {
-                Some(old) => self.governance_at(Some(old), None)?.is_protected_branch(b),
-                None => self.governance_at(Some(new), None)?.is_protected_branch(b),
-            });
+            // The rules then: the commit's own file, or `main` as it was
+            // just before this move. Today's `main` would count a move made
+            // while nothing protected `b` as judged.
+            let at_commit = old.as_deref().unwrap_or(new);
+            let rules = if b == "main"
+                || self
+                    .snapshot_visible(at_commit, None)?
+                    .contains_key(gov::GOV_FILE)
+            {
+                self.governance_at(Some(at_commit), None)?
+            } else {
+                match main_then {
+                    Some(m) => self.governance_at(Some(m), None)?,
+                    None => Governance::default(),
+                }
+            };
+            return Ok(rules.is_protected_branch(b));
         }
         Ok(false)
     }
@@ -4041,7 +4204,12 @@ impl Repo {
             problem: None,
         };
         if let Some(p1) = &p1 {
-            let gov = self.governance_at(Some(p1), v)?;
+            // Judging now (a push): the rules as they are. Judging the
+            // past (`sc evidence`): as they were when this commit landed.
+            let gov = match today {
+                Some(_) => self.branch_rules(branch, Some(p1), v)?,
+                None => self.branch_rules_when(branch, Some(p1), &id, v)?,
+            };
             let day = today.unwrap_or((c.time / 86_400) as i64);
             let protected_branch = gov.is_protected_branch(branch);
             // While frozen, any branch is judged like a protected one, and
@@ -4196,7 +4364,7 @@ impl Repo {
             commits.push(item);
             cur = p1;
         }
-        let gov = self.governance_at(head.as_deref(), v)?;
+        let gov = self.branch_rules(branch, head.as_deref(), v)?;
         let summary = EvidenceSummary {
             changes: commits.len(),
             by_agents: commits.iter().filter(|c| c.by.agent.is_some()).count(),
@@ -5111,7 +5279,7 @@ impl Repo {
                 // binds the new branch (RV-2).
                 let today = (now() / 86_400) as i64;
                 let line = |at: &str| -> Result<Option<usize>> {
-                    let gov = self.governance_at(Some(at), v)?;
+                    let gov = self.branch_rules(branch, Some(at), v)?;
                     Ok(gov.frozen(branch, today).map(|f| f.line))
                 };
                 let mut freeze = line(tip)?;
@@ -5163,7 +5331,7 @@ impl Repo {
                         "the remote's {branch} has commits yours does not. Pull first (`sc pull`), then push again"
                     )));
                 }
-                let gov = self.governance_at(Some(old), v)?;
+                let gov = self.branch_rules(branch, Some(old), v)?;
                 // A freeze applies to every branch (governance.md rule 6):
                 // a frozen branch is judged like a protected one while the
                 // freeze lasts, by today's date, not the commits' own.
@@ -5247,7 +5415,7 @@ impl Repo {
         // A protected or held branch is a person's call, even when the
         // change would fast-forward: landing is a merge, and merges into
         // protected branches go through approvals.
-        let gov = self.governance_at(Some(&cur), v)?;
+        let gov = self.branch_rules(onto, Some(&cur), v)?;
         if gov.hold || gov.is_protected_branch(onto) {
             return Err(RepoError::Governance(format!(
                 "{onto} is protected: the remote does not merge into it by itself. Merge {from} locally, get the approvals it needs, and push"

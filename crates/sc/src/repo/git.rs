@@ -1005,13 +1005,13 @@ impl Repo {
                 let (before, govs) = match &base {
                     Some(o) => (
                         self.snapshot_visible(o, v)?,
-                        vec![self.governance_at(Some(o), v)?],
+                        vec![self.branch_rules(b, Some(o), v)?],
                     ),
                     None => (
                         Snapshot::new(),
                         refs.branches
-                            .values()
-                            .map(|t| self.governance_at(Some(t), v))
+                            .iter()
+                            .map(|(n, t)| self.branch_rules(n, Some(t), v))
                             .collect::<Result<Vec<_>>>()?,
                     ),
                 };

@@ -685,3 +685,55 @@ fn rv_3c_cloning_a_hub_with_a_frozen_branch_still_works() {
     let r = Repo::clone_from(&w.h, &dst, &person("bea"), None, None);
     assert!(r.is_ok(), "the hub no longer clones: {:?}", r.err());
 }
+
+/// Issue #42 (studio lead: yes): a branch whose commit carries no rules
+/// file follows `main`'s. `legacy` dropped its rules file; `main` protects
+/// `legacy`. An agent's unapproved change pushed to it is refused, as it
+/// would be if `legacy` carried those rules itself (RH-16).
+#[test]
+fn issue_42_a_branch_without_rules_follows_mains() {
+    let w = world("", "");
+    w.repo.create_branch("legacy", None, &person("p")).unwrap();
+    w.repo.switch("legacy", None, false, &person("p")).unwrap();
+    fs::remove_file(w.root.join(".sc-governance")).unwrap();
+    commit(&w, "no rules", person("p"));
+    push(&w, "legacy").unwrap();
+    w.repo.switch("main", None, false, &person("p")).unwrap();
+    put(
+        &w,
+        ".sc-governance",
+        &format!(
+            "branch legacy\nprotect q\napprover alice {}\n",
+            gov::public_key_hex(&w.alice).unwrap()
+        ),
+    );
+    commit(&w, "protect legacy", person("p"));
+    push(&w, "main").unwrap();
+    let before = remote(&w, "legacy");
+    // Locally too: the agent's commit straight onto legacy is refused.
+    w.repo.switch("legacy", None, false, &person("p")).unwrap();
+    put(&w, "q", "direct\n");
+    let direct = w.repo.commit(
+        &sc::repo::CommitOpts {
+            message: "direct".into(),
+            by: agent("claude", "p"),
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(
+        direct.is_err(),
+        "a local commit on legacy took main's protection lightly: {direct:?}"
+    );
+    put(&w, "q", "y\n");
+    // The client's own check refuses the commit on legacy now; made on a
+    // side branch and moved there by hand, as a client that skips it would.
+    w.repo.switch("legacy", None, false, &person("p")).unwrap();
+    let y = on(&w, "side", true, "q", "y\n", agent("claude", "p"));
+    set_ref(&w, "legacy", &y);
+    let r = push(&w, "legacy");
+    assert!(
+        r.is_err() && remote(&w, "legacy") == before,
+        "an unapproved commit landed on legacy, which main protects: {r:?}"
+    );
+}
