@@ -545,6 +545,27 @@ fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// A missing object file is damage to the repository, not an I/O fault.
+fn missing(id: &str, e: io::Error) -> RepoError {
+    if e.kind() == io::ErrorKind::NotFound {
+        RepoError::Corrupt(format!("object {id} is missing"))
+    } else {
+        RepoError::Io(e)
+    }
+}
+
+/// Flushes directories, so the files just renamed into them survive a
+/// crash. One flush per directory covers every rename in it.
+fn sync_dirs(dirs: &[PathBuf]) -> io::Result<()> {
+    #[cfg(unix)]
+    for d in dirs {
+        fs::File::open(d)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = dirs;
+    Ok(())
+}
+
 fn is_id(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
@@ -1180,20 +1201,98 @@ impl Repo {
             .collect();
         shards.sort();
         shards.dedup();
-        for d in shards {
+        for d in &shards {
             fs::create_dir_all(d)?;
         }
         par_map_min(&missing, 2, |(id, full)| {
-            vault::write_atomic(&self.object_path(id), full.as_ref())
+            self.put_object_file(id, |f| Ok(f.write_all(full.as_ref())?))
         })
         .into_iter()
-        .collect::<io::Result<Vec<()>>>()?;
+        .collect::<Result<Vec<()>>>()?;
+        sync_dirs(&shards)?;
         Ok(())
     }
 
-    /// Reads an object, checking its id and kind, so a damaged or swapped
-    /// object is an error rather than wrong data.
-    fn get_object(&self, kind: &str, id: &str) -> Result<Vec<u8>> {
+    /// Writes one object: `fill` writes its bytes to a new temporary file,
+    /// which is flushed and then renamed into place, so a crash leaves the
+    /// object whole or absent. The caller flushes the object's directory
+    /// (once for a whole batch, with `sync_dirs`) before relying on it.
+    fn put_object_file(
+        &self,
+        id: &str,
+        fill: impl FnOnce(&mut fs::File) -> Result<()>,
+    ) -> Result<()> {
+        let dir = self.dir.join("objects").join(&id[..2]);
+        let mut rnd = [0u8; 8];
+        getrandom::fill(&mut rnd).map_err(|_| io::Error::other("random failed"))?;
+        let tmp = dir.join(format!(".tmp-{}", crypto::hex(&rnd)));
+        let result = (|| {
+            let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+            fill(&mut f)?;
+            f.sync_all()?;
+            drop(f);
+            vault::retry_io(|| fs::rename(&tmp, self.object_path(id)))?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
+    }
+
+    /// Copies one object from `from` into this repository, checking its
+    /// id and kind as the bytes pass, without holding it in memory. A
+    /// damaged or swapped object is an error and is never written.
+    fn copy_object_from(&self, from: &Repo, kind: &str, id: &str) -> Result<()> {
+        let path = from.open_object_path(id)?;
+        let mut src = vault::retry_io(|| fs::File::open(&path)).map_err(|e| missing(id, e))?;
+        if src.metadata()?.len() > MAX_OBJECT {
+            return Err(RepoError::Corrupt(format!(
+                "{} is larger than allowed",
+                path.display()
+            )));
+        }
+        let prefix = format!("sc-{kind}\n");
+        self.put_object_file(id, |dst| {
+            let mut h = blake3::Hasher::new();
+            let mut head = Vec::with_capacity(prefix.len());
+            let mut total = 0u64;
+            let mut buf = vec![0u8; 256 * 1024];
+            loop {
+                let n = src.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                total += n as u64;
+                if total > MAX_OBJECT {
+                    return Err(RepoError::Corrupt(format!(
+                        "{} is larger than allowed",
+                        path.display()
+                    )));
+                }
+                let chunk = &buf[..n];
+                if head.len() < prefix.len() {
+                    let take = (prefix.len() - head.len()).min(n);
+                    head.extend_from_slice(&chunk[..take]);
+                }
+                h.update(chunk);
+                dst.write_all(chunk)?;
+            }
+            if crypto::hex(h.finalize().as_bytes()) != id {
+                return Err(RepoError::Corrupt(format!(
+                    "object {id} does not match its id"
+                )));
+            }
+            if head != prefix.as_bytes() {
+                return Err(RepoError::Corrupt(format!("object {id} is not a {kind}")));
+            }
+            Ok(())
+        })
+    }
+
+    /// The path of an object that must be read: a well-formed id naming a
+    /// plain file.
+    fn open_object_path(&self, id: &str) -> Result<PathBuf> {
         if !is_id(id) {
             return Err(RepoError::Corrupt(format!("bad object id {id:?}")));
         }
@@ -1203,10 +1302,24 @@ impl Repo {
                 "object {id} is not a plain file"
             )));
         }
-        let mut full = read_capped(&path, MAX_OBJECT).map_err(|e| match e {
-            RepoError::Io(io) if io.kind() == io::ErrorKind::NotFound => {
-                RepoError::Corrupt(format!("object {id} is missing"))
-            }
+        Ok(path)
+    }
+
+    /// Reads an object, checking its id and kind, so a damaged or swapped
+    /// object is an error rather than wrong data.
+    fn get_object(&self, kind: &str, id: &str) -> Result<Vec<u8>> {
+        let mut full = self.get_framed(kind, id)?;
+        // In place: a large blob is never held twice.
+        full.drain(..kind.len() + 4);
+        Ok(full)
+    }
+
+    /// Reads an object with its header, checked like `get_object`: the
+    /// bytes stored on disk, ready to write elsewhere unchanged.
+    fn get_framed(&self, kind: &str, id: &str) -> Result<Vec<u8>> {
+        let path = self.open_object_path(id)?;
+        let full = read_capped(&path, MAX_OBJECT).map_err(|e| match e {
+            RepoError::Io(io) => missing(id, io),
             other => other,
         })?;
         if crypto::hex(&crypto::public_id(&full)) != id {
@@ -1218,8 +1331,6 @@ impl Repo {
         if !full.starts_with(prefix.as_bytes()) {
             return Err(RepoError::Corrupt(format!("object {id} is not a {kind}")));
         }
-        // In place: a large blob is never held twice.
-        full.drain(..prefix.len());
         Ok(full)
     }
 
@@ -5154,7 +5265,7 @@ impl Repo {
             if !seen.insert(id.clone()) || to.has_object(&id) {
                 continue;
             }
-            let raw = self.get_object("commit", &id)?;
+            let raw = self.get_framed("commit", &id)?;
             let c = self.read_commit(&id)?;
             // Directories and files this commit needs that `to` lacks.
             let mut stack = vec![(c.tree.clone(), 0usize)];
@@ -5165,7 +5276,7 @@ impl Repo {
                 if depth > MAX_DEPTH {
                     return Err(RepoError::Corrupt(format!("tree {t}: nested too deeply")));
                 }
-                let node_raw = self.get_object("tree", &t)?;
+                let node_raw = self.get_framed("tree", &t)?;
                 let node = self.read_tree_node(&t)?;
                 // Names are checked as each new directory is accepted, so
                 // an unsafe path never reaches the other side.
@@ -5186,27 +5297,32 @@ impl Repo {
                     }
                     stack.push((sub, depth + 1));
                 }
-                trees.push((t, framed("tree", &node_raw)));
+                trees.push((t, node_raw));
             }
             // The whole tree must be one that can be checked out, before
             // any of this commit is accepted (RT2-X01).
             self.read_tree(&c.tree)?;
             q.extend(c.parents.iter().cloned());
-            new_commits.push((id, framed("commit", &raw)));
+            new_commits.push((id, raw));
         }
-        // Files first, in parallel and in bounded batches (each is checked
-        // against its id as it is read); then directories; commits last,
-        // oldest first. So a commit object on disk always has everything
-        // beneath it, which is what lets the walk above stop early.
-        for chunk in blobs.chunks(256) {
-            let batch: Vec<(String, Vec<u8>)> = par_map(chunk, |b| {
-                self.get_object("blob", b)
-                    .map(|d| (b.clone(), framed("blob", &d)))
-            })
+        // Files first, streamed in parallel (each is checked against its id
+        // as it is copied, so memory stays flat whatever their size), and
+        // their directories flushed; then directories; commits last, oldest
+        // first. So a commit object on disk always has everything beneath
+        // it, which is what lets the walk above stop early.
+        let mut shards: Vec<PathBuf> = blobs
+            .iter()
+            .map(|b| to.dir.join("objects").join(&b[..2]))
+            .collect();
+        shards.sort();
+        shards.dedup();
+        for d in &shards {
+            fs::create_dir_all(d)?;
+        }
+        par_map(&blobs, |b| to.copy_object_from(self, "blob", b))
             .into_iter()
-            .collect::<Result<_>>()?;
-            to.write_batch(&batch)?;
-        }
+            .collect::<Result<Vec<()>>>()?;
+        sync_dirs(&shards)?;
         to.write_batch(&trees)?;
         new_commits.reverse();
         to.write_in_order(&new_commits)?;
@@ -6032,5 +6148,94 @@ mod stream_tests {
             r.get_object("tree", &id),
             Err(RepoError::Corrupt(_))
         ));
+    }
+
+    /// Files in a shard directory other than finished objects: a leftover
+    /// temporary file would mean a refused copy left debris behind.
+    fn leftovers(r: &Repo, id: &str) -> Vec<String> {
+        let dir = r.dir.join("objects").join(&id[..2]);
+        fs::read_dir(dir)
+            .map(|it| {
+                it.filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|n| n.starts_with('.'))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn two_repos() -> (tempfile::TempDir, Repo, Repo) {
+        let d = tempfile::tempdir().unwrap();
+        let a = Repo::init(&d.path().join("a")).unwrap();
+        let b = Repo::init(&d.path().join("b")).unwrap();
+        (d, a, b)
+    }
+
+    #[test]
+    fn copied_objects_arrive_byte_exact() {
+        let (_d, a, b) = two_repos();
+        for n in [0, 1, 255 * 1024, 256 * 1024, 256 * 1024 + 1, 3 << 20] {
+            let full = framed("blob", &sample(n));
+            let id = crypto::hex(&crypto::public_id(&full));
+            a.write_batch(&[(id.clone(), full.clone())]).unwrap();
+            fs::create_dir_all(b.dir.join("objects").join(&id[..2])).unwrap();
+            b.copy_object_from(&a, "blob", &id).unwrap();
+            assert_eq!(fs::read(b.object_path(&id)).unwrap(), full, "size {n}");
+            assert!(leftovers(&b, &id).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_damaged_object_is_refused_and_leaves_nothing() {
+        let (_d, a, b) = two_repos();
+        let full = framed("blob", &sample(600_000));
+        let id = crypto::hex(&crypto::public_id(&full));
+        a.write_batch(&[(id.clone(), full.clone())]).unwrap();
+        fs::create_dir_all(b.dir.join("objects").join(&id[..2])).unwrap();
+        // One flipped byte past the first read buffer.
+        let mut bad = full.clone();
+        bad[400_000] ^= 1;
+        fs::write(a.object_path(&id), &bad).unwrap();
+        let e = b.copy_object_from(&a, "blob", &id).unwrap_err();
+        assert!(e.to_string().contains("does not match its id"), "{e}");
+        assert!(!b.object_path(&id).exists());
+        assert!(leftovers(&b, &id).is_empty());
+        // Cut short.
+        fs::write(a.object_path(&id), &full[..1000]).unwrap();
+        assert!(b.copy_object_from(&a, "blob", &id).is_err());
+        assert!(!b.object_path(&id).exists());
+        assert!(leftovers(&b, &id).is_empty());
+    }
+
+    #[test]
+    fn a_copy_checks_the_kind_and_the_source() {
+        let (_d, a, b) = two_repos();
+        let full = framed("tree", b"not a blob");
+        let id = crypto::hex(&crypto::public_id(&full));
+        a.write_batch(&[(id.clone(), full)]).unwrap();
+        fs::create_dir_all(b.dir.join("objects").join(&id[..2])).unwrap();
+        let e = b.copy_object_from(&a, "blob", &id).unwrap_err();
+        assert!(e.to_string().contains("is not a blob"), "{e}");
+        assert!(!b.object_path(&id).exists());
+        assert!(leftovers(&b, &id).is_empty());
+        // Missing, and not a plain file, are damage, not I/O faults.
+        let gone = "0".repeat(64);
+        let e = b.copy_object_from(&a, "blob", &gone).unwrap_err();
+        assert!(e.to_string().contains("is missing"), "{e}");
+        assert!(matches!(
+            b.copy_object_from(&a, "blob", "../../x"),
+            Err(RepoError::Corrupt(_))
+        ));
+        #[cfg(unix)]
+        {
+            let target = framed("blob", b"elsewhere");
+            let tid = crypto::hex(&crypto::public_id(&target));
+            let outside = _d.path().join("outside");
+            fs::write(&outside, &target).unwrap();
+            fs::create_dir_all(a.dir.join("objects").join(&tid[..2])).unwrap();
+            std::os::unix::fs::symlink(&outside, a.object_path(&tid)).unwrap();
+            let e = b.copy_object_from(&a, "blob", &tid).unwrap_err();
+            assert!(e.to_string().contains("not a plain file"), "{e}");
+        }
     }
 }
