@@ -3932,32 +3932,43 @@ impl Repo {
     /// Whether `commit` has an acceptable check record for going into `branch`.
     fn check_status(&self, gov: &Governance, commit: &str, branch: &str) -> Result<CheckStatus> {
         let mut why = "no check result is recorded for this commit".to_string();
-        // The newest acceptable record decides.
-        for r in self.check_records(commit)?.into_iter().rev() {
+        // The newest acceptable record by its own (signed) time decides, not
+        // its place in the file, which nothing signs (RT VA-2). On a tie
+        // the stricter one does: failing, then the most blocking audits.
+        let mut best: Option<((u64, bool, usize), CheckRecord)> = None;
+        for r in self.check_records(commit)? {
             match r.verify(gov, &self.id, commit, branch) {
                 Err(e) => why = format!("a recorded result {e}"),
-                Ok(()) if !r.passed() => {
-                    let bad: Vec<&str> = r
-                        .checks
-                        .iter()
-                        .filter(|c| !c.ok)
-                        .map(|c| c.name.as_str())
-                        .collect();
-                    return Ok(CheckStatus::Failed(format!("failing: {}", bad.join(", "))));
-                }
                 Ok(()) => {
-                    return Ok(CheckStatus::Passed {
-                        audit_blocked: r.blocking_audits(gov),
-                        replay_failed: if r.replay == "failed" {
-                            r.restored
-                        } else {
-                            vec![]
-                        },
-                    });
+                    let rank = (r.time, !r.passed(), r.blocking_audits(gov).len());
+                    if best.as_ref().is_none_or(|(b, _)| rank >= *b) {
+                        best = Some((rank, r));
+                    }
                 }
             }
         }
-        Ok(CheckStatus::Missing(why))
+        let Some((_, r)) = best else {
+            return Ok(CheckStatus::Missing(why));
+        };
+        if !r.passed() {
+            let bad: Vec<&str> = r
+                .checks
+                .iter()
+                .filter(|c| !c.ok)
+                .map(|c| c.name.as_str())
+                .collect();
+            return Ok(CheckStatus::Failed(format!("failing: {}", bad.join(", "))));
+        }
+        let audit_blocked = r.blocking_audits(gov);
+        Ok(CheckStatus::Passed {
+            audits_time: (!audit_blocked.is_empty()).then_some(r.time),
+            audit_blocked,
+            replay_failed: if r.replay == "failed" {
+                r.restored
+            } else {
+                vec![]
+            },
+        })
     }
 
     fn export(&self, snap: &Snapshot, dir: &Path, v: Option<&Vault>) -> Result<()> {
@@ -4492,13 +4503,16 @@ impl Repo {
             vec![]
         };
         let mut protected = protected;
+        let mut audits_after = None;
         if protected_branch && gov.needs_record() {
             let rec = self.check_status(gov, theirs, branch)?;
             match rec {
                 CheckStatus::Passed {
                     replay_failed,
                     audit_blocked,
+                    audits_time,
                 } => {
+                    audits_after = audits_time;
                     // The original tests fail on the new code: the edited
                     // tests need a person's approval like a protected path.
                     // So does a change an audit found something blocking in.
@@ -4520,7 +4534,7 @@ impl Repo {
             }
         }
         let day = (now() / 86_400) as i64;
-        match self.approval_problem(gov, branch, range, theirs, &protected, day)? {
+        match self.approval_problem(gov, branch, range, theirs, &protected, day, audits_after)? {
             (None, over) => Ok((protected, over)),
             (Some(p), _) => Err(RepoError::Governance(p)),
         }
@@ -4529,6 +4543,10 @@ impl Repo {
     /// The rule a set of approvals fails, if any: enough distinct approvers
     /// who wrote none of the commits, an owner for every owned path, and a
     /// freeze override during a freeze. Shared by merge and `sc evidence`.
+    /// With `not_before` (audits found something blocking), only approvals
+    /// given at or after that time count: one given before anyone saw the
+    /// findings does not cover them (RT VA-17).
+    #[allow(clippy::too_many_arguments)]
     fn approval_problem(
         &self,
         gov: &Governance,
@@ -4537,6 +4555,7 @@ impl Repo {
         theirs: &str,
         protected: &[String],
         day: i64,
+        not_before: Option<u64>,
     ) -> Result<(Option<String>, bool)> {
         let frozen = gov.frozen(branch, day);
         if protected.is_empty() && frozen.is_none() {
@@ -4552,7 +4571,9 @@ impl Repo {
             .approvals(theirs)?
             .into_iter()
             .filter(|a| {
-                a.verify(gov, &self.id, theirs, branch).is_ok() && !authors.contains(&a.name)
+                a.verify(gov, &self.id, theirs, branch).is_ok()
+                    && !authors.contains(&a.name)
+                    && not_before.is_none_or(|t| a.time >= t)
             })
             .collect();
         let names: BTreeSet<&str> = valid.iter().map(|a| a.name.as_str()).collect();
@@ -4560,10 +4581,15 @@ impl Repo {
         if !protected.is_empty() && names.len() < gov.min_approvals {
             return Ok((
                 Some(format!(
-                    "{short} changes paths that need a person on {branch} (protected, its tests were weakened, or an audit found something that blocks: {}); it needs {} approval(s) from people who wrote none of it, and has {}. A person runs `sc approve {short}` with their approver key",
+                    "{short} changes paths that need a person on {branch} (protected, its tests were weakened, or an audit found something that blocks: {}); it needs {} approval(s) from people who wrote none of it, and has {}{}. A person runs `sc approve {short}` with their approver key",
                     protected.join(", "),
                     gov.min_approvals,
-                    names.len()
+                    names.len(),
+                    if not_before.is_some() {
+                        " (approvals given before `sc verify` found what the audits found do not count)"
+                    } else {
+                        ""
+                    }
                 )),
                 false,
             ));
@@ -4781,22 +4807,27 @@ impl Repo {
                         } else {
                             id.as_str()
                         };
+                        let mut audits_after: Option<u64> = None;
                         if gov.needs_record() {
                             // Edited tests whose originals fail still need approval.
                             if judged != theirs
                                 && let CheckStatus::Passed {
                                     replay_failed,
                                     audit_blocked,
+                                    audits_time,
                                 } = self.check_status(&gov, theirs, branch)?
                             {
                                 protected.extend(replay_failed);
                                 protected.extend(audit_blocked.iter().map(|a| audit_item(a)));
+                                audits_after = audits_after.max(audits_time);
                             }
                             match self.check_status(&gov, judged, branch)? {
                                 CheckStatus::Passed {
                                     replay_failed,
                                     audit_blocked,
+                                    audits_time,
                                 } => {
+                                    audits_after = audits_after.max(audits_time);
                                     let mut said = vec!["passed".to_string()];
                                     if !replay_failed.is_empty() {
                                         said.push("original tests fail (replay)".into());
@@ -4828,7 +4859,15 @@ impl Repo {
                         if item.ok {
                             let range = self.range(p1, theirs)?;
                             let mut problem = self
-                                .approval_problem(&gov, branch, &range, theirs, &protected, day)?
+                                .approval_problem(
+                                    &gov,
+                                    branch,
+                                    &range,
+                                    theirs,
+                                    &protected,
+                                    day,
+                                    audits_after,
+                                )?
                                 .0;
                             // Confirm a problem with the exact range (#46).
                             if problem.is_some()
@@ -4837,7 +4876,13 @@ impl Repo {
                             {
                                 problem = self
                                     .approval_problem(
-                                        &gov, branch, &exact, theirs, &protected, day,
+                                        &gov,
+                                        branch,
+                                        &exact,
+                                        theirs,
+                                        &protected,
+                                        day,
+                                        audits_after,
                                     )?
                                     .0;
                             }
@@ -5112,9 +5157,12 @@ fn audit_item(name: &str) -> String {
 enum CheckStatus {
     /// Passed; `replay_failed` lists edited tests whose originals fail on
     /// the new code, `audit_blocked` the audits with blocking findings.
+    /// `audits_time` is when the deciding record was made, when its audits
+    /// block: only approvals given then or later cover them (RT VA-17).
     Passed {
         replay_failed: Vec<String>,
         audit_blocked: Vec<String>,
+        audits_time: Option<u64>,
     },
     /// A valid record says a check failed.
     Failed(String),

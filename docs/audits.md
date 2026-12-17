@@ -166,7 +166,8 @@ Where the target branch's rules name audits, `sc verify` runs them on the
 same clean copy and base as `sc audits`, prints every finding, exits 1
 when one blocks, and stores a **format 2** check record. For each audit
 the record keeps its name and command, whether it completed, how many
-findings it had at each severity, and a hash of the findings. Then:
+findings it had at each severity (no hash: one would let a reader confirm
+a guess at a private finding). Then:
 - A merge into a protected branch needs a record whose audits are
   exactly the ones the rules name (same names and commands, same order).
   A record without them, or for other audits, is not accepted, so a
@@ -174,7 +175,13 @@ findings it had at each severity, and a hash of the findings. Then:
 - What blocks is decided at merge time from the counts and the rules'
   current `block=` level. Blocking findings put `audit <name>` on the
   list of things a person must approve (`sc approve`), with the same
-  number of approvers and freeze rules as a protected path.
+  number of approvers and freeze rules as a protected path. Only
+  approvals given at or after the record was made count for them, so an
+  approval given before anyone saw the findings does not cover them.
+- When a commit has several accepted records, the newest by its own
+  signed time decides (the stricter on a tie), not its place in the file.
+- A record with audits must be format 2, whose signature covers them, and
+  counts far beyond what an audit reports are refused.
 - Rules with audits and no `check` lines also need a record.
 - A merge where both sides brought changes runs the checks on the
   merged result but not the audits. Its record is not accepted where
@@ -189,8 +196,8 @@ findings it had at each severity, and a hash of the findings. Then:
 - What an audit prints can quote private files, so it is shown to whoever
   ran it (its last 2,000 characters, on failure, each line marked `|` so
   it cannot pass for SourceControl's own) and never stored.
-- The check record keeps counts by severity and a hash of the findings,
-  never the findings: a finding's path or message can name a private
+- The check record keeps counts by severity, never the findings or a
+  hash of them: a finding's path or message can name a private
   file. The audit's command is the rules' own text and is kept.
 - Without the vault, private files are left out of the copy and of the
   change list, and counted (`private_skipped`).

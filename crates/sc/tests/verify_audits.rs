@@ -164,7 +164,7 @@ fn findings_that_do_not_block_land_on_their_own() {
     );
 }
 
-/// T138: the stored record keeps counts and a hash, never what an audit
+/// T138: the stored record keeps only counts, never what an audit
 /// found: findings can name or quote private files.
 #[test]
 fn t138_the_record_keeps_no_finding_text() {
@@ -174,7 +174,7 @@ fn t138_the_record_keeps_no_finding_text() {
         .verify(&tip, "main", None, &person("ci"), None)
         .unwrap();
     // The command is the rules' own (public) text; everything else in the
-    // summary is counts and a hash.
+    // summary is counts (no hash either: RT VA-3).
     for a in &res.record.audits {
         let mut a = a.clone();
         a.command.clear();

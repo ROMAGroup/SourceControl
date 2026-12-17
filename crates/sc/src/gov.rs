@@ -622,10 +622,14 @@ pub struct AuditSummary {
     /// It ran to the end and reported in the expected way.
     pub completed: bool,
     /// How many findings at each severity: info, low, medium, high, critical.
+    /// No hash of the findings is kept: anyone reading the record could
+    /// use one to confirm a guess at a private finding (RT VA-3).
     pub counts: [usize; 5],
-    /// BLAKE3 of the findings as JSON, so a copy can be matched to this record.
-    pub findings_hash: String,
 }
+
+/// Most findings at one severity a record may claim. Real audits stop
+/// at `audit::MAX_FINDINGS`; this only bounds forged counts (RT VA-4).
+pub const MAX_AUDIT_COUNT: usize = 1_000_000;
 
 impl AuditSummary {
     /// Sums up one audit run.
@@ -634,13 +638,11 @@ impl AuditSummary {
         for f in &run.findings {
             counts[f.severity as usize] += 1;
         }
-        let json = serde_json::to_vec(&run.findings).expect("findings serialize");
         AuditSummary {
             name: run.name.clone(),
             command: run.command.clone(),
             completed: run.completed,
             counts,
-            findings_hash: crypto::hex(blake3::hash(&json).as_bytes()),
         }
     }
 
@@ -648,7 +650,11 @@ impl AuditSummary {
     /// The level comes from the rules at merge time, not the record.
     pub fn blocking(&self, block: Option<crate::audit::Severity>) -> usize {
         match block {
-            Some(b) => self.counts[b as usize..].iter().sum(),
+            // Saturating: forged counts must neither panic nor wrap to
+            // zero (RT VA-4); `CheckRecord::verify` also refuses them.
+            Some(b) => self.counts[b as usize..]
+                .iter()
+                .fold(0usize, |t, c| t.saturating_add(*c)),
             None => 0,
         }
     }
@@ -771,6 +777,21 @@ impl CheckRecord {
         if want != got {
             return Err(format!(
                 "ran different audits than {GOV_FILE} on {branch} names"
+            ));
+        }
+        // Format 1 signed bytes leave the audits out, so audits on such a
+        // record are not covered by its signature (RT VA-1).
+        if self.format < 2 && !self.audits.is_empty() {
+            return Err("has audits but is in format 1, which does not sign them".into());
+        }
+        // Far more findings than any audit reports: forged (RT VA-4).
+        if self
+            .audits
+            .iter()
+            .any(|a| a.counts.iter().any(|c| *c > MAX_AUDIT_COUNT))
+        {
+            return Err(format!(
+                "has an audit with more than {MAX_AUDIT_COUNT} findings at one severity"
             ));
         }
         if !gov.has_runners() {
