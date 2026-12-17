@@ -1143,8 +1143,8 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 "both" => merge::Take::Both,
                 _ => return Err("--take must be ours, theirs or both".into()),
             };
-            let rel = path.replace('\\', "/");
-            let left = r.resolve_conflict(rel.trim_start_matches("./"), take, v.as_ref())?;
+            let rel = repo_path(&r, &path);
+            let left = r.resolve_conflict(&rel, take, v.as_ref())?;
             if left == 0 {
                 println!("settled; no conflicts left. Finish with `sc commit -m \"...\"`");
             } else {
@@ -1192,13 +1192,17 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             }
         }
         RepoCmd::Why { path, json } => {
-            let root = here()
-                .map(|r| r.root().to_path_buf())
-                .unwrap_or_else(|_| PathBuf::from("."));
+            // Inside a repository the path is read from the current folder,
+            // as `sc add` reads it.
+            let (root, rel) = match here() {
+                Ok(r) => (r.root().to_path_buf(), repo_path(&r, &path)),
+                Err(_) => (
+                    PathBuf::from("."),
+                    path.replace('\\', "/").trim_start_matches("./").to_string(),
+                ),
+            };
             let pol = policy::Policy::load(&root)?;
-            let rel = path.replace('\\', "/");
-            let rel = rel.trim_start_matches("./");
-            let e = pol.explain(rel);
+            let e = pol.explain(&rel);
             if json {
                 println!("{}", serde_json::to_string(&e)?);
             } else {
@@ -1219,6 +1223,7 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
         RepoCmd::Who { path, limit, json } => {
             let r = here()?;
             let v = vault_opt()?;
+            let path = repo_path(&r, &path);
             let hits = r.who(&path, limit, v.as_ref())?;
             if json {
                 let out: Vec<_> = hits
@@ -1499,8 +1504,7 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             };
             let at = r.branches()?.get(&branch).cloned();
             let g = r.branch_rules(&branch, at.as_deref(), v.as_ref())?;
-            let rel = path.replace('\\', "/");
-            let rel = rel.trim_start_matches("./").to_string();
+            let rel = repo_path(&r, &path);
             let owners = g.owners_of(&rel).map(|(o, _)| o.to_vec());
             let protection = g.protection(&rel);
             let agent = by.agent.clone();
