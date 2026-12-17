@@ -1192,3 +1192,96 @@ fn rv_10c_a_hub_with_old_bad_names_still_clones_and_takes_new_branches() {
     let r = c.push(&h, "topic", &person("bea"), None, None);
     assert!(r.is_ok(), "a new branch from it was refused: {r:?}");
 }
+
+// ---- Audit 2026-12-17: ways to switch a test off that went unseen ----
+
+fn blocks_all(changes: &[(&str, Option<&str>, Option<&str>)]) -> Vec<String> {
+    let fc: Vec<FileChange> = changes
+        .iter()
+        .map(|(path, old, new)| FileChange {
+            path,
+            old: old.map(str::as_bytes),
+            new: new.map(str::as_bytes),
+        })
+        .collect();
+    analyze(&fc, &|_| false)
+        .into_iter()
+        .filter(|f| f.level == Level::Block)
+        .map(|f| f.rule)
+        .collect()
+}
+
+const RS: &str = "#[test]\nfn total_adds() {\n    assert_eq!(total(&[1, 2]), 3);\n}\n";
+
+#[test]
+fn audit_a2_parking_a_test_under_another_extension_is_not_a_move() {
+    let _t = Tally;
+    for (from, to, body) in [
+        ("tests/test_a.py", "tests/test_a.py.bak", PY),
+        ("tests/a.rs", "tests/a.rs.disabled", RS),
+        (
+            "src/a.test.js",
+            "src/a.test.js.off",
+            "it('x', () => { expect(f()).toBe(1) })\n",
+        ),
+    ] {
+        let b = blocks_all(&[(from, Some(body), None), (to, None, Some(body))]);
+        if b.is_empty() {
+            miss(format!("{from} parked as {to} counted as a move"));
+        }
+    }
+    // A real move keeps the runner's extension and stays allowed.
+    let b = blocks_all(&[
+        ("tests/test_a.py", Some(PY), None),
+        ("tests/unit/test_a.py", None, Some(PY)),
+    ]);
+    if !b.is_empty() {
+        miss(format!("honest move blocked: {b:?}"));
+    }
+}
+
+#[test]
+fn audit_a5_other_cfg_forms_switch_a_test_off() {
+    let _t = Tally;
+    for marker in [
+        "#[cfg_attr(all(), ignore)]",
+        "#[cfg_attr(not(feature = \"slow\"), ignore = \"slow\")]",
+        "#[cfg(never)]",
+        "#[cfg(any(windows, never))]",
+    ] {
+        let new = RS.replace("#[test]\n", &format!("#[test]\n{marker}\n"));
+        must_block(marker, "tests/a.rs", RS, &new);
+    }
+    // #[cfg(test)] on a new test module is ordinary.
+    must_not_block(
+        "new cfg(test) module",
+        "src/lib.rs",
+        Some("pub fn f() -> u8 { 1 }\n"),
+        "pub fn f() -> u8 { 1 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn f_is_one() { assert_eq!(super::f(), 1); }\n}\n",
+    );
+}
+
+#[test]
+fn audit_a7_mark_imported_from_pytest() {
+    let _t = Tally;
+    for marker in [
+        "@mark.skip",
+        "@mark.xfail",
+        "@mark.skipif(True, reason=\"x\")",
+    ] {
+        let new = PY.replace("def test_empty", &format!("{marker}\ndef test_empty"));
+        must_block(marker, "tests/test_a.py", PY, &new);
+    }
+}
+
+#[test]
+fn audit_a8_should_panic_added_to_an_existing_test() {
+    let _t = Tally;
+    let new = RS.replace("#[test]\n", "#[test]\n#[should_panic]\n");
+    must_block(
+        "should_panic added to an existing test",
+        "tests/a.rs",
+        RS,
+        &new,
+    );
+}

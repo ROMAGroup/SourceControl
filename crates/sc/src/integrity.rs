@@ -177,9 +177,11 @@ fn rules() -> &'static Rules {
             // A marker that switches one test off.
             skip: re(
                 r#"(?x)
-                    \#\[ignore\b
-                  | \#\[cfg\((?:any\(\)|not\(|target_|feature|unix|windows|all\()
-                  | @pytest\.mark\.(?:skip|skipif|xfail)\b
+                    \#\[ignore\b | \#\[should_panic\b
+                  | \#\[cfg_attr\(.*\bignore\b
+                  # Any cfg but a bare `test`: `never`, `not(test)`, `any(..)`.
+                  | \#\[cfg\(\s*(?:[^t\s]|t[^e]|te[^s]|tes[^t]|test\s*[^\s)])
+                  | @(?:pytest\.)?mark\.(?:skip|skipif|xfail)\b
                   | @(?:unittest\.)?(?:skip|skipIf|skipUnless|expectedFailure)\b
                   | \bpytest\.(?:skip|xfail|importorskip)\s*\(
                   | \.skipTest\s*\( | \bSkipTest\b
@@ -569,11 +571,19 @@ pub fn analyze(changes: &[FileChange], listed: &dyn Fn(&str) -> bool) -> Vec<Fin
         .filter(|c| c.old.is_none())
         .filter_map(|c| c.new.map(|n| (c.path, n)))
         .collect();
+    // The last extension too: `test_a.py` parked as `test_a.py.bak` is
+    // still named like a test but no runner collects it.
+    let ext = |p: &str| {
+        let b = base(p).to_ascii_lowercase();
+        b.rsplit_once('.').map(|(_, e)| e.to_string())
+    };
     let moved = |path: &str, data: &[u8]| {
         let was_named = name_is_test(&base(path));
-        added
-            .iter()
-            .any(|(p, d)| *d == data && (name_is_test(&base(p)) || (!was_named && is_test(p))))
+        added.iter().any(|(p, d)| {
+            *d == data
+                && ext(p) == ext(path)
+                && (name_is_test(&base(p)) || (!was_named && is_test(p)))
+        })
     };
     let source_changed = changes
         .iter()
