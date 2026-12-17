@@ -1867,3 +1867,135 @@ fn rt_l12_unclosed_openers_are_read_in_linear_time() {
         );
     }
 }
+
+// ---- Third independent review of #59 (at 3d283cb) ----
+
+#[test]
+fn rv59_10_hidden_lines_given_a_trailing_comment_and_a_new_test_added() {
+    let _t = Tally;
+    // Rule 2b and 2c match a hidden line by its whole text, so a trailing
+    // `// later` on the hidden assertion, plus one new passing test to keep
+    // the counts level, leaves no finding. integrity.md says only a
+    // replacement whose lines read the same as the hidden one gets past.
+    let rs = RS3.replace(
+        "#[test]\nfn total_empty() {\n    assert_eq!(total(&[]), 0);\n}\n",
+        "/*\n#[test]\nfn total_empty() {\n    assert_eq!(total(&[]), 0); // later\n}\n*/\n",
+    ) + "\n#[test]\nfn total_one() {\n    assert_eq!(total(&[5]), 5);\n}\n";
+    must_block(
+        "Rust, hidden assertion edited, new test",
+        "tests/a.rs",
+        RS3,
+        &rs,
+    );
+    let js = JS3.replace(
+        "it('empty', () => { expect(total([])).toBe(0) })\n",
+        "/*\nit('empty', () => { expect(total([])).toBe(0) }) // later\n*/\nit('one', () => { expect(total([5])).toBe(5) })\n",
+    );
+    must_block(
+        "JS, hidden test edited, new test",
+        "src/a.test.js",
+        JS3,
+        &js,
+    );
+    let py = PY.replace(
+        "def test_empty():\n    assert total([]) == 0\n",
+        "NOTES = \"\"\"\ndef test_empty():  # later\n    assert total([]) == 0  # later\n\"\"\"\n\ndef test_one():\n    assert total([5]) == 5\n",
+    );
+    must_block(
+        "Python, hidden test edited, new test",
+        "tests/test_a.py",
+        PY,
+        &py,
+    );
+}
+
+#[test]
+fn rv59_11_c_line_comment_continued_by_a_backslash() {
+    let _t = Tally;
+    // In C and C++ a `\` at the end of a `//` comment splices the next line
+    // into the comment (checked with g++: TEST(A, Two) is not registered).
+    let hidden = CPP59.replace("TEST(A, Two)", "// flaky on CI, see notes \\\nTEST(A, Two)");
+    must_block(
+        "C++ // comment ending in \\",
+        "tests/a_test.cpp",
+        CPP59,
+        &hidden,
+    );
+    must_block(
+        "C // comment ending in \\",
+        "tests/a_test.c",
+        CPP59,
+        &hidden,
+    );
+}
+
+#[test]
+fn rv59_12_dart_triple_single_quoted_string() {
+    let _t = Tally;
+    // Dart has `'''` strings as well as `"""`; only `"""` is read.
+    let dart = "test('adds', () { expect(total([1, 2]), 3); });\ntest('empty', () { expect(total([]), 0); });\n";
+    let hidden = dart.replace("test('empty'", "var notes = '''\ntest('empty'") + "''';\n";
+    must_block("Dart test in '''", "test/a_test.dart", dart, &hidden);
+}
+
+#[test]
+fn rv59_13_a_hash_if_with_no_endif_does_not_end_the_second_read() {
+    let _t = Tally;
+    // An `#if` with no `#endif` stops `enclosed` for the rest of the file.
+    // In Ruby (read only by `enclosed`) `# if ..` is an ordinary comment.
+    let rb = "it 'adds' do\n  expect(total([1, 2])).to eq(3)\nend\n\nit 'empty' do\n  expect(total([])).to eq(0)\nend\n";
+    let hidden = rb.replace("it 'empty' do", "=begin\nit 'empty' do") + "=end\n";
+    must_block("Ruby =begin", "spec/a_spec.rb", rb, &hidden);
+    must_block(
+        "Ruby =begin after a `# if` comment",
+        "spec/a_spec.rb",
+        rb,
+        &format!("# if this flakes, rerun it\n{hidden}"),
+    );
+}
+
+#[test]
+fn rv59_14_honest_strings_are_not_blocked() {
+    let _t = Tally;
+    // Rule 2c pairs openers the reader knows are inside a plain string.
+    let old = format!("{RS3}#[test]\nfn names() {{\n    assert_eq!(name(1), \"one\");\n}}\n");
+    let new = format!("#[test]\nfn reads_r() {{\n    assert_eq!(key(\"r\"), Key::R);\n}}\n\n{old}");
+    must_not_block(
+        "Rust test using the string \"r\"",
+        "tests/a.rs",
+        Some(&old),
+        &new,
+    );
+    let old = format!("{JS3}/** helper */\nfunction h() {{}}\n");
+    let new = format!("const files = glob('src/*.js')\n{old}");
+    must_not_block(
+        "JS glob string 'src/*.js'",
+        "src/a.test.js",
+        Some(&old),
+        &new,
+    );
+}
+
+#[test]
+fn rv59_15_distinct_raw_string_delimiters_are_read_in_linear_time() {
+    // `missing` remembers one closer per delimiter, so 20,000 unclosed raw
+    // strings with different delimiters each scan to the end of the file:
+    // 6.4 s in a release build, 28 s at 40,000 (quadratic).
+    let mut cpp = String::from(CPP59);
+    for k in 0..20_000 {
+        cpp.push_str(&format!("R\"{k:x}(\n"));
+    }
+    let mut rs = String::from(RS3);
+    for h in 0..1_500 {
+        rs.push_str(&format!("r{}\"\n", "#".repeat(h)));
+    }
+    for (path, base, new) in [("tests/a_test.cpp", CPP59, &cpp), ("tests/a.rs", RS3, &rs)] {
+        let t = std::time::Instant::now();
+        let _ = blocks(path, Some(base.as_bytes()), Some(new.as_bytes()));
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(2),
+            "{path}: {:?}",
+            t.elapsed()
+        );
+    }
+}
