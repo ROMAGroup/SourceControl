@@ -36,9 +36,36 @@ jobs:
         with:
           tool: cargo-audit,cargo-deny
       - run: cargo xtask audit
+  ui:
+    # The UI engine (docs/ui/engine.md) is its own workspace in ui/, so
+    # `cargo xtask check` does not build winit and wgpu.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ui
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - name: font for the text tests
+        run: test -f /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf || (sudo apt-get update && sudo apt-get install -y fonts-dejavu-core)
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      # The CPU-only build must stand on its own: no wgpu.
+      - run: cargo clippy --all-targets --no-default-features -- -D warnings
+      - run: cargo test
+      - run: cargo deny --manifest-path Cargo.toml --config ../deny.toml check
   budget:
     # Fails a run that breaks the time budgets (handbook: speed.md).
-    needs: [repo-standard, check, audit]
+    needs: [repo-standard, check, audit, ui]
     if: ${{ !cancelled() }}
     permissions:
       actions: read

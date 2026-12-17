@@ -123,6 +123,9 @@ the network, the 100-client benchmark, and packing objects.
   each OS; and a test starts at least 50 parallel agent workspaces on one
   machine, runs a build and tests in each, and reports total time and resource
   use.
+- **UI:** scui, SourceControl's own engine in `ui/` (studio lead,
+  2026-12-17; docs/ui/engine.md). Draws on the CPU or the GPU per machine;
+  every screen keeps the budgets in that page.
 
 ## 6. Agent-first review and merge
 **Partly built**: protected paths, owners, signed person-only approvals,
@@ -207,4 +210,3 @@ Git LFS, symlinks and submodules; files over 2 GiB.
 - TODO(lead): where the server runs (self-hosted or cloud) and who operates
   it. Known so far: it must hold at least 1 TB per repository.
 - TODO(lead): whether the code safety monitor may ever see private contents.
-- TODO(lead): UI stack for the development environment and review views.
