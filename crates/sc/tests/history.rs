@@ -141,6 +141,62 @@ fn conflicting_edits_wait_for_a_person_and_abort_restores() {
     assert!(e.repo.status().unwrap().is_empty());
 }
 
+/// Audit 2026-12-17 (C3): `sc commit` after a conflicted merge stored the
+/// conflict markers as the file. A file the merge left with markers must be
+/// settled (edited or `sc resolve`) before the merge commits.
+#[test]
+fn commit_refuses_a_file_still_holding_this_merges_markers() {
+    let e = env("public **\nprivate secret/**\n");
+    put(&e, "a.txt", "x\n");
+    put(&e, "secret/s.txt", "x\n");
+    commit(&e, "1", person("p")).unwrap();
+    e.repo
+        .switch("feat", Some(&e.vault), true, &person("p"))
+        .unwrap();
+    put(&e, "a.txt", "theirs\n");
+    put(&e, "secret/s.txt", "theirs\n");
+    commit(&e, "b", person("p")).unwrap();
+    e.repo
+        .switch("main", Some(&e.vault), false, &person("p"))
+        .unwrap();
+    put(&e, "a.txt", "ours\n");
+    put(&e, "secret/s.txt", "ours\n");
+    commit(&e, "main", person("p")).unwrap();
+    let main_before = e.repo.resolve("main").unwrap();
+    let m = e.repo.merge("feat", &person("p"), Some(&e.vault)).unwrap();
+    assert_eq!(m.outcome, "conflicts");
+
+    // Untouched markers: refused, nothing committed, merge still open.
+    let err = commit(&e, "merge", person("p")).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("a.txt") && msg.contains("marker"), "{msg}");
+    assert!(msg.contains("secret/s.txt"), "private files too: {msg}");
+    assert_eq!(e.repo.resolve("main").unwrap(), main_before);
+    assert_eq!(e.repo.merging().as_deref(), Some("feat"));
+
+    // Half settled: one block of markers left in a file is still refused.
+    let half = fs::read_to_string(e.root.join("a.txt"))
+        .unwrap()
+        .replace("<<<<<<< ours\n", "");
+    put(&e, "a.txt", &half);
+    e.repo
+        .resolve_conflict("secret/s.txt", sc::merge::Take::Theirs, Some(&e.vault))
+        .unwrap();
+    let msg = commit(&e, "merge", person("p")).unwrap_err().to_string();
+    assert!(
+        msg.contains("a.txt") && !msg.contains("secret/s.txt"),
+        "{msg}"
+    );
+
+    // Settled by hand: the merge commits.
+    put(&e, "a.txt", "ours and theirs\n");
+    commit(&e, "merge", person("p")).unwrap();
+    assert_eq!(e.repo.merging(), None);
+    let head = e.repo.resolve("main").unwrap();
+    let c = e.repo.read_commit(&head).unwrap();
+    assert_eq!(c.parents.len(), 2);
+}
+
 #[test]
 fn undo_moves_the_branch_back_and_again_redoes_without_touching_files() {
     let e = env("public **\n");

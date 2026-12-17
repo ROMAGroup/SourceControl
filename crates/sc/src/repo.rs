@@ -334,6 +334,17 @@ struct LocalMerge {
     needs_checks: bool,
 }
 
+/// Whether `data` still holds a line `sc merge` writes around a conflict
+/// with `branch` (`<<<<<<< ours` or `>>>>>>> <branch>`). The `=======`
+/// line alone is too common to count.
+fn has_merge_markers(data: &[u8], branch: &str) -> bool {
+    let close = format!(">>>>>>> {branch}");
+    data.split(|b| *b == b'\n').any(|line| {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        line == b"<<<<<<< ours" || line == close.as_bytes()
+    })
+}
+
 /// One file in a snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Entry {
@@ -1719,6 +1730,33 @@ impl Repo {
         let mut files: Vec<(String, Class, Vec<u8>)> = Vec::with_capacity(changed.len());
         for (e, data) in changed.iter().zip(read) {
             files.push((e.rel.clone(), e.class, data?));
+        }
+
+        // A merge's own conflict markers left in a file it conflicted on:
+        // committing would store them as the file. Settled by editing the
+        // file or by `sc resolve`.
+        if let Some(m) = &merge {
+            let unsettled: Vec<&str> = m
+                .conflicts
+                .iter()
+                .filter(|c| c.kind == "text")
+                .filter(|c| {
+                    files
+                        .iter()
+                        .find(|(p, _, _)| *p == c.path)
+                        .is_some_and(|(_, _, data)| has_merge_markers(data, &m.branch))
+                })
+                .map(|c| c.path.as_str())
+                .collect();
+            if !unsettled.is_empty() {
+                return Err(RepoError::Usage(format!(
+                    "{} still hold{} conflict markers from merging {}: {}. Edit them, or run `sc resolve <path> --take ours|theirs|both`, then commit (or `sc merge --abort`)",
+                    unsettled.len(),
+                    if unsettled.len() == 1 { "s" } else { "" },
+                    m.branch,
+                    unsettled.join(", ")
+                )));
+            }
         }
 
         // Secrets in public files: refuse, naming every file.
