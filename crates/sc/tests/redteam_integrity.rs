@@ -1999,3 +1999,83 @@ fn rv59_15_distinct_raw_string_delimiters_are_read_in_linear_time() {
         );
     }
 }
+
+#[test]
+fn rt_l13_openers_inside_one_line_strings_are_skipped_only_when_sure() {
+    let _t = Tally;
+    // An opener is skipped only where a quote scan of the line and the
+    // reader both see a string that opens and closes on that line. Quotes
+    // the scan cannot place (a regex, a char literal, a raw string) leave
+    // every opener on the line counted.
+    let hide = |src: &str, at: &str, before: &str, after: &str| {
+        src.replace(at, &format!("{before}{at}")) + after
+    };
+    let js = hide(JS3, "it('empty'", "const q = /\"/; /* \"\n", "*/\n");
+    must_block("JS regex holding a quote", "src/a.test.js", JS3, &js);
+    let js = hide(JS3, "it('empty'", "const q = `\"`; /* \"\n", "*/\n");
+    must_block("JS template holding a quote", "src/a.test.js", JS3, &js);
+    let rs = hide(
+        RS3,
+        "#[test]\nfn total_empty",
+        "const Q: char = '\"'; /* \"\n",
+        "*/\n",
+    );
+    must_block("Rust char literal '\"'", "tests/a.rs", RS3, &rs);
+    let rs = hide(
+        RS3,
+        "#[test]\nfn total_empty",
+        "const Q: &str = r#\"a\"b\"#; /* \"\n",
+        "*/\n",
+    );
+    must_block("Rust raw string holding quotes", "tests/a.rs", RS3, &rs);
+    let rs = hide(
+        RS3,
+        "#[test]\nfn total_empty",
+        "const Q: &str = \"r\"; const P: &str = r\"\n",
+        "\";\n",
+    );
+    must_block("Rust raw string after \"r\"", "tests/a.rs", RS3, &rs);
+    let py = hide(PY, "def test_empty", "X = \"'\" '''\n", "'''\n");
+    must_block(
+        "Python ''' after a quote in a string",
+        "tests/test_a.py",
+        PY,
+        &py,
+    );
+    let cpp = hide(CPP59, "TEST(A, Two)", "char q = '\"'; /* \"\n", "*/\n");
+    must_block("C++ char literal '\"'", "tests/a_test.cpp", CPP59, &cpp);
+    // Honest strings holding an opener.
+    let py_new = format!("X = '\"\"\"'\n{PY}");
+    must_not_block(
+        "Python '\"\"\"' in a string",
+        "tests/test_a.py",
+        Some(PY),
+        &py_new,
+    );
+    let cpp_new = format!("const char* g = \"/* not a comment\";\n{CPP59}");
+    must_not_block(
+        "C++ \"/*\" in a string",
+        "tests/a_test.cpp",
+        Some(CPP59),
+        &cpp_new,
+    );
+}
+
+#[test]
+fn rt_l14_hidden_test_is_known_by_its_name() {
+    let _t = Tally;
+    // The hidden test keeps its name but every other line of it changes.
+    let rs = RS3.replace(
+        "#[test]\nfn total_empty() {\n    assert_eq!(total(&[]), 0);\n}\n",
+        "/*\n#[test]\nfn total_empty() {\n    assert_eq!(total(&[]), 0usize, \"later\");\n}\n*/\n",
+    ) + "\n#[test]\nfn total_one() {\n    assert_eq!(total(&[5]), 5);\n}\n";
+    must_block(
+        "Rust hidden test, every line but its name edited",
+        "tests/a.rs",
+        RS3,
+        &rs,
+    );
+    // A test renamed in the open is no hidden test.
+    let renamed = RS3.replace("fn total_empty()", "fn total_of_nothing()");
+    must_not_block("Rust test renamed", "tests/a.rs", Some(RS3), &renamed);
+}

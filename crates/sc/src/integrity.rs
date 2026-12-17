@@ -128,6 +128,8 @@ struct Rules {
     func: Regex,
     helper: Regex,
     param: Regex,
+    test_name: Regex,
+    call_name: Regex,
 }
 
 fn rules() -> &'static Rules {
@@ -315,6 +317,18 @@ fn rules() -> &'static Rules {
             param: re(
                 r"(?x)\bparametrize\b|\.each\b|\#\[(?:rstest|case|test_case)\b|\[(?:Theory|InlineData|TestCase)\b|@(?:ParameterizedTest|ValueSource|CsvSource)\b",
             ),
+            // The name a test line declares, to know the test wherever its
+            // other text changes: `fn a`, `it('a'`, `TEST(A, B)`.
+            test_name: re(
+                r#"(?x)
+                    \b(?:def|fn|func|function|class)\s+([A-Za-z_]\w*)
+                  | \b((?:it|test|describe|context|specify|scenario)(?:\.each\b[^(]*\([^)]*\))?)
+                    \s*\(\s*(?:'([^']*)'|"([^"]*)"|`([^`]*)`)
+                  | \b((?:TEST|TEST_F|TEST_P|TEST_CASE|SCENARIO|BOOST_AUTO_TEST_CASE)\s*\([^)]*\))
+                "#,
+            ),
+            // The function a marker such as `#[test]` or `@Test` applies to.
+            call_name: re(r"\b([A-Za-z_]\w*)\s*[(<]"),
         }
     })
 }
@@ -565,13 +579,58 @@ fn squash(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
+/// What a test line at line `k` of `lines` (or the part `text` of it) is
+/// known by across versions. A line that declares a test is known by the
+/// test's name, so editing the rest of it (adding `// later`, say) does not
+/// make it another test; a marker such as `#[test]` or `@Test` by the name of
+/// the function below it. Any other line by its code without white space or
+/// a trailing comment.
+fn key_of(r: &Rules, lines: &[&str], k: usize, text: &str) -> String {
+    let c = code_of(text);
+    let named = |c: &str| {
+        r.test_name.captures(c).map(|m| {
+            let mut key = String::from("test:");
+            for g in 1..=6 {
+                if let Some(h) = m.get(g) {
+                    key.push_str(&squash(h.as_str()));
+                    key.push(':');
+                }
+            }
+            key
+        })
+    };
+    if let Some(key) = named(c) {
+        return key;
+    }
+    if r.decl.is_match(c) {
+        // A marker: the next line that names a function, past other
+        // markers, blank lines and comments.
+        for l in lines.iter().skip(k + 1).take(8) {
+            let t = l.trim_start();
+            let t = t.trim_start_matches(['/', '*', ' ', '\t']);
+            if t.is_empty() || t.starts_with("#[") || t.starts_with('@') || t.starts_with('[') {
+                continue;
+            }
+            if let Some(key) = named(t) {
+                return key;
+            }
+            if let Some(m) = r.call_name.captures(t).and_then(|m| m.get(1)) {
+                return format!("test:{}:", m.as_str());
+            }
+            break;
+        }
+    }
+    squash(c)
+}
+
 /// Test lines in `raw` that `live` (the same text with comments and strings
 /// blanked) no longer reads as tests: the hidden text, without its comment
 /// or quote marks, with its line number.
 fn hidden_lines(r: &Rules, test: bool, raw: &str, live: &str) -> Vec<(usize, String)> {
     let mut out = Vec::new();
-    for (k, (a, b)) in raw.lines().zip(live.lines()).enumerate() {
-        if a == b || a.len() != b.len() || !testy(r, test, a) || testy(r, test, b) {
+    let lines: Vec<&str> = raw.lines().collect();
+    for (k, (a, b)) in lines.iter().zip(live.lines()).enumerate() {
+        if *a == b || a.len() != b.len() || !testy(r, test, a) || testy(r, test, b) {
             continue;
         }
         let (ab, bb) = (a.as_bytes(), b.as_bytes());
@@ -581,10 +640,16 @@ fn hidden_lines(r: &Rules, test: bool, raw: &str, live: &str) -> Vec<(usize, Str
             continue;
         };
         let part = String::from_utf8_lossy(&ab[first..=last]);
-        let part = part.trim_matches(|c: char| {
-            matches!(c, '"' | '\'' | '`' | '/' | '*' | '#' | '@') || c.is_whitespace()
-        });
-        out.push((k + 1, squash(part)));
+        let marks = |c: char| matches!(c, '"' | '\'' | '`' | '/' | '*' | '@') || c.is_whitespace();
+        let part = part.trim_matches(marks);
+        // A `#` before `[` or `!` is part of a Rust attribute, not a mark.
+        let part = if part.starts_with("#[") || part.starts_with("#!") {
+            part
+        } else {
+            part.trim_start_matches('#')
+        };
+        let part = part.trim_end_matches(|c: char| marks(c) || c == '#');
+        out.push((k + 1, key_of(r, &lines, k, part)));
     }
     out
 }
@@ -613,9 +678,10 @@ fn newly_hidden(
     };
     let running = |raw: &str, live: &str| {
         let mut m: HashMap<String, usize> = HashMap::new();
-        for (a, b) in raw.lines().zip(live.lines()) {
+        let lines: Vec<&str> = raw.lines().collect();
+        for (k, (a, b)) in lines.iter().zip(live.lines()).enumerate() {
             if testy(r, test, b) {
-                *m.entry(squash(a)).or_default() += 1;
+                *m.entry(key_of(r, &lines, k, a)).or_default() += 1;
             }
         }
         m
@@ -651,9 +717,10 @@ fn newly_enclosed(
     let read = |text: &str| {
         let mut m: Tally = HashMap::new();
         let mut inside: Vec<(usize, String)> = Vec::new();
-        for (k, (line, e)) in text.lines().zip(live::enclosed(path, text)).enumerate() {
+        let lines: Vec<&str> = text.lines().collect();
+        for (k, (line, e)) in lines.iter().zip(live::enclosed(path, text)).enumerate() {
             if testy(r, test, line) {
-                let key = squash(line);
+                let key = key_of(r, &lines, k, line);
                 let t = m.entry(key.clone()).or_default();
                 if e {
                     t.0 += 1;

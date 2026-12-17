@@ -34,6 +34,11 @@ struct Lang {
     cs_verbatim: bool,
     /// `#if 0` / `#if false` blocks (C, C++, C#).
     if0: bool,
+    /// `'''` strings as well as `"""` (Python, Dart).
+    triple_single: bool,
+    /// A `\\` at the end of a line joins the next line to it, also in a
+    /// `//` comment (C, C++).
+    splice: bool,
 }
 
 fn lang(path: &str) -> Option<Lang> {
@@ -57,19 +62,27 @@ fn lang(path: &str) -> Option<Lang> {
             if0: true,
             ..c
         },
-        "kt" | "kts" | "scala" | "swift" | "dart" => Lang {
+        "kt" | "kts" | "scala" | "swift" => Lang {
             nested: true,
             triple: true,
+            ..c
+        },
+        "dart" => Lang {
+            nested: true,
+            triple: true,
+            triple_single: true,
             ..c
         },
         "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" | "hxx" => Lang {
             cpp_raw: true,
             if0: true,
+            splice: true,
             ..c
         },
         "php" => c,
         "py" => Lang {
             python: true,
+            triple_single: true,
             ..Lang::default()
         },
         _ => return None,
@@ -178,6 +191,96 @@ pub(super) fn live<'a>(path: &str, s: &'a str) -> Cow<'a, str> {
     let Some(l) = lang(path) else {
         return Cow::Borrowed(s);
     };
+    let blank = blanks(l, s);
+    if blank.is_empty() {
+        return Cow::Borrowed(s);
+    }
+    let mut o = s.as_bytes().to_vec();
+    for (from, to) in blank {
+        for x in &mut o[from..to] {
+            if *x != b'\n' && *x != b'\r' {
+                *x = b' ';
+            }
+        }
+    }
+    // Only whole ranges became ASCII spaces; a range that ends inside a
+    // multi-byte character (a file cut off mid-token) is repaired here.
+    Cow::Owned(
+        String::from_utf8(o).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+    )
+}
+
+/// Whether a line that ends at `e` (its `\n`, or the end of the text)
+/// continues onto the next: its last byte before white space is `\`.
+fn spliced(b: &[u8], e: usize) -> bool {
+    e < b.len()
+        && b[..e]
+            .iter()
+            .rev()
+            .find(|&&x| !matches!(x, b' ' | b'\t' | b'\r'))
+            == Some(&b'\\')
+}
+
+/// Where raw strings can still close, built once per file so that a file of
+/// many unclosed raw strings, each with its own delimiter, is read in
+/// linear time.
+struct RawClosers {
+    /// For each byte, the longest run of `#` after any `"` from there on.
+    rust: Vec<u32>,
+    /// For each C++ delimiter, where its last `)delim"` starts.
+    cpp: std::collections::HashMap<Vec<u8>, usize>,
+}
+
+impl RawClosers {
+    fn new(b: &[u8], l: Lang) -> Self {
+        let mut rust = Vec::new();
+        if l.rust {
+            rust = vec![0u32; b.len() + 1];
+            let mut best = 0u32;
+            let mut run = 0u32;
+            for k in (0..b.len()).rev() {
+                if b[k] == b'"' {
+                    best = best.max(run);
+                }
+                run = if b[k] == b'#' {
+                    run.saturating_add(1)
+                } else {
+                    0
+                };
+                rust[k] = best;
+            }
+        }
+        let mut cpp = std::collections::HashMap::new();
+        if l.cpp_raw {
+            for (k, _) in b.iter().enumerate().filter(|(_, x)| **x == b')') {
+                let tail = &b[k + 1..b.len().min(k + 18)];
+                if let Some(e) = tail.iter().position(|&x| {
+                    matches!(x, b'"' | b')' | b'(' | b'\\' | b' ' | b'\t' | b'\n' | b'\r')
+                }) && tail[e] == b'"'
+                {
+                    cpp.insert(tail[..e].to_vec(), k);
+                }
+            }
+        }
+        RawClosers { rust, cpp }
+    }
+
+    /// False when the closer `q` of a raw string cannot appear at or after
+    /// `from`; true when it may.
+    fn may_close(&self, q: &[u8], from: usize) -> bool {
+        if !self.rust.is_empty() && q.first() == Some(&b'"') && q[1..].iter().all(|&x| x == b'#') {
+            let h = u32::try_from(q.len() - 1).unwrap_or(u32::MAX);
+            return self.rust.get(from).is_some_and(|&m| m >= h);
+        }
+        if q.len() >= 2 && q[0] == b')' && q[q.len() - 1] == b'"' {
+            return self.cpp.get(&q[1..q.len() - 1]).is_some_and(|&k| k >= from);
+        }
+        true
+    }
+}
+
+/// The byte ranges `live` blanks, in order and not overlapping.
+fn blanks(l: Lang, s: &str) -> Vec<(usize, usize)> {
     let b = s.as_bytes();
     let n = b.len();
     let mut blank: Vec<(usize, usize)> = Vec::new();
@@ -187,13 +290,17 @@ pub(super) fn live<'a>(path: &str, s: &'a str) -> Cow<'a, str> {
     let to_eol = |i: usize| b[i..].iter().position(|&x| x == b'\n').map_or(n, |k| i + k);
     // Closers of multi-line strings known to be missing from some point
     // on, so a file of unclosed openers is read in linear time.
-    let missing: RefCell<Vec<(Vec<u8>, bool)>> = RefCell::new(Vec::new());
+    let missing: RefCell<std::collections::HashSet<(Vec<u8>, bool)>> = RefCell::default();
+    let raw = std::cell::OnceCell::new();
     // The end of a string whose body starts at `i` and which `q` closes,
     // with backslash escapes if `esc`; stops at a line end unless `multi`.
     // A multi-line string that never closes is `None`: the file does not
     // compile that way, so it is read as code rather than blanked to the end.
     let close = |mut i: usize, q: &[u8], esc: bool, multi: bool| -> Option<usize> {
-        if multi && missing.borrow().iter().any(|(m, e)| m == q && *e == esc) {
+        if multi
+            && (missing.borrow().contains(&(q.to_vec(), esc))
+                || !raw.get_or_init(|| RawClosers::new(b, l)).may_close(q, i))
+        {
             return None;
         }
         while i < n {
@@ -210,7 +317,7 @@ pub(super) fn live<'a>(path: &str, s: &'a str) -> Cow<'a, str> {
             i += 1;
         }
         if multi {
-            missing.borrow_mut().push((q.to_vec(), esc));
+            missing.borrow_mut().insert((q.to_vec(), esc));
             return None;
         }
         Some(n)
@@ -233,6 +340,9 @@ pub(super) fn live<'a>(path: &str, s: &'a str) -> Cow<'a, str> {
         let start = i;
         if l.c_comments && at(i, b"//") {
             i = to_eol(i);
+            while l.splice && spliced(b, i) {
+                i = to_eol(i + 1);
+            }
             comments.push((start, i));
         } else if l.c_comments && at(i, b"/*") && !comment_open {
             let mut depth = 1usize;
@@ -311,7 +421,8 @@ pub(super) fn live<'a>(path: &str, s: &'a str) -> Cow<'a, str> {
                 continue;
             }
             i = j;
-        } else if (l.python || l.triple) && (at(i, b"\"\"\"") || (l.python && at(i, b"'''"))) {
+        } else if (l.python || l.triple) && (at(i, b"\"\"\"") || (l.triple_single && at(i, b"'''")))
+        {
             let q = &b[i..i + 3];
             let Some(e) = close(i + 3, q, true, true) else {
                 i += 3;
@@ -408,22 +519,7 @@ pub(super) fn live<'a>(path: &str, s: &'a str) -> Cow<'a, str> {
         }
         blank.push((start, i.max(start + 1).min(n)));
     }
-    if blank.is_empty() {
-        return Cow::Borrowed(s);
-    }
-    let mut o = b.to_vec();
-    for (from, to) in blank {
-        for x in &mut o[from..to] {
-            if *x != b'\n' && *x != b'\r' {
-                *x = b' ';
-            }
-        }
-    }
-    // Only whole ranges became ASCII spaces; a range that ends inside a
-    // multi-byte character (a file cut off mid-token) is repaired here.
-    Cow::Owned(
-        String::from_utf8(o).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
-    )
+    blank
 }
 
 /// For each line of `s`, whether it may sit inside a comment, a multi-line
@@ -435,6 +531,9 @@ pub(super) fn live<'a>(path: &str, s: &'a str) -> Cow<'a, str> {
 pub(super) fn enclosed(path: &str, s: &str) -> Vec<bool> {
     let l = lang(path);
     let generic = l.is_none();
+    // Ruby's `#` starts a comment, so `# if ..` is no directive.
+    let ruby = path.to_ascii_lowercase().ends_with(".rb");
+    let known = l;
     let l = l.unwrap_or_default();
     let b = s.as_bytes();
     let n = b.len();
@@ -473,7 +572,34 @@ pub(super) fn enclosed(path: &str, s: &str) -> Vec<bool> {
             .map(|k| from + k)
     };
     // Closers known to be missing after some point (unclosed openers).
-    let mut missing: Vec<Vec<u8>> = Vec::new();
+    let mut missing: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+    let raw = RawClosers::new(b, l);
+    // An opener inside a string that closes on the same line, as both a
+    // quote scan of the line and `live` read it, is no opener: `"r"` in
+    // Rust, `'src/*.js'` in JavaScript.
+    let mut quotes = Quotes::new(b, l, generic);
+    let live_blanks = std::cell::OnceCell::new();
+    let mut checked: (usize, usize, bool) = (0, 0, false);
+    let mut in_string = |i: usize, quotes: &mut Quotes| -> bool {
+        let Some(l) = known else { return false };
+        if !quotes.inside(i) {
+            return false;
+        }
+        let r: &Vec<(usize, usize)> = live_blanks.get_or_init(|| blanks(l, s));
+        let k = r.partition_point(|&(a, _)| a <= i);
+        let Some(&(a, z)) = k.checked_sub(1).and_then(|k| r.get(k)) else {
+            return false;
+        };
+        if i >= z || matches!(b[a], b'/' | b'#') {
+            return false;
+        }
+        if checked.0 != a || checked.1 != z {
+            checked = (a, z, !b[a..z].contains(&b'\n'));
+        }
+        checked.2
+    };
+    // Set once an `#if` has no `#endif`: later ones would scan the same way.
+    let mut if_open = false;
     // Where the current line starts, and its first non-blank byte, for `#`
     // directives.
     let mut head = 0usize;
@@ -507,7 +633,7 @@ pub(super) fn enclosed(path: &str, s: &str) -> Vec<bool> {
             pair = Some((b"*/".to_vec(), i + 2, l.nested));
         } else if (l.python || l.triple || generic) && at(i, b"\"\"\"") {
             pair = Some((b"\"\"\"".to_vec(), i + 3, false));
-        } else if (l.python || generic) && at(i, b"'''") {
+        } else if (l.triple_single || generic) && at(i, b"'''") {
             pair = Some((b"'''".to_vec(), i + 3, false));
         } else if (l.js || l.go) && ch == b'`' {
             pair = Some((b"`".to_vec(), i + 1, false));
@@ -530,7 +656,7 @@ pub(super) fn enclosed(path: &str, s: &str) -> Vec<bool> {
             }
         } else if l.cs_verbatim && at(i, b"@\"") {
             pair = Some((b"\"".to_vec(), i + 2, false));
-        } else if (l.if0 || generic) && ch == b'#' && line_head {
+        } else if (l.if0 || (generic && !ruby)) && ch == b'#' && line_head && !if_open {
             let word = s[i + 1..].trim_start_matches([' ', '\t']);
             if word.starts_with("if") {
                 // To the matching #endif, every branch included.
@@ -558,20 +684,42 @@ pub(super) fn enclosed(path: &str, s: &str) -> Vec<bool> {
                         cover(i, e + 1);
                         head = e;
                         i = e;
+                        quotes.jump(e);
                     }
-                    // No #endif: later #if lines would scan the same way.
-                    None => i = n,
+                    // No #endif: the file goes on, and later `#if` lines
+                    // would scan the same way.
+                    None => {
+                        if_open = true;
+                        i += 1;
+                    }
                 }
                 continue;
             }
         } else if generic && line_head && at(i, b"=begin") {
             pair = Some((b"=end".to_vec(), i + 6, false));
+        } else if l.splice && at(i, b"//") {
+            // A `//` comment whose line ends in `\\` goes on to the next.
+            let eol = |p: usize| b[p..].iter().position(|&x| x == b'\n').map_or(n, |k| p + k);
+            let mut e = eol(i);
+            if spliced(b, e) {
+                while spliced(b, e) {
+                    e = eol(e + 1);
+                }
+                cover(i, e);
+            }
+            i += 2;
+            continue;
         }
         let Some((q, body, nested)) = pair else {
             i += 1;
             continue;
         };
-        if missing.contains(&q) {
+        if missing.contains(&q) || in_string(i, &mut quotes) {
+            i += 1;
+            continue;
+        }
+        if !raw.may_close(&q, body) {
+            missing.insert(q);
             i += 1;
             continue;
         }
@@ -610,9 +758,10 @@ pub(super) fn enclosed(path: &str, s: &str) -> Vec<bool> {
                     head = i + k + 1;
                 }
                 i = e;
+                quotes.jump(e);
             }
             None => {
-                missing.push(q);
+                missing.insert(q);
                 i += 1;
             }
         }
@@ -624,6 +773,137 @@ pub(super) fn enclosed(path: &str, s: &str) -> Vec<bool> {
         out.push(run > 0);
     }
     out
+}
+
+/// A scan of each line for strings that open and close on it, without
+/// deciding anything else about the code. Where it cannot tell (a `/` that
+/// may start a regex, a line comment, a raw or triple-quoted string, a
+/// string left open), it reports nothing for the rest of the line.
+struct Quotes<'a> {
+    b: &'a [u8],
+    l: Lang,
+    generic: bool,
+    pos: usize,
+    /// The last string found on this line: its opening quote and just past
+    /// its closing quote.
+    string: (usize, usize),
+    unsure: bool,
+}
+
+impl<'a> Quotes<'a> {
+    fn new(b: &'a [u8], l: Lang, generic: bool) -> Self {
+        Quotes {
+            b,
+            l,
+            generic,
+            pos: 0,
+            string: (0, 0),
+            unsure: false,
+        }
+    }
+
+    /// Whether byte `i` (called with `i` never going down) is inside a
+    /// string that opened before it and closes after it on the same line.
+    fn inside(&mut self, i: usize) -> bool {
+        self.advance(i);
+        !self.unsure && self.string.0 < i && i + 1 < self.string.1
+    }
+
+    /// The reader jumped to `e`, past text this scan did not read.
+    fn jump(&mut self, e: usize) {
+        if e > self.pos {
+            self.pos = e;
+            self.unsure = true;
+        }
+    }
+
+    fn advance(&mut self, to: usize) {
+        let (b, n) = (self.b, self.b.len());
+        while self.pos < to {
+            let k = self.pos;
+            if self.unsure && b[k] != b'\n' {
+                self.pos = b[k..to]
+                    .iter()
+                    .position(|&x| x == b'\n')
+                    .map_or(to, |p| k + p);
+                continue;
+            }
+            if k < self.string.1 {
+                self.pos = self.string.1.min(to);
+                continue;
+            }
+            let c = b[k];
+            let word = k > 0 && (b[k - 1].is_ascii_alphanumeric() || b[k - 1] == b'_');
+            match c {
+                b'\n' => {
+                    self.unsure = false;
+                    self.string = (k, k);
+                    self.pos += 1;
+                }
+                b'/' if self.l.js
+                    || self.generic
+                    || (self.l.c_comments && b.get(k + 1) == Some(&b'/')) =>
+                {
+                    self.unsure = true;
+                }
+                b'#' if self.l.python || self.generic => self.unsure = true,
+                b'r' | b'R' | b'b' | b'c' | b'f' | b'u' | b'@' | b'$'
+                    if !word && matches!(b.get(k + 1), Some(b'"' | b'\'' | b'#' | b'@' | b'$')) =>
+                {
+                    // A raw, verbatim, byte or format string: not read here.
+                    self.unsure = true;
+                }
+                b'"' | b'\'' | b'`' => {
+                    if b.get(k + 1) == Some(&c) && b.get(k + 2) == Some(&c) {
+                        self.unsure = true;
+                        continue;
+                    }
+                    if c == b'`' && !(self.l.js || self.l.go || self.generic) {
+                        self.pos += 1;
+                        continue;
+                    }
+                    if c == b'\'' && self.l.rust {
+                        // A char literal, or a lifetime that is no quote.
+                        let end = if b.get(k + 1) == Some(&b'\\') {
+                            b[k + 2..n.min(k + 14)]
+                                .iter()
+                                .position(|&x| x == b'\'')
+                                .map(|p| k + 3 + p)
+                        } else {
+                            let w = b.get(k + 1).map_or(1, |&x| match x {
+                                0xF0.. => 4,
+                                0xE0.. => 3,
+                                0xC0.. => 2,
+                                _ => 1,
+                            });
+                            (b.get(k + 1 + w) == Some(&b'\'')).then_some(k + 2 + w)
+                        };
+                        match end {
+                            Some(e) => {
+                                self.string = (k, e);
+                                self.pos = k + 1;
+                            }
+                            None => self.pos += 1,
+                        }
+                        continue;
+                    }
+                    let esc = !(c == b'`' && self.l.go);
+                    let mut j = k + 1;
+                    while j < n && b[j] != b'\n' && b[j] != c {
+                        j += if esc && b[j] == b'\\' { 2 } else { 1 };
+                    }
+                    let body = &b[k + 1..j.min(n)];
+                    if j < n && b[j] == c && !(c == b'`' && body.windows(2).any(|w| w == b"${")) {
+                        self.string = (k, j + 1);
+                        self.pos = k + 1;
+                    } else {
+                        self.unsure = true;
+                    }
+                }
+                _ => self.pos += 1,
+            }
+        }
+    }
 }
 
 /// The end of a JavaScript template string whose body starts at `i`. A

@@ -29,6 +29,21 @@ Run: `cargo test -q -p sc --test redteam_integrity`. 200,000 random inputs throu
 
 15 more ways to hide a test (JavaScript regex or division by context, Python 3.12 f-strings, `#if 0 // note`, `#if (0)`, `#if 0L`, C++ digit separators, Kotlin templates), 2 false blocks, and a line of `#` that took hours to read. Patching spellings one at a time was not converging, so the check now fails closed: a second, lexer-free read pairs every opener with the next closer and blocks when a test line moves inside a pair (rule 2c in `analyze`). The reader still counts, and now reads an unclosed comment, string or `#if 0` as code, which removes the false blocks. Both reads are linear (`rv59_09`, `rt_l12`: 50,000 unclosed openers in milliseconds). Tests `rv59_04` to `rv59_09` (reviewer) and `rt_l11` (`#ifdef NEVER`, `#if 1`/`#else`, `//go:build`), all failing before. 1.8 million random inputs through both reads: no panic.
 
+## Third independent review of PR #59 (at 3d283cb)
+
+4 more ways to hide a test, 2 false blocks and a quadratic input (`rv59_10` to `rv59_15`, reviewer).
+
+| # | Sev | Finding | Fix |
+|---|-----|---------|-----|
+| RV59-10 | High | A trailing `// later` on the hidden line, plus a new passing test, got past both rules, which matched lines by their whole text. | A test line is known by the test's name (`fn a`, `it('a'`, `TEST(A, B)`; a `#[test]` or `@Test` by the function below it), other lines by their code without a trailing comment (`rt_l14`). A test hidden under a new name is a removal plus an addition: replay catches it. |
+| RV59-11 | Medium | C/C++ `//` comment ending in `\` swallows the next line. | Both reads follow the splice. |
+| RV59-12 | Medium | Dart `'''` strings. | Read like Python's. |
+| RV59-13 | Medium | Ruby `# if` comment was taken for an `#if` with no `#endif`, which stopped the second read. | No `#if` in Ruby; an `#if` with no `#endif` no longer stops the read. |
+| RV59-14 | Low | Honest `"r"` (Rust) and `'src/*.js'` (JavaScript) blocked. | An opener inside a one-line string is skipped when a quote scan and the reader agree; a `/` that may be a regex, a char literal, a raw or triple-quoted string leaves the line counted (`rt_l13`, 7 attacks). |
+| RV59-15 | Medium | 20,000 raw strings with distinct delimiters: quadratic. | Where each raw-string closer can still appear is indexed once per file. |
+
+Checked: the same five repositories' histories give the same findings as `main`; 2 million random inputs through both reads: no panic.
+
 ## CONFIRMED, open
 
 - Swift XCTest (`func testX`, `XCTAssert`) is not counted as tests at all; PHP heredocs and `#` comments are not read.

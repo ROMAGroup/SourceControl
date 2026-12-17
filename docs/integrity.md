@@ -154,15 +154,21 @@ sc switch main && sc merge fix-total
   JavaScript/TypeScript, Go, Java, C#, Kotlin, Scala, Swift, C/C++, PHP,
   Dart) and counts what is left. Second, so a misread cannot hide a test,
   every opener (`/*`, `"""`, `'''`, a backtick, a raw string, `@"`, any
-  `#if`, Ruby's `=begin`) is paired with the next closer without deciding
-  what is code, and a test line that moved inside such a pair blocks. This
-  fails closed: moving an existing test into `#ifdef _WIN32`, or adding an
-  opener inside a string that pairs with a later closer, needs a person.
+  `#if` outside Ruby, Ruby's `=begin`, a C `//` comment whose line ends in
+  `\`) is paired with the next closer without deciding what is code, and a
+  test line that moved inside such a pair blocks. This fails closed: moving
+  an existing test into `#ifdef _WIN32` needs a person. An opener is
+  skipped only where a quote scan of its line and the first reader both
+  see a string that opens and closes on that line (`"r"`, `'src/*.js'`).
   A Go build constraint (`//go:build`) added to a test file blocks too.
   Unclosed openers are ignored (the file would not build). Both reads take
-  linear time. Not caught: a hidden test replaced by one whose lines read
-  the same, shell or PHP heredocs, and Swift's `func testX` /
-  `XCTAssert`, which are not counted as tests at all.
+  linear time.
+- **A test is known by its name.** A hidden test still blocks when the rest
+  of its lines are edited. A test hidden under a new name is a test removed
+  and another added, which reading cannot tell from honest work: replay
+  (layer 2) catches it, because it runs the old test file, so any hidden
+  test runs again whatever syntax hid it. Not read at all: shell or PHP
+  heredocs, and Swift's `func testX` / `XCTAssert`.
 - **Layer 1 is pattern matching.** It has false positives (a test removed
   for a good reason needs a person) and can be dodged by a trick it has no
   pattern for, such as a test rewritten to assert something weaker but
