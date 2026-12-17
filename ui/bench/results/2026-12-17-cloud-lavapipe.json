@@ -1,0 +1,246 @@
+{
+ "trials": 3,
+ "cpus": 4,
+ "results": {
+  "gpui": {
+   "idle": {
+    "startup_ms": {
+     "median": 182.535888671875,
+     "min": 163.31005859375,
+     "max": 258.111572265625
+    },
+    "rss_mb": {
+     "median": 154.09375,
+     "min": 152.3203125,
+     "max": 154.46484375
+    },
+    "peak_rss_mb": {
+     "median": 154.09375,
+     "min": 152.3203125,
+     "max": 154.46484375
+    },
+    "threads": {
+     "median": 32,
+     "min": 32,
+     "max": 32
+    },
+    "cpu_pct": {
+     "median": 0.49993099592443896,
+     "min": 0.4999052888438065,
+     "max": 0.5999139436645805
+    },
+    "wakeups_per_s": {
+     "median": 66.490462089491,
+     "min": 66.48740341622624,
+     "max": 66.49082245795039
+    }
+   },
+   "anim": {
+    "startup_ms": {
+     "median": 184.069580078125,
+     "min": 164.88330078125,
+     "max": 185.158447265625
+    },
+    "cpu_ms_per_frame": {
+     "median": 15.286467289719624,
+     "min": 14.878728971962616,
+     "max": 15.308462962962961
+    },
+    "fps": {
+     "median": 21.4,
+     "min": 21.4,
+     "max": 21.6
+    },
+    "peak_rss_mb": {
+     "median": 161.25390625,
+     "min": 160.984375,
+     "max": 161.50390625
+    }
+   },
+   "select": {
+    "startup_ms": {
+     "median": 160.85986328125,
+     "min": 150.470703125,
+     "max": 165.232666015625
+    },
+    "cpu_ms_per_frame": {
+     "median": 14.10456074766355,
+     "min": 14.068915887850466,
+     "max": 14.466877358490567
+    },
+    "fps": {
+     "median": 21.4,
+     "min": 21.2,
+     "max": 21.4
+    },
+    "peak_rss_mb": {
+     "median": 160.79296875,
+     "min": 160.7734375,
+     "max": 160.8125
+    }
+   }
+  },
+  "scui": {
+   "idle": {
+    "startup_ms": {
+     "median": 57.958740234375,
+     "min": 50.90625,
+     "max": 73.34912109375
+    },
+    "rss_mb": {
+     "median": 33.25,
+     "min": 33.14453125,
+     "max": 33.3203125
+    },
+    "peak_rss_mb": {
+     "median": 33.25,
+     "min": 33.14453125,
+     "max": 33.3203125
+    },
+    "threads": {
+     "median": 1,
+     "min": 1,
+     "max": 1
+    },
+    "cpu_pct": {
+     "median": 0.0,
+     "min": 0.0,
+     "max": 0.0
+    },
+    "wakeups_per_s": {
+     "median": 0.0,
+     "min": 0.0,
+     "max": 0.0
+    }
+   },
+   "anim": {
+    "startup_ms": {
+     "median": 59.61376953125,
+     "min": 51.343017578125,
+     "max": 73.00830078125
+    },
+    "cpu_ms_per_frame": {
+     "median": 1.7967027027027025,
+     "min": 1.7680404040404039,
+     "max": 1.8363108108108104
+    },
+    "fps": {
+     "median": 59.2,
+     "min": 59.2,
+     "max": 59.4
+    },
+    "peak_rss_mb": {
+     "median": 33.10546875,
+     "min": 33.09765625,
+     "max": 33.171875
+    }
+   },
+   "select": {
+    "startup_ms": {
+     "median": 59.584228515625,
+     "min": 55.210205078125,
+     "max": 67.7275390625
+    },
+    "cpu_ms_per_frame": {
+     "median": 0.4555743243243243,
+     "min": 0.45482372881355926,
+     "max": 0.49479661016949156
+    },
+    "fps": {
+     "median": 59.0,
+     "min": 59.0,
+     "max": 59.2
+    },
+    "peak_rss_mb": {
+     "median": 33.19921875,
+     "min": 32.890625,
+     "max": 33.21875
+    }
+   }
+  },
+  "scui-gpu": {
+   "idle": {
+    "startup_ms": {
+     "median": 171.334716796875,
+     "min": 144.450439453125,
+     "max": 174.2734375
+    },
+    "rss_mb": {
+     "median": 145.66015625,
+     "min": 145.65625,
+     "max": 145.9140625
+    },
+    "peak_rss_mb": {
+     "median": 145.66015625,
+     "min": 145.65625,
+     "max": 145.9140625
+    },
+    "threads": {
+     "median": 22,
+     "min": 22,
+     "max": 22
+    },
+    "cpu_pct": {
+     "median": 0.0,
+     "min": 0.0,
+     "max": 0.0
+    },
+    "wakeups_per_s": {
+     "median": 0.0,
+     "min": 0.0,
+     "max": 0.0
+    }
+   },
+   "anim": {
+    "startup_ms": {
+     "median": 135.813720703125,
+     "min": 127.3046875,
+     "max": 137.63232421875
+    },
+    "cpu_ms_per_frame": {
+     "median": 13.15086524822695,
+     "min": 13.074615384615383,
+     "max": 13.424775438596491
+    },
+    "fps": {
+     "median": 57.0,
+     "min": 56.4,
+     "max": 57.2
+    },
+    "peak_rss_mb": {
+     "median": 151.95703125,
+     "min": 151.76171875,
+     "max": 152.1796875
+    }
+   },
+   "select": {
+    "startup_ms": {
+     "median": 155.483642578125,
+     "min": 150.371826171875,
+     "max": 198.1474609375
+    },
+    "cpu_ms_per_frame": {
+     "median": 13.126487719298245,
+     "min": 13.066947552447552,
+     "max": 13.340631205673757
+    },
+    "fps": {
+     "median": 57.0,
+     "min": 56.4,
+     "max": 57.2
+    },
+    "peak_rss_mb": {
+     "median": 151.9609375,
+     "min": 151.82421875,
+     "max": 152.28515625
+    }
+   }
+  }
+ },
+ "machine": "cloud Linux VM, 4 CPUs, 16 GB, no GPU; Xvfb 1280x1024; Mesa lavapipe software Vulkan; 2026-12-17",
+ "apps": {
+  "gpui": "ui/baseline/gpui-list (gpui 0.3.0)",
+  "scui": "listbench, SCUI_BACKEND=auto (stayed on CPU)",
+  "scui-gpu": "listbench, SCUI_BACKEND=gpu (lavapipe)"
+ }
+}

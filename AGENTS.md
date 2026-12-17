@@ -26,7 +26,8 @@ foundation.
   1.3 transport, the public/private/never policy, the secret scanner, the
   `sc` CLI and the HTML report.
 
-There is no network server or review UI yet. What to build next:
+There is no network server or review UI yet. The UI engine, scui, is a
+prototype in `ui/` ([docs/ui/engine.md](docs/ui/engine.md)). What to build next:
 [BUILD.md](BUILD.md).
 
 ## Build and test
@@ -37,6 +38,7 @@ cargo xtask fuzz      # only those random inputs; CI runs check + fuzz so the su
 cargo xtask audit     # cargo-audit, cargo-deny, secret scan of this repo, unsafe check
 cargo xtask bench     # speed numbers (release build); paste them with any speed claim
 cargo run -p sc -- --help
+(cd ui && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test)  # UI engine, own workspace
 ```
 Paste the `summary` block from each in the PR. `NOT RUN` is not a pass.
 The summary times each step; CI fails a job that breaks the handbook's
@@ -60,7 +62,8 @@ macOS (tier 3); a red run there is fixed before anything else merges.
 | `xtask/` | Cross-platform repo tooling (`cargo xtask ...`). |
 | `docs/agents/` | Security workflow and role briefs for agents. |
 | `docs/security/` | Threat model, crypto choices, data placement, research, audits, red-team reports. |
-| `docs/ui/` | Product and design context for any human-facing UI. |
+| `ui/` | scui, the UI engine: `scui/` core, `shell/` window and `listbench`, `bench/measure.py`, `baseline/` GPUI comparison app. Own Cargo workspace. |
+| `docs/ui/` | Product and design context for any human-facing UI; `engine.md` for scui. |
 | `BUILD.md` | Brief for the next build stage. No decisions in it. |
 
 ## Repo-specific rules
