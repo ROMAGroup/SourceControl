@@ -554,12 +554,21 @@ fn missing(id: &str, e: io::Error) -> RepoError {
     }
 }
 
+#[cfg(all(test, unix))]
+thread_local! {
+    /// Directories `sync_dirs` flushed on this thread, for tests: no other
+    /// way to see a directory flush from inside the process.
+    static FLUSHED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Flushes directories, so the files just renamed into them survive a
 /// crash. One flush per directory covers every rename in it.
 fn sync_dirs(dirs: &[PathBuf]) -> io::Result<()> {
     #[cfg(unix)]
     for d in dirs {
         fs::File::open(d)?.sync_all()?;
+        #[cfg(test)]
+        FLUSHED.with(|f| f.borrow_mut().push(d.clone()));
     }
     #[cfg(not(unix))]
     let _ = dirs;
@@ -1204,12 +1213,37 @@ impl Repo {
         for d in &shards {
             fs::create_dir_all(d)?;
         }
-        par_map_min(&missing, 2, |(id, full)| {
+        let written = par_map_min(&missing, 2, |(id, full)| {
             self.put_object_file(id, |f| Ok(f.write_all(full.as_ref())?))
         })
         .into_iter()
-        .collect::<Result<Vec<()>>>()?;
+        .collect::<Result<Vec<()>>>();
+        // Flush even when one object failed: the others are already renamed
+        // into place, and a later write skips them as present.
         sync_dirs(&shards)?;
+        written?;
+        Ok(())
+    }
+
+    /// Copies blobs from `from`, streamed in parallel and each checked
+    /// against its id, then flushes their directories, also when one copy
+    /// failed: the others are already in place, and a later push skips
+    /// them as present, so an unflushed one would never be flushed.
+    fn copy_blobs_from(&self, from: &Repo, blobs: &[String]) -> Result<()> {
+        let mut shards: Vec<PathBuf> = blobs
+            .iter()
+            .map(|b| self.dir.join("objects").join(&b[..2]))
+            .collect();
+        shards.sort();
+        shards.dedup();
+        for d in &shards {
+            fs::create_dir_all(d)?;
+        }
+        let copied = par_map(blobs, |b| self.copy_object_from(from, "blob", b))
+            .into_iter()
+            .collect::<Result<Vec<()>>>();
+        sync_dirs(&shards)?;
+        copied?;
         Ok(())
     }
 
@@ -5310,19 +5344,7 @@ impl Repo {
         // their directories flushed; then directories; commits last, oldest
         // first. So a commit object on disk always has everything beneath
         // it, which is what lets the walk above stop early.
-        let mut shards: Vec<PathBuf> = blobs
-            .iter()
-            .map(|b| to.dir.join("objects").join(&b[..2]))
-            .collect();
-        shards.sort();
-        shards.dedup();
-        for d in &shards {
-            fs::create_dir_all(d)?;
-        }
-        par_map(&blobs, |b| to.copy_object_from(self, "blob", b))
-            .into_iter()
-            .collect::<Result<Vec<()>>>()?;
-        sync_dirs(&shards)?;
+        to.copy_blobs_from(self, &blobs)?;
         to.write_batch(&trees)?;
         new_commits.reverse();
         to.write_in_order(&new_commits)?;
@@ -6205,6 +6227,74 @@ mod stream_tests {
         assert!(b.copy_object_from(&a, "blob", &id).is_err());
         assert!(!b.object_path(&id).exists());
         assert!(leftovers(&b, &id).is_empty());
+    }
+
+    #[cfg(unix)]
+    fn flushed() -> Vec<PathBuf> {
+        FLUSHED.with(|f| std::mem::take(&mut *f.borrow_mut()))
+    }
+
+    /// When one blob of a push is refused, the others are already in the
+    /// receiver; their directories must still be flushed, because the
+    /// next push skips them as present (independent review of #57).
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_copy_still_flushes_what_arrived() {
+        let (_d, a, b) = two_repos();
+        let mut ids = Vec::new();
+        for i in 0..20 {
+            let full = framed("blob", &sample(1000 + i));
+            let id = crypto::hex(&crypto::public_id(&full));
+            a.write_batch(&[(id.clone(), full)]).unwrap();
+            ids.push(id);
+        }
+        let mut bad = fs::read(a.object_path(&ids[7])).unwrap();
+        bad[500] ^= 1;
+        fs::write(a.object_path(&ids[7]), &bad).unwrap();
+        flushed();
+        assert!(b.copy_blobs_from(&a, &ids).is_err());
+        let done = flushed();
+        for id in ids.iter().filter(|id| b.object_path(id).is_file()) {
+            let shard = b.dir.join("objects").join(&id[..2]);
+            assert!(
+                done.contains(&shard),
+                "{id} arrived but its folder was not flushed"
+            );
+        }
+        assert!(!b.object_path(&ids[7]).exists());
+    }
+
+    /// Same for a batch write: one object that cannot be renamed into
+    /// place must not leave the others unflushed.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_batch_still_flushes_what_was_written() {
+        let d = tempfile::tempdir().unwrap();
+        let r = Repo::init(d.path()).unwrap();
+        let batch: Vec<(String, Vec<u8>)> = (0..20)
+            .map(|i| {
+                let full = framed("blob", &sample(2000 + i));
+                (crypto::hex(&crypto::public_id(&full)), full)
+            })
+            .collect();
+        // A non-empty directory where one object should go: its rename fails.
+        let blocked = r.object_path(&batch[3].0);
+        fs::create_dir_all(blocked.join("x")).unwrap();
+        flushed();
+        assert!(r.write_batch(&batch).is_err());
+        let done = flushed();
+        let written: Vec<_> = batch
+            .iter()
+            .filter(|(id, _)| r.object_path(id).is_file())
+            .collect();
+        assert!(!written.is_empty());
+        for (id, _) in written {
+            let shard = r.dir.join("objects").join(&id[..2]);
+            assert!(
+                done.contains(&shard),
+                "{id} written but its folder was not flushed"
+            );
+        }
     }
 
     #[test]
