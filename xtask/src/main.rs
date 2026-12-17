@@ -201,6 +201,8 @@ fn suites() -> Step {
             "--test",
             "redteam_audits",
             "--test",
+            "redteam_mutants",
+            "--test",
             "mutants",
             "--test",
             "agents",

@@ -77,22 +77,35 @@ audit   mutants  block=medium timeout=1800  builtin:mutants
 - It needs `check` lines, and the checks must pass on the change first
   (otherwise one `high` finding, `mutants:checks-fail`, and nothing more).
 - It edits only lines the change adds, in code files (`.rs`, `.py`, `.js`,
-  `.ts`, `.go`, `.java`, `.c` and the like), never tests, test data, check
-  settings, check scripts or held-out tests, and never inside quotes or
-  comments. At most 30 edits per run, spread over the change.
-- Each edit runs in the change's own copy (the checks are the change's
-  code, as in `sc verify`), with held-out tests from the target branch.
-  An edit whose checks run three times longer than the change's, plus 5
+  `.ts`, `.go`, `.java`, `.c` and the like), never test code (under a
+  `tests`-like directory or named like a test), check settings, check
+  scripts or held-out tests, and never inside quotes or comments.
+  Changed code files it treats as tests are listed in an `info` finding;
+  a code file too large or unreadable to edit is a finding, not skipped.
+- At most 30 edits per run: one per added line before a second on any
+  line, lines spread over each file, files taken in turn, so one file
+  cannot take every pick. A file with lines left untried gets a `low`
+  `mutants:not-sampled` finding.
+- The change as it is, and then each edit, runs in a new copy of the
+  change with held-out tests from the target branch, so nothing one run
+  leaves behind decides the next. `HOME` and the temp directory point
+  into a private directory. The checks are the change's own code, run as
+  you, as in `sc verify`: not a sandbox.
+- An edit whose checks run three times longer than the change's, plus 5
   seconds, is stopped and counts as caught (an endless loop is a bug the
-  tests found). Edits left when `timeout` runs out are a `low`
-  `mutants:not-run` finding; raise `timeout` for big changes.
+  tests found). Edits left when `timeout` runs out are a `medium`
+  `mutants:not-run` finding; edits that could not run are `high`; when no
+  edit ran at all the audit fails (`critical`). Raise `timeout` for big
+  changes.
 - The result ends with an `info` score: how many edits the checks caught.
 - Survivors are `medium`, below the default block level: weak tests are
   worth knowing, not usually worth stopping a change for. Set
   `block=medium` to require tests that catch every edit.
 - Limits: a test suite that fails whenever any source file changes (by
   comparing hashes, say) catches every edit and so scores perfectly. It
-  measures the tests, it does not prove them.
+  measures the tests, it does not prove them. The change's own copy of a
+  check script runs (RT MU-2), and a process the checks start in a new
+  session can outlive the audit (RT MU-10).
 
 ## Write your own
 Any command run through the system shell, from a clean copy of the target

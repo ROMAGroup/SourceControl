@@ -310,6 +310,9 @@ pub struct AuditContext<'a> {
     /// Whether a path is on the test side (tests, test data, check
     /// settings and scripts): what a mutation red team never breaks.
     pub is_test_side: &'a dyn Fn(&str) -> bool,
+    /// Makes a new copy for a red team that runs the checks: the change
+    /// with the target branch's held-out tests. The caller removes it.
+    pub fresh_copy: &'a dyn Fn() -> std::io::Result<std::path::PathBuf>,
 }
 
 /// Runs one audit.
@@ -603,32 +606,30 @@ impl MutationSite {
 }
 
 /// Where a line can be broken. Comment lines, text inside quotes, and
-/// `true`/`false` that are part of a longer word are left alone.
+/// `true`/`false` that are part of a longer word are left alone. Quotes
+/// are read left to right with `\` escapes; a `'` counts only as a char
+/// literal (`'x'`, `'\n'`) or when the line closes it later, so an
+/// apostrophe or a Rust lifetime does not hide the rest (RT MU-4).
 pub fn mutation_sites(line_no: u64, line: &str) -> Vec<MutationSite> {
     let t = line.trim_start();
-    if ["//", "#", "*", "/*", "--"]
-        .iter()
-        .any(|c| t.starts_with(c))
-    {
+    let comment_line = ["//", "#", "/*"].iter().any(|c| t.starts_with(c))
+        // ` * text` continues a block comment; `*count` is code.
+        || t == "*"
+        || t.starts_with("* ")
+        || t.starts_with("*/")
+        // `-- text` is a Lua comment; `--left` is code.
+        || t == "--"
+        || t.starts_with("-- ");
+    if comment_line {
         return Vec::new();
     }
+    let (code, comment) = code_mask(line);
     let bytes = line.as_bytes();
-    let in_quotes = |at: usize| {
-        let before = &line[..at];
-        before.matches('"').count() % 2 == 1 || before.matches('\'').count() % 2 == 1
-    };
     let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    // Where a trailing comment starts, if any.
-    let comment = ["//", " #", "\t#", "/*"]
-        .iter()
-        .flat_map(|m| line.match_indices(m).map(|(i, _)| i))
-        .filter(|&i| !in_quotes(i))
-        .min()
-        .unwrap_or(line.len());
     let mut out = Vec::new();
     for (edit, (from, _)) in MUTATIONS.iter().enumerate() {
         for (at, _) in line.match_indices(from) {
-            if in_quotes(at) || at >= comment {
+            if at >= comment || !code[at..at + from.len()].iter().all(|&c| c) {
                 continue;
             }
             if from.starts_with(|c: char| c.is_ascii_alphabetic()) {
@@ -646,6 +647,61 @@ pub fn mutation_sites(line_no: u64, line: &str) -> Vec<MutationSite> {
     }
     out.sort_by_key(|m| m.at);
     out
+}
+
+/// For each byte of `line`, whether it is code (not inside a string or
+/// char literal), and where a trailing comment starts.
+fn code_mask(line: &str) -> (Vec<bool>, usize) {
+    let b = line.as_bytes();
+    let mut code = vec![true; b.len()];
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'"' => {
+                let end = string_end(b, i, b'"').unwrap_or(b.len());
+                code[i..end].iter_mut().for_each(|c| *c = false);
+                i = end;
+            }
+            b'\'' => {
+                // A char literal: `'x'`, `'\n'`, `'"'`.
+                let char_end = if b.get(i + 1) == Some(&b'\\') {
+                    (b.get(i + 3) == Some(&b'\'')).then_some(i + 4)
+                } else {
+                    let next = line[i + 1..].chars().next();
+                    next.and_then(|c| {
+                        let j = i + 1 + c.len_utf8();
+                        (b.get(j) == Some(&b'\'')).then_some(j + 1)
+                    })
+                };
+                match char_end.or_else(|| string_end(b, i, b'\'')) {
+                    Some(end) => {
+                        code[i..end].iter_mut().for_each(|c| *c = false);
+                        i = end;
+                    }
+                    // An apostrophe or a lifetime: not a quote.
+                    None => i += 1,
+                }
+            }
+            b'/' if matches!(b.get(i + 1), Some(b'/') | Some(b'*')) => return (code, i),
+            b'#' if i > 0 && matches!(b[i - 1], b' ' | b'\t') => return (code, i),
+            _ => i += 1,
+        }
+    }
+    (code, b.len())
+}
+
+/// The byte after the quote that closes the one at `start`, with `\`
+/// escapes; `None` when the line does not close it.
+fn string_end(b: &[u8], start: usize, q: u8) -> Option<usize> {
+    let mut j = start + 1;
+    while j < b.len() {
+        match b[j] {
+            b'\\' => j += 2,
+            c if c == q => return Some(j + 1),
+            _ => j += 1,
+        }
+    }
+    None
 }
 
 /// `text` with one site broken.
@@ -669,41 +725,147 @@ pub fn apply_mutation(text: &str, site: &MutationSite) -> Option<String> {
     done.then_some(out)
 }
 
-/// Picks at most `n` of `all`, spread evenly, keeping their order.
-fn spread<T: Clone>(all: &[T], n: usize) -> Vec<T> {
-    if all.len() <= n {
-        return all.to_vec();
+/// Whether a path is test code for the mutation red team: under a test
+/// directory, or named like a test. Narrower than
+/// `integrity::is_test_path`, which also counts data directories
+/// (`snapshots`) and any Java name ending in `it` (`Commit.java`), so
+/// product code there is still broken (RT MU-5).
+pub fn is_test_code(path: &str) -> bool {
+    let parts: Vec<&str> = path.split('/').collect();
+    let (dirs, name) = parts.split_at(parts.len().saturating_sub(1));
+    let name = name.first().copied().unwrap_or("");
+    if dirs.iter().any(|d| {
+        matches!(
+            d.to_ascii_lowercase().as_str(),
+            "test"
+                | "tests"
+                | "__tests__"
+                | "spec"
+                | "specs"
+                | "e2e"
+                | "testing"
+                | "integration_tests"
+        )
+    }) {
+        return true;
     }
-    (0..n).map(|i| all[i * all.len() / n].clone()).collect()
+    let stem = name.split('.').next().unwrap_or(name);
+    let lower = name.to_ascii_lowercase();
+    let lower_stem = stem.to_ascii_lowercase();
+    lower_stem.starts_with("test_")
+        || lower_stem.ends_with("_test")
+        || lower_stem.ends_with("_spec")
+        || lower_stem == "conftest"
+        || lower.contains(".test.")
+        || lower.contains(".spec.")
+        // Java, Kotlin, C#, Swift: `FooTest`, `FooTests`, `FooIT`, as written.
+        || stem.ends_with("Test")
+        || stem.ends_with("Tests")
+        || stem.ends_with("IT")
 }
 
-/// The checks, in `dir`. `Ok(true)` when every check passed; `Err` names
-/// what went wrong (timeout, could not start).
+/// Orders `n` positions so that any first `k` of them are spread over the
+/// whole range (0, n/2, n/4, 3n/4, ...), not bunched at the start.
+fn spread_order(n: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by_key(|&i| {
+        ((i as u64) << 32)
+            .checked_div(n as u64)
+            .unwrap_or(0)
+            .reverse_bits()
+    });
+    order
+}
+
+/// Picks at most `max` sites: one per distinct line before a second on
+/// any line, lines spread over each file, and files taken in turn, so a
+/// file full of easy sites cannot take every pick (RT MU-3). Returns the
+/// picks and, per file, (lines picked, lines with a site).
+fn pick_sites(
+    files: &[(String, Vec<Vec<MutationSite>>)],
+    max: usize,
+) -> (Vec<(String, MutationSite)>, Vec<FileCoverage>) {
+    // Per file, a queue: each line's first site in spread order, then
+    // each line's second site, and so on.
+    let mut queues: Vec<std::collections::VecDeque<MutationSite>> = files
+        .iter()
+        .map(|(_, lines)| {
+            let order = spread_order(lines.len());
+            let deepest = lines.iter().map(Vec::len).max().unwrap_or(0);
+            (0..deepest)
+                .flat_map(|k| order.iter().filter_map(move |&i| lines[i].get(k).cloned()))
+                .collect()
+        })
+        .collect();
+    let mut picked = Vec::new();
+    let mut lines_hit: Vec<HashSet<u64>> = vec![HashSet::new(); files.len()];
+    while picked.len() < max && queues.iter().any(|q| !q.is_empty()) {
+        for (f, q) in queues.iter_mut().enumerate() {
+            if picked.len() >= max {
+                break;
+            }
+            if let Some(site) = q.pop_front() {
+                lines_hit[f].insert(site.line);
+                picked.push((files[f].0.clone(), site));
+            }
+        }
+    }
+    let coverage = files
+        .iter()
+        .zip(&lines_hit)
+        .map(|((p, lines), hit)| (p.clone(), hit.len(), lines.len()))
+        .collect();
+    (picked, coverage)
+}
+
+/// A file, the lines with a site that were tried, and all its lines with a site.
+type FileCoverage = (String, usize, usize);
+
+/// How one run of the checks ended.
+enum ChecksOutcome {
+    Passed,
+    Failed,
+    TimedOut(String),
+    /// The checks could not be started: not a verdict on the code.
+    NoStart(String),
+}
+
+/// The checks, in `dir`, with `HOME` and the temp directory pointed into
+/// `home` so the change's tests keep their files out of the user's
+/// (RT MU-9, partly).
 fn checks_pass(
     ctx: &AuditContext,
     dir: &Path,
+    home: &Path,
     limit: Duration,
     out: &Path,
-) -> Result<bool, String> {
+) -> ChecksOutcome {
     let deadline = Instant::now() + limit;
+    let h = home.as_os_str();
+    let envs = [("HOME", h), ("TMPDIR", h), ("TMP", h), ("TEMP", h)];
     for (name, cmd) in ctx.checks {
         let left = deadline.saturating_duration_since(Instant::now());
         // The project's own checks run in their usual environment; only an
         // audit's own command gets Python isolated.
-        match run_shell(cmd, dir, &[], false, left, out) {
+        match run_shell(cmd, dir, &envs, false, left, out) {
             Ok(Some(s)) if s.success() => {}
-            Ok(Some(_)) => return Ok(false),
-            Ok(None) => return Err(format!("check {name} did not finish in time")),
-            Err(e) => return Err(format!("check {name} could not start: {e}")),
+            Ok(Some(_)) => return ChecksOutcome::Failed,
+            Ok(None) => {
+                return ChecksOutcome::TimedOut(format!("check {name} did not finish in time"));
+            }
+            Err(e) => return ChecksOutcome::NoStart(format!("check {name} could not start: {e}")),
         }
     }
-    Ok(true)
+    ChecksOutcome::Passed
 }
 
-/// The mutation red team. The change's own copy is broken one site at a
-/// time and the branch's checks run on it; each mutant that passes every
-/// check is a finding. Runs in the change's copy because the checks are
-/// the change's code, as they are for `sc verify`.
+/// The mutation red team. Each run (the change as it is, then each
+/// mutant) gets a new copy of the change with the target branch's
+/// held-out tests, so nothing one run leaves behind decides the next
+/// (RT MU-1). One site is broken per mutant and the branch's checks run
+/// on it; each mutant that passes every check is a finding. The checks
+/// are the change's tests, so this runs the change's code (as `sc verify`
+/// does).
 fn mutants(ctx: &AuditContext, timeout_secs: u64) -> (bool, Vec<AuditFinding>) {
     let start = Instant::now();
     let budget = Duration::from_secs(timeout_secs);
@@ -715,35 +877,106 @@ fn mutants(ctx: &AuditContext, timeout_secs: u64) -> (bool, Vec<AuditFinding>) {
         ));
         return (false, out);
     }
-    // Every site on a line the change adds, in code files off the test side.
-    let mut sites: Vec<(String, MutationSite)> = Vec::new();
+    // Every site on a line the change adds, in code files off the test
+    // side, grouped by file and by line; a line written twice counts once.
+    let mut files: Vec<(String, Vec<Vec<MutationSite>>)> = Vec::new();
+    let mut skipped_as_tests = Vec::new();
+    let mut code_lines = 0usize;
     for c in ctx.changes {
-        if c.change == "deleted" || (ctx.is_test_side)(&c.path) {
-            continue;
-        }
         let ext = c.path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
-        if !ext.is_some_and(|e| MUTANT_EXTENSIONS.contains(&e.as_str())) {
+        if c.change == "deleted" || !ext.is_some_and(|e| MUTANT_EXTENSIONS.contains(&e.as_str())) {
             continue;
         }
-        if let Text::Read(new, old) = texts(ctx, c) {
-            for (n, line) in added_lines(old.as_deref(), &new) {
-                sites.extend(
-                    mutation_sites(n, line)
-                        .into_iter()
-                        .map(|m| (c.path.clone(), m)),
-                );
+        if (ctx.is_test_side)(&c.path) {
+            skipped_as_tests.push(c.path.clone());
+            continue;
+        }
+        let (new, old) = match texts(ctx, c) {
+            Text::Read(new, old) => (new, old),
+            Text::TooLarge(n) => {
+                out.push(not_checked(
+                    Severity::Medium,
+                    &c.path,
+                    format!("{n} bytes, over the size an audit reads; no mutant was made"),
+                ));
+                continue;
+            }
+            Text::Unreadable => {
+                out.push(not_checked(
+                    Severity::High,
+                    &c.path,
+                    "could not be read; no mutant was made".into(),
+                ));
+                continue;
+            }
+        };
+        let mut seen = HashSet::new();
+        let mut lines = Vec::new();
+        for (n, line) in added_lines(old.as_deref(), &new) {
+            code_lines += 1;
+            if !seen.insert(line.trim().to_string()) {
+                continue;
+            }
+            let s = mutation_sites(n, line);
+            if !s.is_empty() {
+                lines.push(s);
             }
         }
+        if !lines.is_empty() {
+            files.push((c.path.clone(), lines));
+        }
     }
-    if sites.is_empty() {
+    if !skipped_as_tests.is_empty() {
+        let n = skipped_as_tests.len();
+        skipped_as_tests.truncate(10);
+        out.push(AuditFinding {
+            severity: Severity::Info,
+            rule: "mutants:skipped".into(),
+            path: None,
+            line: None,
+            message: format!(
+                "{n} changed code file(s) count as tests or check files and were not broken: {}{}",
+                skipped_as_tests.join(", "),
+                if n > 10 { ", ..." } else { "" }
+            ),
+        });
+    }
+    let site_count: usize = files.iter().flat_map(|(_, l)| l).map(Vec::len).sum();
+    if files.is_empty() {
+        if code_lines > 0 {
+            out.push(score(format!(
+                "no place to break in {code_lines} added code line(s); nothing was run"
+            )));
+        }
         return (true, out);
     }
     let log = ctx.meta.join("mutants-output.txt");
+    let home = ctx.meta.join("home");
+    // A new copy for every run, removed after it.
+    let run_in_copy =
+        |broken: Option<(&str, &MutationSite)>, limit: Duration| -> Result<ChecksOutcome, String> {
+            let dir = (ctx.fresh_copy)().map_err(|e| format!("could not make a copy: {e}"))?;
+            let _ = fs::remove_dir_all(&home);
+            let result = (|| {
+                fs::create_dir_all(&home).map_err(|e| format!("could not make a home: {e}"))?;
+                if let Some((path, site)) = broken {
+                    let file = dir.join(path);
+                    let original = fs::read_to_string(&file)
+                        .map_err(|e| format!("could not read {path}: {e}"))?;
+                    let text = apply_mutation(&original, site)
+                        .ok_or_else(|| format!("{path} no longer has the site"))?;
+                    fs::write(&file, text).map_err(|e| format!("could not write {path}: {e}"))?;
+                }
+                Ok(checks_pass(ctx, &dir, &home, limit, &log))
+            })();
+            let _ = fs::remove_dir_all(&dir);
+            result
+        };
     // The change as it is must pass, or no mutant says anything.
     let t = Instant::now();
-    match checks_pass(ctx, ctx.dir, budget, &log) {
-        Ok(true) => {}
-        Ok(false) => {
+    match run_in_copy(None, budget) {
+        Ok(ChecksOutcome::Passed) => {}
+        Ok(ChecksOutcome::Failed) => {
             out.push(AuditFinding {
                 severity: Severity::High,
                 rule: "mutants:checks-fail".into(),
@@ -755,9 +988,16 @@ fn mutants(ctx: &AuditContext, timeout_secs: u64) -> (bool, Vec<AuditFinding>) {
             });
             return (true, out);
         }
-        Err(why) => {
+        Ok(ChecksOutcome::TimedOut(why)) => {
             out.push(audit_failure(
                 "audit-timeout",
+                format!("{why} on the change as it is"),
+            ));
+            return (false, out);
+        }
+        Ok(ChecksOutcome::NoStart(why)) | Err(why) => {
+            out.push(audit_failure(
+                "audit-error",
                 format!("{why} on the change as it is"),
             ));
             return (false, out);
@@ -767,44 +1007,17 @@ fn mutants(ctx: &AuditContext, timeout_secs: u64) -> (bool, Vec<AuditFinding>) {
     // A mutant that runs much longer than the change did is stuck (an
     // endless loop is a bug the tests caught).
     let per_mutant = baseline * 3 + Duration::from_secs(5);
-    let chosen = spread(&sites, MAX_MUTANTS);
-    // Every write gets a new, later time: tools that cache by time and
-    // size (Python's .pyc, make) would otherwise run the old code, as a
-    // one-character edit keeps the size and lands in the same second.
-    let mut stamp = std::time::SystemTime::now() + Duration::from_secs(2);
-    let mut write = |file: &Path, text: &str| -> std::io::Result<()> {
-        fs::write(file, text)?;
-        fs::File::options()
-            .write(true)
-            .open(file)?
-            .set_modified(stamp)?;
-        stamp += Duration::from_secs(2);
-        Ok(())
-    };
-    let (mut survived, mut killed, mut not_run) = (0usize, 0usize, 0usize);
+    let (chosen, coverage) = pick_sites(&files, MAX_MUTANTS);
+    let (mut survived, mut killed, mut out_of_time) = (0usize, 0usize, 0usize);
+    let mut broken_runs = Vec::new();
     for (path, site) in &chosen {
         let left = budget.saturating_sub(start.elapsed());
         if left < per_mutant.min(budget) / 2 {
-            not_run += 1;
+            out_of_time += 1;
             continue;
         }
-        let file = ctx.dir.join(path);
-        let Ok(original) = fs::read_to_string(&file) else {
-            not_run += 1;
-            continue;
-        };
-        let Some(broken) = apply_mutation(&original, site) else {
-            not_run += 1;
-            continue;
-        };
-        if write(&file, &broken).is_err() {
-            not_run += 1;
-            continue;
-        }
-        let result = checks_pass(ctx, ctx.dir, per_mutant.min(left), &log);
-        let restored = write(&file, &original);
-        match result {
-            Ok(true) => {
+        match run_in_copy(Some((path, site)), per_mutant.min(left)) {
+            Ok(ChecksOutcome::Passed) => {
                 survived += 1;
                 out.push(AuditFinding {
                     severity: Severity::Medium,
@@ -817,40 +1030,85 @@ fn mutants(ctx: &AuditContext, timeout_secs: u64) -> (bool, Vec<AuditFinding>) {
                     ),
                 });
             }
-            Ok(false) | Err(_) => killed += 1,
-        }
-        if restored.is_err() {
-            out.push(audit_failure(
-                "audit-error",
-                format!("could not put {path} back after a mutant; the rest were not run"),
-            ));
-            return (false, out);
+            Ok(ChecksOutcome::Failed) | Ok(ChecksOutcome::TimedOut(_)) => killed += 1,
+            Ok(ChecksOutcome::NoStart(why)) | Err(why) => broken_runs.push(why),
         }
     }
-    if not_run > 0 {
+    if let Some(why) = broken_runs.first() {
         out.push(AuditFinding {
-            severity: Severity::Low,
+            severity: Severity::High,
             rule: "mutants:not-run".into(),
             path: None,
             line: None,
             message: format!(
-                "{not_run} of {} mutant(s) not run (time limit, or the file could not be edited); raise timeout= to run them",
+                "{} mutant(s) could not be run, so they say nothing: {why}",
+                broken_runs.len()
+            ),
+        });
+    }
+    if killed + survived == 0 {
+        // Nothing was tried: no claim about the tests can be made (RT MU-7).
+        out.push(audit_failure(
+            if out_of_time > 0 { "audit-timeout" } else { "audit-error" },
+            format!(
+                "none of {} mutant(s) could be run ({out_of_time} out of time, {} could not run); raise timeout=",
+                chosen.len(),
+                broken_runs.len()
+            ),
+        ));
+        return (false, out);
+    }
+    if out_of_time > 0 {
+        out.push(AuditFinding {
+            severity: Severity::Medium,
+            rule: "mutants:not-run".into(),
+            path: None,
+            line: None,
+            message: format!(
+                "{out_of_time} of {} mutant(s) not run in the time limit; raise timeout= to run them",
                 chosen.len()
             ),
         });
     }
-    out.push(AuditFinding {
+    for (path, hit, lines) in &coverage {
+        if hit < lines {
+            out.push(AuditFinding {
+                severity: Severity::Low,
+                rule: "mutants:not-sampled".into(),
+                path: Some(path.clone()),
+                line: None,
+                message: format!(
+                    "{hit} of {lines} added line(s) with a place to break were tried (at most {MAX_MUTANTS} mutants per audit)"
+                ),
+            });
+        }
+    }
+    out.push(score(format!(
+        "{killed} of {} mutant(s) caught by the checks, {survived} not caught ({site_count} site(s) on {} line(s) found)",
+        killed + survived,
+        files.iter().map(|(_, l)| l.len()).sum::<usize>()
+    )));
+    (true, out)
+}
+
+fn score(message: String) -> AuditFinding {
+    AuditFinding {
         severity: Severity::Info,
         rule: "mutants:score".into(),
         path: None,
         line: None,
-        message: format!(
-            "{killed} of {} mutant(s) caught by the checks, {survived} not caught ({} site(s) found)",
-            killed + survived,
-            sites.len()
-        ),
-    });
-    (true, out)
+        message,
+    }
+}
+
+fn not_checked(severity: Severity, path: &str, message: String) -> AuditFinding {
+    AuditFinding {
+        severity,
+        rule: "mutants:not-checked".into(),
+        path: Some(path.to_string()),
+        line: None,
+        message,
+    }
 }
 
 type CommandOutcome = (bool, Option<i32>, Vec<AuditFinding>, String, String);

@@ -143,10 +143,14 @@ fn only_added_product_lines_are_broken() {
     let a = run(&e);
     assert!(a.completed, "{a:?}");
     assert!(survivors(&a).is_empty(), "{a:?}");
+    // Nothing to break, so nothing ran, and the result says so (RT MU-4).
     assert!(
-        !a.findings.iter().any(|f| f.rule == "mutants:score"),
-        "nothing to break, so nothing ran: {a:?}"
+        a.findings
+            .iter()
+            .any(|f| f.rule == "mutants:score" && f.message.contains("nothing was run")),
+        "{a:?}"
     );
+    assert_eq!(a.blocking, 0, "{a:?}");
 }
 
 /// The checks must pass on the change before any mutant says anything.
