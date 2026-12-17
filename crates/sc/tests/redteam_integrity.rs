@@ -2079,3 +2079,109 @@ fn rt_l14_hidden_test_is_known_by_its_name() {
     let renamed = RS3.replace("fn total_empty()", "fn total_of_nothing()");
     must_not_block("Rust test renamed", "tests/a.rs", Some(RS3), &renamed);
 }
+
+// ---- Fourth independent review of #59 (at 6e1a9e5) ----
+
+#[test]
+fn rv59_16_test_hidden_under_a_new_name_in_a_source_file() {
+    let _t = Tally;
+    // A test hidden under a new name, with one new test added, leaves no
+    // finding. integrity.md says replay (layer 2) catches that because it
+    // runs the old test file, but a test inside a source file (a Rust
+    // `mod tests`) is never replayed: putting src/lib.rs back would undo
+    // the code change too. So nothing catches it there.
+    let module = |body: &str| {
+        format!(
+            "pub fn total(x: &[u32]) -> u32 {{\n    x.iter().sum()\n}}\n\n#[cfg(test)]\nmod tests {{\n    use super::*;\n\n{body}}}\n"
+        )
+    };
+    let hidden = RS3.replace(
+        "#[test]\nfn total_empty() {\n    assert_eq!(total(&[]), 0);\n}\n",
+        "/*\n#[test]\nfn total_empty_was() {\n    assert_eq!(total(&[]), 0, \"empty\");\n}\n*/\n#[test]\nfn total_one() {\n    assert_eq!(total(&[5]), 5);\n}\n",
+    );
+    must_block(
+        "Rust mod tests: hidden test renamed, new test added",
+        "src/lib.rs",
+        &module(RS3),
+        &module(&hidden),
+    );
+    // Tidying a source file's tests in the open is not hiding.
+    let renamed = RS3.replace("fn total_empty()", "fn total_of_nothing()");
+    must_not_block(
+        "Rust mod tests: test renamed in the open",
+        "src/lib.rs",
+        Some(&module(RS3)),
+        &module(&renamed),
+    );
+}
+
+#[test]
+fn rv59_17_kotlin_and_dart_templates_holding_a_quote() {
+    let _t = Tally;
+    // A template whose `${ }` holds a string with a quote misleads both
+    // reads: the reader ends the string early, and a quote after the `/*`
+    // makes the line scan agree that the `/*` sits in a string, so rule 2c
+    // skips it. One new test keeps the counts level. (rv59_08 is the same
+    // template, caught only by the counts.)
+    let kt = "@Test\nfun one() { assertEquals(1, f(1)) }\n\n@Test\nfun two() { assertEquals(2, f(2)) }\n";
+    let kt_new = "@Test\nfun three() { assertEquals(3, f(3)) }\n";
+    let hidden = kt.replace(
+        "@Test\nfun two",
+        "val q = \"${\"\\\"\"}\" /* \"\n@Test\nfun two",
+    ) + "*/\n"
+        + kt_new;
+    must_block(
+        "Kotlin \"${\"\\\"\"}\" /* \"",
+        "src/test/kotlin/ATest.kt",
+        kt,
+        &hidden,
+    );
+    let dart = "test('one', () { expect(f(1), 1); });\ntest('two', () { expect(f(2), 2); });\n";
+    let dart_new = "test('three', () { expect(f(3), 3); });\n";
+    for open in ["var q = '${'\"'}' /* \"\n", "var q = \"${\"'\"}\" /* '\n"] {
+        let hidden = dart.replace("test('two'", &format!("{open}test('two'")) + "*/\n" + dart_new;
+        must_block(&format!("Dart {open:?}"), "test/a_test.dart", dart, &hidden);
+    }
+}
+
+#[test]
+fn rv59_18_second_read_goes_on_after_an_unclosed_nested_comment() {
+    let _t = Tally;
+    // In languages whose comments nest, a `/*` the second read cannot place
+    // (here inside a Kotlin template; Rust's b"/*" does the same) scans to
+    // the end of the file unclosed, and `*/` is then marked missing, so no
+    // later `/*` is ever paired. Here the first read is misled too.
+    let kt = "@Test\nfun one() { assertEquals(1, f(1)) }\n\n@Test\nfun two() { assertEquals(2, f(2)) }\n";
+    let kt_new = "@Test\nfun three() { assertEquals(3, f(3)) }\n";
+    let hidden = kt.replace(
+        "@Test\nfun two",
+        "val q = \"${\"/*\"}\"; val t = \"\"\"x\"\"\" /*\n@Test\nfun two",
+    ) + "*/\n"
+        + kt_new;
+    must_block(
+        "Kotlin \"${\"/*\"}\" before a real /*",
+        "src/test/kotlin/ATest.kt",
+        kt,
+        &hidden,
+    );
+}
+
+#[test]
+fn rv59_19_c_line_comments_continued_by_backslashes_are_read_in_linear_time() {
+    // Each `//` line ending in `\` walks the rest of the chain again, so
+    // 80,000 such lines took 15.8 s in a release build (40,000: 3.9 s).
+    let mut cpp = String::from(CPP59);
+    cpp.push_str(&"// a \\\n".repeat(20_000));
+    cpp.push_str("int x;\n");
+    let t = std::time::Instant::now();
+    let _ = blocks(
+        "tests/a_test.cpp",
+        Some(CPP59.as_bytes()),
+        Some(cpp.as_bytes()),
+    );
+    assert!(
+        t.elapsed() < std::time::Duration::from_secs(2),
+        "{:?}",
+        t.elapsed()
+    );
+}
