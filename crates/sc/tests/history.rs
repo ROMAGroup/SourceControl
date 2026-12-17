@@ -942,3 +942,54 @@ fn t42_names_windows_reserves_superscript_devices_cannot_be_committed() {
         }
     }
 }
+
+/// `sc why` and `sc rules` read a path from the folder they run in, like
+/// `sc add`: run inside `secret/`, `plan.txt` is `secret/plan.txt`. Before,
+/// they read it from the repository root and called a private file public.
+#[test]
+fn why_and_rules_read_paths_from_the_current_folder() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    let sc = |dir: &Path, args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_sc"))
+            .current_dir(dir)
+            .env_remove("SC_VAULT_KEY")
+            .env_remove("SC_VAULT_KEY_FILE")
+            .env_remove("SC_VAULT_DIR")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "sc {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    sc(root, &["init"]);
+    fs::write(
+        root.join(".sc-visibility"),
+        "public **\nprivate secret/**\n",
+    )
+    .unwrap();
+    fs::write(root.join(".sc-governance"), "owner secret/** alice\n").unwrap();
+    fs::create_dir(root.join("secret")).unwrap();
+    fs::write(root.join("secret/plan.txt"), "x").unwrap();
+    let sub = root.join("secret");
+    for (dir, p) in [
+        (root, "secret/plan.txt"),
+        (&sub, "plan.txt"),
+        (&sub, "./plan.txt"),
+        (&sub, "../secret/plan.txt"),
+    ] {
+        let out = sc(dir, &["why", p]);
+        assert!(
+            out.starts_with("secret/plan.txt: Private"),
+            "`sc why {p}` in {}: {out}",
+            dir.display()
+        );
+    }
+    let at_root = sc(root, &["rules", "secret/plan.txt", "--json"]);
+    let in_sub = sc(&sub, &["rules", "plan.txt", "--json"]);
+    assert_eq!(in_sub, at_root, "`sc rules plan.txt` inside secret/");
+}
