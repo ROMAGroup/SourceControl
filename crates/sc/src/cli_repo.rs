@@ -1458,12 +1458,22 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                         println!("--- end of output: {name} ---\n{}", tail.trim_end());
                     }
                 }
+                if let Some(rep) = &res.audits {
+                    println!("audits (the record keeps only counts and a hash):");
+                    print_audits(rep);
+                    if rep.blocking > 0 {
+                        println!(
+                            "  So a merge into a protected branch needs a person's approval (`sc approve`), like a protected path."
+                        );
+                    }
+                }
                 match &rec.runner {
                     Some(n) => println!("signed by runner {n}"),
                     None => println!("not signed (no runner key given)"),
                 }
             }
-            if !rec.passed() || rec.replay == "failed" {
+            let audit_blocked = res.audits.as_ref().is_some_and(|r| r.blocking > 0);
+            if !rec.passed() || rec.replay == "failed" || audit_blocked {
                 return Ok(ExitCode::from(1));
             }
         }

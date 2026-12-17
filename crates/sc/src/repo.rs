@@ -2374,6 +2374,10 @@ impl Repo {
                 restored: vec![],
                 held_out: 0,
                 replay_checks: vec![],
+                // Not audited here: where the rules name audits, this
+                // record is not accepted, and `sc evidence` asks for an
+                // `sc verify` of the merge commit (docs/audits.md).
+                audits: vec![],
                 time: commit.time,
                 runner: None,
                 key: None,
@@ -3028,7 +3032,7 @@ impl Repo {
             // Both sides brought changes: text that merges cleanly can
             // still break the build, so the result itself is checked.
             needs_checks: protected_branch
-                && !gov.checks.is_empty()
+                && gov.needs_record()
                 && base.as_deref() != Some(ours.as_str()),
         })
         .map_err(|e| RepoError::Corrupt(e.to_string()))?;
@@ -3741,7 +3745,7 @@ impl Repo {
         if !gov.is_protected_branch(branch) {
             return Ok(());
         }
-        if !gov.checks.is_empty() && merge.is_none() {
+        if gov.needs_record() && merge.is_none() {
             return Err(RepoError::Checks(format!(
                 "{branch} only takes changes whose checks passed, so nothing is committed to it directly. Commit on another branch (`sc switch -c <name>`), run `sc verify <name> --into {branch}`, then `sc merge <name>` here"
             )));
@@ -3943,6 +3947,7 @@ impl Repo {
                 }
                 Ok(()) => {
                     return Ok(CheckStatus::Passed {
+                        audit_blocked: r.blocking_audits(gov),
                         replay_failed: if r.replay == "failed" {
                             r.restored
                         } else {
@@ -3987,9 +3992,9 @@ impl Repo {
             RepoError::Usage(format!("no branch named {into:?} to take the checks from"))
         })?;
         let gov = self.branch_rules(into, Some(&into_tip), v)?;
-        if gov.checks.is_empty() {
+        if gov.checks.is_empty() && gov.audits.is_empty() {
             return Err(RepoError::Usage(format!(
-                "{} on {into} has no `check <name> <command>` lines, so there is nothing to run",
+                "{} on {into} has no `check` or `audit` lines, so there is nothing to run",
                 gov::GOV_FILE
             )));
         }
@@ -4043,7 +4048,7 @@ impl Repo {
             let mut replay_checks = Vec::new();
             let mut replay = "not-needed".to_string();
             // Only worth replaying if the change passes as it is.
-            if !restore.is_empty() && checks.iter().all(|c| c.ok) {
+            if !restore.is_empty() && !checks.is_empty() && checks.iter().all(|c| c.ok) {
                 for (p, old) in &restore {
                     let to = dir.join(p);
                     match old {
@@ -4069,6 +4074,14 @@ impl Repo {
         })();
         let _ = fs::remove_dir_all(&dir);
         let (mut checks, replay, mut replay_checks) = result?;
+        // The audits `into`'s rules name, on the same commit against the
+        // same base. The record keeps counts and a hash; the findings go
+        // to whoever ran this, as with `sc audits`.
+        let audits = if gov.audits.is_empty() {
+            None
+        } else {
+            Some(self.run_audits(&commit, into, None, v)?)
+        };
         // What the checks printed stays on this machine: it can quote
         // private files, and the record is public. The record keeps a hash.
         let mut output = Vec::new();
@@ -4078,7 +4091,7 @@ impl Repo {
             }
         }
         let mut rec = CheckRecord {
-            format: 1,
+            format: if audits.is_some() { 2 } else { 1 },
             repository: self.id.clone(),
             commit: commit.clone(),
             into: into.to_string(),
@@ -4088,6 +4101,10 @@ impl Repo {
             restored: restore.into_iter().map(|r| r.0).collect(),
             held_out,
             replay_checks,
+            audits: audits
+                .iter()
+                .flat_map(|r| r.audits.iter().map(gov::AuditSummary::of))
+                .collect(),
             time: now(),
             runner: None,
             key: None,
@@ -4130,6 +4147,7 @@ impl Repo {
         Ok(Verified {
             record: rec,
             output,
+            audits,
         })
     }
 
@@ -4474,13 +4492,20 @@ impl Repo {
             vec![]
         };
         let mut protected = protected;
-        if protected_branch && !gov.checks.is_empty() {
+        if protected_branch && gov.needs_record() {
             let rec = self.check_status(gov, theirs, branch)?;
             match rec {
-                CheckStatus::Passed { replay_failed } => {
+                CheckStatus::Passed {
+                    replay_failed,
+                    audit_blocked,
+                } => {
                     // The original tests fail on the new code: the edited
                     // tests need a person's approval like a protected path.
-                    for p in replay_failed {
+                    // So does a change an audit found something blocking in.
+                    for p in replay_failed
+                        .into_iter()
+                        .chain(audit_blocked.iter().map(|a| audit_item(a)))
+                    {
                         if !protected.contains(&p) {
                             protected.push(p);
                         }
@@ -4535,7 +4560,7 @@ impl Repo {
         if !protected.is_empty() && names.len() < gov.min_approvals {
             return Ok((
                 Some(format!(
-                    "{short} changes paths that need a person on {branch} (protected, or its tests were weakened: {}); it needs {} approval(s) from people who wrote none of it, and has {}. A person runs `sc approve {short}` with their approver key",
+                    "{short} changes paths that need a person on {branch} (protected, its tests were weakened, or an audit found something that blocks: {}); it needs {} approval(s) from people who wrote none of it, and has {}. A person runs `sc approve {short}` with their approver key",
                     protected.join(", "),
                     gov.min_approvals,
                     names.len()
@@ -4756,22 +4781,35 @@ impl Repo {
                         } else {
                             id.as_str()
                         };
-                        if !gov.checks.is_empty() {
+                        if gov.needs_record() {
                             // Edited tests whose originals fail still need approval.
                             if judged != theirs
-                                && let CheckStatus::Passed { replay_failed } =
-                                    self.check_status(&gov, theirs, branch)?
+                                && let CheckStatus::Passed {
+                                    replay_failed,
+                                    audit_blocked,
+                                } = self.check_status(&gov, theirs, branch)?
                             {
                                 protected.extend(replay_failed);
+                                protected.extend(audit_blocked.iter().map(|a| audit_item(a)));
                             }
                             match self.check_status(&gov, judged, branch)? {
-                                CheckStatus::Passed { replay_failed } => {
-                                    item.checks = Some(if replay_failed.is_empty() {
-                                        "passed".into()
-                                    } else {
-                                        "passed; original tests fail (replay)".into()
-                                    });
+                                CheckStatus::Passed {
+                                    replay_failed,
+                                    audit_blocked,
+                                } => {
+                                    let mut said = vec!["passed".to_string()];
+                                    if !replay_failed.is_empty() {
+                                        said.push("original tests fail (replay)".into());
+                                    }
+                                    if !audit_blocked.is_empty() {
+                                        said.push(format!(
+                                            "audits found blocking problems ({})",
+                                            audit_blocked.join(", ")
+                                        ));
+                                    }
+                                    item.checks = Some(said.join("; "));
                                     protected.extend(replay_failed);
+                                    protected.extend(audit_blocked.iter().map(|a| audit_item(a)));
                                 }
                                 CheckStatus::Failed(w) | CheckStatus::Missing(w) => {
                                     item.checks = Some(w.clone());
@@ -4816,7 +4854,7 @@ impl Repo {
                                 "committed during a freeze (line {}); {branch} is frozen, so only a merge a person approved with --override-freeze lands",
                                 f.line
                             ));
-                        } else if !gov.checks.is_empty() {
+                        } else if gov.needs_record() {
                             item.ok = false;
                             item.problem =
                                 Some("committed directly, without the branch's checks".into());
@@ -5036,6 +5074,9 @@ pub struct Verified {
     pub record: CheckRecord,
     /// The end of what each check printed. Not stored: it stays here.
     pub output: Vec<(String, String)>,
+    /// The audits in full, findings included. Not stored: the record
+    /// keeps counts and a hash.
+    pub audits: Option<AuditReport>,
 }
 
 /// What [`Repo::run_audits`] returns.
@@ -5060,10 +5101,21 @@ pub struct AuditReport {
 /// A path with its contents before and after a change (none: absent).
 type BeforeAfter = (String, Option<Vec<u8>>, Option<Vec<u8>>);
 
+/// How an audit with blocking findings is listed among the things a
+/// person must approve. A path with the same name would only need the
+/// same approval.
+fn audit_item(name: &str) -> String {
+    format!("audit {name} (blocking findings)")
+}
+
 /// Whether a commit's checks allow it into a branch.
 enum CheckStatus {
-    /// Passed; `replay_failed` lists edited tests whose originals fail on the new code.
-    Passed { replay_failed: Vec<String> },
+    /// Passed; `replay_failed` lists edited tests whose originals fail on
+    /// the new code, `audit_blocked` the audits with blocking findings.
+    Passed {
+        replay_failed: Vec<String>,
+        audit_blocked: Vec<String>,
+    },
     /// A valid record says a check failed.
     Failed(String),
     /// No acceptable record.
