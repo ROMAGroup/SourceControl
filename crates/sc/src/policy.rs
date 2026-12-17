@@ -118,13 +118,102 @@ fn check_rule_form(glob: &str) -> Result<(), String> {
             "{glob:?}: use / between folders, not \\ (to match [ or * literally, write [[] or [*])"
         ));
     }
-    let inner = glob.trim_start_matches('/').trim_end_matches('/');
-    if !inner.is_empty() && inner.split('/').any(|seg| matches!(seg, "" | "." | "..")) {
+    // Each `{a,b}` alternative is its own path: `{./secret}/**` is
+    // `./secret/**` (review of #50).
+    let Some(alternatives) = brace_alternatives(glob, MAX_ALTERNATIVES) else {
         return Err(format!(
-            "{glob:?} would match nothing: write the path from the repository root, without ./, ../ or //, like `secret/**`"
+            "{glob:?} has more than {MAX_ALTERNATIVES} {{a,b}} alternatives; split it into several rules"
         ));
+    };
+    for alt in &alternatives {
+        let inner = alt.trim_start_matches('/').trim_end_matches('/');
+        if !inner.is_empty() && inner.split('/').any(|seg| matches!(seg, "" | "." | "..")) {
+            return Err(format!(
+                "{glob:?} would match nothing: write the path from the repository root, without ./, ../ or //, like `secret/**`"
+            ));
+        }
     }
     Ok(())
+}
+
+/// Most `{a,b}` alternatives one rule may spell out.
+const MAX_ALTERNATIVES: usize = 1024;
+
+/// Every path `{a,b}` alternatives in `glob` spell out (`{x,y}/z` gives
+/// `x/z` and `y/z`), so a rule's form is checked per alternative. Braces
+/// inside a `[...]` class are literal. `None` beyond `limit` alternatives.
+/// An unclosed `{` is left as written: the glob parser refuses it.
+fn brace_alternatives(glob: &str, limit: usize) -> Option<Vec<String>> {
+    let b = glob.as_bytes();
+    let mut in_class = false;
+    let mut open = None;
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'[' if !in_class => {
+                in_class = true;
+                // `]` straight after `[` or `[!` is a literal member.
+                if b.get(i + 1) == Some(&b'!') {
+                    i += 1;
+                }
+                if b.get(i + 1) == Some(&b']') {
+                    i += 1;
+                }
+            }
+            b']' if in_class => in_class = false,
+            b'{' if !in_class => {
+                open = Some(i);
+                break;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let Some(open) = open else {
+        return Some(vec![glob.to_string()]);
+    };
+    // The matching `}`, splitting on `,` at this level; groups may nest.
+    let mut alts = Vec::new();
+    let mut start = open + 1;
+    let mut close = None;
+    let mut depth = 0usize;
+    let mut j = open + 1;
+    in_class = false;
+    while j < b.len() {
+        match b[j] {
+            b'[' if !in_class => in_class = true,
+            b']' if in_class => in_class = false,
+            b'{' if !in_class => depth += 1,
+            b'}' if !in_class && depth > 0 => depth -= 1,
+            b',' if !in_class && depth == 0 => {
+                alts.push(&glob[start..j]);
+                start = j + 1;
+            }
+            b'}' if !in_class => {
+                alts.push(&glob[start..j]);
+                close = Some(j);
+                break;
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    let Some(close) = close else {
+        return Some(vec![glob.to_string()]);
+    };
+    let rest = brace_alternatives(&glob[close + 1..], limit)?;
+    let mut out = Vec::new();
+    for a in alts {
+        for a in brace_alternatives(a, limit)? {
+            for r in &rest {
+                if out.len() == limit {
+                    return None;
+                }
+                out.push(format!("{}{a}{r}", &glob[..open]));
+            }
+        }
+    }
+    Some(out)
 }
 
 /// Errors loading a policy.
@@ -491,6 +580,7 @@ mod tests {
             "{secret,../keys}/**",
             "{secret,keys//a}.txt",
             "secret/{.,x}/a.txt",
+            "{{./secret}}/**",
         ] {
             let e = Policy::parse(&format!("public **\nprivate {bad}\n"))
                 .err()
@@ -513,6 +603,11 @@ mod tests {
         }
         let p = Policy::parse("public **\nprivate /secret/\n").unwrap();
         assert_eq!(p.classify("secret/a.txt"), Class::Private);
+        // Alternatives are checked one by one, up to a limit that fails closed.
+        let p = Policy::parse("public **\nprivate {secret,keys}/**\n").unwrap();
+        assert_eq!(p.classify("keys/a"), Class::Private);
+        Policy::parse(&format!("public **\nprivate {}\n", "{a,b}".repeat(10))).unwrap();
+        assert!(Policy::parse(&format!("public **\nprivate {}\n", "{a,b}".repeat(11))).is_err());
     }
 
     #[test]
