@@ -169,7 +169,7 @@ impl GlyphCache {
 mod tests {
     use super::*;
 
-    /// Tests need a real font. CI installs DejaVu (`ui.yml`); a machine
+    /// Tests need a real font. CI installs DejaVu (the `ui` job in `ci.yml`); a machine
     /// without one fails here with a clear message instead of skipping.
     pub(crate) fn cache(budget: usize) -> GlyphCache {
         let path = find_font().expect("no font found: set SCUI_FONT or install DejaVu Sans");

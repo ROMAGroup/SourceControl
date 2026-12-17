@@ -27,7 +27,8 @@ in both (see Measurements). A claim without a number does not count.
 - **Scene:** each frame the app builds a flat list of keyed items (fills,
   text). Like GPUI, the scene is rebuilt from app state, so UI code stays
   simple.
-- **Damage:** the new scene is diffed with the last by key and content.
+- **Damage:** the new scene is diffed with the last by key, content and
+  paint order (items whose order changed against the rest are repainted).
   Only changed areas are repainted and presented (at most 8 rectangles,
   else one; over 60% of the window means a full frame). No change means no
   paint, no present and no GPU work.
@@ -37,8 +38,9 @@ in both (see Measurements). A claim without a number does not count.
   most one colour step.
 - **Choosing a backend** (`scui::policy`): start on the CPU. Move to the
   GPU only after 10 of 30 frames are slow (over 8 ms, 12 ms on battery),
-  and only for a hardware GPU on a machine with at least 4 GB of RAM. A
-  software GPU is refused: it is slower than the CPU path. After 30 s with
+  and only for a hardware GPU on a machine with at least 4 GB of RAM.
+  RAM is read on Linux only so far; where it is unknown (Windows, macOS
+  today) auto mode stays on the CPU. A software GPU is refused: it is slower than the CPU path. After 30 s with
   no GPU frame, drop the device and return to the CPU. `SCUI_BACKEND=cpu`
   or `gpu` overrides it.
 - **When to draw** (`scui::sched`): only when something changed or an
@@ -99,4 +101,5 @@ GPUI against scui CPU for a machine whose GPU is missing or weak.
 ## Phase 2
 Real screens to DESIGN.md (impeccable, Operate mode); layout; shaped text
 with fallback; AccessKit; the OS reduced-motion, contrast and DPI settings;
-GPU partial redraw; local runs on Windows with a real GPU.
+GPU partial redraw; RAM and battery on Windows and macOS (auto mode stays
+on the CPU there until then); local runs on Windows with a real GPU.

@@ -93,8 +93,14 @@ pub fn may_use_gpu(m: &Machine) -> Result<(), &'static str> {
         Some(g) if g.software => {
             Err("the only GPU is software, which is slower than scui's own CPU path")
         }
-        Some(_) if m.ram_mb.is_some_and(|r| r < MIN_RAM_FOR_GPU_MB) => Err("less than 4 GB of RAM"),
-        Some(_) => Ok(()),
+        // Unknown RAM (the shell reads it on Linux only so far) counts as
+        // too little: the CPU path is the safe default, and the person can
+        // still ask for the GPU with SCUI_BACKEND=gpu.
+        Some(_) => match m.ram_mb {
+            None => Err("RAM size unknown"),
+            Some(r) if r < MIN_RAM_FOR_GPU_MB => Err("less than 4 GB of RAM"),
+            Some(_) => Ok(()),
+        },
     }
 }
 
@@ -222,6 +228,9 @@ mod tests {
         let mut m = hw();
         m.ram_mb = Some(2048);
         assert!(may_use_gpu(&m).is_err());
+        let mut m = hw();
+        m.ram_mb = None;
+        assert_eq!(may_use_gpu(&m), Err("RAM size unknown"));
         assert!(may_use_gpu(&Machine::default()).is_err());
     }
 

@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use scui::damage::{self, Damage};
-use scui::list::ListModel;
+use scui::list::{ListModel, Wheel};
 use scui::policy::{self, Backend, Governor, Machine, Prefer, Switch};
 use scui::raster::Canvas;
 use scui::scene::Scene;
@@ -398,12 +398,13 @@ impl ApplicationHandler for App {
             }
             WindowEvent::Occluded(hidden) => self.sched.set_visible(!hidden),
             WindowEvent::MouseWheel { delta, .. } => {
-                let rows = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => -(y as i64) * 3,
-                    MouseScrollDelta::PixelDelta(p) => -(p.y as i64) / i64::from(scui::list::ROW_H),
+                let wheel = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => Wheel::Lines(y),
+                    MouseScrollDelta::PixelDelta(p) => Wheel::Pixels(p.y),
                 };
-                self.model.scroll = (self.model.scroll + rows).clamp(0, ROWS as i64 - 1);
-                self.sched.invalidate();
+                if self.model.wheel(wheel, self.canvas.height) {
+                    self.sched.invalidate();
+                }
             }
             WindowEvent::KeyboardInput {
                 event:

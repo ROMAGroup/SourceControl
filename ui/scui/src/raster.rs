@@ -48,6 +48,9 @@ impl Canvas {
         let Some(clip) = clip.intersect(&self.bounds()) else {
             return;
         };
+        // Start from black, as a full frame and the GPU path do: a
+        // translucent item must not blend over what was there last frame.
+        self.fill(clip, 0xff00_0000);
         for it in &scene.items {
             let Some(area) = it.bounds.intersect(&clip) else {
                 continue;

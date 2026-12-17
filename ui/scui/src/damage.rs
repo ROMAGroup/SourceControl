@@ -30,28 +30,48 @@ pub enum Damage {
 }
 
 /// Compares two scenes for a window of `viewport` size.
+///
+/// An item is damaged (old and new place) when its content or bounds
+/// changed, when it is new or gone, or when its paint order changed
+/// relative to the other items kept from the last scene. For the last
+/// case, the kept items in the longest run that stays in the same order
+/// are left alone and every other kept item counts as moved: any two items
+/// whose order flipped include at least one moved item, and their overlap
+/// lies inside that item's bounds, so it is repainted with the new order.
 pub fn diff(prev: &Scene, next: &Scene, viewport: Rect) -> Damage {
-    let mut before: HashMap<u64, (u64, Rect)> = HashMap::with_capacity(prev.items.len());
+    let mut before: HashMap<u64, (usize, u64, Rect)> = HashMap::with_capacity(prev.items.len());
     let mut last = None;
-    for it in &prev.items {
-        before.insert(it.key, (fingerprint(it, last), it.bounds));
+    for (i, it) in prev.items.iter().enumerate() {
+        before.insert(it.key, (i, fingerprint(it, last), it.bounds));
         last = Some(it.key);
     }
     let mut dirty: Vec<Rect> = Vec::new();
+    // Kept items: (index in the last scene, old bounds, new bounds), in the
+    // next scene's order.
+    let mut kept: Vec<(usize, Rect, Rect)> = Vec::new();
     let mut last = None;
     for it in &next.items {
         match before.remove(&it.key) {
-            Some((fp, _)) if fp == fingerprint(it, last) => {}
-            Some((_, old)) => {
-                dirty.push(old);
-                dirty.push(it.bounds);
+            Some((i, fp, old)) => {
+                if fp != fingerprint(it, last) {
+                    dirty.push(old);
+                    dirty.push(it.bounds);
+                }
+                kept.push((i, old, it.bounds));
             }
             None => dirty.push(it.bounds),
         }
         last = Some(it.key);
     }
+    let in_order = longest_increasing(&kept.iter().map(|k| k.0).collect::<Vec<_>>());
+    for (k, stays) in kept.iter().zip(in_order) {
+        if !stays {
+            dirty.push(k.1);
+            dirty.push(k.2);
+        }
+    }
     // Items that are gone leave their old pixels behind.
-    dirty.extend(before.into_values().map(|(_, r)| r));
+    dirty.extend(before.into_values().map(|(_, _, r)| r));
     let mut dirty: Vec<Rect> = dirty
         .iter()
         .filter_map(|r| r.intersect(&viewport))
@@ -66,6 +86,38 @@ pub fn diff(prev: &Scene, next: &Scene, viewport: Rect) -> Damage {
     } else {
         Damage::Rects(dirty)
     }
+}
+
+/// Marks one longest strictly increasing subsequence of `xs`, in
+/// O(n log n). In the common case (nothing reordered) every entry is
+/// marked after one pass.
+fn longest_increasing(xs: &[usize]) -> Vec<bool> {
+    let mut keep = vec![false; xs.len()];
+    if xs.windows(2).all(|w| w[0] < w[1]) {
+        keep.fill(true);
+        return keep;
+    }
+    // tails[l]: index into xs of the smallest tail of an increasing run of
+    // length l + 1; prev[i]: the entry before i in its best run.
+    let mut tails: Vec<usize> = Vec::new();
+    let mut prev = vec![usize::MAX; xs.len()];
+    for (i, &x) in xs.iter().enumerate() {
+        let l = tails.partition_point(|&t| xs[t] < x);
+        if l > 0 {
+            prev[i] = tails[l - 1];
+        }
+        if l == tails.len() {
+            tails.push(i);
+        } else {
+            tails[l] = i;
+        }
+    }
+    let mut i = tails.last().copied().unwrap_or(usize::MAX);
+    while i != usize::MAX {
+        keep[i] = true;
+        i = prev[i];
+    }
+    keep
 }
 
 /// Merges overlapping rectangles until none overlap, then caps the count.
@@ -178,5 +230,38 @@ mod tests {
                 assert!(x.intersect(y).is_none());
             }
         }
+    }
+
+    #[test]
+    fn longest_increasing_keeps_one_ordered_run() {
+        assert_eq!(longest_increasing(&[0, 1, 2]), vec![true; 3]);
+        assert_eq!(longest_increasing(&[]), Vec::<bool>::new());
+        // 2 3 0 1 -> one run of two kept, the other two moved.
+        let k = longest_increasing(&[2, 3, 0, 1]);
+        assert_eq!(k.iter().filter(|&&b| b).count(), 2);
+        // One item brought to the end: only it moves.
+        assert_eq!(
+            longest_increasing(&[0, 2, 3, 4, 1]),
+            vec![true, true, true, true, false]
+        );
+    }
+
+    #[test]
+    fn bringing_one_item_to_front_damages_only_it() {
+        let mut prev = Scene::default();
+        let mut next = Scene::default();
+        for i in 0..10u64 {
+            prev.fill(i, Rect::new(i as i32 * 50, 0, 40, 40), 0xff11_1111);
+        }
+        for i in (0..10u64).filter(|&i| i != 3).chain([3]) {
+            next.fill(i, Rect::new(i as i32 * 50, 0, 40, 40), 0xff11_1111);
+        }
+        // Item 4 also gets a new predecessor (2), so it is damaged too; the
+        // other eight are untouched.
+        let Damage::Rects(r) = diff(&prev, &next, VIEW) else {
+            panic!("expected rects");
+        };
+        let area: i64 = r.iter().map(Rect::area).sum();
+        assert_eq!(area, 2 * 40 * 40);
     }
 }
