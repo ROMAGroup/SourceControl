@@ -81,15 +81,22 @@ A repository is a `.sc/` directory at the root.
   - the stat cache (below), the journal tip, any merge in progress, and
     the remote's location.
 - **Stat cache.** `local/index.json` remembers each file's size,
-  modification time and hash. A file whose size and time are unchanged is
-  not read again, so `status` and `commit` cost a directory listing, not a
-  re-hash of the tree.
-  - A file is trusted only once it is two seconds older than the cache, so
-    an edit in the same clock tick is never missed (`t60_*`).
+  modification time, change time, inode and hash. A file whose stamps are
+  unchanged is not read again, so `status` and `commit` cost a directory
+  listing, not a re-hash of the tree.
+  - A file is trusted only once it was modified and changed two seconds
+    before the cache was saved, so an edit in the same clock tick is never
+    missed (`t60_*`).
+  - The change time (Unix ctime) and inode catch a same-size copy that puts
+    the old modification time back (`cp -p`, `rsync -t`, `tar`,
+    `touch -r`): no tool can set the change time (`c2_*`).
+  - Windows has no change time or inode in stable Rust, so there, as in
+    Git, an edit that keeps both the size and the modification time is not
+    seen. Delete the file to force a full re-read.
   - Files that differ from the parent are always re-read at commit, and the
     commit is keyed from those bytes.
-  - Like Git's index, it cannot see an edit that keeps both the size and
-    the modification time. Delete the file to force a full re-read.
+  - An index from before the change time was kept does not parse and is
+    rebuilt once.
 - **Writes.** A commit prepares all its objects in memory, then writes them
   in parallel under temporary names, flushes them, and renames them into
   place with the commit object last. The journal line is flushed at the
