@@ -1817,3 +1817,53 @@ fn rv59_09_a_line_of_hash_marks_is_read_in_linear_time() {
         );
     }
 }
+
+#[test]
+fn rt_l11_fail_closed_on_conditional_and_dead_code() {
+    let _t = Tally;
+    // Any `#if` the build decides, and an `#else` branch, can hide a test.
+    for (open, mid) in [
+        ("#ifdef NEVER\n", ""),
+        ("#if 1\n", "#else\n"),
+        ("#ifndef X\n#ifdef Y\n#endif\n", ""),
+    ] {
+        let hidden =
+            CPP59.replace("TEST(A, Two)", &format!("{open}{mid}TEST(A, Two)")) + "#endif\n";
+        must_block(open, "tests/a_test.cpp", CPP59, &hidden);
+    }
+    // A Go build constraint drops the whole file from `go test`.
+    let go = "package a\n\nfunc TestA(t *testing.T) {\n\tif f() != 1 { t.Error(\"x\") }\n}\n";
+    must_block(
+        "go build tag",
+        "a_test.go",
+        go,
+        &format!("//go:build never\n\n{go}"),
+    );
+    // Honest: a new test added inside a new platform block moves nothing.
+    must_not_block(
+        "new test in a new #ifdef",
+        "tests/a_test.cpp",
+        Some(CPP59),
+        &format!("{CPP59}#ifdef _WIN32\nTEST(A, Win) {{ EXPECT_EQ(f(3), 3); }}\n#endif\n"),
+    );
+}
+
+#[test]
+fn rt_l12_unclosed_openers_are_read_in_linear_time() {
+    for (path, base, unit) in [
+        ("src/a.test.js", JS3, "/* `"),
+        ("tests/test_a.py", PY, "\"\"\" '''"),
+        ("tests/a_test.cpp", CPP59, "#if 0\n"),
+        ("tests/a.rs", RS3, "/* r#\" \""),
+        ("tests/ATests.cs", CS59, "@\" #if x\n"),
+    ] {
+        let new = format!("{base}{}\n", unit.repeat(50_000));
+        let t = std::time::Instant::now();
+        let _ = blocks(path, Some(base.as_bytes()), Some(new.as_bytes()));
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(2),
+            "{path}: {:?}",
+            t.elapsed()
+        );
+    }
+}

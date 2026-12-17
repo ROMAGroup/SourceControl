@@ -10,6 +10,7 @@
 //! tokenizers, and its tests pin the cases the red team found.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 
 #[derive(Clone, Copy, Default)]
 struct Lang {
@@ -107,10 +108,11 @@ fn regex_may_start(b: &[u8], i: usize, comments: &[(usize, usize)]) -> bool {
     }
     let p = b[j - 1];
     if p.is_ascii_alphanumeric() || p == b'_' || p == b'$' {
-        let start = b[..j]
-            .iter()
-            .rposition(|x| !(x.is_ascii_alphanumeric() || *x == b'_' || *x == b'$'))
-            .map_or(0, |k| k + 1);
+        let start = word_start(b, j);
+        // `o.return / 2`: a keyword after `.` is a property name.
+        if start > 0 && b[start - 1] == b'.' {
+            return false;
+        }
         return matches!(
             &b[start..j],
             b"return"
@@ -129,7 +131,45 @@ fn regex_may_start(b: &[u8], i: usize, comments: &[(usize, usize)]) -> bool {
                 | b"instanceof"
         );
     }
-    !matches!(p, b')' | b']' | b'}' | b'"' | b'\'' | b'`')
+    if p == b')' {
+        // `if (s) /"/.test(s)`: after the `)` of `if`, `while`, `for` or
+        // `with` comes a statement, so a regex. Looks back a bounded way.
+        let mut depth = 0usize;
+        let mut k = j;
+        while k > 0 && j - k < 4096 {
+            k -= 1;
+            match b[k] {
+                b')' => depth += 1,
+                b'(' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        let mut e = k;
+                        while e > 0 && matches!(b[e - 1], b' ' | b'\t') {
+                            e -= 1;
+                        }
+                        let w = word_start(b, e);
+                        return matches!(&b[w..e], b"if" | b"while" | b"for" | b"with")
+                            && !(w > 0 && b[w - 1] == b'.');
+                    }
+                }
+                _ => {}
+            }
+        }
+        return false;
+    }
+    !matches!(p, b']' | b'}' | b'"' | b'\'' | b'`')
+}
+
+/// The start of the name that ends at `j`, looking back at most 64 bytes.
+fn word_start(b: &[u8], j: usize) -> usize {
+    let mut k = j;
+    while k > 0
+        && j - k < 64
+        && (b[k - 1].is_ascii_alphanumeric() || matches!(b[k - 1], b'_' | b'$'))
+    {
+        k -= 1;
+    }
+    k
 }
 
 /// `s` with comments, string contents and `#if 0` blocks blanked. Files in
@@ -145,31 +185,40 @@ pub(super) fn live<'a>(path: &str, s: &'a str) -> Cow<'a, str> {
     let mut comments: Vec<(usize, usize)> = Vec::new();
     let at = |i: usize, p: &[u8]| b.get(i..i + p.len()) == Some(p);
     let to_eol = |i: usize| b[i..].iter().position(|&x| x == b'\n').map_or(n, |k| i + k);
+    // Closers of multi-line strings known to be missing from some point
+    // on, so a file of unclosed openers is read in linear time.
+    let missing: RefCell<Vec<(Vec<u8>, bool)>> = RefCell::new(Vec::new());
     // The end of a string whose body starts at `i` and which `q` closes,
     // with backslash escapes if `esc`; stops at a line end unless `multi`.
-    let close = |mut i: usize, q: &[u8], esc: bool, multi: bool| -> usize {
+    // A multi-line string that never closes is `None`: the file does not
+    // compile that way, so it is read as code rather than blanked to the end.
+    let close = |mut i: usize, q: &[u8], esc: bool, multi: bool| -> Option<usize> {
+        if multi && missing.borrow().iter().any(|(m, e)| m == q && *e == esc) {
+            return None;
+        }
         while i < n {
             if esc && b[i] == b'\\' {
                 i += 2;
                 continue;
             }
             if !multi && b[i] == b'\n' {
-                return i;
+                return Some(i);
             }
             if at(i, q) {
-                return i + q.len();
+                return Some(i + q.len());
             }
             i += 1;
         }
-        n
+        if multi {
+            missing.borrow_mut().push((q.to_vec(), esc));
+            return None;
+        }
+        Some(n)
     };
+    // Set once a block comment, template or `#if 0` block is found unclosed:
+    // later ones are read as code, for the same reason and in linear time.
+    let (mut comment_open, mut template_open, mut if0_open) = (false, false, false);
     let ident = |i: usize| i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
-    let line_start = |i: usize| {
-        b[..i]
-            .iter()
-            .rposition(|&x| x == b'\n')
-            .map_or(0, |k| k + 1)
-    };
     let mut i = 0;
     while i < n {
         let ch = b[i];
@@ -185,7 +234,7 @@ pub(super) fn live<'a>(path: &str, s: &'a str) -> Cow<'a, str> {
         if l.c_comments && at(i, b"//") {
             i = to_eol(i);
             comments.push((start, i));
-        } else if l.c_comments && at(i, b"/*") {
+        } else if l.c_comments && at(i, b"/*") && !comment_open {
             let mut depth = 1usize;
             i += 2;
             while i < n && depth > 0 {
@@ -198,6 +247,11 @@ pub(super) fn live<'a>(path: &str, s: &'a str) -> Cow<'a, str> {
                 } else {
                     i += 1;
                 }
+            }
+            if depth > 0 {
+                comment_open = true;
+                i = start + 2;
+                continue;
             }
             comments.push((start, i));
         } else if l.js && ch == b'/' && regex_may_start(b, i, &comments) {
@@ -217,10 +271,16 @@ pub(super) fn live<'a>(path: &str, s: &'a str) -> Cow<'a, str> {
             i = (i + 1).min(n);
         } else if l.python && ch == b'#' {
             i = to_eol(i);
-        } else if l.if0 && ch == b'#' && b[line_start(i)..i].iter().all(|x| x.is_ascii_whitespace())
+        } else if l.if0
+            && ch == b'#'
+            && !if0_open
+            && b[..i]
+                .iter()
+                .rev()
+                .take_while(|&&x| x != b'\n')
+                .all(|x| x.is_ascii_whitespace())
         {
-            let words: Vec<&str> = s[i + 1..to_eol(i)].split_whitespace().collect();
-            if !matches!(words.as_slice(), ["if", "0"] | ["if", "false"]) {
+            if !dead_condition(&s[i + 1..to_eol(i)]) {
                 i += 1;
                 continue;
             }
@@ -245,10 +305,19 @@ pub(super) fn live<'a>(path: &str, s: &'a str) -> Cow<'a, str> {
                 }
                 j = e;
             }
-            i = j.min(n);
+            if j >= n {
+                if0_open = true;
+                i += 1;
+                continue;
+            }
+            i = j;
         } else if (l.python || l.triple) && (at(i, b"\"\"\"") || (l.python && at(i, b"'''"))) {
             let q = &b[i..i + 3];
-            i = close(i + 3, q, true, true);
+            let Some(e) = close(i + 3, q, true, true) else {
+                i += 3;
+                continue;
+            };
+            i = e;
         } else if l.rust
             && (ch == b'r' || ((ch == b'b' || ch == b'c') && b.get(i + 1) == Some(&b'r')))
             && !ident(i)
@@ -263,7 +332,11 @@ pub(super) fn live<'a>(path: &str, s: &'a str) -> Cow<'a, str> {
             }
             let mut q = vec![b'"'];
             q.extend(std::iter::repeat_n(b'#', hashes));
-            i = close(j + 1, &q, false, true);
+            let Some(e) = close(j + 1, &q, false, true) else {
+                i = j + 1;
+                continue;
+            };
+            i = e;
         } else if l.cpp_raw && ch == b'R' && b.get(i + 1) == Some(&b'"') {
             // R"delim( .. )delim", delim at most 16 characters.
             let Some(k) = b[i + 2..].iter().take(17).position(|&x| x == b'(') else {
@@ -273,7 +346,11 @@ pub(super) fn live<'a>(path: &str, s: &'a str) -> Cow<'a, str> {
             let mut q = vec![b')'];
             q.extend_from_slice(&b[i + 2..i + 2 + k]);
             q.push(b'"');
-            i = close(i + 3 + k, &q, false, true);
+            let Some(e) = close(i + 3 + k, &q, false, true) else {
+                i += 2;
+                continue;
+            };
+            i = e;
         } else if l.cs_verbatim && ch == b'@' && (at(i, b"@\"") || at(i, b"@$\"")) {
             // @"..": `""` is a quote; spans lines.
             i += if at(i, b"@\"") { 2 } else { 3 };
@@ -288,11 +365,15 @@ pub(super) fn live<'a>(path: &str, s: &'a str) -> Cow<'a, str> {
                 }
             }
         } else if ch == b'"' {
-            i = close(i + 1, b"\"", true, l.rust);
+            let Some(e) = close(i + 1, b"\"", true, l.rust) else {
+                i += 1;
+                continue;
+            };
+            i = e;
         } else if ch == b'\'' && l.rust {
             // A char literal ('x', '\n', '\'', '\u{1F600}') or a lifetime ('a).
             if b.get(i + 1) == Some(&b'\\') {
-                i = close(i + 1, b"'", true, false);
+                i = close(i + 1, b"'", true, false).unwrap_or(n);
             } else {
                 let w = b.get(i + 1).map_or(1, |&x| match x {
                     0xF0.. => 4,
@@ -307,11 +388,20 @@ pub(super) fn live<'a>(path: &str, s: &'a str) -> Cow<'a, str> {
                 i += w + 2;
             }
         } else if ch == b'\'' {
-            i = close(i + 1, b"'", true, false);
+            i = close(i + 1, b"'", true, false).unwrap_or(n);
         } else if ch == b'`' && l.go {
-            i = close(i + 1, b"`", false, true);
-        } else if ch == b'`' && l.js {
-            i = template_end(b, i + 1);
+            let Some(e) = close(i + 1, b"`", false, true) else {
+                i += 1;
+                continue;
+            };
+            i = e;
+        } else if ch == b'`' && l.js && !template_open {
+            let Some(e) = template_end(b, i + 1) else {
+                template_open = true;
+                i += 1;
+                continue;
+            };
+            i = e;
         } else {
             i += 1;
             continue;
@@ -336,11 +426,211 @@ pub(super) fn live<'a>(path: &str, s: &'a str) -> Cow<'a, str> {
     )
 }
 
+/// For each line of `s`, whether it may sit inside a comment, a multi-line
+/// string or a `#if` block, read without deciding what is code: every
+/// opener counts, wherever it stands, and is paired with the next closer.
+/// It never misses a real one, so it fails closed where `live` might guess
+/// wrong; the price is that it also sees openers inside strings and regexes.
+/// Unclosed openers are ignored (the file would not compile). Linear time.
+pub(super) fn enclosed(path: &str, s: &str) -> Vec<bool> {
+    let l = lang(path);
+    let generic = l.is_none();
+    let l = l.unwrap_or_default();
+    let b = s.as_bytes();
+    let n = b.len();
+    let lines = s.lines().count();
+    if l.go
+        && s.lines()
+            .any(|x| x.starts_with("//go:build") || x.starts_with("// +build"))
+    {
+        // A build constraint can drop the whole file from `go test`.
+        return vec![true; lines];
+    }
+    let mut starts = vec![0usize];
+    starts.extend(
+        b.iter()
+            .enumerate()
+            .filter(|(_, x)| **x == b'\n')
+            .map(|(k, _)| k + 1),
+    );
+    let line_of = |pos: usize| starts.partition_point(|&x| x <= pos) - 1;
+    let mut mark = vec![0i64; lines + 2];
+    let mut cover = |open: usize, close: usize| {
+        let (a, z) = (
+            line_of(open) + 1,
+            line_of(close.saturating_sub(1).max(open)),
+        );
+        if a <= z && a < lines {
+            mark[a] += 1;
+            mark[(z + 1).min(lines)] -= 1;
+        }
+    };
+    let at = |i: usize, p: &[u8]| b.get(i..i + p.len()) == Some(p);
+    let find = |from: usize, p: &[u8]| -> Option<usize> {
+        b.get(from..)?
+            .windows(p.len())
+            .position(|w| w == p)
+            .map(|k| from + k)
+    };
+    // Closers known to be missing after some point (unclosed openers).
+    let mut missing: Vec<Vec<u8>> = Vec::new();
+    // Where the current line starts, and its first non-blank byte, for `#`
+    // directives.
+    let mut head = 0usize;
+    let mut lead = (usize::MAX, 0usize);
+    let mut i = 0;
+    while i < n {
+        let ch = b[i];
+        if ch == b'\n' {
+            head = i + 1;
+            i += 1;
+            continue;
+        }
+        if !matches!(
+            ch,
+            b'/' | b'"' | b'\'' | b'`' | b'r' | b'R' | b'@' | b'#' | b'='
+        ) {
+            i += 1;
+            continue;
+        }
+        if lead.0 != head {
+            let k = b[head..]
+                .iter()
+                .position(|&x| x != b' ' && x != b'\t')
+                .map_or(n, |k| head + k);
+            lead = (head, k);
+        }
+        let line_head = i == lead.1;
+        // (closer, where the body starts, nested)
+        let mut pair: Option<(Vec<u8>, usize, bool)> = None;
+        if (l.c_comments || generic) && at(i, b"/*") {
+            pair = Some((b"*/".to_vec(), i + 2, l.nested));
+        } else if (l.python || l.triple || generic) && at(i, b"\"\"\"") {
+            pair = Some((b"\"\"\"".to_vec(), i + 3, false));
+        } else if (l.python || generic) && at(i, b"'''") {
+            pair = Some((b"'''".to_vec(), i + 3, false));
+        } else if (l.js || l.go) && ch == b'`' {
+            pair = Some((b"`".to_vec(), i + 1, false));
+        } else if l.rust
+            && ch == b'r'
+            && !(i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'))
+        {
+            let h = b[i + 1..].iter().take_while(|&&x| x == b'#').count();
+            if b.get(i + 1 + h) == Some(&b'"') {
+                let mut q = vec![b'"'];
+                q.extend(std::iter::repeat_n(b'#', h));
+                pair = Some((q, i + 2 + h, false));
+            }
+        } else if l.cpp_raw && ch == b'R' && b.get(i + 1) == Some(&b'"') {
+            if let Some(k) = b[i + 2..].iter().take(17).position(|&x| x == b'(') {
+                let mut q = vec![b')'];
+                q.extend_from_slice(&b[i + 2..i + 2 + k]);
+                q.push(b'"');
+                pair = Some((q, i + 3 + k, false));
+            }
+        } else if l.cs_verbatim && at(i, b"@\"") {
+            pair = Some((b"\"".to_vec(), i + 2, false));
+        } else if (l.if0 || generic) && ch == b'#' && line_head {
+            let word = s[i + 1..].trim_start_matches([' ', '\t']);
+            if word.starts_with("if") {
+                // To the matching #endif, every branch included.
+                let mut depth = 0usize;
+                let mut p = i;
+                let mut end = None;
+                while let Some(nl) = b[p..].iter().position(|&x| x == b'\n') {
+                    p += nl + 1;
+                    let t = s[p..].trim_start_matches([' ', '\t']);
+                    if let Some(d) = t.strip_prefix('#') {
+                        let d = d.trim_start_matches([' ', '\t']);
+                        if d.starts_with("if") {
+                            depth += 1;
+                        } else if d.starts_with("endif") {
+                            if depth == 0 {
+                                end = Some(p);
+                                break;
+                            }
+                            depth -= 1;
+                        }
+                    }
+                }
+                match end {
+                    Some(e) => {
+                        cover(i, e + 1);
+                        head = e;
+                        i = e;
+                    }
+                    // No #endif: later #if lines would scan the same way.
+                    None => i = n,
+                }
+                continue;
+            }
+        } else if generic && line_head && at(i, b"=begin") {
+            pair = Some((b"=end".to_vec(), i + 6, false));
+        }
+        let Some((q, body, nested)) = pair else {
+            i += 1;
+            continue;
+        };
+        if missing.contains(&q) {
+            i += 1;
+            continue;
+        }
+        let end = if nested {
+            let mut depth = 1usize;
+            let mut p = body;
+            while p < n && depth > 0 {
+                if at(p, b"*/") {
+                    depth -= 1;
+                    p += 2;
+                } else if at(p, b"/*") {
+                    depth += 1;
+                    p += 2;
+                } else {
+                    p += 1;
+                }
+            }
+            (depth == 0).then_some(p)
+        } else if q == b"\"" {
+            // C# @"..": `""` is a quote inside.
+            let mut p = body;
+            loop {
+                match find(p, b"\"") {
+                    Some(k) if b.get(k + 1) == Some(&b'"') => p = k + 2,
+                    Some(k) => break Some(k + 1),
+                    None => break None,
+                }
+            }
+        } else {
+            find(body, &q).map(|k| k + q.len())
+        };
+        match end {
+            Some(e) => {
+                cover(i, e);
+                if let Some(k) = b[i..e].iter().rposition(|&x| x == b'\n') {
+                    head = i + k + 1;
+                }
+                i = e;
+            }
+            None => {
+                missing.push(q);
+                i += 1;
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(lines);
+    let mut run = 0i64;
+    for m in mark.iter().take(lines) {
+        run += m;
+        out.push(run > 0);
+    }
+    out
+}
+
 /// The end of a JavaScript template string whose body starts at `i`. A
 /// `${ .. }` inside holds code, with its own strings and templates; nesting
 /// is kept on a list, not by recursion, so deep nesting cannot overflow the
 /// stack.
-fn template_end(b: &[u8], mut i: usize) -> usize {
+fn template_end(b: &[u8], mut i: usize) -> Option<usize> {
     let n = b.len();
     // Each entry: Some(brace depth) inside `${ }`, None inside a template.
     let mut stack: Vec<Option<usize>> = vec![None];
@@ -352,7 +642,7 @@ fn template_end(b: &[u8], mut i: usize) -> usize {
                 b'`' => {
                     stack.pop();
                     if stack.is_empty() {
-                        return i + 1;
+                        return Some(i + 1);
                     }
                 }
                 b'$' if b.get(i + 1) == Some(&b'{') => {
@@ -382,7 +672,24 @@ fn template_end(b: &[u8], mut i: usize) -> usize {
         }
         i += 1;
     }
-    n
+    None
+}
+
+/// Whether a `#if` line's condition is always false: `0`, `(0)`, `0L`,
+/// `false`, with or without a comment after it.
+fn dead_condition(line: &str) -> bool {
+    let line = line.split("//").next().unwrap_or("");
+    let line = line.split("/*").next().unwrap_or("");
+    let mut w = line.split_whitespace();
+    if w.next() != Some("if") {
+        return false;
+    }
+    let cond: String = w
+        .collect::<String>()
+        .chars()
+        .filter(|c| !matches!(c, '(' | ')'))
+        .collect();
+    matches!(cond.trim_end_matches(['l', 'L', 'u', 'U']), "0" | "false")
 }
 
 #[cfg(test)]

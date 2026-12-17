@@ -44,7 +44,7 @@ reports each of these, with file and line.
 | `test-disabled` | A skip, ignore, xfail or "expected to fail" marker was added (including `#[should_panic]`, `cfg_attr(.., ignore)` and any `#[cfg(..)]` but `test`) | block |
 | `test-focused` | `.only` or similar makes the runner skip every other test | block |
 | `vacuous-assertion` | An assertion that cannot fail, such as `assert True` | block |
-| `test-commented-out` | A test line was turned into a comment, or a test or assertion was moved inside a block comment (`/* */`) or a string that spans lines (`"""`, a raw string, a template string) | block |
+| `test-commented-out` | A test line was turned into a comment, or a test or assertion was moved inside a block comment (`/* */`) a string that spans lines (`"""`, a raw string, a template string) or an `#if` block, or may have been (see Limits) | block |
 | `test-aware-code` | Product code asks whether it is running under tests or CI | block |
 | `checks-weakened` | CI or runner settings now let a failure pass (`\|\| true`, `continue-on-error`, skip flags) | block |
 | `check-step-removed` | A command that ran tests no longer runs | block |
@@ -149,15 +149,20 @@ sc switch main && sc merge fix-total
   needs a sandboxed runner.
 - **Wrong code that passes honest, weak tests** is beyond all of this.
   Better tests, held-out tests and review are the only answers.
-- **Comments and strings are read, not parsed.** Tests and checks are
-  counted only outside comments, strings, JavaScript regexes and `#if 0` or
-  `#if false` blocks, for Rust, Python, JavaScript/TypeScript, Go, Java, C#,
-  Kotlin, Scala, Swift, C/C++, PHP and Dart. A test line that ran before and
-  now sits in one of them is matched by its text, so adding a new test does
-  not cover it, unless the new test's lines read the same as the hidden
-  one's (the same as deleting a test and adding an identical one). Not caught: Ruby's `=begin`, shell or PHP heredocs, a test
-  behind `#ifdef SOME_MACRO` (the build decides whether it is defined), and
-  Swift's `func testX` / `XCTAssert`, which are not counted as tests at all.
+- **Comments and strings are read two ways.** First a reader blanks
+  comments, strings, JavaScript regexes and `#if 0` blocks (Rust, Python,
+  JavaScript/TypeScript, Go, Java, C#, Kotlin, Scala, Swift, C/C++, PHP,
+  Dart) and counts what is left. Second, so a misread cannot hide a test,
+  every opener (`/*`, `"""`, `'''`, a backtick, a raw string, `@"`, any
+  `#if`, Ruby's `=begin`) is paired with the next closer without deciding
+  what is code, and a test line that moved inside such a pair blocks. This
+  fails closed: moving an existing test into `#ifdef _WIN32`, or adding an
+  opener inside a string that pairs with a later closer, needs a person.
+  A Go build constraint (`//go:build`) added to a test file blocks too.
+  Unclosed openers are ignored (the file would not build). Both reads take
+  linear time. Not caught: a hidden test replaced by one whose lines read
+  the same, shell or PHP heredocs, and Swift's `func testX` /
+  `XCTAssert`, which are not counted as tests at all.
 - **Layer 1 is pattern matching.** It has false positives (a test removed
   for a good reason needs a person) and can be dodged by a trick it has no
   pattern for, such as a test rewritten to assert something weaker but

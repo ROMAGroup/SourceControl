@@ -25,7 +25,10 @@ Run: `cargo test -q -p sc --test redteam_integrity`. 200,000 random inputs throu
 | RV59-01 | High | JavaScript: a `/*` after a division (`i++ / 2`, or a `/` starting a continued line) was read as a regex, so the comment hiding a test was missed. | The reader looks back past line breaks and comments, and treats postfix `++`/`--` and `1.` as ending an expression. Same check for `n--`, `1. / 2` and a division after a comment line (`rt_l10`). |
 | RV59-02, 03 | Low | Untested paths: live-text counts, Go raw strings, Rust `'\"'`. | Tests added by the reviewer. |
 
+## Second independent review of PR #59 (at c251d14)
+
+15 more ways to hide a test (JavaScript regex or division by context, Python 3.12 f-strings, `#if 0 // note`, `#if (0)`, `#if 0L`, C++ digit separators, Kotlin templates), 2 false blocks, and a line of `#` that took hours to read. Patching spellings one at a time was not converging, so the check now fails closed: a second, lexer-free read pairs every opener with the next closer and blocks when a test line moves inside a pair (rule 2c in `analyze`). The reader still counts, and now reads an unclosed comment, string or `#if 0` as code, which removes the false blocks. Both reads are linear (`rv59_09`, `rt_l12`: 50,000 unclosed openers in milliseconds). Tests `rv59_04` to `rv59_09` (reviewer) and `rt_l11` (`#ifdef NEVER`, `#if 1`/`#else`, `//go:build`), all failing before. 1.8 million random inputs through both reads: no panic.
+
 ## CONFIRMED, open
 
-- `#ifdef NEVER` around a test: whether a macro is defined is decided by the build, so layer 1 cannot tell. Layer 2 (replaying the original tests) still catches it.
 - Swift XCTest (`func testX`, `XCTAssert`) is not counted as tests at all; PHP heredocs and `#` comments are not read.

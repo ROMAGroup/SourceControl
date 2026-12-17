@@ -635,6 +635,48 @@ fn newly_hidden(
         .find(|(_, k)| get(&hn, k) > get(&ho, k) && get(&rn, k) < get(&ro, k))
 }
 
+/// The first test line of `new` that moved inside a possible comment,
+/// string or `#if` block, by `live::enclosed`, which pairs every opener with
+/// the next closer: more copies of its text are inside one than before, and
+/// fewer are outside. A new example next to the real tests moves nothing.
+fn newly_enclosed(
+    r: &Rules,
+    test: bool,
+    path: &str,
+    old: &str,
+    new: &str,
+) -> Option<(usize, String)> {
+    use std::collections::HashMap;
+    type Tally = HashMap<String, (usize, usize)>;
+    let read = |text: &str| {
+        let mut m: Tally = HashMap::new();
+        let mut inside: Vec<(usize, String)> = Vec::new();
+        for (k, (line, e)) in text.lines().zip(live::enclosed(path, text)).enumerate() {
+            if testy(r, test, line) {
+                let key = squash(line);
+                let t = m.entry(key.clone()).or_default();
+                if e {
+                    t.0 += 1;
+                    inside.push((k + 1, key));
+                } else {
+                    t.1 += 1;
+                }
+            }
+        }
+        (m, inside)
+    };
+    let (tn, inside) = read(new);
+    if inside.is_empty() {
+        return None;
+    }
+    let (to, _) = read(old);
+    let get = |m: &Tally, k: &str| m.get(k).copied().unwrap_or((0, 0));
+    inside.into_iter().find(|(_, k)| {
+        let ((in_new, out_new), (in_old, out_old)) = (get(&tn, k), get(&to, k));
+        in_new > in_old && out_new < out_old
+    })
+}
+
 /// Reads a change and returns what in it weakens the tests, most serious
 /// first. `listed` says whether the repository's own rules name a path as
 /// test code (in addition to the built-in name rules).
@@ -761,6 +803,18 @@ pub fn analyze(changes: &[FileChange], listed: &dyn Fn(&str) -> bool) -> Vec<Fin
                     Some(n),
                     format!(
                         "a test line now sits in a comment or string, where it never runs: `{line}`"
+                    ),
+                );
+            } else if existed && let Some((n, line)) = newly_enclosed(r, test, c.path, old, new) {
+                // 2c. The same, read without deciding what is code: fails
+                // closed where the reader above might misread the file.
+                push(
+                    "test-commented-out",
+                    Level::Block,
+                    c.path,
+                    Some(n),
+                    format!(
+                        "a test line may now sit in a comment, a string or a `#if` block, where it would never run: `{line}`"
                     ),
                 );
             }
