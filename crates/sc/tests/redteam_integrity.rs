@@ -1309,12 +1309,19 @@ fn review_53_markers_spaced_split_or_inner_are_seen() {
     }
     // An inner cfg at the top switches off every test in the file.
     let new = format!("#![cfg(any())]\n{RS}");
-    must_block("#![cfg(any())] at the top of the file", "tests/a.rs", RS, &new);
+    must_block(
+        "#![cfg(any())] at the top of the file",
+        "tests/a.rs",
+        RS,
+        &new,
+    );
     // Ordinary attributes spread over lines stay unblocked.
     must_not_block(
         "multi-line cfg_attr derive next to inline tests",
         "src/lib.rs",
-        Some("pub struct S;\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { assert!(super::f()); }\n}\n"),
+        Some(
+            "pub struct S;\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { assert!(super::f()); }\n}\n",
+        ),
         "#[cfg_attr(\n    feature = \"serde\",\n    derive(Debug)\n)]\npub struct S;\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { assert!(super::f()); }\n}\n",
     );
     must_not_block(

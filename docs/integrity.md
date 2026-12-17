@@ -41,7 +41,7 @@ reports each of these, with file and line.
 | `test-deleted` | A test file is gone (a move is not a deletion; a copy under another extension, such as `.bak`, is not a move) | block |
 | `tests-removed` | A file has fewer tests than before | block |
 | `assertions-removed` | Tests check less than before (many removed, or none left) | block; a few removed is a warning |
-| `test-disabled` | A skip, ignore, xfail or "expected to fail" marker was added (including `#[should_panic]`, `cfg_attr(.., ignore)` and any `#[cfg(..)]` but `test`) | block |
+| `test-disabled` | A skip, ignore, xfail or "expected to fail" marker was added (including `#[should_panic]`, `cfg_attr(.., ignore)` and any `#[cfg(..)]` or `#![cfg(..)]` but `test`; Rust attributes are read whole, however spaced or split over lines) | block |
 | `test-focused` | `.only` or similar makes the runner skip every other test | block |
 | `vacuous-assertion` | An assertion that cannot fail, such as `assert True` | block |
 | `test-commented-out` | A test line was turned into a comment | block |
