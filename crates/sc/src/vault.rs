@@ -943,6 +943,14 @@ impl Vault {
             s.writable()?;
         }
         let json = serde_json::to_vec(index).map_err(|e| VaultError::Corrupt(e.to_string()))?;
+        // `load_index` reads at most MAX_META: an index past that could
+        // never be opened again, rotation included.
+        let size = (json.len() + crypto::SEAL_OVERHEAD) as u64;
+        if size > MAX_META {
+            return Err(VaultError::Setup(format!(
+                "the vault is full: its index would be {size} bytes, over the {MAX_META} this build can read back. Nothing was written"
+            )));
+        }
         let sealed = crypto::seal(&self.enc, b"sc-index-v1", &json)?;
         write_atomic(&self.dir.join("index"), &sealed)?;
         // Remember the counter just written: a server that serves the index
@@ -1220,6 +1228,34 @@ mod tests {
             "{:?}",
             r.err()
         );
+    }
+
+    /// Audit 2026-12-17 (B1): the index was written at any size but read
+    /// back only up to 64 MiB, so a large enough write made the vault
+    /// unreadable for good, rotation included. Such a write is refused and
+    /// the vault stays as it was.
+    #[test]
+    fn an_index_too_large_to_read_back_is_not_written() {
+        let (d, k, v) = setup();
+        v.put("a", &b"kept"[..]).unwrap();
+        let before = v.counter().unwrap();
+        let mut idx = v.read_index().unwrap();
+        idx.counter = idx.counter.checked_add(1).unwrap();
+        let id = "0".repeat(64);
+        for i in 0..250_000 {
+            idx.entries.insert(format!("{i:0>255}"), id.clone());
+        }
+        let r = v.write_index(&idx);
+        assert!(
+            matches!(r, Err(VaultError::Setup(ref m)) if m.contains("full")),
+            "{:?}",
+            r.err().map(|e| e.to_string())
+        );
+        let again = Vault::open(&d.path().join("v"), &k).unwrap();
+        assert_eq!(again.counter().unwrap(), before);
+        let mut out = Vec::new();
+        again.get("a", &mut out).unwrap();
+        assert_eq!(out, b"kept");
     }
 
     #[test]
