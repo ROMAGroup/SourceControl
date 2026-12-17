@@ -120,6 +120,11 @@ fn check_rule_form(glob: &str) -> Result<(), String> {
     }
     // Each `{a,b}` alternative is its own path: `{./secret}/**` is
     // `./secret/**` (review of #50).
+    if glob.bytes().filter(|&c| c == b'{').count() > MAX_BRACES {
+        return Err(format!(
+            "{glob:?} has more than {MAX_BRACES} {{ groups; split it into several rules"
+        ));
+    }
     let Some(alternatives) = brace_alternatives(glob, MAX_ALTERNATIVES) else {
         return Err(format!(
             "{glob:?} has more than {MAX_ALTERNATIVES} {{a,b}} alternatives; split it into several rules"
@@ -139,29 +144,40 @@ fn check_rule_form(glob: &str) -> Result<(), String> {
 /// Most `{a,b}` alternatives one rule may spell out.
 const MAX_ALTERNATIVES: usize = 1024;
 
+/// Most `{` one rule may hold. Bounds the brace scan's recursion, so a
+/// crafted rule (from an imported commit, say) is refused, never a crash.
+const MAX_BRACES: usize = 64;
+
+/// Index of the `]` that closes the `[...]` class opening at `b[open]`,
+/// read the way globset reads it: after `[`, then an optional `!` or `^`,
+/// a `]` is a member, not the end. `None` when the class never closes.
+fn class_end(b: &[u8], open: usize) -> Option<usize> {
+    let mut i = open + 1;
+    if matches!(b.get(i), Some(b'!' | b'^')) {
+        i += 1;
+    }
+    if b.get(i) == Some(&b']') {
+        i += 1;
+    }
+    (i..b.len()).find(|&k| b[k] == b']')
+}
+
 /// Every path `{a,b}` alternatives in `glob` spell out (`{x,y}/z` gives
 /// `x/z` and `y/z`), so a rule's form is checked per alternative. Braces
-/// inside a `[...]` class are literal. `None` beyond `limit` alternatives.
+/// inside a `[...]` class are literal ([`class_end`]). `None` beyond `limit` alternatives.
 /// An unclosed `{` is left as written: the glob parser refuses it.
 fn brace_alternatives(glob: &str, limit: usize) -> Option<Vec<String>> {
     let b = glob.as_bytes();
-    let mut in_class = false;
     let mut open = None;
     let mut i = 0;
     while i < b.len() {
         match b[i] {
-            b'[' if !in_class => {
-                in_class = true;
-                // `]` straight after `[` or `[!` is a literal member.
-                if b.get(i + 1) == Some(&b'!') {
-                    i += 1;
-                }
-                if b.get(i + 1) == Some(&b']') {
-                    i += 1;
+            b'[' => {
+                if let Some(end) = class_end(b, i) {
+                    i = end;
                 }
             }
-            b']' if in_class => in_class = false,
-            b'{' if !in_class => {
+            b'{' => {
                 open = Some(i);
                 break;
             }
@@ -178,18 +194,20 @@ fn brace_alternatives(glob: &str, limit: usize) -> Option<Vec<String>> {
     let mut close = None;
     let mut depth = 0usize;
     let mut j = open + 1;
-    in_class = false;
     while j < b.len() {
         match b[j] {
-            b'[' if !in_class => in_class = true,
-            b']' if in_class => in_class = false,
-            b'{' if !in_class => depth += 1,
-            b'}' if !in_class && depth > 0 => depth -= 1,
-            b',' if !in_class && depth == 0 => {
+            b'[' => {
+                if let Some(end) = class_end(b, j) {
+                    j = end;
+                }
+            }
+            b'{' => depth += 1,
+            b'}' if depth > 0 => depth -= 1,
+            b',' if depth == 0 => {
                 alts.push(&glob[start..j]);
                 start = j + 1;
             }
-            b'}' if !in_class => {
+            b'}' => {
                 alts.push(&glob[start..j]);
                 close = Some(j);
                 break;
