@@ -55,5 +55,5 @@ fn review51g_plain_module_stays_precise() {
 #[test]
 fn review51g_name_with_other_ending() {
     assert!(protects(r"tools\setup.local & python a.py", "tools/a.py"));
-    assert!(protects("PATHEXT=.X;.BAT a & python a.py", "tools/a.py"));
+    assert!(protects("set PATHEXT=.X&& a & python a.py", "tools/a.py"));
 }

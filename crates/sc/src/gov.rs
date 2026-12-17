@@ -851,7 +851,22 @@ fn wildcard(name: &str) -> Option<String> {
 /// (already normalized): equal, or `*/name` and the path ends in `name`.
 fn script_matches(entry: &str, path: &str) -> bool {
     match entry.strip_prefix("*/") {
-        Some(rest) => path == rest || path.ends_with(&format!("/{rest}")),
+        Some(rest) => {
+            tail_matches(rest, path)
+                || path
+                    .match_indices('/')
+                    .any(|(i, _)| tail_matches(rest, &path[i + 1..]))
+        }
+        None => tail_matches(entry, path),
+    }
+}
+
+/// `entry` equals `path`, or ends in `.*` and `path` is a file beside it
+/// with that start (`__pycache__/runner.*` covers
+/// `__pycache__/runner.cpython-313.pyc`).
+fn tail_matches(entry: &str, path: &str) -> bool {
+    match entry.strip_suffix('*') {
+        Some(start) => path.starts_with(start) && !path[start.len()..].contains('/'),
         None => entry == path,
     }
 }
@@ -917,18 +932,7 @@ fn directory_moves(words: &[String], r: &mut Reading) {
         let tool = program_name(w);
         // A setting that makes a shell run a file first, or changes where
         // `cd` looks (`BASH_ENV=env.sh bash -c ...`, sixth review of #51).
-        let moving_setting = is_assignment(w)
-            && w.split_once('=').is_some_and(|(k, _)| {
-                matches!(
-                    k,
-                    "BASH_ENV" | "ENV" | "ZDOTDIR" | "CDPATH" | "PROMPT_COMMAND" | "HOME"
-                ) || k.starts_with("BASH_FUNC_")
-                    // A search path picks which file runs (`PYTHONPATH=src
-                    // python -m pkg`, `PATH=tools:$PATH a.sh`), seventh
-                    // review of #51; PATHEXT picks a name's extension.
-                    || k.ends_with("PATH")
-                    || k == "PATHEXT"
-            });
+        let moving_setting = setting_name(w).is_some_and(|k| moving_setting(&k));
         if moving_setting
             || (lower == "." && after_keyword)
             || lower == "source"
@@ -1117,15 +1121,31 @@ fn scripts_in_words(words: &[String], r: &mut Reading, depth: usize) {
             args.next();
             continue;
         }
-        if is_python(&tool) && flag == "-m" {
-            if let Some(m) = args.next() {
-                let m = m.replace('.', "/");
-                r.name(&format!("{m}.py"));
-                r.name(&format!("{m}/__main__.py"));
-                r.name(&format!("{m}/__init__.py"));
+        // `-m NAME`, joined (`-mNAME`) or grouped (`-Bm NAME`): eighth
+        // review of #51.
+        if is_python(&tool) && a.starts_with('-') && !a.starts_with("--") {
+            let letters = &a[1..];
+            match letters.find(['m', 'c', 'W', 'X']) {
+                Some(i) if letters[i..].starts_with('m') => {
+                    let joined = &letters[i + 1..];
+                    let m = if joined.is_empty() {
+                        args.next().cloned()
+                    } else {
+                        Some(joined.to_string())
+                    };
+                    if let Some(m) = m {
+                        python_module(&m, r);
+                    }
+                    given_a_script(args.as_slice(), r, depth);
+                    return;
+                }
+                Some(i) if letters[i + 1..].is_empty() && !letters[i..].starts_with('c') => {
+                    // `-W arg`, `-X opt`: the value is not a script.
+                    args.next();
+                    continue;
+                }
+                _ => {}
             }
-            given_a_script(args.as_slice(), r, depth);
-            return;
         }
         if a.starts_with('-') || a.starts_with('/') {
             continue;
@@ -1142,6 +1162,36 @@ fn scripts_in_words(words: &[String], r: &mut Reading, depth: usize) {
 fn given_a_script(rest: &[String], r: &mut Reading, depth: usize) {
     if rest.iter().any(|a| names_a_script(a, depth)) {
         r.unknown = true;
+    }
+}
+
+/// The files `python -m a.b.c` runs: the module or package itself, and
+/// every parent package's `__init__.py` first; and each one's compiled
+/// copy in `__pycache__`, which Python can load without reading the source
+/// (`py_compile` unchecked-hash mode, eighth review of #51).
+fn python_module(m: &str, r: &mut Reading) {
+    let path = m.replace('.', "/");
+    let mut files = vec![
+        format!("{path}.py"),
+        format!("{path}/__main__.py"),
+        format!("{path}/__init__.py"),
+    ];
+    let parts: Vec<&str> = path.split('/').collect();
+    for n in 1..parts.len() {
+        files.push(format!("{}/__init__.py", parts[..n].join("/")));
+    }
+    for f in files {
+        if let Some((dir, file)) = f.rsplit_once('/').or(Some(("", f.as_str())))
+            && let Some(stem) = file.strip_suffix(".py")
+        {
+            let cache = if dir.is_empty() {
+                format!("__pycache__/{stem}.*")
+            } else {
+                format!("{dir}/__pycache__/{stem}.*")
+            };
+            r.name(&cache);
+        }
+        r.name(&f);
     }
 }
 
@@ -1281,6 +1331,35 @@ fn is_cd(tool: &str) -> bool {
         tool,
         "cd" | "pushd" | "chdir" | "set-location" | "sl" | "push-location"
     )
+}
+
+/// The name a word sets in the environment, upper-case: `NAME=v`,
+/// `NAME+=v` (bash appends), and PowerShell's `$env:NAME=v`, `$env:NAME`
+/// and `env:NAME` (`Set-Item env:NAME v`). Windows names ignore case, so
+/// `set pythonpath=d` counts (eighth review of #51).
+fn setting_name(w: &str) -> Option<String> {
+    let lower = w.to_ascii_lowercase();
+    let ps = lower
+        .strip_prefix("$env:")
+        .or_else(|| lower.strip_prefix("env:"));
+    let name = match ps {
+        Some(rest) => rest.split('=').next().unwrap_or("").trim(),
+        None if is_assignment(w) => lower.split_once('=').map(|(k, _)| k)?,
+        None => return None,
+    };
+    let name = name.strip_suffix('+').unwrap_or(name);
+    (!name.is_empty()).then(|| name.to_ascii_uppercase())
+}
+
+/// A setting that makes a shell run a file first, or picks which file a
+/// name runs: `BASH_ENV`, `CDPATH`, any search path (`PATH`,
+/// `PYTHONPATH`), `PATHEXT` (sixth to eighth reviews of #51).
+fn moving_setting(k: &str) -> bool {
+    matches!(
+        k,
+        "BASH_ENV" | "ENV" | "ZDOTDIR" | "CDPATH" | "PROMPT_COMMAND" | "HOME" | "PATHEXT"
+    ) || k.starts_with("BASH_FUNC_")
+        || k.ends_with("PATH")
 }
 
 /// Whether `w` is a directory move, and the directory written in the same
@@ -1430,6 +1509,8 @@ fn shell_segments(cmd: &str) -> Vec<Vec<String>> {
 fn is_assignment(w: &str) -> bool {
     match w.split_once('=') {
         Some((k, _)) => {
+            // bash's `NAME+=value` appends.
+            let k = k.strip_suffix('+').unwrap_or(k);
             !k.is_empty()
                 && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
                 && !k.starts_with(|c: char| c.is_ascii_digit())
