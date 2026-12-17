@@ -2166,7 +2166,14 @@ impl Repo {
             None => String::new(),
         };
         let new_text = fs::read_to_string(self.root.join(policy::POLICY_FILE)).unwrap_or_default();
-        let old = Policy::parse(&old_text)?;
+        // A parent's rules file an older build accepted but this one
+        // refuses (a rule form that matched nothing) must not lock the
+        // repository: judge against "everything private", which flags every
+        // public file as newly exposed rather than none.
+        let old = match Policy::parse(&old_text) {
+            Ok(p) => p,
+            Err(_) => Policy::parse("")?,
+        };
         // Contents that were private in the parent, so moving or copying a
         // private file to a public path counts too (RT-H11).
         // A keyless commit still knows them when this machine once held
