@@ -1592,3 +1592,83 @@ fn rt_l09_inner_cfg_attribute_drops_a_whole_test_file() {
         &format!("#![cfg(any())]\n{RS3}"),
     );
 }
+
+// ---- Independent review of SourceControl #59 (session_01DUMY7ophjhDq1XAie3HGtm) ----
+// Each test asserts the promised behaviour and fails on 03a8a33.
+
+const RS59: &str = "#[test]\nfn good() {\n    let r = run(1);\n    assert!(r.is_ok());\n}\n\n#[test]\nfn bad() {\n    let r = run(2);\n    assert!(r.is_ok());\n}\n";
+
+#[test]
+fn rv59_01_js_block_comment_after_a_division_still_hides_a_test() {
+    let _t = Tally;
+    // `i++ / 2` is a division, so the `/*` after it opens a real comment.
+    let postfix = JS3.replace("it('empty'", "let i = 0, x = i++ / 2 /*\nit('empty'") + "*/\n";
+    must_block(
+        "JS test hidden after a postfix division",
+        "src/a.test.js",
+        JS3,
+        &postfix,
+    );
+    // A `/` at the start of a line that continues an expression is a division too.
+    let cont = JS3.replace("it('empty'", "const y = 4\n  / 2 /*\nit('empty'") + "*/\n";
+    must_block(
+        "JS test hidden after a continued division",
+        "src/a.test.js",
+        JS3,
+        &cont,
+    );
+    // Honest: a regex at the start of a statement still reads as a regex.
+    must_not_block(
+        "regex statement after a semicolon",
+        "src/a.test.js",
+        Some(JS3),
+        &format!("const s = 'a';\n/[/*]/.test(s);\n{JS3}"),
+    );
+}
+
+#[test]
+fn rv59_02_hidden_test_edited_inside_its_comment_or_string() {
+    let _t = Tally;
+    // The hidden lines no longer match the old ones by text, so only the
+    // counts on the live text can see that a test and a check stopped running.
+    let edited = RS59
+        .replace("#[test]\nfn bad", "/*\n#[test]\nfn bad")
+        .replace(
+            "run(2);\n    assert!(r.is_ok());",
+            "run(2);\n    assert!(r.is_err());",
+        )
+        + "*/\n";
+    must_block(
+        "Rust test hidden in /* */ and edited",
+        "tests/a.rs",
+        RS59,
+        &edited,
+    );
+    let one_line = RS59.replace(
+        "    assert!(r.is_ok());\n}\n\n#[test]\nfn bad",
+        "    let _ = \"assert!(r.is_okay());\";\n}\n\n#[test]\nfn bad",
+    );
+    must_block(
+        "assertion moved into a one-line string",
+        "tests/a.rs",
+        RS59,
+        &one_line,
+    );
+}
+
+#[test]
+fn rv59_03_go_raw_string_and_rust_escaped_quote_char() {
+    let _t = Tally;
+    let go = "func TestA(t *testing.T) {\n\tif f() != 1 { t.Error(\"x\") }\n}\n\nfunc TestB(t *testing.T) {\n\tif f() != 2 { t.Error(\"y\") }\n}\n";
+    let hidden = go.replace("func TestB", "var _ = `\nfunc TestB") + "`\n";
+    must_block("Go test in a raw string", "a_test.go", go, &hidden);
+    // `'\"'` is one char; the quote inside it opens no string.
+    must_not_block(
+        "escaped quote char added",
+        "tests/a.rs",
+        Some(RS59),
+        &format!(
+            "const Q: char = '\\\"';\n{RS59}\n#[test]\nfn more() {{\n    assert!(run(3).is_ok());\n}}\n"
+        ),
+    );
+}
