@@ -114,7 +114,9 @@ A repository is a `.sc/` directory at the root.
   paths that collide by case are refused too. New commits, landings and Git
   imports also refuse `" < > | ? *` (Windows cannot write them) and names
   equal under Unicode NFC plus case; reading history does not, so trees an
-  older build stored stay readable. Commit applies the same rules,
+  older build stored stay readable. Git imports keep this refusal rather
+  than storing such names for exact Git round trips (studio lead,
+  2026-12-17: "Keep the refusal"). Commit applies the same rules,
   so a tree that works on one OS works on every OS (`t42_*`, `rt_h3*`).
 
 ## Commit graph
