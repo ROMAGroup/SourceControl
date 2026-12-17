@@ -630,7 +630,14 @@ fn hidden_lines(r: &Rules, test: bool, raw: &str, live: &str) -> Vec<(usize, Str
     let mut out = Vec::new();
     let lines: Vec<&str> = raw.lines().collect();
     for (k, (a, b)) in lines.iter().zip(live.lines()).enumerate() {
-        if *a == b || a.len() != b.len() || !testy(r, test, a) || testy(r, test, b) {
+        // In a source file, where replay cannot run the old test, a test
+        // commented out with `//` is read too: `code_of` drops such a line.
+        let read = if test {
+            a
+        } else {
+            a.trim_start().trim_start_matches('/')
+        };
+        if *a == b || a.len() != b.len() || !testy(r, test, read) || testy(r, test, b) {
             continue;
         }
         let (ab, bb) = (a.as_bytes(), b.as_bytes());

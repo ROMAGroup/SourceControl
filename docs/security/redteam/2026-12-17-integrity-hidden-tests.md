@@ -56,6 +56,15 @@ Checked: the same five repositories' histories give the same findings as `main`;
 | RV59-19 | Medium | A long run of `//` lines ending in `\`: quadratic. | Each line, or chain of joined lines, is read once. |
 | Pins | Low | Turning off the splice cover, the `#if`-without-`#endif` rule, the Ruby `# if` exemption, the reader agreement on one-line strings, or keeping `#[` on a hidden line, failed no test. | Unit tests `enclosed_guards` and `hidden_marker_is_known_by_its_function`; each of the 5 breaks now fails one. |
 
+## Fifth independent review of PR #59 (at de144fb)
+
+| # | Sev | Finding | Fix |
+|---|-----|---------|-----|
+| RV59-20 | High | In a source file, a test commented out with `//` under a new name, reworded, plus one new test, gave no finding (the `/* */` form blocked). `code_of` drops a `//` line, so it was never read as a test line. | In a source file the line is read with its leading `//` removed (`rv59_20`, reviewer). |
+| Pins | Low | The source-file clause in each rule covered for the other, and swapping the once-per-file nest pairing for per-opener scans failed no test. | `rv59_20` pins the first read's clause, `rt_l15` the second's, `enclosed_nest_pairs_once_per_file` the pairing, `enclosed_nesting_pairs` (reviewer) the per-opener budget. |
+
+Left open, in Limits: a test in a source file deleted and replaced, or commented out without its `#[test]`. Not from this PR: `#[cfg(any())]` inside a string in a test file reads as a skip, and `analyze` time grows with the square of the changed lines.
+
 ## CONFIRMED, open
 
 - Swift XCTest (`func testX`, `XCTAssert`) is not counted as tests at all; PHP heredocs and `#` comments are not read.

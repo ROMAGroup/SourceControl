@@ -169,8 +169,11 @@ sc switch main && sc merge fix-total
   work: replay (layer 2) catches it, because it runs the old test file, so
   any hidden test runs again whatever syntax hid it. Replay cannot restore a
   source file (see below), so in a source file any newly hidden test blocks
-  at layer 1, renamed or not. Not read at all: shell or PHP heredocs, and
-  Swift's `func testX` / `XCTAssert`.
+  at layer 1, renamed or not, whether `//` or `/* */` hid it. Neither layer
+  catches a test in a source file that is deleted and replaced by a weaker
+  one, or commented out without its `#[test]` line and reworded: review
+  does. Not read at all: shell or PHP heredocs, and Swift's `func testX` /
+  `XCTAssert`.
 - **Layer 1 is pattern matching.** It has false positives (a test removed
   for a good reason needs a person) and can be dodged by a trick it has no
   pattern for, such as a test rewritten to assert something weaker but

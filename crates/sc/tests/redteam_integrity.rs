@@ -2226,3 +2226,23 @@ fn rv59_20_test_line_commented_under_a_new_name_in_a_source_file() {
         &module(&note),
     );
 }
+
+#[test]
+fn rt_l15_test_hidden_under_a_new_name_where_only_the_second_read_sees_it() {
+    let _t = Tally;
+    // In a source file a newly hidden test blocks even under a new name
+    // (RV59-16). Here the first read is misled by the template, so only the
+    // second read's pair sees the hide: this pins its source-file clause on
+    // its own (rv59_20 pins the first read's).
+    let kt = "class A {\n@Test\nfun one() { assertEquals(1, f(1)) }\n\n@Test\nfun two() { assertEquals(2, f(2)) }\n}\n";
+    let hidden = kt.replace(
+        "@Test\nfun two() { assertEquals(2, f(2)) }\n",
+        "val q = \"${\"\\\"\"}\" /* \"\n@Test\nfun twoWas() { assertEquals(2, f(2), \"two\") }\n*/\n@Test\nfun three() { assertEquals(3, f(3)) }\n",
+    );
+    must_block(
+        "Kotlin source file: test renamed inside a /* the reader misses",
+        "src/main/kotlin/A.kt",
+        kt,
+        &hidden,
+    );
+}

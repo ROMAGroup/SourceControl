@@ -1136,4 +1136,13 @@ mod tests {
         // so it never sees the real `/*`; that one is matched on its own.
         assert!(enclosed("a.rs", "let s = \"/*\";\nlet y = 3 */*\nhidden\n*/ 2;\n")[2]);
     }
+
+    /// Nested comments are paired once per file (fifth review): with each
+    /// `/*` matched on its own, the scan budget runs out on stray openers
+    /// and the last, real comment is not paired.
+    #[test]
+    fn enclosed_nest_pairs_once_per_file() {
+        let s = "/* ".repeat(3000) + "\n/*\nhidden\n*/\n";
+        assert!(enclosed("a.rs", &s)[2]);
+    }
 }
