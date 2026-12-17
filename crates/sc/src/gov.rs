@@ -698,8 +698,11 @@ pub fn public_key_hex(seed: &crypto::Key) -> Result<String, String> {
 /// interpreter (`python3.12 x.py`, `/bin/sh x.sh`, `env sh x.sh`,
 /// `python -m pkg.mod`), commands inside `sh -c '...'`, each part of
 /// `a && b; c | d`, after a `cd dir` (RT AU-12), and the file a tool reads
-/// on its own (`make` reads the Makefile). Other arguments are data, not
-/// code that decides the result. A best effort, not a shell: a script
+/// on its own (`make` reads the Makefile). Grouped shell flags (`-lc`,
+/// `-euo pipefail -c`) and wrapper flags with values (`timeout 300`,
+/// `nice -n 10`) are read, and any word that names a script by path
+/// counts, wherever it stands. Other arguments are data, not code that
+/// decides the result. A best effort, not a shell: a script
 /// reached some other way is not protected (docs/audits.md).
 pub fn command_scripts(cmd: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -708,100 +711,227 @@ pub fn command_scripts(cmd: &str) -> Vec<String> {
 }
 
 fn scripts_in(cmd: &str, start_dir: &str, out: &mut Vec<String>, depth: usize) {
-    if depth > 4 {
+    if depth > 6 {
         return;
     }
     let mut dir = start_dir.to_string();
     for words in shell_segments(cmd) {
-        let mut w: &[String] = &words;
-        // Leading `NAME=value` settings and wrappers that run what follows.
-        loop {
-            match w.first().map(String::as_str) {
-                Some(x) if is_assignment(x) => w = &w[1..],
-                Some(x)
-                    if matches!(
-                        program_name(x).as_str(),
-                        "env" | "exec" | "time" | "nice" | "nohup" | "command" | "call"
-                    ) =>
-                {
-                    w = &w[1..];
-                    while w
-                        .first()
-                        .is_some_and(|a| a.starts_with('-') || is_assignment(a))
-                    {
-                        w = &w[1..];
+        // Belt and braces (review of #51): any word that names a script
+        // by path is protected, wherever it stands, so a wrapper or flag
+        // this reader does not know cannot hide it.
+        for word in &words {
+            let word = match word.rsplit_once('=') {
+                Some((_, v)) if word.starts_with('-') => v,
+                _ => word.as_str(),
+            };
+            if looks_like_script_path(word) {
+                out.push(normalize_script_path(&format!(
+                    "{dir}/{}",
+                    word.replace('\\', "/")
+                )));
+            }
+        }
+        scripts_in_words(&words, &mut dir, out, depth);
+    }
+}
+
+/// One simple command, as words. `dir` is where `cd` has moved to.
+fn scripts_in_words(words: &[String], dir: &mut String, out: &mut Vec<String>, depth: usize) {
+    let mut w: &[String] = words;
+    // Leading `NAME=value` settings and wrappers that run what follows.
+    // A wrapper's own flags may take values (`nice -n 10`, `timeout 300`,
+    // `sudo -u x`), so skip to the first word that is a command we know
+    // or a path; failing that, to the first word that is not a flag.
+    loop {
+        match w.first().map(String::as_str) {
+            Some(x) if is_assignment(x) => w = &w[1..],
+            Some(x) if is_wrapper(&program_name(x)) => {
+                let rest = &w[1..];
+                let known = rest
+                    .iter()
+                    .position(|a| !a.starts_with('-') && !is_assignment(a) && is_command_word(a));
+                w = match known {
+                    Some(i) => &rest[i..],
+                    None => {
+                        let i = rest
+                            .iter()
+                            .position(|a| !a.starts_with('-') && !is_assignment(a))
+                            .unwrap_or(rest.len());
+                        &rest[i..]
                     }
-                }
-                _ => break,
+                };
             }
+            _ => break,
         }
-        let Some(first) = w.first() else { continue };
-        let tool = program_name(first);
-        let at = |f: &str| normalize_script_path(&format!("{dir}/{}", f.replace('\\', "/")));
-        if tool == "cd" || tool == "pushd" {
-            match w.get(1) {
-                Some(d) if !d.starts_with('/') && !d.starts_with('-') => dir = at(d),
-                _ => dir.clear(),
+    }
+    let Some(first) = w.first() else { return };
+    let tool = program_name(first);
+    let at = |dir: &str, f: &str| normalize_script_path(&format!("{dir}/{}", f.replace('\\', "/")));
+    if tool == "cd" || tool == "pushd" {
+        match w.get(1) {
+            Some(d) if !d.starts_with('/') && !d.starts_with('-') => *dir = at(dir, d),
+            _ => dir.clear(),
+        }
+        return;
+    }
+    out.extend(implied_files(&tool).iter().map(|f| at(dir, f)));
+    if is_shell(&tool) {
+        shell_args(&w[1..], dir, out, depth);
+        return;
+    }
+    if !is_interpreter(&tool) {
+        if !first.starts_with('/') {
+            out.push(at(dir, first));
+        }
+        return;
+    }
+    let mut args = w[1..].iter();
+    while let Some(a) = args.next() {
+        let flag = a.to_ascii_lowercase();
+        if is_python(&tool) && flag == "-m" {
+            if let Some(m) = args.next() {
+                let m = m.replace('.', "/");
+                out.push(at(dir, &format!("{m}.py")));
+                out.push(at(dir, &format!("{m}/__main__.py")));
+                out.push(at(dir, &format!("{m}/__init__.py")));
             }
+            return;
+        }
+        if a.starts_with('-') || (tool == "cmd" && a.starts_with('/')) || a.starts_with('/') {
             continue;
         }
-        let implied: &[&str] = match tool.as_str() {
-            "make" | "gmake" => &["makefile", "gnumakefile"],
-            "npm" | "yarn" | "pnpm" | "npx" => &["package.json"],
-            "just" => &["justfile"],
-            "tox" => &["tox.ini"],
-            "nox" => &["noxfile.py"],
-            _ => &[],
-        };
-        out.extend(implied.iter().map(|f| at(f)));
-        let shells = ["sh", "bash", "zsh", "dash", "ksh"];
-        let interpreter = shells.contains(&tool.as_str())
-            || is_python(&tool)
-            || [
-                "node",
-                "deno",
-                "bun",
-                "pwsh",
-                "powershell",
-                "ruby",
-                "perl",
-                "php",
-                "cmd",
-            ]
-            .contains(&tool.as_str());
-        if !interpreter {
-            if !first.starts_with('/') {
-                out.push(at(first));
-            }
-            continue;
-        }
-        let mut args = w[1..].iter();
-        while let Some(a) = args.next() {
-            let flag = a.to_ascii_lowercase();
-            if shells.contains(&tool.as_str()) && flag == "-c" {
-                if let Some(inner) = args.next() {
-                    scripts_in(inner, &dir, out, depth + 1);
-                }
-                break;
-            }
-            if is_python(&tool) && flag == "-m" {
-                if let Some(m) = args.next() {
-                    let m = m.replace('.', "/");
-                    out.push(at(&format!("{m}.py")));
-                    out.push(at(&format!("{m}/__main__.py")));
-                    out.push(at(&format!("{m}/__init__.py")));
-                }
-                break;
-            }
-            if a.starts_with('-') || (tool == "cmd" && a.starts_with('/')) {
-                continue;
-            }
-            if a.starts_with('/') {
-                continue;
-            }
-            out.push(at(a));
+        out.push(at(dir, a));
+        return;
+    }
+}
+
+/// A shell's arguments: one-letter flags may be grouped (`-lc`,
+/// `-euo pipefail`); `o`/`O` take the next word as their value, as do
+/// `--rcfile` and `--init-file`. With `c`, the first word that is not an
+/// option is a command string; without it, the script to run.
+fn shell_args(args: &[String], dir: &str, out: &mut Vec<String>, depth: usize) {
+    let mut command = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            i += 1;
             break;
         }
+        if a == "--rcfile" || a == "--init-file" {
+            if let Some(f) = args.get(i + 1) {
+                out.push(normalize_script_path(&format!("{dir}/{f}")));
+            }
+            i += 2;
+            continue;
+        }
+        if a.starts_with("--") {
+            i += 1;
+            continue;
+        }
+        if (a.starts_with('-') || a.starts_with('+')) && a.len() > 1 {
+            let letters = &a[1..];
+            if letters.contains('c') {
+                command = true;
+            }
+            let values = letters.chars().filter(|c| matches!(c, 'o' | 'O')).count();
+            i += 1 + values;
+            continue;
+        }
+        break;
+    }
+    let Some(word) = args.get(i) else { return };
+    if command {
+        scripts_in(word, dir, out, depth + 1);
+    } else if !word.starts_with('/') {
+        out.push(normalize_script_path(&format!(
+            "{dir}/{}",
+            word.replace('\\', "/")
+        )));
+    }
+}
+
+fn is_shell(tool: &str) -> bool {
+    matches!(tool, "sh" | "bash" | "zsh" | "dash" | "ksh")
+}
+
+fn is_interpreter(tool: &str) -> bool {
+    is_python(tool)
+        || matches!(
+            tool,
+            "node" | "deno" | "bun" | "pwsh" | "powershell" | "ruby" | "perl" | "php" | "cmd"
+        )
+}
+
+fn is_wrapper(tool: &str) -> bool {
+    matches!(
+        tool,
+        "env"
+            | "exec"
+            | "time"
+            | "nice"
+            | "nohup"
+            | "command"
+            | "call"
+            | "timeout"
+            | "ionice"
+            | "stdbuf"
+            | "taskset"
+            | "chrt"
+            | "setsid"
+            | "sudo"
+            | "doas"
+            | "xvfb-run"
+            | "unbuffer"
+            | "caffeinate"
+    )
+}
+
+/// Files a tool reads on its own (`make` reads the Makefile).
+fn implied_files(tool: &str) -> &'static [&'static str] {
+    match tool {
+        "make" | "gmake" => &["makefile", "gnumakefile"],
+        "npm" | "yarn" | "pnpm" | "npx" => &["package.json"],
+        "just" => &["justfile"],
+        "tox" => &["tox.ini"],
+        "nox" => &["noxfile.py"],
+        _ => &[],
+    }
+}
+
+/// A word that starts a command this reader understands, or a path.
+fn is_command_word(w: &str) -> bool {
+    let tool = program_name(w);
+    is_shell(&tool)
+        || is_interpreter(&tool)
+        || is_wrapper(&tool)
+        || !implied_files(&tool).is_empty()
+        || tool == "cd"
+        || tool == "pushd"
+        || w.contains(['/', '\\'])
+}
+
+const SCRIPT_EXTENSIONS: &[&str] = &[
+    "sh", "bash", "zsh", "py", "js", "mjs", "cjs", "ts", "rb", "pl", "php", "ps1", "bat", "cmd",
+];
+
+/// A relative path to a script: a known script extension, or a path with
+/// a `/` whose last part has no extension (`./run_tests`). Data files
+/// such as `tests/input.txt` are not scripts.
+fn looks_like_script_path(w: &str) -> bool {
+    if w.is_empty() || w.starts_with(['/', '-', '$']) || w.contains(char::is_whitespace) {
+        return false;
+    }
+    let w = w.replace('\\', "/");
+    let last = w.rsplit('/').next().unwrap_or("");
+    if last.is_empty() || last == "." || last == ".." {
+        return false;
+    }
+    match last.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => {
+            SCRIPT_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
+        }
+        _ => w.contains('/'),
     }
 }
 

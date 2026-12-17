@@ -454,3 +454,26 @@ fn rt_au12_script_spellings() {
     assert!(s("cargo test").iter().all(|p| p == "cargo"));
     assert!(s("/usr/bin/cargo test").is_empty());
 }
+
+/// Review of #51: wrappers whose flags take values, grouped shell flags,
+/// and a wrapper this reader does not know still protect the script;
+/// a plain data argument is not taken for a script.
+#[test]
+fn review51_more_spellings() {
+    let s = sc::gov::command_scripts;
+    let has = |cmd: &str, p: &str| s(cmd).contains(&p.to_string());
+    assert!(has("timeout 300 sh -c 'python tools/a.py'", "tools/a.py"));
+    assert!(has(
+        "sudo -u ci bash -o pipefail -c 'make check'",
+        "makefile"
+    ));
+    assert!(has("ionice -c 2 sh tools/a.sh", "tools/a.sh"));
+    assert!(has("bash -euxo pipefail tools/a.sh", "tools/a.sh"));
+    assert!(has("bash --rcfile tools/rc.sh -c true", "tools/rc.sh"));
+    assert!(has(
+        "somewrapper --level 3 tools/run_checks",
+        "tools/run_checks"
+    ));
+    assert!(has("runner --script=tools/a.py", "tools/a.py"));
+    assert!(!has("sh tools/a.sh tests/input.txt", "tests/input.txt"));
+}
