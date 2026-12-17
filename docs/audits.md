@@ -1,0 +1,111 @@
+# Audits and red teams
+
+A project names its own audits and red teams in `.sc-governance`, and
+SourceControl runs them on whatever is being built in it. Checks answer
+"does it work"; audits answer "what is wrong with it" (secrets, risky code,
+the project's own rules), and red teams try to break it.
+
+## Define them
+```text
+# .sc-governance
+audit  secrets  builtin:secrets                              # built in
+audit  risky    builtin:risky-code                           # built in
+audit  debug    block=medium  sh docs/audits/debug-leftovers.sh   # your own
+audit  style    block=never timeout=60  python tools/style_audit.py
+```
+- `audit <name> [block=<level>] [timeout=<seconds>] <command>`.
+- Levels, lowest first: `info`, `low`, `medium`, `high`, `critical`.
+  `block=<level>` blocks on findings at that level or worse; `block=never`
+  only reports. **The default is `block=high`** (see "Decisions").
+- `timeout` defaults to 600 seconds, at most a day.
+- Rules are read from the branch the change goes into, never from the
+  change, as for every other rule. A change that deletes its audits is
+  still audited by them.
+- What an audit runs comes from that branch too: its command runs in a
+  copy of the target branch, so a change cannot rewrite the audit's
+  script or anything it loads beside it. An audit's script is also a
+  protected path, so landing a change to it needs a person. SourceControl
+  reads the script's name from the command (`sh x.sh`, `/bin/sh x.sh`,
+  `env python3.12 x.py`, `python -m pkg.mod`, `sh -c '...'`, `cd d && ...`);
+  a script reached some other way is not protected, so name it plainly.
+
+## Built-ins
+| Name | Kind | Finds |
+|------|------|-------|
+| `builtin:secrets` | audit | The secret scanner over every public file the change adds or edits: tokens and keys (`high`), server addresses (`medium`), files it could not scan (`low`). Never quotes the value. |
+| `builtin:risky-code` | audit | On lines the change adds, binary or not, however long: TLS checks switched off, piping a download into a shell, shell and `eval` of strings, unsafe deserialisation (`high`); SQL built from strings, `unsafe`, world-writable files (`medium`); listening on every interface, MD5 and SHA-1 (`low`). One level lower in test files. |
+| `builtin:mutants` | red team | Planned (next PR): breaks the changed code on purpose, one small edit at a time, and runs the checks. An edit the checks do not notice is a finding: the tests would not catch that bug. |
+
+## Write your own
+Any command run through the system shell, from a clean copy of the target
+branch outside the working tree, with every `SC_` setting (vault, keys)
+removed. The change is a second clean copy. Both copies are new for each
+audit and readable only by the user who runs it, so one audit cannot
+change what the next reads. It is given:
+
+| Variable | Holds |
+|----------|-------|
+| `SC_AUDIT_DIR` | The clean copy of the change. Read it as data. A red team that runs the change's code (its tests, say) runs it there, as hostile code |
+| `SC_AUDIT_CHANGED` | A file: one `added`, `modified`, `deleted` or `reclassified`, a tab, then a path, per line |
+| `SC_AUDIT_FINDINGS` | A file to append findings to, one JSON object per line |
+| `SC_AUDIT_COMMIT`, `SC_AUDIT_INTO`, `SC_AUDIT_BASE` | The commit, the target branch, where the change started (empty if unrelated) |
+
+A finding: `{"severity":"high","rule":"sql-injection","message":"...","path":"src/db.rs","line":12}`.
+`severity` and `rule` are required. Exit 0 when clean, 1 when it found
+something. An example: [audits/debug-leftovers.sh](audits/debug-leftovers.sh).
+
+**It fails closed.** Any other exit, a crash, a timeout, exit 1 with no
+finding written, an unreadable line, over 1,000 findings or over 1 MiB of
+them, or the findings file replaced by anything but a plain file: each is
+a `critical` finding, so it blocks at every level but `block=never`. An
+audit that cannot say "clean" never counts as clean. On Unix everything
+the audit started is stopped when it ends, before its findings are read.
+
+## Run them
+| When | How | Status |
+|------|-----|--------|
+| On demand | `sc audits [REV] --into main [--only NAME] [--json]`. Exit 1 when a finding reaches its audit's block level. | Built |
+| In CI or on a schedule | The same command from CI or a scheduler. SourceControl has no server yet, so it schedules nothing itself. | Built |
+| On landing | `sc verify` also runs the audits and stores their findings in the signed check record; a merge into a protected branch with blocking findings needs a person's approval, like a protected path. | Next PR |
+
+`sc audits` stores nothing. Its JSON lists each audit's findings, whether
+it completed, how long it took, and how many findings block.
+
+## Results: what is kept and what is not
+- Findings keep severity, rule, path, line and message. Audit text is
+  untrusted, so control characters are stripped and lengths capped.
+- What an audit prints can quote private files, so it is shown to whoever
+  ran it (its last 2,000 characters, on failure, each line marked `|` so
+  it cannot pass for SourceControl's own) and never stored. A
+  stored record (next PR) keeps a hash of it, as check records do.
+- Without the vault, private files are left out of the copy and of the
+  change list, and counted (`private_skipped`).
+
+## Safety, honestly
+- An audit is code from the protected branch's rules, so it is trusted as
+  much as a check is: only a person can change it.
+- It runs outside the working tree, with no `SC_` settings, no standard
+  input, a time limit and capped output.
+- **Not sandboxed yet.** An audit can reach the network and the files of
+  the user who runs it. On Windows a process it starts in the background
+  can outlive it (on Unix its process group is stopped). Run audits on code you do not trust only in a
+  container or VM. A sandboxed runner (no network unless the rule allows
+  it, no files outside the copy) is the next safety step; it needs an OS
+  sandbox per platform, so it is its own research task.
+- The secret audit and the risky-code audit are patterns: they miss what
+  has no recognisable shape. A clean result is not proof. A file over
+  8 MiB is not read; each says so in a finding.
+
+## AgentEvals
+`sc audits --json` is the plug-in point. AgentEvals can run it on agents'
+work to count defects per agent, and can test this feature itself as part
+of its SourceControl system evals. Neither is built here.
+
+## Decisions
+- **Findings at `high` or worse block by default** (`block=high` when a
+  rule says nothing). Default chosen as the safer one; a project can set
+  `block=never` per audit. On landing (next PR) a blocking finding will
+  need a person's signed approval rather than stop the change for good.
+  TODO(lead): keep blocking as the default, or report only?
+- Older `sc` versions do not know `audit` lines and refuse a rules file
+  that has them. Upgrade `sc` before adding audits.

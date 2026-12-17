@@ -47,7 +47,7 @@ macOS (tier 3); a red run there is fixed before anything else merges.
 ## Layout
 | Path | What goes there |
 |------|-----------------|
-| `crates/sc/src/` | Library and `sc` CLI. One module per concern (`crypto`, `vault`, `packet`, `transport`, `policy`, `scan`, `config`, `report`, `repo`, `merge`, `gov`, `integrity`); history commands in `cli_repo.rs`. |
+| `crates/sc/src/` | Library and `sc` CLI. One module per concern (`crypto`, `vault`, `packet`, `transport`, `policy`, `scan`, `config`, `report`, `repo`, `merge`, `gov`, `integrity`, `audit`); history commands in `cli_repo.rs`. |
 | `crates/sc/tests/redteam.rs` | One test per attack: `t<n>_...` for threat-model ids, `rt_...` for red-team findings. |
 | `crates/sc/tests/transport.rs` | TLS tests over loopback with a throwaway CA. |
 | `crates/sc/tests/history.rs` | History and governance tests; attacks named `t4x_...`/`t5x_...` after threat ids. |
@@ -56,6 +56,7 @@ macOS (tier 3); a red run there is fixed before anything else merges.
 | `docs/governance.md` | How business control works and its limits. |
 | `docs/integrity.md` | How test cheating is detected and prevented, and what it misses. |
 | `docs/merge.md` | How merging works and why. |
+| `docs/audits.md` | Audits and red teams a project defines, and the example in `docs/audits/`. |
 | `xtask/` | Cross-platform repo tooling (`cargo xtask ...`). |
 | `docs/agents/` | Security workflow and role briefs for agents. |
 | `docs/security/` | Threat model, crypto choices, data placement, research, audits, red-team reports. |

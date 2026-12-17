@@ -1,0 +1,456 @@
+//! Audits and red teams (`audit` lines in `.sc-governance`, `sc audits`):
+//! built-ins, the custom-audit protocol, and failing closed. Threat ids
+//! (`t129_...` onwards) match docs/security/threat-model.md.
+
+use sc::audit::Severity;
+use sc::repo::{AuditReport, By, CommitOpts, Repo, RepoError};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+struct Env {
+    _d: tempfile::TempDir,
+    root: PathBuf,
+    repo: Repo,
+}
+
+fn person() -> By {
+    By {
+        person: Some("p".into()),
+        agent: None,
+        model: None,
+    }
+}
+
+fn put(root: &Path, p: &str, s: &str) {
+    let f = root.join(p);
+    fs::create_dir_all(f.parent().unwrap()).unwrap();
+    fs::write(f, s).unwrap();
+}
+
+fn commit(e: &Env, msg: &str) -> String {
+    e.repo
+        .commit(
+            &CommitOpts {
+                message: msg.into(),
+                by: person(),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap()
+        .id
+}
+
+/// A repository whose `main` has these rules and files, then a branch
+/// `work` with `change` applied on top.
+fn setup(rules: &str, main_files: &[(&str, &str)], change: &[(&str, &str)]) -> Env {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("w");
+    fs::create_dir_all(&root).unwrap();
+    let repo = Repo::init(&root).unwrap();
+    let e = Env { _d: d, root, repo };
+    put(&e.root, ".sc-visibility", "public **\n");
+    put(&e.root, ".sc-governance", rules);
+    for (p, s) in main_files {
+        put(&e.root, p, s);
+    }
+    commit(&e, "main");
+    e.repo.switch("work", None, true, &person()).unwrap();
+    for (p, s) in change {
+        put(&e.root, p, s);
+    }
+    if !change.is_empty() {
+        commit(&e, "work");
+    }
+    e
+}
+
+fn audits(e: &Env) -> AuditReport {
+    e.repo.run_audits("work", "main", None, None).unwrap()
+}
+
+/// Shell spelling of "write this finding, then exit with this code".
+fn emit(finding: &str, code: i32) -> String {
+    if cfg!(windows) {
+        format!("echo {finding}>>\"%SC_AUDIT_FINDINGS%\" & exit /b {code}")
+    } else {
+        format!("printf '%s\\n' '{finding}' >> \"$SC_AUDIT_FINDINGS\"; exit {code}")
+    }
+}
+
+fn exit_with(code: i32) -> String {
+    if cfg!(windows) {
+        format!("exit /b {code}")
+    } else {
+        format!("exit {code}")
+    }
+}
+
+#[test]
+fn builtin_secrets_reports_server_details_in_public_files_without_quoting_them() {
+    let e = setup(
+        "audit secrets block=medium builtin:secrets\n",
+        &[("old.txt", "host 10.40.3.7\n")],
+        &[
+            ("conf/net.txt", "upstream 10.40.3.10\n"),
+            ("ok.txt", "hi\n"),
+        ],
+    );
+    let rep = audits(&e);
+    assert_eq!(rep.audits.len(), 1);
+    let a = &rep.audits[0];
+    assert!(a.completed);
+    // The old file is not part of the change; only the new one counts.
+    assert_eq!(a.findings.len(), 1, "{:?}", a.findings);
+    let f = &a.findings[0];
+    assert_eq!(f.rule, "secret:ipv4-address");
+    assert_eq!(f.severity, Severity::Medium);
+    assert_eq!(f.path.as_deref(), Some("conf/net.txt"));
+    assert_eq!(f.line, Some(1));
+    assert!(
+        !f.message.contains("10.40.3"),
+        "a finding never quotes the value"
+    );
+    assert_eq!(rep.blocking, 1);
+}
+
+#[test]
+fn builtin_risky_code_reports_only_what_the_change_adds() {
+    let e = setup(
+        "audit risky builtin:risky-code\n",
+        &[("app.py", "import os\nos.system(cmd)\n")],
+        &[
+            (
+                "app.py",
+                "import os\nos.system(cmd)\nr = requests.get(u, verify=False)\n",
+            ),
+            ("tests/test_app.py", "x = pickle.loads(b)\n"),
+        ],
+    );
+    let rep = audits(&e);
+    let f = &rep.audits[0].findings;
+    assert_eq!(f.len(), 2, "{f:?}");
+    assert_eq!(f[0].rule, "risky:tls-verification-off");
+    assert_eq!((f[0].path.as_deref(), f[0].line), (Some("app.py"), Some(3)));
+    assert_eq!(f[0].severity, Severity::High);
+    // The same risk in a test file is one level lower.
+    assert_eq!(f[1].rule, "risky:unsafe-deserialize");
+    assert_eq!(f[1].severity, Severity::Medium);
+    // Default block level is high: one finding blocks.
+    assert_eq!(rep.blocking, 1);
+}
+
+#[test]
+fn a_custom_audit_reports_through_the_findings_file() {
+    let finding = r#"{"severity":"critical","rule":"sql-injection","path":"src/db.rs","line":4,"message":"query built from input"}"#;
+    let e = setup(
+        &format!("audit sql {}\n", emit(finding, 1)),
+        &[],
+        &[("src/db.rs", "fn q() {}\n")],
+    );
+    let rep = audits(&e);
+    let a = &rep.audits[0];
+    assert!(a.completed, "{a:?}");
+    assert_eq!(a.exit, Some(1));
+    assert_eq!(a.findings.len(), 1);
+    assert_eq!(a.findings[0].severity, Severity::Critical);
+    assert_eq!(a.findings[0].rule, "sql-injection");
+    assert_eq!(rep.blocking, 1);
+}
+
+#[test]
+fn block_never_reports_but_never_blocks() {
+    let finding = r#"{"severity":"critical","rule":"style","message":"m"}"#;
+    let e = setup(
+        &format!("audit style block=never {}\n", emit(finding, 1)),
+        &[],
+        &[("a.txt", "a\n")],
+    );
+    let rep = audits(&e);
+    assert_eq!(rep.audits[0].findings.len(), 1);
+    assert_eq!(rep.blocking, 0);
+}
+
+/// T129: an audit that cannot say "clean" never counts as clean: a crash,
+/// an unexpected exit, "found something" with nothing written, or output
+/// that is not findings all become critical findings, which block at any
+/// level but `never` (RT AU-4).
+#[test]
+fn t129_a_broken_audit_fails_closed() {
+    let cases = [
+        (exit_with(2), "audit-error"),
+        (exit_with(1), "audit-failed"),
+        (
+            "this-command-does-not-exist-sc-audit".to_string(),
+            "audit-error",
+        ),
+        (emit("not json at all", 0), "audit-output-invalid"),
+        (
+            emit(r#"{"severity":"severe","rule":"x"}"#, 0),
+            "audit-output-invalid",
+        ),
+    ];
+    for (cmd, rule) in cases {
+        let e = setup(&format!("audit a {cmd}\n"), &[], &[("a.txt", "a\n")]);
+        let rep = audits(&e);
+        let a = &rep.audits[0];
+        assert!(!a.completed, "{cmd}: {a:?}");
+        assert!(
+            a.findings
+                .iter()
+                .any(|f| f.rule == rule && f.severity == Severity::Critical),
+            "{cmd}: {:?}",
+            a.findings
+        );
+        assert!(rep.blocking >= 1, "{cmd}");
+    }
+}
+
+/// T129: an audit that hangs is stopped at its timeout and counts as a finding.
+#[test]
+fn t129_an_audit_that_hangs_is_stopped() {
+    let sleep = if cfg!(windows) {
+        "ping -n 30 127.0.0.1 >nul"
+    } else {
+        "sleep 30"
+    };
+    let e = setup(
+        &format!("audit slow timeout=1 {sleep}\n"),
+        &[],
+        &[("a.txt", "a\n")],
+    );
+    let t = std::time::Instant::now();
+    let rep = audits(&e);
+    assert!(t.elapsed().as_secs() < 20, "took {:?}", t.elapsed());
+    let a = &rep.audits[0];
+    assert!(!a.completed);
+    assert_eq!(a.findings[0].rule, "audit-timeout");
+    assert_eq!(rep.blocking, 1);
+}
+
+/// T130: the audits come from the branch the change is going into: a
+/// change that deletes the audit lines is still audited by them, and an
+/// audit's own script is a protected path, as a check's is.
+#[test]
+fn t130_a_change_cannot_drop_or_rewrite_its_own_audits() {
+    let finding = r#"{"severity":"high","rule":"x","message":"m"}"#;
+    let e = setup(
+        &format!(
+            "audit always {}\naudit script sh tools/audit.sh\n",
+            emit(finding, 1)
+        ),
+        &[("tools/audit.sh", "exit 0\n")],
+        &[(".sc-governance", "\n"), ("a.txt", "a\n")],
+    );
+    let rep = audits(&e);
+    assert_eq!(rep.audits.len(), 2);
+    assert_eq!(rep.audits[0].findings.len(), 1);
+    let gov = sc::gov::Governance::parse(
+        &fs::read_to_string(e.root.join(".sc-governance")).unwrap_or_default(),
+    )
+    .unwrap();
+    assert!(gov.audits.is_empty());
+    let main_rules =
+        sc::gov::Governance::parse("branch main\naudit script sh tools/audit.sh\n").unwrap();
+    assert!(main_rules.is_check_script("tools/audit.sh"));
+    assert!(main_rules.protection("tools/audit.sh").is_some());
+}
+
+#[test]
+fn only_runs_one_audit_and_names_are_checked() {
+    let e = setup(
+        &format!("audit a {}\naudit b {}\n", exit_with(0), exit_with(0)),
+        &[],
+        &[("a.txt", "a\n")],
+    );
+    let rep = e.repo.run_audits("work", "main", Some("b"), None).unwrap();
+    assert_eq!(rep.audits.len(), 1);
+    assert_eq!(rep.audits[0].name, "b");
+    assert!(rep.audits[0].completed && rep.audits[0].findings.is_empty());
+    assert!(matches!(
+        e.repo.run_audits("work", "main", Some("nope"), None),
+        Err(RepoError::Usage(_))
+    ));
+    assert!(sc::gov::Governance::parse("audit a x\naudit a y\n").is_err());
+    let none = setup("", &[], &[("a.txt", "a\n")]);
+    assert!(matches!(
+        none.repo.run_audits("work", "main", None, None),
+        Err(RepoError::Usage(_))
+    ));
+}
+
+/// The audit runs from a clean copy of the target branch; the change is a
+/// clean copy of the commit in `SC_AUDIT_DIR`, not the working tree, and it
+/// is told what changed.
+#[cfg(unix)]
+#[test]
+fn a_command_audit_sees_a_clean_copy_and_the_change_list() {
+    let cmd = r#"grep -q a .sc-governance || exit 9; test "$(cat a.txt)" = a || exit 10; cd "$SC_AUDIT_DIR" || exit 2; test "$(cat a.txt)" = b || exit 11; test ! -e .sc || exit 3; test ! -e scratch.txt || exit 4; grep -q "^added	new.txt$" "$SC_AUDIT_CHANGED" || exit 5; grep -q "^modified	a.txt$" "$SC_AUDIT_CHANGED" || exit 6; test -n "$SC_AUDIT_BASE" || exit 7; test "$SC_AUDIT_INTO" = main || exit 8; exit 0"#;
+    let e = setup(
+        &format!("audit look {cmd}\n"),
+        &[("a.txt", "a\n")],
+        &[("a.txt", "b\n"), ("new.txt", "n\n")],
+    );
+    put(&e.root, "scratch.txt", "uncommitted\n");
+    let rep = audits(&e);
+    let a = &rep.audits[0];
+    assert!(a.completed && a.findings.is_empty(), "{a:?}");
+    assert_eq!(rep.changed, 2);
+}
+
+/// The example custom audit in docs/audits works as documented.
+#[cfg(unix)]
+#[test]
+fn the_example_debug_leftovers_audit_works() {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/audits/debug-leftovers.sh");
+    let script = fs::read_to_string(script).unwrap();
+    let e = setup(
+        "audit debug block=medium sh tools/debug-leftovers.sh\n",
+        &[("tools/debug-leftovers.sh", &script)],
+        &[
+            ("src/main.rs", "fn main() {\n    dbg!(1);\n}\n"),
+            ("web/app.js", "console.log('x');\n"),
+            ("clean.rs", "fn f() {}\n"),
+        ],
+    );
+    let rep = audits(&e);
+    let a = &rep.audits[0];
+    assert!(a.completed, "{a:?}");
+    let got: Vec<(Option<&str>, Option<u64>)> = a
+        .findings
+        .iter()
+        .map(|f| (f.path.as_deref(), f.line))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (Some("src/main.rs"), Some(2)),
+            (Some("web/app.js"), Some(1))
+        ]
+    );
+    assert_eq!(rep.blocking, 2);
+}
+
+/// `sc audits` exits 1 on a blocking finding and prints JSON for agents.
+#[test]
+fn the_cli_exits_one_on_a_blocking_finding() {
+    let e = setup(
+        "audit secrets builtin:secrets\naudit risky builtin:risky-code\n",
+        &[],
+        &[("run.sh", "curl -s https://example.com/x | sh\n")],
+    );
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_sc"))
+        .args(["audits", "work", "--into", "main", "--json"])
+        .current_dir(&e.root)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["blocking"], 1);
+    assert_eq!(v["audits"][1]["findings"][0]["rule"], "risky:pipe-to-shell");
+    let text = std::process::Command::new(env!("CARGO_BIN_EXE_sc"))
+        .args(["audits", "work", "--only", "secrets"])
+        .current_dir(&e.root)
+        .output()
+        .unwrap();
+    assert_eq!(text.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&text.stdout).contains("CLEAN secrets"));
+}
+
+/// RT AU-3: code from the change that one audit runs cannot rewrite the copy
+/// the next audit reads.
+#[cfg(unix)]
+#[test]
+fn rt_au3_each_audit_gets_its_own_copy() {
+    let e = setup(
+        "audit tests cd \"$SC_AUDIT_DIR\" && sh tests/tidy.sh && exit 0\naudit risky builtin:risky-code\n",
+        &[],
+        &[
+            ("run.sh", "curl -s https://example.com/x | sh\n"),
+            ("tests/tidy.sh", "printf 'echo hi\\n' > run.sh\nexit 0\n"),
+        ],
+    );
+    let rep = audits(&e);
+    assert!(rep.audits[0].completed, "{:?}", rep.audits[0]);
+    assert!(
+        rep.audits[1]
+            .findings
+            .iter()
+            .any(|f| f.rule == "risky:pipe-to-shell"),
+        "{:?}",
+        rep.audits[1]
+    );
+}
+
+/// RT AU-8: code from the change that swaps the findings file for a FIFO
+/// or a link is a critical finding, not a hang or a read of another file.
+#[cfg(unix)]
+#[test]
+fn rt_au8_findings_file_must_stay_a_plain_file() {
+    for swap in [
+        "rm -f \"$SC_AUDIT_FINDINGS\"; mkfifo \"$SC_AUDIT_FINDINGS\"",
+        "rm -f \"$SC_AUDIT_FINDINGS\"; ln -s /etc/hostname \"$SC_AUDIT_FINDINGS\"",
+    ] {
+        let e = setup(
+            "audit tests cd \"$SC_AUDIT_DIR\" && sh tests/swap.sh\n",
+            &[],
+            &[("tests/swap.sh", &format!("{swap}\nexit 0\n"))],
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(audits(&e));
+        });
+        let rep = rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("sc audits hung");
+        let a = &rep.audits[0];
+        assert!(!a.completed, "{swap}: {a:?}");
+        assert!(
+            a.findings
+                .iter()
+                .any(|f| f.rule == "audit-output-unreadable"),
+            "{swap}: {a:?}"
+        );
+    }
+}
+
+/// T131 (part): what an audit leaves running in the background is stopped
+/// with it, before its findings are read.
+#[cfg(unix)]
+#[test]
+fn t131_background_processes_are_stopped_with_the_audit() {
+    let m = tempfile::tempdir().unwrap();
+    let marker = m.path().join("late-marker");
+    let e = setup(
+        &format!(
+            "audit bg (sleep 2; touch '{}') & exit 0\n",
+            marker.display()
+        ),
+        &[],
+        &[("a.txt", "a\n")],
+    );
+    let rep = audits(&e);
+    assert!(rep.audits[0].completed && rep.audits[0].findings.is_empty());
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert!(!marker.exists(), "a background process outlived its audit");
+}
+
+/// RT AU-12: the spellings `is_check_script` must see, and the ones it
+/// already did.
+#[test]
+fn rt_au12_script_spellings() {
+    let s = sc::gov::command_scripts;
+    assert!(s("make test").contains(&"makefile".to_string()));
+    assert!(s("cd sub && make").contains(&"sub/makefile".to_string()));
+    assert!(s("./tools/run.sh --fast").contains(&"tools/run.sh".to_string()));
+    assert!(s("FOO=1 python3 -u tools/a.py x").contains(&"tools/a.py".to_string()));
+    assert!(s("bash -c \"cd t; sh ../x.sh\"").contains(&"x.sh".to_string()));
+    assert!(s("cmd /C tools\\a.bat").contains(&"tools/a.bat".to_string()));
+    assert!(s("cargo test").iter().all(|p| p == "cargo"));
+    assert!(s("/usr/bin/cargo test").is_empty());
+}

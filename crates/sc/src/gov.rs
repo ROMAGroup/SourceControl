@@ -12,6 +12,7 @@
 //! agent-deny *  .github/**                # agents may not change these paths
 //! freeze     main  2026-12-20  2027-01-05 # no changes to main these days (UTC, inclusive)
 //! hold                                    # legal hold: history may not be rewound
+//! audit      secrets  builtin:secrets       # an audit or red team (docs/audits.md)
 //! ```
 //!
 //! On a protected branch, `.sc-visibility` and `.sc-governance` are always
@@ -112,6 +113,8 @@ pub struct Governance {
     pub integrity: IntegrityMode,
     /// Named check commands (build, tests) that prove a change works.
     pub checks: Vec<(String, String)>,
+    /// Audits and red teams (`audit` lines), in file order. See `docs/audits.md`.
+    pub audits: Vec<crate::audit::AuditRule>,
     runners: BTreeMap<String, [u8; 32]>,
     tests: Vec<GlobMatcher>,
     holdout: Vec<GlobMatcher>,
@@ -269,6 +272,14 @@ impl Governance {
                         .trim();
                     g.checks.push(((*name).to_string(), rest.to_string()));
                 }
+                ["audit", ..] => {
+                    let rest = line.split_once(char::is_whitespace).map_or("", |x| x.1);
+                    let rule = crate::audit::AuditRule::parse(rest).map_err(err)?;
+                    if g.audits.iter().any(|a| a.name == rule.name) {
+                        return Err(err(format!("audit {} listed twice", rule.name)));
+                    }
+                    g.audits.push(rule);
+                }
                 ["runner", name, key] => {
                     if !check_person_name(name) {
                         return Err(err(format!("bad runner name {name:?}")));
@@ -297,7 +308,7 @@ impl Governance {
                 }
                 _ => {
                     return Err(err(format!(
-                        "unknown or incomplete rule {:?} (use branch, protect, owner, approver, approvals, agent-deny, freeze, hold, integrity, tests, holdout, check, runner)",
+                        "unknown or incomplete rule {:?} (use branch, protect, owner, approver, approvals, agent-deny, freeze, hold, integrity, tests, holdout, check, audit, runner)",
                         parts.first().unwrap_or(&"")
                     )));
                 }
@@ -374,56 +385,18 @@ impl Governance {
     /// file decides what the check does, so it is protected, and a replay
     /// puts it back.
     pub fn is_check_script(&self, path: &str) -> bool {
-        let p = path.to_ascii_lowercase();
-        self.checks.iter().any(|(_, cmd)| {
-            let words: Vec<String> = cmd
-                .split_whitespace()
-                .map(|w| {
-                    w.trim_matches(['"', '\''])
-                        .replace('\\', "/")
-                        .trim_start_matches("./")
-                        .to_ascii_lowercase()
-                })
-                .collect();
-            let tool = words.first().map(String::as_str).unwrap_or("");
-            let implied: &[&str] = match tool {
-                "make" | "gmake" => &["makefile", "gnumakefile"],
-                "npm" | "yarn" | "pnpm" | "npx" => &["package.json"],
-                "just" => &["justfile"],
-                "tox" => &["tox.ini"],
-                "nox" => &["noxfile.py"],
-                _ => &[],
-            };
-            // The program itself, or the script handed to an interpreter.
-            // Other arguments are data, not code that decides the result.
-            let interpreters = [
-                "python",
-                "python3",
-                "py",
-                "node",
-                "deno",
-                "bun",
-                "bash",
-                "sh",
-                "zsh",
-                "pwsh",
-                "powershell",
-                "ruby",
-                "perl",
-                "php",
-                "cmd",
-                "call",
-            ];
-            let script = if interpreters.contains(&tool) {
-                words
-                    .iter()
-                    .skip(1)
-                    .find(|w| !w.starts_with('-') && !w.starts_with('/'))
-            } else {
-                words.first()
-            };
-            script.is_some_and(|w| *w == p) || implied.contains(&p.as_str())
-        })
+        let p = normalize_script_path(&path.to_ascii_lowercase());
+        // An audit's script decides what the audit finds, exactly as a
+        // check's decides whether it passes.
+        let audit_cmds = self.audits.iter().filter_map(|a| match &a.kind {
+            crate::audit::AuditKind::Command(c) => Some(c.as_str()),
+            crate::audit::AuditKind::Builtin(_) => None,
+        });
+        self.checks
+            .iter()
+            .map(|(_, c)| c.as_str())
+            .chain(audit_cmds)
+            .any(|cmd| command_scripts(cmd).contains(&p))
     }
 
     /// Whether a path is a held-out test: always taken from the protected
@@ -718,6 +691,217 @@ pub fn public_key_hex(seed: &crypto::Key) -> Result<String, String> {
     Ed25519KeyPair::from_seed_unchecked(seed.expose())
         .map(|kp| crypto::hex(kp.public_key().as_ref()))
         .map_err(|_| "bad approver key".to_string())
+}
+
+/// The files a check or audit command runs or is steered by, lower-case and
+/// relative to the repository: the program itself, the script handed to an
+/// interpreter (`python3.12 x.py`, `/bin/sh x.sh`, `env sh x.sh`,
+/// `python -m pkg.mod`), commands inside `sh -c '...'`, each part of
+/// `a && b; c | d`, after a `cd dir` (RT AU-12), and the file a tool reads
+/// on its own (`make` reads the Makefile). Other arguments are data, not
+/// code that decides the result. A best effort, not a shell: a script
+/// reached some other way is not protected (docs/audits.md).
+pub fn command_scripts(cmd: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    scripts_in(cmd, "", &mut out, 0);
+    out
+}
+
+fn scripts_in(cmd: &str, start_dir: &str, out: &mut Vec<String>, depth: usize) {
+    if depth > 4 {
+        return;
+    }
+    let mut dir = start_dir.to_string();
+    for words in shell_segments(cmd) {
+        let mut w: &[String] = &words;
+        // Leading `NAME=value` settings and wrappers that run what follows.
+        loop {
+            match w.first().map(String::as_str) {
+                Some(x) if is_assignment(x) => w = &w[1..],
+                Some(x)
+                    if matches!(
+                        program_name(x).as_str(),
+                        "env" | "exec" | "time" | "nice" | "nohup" | "command" | "call"
+                    ) =>
+                {
+                    w = &w[1..];
+                    while w
+                        .first()
+                        .is_some_and(|a| a.starts_with('-') || is_assignment(a))
+                    {
+                        w = &w[1..];
+                    }
+                }
+                _ => break,
+            }
+        }
+        let Some(first) = w.first() else { continue };
+        let tool = program_name(first);
+        let at = |f: &str| normalize_script_path(&format!("{dir}/{}", f.replace('\\', "/")));
+        if tool == "cd" || tool == "pushd" {
+            match w.get(1) {
+                Some(d) if !d.starts_with('/') && !d.starts_with('-') => dir = at(d),
+                _ => dir.clear(),
+            }
+            continue;
+        }
+        let implied: &[&str] = match tool.as_str() {
+            "make" | "gmake" => &["makefile", "gnumakefile"],
+            "npm" | "yarn" | "pnpm" | "npx" => &["package.json"],
+            "just" => &["justfile"],
+            "tox" => &["tox.ini"],
+            "nox" => &["noxfile.py"],
+            _ => &[],
+        };
+        out.extend(implied.iter().map(|f| at(f)));
+        let shells = ["sh", "bash", "zsh", "dash", "ksh"];
+        let interpreter = shells.contains(&tool.as_str())
+            || is_python(&tool)
+            || [
+                "node",
+                "deno",
+                "bun",
+                "pwsh",
+                "powershell",
+                "ruby",
+                "perl",
+                "php",
+                "cmd",
+            ]
+            .contains(&tool.as_str());
+        if !interpreter {
+            if !first.starts_with('/') {
+                out.push(at(first));
+            }
+            continue;
+        }
+        let mut args = w[1..].iter();
+        while let Some(a) = args.next() {
+            let flag = a.to_ascii_lowercase();
+            if shells.contains(&tool.as_str()) && flag == "-c" {
+                if let Some(inner) = args.next() {
+                    scripts_in(inner, &dir, out, depth + 1);
+                }
+                break;
+            }
+            if is_python(&tool) && flag == "-m" {
+                if let Some(m) = args.next() {
+                    let m = m.replace('.', "/");
+                    out.push(at(&format!("{m}.py")));
+                    out.push(at(&format!("{m}/__main__.py")));
+                    out.push(at(&format!("{m}/__init__.py")));
+                }
+                break;
+            }
+            if a.starts_with('-') || (tool == "cmd" && a.starts_with('/')) {
+                continue;
+            }
+            if a.starts_with('/') {
+                continue;
+            }
+            out.push(at(a));
+            break;
+        }
+    }
+}
+
+/// Splits a command into simple commands at `;`, `&&`, `||`, `|`, `&`,
+/// parentheses and newlines, each a list of words with quotes removed.
+fn shell_segments(cmd: &str) -> Vec<Vec<String>> {
+    let mut segs = Vec::new();
+    let mut words: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut chars = cmd.chars().peekable();
+    let end_word = |word: &mut String, in_word: &mut bool, words: &mut Vec<String>| {
+        if *in_word {
+            words.push(std::mem::take(word));
+            *in_word = false;
+        }
+    };
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                in_word = true;
+                for d in chars.by_ref() {
+                    if d == '\'' {
+                        break;
+                    }
+                    word.push(d);
+                }
+            }
+            '"' => {
+                in_word = true;
+                while let Some(d) = chars.next() {
+                    match d {
+                        '"' => break,
+                        '\\' if matches!(chars.peek(), Some('"') | Some('\\')) => {
+                            word.push(chars.next().unwrap_or('\\'))
+                        }
+                        _ => word.push(d),
+                    }
+                }
+            }
+            ';' | '&' | '|' | '(' | ')' | '\n' | '\r' => {
+                end_word(&mut word, &mut in_word, &mut words);
+                if !words.is_empty() {
+                    segs.push(std::mem::take(&mut words));
+                }
+            }
+            c if c.is_whitespace() => end_word(&mut word, &mut in_word, &mut words),
+            c => {
+                in_word = true;
+                word.push(c);
+            }
+        }
+    }
+    end_word(&mut word, &mut in_word, &mut words);
+    if !words.is_empty() {
+        segs.push(words);
+    }
+    segs
+}
+
+fn is_assignment(w: &str) -> bool {
+    match w.split_once('=') {
+        Some((k, _)) => {
+            !k.is_empty()
+                && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && !k.starts_with(|c: char| c.is_ascii_digit())
+        }
+        None => false,
+    }
+}
+
+/// `/usr/bin/Python3.12.exe` is `python3.12`.
+fn program_name(w: &str) -> String {
+    let w = w.replace('\\', "/").to_ascii_lowercase();
+    let base = w.rsplit('/').next().unwrap_or("");
+    base.strip_suffix(".exe").unwrap_or(base).to_string()
+}
+
+/// `python`, `python3`, `python3.12`, `pythonw`, `py`.
+fn is_python(tool: &str) -> bool {
+    if tool == "py" || tool == "pythonw" {
+        return true;
+    }
+    tool.strip_prefix("python")
+        .is_some_and(|v| v.chars().all(|c| c.is_ascii_digit() || c == '.'))
+}
+
+/// Lower-case, `/`-separated, without `.` parts, `..` applied, no leading `/`.
+fn normalize_script_path(p: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in p.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            x => parts.push(x),
+        }
+    }
+    parts.join("/").to_ascii_lowercase()
 }
 
 #[cfg(test)]

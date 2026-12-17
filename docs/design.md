@@ -16,6 +16,7 @@ How SourceControl works today and why. Security detail lives in
 | `repo` | History: commits, branches, merge, journal | See "History" below. |
 | `merge` | Three-way line merge, unified diffs | Our own longest-common-subsequence line diff, exact by construction (`similar` 2.7 misreported positions, see RT-H13); overlapping edits become conflict markers. |
 | `integrity` | Finds changes that weaken tests | Byte patterns over old and new text of each changed file. See [integrity.md](integrity.md). |
+| `audit` | Audits and red teams a project names (`audit` lines) | Built-ins plus any shell command in a clean copy, findings as JSON lines, fail closed. See [audits.md](audits.md). |
 | `gov` | Governance rules, signed approvals | See [governance.md](governance.md). Ed25519 from `ring`. |
 | `repo::git` | Git bridge: import and export | Drives Git's own plumbing (`cat-file --batch`, `fast-import`) instead of a Git library: no new crate, and Git checks its own formats. See [git-bridge.md](git-bridge.md). |
 | `repo::locks` | File locks | A table plus a hash-chained log in the shared repository, written under its repository lock; checked at commit and again when a push arrives. See [locks.md](locks.md). |
