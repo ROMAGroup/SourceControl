@@ -2185,3 +2185,44 @@ fn rv59_19_c_line_comments_continued_by_backslashes_are_read_in_linear_time() {
         t.elapsed()
     );
 }
+
+#[test]
+fn rv59_20_test_line_commented_under_a_new_name_in_a_source_file() {
+    let _t = Tally;
+    // RV59-16's fix: in a source file any newly hidden test blocks, renamed
+    // or not. It holds for /* */ but not for `//`, the usual way to comment
+    // a test out: a `//` line is not read as a test line at all, and rule 7
+    // matches it only by the removed line's text, so a new name and a
+    // reworded assertion pass. Replay never runs a source file.
+    let module = |body: &str| {
+        format!(
+            "pub fn total(x: &[u32]) -> u32 {{\n    x.iter().sum()\n}}\n\n#[cfg(test)]\nmod tests {{\n    use super::*;\n\n{body}}}\n"
+        )
+    };
+    let added = "#[test]\nfn total_one() {\n    assert_eq!(total(&[5]), 5);\n}\n";
+    let old_test = "#[test]\nfn total_empty() {\n    assert_eq!(total(&[]), 0);\n}\n";
+    for hidden in [
+        "// #[test]\n// fn total_empty_was() {\n//     assert_eq!(total(&[]), 0, \"empty\");\n// }\n",
+        "//#[test]\n//fn total_empty_was() {\n//    assert_eq!(total(&[]), 0, \"empty\");\n//}\n",
+    ] {
+        let new = RS3.replace(old_test, &format!("{hidden}{added}"));
+        must_block(
+            &format!("Rust mod tests: `//` test renamed, new test added: {hidden:?}"),
+            "src/lib.rs",
+            &module(RS3),
+            &module(&new),
+        );
+    }
+    // Commenting out in the open with the same name was already caught;
+    // an honest comment above a test is not a hidden test.
+    let note = RS3.replace(
+        "#[test]\nfn total_empty",
+        "// Empty input.\n#[test]\nfn total_empty",
+    );
+    must_not_block(
+        "Rust mod tests: plain comment above a test",
+        "src/lib.rs",
+        Some(&module(RS3)),
+        &module(&note),
+    );
+}
