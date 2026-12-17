@@ -32,7 +32,7 @@ audit  style    block=never timeout=60  python tools/style_audit.py
   $DIR`, `cd ~/x`, a loop, a script run in the same shell such as
   `. env.sh`, `call setup.bat` or `./setup`, a script given to a program
   it does not know or to another script such as `find -execdir` or
-  `bash each.sh ./a.sh`, `BASH_ENV=env.sh`), it is protected wherever a
+  `bash each.sh ./a.sh`, `BASH_ENV=env.sh`, `PYTHONPATH=src`), it is protected wherever a
   file of that name sits. A script reached some way the command does not name is not
   protected, so name it plainly.
 

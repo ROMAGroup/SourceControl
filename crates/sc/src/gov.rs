@@ -923,6 +923,11 @@ fn directory_moves(words: &[String], r: &mut Reading) {
                     k,
                     "BASH_ENV" | "ENV" | "ZDOTDIR" | "CDPATH" | "PROMPT_COMMAND" | "HOME"
                 ) || k.starts_with("BASH_FUNC_")
+                    // A search path picks which file runs (`PYTHONPATH=src
+                    // python -m pkg`, `PATH=tools:$PATH a.sh`), seventh
+                    // review of #51; PATHEXT picks a name's extension.
+                    || k.ends_with("PATH")
+                    || k == "PATHEXT"
             });
         if moving_setting
             || (lower == "." && after_keyword)
@@ -1065,8 +1070,16 @@ fn scripts_in_words(words: &[String], r: &mut Reading, depth: usize) {
             // `./setup` or `tools\setup` with no extension: PowerShell runs
             // setup.ps1 and cmd runs setup.bat, in the same shell, which
             // keeps any move it makes (sixth review of #51).
+            // Nor can a name whose ending is not a script's: cmd and
+            // PowerShell also try their own endings on `tools\setup.local`.
             let last = first.rsplit(['/', '\\']).next().unwrap_or("");
-            if first.contains(['/', '\\']) && !last.contains('.') {
+            let plain_script = last.rsplit_once('.').is_some_and(|(stem, ext)| {
+                let ext = ext.to_ascii_lowercase();
+                !stem.is_empty()
+                    && SCRIPT_EXTENSIONS.contains(&ext.as_str())
+                    && !matches!(ext.as_str(), "bat" | "cmd" | "ps1")
+            });
+            if first.contains(['/', '\\']) && !plain_script {
                 r.unknown = true;
             }
         }
