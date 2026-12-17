@@ -30,7 +30,9 @@ each conflicting file:
 - what is in the working tree now and how to settle it.
 
 `sc resolve <path> --take ours|theirs|both` settles a file from that data
-without editing markers. Editing the file by hand still works.
+without editing markers. Editing the file by hand still works. `sc commit`
+refuses while a conflicting file still holds this merge's `<<<<<<< ours`
+or `>>>>>>> <branch>` line, so markers are never stored as the file.
 
 ## 3. Proven, not assumed
 Text that merges cleanly can still be a broken program: one side renames a
