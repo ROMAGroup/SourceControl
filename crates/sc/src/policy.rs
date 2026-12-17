@@ -485,6 +485,12 @@ mod tests {
             "secret//a.txt",
             "secret/../secret/a.txt",
             "secret/./a.txt",
+            // The same forms inside `{a,b}` alternatives (review of #50).
+            "{./secret}/**",
+            "{./secret,./keys}/**",
+            "{secret,../keys}/**",
+            "{secret,keys//a}.txt",
+            "secret/{.,x}/a.txt",
         ] {
             let e = Policy::parse(&format!("public **\nprivate {bad}\n"))
                 .err()
@@ -492,7 +498,17 @@ mod tests {
             assert!(e.to_string().contains("line 2"), "{bad:?}: {e}");
         }
         // The plain forms still work, and so do anchors and trailing slashes.
-        for good in ["secret/**", "/secret/", "secret", "**/a.txt", "[[]x]/a"] {
+        for good in [
+            "secret/**",
+            "/secret/",
+            "secret",
+            "**/a.txt",
+            "[[]x]/a",
+            "{secret,keys}/**",
+            "{.env.local,.npmrc}",
+            "a,b.txt",
+            "{a,b}/{c,d}.txt",
+        ] {
             Policy::parse(&format!("public **\nprivate {good}\n")).unwrap();
         }
         let p = Policy::parse("public **\nprivate /secret/\n").unwrap();
