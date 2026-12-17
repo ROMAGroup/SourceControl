@@ -318,6 +318,27 @@ impl Repo {
         }
     }
 
+    /// The exact range, when it differs from `fast` (issue #46). Wrong
+    /// generations can only enlarge a fast range, but an enlarged range is
+    /// not harmless: an old commit taken as new can make `agent-deny`, or an
+    /// approval that needs people "who wrote none of it", refuse what the
+    /// true range allows. So a refusal that rests on a fast range pays for
+    /// one exact walk first; only refusals pay. When the two differ the file
+    /// is distrusted, like any other inconsistency, and removed.
+    pub(super) fn exact_range_if_different(
+        &self,
+        ours: &str,
+        theirs: &str,
+        fast: &[String],
+    ) -> Result<Option<Vec<String>>> {
+        let exact = self.range_slow(ours, theirs)?;
+        if exact == fast {
+            return Ok(None);
+        }
+        self.distrust_graph();
+        Ok(Some(exact))
+    }
+
     fn try_range(
         &self,
         ours: &str,
