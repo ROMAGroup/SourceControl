@@ -168,6 +168,10 @@ impl App {
     #[cfg(feature = "gpu")]
     fn use_gpu(&mut self) -> Result<(), String> {
         let window = self.window.clone().ok_or("no window")?;
+        if self.prefer == Prefer::Auto {
+            // Memory first: no point making a GPU device only to refuse it.
+            policy::ram_allows_gpu(self.machine.ram_mb).map_err(str::to_string)?;
+        }
         let (w, h) = self.size();
         let r = gpu::Renderer::new(window, w, h)?;
         self.machine.gpu = Some(policy::GpuInfo {

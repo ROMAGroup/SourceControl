@@ -86,6 +86,19 @@ pub fn start(prefer: Prefer) -> Backend {
     }
 }
 
+/// Whether the machine's memory allows auto mode to use a GPU at all.
+/// Checked before any GPU device is made, so a refusal costs nothing.
+/// Unknown RAM (the shell reads it on Linux only so far) counts as too
+/// little: the CPU path is the safe default, and the person can still ask
+/// for the GPU with SCUI_BACKEND=gpu.
+pub fn ram_allows_gpu(ram_mb: Option<u64>) -> Result<(), &'static str> {
+    match ram_mb {
+        None => Err("RAM size unknown"),
+        Some(r) if r < MIN_RAM_FOR_GPU_MB => Err("less than 4 GB of RAM"),
+        Some(_) => Ok(()),
+    }
+}
+
 /// Whether auto mode may use this GPU, and if not, why.
 pub fn may_use_gpu(m: &Machine) -> Result<(), &'static str> {
     match &m.gpu {
@@ -93,14 +106,7 @@ pub fn may_use_gpu(m: &Machine) -> Result<(), &'static str> {
         Some(g) if g.software => {
             Err("the only GPU is software, which is slower than scui's own CPU path")
         }
-        // Unknown RAM (the shell reads it on Linux only so far) counts as
-        // too little: the CPU path is the safe default, and the person can
-        // still ask for the GPU with SCUI_BACKEND=gpu.
-        Some(_) => match m.ram_mb {
-            None => Err("RAM size unknown"),
-            Some(r) if r < MIN_RAM_FOR_GPU_MB => Err("less than 4 GB of RAM"),
-            Some(_) => Ok(()),
-        },
+        Some(_) => ram_allows_gpu(m.ram_mb),
     }
 }
 

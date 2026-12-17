@@ -67,8 +67,15 @@ impl ListModel {
         let whole = px.trunc();
         self.wheel_rest = px - whole;
         let before = self.scroll;
-        self.scroll = (self.scroll + whole as i64).clamp(0, self.max_scroll(height));
-        if self.scroll == 0 || self.scroll == self.max_scroll(height) {
+        let want = self.scroll + whole as i64;
+        let max = self.max_scroll(height);
+        self.scroll = want.clamp(0, max);
+        if want != self.scroll
+            || (want == 0 && self.wheel_rest < 0.0)
+            || (want == max && self.wheel_rest > 0.0)
+        {
+            // Pushed past an end: drop the leftover, so the next movement
+            // the other way is not eaten by it.
             self.wheel_rest = 0.0;
         }
         self.scroll != before
@@ -183,5 +190,16 @@ mod tests {
         let mut short = ListModel::new(5);
         assert!(!short.wheel(Wheel::Lines(-3.0), h));
         assert_eq!(short.scroll, 0);
+    }
+
+    #[test]
+    fn wheel_past_an_end_leaves_no_leftover() {
+        // Pushing up at the top must not bank a fraction that then eats
+        // the next movement down.
+        let mut m = ListModel::new(10_000);
+        m.wheel(Wheel::Pixels(0.75), 768);
+        m.wheel(Wheel::Pixels(-0.5), 768);
+        m.wheel(Wheel::Pixels(-0.5), 768);
+        assert_eq!(m.scroll, 1);
     }
 }

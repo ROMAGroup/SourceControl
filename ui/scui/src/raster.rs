@@ -93,7 +93,10 @@ impl Canvas {
         let mut pen = bounds.x as f32;
         let alpha = color >> 24;
         for ch in text.chars() {
-            if pen as i32 >= clip.right() {
+            // A glyph can reach left of its pen by up to about its size
+            // (a combining mark has no advance and a negative bearing), so
+            // stop only once no later glyph can reach back into the clip.
+            if pen as i32 - i32::from(px) >= clip.right() {
                 break;
             }
             let g = glyphs.glyph(ch, px);

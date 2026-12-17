@@ -102,9 +102,17 @@ fn any_change_repaints_like_a_full_frame() {
                     items.remove(r.below(n) as usize);
                 }
                 // Add one, anywhere in the order.
+                // Now and then the new item repeats a key already in the
+                // scene: keys should be unique, but a mistake must not
+                // leave old pixels behind.
                 _ => {
                     next_key += 1;
-                    let it = random_item(&mut r, next_key);
+                    let key = if n > 0 && r.below(4) == 0 {
+                        items[r.below(n) as usize].key
+                    } else {
+                        next_key
+                    };
+                    let it = random_item(&mut r, key);
                     let at = r.below(n + 1) as usize;
                     items.insert(at, it);
                 }

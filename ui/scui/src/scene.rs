@@ -1,7 +1,9 @@
 //! A scene is the list of things to draw, in paint order. Each item has a
 //! key that stays the same while it means the same thing on screen (row 41
 //! of the history list is row 41 on every frame), so two scenes can be
-//! compared item by item to find what changed (see `damage`).
+//! compared item by item to find what changed (see `damage`). Keys should
+//! be unique within a scene; a repeated key still draws correctly, but
+//! costs a full repaint.
 //!
 //! Compared with GPUI (gpui-0.3.0 `src/scene.rs`): GPUI keeps each
 //! primitive twice (`paint_operations` and a per-kind list, lines 53-66) and

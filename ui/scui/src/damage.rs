@@ -9,7 +9,7 @@
 
 use crate::geom::Rect;
 use crate::scene::{Scene, fingerprint};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// More separate rectangles than this are merged into their union: each
 /// rectangle costs a clip pass over the scene, so a few big ones beat many
@@ -42,8 +42,19 @@ pub fn diff(prev: &Scene, next: &Scene, viewport: Rect) -> Damage {
     let mut before: HashMap<u64, (usize, u64, Rect)> = HashMap::with_capacity(prev.items.len());
     let mut last = None;
     for (i, it) in prev.items.iter().enumerate() {
-        before.insert(it.key, (i, fingerprint(it, last), it.bounds));
+        if before
+            .insert(it.key, (i, fingerprint(it, last), it.bounds))
+            .is_some()
+        {
+            // Keys should be unique; with a repeat, items can't be matched
+            // one to one, so repaint everything rather than guess.
+            return Damage::Full;
+        }
         last = Some(it.key);
+    }
+    let mut seen: HashSet<u64> = HashSet::with_capacity(next.items.len());
+    if !next.items.iter().all(|it| seen.insert(it.key)) {
+        return Damage::Full;
     }
     let mut dirty: Vec<Rect> = Vec::new();
     // Kept items: (index in the last scene, old bounds, new bounds), in the
