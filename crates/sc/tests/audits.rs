@@ -499,3 +499,50 @@ fn review51_command_strings_in_every_shell() {
         assert!(has(cmd, p), "{cmd} -> {p}: {:?}", s(cmd));
     }
 }
+
+/// Third review of #51, non-blocking items: `flock`'s lock file is data,
+/// and a `cd` inside a subshell does not move what follows it.
+#[test]
+fn review51_flock_and_subshell_cd() {
+    let has = |cmd: &str, path: &str| sc::gov::command_scripts(cmd).contains(&path.to_string());
+    assert!(has("flock /tmp/lock make", "makefile"));
+    assert!(has("flock -w 10 build.lock ./ci.sh", "ci.sh"));
+    assert!(!has("flock -w 10 build.lock ./ci.sh", "10"));
+    assert!(has("(cd tools && ./a.sh); ./b.sh", "tools/a.sh"));
+    assert!(has("(cd tools && ./a.sh); ./b.sh", "b.sh"));
+    assert!(!has("(cd tools && ./a.sh); ./b.sh", "tools/b.sh"));
+    assert!(has(
+        "cd sub && (cd deeper; ./x.sh) && ./y.sh",
+        "sub/deeper/x.sh"
+    ));
+    assert!(has("cd sub && (cd deeper; ./x.sh) && ./y.sh", "sub/y.sh"));
+    assert!(has(r"cd /d C:\tools && a.bat", "a.bat"));
+    assert!(has("cd - && ./z.sh", "z.sh"));
+}
+
+/// Third review of #51: other ways to change directory, and the file a
+/// build tool is pointed at.
+#[test]
+fn review51_other_directory_forms() {
+    let has = |cmd: &str, path: &str| sc::gov::command_scripts(cmd).contains(&path.to_string());
+    assert!(has("make -C tools", "tools/makefile"));
+    assert!(has("make --directory=tools test", "tools/makefile"));
+    assert!(has("make -Ctools", "tools/makefile"));
+    assert!(has("make -f build.mk check", "build.mk"));
+    assert!(has("cd sub && make --file=ci/rules.mk", "sub/ci/rules.mk"));
+    assert!(has("just --justfile ci/justfile test", "ci/justfile"));
+    assert!(has("npm --prefix web test", "web/package.json"));
+    assert!(has("yarn --cwd web test", "web/package.json"));
+    assert!(has("pushd tools && popd && ./a.sh", "a.sh"));
+    assert!(!has("pushd tools && popd && ./a.sh", "tools/a.sh"));
+    assert!(has("cd ~/x && ./a.sh", "a.sh"));
+    assert!(has("cd $HOME && ./a.sh", "a.sh"));
+    assert!(has(
+        r#"pwsh -c "Set-Location -LiteralPath tools; ./a.ps1""#,
+        "tools/a.ps1"
+    ));
+    assert!(has(
+        r#"pwsh -c "Push-Location tools; Pop-Location; ./a.ps1""#,
+        "a.ps1"
+    ));
+}

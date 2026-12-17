@@ -700,7 +700,8 @@ pub fn public_key_hex(seed: &crypto::Key) -> Result<String, String> {
 /// `a && b; c | d`, after a `cd dir` (RT AU-12), and the file a tool reads
 /// on its own (`make` reads the Makefile). Grouped shell flags (`-lc`,
 /// `-euo pipefail -c`) and wrapper flags with values (`timeout 300`,
-/// `nice -n 10`) are read, a quoted command string given to anything
+/// `nice -n 10`) are read, every usual way to change directory
+/// (`cd /d`, `Set-Location`, `make -C`) is followed, a quoted command string given to anything
 /// (`cmd /c "..."`, `pwsh -Command "..."`) is read as a command, and any
 /// word that names a script by path counts, wherever it stands. Other arguments are data, not code that
 /// decides the result. A best effort, not a shell: a script
@@ -716,7 +717,21 @@ fn scripts_in(cmd: &str, start_dir: &str, out: &mut Vec<String>, depth: usize) {
         return;
     }
     let mut dir = start_dir.to_string();
+    let mut outer: Vec<String> = Vec::new();
     for words in shell_segments(cmd) {
+        match words.first().map(String::as_str) {
+            Some(SUBSHELL_OPEN) => {
+                outer.push(dir.clone());
+                continue;
+            }
+            Some(SUBSHELL_CLOSE) => {
+                if let Some(d) = outer.pop() {
+                    dir = d;
+                }
+                continue;
+            }
+            _ => {}
+        }
         // Belt and braces (review of #51): any word that names a script
         // by path is protected, wherever it stands, so a wrapper or flag
         // this reader does not know cannot hide it.
@@ -754,7 +769,16 @@ fn scripts_in_words(words: &[String], dir: &mut String, out: &mut Vec<String>, d
         match w.first().map(String::as_str) {
             Some(x) if is_assignment(x) => w = &w[1..],
             Some(x) if is_wrapper(&program_name(x)) => {
-                let rest = &w[1..];
+                let mut rest = &w[1..];
+                // `flock [opts] LOCKFILE cmd`: the lock file is data.
+                if program_name(x) == "flock" {
+                    let lock = rest.iter().position(|a| {
+                        !a.starts_with('-') && !a.chars().all(|c| c.is_ascii_digit())
+                    });
+                    if let Some(i) = lock {
+                        rest = &rest[i + 1..];
+                    }
+                }
                 let known = rest
                     .iter()
                     .position(|a| !a.starts_with('-') && !is_assignment(a) && is_command_word(a));
@@ -775,14 +799,28 @@ fn scripts_in_words(words: &[String], dir: &mut String, out: &mut Vec<String>, d
     let Some(first) = w.first() else { return };
     let tool = program_name(first);
     let at = |dir: &str, f: &str| normalize_script_path(&format!("{dir}/{}", f.replace('\\', "/")));
-    if tool == "cd" || tool == "pushd" {
-        match w.get(1) {
-            Some(d) if !d.starts_with('/') && !d.starts_with('-') => *dir = at(dir, d),
+    if is_cd(&tool) {
+        // Skip flags (`cd -P`, `cd --`, `Set-Location -Path`) and cmd's
+        // `/d` to find the directory (third review of #51).
+        let target = w[1..]
+            .iter()
+            .find(|a| !a.starts_with('-') && !a.eq_ignore_ascii_case("/d"));
+        match target {
+            Some(d) if !d.starts_with(['/', '~', '$', '%']) && !d.contains(':') => {
+                *dir = at(dir, d)
+            }
             _ => dir.clear(),
         }
         return;
     }
-    out.extend(implied_files(&tool).iter().map(|f| at(dir, f)));
+    if matches!(tool.as_str(), "popd" | "pop-location") {
+        dir.clear();
+        return;
+    }
+    if !implied_files(&tool).is_empty() {
+        tool_files(&tool, &w[1..], dir, out);
+        return;
+    }
     if is_shell(&tool) {
         shell_args(&w[1..], dir, out, depth);
         return;
@@ -917,6 +955,71 @@ fn is_wrapper(tool: &str) -> bool {
     )
 }
 
+/// The files a tool such as `make` reads: its default file, in the folder
+/// `-C dir` (`--directory`, npm's `--prefix`) moves it to, and a file it
+/// is told to read instead (`make -f build.mk`, `just --justfile f`).
+fn tool_files(tool: &str, args: &[String], dir: &str, out: &mut Vec<String>) {
+    let at = |d: &str, f: &str| normalize_script_path(&format!("{d}/{}", f.replace('\\', "/")));
+    let mut here = dir.to_string();
+    let mut named = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let (flag, inline) = match a.split_once('=') {
+            Some((f, v)) if a.starts_with("--") => (f, Some(v)),
+            _ => (a, None),
+        };
+        let value = |i: &mut usize| -> Option<String> {
+            match inline {
+                Some(v) => Some(v.to_string()),
+                None => {
+                    *i += 1;
+                    args.get(*i).cloned()
+                }
+            }
+        };
+        match flag {
+            "-C" | "--directory" | "--prefix" | "--cwd" | "--working-directory" => {
+                if let Some(d) = value(&mut i) {
+                    if d.starts_with(['/', '~', '$', '%']) || d.contains(':') {
+                        here.clear();
+                    } else {
+                        here = at(&here, &d);
+                    }
+                }
+            }
+            "-f" | "--file" | "--makefile" | "--justfile" => {
+                if let Some(f) = value(&mut i) {
+                    named.push(f);
+                }
+            }
+            _ if flag.len() > 2 && flag.starts_with("-C") && inline.is_none() => {
+                here = at(&here, &flag[2..]);
+            }
+            _ if flag.len() > 2 && flag.starts_with("-f") && inline.is_none() => {
+                named.push(flag[2..].to_string());
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out.extend(implied_files(tool).iter().map(|f| at(&here, f)));
+    for f in named {
+        if !f.starts_with('/') && !f.contains(':') {
+            out.push(at(&here, &f));
+        }
+    }
+}
+
+/// Commands that move to another directory: `cd`, `pushd`, `chdir`,
+/// and PowerShell's `Set-Location`, `sl` and `Push-Location`.
+fn is_cd(tool: &str) -> bool {
+    matches!(
+        tool,
+        "cd" | "pushd" | "chdir" | "set-location" | "sl" | "push-location"
+    )
+}
+
 /// Files a tool reads on its own (`make` reads the Makefile).
 fn implied_files(tool: &str) -> &'static [&'static str] {
     match tool {
@@ -936,8 +1039,9 @@ fn is_command_word(w: &str) -> bool {
         || is_interpreter(&tool)
         || is_wrapper(&tool)
         || !implied_files(&tool).is_empty()
-        || tool == "cd"
-        || tool == "pushd"
+        || is_cd(&tool)
+        || tool == "popd"
+        || tool == "pop-location"
         || w.contains(['/', '\\'])
 }
 
@@ -965,8 +1069,15 @@ fn looks_like_script_path(w: &str) -> bool {
     }
 }
 
+/// Markers `shell_segments` puts where a subshell opens and closes. The
+/// NUL byte keeps them from looking like any word a command could hold.
+const SUBSHELL_OPEN: &str = "\0(";
+const SUBSHELL_CLOSE: &str = "\0)";
+
 /// Splits a command into simple commands at `;`, `&&`, `||`, `|`, `&`,
 /// parentheses and newlines, each a list of words with quotes removed.
+/// A subshell's start and end are marked with `SUBSHELL_OPEN` and
+/// `SUBSHELL_CLOSE` segments.
 fn shell_segments(cmd: &str) -> Vec<Vec<String>> {
     let mut segs = Vec::new();
     let mut words: Vec<String> = Vec::new();
@@ -1006,6 +1117,12 @@ fn shell_segments(cmd: &str) -> Vec<Vec<String>> {
                 end_word(&mut word, &mut in_word, &mut words);
                 if !words.is_empty() {
                     segs.push(std::mem::take(&mut words));
+                }
+                // A subshell's `cd` ends with it (third review of #51).
+                match c {
+                    '(' => segs.push(vec![SUBSHELL_OPEN.to_string()]),
+                    ')' => segs.push(vec![SUBSHELL_CLOSE.to_string()]),
+                    _ => {}
                 }
             }
             c if c.is_whitespace() => end_word(&mut word, &mut in_word, &mut words),
