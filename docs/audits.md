@@ -67,7 +67,32 @@ audit  style    block=never timeout=60  python tools/style_audit.py
 |------|------|-------|
 | `builtin:secrets` | audit | The secret scanner over every public file the change adds or edits: tokens and keys (`high`), server addresses (`medium`), files it could not scan (`low`). Never quotes the value. |
 | `builtin:risky-code` | audit | On lines the change adds, binary or not, however long: TLS checks switched off, piping a download into a shell, shell and `eval` of strings, unsafe deserialisation (`high`); SQL built from strings, `unsafe`, world-writable files (`medium`); listening on every interface, MD5 and SHA-1 (`low`). One level lower in test files. |
-| `builtin:mutants` | red team | Planned (next PR): breaks the changed code on purpose, one small edit at a time, and runs the checks. An edit the checks do not notice is a finding: the tests would not catch that bug. |
+| `builtin:mutants` | red team | Breaks the code the change adds, one small edit at a time (`==` to `!=`, `<` to `>=`, `&&` to `||`, `+` to `-`, `true` to `false`), and runs the branch's `check` lines on each. An edit every check still passes is a `medium` finding: a bug the tests would let through. See below. |
+
+### The mutation red team
+```text
+check   test     cargo test
+audit   mutants  block=medium timeout=1800  builtin:mutants
+```
+- It needs `check` lines, and the checks must pass on the change first
+  (otherwise one `high` finding, `mutants:checks-fail`, and nothing more).
+- It edits only lines the change adds, in code files (`.rs`, `.py`, `.js`,
+  `.ts`, `.go`, `.java`, `.c` and the like), never tests, test data, check
+  settings, check scripts or held-out tests, and never inside quotes or
+  comments. At most 30 edits per run, spread over the change.
+- Each edit runs in the change's own copy (the checks are the change's
+  code, as in `sc verify`), with held-out tests from the target branch.
+  An edit whose checks run three times longer than the change's, plus 5
+  seconds, is stopped and counts as caught (an endless loop is a bug the
+  tests found). Edits left when `timeout` runs out are a `low`
+  `mutants:not-run` finding; raise `timeout` for big changes.
+- The result ends with an `info` score: how many edits the checks caught.
+- Survivors are `medium`, below the default block level: weak tests are
+  worth knowing, not usually worth stopping a change for. Set
+  `block=medium` to require tests that catch every edit.
+- Limits: a test suite that fails whenever any source file changes (by
+  comparing hashes, say) catches every edit and so scores perfectly. It
+  measures the tests, it does not prove them.
 
 ## Write your own
 Any command run through the system shell, from a clean copy of the target

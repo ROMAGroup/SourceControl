@@ -5,6 +5,7 @@
 //!
 //! ```text
 //! audit  secrets  builtin:secrets                          # built in
+//! audit  mutants  builtin:mutants                          # red team
 //! audit  debug    block=medium timeout=60 sh tools/debug.sh  # any command
 //! audit  style    block=never  python tools/style_audit.py   # report only
 //! ```
@@ -98,6 +99,10 @@ pub enum Builtin {
     /// shell and eval of strings, unsafe deserialisation, piping a download
     /// into a shell, SQL built from strings, `unsafe`, world-writable files.
     RiskyCode,
+    /// A mutation red team: breaks the lines the change adds, one small
+    /// edit at a time, and runs the branch's checks on each. An edit the
+    /// checks do not notice is a bug the tests would let through.
+    Mutants,
 }
 
 impl Builtin {
@@ -105,6 +110,7 @@ impl Builtin {
     pub const ALL: &'static [(&'static str, Builtin)] = &[
         ("secrets", Builtin::Secrets),
         ("risky-code", Builtin::RiskyCode),
+        ("mutants", Builtin::Mutants),
     ];
 
     fn parse(s: &str) -> Option<Builtin> {
@@ -298,6 +304,12 @@ pub struct AuditContext<'a> {
     pub changes: &'a [ChangedPath],
     /// A path's contents at `base` (`None`: absent or not readable here).
     pub base_file: &'a dyn Fn(&str) -> Option<Vec<u8>>,
+    /// The target branch's `check` lines (name, command), for red teams
+    /// that run them.
+    pub checks: &'a [(String, String)],
+    /// Whether a path is on the test side (tests, test data, check
+    /// settings and scripts): what a mutation red team never breaks.
+    pub is_test_side: &'a dyn Fn(&str) -> bool,
 }
 
 /// Runs one audit.
@@ -310,6 +322,10 @@ pub fn run(rule: &AuditRule, ctx: &AuditContext) -> AuditRun {
         }
         AuditKind::Builtin(Builtin::RiskyCode) => {
             (true, None, risky_code(ctx), String::new(), String::new())
+        }
+        AuditKind::Builtin(Builtin::Mutants) => {
+            let (completed, f) = mutants(ctx, rule.timeout_secs);
+            (completed, None, f, String::new(), String::new())
         }
         AuditKind::Command(cmd) => command(cmd, rule.timeout_secs, ctx),
     };
@@ -541,6 +557,302 @@ fn risky_code(ctx: &AuditContext) -> Vec<AuditFinding> {
     out
 }
 
+/// At most this many mutants per run, spread over the change.
+pub const MAX_MUTANTS: usize = 30;
+
+/// File types the mutation red team edits: code, not prose or data.
+const MUTANT_EXTENSIONS: &[&str] = &[
+    "rs", "py", "js", "mjs", "cjs", "ts", "tsx", "jsx", "go", "java", "kt", "kts", "c", "h", "cc",
+    "cpp", "cxx", "hpp", "cs", "rb", "php", "swift", "scala", "lua", "dart",
+];
+
+/// One small, behaviour-changing edit, written with spaces around the
+/// operator so `Vec<u8>` or `-1` are not touched.
+const MUTATIONS: &[(&str, &str)] = &[
+    (" == ", " != "),
+    (" != ", " == "),
+    (" <= ", " > "),
+    (" >= ", " < "),
+    (" < ", " >= "),
+    (" > ", " <= "),
+    (" && ", " || "),
+    (" || ", " && "),
+    (" + ", " - "),
+    (" - ", " + "),
+    ("true", "false"),
+    ("false", "true"),
+];
+
+/// A place to break: line (1-based), byte offset in the line, which edit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MutationSite {
+    /// 1-based line.
+    pub line: u64,
+    /// Byte offset of the edit in the line.
+    pub at: usize,
+    /// Index into the edit table.
+    pub edit: usize,
+}
+
+impl MutationSite {
+    /// `==` to `!=`, for people.
+    pub fn describe(&self) -> String {
+        let (from, to) = MUTATIONS[self.edit];
+        format!("`{}` to `{}`", from.trim(), to.trim())
+    }
+}
+
+/// Where a line can be broken. Comment lines, text inside quotes, and
+/// `true`/`false` that are part of a longer word are left alone.
+pub fn mutation_sites(line_no: u64, line: &str) -> Vec<MutationSite> {
+    let t = line.trim_start();
+    if ["//", "#", "*", "/*", "--"]
+        .iter()
+        .any(|c| t.starts_with(c))
+    {
+        return Vec::new();
+    }
+    let bytes = line.as_bytes();
+    let in_quotes = |at: usize| {
+        let before = &line[..at];
+        before.matches('"').count() % 2 == 1 || before.matches('\'').count() % 2 == 1
+    };
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    // Where a trailing comment starts, if any.
+    let comment = ["//", " #", "\t#", "/*"]
+        .iter()
+        .flat_map(|m| line.match_indices(m).map(|(i, _)| i))
+        .filter(|&i| !in_quotes(i))
+        .min()
+        .unwrap_or(line.len());
+    let mut out = Vec::new();
+    for (edit, (from, _)) in MUTATIONS.iter().enumerate() {
+        for (at, _) in line.match_indices(from) {
+            if in_quotes(at) || at >= comment {
+                continue;
+            }
+            if from.starts_with(|c: char| c.is_ascii_alphabetic()) {
+                let end = at + from.len();
+                if (at > 0 && word(bytes[at - 1])) || (end < bytes.len() && word(bytes[end])) {
+                    continue;
+                }
+            }
+            out.push(MutationSite {
+                line: line_no,
+                at,
+                edit,
+            });
+        }
+    }
+    out.sort_by_key(|m| m.at);
+    out
+}
+
+/// `text` with one site broken.
+pub fn apply_mutation(text: &str, site: &MutationSite) -> Option<String> {
+    let (from, to) = MUTATIONS[site.edit];
+    let mut out = String::with_capacity(text.len() + 4);
+    let mut done = false;
+    for (i, l) in text.split_inclusive('\n').enumerate() {
+        if i as u64 + 1 == site.line {
+            if l.get(site.at..site.at + from.len()) != Some(from) {
+                return None;
+            }
+            out.push_str(&l[..site.at]);
+            out.push_str(to);
+            out.push_str(&l[site.at + from.len()..]);
+            done = true;
+        } else {
+            out.push_str(l);
+        }
+    }
+    done.then_some(out)
+}
+
+/// Picks at most `n` of `all`, spread evenly, keeping their order.
+fn spread<T: Clone>(all: &[T], n: usize) -> Vec<T> {
+    if all.len() <= n {
+        return all.to_vec();
+    }
+    (0..n).map(|i| all[i * all.len() / n].clone()).collect()
+}
+
+/// The checks, in `dir`. `Ok(true)` when every check passed; `Err` names
+/// what went wrong (timeout, could not start).
+fn checks_pass(
+    ctx: &AuditContext,
+    dir: &Path,
+    limit: Duration,
+    out: &Path,
+) -> Result<bool, String> {
+    let deadline = Instant::now() + limit;
+    for (name, cmd) in ctx.checks {
+        let left = deadline.saturating_duration_since(Instant::now());
+        // The project's own checks run in their usual environment; only an
+        // audit's own command gets Python isolated.
+        match run_shell(cmd, dir, &[], false, left, out) {
+            Ok(Some(s)) if s.success() => {}
+            Ok(Some(_)) => return Ok(false),
+            Ok(None) => return Err(format!("check {name} did not finish in time")),
+            Err(e) => return Err(format!("check {name} could not start: {e}")),
+        }
+    }
+    Ok(true)
+}
+
+/// The mutation red team. The change's own copy is broken one site at a
+/// time and the branch's checks run on it; each mutant that passes every
+/// check is a finding. Runs in the change's copy because the checks are
+/// the change's code, as they are for `sc verify`.
+fn mutants(ctx: &AuditContext, timeout_secs: u64) -> (bool, Vec<AuditFinding>) {
+    let start = Instant::now();
+    let budget = Duration::from_secs(timeout_secs);
+    let mut out = Vec::new();
+    if ctx.checks.is_empty() {
+        out.push(audit_failure(
+            "audit-error",
+            "builtin:mutants runs the branch's `check` lines, and it has none".into(),
+        ));
+        return (false, out);
+    }
+    // Every site on a line the change adds, in code files off the test side.
+    let mut sites: Vec<(String, MutationSite)> = Vec::new();
+    for c in ctx.changes {
+        if c.change == "deleted" || (ctx.is_test_side)(&c.path) {
+            continue;
+        }
+        let ext = c.path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+        if !ext.is_some_and(|e| MUTANT_EXTENSIONS.contains(&e.as_str())) {
+            continue;
+        }
+        if let Text::Read(new, old) = texts(ctx, c) {
+            for (n, line) in added_lines(old.as_deref(), &new) {
+                sites.extend(
+                    mutation_sites(n, line)
+                        .into_iter()
+                        .map(|m| (c.path.clone(), m)),
+                );
+            }
+        }
+    }
+    if sites.is_empty() {
+        return (true, out);
+    }
+    let log = ctx.meta.join("mutants-output.txt");
+    // The change as it is must pass, or no mutant says anything.
+    let t = Instant::now();
+    match checks_pass(ctx, ctx.dir, budget, &log) {
+        Ok(true) => {}
+        Ok(false) => {
+            out.push(AuditFinding {
+                severity: Severity::High,
+                rule: "mutants:checks-fail".into(),
+                path: None,
+                line: None,
+                message:
+                    "the checks fail on the change as it is, so no mutant was run; fix them first"
+                        .into(),
+            });
+            return (true, out);
+        }
+        Err(why) => {
+            out.push(audit_failure(
+                "audit-timeout",
+                format!("{why} on the change as it is"),
+            ));
+            return (false, out);
+        }
+    }
+    let baseline = t.elapsed();
+    // A mutant that runs much longer than the change did is stuck (an
+    // endless loop is a bug the tests caught).
+    let per_mutant = baseline * 3 + Duration::from_secs(5);
+    let chosen = spread(&sites, MAX_MUTANTS);
+    // Every write gets a new, later time: tools that cache by time and
+    // size (Python's .pyc, make) would otherwise run the old code, as a
+    // one-character edit keeps the size and lands in the same second.
+    let mut stamp = std::time::SystemTime::now() + Duration::from_secs(2);
+    let mut write = |file: &Path, text: &str| -> std::io::Result<()> {
+        fs::write(file, text)?;
+        fs::File::options()
+            .write(true)
+            .open(file)?
+            .set_modified(stamp)?;
+        stamp += Duration::from_secs(2);
+        Ok(())
+    };
+    let (mut survived, mut killed, mut not_run) = (0usize, 0usize, 0usize);
+    for (path, site) in &chosen {
+        let left = budget.saturating_sub(start.elapsed());
+        if left < per_mutant.min(budget) / 2 {
+            not_run += 1;
+            continue;
+        }
+        let file = ctx.dir.join(path);
+        let Ok(original) = fs::read_to_string(&file) else {
+            not_run += 1;
+            continue;
+        };
+        let Some(broken) = apply_mutation(&original, site) else {
+            not_run += 1;
+            continue;
+        };
+        if write(&file, &broken).is_err() {
+            not_run += 1;
+            continue;
+        }
+        let result = checks_pass(ctx, ctx.dir, per_mutant.min(left), &log);
+        let restored = write(&file, &original);
+        match result {
+            Ok(true) => {
+                survived += 1;
+                out.push(AuditFinding {
+                    severity: Severity::Medium,
+                    rule: "mutants:survived".into(),
+                    path: Some(path.clone()),
+                    line: Some(site.line),
+                    message: format!(
+                        "the checks still pass with {} here; a test should catch this bug",
+                        site.describe()
+                    ),
+                });
+            }
+            Ok(false) | Err(_) => killed += 1,
+        }
+        if restored.is_err() {
+            out.push(audit_failure(
+                "audit-error",
+                format!("could not put {path} back after a mutant; the rest were not run"),
+            ));
+            return (false, out);
+        }
+    }
+    if not_run > 0 {
+        out.push(AuditFinding {
+            severity: Severity::Low,
+            rule: "mutants:not-run".into(),
+            path: None,
+            line: None,
+            message: format!(
+                "{not_run} of {} mutant(s) not run (time limit, or the file could not be edited); raise timeout= to run them",
+                chosen.len()
+            ),
+        });
+    }
+    out.push(AuditFinding {
+        severity: Severity::Info,
+        rule: "mutants:score".into(),
+        path: None,
+        line: None,
+        message: format!(
+            "{killed} of {} mutant(s) caught by the checks, {survived} not caught ({} site(s) found)",
+            killed + survived,
+            sites.len()
+        ),
+    });
+    (true, out)
+}
+
 type CommandOutcome = (bool, Option<i32>, Vec<AuditFinding>, String, String);
 
 /// Python settings removed from an audit's environment: each one can make
@@ -596,63 +908,48 @@ fn command(cmd: &str, timeout_secs: u64, ctx: &AuditContext) -> CommandOutcome {
         list.push_str(&c.path);
         list.push('\n');
     }
+    let fail = |message: String| {
+        (
+            false,
+            None,
+            vec![audit_failure("audit-error", message)],
+            String::new(),
+            String::new(),
+        )
+    };
     let prepared = (|| {
         fs::write(&changed, list)?;
         // Each audit starts with an empty findings file of its own.
-        fs::write(&findings_path, b"")?;
-        let out = fs::File::create(&out_path)?;
-        let err = out.try_clone()?;
-        Ok::<_, std::io::Error>((out, err))
+        fs::write(&findings_path, b"")
     })();
-    let (out, err) = match prepared {
-        Ok(f) => f,
-        Err(e) => {
-            return (
-                false,
-                None,
-                vec![audit_failure(
-                    "audit-error",
-                    format!("could not prepare the audit: {e}"),
-                )],
-                String::new(),
-                String::new(),
-            );
-        }
-    };
-    let Some(tools) = ctx.tools else {
-        return (
-            false,
-            None,
-            vec![audit_failure(
-                "audit-error",
-                "no copy of the target branch to run from".into(),
-            )],
-            String::new(),
-            String::new(),
-        );
-    };
-    let mut c = shell(cmd);
-    // Its own process group, so everything it starts can be stopped with it.
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        c.process_group(0);
+    if let Err(e) = prepared {
+        return fail(format!("could not prepare the audit: {e}"));
     }
-    c.current_dir(tools)
-        .stdin(std::process::Stdio::null())
-        .stdout(out)
-        .stderr(err);
-    isolate_env(&mut c);
-    c.env("SC_AUDIT_DIR", ctx.dir)
-        .env("SC_AUDIT_CHANGED", &changed)
-        .env("SC_AUDIT_FINDINGS", &findings_path)
-        .env("SC_AUDIT_COMMIT", ctx.commit)
-        .env("SC_AUDIT_INTO", ctx.into)
-        .env("SC_AUDIT_BASE", ctx.base.unwrap_or(""));
+    let Some(tools) = ctx.tools else {
+        return fail("no copy of the target branch to run from".into());
+    };
+    let envs: [(&str, &std::ffi::OsStr); 6] = [
+        ("SC_AUDIT_DIR", ctx.dir.as_os_str()),
+        ("SC_AUDIT_CHANGED", changed.as_os_str()),
+        ("SC_AUDIT_FINDINGS", findings_path.as_os_str()),
+        ("SC_AUDIT_COMMIT", std::ffi::OsStr::new(ctx.commit)),
+        ("SC_AUDIT_INTO", std::ffi::OsStr::new(ctx.into)),
+        (
+            "SC_AUDIT_BASE",
+            std::ffi::OsStr::new(ctx.base.unwrap_or("")),
+        ),
+    ];
     let mut findings = Vec::new();
     let mut completed = true;
     let mut exit = None;
-    match c.spawn() {
+    match run_shell(
+        cmd,
+        tools,
+        &envs,
+        true,
+        Duration::from_secs(timeout_secs),
+        &out_path,
+    ) {
         Err(e) => {
             completed = false;
             findings.push(audit_failure(
@@ -660,71 +957,45 @@ fn command(cmd: &str, timeout_secs: u64, ctx: &AuditContext) -> CommandOutcome {
                 format!("could not start: {e}"),
             ));
         }
-        Ok(mut child) => {
-            let group = child.id();
-            let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-            let status = loop {
-                match child.try_wait() {
-                    Ok(Some(s)) => break Some(s),
-                    Ok(None) if Instant::now() >= deadline => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break None;
-                    }
-                    Ok(None) => std::thread::sleep(Duration::from_millis(15)),
-                    Err(_) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break None;
-                    }
-                }
-            };
-            // Whatever it left running in the background goes too, before
-            // its findings are read: nothing it started can rewrite them
-            // or the copies afterwards (RT AU-8).
-            stop_group(group);
-            match status {
-                None => {
+        Ok(None) => {
+            completed = false;
+            findings.push(audit_failure(
+                "audit-timeout",
+                format!("did not finish within {timeout_secs} s and was stopped"),
+            ));
+        }
+        Ok(Some(s)) => {
+            exit = s.code();
+            let (mut found, bad) = read_findings(&findings_path);
+            if bad {
+                completed = false;
+            }
+            match s.code() {
+                Some(0) => {}
+                Some(1) if !found.is_empty() => {}
+                Some(1) => {
                     completed = false;
-                    findings.push(audit_failure(
-                        "audit-timeout",
-                        format!("did not finish within {timeout_secs} s and was stopped"),
+                    found.push(audit_failure(
+                        "audit-failed",
+                        "exited 1 (found something) but wrote no finding".into(),
                     ));
                 }
-                Some(s) => {
-                    exit = s.code();
-                    let (mut found, bad) = read_findings(&findings_path);
-                    if bad {
-                        completed = false;
-                    }
-                    match s.code() {
-                        Some(0) => {}
-                        Some(1) if !found.is_empty() => {}
-                        Some(1) => {
-                            completed = false;
-                            found.push(audit_failure(
-                                "audit-failed",
-                                "exited 1 (found something) but wrote no finding".into(),
-                            ));
-                        }
-                        Some(n) => {
-                            completed = false;
-                            found.push(audit_failure(
-                                "audit-error",
-                                format!("exited {n}; only 0 (clean) and 1 (findings) are results"),
-                            ));
-                        }
-                        None => {
-                            completed = false;
-                            found.push(audit_failure(
-                                "audit-error",
-                                "was killed by a signal".into(),
-                            ));
-                        }
-                    }
-                    findings.extend(found);
+                Some(n) => {
+                    completed = false;
+                    found.push(audit_failure(
+                        "audit-error",
+                        format!("exited {n}; only 0 (clean) and 1 (findings) are results"),
+                    ));
+                }
+                None => {
+                    completed = false;
+                    found.push(audit_failure(
+                        "audit-error",
+                        "was killed by a signal".into(),
+                    ));
                 }
             }
+            findings.extend(found);
         }
     }
     let printed = read_capped(&out_path, MAX_OUTPUT_BYTES).unwrap_or_default();
@@ -739,6 +1010,67 @@ fn command(cmd: &str, timeout_secs: u64, ctx: &AuditContext) -> CommandOutcome {
         .filter(|c| (!c.is_control() || *c == '\n') && !crate::text::is_format_char(*c))
         .collect();
     (completed, exit, findings, output_hash, tail)
+}
+
+/// Runs a command through the shell in `cwd`, with no `SC_` settings but
+/// `envs` (and, for an audit command, Python isolated: `isolate_env`), no
+/// input, and everything it prints in `out`. `Ok(None)`: it did
+/// not finish in time and was stopped. On Unix, everything it started is
+/// stopped when it ends, before the caller reads what it wrote (RT AU-8).
+fn run_shell(
+    cmd: &str,
+    cwd: &Path,
+    envs: &[(&str, &std::ffi::OsStr)],
+    python_isolated: bool,
+    timeout: Duration,
+    out: &Path,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    let stdout = fs::File::create(out)?;
+    let stderr = stdout.try_clone()?;
+    let mut c = shell(cmd);
+    // Its own process group, so everything it starts can be stopped with it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        c.process_group(0);
+    }
+    c.current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr);
+    if python_isolated {
+        isolate_env(&mut c);
+    } else {
+        for (k, _) in std::env::vars_os() {
+            if k.to_string_lossy().to_ascii_uppercase().starts_with("SC_") {
+                c.env_remove(k);
+            }
+        }
+    }
+    for (k, v) in envs {
+        c.env(k, v);
+    }
+    let mut child = c.spawn()?;
+    let group = child.id();
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Some(s),
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(15)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    stop_group(group);
+    Ok(status)
 }
 
 /// Kills an audit's whole process group. Unix only: on Windows a process

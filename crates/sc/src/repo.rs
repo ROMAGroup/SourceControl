@@ -4189,6 +4189,23 @@ impl Repo {
             tools_snap.retain(|_, e| e.class == Class::Public);
         }
         let base_file = |p: &str| -> Option<Vec<u8>> { self.read_entry(base_snap.get(p)?, v).ok() };
+        // What a mutation red team never breaks, as `verify` puts it back.
+        let is_test_side = |p: &str| {
+            integrity::is_test_path(p)
+                || gov.is_listed_test(p)
+                || integrity::is_check_config(p)
+                || gov.is_check_script(p)
+                || gov.is_holdout(p)
+        };
+        // A red team that runs the checks does so with held-out tests from
+        // the target branch, as `verify` does, not the change's version.
+        let mut checks_snap = snap.clone();
+        checks_snap.retain(|p, _| !gov.is_holdout(p));
+        for (p, e) in &tools_snap {
+            if gov.is_holdout(p) {
+                checks_snap.insert(p.clone(), e.clone());
+            }
+        }
         // Every audit gets new copies of its own: one audit (or the change's
         // code it runs) cannot rewrite what the next one reads (RT AU-3).
         let mut audits = Vec::with_capacity(rules.len());
@@ -4201,8 +4218,9 @@ impl Repo {
             } else {
                 None
             };
+            let runs_checks = matches!(r.kind, audit::AuditKind::Builtin(audit::Builtin::Mutants));
             let result = (|| {
-                self.export(&snap, &dir, v)?;
+                self.export(if runs_checks { &checks_snap } else { &snap }, &dir, v)?;
                 if let Some(t) = &tools {
                     self.export(&tools_snap, t, v)?;
                 }
@@ -4215,6 +4233,8 @@ impl Repo {
                     into,
                     base: base.as_deref(),
                     changes: &changes,
+                    checks: &gov.checks,
+                    is_test_side: &is_test_side,
                 };
                 Ok::<_, RepoError>(audit::run(r, &ctx))
             })();
