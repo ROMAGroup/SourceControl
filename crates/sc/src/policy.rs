@@ -118,20 +118,29 @@ fn check_rule_form(glob: &str) -> Result<(), String> {
             "{glob:?}: use / between folders, not \\ (to match [ or * literally, write [[] or [*])"
         ));
     }
+    // globset reads `[:alpha:]` inside a class as one item; the brace scan
+    // does not, so refuse it rather than misread a class (review of #62).
+    if glob.contains("[:") {
+        return Err(format!(
+            "{glob:?}: [:name:] classes are not supported; list the characters, like [a-z]"
+        ));
+    }
     // Each `{a,b}` alternative is its own path: `{./secret}/**` is
-    // `./secret/**` (review of #50).
+    // `./secret/**` (review of #50). Trim the rule's edge `/` once, as
+    // `user_glob` does; a `/` at an alternative's edge stays, so
+    // `{/secret}` is refused like `//secret` (review of #62).
+    let glob_inner = glob.trim_start_matches('/').trim_end_matches('/');
     if glob.bytes().filter(|&c| c == b'{').count() > MAX_BRACES {
         return Err(format!(
             "{glob:?} has more than {MAX_BRACES} {{ groups; split it into several rules"
         ));
     }
-    let Some(alternatives) = brace_alternatives(glob, MAX_ALTERNATIVES) else {
+    let Some(alternatives) = brace_alternatives(glob_inner, MAX_ALTERNATIVES) else {
         return Err(format!(
             "{glob:?} has more than {MAX_ALTERNATIVES} {{a,b}} alternatives; split it into several rules"
         ));
     };
-    for alt in &alternatives {
-        let inner = alt.trim_start_matches('/').trim_end_matches('/');
+    for inner in &alternatives {
         if !inner.is_empty() && inner.split('/').any(|seg| matches!(seg, "" | "." | "..")) {
             return Err(format!(
                 "{glob:?} would match nothing: write the path from the repository root, without ./, ../ or //, like `secret/**`"
