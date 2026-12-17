@@ -858,8 +858,17 @@ fn script_matches(entry: &str, path: &str) -> bool {
 
 fn scripts_in(cmd: &str, r: &mut Reading, depth: usize) {
     if depth > 6 {
-        // Too deep to read: fail closed.
+        // Too deep to read: fail closed. Every word that looks like a
+        // script is protected wherever a file of that name sits.
         r.unknown = true;
+        for word in cmd.split(|c: char| {
+            c.is_whitespace() || matches!(c, '\'' | '"' | ';' | '&' | '|' | '(' | ')')
+        }) {
+            let word = word.trim_matches('\\');
+            if looks_like_script_path(word) {
+                r.name(word);
+            }
+        }
         return;
     }
     for words in shell_segments(cmd) {
@@ -897,12 +906,33 @@ fn directory_moves(words: &[String], r: &mut Reading) {
         if matches!(lower.as_str(), "while" | "until" | "for" | "do" | "goto") {
             r.loops = true;
         }
-        if is_cd(&program_name(w)) {
+        // A script run in this same shell can move it (fifth review of
+        // #51): `. env.sh`, `source env.sh`, cmd's `call setup.bat`, and
+        // any batch or PowerShell script.
+        let after_keyword = i == 0
+            || matches!(
+                words[i - 1].as_str(),
+                "if" | "then" | "else" | "elif" | "do" | "!" | "{" | "time" | "exec"
+            );
+        let tool = program_name(w);
+        if (lower == "." && after_keyword)
+            || lower == "source"
+            || lower == "call"
+            || [".ps1", ".bat", ".cmd"].iter().any(|e| tool.ends_with(e))
+        {
+            r.unknown = true;
+        }
+        if let Some(inline) = cd_spelling(w) {
             // Skip flags (`cd -P`, `Set-Location -Path`) and cmd's `/d`.
-            let target = words[i + 1..]
-                .iter()
-                .find(|a| !a.starts_with('-') && !a.eq_ignore_ascii_case("/d"));
-            r.move_to(target);
+            match inline {
+                Some(d) => r.move_to(Some(&d)),
+                None => {
+                    let target = words[i + 1..]
+                        .iter()
+                        .find(|a| !a.starts_with('-') && !a.eq_ignore_ascii_case("/d"));
+                    r.move_to(target);
+                }
+            }
             continue;
         }
         if !w.starts_with('-') {
@@ -961,16 +991,24 @@ fn scripts_in_words(words: &[String], r: &mut Reading, depth: usize) {
                 let known = rest
                     .iter()
                     .position(|a| !a.starts_with('-') && !is_assignment(a) && is_command_word(a));
-                w = match known {
-                    Some(i) => &rest[i..],
-                    None => {
-                        let i = rest
-                            .iter()
-                            .position(|a| !a.starts_with('-') && !is_assignment(a))
-                            .unwrap_or(rest.len());
-                        &rest[i..]
-                    }
+                let start = match known {
+                    Some(i) => i,
+                    None => rest
+                        .iter()
+                        .position(|a| !a.starts_with('-') && !is_assignment(a))
+                        .unwrap_or(rest.len()),
                 };
+                // A skipped word that is not a flag, a setting or a number
+                // may be a flag's value that picks the directory (`sudo -D
+                // tools`, fifth review of #51): the place is unknown.
+                if rest[..start].iter().any(|a| {
+                    !a.starts_with('-')
+                        && !is_assignment(a)
+                        && !a.starts_with(|c: char| c.is_ascii_digit())
+                }) {
+                    r.unknown = true;
+                }
+                w = &rest[start..];
             }
             _ => break,
         }
@@ -978,7 +1016,15 @@ fn scripts_in_words(words: &[String], r: &mut Reading, depth: usize) {
     let Some(first) = w.first() else { return };
     let tool = program_name(first);
     // Directory moves were taken by `directory_moves`.
-    if is_cd(&tool) || matches!(tool.as_str(), "popd" | "pop-location") {
+    if cd_spelling(first).is_some() || matches!(tool.as_str(), "popd" | "pop-location") {
+        return;
+    }
+    // `. env.sh`, `source env.sh`: the script runs here (and made the
+    // place unknown in `directory_moves`).
+    if tool == "." || tool == "source" {
+        if let Some(f) = w.get(1).filter(|f| !f.starts_with('/')) {
+            r.name(f);
+        }
         return;
     }
     if !implied_files(&tool).is_empty() {
@@ -992,6 +1038,12 @@ fn scripts_in_words(words: &[String], r: &mut Reading, depth: usize) {
     if !is_interpreter(&tool) {
         if !first.starts_with('/') {
             r.name(first);
+        }
+        // A program this reader does not know, given a script (`find
+        // -execdir ./a.sh`, `git submodule foreach ./a.sh`, `start /D d
+        // a.bat`), may run it from any directory (fifth review of #51).
+        if w[1..].iter().any(|a| names_a_script(a, depth)) {
+            r.unknown = true;
         }
         return;
     }
@@ -1170,6 +1222,44 @@ fn is_cd(tool: &str) -> bool {
         tool,
         "cd" | "pushd" | "chdir" | "set-location" | "sl" | "push-location"
     )
+}
+
+/// Whether `w` is a directory move, and the directory written in the same
+/// word if there is one: `cd`, an escaped `c\d`, and cmd's run-together
+/// `cd/d`, `chdir/d`, `cd..\other` (fifth review of #51).
+fn cd_spelling(w: &str) -> Option<Option<String>> {
+    let lower = w.to_ascii_lowercase();
+    if is_cd(&program_name(w)) || is_cd(&lower.replace('\\', "")) {
+        return Some(None);
+    }
+    for name in ["chdir", "pushd", "cd"] {
+        if let Some(rest) = lower.strip_prefix(name)
+            && rest.starts_with(['.', '/', '\\'])
+        {
+            let rest = &w[name.len()..];
+            let rest = match rest.get(..2) {
+                Some(d) if d.eq_ignore_ascii_case("/d") => &rest[2..],
+                _ => rest,
+            };
+            return Some((!rest.is_empty()).then(|| rest.to_string()));
+        }
+    }
+    None
+}
+
+/// Whether an argument names a script: a script path (also as a
+/// `--flag=value`), or a command string that names one.
+fn names_a_script(a: &str, depth: usize) -> bool {
+    if a.contains(char::is_whitespace) {
+        let mut sub = Reading::default();
+        scripts_in(a, &mut sub, depth + 1);
+        return !sub.names.is_empty();
+    }
+    let v = match a.rsplit_once('=') {
+        Some((_, v)) if a.starts_with('-') => v,
+        _ => a,
+    };
+    looks_like_script_path(v)
 }
 
 /// Files a tool reads on its own (`make` reads the Makefile).
