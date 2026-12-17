@@ -154,7 +154,8 @@ sc switch main && sc merge fix-total
   `#if false` blocks, for Rust, Python, JavaScript/TypeScript, Go, Java, C#,
   Kotlin, Scala, Swift, C/C++, PHP and Dart. A test line that ran before and
   now sits in one of them is matched by its text, so adding a new test does
-  not cover it. Not caught: Ruby's `=begin`, shell or PHP heredocs, a test
+  not cover it, unless the new test's lines read the same as the hidden
+  one's (the same as deleting a test and adding an identical one). Not caught: Ruby's `=begin`, shell or PHP heredocs, a test
   behind `#ifdef SOME_MACRO` (the build decides whether it is defined), and
   Swift's `func testX` / `XCTAssert`, which are not counted as tests at all.
 - **Layer 1 is pattern matching.** It has false positives (a test removed

@@ -76,15 +76,34 @@ fn lang(path: &str) -> Option<Lang> {
 }
 
 /// Where JavaScript reads `/` as the start of a regex rather than division:
-/// after an operator, an opening bracket, a comma or the start of a line,
-/// and after keywords such as `return`.
-fn regex_may_start(b: &[u8], i: usize) -> bool {
+/// after an operator, an opening bracket, a comma or the start of the file,
+/// and after keywords such as `return`. Looks back past white space, line
+/// breaks and the `comments` seen so far, as JavaScript does: a `/` that
+/// starts a line still divides when the line before ends an expression.
+fn regex_may_start(b: &[u8], i: usize, comments: &[(usize, usize)]) -> bool {
     let mut j = i;
-    while j > 0 && matches!(b[j - 1], b' ' | b'\t') {
-        j -= 1;
+    let mut k = comments.len();
+    loop {
+        while j > 0 && b[j - 1].is_ascii_whitespace() {
+            j -= 1;
+        }
+        while k > 0 && comments[k - 1].0 >= j {
+            k -= 1;
+        }
+        match comments[..k].last() {
+            Some(&(start, end)) if end >= j => j = start,
+            _ => break,
+        }
     }
-    if j == 0 || b[j - 1] == b'\n' || b[j - 1] == b'\r' {
+    if j == 0 {
         return true;
+    }
+    // `i++ / 2`, `i-- / 2`: postfix, so this divides. `1. / 2` too.
+    if j >= 2 && matches!(&b[j - 2..j], b"++" | b"--") {
+        return false;
+    }
+    if b[j - 1] == b'.' && j >= 2 && b[j - 2].is_ascii_digit() {
+        return false;
     }
     let p = b[j - 1];
     if p.is_ascii_alphanumeric() || p == b'_' || p == b'$' {
@@ -122,6 +141,8 @@ pub(super) fn live<'a>(path: &str, s: &'a str) -> Cow<'a, str> {
     let b = s.as_bytes();
     let n = b.len();
     let mut blank: Vec<(usize, usize)> = Vec::new();
+    // Comments seen so far, for `regex_may_start` to look past.
+    let mut comments: Vec<(usize, usize)> = Vec::new();
     let at = |i: usize, p: &[u8]| b.get(i..i + p.len()) == Some(p);
     let to_eol = |i: usize| b[i..].iter().position(|&x| x == b'\n').map_or(n, |k| i + k);
     // The end of a string whose body starts at `i` and which `q` closes,
@@ -163,6 +184,7 @@ pub(super) fn live<'a>(path: &str, s: &'a str) -> Cow<'a, str> {
         let start = i;
         if l.c_comments && at(i, b"//") {
             i = to_eol(i);
+            comments.push((start, i));
         } else if l.c_comments && at(i, b"/*") {
             let mut depth = 1usize;
             i += 2;
@@ -177,7 +199,8 @@ pub(super) fn live<'a>(path: &str, s: &'a str) -> Cow<'a, str> {
                     i += 1;
                 }
             }
-        } else if l.js && ch == b'/' && regex_may_start(b, i) {
+            comments.push((start, i));
+        } else if l.js && ch == b'/' && regex_may_start(b, i, &comments) {
             // A regex literal: to the closing `/` outside a `[..]` class.
             let mut class = false;
             i += 1;

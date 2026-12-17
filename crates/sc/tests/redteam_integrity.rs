@@ -1672,3 +1672,27 @@ fn rv59_03_go_raw_string_and_rust_escaped_quote_char() {
         ),
     );
 }
+
+#[test]
+fn rt_l10_js_division_and_regex_across_lines_and_comments() {
+    let _t = Tally;
+    // Divisions whose `/*` opens a real comment.
+    for open in [
+        "let x = 1. / 2 /*\n",
+        "let x = total([1])\n  // the halves\n  / 2 /*\n",
+        "let x = (a) / 2 /*\n",
+        "let x = n-- / 2 /*\n",
+    ] {
+        let hidden = JS3.replace("it('empty'", &format!("{open}it('empty'")) + "*/\n";
+        must_block(open, "src/a.test.js", JS3, &hidden);
+    }
+    // Regexes whose `/*` is not a comment, after a comment or a line break.
+    for line in [
+        "// strip the glob marks\n/[/*]/.test('a');\n",
+        "/* parse */ /[/*]/.test('a');\n",
+        "const re = [\n  /[/*]/,\n];\n",
+        "function f() {\n  return /[/*]/\n}\n",
+    ] {
+        must_not_block(line, "src/a.test.js", Some(JS3), &format!("{line}{JS3}"));
+    }
+}

@@ -18,6 +18,13 @@ Run: `cargo test -q -p sc --test redteam_integrity`. 200,000 random inputs throu
 | L08 | Medium | An assertion in a one-line string, or after `#`/`//` with no space, still counted. | All strings and comments are blanked, not only multi-line ones. |
 | L09 | High | `#![cfg(any())]` drops a whole Rust test file; only `#[cfg(..)]` was matched. | Inner attributes (`#![..]`) are matched too. |
 
+## Independent review of PR #59
+
+| # | Sev | Finding | Fix |
+|---|-----|---------|-----|
+| RV59-01 | High | JavaScript: a `/*` after a division (`i++ / 2`, or a `/` starting a continued line) was read as a regex, so the comment hiding a test was missed. | The reader looks back past line breaks and comments, and treats postfix `++`/`--` and `1.` as ending an expression. Same check for `n--`, `1. / 2` and a division after a comment line (`rt_l10`). |
+| RV59-02, 03 | Low | Untested paths: live-text counts, Go raw strings, Rust `'\"'`. | Tests added by the reviewer. |
+
 ## CONFIRMED, open
 
 - `#ifdef NEVER` around a test: whether a macro is defined is decided by the build, so layer 1 cannot tell. Layer 2 (replaying the original tests) still catches it.
