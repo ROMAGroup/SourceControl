@@ -1127,4 +1127,13 @@ mod tests {
         // A string holding `${..}` is not read by the line scan.
         assert!(enclosed("a.kt", "val q = \"${\"\\\"\"}\" /* \"\nhidden\n*/\n")[1]);
     }
+
+    /// The second read's own match for a nesting `/*` the one pass did not
+    /// see, pinned (fifth review): it fails with that match off.
+    #[test]
+    fn enclosed_nesting_pairs() {
+        // The pass reads `*/` in `3 */*` as closing the `/*` in the string,
+        // so it never sees the real `/*`; that one is matched on its own.
+        assert!(enclosed("a.rs", "let s = \"/*\";\nlet y = 3 */*\nhidden\n*/ 2;\n")[2]);
+    }
 }
