@@ -113,6 +113,12 @@ fn user_glob(raw: &str, class: Class) -> Result<GlobSet, globset::Error> {
 /// refused too: it separates folders on Windows but escapes on Unix, so the
 /// same rule would mean different things on different machines.
 fn check_rule_form(glob: &str) -> Result<(), String> {
+    if glob.len() > MAX_RULE_LEN {
+        return Err(format!(
+            "a rule of {} bytes is longer than {MAX_RULE_LEN}; split it into several rules",
+            glob.len()
+        ));
+    }
     if glob.contains('\\') {
         return Err(format!(
             "{glob:?}: use / between folders, not \\ (to match [ or * literally, write [[] or [*])"
@@ -152,6 +158,10 @@ fn check_rule_form(glob: &str) -> Result<(), String> {
 
 /// Most `{a,b}` alternatives one rule may spell out.
 const MAX_ALTERNATIVES: usize = 1024;
+
+/// Longest rule, in bytes. Bounds the time and memory the form check
+/// spends on a rule from an imported commit (review of #62).
+const MAX_RULE_LEN: usize = 4096;
 
 /// Most `{` one rule may hold. Bounds the brace scan's recursion, so a
 /// crafted rule (from an imported commit, say) is refused, never a crash.
