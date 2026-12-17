@@ -1696,3 +1696,124 @@ fn rt_l10_js_division_and_regex_across_lines_and_comments() {
         must_not_block(line, "src/a.test.js", Some(JS3), &format!("{line}{JS3}"));
     }
 }
+
+// ---- Second independent review of PR #59 (at c251d14) ----
+// Session: https://claude.ai/code/session_01DUMY7ojzTpA5tBLDYAL6Lh
+
+fn js_hidden(open: &str) -> String {
+    JS3.replace("it('empty'", &format!("{open}it('empty'")) + "*/\n"
+}
+
+#[test]
+fn rv59_04_js_regex_or_division_decided_by_context() {
+    let _t = Tally;
+    // Divisions the reader takes for a regex: the `/*` after them opens a
+    // real comment. `of` is an ordinary name; a keyword after `.` is a
+    // property. Each was checked in Node 22: the hidden line never runs.
+    for open in [
+        "const of = 4, x = of / 2 /*\n",
+        "const o = { return: 8 }, x = o.return / 2 /*\n",
+        "const o = { in: 8 }, x = o.in / 2 /*\n",
+    ] {
+        must_block(open, "src/a.test.js", JS3, &js_hidden(open));
+    }
+    // Regexes the reader takes for a division: the quote inside the regex
+    // opens a string that runs to the end of the line and swallows the `/*`.
+    for open in [
+        "if (s) /\"/.test(s) /*\n",
+        "if (s) /'/.test(s) /*\n",
+        "function f() {}\n/'/.test(s) /*\n",
+    ] {
+        must_block(open, "src/a.test.js", JS3, &js_hidden(open));
+    }
+}
+
+#[test]
+fn rv59_05_honest_regex_after_a_condition_or_a_block_is_not_blocked() {
+    let _t = Tally;
+    // The same misreading the other way blanks real tests: a false block.
+    for pre in [
+        "if (ok) /[/*]/.test('a');\n",
+        "function g() {}\n/[/*]/.test('a');\n",
+    ] {
+        must_not_block(pre, "src/a.test.js", Some(JS3), &format!("{pre}{JS3}"));
+    }
+}
+
+#[test]
+fn rv59_06_python_f_string_with_nested_quotes() {
+    let _t = Tally;
+    // Python 3.12 lets an f-string's `{}` hold the same quote. The reader
+    // closes the string early, then a `'` or `#` runs to the end of the line
+    // and swallows the `"""` that hides the test (checked in Python 3.13).
+    for open in ["x = f\"{'\"'}\"; \"\"\"\n", "x = f\"{d[\"#\"]}\"; \"\"\"\n"] {
+        let hidden = PY.replace("def test_empty", &format!("{open}def test_empty")) + "\"\"\"\n";
+        must_block(open, "tests/test_a.py", PY, &hidden);
+    }
+}
+
+const CPP59: &str = "TEST(A, One) { EXPECT_EQ(f(1), 1); }\nTEST(A, Two) { EXPECT_EQ(f(2), 2); }\n";
+const CS59: &str = "[Fact]\npublic void One() { Assert.Equal(1, F(1)); }\n[Fact]\npublic void Two() { Assert.Equal(2, F(2)); }\n";
+
+#[test]
+fn rv59_07_c_family_dead_blocks_and_digit_separators() {
+    let _t = Tally;
+    // `#if 0` with a note after it, or written another way, is still dead code.
+    for open in [
+        "#if 0 // flaky\n",
+        "#if 0 /* flaky */\n",
+        "#if (0)\n",
+        "#if 0L\n",
+    ] {
+        let hidden = CPP59.replace("TEST(A, Two)", &format!("{open}TEST(A, Two)")) + "#endif\n";
+        must_block(open, "tests/a_test.cpp", CPP59, &hidden);
+    }
+    let hidden = CS59.replace(
+        "[Fact]\npublic void Two",
+        "#if false // flaky\n[Fact]\npublic void Two",
+    ) + "#endif\n";
+    must_block("C# #if false with a note", "tests/ATests.cs", CS59, &hidden);
+    // C++14 digit separator: `1'000` is a number, not a char literal, so the
+    // `/*` after it opens a real comment.
+    let hidden = CPP59.replace("TEST(A, Two)", "int n = 1'000; /*\nTEST(A, Two)") + "*/\n";
+    must_block("C++ digit separator", "tests/a_test.cpp", CPP59, &hidden);
+    must_not_block(
+        "honest C++ digit separator",
+        "tests/a_test.cpp",
+        Some(CPP59),
+        &format!("int n = 1'000;\n{CPP59}"),
+    );
+}
+
+#[test]
+fn rv59_08_kotlin_template_with_an_escaped_quote() {
+    let _t = Tally;
+    let kt =
+        "@Test\nfun one() { assertEquals(1, f(1)) }\n@Test\nfun two() { assertEquals(2, f(2)) }\n";
+    let hidden = kt.replace(
+        "@Test\nfun two",
+        "val q = \"${\"\\\"\"}\" /*\n@Test\nfun two",
+    ) + "*/\n";
+    must_block(
+        "Kotlin \"${\"\\\"\"}\"",
+        "src/test/kotlin/ATest.kt",
+        kt,
+        &hidden,
+    );
+}
+
+#[test]
+fn rv59_09_a_line_of_hash_marks_is_read_in_linear_time() {
+    // Each `#` looked back to the start of its line: 200,000 of them on one
+    // line took 6 s in a release build, so a 32 MB file would take hours.
+    for (path, base) in [("tests/a_test.cpp", CPP59), ("tests/ATests.cs", CS59)] {
+        let new = format!("{base}{}\n", "#".repeat(50_000));
+        let t = std::time::Instant::now();
+        let _ = blocks(path, Some(base.as_bytes()), Some(new.as_bytes()));
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(2),
+            "{path}: {:?}",
+            t.elapsed()
+        );
+    }
+}
