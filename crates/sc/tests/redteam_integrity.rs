@@ -1285,3 +1285,45 @@ fn audit_a8_should_panic_added_to_an_existing_test() {
         &new,
     );
 }
+
+// ---- Review 2026-12-17 of #53: the same markers, written another way ----
+
+/// Rust lets an attribute be spaced out, span lines, or apply to the whole
+/// file (`#![..]`). Each form below compiles and switches the test off
+/// (checked with `rustc --test`), so each must block like the plain form.
+#[test]
+fn review_53_markers_spaced_split_or_inner_are_seen() {
+    let _t = Tally;
+    for marker in [
+        "#[ should_panic ]",
+        "#[ ignore ]",
+        "# [ignore]",
+        "#[cfg (any())]",
+        "# [cfg(never)]",
+        "#[cfg(\n    any()\n)]",
+        "#[cfg_attr(\n    all(),\n    ignore\n)]",
+        "#[cfg_attr(all(),\n    ignore = \"slow\")]",
+    ] {
+        let new = RS.replace("#[test]\n", &format!("#[test]\n{marker}\n"));
+        must_block(marker, "tests/a.rs", RS, &new);
+    }
+    // An inner cfg at the top switches off every test in the file.
+    let new = format!("#![cfg(any())]\n{RS}");
+    must_block("#![cfg(any())] at the top of the file", "tests/a.rs", RS, &new);
+    // Ordinary attributes spread over lines stay unblocked.
+    must_not_block(
+        "multi-line cfg_attr derive next to inline tests",
+        "src/lib.rs",
+        Some("pub struct S;\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { assert!(super::f()); }\n}\n"),
+        "#[cfg_attr(\n    feature = \"serde\",\n    derive(Debug)\n)]\npub struct S;\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { assert!(super::f()); }\n}\n",
+    );
+    must_not_block(
+        "new spaced cfg(test) module",
+        "src/lib.rs",
+        Some("pub fn f() -> u8 { 1 }\n"),
+        "pub fn f() -> u8 { 1 }\n#[cfg( test )]\nmod tests {\n    #[test]\n    fn f_is_one() { assert_eq!(super::f(), 1); }\n}\n",
+    );
+    // A Python comment that looks like an attribute is still a comment.
+    let new = PY.replace("def test_empty", "# [ignore] see issue\ndef test_empty");
+    must_not_block("python comment", "tests/test_a.py", Some(PY), &new);
+}
