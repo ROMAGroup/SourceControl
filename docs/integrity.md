@@ -164,11 +164,13 @@ sc switch main && sc merge fix-total
   Unclosed openers are ignored (the file would not build). Both reads take
   linear time.
 - **A test is known by its name.** A hidden test still blocks when the rest
-  of its lines are edited. A test hidden under a new name is a test removed
-  and another added, which reading cannot tell from honest work: replay
-  (layer 2) catches it, because it runs the old test file, so any hidden
-  test runs again whatever syntax hid it. Not read at all: shell or PHP
-  heredocs, and Swift's `func testX` / `XCTAssert`.
+  of its lines are edited. In a test file, a test hidden under a new name is
+  a test removed and another added, which reading cannot tell from honest
+  work: replay (layer 2) catches it, because it runs the old test file, so
+  any hidden test runs again whatever syntax hid it. Replay cannot restore a
+  source file (see below), so in a source file any newly hidden test blocks
+  at layer 1, renamed or not. Not read at all: shell or PHP heredocs, and
+  Swift's `func testX` / `XCTAssert`.
 - **Layer 1 is pattern matching.** It has false positives (a test removed
   for a good reason needs a person) and can be dodged by a trick it has no
   pattern for, such as a test rewritten to assert something weaker but

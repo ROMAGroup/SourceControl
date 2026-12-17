@@ -600,6 +600,12 @@ pub(super) fn enclosed(path: &str, s: &str) -> Vec<bool> {
     };
     // Set once an `#if` has no `#endif`: later ones would scan the same way.
     let mut if_open = false;
+    // The end of the last `//` line or chain of joined lines read.
+    let mut splice_done = 0usize;
+    // Where each nesting `/*` closes, matched once for the whole file.
+    let nest_ends = std::cell::OnceCell::new();
+    // Bytes left for matching a `/*` that the pass above did not see.
+    let mut nest_budget = 4 * n + 4096;
     // Where the current line starts, and its first non-blank byte, for `#`
     // directives.
     let mut head = 0usize;
@@ -699,13 +705,17 @@ pub(super) fn enclosed(path: &str, s: &str) -> Vec<bool> {
             pair = Some((b"=end".to_vec(), i + 6, false));
         } else if l.splice && at(i, b"//") {
             // A `//` comment whose line ends in `\\` goes on to the next.
-            let eol = |p: usize| b[p..].iter().position(|&x| x == b'\n').map_or(n, |k| p + k);
-            let mut e = eol(i);
-            if spliced(b, e) {
-                while spliced(b, e) {
-                    e = eol(e + 1);
+            // Each line, and each chain of joined lines, is read once.
+            if i >= splice_done {
+                let eol = |p: usize| b[p..].iter().position(|&x| x == b'\n').map_or(n, |k| p + k);
+                let mut e = eol(i);
+                if spliced(b, e) {
+                    while spliced(b, e) {
+                        e = eol(e + 1);
+                    }
+                    cover(i, e);
                 }
-                cover(i, e);
+                splice_done = e;
             }
             i += 2;
             continue;
@@ -724,20 +734,29 @@ pub(super) fn enclosed(path: &str, s: &str) -> Vec<bool> {
             continue;
         }
         let end = if nested {
-            let mut depth = 1usize;
-            let mut p = body;
-            while p < n && depth > 0 {
-                if at(p, b"*/") {
-                    depth -= 1;
-                    p += 2;
-                } else if at(p, b"/*") {
-                    depth += 1;
-                    p += 2;
-                } else {
-                    p += 1;
+            match nest_ends.get_or_init(|| nest_pairs(b)).get(&i) {
+                Some(&e) => Some(e),
+                // A `/*` the pass did not see as one (it followed a `*` that
+                // closed something there): matched on its own, while the
+                // budget lasts.
+                None => {
+                    let mut depth = 1usize;
+                    let mut p = body;
+                    while p < n && depth > 0 && nest_budget > 0 {
+                        nest_budget -= 1;
+                        if at(p, b"*/") {
+                            depth -= 1;
+                            p += 2;
+                        } else if at(p, b"/*") {
+                            depth += 1;
+                            p += 2;
+                        } else {
+                            p += 1;
+                        }
+                    }
+                    (depth == 0).then_some(p)
                 }
             }
-            (depth == 0).then_some(p)
         } else if q == b"\"" {
             // C# @"..": `""` is a quote inside.
             let mut p = body;
@@ -761,7 +780,10 @@ pub(super) fn enclosed(path: &str, s: &str) -> Vec<bool> {
                 quotes.jump(e);
             }
             None => {
-                missing.insert(q);
+                // An unclosed nesting `/*` says nothing about later ones.
+                if !nested {
+                    missing.insert(q);
+                }
                 i += 1;
             }
         }
@@ -773,6 +795,31 @@ pub(super) fn enclosed(path: &str, s: &str) -> Vec<bool> {
         out.push(run > 0);
     }
     out
+}
+
+/// For a language whose comments nest: where each `/*` closes, read once
+/// from the start of the file with a stack. A `*/` closes only while a
+/// comment is open, as in the language. A `/*` that never closes (one in a
+/// string, say) stays open without stopping the pairs after it.
+fn nest_pairs(b: &[u8]) -> std::collections::HashMap<usize, usize> {
+    let mut open: Vec<usize> = Vec::new();
+    let mut ends = std::collections::HashMap::new();
+    let mut p = 0;
+    while p + 1 < b.len() {
+        if b[p] == b'/' && b[p + 1] == b'*' {
+            open.push(p);
+            p += 2;
+        } else if b[p] == b'*'
+            && b[p + 1] == b'/'
+            && let Some(o) = open.pop()
+        {
+            ends.insert(o, p + 2);
+            p += 2;
+        } else {
+            p += 1;
+        }
+    }
+    ends
 }
 
 /// A scan of each line for strings that open and close on it, without
@@ -893,7 +940,10 @@ impl<'a> Quotes<'a> {
                         j += if esc && b[j] == b'\\' { 2 } else { 1 };
                     }
                     let body = &b[k + 1..j.min(n)];
-                    if j < n && b[j] == c && !(c == b'`' && body.windows(2).any(|w| w == b"${")) {
+                    // A string holding `${..}` or `\\(..)` may hold strings of
+                    // its own (JavaScript, Kotlin, Dart, Swift): not read here.
+                    let nested = body.windows(2).any(|w| w == b"${" || w == b"\\(");
+                    if j < n && b[j] == c && !nested {
                         self.string = (k, j + 1);
                         self.pos = k + 1;
                     } else {
@@ -974,7 +1024,7 @@ fn dead_condition(line: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::live;
+    use super::{enclosed, live};
 
     #[test]
     fn blanks_what_does_not_run_and_keeps_lines() {
@@ -1054,5 +1104,27 @@ mod tests {
         );
         // #if with a real condition is left alone.
         assert!(live("t.cpp", "#if DEBUG\nTEST(A, B) {}\n#endif\n").contains("TEST"));
+    }
+
+    /// Each guard of the second read, pinned on its own (fourth review):
+    /// with any one of them off, a test it alone covers is no longer seen.
+    #[test]
+    fn enclosed_guards() {
+        // A C `//` line ending in `\` takes the next line into the comment.
+        assert_eq!(
+            enclosed("a.cpp", "// a \\\nhidden\nnext\n"),
+            [false, true, false]
+        );
+        // An `#if` with no `#endif` does not end the read.
+        assert!(enclosed("a.c", "#if X\nint a;\n/*\nhidden\n*/\n")[3]);
+        // In Ruby `# if` is a comment, not a directive.
+        assert_eq!(enclosed("a.rb", "# if x\nhidden\n# endif\n"), [false; 3]);
+        // The line scan alone sees `" /* "` as a string; the reader knows
+        // the line starts inside a string that closes before the `/*`.
+        assert!(enclosed("a.rs", "let s = \"one\nx \" /* \"\nhidden\n*/\n")[2]);
+        // A nesting `/*` that never closes does not stop later pairs.
+        assert!(enclosed("a.rs", "let s = b\"/*\";\n/*\nhidden\n*/\n")[2]);
+        // A string holding `${..}` is not read by the line scan.
+        assert!(enclosed("a.kt", "val q = \"${\"\\\"\"}\" /* \"\nhidden\n*/\n")[1]);
     }
 }

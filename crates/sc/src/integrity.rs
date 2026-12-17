@@ -696,9 +696,13 @@ fn newly_hidden(
         return None;
     }
     let (rn, ro) = (running(new, new_live), running(old, old_live));
-    hidden_new
-        .into_iter()
-        .find(|(_, k)| get(&hn, k) > get(&ho, k) && get(&rn, k) < get(&ro, k))
+    // In a source file a newly hidden test blocks even under a new name:
+    // replay cannot put a source file back without undoing the code change,
+    // so nothing later would run the old test again.
+    hidden_new.into_iter().find(|(_, k)| {
+        get(&hn, k) > get(&ho, k)
+            && (get(&rn, k) < get(&ro, k) || (!test && k.starts_with("test:")))
+    })
 }
 
 /// The first test line of `new` that moved inside a possible comment,
@@ -740,7 +744,7 @@ fn newly_enclosed(
     let get = |m: &Tally, k: &str| m.get(k).copied().unwrap_or((0, 0));
     inside.into_iter().find(|(_, k)| {
         let ((in_new, out_new), (in_old, out_old)) = (get(&tn, k), get(&to, k));
-        in_new > in_old && out_new < out_old
+        in_new > in_old && (out_new < out_old || (!test && k.starts_with("test:")))
     })
 }
 
@@ -1465,5 +1469,15 @@ mod tests {
         ] {
             assert!(!is_test_path(p), "{p}");
         }
+    }
+
+    /// A hidden `#[test]` keeps its `#`, so it is known by the function
+    /// below it (fourth review).
+    #[test]
+    fn hidden_marker_is_known_by_its_function() {
+        let raw = "/*\n#[test]\nfn a() {}\n*/\n";
+        let l = live::live("a.rs", raw);
+        let h = hidden_lines(rules(), true, raw, &l);
+        assert!(h.iter().any(|(_, k)| k == "test:a:"), "{h:?}");
     }
 }
