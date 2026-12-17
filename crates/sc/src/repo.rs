@@ -530,10 +530,12 @@ fn random_hex(n: usize) -> Result<String> {
 }
 
 fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    vault::retry_io(|| fs::File::open(path))?
-        .take(cap + 1)
-        .read_to_end(&mut buf)?;
+    let f = vault::retry_io(|| fs::File::open(path))?;
+    // Sized from the file, so a large object is read in one allocation
+    // instead of growing (and briefly holding two copies) as it is read.
+    let hint = f.metadata().map_or(0, |m| m.len().min(cap));
+    let mut buf = Vec::with_capacity(usize::try_from(hint).unwrap_or(0));
+    f.take(cap + 1).read_to_end(&mut buf)?;
     if buf.len() as u64 > cap {
         return Err(RepoError::Corrupt(format!(
             "{} is larger than allowed",
@@ -632,9 +634,62 @@ fn manifest_name(repo_id: &str, token: &str) -> String {
     format!("sc-repo/{repo_id}/snap/{token}")
 }
 
-/// Object id of a public blob with these contents.
+/// The header in front of a public file's bytes in its blob object.
+const BLOB_HEAD: &[u8] = b"sc-blob\n";
+
+/// Object id of a public blob with these contents. Same as hashing
+/// `framed("blob", data)`, without copying the data.
 pub fn blob_id(data: &[u8]) -> String {
-    crypto::hex(&crypto::public_id(&framed("blob", data)))
+    let mut h = blake3::Hasher::new();
+    h.update(BLOB_HEAD);
+    h.update(data);
+    crypto::hex(h.finalize().as_bytes())
+}
+
+/// The key of a working file, read in small pieces so memory stays flat
+/// however large the file is: its blob id when public, else its content
+/// hash. Gives exactly what [`blob_id`] or [`content_hash`] give for the
+/// whole contents.
+fn hash_file(path: &Path, public: bool) -> io::Result<String> {
+    let mut h = blake3::Hasher::new();
+    if public {
+        h.update(BLOB_HEAD);
+    }
+    h.update_reader(fs::File::open(path)?)?;
+    Ok(crypto::hex(h.finalize().as_bytes()))
+}
+
+/// A changed file's bytes, read once into a buffer that already starts
+/// with the blob header, so the object written for a public file is this
+/// same buffer rather than a second copy of the file. Derefs to the file's
+/// own bytes.
+struct FileBytes(Vec<u8>);
+
+impl FileBytes {
+    fn read(path: &Path) -> io::Result<FileBytes> {
+        let mut f = fs::File::open(path)?;
+        let len = usize::try_from(f.metadata()?.len()).unwrap_or(0);
+        let mut buf = Vec::with_capacity(BLOB_HEAD.len().saturating_add(len));
+        buf.extend_from_slice(BLOB_HEAD);
+        f.read_to_end(&mut buf)?;
+        Ok(FileBytes(buf))
+    }
+
+    /// The whole public blob object: header and contents.
+    fn object(&self) -> &[u8] {
+        &self.0
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.0[BLOB_HEAD.len()..]
+    }
+}
+
+impl std::ops::Deref for FileBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
 }
 
 fn framed(kind: &str, data: &[u8]) -> Vec<u8> {
@@ -1112,10 +1167,10 @@ impl Repo {
     /// written atomically and flushed before this returns, so the caller
     /// may then move a branch to them; doing them together costs about one
     /// flush instead of one per object.
-    fn write_batch(&self, batch: &[(String, Vec<u8>)]) -> Result<()> {
+    fn write_batch<B: AsRef<[u8]> + Sync>(&self, batch: &[(String, B)]) -> Result<()> {
         // Two files with the same contents are one object: write it once.
         let mut once = HashSet::new();
-        let missing: Vec<&(String, Vec<u8>)> = batch
+        let missing: Vec<&(String, B)> = batch
             .iter()
             .filter(|(id, _)| once.insert(id.as_str()) && !self.object_path(id).is_file())
             .collect();
@@ -1129,7 +1184,7 @@ impl Repo {
             fs::create_dir_all(d)?;
         }
         par_map_min(&missing, 2, |(id, full)| {
-            vault::write_atomic(&self.object_path(id), full)
+            vault::write_atomic(&self.object_path(id), full.as_ref())
         })
         .into_iter()
         .collect::<io::Result<Vec<()>>>()?;
@@ -1148,7 +1203,7 @@ impl Repo {
                 "object {id} is not a plain file"
             )));
         }
-        let full = read_capped(&path, MAX_OBJECT).map_err(|e| match e {
+        let mut full = read_capped(&path, MAX_OBJECT).map_err(|e| match e {
             RepoError::Io(io) if io.kind() == io::ErrorKind::NotFound => {
                 RepoError::Corrupt(format!("object {id} is missing"))
             }
@@ -1160,9 +1215,12 @@ impl Repo {
             )));
         }
         let prefix = format!("sc-{kind}\n");
-        full.strip_prefix(prefix.as_bytes())
-            .map(<[u8]>::to_vec)
-            .ok_or_else(|| RepoError::Corrupt(format!("object {id} is not a {kind}")))
+        if !full.starts_with(prefix.as_bytes()) {
+            return Err(RepoError::Corrupt(format!("object {id} is not a {kind}")));
+        }
+        // In place: a large blob is never held twice.
+        full.drain(..prefix.len());
+        Ok(full)
     }
 
     /// Reads a commit.
@@ -1261,12 +1319,15 @@ impl Repo {
 
     /// Writes the trees for `files` (path to blob id) and returns the root
     /// id. Directories that did not change already exist and cost nothing.
-    fn write_tree(
+    fn write_tree<B: From<Vec<u8>>>(
         &self,
         files: &BTreeMap<String, String>,
-        batch: &mut Vec<(String, Vec<u8>)>,
+        batch: &mut Vec<(String, B)>,
     ) -> Result<String> {
-        fn build(batch: &mut Vec<(String, Vec<u8>)>, items: &[(&str, &String)]) -> Result<String> {
+        fn build<B: From<Vec<u8>>>(
+            batch: &mut Vec<(String, B)>,
+            items: &[(&str, &String)],
+        ) -> Result<String> {
             let mut t = Tree::default();
             let mut i = 0;
             while i < items.len() {
@@ -1296,7 +1357,7 @@ impl Repo {
             let raw = serde_json::to_vec(&t).map_err(|e| RepoError::Corrupt(e.to_string()))?;
             let full = framed("tree", &raw);
             let id = crypto::hex(&crypto::public_id(&full));
-            batch.push((id.clone(), full));
+            batch.push((id.clone(), full.into()));
             Ok(id)
         }
         // BTreeMap order puts `a/b` and `a/c` together but `a.txt` may sort
@@ -1572,12 +1633,7 @@ impl Repo {
             {
                 return Ok(key.clone());
             }
-            let data = fs::read(&f.abs)?;
-            Ok(if public {
-                blob_id(&data)
-            } else {
-                content_hash(&data)
-            })
+            Ok(hash_file(&f.abs, public)?)
         });
         let mut out = Vec::with_capacity(files.len());
         let mut fresh = StatIndex {
@@ -1744,8 +1800,8 @@ impl Repo {
                 too_large.join(", ")
             )));
         }
-        let read: Vec<io::Result<Vec<u8>>> = par_map(&changed, |e| fs::read(&e.abs));
-        let mut files: Vec<(String, Class, Vec<u8>)> = Vec::with_capacity(changed.len());
+        let read: Vec<io::Result<FileBytes>> = par_map(&changed, |e| FileBytes::read(&e.abs));
+        let mut files: Vec<(String, Class, FileBytes)> = Vec::with_capacity(changed.len());
         for (e, data) in changed.iter().zip(read) {
             files.push((e.rel.clone(), e.class, data?));
         }
@@ -1834,13 +1890,17 @@ impl Repo {
                 },
             );
         }
-        let public: Vec<&(String, Class, Vec<u8>)> =
+        let public: Vec<&(String, Class, FileBytes)> =
             files.iter().filter(|f| f.1 == Class::Public).collect();
         // Objects are prepared in memory and written together, in parallel,
-        // just before the branch moves.
-        let mut batch: Vec<(String, Vec<u8>)> = par_map(&public, |f| {
-            let full = framed("blob", &f.2);
-            (crypto::hex(&crypto::public_id(&full)), full)
+        // just before the branch moves. A public file's object is the buffer
+        // it was read into, borrowed: no second copy.
+        let mut batch: Vec<(String, std::borrow::Cow<'_, [u8]>)> = par_map(&public, |f| {
+            let full = f.2.object();
+            (
+                crypto::hex(&crypto::public_id(full)),
+                std::borrow::Cow::Borrowed(full),
+            )
         });
         let ids: Vec<String> = batch.iter().map(|b| b.0.clone()).collect();
         for (f, id) in public.iter().zip(ids) {
@@ -1862,7 +1922,7 @@ impl Repo {
                     let h = content_hash(data);
                     let name = blob_name(&self.id, &h);
                     if !v.contains(&name)? {
-                        private_items.push((name, data));
+                        private_items.push((name, data.as_slice()));
                     }
                     new_snap.insert(
                         p.clone(),
@@ -2077,7 +2137,7 @@ impl Repo {
         let id = crypto::hex(&crypto::public_id(&full));
         // The commit object goes last: wherever a commit object exists on
         // disk, everything beneath it does too (push and pull rely on it).
-        batch.push((id.clone(), full));
+        batch.push((id.clone(), full.into()));
         let branch = refs.head.clone();
         let action = if merge.is_some() { "merge" } else { "commit" };
         // The objects and the journal line are flushed at the same time;
@@ -2158,7 +2218,7 @@ impl Repo {
         parent: Option<&str>,
         parent_snap: &Snapshot,
         pol: &Policy,
-        files: &[(String, Class, Vec<u8>)],
+        files: &[(String, Class, FileBytes)],
         v: Option<&Vault>,
     ) -> Result<Vec<String>> {
         let old_text = match parent_snap.get(policy::POLICY_FILE) {
@@ -2360,6 +2420,12 @@ impl Repo {
                     if !seen_blobs.insert(blob.clone()) {
                         continue;
                     }
+                    // A blob over the scan limit has nothing scanned in it
+                    // (`scan_bytes` skips it), so it is not read at all.
+                    let size = fs::metadata(self.object_path(&blob)).map_or(0, |m| m.len());
+                    if size > (crate::scan::MAX_SCAN + BLOB_HEAD.len()) as u64 {
+                        continue;
+                    }
                     let data = self.get_object("blob", &blob)?;
                     let findings: Vec<_> = crate::scan::scan_bytes(&data)
                         .findings
@@ -2411,10 +2477,18 @@ impl Repo {
             }
         }
         // Every object is read and hashed once, in parallel.
+        // Read in small pieces: memory stays flat however large an object is.
         let checked = par_map(&found, |(name, path)| {
-            read_capped(path, MAX_OBJECT)
-                .map(|full| crypto::hex(&crypto::public_id(&full)) == *name)
-                .unwrap_or(false)
+            (|| -> io::Result<bool> {
+                let f = fs::File::open(path)?;
+                if f.metadata()?.len() > MAX_OBJECT {
+                    return Ok(false);
+                }
+                let mut h = blake3::Hasher::new();
+                h.update_reader(f)?;
+                Ok(crypto::hex(h.finalize().as_bytes()) == *name)
+            })()
+            .unwrap_or(false)
         });
         let mut good: HashSet<&str> = HashSet::new();
         for ((name, _), ok) in found.iter().zip(checked) {
@@ -2568,11 +2642,7 @@ impl Repo {
             let abs = self.root.join(p);
             if !cur.contains_key(p) && abs.exists() {
                 // Untracked file in the way: only fine if identical.
-                let data = fs::read(&abs)?;
-                let same = match e.class {
-                    Class::Public => blob_id(&data) == e.key,
-                    _ => content_hash(&data) == e.key,
-                };
+                let same = hash_file(&abs, e.class == Class::Public)? == e.key;
                 if !same {
                     return Err(RepoError::Usage(format!(
                         "refused: {p} is not tracked here and would be overwritten. Move it away first"
@@ -5148,10 +5218,10 @@ impl Repo {
     /// Writes objects so that each becomes visible only after every one
     /// before it: all are written and flushed under temporary names in
     /// parallel, then renamed into place one by one in the given order.
-    fn write_in_order(&self, batch: &[(String, Vec<u8>)]) -> Result<()> {
+    fn write_in_order<B: AsRef<[u8]> + Sync>(&self, batch: &[(String, B)]) -> Result<()> {
         // Two files with the same contents are one object: write it once.
         let mut once = HashSet::new();
-        let missing: Vec<&(String, Vec<u8>)> = batch
+        let missing: Vec<&(String, B)> = batch
             .iter()
             .filter(|(id, _)| once.insert(id.as_str()) && !self.object_path(id).is_file())
             .collect();
@@ -5169,7 +5239,7 @@ impl Repo {
                 .create(true)
                 .truncate(true)
                 .open(&tmp)?;
-            f.write_all(full)?;
+            f.write_all(full.as_ref())?;
             f.sync_all()?;
             Ok(tmp)
         })
@@ -5912,5 +5982,55 @@ impl Repo {
         }
         repo.set_remote(src)?;
         Ok((repo, out))
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    fn sample(n: usize) -> Vec<u8> {
+        (0..n).map(|i| (i * 31 % 251) as u8).collect()
+    }
+
+    /// Streaming keys must equal the whole-buffer keys stored in every
+    /// repository so far, at sizes around blake3's chunk and the reader's
+    /// buffer boundaries.
+    #[test]
+    fn streamed_keys_match_whole_buffer_keys() {
+        let d = tempfile::tempdir().unwrap();
+        for n in [0, 1, 1023, 1024, 1025, 65_535, 65_536, 65_537, 3 << 20] {
+            let data = sample(n);
+            let p = d.path().join(format!("f{n}"));
+            fs::write(&p, &data).unwrap();
+            let old = crypto::hex(&crypto::public_id(&framed("blob", &data)));
+            assert_eq!(blob_id(&data), old, "blob_id, {n} bytes");
+            assert_eq!(hash_file(&p, true).unwrap(), old, "public file, {n} bytes");
+            assert_eq!(
+                hash_file(&p, false).unwrap(),
+                content_hash(&data),
+                "private file, {n} bytes"
+            );
+            let fb = FileBytes::read(&p).unwrap();
+            assert_eq!(fb.object(), framed("blob", &data).as_slice());
+            assert_eq!(&*fb, data.as_slice());
+        }
+    }
+
+    /// An object read back is its contents, with the header gone, and a
+    /// wrong kind is still refused.
+    #[test]
+    fn objects_read_back_in_place() {
+        let d = tempfile::tempdir().unwrap();
+        let r = Repo::init(d.path()).unwrap();
+        let data = sample(200_000);
+        let full = framed("blob", &data);
+        let id = crypto::hex(&crypto::public_id(&full));
+        r.write_batch(&[(id.clone(), full)]).unwrap();
+        assert_eq!(r.get_object("blob", &id).unwrap(), data);
+        assert!(matches!(
+            r.get_object("tree", &id),
+            Err(RepoError::Corrupt(_))
+        ));
     }
 }
