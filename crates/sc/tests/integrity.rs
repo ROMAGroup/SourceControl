@@ -108,6 +108,55 @@ fn t60_stat_cache_never_hides_a_quick_same_size_edit() {
     assert_eq!(e.repo.status().unwrap().len(), 1);
 }
 
+/// Audit C2: a same-size file copied over with its old modification time
+/// kept (`cp -p`, `rsync -t`, `tar`, `touch -r`) must not hide behind the
+/// stat cache, and `switch` must not then replace it. On Unix the cache also
+/// keeps the change time and inode, which no copy can set back.
+#[cfg(unix)]
+#[test]
+fn c2_a_same_size_copy_that_keeps_the_old_time_is_seen() {
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let e = env("public **\n");
+    let set_old = |p: &str| {
+        fs::File::options()
+            .write(true)
+            .open(e.root.join(p))
+            .unwrap()
+            .set_modified(old)
+            .unwrap()
+    };
+    put(&e.root, "a.txt", "main 1\n");
+    set_old("a.txt");
+    commit(&e, "1", person("p")).unwrap();
+    e.repo.switch("other", None, true, &person("p")).unwrap();
+    put(&e.root, "a.txt", "othr 1\n");
+    commit(&e, "2", person("p")).unwrap();
+    e.repo.switch("main", None, false, &person("p")).unwrap();
+    assert_eq!(read(&e.root, "a.txt"), "main 1\n");
+    set_old("a.txt");
+    // Let the cache age past every file's times, then trust it.
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    assert!(e.repo.status().unwrap().is_empty());
+    assert!(e.repo.status().unwrap().is_empty());
+    // The copy: same size, old time put back.
+    put(&e.root, "a.txt", "edit 1\n");
+    set_old("a.txt");
+    let st = e.repo.status().unwrap();
+    assert_eq!(st.len(), 1, "{st:?}");
+    assert!(matches!(
+        e.repo.switch("other", None, false, &person("p")),
+        Err(RepoError::Dirty(_))
+    ));
+    assert_eq!(read(&e.root, "a.txt"), "edit 1\n");
+    commit(&e, "3", person("p")).unwrap();
+    assert_eq!(
+        e.repo
+            .read_file(&e.repo.head().unwrap().unwrap(), "a.txt", None)
+            .unwrap(),
+        b"edit 1\n"
+    );
+}
+
 /// A commit writes only the directories on the path to what changed, and
 /// trees written before directories existed (format 1) are still read.
 #[test]

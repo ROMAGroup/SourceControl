@@ -225,7 +225,8 @@ struct Tree {
 const MAX_DEPTH: usize = 128;
 
 /// What the working tree looked like when it was last hashed, so unchanged
-/// files (same size and modification time) are not read again. Client-only.
+/// files (same size, modification time, change time and inode) are not read
+/// again. Client-only.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct StatIndex {
     /// When the index was written, in nanoseconds since the Unix epoch.
@@ -233,9 +234,18 @@ struct StatIndex {
     /// BLAKE3 of the `.sc-visibility` text the classes below came from.
     #[serde(default)]
     policy: String,
-    /// Path to (size, modification time in ns, is public, key).
-    files: BTreeMap<String, (u64, u128, bool, String)>,
+    /// Path to what the file looked like. An index written before the
+    /// change time and inode were kept holds 4-item entries, fails to
+    /// parse and is rebuilt once: it is only a cache.
+    files: BTreeMap<String, StatEntry>,
 }
+
+/// One file in the [`StatIndex`]: size, modification time in ns, change
+/// time in ns, inode, is public, key. The change time and inode are 0 where
+/// the OS has none (Windows); there the cache rests on size and
+/// modification time alone, as before.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct StatEntry(u64, u128, u128, u64, bool, String);
 
 /// A file in the working tree, hashed (or taken from the stat index).
 struct WorkEntry {
@@ -829,6 +839,26 @@ struct WorkFile {
     abs: PathBuf,
     size: u64,
     mtime_ns: u128,
+    /// Inode change time in ns (0 where the OS has none). A copy that puts
+    /// the old modification time back (`cp -p`, `touch -r`) cannot set it.
+    ctime_ns: u128,
+    /// Inode number (0 where the OS has none).
+    ino: u64,
+}
+
+/// Change time and inode of a file, where the OS keeps them.
+#[cfg(unix)]
+fn change_stamp(meta: &fs::Metadata) -> (u128, u64) {
+    use std::os::unix::fs::MetadataExt;
+    let ns = u128::try_from(meta.ctime()).unwrap_or(0) * 1_000_000_000
+        + u128::try_from(meta.ctime_nsec()).unwrap_or(0);
+    (ns, meta.ino())
+}
+
+/// Change time and inode of a file, where the OS keeps them.
+#[cfg(not(unix))]
+fn change_stamp(_meta: &fs::Metadata) -> (u128, u64) {
+    (0, 0)
 }
 
 impl Repo {
@@ -1699,11 +1729,14 @@ impl Repo {
                         .ok()
                         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                         .map_or(0, |d| d.as_nanos());
+                    let (ctime_ns, ino) = change_stamp(&meta);
                     files.push(WorkFile {
                         rel,
                         abs,
                         size: meta.len(),
                         mtime_ns,
+                        ctime_ns,
+                        ino,
                     });
                 }
             }
@@ -1736,12 +1769,19 @@ impl Repo {
     }
 
     /// Every storable file in the working tree with its class and key.
-    /// A file whose size and modification time match the stat index is not
-    /// read again. The index is only trusted for files last modified more
-    /// than two seconds before it was saved, so an edit in the same clock
-    /// tick as the save is never missed.
+    /// A file whose size, modification time, change time and inode match the
+    /// stat index is not read again. The index is only trusted for files
+    /// last modified and last changed more than two seconds before it was
+    /// saved, so an edit in the same clock tick as the save is never missed.
     fn working_entries(&self, pol: &Policy) -> Result<Vec<WorkEntry>> {
         const SLACK_NS: u128 = 2_000_000_000;
+        // The cache vouches for files as they were when we started looking,
+        // not when hashing finished: with one-second file times and a slow
+        // tree, an edit in the second a file was read would otherwise look
+        // two seconds old by the time the cache is saved.
+        let started_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
         let index = self.read_index();
         let policy_hash =
             content_hash(&fs::read(self.root.join(policy::POLICY_FILE)).unwrap_or_default());
@@ -1751,7 +1791,7 @@ impl Repo {
             // Same policy text, same path: same class, and the name was
             // already checked.
             if same_policy && let Some(e) = index.files.get(&f.rel) {
-                let class = if e.2 { Class::Public } else { Class::Private };
+                let class = if e.4 { Class::Public } else { Class::Private };
                 files.push((f, class));
                 continue;
             }
@@ -1769,12 +1809,16 @@ impl Repo {
         }
         let keys = par_map(&files, |(f, class)| -> Result<String> {
             let public = *class == Class::Public;
-            if let Some((size, mtime, was_public, key)) = index.files.get(&f.rel)
+            if let Some(StatEntry(size, mtime, ctime, ino, was_public, key)) =
+                index.files.get(&f.rel)
                 && *size == f.size
                 && *mtime == f.mtime_ns
+                && *ctime == f.ctime_ns
+                && *ino == f.ino
                 && *was_public == public
                 && f.mtime_ns != 0
                 && f.mtime_ns + SLACK_NS < index.saved_ns
+                && f.ctime_ns + SLACK_NS < index.saved_ns
             {
                 return Ok(key.clone());
             }
@@ -1782,16 +1826,21 @@ impl Repo {
         });
         let mut out = Vec::with_capacity(files.len());
         let mut fresh = StatIndex {
-            saved_ns: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos()),
+            saved_ns: started_ns,
             policy: policy_hash,
             files: BTreeMap::new(),
         };
         let mut dirty = index.files.len() != files.len() || !same_policy;
         for ((f, class), key) in files.into_iter().zip(keys) {
             let key = key?;
-            let entry = (f.size, f.mtime_ns, class == Class::Public, key.clone());
+            let entry = StatEntry(
+                f.size,
+                f.mtime_ns,
+                f.ctime_ns,
+                f.ino,
+                class == Class::Public,
+                key.clone(),
+            );
             dirty |= index.files.get(&f.rel) != Some(&entry);
             fresh.files.insert(f.rel.clone(), entry);
             out.push(WorkEntry {
@@ -1807,7 +1856,7 @@ impl Repo {
         let aging = fresh
             .files
             .values()
-            .any(|e| e.1 + SLACK_NS >= index.saved_ns);
+            .any(|e| e.1.max(e.2) + SLACK_NS >= index.saved_ns);
         if (dirty || aging)
             && let Ok(raw) = serde_json::to_vec(&fresh)
         {
