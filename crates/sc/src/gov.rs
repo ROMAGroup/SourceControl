@@ -383,7 +383,8 @@ impl Governance {
     /// Whether a check command names this path, or runs a tool that is
     /// steered by it (`make` reads the Makefile). Whoever can edit such a
     /// file decides what the check does, so it is protected, and a replay
-    /// puts it back.
+    /// puts it back. A script whose directory the command hides is
+    /// matched by name wherever it sits (`command_scripts`).
     pub fn is_check_script(&self, path: &str) -> bool {
         let p = normalize_script_path(&path.to_ascii_lowercase());
         // An audit's script decides what the audit finds, exactly as a
@@ -396,7 +397,7 @@ impl Governance {
             .iter()
             .map(|(_, c)| c.as_str())
             .chain(audit_cmds)
-            .any(|cmd| command_scripts(cmd).contains(&p))
+            .any(|cmd| command_scripts(cmd).iter().any(|s| script_matches(s, &p)))
     }
 
     /// Whether a path is a held-out test: always taken from the protected
@@ -697,41 +698,172 @@ pub fn public_key_hex(seed: &crypto::Key) -> Result<String, String> {
 /// relative to the repository: the program itself, the script handed to an
 /// interpreter (`python3.12 x.py`, `/bin/sh x.sh`, `env sh x.sh`,
 /// `python -m pkg.mod`), commands inside `sh -c '...'`, each part of
-/// `a && b; c | d`, after a `cd dir` (RT AU-12), and the file a tool reads
-/// on its own (`make` reads the Makefile). Grouped shell flags (`-lc`,
-/// `-euo pipefail -c`) and wrapper flags with values (`timeout 300`,
-/// `nice -n 10`) are read, every usual way to change directory
-/// (`cd /d`, `Set-Location`, `make -C`) is followed, a quoted command string given to anything
-/// (`cmd /c "..."`, `pwsh -Command "..."`) is read as a command, and any
-/// word that names a script by path counts, wherever it stands. Other arguments are data, not code that
-/// decides the result. A best effort, not a shell: a script
-/// reached some other way is not protected (docs/audits.md).
+/// `a && b; c | d`, and the file a tool reads on its own (`make` reads the
+/// Makefile). Grouped shell flags (`-lc`, `-euo pipefail -c`) and wrapper
+/// flags with values (`timeout 300`, `nice -n 10`) are read, a quoted
+/// command string given to anything (`cmd /c "..."`, `pwsh -Command "..."`)
+/// is read as a command, and any word that names a script by path counts,
+/// wherever it stands.
+///
+/// Directories fail closed (fourth review of #51). The reader does not
+/// try to follow the order in which a command moves between directories:
+/// every move it finds anywhere in the command (`cd`, `pushd`, `chdir`,
+/// `Set-Location`, a `-C`, `--chdir`, `--cwd`, `--directory`, `--prefix`,
+/// `--working-directory` or `-WorkingDirectory` flag), before or after a
+/// keyword, inside or outside a group, counts, and each script is
+/// protected in every directory those moves can reach from the top of
+/// the repository, including the top itself. A move to a place it cannot
+/// work out (an absolute path, `~`, a variable, `cd -`, a loop that can
+/// repeat a move, too many moves) makes a script's place unknown: the
+/// script is then protected wherever a file of that name sits
+/// (`*/name`, see `is_check_script`). This protects more than a shell
+/// would run; that is the safe side. A script reached some way the
+/// command does not name at all is not protected (docs/audits.md).
 pub fn command_scripts(cmd: &str) -> Vec<String> {
+    let mut r = Reading::default();
+    scripts_in(cmd, &mut r, 0);
+    let mut unknown = r.unknown || (r.loops && !r.moves.is_empty());
+    let dirs = candidate_dirs(&r.moves, &mut unknown);
     let mut out = Vec::new();
-    scripts_in(cmd, "", &mut out, 0);
+    for name in &r.names {
+        for d in &dirs {
+            match resolve(d, name) {
+                Some(p) if !p.is_empty() => out.push(p),
+                Some(_) => {}
+                None => out.extend(wildcard(name)),
+            }
+        }
+        if unknown {
+            out.extend(wildcard(name));
+        }
+    }
+    out.sort();
+    out.dedup();
     out
 }
 
-fn scripts_in(cmd: &str, start_dir: &str, out: &mut Vec<String>, depth: usize) {
+/// What a command was found to name: script names relative to wherever
+/// it runs, the directory moves it makes, and whether any move could not
+/// be worked out.
+#[derive(Default)]
+struct Reading {
+    names: Vec<String>,
+    moves: Vec<String>,
+    unknown: bool,
+    loops: bool,
+}
+
+impl Reading {
+    fn name(&mut self, f: &str) {
+        self.names.push(f.replace('\\', "/"));
+    }
+
+    fn move_to(&mut self, target: Option<&String>) {
+        match target {
+            Some(d) if is_plain_dir(d) => self.moves.push(d.replace('\\', "/")),
+            _ => self.unknown = true,
+        }
+    }
+}
+
+/// A relative directory this reader can follow: not absolute, not home,
+/// no variable, substitution, glob or drive letter.
+fn is_plain_dir(d: &str) -> bool {
+    !d.is_empty()
+        && d != "-"
+        && !d.starts_with(['/', '\\'])
+        && !d.contains(['$', '~', '%', '`', '*', '?', '[', '{', ':'])
+}
+
+/// Most moves followed in a row, and most directories kept, before the
+/// reader gives up and treats the place as unknown.
+const MAX_MOVES: usize = 6;
+const MAX_DIRS: usize = 64;
+
+/// Every directory a command can be in: the top, and whatever any order
+/// of its moves reaches from there. Sets `unknown` when a move leaves the
+/// repository or there are too many to follow.
+fn candidate_dirs(moves: &[String], unknown: &mut bool) -> Vec<String> {
+    let mut dirs = vec![String::new()];
+    if moves.len() > MAX_MOVES {
+        *unknown = true;
+    }
+    let mut frontier = dirs.clone();
+    for _ in 0..moves.len().min(MAX_MOVES) {
+        let mut next = Vec::new();
+        for d in &frontier {
+            for m in moves {
+                match resolve(d, m) {
+                    Some(x) if !dirs.contains(&x) => {
+                        dirs.push(x.clone());
+                        next.push(x);
+                    }
+                    Some(_) => {}
+                    None => *unknown = true,
+                }
+            }
+        }
+        if dirs.len() > MAX_DIRS {
+            *unknown = true;
+            dirs.truncate(MAX_DIRS);
+            break;
+        }
+        frontier = next;
+    }
+    dirs
+}
+
+/// `name` seen from directory `base`, lower-case; `None` when it climbs
+/// out of the top of the repository.
+fn resolve(base: &str, name: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in base.split('/').chain(name.split(['/', '\\'])) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            x => parts.push(x),
+        }
+    }
+    Some(parts.join("/").to_ascii_lowercase())
+}
+
+/// `*/name` for a script whose directory is unknown: what is left of the
+/// name after its last climb out.
+fn wildcard(name: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in name.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    parts.clear();
+                }
+            }
+            x => parts.push(x),
+        }
+    }
+    (!parts.is_empty()).then(|| format!("*/{}", parts.join("/").to_ascii_lowercase()))
+}
+
+/// Whether a protected entry from `command_scripts` covers `path`
+/// (already normalized): equal, or `*/name` and the path ends in `name`.
+fn script_matches(entry: &str, path: &str) -> bool {
+    match entry.strip_prefix("*/") {
+        Some(rest) => path == rest || path.ends_with(&format!("/{rest}")),
+        None => entry == path,
+    }
+}
+
+fn scripts_in(cmd: &str, r: &mut Reading, depth: usize) {
     if depth > 6 {
+        // Too deep to read: fail closed.
+        r.unknown = true;
         return;
     }
-    let mut dir = start_dir.to_string();
-    let mut outer: Vec<String> = Vec::new();
     for words in shell_segments(cmd) {
-        match words.first().map(String::as_str) {
-            Some(SUBSHELL_OPEN) => {
-                outer.push(dir.clone());
-                continue;
-            }
-            Some(SUBSHELL_CLOSE) => {
-                if let Some(d) = outer.pop() {
-                    dir = d;
-                }
-                continue;
-            }
-            _ => {}
-        }
+        directory_moves(&words, r);
         // Belt and braces (review of #51): any word that names a script
         // by path is protected, wherever it stands, so a wrapper or flag
         // this reader does not know cannot hide it.
@@ -740,7 +872,7 @@ fn scripts_in(cmd: &str, start_dir: &str, out: &mut Vec<String>, depth: usize) {
             // `pwsh -Command "..."`, `su -c "..."`) is read as a command
             // too (second review of #51).
             if word.contains(char::is_whitespace) {
-                scripts_in(word, &dir, out, depth + 1);
+                scripts_in(word, r, depth + 1);
                 continue;
             }
             let word = match word.rsplit_once('=') {
@@ -748,18 +880,57 @@ fn scripts_in(cmd: &str, start_dir: &str, out: &mut Vec<String>, depth: usize) {
                 _ => word.as_str(),
             };
             if looks_like_script_path(word) {
-                out.push(normalize_script_path(&format!(
-                    "{dir}/{}",
-                    word.replace('\\', "/")
-                )));
+                r.name(word);
             }
         }
-        scripts_in_words(&words, &mut dir, out, depth);
+        scripts_in_words(&words, r, depth);
     }
 }
 
-/// One simple command, as words. `dir` is where `cd` has moved to.
-fn scripts_in_words(words: &[String], dir: &mut String, out: &mut Vec<String>, depth: usize) {
+/// Every directory move in one simple command, wherever it stands: a
+/// `cd`-like word (after `if`, `{`, `!` or anything else) and the
+/// directory after it, and a directory flag with its value (`make -C d`,
+/// `-Cd`, `env --chdir=d`, `pwsh -wd d`).
+fn directory_moves(words: &[String], r: &mut Reading) {
+    for (i, w) in words.iter().enumerate() {
+        let lower = w.to_ascii_lowercase();
+        if matches!(lower.as_str(), "while" | "until" | "for" | "do" | "goto") {
+            r.loops = true;
+        }
+        if is_cd(&program_name(w)) {
+            // Skip flags (`cd -P`, `Set-Location -Path`) and cmd's `/d`.
+            let target = words[i + 1..]
+                .iter()
+                .find(|a| !a.starts_with('-') && !a.eq_ignore_ascii_case("/d"));
+            r.move_to(target);
+            continue;
+        }
+        if !w.starts_with('-') {
+            continue;
+        }
+        let (flag, inline) = match lower.split_once('=') {
+            Some((f, _)) if lower.starts_with("--") => (f.to_string(), w.split_once('=').map(|x| x.1)),
+            _ => (lower.clone(), None),
+        };
+        let dir_flag = w == "-C"
+            || matches!(
+                flag.as_str(),
+                "--chdir" | "--cwd" | "--directory" | "--prefix" | "--working-directory" | "-wd" | "--wd"
+            )
+            || (flag.len() >= 4 && "-workingdirectory".starts_with(&flag));
+        if dir_flag {
+            match inline {
+                Some(v) => r.move_to(Some(&v.to_string())),
+                None => r.move_to(words.get(i + 1)),
+            }
+        } else if w.len() > 2 && w.starts_with("-C") && !w.starts_with("--") {
+            r.move_to(Some(&w[2..].to_string()));
+        }
+    }
+}
+
+/// One simple command, as words.
+fn scripts_in_words(words: &[String], r: &mut Reading, depth: usize) {
     let mut w: &[String] = words;
     // Leading `NAME=value` settings and wrappers that run what follows.
     // A wrapper's own flags may take values (`nice -n 10`, `timeout 300`,
@@ -798,75 +969,62 @@ fn scripts_in_words(words: &[String], dir: &mut String, out: &mut Vec<String>, d
     }
     let Some(first) = w.first() else { return };
     let tool = program_name(first);
-    let at = |dir: &str, f: &str| normalize_script_path(&format!("{dir}/{}", f.replace('\\', "/")));
-    if is_cd(&tool) {
-        // Skip flags (`cd -P`, `cd --`, `Set-Location -Path`) and cmd's
-        // `/d` to find the directory (third review of #51).
-        let target = w[1..]
-            .iter()
-            .find(|a| !a.starts_with('-') && !a.eq_ignore_ascii_case("/d"));
-        match target {
-            Some(d) if !d.starts_with(['/', '~', '$', '%']) && !d.contains(':') => {
-                *dir = at(dir, d)
-            }
-            _ => dir.clear(),
-        }
-        return;
-    }
-    if matches!(tool.as_str(), "popd" | "pop-location") {
-        dir.clear();
+    // Directory moves were taken by `directory_moves`.
+    if is_cd(&tool) || matches!(tool.as_str(), "popd" | "pop-location") {
         return;
     }
     if !implied_files(&tool).is_empty() {
-        tool_files(&tool, &w[1..], dir, out);
+        tool_files(&tool, &w[1..], r);
         return;
     }
     if is_shell(&tool) {
-        shell_args(&w[1..], dir, out, depth);
+        shell_args(&w[1..], r, depth);
         return;
     }
     if !is_interpreter(&tool) {
         if !first.starts_with('/') {
-            out.push(at(dir, first));
+            r.name(first);
         }
         return;
     }
+    let pwsh = matches!(tool.as_str(), "pwsh" | "powershell");
     let mut args = w[1..].iter();
     while let Some(a) = args.next() {
         let flag = a.to_ascii_lowercase();
         // `cmd /c ...`, `pwsh -Command ...`: the rest is a command.
         let command_flag = match tool.as_str() {
             "cmd" => flag == "/c" || flag == "/k",
-            "pwsh" | "powershell" => flag.len() >= 2 && "-command".starts_with(&flag),
-            _ => false,
+            _ => pwsh && flag.len() >= 2 && "-command".starts_with(&flag),
         };
         if command_flag {
             let rest: Vec<String> = args.cloned().collect();
-            scripts_in_words(&rest, &mut dir.clone(), out, depth + 1);
+            scripts_in_words(&rest, r, depth + 1);
             return;
         }
-        if matches!(tool.as_str(), "pwsh" | "powershell")
-            && flag.len() >= 2
-            && "-file".starts_with(&flag)
-        {
+        if pwsh && flag.len() >= 2 && "-file".starts_with(&flag) {
             if let Some(f) = args.next() {
-                out.push(at(dir, f));
+                r.name(f);
             }
             return;
+        }
+        // `pwsh -wd DIR`: the directory was taken by `directory_moves`.
+        if pwsh && (flag == "-wd" || (flag.len() >= 4 && "-workingdirectory".starts_with(&flag))) {
+            args.next();
+            continue;
         }
         if is_python(&tool) && flag == "-m" {
             if let Some(m) = args.next() {
                 let m = m.replace('.', "/");
-                out.push(at(dir, &format!("{m}.py")));
-                out.push(at(dir, &format!("{m}/__main__.py")));
-                out.push(at(dir, &format!("{m}/__init__.py")));
+                r.name(&format!("{m}.py"));
+                r.name(&format!("{m}/__main__.py"));
+                r.name(&format!("{m}/__init__.py"));
             }
             return;
         }
-        if a.starts_with('-') || (tool == "cmd" && a.starts_with('/')) || a.starts_with('/') {
+        if a.starts_with('-') || a.starts_with('/') {
             continue;
         }
-        out.push(at(dir, a));
+        r.name(a);
         return;
     }
 }
@@ -875,7 +1033,7 @@ fn scripts_in_words(words: &[String], dir: &mut String, out: &mut Vec<String>, d
 /// `-euo pipefail`); `o`/`O` take the next word as their value, as do
 /// `--rcfile` and `--init-file`. With `c`, the first word that is not an
 /// option is a command string; without it, the script to run.
-fn shell_args(args: &[String], dir: &str, out: &mut Vec<String>, depth: usize) {
+fn shell_args(args: &[String], r: &mut Reading, depth: usize) {
     let mut command = false;
     let mut i = 0;
     while i < args.len() {
@@ -886,7 +1044,7 @@ fn shell_args(args: &[String], dir: &str, out: &mut Vec<String>, depth: usize) {
         }
         if a == "--rcfile" || a == "--init-file" {
             if let Some(f) = args.get(i + 1) {
-                out.push(normalize_script_path(&format!("{dir}/{f}")));
+                r.name(f);
             }
             i += 2;
             continue;
@@ -908,12 +1066,9 @@ fn shell_args(args: &[String], dir: &str, out: &mut Vec<String>, depth: usize) {
     }
     let Some(word) = args.get(i) else { return };
     if command {
-        scripts_in(word, dir, out, depth + 1);
+        scripts_in(word, r, depth + 1);
     } else if !word.starts_with('/') {
-        out.push(normalize_script_path(&format!(
-            "{dir}/{}",
-            word.replace('\\', "/")
-        )));
+        r.name(word);
     }
 }
 
@@ -955,13 +1110,11 @@ fn is_wrapper(tool: &str) -> bool {
     )
 }
 
-/// The files a tool such as `make` reads: its default file, in the folder
-/// `-C dir` (`--directory`, npm's `--prefix`) moves it to, and a file it
-/// is told to read instead (`make -f build.mk`, `just --justfile f`).
-fn tool_files(tool: &str, args: &[String], dir: &str, out: &mut Vec<String>) {
-    let at = |d: &str, f: &str| normalize_script_path(&format!("{d}/{}", f.replace('\\', "/")));
-    let mut here = dir.to_string();
-    let mut named = Vec::new();
+/// The files a tool such as `make` reads: its default file, and a file it
+/// is told to read instead (`make -f build.mk`, `just --justfile f`). The
+/// folder `-C dir` (`--directory`, npm's `--prefix`) moves it to is taken
+/// by `directory_moves`.
+fn tool_files(tool: &str, args: &[String], r: &mut Reading) {
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -969,45 +1122,36 @@ fn tool_files(tool: &str, args: &[String], dir: &str, out: &mut Vec<String>) {
             Some((f, v)) if a.starts_with("--") => (f, Some(v)),
             _ => (a, None),
         };
-        let value = |i: &mut usize| -> Option<String> {
-            match inline {
-                Some(v) => Some(v.to_string()),
-                None => {
-                    *i += 1;
-                    args.get(*i).cloned()
-                }
-            }
-        };
         match flag {
             "-C" | "--directory" | "--prefix" | "--cwd" | "--working-directory" => {
-                if let Some(d) = value(&mut i) {
-                    if d.starts_with(['/', '~', '$', '%']) || d.contains(':') {
-                        here.clear();
-                    } else {
-                        here = at(&here, &d);
-                    }
+                if inline.is_none() {
+                    i += 1;
                 }
             }
             "-f" | "--file" | "--makefile" | "--justfile" => {
-                if let Some(f) = value(&mut i) {
-                    named.push(f);
+                let f = match inline {
+                    Some(v) => Some(v.to_string()),
+                    None => {
+                        i += 1;
+                        args.get(i).cloned()
+                    }
+                };
+                if let Some(f) = f
+                    && !f.starts_with('/')
+                    && !f.contains(':')
+                {
+                    r.name(&f);
                 }
             }
-            _ if flag.len() > 2 && flag.starts_with("-C") && inline.is_none() => {
-                here = at(&here, &flag[2..]);
-            }
             _ if flag.len() > 2 && flag.starts_with("-f") && inline.is_none() => {
-                named.push(flag[2..].to_string());
+                r.name(&flag[2..]);
             }
             _ => {}
         }
         i += 1;
     }
-    out.extend(implied_files(tool).iter().map(|f| at(&here, f)));
-    for f in named {
-        if !f.starts_with('/') && !f.contains(':') {
-            out.push(at(&here, &f));
-        }
+    for f in implied_files(tool) {
+        r.name(f);
     }
 }
 
@@ -1069,15 +1213,8 @@ fn looks_like_script_path(w: &str) -> bool {
     }
 }
 
-/// Markers `shell_segments` puts where a subshell opens and closes. The
-/// NUL byte keeps them from looking like any word a command could hold.
-const SUBSHELL_OPEN: &str = "\0(";
-const SUBSHELL_CLOSE: &str = "\0)";
-
 /// Splits a command into simple commands at `;`, `&&`, `||`, `|`, `&`,
 /// parentheses and newlines, each a list of words with quotes removed.
-/// A subshell's start and end are marked with `SUBSHELL_OPEN` and
-/// `SUBSHELL_CLOSE` segments.
 fn shell_segments(cmd: &str) -> Vec<Vec<String>> {
     let mut segs = Vec::new();
     let mut words: Vec<String> = Vec::new();
@@ -1117,12 +1254,6 @@ fn shell_segments(cmd: &str) -> Vec<Vec<String>> {
                 end_word(&mut word, &mut in_word, &mut words);
                 if !words.is_empty() {
                     segs.push(std::mem::take(&mut words));
-                }
-                // A subshell's `cd` ends with it (third review of #51).
-                match c {
-                    '(' => segs.push(vec![SUBSHELL_OPEN.to_string()]),
-                    ')' => segs.push(vec![SUBSHELL_CLOSE.to_string()]),
-                    _ => {}
                 }
             }
             c if c.is_whitespace() => end_word(&mut word, &mut in_word, &mut words),

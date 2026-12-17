@@ -26,8 +26,12 @@ audit  style    block=never timeout=60  python tools/style_audit.py
   script or anything it loads beside it. An audit's script is also a
   protected path, so landing a change to it needs a person. SourceControl
   reads the script's name from the command (`sh x.sh`, `/bin/sh x.sh`,
-  `env python3.12 x.py`, `python -m pkg.mod`, `sh -c '...'`, `cd d && ...`);
-  a script reached some other way is not protected, so name it plainly.
+  `env python3.12 x.py`, `python -m pkg.mod`, `sh -c '...'`, `cd d && ...`).
+  Where the command changes directory, the script is protected in every
+  directory it could run in; where that place cannot be worked out (`cd
+  $DIR`, `cd ~/x`, a loop), it is protected wherever a file of that name
+  sits. A script reached some way the command does not name is not
+  protected, so name it plainly.
 
 ## Built-ins
 | Name | Kind | Finds |

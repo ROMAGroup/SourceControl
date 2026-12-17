@@ -510,7 +510,9 @@ fn review51_flock_and_subshell_cd() {
     assert!(!has("flock -w 10 build.lock ./ci.sh", "10"));
     assert!(has("(cd tools && ./a.sh); ./b.sh", "tools/a.sh"));
     assert!(has("(cd tools && ./a.sh); ./b.sh", "b.sh"));
-    assert!(!has("(cd tools && ./a.sh); ./b.sh", "tools/b.sh"));
+    // Fail closed (fourth review of #51): cmd's parentheses do not end a
+    // `cd`, so after any group the script is protected in both places.
+    assert!(has("(cd tools && ./a.sh); ./b.sh", "tools/b.sh"));
     assert!(has(
         "cd sub && (cd deeper; ./x.sh) && ./y.sh",
         "sub/deeper/x.sh"
@@ -534,7 +536,9 @@ fn review51_other_directory_forms() {
     assert!(has("npm --prefix web test", "web/package.json"));
     assert!(has("yarn --cwd web test", "web/package.json"));
     assert!(has("pushd tools && popd && ./a.sh", "a.sh"));
-    assert!(!has("pushd tools && popd && ./a.sh", "tools/a.sh"));
+    // Fail closed (fourth review of #51): moves are not followed in order,
+    // so `tools/a.sh` is protected too.
+    assert!(has("pushd tools && popd && ./a.sh", "tools/a.sh"));
     assert!(has("cd ~/x && ./a.sh", "a.sh"));
     assert!(has("cd $HOME && ./a.sh", "a.sh"));
     assert!(has(
@@ -545,4 +549,42 @@ fn review51_other_directory_forms() {
         r#"pwsh -c "Push-Location tools; Pop-Location; ./a.ps1""#,
         "a.ps1"
     ));
+}
+
+/// Fourth review of #51: where the reader cannot tell which directory a
+/// script runs in, the script is protected wherever a file of that name
+/// sits, in any directory change it does not know.
+#[test]
+fn review51_unknown_directory_fails_closed() {
+    let s = sc::gov::command_scripts;
+    for cmd in [
+        "cd \"$(dirname \"$0\")\" && ./a.sh",
+        "cd `git rev-parse --show-toplevel`/tools && ./a.sh",
+        "cd ~/ci && ./a.sh",
+        "cd /opt/ci && ./a.sh",
+        "cd .. && ./a.sh",
+        "for d in x y; do cd $d; done; ./a.sh",
+        "while true; do cd tools; ./a.sh; done",
+        "somewrapper --chdir=$WHERE ./a.sh",
+        "cd a; cd b; cd c; cd d; cd e; cd f; cd g; ./a.sh",
+    ] {
+        assert!(
+            s(cmd).contains(&"*/a.sh".to_string()),
+            "{cmd}: {:?}",
+            s(cmd)
+        );
+    }
+    // A known move keeps the place known: no wildcard.
+    assert!(!s("cd tools && ./a.sh").iter().any(|p| p.starts_with("*/")));
+    // Moves are combined in any order, so a chain is followed too.
+    assert!(s("cd a; cd b; ./x.sh").contains(&"a/b/x.sh".to_string()));
+    assert!(s("cd tools; ../run.sh").contains(&"run.sh".to_string()));
+
+    // The rules match a wildcard entry by name, in any directory.
+    let gov = sc::gov::Governance::parse("check c cd $ROOT && ./tools/a.sh\n").unwrap();
+    assert!(gov.is_check_script("tools/a.sh"));
+    assert!(gov.is_check_script("deep/down/tools/a.sh"));
+    assert!(gov.is_check_script("DEEP/Tools/A.SH"));
+    assert!(!gov.is_check_script("tools/b.sh"));
+    assert!(!gov.is_check_script("xtools/a.sh"));
 }
