@@ -48,3 +48,54 @@ fn rv62_02_many_brace_groups_do_not_overflow_the_stack() {
         .unwrap();
     h.join().unwrap();
 }
+
+/// A `/` at the edge of a `{a,b}` alternative is not trimmed the way a `/`
+/// at the edge of the whole rule is, so `{/secret}` asks globset for the
+/// path `/secret`, which never exists (paths are stored without a leading
+/// `/`). The check trimmed it per alternative and let the rule through:
+/// `secret/a.txt` stayed public (re-review of #62 at ad7d005).
+#[test]
+fn rv62_03_slash_at_the_edge_of_an_alternative_matches_nothing() {
+    for bad in [
+        "{/secret}/**",
+        "{/secret}",
+        "{//secret}/**",
+        "/{/secret}/**",
+        "{secret/}",
+        "{secret/,keys/}",
+        "secret{/}",
+    ] {
+        match Policy::parse(&format!("public **\nprivate {bad}\n")) {
+            Err(e) => assert!(e.to_string().contains("line 2"), "{bad:?}: {e}"),
+            Ok(p) => panic!(
+                "{bad:?} was accepted; secret/a.txt is {:?}",
+                p.classify("secret/a.txt")
+            ),
+        }
+    }
+    // A `/` inside an alternative, between folder names, still works.
+    let p = Policy::parse("public **\nprivate {secret/a,keys}/**\n").unwrap();
+    assert_eq!(p.classify("secret/a/b.txt"), Class::Private);
+    assert_eq!(p.classify("keys/b.txt"), Class::Private);
+}
+
+/// globset reads `[:name:]` inside a class as a POSIX class, so its `]`
+/// does not end the class. The brace scan ended the class there, which
+/// hid `./secret` from the check (inside a group) or hid the group itself
+/// (before it): `secret/a.txt` stayed public (re-review of #62 at ad7d005).
+#[test]
+fn rv62_04_posix_class_hides_a_dot_alternative() {
+    for bad in [
+        "{[[:alpha:]}],./secret}/**",
+        "{[![:digit:]}],./secret}/**",
+        "[[:alpha:]{]{./secret}/**",
+    ] {
+        match Policy::parse(&format!("public **\nprivate {bad}\n")) {
+            Err(e) => assert!(e.to_string().contains("line 2"), "{bad:?}: {e}"),
+            Ok(p) => panic!(
+                "{bad:?} was accepted; secret/a.txt is {:?}",
+                p.classify("secret/a.txt")
+            ),
+        }
+    }
+}
