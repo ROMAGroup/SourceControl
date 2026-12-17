@@ -700,8 +700,9 @@ pub fn public_key_hex(seed: &crypto::Key) -> Result<String, String> {
 /// `a && b; c | d`, after a `cd dir` (RT AU-12), and the file a tool reads
 /// on its own (`make` reads the Makefile). Grouped shell flags (`-lc`,
 /// `-euo pipefail -c`) and wrapper flags with values (`timeout 300`,
-/// `nice -n 10`) are read, and any word that names a script by path
-/// counts, wherever it stands. Other arguments are data, not code that
+/// `nice -n 10`) are read, a quoted command string given to anything
+/// (`cmd /c "..."`, `pwsh -Command "..."`) is read as a command, and any
+/// word that names a script by path counts, wherever it stands. Other arguments are data, not code that
 /// decides the result. A best effort, not a shell: a script
 /// reached some other way is not protected (docs/audits.md).
 pub fn command_scripts(cmd: &str) -> Vec<String> {
@@ -720,6 +721,13 @@ fn scripts_in(cmd: &str, start_dir: &str, out: &mut Vec<String>, depth: usize) {
         // by path is protected, wherever it stands, so a wrapper or flag
         // this reader does not know cannot hide it.
         for word in &words {
+            // A quoted command string handed to anything (`cmd /c "..."`,
+            // `pwsh -Command "..."`, `su -c "..."`) is read as a command
+            // too (second review of #51).
+            if word.contains(char::is_whitespace) {
+                scripts_in(word, &dir, out, depth + 1);
+                continue;
+            }
             let word = match word.rsplit_once('=') {
                 Some((_, v)) if word.starts_with('-') => v,
                 _ => word.as_str(),
@@ -788,6 +796,26 @@ fn scripts_in_words(words: &[String], dir: &mut String, out: &mut Vec<String>, d
     let mut args = w[1..].iter();
     while let Some(a) = args.next() {
         let flag = a.to_ascii_lowercase();
+        // `cmd /c ...`, `pwsh -Command ...`: the rest is a command.
+        let command_flag = match tool.as_str() {
+            "cmd" => flag == "/c" || flag == "/k",
+            "pwsh" | "powershell" => flag.len() >= 2 && "-command".starts_with(&flag),
+            _ => false,
+        };
+        if command_flag {
+            let rest: Vec<String> = args.cloned().collect();
+            scripts_in_words(&rest, &mut dir.clone(), out, depth + 1);
+            return;
+        }
+        if matches!(tool.as_str(), "pwsh" | "powershell")
+            && flag.len() >= 2
+            && "-file".starts_with(&flag)
+        {
+            if let Some(f) = args.next() {
+                out.push(at(dir, f));
+            }
+            return;
+        }
         if is_python(&tool) && flag == "-m" {
             if let Some(m) = args.next() {
                 let m = m.replace('.', "/");
@@ -884,6 +912,8 @@ fn is_wrapper(tool: &str) -> bool {
             | "xvfb-run"
             | "unbuffer"
             | "caffeinate"
+            | "xargs"
+            | "flock"
     )
 }
 

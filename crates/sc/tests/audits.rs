@@ -477,3 +477,25 @@ fn review51_more_spellings() {
     assert!(has("runner --script=tools/a.py", "tools/a.py"));
     assert!(!has("sh tools/a.sh tests/input.txt", "tests/input.txt"));
 }
+
+/// Second review of #51: a command string given to any program, in each
+/// common shell's spelling, quoted or not.
+#[test]
+fn review51_command_strings_in_every_shell() {
+    let s = sc::gov::command_scripts;
+    let has = |cmd: &str, p: &str| s(cmd).contains(&p.to_string());
+    for (cmd, p) in [
+        ("sh -c 'python tools/a.py'", "tools/a.py"),
+        ("powershell -c \"python tools/a.py\"", "tools/a.py"),
+        ("pwsh -NoProfile -File tools/a.ps1", "tools/a.ps1"),
+        ("cmd /C make", "makefile"),
+        ("CMD /K \"cd sub && make\"", "sub/makefile"),
+        ("env FOO=1 sh -c 'sh tools/a.sh'", "tools/a.sh"),
+        ("nice -n 5 bash -lc 'python tools/a.py'", "tools/a.py"),
+        ("echo x | xargs sh -c 'make'", "makefile"),
+        ("su ci -c 'sh tools/a.sh'", "tools/a.sh"),
+        ("docker run img sh -c 'python tools/a.py'", "tools/a.py"),
+    ] {
+        assert!(has(cmd, p), "{cmd} -> {p}: {:?}", s(cmd));
+    }
+}
