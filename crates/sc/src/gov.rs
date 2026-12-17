@@ -933,7 +933,10 @@ fn directory_moves(words: &[String], r: &mut Reading) {
         // A setting that makes a shell run a file first, or changes where
         // `cd` looks (`BASH_ENV=env.sh bash -c ...`, sixth review of #51).
         let moving_setting = setting_name(w).is_some_and(|k| moving_setting(&k));
+        // `[Environment]::SetEnvironmentVariable(...)` can set any of them;
+        // its name is in the next part of the command (ninth review of #51).
         if moving_setting
+            || lower.contains("setenvironmentvariable")
             || (lower == "." && after_keyword)
             || lower == "source"
             || lower == "call"
@@ -1121,6 +1124,11 @@ fn scripts_in_words(words: &[String], r: &mut Reading, depth: usize) {
             args.next();
             continue;
         }
+        // `--check-hash-based-pycs MODE` takes a value (ninth review).
+        if is_python(&tool) && flag == "--check-hash-based-pycs" {
+            args.next();
+            continue;
+        }
         // `-m NAME`, joined (`-mNAME`) or grouped (`-Bm NAME`): eighth
         // review of #51.
         if is_python(&tool) && a.starts_with('-') && !a.starts_with("--") {
@@ -1166,32 +1174,30 @@ fn given_a_script(rest: &[String], r: &mut Reading, depth: usize) {
 }
 
 /// The files `python -m a.b.c` runs: the module or package itself, and
-/// every parent package's `__init__.py` first; and each one's compiled
-/// copy in `__pycache__`, which Python can load without reading the source
-/// (`py_compile` unchecked-hash mode, eighth review of #51).
+/// every parent package's `__init__` first. Python finds each by more
+/// than one ending (`.py`, `.pyc`, `.so`, `.pyd`) and a package directory
+/// wins over a module, so each counts with any ending beside it, and so
+/// does its compiled copy in `__pycache__`, which Python can load without
+/// reading the source (eighth and ninth reviews of #51).
 fn python_module(m: &str, r: &mut Reading) {
     let path = m.replace('.', "/");
-    let mut files = vec![
-        format!("{path}.py"),
-        format!("{path}/__main__.py"),
-        format!("{path}/__init__.py"),
+    let mut stems = vec![
+        path.clone(),
+        format!("{path}/__main__"),
+        format!("{path}/__init__"),
     ];
     let parts: Vec<&str> = path.split('/').collect();
     for n in 1..parts.len() {
-        files.push(format!("{}/__init__.py", parts[..n].join("/")));
+        stems.push(format!("{}/__init__", parts[..n].join("/")));
     }
-    for f in files {
-        if let Some((dir, file)) = f.rsplit_once('/').or(Some(("", f.as_str())))
-            && let Some(stem) = file.strip_suffix(".py")
-        {
-            let cache = if dir.is_empty() {
-                format!("__pycache__/{stem}.*")
-            } else {
-                format!("{dir}/__pycache__/{stem}.*")
-            };
-            r.name(&cache);
-        }
-        r.name(&f);
+    for stem in stems {
+        let (dir, file) = match stem.rsplit_once('/') {
+            Some((d, f)) => (format!("{d}/"), f),
+            None => (String::new(), stem.as_str()),
+        };
+        r.name(&format!("{stem}.py"));
+        r.name(&format!("{stem}.*"));
+        r.name(&format!("{dir}__pycache__/{file}.*"));
     }
 }
 
@@ -1341,9 +1347,10 @@ fn setting_name(w: &str) -> Option<String> {
     let lower = w.to_ascii_lowercase();
     let ps = lower
         .strip_prefix("$env:")
+        .or_else(|| lower.strip_prefix("${env:"))
         .or_else(|| lower.strip_prefix("env:"));
     let name = match ps {
-        Some(rest) => rest.split('=').next().unwrap_or("").trim(),
+        Some(rest) => rest.split(['=', '}']).next().unwrap_or("").trim(),
         None if is_assignment(w) => lower.split_once('=').map(|(k, _)| k)?,
         None => return None,
     };
