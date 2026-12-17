@@ -909,13 +909,21 @@ fn directory_moves(words: &[String], r: &mut Reading) {
             continue;
         }
         let (flag, inline) = match lower.split_once('=') {
-            Some((f, _)) if lower.starts_with("--") => (f.to_string(), w.split_once('=').map(|x| x.1)),
+            Some((f, _)) if lower.starts_with("--") => {
+                (f.to_string(), w.split_once('=').map(|x| x.1))
+            }
             _ => (lower.clone(), None),
         };
         let dir_flag = w == "-C"
             || matches!(
                 flag.as_str(),
-                "--chdir" | "--cwd" | "--directory" | "--prefix" | "--working-directory" | "-wd" | "--wd"
+                "--chdir"
+                    | "--cwd"
+                    | "--directory"
+                    | "--prefix"
+                    | "--working-directory"
+                    | "-wd"
+                    | "--wd"
             )
             || (flag.len() >= 4 && "-workingdirectory".starts_with(&flag));
         if dir_flag {
