@@ -119,3 +119,32 @@ fn rv62_05_unclosed_classes_do_not_take_quadratic_time() {
         );
     }
 }
+
+/// rv62_02's rules are now refused by the 4,096-byte cap before the brace
+/// scan runs, so it no longer reaches the `{` limit (MAX_BRACES). Without
+/// that limit, rules under the cap still recurse once per group and
+/// overflow a 2 MB thread stack: `sc` aborts on an imported rule. These
+/// stay under the cap, so the `{` limit itself is what keeps them safe
+/// (fourth review of #62, reviewer session_01DUMY7sDARcBrqCur4xRTN7).
+#[test]
+fn rv62_06_many_brace_groups_under_the_length_cap_are_refused() {
+    let h = std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(|| {
+            for rule in [
+                format!("{}a{}", "{".repeat(2_047), "}".repeat(2_047)),
+                "{a}".repeat(1_365),
+                "{a,".repeat(1_365),
+            ] {
+                assert!(rule.len() <= 4_096, "{} bytes", rule.len());
+                assert!(
+                    Policy::parse(&format!("private {rule}\n")).is_err(),
+                    "a rule of {} bytes with {} {{ was accepted",
+                    rule.len(),
+                    rule.matches('{').count()
+                );
+            }
+        })
+        .unwrap();
+    h.join().unwrap();
+}
