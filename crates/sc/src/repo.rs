@@ -1775,6 +1775,13 @@ impl Repo {
     /// saved, so an edit in the same clock tick as the save is never missed.
     fn working_entries(&self, pol: &Policy) -> Result<Vec<WorkEntry>> {
         const SLACK_NS: u128 = 2_000_000_000;
+        // The cache vouches for files as they were when we started looking,
+        // not when hashing finished: with one-second file times and a slow
+        // tree, an edit in the second a file was read would otherwise look
+        // two seconds old by the time the cache is saved.
+        let started_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
         let index = self.read_index();
         let policy_hash =
             content_hash(&fs::read(self.root.join(policy::POLICY_FILE)).unwrap_or_default());
@@ -1819,9 +1826,7 @@ impl Repo {
         });
         let mut out = Vec::with_capacity(files.len());
         let mut fresh = StatIndex {
-            saved_ns: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos()),
+            saved_ns: started_ns,
             policy: policy_hash,
             files: BTreeMap::new(),
         };
