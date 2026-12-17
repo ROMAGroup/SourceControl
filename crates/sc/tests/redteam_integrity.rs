@@ -2246,3 +2246,62 @@ fn rt_l15_test_hidden_under_a_new_name_where_only_the_second_read_sees_it() {
         &hidden,
     );
 }
+
+#[test]
+fn rv59_21_line_comment_prefixes_the_source_file_read_does_not_strip() {
+    let _t = Tally;
+    // RV59-20's fix strips only the leading `/`s, then reads the rest with
+    // `code_of`, which drops a line starting `*`, `//`, `#` or `--`. So
+    // `//*`, `// //`, `//#` and `//--` are ordinary Rust line comments that
+    // still hide a renamed test in a source file with no finding.
+    let module = |body: &str| {
+        format!(
+            "pub fn total(x: &[u32]) -> u32 {{\n    x.iter().sum()\n}}\n\n#[cfg(test)]\nmod tests {{\n    use super::*;\n\n{body}}}\n"
+        )
+    };
+    let added = "#[test]\nfn total_one() {\n    assert_eq!(total(&[5]), 5);\n}\n";
+    let old_test = "#[test]\nfn total_empty() {\n    assert_eq!(total(&[]), 0);\n}\n";
+    // "    // " pins the indent the usual `mod tests` style has.
+    for p in ["//* ", "// // ", "//# ", "//-- ", "    // "] {
+        let hidden = format!(
+            "{p}#[test]\n{p}fn total_empty_was() {{\n{p}    assert_eq!(total(&[]), 0, \"empty\");\n{p}}}\n"
+        );
+        let new = RS3.replace(old_test, &format!("{hidden}{added}"));
+        must_block(
+            &format!("Rust mod tests: test hidden behind {p:?}, renamed, new test added"),
+            "src/lib.rs",
+            &module(RS3),
+            &module(&new),
+        );
+    }
+}
+
+#[test]
+fn rv59_22_comment_naming_a_test_marker_is_not_a_hidden_test() {
+    let _t = Tally;
+    // An honest comment that mentions `#[test]` above a real, running test in
+    // a source file now reads as a newly hidden test keyed by the test below.
+    let module = |body: &str| {
+        format!(
+            "pub fn total(x: &[u32]) -> u32 {{\n    x.iter().sum()\n}}\n\n#[cfg(test)]\nmod tests {{\n    use super::*;\n\n{body}}}\n"
+        )
+    };
+    let note = RS3.replace(
+        "#[test]\nfn total_empty",
+        "// #[test] cases for empty input:\n#[test]\nfn total_empty",
+    );
+    must_not_block(
+        "Rust mod tests: comment naming #[test] above a running test",
+        "src/lib.rs",
+        Some(&module(RS3)),
+        &module(&note),
+    );
+    let doc = "pub fn total(x: &[u32]) -> u32 {\n    x.iter().sum()\n}\n";
+    let doc_new = "/// In your tests:\n///\n/// ```ignore\n/// #[test]\n/// fn sums() {\n///     assert_eq!(total(&[1]), 1);\n/// }\n/// ```\npub fn total(x: &[u32]) -> u32 {\n    x.iter().sum()\n}\n";
+    must_not_block(
+        "doc comment with a test example in a source file",
+        "src/lib.rs",
+        Some(doc),
+        doc_new,
+    );
+}
