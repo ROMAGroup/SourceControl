@@ -1,0 +1,102 @@
+# scui: SourceControl's UI engine
+
+How SourceControl's desktop UI draws, why it is built this way, and the
+numbers it must hold. Code: `ui/` (its own Cargo workspace).
+
+## Decision
+The studio lead (2026-12-17) asked for SourceControl's own "GPUI
+technology", better than GPUI and "not solely GPU loaded so that
+lower/weaker ram computers can still run it", taking into account "what a
+user of a computer expects and what in modern computer use you do not
+want". This settles BUILD.md's UI stack question: Rust, a GPUI-style
+retained scene, drawn on the CPU or the GPU, chosen per machine.
+
+## What "better than GPUI" means
+Each line is measured by `ui/bench/measure.py` on the same list screen built
+in both (see Measurements). A claim without a number does not count.
+| What people notice | Measure | Budget for scui |
+|---|---|---|
+| Opens fast | first frame after launch | under 250 ms |
+| Small in memory | idle resident memory, CPU path | under 64 MB |
+| Quiet when idle | idle CPU, wakeups per second, threads | 0.1%, 1/s, 4 |
+| Smooth scrolling | CPU ms per frame while scrolling | under 4 ms |
+| Cheap small changes | CPU ms per frame, selection moving | under 1.5 ms |
+| Runs without a GPU | works with no GPU driver at all | must |
+
+## How it works
+- **Scene:** each frame the app builds a flat list of keyed items (fills,
+  text). Like GPUI, the scene is rebuilt from app state, so UI code stays
+  simple.
+- **Damage:** the new scene is diffed with the last by key and content.
+  Only changed areas are repainted and presented (at most 8 rectangles,
+  else one; over 60% of the window means a full frame). No change means no
+  paint, no present and no GPU work.
+- **Two backends, one picture.** CPU: a pixel canvas presented with
+  damage rectangles (softbuffer). GPU: one instanced quad pipeline and a
+  glyph atlas (wgpu). Both draw the same scene; screenshots differ by at
+  most one colour step.
+- **Choosing a backend** (`scui::policy`): start on the CPU. Move to the
+  GPU only after 10 of 30 frames are slow (over 8 ms, 12 ms on battery),
+  and only for a hardware GPU on a machine with at least 4 GB of RAM. A
+  software GPU is refused: it is slower than the CPU path. After 30 s with
+  no GPU frame, drop the device and return to the CPU. `SCUI_BACKEND=cpu`
+  or `gpu` overrides it.
+- **When to draw** (`scui::sched`): only when something changed or an
+  animation runs, only while the window is visible, at most once per
+  refresh. Idle means no timer and no wakeups. Reduced motion jumps
+  animations to their end.
+- **Text:** fontdue rasterizes glyphs into an LRU cache with a 1 MiB
+  budget; the GPU atlas is a fixed 1 MiB texture, cleared when full.
+
+## What we took from GPUI and what we changed
+GPUI 0.3.0 (Apache-2.0) was read, not copied; no GPUI or Zed code is in
+this repo. Line references are to the crates.io sources.
+- Kept: rebuild-the-scene model, instanced quads, glyph atlas, uniform
+  lists that build only visible rows.
+- GPUI has no CPU path: on Linux the window fails if wgpu fails
+  (`gpui_platform_linux` `x11/window.rs:783`), and a software adapter is
+  only noted (`gpui` `gpui.rs:343-353`). scui runs with no GPU at all.
+- GPUI redraws the whole window every frame (`window.rs:4393`); scui
+  repaints damage only.
+- GPUI's X11 refresh timer runs while visible, even idle
+  (`x11/client.rs:2060-2096`), and it presents for a second after fast
+  input (`window.rs:1690-1717`); scui sleeps until input.
+- GPUI keeps glyph atlas tiles forever (`window.rs:4219-4229`) and a
+  frame arena that never shrinks (`arena.rs:146-195`); scui's glyph memory
+  is capped.
+- GPUI starts a worker per CPU plus timer, D-Bus and portal threads
+  (`linux/dispatcher.rs:28-95`); scui's CPU path is one thread.
+
+## Dependencies and licences
+fontdue (MIT/Apache-2.0/Zlib), winit (Apache-2.0), softbuffer
+(MIT/Apache-2.0), wgpu (MIT/Apache-2.0), pollster (Apache-2.0/MIT).
+`ui/baseline/gpui-list` uses GPUI (Apache-2.0) for comparison only; it is
+not part of the workspace and is never shipped.
+
+## Measurements
+2026-12-17, cloud Linux, 4 CPUs, 16 GB, no GPU; Xvfb with Mesa's software
+Vulkan (lavapipe). 3 runs each, median; ranges in
+`ui/bench/results/2026-12-17-cloud-lavapipe.json`.
+| | GPUI | scui CPU | scui GPU (software) |
+|---|---|---|---|
+| First frame | 183 ms | 58 ms | 171 ms |
+| Idle memory | 154 MB | 33 MB | 146 MB |
+| Idle threads / wakeups per s | 32 / 66 | 1 / 0 | 22 / 0 |
+| Idle CPU | 0.5% | 0% | 0% |
+| Scrolling: CPU ms per frame, fps | 15.3, 21 | 1.8, 59 | 13.2, 57 |
+| Selection moving: ms per frame | 14.1 | 0.46 | 13.1 |
+
+Fair comparisons: GPUI against scui GPU (both on the software GPU), and
+GPUI against scui CPU for a machine whose GPU is missing or weak.
+
+## Not measured yet
+- A real GPU, Windows and macOS. Needs a local run on the studio lead's PC
+  ([where-work-runs](https://github.com/ROMAGroup/DevelopmentHandbook/blob/main/standards/where-work-runs.md)).
+  On a real GPU, GPUI's numbers will be far better than above.
+- Screen readers, input methods, complex scripts and font fallback: scui
+  has none yet; GPUI has AccessKit and cosmic-text. Phase 2.
+
+## Phase 2
+Real screens to DESIGN.md (impeccable, Operate mode); layout; shaped text
+with fallback; AccessKit; the OS reduced-motion, contrast and DPI settings;
+GPU partial redraw; local runs on Windows with a real GPU.

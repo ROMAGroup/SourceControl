@@ -1,0 +1,88 @@
+//! Integer pixel geometry. The CPU path works in whole device pixels, so
+//! nothing here rounds.
+
+/// A rectangle in device pixels. Empty when `w` or `h` is not positive.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl Rect {
+    pub const fn new(x: i32, y: i32, w: i32, h: i32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.w <= 0 || self.h <= 0
+    }
+
+    pub fn right(&self) -> i32 {
+        self.x.saturating_add(self.w)
+    }
+
+    pub fn bottom(&self) -> i32 {
+        self.y.saturating_add(self.h)
+    }
+
+    pub fn area(&self) -> i64 {
+        if self.is_empty() {
+            0
+        } else {
+            i64::from(self.w) * i64::from(self.h)
+        }
+    }
+
+    /// The overlap of two rectangles, or `None` when they don't overlap.
+    pub fn intersect(&self, o: &Rect) -> Option<Rect> {
+        let x = self.x.max(o.x);
+        let y = self.y.max(o.y);
+        let r = Rect::new(
+            x,
+            y,
+            self.right().min(o.right()) - x,
+            self.bottom().min(o.bottom()) - y,
+        );
+        (!r.is_empty()).then_some(r)
+    }
+
+    /// The smallest rectangle holding both. An empty side is ignored.
+    pub fn union(&self, o: &Rect) -> Rect {
+        if self.is_empty() {
+            return *o;
+        }
+        if o.is_empty() {
+            return *self;
+        }
+        let x = self.x.min(o.x);
+        let y = self.y.min(o.y);
+        Rect::new(
+            x,
+            y,
+            self.right().max(o.right()) - x,
+            self.bottom().max(o.bottom()) - y,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn intersect_and_union() {
+        let a = Rect::new(0, 0, 10, 10);
+        let b = Rect::new(5, 5, 10, 10);
+        assert_eq!(a.intersect(&b), Some(Rect::new(5, 5, 5, 5)));
+        assert_eq!(a.union(&b), Rect::new(0, 0, 15, 15));
+        assert_eq!(
+            a.intersect(&Rect::new(10, 0, 5, 5)),
+            None,
+            "touching edges do not overlap"
+        );
+        assert_eq!(Rect::default().union(&a), a);
+        assert_eq!(Rect::new(0, 0, -3, 4).area(), 0);
+    }
+}

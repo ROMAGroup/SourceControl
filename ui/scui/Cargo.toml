@@ -1,0 +1,11 @@
+[package]
+name = "scui"
+version = "0.1.0"
+description = "SourceControl's UI core: scene, damage tracking, CPU raster, glyph cache, backend policy, frame scheduler"
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Glyph rasterizer, no_std, pure Rust, MIT OR Apache-2.0 OR Zlib.
+fontdue = "0.9.5"

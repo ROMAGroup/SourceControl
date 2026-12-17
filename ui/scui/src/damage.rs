@@ -1,0 +1,182 @@
+//! Damage: which pixels differ between the last scene and the next.
+//!
+//! GPUI redraws and presents the whole window on any change (gpui-0.3.0
+//! `src/window.rs:4393` hands the full scene to the renderer; there is no
+//! partial redraw). That is fine on a GPU and expensive on a CPU, so scui
+//! compares keyed items and repaints only the rectangles that changed.
+//! Moving the hover from one row to the next repaints two rows, not the
+//! window.
+
+use crate::geom::Rect;
+use crate::scene::{Scene, fingerprint};
+use std::collections::HashMap;
+
+/// More separate rectangles than this are merged into their union: each
+/// rectangle costs a clip pass over the scene, so a few big ones beat many
+/// small ones.
+pub const MAX_RECTS: usize = 8;
+/// Above this share of the window, repaint everything: the bookkeeping no
+/// longer pays.
+pub const FULL_PERCENT: i64 = 60;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Damage {
+    /// Nothing changed: don't paint and don't present.
+    None,
+    /// Repaint these rectangles only. Never empty, never overlapping.
+    Rects(Vec<Rect>),
+    /// Repaint the whole window.
+    Full,
+}
+
+/// Compares two scenes for a window of `viewport` size.
+pub fn diff(prev: &Scene, next: &Scene, viewport: Rect) -> Damage {
+    let mut before: HashMap<u64, (u64, Rect)> = HashMap::with_capacity(prev.items.len());
+    let mut last = None;
+    for it in &prev.items {
+        before.insert(it.key, (fingerprint(it, last), it.bounds));
+        last = Some(it.key);
+    }
+    let mut dirty: Vec<Rect> = Vec::new();
+    let mut last = None;
+    for it in &next.items {
+        match before.remove(&it.key) {
+            Some((fp, _)) if fp == fingerprint(it, last) => {}
+            Some((_, old)) => {
+                dirty.push(old);
+                dirty.push(it.bounds);
+            }
+            None => dirty.push(it.bounds),
+        }
+        last = Some(it.key);
+    }
+    // Items that are gone leave their old pixels behind.
+    dirty.extend(before.into_values().map(|(_, r)| r));
+    let mut dirty: Vec<Rect> = dirty
+        .iter()
+        .filter_map(|r| r.intersect(&viewport))
+        .collect();
+    if dirty.is_empty() {
+        return Damage::None;
+    }
+    merge(&mut dirty);
+    let area: i64 = dirty.iter().map(Rect::area).sum();
+    if area * 100 >= viewport.area() * FULL_PERCENT {
+        Damage::Full
+    } else {
+        Damage::Rects(dirty)
+    }
+}
+
+/// Merges overlapping rectangles until none overlap, then caps the count.
+fn merge(rects: &mut Vec<Rect>) {
+    let mut changed = true;
+    while changed {
+        changed = false;
+        'outer: for i in 0..rects.len() {
+            for j in i + 1..rects.len() {
+                if rects[i].intersect(&rects[j]).is_some() {
+                    rects[i] = rects[i].union(&rects[j]);
+                    rects.swap_remove(j);
+                    changed = true;
+                    break 'outer;
+                }
+            }
+        }
+    }
+    if rects.len() > MAX_RECTS {
+        let all = rects.iter().fold(Rect::default(), |a, r| a.union(r));
+        rects.clear();
+        rects.push(all);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VIEW: Rect = Rect::new(0, 0, 1000, 1000);
+
+    fn rows(hover: Option<usize>) -> Scene {
+        let mut s = Scene::default();
+        for i in 0..20 {
+            let r = Rect::new(0, i as i32 * 20, 1000, 20);
+            let color = if hover == Some(i) {
+                0xff33_3333
+            } else {
+                0xff11_1111
+            };
+            s.fill(i as u64, r, color);
+        }
+        s
+    }
+
+    #[test]
+    fn same_scene_is_no_damage() {
+        assert_eq!(diff(&rows(None), &rows(None), VIEW), Damage::None);
+    }
+
+    #[test]
+    fn hover_move_repaints_two_rows_only() {
+        let d = diff(&rows(Some(3)), &rows(Some(4)), VIEW);
+        // Rows 3 and 4 touch but do not overlap, so they stay two rectangles.
+        let Damage::Rects(r) = d else {
+            panic!("expected rects, got {d:?}")
+        };
+        let area: i64 = r.iter().map(Rect::area).sum();
+        assert_eq!(area, 2 * 20 * 1000);
+    }
+
+    #[test]
+    fn removed_item_damages_its_old_place() {
+        let a = rows(None);
+        let mut b = rows(None);
+        b.items.pop();
+        assert_eq!(
+            diff(&a, &b, VIEW),
+            Damage::Rects(vec![Rect::new(0, 380, 1000, 20)])
+        );
+    }
+
+    #[test]
+    fn paint_order_change_counts() {
+        let mut a = Scene::default();
+        a.fill(1, Rect::new(0, 0, 10, 10), 1);
+        a.fill(2, Rect::new(5, 5, 10, 10), 2);
+        let mut b = a.clone();
+        b.items.swap(0, 1);
+        assert_ne!(diff(&a, &b, VIEW), Damage::None);
+    }
+
+    #[test]
+    fn big_change_is_full_and_offscreen_is_ignored() {
+        let a = rows(None);
+        let mut b = rows(None);
+        for it in &mut b.items {
+            it.bounds.y += 1;
+        }
+        // The rows fill the top 400 pixels: in a 400-pixel window that is all of it.
+        assert_eq!(diff(&a, &b, Rect::new(0, 0, 1000, 400)), Damage::Full);
+        let mut c = rows(None);
+        c.fill(999, Rect::new(2000, 2000, 50, 50), 0);
+        assert_eq!(diff(&a, &c, VIEW), Damage::None);
+    }
+
+    #[test]
+    fn many_rects_merge_and_never_overlap() {
+        let a = Scene::default();
+        let mut b = Scene::default();
+        for i in 0..30 {
+            b.fill(i, Rect::new(i as i32 * 10, 0, 5, 5), 0);
+        }
+        let Damage::Rects(r) = diff(&a, &b, VIEW) else {
+            panic!()
+        };
+        assert!(r.len() <= MAX_RECTS);
+        for (i, x) in r.iter().enumerate() {
+            for y in &r[i + 1..] {
+                assert!(x.intersect(y).is_none());
+            }
+        }
+    }
+}

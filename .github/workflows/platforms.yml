@@ -23,7 +23,14 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            ui
       # Every test, red-team suites included; format and lint are the same
       # on every OS and already run on Linux before merge.
       # --no-fail-fast: one failing test file must not hide the others.
       - run: cargo test --workspace --no-fail-fast
+      # The UI engine's own workspace (docs/ui/engine.md); builds the window
+      # shell with both backends on Windows and macOS.
+      - run: cargo test --manifest-path ui/Cargo.toml --no-fail-fast
