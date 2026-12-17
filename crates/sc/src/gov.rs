@@ -915,7 +915,17 @@ fn directory_moves(words: &[String], r: &mut Reading) {
                 "if" | "then" | "else" | "elif" | "do" | "!" | "{" | "time" | "exec"
             );
         let tool = program_name(w);
-        if (lower == "." && after_keyword)
+        // A setting that makes a shell run a file first, or changes where
+        // `cd` looks (`BASH_ENV=env.sh bash -c ...`, sixth review of #51).
+        let moving_setting = is_assignment(w)
+            && w.split_once('=').is_some_and(|(k, _)| {
+                matches!(
+                    k,
+                    "BASH_ENV" | "ENV" | "ZDOTDIR" | "CDPATH" | "PROMPT_COMMAND" | "HOME"
+                ) || k.starts_with("BASH_FUNC_")
+            });
+        if moving_setting
+            || (lower == "." && after_keyword)
             || lower == "source"
             || lower == "call"
             || [".ps1", ".bat", ".cmd"].iter().any(|e| tool.ends_with(e))
@@ -1001,10 +1011,24 @@ fn scripts_in_words(words: &[String], r: &mut Reading, depth: usize) {
                 // A skipped word that is not a flag, a setting or a number
                 // may be a flag's value that picks the directory (`sudo -D
                 // tools`, fifth review of #51): the place is unknown.
+                // A value joined to its flag counts the same way (`sudo
+                // -Dtools`, `--chdir=d`; `nice -n10` is a number), and
+                // sudo's login shell starts in the home directory (sixth
+                // review of #51).
+                let tool = program_name(x);
                 if rest[..start].iter().any(|a| {
-                    !a.starts_with('-')
-                        && !is_assignment(a)
-                        && !a.starts_with(|c: char| c.is_ascii_digit())
+                    let value = if let Some(long) = a.strip_prefix("--") {
+                        long.split_once('=').map(|(_, v)| v)
+                    } else if a.starts_with('-') {
+                        a.get(2..).filter(|v| !v.is_empty())
+                    } else if is_assignment(a) {
+                        None
+                    } else {
+                        Some(a.as_str())
+                    };
+                    value.is_some_and(|v| !v.starts_with(|c: char| c.is_ascii_digit()))
+                        || (matches!(tool.as_str(), "sudo" | "doas")
+                            && matches!(a.as_str(), "-i" | "--login"))
                 }) {
                     r.unknown = true;
                 }
@@ -1038,6 +1062,13 @@ fn scripts_in_words(words: &[String], r: &mut Reading, depth: usize) {
     if !is_interpreter(&tool) {
         if !first.starts_with('/') {
             r.name(first);
+            // `./setup` or `tools\setup` with no extension: PowerShell runs
+            // setup.ps1 and cmd runs setup.bat, in the same shell, which
+            // keeps any move it makes (sixth review of #51).
+            let last = first.rsplit(['/', '\\']).next().unwrap_or("");
+            if first.contains(['/', '\\']) && !last.contains('.') {
+                r.unknown = true;
+            }
         }
         // A program this reader does not know, given a script (`find
         // -execdir ./a.sh`, `git submodule foreach ./a.sh`, `start /D d
@@ -1065,6 +1096,7 @@ fn scripts_in_words(words: &[String], r: &mut Reading, depth: usize) {
             if let Some(f) = args.next() {
                 r.name(f);
             }
+            given_a_script(args.as_slice(), r, depth);
             return;
         }
         // `pwsh -wd DIR`: the directory was taken by `directory_moves`.
@@ -1079,13 +1111,24 @@ fn scripts_in_words(words: &[String], r: &mut Reading, depth: usize) {
                 r.name(&format!("{m}/__main__.py"));
                 r.name(&format!("{m}/__init__.py"));
             }
+            given_a_script(args.as_slice(), r, depth);
             return;
         }
         if a.starts_with('-') || a.starts_with('/') {
             continue;
         }
         r.name(a);
+        given_a_script(args.as_slice(), r, depth);
         return;
+    }
+}
+
+/// A script handed another script (`bash each.sh ./a.sh`, `python
+/// each.py ./a.sh`) can run it from anywhere, like `find -execdir`: the
+/// place is unknown (sixth review of #51).
+fn given_a_script(rest: &[String], r: &mut Reading, depth: usize) {
+    if rest.iter().any(|a| names_a_script(a, depth)) {
+        r.unknown = true;
     }
 }
 
@@ -1127,8 +1170,11 @@ fn shell_args(args: &[String], r: &mut Reading, depth: usize) {
     let Some(word) = args.get(i) else { return };
     if command {
         scripts_in(word, r, depth + 1);
-    } else if !word.starts_with('/') {
-        r.name(word);
+    } else {
+        if !word.starts_with('/') {
+            r.name(word);
+        }
+        given_a_script(&args[i + 1..], r, depth);
     }
 }
 
