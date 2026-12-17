@@ -527,7 +527,7 @@ mod tests {
     /// A random history of `n` commits: chains, branches, merges and
     /// criss-cross merges (two parents picked from anything earlier).
     fn history(repo: &Repo, rng: &mut Rng, n: usize) -> Vec<String> {
-        let mut batch = Vec::new();
+        let mut batch: Vec<(String, Vec<u8>)> = Vec::new();
         let tree = repo.write_tree(&BTreeMap::new(), &mut batch).unwrap();
         repo.write_batch(&batch).unwrap();
         let mut ids: Vec<String> = Vec::new();

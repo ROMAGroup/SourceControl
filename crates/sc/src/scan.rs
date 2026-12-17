@@ -71,8 +71,9 @@ fn rules() -> &'static [Rule] {
             r(
                 "assigned-secret",
                 Block,
-                // Keyword may follow `_` (DB_PASSWORD) and carry a suffix (SECRET_ACCESS_KEY).
-                r#"(?i)(?:\b|_)(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?key|auth[_-]?token|access[_-]?token|client[_-]?secret|private[_-]?key)[a-z0-9_]*["']?\s*(?:==?|:\s|:["'])\s*["']?([^\s"',;]{12,})"#,
+                // Keyword may follow `_` (DB_PASSWORD) and carry a suffix (SECRET_ACCESS_KEY);
+                // `:=`, `::=` and `?=` assign too (Go, Make).
+                r#"(?i)(?:\b|_)(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?key|auth[_-]?token|access[_-]?token|client[_-]?secret|private[_-]?key)[a-z0-9_]*["']?\s*(?:==?|::?=|\?=|:\s|:["'])\s*["']?([^\s"',;]{12,})"#,
                 Some(1),
                 3.5,
             ),
@@ -279,6 +280,11 @@ mod tests {
         assert!(kinds("password = \"changeme-please-now\"").is_empty());
         assert!(kinds("api_key = \"your-api-key-here\"").is_empty());
         assert!(kinds("password = aaaaaaaaaaaaaaaa").is_empty());
+        // Go, Make and Pascal assignments.
+        for op in [":=", "::=", "?="] {
+            let line = format!("password {op} \"k9#Fq2!zLp0@xW7v\"");
+            assert_eq!(kinds(&line), ["assigned-secret"], "{line}");
+        }
         assert!(kinds("let password = read_password_from_env();").is_empty());
         assert!(
             kinds("PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(kp.serialize_der()))").is_empty()
