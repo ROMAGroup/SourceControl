@@ -1,0 +1,18 @@
+# SourceControl's UI layer (scui) and the window shell that runs it.
+# A separate workspace so `cargo xtask check` for the version-control core
+# stays fast: the shell pulls in winit, softbuffer and wgpu. CI checks this
+# workspace in its own `ui` job (.github/workflows/ci.yml). How it works:
+# docs/ui/engine.md.
+[workspace]
+resolver = "3"
+members = ["scui", "shell"]
+# The GPUI comparison app, built only by hand (its README).
+exclude = ["baseline"]
+
+[workspace.package]
+edition = "2024"
+license-file = "../LICENSE"
+publish = false
+
+[profile.release]
+debug = false
