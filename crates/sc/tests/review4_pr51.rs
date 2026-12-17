@@ -29,7 +29,10 @@ fn review51d_shell_keywords_before_cd() {
 /// `pwsh -WorkingDirectory DIR` (`-wd`) starts in DIR.
 #[test]
 fn review51d_pwsh_working_directory() {
-    assert!(has("pwsh -WorkingDirectory tools -File a.ps1", "tools/a.ps1"));
+    assert!(has(
+        "pwsh -WorkingDirectory tools -File a.ps1",
+        "tools/a.ps1"
+    ));
     assert!(has(r#"pwsh -wd tools -c "./a.ps1""#, "tools/a.ps1"));
 }
 
