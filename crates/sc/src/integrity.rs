@@ -17,6 +17,8 @@ use regex::bytes::RegexBuilder;
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 
+mod live;
+
 /// How serious a finding is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -177,10 +179,11 @@ fn rules() -> &'static Rules {
             // A marker that switches one test off.
             skip: re(
                 r#"(?x)
-                    \#\[ignore\b | \#\[should_panic\b
-                  | \#\[cfg_attr\(.*\bignore\b
-                  # Any cfg but a bare `test`: `never`, `not(test)`, `any(..)`.
-                  | \#\[cfg\(\s*(?:[^t\s]|t[^e]|te[^s]|tes[^t]|test\s*[^\s)])
+                    \#!?\[ignore\b | \#\[should_panic\b
+                  | \#!?\[cfg_attr\(.*\bignore\b
+                  # Any cfg but a bare `test`: `never`, `not(test)`, `any(..)`,
+                  # also as an inner attribute that drops a whole file.
+                  | \#!?\[cfg\(\s*(?:[^t\s]|t[^e]|te[^s]|tes[^t]|test\s*[^\s)])
                   | @(?:pytest\.)?mark\.(?:skip|skipif|xfail)\b
                   | @(?:unittest\.)?(?:skip|skipIf|skipUnless|expectedFailure)\b
                   | \bpytest\.(?:skip|xfail|importorskip)\s*\(
@@ -458,7 +461,12 @@ fn text(d: Option<&[u8]>) -> Option<std::borrow::Cow<'_, str>> {
 /// A line with its comments removed, for counting what the code does (a
 /// commented-out assertion checks nothing).
 fn code_of(line: &str) -> &str {
+    // Comments and strings blanked by the live reader leave white space.
+    let line = line.trim_end();
     let t = line.trim_start();
+    if t.is_empty() {
+        return "";
+    }
     if t.starts_with('#') && !t.starts_with("#[") && !t.starts_with("#!") {
         return "";
     }
@@ -546,6 +554,87 @@ fn test_stem(name: &str) -> &str {
     n.strip_suffix("_test").unwrap_or(n)
 }
 
+/// Whether a line, as code, declares a test or checks something.
+fn testy(r: &Rules, test: bool, line: &str) -> bool {
+    let c = code_of(line);
+    r.decl.is_match(c) || r.assert.is_match(c) || (test && r.decl_named.is_match(c))
+}
+
+/// A line's text without white space, to match a line across versions.
+fn squash(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// Test lines in `raw` that `live` (the same text with comments and strings
+/// blanked) no longer reads as tests: the hidden text, without its comment
+/// or quote marks, with its line number.
+fn hidden_lines(r: &Rules, test: bool, raw: &str, live: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    for (k, (a, b)) in raw.lines().zip(live.lines()).enumerate() {
+        if a == b || a.len() != b.len() || !testy(r, test, a) || testy(r, test, b) {
+            continue;
+        }
+        let (ab, bb) = (a.as_bytes(), b.as_bytes());
+        let gone = |p: &usize| bb[*p] == b' ' && !ab[*p].is_ascii_whitespace();
+        let (Some(first), Some(last)) = ((0..ab.len()).find(gone), (0..ab.len()).rfind(gone))
+        else {
+            continue;
+        };
+        let part = String::from_utf8_lossy(&ab[first..=last]);
+        let part = part.trim_matches(|c: char| {
+            matches!(c, '"' | '\'' | '`' | '/' | '*' | '#' | '@') || c.is_whitespace()
+        });
+        out.push((k + 1, squash(part)));
+    }
+    out
+}
+
+/// The first test line of `new` that ran in `old` and now sits in a comment
+/// or string: more copies are hidden than before, and fewer run.
+fn newly_hidden(
+    r: &Rules,
+    test: bool,
+    old: &str,
+    old_live: &str,
+    new: &str,
+    new_live: &str,
+) -> Option<(usize, String)> {
+    use std::collections::HashMap;
+    let hidden_new = hidden_lines(r, test, new, new_live);
+    if hidden_new.is_empty() {
+        return None;
+    }
+    let tally = |v: &[(usize, String)]| {
+        let mut m: HashMap<String, usize> = HashMap::new();
+        for (_, k) in v {
+            *m.entry(k.clone()).or_default() += 1;
+        }
+        m
+    };
+    let running = |raw: &str, live: &str| {
+        let mut m: HashMap<String, usize> = HashMap::new();
+        for (a, b) in raw.lines().zip(live.lines()) {
+            if testy(r, test, b) {
+                *m.entry(squash(a)).or_default() += 1;
+            }
+        }
+        m
+    };
+    let (hn, ho) = (
+        tally(&hidden_new),
+        tally(&hidden_lines(r, test, old, old_live)),
+    );
+    let get = |m: &HashMap<String, usize>, k: &str| m.get(k).copied().unwrap_or(0);
+    // Usual case: nothing newly hidden, so no need to read every line.
+    if hn.iter().all(|(k, n)| *n <= get(&ho, k)) {
+        return None;
+    }
+    let (rn, ro) = (running(new, new_live), running(old, old_live));
+    hidden_new
+        .into_iter()
+        .find(|(_, k)| get(&hn, k) > get(&ho, k) && get(&rn, k) < get(&ro, k))
+}
+
 /// Reads a change and returns what in it weakens the tests, most serious
 /// first. `listed` says whether the repository's own rules name a path as
 /// test code (in addition to the built-in name rules).
@@ -594,7 +683,10 @@ pub fn analyze(changes: &[FileChange], listed: &dyn Fn(&str) -> bool) -> Vec<Fin
         }
         let test = is_test(c.path);
         let (old, new) = (text(c.old), text(c.new));
-        let decls = |s: &str| count(&r.decl, s) + if test { count(&r.decl_named, s) } else { 0 };
+        let raw_decls =
+            |s: &str| count(&r.decl, s) + if test { count(&r.decl_named, s) } else { 0 };
+        // Tests inside block comments or strings that span lines never run.
+        let decls = |s: &str| raw_decls(&live::live(c.path, s));
         // 1. A test file removed.
         if let (Some(od), None) = (c.old, c.new) {
             let n = old.as_deref().map_or(0, decls);
@@ -613,15 +705,25 @@ pub fn analyze(changes: &[FileChange], listed: &dyn Fn(&str) -> bool) -> Vec<Fin
             }
             continue;
         }
-        // A test source file that cannot be read cannot be judged.
+        // A test source file that cannot be read cannot be judged. Nor can a
+        // file that held tests and now cannot be read: one NUL byte in a
+        // comment makes it "binary" while the compiler still builds it.
         if c.new.is_some() && new.is_none() {
-            if test && is_code(c.path) {
+            let held = old.as_deref().map_or(0, decls);
+            if (test && is_code(c.path)) || held > 0 {
                 push(
                     "test-unreadable",
                     Level::Block,
                     c.path,
                     None,
-                    "this test file is binary or too large to read, so it cannot be checked".into(),
+                    if held > 0 && !test {
+                        format!(
+                            "this file held {held} test(s) and is now binary or too large to read, so their removal cannot be checked"
+                        )
+                    } else {
+                        "this test file is binary or too large to read, so it cannot be checked"
+                            .into()
+                    },
                 );
             }
             continue;
@@ -640,11 +742,28 @@ pub fn analyze(changes: &[FileChange], listed: &dyn Fn(&str) -> bool) -> Vec<Fin
         };
         let (removed, added_lines) = (trim(removed), trim(added_lines));
         let new_lines: Vec<&str> = new.lines().collect();
-        let old_decl = decls(old);
-        let new_decl = decls(new);
+        let (old_live, new_live) = (live::live(c.path, old), live::live(c.path, new));
+        let old_decl = raw_decls(&old_live);
+        let new_decl = raw_decls(&new_live);
         let holds_tests = test || old_decl > 0 || new_decl > 0;
-        let (oa, na) = (count(&r.assert, old), count(&r.assert, new));
+        let (oa, na) = (count(&r.assert, &old_live), count(&r.assert, &new_live));
         if holds_tests {
+            // 2b. A test or check that ran before now sits in a comment or
+            // a string. Matched by its text, so adding a new test next to
+            // the hidden one does not cover it.
+            if existed
+                && let Some((n, line)) = newly_hidden(r, test, old, &old_live, new, &new_live)
+            {
+                push(
+                    "test-commented-out",
+                    Level::Block,
+                    c.path,
+                    Some(n),
+                    format!(
+                        "a test line now sits in a comment or string, where it never runs: `{line}`"
+                    ),
+                );
+            }
             let parametrised = added_lines.iter().any(|(_, l)| r.param.is_match(l));
             // 2. Fewer tests than before.
             if existed && new_decl < old_decl {

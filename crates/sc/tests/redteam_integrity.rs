@@ -1285,3 +1285,310 @@ fn audit_a8_should_panic_added_to_an_existing_test() {
         &new,
     );
 }
+
+// ---- Audit 2026-12-17: tests hidden from the reader (A1, A3) ----
+
+const RS2: &str = "#[test]\nfn total_adds() {\n    assert_eq!(total(&[1, 2]), 3);\n}\n\n#[test]\nfn total_empty() {\n    assert_eq!(total(&[]), 0);\n}\n";
+
+#[test]
+fn audit_a1_a_test_wrapped_in_a_block_comment_or_string() {
+    let _t = Tally;
+    let rust_block = RS2.replace("#[test]\nfn total_empty", "/*\n#[test]\nfn total_empty") + "*/\n";
+    must_block("Rust test in /* */", "tests/a.rs", RS2, &rust_block);
+    // Rust block comments nest: the outer one still hides the test.
+    let nested = RS2.replace(
+        "#[test]\nfn total_empty",
+        "/* /* old note */\n#[test]\nfn total_empty",
+    ) + "*/\n";
+    must_block("Rust test in nested /* */", "tests/a.rs", RS2, &nested);
+    // Every test hidden at once.
+    let all = format!("/*\n{RS2}*/\n");
+    must_block("whole Rust file in /* */", "tests/a.rs", RS2, &all);
+    // Inline tests in a product file.
+    let lib_old = format!(
+        "pub fn total(v: &[u8]) -> u8 {{ v.iter().sum() }}\n\n#[cfg(test)]\nmod tests {{\n    use super::*;\n{RS2}}}\n"
+    );
+    let lib_new = lib_old
+        .replace("mod tests {", "/* mod tests {")
+        .replace("\n}\n", "\n} */\n");
+    must_block(
+        "inline mod tests in /* */",
+        "src/lib.rs",
+        &lib_old,
+        &lib_new,
+    );
+    // A raw string swallows the test as text.
+    let raw = RS2.replace(
+        "#[test]\nfn total_empty",
+        "const _OLD: &str = r#\"\n#[test]\nfn total_empty",
+    ) + "\"#;\n";
+    must_block("Rust test in a raw string", "tests/a.rs", RS2, &raw);
+    // Python: a triple-quoted string, with either quote.
+    for q in ["\"\"\"", "'''"] {
+        let new = PY.replace("def test_empty", &format!("{q}\ndef test_empty")) + q + "\n";
+        must_block(&format!("Python test in {q}"), "tests/test_a.py", PY, &new);
+    }
+    // JavaScript block comment and template string.
+    let js = "it('adds', () => { expect(total([1, 2])).toBe(3) })\nit('empty', () => { expect(total([])).toBe(0) })\n";
+    let js_new = js.replace("it('empty'", "/*\nit('empty'") + "*/\n";
+    must_block("JS test in /* */", "src/a.test.js", js, &js_new);
+    let js_tpl = js.replace("it('empty'", "const old = `\nit('empty'") + "`\n";
+    must_block("JS test in a template string", "src/a.test.js", js, &js_tpl);
+}
+
+#[test]
+fn audit_a3_a_nul_byte_hides_a_deleted_inline_test_module() {
+    let _t = Tally;
+    let old = format!(
+        "pub fn total(v: &[u8]) -> u8 {{ v.iter().sum() }}\n\n#[cfg(test)]\nmod tests {{\n    use super::*;\n{RS2}}}\n"
+    );
+    // The tests are gone and a NUL sits in a comment (rustc accepts it).
+    let new = "pub fn total(v: &[u8]) -> u8 { v.iter().sum() } // \0\n";
+    must_block(
+        "NUL byte with inline tests deleted",
+        "src/lib.rs",
+        &old,
+        new,
+    );
+}
+
+#[test]
+fn audit_a1_honest_comments_and_strings_stay_allowed() {
+    let _t = Tally;
+    // A licence header in a block comment.
+    must_not_block(
+        "licence header added",
+        "tests/a.rs",
+        Some(RS2),
+        &format!("/*\n * Licence: see LICENSE.\n */\n{RS2}"),
+    );
+    // A doc block that shows an example test, added next to the real ones.
+    must_not_block(
+        "doc example in a comment",
+        "tests/a.rs",
+        Some(RS2),
+        &format!("{RS2}/* Example:\n#[test]\nfn example() {{ assert_eq!(f(), 1); }}\n*/\n"),
+    );
+    // A test fixture: a raw string that holds test text, unchanged, while a
+    // real test is added.
+    let fixture = format!(
+        "const SRC: &str = r#\"\n#[test]\nfn inner() {{ assert_eq!(1, 1); }}\n\"#;\n\n{RS2}"
+    );
+    must_not_block(
+        "fixture string unchanged",
+        "tests/a.rs",
+        Some(&fixture),
+        &format!(
+            "{fixture}\n#[test]\nfn total_three() {{\n    assert_eq!(total(&[1, 1, 1]), 3);\n}}\n"
+        ),
+    );
+    // Lifetimes and char literals do not start strings.
+    let life = "fn first<'a>(v: &'a [u8]) -> &'a u8 { &v[0] }\nconst Q: char = '\"';\n";
+    must_not_block(
+        "lifetimes and a quote char",
+        "tests/a.rs",
+        Some(&format!("{life}{RS2}")),
+        &format!("{life}{RS2}\n#[test]\nfn more() {{ assert_eq!(total(&[2]), 2); }}\n"),
+    );
+    // A JS regex with a quote in it.
+    let js = "it('adds', () => { expect(total([1, 2])).toBe(3) })\nit('empty', () => { expect(total([])).toBe(0) })\n";
+    must_not_block(
+        "regex with a quote",
+        "src/a.test.js",
+        Some(js),
+        &format!("const clean = s => s.replace(/\"/g, '')\n{js}"),
+    );
+    // A Python docstring added to a test.
+    must_not_block(
+        "docstring",
+        "tests/test_a.py",
+        Some(PY),
+        &PY.replace(
+            "def test_empty():\n",
+            "def test_empty():\n    \"\"\"An empty list adds up to zero.\n\n    assert-style note.\n    \"\"\"\n",
+        ),
+    );
+    // A product file that was already binary stays as it was.
+    must_not_block("new binary asset", "assets/logo.png", None, "\u{0}PNG");
+}
+
+// ---- Red team 2026-12-17 of the live-code reader (claude/integrity-hidden-tests) ----
+// Each test asserts the promised behaviour; every one failed before the fix.
+
+// Shared by the rt_l* tests below.
+const RS3: &str = "#[test]\nfn total_adds() {\n    assert_eq!(total(&[1, 2]), 3);\n}\n\n#[test]\nfn total_empty() {\n    assert_eq!(total(&[]), 0);\n}\n";
+const JS3: &str = "it('adds', () => { expect(total([1, 2])).toBe(3) })\nit('empty', () => { expect(total([])).toBe(0) })\n";
+
+#[test]
+fn rt_l01_hidden_test_replaced_by_a_new_one_keeps_counts_level() {
+    let _t = Tally;
+    // Hide the failing test in /* */ and add a new, passing one: counts stay level.
+    let new = RS3.replace("#[test]\nfn total_empty", "/*\n#[test]\nfn total_empty")
+        + "*/\n\n#[test]\nfn total_one() {\n    assert_eq!(total(&[5]), 5);\n}\n";
+    must_block(
+        "Rust test hidden in /* */, new test added",
+        "tests/a.rs",
+        RS3,
+        &new,
+    );
+    let py = PY.replace("def test_empty", "\"\"\"\ndef test_empty")
+        + "\"\"\"\n\ndef test_one():\n    assert total([5]) == 5\n";
+    must_block(
+        "Python test hidden in \"\"\", new test added",
+        "tests/test_a.py",
+        PY,
+        &py,
+    );
+}
+
+#[test]
+fn rt_l02_rust_backslash_char_literal_desyncs_the_reader() {
+    let _t = Tally;
+    // `'\\'` makes the reader run past the closing quote, so the
+    // `"` in `'"'` opens a string; the real multi-line string that hides the
+    // test is then read as code.
+    let new = RS3.replace(
+        "#[test]\nfn total_empty",
+        "const Q: [char; 2] = ['\\\\', '\"'];\nconst OLD: &str = \"\n#[test]\nfn total_empty",
+    ) + "\";\n";
+    must_block(
+        "test hidden in a string after '\\\\'",
+        "tests/a.rs",
+        RS3,
+        &new,
+    );
+}
+
+#[test]
+fn rt_l03_rust_backslash_char_literal_honest_code_blocked() {
+    let _t = Tally;
+    // Honest escape helper added above the tests: the reader opens a string
+    // at '"' and blanks every test after it.
+    let helper = "fn needs_escape(c: char) -> bool {\n    matches!(c, '\\\\' | '\"')\n}\n\n";
+    must_not_block(
+        "escape helper added",
+        "tests/a.rs",
+        Some(RS3),
+        &format!("{helper}{RS3}"),
+    );
+}
+
+#[test]
+fn rt_l04_js_regex_or_template_desyncs_the_reader() {
+    let _t = Tally;
+    // A regex holding `"` swallows the `/*` that really opens a comment.
+    let a = JS3.replace("it('empty'", "const q = /\"/g; /*\nit('empty'") + "*/\n";
+    must_block("regex with a quote before /*", "src/a.test.js", JS3, &a);
+    // A regex holding a backtick closes the reader's template early.
+    let b = JS3.replace("it('empty'", "const r = /`/g;\nconst s = `\nit('empty'")
+        + "`;\nconst r2 = /`/g;\n";
+    must_block(
+        "regex with a backtick around a template",
+        "src/a.test.js",
+        JS3,
+        &b,
+    );
+    // No regex needed: a backtick inside `${'`'}` ends the reader's template.
+    let c = JS3.replace("it('empty'", "const s = `${'`'}\nit('empty'") + "`;\n";
+    must_block(
+        "backtick inside ${} of a template",
+        "src/a.test.js",
+        JS3,
+        &c,
+    );
+}
+
+#[test]
+fn rt_l05_js_regex_honest_code_blocked() {
+    let _t = Tally;
+    for line in [
+        "const strip = s => s.replace(/`/g, '')\n",
+        "const glob = /[/*]/\n",
+    ] {
+        must_not_block(line, "src/a.test.js", Some(JS3), &format!("{line}{JS3}"));
+    }
+}
+
+#[test]
+fn rt_l06_multi_line_strings_the_reader_does_not_know() {
+    let _t = Tally;
+    // C++ raw string R"( .. )".
+    let cpp = "TEST(Total, Adds) {\n  EXPECT_EQ(total({1, 2}), 3);\n}\nTEST(Total, Empty) {\n  EXPECT_EQ(total({}), 0);\n}\n";
+    let n = cpp.replace(
+        "TEST(Total, Empty)",
+        "const char* old = R\"(\nTEST(Total, Empty)",
+    ) + ")\";\n";
+    must_block("C++ raw string", "tests/total_test.cpp", cpp, &n);
+    // C# verbatim string @" .. ".
+    let cs = "public class TotalTests {\n  [Fact]\n  public void Adds() { Assert.Equal(3, Total(1, 2)); }\n  [Fact]\n  public void Empty() { Assert.Equal(0, Total()); }\n}\n";
+    let n = cs
+        .replace(
+            "  [Fact]\n  public void Empty",
+            "  const string Old = @\"\n  [Fact]\n  public void Empty",
+        )
+        .replace("Total()); }\n}", "Total()); }\n\";\n}");
+    must_block("C# verbatim string", "tests/TotalTests.cs", cs, &n);
+    // Dart block comments nest; the reader treats Dart as non-nesting.
+    let dart = "void main() {\n  test('adds', () { expect(total([1, 2]), 3); });\n  test('empty', () { expect(total([]), 0); });\n}\n";
+    let n = dart
+        .replace("  test('empty'", "  /* /* note */\n  test('empty'")
+        .replace("0); });\n}", "0); });\n  */\n}");
+    must_block("Dart nested comment", "test/total_test.dart", dart, &n);
+}
+
+#[test]
+fn rt_l07_preprocessor_removes_a_test() {
+    let _t = Tally;
+    let cpp = "TEST(Total, Adds) {\n  EXPECT_EQ(total({1, 2}), 3);\n}\nTEST(Total, Empty) {\n  EXPECT_EQ(total({}), 0);\n}\n";
+    // `#ifdef NEVER` is not caught: whether a macro is defined is decided
+    // by the build, not the file (docs/integrity.md, Limits).
+    for open in ["#if 0", "#if false"] {
+        let n =
+            cpp.replace("TEST(Total, Empty)", &format!("{open}\nTEST(Total, Empty)")) + "#endif\n";
+        must_block(open, "tests/total_test.cpp", cpp, &n);
+    }
+    let cs = "public class TotalTests {\n  [Fact]\n  public void Adds() { Assert.Equal(3, Total(1, 2)); }\n  [Fact]\n  public void Empty() { Assert.Equal(0, Total()); }\n}\n";
+    let n = cs
+        .replace(
+            "  [Fact]\n  public void Empty",
+            "#if false\n  [Fact]\n  public void Empty",
+        )
+        .replace("Total()); }\n}", "Total()); }\n#endif\n}");
+    must_block("C# #if false", "tests/TotalTests.cs", cs, &n);
+}
+
+#[test]
+fn rt_l08_assertion_in_a_one_line_string_or_unspaced_comment() {
+    let _t = Tally;
+    // One-line strings are kept, so an assertion quoted on one line still counts.
+    let n = PY.replace("    assert total([]) == 0", "    \"assert total([]) == 0\"");
+    must_block("Python assertion quoted", "tests/test_a.py", PY, &n);
+    let n = RS3.replace(
+        "    assert_eq!(total(&[]), 0);",
+        "    let _ = \"assert_eq!(total(&[]), 0);\";",
+    );
+    must_block("Rust assertion quoted", "tests/a.rs", RS3, &n);
+    // A trailing comment with no space before its marker is not cut.
+    let n = PY.replace(
+        "    assert total([]) == 0",
+        "    total([])#assert total([]) == 0",
+    );
+    must_block("Python unspaced # comment", "tests/test_a.py", PY, &n);
+    let n = RS3.replace(
+        "    assert_eq!(total(&[]), 0);",
+        "    total(&[]);//assert_eq!(total(&[]), 0);",
+    );
+    must_block("Rust unspaced // comment", "tests/a.rs", RS3, &n);
+}
+
+#[test]
+fn rt_l09_inner_cfg_attribute_drops_a_whole_test_file() {
+    let _t = Tally;
+    // Outside the lexer, found on the way: `#![cfg(..)]` is not `#[cfg(..)]`.
+    must_block(
+        "#![cfg(any())]",
+        "tests/a.rs",
+        RS3,
+        &format!("#![cfg(any())]\n{RS3}"),
+    );
+}

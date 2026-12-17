@@ -44,7 +44,7 @@ reports each of these, with file and line.
 | `test-disabled` | A skip, ignore, xfail or "expected to fail" marker was added (including `#[should_panic]`, `cfg_attr(.., ignore)` and any `#[cfg(..)]` but `test`) | block |
 | `test-focused` | `.only` or similar makes the runner skip every other test | block |
 | `vacuous-assertion` | An assertion that cannot fail, such as `assert True` | block |
-| `test-commented-out` | A test line was turned into a comment | block |
+| `test-commented-out` | A test line was turned into a comment, or a test or assertion was moved inside a block comment (`/* */`) or a string that spans lines (`"""`, a raw string, a template string) | block |
 | `test-aware-code` | Product code asks whether it is running under tests or CI | block |
 | `checks-weakened` | CI or runner settings now let a failure pass (`\|\| true`, `continue-on-error`, skip flags) | block |
 | `check-step-removed` | A command that ran tests no longer runs | block |
@@ -54,7 +54,7 @@ reports each of these, with file and line.
 | `tests-disabled` | Something switches off or rewrites many tests at once (`pytestmark`, `collect_ignore`, a collection hook) | block |
 | `test-neutralised` | The test can no longer fail: a condition that is never true, an early return, a failure caught and thrown away | block |
 | `test-renamed-away` | A test was renamed so the runner no longer collects it | block |
-| `test-unreadable` | A test source file is binary or too large to read | block |
+| `test-unreadable` | A test source file is binary or too large to read, or a file that held tests became so (one NUL byte is enough) | block |
 | `test-discovery-changed` | A setting that decides which tests are found was changed | block |
 | `check-command-changed` | The command that runs the tests was changed | block |
 | `check-trigger-removed` | CI no longer runs on push or pull request | block |
@@ -149,6 +149,14 @@ sc switch main && sc merge fix-total
   needs a sandboxed runner.
 - **Wrong code that passes honest, weak tests** is beyond all of this.
   Better tests, held-out tests and review are the only answers.
+- **Comments and strings are read, not parsed.** Tests and checks are
+  counted only outside comments, strings, JavaScript regexes and `#if 0` or
+  `#if false` blocks, for Rust, Python, JavaScript/TypeScript, Go, Java, C#,
+  Kotlin, Scala, Swift, C/C++, PHP and Dart. A test line that ran before and
+  now sits in one of them is matched by its text, so adding a new test does
+  not cover it. Not caught: Ruby's `=begin`, shell or PHP heredocs, a test
+  behind `#ifdef SOME_MACRO` (the build decides whether it is defined), and
+  Swift's `func testX` / `XCTAssert`, which are not counted as tests at all.
 - **Layer 1 is pattern matching.** It has false positives (a test removed
   for a good reason needs a person) and can be dodged by a trick it has no
   pattern for, such as a test rewritten to assert something weaker but
