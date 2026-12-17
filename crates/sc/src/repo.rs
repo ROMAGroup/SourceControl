@@ -45,6 +45,9 @@ pub const DIR: &str = ".sc";
 pub const FORMAT: u32 = 3;
 /// Largest object read back (public blobs are whole files for now).
 const MAX_OBJECT: u64 = 1 << 31;
+/// Largest public file a commit stores: its blob, with the `sc-blob\n`
+/// header, must still fit under [`MAX_OBJECT`] to be read back.
+const MAX_PUBLIC_FILE: u64 = MAX_OBJECT - b"sc-blob\n".len() as u64;
 /// Largest metadata file read (refs, config, local state).
 const MAX_META: u64 = 64 << 20;
 /// Largest approval or check record sent to another repository, in bytes.
@@ -1726,6 +1729,21 @@ impl Repo {
                     .is_none_or(|p| p.class != e.class || p.key != e.key)
             })
             .collect();
+        // A public file whose blob could not be read back would break every
+        // clone, pull and switch of this history: refuse it before reading.
+        let mut too_large = Vec::new();
+        for e in changed.iter().filter(|e| e.class == Class::Public) {
+            if fs::metadata(&e.abs)?.len() > MAX_PUBLIC_FILE {
+                too_large.push(e.rel.as_str());
+            }
+        }
+        if !too_large.is_empty() {
+            return Err(RepoError::Usage(format!(
+                "too large to store as a public file (over {} bytes): {}; files this large are not supported yet. Mark it `never` in .sc-visibility",
+                MAX_PUBLIC_FILE,
+                too_large.join(", ")
+            )));
+        }
         let read: Vec<io::Result<Vec<u8>>> = par_map(&changed, |e| fs::read(&e.abs));
         let mut files: Vec<(String, Class, Vec<u8>)> = Vec::with_capacity(changed.len());
         for (e, data) in changed.iter().zip(read) {

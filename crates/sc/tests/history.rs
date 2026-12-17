@@ -197,6 +197,29 @@ fn commit_refuses_a_file_still_holding_this_merges_markers() {
     assert_eq!(c.parents.len(), 2);
 }
 
+/// Audit 2026-12-17 (C1): a public file too large to read back was
+/// committed, and then `cat`, `clone` and `switch` failed on that history
+/// for good. Commit refuses it up front, before reading it.
+/// Linux only: the test file is sparse, which Linux file systems keep
+/// without writing 2 GiB to disk.
+#[cfg(target_os = "linux")]
+#[test]
+fn commit_refuses_a_public_file_too_large_to_read_back() {
+    let e = env("public **\n");
+    put(&e, "a.txt", "x\n");
+    commit(&e, "1", person("p")).unwrap();
+    let head = e.repo.resolve("main").unwrap();
+    let f = fs::File::create(e.root.join("big.bin")).unwrap();
+    f.set_len(1 << 31).unwrap();
+    drop(f);
+    let msg = commit(&e, "big", person("p")).unwrap_err().to_string();
+    assert!(
+        msg.contains("big.bin") && msg.contains("too large"),
+        "{msg}"
+    );
+    assert_eq!(e.repo.resolve("main").unwrap(), head);
+}
+
 #[test]
 fn undo_moves_the_branch_back_and_again_redoes_without_touching_files() {
     let e = env("public **\n");
