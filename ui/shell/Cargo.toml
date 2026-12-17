@@ -1,0 +1,27 @@
+[package]
+name = "scui-shell"
+version = "0.1.0"
+description = "Window shell for scui: event loop, CPU present, optional GPU renderer, listbench"
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "listbench"
+path = "src/main.rs"
+
+[features]
+default = ["gpu"]
+# The GPU renderer. Off, the binary has no GPU code at all.
+gpu = ["dep:wgpu", "dep:pollster"]
+
+[dependencies]
+scui = { path = "../scui", version = "0.1.0" }
+# Window and events. Apache-2.0.
+winit = "0.30"
+# Shows a CPU pixel buffer in a window. MIT OR Apache-2.0.
+softbuffer = "0.4.8"
+# GPU renderer, the same API GPUI uses on Linux. MIT OR Apache-2.0.
+wgpu = { version = "31", optional = true }
+# Blocks on wgpu's setup futures. Apache-2.0 OR MIT.
+pollster = { version = "1", optional = true }
