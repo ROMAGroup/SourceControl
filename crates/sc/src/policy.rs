@@ -107,6 +107,26 @@ fn user_glob(raw: &str, class: Class) -> Result<GlobSet, globset::Error> {
     b.build()
 }
 
+/// Refuses rule forms that would match no path, so a `private` or `never`
+/// rule can never silently fail open (paths are stored `/`-separated from
+/// the root, with no `.`, `..` or empty folder names). A backslash is
+/// refused too: it separates folders on Windows but escapes on Unix, so the
+/// same rule would mean different things on different machines.
+fn check_rule_form(glob: &str) -> Result<(), String> {
+    if glob.contains('\\') {
+        return Err(format!(
+            "{glob:?}: use / between folders, not \\ (to match [ or * literally, write [[] or [*])"
+        ));
+    }
+    let inner = glob.trim_start_matches('/').trim_end_matches('/');
+    if !inner.is_empty() && inner.split('/').any(|seg| matches!(seg, "" | "." | "..")) {
+        return Err(format!(
+            "{glob:?} would match nothing: write the path from the repository root, without ./, ../ or //, like `secret/**`"
+        ));
+    }
+    Ok(())
+}
+
 /// Errors loading a policy.
 #[derive(Debug, thiserror::Error)]
 pub enum PolicyError {
@@ -197,6 +217,7 @@ impl Policy {
             if parts.next().is_some() {
                 return Err(err("expected `<class> <glob>`".into()));
             }
+            check_rule_form(glob).map_err(err)?;
             let gs = user_glob(glob, class).map_err(|e| err(e.to_string()))?;
             rules.push(Rule {
                 class,
@@ -449,6 +470,33 @@ mod tests {
         assert_eq!(p.classify("design/plot.md"), Class::Private);
         let empty = Policy::parse("").unwrap();
         assert_eq!(empty.classify("anything.rs"), Class::Private);
+    }
+
+    /// Audit 2026-12-17 (B3): these forms matched nothing, so a file a
+    /// `private` rule named fell through to `public **`. They are refused,
+    /// naming the line, so a rule never silently fails open.
+    #[test]
+    fn rule_forms_that_match_nothing_are_refused() {
+        for bad in [
+            "./secret/**",
+            "secret\\**",
+            "secret\\a.txt",
+            "./secret/a.txt",
+            "secret//a.txt",
+            "secret/../secret/a.txt",
+            "secret/./a.txt",
+        ] {
+            let e = Policy::parse(&format!("public **\nprivate {bad}\n"))
+                .err()
+                .unwrap_or_else(|| panic!("{bad:?} was accepted"));
+            assert!(e.to_string().contains("line 2"), "{bad:?}: {e}");
+        }
+        // The plain forms still work, and so do anchors and trailing slashes.
+        for good in ["secret/**", "/secret/", "secret", "**/a.txt", "[[]x]/a"] {
+            Policy::parse(&format!("public **\nprivate {good}\n")).unwrap();
+        }
+        let p = Policy::parse("public **\nprivate /secret/\n").unwrap();
+        assert_eq!(p.classify("secret/a.txt"), Class::Private);
     }
 
     #[test]
