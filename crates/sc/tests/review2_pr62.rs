@@ -38,7 +38,7 @@ fn rv2_62_01_dots_and_slashes_spelled_as_classes_match_nothing() {
     // Classes that can match a real name still work.
     for (good, path) in [
         ("[.]config", ".config"),
-        ("secret/[.][.][.]", "secret/..."),
+        ("secret/[.][.][.]x", "secret/...x"),
         ("[.-]x/**", "-x/a.txt"),
         ("secret/[!.]", "secret/a"),
         ("secret[/a]b", "secretab"),
