@@ -70,6 +70,12 @@ Checked: the same five repositories' histories give the same findings as `main`;
 | RV59-21 | High | `//* `, `// // `, `//# ` and `//-- ` still hid a renamed test in a source file: only the leading `/`s were stripped. | Every line comment is read without its marks, however it starts, in a loop (`/`, `*`, `-`, `!`, spaces, and a `#` not starting an attribute). `rt_l16` adds 11 more prefixes. |
 | RV59-22 | Medium | An honest `// #[test] cases ...` note above a running test in a source file was blocked. | The source-file clause in both rules applies only when no running test has that name; `rt_l16` pins it for each rule. |
 
+## Seventh independent review of PR #59 (at a5ca194)
+
+| # | Sev | Finding | Fix |
+|---|-----|---------|-----|
+| RV59-23 | Medium | Any other text after `//` (`// TODO `, `// old: `, `//~ `, a zero-width space: 17 of 18 tried) still hid a renamed test in a source file. Matching comment starts could not close the class. | No more prefix list: a comment in a source file is read from where a test marker or `fn` starts, wherever it stands, and a marker's next commented line is read the same way (`rv59_23`; `rt_l17` adds 12 more, other scripts and a block-then-line comment, and honest notes). |
+
 Left open, in Limits: a test in a source file deleted and replaced, or commented out without its `#[test]`. Not from this PR: `#[cfg(any())]` inside a string in a test file reads as a skip, and `analyze` time grows with the square of the changed lines.
 
 ## CONFIRMED, open

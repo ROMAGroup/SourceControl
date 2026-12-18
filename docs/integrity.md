@@ -169,11 +169,14 @@ sc switch main && sc merge fix-total
   work: replay (layer 2) catches it, because it runs the old test file, so
   any hidden test runs again whatever syntax hid it. Replay cannot restore a
   source file (see below), so in a source file any newly hidden test blocks
-  at layer 1, renamed or not, whether a line comment (however it starts:
-  `//`, `///`, `// //`, `//*`, `//#`) or `/* */` hid it, unless a running
+  at layer 1, renamed or not, whether a line comment or `/* */` hid it: a
+  comment is read from where a test marker (`#[test]`, `@Test`, `TEST(`) or
+  a `fn` starts, whatever words or marks stand in front (`// TODO `,
+  `// old: `, `//~ `). The exception is when a running
   test of that name is still there (a note naming a test is not a hidden
-  test). A new doc example with `#[test]` in a source file that holds tests
-  blocks too, and needs a person. Neither layer
+  test). A new doc example with `#[test]`, or a note naming a test that does
+  not exist yet (`// TODO: add #[test] fn overflow`), in a source file that
+  holds tests blocks too, and needs a person. Neither layer
   catches a test in a source file that is deleted and replaced by a weaker
   one, or commented out without its `#[test]` line and reworded: review
   does. Not read at all: shell or PHP heredocs, and Swift's `func testX` /

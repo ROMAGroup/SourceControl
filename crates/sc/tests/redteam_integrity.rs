@@ -2403,3 +2403,78 @@ fn rv59_23_any_text_after_slashes_hides_a_renamed_test_in_a_source_file() {
         );
     }
 }
+
+#[test]
+fn rt_l17_test_marker_anywhere_in_a_comment_in_a_source_file() {
+    let _t = Tally;
+    // Whatever stands between the comment's start and the test (words,
+    // symbols, other scripts), a test it hides under a new name in a source
+    // file blocks: the comment is read from where the test starts.
+    let module = |body: &str| {
+        format!(
+            "pub fn total(x: &[u32]) -> u32 {{\n    x.iter().sum()\n}}\n\n#[cfg(test)]\nmod tests {{\n    use super::*;\n\n{body}}}\n"
+        )
+    };
+    let added = "#[test]\nfn total_one() {\n    assert_eq!(total(&[5]), 5);\n}\n";
+    let old_test = "#[test]\nfn total_empty() {\n    assert_eq!(total(&[]), 0);\n}\n";
+    for p in [
+        "// FIXME(later): ",
+        "// était: ",
+        "// 旧: ",
+        "// [x] ",
+        "// <old> ",
+        "// $ ",
+        "// ^^ ",
+        "//\u{a0}",
+        "// (disabled) ",
+        "// see below ",
+        "//? ",
+        "//& ",
+    ] {
+        let hidden = format!(
+            "{p}#[test]\n{p}fn total_empty_was() {{\n{p}    assert_eq!(total(&[]), 0, \"empty\");\n{p}}}\n"
+        );
+        let new = RS3.replace(old_test, &format!("{hidden}{added}"));
+        must_block(
+            &format!("Rust mod tests: test hidden behind {p:?}, renamed, new test added"),
+            "src/lib.rs",
+            &module(RS3),
+            &module(&new),
+        );
+    }
+    // A one-line block comment with words in front.
+    let hidden =
+        "/* old: */ // #[test]\n// fn total_empty_was() { assert_eq!(total(&[]), 0, \"e\"); }\n";
+    must_block(
+        "Rust mod tests: block comment then line comment, renamed",
+        "src/lib.rs",
+        &module(RS3),
+        &module(&RS3.replace(old_test, &format!("{hidden}{added}"))),
+    );
+    // An assertion commented out with words in front, in a test that still runs.
+    must_block(
+        "Rust mod tests: assertion behind `// was: `",
+        "src/lib.rs",
+        &module(RS3),
+        &module(&RS3.replace(
+            "    assert_eq!(total(&[]), 0);\n",
+            "    // was: assert_eq!(total(&[]), 0);\n    let _ = total(&[]);\n",
+        )),
+    );
+    // Honest: a note naming the running test below, and prose that
+    // mentions a function, stay allowed.
+    for note in [
+        "// See #[test] total_empty below: the empty case.\n",
+        "// Uses fn total, which it (the test) calls.\n",
+    ] {
+        must_not_block(
+            "Rust mod tests: honest note",
+            "src/lib.rs",
+            Some(&module(RS3)),
+            &module(&RS3.replace(
+                "#[test]\nfn total_empty",
+                &format!("{note}#[test]\nfn total_empty"),
+            )),
+        );
+    }
+}

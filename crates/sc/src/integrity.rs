@@ -99,6 +99,11 @@ impl Regex {
         s.get(m.start()..m.end())
             .map(|text| Hit { text, end: m.end() })
     }
+    /// Where the first match starts, if on a character boundary.
+    fn start(&self, s: &str) -> Option<usize> {
+        let m = self.0.find(s.as_bytes())?;
+        s.is_char_boundary(m.start()).then_some(m.start())
+    }
     fn captures<'a>(&self, s: &'a str) -> Option<Caps<'a>> {
         self.0.captures(s.as_bytes()).map(|c| Caps(c, s))
     }
@@ -130,6 +135,8 @@ struct Rules {
     param: Regex,
     test_name: Regex,
     call_name: Regex,
+    /// Where a test starts inside a comment, wherever it stands in it.
+    marker: Regex,
 }
 
 fn rules() -> &'static Rules {
@@ -329,6 +336,14 @@ fn rules() -> &'static Rules {
             ),
             // The function a marker such as `#[test]` or `@Test` applies to.
             call_name: re(r"\b([A-Za-z_]\w*)\s*[(<]"),
+            // Strong markers only: `it (` or `test (` mid-sentence is prose.
+            marker: re(r#"(?x)
+                \#\[(?:\w+::)*(?:test|rstest|test_case|proptest)\b
+              | @(?:Test|ParameterizedTest|RepeatedTest|TestFactory)\b
+              | \[(?:Fact|Theory|Test|TestMethod|TestCase)\b
+              | \b(?:TEST|TEST_F|TEST_P|TEST_CASE|SCENARIO|BOOST_AUTO_TEST_CASE)\s*\(
+              | \b(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+[A-Za-z_]
+            "#),
         }
     })
 }
@@ -607,7 +622,13 @@ fn key_of(r: &Rules, lines: &[&str], k: usize, text: &str) -> String {
         // markers, blank lines and comments.
         for l in lines.iter().skip(k + 1).take(8) {
             let t = l.trim_start();
-            let t = t.trim_start_matches(['/', '*', ' ', '\t']);
+            // A commented-out line is read from where its test starts,
+            // whatever words or marks stand in front.
+            let t = if t.starts_with("//") {
+                uncomment(r, t)
+            } else {
+                t.trim_start_matches(['/', '*', ' ', '\t'])
+            };
             if t.is_empty() || t.starts_with("#[") || t.starts_with('@') || t.starts_with('[') {
                 continue;
             }
@@ -633,7 +654,7 @@ fn hidden_lines(r: &Rules, test: bool, raw: &str, live: &str) -> Vec<(usize, Str
         // In a source file, where replay cannot run the old test, a test
         // in a line comment is read too, however the comment starts:
         // `code_of` drops such a line.
-        let read = if test { a } else { uncomment(a) };
+        let read = if test { a } else { uncomment(r, a) };
         if *a == b || a.len() != b.len() || !testy(r, test, read) || testy(r, test, b) {
             continue;
         }
@@ -644,7 +665,7 @@ fn hidden_lines(r: &Rules, test: bool, raw: &str, live: &str) -> Vec<(usize, Str
             continue;
         };
         let part = String::from_utf8_lossy(&ab[first..=last]);
-        let part = if test { &part[..] } else { uncomment(&part) };
+        let part = if test { &part[..] } else { uncomment(r, &part) };
         let marks = |c: char| matches!(c, '"' | '\'' | '`' | '/' | '*' | '@') || c.is_whitespace();
         let part = part.trim_matches(marks);
         // A `#` before `[` or `!` is part of a Rust attribute, not a mark.
@@ -663,7 +684,20 @@ fn hidden_lines(r: &Rules, test: bool, raw: &str, live: &str) -> Vec<(usize, Str
 /// (`//`, `// //`, `//*`, `//#`, `//--`, `///`, `//!`), for reading a test
 /// commented out in a source file. A `#` before `[` or `!` is kept: it
 /// starts a Rust attribute.
-fn uncomment(s: &str) -> &str {
+fn uncomment<'a>(r: &Rules, s: &'a str) -> &'a str {
+    let t = strip_marks(s);
+    // Any other words in front (`// TODO `, `// old: `, `//~ `): read from
+    // where a test marker or function starts. (An assertion commented out
+    // inside a running test is caught by the assertion count.)
+    match r.marker.start(t) {
+        Some(p) => &t[p..],
+        None => t,
+    }
+}
+
+/// `s` without leading comment marks: white space, `/ * - !`, and a `#`
+/// that does not start an attribute.
+fn strip_marks(s: &str) -> &str {
     let mut t = s;
     loop {
         let u =
