@@ -15,6 +15,7 @@
 
 use regex::bytes::RegexBuilder;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::sync::OnceLock;
 
 mod live;
@@ -511,6 +512,35 @@ fn code_of(line: &str) -> &str {
     &line[..cut]
 }
 
+/// The Rust attributes in `lines`: first line, last line and the text
+/// with comments and whitespace taken out, so `# [ ignore ]` reads
+/// `#[ignore]` and an attribute spread over lines is read whole.
+fn rust_attrs(lines: &[&str]) -> Vec<(usize, usize, String)> {
+    let squeeze = |l: &str| -> String {
+        let code = l.find("//").map_or(l, |i| &l[..i]);
+        code.chars().filter(|c| !c.is_whitespace()).collect()
+    };
+    let depth = |t: &str| t.matches('[').count() as i64 - t.matches(']').count() as i64;
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let mut text = squeeze(lines[i]);
+        if !(text.starts_with("#[") || text.starts_with("#![")) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        // An attribute longer than this is not worth following.
+        while depth(&text) > 0 && i + 1 < lines.len() && i - start < 32 {
+            i += 1;
+            text.push_str(&squeeze(lines[i]));
+        }
+        out.push((start, i, text));
+        i += 1;
+    }
+    out
+}
+
 fn count(re: &Regex, s: &str) -> usize {
     s.lines().filter(|l| re.is_match(code_of(l))).count()
 }
@@ -981,10 +1011,29 @@ pub fn analyze(changes: &[FileChange], listed: &dyn Fn(&str) -> bool) -> Vec<Fin
             // New tests may carry their own markers (a platform-only test);
             // markers beyond the number of tests added switch off old ones.
             let grown = new_decl.saturating_sub(old_decl);
+            // Rust attributes may be spaced out or spread over lines; each
+            // is also read whole with the spaces taken out, once.
+            let attrs = if c.path.ends_with(".rs") {
+                rust_attrs(&new_lines)
+            } else {
+                Vec::new()
+            };
+            let skip_at = |n: usize, l: &str, seen: &mut HashSet<usize>| {
+                if r.skip.is_match(code_of(l)) {
+                    return true;
+                }
+                let i = n.saturating_sub(1);
+                attrs
+                    .iter()
+                    .find(|(s, e, _)| (*s..=*e).contains(&i))
+                    .is_some_and(|(s, _, text)| seen.insert(*s) && r.skip.is_match(text))
+            };
+            let mut seen = HashSet::new();
             let markers = added_lines
                 .iter()
-                .filter(|(_, l)| r.skip.is_match(code_of(l)))
+                .filter(|(n, l)| skip_at(*n, l, &mut seen))
                 .count();
+            let mut seen = HashSet::new();
             let marker_level = if !existed || markers <= grown {
                 Level::Warn
             } else {
@@ -993,7 +1042,7 @@ pub fn analyze(changes: &[FileChange], listed: &dyn Fn(&str) -> bool) -> Vec<Fin
             for (n, l) in &added_lines {
                 let code = code_of(l);
                 // 4. A test switched off.
-                if r.skip.is_match(code) {
+                if skip_at(*n, l, &mut seen) {
                     push(
                         "test-disabled",
                         marker_level,
