@@ -172,7 +172,10 @@ sc switch main && sc merge fix-total
   at layer 1, renamed or not, whether a line comment or `/* */` hid it: a
   comment is read from where a test marker (`#[test]`, `@Test`, `TEST(`) or
   a `fn` starts, whatever words or marks stand in front (`// TODO `,
-  `// old: `, `//~ `). The exception is when a running
+  `// old: `, `//~ `). A marker with its function on the same line
+  (`[Theory, InlineData(0)] public void Empty()`, or several markers as in
+  `[Theory][InlineData(0)]` or `[Fact] [Trait("k", "v")]`) is known by that
+  function, read past every bracket marker in front of it. The exception is when a running
   test of that name is still there (a note naming a test is not a hidden
   test). A new doc example with `#[test]`, or a note naming a test that does
   not exist yet (`// TODO: add #[test] fn overflow`), in a source file that
