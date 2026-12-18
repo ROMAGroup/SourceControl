@@ -861,13 +861,32 @@ fn script_matches(entry: &str, path: &str) -> bool {
     }
 }
 
-/// `entry` equals `path`, or ends in `.*` and `path` is a file beside it
-/// with that start (`__pycache__/runner.*` covers
-/// `__pycache__/runner.cpython-313.pyc`).
+/// `entry` covers `path` part by part: each `/`-separated part is equal,
+/// or holds one `*` that stands for any run of characters within that
+/// part (`__pycache__/runner.*` covers `__pycache__/runner.cpython-313.pyc`;
+/// `tools/*.py` covers `tools/json.py`; `tools/*/__init__.*` covers
+/// `tools/json/__init__.py`). A `*` never crosses a `/`.
 fn tail_matches(entry: &str, path: &str) -> bool {
-    match entry.strip_suffix('*') {
-        Some(start) => path.starts_with(start) && !path[start.len()..].contains('/'),
-        None => entry == path,
+    let mut want = entry.split('/');
+    let mut have = path.split('/');
+    loop {
+        match (want.next(), have.next()) {
+            (None, None) => return true,
+            (Some(w), Some(h)) => {
+                let ok = match w.split_once('*') {
+                    Some((start, end)) => {
+                        h.len() >= start.len() + end.len()
+                            && h.starts_with(start)
+                            && h.ends_with(end)
+                    }
+                    None => w == h,
+                };
+                if !ok {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
     }
 }
 
@@ -1049,6 +1068,9 @@ fn scripts_in_words(words: &[String], r: &mut Reading, depth: usize) {
             _ => break,
         }
     }
+    if python_launcher(w, r, depth) {
+        return;
+    }
     let Some(first) = w.first() else { return };
     let tool = program_name(first);
     // Directory moves were taken by `directory_moves`.
@@ -1159,9 +1181,112 @@ fn scripts_in_words(words: &[String], r: &mut Reading, depth: usize) {
             continue;
         }
         r.name(a);
+        if is_python(&tool) {
+            python_script_dir(a, r);
+        }
         given_a_script(args.as_slice(), r, depth);
         return;
     }
+}
+
+/// Python puts a script's own directory first on its search path, so
+/// every `import` the script makes, of the standard library, of a package
+/// or of its own helpers, loads a file there first if one exists (eleventh
+/// review of #51). Protect every file in that directory Python can import:
+/// modules with any ending, packages, and compiled copies.
+fn python_script_dir(script: &str, r: &mut Reading) {
+    let dir = match script.replace('\\', "/").rsplit_once('/') {
+        Some((d, _)) => format!("{d}/"),
+        None => String::new(),
+    };
+    for ending in PYTHON_ENDINGS {
+        r.name(&format!("{dir}*.{ending}"));
+        r.name(&format!("{dir}*/__init__.{ending}"));
+    }
+    r.name(&format!("{dir}__pycache__/*"));
+    r.name(&format!("{dir}*/__pycache__/__init__.*"));
+}
+
+/// Endings Python imports a module from (`.pyw` on Windows; `.so` and
+/// `.pyd` extension modules, whatever comes before the ending).
+const PYTHON_ENDINGS: &[&str] = &["py", "pyc", "pyw", "so", "pyd"];
+
+/// Tools that set up a Python environment and run a command in it
+/// (`uv run`, `poetry run`). They read their own config, which can set
+/// the directory, the search path or a named script, so the place is
+/// unknown and that config is protected (eleventh review of #51).
+const PYTHON_LAUNCHERS: &[&str] = &[
+    "uv",
+    "poetry",
+    "pipenv",
+    "pdm",
+    "hatch",
+    "rye",
+    "conda",
+    "mamba",
+    "micromamba",
+    "pixi",
+];
+
+/// Files those launchers read for settings and named scripts.
+const LAUNCHER_FILES: &[&str] = &[
+    "pyproject.toml",
+    "uv.toml",
+    "poetry.toml",
+    "pipfile",
+    "pdm.toml",
+    ".pdm.toml",
+    "hatch.toml",
+    "pixi.toml",
+    ".python-version",
+    ".env",
+];
+
+/// `uv run [opts] CMD`, `uv run -m mod`, `poetry run CMD`: read what the
+/// launcher runs, with the place unknown. Returns false when `w` is not a
+/// launcher's `run`.
+fn python_launcher(w: &[String], r: &mut Reading, depth: usize) -> bool {
+    let tool = match w.first() {
+        Some(t) => program_name(t),
+        None => return false,
+    };
+    if !PYTHON_LAUNCHERS.contains(&tool.as_str()) {
+        return false;
+    }
+    let Some(run) = w.iter().position(|a| a == "run") else {
+        return false;
+    };
+    r.unknown = true;
+    for f in LAUNCHER_FILES {
+        r.name(f);
+    }
+    let rest = &w[run + 1..];
+    // `uv run -m mod` / `uv run -mmod`: Python is implied.
+    let module = rest
+        .iter()
+        .position(|a| !a.starts_with('-') || a.starts_with("-m"));
+    if let Some(i) = module.filter(|&i| rest[i].starts_with("-m")) {
+        let mut words = vec!["python".to_string()];
+        words.extend(rest[i..].iter().cloned());
+        scripts_in_words(&words, r, depth + 1);
+        return true;
+    }
+    // Otherwise the command starts at the first word we know; failing
+    // that, every word that names a script is protected everywhere.
+    match rest
+        .iter()
+        .position(|a| !a.starts_with('-') && is_command_word(a))
+    {
+        Some(i) => scripts_in_words(&rest[i..], r, depth + 1),
+        None => {
+            for a in rest {
+                if names_a_script(a, depth) {
+                    r.name(a);
+                }
+            }
+        }
+    }
+    true
 }
 
 /// A script handed another script (`bash each.sh ./a.sh`, `python
@@ -1203,7 +1328,10 @@ fn python_module(m: &str, r: &mut Reading) {
     // Python's module runner imports its own helpers, so a standard-library
     // name planted there runs first: protect each of them, as a module, a
     // package and a compiled copy (tenth review of #51).
-    for n in crate::python_stdlib::NAMES {
+    for n in crate::python_stdlib::NAMES
+        .iter()
+        .chain(crate::python_stdlib::NEWER)
+    {
         r.name(&format!("{n}.*"));
         r.name(&format!("{n}/*"));
         r.name(&format!("{n}/__pycache__/*"));

@@ -337,3 +337,7 @@ pub(crate) const NAMES: &[&str] = &[
     "zlib",
     "zoneinfo",
 ];
+
+/// Top-level names Python 3.14 adds, from its release notes; not generated
+/// from a 3.14 install, so regenerate both lists once one is at hand.
+pub(crate) const NEWER: &[&str] = &["_remote_debugging", "_zstd", "annotationlib", "compression"];
