@@ -620,10 +620,7 @@ fn check_stored_path(p: &str) -> Result<()> {
     let bad = p.is_empty()
         || p.len() > 4096
         || p.starts_with('/')
-        || p.contains('\\')
-        || p.contains(':')
-        || p.chars()
-            .any(|c| c.is_control() || crate::text::is_format_char(c))
+        || p.chars().any(unstorable_char)
         || p.split('/').any(bad_component);
     if bad {
         Err(RepoError::Corrupt(format!("unsafe path in tree: {p:?}")))
@@ -634,11 +631,15 @@ fn check_stored_path(p: &str) -> Result<()> {
 
 /// [`bad_component`] plus the characters no stored name may contain.
 fn bad_name(c: &str) -> bool {
-    bad_component(c)
-        || c.len() > 255
-        || c.contains(['\\', ':'])
-        || c.chars()
-            .any(|ch| ch.is_control() || crate::text::is_format_char(ch))
+    bad_component(c) || c.len() > 255 || c.chars().any(unstorable_char)
+}
+
+/// A character no stored path holds anywhere: `\`, `:`, and control and
+/// format characters ([`check_stored_path`]). The policy's rule form check
+/// reads `[...]` classes with it, so a `private` class padded with such a
+/// character is read for what it can really match (red team of #68).
+pub(crate) fn unstorable_char(c: char) -> bool {
+    c == '\\' || c == ':' || c.is_control() || crate::text::is_format_char(c)
 }
 
 /// A path part that is unsafe or would mean something else on some OS:

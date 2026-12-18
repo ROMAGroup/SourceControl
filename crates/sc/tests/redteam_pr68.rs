@@ -2,7 +2,7 @@
 //! Each test asserts the safe behaviour; a failing test is a confirmed
 //! defect. Red team: session_01DUMY7rZSYz8V9fQtWQH8sB.
 
-use sc::policy::Policy;
+use sc::policy::{Class, Policy};
 use std::time::{Duration, Instant};
 
 /// The check reads a class as `.` only when every member is `.` or `/`,
@@ -30,6 +30,50 @@ fn rt68_01_class_padded_with_an_unstorable_character() {
             ),
         }
     }
+}
+
+/// Only `private` rules read a class without the characters no stored
+/// path holds. A `never` rule may name a working-tree file with `:` or a
+/// control character in it: `sc commit` refuses such a name and tells
+/// people to mark it `never`, so that rule must keep working.
+#[test]
+fn rt68_01b_never_rules_for_unstorable_names_still_work() {
+    for (rule, path) in [
+        ("notes[\u{1}:]txt", "notes:txt"),
+        ("[.:]/tmp/**", ":/tmp/a.txt"),
+        ("log[\u{7f}]", "log\u{7f}"),
+        ("[\u{7f}:]", ":"),
+    ] {
+        let p = Policy::parse(&format!("public **\nnever {rule}\n"))
+            .unwrap_or_else(|e| panic!("never {rule:?}: {e}"));
+        assert_eq!(p.classify(path), Class::Never, "never {rule:?} on {path:?}");
+        // The same rule as `private` protects nothing that can be stored.
+        assert!(
+            Policy::parse(&format!("public **\nprivate {rule}\n")).is_err(),
+            "private {rule:?} was accepted"
+        );
+    }
+}
+
+/// A negated class is read for what it leaves: `[!-\0-,0-\u{10ffff}]`
+/// leaves only `.` and `/`, so it is `.` too, and with `:` left as well it
+/// is still `.` in a `private` rule. Ordinary negated classes still work.
+#[test]
+fn rt68_01c_negated_class_that_leaves_only_a_dot() {
+    for bad in [
+        "[!-\u{0}-,0-\u{10ffff}]/secret/**",
+        "[!-\u{0}-,0-9;-\u{10ffff}]/secret/**",
+    ] {
+        match Policy::parse(&format!("public **\nprivate {bad}\n")) {
+            Err(e) => assert!(e.to_string().contains("line 2"), "{bad:?}: {e}"),
+            Ok(p) => panic!(
+                "{bad:?} was accepted; secret/a.txt is {:?}",
+                p.classify("secret/a.txt")
+            ),
+        }
+    }
+    let p = Policy::parse("public **\nprivate secret/[!.]\n").unwrap();
+    assert_eq!(p.classify("secret/a"), Class::Private);
 }
 
 /// `classes_as_written` runs once per `{a,b}` alternative (up to 1,024)

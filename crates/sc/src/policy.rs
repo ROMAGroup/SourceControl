@@ -112,7 +112,7 @@ fn user_glob(raw: &str, class: Class) -> Result<GlobSet, globset::Error> {
 /// the root, with no `.`, `..` or empty folder names). A backslash is
 /// refused too: it separates folders on Windows but escapes on Unix, so the
 /// same rule would mean different things on different machines.
-fn check_rule_form(glob: &str) -> Result<(), String> {
+fn check_rule_form(glob: &str, class: Class) -> Result<(), String> {
     if glob.len() > MAX_RULE_LEN {
         return Err(format!(
             "a rule of {} bytes is longer than {MAX_RULE_LEN}; split it into several rules",
@@ -149,10 +149,12 @@ fn check_rule_form(glob: &str) -> Result<(), String> {
     for alt in &alternatives {
         // A class is read for what it can match: `[.]` is `.`, so
         // `[.]/secret` is `./secret`; `[/]` matches nothing, because a
-        // class never matches `/` (review of #62).
-        let Some(inner) = classes_as_written(alt) else {
+        // class never matches `/` (review of #62). In a `private` rule,
+        // members no stored path holds are ignored: `[.:]` is `.` too
+        // (red team of #68).
+        let Some(inner) = classes_as_written(alt, class == Class::Private) else {
             return Err(format!(
-                "{glob:?} would match nothing: a [...] class never matches /; write the path from the repository root, like `secret/**`"
+                "{glob:?} would match nothing: a [...] class never matches /, and in a private rule never :, \\ or a control or format character, which no stored path holds; write the path from the repository root, like `secret/**`"
             ));
         };
         if !inner.is_empty() && inner.split('/').any(|seg| matches!(seg, "" | "." | "..")) {
@@ -221,12 +223,65 @@ fn class_members(body: &str) -> (bool, Vec<(char, char)>) {
     (negated, ranges)
 }
 
+/// What a `[...]` class can match, as far as the form check cares.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClassReads {
+    /// No character a path part can hold (`[/]`; for a `private` rule also
+    /// `[:]`).
+    Nothing,
+    /// Only `.` (`[.]`, `[./]`; for a `private` rule also `[.:]`).
+    Dot,
+    /// Some ordinary character.
+    Other,
+}
+
+/// Reads a `[...]` class body (between `[` and its closing `]`). A class
+/// never matches `/`: globset drops it from classes with literal_separator.
+/// With `storable_only` (a `private` rule), members no stored path can hold
+/// ([`crate::repo::unstorable_char`]: `:`, `\`, control and format
+/// characters) are ignored too, so `[.:]` reads as `.` (red team of #68).
+/// A `never` rule keeps them: it may rightly name a working-tree file with
+/// `:` in it, which `sc commit` tells people to mark `never`.
+fn class_reads(body: &str, storable_only: bool) -> ClassReads {
+    let (negated, ranges) = class_members(body);
+    let other =
+        |c: char| c != '.' && c != '/' && !(storable_only && crate::repo::unstorable_char(c));
+    let dot = negated != ranges.iter().any(|&(lo, hi)| lo <= '.' && '.' <= hi);
+    // Characters that are not `other` come in short runs (the longest is
+    // under 100), so each scan below stops after a few steps or at the end
+    // of its range.
+    let has_other = if negated {
+        // The gaps between the (sorted) ranges are what a negated class matches.
+        let mut sorted = ranges;
+        sorted.sort_unstable();
+        let mut next = 0u32;
+        let mut found = false;
+        for (lo, hi) in sorted {
+            if !found && (lo as u32) > next {
+                found = (next..lo as u32).filter_map(char::from_u32).any(other);
+            }
+            next = next.max(hi as u32 + 1);
+        }
+        found
+            || (next..=char::MAX as u32)
+                .filter_map(char::from_u32)
+                .any(other)
+    } else {
+        ranges.iter().any(|&(lo, hi)| (lo..=hi).any(other))
+    };
+    match (dot, has_other) {
+        (_, true) => ClassReads::Other,
+        (true, false) => ClassReads::Dot,
+        (false, false) => ClassReads::Nothing,
+    }
+}
+
 /// `alt` with each `[...]` class replaced by what it stands for in the
-/// form check: `.` for a class that can only match `.` (`[.]`, `[./]`),
+/// form check ([`class_reads`]): `.` for a class that can only match `.`,
 /// `x` for any other class that can match something, so a `/` inside a
 /// class is not read as a folder break. `None` when a class can match
-/// nothing, because globset drops `/` from classes (`[/]`).
-fn classes_as_written(alt: &str) -> Option<String> {
+/// nothing.
+fn classes_as_written(alt: &str, storable_only: bool) -> Option<String> {
     let b = alt.as_bytes();
     let mut out = String::with_capacity(alt.len());
     let mut last = 0;
@@ -235,16 +290,11 @@ fn classes_as_written(alt: &str) -> Option<String> {
         if b[i] == b'['
             && let Some(end) = class_end(b, i)
         {
-            let (negated, ranges) = class_members(&alt[i + 1..end]);
             out.push_str(&alt[last..i]);
-            if negated {
-                out.push('x');
-            } else if ranges.iter().all(|&(lo, hi)| lo == '/' && hi == '/') {
-                return None;
-            } else if ranges.iter().all(|&(lo, hi)| lo >= '.' && hi <= '/') {
-                out.push('.');
-            } else {
-                out.push('x');
+            match class_reads(&alt[i + 1..end], storable_only) {
+                ClassReads::Nothing => return None,
+                ClassReads::Dot => out.push('.'),
+                ClassReads::Other => out.push('x'),
             }
             last = end + 1;
             i = end;
@@ -417,7 +467,7 @@ impl Policy {
             if parts.next().is_some() {
                 return Err(err("expected `<class> <glob>`".into()));
             }
-            check_rule_form(glob).map_err(err)?;
+            check_rule_form(glob, class).map_err(err)?;
             let gs = user_glob(glob, class).map_err(|e| err(e.to_string()))?;
             rules.push(Rule {
                 class,
