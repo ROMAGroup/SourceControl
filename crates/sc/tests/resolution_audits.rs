@@ -622,3 +622,153 @@ fn t141_only_an_approval_of_the_merge_commit_covers_its_resolution() {
     let ev = e.repo.evidence("main", 0, None).unwrap();
     assert!(ev.ok, "{ev:?}");
 }
+
+/// T141 (R81-4): a merge commit whose files differ from the side branch's
+/// is audited on its resolution only, so lines the side branch brought are
+/// audited only by the side branch's own record. A side branch nobody
+/// verified has none: `sc evidence` must ask for one instead of letting
+/// its lines reach protected `main` unaudited.
+#[test]
+fn t141_lines_from_an_unverified_side_branch_need_its_own_audits() {
+    let e = repo();
+    // `feat`: a risky new file, plus an edit of `src/a.rs` that conflicts
+    // with `main`'s. Never verified.
+    e.repo.switch("feat", None, true, &person("x")).unwrap();
+    put(
+        &e.root,
+        "src/b.rs",
+        &format!("fn b(input: &str) {{\n{RISKY}}}\n"),
+    );
+    put(&e.root, "src/a.rs", "fn a() {\n    two();\n}\n");
+    let feat = commit(&e, "feat", agent()).unwrap();
+    e.repo.switch("main", None, false, &person("x")).unwrap();
+    let ours = branch(&e, "ours", "src/a.rs", "fn a() {\n    one();\n}\n");
+    e.repo
+        .verify(&ours, "main", None, &person("ci"), None)
+        .unwrap();
+    e.repo.merge("ours", &agent(), None).unwrap();
+    // Resolved on an unprotected branch (nothing audited there), clean.
+    e.repo.switch("tmp", None, true, &person("x")).unwrap();
+    assert_eq!(
+        e.repo.merge("feat", &agent(), None).unwrap().outcome,
+        "conflicts"
+    );
+    put(&e.root, "src/a.rs", "fn a() {\n    one();\n    two();\n}\n");
+    let tip = commit(&e, "merge feat", agent()).unwrap();
+    e.repo.switch("main", None, false, &person("x")).unwrap();
+    move_main(&e, &tip);
+    let a = e
+        .repo
+        .verify(&tip, "main", None, &person("ci"), None)
+        .unwrap()
+        .audits
+        .unwrap();
+    assert_eq!(a.blocking, 0, "the resolution itself is clean: {a:?}");
+    let ev = e.repo.evidence("main", 0, None).unwrap();
+    assert!(!ev.ok, "{ev:?}");
+    let c = ev.commits.iter().find(|c| c.id == tip).unwrap();
+    let p = c.problem.as_deref().unwrap_or_default();
+    assert!(
+        p.contains(&format!("sc verify {} --into main", &feat[..12])),
+        "{p}"
+    );
+    // Verifying the side branch finds its line, which then needs a person.
+    let a = e
+        .repo
+        .verify(&feat, "main", None, &person("ci"), None)
+        .unwrap()
+        .audits
+        .unwrap();
+    assert!(a.blocking > 0, "{a:?}");
+    assert!(!e.repo.evidence("main", 0, None).unwrap().ok);
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    approve(&e, &feat);
+    let ev = e.repo.evidence("main", 0, None).unwrap();
+    assert!(ev.ok, "{ev:?}");
+}
+
+/// T141 (R81-4): a commit already on `main` (here moved there by hand) is
+/// audited against where it landed when verified, not against itself, so
+/// verifying it late still sees its lines.
+#[test]
+fn t141_a_commit_verified_after_it_landed_is_audited_on_its_change() {
+    let e = repo();
+    let feat = branch(
+        &e,
+        "feat",
+        "src/b.rs",
+        &format!("fn b(input: &str) {{\n{RISKY}}}\n"),
+    );
+    move_main(&e, &feat);
+    let a = e
+        .repo
+        .verify(&feat, "main", None, &person("ci"), None)
+        .unwrap()
+        .audits
+        .unwrap();
+    assert_eq!(a.changed, 1, "{a:?}");
+    assert!(a.blocking > 0, "{a:?}");
+    assert!(!e.repo.evidence("main", 0, None).unwrap().ok);
+}
+
+/// T141 (R81-4): a side branch whose tests fail alone (they pass once
+/// merged) still has its audits counted: a blocking line it brought needs
+/// a person, though the merge commit's own record passes and audits only
+/// the resolution.
+#[cfg(unix)]
+#[test]
+fn t141_a_side_branch_whose_tests_fail_alone_still_has_its_audits_counted() {
+    let e = repo_with(&format!("{RULES}check t test -f src/c.rs\n"));
+    e.repo.switch("feat", None, true, &person("x")).unwrap();
+    put(
+        &e.root,
+        "src/b.rs",
+        &format!("fn b(input: &str) {{\n{RISKY}}}\n"),
+    );
+    put(&e.root, "src/a.rs", "fn a() {\n    two();\n}\n");
+    let feat = commit(&e, "feat", agent()).unwrap();
+    e.repo.switch("main", None, false, &person("x")).unwrap();
+    e.repo.switch("ours", None, true, &person("x")).unwrap();
+    put(&e.root, "src/a.rs", "fn a() {\n    one();\n}\n");
+    put(&e.root, "src/c.rs", "fn c() {}\n");
+    let ours = commit(&e, "ours", agent()).unwrap();
+    e.repo.switch("main", None, false, &person("x")).unwrap();
+    assert!(
+        e.repo
+            .verify(&ours, "main", None, &person("ci"), None)
+            .unwrap()
+            .record
+            .passed()
+    );
+    e.repo.merge("ours", &agent(), None).unwrap();
+    // Approved before anyone recorded what the audits found.
+    approve(&e, &feat);
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let r = e
+        .repo
+        .verify(&feat, "main", None, &person("ci"), None)
+        .unwrap();
+    assert!(!r.record.passed(), "feat lacks src/c.rs");
+    assert!(r.audits.as_ref().unwrap().blocking > 0, "{:?}", r.audits);
+    e.repo.switch("tmp", None, true, &person("x")).unwrap();
+    assert_eq!(
+        e.repo.merge("feat", &agent(), None).unwrap().outcome,
+        "conflicts"
+    );
+    put(&e.root, "src/a.rs", "fn a() {\n    one();\n    two();\n}\n");
+    let tip = commit(&e, "merge feat", agent()).unwrap();
+    e.repo.switch("main", None, false, &person("x")).unwrap();
+    move_main(&e, &tip);
+    let r = e
+        .repo
+        .verify(&tip, "main", None, &person("ci"), None)
+        .unwrap();
+    assert!(r.record.passed(), "{:?}", r.record);
+    assert_eq!(r.audits.as_ref().unwrap().blocking, 0, "{:?}", r.audits);
+    let ev = e.repo.evidence("main", 0, None).unwrap();
+    assert!(!ev.ok, "an approval older than feat's findings: {ev:?}");
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    approve(&e, &feat);
+    let ev = e.repo.evidence("main", 0, None).unwrap();
+    assert!(ev.ok, "{ev:?}");
+}

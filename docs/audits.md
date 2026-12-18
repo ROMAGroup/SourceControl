@@ -200,6 +200,14 @@ a guess at a private finding). Then:
   (which a remote uses to judge a push) wants a person's approval of the
   merge commit itself, given after them: an approval of the side branch
   does not cover them.
+- Lines the side branch brought are audited only by the side branch's
+  own record, so when the merged result differs from the side branch,
+  `sc evidence` wants that record (passing or not: its tests may only
+  pass once merged) and counts its blocking findings. With none it asks
+  for `sc verify <side branch> --into <branch>`. Any other commit already
+  on the target is audited against where it landed (its first parent, or
+  its merge base with the branch before the merge that brought it in),
+  not against itself, so verifying it late still sees its lines.
 - The merge commit's own record is not accepted where the rules name
   audits, so `sc evidence` asks for an `sc verify` of the merge commit.
 - Format 1 records (no audits) keep their old signed bytes, so records

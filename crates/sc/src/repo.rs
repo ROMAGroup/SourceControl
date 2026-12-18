@@ -2552,6 +2552,27 @@ impl Repo {
         self.is_ancestor_fast(anc, desc)
     }
 
+    /// For `commit`, already on the branch at `into_tip`: the base it
+    /// landed on. That is its own first parent if it sits on the branch's
+    /// first-parent line, otherwise its merge base with the first parent
+    /// of the commit that brought it in.
+    fn base_when_landed(&self, into_tip: &str, commit: &str) -> Result<Option<String>> {
+        let mut at = into_tip.to_string();
+        loop {
+            let parents = self.read_commit(&at)?.parents;
+            if at == commit {
+                return Ok(parents.first().cloned());
+            }
+            let Some(p0) = parents.first() else {
+                return Ok(None);
+            };
+            if !self.is_ancestor(commit, p0)? {
+                return self.merge_base(p0, commit);
+            }
+            at = p0.clone();
+        }
+    }
+
     fn ancestors(&self, start: &str) -> Result<HashSet<String>> {
         let mut seen = HashSet::new();
         let mut q = VecDeque::from([start.to_string()]);
@@ -3964,24 +3985,9 @@ impl Repo {
 
     /// Whether `commit` has an acceptable check record for going into `branch`.
     fn check_status(&self, gov: &Governance, commit: &str, branch: &str) -> Result<CheckStatus> {
-        let mut why = "no check result is recorded for this commit".to_string();
-        // The newest acceptable record by its own (signed) time decides, not
-        // its place in the file, which nothing signs (RT VA-2). On a tie
-        // the stricter one does: failing, then the most blocking audits.
-        let mut best: Option<((u64, bool, usize), CheckRecord)> = None;
-        for r in self.check_records(commit)? {
-            match r.verify(gov, &self.id, commit, branch) {
-                Err(e) => why = format!("a recorded result {e}"),
-                Ok(()) => {
-                    let rank = (r.time, !r.passed(), r.blocking_audits(gov).len());
-                    if best.as_ref().is_none_or(|(b, _)| rank >= *b) {
-                        best = Some((rank, r));
-                    }
-                }
-            }
-        }
-        let Some((_, r)) = best else {
-            return Ok(CheckStatus::Missing(why));
+        let r = match self.best_record(gov, commit, branch)? {
+            Ok(r) => r,
+            Err(why) => return Ok(CheckStatus::Missing(why)),
         };
         if !r.passed() {
             let bad: Vec<&str> = r
@@ -4002,6 +4008,33 @@ impl Repo {
                 vec![]
             },
         })
+    }
+
+    /// The record that decides `commit`'s result on `branch`, or why there
+    /// is none.
+    fn best_record(
+        &self,
+        gov: &Governance,
+        commit: &str,
+        branch: &str,
+    ) -> Result<std::result::Result<CheckRecord, String>> {
+        let mut why = "no check result is recorded for this commit".to_string();
+        // The newest acceptable record by its own (signed) time decides, not
+        // its place in the file, which nothing signs (RT VA-2). On a tie
+        // the stricter one does: failing, then the most blocking audits.
+        let mut best: Option<((u64, bool, usize), CheckRecord)> = None;
+        for r in self.check_records(commit)? {
+            match r.verify(gov, &self.id, commit, branch) {
+                Err(e) => why = format!("a recorded result {e}"),
+                Ok(()) => {
+                    let rank = (r.time, !r.passed(), r.blocking_audits(gov).len());
+                    if best.as_ref().is_none_or(|(b, _)| rank >= *b) {
+                        best = Some((rank, r));
+                    }
+                }
+            }
+        }
+        Ok(best.map(|(_, r)| r).ok_or(why))
     }
 
     fn export(&self, snap: &Snapshot, dir: &Path, v: Option<&Vault>) -> Result<()> {
@@ -4234,11 +4267,17 @@ impl Repo {
         // merge lands on a protected branch (R81-2): one made elsewhere
         // and moved onto `into` must not pass `sc verify` unaudited.
         let mut theirs_snap: Option<Snapshot> = None;
-        if base.as_deref() == Some(commit.as_str())
-            && let [ours, theirs] = self.read_commit(&commit)?.parents.as_slice()
-        {
-            theirs_snap = Some(self.snapshot(theirs, v)?);
-            base = Some(ours.clone());
+        if base.as_deref() == Some(commit.as_str()) {
+            if let [ours, theirs] = self.read_commit(&commit)?.parents.as_slice() {
+                theirs_snap = Some(self.snapshot(theirs, v)?);
+                base = Some(ours.clone());
+            } else {
+                // Any other commit already on `into` is audited against
+                // where it landed, so a side branch verified only after a
+                // merge brought it in is not audited against itself
+                // (R81-4).
+                base = self.base_when_landed(&into_tip, &commit)?;
+            }
         }
         let mut snap = self.snapshot(&commit, v)?;
         let mut base_snap = match &base {
@@ -5016,16 +5055,43 @@ impl Repo {
                         let mut own_after: Option<u64> = None;
                         if gov.needs_record() {
                             // Edited tests whose originals fail still need approval.
-                            if judged != theirs
-                                && let CheckStatus::Passed {
-                                    replay_failed,
-                                    audit_blocked,
-                                    audits_time,
-                                } = self.check_status(&gov, theirs, branch)?
-                            {
-                                protected.extend(replay_failed);
-                                protected.extend(audit_blocked.iter().map(|a| audit_item(a)));
-                                audits_after = audits_after.max(audits_time);
+                            if judged != theirs {
+                                match self.check_status(&gov, theirs, branch)? {
+                                    CheckStatus::Passed {
+                                        replay_failed,
+                                        audit_blocked,
+                                        audits_time,
+                                    } => {
+                                        protected.extend(replay_failed);
+                                        protected
+                                            .extend(audit_blocked.iter().map(|a| audit_item(a)));
+                                        audits_after = audits_after.max(audits_time);
+                                    }
+                                    // The merge commit's own record audits
+                                    // only what its resolution wrote, so
+                                    // lines `theirs` brought are audited by
+                                    // `theirs`'s record or by nothing
+                                    // (R81-4). Its tests may fail alone (the
+                                    // merge commit's record re-runs them
+                                    // all), but its audits still count.
+                                    _ if gov.audits.is_empty() => {}
+                                    _ => match self.best_record(&gov, theirs, branch)? {
+                                        Ok(r) => {
+                                            let blocked = r.blocking_audits(&gov);
+                                            if !blocked.is_empty() {
+                                                audits_after = audits_after.max(Some(r.time));
+                                            }
+                                            protected.extend(blocked.iter().map(|a| audit_item(a)));
+                                        }
+                                        Err(w) => {
+                                            item.ok = false;
+                                            item.problem = Some(format!(
+                                                "the side branch it merges has no audit record, and the merge commit's audits cover only its conflict resolution: {w}. Run `sc verify {} --into {branch}`",
+                                                &theirs[..12]
+                                            ));
+                                        }
+                                    },
+                                }
                             }
                             match self.check_status(&gov, judged, branch)? {
                                 CheckStatus::Passed {
