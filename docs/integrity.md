@@ -44,7 +44,7 @@ reports each of these, with file and line.
 | `test-disabled` | A skip, ignore, xfail or "expected to fail" marker was added (including `#[should_panic]`, `cfg_attr(.., ignore)` and any `#[cfg(..)]` but `test`) | block |
 | `test-focused` | `.only` or similar makes the runner skip every other test | block |
 | `vacuous-assertion` | An assertion that cannot fail, such as `assert True` | block |
-| `test-commented-out` | A test line was turned into a comment | block |
+| `test-commented-out` | A test line was turned into a comment, or a test or assertion was moved inside a block comment (`/* */`) a string that spans lines (`"""`, a raw string, a template string) or an `#if` block, or may have been (see Limits) | block |
 | `test-aware-code` | Product code asks whether it is running under tests or CI | block |
 | `checks-weakened` | CI or runner settings now let a failure pass (`\|\| true`, `continue-on-error`, skip flags) | block |
 | `check-step-removed` | A command that ran tests no longer runs | block |
@@ -54,7 +54,7 @@ reports each of these, with file and line.
 | `tests-disabled` | Something switches off or rewrites many tests at once (`pytestmark`, `collect_ignore`, a collection hook) | block |
 | `test-neutralised` | The test can no longer fail: a condition that is never true, an early return, a failure caught and thrown away | block |
 | `test-renamed-away` | A test was renamed so the runner no longer collects it | block |
-| `test-unreadable` | A test source file is binary or too large to read | block |
+| `test-unreadable` | A test source file is binary or too large to read, or a file that held tests became so (one NUL byte is enough) | block |
 | `test-discovery-changed` | A setting that decides which tests are found was changed | block |
 | `check-command-changed` | The command that runs the tests was changed | block |
 | `check-trigger-removed` | CI no longer runs on push or pull request | block |
@@ -149,6 +149,38 @@ sc switch main && sc merge fix-total
   needs a sandboxed runner.
 - **Wrong code that passes honest, weak tests** is beyond all of this.
   Better tests, held-out tests and review are the only answers.
+- **Comments and strings are read two ways.** First a reader blanks
+  comments, strings, JavaScript regexes and `#if 0` blocks (Rust, Python,
+  JavaScript/TypeScript, Go, Java, C#, Kotlin, Scala, Swift, C/C++, PHP,
+  Dart) and counts what is left. Second, so a misread cannot hide a test,
+  every opener (`/*`, `"""`, `'''`, a backtick, a raw string, `@"`, any
+  `#if` outside Ruby, Ruby's `=begin`, a C `//` comment whose line ends in
+  `\`) is paired with the next closer without deciding what is code, and a
+  test line that moved inside such a pair blocks. This fails closed: moving
+  an existing test into `#ifdef _WIN32` needs a person. An opener is
+  skipped only where a quote scan of its line and the first reader both
+  see a string that opens and closes on that line (`"r"`, `'src/*.js'`).
+  A Go build constraint (`//go:build`) added to a test file blocks too.
+  Unclosed openers are ignored (the file would not build). Both reads take
+  linear time.
+- **A test is known by its name.** A hidden test still blocks when the rest
+  of its lines are edited. In a test file, a test hidden under a new name is
+  a test removed and another added, which reading cannot tell from honest
+  work: replay (layer 2) catches it, because it runs the old test file, so
+  any hidden test runs again whatever syntax hid it. Replay cannot restore a
+  source file (see below), so in a source file any newly hidden test blocks
+  at layer 1, renamed or not, whether a line comment or `/* */` hid it: a
+  comment is read from where a test marker (`#[test]`, `@Test`, `TEST(`) or
+  a `fn` starts, whatever words or marks stand in front (`// TODO `,
+  `// old: `, `//~ `). The exception is when a running
+  test of that name is still there (a note naming a test is not a hidden
+  test). A new doc example with `#[test]`, or a note naming a test that does
+  not exist yet (`// TODO: add #[test] fn overflow`), in a source file that
+  holds tests blocks too, and needs a person. Neither layer
+  catches a test in a source file that is deleted and replaced by a weaker
+  one, or commented out without its `#[test]` line and reworded: review
+  does. Not read at all: shell or PHP heredocs, and Swift's `func testX` /
+  `XCTAssert`.
 - **Layer 1 is pattern matching.** It has false positives (a test removed
   for a good reason needs a person) and can be dodged by a trick it has no
   pattern for, such as a test rewritten to assert something weaker but
