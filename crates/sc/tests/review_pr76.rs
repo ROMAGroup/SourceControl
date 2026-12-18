@@ -274,3 +274,38 @@ fn pr76_many_attributes_are_read_in_linear_time() {
     let took = t.elapsed();
     assert!(took.as_secs() < 30, "75,000 lines took {took:?}");
 }
+
+/// One attribute spread over thousands of lines is read in linear time,
+/// whether it switches a test off or not, and so is an attribute that is
+/// never closed and runs to the end of the file. Reading the whole
+/// attribute again for each of its lines took minutes here.
+#[test]
+fn pr76_one_long_attribute_is_read_in_linear_time() {
+    let start = "#[test]\nfn t() { assert_eq!(g(1), 1); }\n";
+    let features: String = (0..10_000)
+        .map(|i| format!("    feature = \"f{i}\",\n"))
+        .collect();
+    let items: String = (0..10_000).map(|i| format!("pub struct S{i};\n")).collect();
+    for (what, tail) in [
+        (
+            "long cfg_attr derive",
+            format!("#[cfg_attr(any(\n{features}), derive(Debug))]\npub struct S;\n"),
+        ),
+        (
+            "long cfg_attr ignore",
+            format!(
+                "#[test]\n#[cfg_attr(any(\n{features}), ignore)]\nfn u() {{ assert_eq!(g(2), 2); }}\n"
+            ),
+        ),
+        ("unclosed attribute", format!("#[derive(\n{items}")),
+    ] {
+        let new = format!("{start}{tail}");
+        let t = std::time::Instant::now();
+        let d = disabled_levels(start, &new);
+        let took = t.elapsed();
+        assert!(took.as_secs() < 10, "{what}: took {took:?}");
+        if what == "long cfg_attr ignore" {
+            assert_eq!(d.len(), 1, "{what}: one marker, seen once: {d:?}");
+        }
+    }
+}

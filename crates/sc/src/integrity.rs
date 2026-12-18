@@ -1133,13 +1133,18 @@ pub fn analyze(changes: &[FileChange], listed: &dyn Fn(&str) -> bool) -> Vec<Fin
             } else {
                 Vec::new()
             };
-            // A line inside attributes counts through each marker attribute
-            // on it, once, so a marker split over lines is one marker, and a
+            // A line inside marker attributes counts through each of them,
+            // once, so a marker split over lines is one marker, and a
             // second marker sharing a line with the end of another still
             // counts. Lines are indexed to attributes so a file with many
             // attributes is read in linear time.
             let mut on_line: HashMap<usize, Vec<usize>> = HashMap::new();
-            for (a, (s, e, _)) in attrs.iter().enumerate() {
+            // Each attribute is tested for a marker once, here, and only
+            // markers are indexed, so a long attribute costs its length once.
+            for (a, (s, e, text)) in attrs.iter().enumerate() {
+                if !r.skip.is_match(text) {
+                    continue;
+                }
                 for ln in *s..=*e {
                     on_line.entry(ln).or_default().push(a);
                 }
@@ -1148,16 +1153,8 @@ pub fn analyze(changes: &[FileChange], listed: &dyn Fn(&str) -> bool) -> Vec<Fin
                 let Some(ids) = on_line.get(&n.saturating_sub(1)) else {
                     return r.skip.is_match(code_of(l));
                 };
-                let marks: Vec<usize> = ids
-                    .iter()
-                    .copied()
-                    .filter(|&a| r.skip.is_match(&attrs[a].2))
-                    .collect();
-                if marks.is_empty() {
-                    return r.skip.is_match(code_of(l));
-                }
                 // Not short-circuited: every new marker on the line is seen.
-                marks.into_iter().fold(false, |hit, a| seen.insert(a) | hit)
+                ids.iter().fold(false, |hit, &a| seen.insert(a) | hit)
             };
             let mut seen = HashSet::new();
             let markers = added_lines
