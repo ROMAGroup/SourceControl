@@ -67,6 +67,14 @@ Future<void> main(List<String> args) async {
   }
 
   runApp(ScApp(model: model));
+  // Measurement only (not for merge): write the epoch ms of the first
+  // rasterized frame to this file.
+  final firstFrameFile = Platform.environment['BENCH_FIRST_FRAME_FILE'];
+  if (firstFrameFile != null) {
+    await WidgetsBinding.instance.waitUntilFirstFrameRasterized;
+    File(firstFrameFile)
+        .writeAsStringSync('${DateTime.now().millisecondsSinceEpoch}');
+  }
   await model.refresh();
 }
 
