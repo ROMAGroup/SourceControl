@@ -46,8 +46,11 @@ cargo run -p sc -- --help
 Paste the `summary` block from each in the PR. `NOT RUN` is not a pass.
 The summary times each step; CI fails a job that breaks the handbook's
 [speed budgets](https://github.com/ROMAGroup/DevelopmentHandbook/blob/main/standards/speed.md)).
-After merge, `.github/workflows/platforms.yml` runs every test on Windows and
-macOS (tier 3); a red run there is fixed before anything else merges.
+After merge, `.github/workflows/platforms.yml` runs every test on Windows
+(tier 3); a red run there is fixed before anything else merges. macOS is
+paused there (studio lead, 2026-12-18) until a Mac tester is hooked up: no
+macOS run is needed, and a PR whose change differs on macOS says "macOS: not
+tested (paused)".
 
 ## Layout
 | Path | What goes there |
