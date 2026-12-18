@@ -265,7 +265,8 @@ fn rt_audits_finding_text_keeps_bidi_overrides() {
 /// to a day) is made with the default umask, so other local users can read it.
 #[test]
 fn rt_audits_clean_copy_is_readable_by_other_users() {
-    let cmd = "m=$(stat -c %a .); printf '{\"severity\":\"info\",\"rule\":\"mode\",\"message\":\"%s\"}\\n' \"$m\" >> \"$SC_AUDIT_FINDINGS\"; exit 0";
+    // GNU stat takes `-c %a`; BSD and macOS stat take `-f %Lp`.
+    let cmd = "m=$(stat -c %a . 2>/dev/null || stat -f %Lp .); printf '{\"severity\":\"info\",\"rule\":\"mode\",\"message\":\"%s\"}\\n' \"$m\" >> \"$SC_AUDIT_FINDINGS\"; exit 0";
     let e = setup(&format!("audit mode {cmd}\n"), &[], &[("a.txt", b"a\n")]);
     let rep = audits(&e);
     let mode = &rep.audits[0].findings[0].message;
