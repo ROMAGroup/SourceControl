@@ -141,11 +141,48 @@ fn rt68_05_class_that_can_only_match_outside_ascii_is_refused() {
 /// 128 ASCII characters only.
 #[test]
 fn rt68_06_many_classes_are_read_quickly() {
-    let class = "[!\u{0}-,0-\u{10ffff}]";
+    let class = "[!\u{1}-,0-\u{10ffff}]";
     let rule = format!("secret/{}", class.repeat((4096 - 7) / class.len()));
     let t = Instant::now();
     let r = Policy::parse(&format!("public **\nprivate {rule}\n"));
     let took = t.elapsed();
     assert!(r.is_ok(), "{:?}", r.err());
     assert!(took < Duration::from_secs(2), "took {took:?}");
+}
+
+/// Third review of #68 asked for the cause, not one more form: a rule is
+/// refused when, outside its classes, it can match no stored path. Stored
+/// paths are NFC, so a combining mark right after `]`, `{`, `,` or `}`
+/// never stands alone in one; an empty alternative is the empty path; a
+/// private literal cannot hold `:`; and no rule may hold NUL. The same
+/// letters written whole keep working.
+#[test]
+fn rt68_07_forms_that_can_match_no_stored_path_are_refused() {
+    for cls in ["private", "never"] {
+        for bad in [
+            "secret/{e,a}\u{301}/**",
+            "secret/e{\u{301},x}/**",
+            "secret/e{x,\u{301}}/**",
+            "secret/[e]\u{301}/**",
+            "secret/{\u{1100}}\u{1161}/**",
+            "{}",
+            "{,}/secret",
+            "secret/{\u{0}}/**",
+            "[!\u{1}--/-\u{7f}]/secret/**",
+        ] {
+            let r = Policy::parse(&format!("public **\n{cls} {bad}\n"));
+            assert!(r.is_err(), "{cls} {bad:?} was accepted");
+        }
+        for (good, path) in [
+            ("secret/{é,á}/**", "secret/\u{e9}/a"),
+            ("secret/e\u{301}/**", "secret/\u{e9}/a"),
+            ("secret/{e,q}x/**", "secret/qx/a"),
+        ] {
+            let p = Policy::parse(&format!("public **\n{cls} {good}\n")).unwrap();
+            assert_ne!(p.classify(path), Class::Public, "{cls} {good:?}");
+        }
+    }
+    assert!(Policy::parse("public **\nprivate notes:txt\n").is_err());
+    let p = Policy::parse("public **\nnever notes:txt\n").unwrap();
+    assert_eq!(p.classify("notes:txt"), Class::Never);
 }

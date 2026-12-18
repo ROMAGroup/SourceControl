@@ -131,6 +131,19 @@ fn check_rule_form(glob: &str, class: Class) -> Result<(), String> {
             "{glob:?}: [:name:] classes are not supported; list the characters, like [a-z]"
         ));
     }
+    // No file name on any OS holds NUL, so a rule with one (even inside a
+    // class, like `never [.\0]/secret/**`) is refused outright (review of
+    // #68). Other control characters stay allowed in a `never` rule: Unix
+    // names can hold them, and `sc commit` tells people to mark such a
+    // file `never`; a `private` rule refuses them, since none is stored.
+    if glob.contains('\0') {
+        return Err(format!(
+            "{glob:?}: a rule cannot hold NUL, which no file name holds"
+        ));
+    }
+    if let Some(problem) = outside_class_problem(glob, class) {
+        return Err(format!("{glob:?} would match nothing: {problem}"));
+    }
     // Each `{a,b}` alternative is its own path: `{./secret}/**` is
     // `./secret/**` (review of #50). Trim the rule's edge `/` once, as
     // `user_glob` does; a `/` at an alternative's edge stays, so
@@ -173,13 +186,54 @@ fn check_rule_form(glob: &str, class: Class) -> Result<(), String> {
         ));
     };
     for inner in &alternatives {
-        if !inner.is_empty() && inner.split('/').any(|seg| matches!(seg, "" | "." | "..")) {
+        // An empty alternative (`{}`, `{,}`) is the empty path, which names
+        // no file either (review of #68).
+        if inner.split('/').any(|seg| matches!(seg, "" | "." | "..")) {
             return Err(format!(
                 "{glob:?} would match nothing: write the path from the repository root, without ./, ../ or //, like `secret/**`"
             ));
         }
     }
     Ok(())
+}
+
+/// What, outside its `[...]` classes, makes an NFC rule match no stored
+/// path, if anything (review of #68). Stored paths are NFC, so a combining
+/// mark right after a class's `]` or a `{`, `,` or `}` would join what came
+/// before it in a real name and never stands alone there: `[e]\u{301}`
+/// needs `e` then U+0301, but a stored name holds `é`. A `private` rule's
+/// literal also cannot hold what no stored path holds, like `:`.
+fn outside_class_problem(glob: &str, class: Class) -> Option<&'static str> {
+    use unicode_normalization::char::canonical_combining_class;
+    use unicode_normalization::{IsNormalized, is_nfc_quick};
+    let joins_before = |c: char| {
+        canonical_combining_class(c) != 0 || is_nfc_quick(std::iter::once(c)) != IsNormalized::Yes
+    };
+    let b = glob.as_bytes();
+    let mut i = 0;
+    let mut prev_construct = false;
+    while i < b.len() {
+        let c = glob[i..].chars().next()?;
+        if prev_construct && joins_before(c) {
+            return Some(
+                "a combining mark right after ], {, , or } never stands alone in a stored name; put the whole letter in the class or the alternatives, like [éè] or {é,è}",
+            );
+        }
+        if c == '[' {
+            // An unclosed class is refused later, with its own message.
+            i = class_end(b, i)? + 1;
+            prev_construct = true;
+            continue;
+        }
+        if class == Class::Private && crate::repo::unstorable_char(c) {
+            return Some(
+                "a private rule cannot name :, \\ or a control or format character, which no stored path holds",
+            );
+        }
+        prev_construct = matches!(c, '{' | ',' | '}');
+        i += c.len_utf8();
+    }
+    None
 }
 
 /// Most `{a,b}` alternatives one rule may spell out.
@@ -277,8 +331,11 @@ fn class_reads(body: &str, storable_only: bool, ignore_case: bool) -> ClassReads
         holds(c)
             || (ignore_case && (holds(c.to_ascii_lowercase()) || holds(c.to_ascii_uppercase())))
     };
-    let other =
-        |c: char| c != '.' && c != '/' && !(storable_only && crate::repo::unstorable_char(c));
+    // NUL is in no file name on any OS, so it never counts, even in a
+    // `never` rule (review of #68).
+    let other = |c: char| {
+        c != '.' && c != '/' && c != '\0' && !(storable_only && crate::repo::unstorable_char(c))
+    };
     let matches = |b: u8| negated != member(b);
     let dot = matches(b'.');
     let has_other = (0u8..=0x7f).any(|b| matches(b) && other(char::from(b)));

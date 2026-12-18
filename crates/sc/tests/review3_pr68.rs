@@ -391,13 +391,6 @@ fn judge(cls: &str, rule: &str, pool: &[char], base: &Policy) -> Verdict {
     }
 }
 
-/// Causes that come from reading `[...]` classes, the subject of #68. The
-/// others (an unstorable character or a combining mark outside any class,
-/// an empty `{}`) are older and reported apart.
-fn class_cause(x: &str) -> bool {
-    x.starts_with("OTHER ") || x.starts_with("MARK-AFTER-CLASS ")
-}
-
 fn fuzz(seed: u64, n: usize) -> (Vec<String>, usize, usize, usize) {
     let pool = class_pool();
     let base = Policy::parse("public **\n").unwrap();
@@ -479,8 +472,13 @@ fn rv3_68_fuzz_short() {
         "accepted+protects {a}, refused {r}, only-bad-component {b}, nothing {}",
         nothing.len()
     );
-    let bad: Vec<_> = nothing.iter().filter(|x| class_cause(x)).collect();
-    assert!(bad.is_empty(), "accepted, protect nothing: {bad:#?}");
+    // Every cause counts, not only the class ones: the author's fix for
+    // this review refuses the older ones too (NUL, a mark after `}`, an
+    // empty `{}`), so the property holds for any accepted rule.
+    assert!(
+        nothing.is_empty(),
+        "accepted, protect nothing: {nothing:#?}"
+    );
 }
 
 #[test]
@@ -509,10 +507,10 @@ fn rv3_68_fuzz_long() {
         }
     }
     eprintln!("by cause: {seen:?}");
-    let bad = nothing.iter().filter(|x| class_cause(x)).count();
-    assert_eq!(
-        bad, 0,
-        "{bad} accepted rules protect nothing because of a class"
+    assert!(
+        nothing.is_empty(),
+        "{} accepted rules protect nothing",
+        nothing.len()
     );
 }
 
