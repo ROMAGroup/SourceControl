@@ -143,13 +143,18 @@ fn check_rule_form(glob: &str, class: Class) -> Result<(), String> {
     }
     // Each class is read once for what it can match: `[.]` is `.`, so
     // `[.]/secret` is `./secret`; `[/]` matches nothing, because a class
-    // never matches `/` (review of #62). In a `private` rule, members no
+    // never matches `/` (review of #62), nor `[é]`, because a class only
+    // matches ASCII (review of #68). In a `private` rule, members no
     // stored path holds are ignored: `[.:]` is `.` too (red team of #68).
     // Done once for the whole rule, before `{a,b}` is spelled out, so the
     // check stays linear in the rule's length (red team of #68): the brace
     // scan reads a class as one character, and what replaces it holds no
     // `{`, `,` or `}`.
-    let written = match classes_as_written(glob_inner, class == Class::Private) {
+    let written = match classes_as_written(
+        glob_inner,
+        class == Class::Private,
+        class != Class::Public,
+    ) {
         Ok(w) => w,
         Err(ClassError::Unclosed) => {
             return Err(format!(
@@ -158,7 +163,7 @@ fn check_rule_form(glob: &str, class: Class) -> Result<(), String> {
         }
         Err(ClassError::MatchesNothing) => {
             return Err(format!(
-                "{glob:?} would match nothing: a [...] class never matches /, and in a private rule never :, \\ or a control or format character, which no stored path holds; write the path from the repository root, like `secret/**`"
+                "{glob:?} would match nothing: a [...] class never matches / or a character outside ASCII, and in a private rule never :, \\ or a control or format character, which no stored path holds; write the path from the repository root, like `secret/**`"
             ));
         }
     };
@@ -253,33 +258,33 @@ enum ClassReads {
 /// characters) are ignored too, so `[.:]` reads as `.` (red team of #68).
 /// A `never` rule keeps them: it may rightly name a working-tree file with
 /// `:` in it, which `sc commit` tells people to mark `never`.
-fn class_reads(body: &str, storable_only: bool) -> ClassReads {
+///
+/// Globset matches a class against one byte, so a class never matches a
+/// character outside ASCII: `private s/[é]/**` protects nothing (review of
+/// #68). Only ASCII characters count, which may refuse a rule but never
+/// accepts one that protects nothing.
+///
+/// With `ignore_case` (`private` and `never` rules), a class also holds the
+/// other case of each member: `[!-\0-,0-@B-\u{10ffff}]` leaves only `.`,
+/// since `a` is a member and so `A` goes too (review of #68). The Kelvin
+/// sign folds to `k` there, so it counts as `k` and `K` (the long s does
+/// not fold to `s`; checked against globset 0.4).
+fn class_reads(body: &str, storable_only: bool, ignore_case: bool) -> ClassReads {
     let (negated, ranges) = class_members(body);
+    let holds = |c: char| ranges.iter().any(|&(lo, hi)| lo <= c && c <= hi);
+    let member = |b: u8| {
+        let c = char::from(b);
+        holds(c)
+            || (ignore_case
+                && (holds(c.to_ascii_lowercase())
+                    || holds(c.to_ascii_uppercase())
+                    || (c.eq_ignore_ascii_case(&'k') && holds('\u{212a}'))))
+    };
     let other =
         |c: char| c != '.' && c != '/' && !(storable_only && crate::repo::unstorable_char(c));
-    let dot = negated != ranges.iter().any(|&(lo, hi)| lo <= '.' && '.' <= hi);
-    // Characters that are not `other` come in short runs (the longest is
-    // under 100), so each scan below stops after a few steps or at the end
-    // of its range.
-    let has_other = if negated {
-        // The gaps between the (sorted) ranges are what a negated class matches.
-        let mut sorted = ranges;
-        sorted.sort_unstable();
-        let mut next = 0u32;
-        let mut found = false;
-        for (lo, hi) in sorted {
-            if !found && (lo as u32) > next {
-                found = (next..lo as u32).filter_map(char::from_u32).any(other);
-            }
-            next = next.max(hi as u32 + 1);
-        }
-        found
-            || (next..=char::MAX as u32)
-                .filter_map(char::from_u32)
-                .any(other)
-    } else {
-        ranges.iter().any(|&(lo, hi)| (lo..=hi).any(other))
-    };
+    let matches = |b: u8| negated != member(b);
+    let dot = matches(b'.');
+    let has_other = (0u8..=0x7f).any(|b| matches(b) && other(char::from(b)));
     match (dot, has_other) {
         (_, true) => ClassReads::Other,
         (true, false) => ClassReads::Dot,
@@ -300,7 +305,11 @@ enum ClassError {
 /// `x` for any other class that can match something, so a `/` inside a
 /// class is not read as a folder break. One pass: it stops at the first
 /// `[` that never closes, since no later one can close either.
-fn classes_as_written(glob: &str, storable_only: bool) -> Result<String, ClassError> {
+fn classes_as_written(
+    glob: &str,
+    storable_only: bool,
+    ignore_case: bool,
+) -> Result<String, ClassError> {
     let b = glob.as_bytes();
     let mut out = String::with_capacity(glob.len());
     let mut last = 0;
@@ -309,7 +318,7 @@ fn classes_as_written(glob: &str, storable_only: bool) -> Result<String, ClassEr
         if b[i] == b'[' {
             let end = class_end(b, i).ok_or(ClassError::Unclosed)?;
             out.push_str(&glob[last..i]);
-            match class_reads(&glob[i + 1..end], storable_only) {
+            match class_reads(&glob[i + 1..end], storable_only, ignore_case) {
                 ClassReads::Nothing => return Err(ClassError::MatchesNothing),
                 ClassReads::Dot => out.push('.'),
                 ClassReads::Other => out.push('x'),

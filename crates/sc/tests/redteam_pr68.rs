@@ -103,3 +103,49 @@ fn rt68_03_unclosed_classes_in_many_alternatives_are_refused_quickly() {
         );
     }
 }
+
+/// The review of #68 found no test that fails if the reader drops a
+/// trailing `-` (`[.-]` holds `-`, so it is not just `.`). Dropping it
+/// would only refuse a good rule; this keeps it accepted and working.
+#[test]
+fn rt68_04_trailing_dash_counts() {
+    let p = Policy::parse("public **\nprivate [.-]/secret/**\n").unwrap();
+    assert_eq!(p.classify("-/secret/a.txt"), Class::Private);
+}
+
+/// Found while fixing the review of #68: globset matches a class against
+/// one byte, so a class never matches a character outside ASCII.
+/// `private s/[é]/**` was accepted and `s/é/a` stayed public. Such a class
+/// matches nothing and is refused; ASCII classes keep working.
+#[test]
+fn rt68_05_class_that_can_only_match_outside_ascii_is_refused() {
+    for cls in ["private", "never"] {
+        for bad in [
+            "s/[\u{e9}]/**",
+            "s/[\u{100}-\u{2129}]/**",
+            "s/[!\u{0}-\u{7f}]/**",
+            "[!\u{0}-\u{ffff}]/secret/**",
+        ] {
+            let r = Policy::parse(&format!("public **\n{cls} {bad}\n"));
+            assert!(r.is_err(), "{cls} {bad:?} was accepted");
+        }
+        let p = Policy::parse(&format!("public **\n{cls} s/[\u{e9}b]/**\n")).unwrap();
+        assert_ne!(p.classify("s/b/a"), Class::Public, "{cls}");
+        // The Kelvin sign folds to `k` in these case-insensitive rules.
+        let p = Policy::parse(&format!("public **\n{cls} s/[\u{212a}]/**\n")).unwrap();
+        assert_ne!(p.classify("s/k/a"), Class::Public, "{cls}");
+    }
+}
+
+/// Many classes in one rule are read quickly: each is checked against the
+/// 128 ASCII characters only.
+#[test]
+fn rt68_06_many_classes_are_read_quickly() {
+    let class = "[!\u{0}-,0-\u{10ffff}]";
+    let rule = format!("secret/{}", class.repeat((4096 - 7) / class.len()));
+    let t = Instant::now();
+    let r = Policy::parse(&format!("public **\nprivate {rule}\n"));
+    let took = t.elapsed();
+    assert!(r.is_ok(), "{:?}", r.err());
+    assert!(took < Duration::from_secs(2), "took {took:?}");
+}
