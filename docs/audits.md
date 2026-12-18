@@ -79,7 +79,11 @@ audit   mutants  block=medium timeout=1800  builtin:mutants
 - It edits only lines the change adds, in code files (`.rs`, `.py`, `.js`,
   `.ts`, `.go`, `.java`, `.c` and the like), never test code (under a
   `tests`-like directory or named like a test), check settings, check
-  scripts or held-out tests, and never inside quotes or comments.
+  scripts or held-out tests, and never inside quotes or comments,
+  including ones that span lines (`/* */`, Python `"""` and `'''`, Lua
+  `--` and `--[[ ]]`, Ruby `=begin`). A line that opens or closes such a
+  comment or string is left alone too. Python's `True`, `False`, `and`
+  and `or` are not edited; only the spellings listed above are.
   Changed code files it treats as tests are listed in an `info` finding;
   a code file too large or unreadable to edit is a finding, not skipped.
 - At most 30 edits per run: one per added line before a second on any
@@ -93,7 +97,8 @@ audit   mutants  block=medium timeout=1800  builtin:mutants
   you, as in `sc verify`: not a sandbox.
 - An edit whose checks run three times longer than the change's, plus 5
   seconds, is stopped and counts as caught (an endless loop is a bug the
-  tests found). Edits left when `timeout` runs out are a `medium`
+  tests found). An edit cut short by the audit's own `timeout`, before
+  its own limit, is not run, never caught. Edits left when `timeout` runs out are a `medium`
   `mutants:not-run` finding; edits that could not run are `high`; when no
   edit ran at all the audit fails (`critical`). Raise `timeout` for big
   changes.

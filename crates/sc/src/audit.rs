@@ -649,6 +649,77 @@ pub fn mutation_sites(line_no: u64, line: &str) -> Vec<MutationSite> {
     out
 }
 
+/// Lines of `text` that are inside, open or close a string or comment
+/// spanning lines (`/* */`; Python `"""`/`'''`; Lua `--[[ ]]`; Ruby
+/// `=begin`/`=end`), by 1-based number. No edit is made on them: text
+/// there cannot change behaviour, so an edit would always "survive"
+/// (review of #72).
+fn multiline_quiet_lines(text: &str, ext: &str) -> HashSet<u64> {
+    let mut quiet = HashSet::new();
+    // The text that closes what is open, if anything is.
+    let mut open: Option<&str> = None;
+    for (i, line) in text.lines().enumerate() {
+        let n = i as u64 + 1;
+        if let Some(close) = open {
+            quiet.insert(n);
+            let closed = if ext == "rb" {
+                line.starts_with(close)
+            } else {
+                line.contains(close)
+            };
+            if closed {
+                open = None;
+            }
+            continue;
+        }
+        match ext {
+            "py" | "pyw" => {
+                let (_, comment) = code_mask(line);
+                let code = &line[..comment];
+                for q in ["\"\"\"", "'''"] {
+                    if code.matches(q).count() % 2 == 1 {
+                        quiet.insert(n);
+                        open = Some(q);
+                        break;
+                    }
+                }
+            }
+            "rb" => {
+                if line.starts_with("=begin") {
+                    quiet.insert(n);
+                    open = Some("=end");
+                }
+            }
+            "lua" => {
+                if let Some(c) = lua_comment(line) {
+                    let rest = &line[c..];
+                    if rest.starts_with("--[[") && !rest[4..].contains("]]") {
+                        quiet.insert(n);
+                        open = Some("]]");
+                    }
+                }
+            }
+            _ => {
+                let (_, comment) = code_mask(line);
+                let rest = &line[comment..];
+                if rest.starts_with("/*") && !rest[2..].contains("*/") {
+                    quiet.insert(n);
+                    open = Some("*/");
+                }
+            }
+        }
+    }
+    quiet
+}
+
+/// Where a Lua `--` comment starts on `line`, outside strings.
+fn lua_comment(line: &str) -> Option<usize> {
+    let (code, _) = code_mask(line);
+    line.match_indices("--")
+        .map(|(i, _)| i)
+        .find(|&i| code[i] && code[i + 1])
+}
+
 /// For each byte of `line`, whether it is code (not inside a string or
 /// char literal), and where a trailing comment starts.
 fn code_mask(line: &str) -> (Vec<bool>, usize) {
@@ -884,7 +955,11 @@ fn mutants(ctx: &AuditContext, timeout_secs: u64) -> (bool, Vec<AuditFinding>) {
     let mut code_lines = 0usize;
     for c in ctx.changes {
         let ext = c.path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
-        if c.change == "deleted" || !ext.is_some_and(|e| MUTANT_EXTENSIONS.contains(&e.as_str())) {
+        if c.change == "deleted"
+            || !ext
+                .as_ref()
+                .is_some_and(|e| MUTANT_EXTENSIONS.contains(&e.as_str()))
+        {
             continue;
         }
         if (ctx.is_test_side)(&c.path) {
@@ -910,13 +985,20 @@ fn mutants(ctx: &AuditContext, timeout_secs: u64) -> (bool, Vec<AuditFinding>) {
                 continue;
             }
         };
+        let ext = ext.unwrap_or_default();
+        let quiet = multiline_quiet_lines(&new, &ext);
         let mut seen = HashSet::new();
         let mut lines = Vec::new();
         for (n, line) in added_lines(old.as_deref(), &new) {
             code_lines += 1;
-            if !seen.insert(line.trim().to_string()) {
+            if quiet.contains(&n) || !seen.insert(line.trim().to_string()) {
                 continue;
             }
+            // A Lua comment starts at `--` anywhere on the line.
+            let line = match (ext.as_str(), lua_comment(line)) {
+                ("lua", Some(c)) => &line[..c],
+                _ => line,
+            };
             let s = mutation_sites(n, line);
             if !s.is_empty() {
                 lines.push(s);
@@ -1016,7 +1098,8 @@ fn mutants(ctx: &AuditContext, timeout_secs: u64) -> (bool, Vec<AuditFinding>) {
             out_of_time += 1;
             continue;
         }
-        match run_in_copy(Some((path, site)), per_mutant.min(left)) {
+        let limit = per_mutant.min(left);
+        match run_in_copy(Some((path, site)), limit) {
             Ok(ChecksOutcome::Passed) => {
                 survived += 1;
                 out.push(AuditFinding {
@@ -1030,6 +1113,10 @@ fn mutants(ctx: &AuditContext, timeout_secs: u64) -> (bool, Vec<AuditFinding>) {
                     ),
                 });
             }
+            // Cut short by the audit's own time left, not its own limit:
+            // nothing was learnt, so it is not run, never caught (review
+            // of #72).
+            Ok(ChecksOutcome::TimedOut(_)) if limit < per_mutant => out_of_time += 1,
             Ok(ChecksOutcome::Failed) | Ok(ChecksOutcome::TimedOut(_)) => killed += 1,
             Ok(ChecksOutcome::NoStart(why)) | Err(why) => broken_runs.push(why),
         }
@@ -1509,6 +1596,32 @@ pub(crate) fn shell(command: &str) -> std::process::Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review of #72: lines inside multi-line strings and comments are left
+    /// alone; one-line forms and code around them are not.
+    #[test]
+    fn multiline_quiet_lines_cover_each_language() {
+        let q = |t: &str, e: &str| {
+            let mut v: Vec<u64> = multiline_quiet_lines(t, e).into_iter().collect();
+            v.sort();
+            v
+        };
+        assert_eq!(q("a\n/*\nx == y\n*/\nb == c\n", "rs"), [2, 3, 4]);
+        assert_eq!(q("a /* x */ == b\nc\n", "c"), Vec::<u64>::new());
+        assert_eq!(q("s = \"/*\"\nx == y\n", "js"), Vec::<u64>::new());
+        assert_eq!(
+            q("def f():\n    \"\"\"\n    a == b\n    \"\"\"\n", "py"),
+            [2, 3, 4]
+        );
+        assert_eq!(q("x = \"\"\"a == b\"\"\"\ny\n", "py"), Vec::<u64>::new());
+        assert_eq!(
+            q("x = 1 # \"\"\" in a comment\ny == z\n", "py"),
+            Vec::<u64>::new()
+        );
+        assert_eq!(q("--[[\na == b\n]]\nx\n", "lua"), [1, 2, 3]);
+        assert_eq!(q("=begin\na == b\n=end\nx\n", "rb"), [1, 2, 3]);
+        assert_eq!(lua_comment("local s = \"--\" -- a == b"), Some(15));
+    }
 
     /// T130 (thirteenth review of #51): every audit runs with Python's safe path on and without
     /// the settings that add places to load code from.
