@@ -21,7 +21,9 @@ reason, and mark anything only the studio lead can decide as `TODO(lead)`.
 
 ## Rules for every section
 - Never lose data. Crash, power loss and full disk must leave history readable.
-- Works on Windows, macOS and Linux. Test on all three when the code differs by OS.
+- Works on Windows, macOS and Linux. Test on Windows and Linux when the code
+  differs by OS; macOS testing is paused until a Mac tester is hooked up
+  (studio lead, 2026-12-18), so say "macOS: not tested (paused)".
 - Private by default: nothing reaches a public view unless the policy says
   `public` and the scan passes (`crates/sc/src/policy.rs`).
 - Agents first, people still served: every action has a command with `--json`
