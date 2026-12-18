@@ -542,9 +542,10 @@ fn lexical(p: &Path) -> PathBuf {
 /// `p` from `base` as the file system walks it: each part that exists is
 /// resolved, links included, before the next part or `..` is applied, so
 /// `link/..` is the link target's parent, not the folder holding the link.
-/// A link whose target is not there yet is still followed; after the first
-/// part that does not exist the rest is taken as written. `hops` bounds
-/// link loops.
+/// A link whose target is not there yet is still followed; after a part
+/// that does not exist the rest is taken as written until `..` leads back
+/// to a folder that does. `hops` bounds link loops: past 40 links the walk
+/// stops following them.
 fn physical(base: &Path, p: &Path, hops: &mut u32) -> PathBuf {
     use std::path::Component;
     let mut cur = if p.has_root() {
@@ -558,6 +559,9 @@ fn physical(base: &Path, p: &Path, hops: &mut u32) -> PathBuf {
             Component::CurDir => {}
             Component::ParentDir => {
                 cur.pop();
+                // Back out of folders that do not exist, onto one that
+                // does: links after this point are followed again.
+                on_disk = on_disk || std::fs::symlink_metadata(&cur).is_ok();
             }
             Component::Prefix(_) | Component::RootDir => cur.push(c.as_os_str()),
             Component::Normal(n) => {

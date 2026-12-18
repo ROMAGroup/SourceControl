@@ -107,3 +107,55 @@ fn rv79_3_a_dangling_link_into_the_repository_reads_private() {
         }
     }
 }
+
+/// From the second review of #79 (AgentEvals #197): a folder that does not
+/// exist, then `..`, then a link. `docs/nothere/..` is `docs`, so the link
+/// after it must still be followed into `secret/`.
+#[cfg(unix)]
+#[test]
+fn rv79_4_a_missing_folder_then_dotdot_then_a_link_reads_private() {
+    let (_d, root) = repo();
+    std::os::unix::fs::symlink("../secret", root.join("docs/k")).unwrap();
+    let mut wrong = Vec::new();
+    for p in [
+        "docs/nothere/../k/plan.txt",
+        "docs/a/b/../../k/plan.txt",
+        "nothere/../docs/k/inner/../plan.txt",
+    ] {
+        for cmd in ["why", "rules"] {
+            let out = String::from_utf8_lossy(&sc(&root, &[cmd, p]).stdout).into_owned();
+            if !out.contains("secret/") || !out.contains("Private") || out.contains("Public") {
+                wrong.push(format!("`sc {cmd} {p}`: {out}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Links that loop (one to itself, two to each other) inside `secret/`:
+/// each command must finish with an answer, not crash, and the path is
+/// still private.
+#[cfg(unix)]
+#[test]
+fn rv79_5_a_link_loop_ends_with_an_answer() {
+    let (_d, root) = repo();
+    std::os::unix::fs::symlink("me", root.join("secret/me")).unwrap();
+    std::os::unix::fs::symlink("two", root.join("secret/one")).unwrap();
+    std::os::unix::fs::symlink("one", root.join("secret/two")).unwrap();
+    std::os::unix::fs::symlink("../secret", root.join("docs/k")).unwrap();
+    let mut wrong = Vec::new();
+    for p in [
+        "docs/k/me/plan.txt",
+        "docs/k/one/plan.txt",
+        "secret/two/../plan.txt",
+    ] {
+        for cmd in ["why", "rules"] {
+            let o = sc(&root, &[cmd, p]);
+            let out = String::from_utf8_lossy(&o.stdout).into_owned();
+            if o.status.code().is_none() || !out.contains("Private") || out.contains("Public") {
+                wrong.push(format!("`sc {cmd} {p}` ({}): {out}", o.status));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
