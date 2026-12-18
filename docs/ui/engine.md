@@ -1,5 +1,9 @@
 # scui: SourceControl's UI engine
 
+> **Frozen (studio lead, 2026-12-18).** SourceControl's UI moves to Dart
+> (AOT) + Flutter. scui gets no new work; its code stays in `ui/` for
+> reference, and the budgets below are the bar the Flutter UI must meet.
+
 How SourceControl's desktop UI draws, why it is built this way, and the
 numbers it must hold. Code: `ui/` (its own Cargo workspace).
 
