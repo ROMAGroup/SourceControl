@@ -1,0 +1,18 @@
+name: sc_app
+description: SourceControl's desktop UI. It shows what `sc` reports; all logic stays in `sc`.
+publish_to: none
+version: 0.1.0
+
+environment:
+  sdk: ^3.14.0
+  flutter: ">=3.50.0"
+
+# SDK packages only. A new package is named in the PR with why
+# (AGENTS.md, "New crates" applies to Dart packages too).
+dependencies:
+  flutter:
+    sdk: flutter
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter

@@ -42,6 +42,7 @@ cargo xtask audit     # cargo-audit, cargo-deny, secret scan of this repo, unsaf
 cargo xtask bench     # speed numbers (release build); paste them with any speed claim
 cargo run -p sc -- --help
 (cd ui && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test)  # UI engine, own workspace
+(cd app && flutter analyze && flutter test)   # Flutter UI; full steps in app/README.md
 ```
 Paste the `summary` block from each in the PR. `NOT RUN` is not a pass.
 The summary times each step; CI fails a job that breaks the handbook's
@@ -66,6 +67,7 @@ macOS (tier 3); a red run there is fixed before anything else merges.
 | `docs/agents/` | Security workflow and role briefs for agents. |
 | `docs/security/` | Threat model, crypto choices, data placement, research, audits, red-team reports. |
 | `ui/` | scui, the frozen UI engine prototype: `scui/` core, `shell/` window and `listbench`, `bench/measure.py`, `baseline/` GPUI comparison app. Own Cargo workspace. |
+| `app/` | The Flutter desktop UI: shows what `sc` reports, agent-operable ([app/README.md](app/README.md)). |
 | `docs/ui/` | Product and design context for any human-facing UI; `engine.md` for scui. |
 | `BUILD.md` | Brief for the next build stage. No decisions in it. |
 

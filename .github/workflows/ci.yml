@@ -63,9 +63,42 @@ jobs:
       - run: cargo clippy --all-targets --no-default-features -- -D warnings
       - run: cargo test
       - run: cargo deny --manifest-path Cargo.toml --config ../deny.toml check
+  app:
+    # The Flutter desktop UI in app/ (handbook standards/agent-operable-ui.md).
+    # The SDK is Google's official release, checked against its published
+    # SHA-256 before use.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      FLUTTER_VERSION: 3.50.3
+      FLUTTER_SHA256: 2e33e549e2dc61593bad95296ca55da2bae072c2d84e9c010d80a982037364ce
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v4
+        id: sdk
+        with:
+          path: ~/flutter
+          key: flutter-${{ env.FLUTTER_VERSION }}-${{ env.FLUTTER_SHA256 }}
+      - name: Flutter SDK
+        if: steps.sdk.outputs.cache-hit != 'true'
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL -o flutter.tar.xz "https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_${FLUTTER_VERSION}-stable.tar.xz"
+          echo "${FLUTTER_SHA256}  flutter.tar.xz" | sha256sum -c -
+          tar -xf flutter.tar.xz -C ~
+      - run: echo "$HOME/flutter/bin" >> "$GITHUB_PATH"
+      - run: flutter config --no-analytics
+      - run: flutter pub get --enforce-lockfile
+      - run: dart format --output=none --set-exit-if-changed lib test
+      - run: flutter analyze
+      # Fake data only; set SC_BIN to also run the test against a real sc.
+      - run: flutter test
   budget:
     # Fails a run that breaks the time budgets (handbook: speed.md).
-    needs: [repo-standard, check, audit, ui]
+    needs: [repo-standard, check, audit, ui, app]
     if: ${{ !cancelled() }}
     permissions:
       actions: read

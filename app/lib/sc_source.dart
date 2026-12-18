@@ -1,0 +1,156 @@
+// Reads SourceControl's state by running `sc ... --json`. The app never
+// decides anything itself: it shows what `sc` reports.
+import 'dart:convert';
+import 'dart:io';
+
+/// One changed file in the working tree.
+class Change {
+  const Change({
+    required this.path,
+    required this.change,
+    required this.visibility,
+  });
+
+  factory Change.fromJson(Map<String, Object?> j) => Change(
+    path: j['path']! as String,
+    change: j['change']! as String,
+    visibility: j['class']! as String,
+  );
+
+  final String path;
+
+  /// `added`, `modified` or `deleted`, as `sc status` says.
+  final String change;
+
+  /// `public`, `private` or `never`.
+  final String visibility;
+}
+
+/// `sc status --json`.
+class Status {
+  const Status({
+    required this.branch,
+    required this.head,
+    required this.merging,
+    required this.changes,
+  });
+
+  factory Status.fromJson(Map<String, Object?> j) => Status(
+    branch: j['branch']! as String,
+    head: j['head'] as String?,
+    merging: j['merging'] as String?,
+    changes: [
+      for (final c in j['changes']! as List<Object?>)
+        Change.fromJson(c! as Map<String, Object?>),
+    ],
+  );
+
+  final String branch;
+  final String? head;
+  final String? merging;
+  final List<Change> changes;
+}
+
+/// One entry of `sc log --json`.
+class Commit {
+  const Commit({
+    required this.id,
+    required this.message,
+    required this.by,
+    required this.time,
+  });
+
+  factory Commit.fromJson(Map<String, Object?> j) {
+    final c = j['commit']! as Map<String, Object?>;
+    final by = (c['by'] as Map<String, Object?>?) ?? const {};
+    final who = [
+      by['person'],
+      by['agent'],
+      by['model'],
+    ].whereType<String>().join(', ');
+    return Commit(
+      id: j['id']! as String,
+      message: c['message']! as String,
+      by: who,
+      time: c['time']! as int,
+    );
+  }
+
+  final String id;
+  final String message;
+  final String by;
+
+  /// Seconds since 1970, UTC.
+  final int time;
+}
+
+/// Where the app gets its state. Tests use [FakeScSource].
+abstract interface class ScSource {
+  Future<Status> status();
+  Future<List<Commit>> log({int limit});
+}
+
+/// `sc` failed. [message] is its stderr, which never holds file contents.
+class ScError implements Exception {
+  const ScError(this.command, this.exitCode, this.message);
+  final String command;
+  final int exitCode;
+  final String message;
+  @override
+  String toString() => 'sc $command exited $exitCode: $message';
+}
+
+/// Runs the `sc` binary in [repo].
+class CliScSource implements ScSource {
+  CliScSource({required this.sc, required this.repo});
+  final String sc;
+  final String repo;
+
+  Future<Object?> _run(List<String> args) async {
+    final r = await Process.run(sc, [
+      ...args,
+      '--json',
+    ], workingDirectory: repo);
+    if (r.exitCode != 0) {
+      throw ScError(args.first, r.exitCode, (r.stderr as String).trim());
+    }
+    return jsonDecode(r.stdout as String);
+  }
+
+  @override
+  Future<Status> status() async =>
+      Status.fromJson((await _run(['status']))! as Map<String, Object?>);
+
+  @override
+  Future<List<Commit>> log({int limit = 20}) async => [
+    for (final e
+        in (await _run(['log', '--limit', '$limit']))! as List<Object?>)
+      Commit.fromJson(e! as Map<String, Object?>),
+  ];
+}
+
+/// Fixed data for tests and demos. Set [error] to make every call fail.
+class FakeScSource implements ScSource {
+  FakeScSource({
+    required this.statusValue,
+    this.commits = const [],
+    this.error,
+  });
+  Status statusValue;
+  List<Commit> commits;
+  ScError? error;
+  int calls = 0;
+
+  @override
+  Future<Status> status() async {
+    calls++;
+    if (error case final e?) throw e;
+    return statusValue;
+  }
+
+  @override
+  Future<List<Commit>> log({int limit = 20}) async {
+    if (error case final e?) throw e;
+    return commits.take(limit).toList();
+  }
+}
