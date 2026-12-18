@@ -688,6 +688,19 @@ const OPERATOR_PARENTS: &[&str] = &[
     "boolean_operator",
 ];
 
+/// Whether `node` sits inside a type: TypeScript literal and conditional
+/// types, type arguments and annotations, Rust const generics.
+fn in_a_type(node: tree_sitter::Node) -> bool {
+    let mut n = node.parent();
+    while let Some(p) = n {
+        if p.kind().contains("type") {
+            return true;
+        }
+        n = p.parent();
+    }
+    false
+}
+
 /// What a parser found in a file.
 #[derive(Debug)]
 pub enum ParsedSites {
@@ -716,7 +729,13 @@ pub fn parsed_sites(text: &str, ext: &str) -> ParsedSites {
         return ParsedSites::Unparsed;
     };
     if tree.root_node().has_error() {
-        return ParsedSites::Unparsed;
+        // A `.h` file may be C++, which has no parser here: list it as
+        // unsupported, as a `.cpp` file is, rather than as broken C.
+        return if ext == "h" {
+            ParsedSites::Unsupported
+        } else {
+            ParsedSites::Unparsed
+        };
     }
     let starts: Vec<usize> = std::iter::once(0)
         .chain(text.match_indices('\n').map(|(i, _)| i + 1))
@@ -741,6 +760,11 @@ pub fn parsed_sites(text: &str, ext: &str) -> ParsedSites {
                         .parent()
                         .is_some_and(|p| OPERATOR_PARENTS.contains(&p.kind()))
                 {
+                    continue;
+                }
+                // `true` in a type (`type On = true`) is erased before the
+                // code runs, so no test could catch the edit.
+                if !operator && in_a_type(node) {
                     continue;
                 }
                 let at = if operator {
@@ -1726,6 +1750,14 @@ mod tests {
             [1]
         );
         assert_eq!(lines("const e = <b> a - b </b>;\n", "jsx"), [] as [u64; 0]);
+        assert_eq!(
+            lines("type On = true;\nconst on: boolean = true;\n", "ts"),
+            [2]
+        );
+        assert!(matches!(
+            parsed_sites("template <typename T> bool f(T a) { return a; }\n", "h"),
+            ParsedSites::Unsupported
+        ));
         assert!(matches!(
             parsed_sites("x == y\n", "go"),
             ParsedSites::Unsupported

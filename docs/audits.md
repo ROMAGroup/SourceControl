@@ -82,11 +82,13 @@ audit   mutants  block=medium timeout=1800  builtin:mutants
   ([tree-sitter](https://tree-sitter.github.io/) grammars for Rust,
   Python, C, Java, JavaScript/JSX and TypeScript/TSX), and only an
   operator or `true`/`false` token that the parser reports is edited.
-  So nothing inside a comment, string, template, JSX text or type is
-  ever touched, and code is found wherever it sits on its line. Code
+  So nothing inside a comment, string, template, JSX text or type
+  (`type On = true`, `Map< K, V >`) is ever touched, and code is found
+  wherever it sits on its line. Code
   files in any other language (Go, C++, Ruby, PHP, Kotlin and the rest)
   are not edited and are listed in one `low` `mutants:unsupported`
-  finding. A file the parser finds an error in is a `medium`
+  finding; so is a `.h` header the C parser rejects, since it may be
+  C++. Any other file the parser finds an error in is a `medium`
   `mutants:not-checked` finding, not skipped in silence. Python's
   `True`, `False`, `and` and `or` are not edited; only the spellings
   listed above are.
