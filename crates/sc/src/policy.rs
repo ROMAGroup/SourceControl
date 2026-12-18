@@ -146,7 +146,15 @@ fn check_rule_form(glob: &str) -> Result<(), String> {
             "{glob:?} has more than {MAX_ALTERNATIVES} {{a,b}} alternatives; split it into several rules"
         ));
     };
-    for inner in &alternatives {
+    for alt in &alternatives {
+        // A class is read for what it can match: `[.]` is `.`, so
+        // `[.]/secret` is `./secret`; `[/]` matches nothing, because a
+        // class never matches `/` (review of #62).
+        let Some(inner) = classes_as_written(alt) else {
+            return Err(format!(
+                "{glob:?} would match nothing: a [...] class never matches /; write the path from the repository root, like `secret/**`"
+            ));
+        };
         if !inner.is_empty() && inner.split('/').any(|seg| matches!(seg, "" | "." | "..")) {
             return Err(format!(
                 "{glob:?} would match nothing: write the path from the repository root, without ./, ../ or //, like `secret/**`"
@@ -179,6 +187,72 @@ fn class_end(b: &[u8], open: usize) -> Option<usize> {
         i += 1;
     }
     (i..b.len()).find(|&k| b[k] == b']')
+}
+
+/// The characters a `[...]` class body (between `[` and its closing `]`)
+/// can match, read as globset reads it: an optional leading `!` or `^`
+/// negates, a leading `]` or `-` is a member, `a-z` is a range and a
+/// trailing `-` is a member. `[:name:]` is refused before this is called.
+fn class_members(body: &str) -> (bool, Vec<(char, char)>) {
+    let mut chars = body.chars().peekable();
+    let negated = matches!(chars.peek(), Some('!' | '^'));
+    if negated {
+        chars.next();
+    }
+    let mut ranges: Vec<(char, char)> = Vec::new();
+    let mut first = true;
+    let mut in_range = false;
+    for c in chars {
+        if c == '-' && !first && !in_range {
+            in_range = true;
+        } else if in_range {
+            if let Some(r) = ranges.last_mut() {
+                r.1 = c;
+            }
+            in_range = false;
+        } else {
+            ranges.push((c, c));
+        }
+        first = false;
+    }
+    if in_range {
+        ranges.push(('-', '-'));
+    }
+    (negated, ranges)
+}
+
+/// `alt` with each `[...]` class replaced by what it stands for in the
+/// form check: `.` for a class that can only match `.` (`[.]`, `[./]`),
+/// `x` for any other class that can match something, so a `/` inside a
+/// class is not read as a folder break. `None` when a class can match
+/// nothing, because globset drops `/` from classes (`[/]`).
+fn classes_as_written(alt: &str) -> Option<String> {
+    let b = alt.as_bytes();
+    let mut out = String::with_capacity(alt.len());
+    let mut last = 0;
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'['
+            && let Some(end) = class_end(b, i)
+        {
+            let (negated, ranges) = class_members(&alt[i + 1..end]);
+            out.push_str(&alt[last..i]);
+            if negated {
+                out.push('x');
+            } else if ranges.iter().all(|&(lo, hi)| lo == '/' && hi == '/') {
+                return None;
+            } else if ranges.iter().all(|&(lo, hi)| lo >= '.' && hi <= '/') {
+                out.push('.');
+            } else {
+                out.push('x');
+            }
+            last = end + 1;
+            i = end;
+        }
+        i += 1;
+    }
+    out.push_str(&alt[last..]);
+    Some(out)
 }
 
 /// Every path `{a,b}` alternatives in `glob` spell out (`{x,y}/z` gives
