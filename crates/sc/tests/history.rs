@@ -993,3 +993,51 @@ fn why_and_rules_read_paths_from_the_current_folder() {
     let in_sub = sc(&sub, &["rules", "plan.txt", "--json"]);
     assert_eq!(in_sub, at_root, "`sc rules plan.txt` inside secret/");
 }
+
+/// Review of #56: an absolute path, or one that leaves the repository's
+/// folder and comes back, names the same private file and must not be
+/// answered Public by `sc why` or `sc rules`.
+#[test]
+fn review_56_why_and_rules_take_absolute_and_roundabout_paths() {
+    let d = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(d.path()).unwrap().join("repo");
+    fs::create_dir(&root).unwrap();
+    let sc = |dir: &Path, args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_sc"))
+            .current_dir(dir)
+            .env_remove("SC_VAULT_KEY")
+            .env_remove("SC_VAULT_KEY_FILE")
+            .env_remove("SC_VAULT_DIR")
+            .args(args)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    sc(&root, &["init"]);
+    fs::write(
+        root.join(".sc-visibility"),
+        "public **\nprivate secret/**\n",
+    )
+    .unwrap();
+    fs::create_dir(root.join("secret")).unwrap();
+    fs::write(root.join("secret/plan.txt"), "x").unwrap();
+    let sub = root.join("secret");
+    let abs = root.join("secret/plan.txt");
+    let abs = abs.to_str().unwrap();
+    let mut wrong = Vec::new();
+    for (dir, p) in [
+        (&root, abs),
+        (&sub, abs),
+        (&sub, "../../repo/secret/plan.txt"),
+    ] {
+        let why = sc(dir, &["why", p]);
+        if why.contains("Public") {
+            wrong.push(format!("`sc why {p}` in {}: {why}", dir.display()));
+        }
+        let rules = sc(dir, &["rules", p]);
+        if rules.contains("Public") {
+            wrong.push(format!("`sc rules {p}` in {}: {rules}", dir.display()));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

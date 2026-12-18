@@ -495,32 +495,103 @@ pub fn run(cmd: RepoCmd, who: &Who) -> ExitCode {
     }
 }
 
-/// A path from the command line as stored: `/`-separated, no leading `./`.
-/// A path as typed, from the current directory, as a repository path
-/// (RL-7). `..` that leaves the repository is kept, so it is refused.
+/// A path as typed, from the current directory, as a repository path:
+/// `/`-separated, no leading `./` (RL-7). An absolute path, or one that
+/// leaves the repository and comes back (`../repo/a`), names the same file
+/// as the short form. A path outside the repository keeps its leading
+/// `..`, so it is refused.
 fn repo_path(r: &Repo, p: &str) -> String {
-    let p = p.replace('\\', "/");
-    if p.starts_with('/') || p.is_empty() {
-        return p;
+    let typed = p.replace('\\', "/");
+    if typed.is_empty() {
+        return typed;
     }
-    let mut parts: Vec<String> = Vec::new();
-    if let (Ok(cwd), Ok(root)) = (
+    let (Ok(cwd), Ok(root)) = (
         std::env::current_dir().and_then(std::fs::canonicalize),
         std::fs::canonicalize(r.root()),
-    ) && let Ok(rel) = cwd.strip_prefix(&root)
-    {
-        parts.extend(rel.iter().map(|c| c.to_string_lossy().into_owned()));
+    ) else {
+        return slash_join(&lexical(Path::new(&typed)));
+    };
+    let full = lexical(&cwd.join(Path::new(&typed)));
+    if let Ok(rel) = full.strip_prefix(&root) {
+        return slash_join(rel);
     }
-    for c in p.split('/') {
+    // The path may reach the repository through a link (`/tmp` and
+    // `/private/tmp`): resolve the part of it that exists, outside the
+    // repository only, and try again.
+    let full = resolve_existing(&full);
+    match full.strip_prefix(&root) {
+        Ok(rel) => slash_join(rel),
+        Err(_) => slash_join(&outside(&root, &full)),
+    }
+}
+
+/// `p` with `.` dropped and `..` taken back, without reading the disk.
+fn lexical(p: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in p.components() {
         match c {
-            "" | "." => {}
-            ".." if parts.last().is_some_and(|l| l != "..") => {
-                parts.pop();
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push("..");
+                }
             }
-            _ => parts.push(c.to_string()),
+            other => out.push(other.as_os_str()),
         }
     }
-    parts.join("/")
+    out
+}
+
+/// The longest leading part of `p` that exists, with its links resolved,
+/// followed by the rest of `p` as written.
+fn resolve_existing(p: &Path) -> PathBuf {
+    let mut head = p.to_path_buf();
+    let mut tail = Vec::new();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(&head) {
+            let mut out = real;
+            out.extend(tail.iter().rev());
+            return out;
+        }
+        match (head.file_name().map(|n| n.to_os_string()), head.parent()) {
+            (Some(name), Some(parent)) => {
+                tail.push(name);
+                head = parent.to_path_buf();
+            }
+            _ => return p.to_path_buf(),
+        }
+    }
+}
+
+/// `p`, outside `root`, as a path from `root`: it starts with `..`.
+fn outside(root: &Path, p: &Path) -> PathBuf {
+    let r: Vec<_> = root.components().collect();
+    let q: Vec<_> = p.components().collect();
+    let same = r.iter().zip(&q).take_while(|(a, b)| a == b).count();
+    if same == 0 {
+        return p.to_path_buf();
+    }
+    let mut out = PathBuf::new();
+    for _ in same..r.len() {
+        out.push("..");
+    }
+    for c in &q[same..] {
+        out.push(c.as_os_str());
+    }
+    out
+}
+
+fn slash_join(p: &Path) -> String {
+    if p.has_root() {
+        return p.to_string_lossy().replace('\\', "/");
+    }
+    p.iter()
+        .map(|c| c.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 fn here() -> Result<Repo, RepoError> {

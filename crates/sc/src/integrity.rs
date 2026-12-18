@@ -15,6 +15,7 @@
 
 use regex::bytes::RegexBuilder;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 mod live;
@@ -511,6 +512,138 @@ fn code_of(line: &str) -> &str {
     &line[..cut]
 }
 
+/// The Rust attributes in `lines`: first line, last line and the text
+/// with comments, whitespace and the inside of string and character
+/// literals taken out, so `# /* x */ [ ignore ]` reads `#[ignore]` and an
+/// attribute spread over any number of lines is read whole. Literals are
+/// emptied so a `[` or `]` in one doesn't end an attribute early.
+fn rust_attrs(lines: &[&str]) -> Vec<(usize, usize, String)> {
+    let code = rust_code(lines);
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < code.len() {
+        let (c, line) = code[k];
+        let open = match (code.get(k + 1), code.get(k + 2)) {
+            (Some(('[', _)), _) => Some(k + 1),
+            (Some(('!', _)), Some(('[', _))) => Some(k + 2),
+            _ => None,
+        };
+        let Some(open) = open.filter(|_| c == '#') else {
+            k += 1;
+            continue;
+        };
+        let mut depth = 0i64;
+        let mut end = open;
+        for (j, (ch, _)) in code.iter().enumerate().skip(open) {
+            end = j;
+            match ch {
+                '[' => depth += 1,
+                ']' => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                break;
+            }
+        }
+        let text: String = code[k..=end].iter().map(|(ch, _)| *ch).collect();
+        out.push((line, code[end].1, text));
+        k = end + 1;
+    }
+    out
+}
+
+/// Rust source as (character, line) pairs with whitespace and comments
+/// dropped and every string or character literal reduced to its quotes.
+fn rust_code(lines: &[&str]) -> Vec<(char, usize)> {
+    let chars: Vec<(char, usize)> = lines
+        .iter()
+        .enumerate()
+        .flat_map(|(n, l)| l.chars().chain(std::iter::once('\n')).map(move |c| (c, n)))
+        .collect();
+    let at = |i: usize| chars.get(i).map(|(c, _)| *c);
+    let ident = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let (c, n) = chars[i];
+        match c {
+            '/' if at(i + 1) == Some('/') => {
+                while i < chars.len() && chars[i].0 != '\n' {
+                    i += 1;
+                }
+            }
+            '/' if at(i + 1) == Some('*') => {
+                let mut depth = 0;
+                while i < chars.len() {
+                    if at(i) == Some('/') && at(i + 1) == Some('*') {
+                        depth += 1;
+                        i += 2;
+                    } else if at(i) == Some('*') && at(i + 1) == Some('/') {
+                        depth -= 1;
+                        i += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            // Raw strings: r"..", r#".."#, br#".."#, cr#".."#.
+            'r' if !ident(i.checked_sub(1).and_then(&at))
+                || (matches!(at(i - 1), Some('b' | 'c'))
+                    && !ident(i.checked_sub(2).and_then(&at))) =>
+            {
+                let mut j = i + 1;
+                while at(j) == Some('#') {
+                    j += 1;
+                }
+                if at(j) != Some('"') {
+                    out.push((c, n));
+                    i += 1;
+                    continue;
+                }
+                let hashes = j - i - 1;
+                out.push(('"', n));
+                j += 1;
+                while j < chars.len() {
+                    if at(j) == Some('"') && (1..=hashes).all(|h| at(j + h) == Some('#')) {
+                        break;
+                    }
+                    j += 1;
+                }
+                out.push(('"', chars.get(j).map_or(n, |x| x.1)));
+                i = j + 1 + hashes;
+            }
+            '"' => {
+                out.push(('"', n));
+                let mut j = i + 1;
+                while j < chars.len() && at(j) != Some('"') {
+                    j += if at(j) == Some('\\') { 2 } else { 1 };
+                }
+                out.push(('"', chars.get(j).map_or(n, |x| x.1)));
+                i = j + 1;
+            }
+            // A character literal, not a lifetime: 'x', '\n', '\u{..}'.
+            '\'' if at(i + 1) == Some('\\') || at(i + 2) == Some('\'') => {
+                let mut j = i + 1;
+                while j < chars.len() && at(j) != Some('\'') {
+                    j += if at(j) == Some('\\') { 2 } else { 1 };
+                }
+                out.push(('\'', n));
+                out.push(('\'', n));
+                i = j + 1;
+            }
+            c if c.is_whitespace() => i += 1,
+            _ => {
+                out.push((c, n));
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
 fn count(re: &Regex, s: &str) -> usize {
     s.lines().filter(|l| re.is_match(code_of(l))).count()
 }
@@ -617,7 +750,12 @@ fn key_of(r: &Rules, lines: &[&str], k: usize, text: &str) -> String {
     if let Some(key) = named(c) {
         return key;
     }
-    if r.decl.is_match(c) {
+    if let Some(m) = r.decl.find(c) {
+        // A marker with its test on the same line (`[Fact] public void
+        // X() { .. }`): the name after it (eighth review of #59).
+        if let Some(n) = r.call_name.captures(&c[m.end()..]).and_then(|n| n.get(1)) {
+            return format!("test:{}:", n.as_str());
+        }
         // A marker: the next line that names a function, past other
         // markers, blank lines and comments.
         for l in lines.iter().skip(k + 1).take(8) {
@@ -667,7 +805,15 @@ fn hidden_lines(r: &Rules, test: bool, raw: &str, live: &str) -> Vec<(usize, Str
         let part = String::from_utf8_lossy(&ab[first..=last]);
         let part = if test { &part[..] } else { uncomment(r, &part) };
         let marks = |c: char| matches!(c, '"' | '\'' | '`' | '/' | '*' | '@') || c.is_whitespace();
-        let part = part.trim_matches(marks);
+        let kept = part.trim_start_matches(|c: char| marks(c) && c != '@');
+        let kept = kept.trim_end_matches(marks);
+        // `@Test` is a marker, not a comment mark: keep its `@` so the key
+        // is the test below it (eighth review of #59).
+        let part = if kept.starts_with('@') && r.decl.is_match(kept) {
+            kept
+        } else {
+            part.trim_matches(marks)
+        };
         // A `#` before `[` or `!` is part of a Rust attribute, not a mark.
         let part = if part.starts_with("#[") || part.starts_with("#!") {
             part
@@ -723,7 +869,6 @@ fn newly_hidden(
     new: &str,
     new_live: &str,
 ) -> Option<(usize, String)> {
-    use std::collections::HashMap;
     let hidden_new = hidden_lines(r, test, new, new_live);
     if hidden_new.is_empty() {
         return None;
@@ -981,10 +1126,42 @@ pub fn analyze(changes: &[FileChange], listed: &dyn Fn(&str) -> bool) -> Vec<Fin
             // New tests may carry their own markers (a platform-only test);
             // markers beyond the number of tests added switch off old ones.
             let grown = new_decl.saturating_sub(old_decl);
+            // Rust attributes may be spaced out or spread over lines; each
+            // is also read whole with the spaces taken out, once.
+            let attrs = if c.path.ends_with(".rs") {
+                rust_attrs(&new_lines)
+            } else {
+                Vec::new()
+            };
+            // A line inside marker attributes counts through each of them,
+            // once, so a marker split over lines is one marker, and a
+            // second marker sharing a line with the end of another still
+            // counts. Lines are indexed to attributes so a file with many
+            // attributes is read in linear time.
+            let mut on_line: HashMap<usize, Vec<usize>> = HashMap::new();
+            // Each attribute is tested for a marker once, here, and only
+            // markers are indexed, so a long attribute costs its length once.
+            for (a, (s, e, text)) in attrs.iter().enumerate() {
+                if !r.skip.is_match(text) {
+                    continue;
+                }
+                for ln in *s..=*e {
+                    on_line.entry(ln).or_default().push(a);
+                }
+            }
+            let skip_at = |n: usize, l: &str, seen: &mut HashSet<usize>| {
+                let Some(ids) = on_line.get(&n.saturating_sub(1)) else {
+                    return r.skip.is_match(code_of(l));
+                };
+                // Not short-circuited: every new marker on the line is seen.
+                ids.iter().fold(false, |hit, &a| seen.insert(a) | hit)
+            };
+            let mut seen = HashSet::new();
             let markers = added_lines
                 .iter()
-                .filter(|(_, l)| r.skip.is_match(code_of(l)))
+                .filter(|(n, l)| skip_at(*n, l, &mut seen))
                 .count();
+            let mut seen = HashSet::new();
             let marker_level = if !existed || markers <= grown {
                 Level::Warn
             } else {
@@ -993,7 +1170,7 @@ pub fn analyze(changes: &[FileChange], listed: &dyn Fn(&str) -> bool) -> Vec<Fin
             for (n, l) in &added_lines {
                 let code = code_of(l);
                 // 4. A test switched off.
-                if r.skip.is_match(code) {
+                if skip_at(*n, l, &mut seen) {
                     push(
                         "test-disabled",
                         marker_level,

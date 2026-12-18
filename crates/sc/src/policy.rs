@@ -112,7 +112,7 @@ fn user_glob(raw: &str, class: Class) -> Result<GlobSet, globset::Error> {
 /// the root, with no `.`, `..` or empty folder names). A backslash is
 /// refused too: it separates folders on Windows but escapes on Unix, so the
 /// same rule would mean different things on different machines.
-fn check_rule_form(glob: &str) -> Result<(), String> {
+fn check_rule_form(glob: &str, class: Class) -> Result<(), String> {
     if glob.len() > MAX_RULE_LEN {
         return Err(format!(
             "a rule of {} bytes is longer than {MAX_RULE_LEN}; split it into several rules",
@@ -131,6 +131,19 @@ fn check_rule_form(glob: &str) -> Result<(), String> {
             "{glob:?}: [:name:] classes are not supported; list the characters, like [a-z]"
         ));
     }
+    // No file name on any OS holds NUL, so a rule with one (even inside a
+    // class, like `never [.\0]/secret/**`) is refused outright (review of
+    // #68). Other control characters stay allowed in a `never` rule: Unix
+    // names can hold them, and `sc commit` tells people to mark such a
+    // file `never`; a `private` rule refuses them, since none is stored.
+    if glob.contains('\0') {
+        return Err(format!(
+            "{glob:?}: a rule cannot hold NUL, which no file name holds"
+        ));
+    }
+    if let Some(problem) = outside_class_problem(glob, class) {
+        return Err(format!("{glob:?} would match nothing: {problem}"));
+    }
     // Each `{a,b}` alternative is its own path: `{./secret}/**` is
     // `./secret/**` (review of #50). Trim the rule's edge `/` once, as
     // `user_glob` does; a `/` at an alternative's edge stays, so
@@ -141,19 +154,86 @@ fn check_rule_form(glob: &str) -> Result<(), String> {
             "{glob:?} has more than {MAX_BRACES} {{ groups; split it into several rules"
         ));
     }
-    let Some(alternatives) = brace_alternatives(glob_inner, MAX_ALTERNATIVES) else {
+    // Each class is read once for what it can match: `[.]` is `.`, so
+    // `[.]/secret` is `./secret`; `[/]` matches nothing, because a class
+    // never matches `/` (review of #62), nor `[é]`, because a class only
+    // matches ASCII (review of #68). In a `private` rule, members no
+    // stored path holds are ignored: `[.:]` is `.` too (red team of #68).
+    // Done once for the whole rule, before `{a,b}` is spelled out, so the
+    // check stays linear in the rule's length (red team of #68): the brace
+    // scan reads a class as one character, and what replaces it holds no
+    // `{`, `,` or `}`.
+    let written = match classes_as_written(
+        glob_inner,
+        class == Class::Private,
+        class != Class::Public,
+    ) {
+        Ok(w) => w,
+        Err(ClassError::Unclosed) => {
+            return Err(format!(
+                "{glob:?}: a [ is never closed by ]; to match [ literally, write [[]"
+            ));
+        }
+        Err(ClassError::MatchesNothing) => {
+            return Err(format!(
+                "{glob:?} would match nothing: a [...] class never matches / or a character outside ASCII, and in a private rule never :, \\ or a control or format character, which no stored path holds; write the path from the repository root, like `secret/**`"
+            ));
+        }
+    };
+    let Some(alternatives) = brace_alternatives(&written, MAX_ALTERNATIVES) else {
         return Err(format!(
             "{glob:?} has more than {MAX_ALTERNATIVES} {{a,b}} alternatives; split it into several rules"
         ));
     };
     for inner in &alternatives {
-        if !inner.is_empty() && inner.split('/').any(|seg| matches!(seg, "" | "." | "..")) {
+        // An empty alternative (`{}`, `{,}`) is the empty path, which names
+        // no file either (review of #68).
+        if inner.split('/').any(|seg| matches!(seg, "" | "." | "..")) {
             return Err(format!(
                 "{glob:?} would match nothing: write the path from the repository root, without ./, ../ or //, like `secret/**`"
             ));
         }
     }
     Ok(())
+}
+
+/// What, outside its `[...]` classes, makes an NFC rule match no stored
+/// path, if anything (review of #68). Stored paths are NFC, so a combining
+/// mark right after a class's `]` or a `{`, `,` or `}` would join what came
+/// before it in a real name and never stands alone there: `[e]\u{301}`
+/// needs `e` then U+0301, but a stored name holds `é`. A `private` rule's
+/// literal also cannot hold what no stored path holds, like `:`.
+fn outside_class_problem(glob: &str, class: Class) -> Option<&'static str> {
+    use unicode_normalization::char::canonical_combining_class;
+    use unicode_normalization::{IsNormalized, is_nfc_quick};
+    let joins_before = |c: char| {
+        canonical_combining_class(c) != 0 || is_nfc_quick(std::iter::once(c)) != IsNormalized::Yes
+    };
+    let b = glob.as_bytes();
+    let mut i = 0;
+    let mut prev_construct = false;
+    while i < b.len() {
+        let c = glob[i..].chars().next()?;
+        if prev_construct && joins_before(c) {
+            return Some(
+                "a combining mark right after ], {, , or } never stands alone in a stored name; put the whole letter in the class or the alternatives, like [éè] or {é,è}",
+            );
+        }
+        if c == '[' {
+            // An unclosed class is refused later, with its own message.
+            i = class_end(b, i)? + 1;
+            prev_construct = true;
+            continue;
+        }
+        if class == Class::Private && crate::repo::unstorable_char(c) {
+            return Some(
+                "a private rule cannot name :, \\ or a control or format character, which no stored path holds",
+            );
+        }
+        prev_construct = matches!(c, '{' | ',' | '}');
+        i += c.len_utf8();
+    }
+    None
 }
 
 /// Most `{a,b}` alternatives one rule may spell out.
@@ -179,6 +259,131 @@ fn class_end(b: &[u8], open: usize) -> Option<usize> {
         i += 1;
     }
     (i..b.len()).find(|&k| b[k] == b']')
+}
+
+/// The characters a `[...]` class body (between `[` and its closing `]`)
+/// can match, read as globset reads it: an optional leading `!` or `^`
+/// negates, a leading `]` or `-` is a member, `a-z` is a range and a
+/// trailing `-` is a member. `[:name:]` is refused before this is called.
+fn class_members(body: &str) -> (bool, Vec<(char, char)>) {
+    let mut chars = body.chars().peekable();
+    let negated = matches!(chars.peek(), Some('!' | '^'));
+    if negated {
+        chars.next();
+    }
+    let mut ranges: Vec<(char, char)> = Vec::new();
+    let mut first = true;
+    let mut in_range = false;
+    for c in chars {
+        if c == '-' && !first && !in_range {
+            in_range = true;
+        } else if in_range {
+            if let Some(r) = ranges.last_mut() {
+                r.1 = c;
+            }
+            in_range = false;
+        } else {
+            ranges.push((c, c));
+        }
+        first = false;
+    }
+    if in_range {
+        ranges.push(('-', '-'));
+    }
+    (negated, ranges)
+}
+
+/// What a `[...]` class can match, as far as the form check cares.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClassReads {
+    /// No character a path part can hold (`[/]`; for a `private` rule also
+    /// `[:]`).
+    Nothing,
+    /// Only `.` (`[.]`, `[./]`; for a `private` rule also `[.:]`).
+    Dot,
+    /// Some ordinary character.
+    Other,
+}
+
+/// Reads a `[...]` class body (between `[` and its closing `]`). A class
+/// never matches `/`: globset drops it from classes with literal_separator.
+/// With `storable_only` (a `private` rule), members no stored path can hold
+/// ([`crate::repo::unstorable_char`]: `:`, `\`, control and format
+/// characters) are ignored too, so `[.:]` reads as `.` (red team of #68).
+/// A `never` rule keeps them: it may rightly name a working-tree file with
+/// `:` in it, which `sc commit` tells people to mark `never`.
+///
+/// Globset matches a class against one byte, so a class never matches a
+/// character outside ASCII: `private s/[é]/**` protects nothing (review of
+/// #68). Only ASCII characters count, which may refuse a rule but never
+/// accepts one that protects nothing.
+///
+/// With `ignore_case` (`private` and `never` rules), a class also holds the
+/// other case of each member: `[!-\0-,0-@B-\u{10ffff}]` leaves only `.`,
+/// since `a` is a member and so `A` goes too (review of #68). Folding is
+/// ASCII only: the Kelvin sign in a class does not match `k` (a lone one
+/// works only because NFC rewrites it to `K` before this is read).
+fn class_reads(body: &str, storable_only: bool, ignore_case: bool) -> ClassReads {
+    let (negated, ranges) = class_members(body);
+    let holds = |c: char| ranges.iter().any(|&(lo, hi)| lo <= c && c <= hi);
+    let member = |b: u8| {
+        let c = char::from(b);
+        holds(c)
+            || (ignore_case && (holds(c.to_ascii_lowercase()) || holds(c.to_ascii_uppercase())))
+    };
+    // NUL is in no file name on any OS, so it never counts, even in a
+    // `never` rule (review of #68).
+    let other = |c: char| {
+        c != '.' && c != '/' && c != '\0' && !(storable_only && crate::repo::unstorable_char(c))
+    };
+    let matches = |b: u8| negated != member(b);
+    let dot = matches(b'.');
+    let has_other = (0u8..=0x7f).any(|b| matches(b) && other(char::from(b)));
+    match (dot, has_other) {
+        (_, true) => ClassReads::Other,
+        (true, false) => ClassReads::Dot,
+        (false, false) => ClassReads::Nothing,
+    }
+}
+
+/// Why [`classes_as_written`] refused a rule.
+enum ClassError {
+    /// A `[` with no closing `]`; globset refuses it too.
+    Unclosed,
+    /// A class that can match nothing ([`ClassReads::Nothing`]).
+    MatchesNothing,
+}
+
+/// `glob` with each `[...]` class replaced by what it stands for in the
+/// form check ([`class_reads`]): `.` for a class that can only match `.`,
+/// `x` for any other class that can match something, so a `/` inside a
+/// class is not read as a folder break. One pass: it stops at the first
+/// `[` that never closes, since no later one can close either.
+fn classes_as_written(
+    glob: &str,
+    storable_only: bool,
+    ignore_case: bool,
+) -> Result<String, ClassError> {
+    let b = glob.as_bytes();
+    let mut out = String::with_capacity(glob.len());
+    let mut last = 0;
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'[' {
+            let end = class_end(b, i).ok_or(ClassError::Unclosed)?;
+            out.push_str(&glob[last..i]);
+            match class_reads(&glob[i + 1..end], storable_only, ignore_case) {
+                ClassReads::Nothing => return Err(ClassError::MatchesNothing),
+                ClassReads::Dot => out.push('.'),
+                ClassReads::Other => out.push('x'),
+            }
+            last = end + 1;
+            i = end;
+        }
+        i += 1;
+    }
+    out.push_str(&glob[last..]);
+    Ok(out)
 }
 
 /// Every path `{a,b}` alternatives in `glob` spell out (`{x,y}/z` gives
@@ -343,7 +548,9 @@ impl Policy {
             if parts.next().is_some() {
                 return Err(err("expected `<class> <glob>`".into()));
             }
-            check_rule_form(glob).map_err(err)?;
+            // Checked in the form globset gets: user_glob NFC-normalizes the
+            // rule first, so `[e\u{301}]` is `[é]` (review of #68).
+            check_rule_form(&glob.nfc().collect::<String>(), class).map_err(err)?;
             let gs = user_glob(glob, class).map_err(|e| err(e.to_string()))?;
             rules.push(Rule {
                 class,
