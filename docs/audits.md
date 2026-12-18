@@ -91,7 +91,11 @@ audit   mutants  block=medium timeout=1800  builtin:mutants
   C++. Any other file the parser finds an error in is a `medium`
   `mutants:not-checked` finding, not skipped in silence. Python's
   `True`, `False`, `and` and `or` are not edited; only the spellings
-  listed above are.
+  listed above are. A `true`/`false` under any type node is skipped,
+  which also skips some real code (Rust `g::<true>()`, `true as u8`):
+  fewer mutants there, never a wrong one. Operators inside Rust macro
+  arguments and C `#define` bodies are not edited, and JS `===`/`!==`
+  are not on the list.
   Changed code files it treats as tests are listed in an `info` finding;
   a code file too large or unreadable to edit is a finding, not skipped.
 - At most 30 edits per run: one per added line before a second on any

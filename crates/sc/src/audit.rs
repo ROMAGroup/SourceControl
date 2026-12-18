@@ -762,8 +762,11 @@ pub fn parsed_sites(text: &str, ext: &str) -> ParsedSites {
                 {
                     continue;
                 }
-                // `true` in a type (`type On = true`) is erased before the
-                // code runs, so no test could catch the edit.
+                // `true` inside a type (`type On = true`) is skipped: in
+                // TypeScript the type is erased before the code runs, so no
+                // test could catch the edit. The check is by node kind, so
+                // some real code is skipped too (Rust const generics like
+                // `g::<true>()`, `true as u8`); that only means fewer mutants.
                 if !operator && in_a_type(node) {
                     continue;
                 }
