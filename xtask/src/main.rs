@@ -17,7 +17,7 @@ use std::io::{BufRead, BufReader};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
 
-#[derive(PartialEq)]
+#[derive(Debug, PartialEq)]
 enum Outcome {
     Pass,
     Fail,
@@ -109,8 +109,9 @@ fn filtered_to_nothing(line: &str) -> bool {
 
 /// Every test in the workspace, with the test binaries run side by side.
 /// `cargo test` runs one binary at a time, so on a 4-core runner most cores
-/// sat idle and the step neared the CI budget (handbook speed.md). The same
-/// tests run, each binary's output is printed whole when it ends, and the
+/// sat idle and the step neared the CI budget (handbook speed.md). One
+/// binary runs per core, each with one test thread (see `binary_command`).
+/// The same tests run, each binary's output is printed whole when it ends, and the
 /// "every test filtered out" check still applies. Doc tests run after.
 fn all_tests() -> Step {
     let name = "tests";
@@ -146,17 +147,56 @@ fn all_tests() -> Step {
         };
     }
     let jobs = std::thread::available_parallelism().map_or(2, |n| n.get());
+    let (failed, emptied) = run_binaries(bins, jobs);
+    let (mut outcome, note) = tests_outcome(failed, emptied);
+    if let Some(note) = note {
+        println!("\n{note}");
+    }
+    let mut doc = Command::new("cargo");
+    doc.args(["test", "--workspace", "--doc"]);
+    let doc = run_tests(doc, "cargo");
+    if outcome == Outcome::Pass && doc != Outcome::Pass {
+        outcome = doc;
+    }
+    Step {
+        name,
+        outcome,
+        secs: Some(started.elapsed().as_secs()),
+    }
+}
+
+/// A test binary cargo built: what it tests, where it is, where to run it
+/// (its package's directory, as `cargo test` does).
+/// How one test binary is run. `--test-threads=1` because `jobs` binaries
+/// already run at once, one per core: left at its default, each binary
+/// would start a test thread per core too, so a 4-core runner ran about 16
+/// tests at once. Tests with a wall-clock limit then failed for want of a
+/// core, not for a bug: `rv59_15_...` (2 s) took 2.2 to 2.4 s and
+/// `rv_11_...` (1 s lock wait) lost its child, 3 of 6 local runs (seventh
+/// review of #72). No two binaries share a file, directory or variable;
+/// the shared thing was the CPU. One thread per binary keeps the total at
+/// the core count, as plain `cargo test` does.
+fn binary_command(bin: &TestBinary) -> Command {
+    let mut c = Command::new(&bin.exe);
+    c.arg("--test-threads=1").current_dir(&bin.dir);
+    c
+}
+
+/// Runs `bins`, `jobs` at a time, printing each binary's output whole when
+/// it ends. Returns how many failed (or did not start) and how many ran no
+/// test because every test was filtered out.
+fn run_binaries(bins: Vec<TestBinary>, jobs: usize) -> (usize, usize) {
     let queue = std::sync::Mutex::new(bins.into_iter());
     let failed = std::sync::atomic::AtomicUsize::new(0);
     let emptied = std::sync::atomic::AtomicUsize::new(0);
     let print = std::sync::Mutex::new(());
     std::thread::scope(|s| {
-        for _ in 0..jobs {
+        for _ in 0..jobs.max(1) {
             s.spawn(|| {
                 loop {
                     let next = queue.lock().unwrap().next();
                     let Some(bin) = next else { break };
-                    let out = Command::new(&bin.exe).current_dir(&bin.dir).output();
+                    let out = binary_command(&bin).output();
                     let _held = print.lock().unwrap();
                     println!("     Running {} ({})", bin.target, bin.exe);
                     match out {
@@ -182,40 +222,31 @@ fn all_tests() -> Step {
             });
         }
     });
-    let failed = failed.into_inner();
-    let emptied = emptied.into_inner();
+    (failed.into_inner(), emptied.into_inner())
+}
+
+/// The tests step's result from the binaries' counts, and what to tell the
+/// reader when it fails.
+fn tests_outcome(failed: usize, emptied: usize) -> (Outcome, Option<String>) {
+    let plural = |n: usize| if n == 1 { "y" } else { "ies" };
     if failed > 0 {
-        println!(
-            "\n{failed} test binar{} failed",
-            if failed == 1 { "y" } else { "ies" }
-        );
-    }
-    let mut outcome = if failed > 0 {
-        Outcome::Fail
+        (
+            Outcome::Fail,
+            Some(format!("{failed} test binar{} failed", plural(failed))),
+        )
     } else if emptied > 0 {
-        println!(
-            "\n{emptied} test binar{} ran no test: every test was filtered out. A name meant as `--test <name>` is missing its `--test`?",
-            if emptied == 1 { "y" } else { "ies" }
-        );
-        Outcome::Fail
+        (
+            Outcome::Fail,
+            Some(format!(
+                "{emptied} test binar{} ran no test: every test was filtered out. A name meant as `--test <name>` is missing its `--test`?",
+                plural(emptied)
+            )),
+        )
     } else {
-        Outcome::Pass
-    };
-    let mut doc = Command::new("cargo");
-    doc.args(["test", "--workspace", "--doc"]);
-    let doc = run_tests(doc, "cargo");
-    if outcome == Outcome::Pass && doc != Outcome::Pass {
-        outcome = doc;
-    }
-    Step {
-        name,
-        outcome,
-        secs: Some(started.elapsed().as_secs()),
+        (Outcome::Pass, None)
     }
 }
 
-/// A test binary cargo built: what it tests, where it is, where to run it
-/// (its package's directory, as `cargo test` does).
 #[derive(Debug, PartialEq)]
 struct TestBinary {
     target: String,
@@ -507,6 +538,57 @@ mod tests {
         let unix = bins.iter().find(|b| b.exe.starts_with('/')).unwrap();
         assert_eq!(unix.exe, "/w/target/xtask-2");
         assert_eq!(unix.dir, std::path::Path::new("/w/xtask"));
+    }
+
+    use super::{Outcome, TestBinary, binary_command, run_binaries, tests_outcome};
+
+    #[test]
+    fn each_binary_runs_one_test_at_a_time() {
+        let bin = TestBinary {
+            target: "t".into(),
+            exe: "x".into(),
+            dir: ".".into(),
+        };
+        let c = binary_command(&bin);
+        let args: Vec<_> = c.get_args().collect();
+        assert_eq!(args, ["--test-threads=1"]);
+    }
+
+    #[test]
+    fn the_outcome_counts_failures_and_empty_binaries() {
+        assert_eq!(tests_outcome(0, 0), (Outcome::Pass, None));
+        for (failed, emptied, says) in [
+            (1, 0, "1 test binary failed"),
+            (2, 3, "2 test binaries failed"),
+            (0, 1, "1 test binary ran no test"),
+            (0, 2, "2 test binaries ran no test"),
+        ] {
+            let (o, note) = tests_outcome(failed, emptied);
+            assert_eq!(o, Outcome::Fail, "{failed} {emptied}");
+            assert!(note.unwrap().starts_with(says), "{failed} {emptied}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_runner_counts_failing_and_missing_binaries() {
+        let bin = |exe: &str| TestBinary {
+            target: exe.into(),
+            exe: exe.into(),
+            dir: ".".into(),
+        };
+        let (failed, emptied) = run_binaries(
+            vec![
+                bin("true"),
+                bin("false"),
+                bin("true"),
+                bin("/no/such/test-binary"),
+                bin("false"),
+            ],
+            2,
+        );
+        assert_eq!((failed, emptied), (3, 0));
+        assert_eq!(run_binaries(vec![bin("true"), bin("true")], 3), (0, 0));
     }
 
     use super::filtered_to_nothing;
