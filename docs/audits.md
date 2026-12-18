@@ -156,18 +156,77 @@ the audit started is stopped when it ends, before its findings are read.
 |------|-----|--------|
 | On demand | `sc audits [REV] --into main [--only NAME] [--json]`. Exit 1 when a finding reaches its audit's block level. | Built |
 | In CI or on a schedule | The same command from CI or a scheduler. SourceControl has no server yet, so it schedules nothing itself. | Built |
-| On landing | `sc verify` also runs the audits and stores their findings in the signed check record; a merge into a protected branch with blocking findings needs a person's approval, like a protected path. | Next PR |
+| On landing | `sc verify` also runs the audits and keeps a summary in the (signed) check record; a merge into a protected branch with blocking findings needs a person's approval, like a protected path. | Built |
 
 `sc audits` stores nothing. Its JSON lists each audit's findings, whether
 it completed, how long it took, and how many findings block.
+
+### On landing
+Where the target branch's rules name audits, `sc verify` runs them on the
+same clean copy and base as `sc audits`, prints every finding, exits 1
+when one blocks, and stores a **format 2** check record. For each audit
+the record keeps its name and command, whether it completed, how many
+findings it had at each severity (no hash: one would let a reader confirm
+a guess at a private finding). Then:
+- A merge into a protected branch needs a record whose audits are
+  exactly the ones the rules name (same names and commands, same order).
+  A record without them, or for other audits, is not accepted, so a
+  change cannot land on a record made before an audit was added.
+- What blocks is decided at merge time from the counts and the rules'
+  current `block=` level. Blocking findings put `audit <name>` on the
+  list of things a person must approve (`sc approve`), with the same
+  number of approvers and freeze rules as a protected path. Only
+  approvals given at or after the record was made count for them, so an
+  approval given before anyone saw the findings does not cover them.
+- When a commit has several accepted records, the newest by its own
+  signed time decides (the stricter on a tie), not its place in the file.
+- A record with audits must be format 2, whose signature covers them, and
+  counts far beyond what an audit reports are refused.
+- Rules with audits and no `check` lines also need a record.
+- A merge where both sides brought changes runs the checks on the
+  merged result. On a protected branch with audits it also runs them on
+  what the conflict resolution wrote: the paths that end up different
+  from both sides, where only lines neither side had count as new. A
+  blocking finding there refuses the commit instead of waiting for an
+  approval. Resolve the conflict on the branch, verify it and get it
+  approved there. `builtin:secrets` reads whole files, so a finding
+  already in a side's half of a conflicted file is read again.
+- A merge commit already on the target is its own merge base. `sc verify`
+  of it (and `sc audits`) audits the same thing: the paths its
+  resolution wrote, against both parents. So a resolution made on an
+  unprotected branch and moved onto a protected one by hand, or pushed
+  from a client that skips these checks, still gets its findings
+  recorded. Those lines exist only in the merge commit, so `sc evidence`
+  (which a remote uses to judge a push) wants a person's approval of the
+  merge commit itself, given after them: an approval of the side branch
+  does not cover them.
+- Lines the side branch brought are audited only by the side branch's
+  own record, so when the merged result differs from the side branch,
+  `sc evidence` wants that record (passing or not: its tests may only
+  pass once merged) and counts its blocking findings. With none it asks
+  for `sc verify <side branch> --into <branch>`. Any other commit already
+  on the target is audited against where it landed (its first parent, or
+  its merge base with the branch before the merge that brought it in),
+  not against itself, so verifying it late still sees its lines.
+- A record keeps where its audits started (`base`). Where the rules name
+  audits, a record counts only if that is where the change starts on the
+  branch now, or earlier: audits see only lines after their base, so a
+  record made while the branch pointed elsewhere (a hand edit, another
+  clone) is not used, and `sc verify` must run again.
+- The merge commit's own record is not accepted where the rules name
+  audits, so `sc evidence` asks for an `sc verify` of the merge commit.
+- Format 1 records (no audits) keep their old signed bytes, so records
+  signed before this still hold where rules name no audits.
 
 ## Results: what is kept and what is not
 - Findings keep severity, rule, path, line and message. Audit text is
   untrusted, so control characters are stripped and lengths capped.
 - What an audit prints can quote private files, so it is shown to whoever
   ran it (its last 2,000 characters, on failure, each line marked `|` so
-  it cannot pass for SourceControl's own) and never stored. A
-  stored record (next PR) keeps a hash of it, as check records do.
+  it cannot pass for SourceControl's own) and never stored.
+- The check record keeps counts by severity, never the findings or a
+  hash of them: a finding's path or message can name a private
+  file. The audit's command is the rules' own text and is kept.
 - Without the vault, private files are left out of the copy and of the
   change list, and counted (`private_skipped`).
 
@@ -194,8 +253,8 @@ of its SourceControl system evals. Neither is built here.
 ## Decisions
 - **Findings at `high` or worse block by default** (`block=high` when a
   rule says nothing). Default chosen as the safer one; a project can set
-  `block=never` per audit. On landing (next PR) a blocking finding will
-  need a person's signed approval rather than stop the change for good.
+  `block=never` per audit. On landing a blocking finding needs a
+  person's signed approval rather than stopping the change for good.
   TODO(lead): keep blocking as the default, or report only?
 - Older `sc` versions do not know `audit` lines and refuse a rules file
   that has them. Upgrade `sc` before adding audits.
