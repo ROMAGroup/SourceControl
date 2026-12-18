@@ -610,7 +610,16 @@ impl MutationSite {
 /// are read left to right with `\` escapes; a `'` counts only as a char
 /// literal (`'x'`, `'\n'`) or when the line closes it later, so an
 /// apostrophe or a Rust lifetime does not hide the rest (RT MU-4).
+/// This reads one line alone; the red team itself reads the whole file
+/// with [`code_map`], so strings and comments that span lines count too.
 pub fn mutation_sites(line_no: u64, line: &str) -> Vec<MutationSite> {
+    let (mut code, comment) = code_mask(line);
+    code[comment..].iter_mut().for_each(|c| *c = false);
+    sites_where(line_no, line, &code)
+}
+
+/// The sites on `line` whose bytes are all code by `code`.
+fn sites_where(line_no: u64, line: &str, code: &[bool]) -> Vec<MutationSite> {
     let t = line.trim_start();
     let comment_line = ["//", "#", "/*"].iter().any(|c| t.starts_with(c))
         // ` * text` continues a block comment; `*count` is code.
@@ -623,20 +632,19 @@ pub fn mutation_sites(line_no: u64, line: &str) -> Vec<MutationSite> {
     if comment_line {
         return Vec::new();
     }
-    let (code, comment) = code_mask(line);
     let bytes = line.as_bytes();
     let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let mut out = Vec::new();
     for (edit, (from, _)) in MUTATIONS.iter().enumerate() {
         for (at, _) in line.match_indices(from) {
-            if at >= comment || !code[at..at + from.len()].iter().all(|&c| c) {
+            let end = at + from.len();
+            if !code.get(at..end).is_some_and(|c| c.iter().all(|&c| c)) {
                 continue;
             }
-            if from.starts_with(|c: char| c.is_ascii_alphabetic()) {
-                let end = at + from.len();
-                if (at > 0 && word(bytes[at - 1])) || (end < bytes.len() && word(bytes[end])) {
-                    continue;
-                }
+            if from.starts_with(|c: char| c.is_ascii_alphabetic())
+                && ((at > 0 && word(bytes[at - 1])) || (end < bytes.len() && word(bytes[end])))
+            {
+                continue;
             }
             out.push(MutationSite {
                 line: line_no,
@@ -649,75 +657,296 @@ pub fn mutation_sites(line_no: u64, line: &str) -> Vec<MutationSite> {
     out
 }
 
-/// Lines of `text` that are inside, open or close a string or comment
-/// spanning lines (`/* */`; Python `"""`/`'''`; Lua `--[[ ]]`; Ruby
-/// `=begin`/`=end`), by 1-based number. No edit is made on them: text
-/// there cannot change behaviour, so an edit would always "survive"
-/// (review of #72).
-fn multiline_quiet_lines(text: &str, ext: &str) -> HashSet<u64> {
-    let mut quiet = HashSet::new();
-    // The text that closes what is open, if anything is.
-    let mut open: Option<&str> = None;
-    for (i, line) in text.lines().enumerate() {
-        let n = i as u64 + 1;
-        if let Some(close) = open {
-            quiet.insert(n);
-            let closed = if ext == "rb" {
-                line.starts_with(close)
-            } else {
-                line.contains(close)
-            };
-            if closed {
-                open = None;
-            }
-            continue;
-        }
-        match ext {
-            "py" | "pyw" => {
-                let (_, comment) = code_mask(line);
-                let code = &line[..comment];
-                for q in ["\"\"\"", "'''"] {
-                    if code.matches(q).count() % 2 == 1 {
-                        quiet.insert(n);
-                        open = Some(q);
-                        break;
-                    }
-                }
-            }
-            "rb" => {
-                if line.starts_with("=begin") {
-                    quiet.insert(n);
-                    open = Some("=end");
-                }
-            }
-            "lua" => {
-                if let Some(c) = lua_comment(line) {
-                    let rest = &line[c..];
-                    if rest.starts_with("--[[") && !rest[4..].contains("]]") {
-                        quiet.insert(n);
-                        open = Some("]]");
-                    }
-                }
-            }
-            _ => {
-                let (_, comment) = code_mask(line);
-                let rest = &line[comment..];
-                if rest.starts_with("/*") && !rest[2..].contains("*/") {
-                    quiet.insert(n);
-                    open = Some("*/");
-                }
-            }
-        }
-    }
-    quiet
+/// How a language writes comments and strings, as far as the red team
+/// needs to know.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Syntax {
+    /// `//`, `/* */` and quotes: C, Rust, JS, Go, Java and the like.
+    CLike,
+    /// `#`, `"""`/`'''` and quotes.
+    Python,
+    /// `#`, `=begin`/`=end` and quotes.
+    Ruby,
+    /// `--`, `--[[ ]]`, `[[ ]]` (with `=` levels) and quotes.
+    Lua,
 }
 
-/// Where a Lua `--` comment starts on `line`, outside strings.
-fn lua_comment(line: &str) -> Option<usize> {
-    let (code, _) = code_mask(line);
-    line.match_indices("--")
-        .map(|(i, _)| i)
-        .find(|&i| code[i] && code[i + 1])
+/// For each byte of `text`, whether it is code: not in a comment, string
+/// or char literal. Read as one stream with the file's own rules, so a
+/// string or comment that spans lines hides only itself: code before its
+/// opener and after its closer stays code, and a `"""` inside a plain
+/// string opens nothing (re-review of #72). Odd syntax errs toward "not
+/// code", which only means fewer edits are tried.
+pub fn code_map(text: &str, ext: &str) -> Vec<bool> {
+    let syntax = match ext {
+        "py" | "pyw" => Syntax::Python,
+        "rb" => Syntax::Ruby,
+        "lua" => Syntax::Lua,
+        _ => Syntax::CLike,
+    };
+    let js = matches!(ext, "js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx");
+    let rust = ext == "rs";
+    let cpp = matches!(ext, "c" | "h" | "cc" | "cpp" | "cxx" | "hpp");
+    // Block comments nest in these.
+    let nesting = matches!(ext, "rs" | "kt" | "kts" | "swift" | "scala" | "dart");
+    // `"""` strings span lines in these (and `'''` in Dart).
+    let triple = matches!(
+        ext,
+        "kt" | "kts" | "swift" | "scala" | "java" | "cs" | "dart"
+    );
+    // Plain quoted strings may span lines in these.
+    let long_quotes = syntax == Syntax::Ruby || matches!(ext, "rs" | "php");
+    // `'` is always a string here, never a char literal.
+    let single_is_string = js || matches!(ext, "php" | "dart") || syntax != Syntax::CLike;
+
+    let b = text.as_bytes();
+    let n = b.len();
+    let mut code = vec![true; n];
+    let at_line_start = |i: usize| i == 0 || b[i - 1] == b'\n';
+    let word_before = |i: usize| i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
+    let mut i = 0;
+    while i < n {
+        let rest = &b[i..];
+        let end = match syntax {
+            Syntax::Python => {
+                if rest[0] == b'#' {
+                    Some(line_end(b, i))
+                } else if rest.starts_with(b"\"\"\"") || rest.starts_with(b"'''") {
+                    Some(find_closer(b, i + 3, &rest[..3], true))
+                } else if matches!(rest[0], b'"' | b'\'') {
+                    Some(quoted_end(b, i, rest[0], false))
+                } else {
+                    None
+                }
+            }
+            Syntax::Ruby => {
+                if at_line_start(i) && rest.starts_with(b"=begin") {
+                    Some(find_sub(b, i, b"\n=end").map_or(n, |e| line_end(b, e + 1)))
+                } else if rest[0] == b'#' {
+                    Some(line_end(b, i))
+                } else if matches!(rest[0], b'"' | b'\'') {
+                    Some(quoted_end(b, i, rest[0], true))
+                } else {
+                    None
+                }
+            }
+            Syntax::Lua => {
+                if rest.starts_with(b"--") {
+                    match long_bracket(b, i + 2) {
+                        Some((open, level)) => Some(long_bracket_end(b, i + 2 + open, level)),
+                        None => Some(line_end(b, i)),
+                    }
+                } else if let Some((open, level)) = long_bracket(b, i) {
+                    Some(long_bracket_end(b, i + open, level))
+                } else if matches!(rest[0], b'"' | b'\'') {
+                    Some(quoted_end(b, i, rest[0], false))
+                } else {
+                    None
+                }
+            }
+            Syntax::CLike => {
+                if rest.starts_with(b"//")
+                    || (ext == "php" && rest[0] == b'#' && rest.get(1) != Some(&b'['))
+                {
+                    Some(line_end(b, i))
+                } else if rest.starts_with(b"/*") {
+                    Some(block_comment_end(b, i, nesting))
+                } else if rust && !word_before(i) && rust_raw_string(b, i).is_some() {
+                    rust_raw_string(b, i)
+                } else if cpp && rest.starts_with(b"R\"") && !word_before(i) {
+                    Some(cpp_raw_string(b, i))
+                } else if ext == "cs" && rest.starts_with(b"@\"") {
+                    Some(cs_verbatim_end(b, i + 2))
+                } else if triple
+                    && (rest.starts_with(b"\"\"\"") || (ext == "dart" && rest.starts_with(b"'''")))
+                {
+                    // Kotlin's `"""` strings take no escapes.
+                    Some(find_closer(
+                        b,
+                        i + 3,
+                        &rest[..3],
+                        !matches!(ext, "kt" | "kts"),
+                    ))
+                } else if rest[0] == b'"' {
+                    Some(quoted_end(b, i, b'"', long_quotes))
+                } else if rest[0] == b'`' && js {
+                    Some(quoted_end(b, i, b'`', true))
+                } else if rest[0] == b'`' && ext == "go" {
+                    Some(find_sub(b, i + 1, b"`").map_or(n, |e| e + 1))
+                } else if rest[0] == b'\'' && single_is_string {
+                    Some(quoted_end(b, i, b'\'', long_quotes))
+                } else if rest[0] == b'\'' {
+                    // A char literal, or a quote the same line closes;
+                    // otherwise an apostrophe or a lifetime (RT MU-4).
+                    char_literal_end(text, i).or_else(|| quote_closed_on_line(b, i))
+                } else {
+                    None
+                }
+            }
+        };
+        match end {
+            Some(e) => {
+                code[i..e.min(n)].iter_mut().for_each(|c| *c = false);
+                i = e.max(i + 1);
+            }
+            None => i += 1,
+        }
+    }
+    code
+}
+
+/// The newline that ends the line `i` is on, or the end of `b`.
+fn line_end(b: &[u8], i: usize) -> usize {
+    find_sub(b, i, b"\n").unwrap_or(b.len())
+}
+
+/// Where `needle` next starts at or after `from`.
+fn find_sub(b: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
+    b.get(from..)?
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|p| from + p)
+}
+
+/// The byte after `closer`, searching from `from`, with `\` escapes
+/// skipped when `escapes`; the end of `b` when it is never closed.
+fn find_closer(b: &[u8], from: usize, closer: &[u8], escapes: bool) -> usize {
+    let mut j = from;
+    while j < b.len() {
+        if escapes && b[j] == b'\\' {
+            j += 2;
+        } else if b[j..].starts_with(closer) {
+            return j + closer.len();
+        } else {
+            j += 1;
+        }
+    }
+    b.len()
+}
+
+/// The byte after the quote that closes the one at `start`, with `\`
+/// escapes. An unclosed quote runs to the end of its line, or to the end
+/// of the text when the language lets it span lines.
+fn quoted_end(b: &[u8], start: usize, q: u8, spans_lines: bool) -> usize {
+    let mut j = start + 1;
+    while j < b.len() {
+        match b[j] {
+            b'\\' => j += 2,
+            b'\n' if !spans_lines => return j,
+            c if c == q => return j + 1,
+            _ => j += 1,
+        }
+    }
+    b.len()
+}
+
+/// `'x'`, `'\n'` or `'"'` at `i`: the byte after it.
+fn char_literal_end(text: &str, i: usize) -> Option<usize> {
+    let b = text.as_bytes();
+    if b.get(i + 1) == Some(&b'\\') {
+        return (b.get(i + 3) == Some(&b'\'')).then_some(i + 4);
+    }
+    let c = text.get(i + 1..)?.chars().next()?;
+    let j = i + 1 + c.len_utf8();
+    (c != '\n' && b.get(j) == Some(&b'\'')).then_some(j + 1)
+}
+
+/// The byte after a quote that the same line closes, with escapes.
+fn quote_closed_on_line(b: &[u8], start: usize) -> Option<usize> {
+    let e = quoted_end(b, start, b[start], false);
+    (e > start + 1 && b.get(e - 1) == Some(&b[start])).then_some(e)
+}
+
+/// The byte after a `/* */` comment starting at `i`.
+fn block_comment_end(b: &[u8], i: usize, nesting: bool) -> usize {
+    let mut depth = 0usize;
+    let mut j = i;
+    while j < b.len() {
+        if b[j..].starts_with(b"/*") && (nesting || depth == 0) {
+            depth += 1;
+            j += 2;
+        } else if b[j..].starts_with(b"*/") {
+            depth -= 1;
+            j += 2;
+            if depth == 0 {
+                return j;
+            }
+        } else {
+            j += 1;
+        }
+    }
+    b.len()
+}
+
+/// A Lua long bracket `[[` or `[==[` at `i`: its length and level.
+fn long_bracket(b: &[u8], i: usize) -> Option<(usize, usize)> {
+    if b.get(i) != Some(&b'[') {
+        return None;
+    }
+    let level = b[i + 1..].iter().take_while(|&&c| c == b'=').count();
+    (b.get(i + 1 + level) == Some(&b'[')).then_some((level + 2, level))
+}
+
+/// The byte after the `]==]` of `level` that closes a long bracket.
+fn long_bracket_end(b: &[u8], from: usize, level: usize) -> usize {
+    let closer = [b"]".as_slice(), &vec![b'='; level], b"]"].concat();
+    find_sub(b, from, &closer).map_or(b.len(), |e| e + closer.len())
+}
+
+/// A Rust raw string (`r"…"`, `r#"…"#`, `br#"…"#`) at `i`: the byte after it.
+fn rust_raw_string(b: &[u8], i: usize) -> Option<usize> {
+    let mut j = i;
+    if b.get(j) == Some(&b'b') {
+        j += 1;
+    }
+    if b.get(j) != Some(&b'r') {
+        return None;
+    }
+    j += 1;
+    let hashes = b[j..].iter().take_while(|&&c| c == b'#').count();
+    j += hashes;
+    if b.get(j) != Some(&b'"') {
+        return None;
+    }
+    let closer = [b"\"".as_slice(), &vec![b'#'; hashes]].concat();
+    Some(find_sub(b, j + 1, &closer).map_or(b.len(), |e| e + closer.len()))
+}
+
+/// A C++ raw string `R"delim(…)delim"` at `i`: the byte after it.
+fn cpp_raw_string(b: &[u8], i: usize) -> usize {
+    let open = i + 2;
+    let Some(paren) = find_sub(b, open, b"(").filter(|&p| p - open <= 16) else {
+        return quoted_end(b, i + 1, b'"', false);
+    };
+    let closer = [b")".as_slice(), &b[open..paren], b"\""].concat();
+    find_sub(b, paren + 1, &closer).map_or(b.len(), |e| e + closer.len())
+}
+
+/// The byte after a C# verbatim string's closing `"`, where `""` is a quote.
+fn cs_verbatim_end(b: &[u8], from: usize) -> usize {
+    let mut j = from;
+    while j < b.len() {
+        if b[j] == b'"' {
+            if b.get(j + 1) == Some(&b'"') {
+                j += 2;
+                continue;
+            }
+            return j + 1;
+        }
+        j += 1;
+    }
+    b.len()
+}
+
+/// Each line of `text` (as [`str::lines`] numbers them) with its part of `map`.
+fn line_maps<'a>(text: &str, map: &'a [bool]) -> Vec<&'a [bool]> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    for piece in text.split_inclusive('\n') {
+        out.push(&map[start..start + piece.len()]);
+        start += piece.len();
+    }
+    out
 }
 
 /// For each byte of `line`, whether it is code (not inside a string or
@@ -986,20 +1215,19 @@ fn mutants(ctx: &AuditContext, timeout_secs: u64) -> (bool, Vec<AuditFinding>) {
             }
         };
         let ext = ext.unwrap_or_default();
-        let quiet = multiline_quiet_lines(&new, &ext);
+        // The whole file is read once, so strings and comments that span
+        // lines are known on every line (re-review of #72).
+        let map = code_map(&new, &ext);
+        let maps = line_maps(&new, &map);
         let mut seen = HashSet::new();
         let mut lines = Vec::new();
         for (n, line) in added_lines(old.as_deref(), &new) {
             code_lines += 1;
-            if quiet.contains(&n) || !seen.insert(line.trim().to_string()) {
+            if !seen.insert(line.trim().to_string()) {
                 continue;
             }
-            // A Lua comment starts at `--` anywhere on the line.
-            let line = match (ext.as_str(), lua_comment(line)) {
-                ("lua", Some(c)) => &line[..c],
-                _ => line,
-            };
-            let s = mutation_sites(n, line);
+            let code = maps.get(n as usize - 1).copied().unwrap_or(&[]);
+            let s = sites_where(n, line, code);
             if !s.is_empty() {
                 lines.push(s);
             }
@@ -1597,30 +1825,52 @@ pub(crate) fn shell(command: &str) -> std::process::Command {
 mod tests {
     use super::*;
 
-    /// Review of #72: lines inside multi-line strings and comments are left
-    /// alone; one-line forms and code around them are not.
+    /// Review and re-review of #72: text inside strings and comments that
+    /// span lines is never edited; code before an opener, after a closer,
+    /// and after a quote that only looks like an opener still is.
     #[test]
-    fn multiline_quiet_lines_cover_each_language() {
-        let q = |t: &str, e: &str| {
-            let mut v: Vec<u64> = multiline_quiet_lines(t, e).into_iter().collect();
-            v.sort();
-            v
+    fn code_map_reads_strings_and_comments_across_lines() {
+        let lines = |t: &str, e: &str| -> Vec<u64> {
+            let map = code_map(t, e);
+            let maps = line_maps(t, &map);
+            t.lines()
+                .enumerate()
+                .filter(|(i, l)| !sites_where(*i as u64 + 1, l, maps[*i]).is_empty())
+                .map(|(i, _)| i as u64 + 1)
+                .collect()
         };
-        assert_eq!(q("a\n/*\nx == y\n*/\nb == c\n", "rs"), [2, 3, 4]);
-        assert_eq!(q("a /* x */ == b\nc\n", "c"), Vec::<u64>::new());
-        assert_eq!(q("s = \"/*\"\nx == y\n", "js"), Vec::<u64>::new());
+        assert_eq!(lines("a\n/*\nx == y\n*/\nb == c\n", "rs"), [5]);
+        assert_eq!(lines("a /* x */ == b\nc\n", "c"), [1]);
+        assert_eq!(lines("s = \"/*\"\nx == y\n", "js"), [2]);
+        assert_eq!(lines("x == 1; /* a\nb == c */ d == e\n", "c"), [1, 2]);
+        assert_eq!(lines("/* a /* b */ x == y */\nz == w\n", "rs"), [2]);
+        assert_eq!(lines("k; /* a /* b */ x == y */\nz == w\n", "c"), [1, 2]);
         assert_eq!(
-            q("def f():\n    \"\"\"\n    a == b\n    \"\"\"\n", "py"),
-            [2, 3, 4]
+            lines("def f():\n    \"\"\"\n    a == b\n    \"\"\"\n", "py"),
+            [] as [u64; 0]
         );
-        assert_eq!(q("x = \"\"\"a == b\"\"\"\ny\n", "py"), Vec::<u64>::new());
+        assert_eq!(lines("x = \"\"\"a == b\"\"\"\ny == z\n", "py"), [2]);
+        assert_eq!(lines("x = 1 # \"\"\" in a comment\ny == z\n", "py"), [2]);
+        assert_eq!(lines("m = '\"\"\"'\ny == z\n", "py"), [2]);
+        assert_eq!(lines("--[[\na == b\n]]\nx == y\n", "lua"), [4]);
         assert_eq!(
-            q("x = 1 # \"\"\" in a comment\ny == z\n", "py"),
-            Vec::<u64>::new()
+            lines("s = [==[\na == b\n]] c == d\n]==] e == f\n", "lua"),
+            [4]
         );
-        assert_eq!(q("--[[\na == b\n]]\nx\n", "lua"), [1, 2, 3]);
-        assert_eq!(q("=begin\na == b\n=end\nx\n", "rb"), [1, 2, 3]);
-        assert_eq!(lua_comment("local s = \"--\" -- a == b"), Some(15));
+        assert_eq!(lines("x = a == b -- c == d\n", "lua"), [1]);
+        assert_eq!(lines("=begin\na == b\n=end\nx == y\n", "rb"), [4]);
+        assert_eq!(lines("t = `\na == b\n${x}`; y == z\n", "ts"), [3]);
+        assert_eq!(lines("h := `\na == b\n` + c\n", "go"), [3]);
+        assert_eq!(lines("let s = \"\na == b\n\"; c == d\n", "rs"), [3]);
+        assert_eq!(lines("let s = r#\"\n\"a == b\n\"#; c == d\n", "rs"), [3]);
+        assert_eq!(lines("fn f<'a>(x: &'a u8) -> bool { x == y }\n", "rs"), [1]);
+        assert_eq!(lines("let c = '\"'; a == b\n", "rs"), [1]);
+        assert_eq!(lines("s = \"\"\"\na == b\n\"\"\"; c == d\n", "kt"), [3]);
+        assert_eq!(lines("auto s = R\"x(\na == b\n)x\"; c == d\n", "cpp"), [3]);
+        assert_eq!(lines("var s = @\"\na == \"\"b\n\"; c == d\n", "cs"), [3]);
+        // An unclosed quote in a language whose quotes end with the line
+        // hides only the rest of that line.
+        assert_eq!(lines("s = \"oops\nx == y\n", "js"), [2]);
     }
 
     /// T130 (thirteenth review of #51): every audit runs with Python's safe path on and without

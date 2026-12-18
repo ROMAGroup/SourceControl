@@ -79,11 +79,17 @@ audit   mutants  block=medium timeout=1800  builtin:mutants
 - It edits only lines the change adds, in code files (`.rs`, `.py`, `.js`,
   `.ts`, `.go`, `.java`, `.c` and the like), never test code (under a
   `tests`-like directory or named like a test), check settings, check
-  scripts or held-out tests, and never inside quotes or comments,
-  including ones that span lines (`/* */`, Python `"""` and `'''`, Lua
-  `--` and `--[[ ]]`, Ruby `=begin`). A line that opens or closes such a
-  comment or string is left alone too. Python's `True`, `False`, `and`
-  and `or` are not edited; only the spellings listed above are.
+  scripts or held-out tests, and never inside quotes or comments. Each
+  file is read whole with its language's rules, so strings and comments
+  that span lines count: `/* */` (nested where the language nests them),
+  JS and TS template strings, Go raw strings, Rust strings and `r#"…"#`,
+  `"""` strings (Python `'''` too, and Kotlin, Swift, Java, Scala, C#,
+  Dart), C++ `R"(…)"`, C# `@"…"`, Lua `--`, `--[==[ ]==]` and
+  `[==[ ]==]`, Ruby `#` and `=begin`. Code on the same line before an
+  opener or after a closer is still edited. Expressions inside a
+  template string (`${…}`) count as text and are not edited. Python's
+  `True`, `False`, `and` and `or` are not edited; only the spellings
+  listed above are.
   Changed code files it treats as tests are listed in an `info` finding;
   a code file too large or unreadable to edit is a finding, not skipped.
 - At most 30 edits per run: one per added line before a second on any
