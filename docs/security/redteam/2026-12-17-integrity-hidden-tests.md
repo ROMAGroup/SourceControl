@@ -63,6 +63,13 @@ Checked: the same five repositories' histories give the same findings as `main`;
 | RV59-20 | High | In a source file, a test commented out with `//` under a new name, reworded, plus one new test, gave no finding (the `/* */` form blocked). `code_of` drops a `//` line, so it was never read as a test line. | In a source file the line is read with its leading `//` removed (`rv59_20`, reviewer). |
 | Pins | Low | The source-file clause in each rule covered for the other, and swapping the once-per-file nest pairing for per-opener scans failed no test. | `rv59_20` pins the first read's clause, `rt_l15` the second's, `enclosed_nest_pairs_once_per_file` the pairing, `enclosed_nesting_pairs` (reviewer) the per-opener budget. |
 
+## Sixth independent review of PR #59 (at 58a26a5)
+
+| # | Sev | Finding | Fix |
+|---|-----|---------|-----|
+| RV59-21 | High | `//* `, `// // `, `//# ` and `//-- ` still hid a renamed test in a source file: only the leading `/`s were stripped. | Every line comment is read without its marks, however it starts, in a loop (`/`, `*`, `-`, `!`, spaces, and a `#` not starting an attribute). `rt_l16` adds 11 more prefixes. |
+| RV59-22 | Medium | An honest `// #[test] cases ...` note above a running test in a source file was blocked. | The source-file clause in both rules applies only when no running test has that name; `rt_l16` pins it for each rule. |
+
 Left open, in Limits: a test in a source file deleted and replaced, or commented out without its `#[test]`. Not from this PR: `#[cfg(any())]` inside a string in a test file reads as a skip, and `analyze` time grows with the square of the changed lines.
 
 ## CONFIRMED, open

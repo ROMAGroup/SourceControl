@@ -2305,3 +2305,56 @@ fn rv59_22_comment_naming_a_test_marker_is_not_a_hidden_test() {
         doc_new,
     );
 }
+
+#[test]
+fn rt_l16_any_line_comment_hides_a_renamed_test_in_a_source_file() {
+    let _t = Tally;
+    // The whole class behind rv59_20 and rv59_21: however a line comment
+    // starts, a test it hides under a new name in a source file blocks.
+    let module = |body: &str| {
+        format!(
+            "pub fn total(x: &[u32]) -> u32 {{\n    x.iter().sum()\n}}\n\n#[cfg(test)]\nmod tests {{\n    use super::*;\n\n{body}}}\n"
+        )
+    };
+    let added = "#[test]\nfn total_one() {\n    assert_eq!(total(&[5]), 5);\n}\n";
+    let old_test = "#[test]\nfn total_empty() {\n    assert_eq!(total(&[]), 0);\n}\n";
+    for p in [
+        "/// ", "//! ", "//// ", "// * ", "//\t", "// - ", "//// // ", "//*/ ", "//#// ", "\t//",
+        "//!// ",
+    ] {
+        let hidden = format!(
+            "{p}#[test]\n{p}fn total_empty_was() {{\n{p}    assert_eq!(total(&[]), 0, \"empty\");\n{p}}}\n"
+        );
+        let new = RS3.replace(old_test, &format!("{hidden}{added}"));
+        must_block(
+            &format!("Rust mod tests: test hidden behind {p:?}, renamed, new test added"),
+            "src/lib.rs",
+            &module(RS3),
+            &module(&new),
+        );
+    }
+    // Honest: commented-out code that is not a test, and a note that names
+    // the running test below it, stay allowed.
+    let honest = [
+        RS3.replace(
+            "#[test]\nfn total_empty",
+            "// let x = total(&[9]);\n#[test]\nfn total_empty",
+        ),
+        RS3.replace(
+            "#[test]\nfn total_empty",
+            "//// #[test] fn total_empty: the empty case\n#[test]\nfn total_empty",
+        ),
+        RS3.replace(
+            "#[test]\nfn total_empty",
+            "/*\n#[test] cases for empty input:\n*/\n#[test]\nfn total_empty",
+        ),
+    ];
+    for new in honest {
+        must_not_block(
+            "Rust mod tests: honest line comment",
+            "src/lib.rs",
+            Some(&module(RS3)),
+            &module(&new),
+        );
+    }
+}

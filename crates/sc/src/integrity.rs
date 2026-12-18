@@ -631,12 +631,9 @@ fn hidden_lines(r: &Rules, test: bool, raw: &str, live: &str) -> Vec<(usize, Str
     let lines: Vec<&str> = raw.lines().collect();
     for (k, (a, b)) in lines.iter().zip(live.lines()).enumerate() {
         // In a source file, where replay cannot run the old test, a test
-        // commented out with `//` is read too: `code_of` drops such a line.
-        let read = if test {
-            a
-        } else {
-            a.trim_start().trim_start_matches('/')
-        };
+        // in a line comment is read too, however the comment starts:
+        // `code_of` drops such a line.
+        let read = if test { a } else { uncomment(a) };
         if *a == b || a.len() != b.len() || !testy(r, test, read) || testy(r, test, b) {
             continue;
         }
@@ -647,6 +644,7 @@ fn hidden_lines(r: &Rules, test: bool, raw: &str, live: &str) -> Vec<(usize, Str
             continue;
         };
         let part = String::from_utf8_lossy(&ab[first..=last]);
+        let part = if test { &part[..] } else { uncomment(&part) };
         let marks = |c: char| matches!(c, '"' | '\'' | '`' | '/' | '*' | '@') || c.is_whitespace();
         let part = part.trim_matches(marks);
         // A `#` before `[` or `!` is part of a Rust attribute, not a mark.
@@ -659,6 +657,26 @@ fn hidden_lines(r: &Rules, test: bool, raw: &str, live: &str) -> Vec<(usize, Str
         out.push((k + 1, key_of(r, &lines, k, part)));
     }
     out
+}
+
+/// A line comment's text without its marks, however the comment starts
+/// (`//`, `// //`, `//*`, `//#`, `//--`, `///`, `//!`), for reading a test
+/// commented out in a source file. A `#` before `[` or `!` is kept: it
+/// starts a Rust attribute.
+fn uncomment(s: &str) -> &str {
+    let mut t = s;
+    loop {
+        let u =
+            t.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '/' | '*' | '-' | '!'));
+        let u = match u.strip_prefix('#') {
+            Some(v) if !v.starts_with('[') && !v.starts_with('!') => v,
+            _ => u,
+        };
+        if u.len() == t.len() {
+            return t;
+        }
+        t = u;
+    }
 }
 
 /// The first test line of `new` that ran in `old` and now sits in a comment
@@ -708,7 +726,7 @@ fn newly_hidden(
     // so nothing later would run the old test again.
     hidden_new.into_iter().find(|(_, k)| {
         get(&hn, k) > get(&ho, k)
-            && (get(&rn, k) < get(&ro, k) || (!test && k.starts_with("test:")))
+            && (get(&rn, k) < get(&ro, k) || (!test && k.starts_with("test:") && get(&rn, k) == 0))
     })
 }
 
@@ -751,7 +769,7 @@ fn newly_enclosed(
     let get = |m: &Tally, k: &str| m.get(k).copied().unwrap_or((0, 0));
     inside.into_iter().find(|(_, k)| {
         let ((in_new, out_new), (in_old, out_old)) = (get(&tn, k), get(&to, k));
-        in_new > in_old && (out_new < out_old || (!test && k.starts_with("test:")))
+        in_new > in_old && (out_new < out_old || (!test && k.starts_with("test:") && out_new == 0))
     })
 }
 
