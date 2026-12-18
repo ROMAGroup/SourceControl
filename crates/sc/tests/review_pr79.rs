@@ -159,3 +159,30 @@ fn rv79_5_a_link_loop_ends_with_an_answer() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// From the third review of #79 (AgentEvals #213): a link whose own target
+/// passes through a folder that does not exist and back out
+/// (`docs/hop -> gone/../real`) lands on the real `docs/real`, and a link
+/// after it (`docs/real/k -> ../../secret`) must still be followed. Typed
+/// out the same way, the path reads private too.
+#[cfg(unix)]
+#[test]
+fn rv79_6_a_link_through_a_missing_folder_then_a_link_reads_private() {
+    let (_d, root) = repo();
+    fs::create_dir(root.join("docs/real")).unwrap();
+    std::os::unix::fs::symlink("gone/../real", root.join("docs/hop")).unwrap();
+    std::os::unix::fs::symlink("../../secret", root.join("docs/real/k")).unwrap();
+    let mut wrong = Vec::new();
+    for p in ["docs/hop/k/plan.txt", "docs/gone/../real/k/plan.txt"] {
+        for cmd in ["why", "rules"] {
+            let out = String::from_utf8_lossy(&sc(&root, &[cmd, p]).stdout).into_owned();
+            if !out.contains("secret/plan.txt")
+                || !out.contains("Private")
+                || out.contains("Public")
+            {
+                wrong.push(format!("`sc {cmd} {p}`: {out}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

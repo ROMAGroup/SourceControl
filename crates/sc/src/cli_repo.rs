@@ -581,6 +581,10 @@ fn physical(base: &Path, p: &Path, hops: &mut u32) -> PathBuf {
                     if let Ok(target) = std::fs::read_link(&cur) {
                         let from = cur.parent().map(Path::to_path_buf).unwrap_or_default();
                         cur = physical(&from, &target, hops);
+                        // The target can come back out of a folder that
+                        // does not exist (`gone/../real`) onto one that
+                        // does: links after it are followed again.
+                        on_disk = std::fs::symlink_metadata(&cur).is_ok();
                     }
                 }
             }
