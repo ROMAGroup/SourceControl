@@ -266,19 +266,16 @@ enum ClassReads {
 ///
 /// With `ignore_case` (`private` and `never` rules), a class also holds the
 /// other case of each member: `[!-\0-,0-@B-\u{10ffff}]` leaves only `.`,
-/// since `a` is a member and so `A` goes too (review of #68). The Kelvin
-/// sign folds to `k` there, so it counts as `k` and `K` (the long s does
-/// not fold to `s`; checked against globset 0.4).
+/// since `a` is a member and so `A` goes too (review of #68). Folding is
+/// ASCII only: the Kelvin sign in a class does not match `k` (a lone one
+/// works only because NFC rewrites it to `K` before this is read).
 fn class_reads(body: &str, storable_only: bool, ignore_case: bool) -> ClassReads {
     let (negated, ranges) = class_members(body);
     let holds = |c: char| ranges.iter().any(|&(lo, hi)| lo <= c && c <= hi);
     let member = |b: u8| {
         let c = char::from(b);
         holds(c)
-            || (ignore_case
-                && (holds(c.to_ascii_lowercase())
-                    || holds(c.to_ascii_uppercase())
-                    || (c.eq_ignore_ascii_case(&'k') && holds('\u{212a}'))))
+            || (ignore_case && (holds(c.to_ascii_lowercase()) || holds(c.to_ascii_uppercase())))
     };
     let other =
         |c: char| c != '.' && c != '/' && !(storable_only && crate::repo::unstorable_char(c));
@@ -494,7 +491,9 @@ impl Policy {
             if parts.next().is_some() {
                 return Err(err("expected `<class> <glob>`".into()));
             }
-            check_rule_form(glob, class).map_err(err)?;
+            // Checked in the form globset gets: user_glob NFC-normalizes the
+            // rule first, so `[e\u{301}]` is `[é]` (review of #68).
+            check_rule_form(&glob.nfc().collect::<String>(), class).map_err(err)?;
             let gs = user_glob(glob, class).map_err(|e| err(e.to_string()))?;
             rules.push(Rule {
                 class,

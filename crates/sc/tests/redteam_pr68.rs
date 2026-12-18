@@ -131,7 +131,7 @@ fn rt68_05_class_that_can_only_match_outside_ascii_is_refused() {
         }
         let p = Policy::parse(&format!("public **\n{cls} s/[\u{e9}b]/**\n")).unwrap();
         assert_ne!(p.classify("s/b/a"), Class::Public, "{cls}");
-        // The Kelvin sign folds to `k` in these case-insensitive rules.
+        // A lone Kelvin sign is `K` after NFC, so it still protects `k`.
         let p = Policy::parse(&format!("public **\n{cls} s/[\u{212a}]/**\n")).unwrap();
         assert_ne!(p.classify("s/k/a"), Class::Public, "{cls}");
     }
