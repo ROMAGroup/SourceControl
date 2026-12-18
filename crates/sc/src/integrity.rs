@@ -647,7 +647,12 @@ fn key_of(r: &Rules, lines: &[&str], k: usize, text: &str) -> String {
     if let Some(key) = named(c) {
         return key;
     }
-    if r.decl.is_match(c) {
+    if let Some(m) = r.decl.find(c) {
+        // A marker with its test on the same line (`[Fact] public void
+        // X() { .. }`): the name after it (eighth review of #59).
+        if let Some(n) = r.call_name.captures(&c[m.end()..]).and_then(|n| n.get(1)) {
+            return format!("test:{}:", n.as_str());
+        }
         // A marker: the next line that names a function, past other
         // markers, blank lines and comments.
         for l in lines.iter().skip(k + 1).take(8) {
@@ -697,7 +702,15 @@ fn hidden_lines(r: &Rules, test: bool, raw: &str, live: &str) -> Vec<(usize, Str
         let part = String::from_utf8_lossy(&ab[first..=last]);
         let part = if test { &part[..] } else { uncomment(r, &part) };
         let marks = |c: char| matches!(c, '"' | '\'' | '`' | '/' | '*' | '@') || c.is_whitespace();
-        let part = part.trim_matches(marks);
+        let kept = part.trim_start_matches(|c: char| marks(c) && c != '@');
+        let kept = kept.trim_end_matches(marks);
+        // `@Test` is a marker, not a comment mark: keep its `@` so the key
+        // is the test below it (eighth review of #59).
+        let part = if kept.starts_with('@') && r.decl.is_match(kept) {
+            kept
+        } else {
+            part.trim_matches(marks)
+        };
         // A `#` before `[` or `!` is part of a Rust attribute, not a mark.
         let part = if part.starts_with("#[") || part.starts_with("#!") {
             part

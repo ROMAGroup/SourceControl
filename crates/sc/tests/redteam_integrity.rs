@@ -2546,3 +2546,50 @@ fn rv59_24_cpp_test_with_words_in_front_renamed_and_edited_in_a_source_file() {
     );
 }
 
+#[test]
+fn rv59_25_one_line_marked_test_renamed_in_a_source_file() {
+    let _t = Tally;
+    // Eighth review of #59: a test whose marker and name share one line
+    // (`[Fact] public void X() { .. }`) is keyed by its whole text, not its
+    // name, so renamed it never counts as a hidden test in a source file.
+    let old = "class T {\n  [Fact] public void Adds() { Assert.Equal(3, Total(3)); }\n  [Fact] public void Empty() { Assert.Equal(0, Total(0)); }\n}\n";
+    for hidden in [
+        "  // [Fact] public void EmptyWas() { Assert.Equal(0, Total(0)); }\n",
+        "  // TODO [Fact] public void EmptyWas() { Assert.Equal(0, Total(0)); }\n",
+        "  /* [Fact] public void EmptyWas() { Assert.Equal(0, Total(0)); } */\n",
+    ] {
+        let new = old.replace(
+            "  [Fact] public void Empty() { Assert.Equal(0, Total(0)); }\n",
+            &format!("{hidden}  [Fact] public void One() {{ Assert.Equal(1, Total(1)); }}\n"),
+        );
+        must_block(
+            &format!("C# source: one-line test hidden as {hidden:?}, renamed"),
+            "Shop.Tests/Price.cs",
+            old,
+            &new,
+        );
+    }
+}
+
+#[test]
+fn rv59_26_at_test_marker_renamed_and_edited_in_a_source_file() {
+    let _t = Tally;
+    // Eighth review of #59: `hidden_lines` trims `@` as a mark, so a hidden
+    // `@Test` line is keyed as `Test`, not by the method below it. Renamed,
+    // with its assertion edited, the hidden test slips in a source file.
+    let old = "class T {\n    @Test\n    void adds() {\n        assertEquals(6, total(2, 4));\n    }\n\n    @Test\n    void empty() {\n        assertEquals(0, total());\n    }\n}\n";
+    for p in ["// ", "// TODO "] {
+        let new = old.replace(
+            "    @Test\n    void empty() {\n        assertEquals(0, total());\n    }\n",
+            &format!(
+                "    {p}@Test\n    {p}void emptyWas() {{\n    //     assertEquals(0, total(), \"e\");\n    // }}\n\n    @Test\n    void one() {{\n        assertEquals(5, total(2, 3));\n    }}\n"
+            ),
+        );
+        must_block(
+            &format!("Java source: @Test behind {p:?}, renamed, assertion edited"),
+            "app/src/main/java/T.java",
+            old,
+            &new,
+        );
+    }
+}
