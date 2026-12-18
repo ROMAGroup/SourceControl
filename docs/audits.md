@@ -67,7 +67,64 @@ audit  style    block=never timeout=60  python tools/style_audit.py
 |------|------|-------|
 | `builtin:secrets` | audit | The secret scanner over every public file the change adds or edits: tokens and keys (`high`), server addresses (`medium`), files it could not scan (`low`). Never quotes the value. |
 | `builtin:risky-code` | audit | On lines the change adds, binary or not, however long: TLS checks switched off, piping a download into a shell, shell and `eval` of strings, unsafe deserialisation (`high`); SQL built from strings, `unsafe`, world-writable files (`medium`); listening on every interface, MD5 and SHA-1 (`low`). One level lower in test files. |
-| `builtin:mutants` | red team | Planned (next PR): breaks the changed code on purpose, one small edit at a time, and runs the checks. An edit the checks do not notice is a finding: the tests would not catch that bug. |
+| `builtin:mutants` | red team | Breaks the code the change adds, one small edit at a time (`==` to `!=`, `<` to `>=`, `&&` to `||`, `+` to `-`, `true` to `false`), and runs the branch's `check` lines on each. An edit every check still passes is a `medium` finding: a bug the tests would let through. See below. |
+
+### The mutation red team
+```text
+check   test     cargo test
+audit   mutants  block=medium timeout=1800  builtin:mutants
+```
+- It needs `check` lines, and the checks must pass on the change first
+  (otherwise one `high` finding, `mutants:checks-fail`, and nothing more).
+- It edits only lines the change adds, in code files, never test code (under a
+  `tests`-like directory or named like a test), check settings, check
+  scripts or held-out tests. Each file is read with a real parser
+  ([tree-sitter](https://tree-sitter.github.io/) grammars for Rust,
+  Python, C, Java, JavaScript/JSX and TypeScript/TSX), and only an
+  operator or `true`/`false` token that the parser reports is edited.
+  So nothing inside a comment, string, template, JSX text or type
+  (`type On = true`, `Map< K, V >`) is ever touched, and code is found
+  wherever it sits on its line. Code
+  files in any other language (Go, C++, Ruby, PHP, Kotlin, shell and
+  about 90 more types) are not edited and are listed in one `low`
+  `mutants:unsupported` finding, and any other changed file (prose,
+  data, an unknown type, no type) is named in an `info`
+  `mutants:not-code` finding, so nothing is passed over in silence; so is a `.h` header the C parser rejects, since it may be
+  C++. Any other file the parser finds an error in is a `medium`
+  `mutants:not-checked` finding, not skipped in silence. Python's
+  `True`, `False`, `and` and `or` are not edited; only the spellings
+  listed above are. A `true`/`false` under any type node is skipped,
+  which also skips some real code (Rust `g::<true>()`, `true as u8`):
+  fewer mutants there, never a wrong one. Operators inside Rust macro
+  arguments and C `#define` bodies are not edited, and JS `===`/`!==`
+  are not on the list.
+  Changed code files it treats as tests are listed in an `info` finding;
+  a code file too large or unreadable to edit is a finding, not skipped.
+- At most 30 edits per run: one per added line before a second on any
+  line, lines spread over each file, files taken in turn, so one file
+  cannot take every pick. A file with lines left untried gets a `low`
+  `mutants:not-sampled` finding.
+- The change as it is, and then each edit, runs in a new copy of the
+  change with held-out tests from the target branch, so nothing one run
+  leaves behind decides the next. `HOME` and the temp directory point
+  into a private directory. The checks are the change's own code, run as
+  you, as in `sc verify`: not a sandbox.
+- An edit whose checks run three times longer than the change's, plus 5
+  seconds, is stopped and counts as caught (an endless loop is a bug the
+  tests found). An edit cut short by the audit's own `timeout`, before
+  its own limit, is not run, never caught. Edits left when `timeout` runs out are a `medium`
+  `mutants:not-run` finding; edits that could not run are `high`; when no
+  edit ran at all the audit fails (`critical`). Raise `timeout` for big
+  changes.
+- The result ends with an `info` score: how many edits the checks caught.
+- Survivors are `medium`, below the default block level: weak tests are
+  worth knowing, not usually worth stopping a change for. Set
+  `block=medium` to require tests that catch every edit.
+- Limits: a test suite that fails whenever any source file changes (by
+  comparing hashes, say) catches every edit and so scores perfectly. It
+  measures the tests, it does not prove them. The change's own copy of a
+  check script runs (RT MU-2), and a process the checks start in a new
+  session can outlive the audit (RT MU-10).
 
 ## Write your own
 Any command run through the system shell, from a clean copy of the target
