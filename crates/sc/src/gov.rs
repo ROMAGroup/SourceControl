@@ -597,7 +597,7 @@ pub struct CheckRecord {
     /// Each check during the replay.
     pub replay_checks: Vec<CheckRun>,
     /// Each audit `into`'s rules name, summed up (format 2 and later).
-    /// Only counts and a hash are kept: findings can name private files.
+    /// Only how many findings at each severity are kept: findings can name private files.
     #[serde(default)]
     pub audits: Vec<AuditSummary>,
     /// Seconds since the Unix epoch.

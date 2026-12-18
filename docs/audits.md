@@ -184,9 +184,17 @@ a guess at a private finding). Then:
   counts far beyond what an audit reports are refused.
 - Rules with audits and no `check` lines also need a record.
 - A merge where both sides brought changes runs the checks on the
-  merged result but not the audits. Its record is not accepted where
-  the rules name audits, so `sc evidence` asks for an `sc verify` of
-  the merge commit.
+  merged result. On a protected branch with audits it also runs them on
+  what the conflict resolution wrote: the paths that end up different
+  from both sides, where only lines neither side had count as new. Those
+  lines land with the merge commit and never go through `sc verify` (a
+  verify of a merge commit has nothing new to audit: it is its own merge
+  base), so a blocking finding there refuses the commit instead of
+  waiting for an approval. Resolve the conflict on the branch, verify it
+  and get it approved there. `builtin:secrets` reads whole files, so a
+  finding already in a side's half of a conflicted file is read again.
+- The merge commit's own record is not accepted where the rules name
+  audits, so `sc evidence` asks for an `sc verify` of the merge commit.
 - Format 1 records (no audits) keep their old signed bytes, so records
   signed before this still hold where rules name no audits.
 

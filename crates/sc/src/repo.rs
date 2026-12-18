@@ -24,7 +24,7 @@ use crate::integrity::{self, FileChange, Finding, Level};
 use crate::policy::{self, Class, Policy, Verdict};
 use crate::vault::{self, Vault, VaultError};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -2262,6 +2262,39 @@ impl Repo {
             merge.as_ref(),
             v,
         )?;
+        // A conflict resolution writes lines neither side had, and they
+        // land with the merge commit itself, which no `sc verify` covers:
+        // a later verify of the merge commit audits nothing new, since it
+        // is its own merge base. So the protected branch's audits read what
+        // the resolution wrote here, before it lands (R81-1).
+        if let (Some(m), Some(parent_id), Some(theirs_snap)) =
+            (&merge, parent.as_deref(), theirs_snap.as_ref())
+            && gov.is_protected_branch(&refs.head)
+            && !gov.audits.is_empty()
+            && !own.is_empty()
+        {
+            let own_changes: Vec<audit::ChangedPath> = changes
+                .iter()
+                .filter(|c| own_change(c))
+                .map(|c| audit::ChangedPath {
+                    change: c.change,
+                    public: c.class == Class::Public,
+                    path: c.path.clone(),
+                })
+                .collect();
+            self.audit_resolution(
+                &gov,
+                &refs.head,
+                m,
+                parent_id,
+                &parent_snap,
+                theirs_snap,
+                &own_changes,
+                &entries,
+                &files,
+                v,
+            )?;
+        }
 
         // Private data first, all in one vault index write.
         let parent_private: BTreeMap<&String, &String> = parent_snap
@@ -4086,7 +4119,7 @@ impl Repo {
         let _ = fs::remove_dir_all(&dir);
         let (mut checks, replay, mut replay_checks) = result?;
         // The audits `into`'s rules name, on the same commit against the
-        // same base. The record keeps counts and a hash; the findings go
+        // same base. The record keeps how many findings at each severity; the findings go
         // to whoever ran this, as with `sc audits`.
         let audits = if gov.audits.is_empty() {
             None
@@ -4219,14 +4252,7 @@ impl Repo {
             tools_snap.retain(|_, e| e.class == Class::Public);
         }
         let base_file = |p: &str| -> Option<Vec<u8>> { self.read_entry(base_snap.get(p)?, v).ok() };
-        // What a mutation red team never breaks, as `verify` puts it back.
-        let is_test_side = |p: &str| {
-            audit::is_test_code(p)
-                || gov.is_listed_test(p)
-                || integrity::is_check_config(p)
-                || gov.is_check_script(p)
-                || gov.is_holdout(p)
-        };
+        let is_test_side = |p: &str| test_side(&gov, p);
         // A red team that runs the checks does so with held-out tests from
         // the target branch, as `verify` does, not the change's version.
         let mut checks_snap = snap.clone();
@@ -4244,10 +4270,168 @@ impl Repo {
             }
             Ok(d)
         };
-        // Every audit gets new copies of its own: one audit (or the change's
-        // code it runs) cannot rewrite what the next one reads (RT AU-3).
-        let mut audits = Vec::with_capacity(rules.len());
-        for r in rules {
+        let write_copy = |d: &Path| self.export(&snap, d, v);
+        let audits = self.run_audit_job(
+            &AuditJob {
+                rules,
+                write_copy: &write_copy,
+                tools_snap: &tools_snap,
+                commit: &commit,
+                into,
+                base: base.as_deref(),
+                changes: &changes,
+                base_file: &base_file,
+                checks: &gov.checks,
+                is_test_side: &is_test_side,
+                fresh_copy: &fresh_copy,
+            },
+            v,
+        )?;
+        Ok(AuditReport {
+            blocking: audits.iter().map(|a| a.blocking).sum(),
+            commit,
+            into: into.to_string(),
+            base,
+            changed: changes.len(),
+            private_skipped,
+            audits,
+        })
+    }
+
+    /// Runs `branch`'s audits on what a merge's conflict resolution wrote
+    /// (the paths that differ from both sides), on a copy of the merged
+    /// result, before the merge commit lands. A line either side already
+    /// had is not the resolution's: each side was audited on its own way
+    /// in. Blocking findings refuse the commit: the resolution's lines
+    /// never reach a `sc verify`, so no approval can cover them (R81-1).
+    #[allow(clippy::too_many_arguments)]
+    fn audit_resolution(
+        &self,
+        gov: &Governance,
+        branch: &str,
+        m: &LocalMerge,
+        parent: &str,
+        parent_snap: &Snapshot,
+        theirs_snap: &Snapshot,
+        changes: &[audit::ChangedPath],
+        entries: &[WorkEntry],
+        files: &[(String, Class, FileBytes)],
+        v: Option<&Vault>,
+    ) -> Result<()> {
+        let mut tools_snap = parent_snap.clone();
+        if v.is_none() {
+            tools_snap.retain(|_, e| e.class == Class::Public);
+        }
+        // "Before" is both sides at once: only lines neither had count as
+        // written by the resolution.
+        let base_file = |p: &str| -> Option<Vec<u8>> {
+            let read = |s: &Snapshot| s.get(p).and_then(|e| self.read_entry(e, v).ok());
+            match (read(parent_snap), read(theirs_snap)) {
+                (None, None) => None,
+                (ours, theirs) => {
+                    let mut both = ours.unwrap_or_default();
+                    both.push(b'\n');
+                    both.extend(theirs.unwrap_or_default());
+                    Some(both)
+                }
+            }
+        };
+        // The copy holds the bytes this commit stores, not whatever the
+        // working tree holds by the time the audit reads it.
+        let changed: HashMap<&str, &[u8]> = files
+            .iter()
+            .map(|(p, _, d)| (p.as_str(), d.as_slice()))
+            .collect();
+        let write_copy = |d: &Path| -> Result<()> {
+            for e in entries {
+                let to = d.join(&e.rel);
+                if let Some(dir) = to.parent() {
+                    fs::create_dir_all(dir)?;
+                }
+                match changed.get(e.rel.as_str()) {
+                    Some(data) => fs::write(&to, data)?,
+                    None => {
+                        fs::copy(&e.abs, &to)?;
+                    }
+                }
+            }
+            Ok(())
+        };
+        // Held-out tests come from the branch, as `verify` has them.
+        let holdouts: Snapshot = tools_snap
+            .iter()
+            .filter(|(p, _)| gov.is_holdout(p))
+            .map(|(p, e)| (p.clone(), e.clone()))
+            .collect();
+        let fresh_copy = || -> std::io::Result<PathBuf> {
+            let d = scratch_dir("audit-run").map_err(|e| std::io::Error::other(e.to_string()))?;
+            let made = (|| {
+                write_copy(&d)?;
+                for e in entries {
+                    if gov.is_holdout(&e.rel) {
+                        fs::remove_file(d.join(&e.rel))?;
+                    }
+                }
+                self.export(&holdouts, &d, v)
+            })();
+            if let Err(e) = made {
+                let _ = fs::remove_dir_all(&d);
+                return Err(std::io::Error::other(e.to_string()));
+            }
+            Ok(d)
+        };
+        let is_test_side = |p: &str| test_side(gov, p);
+        let runs = self.run_audit_job(
+            &AuditJob {
+                rules: gov.audits.iter().collect(),
+                write_copy: &write_copy,
+                tools_snap: &tools_snap,
+                // Not stored yet, so it has no id.
+                commit: "",
+                into: branch,
+                base: Some(parent),
+                changes,
+                base_file: &base_file,
+                checks: &gov.checks,
+                is_test_side: &is_test_side,
+                fresh_copy: &fresh_copy,
+            },
+            v,
+        )?;
+        let blocked: Vec<String> = runs
+            .iter()
+            .filter(|a| a.blocking > 0)
+            .map(|a| {
+                let first: Vec<String> = a
+                    .findings
+                    .iter()
+                    .filter(|f| a.block.is_some_and(|b| f.severity >= b))
+                    .take(3)
+                    .map(|f| match (&f.path, f.line) {
+                        (Some(p), Some(l)) => format!("{} at {p}:{l}", f.rule),
+                        (Some(p), None) => format!("{} in {p}", f.rule),
+                        _ => f.rule.clone(),
+                    })
+                    .collect();
+                format!("{} ({})", a.name, first.join(", "))
+            })
+            .collect();
+        if blocked.is_empty() {
+            return Ok(());
+        }
+        Err(RepoError::Governance(format!(
+            "{branch}'s audits block on lines this conflict resolution wrote: {}. A merge commit's own lines never go through `sc verify`, so they cannot land on {branch} unreviewed. Resolve the conflict on {b} instead (`sc switch {b}`, `sc merge {branch}`), run `sc verify {b} --into {branch}`, have a person approve it, then merge; or `sc merge --abort`",
+            blocked.join("; "),
+            b = m.branch
+        )))
+    }
+
+    /// Runs each audit of a job. Every audit gets new copies of its own:
+    /// one audit (or the change's code it runs) cannot rewrite what the
+    /// next one reads (RT AU-3).
+    fn run_audit_job(&self, job: &AuditJob, v: Option<&Vault>) -> Result<Vec<audit::AuditRun>> {
+        let mut audits = Vec::with_capacity(job.rules.len());
+        for r in &job.rules {
             let is_command = matches!(r.kind, audit::AuditKind::Command(_));
             let dir = scratch_dir("audit")?;
             let meta = scratch_dir("audit-meta")?;
@@ -4257,22 +4441,22 @@ impl Repo {
                 None
             };
             let result = (|| {
-                self.export(&snap, &dir, v)?;
+                (job.write_copy)(&dir)?;
                 if let Some(t) = &tools {
-                    self.export(&tools_snap, t, v)?;
+                    self.export(job.tools_snap, t, v)?;
                 }
                 let ctx = audit::AuditContext {
-                    base_file: &base_file,
+                    base_file: job.base_file,
                     dir: &dir,
                     tools: tools.as_deref(),
                     meta: &meta,
-                    commit: &commit,
-                    into,
-                    base: base.as_deref(),
-                    changes: &changes,
-                    checks: &gov.checks,
-                    is_test_side: &is_test_side,
-                    fresh_copy: &fresh_copy,
+                    commit: job.commit,
+                    into: job.into,
+                    base: job.base,
+                    changes: job.changes,
+                    checks: job.checks,
+                    is_test_side: job.is_test_side,
+                    fresh_copy: job.fresh_copy,
                 };
                 Ok::<_, RepoError>(audit::run(r, &ctx))
             })();
@@ -4283,15 +4467,7 @@ impl Repo {
             }
             audits.push(result?);
         }
-        Ok(AuditReport {
-            blocking: audits.iter().map(|a| a.blocking).sum(),
-            commit,
-            into: into.to_string(),
-            base,
-            changed: changes.len(),
-            private_skipped,
-            audits,
-        })
+        Ok(audits)
     }
 
     /// A new protected branch must start from history that is already on a
@@ -5120,7 +5296,7 @@ pub struct Verified {
     /// The end of what each check printed. Not stored: it stays here.
     pub output: Vec<(String, String)>,
     /// The audits in full, findings included. Not stored: the record
-    /// keeps counts and a hash.
+    /// keeps how many findings at each severity.
     pub audits: Option<AuditReport>,
 }
 
@@ -5149,6 +5325,35 @@ type BeforeAfter = (String, Option<Vec<u8>>, Option<Vec<u8>>);
 /// How an audit with blocking findings is listed among the things a
 /// person must approve. A path with the same name would only need the
 /// same approval.
+/// One run of audits: which rules, the copy they read and what they are
+/// told. `sc audits` and `sc verify` audit a stored commit; a merge commit
+/// audits what its conflict resolution wrote before it lands (R81-1).
+struct AuditJob<'a> {
+    rules: Vec<&'a audit::AuditRule>,
+    /// Writes the audited copy into an empty directory.
+    write_copy: &'a dyn Fn(&Path) -> Result<()>,
+    /// The target branch, where a command audit runs from.
+    tools_snap: &'a Snapshot,
+    commit: &'a str,
+    into: &'a str,
+    base: Option<&'a str>,
+    changes: &'a [audit::ChangedPath],
+    base_file: &'a dyn Fn(&str) -> Option<Vec<u8>>,
+    checks: &'a [(String, String)],
+    is_test_side: &'a dyn Fn(&str) -> bool,
+    fresh_copy: &'a dyn Fn() -> std::io::Result<PathBuf>,
+}
+
+/// What a mutation red team never breaks: tests, test data, check
+/// settings and scripts, held-out tests.
+fn test_side(gov: &Governance, p: &str) -> bool {
+    audit::is_test_code(p)
+        || gov.is_listed_test(p)
+        || integrity::is_check_config(p)
+        || gov.is_check_script(p)
+        || gov.is_holdout(p)
+}
+
 fn audit_item(name: &str) -> String {
     format!("audit {name} (blocking findings)")
 }

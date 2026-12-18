@@ -1459,7 +1459,9 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                     }
                 }
                 if let Some(rep) = &res.audits {
-                    println!("audits (the record keeps only counts and a hash):");
+                    println!(
+                        "audits (the record keeps only how many findings each audit had at each severity):"
+                    );
                     print_audits(rep);
                     if rep.blocking > 0 {
                         println!(
