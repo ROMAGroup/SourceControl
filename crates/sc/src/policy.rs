@@ -141,22 +141,33 @@ fn check_rule_form(glob: &str, class: Class) -> Result<(), String> {
             "{glob:?} has more than {MAX_BRACES} {{ groups; split it into several rules"
         ));
     }
-    let Some(alternatives) = brace_alternatives(glob_inner, MAX_ALTERNATIVES) else {
+    // Each class is read once for what it can match: `[.]` is `.`, so
+    // `[.]/secret` is `./secret`; `[/]` matches nothing, because a class
+    // never matches `/` (review of #62). In a `private` rule, members no
+    // stored path holds are ignored: `[.:]` is `.` too (red team of #68).
+    // Done once for the whole rule, before `{a,b}` is spelled out, so the
+    // check stays linear in the rule's length (red team of #68): the brace
+    // scan reads a class as one character, and what replaces it holds no
+    // `{`, `,` or `}`.
+    let written = match classes_as_written(glob_inner, class == Class::Private) {
+        Ok(w) => w,
+        Err(ClassError::Unclosed) => {
+            return Err(format!(
+                "{glob:?}: a [ is never closed by ]; to match [ literally, write [[]"
+            ));
+        }
+        Err(ClassError::MatchesNothing) => {
+            return Err(format!(
+                "{glob:?} would match nothing: a [...] class never matches /, and in a private rule never :, \\ or a control or format character, which no stored path holds; write the path from the repository root, like `secret/**`"
+            ));
+        }
+    };
+    let Some(alternatives) = brace_alternatives(&written, MAX_ALTERNATIVES) else {
         return Err(format!(
             "{glob:?} has more than {MAX_ALTERNATIVES} {{a,b}} alternatives; split it into several rules"
         ));
     };
-    for alt in &alternatives {
-        // A class is read for what it can match: `[.]` is `.`, so
-        // `[.]/secret` is `./secret`; `[/]` matches nothing, because a
-        // class never matches `/` (review of #62). In a `private` rule,
-        // members no stored path holds are ignored: `[.:]` is `.` too
-        // (red team of #68).
-        let Some(inner) = classes_as_written(alt, class == Class::Private) else {
-            return Err(format!(
-                "{glob:?} would match nothing: a [...] class never matches /, and in a private rule never :, \\ or a control or format character, which no stored path holds; write the path from the repository root, like `secret/**`"
-            ));
-        };
+    for inner in &alternatives {
         if !inner.is_empty() && inner.split('/').any(|seg| matches!(seg, "" | "." | "..")) {
             return Err(format!(
                 "{glob:?} would match nothing: write the path from the repository root, without ./, ../ or //, like `secret/**`"
@@ -276,23 +287,30 @@ fn class_reads(body: &str, storable_only: bool) -> ClassReads {
     }
 }
 
-/// `alt` with each `[...]` class replaced by what it stands for in the
+/// Why [`classes_as_written`] refused a rule.
+enum ClassError {
+    /// A `[` with no closing `]`; globset refuses it too.
+    Unclosed,
+    /// A class that can match nothing ([`ClassReads::Nothing`]).
+    MatchesNothing,
+}
+
+/// `glob` with each `[...]` class replaced by what it stands for in the
 /// form check ([`class_reads`]): `.` for a class that can only match `.`,
 /// `x` for any other class that can match something, so a `/` inside a
-/// class is not read as a folder break. `None` when a class can match
-/// nothing.
-fn classes_as_written(alt: &str, storable_only: bool) -> Option<String> {
-    let b = alt.as_bytes();
-    let mut out = String::with_capacity(alt.len());
+/// class is not read as a folder break. One pass: it stops at the first
+/// `[` that never closes, since no later one can close either.
+fn classes_as_written(glob: &str, storable_only: bool) -> Result<String, ClassError> {
+    let b = glob.as_bytes();
+    let mut out = String::with_capacity(glob.len());
     let mut last = 0;
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'['
-            && let Some(end) = class_end(b, i)
-        {
-            out.push_str(&alt[last..i]);
-            match class_reads(&alt[i + 1..end], storable_only) {
-                ClassReads::Nothing => return None,
+        if b[i] == b'[' {
+            let end = class_end(b, i).ok_or(ClassError::Unclosed)?;
+            out.push_str(&glob[last..i]);
+            match class_reads(&glob[i + 1..end], storable_only) {
+                ClassReads::Nothing => return Err(ClassError::MatchesNothing),
                 ClassReads::Dot => out.push('.'),
                 ClassReads::Other => out.push('x'),
             }
@@ -301,8 +319,8 @@ fn classes_as_written(alt: &str, storable_only: bool) -> Option<String> {
         }
         i += 1;
     }
-    out.push_str(&alt[last..]);
-    Some(out)
+    out.push_str(&glob[last..]);
+    Ok(out)
 }
 
 /// Every path `{a,b}` alternatives in `glob` spell out (`{x,y}/z` gives
