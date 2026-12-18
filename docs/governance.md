@@ -22,12 +22,13 @@ runner     ci     <public key hex> # who may sign check results, from `sc runner
 integrity  strict                  # strict (default), review or off: see integrity.md
 tests      qa/**                   # extra places that hold tests
 holdout    hidden-tests/**         # held-out tests: always run from the protected branch
+audit      secrets builtin:secrets # an audit or red team: see audits.md
 ```
 - `.sc-governance` itself must be public: a commit that would store it as a
   private file is refused. Everyone the rules bind can then read them, with
   or without the vault key.
 - `check`, `runner`, `integrity`, `tests` and `holdout` are explained in
-  [integrity.md](integrity.md).
+  [integrity.md](integrity.md). `audit` is explained in [audits.md](audits.md).
 - Globs work as in `.sc-visibility`. They ignore case, so `Build/` cannot
   dodge a `build/` rule.
 - On a protected branch, `.sc-visibility` and `.sc-governance` are always

@@ -17,6 +17,7 @@
 //! shows neither their contents nor their names: a commit only carries a
 //! random token naming that manifest. `never` files are not stored at all.
 
+use crate::audit;
 use crate::crypto;
 use crate::gov::{self, Approval, CheckRecord, CheckRun, Governance, IntegrityMode};
 use crate::integrity::{self, FileChange, Finding, Level};
@@ -4132,6 +4133,110 @@ impl Repo {
         })
     }
 
+    /// Runs the audits and red teams that `into`'s rules name on a clean
+    /// copy of a commit, against where it started from `into`. Nothing is
+    /// stored: this is the on-demand run (`sc audits`). Without the vault,
+    /// private files are left out of the copy and of the change list, and
+    /// counted in `private_skipped`.
+    pub fn run_audits(
+        &self,
+        rev: &str,
+        into: &str,
+        only: Option<&str>,
+        v: Option<&Vault>,
+    ) -> Result<AuditReport> {
+        let commit = self.resolve(rev)?;
+        let into_tip = self.branches()?.get(into).cloned().ok_or_else(|| {
+            RepoError::Usage(format!("no branch named {into:?} to take the audits from"))
+        })?;
+        let gov = self.branch_rules(into, Some(&into_tip), v)?;
+        if gov.audits.is_empty() {
+            return Err(RepoError::Usage(format!(
+                "{} on {into} has no `audit <name> <command>` lines, so there is nothing to run (see docs/audits.md)",
+                gov::GOV_FILE
+            )));
+        }
+        let rules: Vec<&audit::AuditRule> = match only {
+            Some(n) => {
+                let r = gov.audits.iter().find(|a| a.name == n).ok_or_else(|| {
+                    RepoError::Usage(format!("{} on {into} names no audit {n:?}", gov::GOV_FILE))
+                })?;
+                vec![r]
+            }
+            None => gov.audits.iter().collect(),
+        };
+        let base = self.merge_base(&into_tip, &commit)?;
+        let mut snap = self.snapshot(&commit, v)?;
+        let mut base_snap = match &base {
+            Some(b) => self.snapshot(b, v)?,
+            None => Snapshot::new(),
+        };
+        let mut private_skipped = 0;
+        if v.is_none() {
+            private_skipped = snap.values().filter(|e| e.class != Class::Public).count();
+            snap.retain(|_, e| e.class == Class::Public);
+            base_snap.retain(|_, e| e.class == Class::Public);
+        }
+        let changes: Vec<audit::ChangedPath> = diff_snapshots(&base_snap, &snap)
+            .into_iter()
+            .map(|c| audit::ChangedPath {
+                change: c.change,
+                public: c.class == Class::Public,
+                path: c.path,
+            })
+            .collect();
+        let mut tools_snap = self.snapshot(&into_tip, v)?;
+        if v.is_none() {
+            tools_snap.retain(|_, e| e.class == Class::Public);
+        }
+        let base_file = |p: &str| -> Option<Vec<u8>> { self.read_entry(base_snap.get(p)?, v).ok() };
+        // Every audit gets new copies of its own: one audit (or the change's
+        // code it runs) cannot rewrite what the next one reads (RT AU-3).
+        let mut audits = Vec::with_capacity(rules.len());
+        for r in rules {
+            let is_command = matches!(r.kind, audit::AuditKind::Command(_));
+            let dir = scratch_dir("audit")?;
+            let meta = scratch_dir("audit-meta")?;
+            let tools = if is_command {
+                Some(scratch_dir("audit-tools")?)
+            } else {
+                None
+            };
+            let result = (|| {
+                self.export(&snap, &dir, v)?;
+                if let Some(t) = &tools {
+                    self.export(&tools_snap, t, v)?;
+                }
+                let ctx = audit::AuditContext {
+                    base_file: &base_file,
+                    dir: &dir,
+                    tools: tools.as_deref(),
+                    meta: &meta,
+                    commit: &commit,
+                    into,
+                    base: base.as_deref(),
+                    changes: &changes,
+                };
+                Ok::<_, RepoError>(audit::run(r, &ctx))
+            })();
+            let _ = fs::remove_dir_all(&dir);
+            let _ = fs::remove_dir_all(&meta);
+            if let Some(t) = &tools {
+                let _ = fs::remove_dir_all(t);
+            }
+            audits.push(result?);
+        }
+        Ok(AuditReport {
+            blocking: audits.iter().map(|a| a.blocking).sum(),
+            commit,
+            into: into.to_string(),
+            base,
+            changed: changes.len(),
+            private_skipped,
+            audits,
+        })
+    }
+
     /// A new protected branch must start from history that is already on a
     /// protected branch, so unapproved work cannot become its history (RT-H5).
     fn check_new_protected_branch(&self, refs: &Refs, name: &str, at: &str) -> Result<()> {
@@ -4905,6 +5010,25 @@ pub struct Verified {
     pub output: Vec<(String, String)>,
 }
 
+/// What [`Repo::run_audits`] returns.
+#[derive(Debug, Clone, Serialize)]
+pub struct AuditReport {
+    /// The commit audited.
+    pub commit: String,
+    /// The branch whose rules named the audits.
+    pub into: String,
+    /// Where the change started (the common ancestor with `into`).
+    pub base: Option<String>,
+    /// How many paths the change touched (that the audits could see).
+    pub changed: usize,
+    /// Private files left out because no vault was given.
+    pub private_skipped: usize,
+    /// Findings that reach their audit's block level, over all audits.
+    pub blocking: usize,
+    /// Each audit, in rules order.
+    pub audits: Vec<audit::AuditRun>,
+}
+
 /// A path with its contents before and after a change (none: absent).
 type BeforeAfter = (String, Option<Vec<u8>>, Option<Vec<u8>>);
 
@@ -4935,9 +5059,17 @@ fn write_unflushed(path: &Path, data: &[u8]) -> io::Result<()> {
 }
 
 /// A fresh private directory under the system temp directory.
+/// A new directory in the system's temporary folder, readable only by its
+/// owner: with a vault it can hold private files in plaintext (RT AU-10).
 fn scratch_dir(what: &str) -> Result<PathBuf> {
     let d = std::env::temp_dir().join(format!("sc-{what}-{}", random_hex(8)?));
-    fs::create_dir_all(&d)?;
+    let mut b = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o700);
+    }
+    b.create(&d)?;
     Ok(d)
 }
 

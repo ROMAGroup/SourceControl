@@ -36,16 +36,15 @@ impl Rect {
     }
 
     /// The overlap of two rectangles, or `None` when they don't overlap.
+    /// Edges are compared in i64: two rectangles far apart would overflow
+    /// an i32 subtraction.
     pub fn intersect(&self, o: &Rect) -> Option<Rect> {
         let x = self.x.max(o.x);
         let y = self.y.max(o.y);
-        let r = Rect::new(
-            x,
-            y,
-            self.right().min(o.right()) - x,
-            self.bottom().min(o.bottom()) - y,
-        );
-        (!r.is_empty()).then_some(r)
+        let w = i64::from(self.right().min(o.right())) - i64::from(x);
+        let h = i64::from(self.bottom().min(o.bottom())) - i64::from(y);
+        // Each side is at most the narrower rectangle's, so it fits an i32.
+        (w > 0 && h > 0).then(|| Rect::new(x, y, w as i32, h as i32))
     }
 
     /// The smallest rectangle holding both. An empty side is ignored.
@@ -58,11 +57,15 @@ impl Rect {
         }
         let x = self.x.min(o.x);
         let y = self.y.min(o.y);
+        // Saturates like `right()`: far apart, the true width passes i32.
+        let side = |far: i32, near: i32| {
+            (i64::from(far) - i64::from(near)).min(i64::from(i32::MAX)) as i32
+        };
         Rect::new(
             x,
             y,
-            self.right().max(o.right()) - x,
-            self.bottom().max(o.bottom()) - y,
+            side(self.right().max(o.right()), x),
+            side(self.bottom().max(o.bottom()), y),
         )
     }
 }
