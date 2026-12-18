@@ -126,3 +126,22 @@ fn rv76_4_why_through_a_linked_folder_names_the_private_file() {
         assert!(why.contains("Private"), "`sc why {}`: {why}", p.display());
     }
 }
+
+/// Brackets inside string, raw-string and character literals, and a
+/// lifetime, don't end or open an attribute: the marker after them is seen.
+#[test]
+fn rv76_5_literals_and_lifetimes_do_not_hide_a_marker() {
+    for marker in [
+        "#[doc = \"]\"] #[ignore]",
+        "#[doc = r#\"] \"[\"#]\n#[ignore]",
+        "#[cfg_attr(all(), doc = \"[\")]\n#[cfg_attr(all(), ignore)]",
+        "const C: char = ']';\n#[ignore]",
+        "fn f<'a>(x: &'a [u8]) -> &'a [u8] { x }\n#[ignore]",
+    ] {
+        let new = RS.replace("#[test]\n", &format!("{marker}\n#[test]\n"));
+        assert!(
+            !blocks("tests/a.rs", RS, &new).is_empty(),
+            "marker after {marker:?} not seen"
+        );
+    }
+}

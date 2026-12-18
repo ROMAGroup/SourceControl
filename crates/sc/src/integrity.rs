@@ -513,30 +513,130 @@ fn code_of(line: &str) -> &str {
 }
 
 /// The Rust attributes in `lines`: first line, last line and the text
-/// with comments and whitespace taken out, so `# [ ignore ]` reads
-/// `#[ignore]` and an attribute spread over lines is read whole.
+/// with comments, whitespace and the inside of string and character
+/// literals taken out, so `# /* x */ [ ignore ]` reads `#[ignore]` and an
+/// attribute spread over any number of lines is read whole. Literals are
+/// emptied so a `[` or `]` in one doesn't end an attribute early.
 fn rust_attrs(lines: &[&str]) -> Vec<(usize, usize, String)> {
-    let squeeze = |l: &str| -> String {
-        let code = l.find("//").map_or(l, |i| &l[..i]);
-        code.chars().filter(|c| !c.is_whitespace()).collect()
-    };
-    let depth = |t: &str| t.matches('[').count() as i64 - t.matches(']').count() as i64;
+    let code = rust_code(lines);
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < code.len() {
+        let (c, line) = code[k];
+        let open = match (code.get(k + 1), code.get(k + 2)) {
+            (Some(('[', _)), _) => Some(k + 1),
+            (Some(('!', _)), Some(('[', _))) => Some(k + 2),
+            _ => None,
+        };
+        let Some(open) = open.filter(|_| c == '#') else {
+            k += 1;
+            continue;
+        };
+        let mut depth = 0i64;
+        let mut end = open;
+        for (j, (ch, _)) in code.iter().enumerate().skip(open) {
+            end = j;
+            match ch {
+                '[' => depth += 1,
+                ']' => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                break;
+            }
+        }
+        let text: String = code[k..=end].iter().map(|(ch, _)| *ch).collect();
+        out.push((line, code[end].1, text));
+        k = end + 1;
+    }
+    out
+}
+
+/// Rust source as (character, line) pairs with whitespace and comments
+/// dropped and every string or character literal reduced to its quotes.
+fn rust_code(lines: &[&str]) -> Vec<(char, usize)> {
+    let chars: Vec<(char, usize)> = lines
+        .iter()
+        .enumerate()
+        .flat_map(|(n, l)| l.chars().chain(std::iter::once('\n')).map(move |c| (c, n)))
+        .collect();
+    let at = |i: usize| chars.get(i).map(|(c, _)| *c);
+    let ident = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
     let mut out = Vec::new();
     let mut i = 0;
-    while i < lines.len() {
-        let mut text = squeeze(lines[i]);
-        if !(text.starts_with("#[") || text.starts_with("#![")) {
-            i += 1;
-            continue;
+    while i < chars.len() {
+        let (c, n) = chars[i];
+        match c {
+            '/' if at(i + 1) == Some('/') => {
+                while i < chars.len() && chars[i].0 != '\n' {
+                    i += 1;
+                }
+            }
+            '/' if at(i + 1) == Some('*') => {
+                let mut depth = 0;
+                while i < chars.len() {
+                    if at(i) == Some('/') && at(i + 1) == Some('*') {
+                        depth += 1;
+                        i += 2;
+                    } else if at(i) == Some('*') && at(i + 1) == Some('/') {
+                        depth -= 1;
+                        i += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            // Raw strings: r"..", r#".."#, br#".."#.
+            'r' if !ident(i.checked_sub(1).and_then(&at)) || at(i - 1) == Some('b') => {
+                let mut j = i + 1;
+                while at(j) == Some('#') {
+                    j += 1;
+                }
+                if at(j) != Some('"') {
+                    out.push((c, n));
+                    i += 1;
+                    continue;
+                }
+                let hashes = j - i - 1;
+                out.push(('"', n));
+                j += 1;
+                while j < chars.len() {
+                    if at(j) == Some('"') && (1..=hashes).all(|h| at(j + h) == Some('#')) {
+                        break;
+                    }
+                    j += 1;
+                }
+                out.push(('"', chars.get(j).map_or(n, |x| x.1)));
+                i = j + 1 + hashes;
+            }
+            '"' => {
+                out.push(('"', n));
+                let mut j = i + 1;
+                while j < chars.len() && at(j) != Some('"') {
+                    j += if at(j) == Some('\\') { 2 } else { 1 };
+                }
+                out.push(('"', chars.get(j).map_or(n, |x| x.1)));
+                i = j + 1;
+            }
+            // A character literal, not a lifetime: 'x', '\n', '\u{..}'.
+            '\'' if at(i + 1) == Some('\\') || at(i + 2) == Some('\'') => {
+                let mut j = i + 1;
+                while j < chars.len() && at(j) != Some('\'') {
+                    j += if at(j) == Some('\\') { 2 } else { 1 };
+                }
+                out.push(('\'', n));
+                out.push(('\'', n));
+                i = j + 1;
+            }
+            c if c.is_whitespace() => i += 1,
+            _ => {
+                out.push((c, n));
+                i += 1;
+            }
         }
-        let start = i;
-        // An attribute longer than this is not worth following.
-        while depth(&text) > 0 && i + 1 < lines.len() && i - start < 32 {
-            i += 1;
-            text.push_str(&squeeze(lines[i]));
-        }
-        out.push((start, i, text));
-        i += 1;
     }
     out
 }
@@ -1031,15 +1131,16 @@ pub fn analyze(changes: &[FileChange], listed: &dyn Fn(&str) -> bool) -> Vec<Fin
             } else {
                 Vec::new()
             };
+            // A line inside an attribute counts through that attribute, once,
+            // so a marker split over lines is one marker, not two.
             let skip_at = |n: usize, l: &str, seen: &mut HashSet<usize>| {
-                if r.skip.is_match(code_of(l)) {
-                    return true;
-                }
                 let i = n.saturating_sub(1);
-                attrs
-                    .iter()
-                    .find(|(s, e, _)| (*s..=*e).contains(&i))
-                    .is_some_and(|(s, _, text)| seen.insert(*s) && r.skip.is_match(text))
+                match attrs.iter().find(|(s, e, _)| (*s..=*e).contains(&i)) {
+                    Some((s, _, text)) => {
+                        (r.skip.is_match(text) || r.skip.is_match(code_of(l))) && seen.insert(*s)
+                    }
+                    None => r.skip.is_match(code_of(l)),
+                }
             };
             let mut seen = HashSet::new();
             let markers = added_lines
