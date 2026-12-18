@@ -752,8 +752,15 @@ fn key_of(r: &Rules, lines: &[&str], k: usize, text: &str) -> String {
     }
     if let Some(m) = r.decl.find(c) {
         // A marker with its test on the same line (`[Fact] public void
-        // X() { .. }`): the name after it (eighth review of #59).
-        if let Some(n) = r.call_name.captures(&c[m.end()..]).and_then(|n| n.get(1)) {
+        // X() { .. }`): the name after it (eighth review of #59). A bracket
+        // marker is read past its closing `]`, so `[Theory, InlineData(0)]`
+        // is not taken for a test named `InlineData`.
+        let rest = &c[m.end()..];
+        let rest = match c.trim_start().starts_with(['[', '#']) {
+            true => rest.split_once(']').map_or(rest, |(_, after)| after),
+            false => rest,
+        };
+        if let Some(n) = r.call_name.captures(rest).and_then(|n| n.get(1)) {
             return format!("test:{}:", n.as_str());
         }
         // A marker: the next line that names a function, past other

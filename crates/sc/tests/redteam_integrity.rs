@@ -2593,3 +2593,21 @@ fn rv59_26_at_test_marker_renamed_and_edited_in_a_source_file() {
         );
     }
 }
+#[test]
+fn rv59_27_one_line_theory_with_data_renamed_in_a_source_file() {
+    let _t = Tally;
+    // Added with the fix for rv59_25: the function is read after the
+    // marker's closing bracket, so `InlineData(0)` inside it is not taken
+    // for the test's name.
+    let old = "class T {\n  [Theory, InlineData(3)] public void Adds(int n) { Assert.Equal(n, Total(n)); }\n  [Theory, InlineData(0)] public void Empty(int n) { Assert.Equal(n, Total(n)); }\n}\n";
+    let new = old.replace(
+        "  [Theory, InlineData(0)] public void Empty(int n) { Assert.Equal(n, Total(n)); }\n",
+        "  // [Theory, InlineData(0)] public void EmptyWas(int n) { Assert.Equal(n, Total(n)); }\n  [Theory, InlineData(1)] public void One(int n) { Assert.Equal(n, Total(n)); }\n",
+    );
+    must_block(
+        "C# source: one-line theory with data hidden, renamed",
+        "Shop.Tests/Price.cs",
+        old,
+        &new,
+    );
+}
