@@ -1,5 +1,5 @@
 //! From the review of #79 (AgentEvals #192), written by the author of #79:
-//! T133 says a path names the file the operating system would open, links
+//! T137 says a path names the file the operating system would open, links
 //! included, and that a path outside the repository is refused. These hold
 //! `sc why` and `sc rules` to both.
 

@@ -1925,7 +1925,11 @@ fn print_audits(rep: &sc::repo::AuditReport) {
     for a in &rep.audits {
         let state = if a.blocking > 0 {
             "BLOCK"
-        } else if !a.findings.is_empty() {
+        } else if a
+            .findings
+            .iter()
+            .any(|f| f.severity > sc::audit::Severity::Info)
+        {
             "NOTE "
         } else {
             "CLEAN"
