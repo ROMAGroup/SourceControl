@@ -35,11 +35,12 @@ audit  style    block=never timeout=60  python tools/style_audit.py
   its own helpers, so a file there named like a standard-library module
   (`types.py`, `importlib/`) is protected too. The list is the union of
   `sys.stdlib_module_names` for Python 3.11 to 3.13; a newer Python needs
-  it regenerated (`crates/sc/src/python_stdlib.rs`). A script run by path
-  (`python tools/runner.py`) gets its whole directory's Python files
+  it regenerated (`crates/sc/src/python_stdlib.rs`). A Python script, however
+  it is run (`python tools/runner.py`, `./tools/runner.py`, `uv run
+  tools/runner.py`, `pypy3 ...`), gets its whole directory's Python files
   protected, since Python looks there first for every `import` the script
-  makes. A launcher (`uv run`, `poetry run`) is read through, and its
-  config files are protected. Under `python -m`, only standard-library
+  makes. A launcher (`uv run`, `uvx`, `pipx run`, `poetry run`) is read
+  through, and its config and lock files are protected. Under `python -m`, only standard-library
   names are protected beside the module, not the module's other imports:
   run an audit script by path to cover its helpers too.
   Where the command changes directory, the script is protected in every

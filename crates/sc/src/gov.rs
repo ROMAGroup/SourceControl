@@ -755,6 +755,19 @@ struct Reading {
 
 impl Reading {
     fn name(&mut self, f: &str) {
+        self.name_only(f);
+        // A Python script, however it is run (`./tools/runner.py`, `uv run
+        // tools/runner.py`, `pypy3 ...`): Python puts its directory first
+        // for every import it makes (twelfth review of #51).
+        let lower = f.to_ascii_lowercase();
+        if !f.contains('*') && (lower.ends_with(".py") || lower.ends_with(".pyw")) {
+            python_script_dir(f, self);
+        }
+    }
+
+    /// Names exactly `f`, without the directory of a Python script: for
+    /// `python -m`, which does not put the module's directory first.
+    fn name_only(&mut self, f: &str) {
         self.names.push(f.replace('\\', "/"));
     }
 
@@ -1200,11 +1213,11 @@ fn python_script_dir(script: &str, r: &mut Reading) {
         None => String::new(),
     };
     for ending in PYTHON_ENDINGS {
-        r.name(&format!("{dir}*.{ending}"));
-        r.name(&format!("{dir}*/__init__.{ending}"));
+        r.name_only(&format!("{dir}*.{ending}"));
+        r.name_only(&format!("{dir}*/__init__.{ending}"));
     }
-    r.name(&format!("{dir}__pycache__/*"));
-    r.name(&format!("{dir}*/__pycache__/__init__.*"));
+    r.name_only(&format!("{dir}__pycache__/*"));
+    r.name_only(&format!("{dir}*/__pycache__/__init__.*"));
 }
 
 /// Endings Python imports a module from (`.pyw` on Windows; `.so` and
@@ -1217,6 +1230,8 @@ const PYTHON_ENDINGS: &[&str] = &["py", "pyc", "pyw", "so", "pyd"];
 /// unknown and that config is protected (eleventh review of #51).
 const PYTHON_LAUNCHERS: &[&str] = &[
     "uv",
+    "uvx",
+    "pipx",
     "poetry",
     "pipenv",
     "pdm",
@@ -1240,6 +1255,12 @@ const LAUNCHER_FILES: &[&str] = &[
     "pixi.toml",
     ".python-version",
     ".env",
+    // Lock files pick which package each name installs from.
+    "uv.lock",
+    "poetry.lock",
+    "pdm.lock",
+    "pipfile.lock",
+    "pixi.lock",
 ];
 
 /// `uv run [opts] CMD`, `uv run -m mod`, `poetry run CMD`: read what the
@@ -1253,8 +1274,14 @@ fn python_launcher(w: &[String], r: &mut Reading, depth: usize) -> bool {
     if !PYTHON_LAUNCHERS.contains(&tool.as_str()) {
         return false;
     }
-    let Some(run) = w.iter().position(|a| a == "run") else {
-        return false;
+    // `uvx` is `uv tool run`.
+    let run = if tool == "uvx" {
+        0
+    } else {
+        match w.iter().position(|a| a == "run") {
+            Some(i) => i,
+            None => return false,
+        }
     };
     r.unknown = true;
     for f in LAUNCHER_FILES {
@@ -1320,7 +1347,7 @@ fn python_module(m: &str, r: &mut Reading) {
             Some((d, f)) => (format!("{d}/"), f),
             None => (String::new(), stem.as_str()),
         };
-        r.name(&format!("{stem}.py"));
+        r.name_only(&format!("{stem}.py"));
         r.name(&format!("{stem}.*"));
         r.name(&format!("{dir}__pycache__/{file}.*"));
     }
@@ -1676,7 +1703,9 @@ fn is_python(tool: &str) -> bool {
     if tool == "py" || tool == "pythonw" {
         return true;
     }
+    // PyPy (`pypy`, `pypy3`, `pypy3.10`) puts the script's directory first too.
     tool.strip_prefix("python")
+        .or_else(|| tool.strip_prefix("pypy"))
         .is_some_and(|v| v.chars().all(|c| c.is_ascii_digit() || c == '.'))
 }
 
