@@ -5007,6 +5007,13 @@ impl Repo {
                             id.as_str()
                         };
                         let mut audits_after: Option<u64> = None;
+                        // Blocking findings in the merge commit's own
+                        // record are in lines its conflict resolution
+                        // wrote, which `theirs` does not hold: only an
+                        // approval of the merge commit itself, given after
+                        // them, covers those (R81-3).
+                        let mut own_blocked: Vec<String> = Vec::new();
+                        let mut own_after: Option<u64> = None;
                         if gov.needs_record() {
                             // Edited tests whose originals fail still need approval.
                             if judged != theirs
@@ -5026,7 +5033,9 @@ impl Repo {
                                     audit_blocked,
                                     audits_time,
                                 } => {
-                                    audits_after = audits_after.max(audits_time);
+                                    if judged == theirs {
+                                        audits_after = audits_after.max(audits_time);
+                                    }
                                     let mut said = vec!["passed".to_string()];
                                     if !replay_failed.is_empty() {
                                         said.push("original tests fail (replay)".into());
@@ -5039,7 +5048,13 @@ impl Repo {
                                     }
                                     item.checks = Some(said.join("; "));
                                     protected.extend(replay_failed);
-                                    protected.extend(audit_blocked.iter().map(|a| audit_item(a)));
+                                    let items = audit_blocked.iter().map(|a| audit_item(a));
+                                    if judged == theirs {
+                                        protected.extend(items);
+                                    } else {
+                                        own_blocked.extend(items);
+                                        own_after = audits_time;
+                                    }
                                 }
                                 CheckStatus::Failed(w) | CheckStatus::Missing(w) => {
                                     item.checks = Some(w.clone());
@@ -5088,6 +5103,36 @@ impl Repo {
                             if let Some(p) = problem {
                                 item.ok = false;
                                 item.problem = Some(p);
+                            }
+                        }
+                        if item.ok && !own_blocked.is_empty() {
+                            for a in self.approvals(&id)? {
+                                let check = a.verify(&gov, &self.id, &id, branch);
+                                item.approvals.push(ApprovalCheck {
+                                    name: a.name.clone(),
+                                    valid: check.is_ok(),
+                                    reason: check.err(),
+                                    override_freeze: a.override_freeze,
+                                });
+                            }
+                            let range = self.range(p1, &id)?;
+                            if let Some(p) = self
+                                .approval_problem(
+                                    &gov,
+                                    branch,
+                                    &range,
+                                    &id,
+                                    &own_blocked,
+                                    day,
+                                    own_after,
+                                )?
+                                .0
+                            {
+                                item.ok = false;
+                                item.problem = Some(format!(
+                                    "its conflict resolution wrote lines the audits block, which neither side holds, so no approval of {} covers them: {p}",
+                                    &theirs[..12]
+                                ));
                             }
                         }
                     }

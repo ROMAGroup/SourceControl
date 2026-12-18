@@ -196,8 +196,10 @@ a guess at a private finding). Then:
   resolution wrote, against both parents. So a resolution made on an
   unprotected branch and moved onto a protected one by hand, or pushed
   from a client that skips these checks, still gets its findings
-  recorded, and `sc evidence` (which a remote uses to judge a push) wants
-  a person's approval given after them.
+  recorded. Those lines exist only in the merge commit, so `sc evidence`
+  (which a remote uses to judge a push) wants a person's approval of the
+  merge commit itself, given after them: an approval of the side branch
+  does not cover them.
 - The merge commit's own record is not accepted where the rules name
   audits, so `sc evidence` asks for an `sc verify` of the merge commit.
 - Format 1 records (no audits) keep their old signed bytes, so records

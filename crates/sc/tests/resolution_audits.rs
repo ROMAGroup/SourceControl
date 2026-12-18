@@ -575,3 +575,50 @@ fn t141_an_earlier_approval_does_not_cover_a_hand_moved_resolution() {
     let ev = e.repo.evidence("main", 0, None).unwrap();
     assert!(!ev.ok, "{ev:?}");
 }
+
+/// T141 (R81-3): the blocking lines of a hand-moved conflict resolution
+/// exist only in the merge commit, so an approval of the side branch
+/// (`feat`, which is clean) does not cover them in `sc evidence`, and
+/// neither does an approval of the merge commit given before `sc verify`
+/// found them. Only an approval of the merge commit itself, given after
+/// the findings, does.
+#[test]
+fn t141_only_an_approval_of_the_merge_commit_covers_its_resolution() {
+    let e = repo();
+    let tip = resolved_off_main(
+        &e,
+        "fn a() {\n    two();\n}\n",
+        &format!("fn a() {{\n    one();\n    two();\n{RISKY}}}\n"),
+    );
+    let feat = e.repo.branches().unwrap()["feat"].clone();
+    move_main(&e, &tip);
+    // Approved before anyone recorded what the audits found.
+    approve(&e, &tip);
+    // Records and approvals are timed to the second.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let a = e
+        .repo
+        .verify(&tip, "main", None, &person("ci"), None)
+        .unwrap()
+        .audits
+        .unwrap();
+    assert!(a.blocking > 0, "{a:?}");
+    let not_ok = |what: &str| {
+        let ev = e.repo.evidence("main", 0, None).unwrap();
+        assert!(!ev.ok, "{what}: {ev:?}");
+        let c = ev.commits.iter().find(|c| c.id == tip).unwrap();
+        let p = c.problem.as_deref().unwrap_or_default();
+        assert!(p.contains("neither side holds"), "{what}: {p}");
+        assert!(
+            p.contains(&format!("sc approve {}", &tip[..12])),
+            "{what}: {p}"
+        );
+    };
+    not_ok("the merge commit's approval predates the findings");
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    approve(&e, &feat);
+    not_ok("an approval of the clean side branch");
+    approve(&e, &tip);
+    let ev = e.repo.evidence("main", 0, None).unwrap();
+    assert!(ev.ok, "{ev:?}");
+}
