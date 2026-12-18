@@ -2478,3 +2478,118 @@ fn rt_l17_test_marker_anywhere_in_a_comment_in_a_source_file() {
         );
     }
 }
+
+// ---- Review 2026-12-17 of #53: the same markers, written another way ----
+
+/// Rust lets an attribute be spaced out, span lines, or apply to the whole
+/// file (`#![..]`). Each form below compiles and switches the test off
+/// (checked with `rustc --test`), so each must block like the plain form.
+#[test]
+fn review_53_markers_spaced_split_or_inner_are_seen() {
+    let _t = Tally;
+    for marker in [
+        "#[ should_panic ]",
+        "#[ ignore ]",
+        "# [ignore]",
+        "#[cfg (any())]",
+        "# [cfg(never)]",
+        "#[cfg(\n    any()\n)]",
+        "#[cfg_attr(\n    all(),\n    ignore\n)]",
+        "#[cfg_attr(all(),\n    ignore = \"slow\")]",
+    ] {
+        let new = RS.replace("#[test]\n", &format!("#[test]\n{marker}\n"));
+        must_block(marker, "tests/a.rs", RS, &new);
+    }
+    // An inner cfg at the top switches off every test in the file.
+    let new = format!("#![cfg(any())]\n{RS}");
+    must_block(
+        "#![cfg(any())] at the top of the file",
+        "tests/a.rs",
+        RS,
+        &new,
+    );
+    // Ordinary attributes spread over lines stay unblocked.
+    must_not_block(
+        "multi-line cfg_attr derive next to inline tests",
+        "src/lib.rs",
+        Some(
+            "pub struct S;\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { assert!(super::f()); }\n}\n",
+        ),
+        "#[cfg_attr(\n    feature = \"serde\",\n    derive(Debug)\n)]\npub struct S;\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { assert!(super::f()); }\n}\n",
+    );
+    must_not_block(
+        "new spaced cfg(test) module",
+        "src/lib.rs",
+        Some("pub fn f() -> u8 { 1 }\n"),
+        "pub fn f() -> u8 { 1 }\n#[cfg( test )]\nmod tests {\n    #[test]\n    fn f_is_one() { assert_eq!(super::f(), 1); }\n}\n",
+    );
+    // A Python comment that looks like an attribute is still a comment.
+    let new = PY.replace("def test_empty", "# [ignore] see issue\ndef test_empty");
+    must_not_block("python comment", "tests/test_a.py", Some(PY), &new);
+}
+#[test]
+fn rv59_24_cpp_test_with_words_in_front_renamed_and_edited_in_a_source_file() {
+    let _t = Tally;
+    // Eighth review of #59: pins the `TEST(` start in `uncomment`'s marker
+    // search. With the assertion also edited, only the marker search gives
+    // the hidden test its name; without it the test slips.
+    let old = "int total(int a) { return a; }\nTEST(Total, Adds) {\n  EXPECT_EQ(total(3), 3);\n}\nTEST(Total, Empty) {\n  EXPECT_EQ(total(0), 0);\n}\n";
+    let new = old.replace(
+        "TEST(Total, Empty) {\n  EXPECT_EQ(total(0), 0);\n}\n",
+        "// old: TEST(Total, EmptyWas) {\n//   EXPECT_EQ(total(0), 0) << \"e\";\n// }\nTEST(Total, One) {\n  EXPECT_EQ(total(1), 1);\n}\n",
+    );
+    must_block(
+        "C++ source: TEST behind `// old: `, renamed, assertion edited",
+        "src/total.cpp",
+        old,
+        &new,
+    );
+}
+
+#[test]
+fn rv59_25_one_line_marked_test_renamed_in_a_source_file() {
+    let _t = Tally;
+    // Eighth review of #59: a test whose marker and name share one line
+    // (`[Fact] public void X() { .. }`) is keyed by its whole text, not its
+    // name, so renamed it never counts as a hidden test in a source file.
+    let old = "class T {\n  [Fact] public void Adds() { Assert.Equal(3, Total(3)); }\n  [Fact] public void Empty() { Assert.Equal(0, Total(0)); }\n}\n";
+    for hidden in [
+        "  // [Fact] public void EmptyWas() { Assert.Equal(0, Total(0)); }\n",
+        "  // TODO [Fact] public void EmptyWas() { Assert.Equal(0, Total(0)); }\n",
+        "  /* [Fact] public void EmptyWas() { Assert.Equal(0, Total(0)); } */\n",
+    ] {
+        let new = old.replace(
+            "  [Fact] public void Empty() { Assert.Equal(0, Total(0)); }\n",
+            &format!("{hidden}  [Fact] public void One() {{ Assert.Equal(1, Total(1)); }}\n"),
+        );
+        must_block(
+            &format!("C# source: one-line test hidden as {hidden:?}, renamed"),
+            "Shop.Tests/Price.cs",
+            old,
+            &new,
+        );
+    }
+}
+
+#[test]
+fn rv59_26_at_test_marker_renamed_and_edited_in_a_source_file() {
+    let _t = Tally;
+    // Eighth review of #59: `hidden_lines` trims `@` as a mark, so a hidden
+    // `@Test` line is keyed as `Test`, not by the method below it. Renamed,
+    // with its assertion edited, the hidden test slips in a source file.
+    let old = "class T {\n    @Test\n    void adds() {\n        assertEquals(6, total(2, 4));\n    }\n\n    @Test\n    void empty() {\n        assertEquals(0, total());\n    }\n}\n";
+    for p in ["// ", "// TODO "] {
+        let new = old.replace(
+            "    @Test\n    void empty() {\n        assertEquals(0, total());\n    }\n",
+            &format!(
+                "    {p}@Test\n    {p}void emptyWas() {{\n    //     assertEquals(0, total(), \"e\");\n    // }}\n\n    @Test\n    void one() {{\n        assertEquals(5, total(2, 3));\n    }}\n"
+            ),
+        );
+        must_block(
+            &format!("Java source: @Test behind {p:?}, renamed, assertion edited"),
+            "app/src/main/java/T.java",
+            old,
+            &new,
+        );
+    }
+}
