@@ -28,7 +28,11 @@ fn review51l_python_script_without_python_word() {
         "poetry run ./tools/runner.py",
         "pypy3 tools/runner.py",
     ] {
-        for f in ["tools/json.py", "tools/json/__init__.py", "tools/helpers.py"] {
+        for f in [
+            "tools/json.py",
+            "tools/json/__init__.py",
+            "tools/helpers.py",
+        ] {
             assert!(protects(c, f), "{c} -> {f}");
         }
     }
