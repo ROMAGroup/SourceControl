@@ -12,6 +12,7 @@
 //! agent-deny *  .github/**                # agents may not change these paths
 //! freeze     main  2026-12-20  2027-01-05 # no changes to main these days (UTC, inclusive)
 //! hold                                    # legal hold: history may not be rewound
+//! audit      secrets  builtin:secrets       # an audit or red team (docs/audits.md)
 //! ```
 //!
 //! On a protected branch, `.sc-visibility` and `.sc-governance` are always
@@ -112,6 +113,8 @@ pub struct Governance {
     pub integrity: IntegrityMode,
     /// Named check commands (build, tests) that prove a change works.
     pub checks: Vec<(String, String)>,
+    /// Audits and red teams (`audit` lines), in file order. See `docs/audits.md`.
+    pub audits: Vec<crate::audit::AuditRule>,
     runners: BTreeMap<String, [u8; 32]>,
     tests: Vec<GlobMatcher>,
     holdout: Vec<GlobMatcher>,
@@ -269,6 +272,14 @@ impl Governance {
                         .trim();
                     g.checks.push(((*name).to_string(), rest.to_string()));
                 }
+                ["audit", ..] => {
+                    let rest = line.split_once(char::is_whitespace).map_or("", |x| x.1);
+                    let rule = crate::audit::AuditRule::parse(rest).map_err(err)?;
+                    if g.audits.iter().any(|a| a.name == rule.name) {
+                        return Err(err(format!("audit {} listed twice", rule.name)));
+                    }
+                    g.audits.push(rule);
+                }
                 ["runner", name, key] => {
                     if !check_person_name(name) {
                         return Err(err(format!("bad runner name {name:?}")));
@@ -297,7 +308,7 @@ impl Governance {
                 }
                 _ => {
                     return Err(err(format!(
-                        "unknown or incomplete rule {:?} (use branch, protect, owner, approver, approvals, agent-deny, freeze, hold, integrity, tests, holdout, check, runner)",
+                        "unknown or incomplete rule {:?} (use branch, protect, owner, approver, approvals, agent-deny, freeze, hold, integrity, tests, holdout, check, audit, runner)",
                         parts.first().unwrap_or(&"")
                     )));
                 }
@@ -372,58 +383,21 @@ impl Governance {
     /// Whether a check command names this path, or runs a tool that is
     /// steered by it (`make` reads the Makefile). Whoever can edit such a
     /// file decides what the check does, so it is protected, and a replay
-    /// puts it back.
+    /// puts it back. A script whose directory the command hides is
+    /// matched by name wherever it sits (`command_scripts`).
     pub fn is_check_script(&self, path: &str) -> bool {
-        let p = path.to_ascii_lowercase();
-        self.checks.iter().any(|(_, cmd)| {
-            let words: Vec<String> = cmd
-                .split_whitespace()
-                .map(|w| {
-                    w.trim_matches(['"', '\''])
-                        .replace('\\', "/")
-                        .trim_start_matches("./")
-                        .to_ascii_lowercase()
-                })
-                .collect();
-            let tool = words.first().map(String::as_str).unwrap_or("");
-            let implied: &[&str] = match tool {
-                "make" | "gmake" => &["makefile", "gnumakefile"],
-                "npm" | "yarn" | "pnpm" | "npx" => &["package.json"],
-                "just" => &["justfile"],
-                "tox" => &["tox.ini"],
-                "nox" => &["noxfile.py"],
-                _ => &[],
-            };
-            // The program itself, or the script handed to an interpreter.
-            // Other arguments are data, not code that decides the result.
-            let interpreters = [
-                "python",
-                "python3",
-                "py",
-                "node",
-                "deno",
-                "bun",
-                "bash",
-                "sh",
-                "zsh",
-                "pwsh",
-                "powershell",
-                "ruby",
-                "perl",
-                "php",
-                "cmd",
-                "call",
-            ];
-            let script = if interpreters.contains(&tool) {
-                words
-                    .iter()
-                    .skip(1)
-                    .find(|w| !w.starts_with('-') && !w.starts_with('/'))
-            } else {
-                words.first()
-            };
-            script.is_some_and(|w| *w == p) || implied.contains(&p.as_str())
-        })
+        let p = normalize_script_path(&path.to_ascii_lowercase());
+        // An audit's script decides what the audit finds, exactly as a
+        // check's decides whether it passes.
+        let audit_cmds = self.audits.iter().filter_map(|a| match &a.kind {
+            crate::audit::AuditKind::Command(c) => Some(c.as_str()),
+            crate::audit::AuditKind::Builtin(_) => None,
+        });
+        self.checks
+            .iter()
+            .map(|(_, c)| c.as_str())
+            .chain(audit_cmds)
+            .any(|cmd| command_scripts(cmd).iter().any(|s| script_matches(s, &p)))
     }
 
     /// Whether a path is a held-out test: always taken from the protected
@@ -718,6 +692,1040 @@ pub fn public_key_hex(seed: &crypto::Key) -> Result<String, String> {
     Ed25519KeyPair::from_seed_unchecked(seed.expose())
         .map(|kp| crypto::hex(kp.public_key().as_ref()))
         .map_err(|_| "bad approver key".to_string())
+}
+
+/// The files a check or audit command runs or is steered by, lower-case and
+/// relative to the repository: the program itself, the script handed to an
+/// interpreter (`python3.12 x.py`, `/bin/sh x.sh`, `env sh x.sh`,
+/// `python -m pkg.mod`), commands inside `sh -c '...'`, each part of
+/// `a && b; c | d`, and the file a tool reads on its own (`make` reads the
+/// Makefile). Grouped shell flags (`-lc`, `-euo pipefail -c`) and wrapper
+/// flags with values (`timeout 300`, `nice -n 10`) are read, a quoted
+/// command string given to anything (`cmd /c "..."`, `pwsh -Command "..."`)
+/// is read as a command, and any word that names a script by path counts,
+/// wherever it stands.
+///
+/// Directories fail closed (fourth review of #51). The reader does not
+/// try to follow the order in which a command moves between directories:
+/// every move it finds anywhere in the command (`cd`, `pushd`, `chdir`,
+/// `Set-Location`, a `-C`, `--chdir`, `--cwd`, `--directory`, `--prefix`,
+/// `--working-directory` or `-WorkingDirectory` flag), before or after a
+/// keyword, inside or outside a group, counts, and each script is
+/// protected in every directory those moves can reach from the top of
+/// the repository, including the top itself. A move to a place it cannot
+/// work out (an absolute path, `~`, a variable, `cd -`, a loop that can
+/// repeat a move, too many moves) makes a script's place unknown: the
+/// script is then protected wherever a file of that name sits
+/// (`*/name`, see `is_check_script`). This protects more than a shell
+/// would run; that is the safe side. A script reached some way the
+/// command does not name at all is not protected (docs/audits.md).
+pub fn command_scripts(cmd: &str) -> Vec<String> {
+    let mut r = Reading::default();
+    scripts_in(cmd, &mut r, 0);
+    let mut unknown = r.unknown || (r.loops && !r.moves.is_empty());
+    let dirs = candidate_dirs(&r.moves, &mut unknown);
+    let mut out = Vec::new();
+    for name in &r.names {
+        for d in &dirs {
+            match resolve(d, name) {
+                Some(p) if !p.is_empty() => out.push(p),
+                Some(_) => {}
+                None => out.extend(wildcard(name)),
+            }
+        }
+        if unknown {
+            out.extend(wildcard(name));
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// What a command was found to name: script names relative to wherever
+/// it runs, the directory moves it makes, and whether any move could not
+/// be worked out.
+#[derive(Default)]
+struct Reading {
+    names: Vec<String>,
+    moves: Vec<String>,
+    unknown: bool,
+    loops: bool,
+}
+
+impl Reading {
+    fn name(&mut self, f: &str) {
+        self.name_only(f);
+        // A Python script, however it is run (`./tools/runner.py`, `uv run
+        // tools/runner.py`, `pypy3 ...`): Python puts its directory first
+        // for every import it makes (twelfth review of #51).
+        let lower = f.to_ascii_lowercase();
+        if !f.contains('*') && (lower.ends_with(".py") || lower.ends_with(".pyw")) {
+            python_script_dir(f, self);
+        }
+    }
+
+    /// Names exactly `f`, without the directory of a Python script: for
+    /// `python -m`, which does not put the module's directory first.
+    fn name_only(&mut self, f: &str) {
+        self.names.push(f.replace('\\', "/"));
+    }
+
+    fn move_to(&mut self, target: Option<&String>) {
+        match target {
+            Some(d) if is_plain_dir(d) => self.moves.push(d.replace('\\', "/")),
+            _ => self.unknown = true,
+        }
+    }
+}
+
+/// A relative directory this reader can follow: not absolute, not home,
+/// no variable, substitution, glob or drive letter.
+fn is_plain_dir(d: &str) -> bool {
+    !d.is_empty()
+        && d != "-"
+        && !d.starts_with(['/', '\\'])
+        && !d.contains(['$', '~', '%', '`', '*', '?', '[', '{', ':'])
+}
+
+/// Most moves followed in a row, and most directories kept, before the
+/// reader gives up and treats the place as unknown.
+const MAX_MOVES: usize = 6;
+const MAX_DIRS: usize = 64;
+
+/// Every directory a command can be in: the top, and whatever any order
+/// of its moves reaches from there. Sets `unknown` when a move leaves the
+/// repository or there are too many to follow.
+fn candidate_dirs(moves: &[String], unknown: &mut bool) -> Vec<String> {
+    let mut dirs = vec![String::new()];
+    if moves.len() > MAX_MOVES {
+        *unknown = true;
+    }
+    let mut frontier = dirs.clone();
+    for _ in 0..moves.len().min(MAX_MOVES) {
+        let mut next = Vec::new();
+        for d in &frontier {
+            for m in moves {
+                match resolve(d, m) {
+                    Some(x) if !dirs.contains(&x) => {
+                        dirs.push(x.clone());
+                        next.push(x);
+                    }
+                    Some(_) => {}
+                    None => *unknown = true,
+                }
+            }
+        }
+        if dirs.len() > MAX_DIRS {
+            *unknown = true;
+            dirs.truncate(MAX_DIRS);
+            break;
+        }
+        frontier = next;
+    }
+    dirs
+}
+
+/// `name` seen from directory `base`, lower-case; `None` when it climbs
+/// out of the top of the repository.
+fn resolve(base: &str, name: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in base.split('/').chain(name.split(['/', '\\'])) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            x => parts.push(x),
+        }
+    }
+    Some(parts.join("/").to_ascii_lowercase())
+}
+
+/// `*/name` for a script whose directory is unknown: what is left of the
+/// name after its last climb out.
+fn wildcard(name: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in name.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    parts.clear();
+                }
+            }
+            x => parts.push(x),
+        }
+    }
+    (!parts.is_empty()).then(|| format!("*/{}", parts.join("/").to_ascii_lowercase()))
+}
+
+/// Whether a protected entry from `command_scripts` covers `path`
+/// (already normalized): equal, or `*/name` and the path ends in `name`.
+fn script_matches(entry: &str, path: &str) -> bool {
+    match entry.strip_prefix("*/") {
+        Some(rest) => {
+            tail_matches(rest, path)
+                || path
+                    .match_indices('/')
+                    .any(|(i, _)| tail_matches(rest, &path[i + 1..]))
+        }
+        None => tail_matches(entry, path),
+    }
+}
+
+/// `entry` covers `path` part by part: each `/`-separated part is equal,
+/// or holds one `*` that stands for any run of characters within that
+/// part (`__pycache__/runner.*` covers `__pycache__/runner.cpython-313.pyc`;
+/// `tools/*.py` covers `tools/json.py`; `tools/*/__init__.*` covers
+/// `tools/json/__init__.py`). A `*` never crosses a `/`.
+fn tail_matches(entry: &str, path: &str) -> bool {
+    let mut want = entry.split('/');
+    let mut have = path.split('/');
+    loop {
+        match (want.next(), have.next()) {
+            (None, None) => return true,
+            (Some(w), Some(h)) => {
+                let ok = match w.split_once('*') {
+                    Some((start, end)) => {
+                        h.len() >= start.len() + end.len()
+                            && h.starts_with(start)
+                            && h.ends_with(end)
+                    }
+                    None => w == h,
+                };
+                if !ok {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn scripts_in(cmd: &str, r: &mut Reading, depth: usize) {
+    if depth > 6 {
+        // Too deep to read: fail closed. Every word that looks like a
+        // script is protected wherever a file of that name sits.
+        r.unknown = true;
+        for word in cmd.split(|c: char| {
+            c.is_whitespace() || matches!(c, '\'' | '"' | ';' | '&' | '|' | '(' | ')')
+        }) {
+            let word = word.trim_matches('\\');
+            if looks_like_script_path(word) {
+                r.name(word);
+            }
+        }
+        return;
+    }
+    for words in shell_segments(cmd) {
+        directory_moves(&words, r);
+        // Belt and braces (review of #51): any word that names a script
+        // by path is protected, wherever it stands, so a wrapper or flag
+        // this reader does not know cannot hide it.
+        for word in &words {
+            // A quoted command string handed to anything (`cmd /c "..."`,
+            // `pwsh -Command "..."`, `su -c "..."`) is read as a command
+            // too (second review of #51).
+            if word.contains(char::is_whitespace) {
+                scripts_in(word, r, depth + 1);
+                continue;
+            }
+            let word = match word.rsplit_once('=') {
+                Some((_, v)) if word.starts_with('-') => v,
+                _ => word.as_str(),
+            };
+            if looks_like_script_path(word) {
+                r.name(word);
+            }
+        }
+        scripts_in_words(&words, r, depth);
+    }
+}
+
+/// Every directory move in one simple command, wherever it stands: a
+/// `cd`-like word (after `if`, `{`, `!` or anything else) and the
+/// directory after it, and a directory flag with its value (`make -C d`,
+/// `-Cd`, `env --chdir=d`, `pwsh -wd d`).
+fn directory_moves(words: &[String], r: &mut Reading) {
+    for (i, w) in words.iter().enumerate() {
+        let lower = w.to_ascii_lowercase();
+        if matches!(lower.as_str(), "while" | "until" | "for" | "do" | "goto") {
+            r.loops = true;
+        }
+        // A script run in this same shell can move it (fifth review of
+        // #51): `. env.sh`, `source env.sh`, cmd's `call setup.bat`, and
+        // any batch or PowerShell script.
+        let after_keyword = i == 0
+            || matches!(
+                words[i - 1].as_str(),
+                "if" | "then" | "else" | "elif" | "do" | "!" | "{" | "time" | "exec"
+            );
+        let tool = program_name(w);
+        // A setting that makes a shell run a file first, or changes where
+        // `cd` looks (`BASH_ENV=env.sh bash -c ...`, sixth review of #51).
+        let moving_setting = setting_name(w).is_some_and(|k| moving_setting(&k));
+        // `[Environment]::SetEnvironmentVariable(...)` can set any of them;
+        // its name is in the next part of the command (ninth review of #51).
+        if moving_setting
+            || lower.contains("setenvironmentvariable")
+            || (lower == "." && after_keyword)
+            || lower == "source"
+            || lower == "call"
+            || [".ps1", ".bat", ".cmd"].iter().any(|e| tool.ends_with(e))
+        {
+            r.unknown = true;
+        }
+        if let Some(inline) = cd_spelling(w) {
+            // Skip flags (`cd -P`, `Set-Location -Path`) and cmd's `/d`.
+            match inline {
+                Some(d) => r.move_to(Some(&d)),
+                None => {
+                    let target = words[i + 1..]
+                        .iter()
+                        .find(|a| !a.starts_with('-') && !a.eq_ignore_ascii_case("/d"));
+                    r.move_to(target);
+                }
+            }
+            continue;
+        }
+        if !w.starts_with('-') {
+            continue;
+        }
+        let (flag, inline) = match lower.split_once('=') {
+            Some((f, _)) if lower.starts_with("--") => {
+                (f.to_string(), w.split_once('=').map(|x| x.1))
+            }
+            _ => (lower.clone(), None),
+        };
+        let dir_flag = w == "-C"
+            || matches!(
+                flag.as_str(),
+                "--chdir"
+                    | "--cwd"
+                    | "--directory"
+                    | "--prefix"
+                    | "--working-directory"
+                    | "-wd"
+                    | "--wd"
+            )
+            || (flag.len() >= 4 && "-workingdirectory".starts_with(&flag));
+        if dir_flag {
+            match inline {
+                Some(v) => r.move_to(Some(&v.to_string())),
+                None => r.move_to(words.get(i + 1)),
+            }
+        } else if w.len() > 2 && w.starts_with("-C") && !w.starts_with("--") {
+            r.move_to(Some(&w[2..].to_string()));
+        }
+    }
+}
+
+/// One simple command, as words.
+fn scripts_in_words(words: &[String], r: &mut Reading, depth: usize) {
+    let mut w: &[String] = words;
+    // Leading `NAME=value` settings and wrappers that run what follows.
+    // A wrapper's own flags may take values (`nice -n 10`, `timeout 300`,
+    // `sudo -u x`), so skip to the first word that is a command we know
+    // or a path; failing that, to the first word that is not a flag.
+    loop {
+        match w.first().map(String::as_str) {
+            Some(x) if is_assignment(x) => w = &w[1..],
+            Some(x) if is_wrapper(&program_name(x)) => {
+                let mut rest = &w[1..];
+                // `flock [opts] LOCKFILE cmd`: the lock file is data.
+                if program_name(x) == "flock" {
+                    let lock = rest.iter().position(|a| {
+                        !a.starts_with('-') && !a.chars().all(|c| c.is_ascii_digit())
+                    });
+                    if let Some(i) = lock {
+                        rest = &rest[i + 1..];
+                    }
+                }
+                let known = rest
+                    .iter()
+                    .position(|a| !a.starts_with('-') && !is_assignment(a) && is_command_word(a));
+                let start = match known {
+                    Some(i) => i,
+                    None => rest
+                        .iter()
+                        .position(|a| !a.starts_with('-') && !is_assignment(a))
+                        .unwrap_or(rest.len()),
+                };
+                // A skipped word that is not a flag, a setting or a number
+                // may be a flag's value that picks the directory (`sudo -D
+                // tools`, fifth review of #51): the place is unknown.
+                // A value joined to its flag counts the same way (`sudo
+                // -Dtools`, `--chdir=d`; `nice -n10` is a number), and
+                // sudo's login shell starts in the home directory (sixth
+                // review of #51).
+                let tool = program_name(x);
+                if rest[..start].iter().any(|a| {
+                    let value = if let Some(long) = a.strip_prefix("--") {
+                        long.split_once('=').map(|(_, v)| v)
+                    } else if a.starts_with('-') {
+                        a.get(2..).filter(|v| !v.is_empty())
+                    } else if is_assignment(a) {
+                        None
+                    } else {
+                        Some(a.as_str())
+                    };
+                    value.is_some_and(|v| !v.starts_with(|c: char| c.is_ascii_digit()))
+                        || (matches!(tool.as_str(), "sudo" | "doas")
+                            && matches!(a.as_str(), "-i" | "--login"))
+                }) {
+                    r.unknown = true;
+                }
+                w = &rest[start..];
+            }
+            _ => break,
+        }
+    }
+    if python_launcher(w, r, depth) {
+        return;
+    }
+    let Some(first) = w.first() else { return };
+    let tool = program_name(first);
+    // Directory moves were taken by `directory_moves`.
+    if cd_spelling(first).is_some() || matches!(tool.as_str(), "popd" | "pop-location") {
+        return;
+    }
+    // `. env.sh`, `source env.sh`: the script runs here (and made the
+    // place unknown in `directory_moves`).
+    if tool == "." || tool == "source" {
+        if let Some(f) = w.get(1).filter(|f| !f.starts_with('/')) {
+            r.name(f);
+        }
+        return;
+    }
+    if !implied_files(&tool).is_empty() {
+        tool_files(&tool, &w[1..], r);
+        return;
+    }
+    if is_shell(&tool) {
+        shell_args(&w[1..], r, depth);
+        return;
+    }
+    if !is_interpreter(&tool) {
+        if !first.starts_with('/') {
+            r.name(first);
+            // `./setup` or `tools\setup` with no extension: PowerShell runs
+            // setup.ps1 and cmd runs setup.bat, in the same shell, which
+            // keeps any move it makes (sixth review of #51).
+            // Nor can a name whose ending is not a script's: cmd and
+            // PowerShell also try their own endings on `tools\setup.local`.
+            let last = first.rsplit(['/', '\\']).next().unwrap_or("");
+            let plain_script = last.rsplit_once('.').is_some_and(|(stem, ext)| {
+                let ext = ext.to_ascii_lowercase();
+                !stem.is_empty()
+                    && SCRIPT_EXTENSIONS.contains(&ext.as_str())
+                    && !matches!(ext.as_str(), "bat" | "cmd" | "ps1")
+            });
+            if first.contains(['/', '\\']) && !plain_script {
+                r.unknown = true;
+                // Its shebang may name Python, which puts the file's own
+                // directory first for every import (thirteenth review of
+                // #51): protect that directory's Python files too.
+                python_script_dir(first, r);
+            }
+        }
+        // A program this reader does not know, given a script (`find
+        // -execdir ./a.sh`, `git submodule foreach ./a.sh`, `start /D d
+        // a.bat`), may run it from any directory (fifth review of #51).
+        if w[1..].iter().any(|a| names_a_script(a, depth)) {
+            r.unknown = true;
+        }
+        return;
+    }
+    let pwsh = matches!(tool.as_str(), "pwsh" | "powershell");
+    let mut args = w[1..].iter();
+    while let Some(a) = args.next() {
+        let flag = a.to_ascii_lowercase();
+        // `cmd /c ...`, `pwsh -Command ...`: the rest is a command.
+        let command_flag = match tool.as_str() {
+            "cmd" => flag == "/c" || flag == "/k",
+            _ => pwsh && flag.len() >= 2 && "-command".starts_with(&flag),
+        };
+        if command_flag {
+            let rest: Vec<String> = args.cloned().collect();
+            scripts_in_words(&rest, r, depth + 1);
+            return;
+        }
+        if pwsh && flag.len() >= 2 && "-file".starts_with(&flag) {
+            if let Some(f) = args.next() {
+                r.name(f);
+            }
+            given_a_script(args.as_slice(), r, depth);
+            return;
+        }
+        // `pwsh -wd DIR`: the directory was taken by `directory_moves`.
+        if pwsh && (flag == "-wd" || (flag.len() >= 4 && "-workingdirectory".starts_with(&flag))) {
+            args.next();
+            continue;
+        }
+        // `--check-hash-based-pycs MODE` takes a value (ninth review).
+        if is_python(&tool) && flag == "--check-hash-based-pycs" {
+            args.next();
+            continue;
+        }
+        // `-m NAME`, joined (`-mNAME`) or grouped (`-Bm NAME`): eighth
+        // review of #51.
+        if is_python(&tool) && a.starts_with('-') && !a.starts_with("--") {
+            let letters = &a[1..];
+            match letters.find(['m', 'c', 'W', 'X']) {
+                Some(i) if letters[i..].starts_with('m') => {
+                    let joined = &letters[i + 1..];
+                    let m = if joined.is_empty() {
+                        args.next().cloned()
+                    } else {
+                        Some(joined.to_string())
+                    };
+                    if let Some(m) = m {
+                        python_module(&m, r);
+                    }
+                    given_a_script(args.as_slice(), r, depth);
+                    return;
+                }
+                Some(i) if letters[i + 1..].is_empty() && !letters[i..].starts_with('c') => {
+                    // `-W arg`, `-X opt`: the value is not a script.
+                    args.next();
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if a.starts_with('-') || a.starts_with('/') {
+            continue;
+        }
+        r.name(a);
+        if is_python(&tool) {
+            python_script_dir(a, r);
+        }
+        given_a_script(args.as_slice(), r, depth);
+        return;
+    }
+}
+
+/// Python puts a script's own directory first on its search path, so
+/// every `import` the script makes, of the standard library, of a package
+/// or of its own helpers, loads a file there first if one exists (eleventh
+/// review of #51). Protect every file in that directory Python can import:
+/// modules with any ending, packages, and compiled copies.
+fn python_script_dir(script: &str, r: &mut Reading) {
+    let dir = match script.replace('\\', "/").rsplit_once('/') {
+        Some((d, _)) => format!("{d}/"),
+        None => String::new(),
+    };
+    for ending in PYTHON_ENDINGS {
+        r.name_only(&format!("{dir}*.{ending}"));
+        r.name_only(&format!("{dir}*/__init__.{ending}"));
+    }
+    r.name_only(&format!("{dir}__pycache__/*"));
+    r.name_only(&format!("{dir}*/__pycache__/__init__.*"));
+}
+
+/// Endings Python imports a module from (`.pyw` on Windows; `.so` and
+/// `.pyd` extension modules, whatever comes before the ending).
+const PYTHON_ENDINGS: &[&str] = &["py", "pyc", "pyw", "so", "pyd"];
+
+/// Tools that set up a Python environment and run a command in it
+/// (`uv run`, `poetry run`). They read their own config, which can set
+/// the directory, the search path or a named script, so the place is
+/// unknown and that config is protected (eleventh review of #51).
+const PYTHON_LAUNCHERS: &[&str] = &[
+    "uv",
+    "uvx",
+    "pipx",
+    "poetry",
+    "pipenv",
+    "pdm",
+    "hatch",
+    "rye",
+    "conda",
+    "mamba",
+    "micromamba",
+    "pixi",
+];
+
+/// Files those launchers read for settings and named scripts.
+const LAUNCHER_FILES: &[&str] = &[
+    "pyproject.toml",
+    "uv.toml",
+    "poetry.toml",
+    "pipfile",
+    "pdm.toml",
+    ".pdm.toml",
+    "hatch.toml",
+    "pixi.toml",
+    ".python-version",
+    ".env",
+    // Lock files pick which package each name installs from.
+    "uv.lock",
+    "poetry.lock",
+    "pdm.lock",
+    "pipfile.lock",
+    "pixi.lock",
+];
+
+/// `uv run [opts] CMD`, `uv run -m mod`, `poetry run CMD`: read what the
+/// launcher runs, with the place unknown. Returns false when `w` is not a
+/// launcher's `run`.
+fn python_launcher(w: &[String], r: &mut Reading, depth: usize) -> bool {
+    let tool = match w.first() {
+        Some(t) => program_name(t),
+        None => return false,
+    };
+    if !PYTHON_LAUNCHERS.contains(&tool.as_str()) {
+        return false;
+    }
+    // `uvx` is `uv tool run`.
+    let run = if tool == "uvx" {
+        0
+    } else {
+        match w.iter().position(|a| a == "run") {
+            Some(i) => i,
+            None => return false,
+        }
+    };
+    r.unknown = true;
+    for f in LAUNCHER_FILES {
+        r.name(f);
+    }
+    let rest = &w[run + 1..];
+    // `uv run -m mod` / `uv run -mmod`: Python is implied.
+    let module = rest
+        .iter()
+        .position(|a| !a.starts_with('-') || a.starts_with("-m"));
+    if let Some(i) = module.filter(|&i| rest[i].starts_with("-m")) {
+        let mut words = vec!["python".to_string()];
+        words.extend(rest[i..].iter().cloned());
+        scripts_in_words(&words, r, depth + 1);
+        return true;
+    }
+    // Otherwise the command starts at the first word we know; failing
+    // that, every word that names a script is protected everywhere.
+    match rest
+        .iter()
+        .position(|a| !a.starts_with('-') && is_command_word(a))
+    {
+        Some(i) => scripts_in_words(&rest[i..], r, depth + 1),
+        None => {
+            for a in rest {
+                if names_a_script(a, depth) {
+                    r.name(a);
+                }
+            }
+        }
+    }
+    true
+}
+
+/// A script handed another script (`bash each.sh ./a.sh`, `python
+/// each.py ./a.sh`) can run it from anywhere, like `find -execdir`: the
+/// place is unknown (sixth review of #51).
+fn given_a_script(rest: &[String], r: &mut Reading, depth: usize) {
+    if rest.iter().any(|a| names_a_script(a, depth)) {
+        r.unknown = true;
+    }
+}
+
+/// The files `python -m a.b.c` runs: the module or package itself, and
+/// every parent package's `__init__` first. Python finds each by more
+/// than one ending (`.py`, `.pyc`, `.so`, `.pyd`) and a package directory
+/// wins over a module, so each counts with any ending beside it, and so
+/// does its compiled copy in `__pycache__`, which Python can load without
+/// reading the source (eighth and ninth reviews of #51).
+fn python_module(m: &str, r: &mut Reading) {
+    let path = m.replace('.', "/");
+    let mut stems = vec![
+        path.clone(),
+        format!("{path}/__main__"),
+        format!("{path}/__init__"),
+    ];
+    let parts: Vec<&str> = path.split('/').collect();
+    for n in 1..parts.len() {
+        stems.push(format!("{}/__init__", parts[..n].join("/")));
+    }
+    for stem in stems {
+        let (dir, file) = match stem.rsplit_once('/') {
+            Some((d, f)) => (format!("{d}/"), f),
+            None => (String::new(), stem.as_str()),
+        };
+        r.name_only(&format!("{stem}.py"));
+        r.name(&format!("{stem}.*"));
+        r.name(&format!("{dir}__pycache__/{file}.*"));
+    }
+    // `-m` puts the command's directory first on the search path before
+    // Python's module runner imports its own helpers, so a standard-library
+    // name planted there runs first: protect each of them, as a module, a
+    // package and a compiled copy (tenth review of #51).
+    for n in crate::python_stdlib::NAMES
+        .iter()
+        .chain(crate::python_stdlib::NEWER)
+    {
+        r.name(&format!("{n}.*"));
+        r.name(&format!("{n}/*"));
+        r.name(&format!("{n}/__pycache__/*"));
+        r.name(&format!("__pycache__/{n}.*"));
+    }
+}
+
+/// A shell's arguments: one-letter flags may be grouped (`-lc`,
+/// `-euo pipefail`); `o`/`O` take the next word as their value, as do
+/// `--rcfile` and `--init-file`. With `c`, the first word that is not an
+/// option is a command string; without it, the script to run.
+fn shell_args(args: &[String], r: &mut Reading, depth: usize) {
+    let mut command = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            i += 1;
+            break;
+        }
+        if a == "--rcfile" || a == "--init-file" {
+            if let Some(f) = args.get(i + 1) {
+                r.name(f);
+            }
+            i += 2;
+            continue;
+        }
+        if a.starts_with("--") {
+            i += 1;
+            continue;
+        }
+        if (a.starts_with('-') || a.starts_with('+')) && a.len() > 1 {
+            let letters = &a[1..];
+            if letters.contains('c') {
+                command = true;
+            }
+            let values = letters.chars().filter(|c| matches!(c, 'o' | 'O')).count();
+            i += 1 + values;
+            continue;
+        }
+        break;
+    }
+    let Some(word) = args.get(i) else { return };
+    if command {
+        scripts_in(word, r, depth + 1);
+    } else {
+        if !word.starts_with('/') {
+            r.name(word);
+        }
+        given_a_script(&args[i + 1..], r, depth);
+    }
+}
+
+fn is_shell(tool: &str) -> bool {
+    matches!(tool, "sh" | "bash" | "zsh" | "dash" | "ksh")
+}
+
+fn is_interpreter(tool: &str) -> bool {
+    is_python(tool)
+        || matches!(
+            tool,
+            "node" | "deno" | "bun" | "pwsh" | "powershell" | "ruby" | "perl" | "php" | "cmd"
+        )
+}
+
+fn is_wrapper(tool: &str) -> bool {
+    matches!(
+        tool,
+        "env"
+            | "exec"
+            | "time"
+            | "nice"
+            | "nohup"
+            | "command"
+            | "call"
+            | "timeout"
+            | "ionice"
+            | "stdbuf"
+            | "taskset"
+            | "chrt"
+            | "setsid"
+            | "sudo"
+            | "doas"
+            | "xvfb-run"
+            | "unbuffer"
+            | "caffeinate"
+            | "xargs"
+            | "flock"
+    )
+}
+
+/// The files a tool such as `make` reads: its default file, and a file it
+/// is told to read instead (`make -f build.mk`, `just --justfile f`). The
+/// folder `-C dir` (`--directory`, npm's `--prefix`) moves it to is taken
+/// by `directory_moves`.
+fn tool_files(tool: &str, args: &[String], r: &mut Reading) {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let (flag, inline) = match a.split_once('=') {
+            Some((f, v)) if a.starts_with("--") => (f, Some(v)),
+            _ => (a, None),
+        };
+        match flag {
+            "-C" | "--directory" | "--prefix" | "--cwd" | "--working-directory" => {
+                if inline.is_none() {
+                    i += 1;
+                }
+            }
+            "-f" | "--file" | "--makefile" | "--justfile" => {
+                let f = match inline {
+                    Some(v) => Some(v.to_string()),
+                    None => {
+                        i += 1;
+                        args.get(i).cloned()
+                    }
+                };
+                if let Some(f) = f
+                    && !f.starts_with('/')
+                    && !f.contains(':')
+                {
+                    r.name(&f);
+                }
+            }
+            _ if flag.len() > 2 && flag.starts_with("-f") && inline.is_none() => {
+                r.name(&flag[2..]);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    for f in implied_files(tool) {
+        r.name(f);
+    }
+}
+
+/// Commands that move to another directory: `cd`, `pushd`, `chdir`,
+/// and PowerShell's `Set-Location`, `sl` and `Push-Location`.
+fn is_cd(tool: &str) -> bool {
+    matches!(
+        tool,
+        "cd" | "pushd" | "chdir" | "set-location" | "sl" | "push-location"
+    )
+}
+
+/// The name a word sets in the environment, upper-case: `NAME=v`,
+/// `NAME+=v` (bash appends), and PowerShell's `$env:NAME=v`, `$env:NAME`
+/// and `env:NAME` (`Set-Item env:NAME v`). Windows names ignore case, so
+/// `set pythonpath=d` counts (eighth review of #51).
+fn setting_name(w: &str) -> Option<String> {
+    let lower = w.to_ascii_lowercase();
+    let ps = lower
+        .strip_prefix("$env:")
+        .or_else(|| lower.strip_prefix("${env:"))
+        .or_else(|| lower.strip_prefix("env:"));
+    let name = match ps {
+        Some(rest) => rest.split(['=', '}']).next().unwrap_or("").trim(),
+        None if is_assignment(w) => lower.split_once('=').map(|(k, _)| k)?,
+        None => return None,
+    };
+    let name = name.strip_suffix('+').unwrap_or(name);
+    (!name.is_empty()).then(|| name.to_ascii_uppercase())
+}
+
+/// A setting that makes a shell run a file first, or picks which file a
+/// name runs: `BASH_ENV`, `CDPATH`, any search path (`PATH`,
+/// `PYTHONPATH`), `PATHEXT` (sixth to eighth reviews of #51).
+fn moving_setting(k: &str) -> bool {
+    matches!(
+        k,
+        "BASH_ENV" | "ENV" | "ZDOTDIR" | "CDPATH" | "PROMPT_COMMAND" | "HOME" | "PATHEXT"
+    ) || k.starts_with("BASH_FUNC_")
+        || k.ends_with("PATH")
+}
+
+/// Whether `w` is a directory move, and the directory written in the same
+/// word if there is one: `cd`, an escaped `c\d`, and cmd's run-together
+/// `cd/d`, `chdir/d`, `cd..\other` (fifth review of #51).
+fn cd_spelling(w: &str) -> Option<Option<String>> {
+    let lower = w.to_ascii_lowercase();
+    if is_cd(&program_name(w)) || is_cd(&lower.replace('\\', "")) {
+        return Some(None);
+    }
+    for name in ["chdir", "pushd", "cd"] {
+        if let Some(rest) = lower.strip_prefix(name)
+            && rest.starts_with(['.', '/', '\\'])
+        {
+            let rest = &w[name.len()..];
+            let rest = match rest.get(..2) {
+                Some(d) if d.eq_ignore_ascii_case("/d") => &rest[2..],
+                _ => rest,
+            };
+            return Some((!rest.is_empty()).then(|| rest.to_string()));
+        }
+    }
+    None
+}
+
+/// Whether an argument names a script: a script path (also as a
+/// `--flag=value`), or a command string that names one.
+fn names_a_script(a: &str, depth: usize) -> bool {
+    if a.contains(char::is_whitespace) {
+        let mut sub = Reading::default();
+        scripts_in(a, &mut sub, depth + 1);
+        return !sub.names.is_empty();
+    }
+    let v = match a.rsplit_once('=') {
+        Some((_, v)) if a.starts_with('-') => v,
+        _ => a,
+    };
+    looks_like_script_path(v)
+}
+
+/// Files a tool reads on its own (`make` reads the Makefile).
+fn implied_files(tool: &str) -> &'static [&'static str] {
+    match tool {
+        "make" | "gmake" => &["makefile", "gnumakefile"],
+        "npm" | "yarn" | "pnpm" | "npx" => &["package.json"],
+        "just" => &["justfile"],
+        "tox" => &["tox.ini"],
+        "nox" => &["noxfile.py"],
+        _ => &[],
+    }
+}
+
+/// A word that starts a command this reader understands, or a path.
+fn is_command_word(w: &str) -> bool {
+    let tool = program_name(w);
+    is_shell(&tool)
+        || is_interpreter(&tool)
+        || is_wrapper(&tool)
+        || !implied_files(&tool).is_empty()
+        || is_cd(&tool)
+        || tool == "popd"
+        || tool == "pop-location"
+        || w.contains(['/', '\\'])
+}
+
+const SCRIPT_EXTENSIONS: &[&str] = &[
+    "sh", "bash", "zsh", "py", "js", "mjs", "cjs", "ts", "rb", "pl", "php", "ps1", "bat", "cmd",
+];
+
+/// A relative path to a script: a known script extension, or a path with
+/// a `/` whose last part has no extension (`./run_tests`). Data files
+/// such as `tests/input.txt` are not scripts.
+fn looks_like_script_path(w: &str) -> bool {
+    if w.is_empty() || w.starts_with(['/', '-', '$']) || w.contains(char::is_whitespace) {
+        return false;
+    }
+    let w = w.replace('\\', "/");
+    let last = w.rsplit('/').next().unwrap_or("");
+    if last.is_empty() || last == "." || last == ".." {
+        return false;
+    }
+    match last.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => {
+            SCRIPT_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
+        }
+        _ => w.contains('/'),
+    }
+}
+
+/// Splits a command into simple commands at `;`, `&&`, `||`, `|`, `&`,
+/// parentheses and newlines, each a list of words with quotes removed.
+fn shell_segments(cmd: &str) -> Vec<Vec<String>> {
+    let mut segs = Vec::new();
+    let mut words: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut chars = cmd.chars().peekable();
+    let end_word = |word: &mut String, in_word: &mut bool, words: &mut Vec<String>| {
+        if *in_word {
+            words.push(std::mem::take(word));
+            *in_word = false;
+        }
+    };
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                in_word = true;
+                for d in chars.by_ref() {
+                    if d == '\'' {
+                        break;
+                    }
+                    word.push(d);
+                }
+            }
+            '"' => {
+                in_word = true;
+                while let Some(d) = chars.next() {
+                    match d {
+                        '"' => break,
+                        '\\' if matches!(chars.peek(), Some('"') | Some('\\')) => {
+                            word.push(chars.next().unwrap_or('\\'))
+                        }
+                        _ => word.push(d),
+                    }
+                }
+            }
+            ';' | '&' | '|' | '(' | ')' | '\n' | '\r' => {
+                end_word(&mut word, &mut in_word, &mut words);
+                if !words.is_empty() {
+                    segs.push(std::mem::take(&mut words));
+                }
+            }
+            c if c.is_whitespace() => end_word(&mut word, &mut in_word, &mut words),
+            c => {
+                in_word = true;
+                word.push(c);
+            }
+        }
+    }
+    end_word(&mut word, &mut in_word, &mut words);
+    if !words.is_empty() {
+        segs.push(words);
+    }
+    segs
+}
+
+fn is_assignment(w: &str) -> bool {
+    match w.split_once('=') {
+        Some((k, _)) => {
+            // bash's `NAME+=value` appends.
+            let k = k.strip_suffix('+').unwrap_or(k);
+            !k.is_empty()
+                && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && !k.starts_with(|c: char| c.is_ascii_digit())
+        }
+        None => false,
+    }
+}
+
+/// `/usr/bin/Python3.12.exe` is `python3.12`.
+fn program_name(w: &str) -> String {
+    let w = w.replace('\\', "/").to_ascii_lowercase();
+    let base = w.rsplit('/').next().unwrap_or("");
+    base.strip_suffix(".exe").unwrap_or(base).to_string()
+}
+
+/// `python`, `python3`, `python3.12`, `pythonw`, `py`.
+fn is_python(tool: &str) -> bool {
+    if tool == "py" || tool == "pythonw" {
+        return true;
+    }
+    // PyPy (`pypy`, `pypy3`, `pypy3.10`) puts the script's directory first too.
+    tool.strip_prefix("python")
+        .or_else(|| tool.strip_prefix("pypy"))
+        .is_some_and(|v| v.chars().all(|c| c.is_ascii_digit() || c == '.'))
+}
+
+/// Lower-case, `/`-separated, without `.` parts, `..` applied, no leading `/`.
+fn normalize_script_path(p: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in p.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            x => parts.push(x),
+        }
+    }
+    parts.join("/").to_ascii_lowercase()
 }
 
 #[cfg(test)]

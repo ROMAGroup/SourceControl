@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod audit;
 pub mod config;
 pub mod crypto;
 pub mod gov;
@@ -17,6 +18,7 @@ pub mod lockfile;
 pub mod merge;
 pub mod packet;
 pub mod policy;
+mod python_stdlib;
 pub mod repo;
 pub mod report;
 pub mod scan;
