@@ -6,7 +6,7 @@ use clap::Subcommand;
 use sc::repo::{By, CommitOpts, Repo, RepoError};
 use sc::{config, merge, policy, vault};
 use serde_json::json;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
 /// Who is acting, from flags or `SC_PERSON`, `SC_AGENT`, `SC_MODEL`.
@@ -500,27 +500,49 @@ pub fn run(cmd: RepoCmd, who: &Who) -> ExitCode {
 /// (RL-7). `..` that leaves the repository is kept, so it is refused.
 fn repo_path(r: &Repo, p: &str) -> String {
     let p = p.replace('\\', "/");
-    if p.starts_with('/') || p.is_empty() {
+    if p.is_empty() {
         return p;
     }
-    let mut parts: Vec<String> = Vec::new();
-    if let (Ok(cwd), Ok(root)) = (
-        std::env::current_dir().and_then(std::fs::canonicalize),
+    // The path as the shell meant it: from the current folder, or from the
+    // file system root when absolute. Then, if it lies inside the
+    // repository, the same path from the repository's root, so an
+    // absolute or roundabout name of a private file is read as that file.
+    if let (Ok(root), Ok(cwd)) = (
         std::fs::canonicalize(r.root()),
-    ) && let Ok(rel) = cwd.strip_prefix(&root)
-    {
-        parts.extend(rel.iter().map(|c| c.to_string_lossy().into_owned()));
-    }
-    for c in p.split('/') {
-        match c {
-            "" | "." => {}
-            ".." if parts.last().is_some_and(|l| l != "..") => {
-                parts.pop();
+        std::env::current_dir().and_then(std::fs::canonicalize),
+    ) {
+        let given = Path::new(&p);
+        let mut full = if given.is_absolute() {
+            PathBuf::new()
+        } else {
+            cwd
+        };
+        for c in given.components() {
+            match c {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    full.pop();
+                }
+                other => full.push(other.as_os_str()),
             }
-            _ => parts.push(c.to_string()),
+        }
+        // A symlink on the way (such as /tmp on some systems) is resolved
+        // where the folder exists.
+        let full = full
+            .parent()
+            .and_then(|d| std::fs::canonicalize(d).ok())
+            .zip(full.file_name())
+            .map(|(d, f)| d.join(f))
+            .unwrap_or(full);
+        if let Ok(rel) = full.strip_prefix(&root) {
+            return rel
+                .iter()
+                .map(|c| c.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
         }
     }
-    parts.join("/")
+    p
 }
 
 fn here() -> Result<Repo, RepoError> {
