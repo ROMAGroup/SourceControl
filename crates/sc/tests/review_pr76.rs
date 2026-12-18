@@ -177,3 +177,100 @@ fn pr76_inner_cfg_split_over_three_lines() {
     let new = format!("#\n!\n[cfg(any())]\n{RS}");
     assert!(!blocks("tests/a.rs", RS, &new).is_empty());
 }
+
+const TWO: &str = "#[test]\nfn a() {\n    assert_eq!(f(1), 1);\n}\n\n#[test]\nfn b() {\n    assert_eq!(f(2), 2);\n}\n";
+
+fn disabled_levels(old: &str, new: &str) -> Vec<Level> {
+    analyze(
+        &[FileChange {
+            path: "tests/a.rs",
+            old: Some(old.as_bytes()),
+            new: Some(new.as_bytes()),
+        }],
+        &|_| false,
+    )
+    .into_iter()
+    .filter(|f| f.rule == "test-disabled")
+    .map(|f| f.level)
+    .collect()
+}
+
+/// Two old tests switched off and one new test added is two markers for
+/// one new test, so it blocks, also when b's `#[ignore]` shares a line with
+/// the end of a's split `cfg` and so sits inside another attribute's lines.
+#[test]
+fn pr76_a_marker_sharing_the_last_line_of_a_split_attribute_counts() {
+    let new = "#[test]\n#[cfg(any(\n))] fn a() { assert_eq!(f(1), 1); } #[ignore]\n#[test]\nfn b() {\n    assert_eq!(f(2), 2);\n}\n\n#[test]\nfn c() {\n    assert_eq!(f(3), 3);\n}\n";
+    let d = disabled_levels(TWO, new);
+    assert!(
+        d.contains(&Level::Block),
+        "two markers, one new test: {d:?}"
+    );
+}
+
+/// A backslash escapes the quote after it in plain, byte and C strings, so
+/// the string doesn't end there and the spaced marker after it is seen.
+#[test]
+fn pr76_escaped_quotes_in_strings_do_not_hide_a_marker() {
+    for lit in [
+        r#"const _: &str = "\"";"#,
+        r#"const _: &[u8] = b"\"";"#,
+        r#"const _: &core::ffi::CStr = c"\"";"#,
+    ] {
+        let new = RS.replace("#[test]\n", &format!("{lit}\n# [ ignore ]\n#[test]\n"));
+        assert!(
+            disabled_levels(RS, &new).contains(&Level::Block),
+            "spaced marker after {lit:?} not seen"
+        );
+    }
+}
+
+/// `sc lock` refuses a file outside the repository, typed relative or
+/// absolute, and `sc why` names it with its leading `..`.
+#[test]
+fn pr76_paths_outside_the_repository_stay_outside() {
+    let d = tempfile::tempdir().unwrap();
+    let real = fs::canonicalize(d.path()).unwrap();
+    let root = real.join("repo");
+    fs::create_dir_all(real.join("other/secret")).unwrap();
+    fs::create_dir(&root).unwrap();
+    fs::write(real.join("other/secret/plan.txt"), "y").unwrap();
+    let sc = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_sc"))
+            .current_dir(&root)
+            .env_remove("SC_VAULT_KEY")
+            .env_remove("SC_VAULT_KEY_FILE")
+            .env_remove("SC_VAULT_DIR")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(sc(&["init"]).status.success());
+    let abs = real.join("other/secret/plan.txt");
+    for p in ["../other/secret/plan.txt", abs.to_str().unwrap()] {
+        assert!(
+            !sc(&["lock", p]).status.success(),
+            "`sc lock {p}` was accepted"
+        );
+        let why = String::from_utf8_lossy(&sc(&["why", p]).stdout).into_owned();
+        assert!(why.starts_with("../other/"), "`sc why {p}`: {why}");
+    }
+}
+
+/// A generated file full of attributes (75,000 lines, 45,000 attributes)
+/// is read in linear time: looking each added line up in the whole list of
+/// attributes took about a minute here in a debug build.
+#[test]
+fn pr76_many_attributes_are_read_in_linear_time() {
+    let start = "#[test]\nfn t() { assert_eq!(g(1), 1); }\n";
+    let mut new = String::from(start);
+    for i in 0..15_000 {
+        new.push_str(&format!(
+            "#[repr(C)]\n#[derive(Debug, Copy, Clone)]\npub struct S{i} {{ pub x: u32 }}\n#[test]\nfn t{i}() {{ assert_eq!(g({i}), {i}); }}\n"
+        ));
+    }
+    let t = std::time::Instant::now();
+    disabled_levels(start, &new);
+    let took = t.elapsed();
+    assert!(took.as_secs() < 30, "75,000 lines took {took:?}");
+}

@@ -15,7 +15,7 @@
 
 use regex::bytes::RegexBuilder;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 mod live;
@@ -869,7 +869,6 @@ fn newly_hidden(
     new: &str,
     new_live: &str,
 ) -> Option<(usize, String)> {
-    use std::collections::HashMap;
     let hidden_new = hidden_lines(r, test, new, new_live);
     if hidden_new.is_empty() {
         return None;
@@ -1134,16 +1133,31 @@ pub fn analyze(changes: &[FileChange], listed: &dyn Fn(&str) -> bool) -> Vec<Fin
             } else {
                 Vec::new()
             };
-            // A line inside an attribute counts through that attribute, once,
-            // so a marker split over lines is one marker, not two.
-            let skip_at = |n: usize, l: &str, seen: &mut HashSet<usize>| {
-                let i = n.saturating_sub(1);
-                match attrs.iter().find(|(s, e, _)| (*s..=*e).contains(&i)) {
-                    Some((s, _, text)) => {
-                        (r.skip.is_match(text) || r.skip.is_match(code_of(l))) && seen.insert(*s)
-                    }
-                    None => r.skip.is_match(code_of(l)),
+            // A line inside attributes counts through each marker attribute
+            // on it, once, so a marker split over lines is one marker, and a
+            // second marker sharing a line with the end of another still
+            // counts. Lines are indexed to attributes so a file with many
+            // attributes is read in linear time.
+            let mut on_line: HashMap<usize, Vec<usize>> = HashMap::new();
+            for (a, (s, e, _)) in attrs.iter().enumerate() {
+                for ln in *s..=*e {
+                    on_line.entry(ln).or_default().push(a);
                 }
+            }
+            let skip_at = |n: usize, l: &str, seen: &mut HashSet<usize>| {
+                let Some(ids) = on_line.get(&n.saturating_sub(1)) else {
+                    return r.skip.is_match(code_of(l));
+                };
+                let marks: Vec<usize> = ids
+                    .iter()
+                    .copied()
+                    .filter(|&a| r.skip.is_match(&attrs[a].2))
+                    .collect();
+                if marks.is_empty() {
+                    return r.skip.is_match(code_of(l));
+                }
+                // Not short-circuited: every new marker on the line is seen.
+                marks.into_iter().fold(false, |hit, a| seen.insert(a) | hit)
             };
             let mut seen = HashSet::new();
             let markers = added_lines
