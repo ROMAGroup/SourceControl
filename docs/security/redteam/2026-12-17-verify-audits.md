@@ -1,4 +1,4 @@
-# Red team: audits on landing (`sc verify` audits, T137-T139)
+# Red team: audits on landing (`sc verify` audits, T138-T140)
 
 Date: 2026-12-17. Scope: commit "Audits on landing" on `local/verify`:
 `AuditSummary`, `CheckRecord::signed_bytes`, `CheckRecord::verify`,
@@ -6,7 +6,7 @@ Date: 2026-12-17. Scope: commit "Audits on landing" on `local/verify`:
 `Repo::verify`, `check_status`, `audit_item`, `approval_problem`, the
 merge-commit record (`needs_checks`, `merged_checks`), `judge` (used by
 `sc evidence` and by a remote taking a push) in `crates/sc/src/repo.rs`;
-`docs/audits.md` ("On landing"); threat rows T137-T139.
+`docs/audits.md` ("On landing"); threat rows T138-T140.
 Tests: `crates/sc/tests/redteam_verify_audits.rs`
 (`cargo test -p sc --test redteam_verify_audits -- --include-ignored`;
 VA-2, VA-11 and VA-14 are Unix only). When this report was
@@ -58,7 +58,7 @@ Read, not tested:
 The audit list check (names, commands, order) and the format 2 signature
 hold, and nothing the audits found reaches the stored record or journal.
 VA-1 is the hole to fix first: a signed record from before an audit was
-added becomes a clean format 1 record with forged audits, which T139 says
+added becomes a clean format 1 record with forged audits, which T140 says
 is refused. VA-2 and VA-17 let old signed material (a stale clean record,
 an early approval) stand in for a person seeing current findings. VA-3 and
 VA-4 are small and cheap to fix in the same PR.

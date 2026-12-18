@@ -123,13 +123,13 @@ fn conflicting(e: &Env, feat_text: &str) -> String {
     feat
 }
 
-/// T140 (R81-1): code an agent writes while resolving a conflict on a
+/// T141 (R81-1): code an agent writes while resolving a conflict on a
 /// protected branch is audited before the merge commit lands. A merge
 /// commit's own lines never reach `sc verify` (a verify of it audits
 /// nothing: it is its own merge base), so a blocking finding there is
 /// refused, not left for an approval nobody is asked for.
 #[test]
-fn t140_lines_a_conflict_resolution_writes_are_audited() {
+fn t141_lines_a_conflict_resolution_writes_are_audited() {
     let e = repo();
     let feat = conflicting(&e, "fn a() {\n    two();\n}\n");
     let m = e.repo.merge("feat", &agent(), None).unwrap();
@@ -165,7 +165,7 @@ fn t140_lines_a_conflict_resolution_writes_are_audited() {
 /// line `feat` brought, which a person approved, does not refuse a
 /// resolution that keeps it.
 #[test]
-fn t140_lines_either_side_had_are_not_the_resolutions() {
+fn t141_lines_either_side_had_are_not_the_resolutions() {
     let e = repo();
     let feat = conflicting(&e, &format!("fn a() {{\n{RISKY}}}\n"));
     // feat's own record blocks, so its merge needs alice.
@@ -191,7 +191,7 @@ fn t140_lines_either_side_had_are_not_the_resolutions() {
 /// Off a protected branch nothing is judged on landing, so nothing is
 /// audited at merge time either: the branch's own work is its owner's.
 #[test]
-fn t140_unprotected_branches_are_not_audited_at_merge_time() {
+fn t141_unprotected_branches_are_not_audited_at_merge_time() {
     let e = repo();
     e.repo.switch("dev", None, true, &person("x")).unwrap();
     put(&e.root, "src/a.rs", "fn a() {\n    one();\n}\n");

@@ -1,7 +1,7 @@
 //! Audits on landing: `sc verify` runs the audits the target branch's
 //! rules name and keeps a summary in the check record; a merge into a
 //! protected branch with blocking findings needs a person's approval.
-//! Threat ids (`t137_...` onwards) match docs/security/threat-model.md.
+//! Threat ids (`t138_...` onwards) match docs/security/threat-model.md.
 
 use sc::crypto::Key;
 use sc::gov::{self, CheckRecord};
@@ -100,10 +100,10 @@ fn setup(audits: &str) -> (Env, String) {
     (e, tip)
 }
 
-/// T137: a change an audit finds something blocking in does not land on a
+/// T138: a change an audit finds something blocking in does not land on a
 /// protected branch without a person, and lands once one approves.
 #[test]
-fn t137_blocking_findings_need_a_person_to_land() {
+fn t138_blocking_findings_need_a_person_to_land() {
     let (e, tip) = setup(&format!("audit leak {}\n", emit(&high(), 1)));
     // No record at all: refused, whatever the audits would say.
     let err = e
@@ -164,10 +164,10 @@ fn findings_that_do_not_block_land_on_their_own() {
     );
 }
 
-/// T138: the stored record keeps only counts, never what an audit
+/// T139: the stored record keeps only counts, never what an audit
 /// found: findings can name or quote private files.
 #[test]
-fn t138_the_record_keeps_no_finding_text() {
+fn t139_the_record_keeps_no_finding_text() {
     let (e, tip) = setup(&format!("audit leak {}\n", emit(&high(), 1)));
     let res = e
         .repo
@@ -192,11 +192,11 @@ fn t138_the_record_keeps_no_finding_text() {
     assert!(!serde_json::to_string(&r).unwrap().contains(PRIVATE_WORDS));
 }
 
-/// T139: a record that leaves the audits out, or names other ones, is not
+/// T140: a record that leaves the audits out, or names other ones, is not
 /// accepted where the rules name audits; and a signed record's audits are
 /// covered by the signature.
 #[test]
-fn t139_records_without_the_rules_audits_are_not_accepted() {
+fn t140_records_without_the_rules_audits_are_not_accepted() {
     let (e, tip) = setup(&format!("audit leak {}\n", emit(&high(), 1)));
     let gov = e.repo.branch_rules("main", None, None).unwrap();
     let rec = e

@@ -1,4 +1,4 @@
-# Audit: audits on landing (`sc verify` runs the rules' audits, T137-T139)
+# Audit: audits on landing (`sc verify` runs the rules' audits, T138-T140)
 
 Date: 2026-12-17. Scope: `AuditSummary`, `CheckRecord` (format 2,
 `signed_bytes`, `verify`, `passed`, `blocking_audits`) and
@@ -26,8 +26,8 @@ runs the two NOT RUN steps.
 | Keys are `crypto::Key`, never logged or in errors | yes: the runner key is only passed to `CheckRecord::sign` |
 | Size cap before every untrusted read | yes: check records are read with `read_capped` (`MAX_META`); counts are bounded by `MAX_AUDIT_COUNT` |
 | No `unwrap`/`expect` on untrusted input | yes: malformed records are skipped (`rt_va5_*`); count sums saturate (`rt_va4_*`) |
-| Nothing private reaches a public view | yes: the record keeps names, the rules' commands, `completed` and counts; findings are printed to whoever ran `sc verify` and never stored (`t138_*`, `rt_va3_*`, `rt_va14_*`) |
-| Every T-id marked mitigated has a passing test | yes: T137 (`t137_*`, `rt_va2_*`, `rt_va17_*`), T138 (`t138_*`, `rt_va3_*`), T139 (`t139_*`, `rt_va1_*`, `rt_va4_*`, `rt_va8_*`) |
+| Nothing private reaches a public view | yes: the record keeps names, the rules' commands, `completed` and counts; findings are printed to whoever ran `sc verify` and never stored (`t139_*`, `rt_va3_*`, `rt_va14_*`) |
+| Every T-id marked mitigated has a passing test | yes: T138 (`t138_*`, `rt_va2_*`, `rt_va17_*`), T139 (`t139_*`, `rt_va3_*`), T140 (`t140_*`, `rt_va1_*`, `rt_va4_*`, `rt_va8_*`) |
 
 ## Findings
 | Severity | Finding |
