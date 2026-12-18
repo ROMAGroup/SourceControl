@@ -496,10 +496,11 @@ pub fn run(cmd: RepoCmd, who: &Who) -> ExitCode {
 }
 
 /// A path as typed, from the current directory, as a repository path:
-/// `/`-separated, no leading `./` (RL-7). An absolute path, or one that
-/// leaves the repository and comes back (`../repo/a`), names the same file
-/// as the short form. A path outside the repository keeps its leading
-/// `..`, so it is refused.
+/// `/`-separated, no leading `./` (RL-7). It names the file the operating
+/// system would open: an absolute path, one that leaves the repository and
+/// comes back (`../repo/a`), and one through a link (inside the repository
+/// or out) all give the short form of that file. A path outside the
+/// repository keeps its leading `..` (see `outside_repo`).
 fn repo_path(r: &Repo, p: &str) -> String {
     let typed = p.replace('\\', "/");
     if typed.is_empty() {
@@ -511,14 +512,7 @@ fn repo_path(r: &Repo, p: &str) -> String {
     ) else {
         return slash_join(&lexical(Path::new(&typed)));
     };
-    let full = lexical(&cwd.join(Path::new(&typed)));
-    if let Ok(rel) = full.strip_prefix(&root) {
-        return slash_join(rel);
-    }
-    // The path may reach the repository through a link (`/tmp` and
-    // `/private/tmp`): resolve the part of it that exists, outside the
-    // repository only, and try again.
-    let full = resolve_existing(&full);
+    let full = physical(&cwd, Path::new(&typed), &mut 0);
     match full.strip_prefix(&root) {
         Ok(rel) => slash_join(rel),
         Err(_) => slash_join(&outside(&root, &full)),
@@ -545,25 +539,75 @@ fn lexical(p: &Path) -> PathBuf {
     out
 }
 
-/// The longest leading part of `p` that exists, with its links resolved,
-/// followed by the rest of `p` as written.
-fn resolve_existing(p: &Path) -> PathBuf {
-    let mut head = p.to_path_buf();
-    let mut tail = Vec::new();
-    loop {
-        if let Ok(real) = std::fs::canonicalize(&head) {
-            let mut out = real;
-            out.extend(tail.iter().rev());
-            return out;
-        }
-        match (head.file_name().map(|n| n.to_os_string()), head.parent()) {
-            (Some(name), Some(parent)) => {
-                tail.push(name);
-                head = parent.to_path_buf();
+/// `p` from `base` as the file system walks it: each part that exists is
+/// resolved, links included, before the next part or `..` is applied, so
+/// `link/..` is the link target's parent, not the folder holding the link.
+/// A link whose target is not there yet is still followed; after a part
+/// that does not exist the rest is taken as written until `..` leads back
+/// to a folder that does. `hops` bounds link loops: past 40 links the walk
+/// stops following them.
+fn physical(base: &Path, p: &Path, hops: &mut u32) -> PathBuf {
+    use std::path::Component;
+    let mut cur = if p.has_root() {
+        PathBuf::new()
+    } else {
+        base.to_path_buf()
+    };
+    let mut on_disk = true;
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                cur.pop();
+                // Back out of folders that do not exist, onto one that
+                // does: links after this point are followed again.
+                on_disk = on_disk || std::fs::symlink_metadata(&cur).is_ok();
             }
-            _ => return p.to_path_buf(),
+            Component::Prefix(_) | Component::RootDir => cur.push(c.as_os_str()),
+            Component::Normal(n) => {
+                cur.push(n);
+                if !on_disk {
+                    continue;
+                }
+                if let Ok(real) = std::fs::canonicalize(&cur) {
+                    cur = real;
+                    continue;
+                }
+                on_disk = false;
+                let link =
+                    std::fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink());
+                if link && *hops < 40 {
+                    *hops += 1;
+                    if let Ok(target) = std::fs::read_link(&cur) {
+                        let from = cur.parent().map(Path::to_path_buf).unwrap_or_default();
+                        cur = physical(&from, &target, hops);
+                        // The target can come back out of a folder that
+                        // does not exist (`gone/../real`) onto one that
+                        // does: links after it are followed again.
+                        on_disk = std::fs::symlink_metadata(&cur).is_ok();
+                    }
+                }
+            }
         }
     }
+    cur
+}
+
+/// Whether a path from `repo_path` lies outside the repository.
+fn outside_repo(rel: &str) -> bool {
+    let p = Path::new(rel);
+    rel == ".." || rel.starts_with("../") || p.has_root() || p.is_absolute()
+}
+
+/// The answer `sc why` and `sc rules` give for a path outside the
+/// repository: no rule there applies to it, so it has no class.
+fn refuse_outside(rel: &str, json: bool) -> Res {
+    if json {
+        println!("{}", json!({ "path": rel, "outside": true }));
+    } else {
+        println!("{rel}: outside this repository, so no rule here applies to it");
+    }
+    Ok(ExitCode::from(2))
 }
 
 /// `p`, outside `root`, as a path from `root`: it starts with `..`.
@@ -1289,6 +1333,9 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                     path.replace('\\', "/").trim_start_matches("./").to_string(),
                 ),
             };
+            if outside_repo(&rel) {
+                return refuse_outside(&rel, json);
+            }
             let pol = policy::Policy::load(&root)?;
             let e = pol.explain(&rel);
             if json {
@@ -1611,6 +1658,9 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             let at = r.branches()?.get(&branch).cloned();
             let g = r.branch_rules(&branch, at.as_deref(), v.as_ref())?;
             let rel = repo_path(&r, &path);
+            if outside_repo(&rel) {
+                return refuse_outside(&rel, json);
+            }
             let owners = g.owners_of(&rel).map(|(o, _)| o.to_vec());
             let protection = g.protection(&rel);
             let agent = by.agent.clone();
