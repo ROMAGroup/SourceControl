@@ -2358,3 +2358,48 @@ fn rt_l16_any_line_comment_hides_a_renamed_test_in_a_source_file() {
         );
     }
 }
+
+#[test]
+fn rv59_23_any_text_after_slashes_hides_a_renamed_test_in_a_source_file() {
+    let _t = Tally;
+    // Seventh review of #59: `uncomment` strips a fixed set of marks, so
+    // any other text between `//` and the test still hides it under a new
+    // name in a source file, including the usual `// TODO` and `// old:`.
+    let module = |body: &str| {
+        format!(
+            "pub fn total(x: &[u32]) -> u32 {{\n    x.iter().sum()\n}}\n\n#[cfg(test)]\nmod tests {{\n    use super::*;\n\n{body}}}\n"
+        )
+    };
+    let added = "#[test]\nfn total_one() {\n    assert_eq!(total(&[5]), 5);\n}\n";
+    let old_test = "#[test]\nfn total_empty() {\n    assert_eq!(total(&[]), 0);\n}\n";
+    for p in [
+        "//+ ",
+        "//> ",
+        "//~ ",
+        "//= ",
+        "//| ",
+        "//: ",
+        "//. ",
+        "//x ",
+        "//@ ",
+        "// old: ",
+        "// TODO ",
+        "//% ",
+        "//; ",
+        "//0 ",
+        "//_ ",
+        "//\u{200b}",
+        "// ~ ",
+    ] {
+        let hidden = format!(
+            "{p}#[test]\n{p}fn total_empty_was() {{\n{p}    assert_eq!(total(&[]), 0, \"empty\");\n{p}}}\n"
+        );
+        let new = RS3.replace(old_test, &format!("{hidden}{added}"));
+        must_block(
+            &format!("Rust mod tests: test hidden behind {p:?}, renamed, new test added"),
+            "src/lib.rs",
+            &module(RS3),
+            &module(&new),
+        );
+    }
+}
