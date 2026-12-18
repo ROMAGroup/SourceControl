@@ -723,6 +723,44 @@ fn testy(r: &Rules, test: bool, line: &str) -> bool {
 }
 
 /// A line's text without white space, to match a line across versions.
+/// The text after the bracket markers (`[..]`, `#[..]`) that open a line,
+/// all of them, with nested brackets and quoted text inside them skipped.
+/// `None` when the line opens with none, or one is not closed on it.
+fn past_brackets(line: &str) -> Option<&str> {
+    let mut s = line.trim_start();
+    let mut skipped = false;
+    while let Some(t) = s.strip_prefix("#[").or_else(|| s.strip_prefix('[')) {
+        let (mut depth, mut quoted, mut escaped) = (1usize, false, false);
+        let mut end = None;
+        for (i, ch) in t.char_indices() {
+            if quoted {
+                match ch {
+                    _ if escaped => escaped = false,
+                    '\\' => escaped = true,
+                    '"' => quoted = false,
+                    _ => {}
+                }
+                continue;
+            }
+            match ch {
+                '"' => quoted = true,
+                '[' => depth += 1,
+                ']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        s = t[end? + 1..].trim_start();
+        skipped = true;
+    }
+    skipped.then_some(s)
+}
+
 fn squash(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).collect()
 }
@@ -752,12 +790,13 @@ fn key_of(r: &Rules, lines: &[&str], k: usize, text: &str) -> String {
     }
     if let Some(m) = r.decl.find(c) {
         // A marker with its test on the same line (`[Fact] public void
-        // X() { .. }`): the name after it (eighth review of #59). A bracket
-        // marker is read past its closing `]`, so `[Theory, InlineData(0)]`
-        // is not taken for a test named `InlineData`.
+        // X() { .. }`): the name after it (eighth review of #59). Bracket
+        // markers are read past, every one of them (`[Theory, InlineData(0)]`,
+        // `[Theory][InlineData(0)]`, `[Fact] [Trait("k", "v")]`), so none is
+        // taken for the test's name (review of #83).
         let rest = &c[m.end()..];
         let rest = match c.trim_start().starts_with(['[', '#']) {
-            true => rest.split_once(']').map_or(rest, |(_, after)| after),
+            true => past_brackets(c).unwrap_or(rest),
             false => rest,
         };
         if let Some(n) = r.call_name.captures(rest).and_then(|n| n.get(1)) {

@@ -2611,3 +2611,39 @@ fn rv59_27_one_line_theory_with_data_renamed_in_a_source_file() {
         &new,
     );
 }
+
+#[test]
+fn rv83_1_one_line_test_with_several_bracket_markers_renamed_in_a_source_file() {
+    let _t = Tally;
+    // Review of #83: only the first bracket marker was read past, so a
+    // one-line test with more (`[Theory][InlineData(0)]`, `[Fact]
+    // [Trait(..)]`) was known by the second one's name and slipped when
+    // hidden and renamed. Nested brackets and a `]` in quotes are read past
+    // too.
+    let markers = [
+        "[Theory][InlineData(0)]",
+        "[Fact] [Trait(\"area\", \"price\")]",
+        "[Theory] [InlineData(new[] { 0 })]",
+        "[Fact][Trait(\"odd]Name(\", \"x\")]",
+    ];
+    for marks in markers {
+        let test = |name: &str| {
+            format!("  {marks} public void {name}() {{ Assert.Equal(0m, Discount.For(0)); }}\n")
+        };
+        let old = format!(
+            "class DiscountTests {{\n{}{}}}\n",
+            test("Keeps"),
+            test("Zero")
+        );
+        let new = old.replace(
+            &test("Zero"),
+            &format!("  // {}{}", test("ZeroOld").trim_start(), test("Nothing")),
+        );
+        must_block(
+            &format!("C# source: one-line {marks} test hidden, renamed"),
+            "Shop.Tests/Discount.cs",
+            &old,
+            &new,
+        );
+    }
+}
