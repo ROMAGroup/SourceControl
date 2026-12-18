@@ -2707,3 +2707,17 @@ fn rv83_4_marker_the_reader_cannot_close_is_still_read_past_its_first_bracket() 
     // as before, and the test is known by its own name.
     one_line_cs_test_hidden_and_renamed_blocks(r#"[Theory, InlineData("""a"b""")]"#);
 }
+
+#[test]
+fn rv83_5_doubled_quote_then_backslash_in_a_verbatim_string() {
+    let _t = Tally;
+    // Third review of #83: `""` inside a verbatim string was read as a close
+    // and a reopen, and the reopened string was not verbatim, so a `\` after
+    // it escaped the closing quote and the reader lost its place.
+    for marks in [
+        r#"[Theory][InlineData(@"a""\", "]Odd(")]"#,
+        r#"[Theory, InlineData(@"say ""hi""\", "]Odd(")]"#,
+    ] {
+        one_line_cs_test_hidden_and_renamed_blocks(marks);
+    }
+}

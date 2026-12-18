@@ -746,12 +746,15 @@ fn bracket_end(t: &str) -> Option<usize> {
         match ch {
             '"' => {
                 // `@"`, `$@"` and `@$"` open a verbatim string, where `\` is
-                // a plain character. Its `""` needs nothing: read as a close
-                // and a reopen, it leaves the same text inside.
+                // a plain character and `""` is a quote inside it (`@"a""\"`
+                // is one string).
                 let verbatim = last == Some('@') || (last == Some('$') && before == Some('@'));
                 loop {
                     let (_, c) = it.next()?;
                     match c {
+                        '"' if verbatim && it.peek().map(|&(_, n)| n) == Some('"') => {
+                            it.next();
+                        }
                         '"' => break,
                         '\\' if !verbatim => {
                             it.next()?;
