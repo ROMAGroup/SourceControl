@@ -344,6 +344,23 @@ pub enum RepoCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Run the audits and red teams the branch's rules name (`audit` lines in
+    /// .sc-governance) on a clean copy of a commit, and list what they find.
+    /// Exit 1 when a finding reaches its audit's block level. Not the
+    /// journal check: that is `sc audit`. See docs/audits.md.
+    Audits {
+        /// Commit or branch to audit (default: the current commit).
+        #[arg(default_value = "HEAD")]
+        rev: String,
+        /// The branch it is meant for, whose rules name the audits.
+        #[arg(long, default_value = "main")]
+        into: String,
+        /// Run only this audit.
+        #[arg(long)]
+        only: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Runner keys: for CI or a person who signs check results (never an agent).
     Runner {
         #[command(subcommand)]
@@ -1379,6 +1396,24 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 return Ok(ExitCode::from(1));
             }
         }
+        RepoCmd::Audits {
+            rev,
+            into,
+            only,
+            json,
+        } => {
+            let r = here()?;
+            let v = vault_opt()?;
+            let rep = r.run_audits(&rev, &into, only.as_deref(), v.as_ref())?;
+            if json {
+                println!("{}", serde_json::to_string(&rep)?);
+            } else {
+                print_audits(&rep);
+            }
+            if rep.blocking > 0 {
+                return Ok(ExitCode::from(1));
+            }
+        }
         RepoCmd::Runner {
             cmd: ApproverCmd::Keygen { path, name },
         } => {
@@ -1749,6 +1784,65 @@ fn guard(json: bool) -> Res {
     } else {
         ExitCode::from(1)
     })
+}
+
+fn print_audits(rep: &sc::repo::AuditReport) {
+    println!(
+        "commit {} for {}: {} changed path(s){}",
+        short(&rep.commit),
+        rep.into,
+        rep.changed,
+        if rep.private_skipped > 0 {
+            format!(
+                ", {} private file(s) left out (no vault)",
+                rep.private_skipped
+            )
+        } else {
+            String::new()
+        }
+    );
+    for a in &rep.audits {
+        let state = if a.blocking > 0 {
+            "BLOCK"
+        } else if !a.findings.is_empty() {
+            "NOTE "
+        } else {
+            "CLEAN"
+        };
+        let block = match a.block {
+            Some(s) => format!("blocks at {s}"),
+            None => "never blocks".into(),
+        };
+        println!(
+            "  {state} {:<12} {:>7} ms  {} finding(s), {block}  `{}`",
+            a.name,
+            a.ms,
+            a.findings.len(),
+            a.command
+        );
+        for f in &a.findings {
+            let at = match (&f.path, f.line) {
+                (Some(p), Some(l)) => format!(" {p}:{l}"),
+                (Some(p), None) => format!(" {p}"),
+                _ => String::new(),
+            };
+            println!("    {:<8} {}{at}  {}", f.severity, f.rule, f.message);
+        }
+        if !a.completed && !a.tail.trim().is_empty() {
+            // Every line marked, so what the audit printed cannot pass for
+            // sc's own lines (RT AU-17).
+            println!("    end of what `{}` printed:", a.name);
+            for l in a.tail.trim_end().lines() {
+                println!("    | {l}");
+            }
+        }
+    }
+    if rep.blocking > 0 {
+        println!(
+            "{} finding(s) reach their audit's block level.",
+            rep.blocking
+        );
+    }
 }
 
 fn print_findings(findings: &[sc::integrity::Finding]) {
