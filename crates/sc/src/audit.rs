@@ -563,10 +563,21 @@ fn risky_code(ctx: &AuditContext) -> Vec<AuditFinding> {
 /// At most this many mutants per run, spread over the change.
 pub const MAX_MUTANTS: usize = 30;
 
-/// File types the mutation red team edits: code, not prose or data.
-const MUTANT_EXTENSIONS: &[&str] = &[
-    "rs", "py", "js", "mjs", "cjs", "ts", "tsx", "jsx", "go", "java", "kt", "kts", "c", "h", "cc",
-    "cpp", "cxx", "hpp", "cs", "rb", "php", "swift", "scala", "lua", "dart",
+/// Code in a language the red team has no parser for. A changed file of
+/// one of these types is listed in a `low` `mutants:unsupported` finding.
+/// The types it edits are the ones `grammar` reads, so the two lists
+/// cannot drift apart (review of #72: `.mts`, `.cts` and `.pyw` were
+/// parsed but never picked). Any other changed file is named in an `info`
+/// `mutants:not-code` finding, so nothing is passed over in silence.
+const UNPARSED_CODE_EXTENSIONS: &[&str] = &[
+    "go", "kt", "kts", "cc", "cpp", "cxx", "c++", "hh", "hpp", "hxx", "h++", "ino", "cs", "csx",
+    "fs", "fsx", "vb", "rb", "rake", "php", "phtml", "swift", "m", "mm", "scala", "sc", "groovy",
+    "gradle", "clj", "cljs", "cljc", "lua", "dart", "pyi", "pyx", "zig", "nim", "cr", "d", "v",
+    "ex", "exs", "erl", "hrl", "hs", "lhs", "ml", "mli", "elm", "r", "jl", "pl", "pm", "sh",
+    "bash", "zsh", "fish", "ps1", "psm1", "bat", "cmd", "vue", "svelte", "astro", "sol", "f",
+    "f90", "f95", "for", "pas", "ada", "adb", "ads", "cob", "cbl", "asm", "s", "wat", "gd", "hx",
+    "rkt", "scm", "lisp", "el", "tcl", "awk", "sql", "cu", "cuh", "metal", "glsl", "hlsl", "wgsl",
+    "shader", "odin", "mojo", "gleam", "purs", "re", "res", "coffee", "ls",
 ];
 
 /// One small, behaviour-changing edit, written with spaces around the
@@ -1037,18 +1048,25 @@ fn mutants(ctx: &AuditContext, timeout_secs: u64) -> (bool, Vec<AuditFinding>) {
     let mut files: Vec<(String, Vec<Vec<MutationSite>>)> = Vec::new();
     let mut skipped_as_tests = Vec::new();
     let mut unsupported: Vec<String> = Vec::new();
+    let mut not_code: Vec<String> = Vec::new();
     let mut code_lines = 0usize;
     for c in ctx.changes {
-        let ext = c.path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
-        if c.change == "deleted"
-            || !ext
-                .as_ref()
-                .is_some_and(|e| MUTANT_EXTENSIONS.contains(&e.as_str()))
-        {
+        if c.change == "deleted" {
             continue;
         }
+        let name = c.path.rsplit('/').next().unwrap_or(&c.path);
+        let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+        let code = ext
+            .as_deref()
+            .is_some_and(|e| mutants_can_read(e) || UNPARSED_CODE_EXTENSIONS.contains(&e));
         if (ctx.is_test_side)(&c.path) {
-            skipped_as_tests.push(c.path.clone());
+            if code {
+                skipped_as_tests.push(c.path.clone());
+            }
+            continue;
+        }
+        if !code {
+            not_code.push(c.path.clone());
             continue;
         }
         let (new, old) = match texts(ctx, c) {
@@ -1127,6 +1145,21 @@ fn mutants(ctx: &AuditContext, timeout_secs: u64) -> (bool, Vec<AuditFinding>) {
             message: format!(
                 "{n} changed code file(s) are in a language the red team has no parser for and were not broken: {}{}",
                 unsupported.join(", "),
+                if n > 10 { ", ..." } else { "" }
+            ),
+        });
+    }
+    if !not_code.is_empty() {
+        let n = not_code.len();
+        not_code.truncate(10);
+        out.push(AuditFinding {
+            severity: Severity::Info,
+            rule: "mutants:not-code".into(),
+            path: None,
+            line: None,
+            message: format!(
+                "{n} changed file(s) are not a code type the red team knows and were not broken: {}{}",
+                not_code.join(", "),
                 if n > 10 { ", ..." } else { "" }
             ),
         });
