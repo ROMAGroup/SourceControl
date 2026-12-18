@@ -31,6 +31,11 @@ audit  style    block=never timeout=60  python tools/style_audit.py
   Python would load in the script's place: a compiled `.pyc`, an
   extension module (`.so`, `.pyd`), a package's `__init__` or `__main__`,
   and the copies in `__pycache__`, which Python can run without the source.
+  `python -m` also puts the command's directory first before Python loads
+  its own helpers, so a file there named like a standard-library module
+  (`types.py`, `importlib/`) is protected too. The list is the union of
+  `sys.stdlib_module_names` for Python 3.11 to 3.13; a newer Python needs
+  it regenerated (`crates/sc/src/python_stdlib.rs`).
   Where the command changes directory, the script is protected in every
   directory it could run in; where that place cannot be worked out (`cd
   $DIR`, `cd ~/x`, a loop, a script run in the same shell such as

@@ -1199,6 +1199,16 @@ fn python_module(m: &str, r: &mut Reading) {
         r.name(&format!("{stem}.*"));
         r.name(&format!("{dir}__pycache__/{file}.*"));
     }
+    // `-m` puts the command's directory first on the search path before
+    // Python's module runner imports its own helpers, so a standard-library
+    // name planted there runs first: protect each of them, as a module, a
+    // package and a compiled copy (tenth review of #51).
+    for n in crate::python_stdlib::NAMES {
+        r.name(&format!("{n}.*"));
+        r.name(&format!("{n}/*"));
+        r.name(&format!("{n}/__pycache__/*"));
+        r.name(&format!("__pycache__/{n}.*"));
+    }
 }
 
 /// A shell's arguments: one-letter flags may be grouped (`-lc`,

@@ -18,6 +18,7 @@ pub mod lockfile;
 pub mod merge;
 pub mod packet;
 pub mod policy;
+mod python_stdlib;
 pub mod repo;
 pub mod report;
 pub mod scan;
