@@ -76,18 +76,18 @@ audit   mutants  block=medium timeout=1800  builtin:mutants
 ```
 - It needs `check` lines, and the checks must pass on the change first
   (otherwise one `high` finding, `mutants:checks-fail`, and nothing more).
-- It edits only lines the change adds, in code files (`.rs`, `.py`, `.js`,
-  `.ts`, `.go`, `.java`, `.c` and the like), never test code (under a
+- It edits only lines the change adds, in code files, never test code (under a
   `tests`-like directory or named like a test), check settings, check
-  scripts or held-out tests, and never inside quotes or comments. Each
-  file is read whole with its language's rules, so strings and comments
-  that span lines count: `/* */` (nested where the language nests them),
-  JS and TS template strings, Go raw strings, Rust strings and `r#"…"#`,
-  `"""` strings (Python `'''` too, and Kotlin, Swift, Java, Scala, C#,
-  Dart), C++ `R"(…)"`, C# `@"…"`, Lua `--`, `--[==[ ]==]` and
-  `[==[ ]==]`, Ruby `#` and `=begin`. Code on the same line before an
-  opener or after a closer is still edited. Expressions inside a
-  template string (`${…}`) count as text and are not edited. Python's
+  scripts or held-out tests. Each file is read with a real parser
+  ([tree-sitter](https://tree-sitter.github.io/) grammars for Rust,
+  Python, C, Java, JavaScript/JSX and TypeScript/TSX), and only an
+  operator or `true`/`false` token that the parser reports is edited.
+  So nothing inside a comment, string, template, JSX text or type is
+  ever touched, and code is found wherever it sits on its line. Code
+  files in any other language (Go, C++, Ruby, PHP, Kotlin and the rest)
+  are not edited and are listed in one `low` `mutants:unsupported`
+  finding. A file the parser finds an error in is a `medium`
+  `mutants:not-checked` finding, not skipped in silence. Python's
   `True`, `False`, `and` and `or` are not edited; only the spellings
   listed above are.
   Changed code files it treats as tests are listed in an `info` finding;
