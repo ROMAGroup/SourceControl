@@ -1123,6 +1123,10 @@ fn scripts_in_words(words: &[String], r: &mut Reading, depth: usize) {
             });
             if first.contains(['/', '\\']) && !plain_script {
                 r.unknown = true;
+                // Its shebang may name Python, which puts the file's own
+                // directory first for every import (thirteenth review of
+                // #51): protect that directory's Python files too.
+                python_script_dir(first, r);
             }
         }
         // A program this reader does not know, given a script (`find

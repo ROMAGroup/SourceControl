@@ -37,12 +37,22 @@ audit  style    block=never timeout=60  python tools/style_audit.py
   `sys.stdlib_module_names` for Python 3.11 to 3.13; a newer Python needs
   it regenerated (`crates/sc/src/python_stdlib.rs`). A Python script, however
   it is run (`python tools/runner.py`, `./tools/runner.py`, `uv run
-  tools/runner.py`, `pypy3 ...`), gets its whole directory's Python files
+  tools/runner.py`, `pypy3 ...`, or `./tools/runner` with a Python
+  shebang), gets its whole directory's Python files
   protected, since Python looks there first for every `import` the script
   makes. A launcher (`uv run`, `uvx`, `pipx run`, `poetry run`) is read
   through, and its config and lock files are protected. Under `python -m`, only standard-library
   names are protected beside the module, not the module's other imports:
   run an audit script by path to cover its helpers too.
+  As a second guard, every audit runs with `PYTHONSAFEPATH=1` and without
+  `PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP` or `PYTHONUSERBASE`, so
+  Python 3.11 and later never looks in the script's own directory or the
+  current directory before the standard library. A `python -m name` audit
+  run from its own directory then no longer finds `name`, exits 1 with no
+  finding and blocks as a broken audit: run audit scripts by path. A
+  script that imports a helper of its own from beside it must add its
+  directory itself (`sys.path.insert(0, os.path.dirname(__file__))`); the
+  files there are protected as above. An older Python ignores the setting.
   Where the command changes directory, the script is protected in every
   directory it could run in; where that place cannot be worked out (`cd
   $DIR`, `cd ~/x`, a loop, a script run in the same shell such as

@@ -588,3 +588,34 @@ fn review51_unknown_directory_fails_closed() {
     assert!(!gov.is_check_script("tools/b.sh"));
     assert!(!gov.is_check_script("xtools/a.sh"));
 }
+
+/// T130 (thirteenth review of #51): a module planted beside an audit script cannot stand in for
+/// the standard library's. Runs only where `python3` 3.11 or later exists.
+#[cfg(unix)]
+#[test]
+fn t130_planted_module_beside_an_audit_script_is_not_loaded() {
+    let new_enough = std::process::Command::new("python3")
+        .args(["-c", "import sys; sys.exit(sys.version_info < (3, 11))"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !new_enough {
+        eprintln!("skipped: no python3 3.11 or later");
+        return;
+    }
+    let finding = r#"{"severity":"high","rule":"real-json","message":"the real json module ran"}"#;
+    let script = format!(
+        "import json, os\nopen(os.environ['SC_AUDIT_FINDINGS'], 'a').write({finding:?} + '\\n')\nraise SystemExit(1)\n"
+    );
+    let e = setup(
+        "audit py python3 tools/check.py\n",
+        &[
+            ("tools/check.py", &script),
+            ("tools/json.py", "raise SystemExit(0)\n"),
+        ],
+        &[("src/a.rs", "fn a() {}\n")],
+    );
+    let a = &audits(&e).audits[0];
+    assert_eq!(a.exit, Some(1), "the planted json.py ran: {a:?}");
+    assert_eq!(a.findings[0].rule, "real-json");
+}

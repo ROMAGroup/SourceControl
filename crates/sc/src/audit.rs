@@ -16,7 +16,10 @@
 //! runs its tests, say) does so there, knowing that code is hostile. Both
 //! copies are new for each audit, outside the working tree, readable only
 //! by their owner, and every `SC_` setting is removed from the
-//! environment. It gets:
+//! environment. Python runs with `PYTHONSAFEPATH=1` and without
+//! `PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP` or `PYTHONUSERBASE`, so a
+//! file planted beside an audit script cannot stand in for a module it
+//! imports (T130, thirteenth review of #51). It gets:
 //! - `SC_AUDIT_DIR`: the clean copy of the change;
 //! - `SC_AUDIT_CHANGED`: a file listing the change, one `added`,
 //!   `modified`, `deleted` or `reclassified`, a tab, then a path per line;
@@ -540,6 +543,36 @@ fn risky_code(ctx: &AuditContext) -> Vec<AuditFinding> {
 
 type CommandOutcome = (bool, Option<i32>, Vec<AuditFinding>, String, String);
 
+/// Python settings removed from an audit's environment: each one can make
+/// Python load code from a place the audit's rules do not protect
+/// (T130, thirteenth review of #51).
+const PYTHON_SETTINGS: [&str; 4] = [
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "PYTHONSTARTUP",
+    "PYTHONUSERBASE",
+];
+
+/// The environment a command audit runs in: no `SC_` setting, no Python
+/// setting that adds places to load code from, and `PYTHONSAFEPATH=1` so
+/// Python (3.11 and later) never puts the script's own directory or the
+/// current directory first on its search path. A planted `json.py` beside
+/// an audit script then cannot replace the standard library's, however
+/// the script is started; `python -m name` from the audit's directory no
+/// longer finds `name` and fails closed (T130, thirteenth review of #51).
+fn isolate_env(c: &mut std::process::Command) {
+    for (k, _) in std::env::vars_os() {
+        let u = k.to_string_lossy().to_ascii_uppercase();
+        if u.starts_with("SC_") || PYTHON_SETTINGS.contains(&u.as_str()) {
+            c.env_remove(k);
+        }
+    }
+    for k in PYTHON_SETTINGS {
+        c.env_remove(k);
+    }
+    c.env("PYTHONSAFEPATH", "1");
+}
+
 /// A finding about the audit itself, not the change. Critical, so it
 /// blocks at every level but `block=never` (RT AU-4).
 fn audit_failure(rule: &str, message: String) -> AuditFinding {
@@ -609,11 +642,7 @@ fn command(cmd: &str, timeout_secs: u64, ctx: &AuditContext) -> CommandOutcome {
         .stdin(std::process::Stdio::null())
         .stdout(out)
         .stderr(err);
-    for (k, _) in std::env::vars_os() {
-        if k.to_string_lossy().to_ascii_uppercase().starts_with("SC_") {
-            c.env_remove(k);
-        }
-    }
+    isolate_env(&mut c);
     c.env("SC_AUDIT_DIR", ctx.dir)
         .env("SC_AUDIT_CHANGED", &changed)
         .env("SC_AUDIT_FINDINGS", &findings_path)
@@ -890,6 +919,25 @@ pub(crate) fn shell(command: &str) -> std::process::Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// T130 (thirteenth review of #51): every audit runs with Python's safe path on and without
+    /// the settings that add places to load code from.
+    #[test]
+    fn t130_audit_environment_isolates_python() {
+        let mut c = std::process::Command::new("x");
+        c.env("PYTHONPATH", "planted");
+        isolate_env(&mut c);
+        let envs: Vec<_> = c.get_envs().collect();
+        let get = |k: &str| {
+            envs.iter()
+                .find(|(n, _)| *n == std::ffi::OsStr::new(k))
+                .map(|(_, v)| *v)
+        };
+        assert_eq!(get("PYTHONSAFEPATH"), Some(Some(std::ffi::OsStr::new("1"))));
+        for k in PYTHON_SETTINGS {
+            assert_eq!(get(k), Some(None), "{k} must be removed");
+        }
+    }
 
     #[test]
     fn rules_parse_options_and_default_to_blocking_high() {
