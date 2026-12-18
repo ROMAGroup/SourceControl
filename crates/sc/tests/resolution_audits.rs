@@ -772,3 +772,93 @@ fn t141_a_side_branch_whose_tests_fail_alone_still_has_its_audits_counted() {
     let ev = e.repo.evidence("main", 0, None).unwrap();
     assert!(ev.ok, "{ev:?}");
 }
+
+/// `feat` = A (adds a risky `src/b.rs`), then B (writes `b_path`).
+/// Returns (A, B).
+fn feat_a_then_b(e: &Env, b_path: &str, b_text: &str) -> (String, String) {
+    e.repo.switch("feat", None, true, &person("x")).unwrap();
+    put(
+        &e.root,
+        "src/b.rs",
+        &format!("fn b(input: &str) {{\n{RISKY}}}\n"),
+    );
+    let a = commit(e, "A", agent()).unwrap();
+    put(&e.root, b_path, b_text);
+    let b = commit(e, "B", agent()).unwrap();
+    e.repo.switch("main", None, false, &person("x")).unwrap();
+    (a, b)
+}
+
+/// A check result for `b` made while `main` points at `a`, so its audits
+/// start at `a` and never see `a`'s lines; then `main` is put back.
+fn verify_against_a_moved_main(e: &Env, a: &str, b: &str) {
+    let main = e.repo.branches().unwrap()["main"].clone();
+    move_main(e, a);
+    let r = e
+        .repo
+        .verify(b, "main", None, &person("ci"), None)
+        .unwrap()
+        .audits
+        .unwrap();
+    assert_eq!(
+        r.blocking, 0,
+        "audited from A, so A's line is unseen: {r:?}"
+    );
+    move_main(e, &main);
+}
+
+/// T141 (R81-5): a check result counts only if its audits started where
+/// the change starts on the branch now (or earlier). One made while
+/// `main` pointed elsewhere does not let an agent's `sc merge` land a
+/// line its audits never saw.
+#[test]
+fn t141_a_record_audited_from_elsewhere_does_not_cover_a_merge() {
+    let e = repo();
+    let (a, b) = feat_a_then_b(&e, "src/c.rs", "fn c() {}\n");
+    verify_against_a_moved_main(&e, &a, &b);
+    assert!(
+        e.repo.merge("feat", &agent(), None).is_err(),
+        "landed with a record whose audits never saw src/b.rs"
+    );
+    // Verified from where `feat` starts on `main`, the line is found.
+    let r = e
+        .repo
+        .verify(&b, "main", None, &person("ci"), None)
+        .unwrap()
+        .audits
+        .unwrap();
+    assert!(r.blocking > 0, "{r:?}");
+    assert!(e.repo.merge("feat", &agent(), None).is_err());
+    let _ = &e.d;
+}
+
+/// T141 (R81-5): the same holds when `sc evidence` judges a hand-moved
+/// merge commit by the side branch's record.
+#[test]
+fn t141_a_record_audited_from_elsewhere_does_not_cover_a_hand_moved_merge() {
+    let e = repo();
+    let (a, b) = feat_a_then_b(&e, "src/a.rs", "fn a() {\n    two();\n}\n");
+    let ours = branch(&e, "ours", "src/a.rs", "fn a() {\n    one();\n}\n");
+    e.repo
+        .verify(&ours, "main", None, &person("ci"), None)
+        .unwrap();
+    e.repo.merge("ours", &agent(), None).unwrap();
+    verify_against_a_moved_main(&e, &a, &b);
+    e.repo.switch("tmp", None, true, &person("x")).unwrap();
+    assert_eq!(
+        e.repo.merge("feat", &agent(), None).unwrap().outcome,
+        "conflicts"
+    );
+    put(&e.root, "src/a.rs", "fn a() {\n    one();\n    two();\n}\n");
+    let tip = commit(&e, "merge feat", agent()).unwrap();
+    e.repo.switch("main", None, false, &person("x")).unwrap();
+    move_main(&e, &tip);
+    e.repo
+        .verify(&tip, "main", None, &person("ci"), None)
+        .unwrap();
+    let ev = e.repo.evidence("main", 0, None).unwrap();
+    assert!(!ev.ok, "{ev:?}");
+    let c = ev.commits.iter().find(|c| c.id == tip).unwrap();
+    let p = c.problem.as_deref().unwrap_or_default();
+    assert!(p.contains(&format!("sc verify {}", &b[..12])), "{p}");
+}

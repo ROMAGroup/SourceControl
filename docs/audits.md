@@ -208,6 +208,11 @@ a guess at a private finding). Then:
   on the target is audited against where it landed (its first parent, or
   its merge base with the branch before the merge that brought it in),
   not against itself, so verifying it late still sees its lines.
+- A record keeps where its audits started (`base`). Where the rules name
+  audits, a record counts only if that is where the change starts on the
+  branch now, or earlier: audits see only lines after their base, so a
+  record made while the branch pointed elsewhere (a hand edit, another
+  clone) is not used, and `sc verify` must run again.
 - The merge commit's own record is not accepted where the rules name
   audits, so `sc evidence` asks for an `sc verify` of the merge commit.
 - Format 1 records (no audits) keep their old signed bytes, so records

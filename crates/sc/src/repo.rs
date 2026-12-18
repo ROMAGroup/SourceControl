@@ -3984,8 +3984,16 @@ impl Repo {
     }
 
     /// Whether `commit` has an acceptable check record for going into `branch`.
-    fn check_status(&self, gov: &Governance, commit: &str, branch: &str) -> Result<CheckStatus> {
-        let r = match self.best_record(gov, commit, branch)? {
+    /// `start` is where the change starts on `branch` now (its merge base
+    /// with the branch, `None` for no common history).
+    fn check_status(
+        &self,
+        gov: &Governance,
+        commit: &str,
+        branch: &str,
+        start: Option<&str>,
+    ) -> Result<CheckStatus> {
+        let r = match self.best_record(gov, commit, branch, start)? {
             Ok(r) => r,
             Err(why) => return Ok(CheckStatus::Missing(why)),
         };
@@ -4011,12 +4019,16 @@ impl Repo {
     }
 
     /// The record that decides `commit`'s result on `branch`, or why there
-    /// is none.
+    /// is none. Where the rules name audits, a record counts only if its
+    /// audits started at `start` (where the change starts on the branch
+    /// now) or before it: audits see only lines after their base, so one
+    /// made while the branch pointed elsewhere misses lines (R81-5).
     fn best_record(
         &self,
         gov: &Governance,
         commit: &str,
         branch: &str,
+        start: Option<&str>,
     ) -> Result<std::result::Result<CheckRecord, String>> {
         let mut why = "no check result is recorded for this commit".to_string();
         // The newest acceptable record by its own (signed) time decides, not
@@ -4026,6 +4038,17 @@ impl Repo {
         for r in self.check_records(commit)? {
             match r.verify(gov, &self.id, commit, branch) {
                 Err(e) => why = format!("a recorded result {e}"),
+                Ok(())
+                    if !gov.audits.is_empty()
+                        && !self.audits_cover(r.base.as_deref(), start)? =>
+                {
+                    why = format!(
+                        "a recorded result's audits started at {}, not where the change starts on {branch} now, so they may have missed lines",
+                        r.base
+                            .as_deref()
+                            .map_or("nothing", |b| &b[..b.len().min(12)])
+                    )
+                }
                 Ok(()) => {
                     let rank = (r.time, !r.passed(), r.blocking_audits(gov).len());
                     if best.as_ref().is_none_or(|(b, _)| rank >= *b) {
@@ -4035,6 +4058,16 @@ impl Repo {
             }
         }
         Ok(best.map(|(_, r)| r).ok_or(why))
+    }
+
+    /// Whether audits that started at `base` saw every line after `start`:
+    /// `base` is `start` or one of its ancestors, or nothing at all.
+    fn audits_cover(&self, base: Option<&str>, start: Option<&str>) -> Result<bool> {
+        Ok(match (base, start) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(b), Some(s)) => self.is_ancestor(b, s)?,
+        })
     }
 
     fn export(&self, snap: &Snapshot, dir: &Path, v: Option<&Vault>) -> Result<()> {
@@ -4172,7 +4205,12 @@ impl Repo {
             repository: self.id.clone(),
             commit: commit.clone(),
             into: into.to_string(),
-            base,
+            // Where the audits started, which `best_record` checks; with
+            // no audits, where the change starts.
+            base: match &audits {
+                Some(r) => r.base.clone(),
+                None => base,
+            },
             checks,
             replay,
             restored: restore.into_iter().map(|r| r.0).collect(),
@@ -4743,7 +4781,7 @@ impl Repo {
         let mut protected = protected;
         let mut audits_after = None;
         if protected_branch && gov.needs_record() {
-            let rec = self.check_status(gov, theirs, branch)?;
+            let rec = self.check_status(gov, theirs, branch, base)?;
             match rec {
                 CheckStatus::Passed {
                     replay_failed,
@@ -5053,10 +5091,23 @@ impl Repo {
                         // them, covers those (R81-3).
                         let mut own_blocked: Vec<String> = Vec::new();
                         let mut own_after: Option<u64> = None;
+                        // Where each record's audits must have started
+                        // (R81-5): where that commit starts on the branch.
+                        let theirs_start = self.merge_base(p1, theirs)?;
+                        let judged_start = if judged == theirs {
+                            theirs_start.clone()
+                        } else {
+                            self.merge_base(p1, judged)?
+                        };
                         if gov.needs_record() {
                             // Edited tests whose originals fail still need approval.
                             if judged != theirs {
-                                match self.check_status(&gov, theirs, branch)? {
+                                match self.check_status(
+                                    &gov,
+                                    theirs,
+                                    branch,
+                                    theirs_start.as_deref(),
+                                )? {
                                     CheckStatus::Passed {
                                         replay_failed,
                                         audit_blocked,
@@ -5075,7 +5126,12 @@ impl Repo {
                                     // merge commit's record re-runs them
                                     // all), but its audits still count.
                                     _ if gov.audits.is_empty() => {}
-                                    _ => match self.best_record(&gov, theirs, branch)? {
+                                    _ => match self.best_record(
+                                        &gov,
+                                        theirs,
+                                        branch,
+                                        theirs_start.as_deref(),
+                                    )? {
                                         Ok(r) => {
                                             let blocked = r.blocking_audits(&gov);
                                             if !blocked.is_empty() {
@@ -5093,7 +5149,12 @@ impl Repo {
                                     },
                                 }
                             }
-                            match self.check_status(&gov, judged, branch)? {
+                            match self.check_status(
+                                &gov,
+                                judged,
+                                branch,
+                                judged_start.as_deref(),
+                            )? {
                                 CheckStatus::Passed {
                                     replay_failed,
                                     audit_blocked,
