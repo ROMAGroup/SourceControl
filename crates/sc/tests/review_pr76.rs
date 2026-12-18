@@ -145,3 +145,35 @@ fn rv76_5_literals_and_lifetimes_do_not_hide_a_marker() {
         );
     }
 }
+
+/// Every kind of literal is skipped as its own kind. A raw string, raw byte
+/// string or raw C string ends at its quote, not at a backslash, so a
+/// spaced marker after one that ends in `\` is still seen; and a quote in a
+/// character or byte literal opens no string.
+#[test]
+fn pr76_raw_literals_and_char_quotes_do_not_swallow_a_marker() {
+    for lit in [
+        r#"const _: &core::ffi::CStr = cr"\";"#,
+        r##"const _: &core::ffi::CStr = cr#"\"#;"##,
+        r#"const _: &str = r"\";"#,
+        r##"const _: &str = r#"\"#;"##,
+        r#"const _: &[u8] = br"\";"#,
+        r##"const _: &[u8] = br#"\"#;"##,
+        r#"const _: char = '"';"#,
+        r#"const _: u8 = b'"';"#,
+    ] {
+        let new = RS.replace("#[test]\n", &format!("{lit}\n# [ ignore ]\n#[test]\n"));
+        assert!(
+            !blocks("tests/a.rs", RS, &new).is_empty(),
+            "spaced marker after {lit:?} not seen"
+        );
+    }
+}
+
+/// An inner `cfg` written as `#`, `!` and `[..]` on three lines drops the
+/// whole file's tests and is seen.
+#[test]
+fn pr76_inner_cfg_split_over_three_lines() {
+    let new = format!("#\n!\n[cfg(any())]\n{RS}");
+    assert!(!blocks("tests/a.rs", RS, &new).is_empty());
+}
