@@ -26,9 +26,12 @@ foundation.
   1.3 transport, the public/private/never policy, the secret scanner, the
   `sc` CLI and the HTML report.
 
-There is no network server or review UI yet. The UI engine, scui, is a
-prototype in `ui/` ([docs/ui/engine.md](docs/ui/engine.md)). What to build next:
-[BUILD.md](BUILD.md).
+There is no network server or review UI yet. The UI will be Dart (AOT) +
+Flutter, usable by agents as fully as by people (studio lead, 2026-12-18;
+handbook standards/agent-operable-ui.md). scui, the earlier Rust UI engine
+prototype in `ui/`, gets no new work; its code stays for reference and its
+budgets ([docs/ui/engine.md](docs/ui/engine.md)) are the bar Flutter must
+meet. What to build next: [BUILD.md](BUILD.md).
 
 ## Build and test
 ```sh
@@ -62,7 +65,7 @@ macOS (tier 3); a red run there is fixed before anything else merges.
 | `xtask/` | Cross-platform repo tooling (`cargo xtask ...`). |
 | `docs/agents/` | Security workflow and role briefs for agents. |
 | `docs/security/` | Threat model, crypto choices, data placement, research, audits, red-team reports. |
-| `ui/` | scui, the UI engine: `scui/` core, `shell/` window and `listbench`, `bench/measure.py`, `baseline/` GPUI comparison app. Own Cargo workspace. |
+| `ui/` | scui, the frozen UI engine prototype: `scui/` core, `shell/` window and `listbench`, `bench/measure.py`, `baseline/` GPUI comparison app. Own Cargo workspace. |
 | `docs/ui/` | Product and design context for any human-facing UI; `engine.md` for scui. |
 | `BUILD.md` | Brief for the next build stage. No decisions in it. |
 
