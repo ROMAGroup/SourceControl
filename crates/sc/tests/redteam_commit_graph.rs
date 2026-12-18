@@ -713,9 +713,9 @@ fn review2_inflated_range_refuses_a_clean_landing() {
         &[(c1, 6), (x, 10), (c, 3), (dd, 4), (g, 5), (q, 11), (m, 12)],
     );
     a_repo.switch("fb", None, false, &person()).unwrap();
-    // Today the first landing is refused, the cache is kept, and the next
-    // one is refused the same way (checked by hand), so the branch can
-    // never land while the file stays.
+    // Before #47 the first landing was refused, the cache kept, and the
+    // next one refused the same way, so the branch could never land while
+    // the file stayed.
     let res = a_repo
         .land(&hub, "fb", "main", &person(), None, None)
         .map(|r| r.outcome);
@@ -805,7 +805,8 @@ fn issue_46_inflated_range_does_not_void_a_valid_approval_in_evidence() {
             .collect::<Vec<_>>()
     );
 }
-/// Review of PR #47 (session_01DUMY7rXQ1XgaBGdjGY75R1): when the exact
+
+/// From the review of PR #47, re-committed by a later author: when the exact
 /// range contradicts the fast one, the damaged `commit-graph` must be
 /// removed, as every other inconsistency removes it. Same history as
 /// `review2_inflated_range_refuses_a_clean_landing`; nothing else tested
@@ -870,9 +871,9 @@ fn review3_confirmed_refusal_drops_the_damaged_cache() {
         ],
     );
     a_repo.switch("fb", None, false, &person()).unwrap();
-    // Today the first landing is refused, the cache is kept, and the next
-    // one is refused the same way (checked by hand), so the branch can
-    // never land while the file stays.
+    // Before #47 the first landing was refused, the cache kept, and the
+    // next one refused the same way, so the branch could never land while
+    // the file stayed.
     let res = a_repo
         .land(&hub, "fb", "main", &person(), None, None)
         .map(|r| r.outcome);
