@@ -2263,10 +2263,10 @@ impl Repo {
             v,
         )?;
         // A conflict resolution writes lines neither side had, and they
-        // land with the merge commit itself, which no `sc verify` covers:
-        // a later verify of the merge commit audits nothing new, since it
-        // is its own merge base. So the protected branch's audits read what
-        // the resolution wrote here, before it lands (R81-1).
+        // land with the merge commit itself, which no `sc verify` covers
+        // before it lands. So the protected branch's audits read what the
+        // resolution wrote here (R81-1). A verify after it lands audits the
+        // same paths (`run_audits`, R81-2), but by then it is on the branch.
         if let (Some(m), Some(parent_id), Some(theirs_snap)) =
             (&merge, parent.as_deref(), theirs_snap.as_ref())
             && gov.is_protected_branch(&refs.head)
@@ -4227,7 +4227,19 @@ impl Repo {
             }
             None => gov.audits.iter().collect(),
         };
-        let base = self.merge_base(&into_tip, &commit)?;
+        let mut base = self.merge_base(&into_tip, &commit)?;
+        // A merge commit already on `into` is its own merge base, so the
+        // usual diff is empty. Audit what its conflict resolution wrote
+        // instead, against both parents, as `commit` does before such a
+        // merge lands on a protected branch (R81-2): one made elsewhere
+        // and moved onto `into` must not pass `sc verify` unaudited.
+        let mut theirs_snap: Option<Snapshot> = None;
+        if base.as_deref() == Some(commit.as_str())
+            && let [ours, theirs] = self.read_commit(&commit)?.parents.as_slice()
+        {
+            theirs_snap = Some(self.snapshot(theirs, v)?);
+            base = Some(ours.clone());
+        }
         let mut snap = self.snapshot(&commit, v)?;
         let mut base_snap = match &base {
             Some(b) => self.snapshot(b, v)?,
@@ -4238,9 +4250,19 @@ impl Repo {
             private_skipped = snap.values().filter(|e| e.class != Class::Public).count();
             snap.retain(|_, e| e.class == Class::Public);
             base_snap.retain(|_, e| e.class == Class::Public);
+            if let Some(t) = theirs_snap.as_mut() {
+                t.retain(|_, e| e.class == Class::Public);
+            }
         }
+        // For a merge commit: only paths that differ from both parents
+        // are the resolution's own.
+        let resolution_wrote = |p: &str| match &theirs_snap {
+            Some(t) => t.get(p).map(|e| &e.key) != snap.get(p).map(|e| &e.key),
+            None => true,
+        };
         let changes: Vec<audit::ChangedPath> = diff_snapshots(&base_snap, &snap)
             .into_iter()
+            .filter(|c| resolution_wrote(&c.path))
             .map(|c| audit::ChangedPath {
                 change: c.change,
                 public: c.class == Class::Public,
@@ -4251,7 +4273,15 @@ impl Repo {
         if v.is_none() {
             tools_snap.retain(|_, e| e.class == Class::Public);
         }
-        let base_file = |p: &str| -> Option<Vec<u8>> { self.read_entry(base_snap.get(p)?, v).ok() };
+        // For a merge commit, "before" is both parents at once: a line
+        // either side had is not the resolution's.
+        let base_file = |p: &str| -> Option<Vec<u8>> {
+            let read = |s: &Snapshot| s.get(p).and_then(|e| self.read_entry(e, v).ok());
+            match &theirs_snap {
+                None => read(&base_snap),
+                Some(t) => both_sides(read(&base_snap), read(t)),
+            }
+        };
         let is_test_side = |p: &str| test_side(&gov, p);
         // A red team that runs the checks does so with held-out tests from
         // the target branch, as `verify` does, not the change's version.
@@ -4303,7 +4333,8 @@ impl Repo {
     /// result, before the merge commit lands. A line either side already
     /// had is not the resolution's: each side was audited on its own way
     /// in. Blocking findings refuse the commit: the resolution's lines
-    /// never reach a `sc verify`, so no approval can cover them (R81-1).
+    /// reach no `sc verify` before they land, so no approval can cover
+    /// them (R81-1).
     #[allow(clippy::too_many_arguments)]
     fn audit_resolution(
         &self,
@@ -4326,15 +4357,7 @@ impl Repo {
         // written by the resolution.
         let base_file = |p: &str| -> Option<Vec<u8>> {
             let read = |s: &Snapshot| s.get(p).and_then(|e| self.read_entry(e, v).ok());
-            match (read(parent_snap), read(theirs_snap)) {
-                (None, None) => None,
-                (ours, theirs) => {
-                    let mut both = ours.unwrap_or_default();
-                    both.push(b'\n');
-                    both.extend(theirs.unwrap_or_default());
-                    Some(both)
-                }
-            }
+            both_sides(read(parent_snap), read(theirs_snap))
         };
         // The copy holds the bytes this commit stores, not whatever the
         // working tree holds by the time the audit reads it.
@@ -4420,7 +4443,7 @@ impl Repo {
             return Ok(());
         }
         Err(RepoError::Governance(format!(
-            "{branch}'s audits block on lines this conflict resolution wrote: {}. A merge commit's own lines never go through `sc verify`, so they cannot land on {branch} unreviewed. Resolve the conflict on {b} instead (`sc switch {b}`, `sc merge {branch}`), run `sc verify {b} --into {branch}`, have a person approve it, then merge; or `sc merge --abort`",
+            "{branch}'s audits block on lines this conflict resolution wrote: {}. A merge commit's own lines go through no `sc verify` before they land, so they cannot land on {branch} unreviewed. Resolve the conflict on {b} instead (`sc switch {b}`, `sc merge {branch}`), run `sc verify {b} --into {branch}`, have a person approve it, then merge; or `sc merge --abort`",
             blocked.join("; "),
             b = m.branch
         )))
@@ -5322,9 +5345,6 @@ pub struct AuditReport {
 /// A path with its contents before and after a change (none: absent).
 type BeforeAfter = (String, Option<Vec<u8>>, Option<Vec<u8>>);
 
-/// How an audit with blocking findings is listed among the things a
-/// person must approve. A path with the same name would only need the
-/// same approval.
 /// One run of audits: which rules, the copy they read and what they are
 /// told. `sc audits` and `sc verify` audit a stored commit; a merge commit
 /// audits what its conflict resolution wrote before it lands (R81-1).
@@ -5354,6 +5374,24 @@ fn test_side(gov: &Governance, p: &str) -> bool {
         || gov.is_holdout(p)
 }
 
+/// Both sides' contents of a path, one after the other, as the "before"
+/// of a merge's conflict resolution: only lines neither side had count
+/// as the resolution's own.
+fn both_sides(ours: Option<Vec<u8>>, theirs: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    match (ours, theirs) {
+        (None, None) => None,
+        (ours, theirs) => {
+            let mut both = ours.unwrap_or_default();
+            both.push(b'\n');
+            both.extend(theirs.unwrap_or_default());
+            Some(both)
+        }
+    }
+}
+
+/// How an audit with blocking findings is listed among the things a
+/// person must approve. A path with the same name would only need the
+/// same approval.
 fn audit_item(name: &str) -> String {
     format!("audit {name} (blocking findings)")
 }

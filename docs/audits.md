@@ -186,13 +186,18 @@ a guess at a private finding). Then:
 - A merge where both sides brought changes runs the checks on the
   merged result. On a protected branch with audits it also runs them on
   what the conflict resolution wrote: the paths that end up different
-  from both sides, where only lines neither side had count as new. Those
-  lines land with the merge commit and never go through `sc verify` (a
-  verify of a merge commit has nothing new to audit: it is its own merge
-  base), so a blocking finding there refuses the commit instead of
-  waiting for an approval. Resolve the conflict on the branch, verify it
-  and get it approved there. `builtin:secrets` reads whole files, so a
-  finding already in a side's half of a conflicted file is read again.
+  from both sides, where only lines neither side had count as new. A
+  blocking finding there refuses the commit instead of waiting for an
+  approval. Resolve the conflict on the branch, verify it and get it
+  approved there. `builtin:secrets` reads whole files, so a finding
+  already in a side's half of a conflicted file is read again.
+- A merge commit already on the target is its own merge base. `sc verify`
+  of it (and `sc audits`) audits the same thing: the paths its
+  resolution wrote, against both parents. So a resolution made on an
+  unprotected branch and moved onto a protected one by hand, or pushed
+  from a client that skips these checks, still gets its findings
+  recorded, and `sc evidence` (which a remote uses to judge a push) wants
+  a person's approval given after them.
 - The merge commit's own record is not accepted where the rules name
   audits, so `sc evidence` asks for an `sc verify` of the merge commit.
 - Format 1 records (no audits) keep their old signed bytes, so records
