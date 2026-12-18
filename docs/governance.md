@@ -105,7 +105,9 @@ audit      secrets builtin:secrets # an audit or red team: see audits.md
   check (for example by someone editing `.sc` by hand) shows up as a
   violation.
 - `sc rules <path>` says who owns a path, whether changing it needs
-  approval, and whether the current agent may change it.
+  approval, and whether the current agent may change it. It reads the
+  path as the file system would, links included; a path outside the
+  repository has no rules here, so `sc rules` and `sc why` say so and fail.
 
 ## A shared remote enforces the rules
 `sc push` sends work to another copy of the repository (a folder on a
