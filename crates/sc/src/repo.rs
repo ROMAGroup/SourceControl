@@ -4190,6 +4190,31 @@ impl Repo {
             tools_snap.retain(|_, e| e.class == Class::Public);
         }
         let base_file = |p: &str| -> Option<Vec<u8>> { self.read_entry(base_snap.get(p)?, v).ok() };
+        // What a mutation red team never breaks, as `verify` puts it back.
+        let is_test_side = |p: &str| {
+            audit::is_test_code(p)
+                || gov.is_listed_test(p)
+                || integrity::is_check_config(p)
+                || gov.is_check_script(p)
+                || gov.is_holdout(p)
+        };
+        // A red team that runs the checks does so with held-out tests from
+        // the target branch, as `verify` does, not the change's version.
+        let mut checks_snap = snap.clone();
+        checks_snap.retain(|p, _| !gov.is_holdout(p));
+        for (p, e) in &tools_snap {
+            if gov.is_holdout(p) {
+                checks_snap.insert(p.clone(), e.clone());
+            }
+        }
+        let fresh_copy = || -> std::io::Result<PathBuf> {
+            let d = scratch_dir("audit-run").map_err(|e| std::io::Error::other(e.to_string()))?;
+            if let Err(e) = self.export(&checks_snap, &d, v) {
+                let _ = fs::remove_dir_all(&d);
+                return Err(std::io::Error::other(e.to_string()));
+            }
+            Ok(d)
+        };
         // Every audit gets new copies of its own: one audit (or the change's
         // code it runs) cannot rewrite what the next one reads (RT AU-3).
         let mut audits = Vec::with_capacity(rules.len());
@@ -4216,6 +4241,9 @@ impl Repo {
                     into,
                     base: base.as_deref(),
                     changes: &changes,
+                    checks: &gov.checks,
+                    is_test_side: &is_test_side,
+                    fresh_copy: &fresh_copy,
                 };
                 Ok::<_, RepoError>(audit::run(r, &ctx))
             })();

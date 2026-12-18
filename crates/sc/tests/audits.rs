@@ -180,9 +180,16 @@ fn t129_a_broken_audit_fails_closed() {
     let cases = [
         (exit_with(2), "audit-error"),
         (exit_with(1), "audit-failed"),
+        // `sh` exits 127 for a missing command, an error. `cmd /C` on
+        // Windows exits 1, which reads as "found something" with nothing
+        // written: a different rule, still critical and blocking.
         (
             "this-command-does-not-exist-sc-audit".to_string(),
-            "audit-error",
+            if cfg!(windows) {
+                "audit-failed"
+            } else {
+                "audit-error"
+            },
         ),
         (emit("not json at all", 0), "audit-output-invalid"),
         (

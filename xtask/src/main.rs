@@ -17,7 +17,7 @@ use std::io::{BufRead, BufReader};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
 
-#[derive(PartialEq)]
+#[derive(Debug, PartialEq)]
 enum Outcome {
     Pass,
     Fail,
@@ -107,6 +107,205 @@ fn filtered_to_nothing(line: &str) -> bool {
     count("passed") + count("failed") + count("ignored") == 0 && count("filtered out") > 0
 }
 
+/// Every test in the workspace, with the test binaries run side by side.
+/// `cargo test` runs one binary at a time, so on a 4-core runner most cores
+/// sat idle and the step neared the CI budget (handbook speed.md). One
+/// binary runs per core, each with one test thread (see `binary_command`).
+/// The same tests run, each binary's output is printed whole when it ends, and the
+/// "every test filtered out" check still applies. Doc tests run after.
+fn all_tests() -> Step {
+    let name = "tests";
+    println!("\n==> {name}: cargo test --workspace (test binaries in parallel), then --doc");
+    let started = Instant::now();
+    let built = Command::new("cargo")
+        .args(["test", "--workspace", "--no-run", "--message-format=json"])
+        .stderr(Stdio::inherit())
+        .output();
+    let built = match built {
+        Ok(o) => o,
+        Err(e) => {
+            return Step {
+                name,
+                outcome: Outcome::NotRun(format!("could not start cargo: {e}")),
+                secs: None,
+            };
+        }
+    };
+    if !built.status.success() {
+        return Step {
+            name,
+            outcome: Outcome::Fail,
+            secs: Some(started.elapsed().as_secs()),
+        };
+    }
+    let bins = test_binaries(&String::from_utf8_lossy(&built.stdout));
+    if bins.is_empty() {
+        return Step {
+            name,
+            outcome: Outcome::NotRun("cargo built no test binary".into()),
+            secs: None,
+        };
+    }
+    let jobs = std::thread::available_parallelism().map_or(2, |n| n.get());
+    let (failed, emptied) = run_binaries(bins, jobs);
+    let (mut outcome, note) = tests_outcome(failed, emptied);
+    if let Some(note) = note {
+        println!("\n{note}");
+    }
+    let mut doc = Command::new("cargo");
+    doc.args(["test", "--workspace", "--doc"]);
+    let doc = run_tests(doc, "cargo");
+    if outcome == Outcome::Pass && doc != Outcome::Pass {
+        outcome = doc;
+    }
+    Step {
+        name,
+        outcome,
+        secs: Some(started.elapsed().as_secs()),
+    }
+}
+
+/// A test binary cargo built: what it tests, where it is, where to run it
+/// (its package's directory, as `cargo test` does).
+/// How one test binary is run. `--test-threads=1` because `jobs` binaries
+/// already run at once, one per core: left at its default, each binary
+/// would start a test thread per core too, so a 4-core runner ran about 16
+/// tests at once. Tests with a wall-clock limit then failed for want of a
+/// core, not for a bug: `rv59_15_...` (2 s) took 2.2 to 2.4 s and
+/// `rv_11_...` (1 s lock wait) lost its child, 3 of 6 local runs (seventh
+/// review of #72). No two binaries share a file, directory or variable;
+/// the shared thing was the CPU. One thread per binary keeps the total at
+/// the core count, as plain `cargo test` does.
+fn binary_command(bin: &TestBinary) -> Command {
+    let mut c = Command::new(&bin.exe);
+    c.arg("--test-threads=1").current_dir(&bin.dir);
+    c
+}
+
+/// Runs `bins`, `jobs` at a time, printing each binary's output whole when
+/// it ends. Returns how many failed (or did not start) and how many ran no
+/// test because every test was filtered out.
+fn run_binaries(bins: Vec<TestBinary>, jobs: usize) -> (usize, usize) {
+    let queue = std::sync::Mutex::new(bins.into_iter());
+    let failed = std::sync::atomic::AtomicUsize::new(0);
+    let emptied = std::sync::atomic::AtomicUsize::new(0);
+    let print = std::sync::Mutex::new(());
+    std::thread::scope(|s| {
+        for _ in 0..jobs.max(1) {
+            s.spawn(|| {
+                loop {
+                    let next = queue.lock().unwrap().next();
+                    let Some(bin) = next else { break };
+                    let out = binary_command(&bin).output();
+                    let _held = print.lock().unwrap();
+                    println!("     Running {} ({})", bin.target, bin.exe);
+                    match out {
+                        Ok(o) => {
+                            let text = String::from_utf8_lossy(&o.stdout);
+                            for line in text.lines() {
+                                println!("{line}");
+                                if filtered_to_nothing(line) {
+                                    emptied.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                }
+                            }
+                            eprint!("{}", String::from_utf8_lossy(&o.stderr));
+                            if !o.status.success() {
+                                failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                        Err(e) => {
+                            println!("could not start {}: {e}", bin.exe);
+                            failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (failed.into_inner(), emptied.into_inner())
+}
+
+/// The tests step's result from the binaries' counts, and what to tell the
+/// reader when it fails.
+fn tests_outcome(failed: usize, emptied: usize) -> (Outcome, Option<String>) {
+    let plural = |n: usize| if n == 1 { "y" } else { "ies" };
+    if failed > 0 {
+        (
+            Outcome::Fail,
+            Some(format!("{failed} test binar{} failed", plural(failed))),
+        )
+    } else if emptied > 0 {
+        (
+            Outcome::Fail,
+            Some(format!(
+                "{emptied} test binar{} ran no test: every test was filtered out. A name meant as `--test <name>` is missing its `--test`?",
+                plural(emptied)
+            )),
+        )
+    } else {
+        (Outcome::Pass, None)
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct TestBinary {
+    target: String,
+    exe: String,
+    dir: std::path::PathBuf,
+}
+
+/// The test binaries in `cargo test --no-run --message-format=json` output.
+fn test_binaries(json_lines: &str) -> Vec<TestBinary> {
+    let mut out: Vec<TestBinary> = json_lines
+        .lines()
+        .filter(|l| l.contains(r#""reason":"compiler-artifact""#) && test_profile(l))
+        .filter_map(|l| {
+            let exe = json_str(l, "executable")?;
+            let manifest = json_str(l, "manifest_path")?;
+            let target = json_str(l, "src_path")?;
+            let dir = std::path::Path::new(&manifest).parent()?.to_path_buf();
+            Some(TestBinary { target, exe, dir })
+        })
+        .collect();
+    out.sort_by(|a, b| a.exe.cmp(&b.exe));
+    out.dedup_by(|a, b| a.exe == b.exe);
+    out
+}
+
+/// Whether the artifact was built with the test profile: a test binary.
+/// The target object has a `"test":true` of its own (the target can be
+/// tested), so only the profile counts; the plain `sc` binary has it too.
+fn test_profile(line: &str) -> bool {
+    line.split_once(r#""profile":{"#)
+        .and_then(|(_, rest)| rest.split_once('}'))
+        .is_some_and(|(profile, _)| profile.contains(r#""test":true"#))
+}
+
+/// The first string value for `key` in one line of cargo's JSON, unescaped.
+/// Enough for cargo's own messages; xtask has no dependencies.
+fn json_str(line: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{key}\":\"");
+    let start = line.find(&pat)? + pat.len();
+    let mut out = String::new();
+    let mut chars = line[start..].chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'u' => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    out.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?);
+                }
+                other => out.push(other),
+            },
+            c => out.push(c),
+        }
+    }
+    None
+}
+
 fn cargo_subcommand_installed(sub: &str) -> bool {
     Command::new("cargo")
         .args([sub, "--version"])
@@ -146,7 +345,7 @@ fn check() -> Vec<Step> {
             ],
             &[],
         ),
-        run("tests", "cargo", &["test", "--workspace"], &[]),
+        all_tests(),
     ]
 }
 
@@ -200,6 +399,10 @@ fn suites() -> Step {
             "audits",
             "--test",
             "redteam_audits",
+            "--test",
+            "redteam_mutants",
+            "--test",
+            "mutants",
             "--test",
             "agents",
             "--test",
@@ -314,6 +517,80 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_binaries_reads_cargo_json() {
+        let json = concat!(
+            r#"{"reason":"compiler-artifact","manifest_path":"C:\\w\\crates\\sc\\Cargo.toml","target":{"kind":["test"],"src_path":"C:\\w\\crates\\sc\\tests\\a.rs"},"profile":{"test":true},"executable":"C:\\w\\target\\a-1.exe","fresh":true}"#,
+            "\n",
+            r#"{"reason":"compiler-artifact","manifest_path":"/w/crates/sc/Cargo.toml","target":{"kind":["bin"],"src_path":"/w/crates/sc/src/main.rs","test":true},"profile":{"test":false},"executable":"/w/target/debug/sc","fresh":true}"#,
+            "\n",
+            r#"{"reason":"compiler-artifact","manifest_path":"/w/xtask/Cargo.toml","target":{"kind":["bin"],"src_path":"/w/xtask/src/main.rs"},"profile":{"test":true},"executable":"/w/target/xtask-2","fresh":true}"#,
+            "\n",
+            r#"{"reason":"build-finished","success":true}"#,
+        );
+        let bins = super::test_binaries(json);
+        assert_eq!(bins.len(), 2, "{bins:?}");
+        let win = bins.iter().find(|b| b.exe.starts_with("C:")).unwrap();
+        assert_eq!(win.exe, r"C:\w\target\a-1.exe");
+        #[cfg(windows)]
+        assert_eq!(win.dir, std::path::Path::new(r"C:\w\crates\sc"));
+        assert!(win.target.ends_with("a.rs"));
+        let unix = bins.iter().find(|b| b.exe.starts_with('/')).unwrap();
+        assert_eq!(unix.exe, "/w/target/xtask-2");
+        assert_eq!(unix.dir, std::path::Path::new("/w/xtask"));
+    }
+
+    use super::{Outcome, TestBinary, binary_command, run_binaries, tests_outcome};
+
+    #[test]
+    fn each_binary_runs_one_test_at_a_time() {
+        let bin = TestBinary {
+            target: "t".into(),
+            exe: "x".into(),
+            dir: ".".into(),
+        };
+        let c = binary_command(&bin);
+        let args: Vec<_> = c.get_args().collect();
+        assert_eq!(args, ["--test-threads=1"]);
+    }
+
+    #[test]
+    fn the_outcome_counts_failures_and_empty_binaries() {
+        assert_eq!(tests_outcome(0, 0), (Outcome::Pass, None));
+        for (failed, emptied, says) in [
+            (1, 0, "1 test binary failed"),
+            (2, 3, "2 test binaries failed"),
+            (0, 1, "1 test binary ran no test"),
+            (0, 2, "2 test binaries ran no test"),
+        ] {
+            let (o, note) = tests_outcome(failed, emptied);
+            assert_eq!(o, Outcome::Fail, "{failed} {emptied}");
+            assert!(note.unwrap().starts_with(says), "{failed} {emptied}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_runner_counts_failing_and_missing_binaries() {
+        let bin = |exe: &str| TestBinary {
+            target: exe.into(),
+            exe: exe.into(),
+            dir: ".".into(),
+        };
+        let (failed, emptied) = run_binaries(
+            vec![
+                bin("true"),
+                bin("false"),
+                bin("true"),
+                bin("/no/such/test-binary"),
+                bin("false"),
+            ],
+            2,
+        );
+        assert_eq!((failed, emptied), (3, 0));
+        assert_eq!(run_binaries(vec![bin("true"), bin("true")], 3), (0, 0));
+    }
+
     use super::filtered_to_nothing;
 
     #[test]

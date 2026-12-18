@@ -5,6 +5,7 @@
 //!
 //! ```text
 //! audit  secrets  builtin:secrets                          # built in
+//! audit  mutants  builtin:mutants                          # red team
 //! audit  debug    block=medium timeout=60 sh tools/debug.sh  # any command
 //! audit  style    block=never  python tools/style_audit.py   # report only
 //! ```
@@ -38,7 +39,7 @@
 use crate::{integrity, scan};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::Read;
@@ -98,6 +99,10 @@ pub enum Builtin {
     /// shell and eval of strings, unsafe deserialisation, piping a download
     /// into a shell, SQL built from strings, `unsafe`, world-writable files.
     RiskyCode,
+    /// A mutation red team: breaks the lines the change adds, one small
+    /// edit at a time, and runs the branch's checks on each. An edit the
+    /// checks do not notice is a bug the tests would let through.
+    Mutants,
 }
 
 impl Builtin {
@@ -105,6 +110,7 @@ impl Builtin {
     pub const ALL: &'static [(&'static str, Builtin)] = &[
         ("secrets", Builtin::Secrets),
         ("risky-code", Builtin::RiskyCode),
+        ("mutants", Builtin::Mutants),
     ];
 
     fn parse(s: &str) -> Option<Builtin> {
@@ -298,6 +304,15 @@ pub struct AuditContext<'a> {
     pub changes: &'a [ChangedPath],
     /// A path's contents at `base` (`None`: absent or not readable here).
     pub base_file: &'a dyn Fn(&str) -> Option<Vec<u8>>,
+    /// The target branch's `check` lines (name, command), for red teams
+    /// that run them.
+    pub checks: &'a [(String, String)],
+    /// Whether a path is on the test side (tests, test data, check
+    /// settings and scripts): what a mutation red team never breaks.
+    pub is_test_side: &'a dyn Fn(&str) -> bool,
+    /// Makes a new copy for a red team that runs the checks: the change
+    /// with the target branch's held-out tests. The caller removes it.
+    pub fresh_copy: &'a dyn Fn() -> std::io::Result<std::path::PathBuf>,
 }
 
 /// Runs one audit.
@@ -310,6 +325,10 @@ pub fn run(rule: &AuditRule, ctx: &AuditContext) -> AuditRun {
         }
         AuditKind::Builtin(Builtin::RiskyCode) => {
             (true, None, risky_code(ctx), String::new(), String::new())
+        }
+        AuditKind::Builtin(Builtin::Mutants) => {
+            let (completed, f) = mutants(ctx, rule.timeout_secs);
+            (completed, None, f, String::new(), String::new())
         }
         AuditKind::Command(cmd) => command(cmd, rule.timeout_secs, ctx),
     };
@@ -541,6 +560,785 @@ fn risky_code(ctx: &AuditContext) -> Vec<AuditFinding> {
     out
 }
 
+/// At most this many mutants per run, spread over the change.
+pub const MAX_MUTANTS: usize = 30;
+
+/// Code in a language the red team has no parser for. A changed file of
+/// one of these types is listed in a `low` `mutants:unsupported` finding.
+/// The types it edits are the ones `grammar` reads, so the two lists
+/// cannot drift apart (review of #72: `.mts`, `.cts` and `.pyw` were
+/// parsed but never picked). Any other changed file is named in an `info`
+/// `mutants:not-code` finding, so nothing is passed over in silence.
+const UNPARSED_CODE_EXTENSIONS: &[&str] = &[
+    "go", "kt", "kts", "cc", "cpp", "cxx", "c++", "hh", "hpp", "hxx", "h++", "ino", "cs", "csx",
+    "fs", "fsx", "vb", "rb", "rake", "php", "phtml", "swift", "m", "mm", "scala", "sc", "groovy",
+    "gradle", "clj", "cljs", "cljc", "lua", "dart", "pyi", "pyx", "zig", "nim", "cr", "d", "v",
+    "ex", "exs", "erl", "hrl", "hs", "lhs", "ml", "mli", "elm", "r", "jl", "pl", "pm", "sh",
+    "bash", "zsh", "fish", "ps1", "psm1", "bat", "cmd", "vue", "svelte", "astro", "sol", "f",
+    "f90", "f95", "for", "pas", "ada", "adb", "ads", "cob", "cbl", "asm", "s", "wat", "gd", "hx",
+    "rkt", "scm", "lisp", "el", "tcl", "awk", "sql", "cu", "cuh", "metal", "glsl", "hlsl", "wgsl",
+    "shader", "odin", "mojo", "gleam", "purs", "re", "res", "coffee", "ls",
+];
+
+/// One small, behaviour-changing edit, written with spaces around the
+/// operator so `Vec<u8>` or `-1` are not touched.
+const MUTATIONS: &[(&str, &str)] = &[
+    (" == ", " != "),
+    (" != ", " == "),
+    (" <= ", " > "),
+    (" >= ", " < "),
+    (" < ", " >= "),
+    (" > ", " <= "),
+    (" && ", " || "),
+    (" || ", " && "),
+    (" + ", " - "),
+    (" - ", " + "),
+    ("true", "false"),
+    ("false", "true"),
+];
+
+/// A place to break: line (1-based), byte offset in the line, which edit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MutationSite {
+    /// 1-based line.
+    pub line: u64,
+    /// Byte offset of the edit in the line.
+    pub at: usize,
+    /// Index into the edit table.
+    pub edit: usize,
+}
+
+impl MutationSite {
+    /// `==` to `!=`, for people.
+    pub fn describe(&self) -> String {
+        let (from, to) = MUTATIONS[self.edit];
+        format!("`{}` to `{}`", from.trim(), to.trim())
+    }
+}
+
+/// Where a line can be broken. Comment lines, text inside quotes, and
+/// `true`/`false` that are part of a longer word are left alone. Quotes
+/// are read left to right with `\` escapes; a `'` counts only as a char
+/// literal (`'x'`, `'\n'`) or when the line closes it later, so an
+/// apostrophe or a Rust lifetime does not hide the rest (RT MU-4).
+/// This reads one line alone; the red team itself reads the whole file
+/// with its language's parser ([`parsed_sites`]).
+pub fn mutation_sites(line_no: u64, line: &str) -> Vec<MutationSite> {
+    let (mut code, comment) = code_mask(line);
+    code[comment..].iter_mut().for_each(|c| *c = false);
+    sites_where(line_no, line, &code)
+}
+
+/// The sites on `line` whose bytes are all code by `code`.
+fn sites_where(line_no: u64, line: &str, code: &[bool]) -> Vec<MutationSite> {
+    let t = line.trim_start();
+    let comment_line = ["//", "#", "/*"].iter().any(|c| t.starts_with(c))
+        // ` * text` continues a block comment; `*count` is code.
+        || t == "*"
+        || t.starts_with("* ")
+        || t.starts_with("*/")
+        // `-- text` is a Lua comment; `--left` is code.
+        || t == "--"
+        || t.starts_with("-- ");
+    if comment_line {
+        return Vec::new();
+    }
+    let bytes = line.as_bytes();
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut out = Vec::new();
+    for (edit, (from, _)) in MUTATIONS.iter().enumerate() {
+        for (at, _) in line.match_indices(from) {
+            let end = at + from.len();
+            if !code.get(at..end).is_some_and(|c| c.iter().all(|&c| c)) {
+                continue;
+            }
+            if from.starts_with(|c: char| c.is_ascii_alphabetic())
+                && ((at > 0 && word(bytes[at - 1])) || (end < bytes.len() && word(bytes[end])))
+            {
+                continue;
+            }
+            out.push(MutationSite {
+                line: line_no,
+                at,
+                edit,
+            });
+        }
+    }
+    out.sort_by_key(|m| m.at);
+    out
+}
+
+/// The parser for a code file type, when the red team has one. Files in
+/// any other language are not edited, and a finding lists them: hand-made
+/// rules for comments and strings never got every language right
+/// (reviews of #72), so only a real parser decides what is code.
+fn grammar(ext: &str) -> Option<tree_sitter::Language> {
+    Some(match ext {
+        "rs" => tree_sitter_rust::LANGUAGE.into(),
+        "py" | "pyw" => tree_sitter_python::LANGUAGE.into(),
+        "c" | "h" => tree_sitter_c::LANGUAGE.into(),
+        "java" => tree_sitter_java::LANGUAGE.into(),
+        "js" | "mjs" | "cjs" | "jsx" => tree_sitter_javascript::LANGUAGE.into(),
+        "ts" | "mts" | "cts" => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+        "tsx" => tree_sitter_typescript::LANGUAGE_TSX.into(),
+        _ => return None,
+    })
+}
+
+/// Whether the red team can read files with this extension.
+pub fn mutants_can_read(ext: &str) -> bool {
+    grammar(ext).is_some()
+}
+
+/// Parse-tree parents whose operator child is a real binary operator in
+/// the languages above, not part of a type, a tag or anything else.
+const OPERATOR_PARENTS: &[&str] = &[
+    "binary_expression",
+    "binary_operator",
+    "comparison_operator",
+    "boolean_operator",
+];
+
+/// Whether `node` sits inside a type: TypeScript literal and conditional
+/// types, type arguments and annotations, Rust const generics.
+fn in_a_type(node: tree_sitter::Node) -> bool {
+    let mut n = node.parent();
+    while let Some(p) = n {
+        if p.kind().contains("type") {
+            return true;
+        }
+        n = p.parent();
+    }
+    false
+}
+
+/// What a parser found in a file.
+#[derive(Debug)]
+pub enum ParsedSites {
+    /// No parser for this language.
+    Unsupported,
+    /// The parser found an error, so nothing in the file is edited.
+    Unparsed,
+    /// The places to break, by 1-based line.
+    Sites(HashMap<u64, Vec<MutationSite>>),
+}
+
+/// Every place to break in `text`, read with its language's parser: an
+/// edit is made only on an operator or `true`/`false` token that the
+/// parser itself reports, so nothing inside a comment, a string, a
+/// template, a heredoc, JSX text or a type is ever touched, and code is
+/// found wherever it sits on its line.
+pub fn parsed_sites(text: &str, ext: &str) -> ParsedSites {
+    let Some(language) = grammar(ext) else {
+        return ParsedSites::Unsupported;
+    };
+    let mut parser = tree_sitter::Parser::new();
+    if parser.set_language(&language).is_err() {
+        return ParsedSites::Unsupported;
+    }
+    let Some(tree) = parser.parse(text, None) else {
+        return ParsedSites::Unparsed;
+    };
+    if tree.root_node().has_error() {
+        // A `.h` file may be C++, which has no parser here: list it as
+        // unsupported, as a `.cpp` file is, rather than as broken C.
+        return if ext == "h" {
+            ParsedSites::Unsupported
+        } else {
+            ParsedSites::Unparsed
+        };
+    }
+    let starts: Vec<usize> = std::iter::once(0)
+        .chain(text.match_indices('\n').map(|(i, _)| i + 1))
+        .collect();
+    let mut out: HashMap<u64, Vec<MutationSite>> = HashMap::new();
+    let mut cursor = tree.walk();
+    'walk: loop {
+        let node = cursor.node();
+        if node.child_count() == 0 && !node.is_extra() {
+            let row = node.start_position().row;
+            let line_start = starts.get(row).copied().unwrap_or(0);
+            let line = text[line_start..].split('\n').next().unwrap_or("");
+            let start = node.start_byte() - line_start;
+            for (edit, (from, _)) in MUTATIONS.iter().enumerate() {
+                let bare = from.trim();
+                if node.kind() != bare || node.end_byte() - node.start_byte() != bare.len() {
+                    continue;
+                }
+                let operator = from.starts_with(' ');
+                if operator
+                    && !node
+                        .parent()
+                        .is_some_and(|p| OPERATOR_PARENTS.contains(&p.kind()))
+                {
+                    continue;
+                }
+                // `true` inside a type (`type On = true`) is skipped: in
+                // TypeScript the type is erased before the code runs, so no
+                // test could catch the edit. The check is by node kind, so
+                // some real code is skipped too (Rust const generics like
+                // `g::<true>()`, `true as u8`); that only means fewer mutants.
+                if !operator && in_a_type(node) {
+                    continue;
+                }
+                let at = if operator {
+                    start.checked_sub(1)
+                } else {
+                    Some(start)
+                };
+                if let Some(at) = at
+                    && line.get(at..at + from.len()) == Some(*from)
+                {
+                    out.entry(row as u64 + 1).or_default().push(MutationSite {
+                        line: row as u64 + 1,
+                        at,
+                        edit,
+                    });
+                }
+            }
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        loop {
+            if cursor.goto_next_sibling() {
+                continue 'walk;
+            }
+            if !cursor.goto_parent() {
+                break 'walk;
+            }
+        }
+    }
+    for sites in out.values_mut() {
+        sites.sort_by_key(|m| m.at);
+    }
+    ParsedSites::Sites(out)
+}
+
+/// For each byte of `line`, whether it is code (not inside a string or
+/// char literal), and where a trailing comment starts.
+fn code_mask(line: &str) -> (Vec<bool>, usize) {
+    let b = line.as_bytes();
+    let mut code = vec![true; b.len()];
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'"' => {
+                let end = string_end(b, i, b'"').unwrap_or(b.len());
+                code[i..end].iter_mut().for_each(|c| *c = false);
+                i = end;
+            }
+            b'\'' => {
+                // A char literal: `'x'`, `'\n'`, `'"'`.
+                let char_end = if b.get(i + 1) == Some(&b'\\') {
+                    (b.get(i + 3) == Some(&b'\'')).then_some(i + 4)
+                } else {
+                    let next = line[i + 1..].chars().next();
+                    next.and_then(|c| {
+                        let j = i + 1 + c.len_utf8();
+                        (b.get(j) == Some(&b'\'')).then_some(j + 1)
+                    })
+                };
+                match char_end.or_else(|| string_end(b, i, b'\'')) {
+                    Some(end) => {
+                        code[i..end].iter_mut().for_each(|c| *c = false);
+                        i = end;
+                    }
+                    // An apostrophe or a lifetime: not a quote.
+                    None => i += 1,
+                }
+            }
+            b'/' if matches!(b.get(i + 1), Some(b'/') | Some(b'*')) => return (code, i),
+            b'#' if i > 0 && matches!(b[i - 1], b' ' | b'\t') => return (code, i),
+            _ => i += 1,
+        }
+    }
+    (code, b.len())
+}
+
+/// The byte after the quote that closes the one at `start`, with `\`
+/// escapes; `None` when the line does not close it.
+fn string_end(b: &[u8], start: usize, q: u8) -> Option<usize> {
+    let mut j = start + 1;
+    while j < b.len() {
+        match b[j] {
+            b'\\' => j += 2,
+            c if c == q => return Some(j + 1),
+            _ => j += 1,
+        }
+    }
+    None
+}
+
+/// `text` with one site broken.
+pub fn apply_mutation(text: &str, site: &MutationSite) -> Option<String> {
+    let (from, to) = MUTATIONS[site.edit];
+    let mut out = String::with_capacity(text.len() + 4);
+    let mut done = false;
+    for (i, l) in text.split_inclusive('\n').enumerate() {
+        if i as u64 + 1 == site.line {
+            if l.get(site.at..site.at + from.len()) != Some(from) {
+                return None;
+            }
+            out.push_str(&l[..site.at]);
+            out.push_str(to);
+            out.push_str(&l[site.at + from.len()..]);
+            done = true;
+        } else {
+            out.push_str(l);
+        }
+    }
+    done.then_some(out)
+}
+
+/// Whether a path is test code for the mutation red team: under a test
+/// directory, or named like a test. Narrower than
+/// `integrity::is_test_path`, which also counts data directories
+/// (`snapshots`) and any Java name ending in `it` (`Commit.java`), so
+/// product code there is still broken (RT MU-5).
+pub fn is_test_code(path: &str) -> bool {
+    let parts: Vec<&str> = path.split('/').collect();
+    let (dirs, name) = parts.split_at(parts.len().saturating_sub(1));
+    let name = name.first().copied().unwrap_or("");
+    if dirs.iter().any(|d| {
+        matches!(
+            d.to_ascii_lowercase().as_str(),
+            "test"
+                | "tests"
+                | "__tests__"
+                | "spec"
+                | "specs"
+                | "e2e"
+                | "testing"
+                | "integration_tests"
+        )
+    }) {
+        return true;
+    }
+    let stem = name.split('.').next().unwrap_or(name);
+    let lower = name.to_ascii_lowercase();
+    let lower_stem = stem.to_ascii_lowercase();
+    lower_stem.starts_with("test_")
+        || lower_stem.ends_with("_test")
+        || lower_stem.ends_with("_spec")
+        || lower_stem == "conftest"
+        || lower.contains(".test.")
+        || lower.contains(".spec.")
+        // Java, Kotlin, C#, Swift: `FooTest`, `FooTests`, `FooIT`, as written.
+        || stem.ends_with("Test")
+        || stem.ends_with("Tests")
+        || stem.ends_with("IT")
+}
+
+/// Orders `n` positions so that any first `k` of them are spread over the
+/// whole range (0, n/2, n/4, 3n/4, ...), not bunched at the start.
+fn spread_order(n: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by_key(|&i| {
+        ((i as u64) << 32)
+            .checked_div(n as u64)
+            .unwrap_or(0)
+            .reverse_bits()
+    });
+    order
+}
+
+/// Picks at most `max` sites: one per distinct line before a second on
+/// any line, lines spread over each file, and files taken in turn, so a
+/// file full of easy sites cannot take every pick (RT MU-3). Returns the
+/// picks and, per file, (lines picked, lines with a site).
+fn pick_sites(
+    files: &[(String, Vec<Vec<MutationSite>>)],
+    max: usize,
+) -> (Vec<(String, MutationSite)>, Vec<FileCoverage>) {
+    // Per file, a queue: each line's first site in spread order, then
+    // each line's second site, and so on.
+    let mut queues: Vec<std::collections::VecDeque<MutationSite>> = files
+        .iter()
+        .map(|(_, lines)| {
+            let order = spread_order(lines.len());
+            let deepest = lines.iter().map(Vec::len).max().unwrap_or(0);
+            (0..deepest)
+                .flat_map(|k| order.iter().filter_map(move |&i| lines[i].get(k).cloned()))
+                .collect()
+        })
+        .collect();
+    let mut picked = Vec::new();
+    let mut lines_hit: Vec<HashSet<u64>> = vec![HashSet::new(); files.len()];
+    while picked.len() < max && queues.iter().any(|q| !q.is_empty()) {
+        for (f, q) in queues.iter_mut().enumerate() {
+            if picked.len() >= max {
+                break;
+            }
+            if let Some(site) = q.pop_front() {
+                lines_hit[f].insert(site.line);
+                picked.push((files[f].0.clone(), site));
+            }
+        }
+    }
+    let coverage = files
+        .iter()
+        .zip(&lines_hit)
+        .map(|((p, lines), hit)| (p.clone(), hit.len(), lines.len()))
+        .collect();
+    (picked, coverage)
+}
+
+/// A file, the lines with a site that were tried, and all its lines with a site.
+type FileCoverage = (String, usize, usize);
+
+/// How one run of the checks ended.
+enum ChecksOutcome {
+    Passed,
+    Failed,
+    TimedOut(String),
+    /// The checks could not be started: not a verdict on the code.
+    NoStart(String),
+}
+
+/// The checks, in `dir`, with `HOME` and the temp directory pointed into
+/// `home` so the change's tests keep their files out of the user's
+/// (RT MU-9, partly).
+fn checks_pass(
+    ctx: &AuditContext,
+    dir: &Path,
+    home: &Path,
+    limit: Duration,
+    out: &Path,
+) -> ChecksOutcome {
+    let deadline = Instant::now() + limit;
+    let h = home.as_os_str();
+    let envs = [("HOME", h), ("TMPDIR", h), ("TMP", h), ("TEMP", h)];
+    for (name, cmd) in ctx.checks {
+        let left = deadline.saturating_duration_since(Instant::now());
+        // The project's own checks run in their usual environment; only an
+        // audit's own command gets Python isolated.
+        match run_shell(cmd, dir, &envs, false, left, out) {
+            Ok(Some(s)) if s.success() => {}
+            Ok(Some(_)) => return ChecksOutcome::Failed,
+            Ok(None) => {
+                return ChecksOutcome::TimedOut(format!("check {name} did not finish in time"));
+            }
+            Err(e) => return ChecksOutcome::NoStart(format!("check {name} could not start: {e}")),
+        }
+    }
+    ChecksOutcome::Passed
+}
+
+/// The mutation red team. Each run (the change as it is, then each
+/// mutant) gets a new copy of the change with the target branch's
+/// held-out tests, so nothing one run leaves behind decides the next
+/// (RT MU-1). One site is broken per mutant and the branch's checks run
+/// on it; each mutant that passes every check is a finding. The checks
+/// are the change's tests, so this runs the change's code (as `sc verify`
+/// does).
+fn mutants(ctx: &AuditContext, timeout_secs: u64) -> (bool, Vec<AuditFinding>) {
+    let start = Instant::now();
+    let budget = Duration::from_secs(timeout_secs);
+    let mut out = Vec::new();
+    if ctx.checks.is_empty() {
+        out.push(audit_failure(
+            "audit-error",
+            "builtin:mutants runs the branch's `check` lines, and it has none".into(),
+        ));
+        return (false, out);
+    }
+    // Every site on a line the change adds, in code files off the test
+    // side, grouped by file and by line; a line written twice counts once.
+    let mut files: Vec<(String, Vec<Vec<MutationSite>>)> = Vec::new();
+    let mut skipped_as_tests = Vec::new();
+    let mut unsupported: Vec<String> = Vec::new();
+    let mut not_code: Vec<String> = Vec::new();
+    let mut code_lines = 0usize;
+    for c in ctx.changes {
+        if c.change == "deleted" {
+            continue;
+        }
+        let name = c.path.rsplit('/').next().unwrap_or(&c.path);
+        let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+        let code = ext
+            .as_deref()
+            .is_some_and(|e| mutants_can_read(e) || UNPARSED_CODE_EXTENSIONS.contains(&e));
+        if (ctx.is_test_side)(&c.path) {
+            if code {
+                skipped_as_tests.push(c.path.clone());
+            }
+            continue;
+        }
+        if !code {
+            not_code.push(c.path.clone());
+            continue;
+        }
+        let (new, old) = match texts(ctx, c) {
+            Text::Read(new, old) => (new, old),
+            Text::TooLarge(n) => {
+                out.push(not_checked(
+                    Severity::Medium,
+                    &c.path,
+                    format!("{n} bytes, over the size an audit reads; no mutant was made"),
+                ));
+                continue;
+            }
+            Text::Unreadable => {
+                out.push(not_checked(
+                    Severity::High,
+                    &c.path,
+                    "could not be read; no mutant was made".into(),
+                ));
+                continue;
+            }
+        };
+        let mut by_line = match parsed_sites(&new, &ext.unwrap_or_default()) {
+            ParsedSites::Sites(s) => s,
+            ParsedSites::Unsupported => {
+                unsupported.push(c.path.clone());
+                continue;
+            }
+            ParsedSites::Unparsed => {
+                out.push(not_checked(
+                    Severity::Medium,
+                    &c.path,
+                    "its language's parser found an error in it; no mutant was made".into(),
+                ));
+                continue;
+            }
+        };
+        let mut seen = HashSet::new();
+        let mut lines = Vec::new();
+        for (n, line) in added_lines(old.as_deref(), &new) {
+            code_lines += 1;
+            if !seen.insert(line.trim().to_string()) {
+                continue;
+            }
+            let s = by_line.remove(&n).unwrap_or_default();
+            if !s.is_empty() {
+                lines.push(s);
+            }
+        }
+        if !lines.is_empty() {
+            files.push((c.path.clone(), lines));
+        }
+    }
+    if !skipped_as_tests.is_empty() {
+        let n = skipped_as_tests.len();
+        skipped_as_tests.truncate(10);
+        out.push(AuditFinding {
+            severity: Severity::Info,
+            rule: "mutants:skipped".into(),
+            path: None,
+            line: None,
+            message: format!(
+                "{n} changed code file(s) count as tests or check files and were not broken: {}{}",
+                skipped_as_tests.join(", "),
+                if n > 10 { ", ..." } else { "" }
+            ),
+        });
+    }
+    if !unsupported.is_empty() {
+        let n = unsupported.len();
+        unsupported.truncate(10);
+        out.push(AuditFinding {
+            severity: Severity::Low,
+            rule: "mutants:unsupported".into(),
+            path: None,
+            line: None,
+            message: format!(
+                "{n} changed code file(s) are in a language the red team has no parser for and were not broken: {}{}",
+                unsupported.join(", "),
+                if n > 10 { ", ..." } else { "" }
+            ),
+        });
+    }
+    if !not_code.is_empty() {
+        let n = not_code.len();
+        not_code.truncate(10);
+        out.push(AuditFinding {
+            severity: Severity::Info,
+            rule: "mutants:not-code".into(),
+            path: None,
+            line: None,
+            message: format!(
+                "{n} changed file(s) are not a code type the red team knows and were not broken: {}{}",
+                not_code.join(", "),
+                if n > 10 { ", ..." } else { "" }
+            ),
+        });
+    }
+    let site_count: usize = files.iter().flat_map(|(_, l)| l).map(Vec::len).sum();
+    if files.is_empty() {
+        if code_lines > 0 {
+            out.push(score(format!(
+                "no place to break in {code_lines} added code line(s); nothing was run"
+            )));
+        }
+        return (true, out);
+    }
+    let log = ctx.meta.join("mutants-output.txt");
+    let home = ctx.meta.join("home");
+    // A new copy for every run, removed after it.
+    let run_in_copy =
+        |broken: Option<(&str, &MutationSite)>, limit: Duration| -> Result<ChecksOutcome, String> {
+            let dir = (ctx.fresh_copy)().map_err(|e| format!("could not make a copy: {e}"))?;
+            let _ = fs::remove_dir_all(&home);
+            let result = (|| {
+                fs::create_dir_all(&home).map_err(|e| format!("could not make a home: {e}"))?;
+                if let Some((path, site)) = broken {
+                    let file = dir.join(path);
+                    let original = fs::read_to_string(&file)
+                        .map_err(|e| format!("could not read {path}: {e}"))?;
+                    let text = apply_mutation(&original, site)
+                        .ok_or_else(|| format!("{path} no longer has the site"))?;
+                    fs::write(&file, text).map_err(|e| format!("could not write {path}: {e}"))?;
+                }
+                Ok(checks_pass(ctx, &dir, &home, limit, &log))
+            })();
+            let _ = fs::remove_dir_all(&dir);
+            result
+        };
+    // The change as it is must pass, or no mutant says anything.
+    let t = Instant::now();
+    match run_in_copy(None, budget) {
+        Ok(ChecksOutcome::Passed) => {}
+        Ok(ChecksOutcome::Failed) => {
+            out.push(AuditFinding {
+                severity: Severity::High,
+                rule: "mutants:checks-fail".into(),
+                path: None,
+                line: None,
+                message:
+                    "the checks fail on the change as it is, so no mutant was run; fix them first"
+                        .into(),
+            });
+            return (true, out);
+        }
+        Ok(ChecksOutcome::TimedOut(why)) => {
+            out.push(audit_failure(
+                "audit-timeout",
+                format!("{why} on the change as it is"),
+            ));
+            return (false, out);
+        }
+        Ok(ChecksOutcome::NoStart(why)) | Err(why) => {
+            out.push(audit_failure(
+                "audit-error",
+                format!("{why} on the change as it is"),
+            ));
+            return (false, out);
+        }
+    }
+    let baseline = t.elapsed();
+    // A mutant that runs much longer than the change did is stuck (an
+    // endless loop is a bug the tests caught).
+    let per_mutant = baseline * 3 + Duration::from_secs(5);
+    let (chosen, coverage) = pick_sites(&files, MAX_MUTANTS);
+    let (mut survived, mut killed, mut out_of_time) = (0usize, 0usize, 0usize);
+    let mut broken_runs = Vec::new();
+    for (path, site) in &chosen {
+        let left = budget.saturating_sub(start.elapsed());
+        if left < per_mutant.min(budget) / 2 {
+            out_of_time += 1;
+            continue;
+        }
+        let limit = per_mutant.min(left);
+        match run_in_copy(Some((path, site)), limit) {
+            Ok(ChecksOutcome::Passed) => {
+                survived += 1;
+                out.push(AuditFinding {
+                    severity: Severity::Medium,
+                    rule: "mutants:survived".into(),
+                    path: Some(path.clone()),
+                    line: Some(site.line),
+                    message: format!(
+                        "the checks still pass with {} here; a test should catch this bug",
+                        site.describe()
+                    ),
+                });
+            }
+            // Cut short by the audit's own time left, not its own limit:
+            // nothing was learnt, so it is not run, never caught (review
+            // of #72).
+            Ok(ChecksOutcome::TimedOut(_)) if limit < per_mutant => out_of_time += 1,
+            Ok(ChecksOutcome::Failed) | Ok(ChecksOutcome::TimedOut(_)) => killed += 1,
+            Ok(ChecksOutcome::NoStart(why)) | Err(why) => broken_runs.push(why),
+        }
+    }
+    if let Some(why) = broken_runs.first() {
+        out.push(AuditFinding {
+            severity: Severity::High,
+            rule: "mutants:not-run".into(),
+            path: None,
+            line: None,
+            message: format!(
+                "{} mutant(s) could not be run, so they say nothing: {why}",
+                broken_runs.len()
+            ),
+        });
+    }
+    if killed + survived == 0 {
+        // Nothing was tried: no claim about the tests can be made (RT MU-7).
+        out.push(audit_failure(
+            if out_of_time > 0 { "audit-timeout" } else { "audit-error" },
+            format!(
+                "none of {} mutant(s) could be run ({out_of_time} out of time, {} could not run); raise timeout=",
+                chosen.len(),
+                broken_runs.len()
+            ),
+        ));
+        return (false, out);
+    }
+    if out_of_time > 0 {
+        out.push(AuditFinding {
+            severity: Severity::Medium,
+            rule: "mutants:not-run".into(),
+            path: None,
+            line: None,
+            message: format!(
+                "{out_of_time} of {} mutant(s) not run in the time limit; raise timeout= to run them",
+                chosen.len()
+            ),
+        });
+    }
+    for (path, hit, lines) in &coverage {
+        if hit < lines {
+            out.push(AuditFinding {
+                severity: Severity::Low,
+                rule: "mutants:not-sampled".into(),
+                path: Some(path.clone()),
+                line: None,
+                message: format!(
+                    "{hit} of {lines} added line(s) with a place to break were tried (at most {MAX_MUTANTS} mutants per audit)"
+                ),
+            });
+        }
+    }
+    out.push(score(format!(
+        "{killed} of {} mutant(s) caught by the checks, {survived} not caught ({site_count} site(s) on {} line(s) found)",
+        killed + survived,
+        files.iter().map(|(_, l)| l.len()).sum::<usize>()
+    )));
+    (true, out)
+}
+
+fn score(message: String) -> AuditFinding {
+    AuditFinding {
+        severity: Severity::Info,
+        rule: "mutants:score".into(),
+        path: None,
+        line: None,
+        message,
+    }
+}
+
+fn not_checked(severity: Severity, path: &str, message: String) -> AuditFinding {
+    AuditFinding {
+        severity,
+        rule: "mutants:not-checked".into(),
+        path: Some(path.to_string()),
+        line: None,
+        message,
+    }
+}
+
 type CommandOutcome = (bool, Option<i32>, Vec<AuditFinding>, String, String);
 
 /// Python settings removed from an audit's environment: each one can make
@@ -596,63 +1394,48 @@ fn command(cmd: &str, timeout_secs: u64, ctx: &AuditContext) -> CommandOutcome {
         list.push_str(&c.path);
         list.push('\n');
     }
+    let fail = |message: String| {
+        (
+            false,
+            None,
+            vec![audit_failure("audit-error", message)],
+            String::new(),
+            String::new(),
+        )
+    };
     let prepared = (|| {
         fs::write(&changed, list)?;
         // Each audit starts with an empty findings file of its own.
-        fs::write(&findings_path, b"")?;
-        let out = fs::File::create(&out_path)?;
-        let err = out.try_clone()?;
-        Ok::<_, std::io::Error>((out, err))
+        fs::write(&findings_path, b"")
     })();
-    let (out, err) = match prepared {
-        Ok(f) => f,
-        Err(e) => {
-            return (
-                false,
-                None,
-                vec![audit_failure(
-                    "audit-error",
-                    format!("could not prepare the audit: {e}"),
-                )],
-                String::new(),
-                String::new(),
-            );
-        }
-    };
-    let Some(tools) = ctx.tools else {
-        return (
-            false,
-            None,
-            vec![audit_failure(
-                "audit-error",
-                "no copy of the target branch to run from".into(),
-            )],
-            String::new(),
-            String::new(),
-        );
-    };
-    let mut c = shell(cmd);
-    // Its own process group, so everything it starts can be stopped with it.
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        c.process_group(0);
+    if let Err(e) = prepared {
+        return fail(format!("could not prepare the audit: {e}"));
     }
-    c.current_dir(tools)
-        .stdin(std::process::Stdio::null())
-        .stdout(out)
-        .stderr(err);
-    isolate_env(&mut c);
-    c.env("SC_AUDIT_DIR", ctx.dir)
-        .env("SC_AUDIT_CHANGED", &changed)
-        .env("SC_AUDIT_FINDINGS", &findings_path)
-        .env("SC_AUDIT_COMMIT", ctx.commit)
-        .env("SC_AUDIT_INTO", ctx.into)
-        .env("SC_AUDIT_BASE", ctx.base.unwrap_or(""));
+    let Some(tools) = ctx.tools else {
+        return fail("no copy of the target branch to run from".into());
+    };
+    let envs: [(&str, &std::ffi::OsStr); 6] = [
+        ("SC_AUDIT_DIR", ctx.dir.as_os_str()),
+        ("SC_AUDIT_CHANGED", changed.as_os_str()),
+        ("SC_AUDIT_FINDINGS", findings_path.as_os_str()),
+        ("SC_AUDIT_COMMIT", std::ffi::OsStr::new(ctx.commit)),
+        ("SC_AUDIT_INTO", std::ffi::OsStr::new(ctx.into)),
+        (
+            "SC_AUDIT_BASE",
+            std::ffi::OsStr::new(ctx.base.unwrap_or("")),
+        ),
+    ];
     let mut findings = Vec::new();
     let mut completed = true;
     let mut exit = None;
-    match c.spawn() {
+    match run_shell(
+        cmd,
+        tools,
+        &envs,
+        true,
+        Duration::from_secs(timeout_secs),
+        &out_path,
+    ) {
         Err(e) => {
             completed = false;
             findings.push(audit_failure(
@@ -660,71 +1443,45 @@ fn command(cmd: &str, timeout_secs: u64, ctx: &AuditContext) -> CommandOutcome {
                 format!("could not start: {e}"),
             ));
         }
-        Ok(mut child) => {
-            let group = child.id();
-            let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-            let status = loop {
-                match child.try_wait() {
-                    Ok(Some(s)) => break Some(s),
-                    Ok(None) if Instant::now() >= deadline => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break None;
-                    }
-                    Ok(None) => std::thread::sleep(Duration::from_millis(15)),
-                    Err(_) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break None;
-                    }
-                }
-            };
-            // Whatever it left running in the background goes too, before
-            // its findings are read: nothing it started can rewrite them
-            // or the copies afterwards (RT AU-8).
-            stop_group(group);
-            match status {
-                None => {
+        Ok(None) => {
+            completed = false;
+            findings.push(audit_failure(
+                "audit-timeout",
+                format!("did not finish within {timeout_secs} s and was stopped"),
+            ));
+        }
+        Ok(Some(s)) => {
+            exit = s.code();
+            let (mut found, bad) = read_findings(&findings_path);
+            if bad {
+                completed = false;
+            }
+            match s.code() {
+                Some(0) => {}
+                Some(1) if !found.is_empty() => {}
+                Some(1) => {
                     completed = false;
-                    findings.push(audit_failure(
-                        "audit-timeout",
-                        format!("did not finish within {timeout_secs} s and was stopped"),
+                    found.push(audit_failure(
+                        "audit-failed",
+                        "exited 1 (found something) but wrote no finding".into(),
                     ));
                 }
-                Some(s) => {
-                    exit = s.code();
-                    let (mut found, bad) = read_findings(&findings_path);
-                    if bad {
-                        completed = false;
-                    }
-                    match s.code() {
-                        Some(0) => {}
-                        Some(1) if !found.is_empty() => {}
-                        Some(1) => {
-                            completed = false;
-                            found.push(audit_failure(
-                                "audit-failed",
-                                "exited 1 (found something) but wrote no finding".into(),
-                            ));
-                        }
-                        Some(n) => {
-                            completed = false;
-                            found.push(audit_failure(
-                                "audit-error",
-                                format!("exited {n}; only 0 (clean) and 1 (findings) are results"),
-                            ));
-                        }
-                        None => {
-                            completed = false;
-                            found.push(audit_failure(
-                                "audit-error",
-                                "was killed by a signal".into(),
-                            ));
-                        }
-                    }
-                    findings.extend(found);
+                Some(n) => {
+                    completed = false;
+                    found.push(audit_failure(
+                        "audit-error",
+                        format!("exited {n}; only 0 (clean) and 1 (findings) are results"),
+                    ));
+                }
+                None => {
+                    completed = false;
+                    found.push(audit_failure(
+                        "audit-error",
+                        "was killed by a signal".into(),
+                    ));
                 }
             }
+            findings.extend(found);
         }
     }
     let printed = read_capped(&out_path, MAX_OUTPUT_BYTES).unwrap_or_default();
@@ -739,6 +1496,67 @@ fn command(cmd: &str, timeout_secs: u64, ctx: &AuditContext) -> CommandOutcome {
         .filter(|c| (!c.is_control() || *c == '\n') && !crate::text::is_format_char(*c))
         .collect();
     (completed, exit, findings, output_hash, tail)
+}
+
+/// Runs a command through the shell in `cwd`, with no `SC_` settings but
+/// `envs` (and, for an audit command, Python isolated: `isolate_env`), no
+/// input, and everything it prints in `out`. `Ok(None)`: it did
+/// not finish in time and was stopped. On Unix, everything it started is
+/// stopped when it ends, before the caller reads what it wrote (RT AU-8).
+fn run_shell(
+    cmd: &str,
+    cwd: &Path,
+    envs: &[(&str, &std::ffi::OsStr)],
+    python_isolated: bool,
+    timeout: Duration,
+    out: &Path,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    let stdout = fs::File::create(out)?;
+    let stderr = stdout.try_clone()?;
+    let mut c = shell(cmd);
+    // Its own process group, so everything it starts can be stopped with it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        c.process_group(0);
+    }
+    c.current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr);
+    if python_isolated {
+        isolate_env(&mut c);
+    } else {
+        for (k, _) in std::env::vars_os() {
+            if k.to_string_lossy().to_ascii_uppercase().starts_with("SC_") {
+                c.env_remove(k);
+            }
+        }
+    }
+    for (k, v) in envs {
+        c.env(k, v);
+    }
+    let mut child = c.spawn()?;
+    let group = child.id();
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Some(s),
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(15)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    stop_group(group);
+    Ok(status)
 }
 
 /// Kills an audit's whole process group. Unix only: on Windows a process
@@ -919,6 +1737,81 @@ pub(crate) fn shell(command: &str) -> std::process::Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Reviews of #72: only operators the parser reports are edited, so
+    /// text in comments, strings, templates and types is never touched,
+    /// and code is found wherever it sits on its line.
+    #[test]
+    fn parsed_sites_edit_only_real_operators() {
+        let lines = |t: &str, e: &str| -> Vec<u64> {
+            match parsed_sites(t, e) {
+                ParsedSites::Sites(s) => {
+                    let mut v: Vec<u64> = s.into_keys().collect();
+                    v.sort();
+                    v
+                }
+                other => panic!("{e}: {other:?}"),
+            }
+        };
+        assert_eq!(lines("fn f() {\n/*\nx == y\n*/\nb == c;\n}\n", "rs"), [5]);
+        assert_eq!(lines("int f() { return a /* x */ == b; }\n", "c"), [1]);
+        assert_eq!(lines("s = \"/*\"\nx == y\n", "js"), [2]);
+        assert_eq!(
+            lines("int f() { x == 1; /* a\nb == c */ d == e; }\n", "c"),
+            [1, 2]
+        );
+        assert_eq!(
+            lines("/* a /* b */ x == y */\nfn f() -> bool { z == w }\n", "rs"),
+            [2]
+        );
+        assert_eq!(
+            lines(
+                "def f():\n    \"\"\"\n    a == b\n    \"\"\"\n    return x - 1\n",
+                "py"
+            ),
+            [5]
+        );
+        assert_eq!(lines("m = '\"\"\"'\ny = a == b\n", "py"), [2]);
+        assert_eq!(lines("x = True and y\n", "py"), [] as [u64; 0]);
+        assert_eq!(
+            lines("const t = `\na == b\n${x}`; const y = a == b;\n", "ts"),
+            [3]
+        );
+        assert_eq!(
+            lines("let s = r#\"\n\"a == b\n\"#; let c = a == b;\n", "rs"),
+            [3]
+        );
+        assert_eq!(
+            lines("fn f(x: Vec<u8>) -> bool { x.len() < 2 && true }\n", "rs"),
+            [1]
+        );
+        assert_eq!(lines("const e = <b> a - b </b>;\n", "jsx"), [] as [u64; 0]);
+        assert_eq!(
+            lines("type On = true;\nconst on: boolean = true;\n", "ts"),
+            [2]
+        );
+        assert!(matches!(
+            parsed_sites("template <typename T> bool f(T a) { return a; }\n", "h"),
+            ParsedSites::Unsupported
+        ));
+        assert!(matches!(
+            parsed_sites("x == y\n", "go"),
+            ParsedSites::Unsupported
+        ));
+        assert!(matches!(
+            parsed_sites("fn f( {\n", "rs"),
+            ParsedSites::Unparsed
+        ));
+        // The sites match what apply_mutation edits.
+        let ParsedSites::Sites(s) = parsed_sites("fn f() -> bool {\n    a == b\n}\n", "rs") else {
+            panic!()
+        };
+        let site = &s[&2][0];
+        assert_eq!(
+            apply_mutation("fn f() -> bool {\n    a == b\n}\n", site).as_deref(),
+            Some("fn f() -> bool {\n    a != b\n}\n")
+        );
+    }
 
     /// T130 (thirteenth review of #51): every audit runs with Python's safe path on and without
     /// the settings that add places to load code from.
