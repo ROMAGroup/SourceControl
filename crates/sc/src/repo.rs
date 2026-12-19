@@ -24,7 +24,7 @@ use crate::integrity::{self, FileChange, Finding, Level};
 use crate::policy::{self, Class, Policy, Verdict};
 use crate::vault::{self, Vault, VaultError};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -2262,6 +2262,39 @@ impl Repo {
             merge.as_ref(),
             v,
         )?;
+        // A conflict resolution writes lines neither side had, and they
+        // land with the merge commit itself, which no `sc verify` covers
+        // before it lands. So the protected branch's audits read what the
+        // resolution wrote here (R81-1). A verify after it lands audits the
+        // same paths (`run_audits`, R81-2), but by then it is on the branch.
+        if let (Some(m), Some(parent_id), Some(theirs_snap)) =
+            (&merge, parent.as_deref(), theirs_snap.as_ref())
+            && gov.is_protected_branch(&refs.head)
+            && !gov.audits.is_empty()
+            && !own.is_empty()
+        {
+            let own_changes: Vec<audit::ChangedPath> = changes
+                .iter()
+                .filter(|c| own_change(c))
+                .map(|c| audit::ChangedPath {
+                    change: c.change,
+                    public: c.class == Class::Public,
+                    path: c.path.clone(),
+                })
+                .collect();
+            self.audit_resolution(
+                &gov,
+                &refs.head,
+                m,
+                parent_id,
+                &parent_snap,
+                theirs_snap,
+                &own_changes,
+                &entries,
+                &files,
+                v,
+            )?;
+        }
 
         // Private data first, all in one vault index write.
         let parent_private: BTreeMap<&String, &String> = parent_snap
@@ -2374,6 +2407,10 @@ impl Repo {
                 restored: vec![],
                 held_out: 0,
                 replay_checks: vec![],
+                // Not audited here: where the rules name audits, this
+                // record is not accepted, and `sc evidence` asks for an
+                // `sc verify` of the merge commit (docs/audits.md).
+                audits: vec![],
                 time: commit.time,
                 runner: None,
                 key: None,
@@ -2513,6 +2550,27 @@ impl Repo {
     /// those commits, not the whole history.
     fn is_ancestor(&self, anc: &str, desc: &str) -> Result<bool> {
         self.is_ancestor_fast(anc, desc)
+    }
+
+    /// For `commit`, already on the branch at `into_tip`: the base it
+    /// landed on. That is its own first parent if it sits on the branch's
+    /// first-parent line, otherwise its merge base with the first parent
+    /// of the commit that brought it in.
+    fn base_when_landed(&self, into_tip: &str, commit: &str) -> Result<Option<String>> {
+        let mut at = into_tip.to_string();
+        loop {
+            let parents = self.read_commit(&at)?.parents;
+            if at == commit {
+                return Ok(parents.first().cloned());
+            }
+            let Some(p0) = parents.first() else {
+                return Ok(None);
+            };
+            if !self.is_ancestor(commit, p0)? {
+                return self.merge_base(p0, commit);
+            }
+            at = p0.clone();
+        }
     }
 
     fn ancestors(&self, start: &str) -> Result<HashSet<String>> {
@@ -3028,7 +3086,7 @@ impl Repo {
             // Both sides brought changes: text that merges cleanly can
             // still break the build, so the result itself is checked.
             needs_checks: protected_branch
-                && !gov.checks.is_empty()
+                && gov.needs_record()
                 && base.as_deref() != Some(ours.as_str()),
         })
         .map_err(|e| RepoError::Corrupt(e.to_string()))?;
@@ -3741,7 +3799,7 @@ impl Repo {
         if !gov.is_protected_branch(branch) {
             return Ok(());
         }
-        if !gov.checks.is_empty() && merge.is_none() {
+        if gov.needs_record() && merge.is_none() {
             return Err(RepoError::Checks(format!(
                 "{branch} only takes changes whose checks passed, so nothing is committed to it directly. Commit on another branch (`sc switch -c <name>`), run `sc verify <name> --into {branch}`, then `sc merge <name>` here"
             )));
@@ -3926,33 +3984,90 @@ impl Repo {
     }
 
     /// Whether `commit` has an acceptable check record for going into `branch`.
-    fn check_status(&self, gov: &Governance, commit: &str, branch: &str) -> Result<CheckStatus> {
+    /// `start` is where the change starts on `branch` now (its merge base
+    /// with the branch, `None` for no common history).
+    fn check_status(
+        &self,
+        gov: &Governance,
+        commit: &str,
+        branch: &str,
+        start: Option<&str>,
+    ) -> Result<CheckStatus> {
+        let r = match self.best_record(gov, commit, branch, start)? {
+            Ok(r) => r,
+            Err(why) => return Ok(CheckStatus::Missing(why)),
+        };
+        if !r.passed() {
+            let bad: Vec<&str> = r
+                .checks
+                .iter()
+                .filter(|c| !c.ok)
+                .map(|c| c.name.as_str())
+                .collect();
+            return Ok(CheckStatus::Failed(format!("failing: {}", bad.join(", "))));
+        }
+        let audit_blocked = r.blocking_audits(gov);
+        Ok(CheckStatus::Passed {
+            audits_time: (!audit_blocked.is_empty()).then_some(r.time),
+            audit_blocked,
+            replay_failed: if r.replay == "failed" {
+                r.restored
+            } else {
+                vec![]
+            },
+        })
+    }
+
+    /// The record that decides `commit`'s result on `branch`, or why there
+    /// is none. Where the rules name audits, a record counts only if its
+    /// audits started at `start` (where the change starts on the branch
+    /// now) or before it: audits see only lines after their base, so one
+    /// made while the branch pointed elsewhere misses lines (R81-5).
+    fn best_record(
+        &self,
+        gov: &Governance,
+        commit: &str,
+        branch: &str,
+        start: Option<&str>,
+    ) -> Result<std::result::Result<CheckRecord, String>> {
         let mut why = "no check result is recorded for this commit".to_string();
-        // The newest acceptable record decides.
-        for r in self.check_records(commit)?.into_iter().rev() {
+        // The newest acceptable record by its own (signed) time decides, not
+        // its place in the file, which nothing signs (RT VA-2). On a tie
+        // the stricter one does: failing, then the most blocking audits.
+        let mut best: Option<((u64, bool, usize), CheckRecord)> = None;
+        for r in self.check_records(commit)? {
             match r.verify(gov, &self.id, commit, branch) {
                 Err(e) => why = format!("a recorded result {e}"),
-                Ok(()) if !r.passed() => {
-                    let bad: Vec<&str> = r
-                        .checks
-                        .iter()
-                        .filter(|c| !c.ok)
-                        .map(|c| c.name.as_str())
-                        .collect();
-                    return Ok(CheckStatus::Failed(format!("failing: {}", bad.join(", "))));
+                Ok(())
+                    if !gov.audits.is_empty()
+                        && !self.audits_cover(r.base.as_deref(), start)? =>
+                {
+                    why = format!(
+                        "a recorded result's audits started at {}, not where the change starts on {branch} now, so they may have missed lines",
+                        r.base
+                            .as_deref()
+                            .map_or("nothing", |b| &b[..b.len().min(12)])
+                    )
                 }
                 Ok(()) => {
-                    return Ok(CheckStatus::Passed {
-                        replay_failed: if r.replay == "failed" {
-                            r.restored
-                        } else {
-                            vec![]
-                        },
-                    });
+                    let rank = (r.time, !r.passed(), r.blocking_audits(gov).len());
+                    if best.as_ref().is_none_or(|(b, _)| rank >= *b) {
+                        best = Some((rank, r));
+                    }
                 }
             }
         }
-        Ok(CheckStatus::Missing(why))
+        Ok(best.map(|(_, r)| r).ok_or(why))
+    }
+
+    /// Whether audits that started at `base` saw every line after `start`:
+    /// `base` is `start` or one of its ancestors, or nothing at all.
+    fn audits_cover(&self, base: Option<&str>, start: Option<&str>) -> Result<bool> {
+        Ok(match (base, start) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(b), Some(s)) => self.is_ancestor(b, s)?,
+        })
     }
 
     fn export(&self, snap: &Snapshot, dir: &Path, v: Option<&Vault>) -> Result<()> {
@@ -3987,9 +4102,9 @@ impl Repo {
             RepoError::Usage(format!("no branch named {into:?} to take the checks from"))
         })?;
         let gov = self.branch_rules(into, Some(&into_tip), v)?;
-        if gov.checks.is_empty() {
+        if gov.checks.is_empty() && gov.audits.is_empty() {
             return Err(RepoError::Usage(format!(
-                "{} on {into} has no `check <name> <command>` lines, so there is nothing to run",
+                "{} on {into} has no `check` or `audit` lines, so there is nothing to run",
                 gov::GOV_FILE
             )));
         }
@@ -4043,7 +4158,7 @@ impl Repo {
             let mut replay_checks = Vec::new();
             let mut replay = "not-needed".to_string();
             // Only worth replaying if the change passes as it is.
-            if !restore.is_empty() && checks.iter().all(|c| c.ok) {
+            if !restore.is_empty() && !checks.is_empty() && checks.iter().all(|c| c.ok) {
                 for (p, old) in &restore {
                     let to = dir.join(p);
                     match old {
@@ -4069,6 +4184,14 @@ impl Repo {
         })();
         let _ = fs::remove_dir_all(&dir);
         let (mut checks, replay, mut replay_checks) = result?;
+        // The audits `into`'s rules name, on the same commit against the
+        // same base. The record keeps how many findings at each severity; the findings go
+        // to whoever ran this, as with `sc audits`.
+        let audits = if gov.audits.is_empty() {
+            None
+        } else {
+            Some(self.run_audits(&commit, into, None, v)?)
+        };
         // What the checks printed stays on this machine: it can quote
         // private files, and the record is public. The record keeps a hash.
         let mut output = Vec::new();
@@ -4078,16 +4201,25 @@ impl Repo {
             }
         }
         let mut rec = CheckRecord {
-            format: 1,
+            format: if audits.is_some() { 2 } else { 1 },
             repository: self.id.clone(),
             commit: commit.clone(),
             into: into.to_string(),
-            base,
+            // Where the audits started, which `best_record` checks; with
+            // no audits, where the change starts.
+            base: match &audits {
+                Some(r) => r.base.clone(),
+                None => base,
+            },
             checks,
             replay,
             restored: restore.into_iter().map(|r| r.0).collect(),
             held_out,
             replay_checks,
+            audits: audits
+                .iter()
+                .flat_map(|r| r.audits.iter().map(gov::AuditSummary::of))
+                .collect(),
             time: now(),
             runner: None,
             key: None,
@@ -4130,6 +4262,7 @@ impl Repo {
         Ok(Verified {
             record: rec,
             output,
+            audits,
         })
     }
 
@@ -4165,7 +4298,25 @@ impl Repo {
             }
             None => gov.audits.iter().collect(),
         };
-        let base = self.merge_base(&into_tip, &commit)?;
+        let mut base = self.merge_base(&into_tip, &commit)?;
+        // A merge commit already on `into` is its own merge base, so the
+        // usual diff is empty. Audit what its conflict resolution wrote
+        // instead, against both parents, as `commit` does before such a
+        // merge lands on a protected branch (R81-2): one made elsewhere
+        // and moved onto `into` must not pass `sc verify` unaudited.
+        let mut theirs_snap: Option<Snapshot> = None;
+        if base.as_deref() == Some(commit.as_str()) {
+            if let [ours, theirs] = self.read_commit(&commit)?.parents.as_slice() {
+                theirs_snap = Some(self.snapshot(theirs, v)?);
+                base = Some(ours.clone());
+            } else {
+                // Any other commit already on `into` is audited against
+                // where it landed, so a side branch verified only after a
+                // merge brought it in is not audited against itself
+                // (R81-4).
+                base = self.base_when_landed(&into_tip, &commit)?;
+            }
+        }
         let mut snap = self.snapshot(&commit, v)?;
         let mut base_snap = match &base {
             Some(b) => self.snapshot(b, v)?,
@@ -4176,9 +4327,19 @@ impl Repo {
             private_skipped = snap.values().filter(|e| e.class != Class::Public).count();
             snap.retain(|_, e| e.class == Class::Public);
             base_snap.retain(|_, e| e.class == Class::Public);
+            if let Some(t) = theirs_snap.as_mut() {
+                t.retain(|_, e| e.class == Class::Public);
+            }
         }
+        // For a merge commit: only paths that differ from both parents
+        // are the resolution's own.
+        let resolution_wrote = |p: &str| match &theirs_snap {
+            Some(t) => t.get(p).map(|e| &e.key) != snap.get(p).map(|e| &e.key),
+            None => true,
+        };
         let changes: Vec<audit::ChangedPath> = diff_snapshots(&base_snap, &snap)
             .into_iter()
+            .filter(|c| resolution_wrote(&c.path))
             .map(|c| audit::ChangedPath {
                 change: c.change,
                 public: c.class == Class::Public,
@@ -4189,15 +4350,16 @@ impl Repo {
         if v.is_none() {
             tools_snap.retain(|_, e| e.class == Class::Public);
         }
-        let base_file = |p: &str| -> Option<Vec<u8>> { self.read_entry(base_snap.get(p)?, v).ok() };
-        // What a mutation red team never breaks, as `verify` puts it back.
-        let is_test_side = |p: &str| {
-            audit::is_test_code(p)
-                || gov.is_listed_test(p)
-                || integrity::is_check_config(p)
-                || gov.is_check_script(p)
-                || gov.is_holdout(p)
+        // For a merge commit, "before" is both parents at once: a line
+        // either side had is not the resolution's.
+        let base_file = |p: &str| -> Option<Vec<u8>> {
+            let read = |s: &Snapshot| s.get(p).and_then(|e| self.read_entry(e, v).ok());
+            match &theirs_snap {
+                None => read(&base_snap),
+                Some(t) => both_sides(read(&base_snap), read(t)),
+            }
         };
+        let is_test_side = |p: &str| test_side(&gov, p);
         // A red team that runs the checks does so with held-out tests from
         // the target branch, as `verify` does, not the change's version.
         let mut checks_snap = snap.clone();
@@ -4215,10 +4377,161 @@ impl Repo {
             }
             Ok(d)
         };
-        // Every audit gets new copies of its own: one audit (or the change's
-        // code it runs) cannot rewrite what the next one reads (RT AU-3).
-        let mut audits = Vec::with_capacity(rules.len());
-        for r in rules {
+        let write_copy = |d: &Path| self.export(&snap, d, v);
+        let audits = self.run_audit_job(
+            &AuditJob {
+                rules,
+                write_copy: &write_copy,
+                tools_snap: &tools_snap,
+                commit: &commit,
+                into,
+                base: base.as_deref(),
+                changes: &changes,
+                base_file: &base_file,
+                checks: &gov.checks,
+                is_test_side: &is_test_side,
+                fresh_copy: &fresh_copy,
+            },
+            v,
+        )?;
+        Ok(AuditReport {
+            blocking: audits.iter().map(|a| a.blocking).sum(),
+            commit,
+            into: into.to_string(),
+            base,
+            changed: changes.len(),
+            private_skipped,
+            audits,
+        })
+    }
+
+    /// Runs `branch`'s audits on what a merge's conflict resolution wrote
+    /// (the paths that differ from both sides), on a copy of the merged
+    /// result, before the merge commit lands. A line either side already
+    /// had is not the resolution's: each side was audited on its own way
+    /// in. Blocking findings refuse the commit: the resolution's lines
+    /// reach no `sc verify` before they land, so no approval can cover
+    /// them (R81-1).
+    #[allow(clippy::too_many_arguments)]
+    fn audit_resolution(
+        &self,
+        gov: &Governance,
+        branch: &str,
+        m: &LocalMerge,
+        parent: &str,
+        parent_snap: &Snapshot,
+        theirs_snap: &Snapshot,
+        changes: &[audit::ChangedPath],
+        entries: &[WorkEntry],
+        files: &[(String, Class, FileBytes)],
+        v: Option<&Vault>,
+    ) -> Result<()> {
+        let mut tools_snap = parent_snap.clone();
+        if v.is_none() {
+            tools_snap.retain(|_, e| e.class == Class::Public);
+        }
+        // "Before" is both sides at once: only lines neither had count as
+        // written by the resolution.
+        let base_file = |p: &str| -> Option<Vec<u8>> {
+            let read = |s: &Snapshot| s.get(p).and_then(|e| self.read_entry(e, v).ok());
+            both_sides(read(parent_snap), read(theirs_snap))
+        };
+        // The copy holds the bytes this commit stores, not whatever the
+        // working tree holds by the time the audit reads it.
+        let changed: HashMap<&str, &[u8]> = files
+            .iter()
+            .map(|(p, _, d)| (p.as_str(), d.as_slice()))
+            .collect();
+        let write_copy = |d: &Path| -> Result<()> {
+            for e in entries {
+                let to = d.join(&e.rel);
+                if let Some(dir) = to.parent() {
+                    fs::create_dir_all(dir)?;
+                }
+                match changed.get(e.rel.as_str()) {
+                    Some(data) => fs::write(&to, data)?,
+                    None => {
+                        fs::copy(&e.abs, &to)?;
+                    }
+                }
+            }
+            Ok(())
+        };
+        // Held-out tests come from the branch, as `verify` has them.
+        let holdouts: Snapshot = tools_snap
+            .iter()
+            .filter(|(p, _)| gov.is_holdout(p))
+            .map(|(p, e)| (p.clone(), e.clone()))
+            .collect();
+        let fresh_copy = || -> std::io::Result<PathBuf> {
+            let d = scratch_dir("audit-run").map_err(|e| std::io::Error::other(e.to_string()))?;
+            let made = (|| {
+                write_copy(&d)?;
+                for e in entries {
+                    if gov.is_holdout(&e.rel) {
+                        fs::remove_file(d.join(&e.rel))?;
+                    }
+                }
+                self.export(&holdouts, &d, v)
+            })();
+            if let Err(e) = made {
+                let _ = fs::remove_dir_all(&d);
+                return Err(std::io::Error::other(e.to_string()));
+            }
+            Ok(d)
+        };
+        let is_test_side = |p: &str| test_side(gov, p);
+        let runs = self.run_audit_job(
+            &AuditJob {
+                rules: gov.audits.iter().collect(),
+                write_copy: &write_copy,
+                tools_snap: &tools_snap,
+                // Not stored yet, so it has no id.
+                commit: "",
+                into: branch,
+                base: Some(parent),
+                changes,
+                base_file: &base_file,
+                checks: &gov.checks,
+                is_test_side: &is_test_side,
+                fresh_copy: &fresh_copy,
+            },
+            v,
+        )?;
+        let blocked: Vec<String> = runs
+            .iter()
+            .filter(|a| a.blocking > 0)
+            .map(|a| {
+                let first: Vec<String> = a
+                    .findings
+                    .iter()
+                    .filter(|f| a.block.is_some_and(|b| f.severity >= b))
+                    .take(3)
+                    .map(|f| match (&f.path, f.line) {
+                        (Some(p), Some(l)) => format!("{} at {p}:{l}", f.rule),
+                        (Some(p), None) => format!("{} in {p}", f.rule),
+                        _ => f.rule.clone(),
+                    })
+                    .collect();
+                format!("{} ({})", a.name, first.join(", "))
+            })
+            .collect();
+        if blocked.is_empty() {
+            return Ok(());
+        }
+        Err(RepoError::Governance(format!(
+            "{branch}'s audits block on lines this conflict resolution wrote: {}. A merge commit's own lines go through no `sc verify` before they land, so they cannot land on {branch} unreviewed. Resolve the conflict on {b} instead (`sc switch {b}`, `sc merge {branch}`), run `sc verify {b} --into {branch}`, have a person approve it, then merge; or `sc merge --abort`",
+            blocked.join("; "),
+            b = m.branch
+        )))
+    }
+
+    /// Runs each audit of a job. Every audit gets new copies of its own:
+    /// one audit (or the change's code it runs) cannot rewrite what the
+    /// next one reads (RT AU-3).
+    fn run_audit_job(&self, job: &AuditJob, v: Option<&Vault>) -> Result<Vec<audit::AuditRun>> {
+        let mut audits = Vec::with_capacity(job.rules.len());
+        for r in &job.rules {
             let is_command = matches!(r.kind, audit::AuditKind::Command(_));
             let dir = scratch_dir("audit")?;
             let meta = scratch_dir("audit-meta")?;
@@ -4228,22 +4541,22 @@ impl Repo {
                 None
             };
             let result = (|| {
-                self.export(&snap, &dir, v)?;
+                (job.write_copy)(&dir)?;
                 if let Some(t) = &tools {
-                    self.export(&tools_snap, t, v)?;
+                    self.export(job.tools_snap, t, v)?;
                 }
                 let ctx = audit::AuditContext {
-                    base_file: &base_file,
+                    base_file: job.base_file,
                     dir: &dir,
                     tools: tools.as_deref(),
                     meta: &meta,
-                    commit: &commit,
-                    into,
-                    base: base.as_deref(),
-                    changes: &changes,
-                    checks: &gov.checks,
-                    is_test_side: &is_test_side,
-                    fresh_copy: &fresh_copy,
+                    commit: job.commit,
+                    into: job.into,
+                    base: job.base,
+                    changes: job.changes,
+                    checks: job.checks,
+                    is_test_side: job.is_test_side,
+                    fresh_copy: job.fresh_copy,
                 };
                 Ok::<_, RepoError>(audit::run(r, &ctx))
             })();
@@ -4254,15 +4567,7 @@ impl Repo {
             }
             audits.push(result?);
         }
-        Ok(AuditReport {
-            blocking: audits.iter().map(|a| a.blocking).sum(),
-            commit,
-            into: into.to_string(),
-            base,
-            changed: changes.len(),
-            private_skipped,
-            audits,
-        })
+        Ok(audits)
     }
 
     /// A new protected branch must start from history that is already on a
@@ -4474,13 +4779,23 @@ impl Repo {
             vec![]
         };
         let mut protected = protected;
-        if protected_branch && !gov.checks.is_empty() {
-            let rec = self.check_status(gov, theirs, branch)?;
+        let mut audits_after = None;
+        if protected_branch && gov.needs_record() {
+            let rec = self.check_status(gov, theirs, branch, base)?;
             match rec {
-                CheckStatus::Passed { replay_failed } => {
+                CheckStatus::Passed {
+                    replay_failed,
+                    audit_blocked,
+                    audits_time,
+                } => {
+                    audits_after = audits_time;
                     // The original tests fail on the new code: the edited
                     // tests need a person's approval like a protected path.
-                    for p in replay_failed {
+                    // So does a change an audit found something blocking in.
+                    for p in replay_failed
+                        .into_iter()
+                        .chain(audit_blocked.iter().map(|a| audit_item(a)))
+                    {
                         if !protected.contains(&p) {
                             protected.push(p);
                         }
@@ -4495,7 +4810,7 @@ impl Repo {
             }
         }
         let day = (now() / 86_400) as i64;
-        match self.approval_problem(gov, branch, range, theirs, &protected, day)? {
+        match self.approval_problem(gov, branch, range, theirs, &protected, day, audits_after)? {
             (None, over) => Ok((protected, over)),
             (Some(p), _) => Err(RepoError::Governance(p)),
         }
@@ -4504,6 +4819,10 @@ impl Repo {
     /// The rule a set of approvals fails, if any: enough distinct approvers
     /// who wrote none of the commits, an owner for every owned path, and a
     /// freeze override during a freeze. Shared by merge and `sc evidence`.
+    /// With `not_before` (audits found something blocking), only approvals
+    /// given at or after that time count: one given before anyone saw the
+    /// findings does not cover them (RT VA-17).
+    #[allow(clippy::too_many_arguments)]
     fn approval_problem(
         &self,
         gov: &Governance,
@@ -4512,6 +4831,7 @@ impl Repo {
         theirs: &str,
         protected: &[String],
         day: i64,
+        not_before: Option<u64>,
     ) -> Result<(Option<String>, bool)> {
         let frozen = gov.frozen(branch, day);
         if protected.is_empty() && frozen.is_none() {
@@ -4527,7 +4847,9 @@ impl Repo {
             .approvals(theirs)?
             .into_iter()
             .filter(|a| {
-                a.verify(gov, &self.id, theirs, branch).is_ok() && !authors.contains(&a.name)
+                a.verify(gov, &self.id, theirs, branch).is_ok()
+                    && !authors.contains(&a.name)
+                    && not_before.is_none_or(|t| a.time >= t)
             })
             .collect();
         let names: BTreeSet<&str> = valid.iter().map(|a| a.name.as_str()).collect();
@@ -4535,10 +4857,15 @@ impl Repo {
         if !protected.is_empty() && names.len() < gov.min_approvals {
             return Ok((
                 Some(format!(
-                    "{short} changes paths that need a person on {branch} (protected, or its tests were weakened: {}); it needs {} approval(s) from people who wrote none of it, and has {}. A person runs `sc approve {short}` with their approver key",
+                    "{short} changes paths that need a person on {branch} (protected, its tests were weakened, or an audit found something that blocks: {}); it needs {} approval(s) from people who wrote none of it, and has {}{}. A person runs `sc approve {short}` with their approver key",
                     protected.join(", "),
                     gov.min_approvals,
-                    names.len()
+                    names.len(),
+                    if not_before.is_some() {
+                        " (approvals given before `sc verify` found what the audits found do not count)"
+                    } else {
+                        ""
+                    }
                 )),
                 false,
             ));
@@ -4756,22 +5083,105 @@ impl Repo {
                         } else {
                             id.as_str()
                         };
-                        if !gov.checks.is_empty() {
+                        let mut audits_after: Option<u64> = None;
+                        // Blocking findings in the merge commit's own
+                        // record are in lines its conflict resolution
+                        // wrote, which `theirs` does not hold: only an
+                        // approval of the merge commit itself, given after
+                        // them, covers those (R81-3).
+                        let mut own_blocked: Vec<String> = Vec::new();
+                        let mut own_after: Option<u64> = None;
+                        // Where each record's audits must have started
+                        // (R81-5): where that commit starts on the branch.
+                        let theirs_start = self.merge_base(p1, theirs)?;
+                        let judged_start = if judged == theirs {
+                            theirs_start.clone()
+                        } else {
+                            self.merge_base(p1, judged)?
+                        };
+                        if gov.needs_record() {
                             // Edited tests whose originals fail still need approval.
-                            if judged != theirs
-                                && let CheckStatus::Passed { replay_failed } =
-                                    self.check_status(&gov, theirs, branch)?
-                            {
-                                protected.extend(replay_failed);
+                            if judged != theirs {
+                                match self.check_status(
+                                    &gov,
+                                    theirs,
+                                    branch,
+                                    theirs_start.as_deref(),
+                                )? {
+                                    CheckStatus::Passed {
+                                        replay_failed,
+                                        audit_blocked,
+                                        audits_time,
+                                    } => {
+                                        protected.extend(replay_failed);
+                                        protected
+                                            .extend(audit_blocked.iter().map(|a| audit_item(a)));
+                                        audits_after = audits_after.max(audits_time);
+                                    }
+                                    // The merge commit's own record audits
+                                    // only what its resolution wrote, so
+                                    // lines `theirs` brought are audited by
+                                    // `theirs`'s record or by nothing
+                                    // (R81-4). Its tests may fail alone (the
+                                    // merge commit's record re-runs them
+                                    // all), but its audits still count.
+                                    _ if gov.audits.is_empty() => {}
+                                    _ => match self.best_record(
+                                        &gov,
+                                        theirs,
+                                        branch,
+                                        theirs_start.as_deref(),
+                                    )? {
+                                        Ok(r) => {
+                                            let blocked = r.blocking_audits(&gov);
+                                            if !blocked.is_empty() {
+                                                audits_after = audits_after.max(Some(r.time));
+                                            }
+                                            protected.extend(blocked.iter().map(|a| audit_item(a)));
+                                        }
+                                        Err(w) => {
+                                            item.ok = false;
+                                            item.problem = Some(format!(
+                                                "the side branch it merges has no audit record, and the merge commit's audits cover only its conflict resolution: {w}. Run `sc verify {} --into {branch}`",
+                                                &theirs[..12]
+                                            ));
+                                        }
+                                    },
+                                }
                             }
-                            match self.check_status(&gov, judged, branch)? {
-                                CheckStatus::Passed { replay_failed } => {
-                                    item.checks = Some(if replay_failed.is_empty() {
-                                        "passed".into()
-                                    } else {
-                                        "passed; original tests fail (replay)".into()
-                                    });
+                            match self.check_status(
+                                &gov,
+                                judged,
+                                branch,
+                                judged_start.as_deref(),
+                            )? {
+                                CheckStatus::Passed {
+                                    replay_failed,
+                                    audit_blocked,
+                                    audits_time,
+                                } => {
+                                    if judged == theirs {
+                                        audits_after = audits_after.max(audits_time);
+                                    }
+                                    let mut said = vec!["passed".to_string()];
+                                    if !replay_failed.is_empty() {
+                                        said.push("original tests fail (replay)".into());
+                                    }
+                                    if !audit_blocked.is_empty() {
+                                        said.push(format!(
+                                            "audits found blocking problems ({})",
+                                            audit_blocked.join(", ")
+                                        ));
+                                    }
+                                    item.checks = Some(said.join("; "));
                                     protected.extend(replay_failed);
+                                    let items = audit_blocked.iter().map(|a| audit_item(a));
+                                    if judged == theirs {
+                                        protected.extend(items);
+                                    } else {
+                                        own_blocked.extend(items);
+                                        own_after = audits_time;
+                                    }
                                 }
                                 CheckStatus::Failed(w) | CheckStatus::Missing(w) => {
                                     item.checks = Some(w.clone());
@@ -4790,7 +5200,15 @@ impl Repo {
                         if item.ok {
                             let range = self.range(p1, theirs)?;
                             let mut problem = self
-                                .approval_problem(&gov, branch, &range, theirs, &protected, day)?
+                                .approval_problem(
+                                    &gov,
+                                    branch,
+                                    &range,
+                                    theirs,
+                                    &protected,
+                                    day,
+                                    audits_after,
+                                )?
                                 .0;
                             // Confirm a problem with the exact range (#46).
                             if problem.is_some()
@@ -4799,13 +5217,49 @@ impl Repo {
                             {
                                 problem = self
                                     .approval_problem(
-                                        &gov, branch, &exact, theirs, &protected, day,
+                                        &gov,
+                                        branch,
+                                        &exact,
+                                        theirs,
+                                        &protected,
+                                        day,
+                                        audits_after,
                                     )?
                                     .0;
                             }
                             if let Some(p) = problem {
                                 item.ok = false;
                                 item.problem = Some(p);
+                            }
+                        }
+                        if item.ok && !own_blocked.is_empty() {
+                            for a in self.approvals(&id)? {
+                                let check = a.verify(&gov, &self.id, &id, branch);
+                                item.approvals.push(ApprovalCheck {
+                                    name: a.name.clone(),
+                                    valid: check.is_ok(),
+                                    reason: check.err(),
+                                    override_freeze: a.override_freeze,
+                                });
+                            }
+                            let range = self.range(p1, &id)?;
+                            if let Some(p) = self
+                                .approval_problem(
+                                    &gov,
+                                    branch,
+                                    &range,
+                                    &id,
+                                    &own_blocked,
+                                    day,
+                                    own_after,
+                                )?
+                                .0
+                            {
+                                item.ok = false;
+                                item.problem = Some(format!(
+                                    "its conflict resolution wrote lines the audits block, which neither side holds, so no approval of {} covers them: {p}",
+                                    &theirs[..12]
+                                ));
                             }
                         }
                     }
@@ -4816,7 +5270,7 @@ impl Repo {
                                 "committed during a freeze (line {}); {branch} is frozen, so only a merge a person approved with --override-freeze lands",
                                 f.line
                             ));
-                        } else if !gov.checks.is_empty() {
+                        } else if gov.needs_record() {
                             item.ok = false;
                             item.problem =
                                 Some("committed directly, without the branch's checks".into());
@@ -5036,6 +5490,9 @@ pub struct Verified {
     pub record: CheckRecord,
     /// The end of what each check printed. Not stored: it stays here.
     pub output: Vec<(String, String)>,
+    /// The audits in full, findings included. Not stored: the record
+    /// keeps how many findings at each severity.
+    pub audits: Option<AuditReport>,
 }
 
 /// What [`Repo::run_audits`] returns.
@@ -5060,10 +5517,68 @@ pub struct AuditReport {
 /// A path with its contents before and after a change (none: absent).
 type BeforeAfter = (String, Option<Vec<u8>>, Option<Vec<u8>>);
 
+/// One run of audits: which rules, the copy they read and what they are
+/// told. `sc audits` and `sc verify` audit a stored commit; a merge commit
+/// audits what its conflict resolution wrote before it lands (R81-1).
+struct AuditJob<'a> {
+    rules: Vec<&'a audit::AuditRule>,
+    /// Writes the audited copy into an empty directory.
+    write_copy: &'a dyn Fn(&Path) -> Result<()>,
+    /// The target branch, where a command audit runs from.
+    tools_snap: &'a Snapshot,
+    commit: &'a str,
+    into: &'a str,
+    base: Option<&'a str>,
+    changes: &'a [audit::ChangedPath],
+    base_file: &'a dyn Fn(&str) -> Option<Vec<u8>>,
+    checks: &'a [(String, String)],
+    is_test_side: &'a dyn Fn(&str) -> bool,
+    fresh_copy: &'a dyn Fn() -> std::io::Result<PathBuf>,
+}
+
+/// What a mutation red team never breaks: tests, test data, check
+/// settings and scripts, held-out tests.
+fn test_side(gov: &Governance, p: &str) -> bool {
+    audit::is_test_code(p)
+        || gov.is_listed_test(p)
+        || integrity::is_check_config(p)
+        || gov.is_check_script(p)
+        || gov.is_holdout(p)
+}
+
+/// Both sides' contents of a path, one after the other, as the "before"
+/// of a merge's conflict resolution: only lines neither side had count
+/// as the resolution's own.
+fn both_sides(ours: Option<Vec<u8>>, theirs: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    match (ours, theirs) {
+        (None, None) => None,
+        (ours, theirs) => {
+            let mut both = ours.unwrap_or_default();
+            both.push(b'\n');
+            both.extend(theirs.unwrap_or_default());
+            Some(both)
+        }
+    }
+}
+
+/// How an audit with blocking findings is listed among the things a
+/// person must approve. A path with the same name would only need the
+/// same approval.
+fn audit_item(name: &str) -> String {
+    format!("audit {name} (blocking findings)")
+}
+
 /// Whether a commit's checks allow it into a branch.
 enum CheckStatus {
-    /// Passed; `replay_failed` lists edited tests whose originals fail on the new code.
-    Passed { replay_failed: Vec<String> },
+    /// Passed; `replay_failed` lists edited tests whose originals fail on
+    /// the new code, `audit_blocked` the audits with blocking findings.
+    /// `audits_time` is when the deciding record was made, when its audits
+    /// block: only approvals given then or later cover them (RT VA-17).
+    Passed {
+        replay_failed: Vec<String>,
+        audit_blocked: Vec<String>,
+        audits_time: Option<u64>,
+    },
     /// A valid record says a check failed.
     Failed(String),
     /// No acceptable record.
