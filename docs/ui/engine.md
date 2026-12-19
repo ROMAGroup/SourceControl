@@ -2,9 +2,9 @@
 
 > **Frozen (studio lead, 2026-12-18).** SourceControl's UI moves to Dart
 > (AOT) + Flutter. scui gets no new work; its code stays in `ui/` for
-> reference. The Flutter UI meets the budgets in
-> [Flutter's budgets](#flutters-budgets) below; scui's own budgets stay for
-> the record.
+> reference. The Flutter UI is held to the budgets in
+> [Flutter's budgets](#flutters-budgets) below; it does not meet all of
+> them yet. scui's own budgets stay for the record.
 
 How SourceControl's desktop UI draws, why it is built this way, and the
 numbers it must hold. Code: `ui/` (its own Cargo workspace).
@@ -44,7 +44,7 @@ lead's decision covered memory only.
 | Idle memory (working set) | under 280 MB | 239 to 261 MB: meets |
 | Idle threads | 70 | 64 to 65: meets |
 | Idle CPU, wakeups per second | 0.1%, 1/s | 0.3 to 1.35%, wakeups not measured: misses |
-| Scrolling, selection moving | as scui's below | not measured yet |
+| Scrolling, selection moving | as scui's above | not measured yet |
 | Runs without a GPU | must | runs on software GL (cloud) |
 
 PC run: Windows 11, Ryzen AI 9 HX 370, 31 GB RAM, release build, on the
