@@ -2,7 +2,9 @@
 
 > **Frozen (studio lead, 2026-12-18).** SourceControl's UI moves to Dart
 > (AOT) + Flutter. scui gets no new work; its code stays in `ui/` for
-> reference, and the budgets below are the bar the Flutter UI must meet.
+> reference. The Flutter UI meets the budgets in
+> [Flutter's budgets](#flutters-budgets) below; scui's own budgets stay for
+> the record.
 
 How SourceControl's desktop UI draws, why it is built this way, and the
 numbers it must hold. Code: `ui/` (its own Cargo workspace).
@@ -26,6 +28,28 @@ in both (see Measurements). A claim without a number does not count.
 | Smooth scrolling | CPU ms per frame while scrolling | under 4 ms |
 | Cheap small changes | CPU ms per frame, selection moving | under 1.5 ms |
 | Runs without a GPU | works with no GPU driver at all | must |
+
+## Flutter's budgets
+The studio lead kept Flutter on 2026-12-19 knowing it cannot reach scui's
+64 MB, and raised the memory budget to about 280 MB. Flutter's own engine
+and renderer cost far more than the app: on cloud Linux (Mesa software GL,
+release builds, 3 runs each, 2026-12-19) an empty Flutter 3.50.3 app idled
+at 263 MB and 27 threads, the Changes screen at 273 MB and 28 threads, and
+the Dart heap was 8 MB. Thread count is the same kind of floor, so its
+budget rose with memory.
+| Measure | Flutter budget | Studio lead's PC, 2026-12-18 |
+|---|---|---|
+| First frame after launch | under 250 ms | 438 to 681 ms, other apps using 60 to 75% CPU: misses |
+| Idle memory (working set) | under 280 MB | 239 to 261 MB: meets |
+| Idle threads | 70 | 64 to 65: meets |
+| Idle CPU, wakeups per second | 0.1%, 1/s | 0.3 to 1.35%, wakeups not measured: misses |
+| Scrolling, selection moving | as scui's below | not measured yet |
+| Runs without a GPU | must | runs on software GL (cloud) |
+
+PC run: Windows 11, Ryzen AI 9 HX 370, 31 GB RAM, release build, on the
+built-in Radeon 890M (Windows chose it over the RTX 5070). Not measured
+yet: the RTX, a low-memory machine, macOS, and first frame and idle CPU on
+a quiet PC.
 
 ## How it works
 - **Scene:** each frame the app builds a flat list of keyed items (fills,
