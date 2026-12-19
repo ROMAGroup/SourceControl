@@ -128,7 +128,7 @@ the network, the 100-client benchmark, and packing objects.
 - **UI:** Dart (AOT) + Flutter (studio lead, 2026-12-18), replacing scui.
   Every screen is readable, parseable, operable, watchable, simulatable and
   runnable by agents (handbook standards/agent-operable-ui.md), keeps
-  scui's budgets in docs/ui/engine.md, and calls `sc` for all logic. Steps:
+  Flutter's budgets in docs/ui/engine.md, and calls `sc` for all logic. Steps:
   handbook improvement/stack-plan.md.
 
 ## 6. Agent-first review and merge

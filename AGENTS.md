@@ -29,9 +29,9 @@ foundation.
 There is no network server or review UI yet. The UI will be Dart (AOT) +
 Flutter, usable by agents as fully as by people (studio lead, 2026-12-18;
 handbook standards/agent-operable-ui.md). scui, the earlier Rust UI engine
-prototype in `ui/`, gets no new work; its code stays for reference and its
-budgets ([docs/ui/engine.md](docs/ui/engine.md)) are the bar Flutter must
-meet. What to build next: [BUILD.md](BUILD.md).
+prototype in `ui/`, gets no new work; its code stays for reference.
+Flutter's budgets, including about 280 MB idle memory (studio lead,
+2026-12-19), are in [docs/ui/engine.md](docs/ui/engine.md). What to build next: [BUILD.md](BUILD.md).
 
 ## Build and test
 ```sh

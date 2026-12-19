@@ -15,9 +15,9 @@ inline CSS, no framework, no network requests. Desktop screens use Dart
 compiled ahead of time with Flutter (studio lead, 2026-12-18): they show
 what `sc` reports and call `sc` for every action, and agents can read,
 parse, drive and watch them (handbook standards/agent-operable-ui.md).
-scui in `ui/`, the earlier Rust engine, is frozen and kept for reference;
-its memory, idle and speed budgets in [engine.md](engine.md) are the bar
-Flutter must meet.
+scui in `ui/`, the earlier Rust engine, is frozen and kept for reference.
+Flutter's memory, idle and speed budgets are in
+[engine.md](engine.md#flutters-budgets).
 
 ## Users
 1. AI coding agents (primary): run many operations in parallel, read JSON,
