@@ -31,12 +31,13 @@ in both (see Measurements). A claim without a number does not count.
 
 ## Flutter's budgets
 The studio lead kept Flutter on 2026-12-19 knowing it cannot reach scui's
-64 MB, and raised the memory budget to about 280 MB. Flutter's own engine
+64 MB, with a memory budget of about 280 MB. Flutter's own engine
 and renderer cost far more than the app: on cloud Linux (Mesa software GL,
 release builds, 3 runs each, 2026-12-19) an empty Flutter 3.50.3 app idled
 at 263 MB and 27 threads, the Changes screen at 273 MB and 28 threads, and
-the Dart heap was 8 MB. Thread count is the same kind of floor, so its
-budget rose with memory.
+the Dart heap was 8 MB. The agents raised the thread budget to 70 for the
+same reason (an empty Flutter app already uses 27 threads); the studio
+lead's decision covered memory only.
 | Measure | Flutter budget | Studio lead's PC, 2026-12-18 |
 |---|---|---|
 | First frame after launch | under 250 ms | 438 to 681 ms, other apps using 60 to 75% CPU: misses |
