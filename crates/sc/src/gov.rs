@@ -168,6 +168,12 @@ pub fn check_person_name(n: &str) -> bool {
 }
 
 impl Governance {
+    /// Changes need a check record to land on a protected branch: the
+    /// rules name checks or audits.
+    pub fn needs_record(&self) -> bool {
+        !self.checks.is_empty() || !self.audits.is_empty()
+    }
+
     /// Parses governance text. An empty text means no rules: nothing is protected.
     pub fn parse(text: &str) -> Result<Governance, GovError> {
         let mut g = Governance {
@@ -590,6 +596,10 @@ pub struct CheckRecord {
     pub held_out: usize,
     /// Each check during the replay.
     pub replay_checks: Vec<CheckRun>,
+    /// Each audit `into`'s rules name, summed up (format 2 and later).
+    /// Only how many findings at each severity are kept: findings can name private files.
+    #[serde(default)]
+    pub audits: Vec<AuditSummary>,
     /// Seconds since the Unix epoch.
     pub time: u64,
     /// Runner name, when signed.
@@ -600,30 +610,118 @@ pub struct CheckRecord {
     pub sig: Option<String>,
 }
 
-impl CheckRecord {
-    /// Every check passed on the commit as it is.
-    pub fn passed(&self) -> bool {
-        !self.checks.is_empty() && self.checks.iter().all(|c| c.ok)
+/// One audit in a check record: what it found, by severity, without the
+/// findings themselves (they can name or quote private files; the person
+/// who ran `sc verify` sees them).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AuditSummary {
+    /// Name from the rules.
+    pub name: String,
+    /// The command as written (`builtin:secrets` for a built-in).
+    pub command: String,
+    /// It ran to the end and reported in the expected way.
+    pub completed: bool,
+    /// How many findings at each severity: info, low, medium, high, critical.
+    /// No hash of the findings is kept: anyone reading the record could
+    /// use one to confirm a guess at a private finding (RT VA-3).
+    pub counts: [usize; 5],
+}
+
+/// Most findings at one severity a record may claim. Real audits stop
+/// at `audit::MAX_FINDINGS`; this only bounds forged counts (RT VA-4).
+pub const MAX_AUDIT_COUNT: usize = 1_000_000;
+
+impl AuditSummary {
+    /// Sums up one audit run.
+    pub fn of(run: &crate::audit::AuditRun) -> AuditSummary {
+        let mut counts = [0; 5];
+        for f in &run.findings {
+            counts[f.severity as usize] += 1;
+        }
+        AuditSummary {
+            name: run.name.clone(),
+            command: run.command.clone(),
+            completed: run.completed,
+            counts,
+        }
     }
 
-    /// Exactly what a runner signs: everything but the signature.
+    /// How many findings reach `block` (none when `block` is `None`).
+    /// The level comes from the rules at merge time, not the record.
+    pub fn blocking(&self, block: Option<crate::audit::Severity>) -> usize {
+        match block {
+            // Saturating: forged counts must neither panic nor wrap to
+            // zero (RT VA-4); `CheckRecord::verify` also refuses them.
+            Some(b) => self.counts[b as usize..]
+                .iter()
+                .fold(0usize, |t, c| t.saturating_add(*c)),
+            None => 0,
+        }
+    }
+}
+
+impl CheckRecord {
+    /// Every check passed on the commit as it is, and something ran.
+    pub fn passed(&self) -> bool {
+        !(self.checks.is_empty() && self.audits.is_empty()) && self.checks.iter().all(|c| c.ok)
+    }
+
+    /// The audits whose findings reach the block level `gov` sets for
+    /// them. A record `gov` accepts has exactly `gov`'s audits.
+    pub fn blocking_audits(&self, gov: &Governance) -> Vec<String> {
+        self.audits
+            .iter()
+            .filter(|a| {
+                let block = gov
+                    .audits
+                    .iter()
+                    .find(|r| r.name == a.name)
+                    .and_then(|r| r.block);
+                a.blocking(block) > 0
+            })
+            .map(|a| a.name.clone())
+            .collect()
+    }
+
+    /// Exactly what a runner signs: everything but the signature. Format 1
+    /// records (no audits) keep their old bytes, so their signatures hold.
     pub fn signed_bytes(&self) -> Vec<u8> {
-        serde_json::to_vec(&(
-            "sc-check-v1",
-            self.format,
-            &self.repository,
-            &self.commit,
-            &self.into,
-            &self.base,
-            &self.checks,
-            &self.replay,
-            &self.restored,
-            self.held_out,
-            &self.replay_checks,
-            self.time,
-            &self.runner,
-            &self.key,
-        ))
+        if self.format < 2 {
+            serde_json::to_vec(&(
+                "sc-check-v1",
+                self.format,
+                &self.repository,
+                &self.commit,
+                &self.into,
+                &self.base,
+                &self.checks,
+                &self.replay,
+                &self.restored,
+                self.held_out,
+                &self.replay_checks,
+                self.time,
+                &self.runner,
+                &self.key,
+            ))
+        } else {
+            serde_json::to_vec(&(
+                "sc-check-v1",
+                self.format,
+                &self.repository,
+                &self.commit,
+                &self.into,
+                &self.base,
+                &self.checks,
+                &self.replay,
+                &self.restored,
+                self.held_out,
+                &self.replay_checks,
+                &self.audits,
+                self.time,
+                &self.runner,
+                &self.key,
+            ))
+        }
         .expect("tuple serializes")
     }
 
@@ -664,6 +762,36 @@ impl CheckRecord {
         {
             return Err(format!(
                 "ran different checks than {GOV_FILE} on {branch} names"
+            ));
+        }
+        let want: Vec<(String, String)> = gov
+            .audits
+            .iter()
+            .map(|a| (a.name.clone(), a.command()))
+            .collect();
+        let got: Vec<(String, String)> = self
+            .audits
+            .iter()
+            .map(|a| (a.name.clone(), a.command.clone()))
+            .collect();
+        if want != got {
+            return Err(format!(
+                "ran different audits than {GOV_FILE} on {branch} names"
+            ));
+        }
+        // Format 1 signed bytes leave the audits out, so audits on such a
+        // record are not covered by its signature (RT VA-1).
+        if self.format < 2 && !self.audits.is_empty() {
+            return Err("has audits but is in format 1, which does not sign them".into());
+        }
+        // Far more findings than any audit reports: forged (RT VA-4).
+        if self
+            .audits
+            .iter()
+            .any(|a| a.counts.iter().any(|c| *c > MAX_AUDIT_COUNT))
+        {
+            return Err(format!(
+                "has an audit with more than {MAX_AUDIT_COUNT} findings at one severity"
             ));
         }
         if !gov.has_runners() {

@@ -193,6 +193,15 @@ fn check_rule_form(glob: &str, class: Class) -> Result<(), String> {
                 "{glob:?} would match nothing: write the path from the repository root, without ./, ../ or //, like `secret/**`"
             ));
         }
+        // No stored name ends in `.` (`repo::bad_component`), so a private
+        // part that can only end in one, literal or as a class like `[.]`,
+        // protects nothing (#73). A `never` rule may still name such a
+        // working-tree file.
+        if class == Class::Private && inner.split('/').any(|seg| seg.ends_with('.')) {
+            return Err(format!(
+                "{glob:?}: part of this rule can never match, since no stored file or folder name can end in . or a space; drop the trailing dot, like `secret/**`"
+            ));
+        }
     }
     Ok(())
 }
@@ -299,7 +308,9 @@ enum ClassReads {
     /// No character a path part can hold (`[/]`; for a `private` rule also
     /// `[:]`).
     Nothing,
-    /// Only `.` (`[.]`, `[./]`; for a `private` rule also `[.:]`).
+    /// Only `.` (`[.]`, `[./]`; for a `private` rule also `[.:]`, and a
+    /// class that can only match `.` or a space, like `[!!--/-~]`, since
+    /// no stored name ends in either: red team of #73).
     Dot,
     /// Some ordinary character.
     Other,
@@ -333,11 +344,17 @@ fn class_reads(body: &str, storable_only: bool, ignore_case: bool) -> ClassReads
     };
     // NUL is in no file name on any OS, so it never counts, even in a
     // `never` rule (review of #68).
+    // In a `private` rule a space counts as a dot: no stored name ends in
+    // either (`repo::bad_component`), so a part that can only end in one
+    // protects nothing (#73). A `never` rule may name such a file.
     let other = |c: char| {
-        c != '.' && c != '/' && c != '\0' && !(storable_only && crate::repo::unstorable_char(c))
+        c != '.'
+            && c != '/'
+            && c != '\0'
+            && !(storable_only && (c == ' ' || crate::repo::unstorable_char(c)))
     };
     let matches = |b: u8| negated != member(b);
-    let dot = matches(b'.');
+    let dot = matches(b'.') || (storable_only && matches(b' '));
     let has_other = (0u8..=0x7f).any(|b| matches(b) && other(char::from(b)));
     match (dot, has_other) {
         (_, true) => ClassReads::Other,
@@ -852,6 +869,59 @@ mod tests {
         assert_eq!(p.classify("keys/a"), Class::Private);
         Policy::parse(&format!("public **\nprivate {}\n", "{a,b}".repeat(10))).unwrap();
         assert!(Policy::parse(&format!("public **\nprivate {}\n", "{a,b}".repeat(11))).is_err());
+    }
+
+    /// Issue #73 (red team of #68): no stored name ends in `.`
+    /// (`repo::bad_component`), so a `private` rule whose path part can only
+    /// end in one, literal or spelled as a class, protects nothing.
+    #[test]
+    fn private_part_that_can_only_end_in_a_dot_is_refused() {
+        for bad in [
+            "secret./**",
+            "secret[.]/**",
+            "{secret[.],keys}/**",
+            "secret[.]",
+            "secret/[.][.][.]/**",
+            "secret/a.",
+            "*./**",
+            "{secret.,keys}/**",
+            "secret.{,x}/**",
+            // A class that can only match `.` or a space, or only a space
+            // (controls and `:` are ignored in a private rule): red team of #73.
+            "secret[!!--/-~]/**",
+            "secret[!!-~]/**",
+            "{secret[!!-~],keys}/**",
+            "secret/a[!!-~]",
+        ] {
+            let e = Policy::parse(&format!("public **\nprivate {bad}\n"))
+                .err()
+                .unwrap_or_else(|| panic!("{bad:?} was accepted"));
+            assert!(e.to_string().contains("line 2"), "{bad:?}: {e}");
+            assert!(e.to_string().contains("end in ."), "{bad:?}: {e}");
+        }
+        // A dot elsewhere, or a part that can also end in something else,
+        // is fine; so is a `never` rule for such a working-tree name.
+        for good in [
+            "secret.txt",
+            ".secret/**",
+            "secret.*/**",
+            "secret[.x]/**",
+            "secret[!x]/**",
+            "**/.env.*",
+            "a.b/c",
+            "secret[!!-~]x/**",
+            "a[!!--/-~]b",
+            "secret[--.]/**",
+        ] {
+            Policy::parse(&format!("public **\nprivate {good}\n"))
+                .unwrap_or_else(|e| panic!("{good:?}: {e}"));
+        }
+        for never in ["secret./**", "secret[.]/**", "a."] {
+            Policy::parse(&format!("public **\nnever {never}\n"))
+                .unwrap_or_else(|e| panic!("never {never:?}: {e}"));
+        }
+        let p = Policy::parse("public **\nprivate secret[.x]/**\n").unwrap();
+        assert_eq!(p.classify("secretx/a.txt"), Class::Private);
     }
 
     #[test]

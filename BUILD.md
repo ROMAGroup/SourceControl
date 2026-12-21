@@ -21,7 +21,9 @@ reason, and mark anything only the studio lead can decide as `TODO(lead)`.
 
 ## Rules for every section
 - Never lose data. Crash, power loss and full disk must leave history readable.
-- Works on Windows, macOS and Linux. Test on all three when the code differs by OS.
+- Works on Windows, macOS and Linux. Test on Windows and Linux when the code
+  differs by OS; macOS testing is paused until a Mac tester is hooked up
+  (studio lead, 2026-12-18), so say "macOS: not tested (paused)".
 - Private by default: nothing reaches a public view unless the policy says
   `public` and the scan passes (`crates/sc/src/policy.rs`).
 - Agents first, people still served: every action has a command with `--json`
@@ -123,9 +125,11 @@ the network, the 100-client benchmark, and packing objects.
   each OS; and a test starts at least 50 parallel agent workspaces on one
   machine, runs a build and tests in each, and reports total time and resource
   use.
-- **UI:** scui, SourceControl's own engine in `ui/` (studio lead,
-  2026-12-17; docs/ui/engine.md). Draws on the CPU or the GPU per machine;
-  every screen keeps the budgets in that page.
+- **UI:** Dart (AOT) + Flutter (studio lead, 2026-12-18), replacing scui.
+  Every screen is readable, parseable, operable, watchable, simulatable and
+  runnable by agents (handbook standards/agent-operable-ui.md), keeps
+  Flutter's budgets in docs/ui/engine.md, and calls `sc` for all logic. Steps:
+  handbook improvement/stack-plan.md.
 
 ## 6. Agent-first review and merge
 **Partly built**: protected paths, owners, signed person-only approvals,

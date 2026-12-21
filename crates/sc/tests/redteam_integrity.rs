@@ -2593,3 +2593,131 @@ fn rv59_26_at_test_marker_renamed_and_edited_in_a_source_file() {
         );
     }
 }
+#[test]
+fn rv59_27_one_line_theory_with_data_renamed_in_a_source_file() {
+    let _t = Tally;
+    // Added with the fix for rv59_25: the function is read after the
+    // marker's closing bracket, so `InlineData(0)` inside it is not taken
+    // for the test's name.
+    let old = "class T {\n  [Theory, InlineData(3)] public void Adds(int n) { Assert.Equal(n, Total(n)); }\n  [Theory, InlineData(0)] public void Empty(int n) { Assert.Equal(n, Total(n)); }\n}\n";
+    let new = old.replace(
+        "  [Theory, InlineData(0)] public void Empty(int n) { Assert.Equal(n, Total(n)); }\n",
+        "  // [Theory, InlineData(0)] public void EmptyWas(int n) { Assert.Equal(n, Total(n)); }\n  [Theory, InlineData(1)] public void One(int n) { Assert.Equal(n, Total(n)); }\n",
+    );
+    must_block(
+        "C# source: one-line theory with data hidden, renamed",
+        "Shop.Tests/Price.cs",
+        old,
+        &new,
+    );
+}
+
+#[test]
+fn rv83_1_one_line_test_with_several_bracket_markers_renamed_in_a_source_file() {
+    let _t = Tally;
+    // Review of #83: only the first bracket marker was read past, so a
+    // one-line test with more (`[Theory][InlineData(0)]`, `[Fact]
+    // [Trait(..)]`) was known by the second one's name and slipped when
+    // hidden and renamed. Nested brackets and a `]` in quotes are read past
+    // too.
+    let markers = [
+        "[Theory][InlineData(0)]",
+        "[Fact] [Trait(\"area\", \"price\")]",
+        "[Theory] [InlineData(new[] { 0 })]",
+        "[Fact][Trait(\"odd]Name(\", \"x\")]",
+    ];
+    for marks in markers {
+        let test = |name: &str| {
+            format!("  {marks} public void {name}() {{ Assert.Equal(0m, Discount.For(0)); }}\n")
+        };
+        let old = format!(
+            "class DiscountTests {{\n{}{}}}\n",
+            test("Keeps"),
+            test("Zero")
+        );
+        let new = old.replace(
+            &test("Zero"),
+            &format!("  // {}{}", test("ZeroOld").trim_start(), test("Nothing")),
+        );
+        must_block(
+            &format!("C# source: one-line {marks} test hidden, renamed"),
+            "Shop.Tests/Discount.cs",
+            &old,
+            &new,
+        );
+    }
+}
+
+/// A one-line C# test under `marks`, hidden behind `//` and renamed, blocks.
+fn one_line_cs_test_hidden_and_renamed_blocks(marks: &str) {
+    let test = |name: &str| {
+        format!("  {marks} public void {name}(string s) {{ Assert.Equal(s, Label.Of(s)); }}\n")
+    };
+    let old = format!(
+        "class LabelTests {{\n{}{}}}\n",
+        test("Plain"),
+        test("Blank")
+    );
+    let new = old.replace(
+        &test("Blank"),
+        &format!("  // {}{}", test("BlankOld").trim_start(), test("Spaces")),
+    );
+    must_block(
+        &format!("C# source: one-line {marks} test hidden, renamed"),
+        "Shop.Tests/Label.cs",
+        &old,
+        &new,
+    );
+}
+
+#[test]
+fn rv83_2_char_literals_and_verbatim_strings_in_a_one_line_marker() {
+    let _t = Tally;
+    // Second review of #83: a `'"'` char literal or a verbatim `@"c:\"`
+    // string read as a string that never closes, so the bracket reader gave
+    // up and the test was known by its marker's name again.
+    for marks in [
+        r#"[Theory, InlineData('"')]"#,
+        r#"[Theory][InlineData('"')]"#,
+        r#"[Theory][InlineData('\'', ']')]"#,
+        r#"[Theory][InlineData('\u005D')]"#,
+        r#"[Theory][InlineData('\"')]"#,
+        r#"[Theory, InlineData(@"c:\")]"#,
+        r#"[Theory][InlineData(@"c:\")]"#,
+        r#"[Theory][InlineData(@"say ""]Odd("" twice")]"#,
+        r#"[Theory][InlineData(@$"c:\", "]Odd(")]"#,
+    ] {
+        one_line_cs_test_hidden_and_renamed_blocks(marks);
+    }
+}
+
+#[test]
+fn rv83_3_escaped_quote_in_a_one_line_marker() {
+    let _t = Tally;
+    // Second review of #83: pins `\"` inside a plain string, which would
+    // otherwise end the string early and leave `Odd(` as the test's name.
+    one_line_cs_test_hidden_and_renamed_blocks(r#"[Fact][Trait("k\"]Odd(", "v")]"#);
+}
+
+#[test]
+fn rv83_4_marker_the_reader_cannot_close_is_still_read_past_its_first_bracket() {
+    let _t = Tally;
+    // A C# 11 raw string (`"""a"b"""`) is not read as one, so the bracket
+    // reader finds no close; the marker is still read past its first `]`
+    // as before, and the test is known by its own name.
+    one_line_cs_test_hidden_and_renamed_blocks(r#"[Theory, InlineData("""a"b""")]"#);
+}
+
+#[test]
+fn rv83_5_doubled_quote_then_backslash_in_a_verbatim_string() {
+    let _t = Tally;
+    // Third review of #83: `""` inside a verbatim string was read as a close
+    // and a reopen, and the reopened string was not verbatim, so a `\` after
+    // it escaped the closing quote and the reader lost its place.
+    for marks in [
+        r#"[Theory][InlineData(@"a""\", "]Odd(")]"#,
+        r#"[Theory, InlineData(@"say ""hi""\", "]Odd(")]"#,
+    ] {
+        one_line_cs_test_hidden_and_renamed_blocks(marks);
+    }
+}

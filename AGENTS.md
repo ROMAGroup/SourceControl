@@ -26,9 +26,12 @@ foundation.
   1.3 transport, the public/private/never policy, the secret scanner, the
   `sc` CLI and the HTML report.
 
-There is no network server or review UI yet. The UI engine, scui, is a
-prototype in `ui/` ([docs/ui/engine.md](docs/ui/engine.md)). What to build next:
-[BUILD.md](BUILD.md).
+There is no network server or review UI yet. The UI will be Dart (AOT) +
+Flutter, usable by agents as fully as by people (studio lead, 2026-12-18;
+handbook standards/agent-operable-ui.md). scui, the earlier Rust UI engine
+prototype in `ui/`, gets no new work; its code stays for reference.
+Flutter's budgets, including about 280 MB idle memory (studio lead,
+2026-12-19), are in [docs/ui/engine.md](docs/ui/engine.md). What to build next: [BUILD.md](BUILD.md).
 
 ## Build and test
 ```sh
@@ -43,8 +46,11 @@ cargo run -p sc -- --help
 Paste the `summary` block from each in the PR. `NOT RUN` is not a pass.
 The summary times each step; CI fails a job that breaks the handbook's
 [speed budgets](https://github.com/ROMAGroup/DevelopmentHandbook/blob/main/standards/speed.md)).
-After merge, `.github/workflows/platforms.yml` runs every test on Windows and
-macOS (tier 3); a red run there is fixed before anything else merges.
+After merge, `.github/workflows/platforms.yml` runs every test on Windows
+(tier 3); a red run there is fixed before anything else merges. macOS is
+paused there (studio lead, 2026-12-18) until a Mac tester is hooked up: no
+macOS run is needed, and a PR whose change differs on macOS says "macOS: not
+tested (paused)".
 
 ## Layout
 | Path | What goes there |
@@ -62,7 +68,7 @@ macOS (tier 3); a red run there is fixed before anything else merges.
 | `xtask/` | Cross-platform repo tooling (`cargo xtask ...`). |
 | `docs/agents/` | Security workflow and role briefs for agents. |
 | `docs/security/` | Threat model, crypto choices, data placement, research, audits, red-team reports. |
-| `ui/` | scui, the UI engine: `scui/` core, `shell/` window and `listbench`, `bench/measure.py`, `baseline/` GPUI comparison app. Own Cargo workspace. |
+| `ui/` | scui, the frozen UI engine prototype: `scui/` core, `shell/` window and `listbench`, `bench/measure.py`, `baseline/` GPUI comparison app. Own Cargo workspace. |
 | `docs/ui/` | Product and design context for any human-facing UI; `engine.md` for scui. |
 | `BUILD.md` | Brief for the next build stage. No decisions in it. |
 

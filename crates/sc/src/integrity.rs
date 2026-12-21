@@ -722,6 +722,76 @@ fn testy(r: &Rules, test: bool, line: &str) -> bool {
     r.decl.is_match(c) || r.assert.is_match(c) || (test && r.decl_named.is_match(c))
 }
 
+/// The text after the bracket markers (`[..]`, `#[..]`) that open a line,
+/// all of them. `None` when the line opens with none, or one is not closed
+/// on it.
+fn past_brackets(line: &str) -> Option<&str> {
+    let mut s = line.trim_start();
+    let mut skipped = false;
+    while let Some(t) = s.strip_prefix("#[").or_else(|| s.strip_prefix('[')) {
+        s = t[bracket_end(t)? + 1..].trim_start();
+        skipped = true;
+    }
+    skipped.then_some(s)
+}
+
+/// Where the `]` that closes an open bracket is in `t`, past nested brackets,
+/// strings (`"a]"`, `"\""`), verbatim strings (`@"c:\"`) and char literals
+/// (`'"'`, `']'`, `'\''`, `'\"'`, `'\u005D'`) inside it.
+fn bracket_end(t: &str) -> Option<usize> {
+    let mut depth = 1usize;
+    let mut it = t.char_indices().peekable();
+    let (mut before, mut last) = (None, None);
+    while let Some((i, ch)) = it.next() {
+        match ch {
+            '"' => {
+                // `@"`, `$@"` and `@$"` open a verbatim string, where `\` is
+                // a plain character and `""` is a quote inside it (`@"a""\"`
+                // is one string).
+                let verbatim = last == Some('@') || (last == Some('$') && before == Some('@'));
+                loop {
+                    let (_, c) = it.next()?;
+                    match c {
+                        '"' if verbatim && it.peek().map(|&(_, n)| n) == Some('"') => {
+                            it.next();
+                        }
+                        '"' => break,
+                        '\\' if !verbatim => {
+                            it.next()?;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            '\'' => {
+                // A char literal, only where one fits: `'x'`, or `'\..'`
+                // closed on this line. Any other `'` is a plain character.
+                let mut look = it.clone();
+                match look.next().map(|(_, c)| c) {
+                    Some('\\') => {
+                        look.next();
+                        if look.by_ref().take(8).any(|(_, c)| c == '\'') {
+                            it = look;
+                        }
+                    }
+                    Some(_) if look.next().map(|(_, c)| c) == Some('\'') => it = look,
+                    _ => {}
+                }
+            }
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        (before, last) = (last, Some(ch));
+    }
+    None
+}
+
 /// A line's text without white space, to match a line across versions.
 fn squash(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).collect()
@@ -752,8 +822,20 @@ fn key_of(r: &Rules, lines: &[&str], k: usize, text: &str) -> String {
     }
     if let Some(m) = r.decl.find(c) {
         // A marker with its test on the same line (`[Fact] public void
-        // X() { .. }`): the name after it (eighth review of #59).
-        if let Some(n) = r.call_name.captures(&c[m.end()..]).and_then(|n| n.get(1)) {
+        // X() { .. }`): the name after it (eighth review of #59). Bracket
+        // markers are read past, every one of them (`[Theory, InlineData(0)]`,
+        // `[Theory][InlineData(0)]`, `[Fact] [Trait("k", "v")]`), so none is
+        // taken for the test's name (review of #83).
+        let rest = &c[m.end()..];
+        let rest = match c.trim_start().starts_with(['[', '#']) {
+            // A marker the reader cannot close still gets its first `]`
+            // read past, never less.
+            true => past_brackets(c)
+                .or_else(|| rest.split_once(']').map(|(_, after)| after))
+                .unwrap_or(rest),
+            false => rest,
+        };
+        if let Some(n) = r.call_name.captures(rest).and_then(|n| n.get(1)) {
             return format!("test:{}:", n.as_str());
         }
         // A marker: the next line that names a function, past other
