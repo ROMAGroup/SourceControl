@@ -7,6 +7,9 @@ server only encrypted. Source-available, all rights reserved (see LICENSE).
 Org context: read https://github.com/ROMAGroup/About/blob/main/AGENTS.md first.
 How to work: https://github.com/ROMAGroup/DevelopmentHandbook/blob/main/AGENTS.md
 Cross-repo rules: https://github.com/ROMAGroup/About/blob/main/working-across-repos.md
+Every PR: run Rivet's change passport first ([rivet.md](https://github.com/ROMAGroup/DevelopmentHandbook/blob/main/standards/rivet.md)), then
+review it with a fresh subagent, record the verdict and merge with the handbook's
+`tools/merge_pr.py` ([review-before-merge.md](https://github.com/ROMAGroup/DevelopmentHandbook/blob/main/standards/review-before-merge.md)).
 
 This file is the single source of truth for agent instructions in this repo.
 `CLAUDE.md` and `GEMINI.md` only import it. Edit this file, never those two.
@@ -97,15 +100,10 @@ tested (paused)".
   a person change it. `sc integrity` shows what counts (docs/integrity.md).
 - **Speed claims need numbers** from `cargo xtask bench`, before and after,
   measured at the same time on the same machine.
-- **Merging: squash and merge only**, never a merge commit or rebase. Before
-  merging, review the branch's changes and what has landed on `main` since
-  it branched; resolve conflicts and fix any failing check first. After
-  merging, delete the branch. The agent that opened the PR merges it itself
-  once CI is green (and, for security work, the red-team review is done):
-  no asking the studio lead, no human review of the GitHub PR (About's AGENTS.md,
-  2026-12-12). This is separate from "Agents never approve" above, which
-  is about `sc`'s own signed approvals and still holds. Why squash: one commit per change
-  keeps `main`'s history readable and easy to revert.
+- **Security work also needs a red team by a separate session** before it
+  merges, on top of the review every PR gets (see the top of this page).
+  Merging a GitHub PR yourself is separate from "Agents never approve" above,
+  which is about `sc`'s own signed approvals and still holds.
 
 ## UI work: impeccable
 Applies to any human-facing screen: the HTML report today, and any desktop,
