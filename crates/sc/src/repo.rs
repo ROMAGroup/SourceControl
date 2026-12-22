@@ -31,6 +31,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod git;
+pub(crate) use git::git as git_command;
 mod graph;
 mod locks;
 pub use git::{BridgedBranch, ExportResult, GitOrigin, ImportOpts, ImportResult};
@@ -617,7 +618,7 @@ pub fn check_branch_name(name: &str) -> Result<()> {
 /// no control or invisible format characters, not inside `.sc`. Paths come
 /// from trees another client wrote, so a hostile tree must not be able to
 /// write outside the working tree.
-fn check_stored_path(p: &str) -> Result<()> {
+pub(crate) fn check_stored_path(p: &str) -> Result<()> {
     let bad = p.is_empty()
         || p.len() > 4096
         || p.starts_with('/')
@@ -5632,7 +5633,7 @@ fn write_unflushed(path: &Path, data: &[u8]) -> io::Result<()> {
 /// A fresh private directory under the system temp directory.
 /// A new directory in the system's temporary folder, readable only by its
 /// owner: with a vault it can hold private files in plaintext (RT AU-10).
-fn scratch_dir(what: &str) -> Result<PathBuf> {
+pub(crate) fn scratch_dir(what: &str) -> Result<PathBuf> {
     let d = std::env::temp_dir().join(format!("sc-{what}-{}", random_hex(8)?));
     let mut b = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -5765,7 +5766,7 @@ fn moves(
 /// in case (`X` and `x/y`) are refused too: that is for new commits, which
 /// must work on Windows and macOS. Reading history leaves it off, so a tree
 /// an older build accepted stays readable.
-fn check_checkout_paths<'a>(
+pub(crate) fn check_checkout_paths<'a>(
     what: &str,
     paths: impl IntoIterator<Item = &'a String>,
     fold_dirs: bool,
@@ -5906,7 +5907,7 @@ fn superscript_device(c: &str) -> bool {
 /// `ß` on the first pass, while `ß` goes to `ss` (RV-8). NFC runs again at
 /// the end, because a case change can leave a string NFC would compose
 /// (`Ϊ́` lower-cases to `ϊ` plus an accent, which is `ΐ`, RV-9).
-fn fold_name(s: &str) -> String {
+pub(crate) fn fold_name(s: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
     s.nfc()
         .flat_map(char::to_uppercase)
