@@ -164,6 +164,11 @@ impl AuditRule {
         }
     }
 
+    /// The same name running the same thing, whatever blocks.
+    pub(crate) fn is_same_audit(&self, other: &AuditRule) -> bool {
+        self.name == other.name && self.kind == other.kind
+    }
+
     /// Parses what follows `audit` on a rules line: a name, then optional
     /// `block=<severity|never>` and `timeout=<seconds>`, then the command.
     /// The default is `block=high`: a high or critical finding blocks

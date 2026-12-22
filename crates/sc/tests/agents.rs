@@ -514,17 +514,27 @@ fn t90_a_fast_forward_landing_does_not_walk_the_whole_history() {
         }
         t.a.push(&t.h, "main", &agent(1), None, None).unwrap();
         t.a.switch("next", None, true, &agent(1)).unwrap();
-        fs::write(t.ra.join("y"), "y\n").unwrap();
-        commit(&t.a, "y", agent(1));
-        // Warm this process's caches the same way for both sizes.
-        let hub = Repo::open(&t.h).unwrap();
-        hub.branches().unwrap();
-        let s = Instant::now();
-        let r =
-            t.a.land(&t.h, "next", "main", &agent(1), None, None)
-                .unwrap();
-        assert_eq!(r.outcome, "fast-forward");
-        s.elapsed()
+        // The best of several landings: one alone was sometimes slowed by
+        // whatever else the machine was doing (CI, 2026-12-22). A walk of
+        // the whole history slows every one of them.
+        (0..5)
+            .map(|i| {
+                fs::write(t.ra.join("y"), format!("{i}\n")).unwrap();
+                commit(&t.a, "y", agent(1));
+                // Fresh handles, as each command has: nothing remembered
+                // from the landing before.
+                let a = Repo::open(&t.ra).unwrap();
+                let hub = Repo::open(&t.h).unwrap();
+                hub.branches().unwrap();
+                let s = Instant::now();
+                let r = a
+                    .land(&t.h, "next", "main", &agent(1), None, None)
+                    .unwrap();
+                assert_eq!(r.outcome, "fast-forward");
+                s.elapsed()
+            })
+            .min()
+            .unwrap()
     }
     let short = run(5);
     let long = run(1500);

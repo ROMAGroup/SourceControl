@@ -5,6 +5,8 @@
 //! at the move's old tip, or ignoring the old commit's own rules file in
 //! `arrived_protected`.
 
+mod addrules;
+
 use sc::crypto::Key;
 use sc::gov;
 use sc::repo::{By, CommitOpts, Repo};
@@ -225,7 +227,11 @@ fn review5_own_rules_file_that_does_not_protect_the_branch_wins_over_main() {
         ".sc-governance",
         &rules(&alice, "branch b\nbranch rel\n"),
     );
-    let x = commit(&r, "unjudged: b now protects itself", person("p"));
+    // Made before issue #44 was built, when b's own file was all that bound
+    // it: `main` protects `b`, so today the commit is refused.
+    let x = addrules::as_older_sc(&root, || {
+        commit(&r, "unjudged: b now protects itself", person("p"))
+    });
     let res = r.create_branch("rel", Some(&x), &person("p"));
     assert!(
         res.is_err(),
