@@ -1234,9 +1234,11 @@ impl Vault {
                 }
             }
         }
-        // Keys changed while this ran: what did not open is not damaged.
-        if !bad.is_empty() && self.key_changed() {
-            return Err(self.changed());
+        // Keys changed while this ran: what did not open is not damaged. The
+        // check writers use, not `key_changed`: between a rotation's two
+        // renames `vault.json` is missing, and that is no damage list either.
+        if !bad.is_empty() {
+            self.ensure_current()?;
         }
         Ok(bad)
     }

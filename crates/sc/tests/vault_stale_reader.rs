@@ -257,3 +257,18 @@ fn i93_a_swapped_vault_json_gives_an_error_and_never_data() {
     fs::rename(&old, &l.dir).unwrap();
     read_all(&v, says_changed);
 }
+
+/// Review of #95 (RV95-1): `verify` while a rotation is between its two
+/// renames, when the objects it listed and `vault.json` are both gone, is an
+/// error and not a list of damage.
+#[test]
+fn i93_verify_in_the_gap_of_a_rotation_does_not_list_damage() {
+    let l = lab();
+    let v = l.open(&l.primary);
+    for o in objects(&l.dir) {
+        fs::remove_file(o).unwrap();
+    }
+    fs::remove_file(l.dir.join("vault.json")).unwrap();
+    let r = v.verify();
+    assert!(r.is_err(), "listed as damage: {r:?}");
+}

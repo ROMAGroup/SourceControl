@@ -108,3 +108,47 @@ fn waiting_for_another_thread_counts() {
     });
     assert!(took >= nap / 2, "{took:?}");
 }
+
+/// Review of #95 (RV95-2): every step is judged, not only the last one.
+#[test]
+fn a_quadratic_step_before_a_linear_one_fails() {
+    let r = std::panic::catch_unwind(|| {
+        growth::assert_linear_steps(
+            &["quadratic", "linear"],
+            Duration::from_secs(20),
+            || vec![Duration::from_millis(100); 2],
+            || vec![Duration::from_millis(1_600), Duration::from_millis(400)],
+        );
+    });
+    assert!(r.is_err());
+}
+
+/// Review of #95 (RV95-3): time this thread was ready but had no processor
+/// is left out.
+#[cfg(target_os = "linux")]
+#[test]
+fn time_without_a_processor_does_not_count() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+    if !std::path::Path::new("/proc/thread-self/schedstat").exists() {
+        return;
+    }
+    let spin = |go: &dyn Fn() -> bool| {
+        while go() {
+            std::hint::spin_loop();
+        }
+    };
+    let busy = AtomicBool::new(true);
+    let cores = std::thread::available_parallelism().map_or(4, usize::from);
+    let (counted, wall) = std::thread::scope(|s| {
+        for _ in 0..cores * 4 {
+            s.spawn(|| spin(&|| busy.load(Ordering::Relaxed)));
+        }
+        let (clock, wall) = (growth::Clock::start(), Instant::now());
+        spin(&|| wall.elapsed() < Duration::from_secs(2));
+        let took = (clock.elapsed(), wall.elapsed());
+        busy.store(false, Ordering::Relaxed);
+        took
+    });
+    assert!(counted < wall * 3 / 4, "{counted:?} of {wall:?}");
+}
