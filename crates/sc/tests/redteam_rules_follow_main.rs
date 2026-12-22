@@ -231,7 +231,6 @@ fn rm_1_empty_rules_file_on_a_protected_branch_needs_approval() {
 /// rules file. From then on the branch is judged by that file, not by main's
 /// `agent-deny`. The agent then changes a path main reserves for people.
 #[test]
-#[ignore = "decided in #44: an own rules file adds to main's; built by the rules-layer consolidation"]
 fn rm_2_empty_rules_file_on_an_unprotected_branch_drops_mains_agent_deny() {
     let w = setup("agent-deny * secret/**\n");
     w.repo.switch("legacy", None, false, &person("p")).unwrap();
@@ -254,7 +253,6 @@ fn rm_2_empty_rules_file_on_an_unprotected_branch_drops_mains_agent_deny() {
 /// RM-2b: the same with a harmless-looking rule (`approvals 1`) instead of an
 /// empty file.
 #[test]
-#[ignore = "decided in #44: an own rules file adds to main's; built by the rules-layer consolidation"]
 fn rm_2b_harmless_rules_file_drops_mains_agent_deny() {
     let w = setup("agent-deny * secret/**\n");
     w.repo.switch("legacy", None, false, &person("p")).unwrap();
@@ -270,9 +268,9 @@ fn rm_2b_harmless_rules_file_drops_mains_agent_deny() {
 
 /// RM-3: an agent cannot write a rules file, but it can merge a person's
 /// side branch that carries one into a branch that follows main. The merge
-/// is not "its own change", and the branch leaves main's rules.
+/// is not "its own change", and the branch left main's rules. Fixed by #44's
+/// first decision: the file it brings only adds to main's.
 #[test]
-#[ignore = "accepted in #44 by the studio lead: main's rules file needs no approval beyond main's own protection"]
 fn rm_3_agent_merges_a_side_branch_that_brings_an_empty_rules_file() {
     let w = setup("agent-deny * secret/**\n");
     w.repo.switch("legacy", None, false, &person("p")).unwrap();

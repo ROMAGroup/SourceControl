@@ -3,6 +3,8 @@
 //! behaviour the docs promise, so a failing test is a confirmed finding;
 //! a passing one is a refuted attack.
 
+mod addrules;
+
 use sc::crypto::Key;
 use sc::gov;
 use sc::repo::{By, CommitOpts, Repo, RepoError};
@@ -320,7 +322,11 @@ fn rh_7_agent_deny_is_judged_in_a_hub_pull_as_in_a_push() {
         &format!("approver alice {}\n", pk(&w)),
     );
     commit(&w, "drop rules", person("p"));
-    let x = on(&w, "work", false, "secret/k", "1\n", agent("claude", "p"));
+    // (`main`'s line still binds the branch, issue #44: a client without
+    // that check.)
+    let x = addrules::as_older_sc(&w.root, || {
+        on(&w, "work", false, "secret/k", "1\n", agent("claude", "p"))
+    });
     approve_dev(&w, &x);
     w.repo.switch("dev", None, false, &person("p")).unwrap();
     w.repo.switch("x", None, true, &person("p")).unwrap();

