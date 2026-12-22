@@ -114,9 +114,10 @@ the network, the 100-client benchmark, and packing objects.
   asked what. Include a red-team pass on its API.
 
 ## 5. Built-in development environment
-**Started**: agents and people can read the web within limits and bring in
-GitHub repositories ([docs/outside.md](docs/outside.md), which plans agent
-runs).
+**Started**: `sc agent run` gives an agent a task in its own copy, in the
+harness you choose, with the web and GitHub within limits
+([docs/outside.md](docs/outside.md)). Missing: a sandbox of our own, builds
+and tests at scale, an editor.
 - **Need:** a development environment that is part of SourceControl, not an
   add-on: people can write and test code in it, and agents can run massive
   parallel operations (builds, tests, edits across many workspaces) quickly.

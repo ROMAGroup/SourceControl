@@ -13,7 +13,7 @@ Research: [security/research/outside.md](security/research/outside.md).
 |------|-----------|-------|
 | 1. Reach | `sc web fetch`: a page as text. `sc reach`: what agents may reach, and a record of what they did. The guarded HTTPS client under every other part. | Built |
 | 2. GitHub | `sc github get`: a whole repository or a part, as files, with where they came from and under which licence. `sc github clone`, `connect`, `pull`: a repository with its history, kept up to date. Look around (`view`, `ls`, `cat`, `search`, `issues`, `prs`). Sign in for private repositories. | Built |
-| 3. Agents | `sc agent run`: a task in an isolated workspace, in Claude Code, Codex, Gemini CLI or a program you name, with SourceControl's own tools for the repository, the web and GitHub. `sc agent mcp`: the same tools for any harness that speaks MCP. | Next |
+| 3. Agents | `sc agent run`: a task in an isolated workspace, in Claude Code, Codex, Gemini CLI or a program you name, with SourceControl's own tools for the repository, the web and GitHub. `sc agent mcp`: the same tools for any harness that speaks MCP. | Built |
 | 4. Screens | The Flutter app shows agent runs, what they reached and where imported files came from. | Planned |
 
 Extras beyond what was asked, and why each earns its place:
@@ -103,6 +103,55 @@ requests* and *Metadata*. Its client id is not a secret: set
 `SC_GITHUB_CLIENT_ID` to it. Install the app on the repositories people
 should reach.
 
+## Agents
+`sc agent run "Add a pause menu"` gives an agent a task:
+1. It gets its own copy of your current branch (`--from` for another),
+   without private files and outside your folder. Your work is not touched,
+   and any number can run at once.
+2. It works in the harness you pick with `--harness` (and `--model`), with
+   SourceControl's tools for the web and GitHub, held to your limits.
+   `--web`, `--host` and `--github` give one run less.
+3. When it stops, what it changed is committed under its own name on
+   `agent/<run>`. The checks every agent's commit gets apply: no secrets, no
+   weakened tests, this repository's rules.
+4. You look (`sc diff`) and take it (`sc merge`), or not.
+
+`sc agent list` and `sc agent show RUN` tell what was asked, what it did,
+what it reached and what it used. Work that is refused, or cut off at
+`--minutes` (60), is never lost: `show` says where it is.
+
+- `--shell` lets it run commands, to build and test. **It can then do what
+  your account can do**, unless its harness confines it.
+- `--with-private` gives it the private files; then only hosts you listed are
+  open to it.
+- Of your environment it gets what any program needs and its own harness's
+  sign-in. `--env NAME` passes on more.
+
+### Harnesses
+| Harness | Started with | Commands |
+|---|---|---|
+| `claude` (Claude Code) | Only the named tools; the repository's settings are ignored | With `--shell` only |
+| `codex` (Codex CLI) | Its own sandbox: writes only in its copy, no network | Always, inside that sandbox |
+| `gemini` (Gemini CLI) | Hooks and other tool servers off; refuses a repository with `.gemini` settings unless you say `--project-settings` | With `--shell` only |
+| Your own | As you define it | As you define it |
+
+Its own web search is on only where any site is open. `sc agent harnesses`
+shows which are installed. Define another in `~/.sc/harnesses.json`:
+```json
+{"mine": {"program": "my-agent", "args": ["run", "--model", "{model}", "--mcp", "{mcp_config}"],
+          "env": ["MY_AGENT_KEY"], "output": "text"}}
+```
+The task comes on standard input. `{prompt_file}`, `{workspace}`, `{model}`
+and `{mcp_config}` (in the common `mcpServers` form) are filled in; `output`
+is `text`, or `claude`, `codex` or `gemini` for a program that prints events
+like theirs. This file is yours: a repository cannot define a harness.
+
+### A harness you use yourself
+`sc agent connect claude` (or `codex`, `gemini`; `--print` only shows the
+command) adds the same tools to the program you already work in. They act as
+an agent there too, so your limits and the record apply. Any program that
+speaks MCP can start them: `sc --agent NAME agent mcp`.
+
 ## What agents may reach
 A person is not limited. An agent (`--agent`, `SC_AGENT`, or one started by
 `sc agent run`) is held to `~/.sc/access` (`$SC_HOME/access`):
@@ -155,7 +204,24 @@ github-repo ROMAGroup/*  # with `account`: the only repositories it is used for
 - **No plain copy of private work**: Git's copy of a public repository stays
   in `.sc/local` to make pulls quick; that of a private one is deleted.
 
+- **A copy, not your folder.** An agent works where the private files are
+  not, so nothing has to stop it from reading them.
+- **The grant sits outside the copy**, in `~/.sc/agents/<run>`; its tools
+  read it once, when they start.
+- **The agent does not commit.** `sc` does, once, after it stops: one place
+  to check, and no version control for it to learn.
+- **MCP by hand**: the few messages needed are about 100 lines; an MCP
+  library would bring an async runtime and a web server.
+
 ## Limits, stated plainly
+- Harnesses, as tested: Claude Code 2.1.355 starts, connects and gets the
+  tools, but no model has run in it here. Codex and Gemini CLI follow their
+  published options and are tested against stand-ins only. A whole task was
+  done by a real agent through a harness defined in `harnesses.json`.
+- Codex can read any file your account can; its sandbox limits writing and
+  the network. Without `--shell`, Claude Code is held to its copy.
+- A copy costs disk: the whole history of its branch. `sc agent forget`
+  removes what is left of a run.
 - Tested with a real GitHub for public repositories. Signing in, private
   repositories and Git LFS are tested against a stand-in only.
 - GitHub only: not GitLab, not GitHub Enterprise on your own server.

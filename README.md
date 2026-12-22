@@ -57,6 +57,10 @@ Working offline version control with business controls; no server yet.
   with where it came from and its licence on record, updates that keep your
   edits, and a credits file (`sc github get`, `sc origins`); or with its
   history, kept up to date (`sc github clone`, `pull`).
+- **Runs agents, in the harness you choose.** `sc agent run "..."` gives
+  Claude Code, Codex, Gemini CLI or your own program a task in its own copy
+  of the repository, with the web and GitHub within your limits. Its work
+  waits on a branch for you, with a record of what it did and reached.
 
 Not built yet: sync over the network, and the rest of [BUILD.md](BUILD.md).
 
@@ -108,6 +112,11 @@ sc github search "2d engine" && sc github view ROMAGroup/Driftlight
 sc github get ROMAGroup/Driftlight/engine vendor/engine   # a part, as files
 sc origins && sc origins update                           # licences; newer versions
 sc github clone ROMAGroup/Driftlight ../driftlight        # all of it, with history
+
+# Agents: docs/outside.md
+sc agent run "Fix the failing test in src/arena.rs" --harness claude --shell
+sc agent list && sc merge agent/<run>
+sc agent connect claude                                  # the tools, in your own harness
 
 # The vault
 export SC_VAULT_DIR=/tmp/sc-vault SC_VAULT_KEY_FILE=/tmp/sc-vault.key
