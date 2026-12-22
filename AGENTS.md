@@ -32,9 +32,8 @@ foundation.
 There is no network server or review UI yet. The desktop UI has started in
 `app/` (one screen, no desktop build yet): Dart (AOT) + Flutter, usable by agents as fully as by people (studio lead, 2026-12-18;
 handbook standards/agent-operable-ui.md). scui, the earlier Rust UI engine
-prototype in `ui/`, gets no new work; its code stays for reference.
-Flutter's budgets, including about 280 MB idle memory (studio lead,
-2026-12-19), are in [docs/ui/engine.md](docs/ui/engine.md). What to build next: [BUILD.md](BUILD.md).
+prototype in `ui/`, gets no new work.
+Flutter's budgets are in [docs/ui/engine.md](docs/ui/engine.md). What to build next: [BUILD.md](BUILD.md).
 
 ## Build and test
 ```sh
@@ -77,7 +76,7 @@ tested (paused)".
 | `scripts/no-python.sh` | CI's Python ban; `no-python-test.sh` tests it. |
 | `docs/agents/` | Security workflow and role briefs for agents. |
 | `docs/security/` | Threat model, crypto choices, data placement, research, audits, red-team reports. |
-| `ui/` | scui, the frozen UI engine prototype: `scui/` core, `shell/` window and `listbench`, `bench/` (`measure`, the benchmark runner, and its results), `baseline/` GPUI comparison app. Own Cargo workspace. |
+| `ui/` | scui, the frozen UI engine prototype. Own Cargo workspace. |
 | `app/` | The Flutter desktop UI: shows what `sc` reports, agent-operable ([app/README.md](app/README.md)). |
 | `docs/ui/` | Product and design context for any human-facing UI; `engine.md` for scui. |
 | `BUILD.md` | Brief for the next build stage. No decisions in it. |
