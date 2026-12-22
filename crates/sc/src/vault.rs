@@ -272,6 +272,15 @@ pub struct Vault {
     seen: Option<seen::Seen>,
 }
 
+/// Contents to store ([`Vault::put_all`]).
+pub enum Source<'a> {
+    /// In memory.
+    Bytes(&'a [u8]),
+    /// Read piece by piece when their turn comes. The function opens the
+    /// reader; a read error, also one at the end, stops the whole write.
+    Open(Box<dyn Fn() -> io::Result<Box<dyn Read + 'a>> + 'a>),
+}
+
 /// One entry in [`Vault::list`].
 #[derive(Debug, Serialize)]
 pub struct Entry {
@@ -279,6 +288,54 @@ pub struct Entry {
     pub name: String,
     /// Plaintext length in bytes.
     pub len: u64,
+}
+
+/// The vault error inside a read error from [`EntryReader`], or the read
+/// error itself.
+pub(crate) fn from_read(e: io::Error) -> VaultError {
+    e.downcast().unwrap_or_else(VaultError::Io)
+}
+
+/// Reads one entry ([`Vault::open_entry`]).
+pub struct EntryReader<'a> {
+    vault: &'a Vault,
+    /// Bytes the manifest says are still to come.
+    left: u64,
+    chunks: std::vec::IntoIter<String>,
+    now: io::Cursor<Vec<u8>>,
+}
+
+impl EntryReader<'_> {
+    /// Bytes still to come, as the manifest says.
+    pub fn left(&self) -> u64 {
+        self.left
+    }
+}
+
+impl Read for EntryReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let damaged = |why: &str| io::Error::other(VaultError::Corrupt(why.into()));
+        loop {
+            let n = self.now.read(buf)?;
+            if n > 0 || buf.is_empty() {
+                return Ok(n);
+            }
+            let Some(c) = self.chunks.next() else {
+                if self.left > 0 {
+                    return Err(damaged("entry shorter than its manifest"));
+                }
+                return Ok(0);
+            };
+            let data = parse_id(&c)
+                .and_then(|id| self.vault.get_object(&id, MAX_SEALED_CHUNK))
+                .map_err(io::Error::other)?;
+            self.left = self
+                .left
+                .checked_sub(data.len() as u64)
+                .ok_or_else(|| damaged("entry longer than its manifest"))?;
+            self.now = io::Cursor::new(data);
+        }
+    }
 }
 
 fn check_name(name: &str) -> Result<(), VaultError> {
@@ -1042,6 +1099,8 @@ impl Vault {
                 }
                 filled += n;
             }
+            // Short of a chunk only after a read gave nothing: the reader
+            // always sees its end, where it may still report an error.
             if filled == 0 {
                 break;
             }
@@ -1095,14 +1154,34 @@ impl Vault {
     /// Stores many entries with one index write: all of them appear
     /// together, or (on any error) none do. Returns the index counter.
     pub fn put_many(&self, items: &[(String, &[u8])]) -> Result<u64, VaultError> {
+        let items: Vec<(String, Source)> = items
+            .iter()
+            .map(|(name, data)| (name.clone(), Source::Bytes(data)))
+            .collect();
+        self.put_all(&items)
+    }
+
+    /// [`Vault::put_many`] for contents of any size: each is read and sealed
+    /// chunk by chunk, so memory stays flat and no plaintext is written.
+    pub fn put_all(&self, items: &[(String, Source)]) -> Result<u64, VaultError> {
         for (name, _) in items {
             check_name(name)?;
         }
         self.ensure_current()?;
         let mut ids = Vec::with_capacity(items.len());
         let mut made = Vec::new();
-        for (name, data) in items {
-            ids.push((name.clone(), self.store(*data, &mut made)?));
+        for (name, source) in items {
+            let mid = match source {
+                Source::Bytes(data) => self.store(*data, &mut made)?,
+                Source::Open(open) => open()
+                    .map_err(VaultError::Io)
+                    .and_then(|r| self.store(r, &mut made))
+                    .map_err(|e| match e {
+                        VaultError::Io(io) => from_read(io),
+                        e => e,
+                    })?,
+            };
+            ids.push((name.clone(), mid));
         }
         let _lock = self.locked_or_clean(&made)?;
         let mut index = self.read_index()?;
@@ -1150,6 +1229,24 @@ impl Vault {
             ));
         }
         Ok(written)
+    }
+
+    /// Plaintext length of an entry.
+    pub fn len_of(&self, name: &str) -> Result<u64, VaultError> {
+        Ok(self.manifest(name)?.len)
+    }
+
+    /// The entry's plaintext as a reader, one checked chunk in memory at a
+    /// time. An entry longer or shorter than its manifest says is an error
+    /// from the read that notices.
+    pub fn open_entry(&self, name: &str) -> Result<EntryReader<'_>, VaultError> {
+        let m = self.manifest(name)?;
+        Ok(EntryReader {
+            vault: self,
+            left: m.len,
+            chunks: m.chunks.into_iter(),
+            now: io::Cursor::new(Vec::new()),
+        })
     }
 
     /// Removes an entry from the index. Its objects stay until a future

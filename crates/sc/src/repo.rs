@@ -20,7 +20,7 @@
 use crate::audit;
 use crate::crypto;
 use crate::gov::{self, Approval, CheckRecord, CheckRun, Governance, IntegrityMode};
-use crate::integrity::{self, FileChange, Finding, Level};
+use crate::integrity::{self, Finding, LazyChange, Level};
 use crate::policy::{self, Class, Policy, Verdict};
 use crate::vault::{self, Vault, VaultError};
 use serde::{Deserialize, Serialize};
@@ -28,13 +28,16 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod git;
 mod graph;
 mod locks;
+mod stream;
 pub use git::{BridgedBranch, ExportResult, GitOrigin, ImportOpts, ImportResult};
 pub use locks::{FileLock, LockEvent};
+use stream::{ChangedFile, Target};
 
 /// Directory holding repository data, at the repository root.
 pub const DIR: &str = ".sc";
@@ -44,11 +47,18 @@ pub const DIR: &str = ".sc";
 /// Format 2 treated that file's existence as the lock, so an older `sc`
 /// must refuse a format 3 repository instead of racing with this one.
 pub const FORMAT: u32 = 3;
-/// Largest object read back (public blobs are whole files for now).
+/// Largest object read into memory. Files can be larger: they are streamed
+/// ([`stream`]), and only what needs one whole (a diff, a merge of text,
+/// `sc cat`) stops here.
 const MAX_OBJECT: u64 = 1 << 31;
-/// Largest public file a commit stores: its blob, with the `sc-blob\n`
-/// header, must still fit under [`MAX_OBJECT`] to be read back.
-const MAX_PUBLIC_FILE: u64 = MAX_OBJECT - b"sc-blob\n".len() as u64;
+/// Largest file shown or compared, for callers.
+pub const MAX_IN_MEMORY: u64 = MAX_OBJECT;
+/// Largest file a commit stores, public or private. A private file this
+/// size has a vault manifest of about 35 MiB, well under what the vault
+/// reads back (64 MiB).
+pub const MAX_FILE: u64 = 1 << 39;
+/// Largest public blob object: such a file and its `sc-blob\n` header.
+const MAX_BLOB: u64 = MAX_FILE + BLOB_HEAD.len() as u64;
 /// Largest metadata file read (refs, config, local state).
 const MAX_META: u64 = 64 << 20;
 /// Largest approval or check record sent to another repository, in bytes.
@@ -80,6 +90,14 @@ pub enum RepoError {
         "another sc command is still changing the repository ({0}) after waiting SC_LOCK_WAIT seconds (default 60). It is running: a command that stops releases the lock by itself. Retry, or set SC_LOCK_WAIT higher"
     )]
     Locked(PathBuf),
+    /// A stored file is too large for a command that needs it in memory.
+    #[error(
+        "{0} is {1} bytes, too large to read into memory here (over {MAX_OBJECT}). Commit, clone, switch, push and pull work with it; showing, diffing and merging it as text do not"
+    )]
+    TooLarge(String, u64),
+    /// A file changed between being checked and being stored.
+    #[error("commit refused: {0} changed while it was being committed; run it again")]
+    Changed(String),
     /// Bad argument (unknown branch, bad name...).
     #[error("{0}")]
     Usage(String),
@@ -133,6 +151,7 @@ impl RepoError {
             | RepoError::Exposure(_)
             | RepoError::NothingToCommit(_)
             | RepoError::Dirty(_)
+            | RepoError::Changed(_)
             | RepoError::Conflicts(_)
             | RepoError::Integrity(_)
             | RepoError::Behind(_)
@@ -254,6 +273,8 @@ struct WorkEntry {
     abs: PathBuf,
     class: Class,
     key: String,
+    /// Size when it was listed.
+    size: u64,
 }
 
 /// Runs `f` over `items` on a few threads, keeping order. Small inputs run inline.
@@ -263,24 +284,56 @@ fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> 
 
 /// [`par_map`] that goes parallel from `min` items (for slow per-item work
 /// such as flushing a file to disk).
+///
+/// Items are handed out a few at a time as threads become free, so one
+/// thread is not left with all the large files.
 fn par_map_min<T: Sync, R: Send>(items: &[T], min: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let threads = std::thread::available_parallelism()
-        .map_or(4, |n| n.get())
-        .clamp(1, 8)
-        .min(items.len().max(1));
+    let threads = crate::scan::cores().min(items.len().max(1));
     if items.len() < min || threads < 2 {
         return items.iter().map(f).collect();
     }
-    let chunk = items.len().div_ceil(threads);
-    std::thread::scope(|s| {
-        let hs: Vec<_> = items
-            .chunks(chunk)
-            .map(|c| s.spawn(|| c.iter().map(&f).collect::<Vec<R>>()))
-            .collect();
+    let share = (items.len() / (threads * 16)).clamp(1, 64);
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut out: Vec<(usize, Vec<R>)> = Vec::new();
+        loop {
+            let at = next.fetch_add(share, Relaxed);
+            let Some(rest) = items.get(at..).filter(|r| !r.is_empty()) else {
+                return out;
+            };
+            out.push((at, rest.iter().take(share).map(&f).collect()));
+        }
+    };
+    let mut parts: Vec<(usize, Vec<R>)> = std::thread::scope(|s| {
+        let hs: Vec<_> = (0..threads).map(|_| s.spawn(work)).collect();
         hs.into_iter()
             .flat_map(|h| h.join().expect("worker thread panicked"))
             .collect()
-    })
+    });
+    parts.sort_unstable_by_key(|p| p.0);
+    parts.into_iter().flat_map(|p| p.1).collect()
+}
+
+/// [`par_map_min`] for work that can fail: after one failure no new item is
+/// started, and that error is returned.
+fn try_par_map<T: Sync, R: Send>(
+    items: &[T],
+    min: usize,
+    f: impl Fn(&T) -> Result<R> + Sync,
+) -> Result<Vec<R>> {
+    let failed = AtomicBool::new(false);
+    let done = par_map_min(items, min, |t| {
+        if failed.load(Relaxed) {
+            return None;
+        }
+        let r = f(t);
+        if r.is_err() {
+            failed.store(true, Relaxed);
+        }
+        Some(r)
+    });
+    // Only items after a failure were skipped, so an error is in there.
+    done.into_iter().flatten().collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -346,17 +399,6 @@ struct LocalMerge {
     /// The branch's checks must pass on the merged result before it commits.
     #[serde(default)]
     needs_checks: bool,
-}
-
-/// Whether `data` still holds a line `sc merge` writes around a conflict
-/// with `branch` (`<<<<<<< ours` or `>>>>>>> <branch>`). The `=======`
-/// line alone is too common to count.
-fn has_merge_markers(data: &[u8], branch: &str) -> bool {
-    let close = format!(">>>>>>> {branch}");
-    data.split(|b| *b == b'\n').any(|line| {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        line == b"<<<<<<< ours" || line == close.as_bytes()
-    })
 }
 
 /// One file in a snapshot.
@@ -507,6 +549,9 @@ struct MergePlan {
     shared: Vec<String>,
 }
 
+const BINARY_CONFLICT: &str =
+    "binary file changed on both sides: ours is kept; `sc resolve <path> --take theirs` for theirs";
+
 /// Seconds since the Unix epoch as `YYYY-MM-DD HH:MM UTC`.
 pub fn utc_time(t: u64) -> String {
     // UTC date and time without a date library (civil-from-days).
@@ -545,7 +590,10 @@ fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>> {
     // Sized from the file, so a large object is read in one allocation
     // instead of growing (and briefly holding two copies) as it is read.
     let hint = f.metadata().map_or(0, |m| m.len().min(cap));
-    let mut buf = Vec::with_capacity(usize::try_from(hint).unwrap_or(0));
+    let mut buf = Vec::new();
+    // An error when there is not that much memory, not an abort.
+    buf.try_reserve_exact(usize::try_from(hint).unwrap_or(0))
+        .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
     f.take(cap + 1).read_to_end(&mut buf)?;
     if buf.len() as u64 > cap {
         return Err(RepoError::Corrupt(format!(
@@ -709,13 +757,18 @@ fn hash_file(path: &Path, public: bool) -> io::Result<String> {
 struct FileBytes(Vec<u8>);
 
 impl FileBytes {
+    #[cfg(test)]
     fn read(path: &Path) -> io::Result<FileBytes> {
-        let mut f = fs::File::open(path)?;
-        let len = usize::try_from(f.metadata()?.len()).unwrap_or(0);
+        Ok(FileBytes::read_up_to(&fs::File::open(path)?, u64::MAX - 1)?.expect("no limit"))
+    }
+
+    /// `None` when the file is longer than `cap`.
+    fn read_up_to(f: &fs::File, cap: u64) -> io::Result<Option<FileBytes>> {
+        let len = usize::try_from(f.metadata()?.len().min(cap)).unwrap_or(0);
         let mut buf = Vec::with_capacity(BLOB_HEAD.len().saturating_add(len));
         buf.extend_from_slice(BLOB_HEAD);
-        f.read_to_end(&mut buf)?;
-        Ok(FileBytes(buf))
+        f.take(cap + 1).read_to_end(&mut buf)?;
+        Ok(((buf.len() - BLOB_HEAD.len()) as u64 <= cap).then_some(FileBytes(buf)))
     }
 
     /// The whole public blob object: header and contents.
@@ -1009,10 +1062,13 @@ impl Repo {
     }
 
     /// Takes the repository lock, waiting up to `SC_LOCK_WAIT` seconds for
-    /// another command to finish.
+    /// another command to finish, and clears what a crashed one staged.
     fn lock(&self) -> Result<RepoLock> {
         let p = self.dir.join("lock");
-        crate::lockfile::lock(&p, crate::lockfile::wait()?)?.ok_or(RepoError::Locked(p))
+        let held =
+            crate::lockfile::lock(&p, crate::lockfile::wait()?)?.ok_or(RepoError::Locked(p))?;
+        stream::sweep_stages(&self.dir.join("local"));
+        Ok(held)
     }
 
     // ---- refs and journal ----
@@ -1320,49 +1376,11 @@ impl Repo {
     /// id and kind as the bytes pass, without holding it in memory. A
     /// damaged or swapped object is an error and is never written.
     fn copy_object_from(&self, from: &Repo, kind: &str, id: &str) -> Result<()> {
-        let path = from.open_object_path(id)?;
-        let mut src = vault::retry_io(|| fs::File::open(&path)).map_err(|e| missing(id, e))?;
-        if src.metadata()?.len() > MAX_OBJECT {
-            return Err(RepoError::Corrupt(format!(
-                "{} is larger than allowed",
-                path.display()
-            )));
-        }
-        let prefix = format!("sc-{kind}\n");
+        let cap = if kind == "blob" { MAX_BLOB } else { MAX_OBJECT };
+        // Before a temporary file is made for it.
+        fs::metadata(from.open_object_path(id)?).map_err(|e| missing(id, e))?;
         self.put_object_file(id, |dst| {
-            let mut h = blake3::Hasher::new();
-            let mut head = Vec::with_capacity(prefix.len());
-            let mut total = 0u64;
-            let mut buf = vec![0u8; 256 * 1024];
-            loop {
-                let n = src.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                total += n as u64;
-                if total > MAX_OBJECT {
-                    return Err(RepoError::Corrupt(format!(
-                        "{} is larger than allowed",
-                        path.display()
-                    )));
-                }
-                let chunk = &buf[..n];
-                if head.len() < prefix.len() {
-                    let take = (prefix.len() - head.len()).min(n);
-                    head.extend_from_slice(&chunk[..take]);
-                }
-                h.update(chunk);
-                dst.write_all(chunk)?;
-            }
-            if crypto::hex(h.finalize().as_bytes()) != id {
-                return Err(RepoError::Corrupt(format!(
-                    "object {id} does not match its id"
-                )));
-            }
-            if head != prefix.as_bytes() {
-                return Err(RepoError::Corrupt(format!("object {id} is not a {kind}")));
-            }
-            Ok(())
+            from.stream_object(kind, id, cap, |b| Ok(dst.write_all(b)?))
         })
     }
 
@@ -1394,6 +1412,12 @@ impl Repo {
     /// bytes stored on disk, ready to write elsewhere unchanged.
     fn get_framed(&self, kind: &str, id: &str) -> Result<Vec<u8>> {
         let path = self.open_object_path(id)?;
+        if kind == "blob"
+            && let Ok(m) = fs::metadata(&path)
+            && m.len() > MAX_OBJECT
+        {
+            return Err(RepoError::TooLarge(format!("object {id}"), m.len()));
+        }
         let full = read_capped(&path, MAX_OBJECT).map_err(|e| match e {
             RepoError::Io(io) => missing(id, io),
             other => other,
@@ -1688,16 +1712,28 @@ impl Repo {
         let e = s.get(path).ok_or_else(|| {
             RepoError::Usage(format!("{path:?} is not in commit {}", &commit[..12]))
         })?;
-        self.read_entry(e, v)
+        self.read_entry(e, v).map_err(|e| match e {
+            RepoError::TooLarge(_, n) => RepoError::TooLarge(path.to_string(), n),
+            e => e,
+        })
     }
 
+    /// A stored file's contents, whole. For what needs them in memory;
+    /// [`Repo::write_entry`] is for everything else.
     fn read_entry(&self, e: &Entry, v: Option<&Vault>) -> Result<Vec<u8>> {
         match e.class {
             Class::Public => self.get_object("blob", &e.key),
             _ => {
                 let v = v.ok_or(RepoError::NeedVault(1))?;
+                let mut from = v.open_entry(&blob_name(&self.id, &e.key))?;
+                let len = from.left();
+                if len > MAX_OBJECT {
+                    return Err(RepoError::TooLarge("a private file".into(), len));
+                }
                 let mut out = Vec::new();
-                v.get(&blob_name(&self.id, &e.key), &mut out)?;
+                out.try_reserve_exact(len as usize)
+                    .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+                from.read_to_end(&mut out).map_err(vault::from_read)?;
                 if content_hash(&out) != e.key {
                     return Err(RepoError::Corrupt(
                         "private blob does not match its hash".into(),
@@ -1786,6 +1822,17 @@ impl Repo {
     /// last modified and last changed more than two seconds before it was
     /// saved, so an edit in the same clock tick as the save is never missed.
     fn working_entries(&self, pol: &Policy) -> Result<Vec<WorkEntry>> {
+        self.list_working(pol, u64::MAX)
+    }
+
+    /// [`Repo::working_entries`] for a commit: a file too large to store and
+    /// read back would break every clone, pull and switch of this history,
+    /// so it is refused, before any file is read.
+    fn entries_to_commit(&self, pol: &Policy) -> Result<Vec<WorkEntry>> {
+        self.list_working(pol, MAX_FILE)
+    }
+
+    fn list_working(&self, pol: &Policy, max: u64) -> Result<Vec<WorkEntry>> {
         const SLACK_NS: u128 = 2_000_000_000;
         // The cache vouches for files as they were when we started looking,
         // not when hashing finished: with one-second file times and a slow
@@ -1818,6 +1865,17 @@ impl Repo {
                 )));
             }
             files.push((f, class));
+        }
+        let too_large: Vec<&str> = files
+            .iter()
+            .filter(|(f, _)| f.size > max)
+            .map(|(f, _)| f.rel.as_str())
+            .collect();
+        if !too_large.is_empty() {
+            return Err(RepoError::Usage(format!(
+                "too large to store (over {max} bytes): {}; files this large are not supported yet. Mark it `never` in .sc-visibility",
+                too_large.join(", ")
+            )));
         }
         let keys = par_map(&files, |(f, class)| -> Result<String> {
             let public = *class == Class::Public;
@@ -1860,6 +1918,7 @@ impl Repo {
                 abs: f.abs,
                 class,
                 key,
+                size: f.size,
             });
         }
         // A cache: losing it only costs a re-read, so no flush to disk.
@@ -1967,7 +2026,7 @@ impl Repo {
         let parent = refs.branches.get(&refs.head).cloned();
         let merge = self.read_merge_state();
         let pol = Policy::load(&self.root)?;
-        let entries = self.working_entries(&pol)?;
+        let entries = self.entries_to_commit(&pol)?;
         let mut folded = HashSet::new();
         for e in &entries {
             if !folded.insert(e.rel.to_lowercase()) {
@@ -2014,8 +2073,9 @@ impl Repo {
         };
 
         // Only files that differ from the parent are read: an unchanged
-        // file was scanned and stored when it was committed. Their contents
-        // are read here, once, and everything below uses that copy.
+        // file was scanned and stored when it was committed. Everything
+        // below judges what this first pass read: small files are kept, and
+        // a file read again later must still be the same bytes ([`stream`]).
         let changed: Vec<&WorkEntry> = entries
             .iter()
             .filter(|e| {
@@ -2024,26 +2084,18 @@ impl Repo {
                     .is_none_or(|p| p.class != e.class || p.key != e.key)
             })
             .collect();
-        // A public file whose blob could not be read back would break every
-        // clone, pull and switch of this history: refuse it before reading.
-        let mut too_large = Vec::new();
-        for e in changed.iter().filter(|e| e.class == Class::Public) {
-            if fs::metadata(&e.abs)?.len() > MAX_PUBLIC_FILE {
-                too_large.push(e.rel.as_str());
-            }
-        }
-        if !too_large.is_empty() {
-            return Err(RepoError::Usage(format!(
-                "too large to store as a public file (over {} bytes): {}; files this large are not supported yet. Mark it `never` in .sc-visibility",
-                MAX_PUBLIC_FILE,
-                too_large.join(", ")
-            )));
-        }
-        let read: Vec<io::Result<FileBytes>> = par_map(&changed, |e| FileBytes::read(&e.abs));
-        let mut files: Vec<(String, Class, FileBytes)> = Vec::with_capacity(changed.len());
-        for (e, data) in changed.iter().zip(read) {
-            files.push((e.rel.clone(), e.class, data?));
-        }
+        let conflicted: HashSet<&str> = merge
+            .iter()
+            .flat_map(|m| &m.conflicts)
+            .filter(|c| c.kind == "text")
+            .map(|c| c.path.as_str())
+            .collect();
+        let into = merge.as_ref().map_or("", |m| &m.branch);
+        let files = stream::judge_files(&changed, &conflicted, into)?;
+        #[cfg(test)]
+        stream::tests::judged();
+        let file_at: HashMap<&str, &ChangedFile> =
+            files.iter().map(|f| (f.rel.as_str(), f)).collect();
 
         // A merge's own conflict markers left in a file it conflicted on:
         // committing would store them as the file. Settled by editing the
@@ -2052,13 +2104,7 @@ impl Repo {
             let unsettled: Vec<&str> = m
                 .conflicts
                 .iter()
-                .filter(|c| c.kind == "text")
-                .filter(|c| {
-                    files
-                        .iter()
-                        .find(|(p, _, _)| *p == c.path)
-                        .is_some_and(|(_, _, data)| has_merge_markers(data, &m.branch))
-                })
+                .filter(|c| file_at.get(c.path.as_str()).is_some_and(|f| f.markers))
                 .map(|c| c.path.as_str())
                 .collect();
             if !unsettled.is_empty() {
@@ -2073,15 +2119,13 @@ impl Repo {
         }
 
         // Secrets in public files: refuse, naming every file.
-        let verdicts = par_map(&files, |(p, class, data)| {
-            (*class == Class::Public).then(|| policy::check_file(&pol, p, Some(data)).verdict)
-        });
         let mut blocked = Vec::new();
         let mut review = Vec::new();
-        for ((p, _, _), verdict) in files.iter().zip(verdicts) {
-            match verdict {
-                Some(Verdict::Block) => blocked.push(p.clone()),
-                Some(Verdict::Review) => review.push(p.clone()),
+        for f in &files {
+            let Some(scan) = &f.scan else { continue };
+            match policy::check_scanned(&pol, &f.rel, Some(scan.clone())).verdict {
+                Verdict::Block => blocked.push(f.rel.clone()),
+                Verdict::Review => review.push(f.rel.clone()),
                 _ => {}
             }
         }
@@ -2112,9 +2156,8 @@ impl Repo {
         // are keyed from the bytes just read (not from the stat index).
         let mut new_snap = Snapshot::new();
         let mut skipped_private = 0;
-        let is_changed: HashSet<&str> = files.iter().map(|f| f.0.as_str()).collect();
         for e in &entries {
-            if is_changed.contains(e.rel.as_str()) {
+            if file_at.contains_key(e.rel.as_str()) {
                 continue;
             }
             if e.class == Class::Private && v.is_none() {
@@ -2129,50 +2172,33 @@ impl Repo {
                 },
             );
         }
-        let public: Vec<&(String, Class, FileBytes)> =
-            files.iter().filter(|f| f.1 == Class::Public).collect();
         // Objects are prepared in memory and written together, in parallel,
         // just before the branch moves. A public file's object is the buffer
-        // it was read into, borrowed: no second copy.
-        let mut batch: Vec<(String, std::borrow::Cow<'_, [u8]>)> = par_map(&public, |f| {
-            let full = f.2.object();
-            (
-                crypto::hex(&crypto::public_id(full)),
-                std::borrow::Cow::Borrowed(full),
-            )
-        });
-        let ids: Vec<String> = batch.iter().map(|b| b.0.clone()).collect();
-        for (f, id) in public.iter().zip(ids) {
+        // it was read into, borrowed: no second copy. Files not kept in
+        // memory are stored on their own, before that (`store_large`).
+        let mut batch: Vec<(String, std::borrow::Cow<'_, [u8]>)> = Vec::new();
+        let manifest_raw: Vec<u8>;
+        let mut private_items: Vec<(String, vault::Source)> = Vec::new();
+        for f in &files {
+            if f.class == Class::Private {
+                let Some(v) = v else {
+                    skipped_private += 1;
+                    continue;
+                };
+                let name = blob_name(&self.id, &f.plain);
+                if !v.contains(&name)? {
+                    private_items.push((name, f.source()));
+                }
+            } else if let Some(object) = f.kept_object() {
+                batch.push((f.key().to_string(), object.into()));
+            }
             new_snap.insert(
-                f.0.clone(),
+                f.rel.clone(),
                 Entry {
-                    class: Class::Public,
-                    key: id,
+                    class: f.class,
+                    key: f.key().to_string(),
                 },
             );
-        }
-        let mut private_items: Vec<(String, &[u8])> = Vec::new();
-        for (p, class, data) in &files {
-            if *class != Class::Private {
-                continue;
-            }
-            match v {
-                Some(v) => {
-                    let h = content_hash(data);
-                    let name = blob_name(&self.id, &h);
-                    if !v.contains(&name)? {
-                        private_items.push((name, data.as_slice()));
-                    }
-                    new_snap.insert(
-                        p.clone(),
-                        Entry {
-                            class: Class::Private,
-                            key: h,
-                        },
-                    );
-                }
-                None => skipped_private += 1,
-            }
         }
         let mut manifest = PrivateManifest::default();
         let mut tree_files = BTreeMap::new();
@@ -2236,25 +2262,24 @@ impl Repo {
         let findings = if gov.integrity == IntegrityMode::Off || parent.is_none() {
             vec![]
         } else {
-            let olds: Vec<(String, Option<Vec<u8>>)> = changes
+            // One file is in memory at a time. A file that changed since the
+            // first pass refuses the commit: what is judged is what is stored.
+            let failed = std::cell::RefCell::new(None);
+            let lazy: Vec<LazyChange> = changes
                 .iter()
                 .filter(|c| own_change(c))
-                .map(|c| {
-                    let old = parent_snap
-                        .get(&c.path)
-                        .and_then(|e| self.read_entry(e, v).ok());
-                    (c.path.clone(), old)
+                .map(|c| LazyChange {
+                    path: &c.path,
+                    old: parent_snap.get(&c.path).and_then(|e| self.side(e, v)),
+                    new: file_at.get(c.path.as_str()).map(|f| f.side(&failed)),
                 })
                 .collect();
-            let fc: Vec<FileChange> = olds
-                .iter()
-                .map(|(p, old)| FileChange {
-                    path: p,
-                    old: old.as_deref(),
-                    new: files.iter().find(|f| f.0 == *p).map(|f| f.2.as_slice()),
-                })
-                .collect();
-            test_findings(&gov, &fc)
+            let found = test_findings(&gov, &lazy);
+            drop(lazy);
+            if let Some(e) = failed.into_inner() {
+                return Err(e);
+            }
+            found
         };
         let blocking: Vec<Finding> = findings
             .iter()
@@ -2333,7 +2358,7 @@ impl Repo {
                 theirs_snap,
                 &own_changes,
                 &entries,
-                &files,
+                &file_at,
                 v,
             )?;
         }
@@ -2380,13 +2405,17 @@ impl Repo {
         } else {
             let v = v.expect("checked above");
             let t = random_hex(16)?;
-            let raw =
+            manifest_raw =
                 serde_json::to_vec(&manifest).map_err(|e| RepoError::Corrupt(e.to_string()))?;
-            private_items.push((manifest_name(&self.id, &t), &raw));
-            v.put_many(&private_items)?;
+            private_items.push((
+                manifest_name(&self.id, &t),
+                vault::Source::Bytes(&manifest_raw),
+            ));
+            v.put_all(&private_items).map_err(stream::or_changed)?;
             Some(t)
         };
 
+        self.store_large(&files)?;
         let tree_id = self.write_tree(&tree_files, &mut batch)?;
         let mut parents: Vec<String> = parent.iter().cloned().collect();
         if let Some(m) = &merge {
@@ -2493,7 +2522,7 @@ impl Repo {
         parent: Option<&str>,
         parent_snap: &Snapshot,
         pol: &Policy,
-        files: &[(String, Class, FileBytes)],
+        files: &[ChangedFile],
         v: Option<&Vault>,
     ) -> Result<Vec<String>> {
         let old_text = match parent_snap.get(policy::POLICY_FILE) {
@@ -2525,15 +2554,16 @@ impl Repo {
             .map(|e| e.key.as_str())
             .collect();
         let mut out = Vec::new();
-        for (p, class, data) in files {
-            if *class != Class::Public || p == policy::POLICY_FILE {
+        for f in files {
+            let p = &f.rel;
+            if f.class != Class::Public || p == policy::POLICY_FILE {
                 continue;
             }
             // Only files present now: naming deleted private files in a
             // public commit would leak their names (RT-H7).
             let by_rule = old_text != new_text && old.classify(p) != Class::Public;
-            let by_move = !data.is_empty()
-                && private_hashes.contains(content_hash(data).as_str())
+            let by_move = f.len > 0
+                && private_hashes.contains(f.plain.as_str())
                 && parent_snap.get(p).is_none_or(|e| e.class != Class::Public);
             if by_rule || by_move {
                 out.push(p.clone());
@@ -2716,14 +2746,15 @@ impl Repo {
                     if !seen_blobs.insert(blob.clone()) {
                         continue;
                     }
-                    // A blob over the scan limit has nothing scanned in it
-                    // (`scan_bytes` skips it), so it is not read at all.
-                    let size = fs::metadata(self.object_path(&blob)).map_or(0, |m| m.len());
-                    if size > (crate::scan::MAX_SCAN + BLOB_HEAD.len()) as u64 {
-                        continue;
-                    }
-                    let data = self.get_object("blob", &blob)?;
-                    let findings: Vec<_> = crate::scan::scan_bytes(&data)
+                    // Read piece by piece; what it found counts only once
+                    // the whole blob matched its id.
+                    let mut scanner = crate::scan::Scanner::new(crate::scan::cores());
+                    self.stream_blob(&blob, |b| {
+                        scanner.feed(b);
+                        Ok(())
+                    })?;
+                    let findings: Vec<_> = scanner
+                        .finish()
                         .findings
                         .into_iter()
                         .filter(|f| f.severity == crate::scan::Severity::Block)
@@ -2777,7 +2808,7 @@ impl Repo {
         let checked = par_map(&found, |(name, path)| {
             (|| -> io::Result<bool> {
                 let f = fs::File::open(path)?;
-                if f.metadata()?.len() > MAX_OBJECT {
+                if f.metadata()?.len() > MAX_BLOB {
                     return Ok(false);
                 }
                 let mut h = blake3::Hasher::new();
@@ -2929,7 +2960,7 @@ impl Repo {
         // Two paths that differ only in case are one file on Windows and
         // macOS: refuse such a tree everywhere (RT-H12b).
         let folded = case_folded(next)?;
-        let mut targets: Vec<(PathBuf, &Entry)> = Vec::new();
+        let mut targets: Vec<Target> = Vec::new();
         let mut safe_dirs: HashSet<PathBuf> = HashSet::new();
         for (p, e) in next {
             check_stored_path(p)?;
@@ -2937,7 +2968,9 @@ impl Repo {
                 continue;
             }
             let abs = self.root.join(p);
-            if !cur.contains_key(p) && abs.exists() {
+            // (A directory there, not a link to one, is refused by `place`.)
+            let dir = || fs::symlink_metadata(&abs).is_ok_and(|m| m.is_dir());
+            if !cur.contains_key(p) && abs.exists() && !dir() {
                 // Untracked file in the way: only fine if identical.
                 let same = hash_file(&abs, e.class == Class::Public)? == e.key;
                 if !same {
@@ -2947,46 +2980,13 @@ impl Repo {
                 }
                 continue;
             }
-            // A parent that is a symlink could redirect the write outside the tree.
-            let mut a = self.root.clone();
-            for part in p.split('/').take(p.split('/').count() - 1) {
-                a.push(part);
-                if safe_dirs.contains(&a) {
-                    continue;
-                }
-                if fs::symlink_metadata(&a).is_ok_and(|m| m.file_type().is_symlink()) {
-                    return Err(RepoError::Usage(format!(
-                        "refused: {} is a symlink",
-                        a.display()
-                    )));
-                }
-                safe_dirs.insert(a.clone());
-            }
-            targets.push((abs, e));
+            self.refuse_linked_parent(p, &mut safe_dirs)?;
+            targets.push(Target::new(&self.root, p, e));
         }
-        // Everything is read (and checked against its id) before anything
-        // is written, so a damaged object stops the switch with the files
-        // untouched. Reads and writes run in parallel.
-        let data: Vec<Vec<u8>> = par_map(&targets, |(_, e)| self.read_entry(e, v))
-            .into_iter()
-            .collect::<Result<_>>()?;
-        let mut dirs: Vec<&Path> = targets.iter().filter_map(|t| t.0.parent()).collect();
-        dirs.sort();
-        dirs.dedup();
-        for d in dirs {
-            fs::create_dir_all(d)?;
-        }
-        let writes: Vec<(&PathBuf, &Vec<u8>)> = targets.iter().map(|t| &t.0).zip(&data).collect();
-        par_map(&writes, |(abs, data)| -> io::Result<()> {
-            if fs::symlink_metadata(abs).is_ok_and(|m| m.file_type().is_symlink()) {
-                fs::remove_file(abs)?;
-            }
-            // Working files can be rebuilt from the repository, so they
-            // are replaced atomically but not flushed one by one.
-            write_unflushed(abs, data)
-        })
-        .into_iter()
-        .collect::<io::Result<Vec<()>>>()?;
+        // Everything is read, checked against its id and written beside the
+        // tree before any working file changes, so a damaged object or a
+        // full disk stops the switch with the files untouched.
+        self.place(&targets, v)?;
         for p in cur.keys() {
             // A case-only rename: on Windows and macOS the new name is the
             // same file, already written above, so do not delete it (RT-H12c).
@@ -3006,6 +3006,26 @@ impl Repo {
                     d = dir.parent().map(Path::to_path_buf);
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Refuses a path with a symlink among its parents: it could redirect a
+    /// write outside the tree. `safe` remembers parents already looked at.
+    fn refuse_linked_parent(&self, p: &str, safe: &mut HashSet<PathBuf>) -> Result<()> {
+        let mut a = self.root.clone();
+        for part in p.split('/').take(p.split('/').count() - 1) {
+            a.push(part);
+            if safe.contains(&a) {
+                continue;
+            }
+            if fs::symlink_metadata(&a).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(RepoError::Usage(format!(
+                    "refused: {} is a symlink",
+                    a.display()
+                )));
+            }
+            safe.insert(a.clone());
         }
         Ok(())
     }
@@ -3304,6 +3324,18 @@ impl Repo {
                 hint,
             };
             match (eo, et) {
+                // Large and binary on some side: known without holding any
+                // of them.
+                (Some(x), Some(y))
+                    if [Some(x), Some(y), eb]
+                        .into_iter()
+                        .flatten()
+                        .map(|e| self.large_binary(e, v))
+                        .collect::<Result<Vec<_>>>()?
+                        .contains(&true) =>
+                {
+                    conflicts.push(conflict("binary", vec![], BINARY_CONFLICT.into()));
+                }
                 (Some(x), Some(y)) => {
                     let bo = match eb {
                         Some(e) => self.read_entry(e, v)?,
@@ -3344,11 +3376,7 @@ impl Repo {
                             }
                             contents.insert(p.clone(), text.into_bytes());
                         }
-                        _ => conflicts.push(conflict(
-                            "binary",
-                            vec![],
-                            "binary file changed on both sides: ours is kept; `sc resolve <path> --take theirs` for theirs".into(),
-                        )),
+                        _ => conflicts.push(conflict("binary", vec![], BINARY_CONFLICT.into())),
                     }
                 }
                 _ => conflicts.push(conflict(
@@ -3542,12 +3570,7 @@ impl Repo {
                     }
                 };
                 match side.get(&c.path) {
-                    Some(e) => {
-                        if let Some(d) = abs.parent() {
-                            fs::create_dir_all(d)?;
-                        }
-                        vault::write_atomic(&abs, &self.read_entry(e, v)?)?;
-                    }
+                    Some(e) => self.place(&[Target::new(&self.root, &c.path, e)], v)?,
                     None => match fs::remove_file(&abs) {
                         Ok(()) => {}
                         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -3574,16 +3597,16 @@ impl Repo {
         let theirs = self.snapshot(&state.theirs, v)?;
         let pol = Policy::load(&self.root)?;
         let work = self.working_snapshot(&pol)?;
+        let mut targets = Vec::new();
+        let mut safe_dirs = HashSet::new();
         for (p, e) in &head {
             if work.get(p) != Some(e) {
                 check_stored_path(p)?;
-                let abs = self.root.join(p);
-                if let Some(d) = abs.parent() {
-                    fs::create_dir_all(d)?;
-                }
-                vault::write_atomic(&abs, &self.read_entry(e, v)?)?;
+                self.refuse_linked_parent(p, &mut safe_dirs)?;
+                targets.push(Target::new(&self.root, p, e));
             }
         }
+        self.place(&targets, v)?;
         for (p, e) in &work {
             if !head.contains_key(p) && theirs.get(p) == Some(e) {
                 fs::remove_file(self.root.join(p))?;
@@ -3975,23 +3998,16 @@ impl Repo {
         b: &Snapshot,
         v: Option<&Vault>,
     ) -> Vec<Finding> {
-        let data: Vec<BeforeAfter> = diff_snapshots(a, b)
-            .into_iter()
-            .map(|c| {
-                let read = |s: &Snapshot| s.get(&c.path).and_then(|e| self.read_entry(e, v).ok());
-                let (old, new) = (read(a), read(b));
-                (c.path, old, new)
-            })
-            .collect();
-        let fc: Vec<FileChange> = data
+        let changes = diff_snapshots(a, b);
+        let lazy: Vec<LazyChange> = changes
             .iter()
-            .map(|(p, o, n)| FileChange {
-                path: p,
-                old: o.as_deref(),
-                new: n.as_deref(),
+            .map(|c| LazyChange {
+                path: &c.path,
+                old: a.get(&c.path).and_then(|e| self.side(e, v)),
+                new: b.get(&c.path).and_then(|e| self.side(e, v)),
             })
             .collect();
-        test_findings(gov, &fc)
+        test_findings(gov, &lazy)
     }
 
     /// Test-integrity findings for a commit against its first parent, or
@@ -4043,7 +4059,8 @@ impl Repo {
         let a = self.head_snapshot(v)?;
         let pol = Policy::load(&self.root)?;
         let entries = self.working_entries(&pol)?;
-        let mut data: Vec<BeforeAfter> = Vec::new();
+        let failed = std::cell::RefCell::new(None);
+        let mut lazy: Vec<LazyChange> = Vec::new();
         let mut seen = HashSet::new();
         for e in &entries {
             seen.insert(e.rel.as_str());
@@ -4051,26 +4068,27 @@ impl Repo {
             if old.is_some_and(|o| o.class == e.class && o.key == e.key) {
                 continue;
             }
-            data.push((
-                e.rel.clone(),
-                old.and_then(|o| self.read_entry(o, v).ok()),
-                Some(fs::read(&e.abs)?),
-            ));
+            lazy.push(LazyChange {
+                path: &e.rel,
+                old: old.and_then(|o| self.side(o, v)),
+                new: Some(stream::working_side(e, &failed)),
+            });
         }
         for (p, e) in &a {
             if !seen.contains(p.as_str()) {
-                data.push((p.clone(), self.read_entry(e, v).ok(), None));
+                lazy.push(LazyChange {
+                    path: p,
+                    old: self.side(e, v),
+                    new: None,
+                });
             }
         }
-        let fc: Vec<FileChange> = data
-            .iter()
-            .map(|(p, o, n)| FileChange {
-                path: p,
-                old: o.as_deref(),
-                new: n.as_deref(),
-            })
-            .collect();
-        Ok(test_findings(&gov, &fc))
+        let found = test_findings(&gov, &lazy);
+        drop(lazy);
+        match failed.into_inner() {
+            Some(e) => Err(e),
+            None => Ok(found),
+        }
     }
 
     /// Changes from `a` to `b` that need a person's approval on a protected
@@ -4212,7 +4230,7 @@ impl Repo {
             if let Some(d) = to.parent() {
                 fs::create_dir_all(d)?;
             }
-            fs::write(&to, self.read_entry(e, v)?)?;
+            self.write_entry(e, v, &mut fs::File::create(&to)?)?;
         }
         Ok(())
     }
@@ -4301,7 +4319,7 @@ impl Repo {
                             if let Some(d) = to.parent() {
                                 fs::create_dir_all(d)?;
                             }
-                            fs::write(&to, self.read_entry(old, v)?)?;
+                            self.write_entry(old, v, &mut fs::File::create(&to)?)?;
                         }
                         None => {
                             let _ = fs::remove_file(&to);
@@ -4492,7 +4510,7 @@ impl Repo {
         // For a merge commit, "before" is both parents at once: a line
         // either side had is not the resolution's.
         let base_file = |p: &str| -> Option<Vec<u8>> {
-            let read = |s: &Snapshot| s.get(p).and_then(|e| self.read_entry(e, v).ok());
+            let read = |s: &Snapshot| s.get(p).and_then(|e| self.read_for_audit(e, v));
             match &theirs_snap {
                 None => read(&base_snap),
                 Some(t) => both_sides(read(&base_snap), read(t)),
@@ -4562,7 +4580,7 @@ impl Repo {
         theirs_snap: &Snapshot,
         changes: &[audit::ChangedPath],
         entries: &[WorkEntry],
-        files: &[(String, Class, FileBytes)],
+        changed: &HashMap<&str, &ChangedFile>,
         v: Option<&Vault>,
     ) -> Result<()> {
         let mut tools_snap = parent_snap.clone();
@@ -4572,15 +4590,11 @@ impl Repo {
         // "Before" is both sides at once: only lines neither had count as
         // written by the resolution.
         let base_file = |p: &str| -> Option<Vec<u8>> {
-            let read = |s: &Snapshot| s.get(p).and_then(|e| self.read_entry(e, v).ok());
+            let read = |s: &Snapshot| s.get(p).and_then(|e| self.read_for_audit(e, v));
             both_sides(read(parent_snap), read(theirs_snap))
         };
         // The copy holds the bytes this commit stores, not whatever the
         // working tree holds by the time the audit reads it.
-        let changed: HashMap<&str, &[u8]> = files
-            .iter()
-            .map(|(p, _, d)| (p.as_str(), d.as_slice()))
-            .collect();
         let write_copy = |d: &Path| -> Result<()> {
             for e in entries {
                 let to = d.join(&e.rel);
@@ -4588,7 +4602,7 @@ impl Repo {
                     fs::create_dir_all(dir)?;
                 }
                 match changed.get(e.rel.as_str()) {
-                    Some(data) => fs::write(&to, data)?,
+                    Some(f) => f.copy_to(&mut fs::File::create(&to)?)?,
                     None => {
                         fs::copy(&e.abs, &to)?;
                     }
@@ -5733,9 +5747,6 @@ pub struct AuditReport {
     pub audits: Vec<audit::AuditRun>,
 }
 
-/// A path with its contents before and after a change (none: absent).
-type BeforeAfter = (String, Option<Vec<u8>>, Option<Vec<u8>>);
-
 /// One run of audits: which rules, the copy they read and what they are
 /// told. `sc audits` and `sc verify` audit a stored commit; a merge commit
 /// audits what its conflict resolution wrote before it lands (R81-1).
@@ -5759,10 +5770,10 @@ struct AuditJob<'a> {
 /// together: naming more files as tests can also hide a finding (a deleted
 /// test "moved" to a listed place), so a branch's lines never hide one of
 /// `main`'s (issue #44).
-fn test_findings(gov: &Governance, changes: &[FileChange]) -> Vec<Finding> {
+fn test_findings(gov: &Governance, changes: &[LazyChange]) -> Vec<Finding> {
     let mut out: Vec<Finding> = Vec::new();
     for g in gov.files() {
-        for f in integrity::analyze(changes, &|p| g.is_listed_test(p)) {
+        for f in integrity::analyze_lazy(changes, &|p| g.is_listed_test(p)) {
             if !out.contains(&f) {
                 out.push(f);
             }
@@ -5820,34 +5831,11 @@ enum CheckStatus {
     Missing(String),
 }
 
-/// Replaces `path` with `data` atomically (temp file, then rename) without
-/// flushing to disk: for working files and caches, which can be rebuilt.
-fn write_unflushed(path: &Path, data: &[u8]) -> io::Result<()> {
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let tmp = path.with_file_name(format!(".{name}.sc-tmp-{}", std::process::id()));
-    fs::write(&tmp, data)?;
-    let r = vault::retry_io(|| fs::rename(&tmp, path));
-    if r.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    r
-}
-
-/// A fresh private directory under the system temp directory.
 /// A new directory in the system's temporary folder, readable only by its
 /// owner: with a vault it can hold private files in plaintext (RT AU-10).
 fn scratch_dir(what: &str) -> Result<PathBuf> {
     let d = std::env::temp_dir().join(format!("sc-{what}-{}", random_hex(8)?));
-    let mut b = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        b.mode(0o700);
-    }
-    b.create(&d)?;
+    stream::private_dir().create(&d)?;
     Ok(d)
 }
 
@@ -6424,23 +6412,17 @@ impl Repo {
             from.get(&mname, &mut raw)?;
             let m: PrivateManifest = serde_json::from_slice(&raw)
                 .map_err(|e| RepoError::Corrupt(format!("private manifest: {e}")))?;
-            let mut items: Vec<(String, Vec<u8>)> = Vec::new();
-            for h in m.files.values() {
+            let mut items: Vec<(String, vault::Source)> = Vec::new();
+            for h in m.files.values().collect::<BTreeSet<_>>() {
                 let name = blob_name(&self.id, h);
-                if !to.contains(&name)? && !items.iter().any(|i| i.0 == name) {
-                    let mut data = Vec::new();
-                    from.get(&name, &mut data)?;
-                    items.push((name, data));
+                if !to.contains(&name)? {
+                    items.push((name, self.private_source(from, h)));
                 }
             }
             // The manifest goes in the same index write as its files.
-            items.push((mname, raw));
-            let refs: Vec<(String, &[u8])> = items
-                .iter()
-                .map(|(n, d)| (n.clone(), d.as_slice()))
-                .collect();
-            to.put_many(&refs)?;
-            copied += refs.len();
+            items.push((mname, vault::Source::Bytes(&raw)));
+            to.put_all(&items)?;
+            copied += items.len();
         }
         Ok((copied, skipped))
     }

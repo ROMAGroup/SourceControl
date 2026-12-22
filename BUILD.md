@@ -35,8 +35,8 @@ reason, and mark anything only the studio lead can decide as `TODO(lead)`.
 ---
 
 ## 0. Core version control (needed by everything below)
-**Built (offline)**: see "History" in docs/design.md. Left: streaming
-large files (section 3) and a commit index for very long histories.
+**Built (offline)**: see "History" in docs/design.md. Left: a commit index
+for very long histories.
 - **Need:** snapshots of a tree, history between them, named lines of work,
   and merging. Public and private files in the same snapshot, using the
   vault for private ones.
@@ -73,6 +73,13 @@ the network, the 100-client benchmark, and packing objects.
   the PR reports the numbers and what limits them.
 
 ## 3. Extremely large push, pull and merge
+**Started (offline)**: files are streamed everywhere, up to 512 GiB each, so
+memory does not grow with the size of a change; a 10 GB, 200,000-file change
+was committed, pushed, killed halfway, resumed without resending whole files,
+cloned and checked (docs/design.md "Large files" and "Speed"). Left: resuming
+inside one file (needs chunked blobs), memory that still grows with the
+number of files (about 2 KB each), the same over the network, and a test of
+this size that runs by itself.
 - **Need:** single changes with huge files and huge file counts (game assets,
   generated data): many gigabytes, hundreds of thousands of files. A change
   of any size must eventually land: if it is too big to send in one go, the

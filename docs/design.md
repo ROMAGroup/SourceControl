@@ -106,7 +106,7 @@ A repository is a `.sc/` directory at the root.
     time the filesystem stamped instead).
   - Anything that changes the change time without the contents (`chmod`,
     indexers writing extended attributes, new hard links) costs a re-read.
-- **Writes.** A commit prepares all its objects in memory, then writes them
+- **Writes.** A commit prepares its small objects in memory, then writes them
   in parallel under temporary names, flushes them, and renames them into
   place with the commit object last. The journal line is flushed at the
   same time, and the branch moves after both. So wherever a commit object
@@ -133,6 +133,57 @@ A repository is a `.sc/` directory at the root.
   than storing such names for exact Git round trips (studio lead,
   2026-12-17: "Keep the refusal"). Commit applies the same rules,
   so a tree that works on one OS works on every OS (`t42_*`, `rt_h3*`).
+
+## Large files
+Memory use does not grow with the size of a file or of a change, only (by
+about 2 KB each) with the number of files. `repo/stream.rs`.
+- **Commit reads a changed file twice.** The first pass works out its
+  hashes and scans it for secrets. The second reads it into the store or the
+  vault, and fails unless every byte is what the first pass read: "changed
+  while it was being committed; run it again", exit 1, no branch moved. So
+  what was scanned is what is stored. Files up to 8 MiB, 128 MiB in all, are
+  kept in memory instead and not read again.
+- **No judge is skipped because a file is large.** Conflict markers are
+  looked for in the first pass. Test integrity reads one file at a time,
+  checked against the first pass, up to the 32 MiB it always read; a test
+  past that, or with a NUL byte, is refused (`test-unreadable`), as before.
+  Contents are compared by hash. An audit's "before" of over 32 MiB counts
+  as absent, so every line of the new file counts as added.
+- **The secret scan has no size limit.** It used to skip files over 8 MiB.
+  Now it cuts them into blocks of whole lines, and a line longer than 1 MiB
+  into pieces that share 64 KiB. Each block is searched once for something
+  every rule needs (`TRIGGERS`), and only lines with one are read rule by
+  rule: 290 to 420 MB/s per core, binary files included. (Slow case: a line
+  of a megabyte or more with non-ASCII letters and near misses in it, about
+  12 MB/s.) In files over 8 MiB, the two rules that take any character in a value
+  (`url-credentials`, `assigned-secret`) count only readable text: random
+  bytes match them by chance about once in 2 GB, which would refuse every
+  large commit of game assets. Not covered: a secret longer than 64 KiB in a
+  line longer than 1 MiB; compressed or encoded secrets, as before.
+- **Checkout is all or nothing up to the renames.** Every file a switch,
+  pull, clone, merge or `merge --abort` writes goes to
+  `.sc/local/stage-<random>/` first and is checked against its id. Only then
+  are they renamed into place, a new directory as a whole. A damaged object,
+  a full disk or a crash before that leaves every working file as it was. A
+  file edited meanwhile stops the command. The price: a switch needs free
+  space for all the files it writes, not one at a time. Where a rename
+  cannot be (another disk, or a shared folder that gives files its own
+  group) the file is copied beside its place and renamed there.
+- **The stage** is readable only by its owner, because private files pass
+  through it as plaintext, on the disk that holds them as plaintext anyway.
+  It is removed when the command ends; one a crash left is removed by the
+  next command that takes the repository lock, which no running command
+  shares.
+- **Private files** are sealed chunk by chunk from the working file, and
+  travel vault to vault chunk by chunk, each checked against its hash.
+- **Limits.** A file can be 512 GiB (a private one's vault manifest must
+  stay readable). What needs a whole file in memory (`cat`, `diff`, a merge
+  of two texts, the Git bridge) stops at 2 GiB with a clear error. Large
+  binaries changed on both sides are a conflict without being held.
+- **No new repository format for files over 2 GiB.** An older `sc` refuses
+  such an object ("larger than allowed") and never reads it wrongly, so only
+  commits that hold one are out of its reach. A new format would lock it out
+  of every repository.
 
 ## Commit graph
 Ancestry questions (`is_ancestor`, the commit range governance judges, the
@@ -272,6 +323,38 @@ version most (it re-read every object on each commit). On a quiet run
 earlier the same day the old version took 629 ms for a one-file commit and
 the new one 37 ms; `status` went from 147 ms to 16 ms.
 
+Large changes, measured back to back on the Linux cloud container (4 cores,
+15 GB memory), release build, main before and after files were streamed:
+
+| | Before | Peak memory | After | Peak memory |
+|---|---|---|---|---|
+| Commit 20,000 files, 87 MB (median of 6) | 3,828 ms | 126 MB | 2,252 ms | 132 MB |
+| Clone them (median of 6) | 2,359 ms | 116 MB | 2,014 ms | 31 MB |
+| Commit one file more (median of 18) | 211 ms | 40 MB | 210 ms | 39 MB |
+| Commit 200,000 files, 1.6 GB (2 runs) | 59-62 s | 1,815 MB | 22-35 s | 468 MB |
+| Commit one 1.5 GB file | 2,464 ms | 1,440 MB | 4,198 ms | 66 MB |
+| Clone it | 2,878 ms | 1,438 MB | 1,973 ms | 11 MB |
+| Commit 40 files of 50 MB | 1,853 ms | 1,917 MB | 3,100 ms | 55 MB |
+| Clone them | 2,406 ms | 1,917 MB | 1,652 ms | 11 MB |
+| Commit a private 1.5 GB file | 6,730 ms | 1,443 MB | 5,570 ms | 23 MB |
+| Switch to it | 3,238 ms | 1,441 MB | 2,367 ms | 11 MB |
+
+Committing large files got slower because they are now scanned for secrets;
+before, they were not.
+
+One change of 10.1 GB in 200,001 files:
+
+| | Time | Peak memory |
+|---|---|---|
+| Commit | 46 s | 515 MB |
+| Push to an empty remote, killed (SIGKILL) after 25 s at 6.5 GB | | |
+| Push again: 199,937 objects had arrived and were left alone; the 236 MB of half-written files went again | 4.6 s | 156 MB |
+| Clone | 38 s | 245 MB |
+| `fsck` of the clone | 7 s | 164 MB |
+
+Until the second push the remote had no branch and a clean `fsck`; every
+byte of the clone matched. On disk the store is 4% larger than the files.
+
 What limits a commit now is the number of file operations (about fifteen),
 not hashing or scanning. See "Choices worth revisiting".
 
@@ -288,8 +371,16 @@ not hashing or scanning. See "Choices worth revisiting".
   (about 0.7 ms each here, in parallel).
 - **`status` lists every directory** each time (about 8 ms for 2,000
   files). A file-system watcher would make it independent of tree size.
-- Commits read whole files into memory: fine for code, not for BUILD.md
-  section 3 (huge assets). Chunked, streamed blobs come with that work.
+- **A public file is one object**, streamed but not split. So a push cut
+  off inside a 10 GB file sends that file again from the start, and an edit
+  stores all of it again. Splitting blobs into chunks would fix both; it
+  changes storage, so it belongs with content-defined chunking above.
+- **Half-written objects a crash leaves** (`objects/*/.tmp-*`) are harmless
+  but never removed. With large files they can be gigabytes. A push writes
+  them without the receiver's lock, so nothing can tell yet whether one is
+  still in use.
+- **A file that becomes a folder**, or the other way round, cannot be
+  switched over: refused before anything is written (it always failed).
 - Moves are followed only when the contents are identical.
 - `log`, `who` and `evidence` walk the whole history. An index of commits
   will be needed at scale. A landing that merges (not a fast-forward)

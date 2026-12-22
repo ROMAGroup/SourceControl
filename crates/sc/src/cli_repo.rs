@@ -3,7 +3,7 @@
 //! (secret, exposure, conflict, dirty tree, nothing to commit), 2 usage or setup.
 
 use clap::Subcommand;
-use sc::repo::{By, CommitOpts, Repo, RepoError};
+use sc::repo::{By, CommitOpts, MAX_IN_MEMORY, Repo, RepoError};
 use sc::{config, merge, policy, vault};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -1805,15 +1805,36 @@ fn print_patches(
     v: Option<&vault::Vault>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     for c in changes {
+        // A side too large to hold is no text to compare, not an empty file.
+        let mut large = false;
+        let mut stored = |rev: &str| match r.read_file(rev, &c.path, v) {
+            Err(RepoError::TooLarge(..)) => {
+                large = true;
+                None
+            }
+            data => data.ok(),
+        };
         let old = match from {
-            Some(f) if c.change != "added" => r.read_file(f, &c.path, v).ok(),
+            Some(f) if c.change != "added" => stored(f),
             _ => None,
         };
         let new = match to {
-            Some(t) if c.change != "deleted" => r.read_file(t, &c.path, v).ok(),
-            None if c.change != "deleted" => std::fs::read(r.root().join(&c.path)).ok(),
+            Some(t) if c.change != "deleted" => stored(t),
+            None if c.change != "deleted" => {
+                let file = r.root().join(&c.path);
+                large |= std::fs::metadata(&file).is_ok_and(|m| m.len() > MAX_IN_MEMORY);
+                if large {
+                    None
+                } else {
+                    std::fs::read(file).ok()
+                }
+            }
             _ => None,
         };
+        if large {
+            println!("file too large to compare {} {}", c.path, c.change);
+            continue;
+        }
         let text = |d: &Option<Vec<u8>>| -> Option<String> {
             match d {
                 None => Some(String::new()),

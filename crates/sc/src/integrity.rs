@@ -15,6 +15,7 @@
 
 use regex::bytes::RegexBuilder;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
@@ -55,6 +56,101 @@ pub struct FileChange<'a> {
     pub old: Option<&'a [u8]>,
     /// Contents after.
     pub new: Option<&'a [u8]>,
+}
+
+/// One side of a changed file whose contents are read only if a rule needs
+/// them, so a change of any size is analysed one file at a time.
+pub struct Side<'a> {
+    /// Size in bytes.
+    pub len: u64,
+    /// What names the contents, to tell whether two sides are the same.
+    pub key: SideKey<'a>,
+    /// The contents are known to hold a NUL byte: binary, never read.
+    pub nul: bool,
+    /// Reads the contents. `None`: they could not be read.
+    pub read: Box<dyn Fn() -> Option<Cow<'a, [u8]>> + 'a>,
+}
+
+/// What names a [`Side`]'s contents.
+pub enum SideKey<'a> {
+    /// The contents themselves.
+    Bytes(&'a [u8]),
+    /// Their hashes, of which at least one is known. `hash` works out the
+    /// plain hash when the other side has only that.
+    Hashes {
+        /// The id of a public blob with these contents.
+        blob: Option<&'a str>,
+        /// The BLAKE3 hash of the contents.
+        plain: Option<&'a str>,
+        /// Works out `plain`. `None`: the contents could not be read.
+        hash: Box<dyn Fn() -> Option<String> + 'a>,
+    },
+}
+
+impl<'a> Side<'a> {
+    fn of(data: &'a [u8]) -> Side<'a> {
+        Side {
+            len: data.len() as u64,
+            key: SideKey::Bytes(data),
+            nul: false,
+            read: Box::new(move || Some(Cow::Borrowed(data))),
+        }
+    }
+
+    /// Whether both sides have the same contents. Contents that cannot be
+    /// read are the same as nothing, so no change is taken for a move.
+    fn same(&self, other: &Side) -> bool {
+        use SideKey::*;
+        if self.len != other.len {
+            return false;
+        }
+        match (&self.key, &other.key) {
+            (Bytes(a), Bytes(b)) => a == b,
+            (Hashes { blob: Some(a), .. }, Hashes { blob: Some(b), .. })
+            | (Hashes { plain: Some(a), .. }, Hashes { plain: Some(b), .. }) => a == b,
+            _ => match (self.plain(), other.plain()) {
+                (Some(a), Some(b)) => a == b,
+                _ => false,
+            },
+        }
+    }
+
+    fn plain(&self) -> Option<String> {
+        match &self.key {
+            SideKey::Bytes(b) => Some(crate::crypto::hex(blake3::hash(b).as_bytes())),
+            SideKey::Hashes { plain: Some(p), .. } => Some(p.to_string()),
+            SideKey::Hashes { hash, .. } => hash(),
+        }
+    }
+
+    /// The contents as [`text`]. A file too large or known to be binary is
+    /// not read: `text` gives `None` for it whatever it holds.
+    fn text(&self) -> Option<String> {
+        if self.nul || self.len > MAX_READ as u64 {
+            return None;
+        }
+        text(Some(&(self.read)()?)).map(Cow::into_owned)
+    }
+}
+
+/// [`FileChange`] with contents read on demand.
+pub struct LazyChange<'a> {
+    /// Path, `/`-separated.
+    pub path: &'a str,
+    /// Contents before.
+    pub old: Option<Side<'a>>,
+    /// Contents after.
+    pub new: Option<Side<'a>>,
+}
+
+impl LazyChange<'_> {
+    fn unchanged(&self) -> bool {
+        match (&self.old, &self.new) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.same(b),
+            _ => false,
+        }
+    }
 }
 
 /// A byte pattern without Unicode tables, used on text. Source-code
@@ -474,13 +570,13 @@ fn is_code(path: &str) -> bool {
 }
 
 /// Largest file read for analysis.
-const MAX_READ: usize = 32 << 20;
+pub(crate) const MAX_READ: usize = 32 << 20;
 
 /// File contents as text. Bytes that are not UTF-8 are replaced rather than
 /// making the whole file unreadable: the patterns are ASCII, and one odd
 /// byte must not hide a file. Binary files (a NUL byte) and files over
 /// [`MAX_READ`] give `None`.
-fn text(d: Option<&[u8]>) -> Option<std::borrow::Cow<'_, str>> {
+fn text(d: Option<&[u8]>) -> Option<Cow<'_, str>> {
     let d = d?;
     if d.len() > MAX_READ || d.contains(&0) {
         return None;
@@ -1038,6 +1134,19 @@ fn newly_enclosed(
 /// first. `listed` says whether the repository's own rules name a path as
 /// test code (in addition to the built-in name rules).
 pub fn analyze(changes: &[FileChange], listed: &dyn Fn(&str) -> bool) -> Vec<Finding> {
+    let lazy: Vec<LazyChange> = changes
+        .iter()
+        .map(|c| LazyChange {
+            path: c.path,
+            old: c.old.map(Side::of),
+            new: c.new.map(Side::of),
+        })
+        .collect();
+    analyze_lazy(&lazy, listed)
+}
+
+/// [`analyze`], holding one file's contents at a time.
+pub fn analyze_lazy(changes: &[LazyChange], listed: &dyn Fn(&str) -> bool) -> Vec<Finding> {
     let r = rules();
     let mut out: Vec<Finding> = Vec::new();
     let is_test = |p: &str| is_test_path(p) || listed(p);
@@ -1054,10 +1163,10 @@ pub fn analyze(changes: &[FileChange], listed: &dyn Fn(&str) -> bool) -> Vec<Fin
     // A deleted test whose exact contents now sit at a path the runner
     // will still collect was moved, not removed. A copy parked under a name
     // the runner skips does not count.
-    let added: Vec<(&str, &[u8])> = changes
+    let added: Vec<(&str, &Side)> = changes
         .iter()
         .filter(|c| c.old.is_none())
-        .filter_map(|c| c.new.map(|n| (c.path, n)))
+        .filter_map(|c| c.new.as_ref().map(|n| (c.path, n)))
         .collect();
     // The last extension too: `test_a.py` parked as `test_a.py.bak` is
     // still named like a test but no runner collects it.
@@ -1065,29 +1174,30 @@ pub fn analyze(changes: &[FileChange], listed: &dyn Fn(&str) -> bool) -> Vec<Fin
         let b = base(p).to_ascii_lowercase();
         b.rsplit_once('.').map(|(_, e)| e.to_string())
     };
-    let moved = |path: &str, data: &[u8]| {
+    let moved = |path: &str, data: &Side| {
         let was_named = name_is_test(&base(path));
         added.iter().any(|(p, d)| {
-            *d == data
-                && ext(p) == ext(path)
+            ext(p) == ext(path)
                 && (name_is_test(&base(p)) || (!was_named && is_test(p)))
+                && d.same(data)
         })
     };
     let source_changed = changes
         .iter()
-        .any(|c| !is_test(c.path) && !is_check_config(c.path) && c.old != c.new && c.new.is_some());
+        .any(|c| !is_test(c.path) && !is_check_config(c.path) && c.new.is_some() && !c.unchanged());
     for c in changes {
-        if c.old == c.new {
+        if c.unchanged() {
             continue;
         }
         let test = is_test(c.path);
-        let (old, new) = (text(c.old), text(c.new));
+        let read = |s: &Option<Side>| s.as_ref().and_then(Side::text);
+        let (old, new) = (read(&c.old), read(&c.new));
         let raw_decls =
             |s: &str| count(&r.decl, s) + if test { count(&r.decl_named, s) } else { 0 };
         // Tests inside block comments or strings that span lines never run.
         let decls = |s: &str| raw_decls(&live::live(c.path, s));
         // 1. A test file removed.
-        if let (Some(od), None) = (c.old, c.new) {
+        if let (Some(od), None) = (&c.old, &c.new) {
             let n = old.as_deref().map_or(0, decls);
             if (test || n > 0) && !moved(c.path, od) {
                 push(

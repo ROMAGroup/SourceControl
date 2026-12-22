@@ -220,7 +220,7 @@ impl CatFile {
             .ok_or_else(|| RepoError::Usage(format!("git cat-file: bad header {header:?}")))?;
         if size > MAX_OBJECT {
             return Err(RepoError::Usage(format!(
-                "Git object {id} is {size} bytes; files over {MAX_OBJECT} bytes are not supported yet"
+                "Git object {id} is {size} bytes; the Git bridge does not carry files over {MAX_OBJECT} bytes yet"
             )));
         }
         let mut data = vec![0; size as usize];
@@ -1246,11 +1246,16 @@ impl Repo {
                 if c.git.as_ref().is_some_and(|o| o.policy_added) {
                     snap.remove(policy::POLICY_FILE);
                 }
-                for e in snap.values() {
+                for (path, e) in &snap {
                     if blob_marks.contains_key(&e.key) {
                         continue;
                     }
-                    let data = self.get_object("blob", &e.key)?;
+                    let data = self.get_object("blob", &e.key).map_err(|x| match x {
+                        RepoError::TooLarge(_, n) => RepoError::Usage(format!(
+                            "{path} is {n} bytes; the Git bridge does not carry files over {MAX_OBJECT} bytes yet"
+                        )),
+                        x => x,
+                    })?;
                     write!(w, "blob\nmark :{next}\ndata {}\n", data.len())?;
                     w.write_all(&data)?;
                     w.write_all(b"\n")?;
