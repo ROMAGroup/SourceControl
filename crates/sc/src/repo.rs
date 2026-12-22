@@ -6005,7 +6005,7 @@ fn superscript_device(c: &str) -> bool {
 /// `ß` on the first pass, while `ß` goes to `ss` (RV-8). NFC runs again at
 /// the end, because a case change can leave a string NFC would compose
 /// (`Ϊ́` lower-cases to `ϊ` plus an accent, which is `ΐ`, RV-9).
-fn fold_name(s: &str) -> String {
+pub(crate) fn fold_name(s: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
     s.nfc()
         .flat_map(char::to_uppercase)

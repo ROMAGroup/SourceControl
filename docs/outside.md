@@ -52,15 +52,25 @@ They become ordinary files here: look, then `sc commit`.
 - Left out, and listed: symbolic links, submodules, `.env` and key files,
   names some systems cannot hold, `.sc` settings, and files that steer
   agents or editors (`AGENTS.md`, `.claude`, `.vscode`...) unless you ask
-  with `--with-agent-files`.
+  with `--with-agent-files`. The last also counts where the files would go.
+- It comes in whole or not at all: a write that fails undoes the rest.
+- `--force` starts over: files of the import before that you never edited go.
 
 **With history** (`sc github clone REPO`, or `sc github connect REPO` in a
 repository you have). `sc github pull` brings in what is new and merges it.
 GitHub's branches live here as `github/<branch>`; yours move only by that
 merge. It uses [the Git bridge](git-bridge.md), so its rules hold: a secret
 anywhere in the history refuses it (then `get` still works), and commits go
-back to Git unchanged. Files of a public repository are marked public here;
-those of a private one are private and go to the vault.
+back to Git unchanged.
+- Files of a public repository are marked public here. Those of a private one
+  are private and go to the vault; if its own `.sc-visibility` marks files
+  public, nothing comes in until a person says `--as-marked`.
+- A followed repository that turns private stops the pull.
+- When GitHub's history was rewritten, `github/<branch>` follows and says so.
+- Branches gone on GitHub, names that cannot be used here and large files
+  that came as pointers (Git LFS) are listed.
+- An agent does not choose what a repository follows, and does not clone or
+  pull files that steer agents and are new here; a person does.
 
 **Look around**: `sc github view|ls|cat|search|issues|prs|releases`.
 
@@ -75,11 +85,14 @@ with its text, and each file's hash as it arrived. Commit it.
 - `sc origins check`: exit 1 if a licence needs a person (none found, or one
   with conditions a closed product cannot meet) or files are missing.
 - `sc origins update [PATH]`: the newer version, joined with your edits; a
-  clash leaves conflict marks and exits 1. Says if the licence changed.
+  clash leaves conflict marks and exits 1. Says if the licence changed. With
+  several imports, one that fails does not stop the others.
 - `sc origins credits`: the credits file a product owes.
 
-Licences are recognised by their text, for common ones only; the result is a
-pointer for a person and not legal advice.
+Licences are recognised by their text, for common ones only. Several beside
+each other, one for a part of the files, or a common one with conditions
+added count by the strictest. The result is a pointer for a person and not
+legal advice.
 
 ### Signing in
 Public repositories need no sign-in, but GitHub allows few requests without
@@ -181,6 +194,9 @@ github-repo ROMAGroup/*  # with `account`: the only repositories it is used for
   reached and what was refused, newest first (`--run`, `--refused`, `--json`).
   Every address is there, redirects included, and is written down before the
   request goes out: `sent` with nothing after it means no answer came.
+  `refused` always means that nothing was sent to the site (at most its name
+  was looked up); a site that sends the agent
+  on reads `redirected`, whatever comes of the next address.
 - A file with a mistake in it opens nothing.
 - **Private files close the open web.** Where an agent can read private
   files, it may only open hosts you listed. That is so when the working
@@ -200,13 +216,16 @@ github-repo ROMAGroup/*  # with `account`: the only repositories it is used for
   unpacking), time and redirects.
 - **One gate** (`access.rs`, `Outside`): every request for a person or agent
   passes the limits and is recorded. An address that seems to hold a secret
-  is refused. An agent's request that cannot be recorded fails.
+  is refused; one a site redirects to is asked, since download links are
+  often signed, and the record leaves the signature out. An agent's request
+  that cannot be recorded fails.
 - **The limits live with the person, never in a repository.** A cloned
   repository must not be able to widen them.
 - **A run's limits lie inside yours.** Both are kept and both are asked, so
   there is no combining to get wrong.
 - **Our messages hold no site's words**: only its name, never its path,
-  content type or redirect address.
+  content type or redirect address. The full address of a page stands inside
+  the border with its text.
 - **Someone else's words are marked.** Text handed to an agent sits inside a
   border with a random number the text cannot forge, says who wrote it, and
   has no control or invisible characters. This lowers the odds of an agent
@@ -275,6 +294,9 @@ github-repo ROMAGroup/*  # with `account`: the only repositories it is used for
   for a folder that is public already.
 - Tested with a real GitHub for public repositories. Signing in, private
   repositories and Git LFS are tested against a stand-in only.
+- An import stopped by `kill -9` or a power cut can leave files missing
+  (`sc origins check` names them), and Git's passing copy in the temporary
+  folder, also of a private repository.
 - GitHub only: not GitLab, not GitHub Enterprise on your own server.
 - Pull request heads and wikis are not imported.
 - The limits bind the tools SourceControl gives an agent. An agent that can
@@ -288,7 +310,8 @@ github-repo ROMAGroup/*  # with `account`: the only repositories it is used for
   makes more, refused ones included, pushes its oldest out.
 - Text hidden by a style sheet, by unusual inline styles or by its colour
   matching the background is shown to the agent. A page nested more than 512
-  deep is cut there, and says so.
+  deep, or built so that reading it would take very long, is cut there, and
+  says so.
 - Pages built by scripts in the browser come out nearly empty.
 - Secrets in addresses are found by pattern; an encoded one passes.
 

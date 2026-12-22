@@ -48,7 +48,8 @@ pub struct BridgedBranch {
     pub name: String,
     /// Tip after the import: a SourceControl id (import) or a Git id (export).
     pub tip: String,
-    /// `created`, `updated` or `up-to-date`.
+    /// `created`, `updated`, `rewritten` (a mirror whose source rewrote its
+    /// history) or `up-to-date`.
     pub outcome: &'static str,
 }
 
@@ -92,6 +93,9 @@ pub struct ExportResult {
     pub created: bool,
 }
 
+/// Most files one Git commit may list. A few small trees can list each
+/// other into billions.
+const MAX_FILES: usize = 1_000_000;
 /// Flush imported objects to disk after this many bytes...
 const FLUSH_BYTES: usize = 64 << 20;
 /// ...or this many objects, whichever comes first.
@@ -306,6 +310,7 @@ fn flatten(
     }
     let raw = cat.get(id, "tree")?;
     let mut out = Vec::new();
+    let many = || RepoError::Usage(format!("Git tree {id} lists more than {MAX_FILES} files"));
     let mut rest = &raw[..];
     while !rest.is_empty() {
         let bad = || RepoError::Usage(format!("Git tree {id} is malformed"));
@@ -329,7 +334,11 @@ fn flatten(
         let child = crypto::hex(&rest[nul + 1..nul + 1 + hash_len]);
         rest = &rest[nul + 1 + hash_len..];
         if mode == 0o040000 {
-            for (p, m, b) in flatten(cat, cache, &child, hash_len, depth + 1)?.iter() {
+            let inner = flatten(cat, cache, &child, hash_len, depth + 1)?;
+            if out.len() + inner.len() > MAX_FILES {
+                return Err(many());
+            }
+            for (p, m, b) in inner.iter() {
                 out.push((format!("{name}/{p}"), *m, b.clone()));
             }
         } else {
@@ -628,6 +637,31 @@ impl Repo {
         by: &By,
         v: Option<&Vault>,
     ) -> Result<ImportResult> {
+        self.import(src, opts, None, by, v)
+    }
+
+    /// [`Repo::import_git`] into branches that only mirror the source's: they
+    /// also move back when it rewrote its history. `private`: the source is,
+    /// so every file is private here, whatever any policy says.
+    pub(crate) fn import_mirror(
+        &self,
+        src: &Path,
+        opts: &ImportOpts,
+        private: bool,
+        by: &By,
+        v: Option<&Vault>,
+    ) -> Result<ImportResult> {
+        self.import(src, opts, Some(private), by, v)
+    }
+
+    fn import(
+        &self,
+        src: &Path,
+        opts: &ImportOpts,
+        mirror: Option<bool>,
+        by: &By,
+        v: Option<&Vault>,
+    ) -> Result<ImportResult> {
         if !src.is_dir() {
             return Err(RepoError::Usage(format!(
                 "{} is not a directory",
@@ -717,6 +751,7 @@ impl Repo {
         let fresh: Vec<&String> = order.iter().filter(|s| !map.contains_key(*s)).collect();
 
         let import_text: Option<Vec<u8>> = match fs::read(self.root.join(policy::POLICY_FILE)) {
+            Ok(_) if mirror == Some(true) => None,
             Ok(t) => Some(t),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
@@ -941,6 +976,7 @@ impl Repo {
             let old = refs.branches.get(b).cloned();
             if let Some(o) = &old
                 && *o != new
+                && mirror.is_none()
                 && !self.ancestors(&new)?.contains(o)
             {
                 return Err(RepoError::Usage(format!(
@@ -1063,10 +1099,15 @@ impl Repo {
                 self.checkout(&cur, &self.snapshot_visible(&new, v)?, v)?;
             }
             self.move_branch(&mut refs, &b, Some(new.clone()), "import", by)?;
+            let outcome = match &old {
+                None => "created",
+                Some(o) if !self.ancestors(&new)?.contains(o) => "rewritten",
+                _ => "updated",
+            };
             res.branches.push(BridgedBranch {
                 name: b,
                 tip: new,
-                outcome: if old.is_some() { "updated" } else { "created" },
+                outcome,
             });
         }
         Ok(res)

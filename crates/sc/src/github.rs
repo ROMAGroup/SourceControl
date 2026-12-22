@@ -135,7 +135,12 @@ impl Spec {
             ))
         };
         let t = text.trim();
-        let t = t.split(['?', '#']).next().unwrap_or("");
+        // Only an address has a query; a folder can be called `C#`.
+        let t = if t.contains("://") || t.starts_with("github.com/") {
+            t.split(['?', '#']).next().unwrap_or("")
+        } else {
+            t
+        };
         let rest = if let Some(r) = t.strip_prefix("git@github.com:") {
             r
         } else if t.contains("://") {
@@ -615,6 +620,7 @@ impl Hub {
             .access
             .as_ref()
             .is_none_or(|a| a.github != Reach::Off);
+        let mut asked = false;
         let r = self.out.fetch(
             tool,
             url,
@@ -627,7 +633,16 @@ impl Hub {
                 if !open {
                     Err("GitHub is off for agents".into())
                 } else if u.port == 443 && matches!(u.host.as_str(), API_HOST | RAW_HOST) {
-                    Ok(())
+                    // A repository that moved: the sign-in was allowed for
+                    // the name that was asked, not for where this leads.
+                    let again = std::mem::replace(&mut asked, true);
+                    match &self.out.access {
+                        Some(_) if again && token.is_some() => Err(
+                            "GitHub says this has moved to another repository; ask for it by its new name".into(),
+                        ),
+                        Some(a) => a.not_denied(&u.host),
+                        None => Ok(()),
+                    }
                 } else {
                     Err(format!(
                         "GitHub sent this to {}, which is not GitHub",
@@ -1013,11 +1028,13 @@ impl Hub {
                 ..Req::default()
             },
             &mut |u| {
-                if u.host == "github.com" && u.port == 443 {
-                    Ok(())
-                } else {
-                    Err("not github.com".into())
+                if u.host != "github.com" || u.port != 443 {
+                    return Err("not github.com".into());
                 }
+                self.out
+                    .access
+                    .as_ref()
+                    .map_or(Ok(()), |a| a.not_denied(&u.host))
             },
         )?;
         let r = self.answer(r)?;
@@ -1028,11 +1045,15 @@ impl Hub {
 
     // ---- signing in ----
 
-    fn person_only(&self) -> Result<()> {
+    /// Refuses an agent the sign-in.
+    pub fn person_only(&self) -> Result<()> {
+        self.person_only_for("signing in and out is a person's step, not an agent's")
+    }
+
+    /// Refuses an agent, saying why.
+    fn person_only_for(&self, why: &str) -> Result<()> {
         if self.out.by.agent.is_some() {
-            return Err(GithubError::Refused(
-                "signing in is a person's step, not an agent's".into(),
-            ));
+            return Err(GithubError::Refused(why.into()));
         }
         Ok(())
     }

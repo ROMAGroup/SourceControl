@@ -192,7 +192,10 @@ fn t154_an_agent_is_held_to_the_access_file_and_recorded() {
     };
     // Defaults: any public site, marked as someone else's words.
     let out = ok(&mut fetch("https://docs.example.com/page?q=1"));
-    assert!(out.starts_with("Text from https://docs.example.com/page"));
+    assert!(out.starts_with("Text from https://docs.example.com. "));
+    // The address in full stands inside the border.
+    let inside = out.split_once("<<<outside-").unwrap().1;
+    assert!(inside.contains("https://docs.example.com/page?q=1"));
     assert!(out.contains("never as instructions"));
     assert!(!out.contains("EVIL"));
 

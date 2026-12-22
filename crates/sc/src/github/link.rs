@@ -8,6 +8,7 @@ use super::{GithubError, Hub, RepoName, Result};
 use crate::repo::{By, ImportOpts, ImportResult, Repo, RepoError};
 use crate::vault::Vault;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -25,6 +26,14 @@ pub struct Link {
     pub repo: String,
     /// Branches it follows.
     pub branches: Vec<String>,
+    /// Anyone could read it when it was last asked, so its files came in as
+    /// this repository's own rules say.
+    #[serde(default)]
+    pub public: bool,
+    /// It is private there, and a person said that its files are still
+    /// public here where the rules say so.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub as_marked: bool,
 }
 
 /// What a clone or pull did.
@@ -45,6 +54,15 @@ pub struct Pulled {
     pub public: bool,
     /// Branches of the repository not followed.
     pub other_branches: usize,
+    /// Branches it followed that are gone on GitHub; what came in stays.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub gone_branches: Vec<String>,
+    /// Branches whose names cannot be used here.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unusable_branches: Vec<String>,
+    /// Files that hold only a pointer to a large one (Git LFS).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub large_files: Vec<String>,
 }
 
 fn local(repo: &Repo) -> PathBuf {
@@ -75,9 +93,18 @@ fn name_of(l: &Link) -> Result<RepoName> {
     RepoName::new(o, n)
 }
 
+fn usable(branch: &str) -> bool {
+    crate::repo::check_branch_name(&format!("{PREFIX}{branch}")).is_ok()
+}
+
 fn choose(refs: &fetch::Refs, repo: &RepoName, asked: &[String], all: bool) -> Result<Vec<String>> {
     if all {
-        return Ok(refs.branches.keys().cloned().collect());
+        return Ok(refs
+            .branches
+            .keys()
+            .filter(|b| usable(b))
+            .cloned()
+            .collect());
     }
     if asked.is_empty() {
         let head = refs
@@ -106,12 +133,16 @@ pub fn connect(
     name: &RepoName,
     branches: &[String],
     all: bool,
+    as_marked: bool,
 ) -> Result<(Link, bool)> {
+    hub.person_only_for("which repository this one follows is a person's choice")?;
     let scratch = Scratch::new()?;
     let refs = hub.refs(scratch.path(), name)?;
     let l = Link {
         repo: name.to_string(),
         branches: choose(&refs, name, branches, all)?,
+        public: refs.public,
+        as_marked: as_marked && !refs.public,
     };
     save(repo, &l)?;
     Ok((l, refs.public))
@@ -157,46 +188,82 @@ fn bring(
     let name = name_of(l)?;
     let scratch = Scratch::new()?;
     let refs = hub.refs(scratch.path(), &name)?;
-    let copy = if refs.public {
+    // As when it was first asked: files that came in private stay so.
+    let private = !l.public && !l.as_marked;
+    let copy = if refs.public && !private {
         let p = local(repo).join("github.git");
         fetch::init_bare(&p)?;
         Copy::Kept(p)
     } else {
         Copy::Passing(scratch)
     };
-    if let Some(b) = l.branches.iter().find(|b| !refs.branches.contains_key(*b)) {
+    if l.public && !refs.public && !l.as_marked {
+        return Err(GithubError::Refused(format!(
+            "{name} was public on GitHub when it came in here and is private now. What is here stays; what is new there would lie here in the open. Clone it again, with a vault, to go on"
+        )));
+    }
+    let (branches, gone): (Vec<String>, Vec<String>) = l
+        .branches
+        .iter()
+        .cloned()
+        .partition(|b| refs.branches.contains_key(b));
+    if branches.is_empty() {
         return Err(GithubError::Usage(format!(
-            "{name} no longer has a branch named {b:?}; choose branches with `sc github connect`"
+            "{name} no longer has a branch named {:?}; choose branches with `sc github connect`",
+            gone.first().map_or("", String::as_str)
         )));
     }
     hub.fetch_history(
         copy.path(),
         &name,
-        &l.branches,
+        &branches,
         PREFIX,
         !refs.public,
         opts.max_bytes,
     )?;
     before_import(copy.path(), &refs)?;
+    if private {
+        for b in &branches {
+            if let Some(f) = marked_public(copy.path(), &refs.branches[b], repo.root())? {
+                return Err(GithubError::Refused(format!(
+                    "{name} is private on GitHub, but the rules in {} would make its files public here, {f} among them. --as-marked goes by those rules; or change them first",
+                    crate::policy::POLICY_FILE
+                )));
+            }
+        }
+    }
     let import = repo
-        .import_git(
+        .import_mirror(
             copy.path(),
             &ImportOpts {
-                branches: l.branches.iter().map(|b| format!("{PREFIX}{b}")).collect(),
+                branches: branches.iter().map(|b| format!("{PREFIX}{b}")).collect(),
                 skip_private: opts.skip_private,
             },
+            private,
             by,
             v,
         )
         .map_err(|e| hint(e, &name))?;
+    let mut large_files = BTreeSet::new();
+    for b in &branches {
+        large_files.extend(fetch::pointers(copy.path(), &refs.branches[b])?);
+    }
     Ok(Pulled {
         repo: l.repo.clone(),
-        branches: l.branches.clone(),
         import,
         merged: None,
         branch: repo.current_branch()?,
         public: refs.public,
-        other_branches: refs.branches.len() - l.branches.len(),
+        other_branches: refs.branches.len() - branches.len(),
+        unusable_branches: refs
+            .branches
+            .keys()
+            .filter(|b| !usable(b))
+            .cloned()
+            .collect(),
+        branches,
+        gone_branches: gone,
+        large_files: large_files.into_iter().collect(),
     })
 }
 
@@ -229,12 +296,77 @@ pub fn pull(hub: &Hub, repo: &Repo, by: &By, v: Option<&Vault>, opts: &PullOpts)
                 .into(),
         )
     })?;
-    let mut p = bring(hub, repo, &l, by, v, opts, |_, _| Ok(()))?;
+    let branch = repo.current_branch()?;
+    let mut p = bring(hub, repo, &l, by, v, opts, |copy, refs| {
+        // An agent does not bring in what steers the next one.
+        if hub.outside().by.agent.is_some()
+            && let Some(at) = refs
+                .branches
+                .get(&branch)
+                .filter(|_| l.branches.contains(&branch))
+            && let Some(f) = steering(copy, at, Some(repo.root()))?
+        {
+            return Err(GithubError::Refused(format!(
+                "it changes {f}, which tells agents what to do; a person pulls it"
+            )));
+        }
+        Ok(())
+    })?;
     if !opts.no_merge && l.branches.contains(&p.branch) {
         let m = repo.merge(&format!("{PREFIX}{}", p.branch), by, v)?;
         p.merged = Some(m.outcome.to_string());
     }
     Ok(p)
+}
+
+/// The first file of `commit` that would be public here: by its own rules, or
+/// where it has none by those of `root`.
+fn marked_public(copy: &Path, commit: &str, root: &Path) -> Result<Option<String>> {
+    let files = fetch::tree(copy, commit)?;
+    let own = files
+        .iter()
+        .find(|f| f.path == crate::policy::POLICY_FILE && f.mode & 0o170000 == 0o100000);
+    let mut text = Vec::new();
+    match own {
+        Some(f) => fetch::contents(copy, std::slice::from_ref(&f.id), 1 << 20, |_, d| {
+            text = d;
+            Ok(())
+        })?,
+        None => match fs::read(root.join(crate::policy::POLICY_FILE)) {
+            Ok(t) => text = t,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        },
+    }
+    let rules = crate::policy::Policy::parse(&String::from_utf8_lossy(&text)).map_err(|e| {
+        GithubError::Usage(format!(
+            "its {} does not parse: {e}",
+            crate::policy::POLICY_FILE
+        ))
+    })?;
+    Ok(files
+        .iter()
+        .find(|f| rules.classify(&f.path) == crate::policy::Class::Public)
+        .map(|f| crate::access::clean_line(&f.path)))
+}
+
+/// The first file of `commit` that steers agents or editors and is not the
+/// same under `here`.
+fn steering(copy: &Path, commit: &str, here: Option<&Path>) -> Result<Option<String>> {
+    let files: Vec<_> = fetch::tree(copy, commit)?
+        .into_iter()
+        .filter(|f| crate::origin::is_control(&f.path) && f.mode & 0o170000 == 0o100000)
+        .collect();
+    let ids: Vec<String> = files.iter().map(|f| f.id.clone()).collect();
+    let mut found = None;
+    fetch::contents(copy, &ids, 64 << 20, |i, data| {
+        let same = here.is_some_and(|r| fs::read(r.join(&files[i].path)).is_ok_and(|d| d == data));
+        if !same && found.is_none() {
+            found = Some(crate::access::clean_line(&files[i].path));
+        }
+        Ok(())
+    })?;
+    Ok(found)
 }
 
 /// Makes a new repository in `dir` that follows `name`, with its history.
@@ -245,6 +377,7 @@ pub fn clone(
     name: &RepoName,
     branches: &[String],
     all: bool,
+    as_marked: bool,
     by: &By,
     v: Option<&Vault>,
     opts: &PullOpts,
@@ -271,37 +404,45 @@ pub fn clone(
         let l = Link {
             repo: name.to_string(),
             branches: chosen,
+            public: refs.public,
+            as_marked: as_marked && !refs.public,
         };
         save(&repo, &l)?;
         let mut p = bring(hub, &repo, &l, by, v, opts, |copy, refs| {
             fetch::set_head(copy, &format!("{PREFIX}{first}"))?;
-            // Which files are public here: as the repository itself says.
-            // Where it says nothing, files anyone can read on GitHub are
-            // public here too, and those of a private one are private.
             let at = refs.branches[&first].clone();
+            if hub.outside().by.agent.is_some()
+                && let Some(f) = steering(copy, &at, None)?
+            {
+                return Err(GithubError::Refused(format!(
+                    "it holds {f}, which tells agents what to do. A person clones it, or `sc github get {name}` brings in the rest"
+                )));
+            }
+            // Which files are public here: as the repository itself says,
+            // and where it says nothing, all: anyone can read them on
+            // GitHub. Those of a private one are private, whatever it says.
+            if !refs.public && !as_marked {
+                return Ok(());
+            }
             let own = fetch::tree(copy, &at)?
                 .into_iter()
                 .find(|f| f.path == crate::policy::POLICY_FILE && f.mode != 0o120000);
             let text = match own {
                 Some(f) => {
                     let mut t = Vec::new();
-                    fetch::contents(copy, &[f.id], |_, d| {
+                    fetch::contents(copy, &[f.id], 1 << 20, |_, d| {
                         t = d;
                         Ok(())
                     })?;
-                    Some(t)
+                    t
                 }
-                None if refs.public => Some(
-                    format!(
+                None if !refs.public => return Ok(()),
+                None => format!(
                         "# From https://github.com/{name}, which anyone can read.\n# Put a `private` line below for files that must not be public.\npublic **\n"
                     )
                     .into_bytes(),
-                ),
-                None => None,
             };
-            if let Some(t) = text {
-                fs::write(dir.join(crate::policy::POLICY_FILE), t)?;
-            }
+            fs::write(dir.join(crate::policy::POLICY_FILE), text)?;
             Ok(())
         })?;
         repo.create_branch(&first, None, by)?;
@@ -314,8 +455,14 @@ pub fn clone(
         if made {
             let _ = fs::remove_dir_all(dir);
         } else {
-            let _ = fs::remove_dir_all(dir.join(".sc"));
-            let _ = fs::remove_file(dir.join(crate::policy::POLICY_FILE));
+            for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+                let p = e.path();
+                let _ = if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    fs::remove_dir_all(p)
+                } else {
+                    fs::remove_file(p)
+                };
+            }
         }
     }
     r

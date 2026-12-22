@@ -170,7 +170,7 @@ pub fn web(cmd: WebCmd, who: &Who) -> Res {
                 };
                 let text = format!("{title}{}", p.text);
                 if agent {
-                    println!("{}", web::for_agent(&p.url, &text));
+                    println!("{}", p.for_agent(&text));
                 } else {
                     println!("{text}");
                 }

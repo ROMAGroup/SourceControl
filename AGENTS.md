@@ -66,7 +66,7 @@ tested (paused)".
 | `crates/sc/src/{net,access,web}.rs` | Everything that goes outside: the one HTTPS client, agent limits, reading pages ([docs/outside.md](docs/outside.md)). |
 | `crates/sc/src/github*`, `origin.rs`, `cli_github.rs` | GitHub: signing in, looking around, importing files or history; where imports came from and their licences. |
 | `crates/sc/src/{agent,cli_agent,mcp,running}.rs` | Running an agent in a harness, in its own copy; the tools it gets, over MCP; ending all of it together. |
-| `crates/sc/tests/{outside,github,agent,rt_agent}.rs`, `tests/common/` | The real `sc` against a stand-in internet, GitHub and harness. |
+| `crates/sc/tests/{outside,github,agent,rt94,rt94b,rt_github,rt_agent}.rs`, `tests/common/` | The real `sc` against a stand-in internet, GitHub and harness; `rt*` from red teams. |
 | `crates/sc/tests/integrity.rs` | Test integrity, checks, the new merge and sync; attacks named `t6x_...`. |
 | `crates/sc/examples/bench.rs` | The benchmark behind `cargo xtask bench`. |
 | `docs/governance.md` | How business control works and its limits. |

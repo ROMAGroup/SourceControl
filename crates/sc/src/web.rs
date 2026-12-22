@@ -23,6 +23,9 @@ const MAX_DEPTH: usize = 512;
 pub struct Page {
     /// Where the text came from, after redirects.
     pub url: String,
+    /// The site alone, for our own words about it.
+    #[serde(skip)]
+    pub site: String,
     /// HTTP status.
     pub status: u16,
     /// `Content-Type`.
@@ -57,6 +60,14 @@ impl Default for Part {
             chars: DEFAULT_CHARS,
             raw: false,
         }
+    }
+}
+
+impl Page {
+    /// Its text for an agent. The address stands inside the border: a site
+    /// chooses the path a redirect ends at.
+    pub fn for_agent(&self, text: &str) -> String {
+        for_agent(&self.site, &format!("{}\n\n{text}", clean_text(&self.url)))
     }
 }
 
@@ -102,6 +113,7 @@ pub fn fetch(out: &Outside, url: &str, part: Part) -> Result<Page, AccessError> 
     let total = text.chars().count();
     Ok(Page {
         url: crate::access::shown_address(&r.url),
+        site: r.url.site(),
         status: r.status,
         mime: r
             .mime
@@ -290,6 +302,30 @@ const IN_HEAD: &[&str] = &[
     "script", "style", "template", "title",
 ];
 
+/// Elements a browser opens again after the paragraph that ended them, with
+/// what they said, `hidden` included.
+const FORMATTING: &[&str] = &[
+    "a", "b", "big", "code", "em", "font", "i", "nobr", "s", "small", "strike", "strong", "tt", "u",
+];
+/// Elements that keep formatting outside them from being opened again inside.
+const MARKERS: &[&str] = &["td", "th", "caption", "applet", "marquee"];
+/// Most characters of a title.
+const MAX_TITLE: usize = 300;
+/// Most text made of one page: short links under a long address grow.
+const MAX_TEXT: usize = 64 << 20;
+/// Most steps up and down the open elements in one page.
+const MAX_WORK: usize = 50_000_000;
+
+/// One of the formatting elements begun and not ended by their own end tag.
+struct Format {
+    name: String,
+    hide: bool,
+    /// The whole start tag: only three alike are kept, as in a browser.
+    tag: u64,
+    /// Its entry among the open elements, while it is open.
+    node: Option<u64>,
+}
+
 fn heading(n: &str) -> bool {
     matches!(n, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
 }
@@ -298,6 +334,7 @@ struct Node {
     name: String,
     special: bool,
     scope: bool,
+    id: u64,
 }
 
 /// The elements open at a point of the page, the way a browser keeps them
@@ -310,6 +347,11 @@ struct Open {
     count: std::collections::HashMap<String, usize>,
     /// The outermost hidden one.
     hidden: Option<usize>,
+    /// Formatting elements, oldest first; `None` where a cell begins.
+    formats: Vec<Option<Format>>,
+    ids: u64,
+    /// Steps taken, so a page made to be slow is given up on.
+    work: usize,
 }
 
 impl Open {
@@ -317,6 +359,10 @@ impl Open {
         if hide && self.hidden.is_none() {
             self.hidden = Some(self.nodes.len());
         }
+        if MARKERS.contains(&name) {
+            self.formats.push(None);
+        }
+        self.ids += 1;
         *self.count.entry(name.into()).or_default() += 1;
         let scope = SCOPE.contains(&name);
         self.nodes.push(Node {
@@ -326,7 +372,69 @@ impl Open {
                 || DROPPED.contains(&name)
                 || SPECIAL.contains(&name),
             scope,
+            id: self.ids,
         });
+    }
+
+    /// Opens a formatting element and remembers it.
+    fn push_format(&mut self, name: &str, hide: bool, tag: u64) {
+        self.push(name, hide);
+        let since = self.formats.iter().rposition(Option::is_none);
+        let mut same = (since.map_or(0, |i| i + 1)..self.formats.len())
+            .filter(|&i| self.formats[i].as_ref().is_some_and(|f| f.tag == tag));
+        self.work += self.formats.len();
+        if let (Some(first), 3) = (same.next(), 1 + same.count()) {
+            self.formats.remove(first);
+        }
+        self.formats.push(Some(Format {
+            name: name.into(),
+            hide,
+            tag,
+            node: Some(self.ids),
+        }));
+    }
+
+    /// Opens again, before text or an element in a line, the formatting that
+    /// the end of a paragraph closed.
+    fn reopen(&mut self) {
+        let from = self
+            .formats
+            .iter()
+            .rposition(|f| f.as_ref().is_none_or(|f| f.node.is_some()))
+            .map_or(0, |i| i + 1);
+        for i in from..self.formats.len() {
+            let Some(f) = &self.formats[i] else { continue };
+            let (name, hide) = (f.name.clone(), f.hide);
+            self.push(&name, hide);
+            if let Some(f) = &mut self.formats[i] {
+                f.node = Some(self.ids);
+            }
+        }
+    }
+
+    /// The end tag of a formatting element: it is not opened again. False
+    /// when it is not open now, so there is nothing to close.
+    fn end_format(&mut self, name: &str) -> bool {
+        self.work += self.formats.len();
+        for i in (0..self.formats.len()).rev() {
+            match &self.formats[i] {
+                None => return true,
+                Some(f) if f.name == name => {
+                    // One outside the table or cell this tag stands in is
+                    // not reached: a browser ignores the tag.
+                    let open = f.node.is_some();
+                    let near = self.nodes.iter().rev().take_while(|n| !n.scope);
+                    self.work += self.nodes.len();
+                    if open && !near.into_iter().any(|n| Some(n.id) == f.node) {
+                        return false;
+                    }
+                    self.formats.remove(i);
+                    return open;
+                }
+                _ => {}
+            }
+        }
+        true
     }
 
     fn cut(&mut self, at: usize) {
@@ -334,7 +442,26 @@ impl Open {
             if let Some(c) = self.count.get_mut(&n.name) {
                 *c -= 1;
             }
+            if FORMATTING.contains(&n.name.as_str()) {
+                for f in self.formats.iter_mut().rev().flatten() {
+                    self.work += 1;
+                    if f.node == Some(n.id) {
+                        f.node = None;
+                        break;
+                    }
+                }
+            }
         }
+        // What began in a cell ends with it.
+        let marks: usize = MARKERS
+            .iter()
+            .map(|m| self.count.get(*m).unwrap_or(&0))
+            .sum();
+        while self.formats.iter().filter(|f| f.is_none()).count() > marks {
+            let i = self.formats.iter().rposition(Option::is_none);
+            self.formats.truncate(i.unwrap_or(0));
+        }
+        self.work += 1 + self.formats.len();
         if self.hidden.is_some_and(|h| h >= at) {
             self.hidden = None;
         }
@@ -361,6 +488,7 @@ impl Open {
             "table" | "tr" | "tbody" | "thead" | "tfoot" | "td" | "th"
         );
         for i in (0..self.nodes.len()).rev() {
+            self.work += 1;
             let n = &self.nodes[i];
             if n.name == name || (head && heading(&n.name)) {
                 return self.cut(i);
@@ -390,6 +518,7 @@ impl Open {
         };
         if same.iter().any(|n| self.has(n)) {
             for i in (0..self.nodes.len()).rev() {
+                self.work += 1;
                 let n = &self.nodes[i];
                 if same.contains(&n.name.as_str()) {
                     self.cut(i);
@@ -402,6 +531,10 @@ impl Open {
         }
         if ENDS_P.contains(&name) {
             self.end("p");
+        }
+        // A link does not nest: the next one ends it.
+        if matches!(name, "a" | "nobr") && self.end_format(name) {
+            self.end(name);
         }
         match name {
             "td" | "th" => {
@@ -533,6 +666,75 @@ impl Tag<'_> {
     }
 }
 
+/// True for a value a browser takes for `k`, so that it replaces an earlier
+/// one. When unsure, no: then what was hidden stays hidden.
+fn understood(k: &str, v: &str) -> bool {
+    let word = |l: &[&str]| l.contains(&v);
+    if word(&["inherit", "initial", "unset", "revert"]) {
+        return true;
+    }
+    let digits = v
+        .trim_start_matches(['+', '-'])
+        .trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
+    let some = v
+        .trim_start_matches(['+', '-'])
+        .starts_with(|c: char| c.is_ascii_digit() || c == '.');
+    let plain = some && digits.is_empty();
+    let share = some && digits == "%";
+    let length = plain && v.bytes().all(|b| !(b'1'..=b'9').contains(&b))
+        || share
+        || some
+            && [
+                "px", "em", "rem", "pt", "pc", "in", "cm", "mm", "q", "ex", "ch", "lh", "rlh",
+                "vw", "vh", "vmin", "vmax", "dvw", "dvh", "svh", "lvh",
+            ]
+            .contains(&digits);
+    match k {
+        "display" => word(&[
+            "none",
+            "block",
+            "inline",
+            "inline-block",
+            "flex",
+            "inline-flex",
+            "grid",
+            "inline-grid",
+            "list-item",
+            "contents",
+            "flow-root",
+            "table",
+            "inline-table",
+            "table-row",
+            "table-cell",
+            "table-caption",
+        ]),
+        "visibility" => word(&["visible", "hidden", "collapse"]),
+        "content-visibility" => word(&["visible", "hidden", "auto"]),
+        "overflow" | "overflow-x" | "overflow-y" => {
+            word(&["visible", "hidden", "clip", "auto", "scroll"])
+        }
+        "color" | "-webkit-text-fill-color" => {
+            word(&[
+                "transparent",
+                "currentcolor",
+                "black",
+                "white",
+                "red",
+                "gray",
+                "grey",
+                "blue",
+                "green",
+            ]) || v.strip_prefix('#').is_some_and(|h| {
+                matches!(h.len(), 3 | 4 | 6 | 8) && h.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+        }
+        "clip" | "clip-path" | "transform" | "scale" | "font" => word(&["none", "auto"]),
+        "opacity" | "zoom" => plain || share,
+        "font-size" => length || word(&["small", "medium", "large", "smaller", "larger"]),
+        _ => length || word(&["auto", "none", "normal", "max-content", "fit-content"]),
+    }
+}
+
 /// An inline style that keeps the element from being seen. Common ways, not
 /// all of them.
 fn hides(style: &str) -> bool {
@@ -556,16 +758,26 @@ fn hides(style: &str) -> bool {
         n.parse().ok()
     };
     let zero = |v: &str| num(v) == Some(0.0);
-    let mut flat = false; // no height or width
-    let mut clipped = false; // and nothing shows outside it
-    for d in st.split(';') {
-        let (k, v) = d.split_once(':').unwrap_or((d, ""));
-        let v = v.trim_end_matches("!important");
+    // A length in pixels, near enough to tell a line from nothing.
+    let px = |v: &str| -> Option<f64> {
+        let n = num(v)?;
+        let unit = v.trim_start_matches(|c: char| c.is_ascii_digit() || "+-.".contains(c));
+        Some(match unit {
+            "" | "px" => n,
+            "pt" => n * 1.3,
+            "em" | "rem" | "lh" | "rlh" | "ic" | "pc" => n * 16.0,
+            "in" => n * 96.0,
+            "cm" => n * 38.0,
+            "mm" => n * 3.8,
+            _ => n * 8.0,
+        })
+    };
+    let gone = |k: &str, v: &str| -> bool {
         let args = |f: &str| -> Option<Vec<&str>> {
             let a = v.split_once(&format!("{f}("))?.1.split(')').next()?;
             Some(a.split([',', '/']).collect())
         };
-        let gone = match k {
+        match k {
             "display" => v == "none",
             "visibility" => v == "hidden" || v == "collapse",
             "content-visibility" => v == "hidden",
@@ -595,21 +807,40 @@ fn hides(style: &str) -> bool {
                         .any(|a| zero(a[0]))
             }
             "left" | "top" | "right" | "bottom" | "text-indent" | "margin-left" | "margin-top"
-            | "margin" | "inset" => num(v).is_some_and(|n| n <= -900.0),
-            "height" | "width" | "max-height" | "max-width" => {
-                flat |= num(v).is_some_and(|n| n <= 1.0);
-                false
-            }
-            "overflow" | "overflow-x" | "overflow-y" => {
-                clipped |= matches!(v, "hidden" | "clip");
-                false
-            }
+            | "margin" | "inset" => px(v).is_some_and(|n| n <= -900.0),
             _ => false,
-        };
-        if gone {
-            return true;
+        }
+    };
+    // The last value of a property counts, unless a browser would not
+    // understand it or an earlier one is `!important`.
+    let mut last: Vec<(&str, &str, bool)> = Vec::new();
+    for d in st.split(';') {
+        let (k, v) = d.split_once(':').unwrap_or((d, ""));
+        let (v, imp) = v
+            .strip_suffix("!important")
+            .map_or((v, false), |v| (v, true));
+        match last.iter().position(|(n, ..)| *n == k) {
+            Some(i) => {
+                if (imp || !last[i].2) && (understood(k, v) || gone(k, v)) {
+                    last[i] = (k, v, imp);
+                }
+            }
+            None if !understood(k, v) && !gone(k, v) => {}
+            None if last.len() < 64 => last.push((k, v, imp)),
+            None => return true,
         }
     }
+    if last.iter().any(|(k, v, _)| gone(k, v)) {
+        return true;
+    }
+    // No height or width, and nothing shows outside it.
+    let flat = last.iter().any(|(k, v, _)| {
+        matches!(*k, "height" | "width" | "max-height" | "max-width")
+            && px(v).is_some_and(|n| n <= 1.5)
+    });
+    let clipped = last.iter().any(|(k, v, _)| {
+        matches!(*k, "overflow" | "overflow-x" | "overflow-y") && matches!(*v, "hidden" | "clip")
+    });
     flat && clipped
 }
 
@@ -685,8 +916,15 @@ pub fn html_text(html: &str, base: Option<&Url>) -> (String, String) {
     let mut link: Option<(String, usize)> = None;
     let mut rest = html;
     while let Some(lt) = rest.find('<') {
+        if lt > 0 {
+            open.reopen();
+        }
         if open.hidden.is_none() {
             w.text(&rest[..lt]);
+        }
+        if open.nodes.len() > MAX_DEPTH || open.work > MAX_WORK || w.out.len() > MAX_TEXT {
+            too_deep = true;
+            break;
         }
         rest = &rest[lt..];
         if let Some(c) = rest.strip_prefix("<!--") {
@@ -694,12 +932,7 @@ pub fn html_text(html: &str, base: Option<&Url>) -> (String, String) {
             rest = if let Some(r) = c.strip_prefix('>').or_else(|| c.strip_prefix("->")) {
                 r
             } else {
-                match (c.find("-->"), c.find("--!>")) {
-                    (Some(a), Some(b)) if b < a => &c[b + 4..],
-                    (Some(a), _) => &c[a + 3..],
-                    (None, Some(b)) => &c[b + 4..],
-                    (None, None) => "",
-                }
+                after_comment(c)
             };
             continue;
         }
@@ -719,6 +952,7 @@ pub fn html_text(html: &str, base: Option<&Url>) -> (String, String) {
             rest = &rest[1..];
             continue;
         };
+        let source = &rest[..len];
         rest = &rest[len..];
         let name = tag.name.as_str();
         let void = VOID.contains(&name);
@@ -727,12 +961,22 @@ pub fn html_text(html: &str, base: Option<&Url>) -> (String, String) {
             tag.closed && (open.has("svg") || open.has("math") || matches!(name, "svg" | "math"));
         if !tag.end {
             open.start(name);
+            // Elements in a line stand inside the formatting; blocks open
+            // before it.
+            if !(BLOCKS.contains(&name) && name != "br")
+                && !SCOPE.contains(&name)
+                && !IN_HEAD.contains(&name)
+                && !SPECIAL.contains(&name)
+            {
+                open.reopen();
+            }
         }
         if !tag.end && RAW.contains(&name) {
             let (inside, after) = until_end(rest, name);
             if name == "title" && title.is_empty() && !open.has("svg") {
                 let t = clean_text(&entities(inside));
                 title = t.split_whitespace().collect::<Vec<_>>().join(" ");
+                title = title.chars().take(MAX_TITLE).collect();
             } else if name == "xmp" && open.hidden.is_none() && !tag.hidden() {
                 w.text(inside);
             }
@@ -744,7 +988,9 @@ pub fn html_text(html: &str, base: Option<&Url>) -> (String, String) {
             // whatever is open there.
             if !matches!(name, "body" | "html") {
                 let was = open.hidden.is_some();
-                open.end(name);
+                if !FORMATTING.contains(&name) || open.end_format(name) {
+                    open.end(name);
+                }
                 if was {
                     continue;
                 }
@@ -761,7 +1007,13 @@ pub fn html_text(html: &str, base: Option<&Url>) -> (String, String) {
                     too_deep = true;
                     break;
                 }
-                open.push(name, hide);
+                if FORMATTING.contains(&name) {
+                    let mut h = std::hash::DefaultHasher::new();
+                    std::hash::Hash::hash(source, &mut h);
+                    open.push_format(name, hide, std::hash::Hasher::finish(&h));
+                } else {
+                    open.push(name, hide);
+                }
             }
             if open.hidden.is_some() || hide {
                 continue;
@@ -794,6 +1046,8 @@ pub fn html_text(html: &str, base: Option<&Url>) -> (String, String) {
                 }
             }
             ("a", false) => {
+                // Reading one takes as long as its address and the page's.
+                open.work += base.map_or(0, |b| b.path.len());
                 link = tag
                     .attr("href")
                     .map(|h| entities(h.trim()))
@@ -820,11 +1074,29 @@ pub fn html_text(html: &str, base: Option<&Url>) -> (String, String) {
         // Past this a browser no longer nests, so what is hidden cannot be
         // told apart.
         w.breaks = 2;
-        w.text("[The rest of this page is nested too deeply to read.]");
-    } else if open.hidden.is_none() {
-        w.text(rest);
+        w.text("[The rest of this page is nested too deeply or built too oddly to read.]");
+    } else {
+        open.reopen();
+        if open.hidden.is_none() {
+            w.text(rest);
+        }
     }
     (title, w.out.trim().to_string())
+}
+
+/// What follows the comment whose text `c` starts with: it ends at the first
+/// `-->` or `--!>`. One pass, whichever comes first.
+fn after_comment(c: &str) -> &str {
+    let mut i = 0;
+    while let Some(p) = c[i..].find("--") {
+        i += p + 2;
+        let r = &c[i..];
+        if let Some(r) = r.strip_prefix('>').or_else(|| r.strip_prefix("!>")) {
+            return r;
+        }
+        i -= 1; // `--->` ends one too
+    }
+    ""
 }
 
 fn absolute(href: &str, base: Option<&Url>) -> Option<String> {

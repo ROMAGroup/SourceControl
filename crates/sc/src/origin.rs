@@ -12,7 +12,7 @@ use crate::access::{Outside, clean_line};
 use crate::github::fetch::{self, Scratch, TreeFile};
 use crate::github::{GithubError, Hub, RepoName, Spec};
 use crate::net::Req;
-use crate::repo::{check_checkout_paths, check_stored_path};
+use crate::repo::{check_checkout_paths, check_stored_path, fold_name};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -74,6 +74,15 @@ const CONTROL_DIRS: &[&str] = &[
     ".devcontainer",
 ];
 
+/// The same in GitHub's own folder.
+const GITHUB_CONTROL: &[&str] = &[
+    ".github/copilot",
+    ".github/instructions/",
+    ".github/prompts/",
+    ".github/chatmodes/",
+    ".github/agents/",
+];
+
 /// Something left out, and why.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Skipped {
@@ -120,6 +129,10 @@ pub struct Origin {
     pub fetched: String,
     /// The licence, or `None` when none was found.
     pub license: Option<License>,
+    /// Licence files further inside, for a part of the files: the file and
+    /// the SPDX id it reads as.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub parts: BTreeMap<String, String>,
     /// Only these patterns were brought in.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub include: Vec<String>,
@@ -180,6 +193,11 @@ pub struct Got {
     pub skipped: Vec<Skipped>,
     /// Licence id, or `None`.
     pub license: Option<String>,
+    /// Why a person should look at the licence before this ships.
+    pub concern: Option<String>,
+    /// Why this one was not brought up to date (several updated together).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
     /// Things worth a look.
     pub warnings: Vec<String>,
     /// Bytes brought in.
@@ -194,18 +212,63 @@ fn refused(m: impl Into<String>) -> GithubError {
     GithubError::Refused(m.into())
 }
 
-fn is_control(path: &str) -> bool {
-    path.split('/').enumerate().any(|(i, p)| {
-        let last = path.split('/').count() == i + 1;
-        if last {
-            CONTROL.iter().any(|c| c.eq_ignore_ascii_case(p))
-                || CONTROL_DIRS.iter().any(|c| c.eq_ignore_ascii_case(p))
-        } else {
-            CONTROL_DIRS.iter().any(|c| c.eq_ignore_ascii_case(p))
-                || (p.eq_ignore_ascii_case(".github")
-                    && path.to_ascii_lowercase().contains(".github/copilot"))
+/// True for a file that tells agents or editors what to do. Names are
+/// compared as a disk that ignores case and Unicode form would.
+pub(crate) fn is_control(path: &str) -> bool {
+    let path = fold_name(path);
+    let is = |l: &[&str], p: &str| l.iter().any(|c| fold_name(c) == p);
+    let last = path.rsplit('/').next().unwrap_or("");
+    is(CONTROL, last)
+        || path.split('/').any(|p| is(CONTROL_DIRS, p))
+        || GITHUB_CONTROL
+            .iter()
+            .any(|c| path.starts_with(c) || path.contains(&format!("/{c}")))
+}
+
+/// Why a file may never be brought in at `path`, whoever asks.
+fn never_here(path: &str) -> Option<&'static str> {
+    let name = fold_name(path.rsplit('/').next().unwrap_or(""));
+    let record = |p: &str| {
+        let p = fold_name(p);
+        p == RECORD || p.ends_with(&format!(".{RECORD}"))
+    };
+    if name.starts_with(".sc-") {
+        Some("it would set rules for this repository")
+    } else if path.split('/').any(record) {
+        Some("a record of someone else's import")
+    } else if path.split('/').any(|p| p.len() > 255) {
+        Some("its name is longer than a disk can hold")
+    } else if crate::policy::Policy::parse("public **\n")
+        .expect("a valid rule")
+        .classify(path)
+        == crate::policy::Class::Never
+    {
+        Some("a kind of file SourceControl never stores (keys, .env)")
+    } else {
+        None
+    }
+}
+
+/// Refuses a place where the files would do something else than lie there.
+fn check_place(place: &Place, files: &[&String], control_files: bool) -> Result<()> {
+    for f in files {
+        let p = place.file(f);
+        if let Some(why) = never_here(&p) {
+            return Err(refused(format!("{p:?} is not a place for it: {why}")));
         }
-    })
+        if !control_files && is_control(&p) {
+            return Err(refused(format!(
+                "{p:?} is where agents or editors look for what to do. Choose another folder; a person can bring it in with --with-agent-files"
+            )));
+        }
+        if crate::policy::SKIP_AT_ROOT.contains(&p.split('/').next().unwrap_or("")) {
+            return Err(refused(format!(
+                "SourceControl leaves out what is in {:?}, so it would never be stored. Choose another folder",
+                p.split('/').next().unwrap_or("")
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn globs(list: &[String]) -> Result<Option<GlobSet>> {
@@ -252,6 +315,24 @@ pub fn recognise(text: &str) -> &'static str {
         .join(" ")
         .to_lowercase();
     let has = |s: &str| t.contains(s);
+    // Conditions added to a licence make it another one, and so does a file
+    // long enough to hold several.
+    if [
+        "commons clause",
+        "business source license",
+        "server side public license",
+        "elastic license",
+        "non-commercial use only",
+        "noncommercial use only",
+        "non-commercial purposes only",
+        "additional condition",
+        "additional restriction",
+    ]
+    .iter()
+    .any(|s| has(s))
+    {
+        return "unknown";
+    }
     let start = |s: &str| t.chars().take(600).collect::<String>().contains(s);
     if start("gnu affero general public license") {
         return "AGPL-3.0";
@@ -276,7 +357,9 @@ pub fn recognise(text: &str) -> &'static str {
     if has("apache license") && has("version 2.0") && has("terms and conditions for use") {
         return "Apache-2.0";
     }
-    if has("permission is hereby granted, free of charge")
+    let short = t.len() < 4000;
+    if short
+        && has("permission is hereby granted, free of charge")
         && has("the software is provided \"as is\"")
     {
         return if has("the above copyright notice and this permission notice") {
@@ -285,7 +368,7 @@ pub fn recognise(text: &str) -> &'static str {
             "MIT-0"
         };
     }
-    if has("redistribution and use in source and binary forms") {
+    if short && has("redistribution and use in source and binary forms") {
         return if has("neither the name") {
             "BSD-3-Clause"
         } else {
@@ -347,6 +430,28 @@ pub fn concern(license: Option<&License>) -> Option<String> {
             "no licence found: without one, nobody but the author may use it. Ask them, or leave it out".into(),
         );
     };
+    // Several licences: a choice between them, or each for a part. Which,
+    // only a person can tell, so the strictest counts.
+    let ids: Vec<&str> = l
+        .spdx
+        .split(" OR ")
+        .flat_map(|s| s.split(" AND "))
+        .collect();
+    if ids.len() > 1 {
+        return ids.iter().find_map(|id| {
+            concern(Some(&License {
+                spdx: (*id).into(),
+                file: String::new(),
+                text: String::new(),
+            }))
+            .map(|c| {
+                format!(
+                    "it comes under more than one licence ({}); read which is for what: {c}",
+                    l.spdx
+                )
+            })
+        });
+    }
     let id = l.spdx.as_str();
     let up = id.to_ascii_uppercase();
     if up.contains("GPL") {
@@ -372,6 +477,21 @@ pub fn concern(license: Option<&License>) -> Option<String> {
     } else {
         None
     }
+}
+
+/// [`concern`] for an import as a whole, the parts of it that say they are
+/// under other terms included.
+fn concern_of(license: Option<&License>, parts: &BTreeMap<String, String>) -> Option<String> {
+    concern(license).or_else(|| {
+        parts.iter().find_map(|(f, id)| {
+            concern(Some(&License {
+                spdx: id.clone(),
+                file: String::new(),
+                text: String::new(),
+            }))
+            .map(|c| format!("{f}, for a part of it: {c}"))
+        })
+    })
 }
 
 fn is_license_name(name: &str) -> bool {
@@ -401,10 +521,10 @@ fn license_files<'a>(all: &'a [TreeFile], path: &str) -> Vec<&'a TreeFile> {
     }
 }
 
-fn read_license(dir: &Path, files: &[&TreeFile]) -> Result<Option<License>> {
+fn read_license(dir: &Path, files: &[&TreeFile], max: u64) -> Result<Option<License>> {
     let ids: Vec<String> = files.iter().map(|f| f.id.clone()).collect();
     let (mut names, mut spdx, mut text) = (vec![], vec![], String::new());
-    fetch::contents(dir, &ids, |i, data| {
+    fetch::contents(dir, &ids, max.min(16 << 20), |i, data| {
         let t = crate::web::clean_text(&String::from_utf8_lossy(
             &data[..data.len().min(MAX_LICENSE)],
         ));
@@ -423,12 +543,26 @@ fn read_license(dir: &Path, files: &[&TreeFile]) -> Result<Option<License>> {
         return Ok(None);
     }
     text.truncate(text.floor_char_boundary(MAX_LICENSE));
-    // Two licence files (`LICENSE-MIT`, `LICENSE-APACHE`) are a choice.
-    if spdx.len() > 1 {
-        spdx.retain(|s| *s != "unknown");
-    }
+    // `LICENSE-MIT` beside `LICENSE-APACHE` is a choice. With any other
+    // text beside them, it may be that each is for a part.
+    let open = spdx.iter().all(|s| {
+        [
+            "MIT",
+            "Apache-2.0",
+            "BSD-2-Clause",
+            "BSD-3-Clause",
+            "ISC",
+            "Zlib",
+            "BSL-1.0",
+            "Unlicense",
+            "0BSD",
+            "CC0-1.0",
+            "MIT-0",
+        ]
+        .contains(s)
+    });
     Ok(Some(License {
-        spdx: spdx.join(" OR "),
+        spdx: spdx.join(if open { " OR " } else { " AND " }),
         file: names.join(", "),
         text,
     }))
@@ -443,6 +577,7 @@ struct Version {
     /// Relative to the record's folder.
     files: BTreeMap<String, Vec<u8>>,
     license: Option<License>,
+    parts: BTreeMap<String, String>,
     skipped: Vec<Skipped>,
     warnings: Vec<String>,
     single: bool,
@@ -475,13 +610,13 @@ fn read_version(hub: &Hub, scratch: &Scratch, w: &Want) -> Result<Version> {
         reference: w.reference.into(),
         files: BTreeMap::new(),
         license: None,
+        parts: BTreeMap::new(),
         skipped: vec![],
         warnings: vec![],
         single,
         path: w.path.into(),
     };
     let mut take: Vec<(&TreeFile, String)> = Vec::new();
-    let never = crate::policy::Policy::parse("public **\n").expect("a valid rule");
     for f in &all {
         let rel = if single {
             if f.path != w.path {
@@ -500,7 +635,6 @@ fn read_version(hub: &Hub, scratch: &Scratch, w: &Want) -> Result<Version> {
         {
             continue;
         }
-        let name = rel.rsplit('/').next().unwrap_or("");
         let why = match f.mode {
             0o120000 => Some("a symbolic link; SourceControl stores files only".to_string()),
             0o160000 => Some("a submodule: another repository, bring it in on its own".into()),
@@ -517,21 +651,15 @@ fn read_version(hub: &Hub, scratch: &Scratch, w: &Want) -> Result<Version> {
                 .is_err()
                 .then(|| "its name does not work on Windows".into())
         })
+        // By its whole path at the source: a folder that steers agents still
+        // does when only its inside was asked for.
         .or_else(|| {
-            name.to_ascii_lowercase()
-                .starts_with(".sc-")
-                .then(|| "it would set rules for this repository".into())
+            never_here(&f.path)
+                .or_else(|| never_here(&rel))
+                .map(String::from)
         })
         .or_else(|| {
-            (name == RECORD || name.ends_with(&format!(".{RECORD}")))
-                .then(|| "a record of someone else's import".into())
-        })
-        .or_else(|| {
-            (never.classify(&rel) == crate::policy::Class::Never)
-                .then(|| "a kind of file SourceControl never stores (keys, .env)".into())
-        })
-        .or_else(|| {
-            (!w.opts.control_files && is_control(&rel)).then(|| {
+            (!w.opts.control_files && is_control(&f.path)).then(|| {
                 "it tells agents or editors what to do; --with-agent-files brings it in".into()
             })
         });
@@ -551,7 +679,8 @@ fn read_version(hub: &Hub, scratch: &Scratch, w: &Want) -> Result<Version> {
         } else {
             format!(
                 "every file there was left out; the first: {} ({})",
-                v.skipped[0].path, v.skipped[0].why
+                clean_line(&v.skipped[0].path),
+                v.skipped[0].why
             )
         }));
     }
@@ -566,31 +695,39 @@ fn read_version(hub: &Hub, scratch: &Scratch, w: &Want) -> Result<Version> {
         .into_iter()
         .collect();
     hub.fetch_files(dir, w.repo, &ids, w.signed_in, max)?;
-    v.license = read_license(dir, &licences)?;
+    v.license = read_license(dir, &licences, max)?;
+    let read: BTreeSet<&str> = licences.iter().map(|f| f.path.as_str()).collect();
     let mut bytes = 0u64;
     let mut pointers: Vec<(String, Pointer)> = Vec::new();
     let take_ids: Vec<String> = take.iter().map(|(f, _)| f.id.clone()).collect();
-    fetch::contents(dir, &take_ids, |i, data| {
-        bytes += data.len() as u64;
-        if bytes > max {
-            return Err(refused(format!(
-                "it is larger than the limit of {} MB; raise it with --max-mb, or bring in less",
-                max >> 20
-            )));
+    let mirrored = |rel: &str, data: &[u8], w: &mut Vec<String>| {
+        if has_bidi(data) {
+            w.push(format!(
+                "{} holds characters that change the direction text is shown in, which can make code read differently from what it does",
+                clean_line(rel)
+            ));
         }
-        let rel = &take[i].1;
+    };
+    fetch::contents(dir, &take_ids, max, |i, data| {
+        bytes += data.len() as u64;
+        let (f, rel) = &take[i];
+        if is_license_name(rel.rsplit('/').next().unwrap_or("")) && !read.contains(f.path.as_str())
+        {
+            let t = String::from_utf8_lossy(&data[..data.len().min(MAX_LICENSE)]).into_owned();
+            v.parts.insert(rel.clone(), recognise(&t).into());
+        }
         if let Some(p) = Pointer::parse(&data) {
             pointers.push((rel.clone(), p));
-        } else if has_bidi(&data) {
-            v.warnings.push(format!(
-                "{rel} holds characters that change the direction text is shown in, which can make code read differently from what it does"
-            ));
+        } else {
+            mirrored(rel, &data, &mut v.warnings);
         }
         v.files.insert(rel.clone(), data);
         Ok(())
     })?;
     if !pointers.is_empty() {
-        let total: u64 = pointers.iter().map(|(_, p)| p.size).sum();
+        let total = pointers
+            .iter()
+            .fold(0u64, |n, (_, p)| n.saturating_add(p.size));
         if bytes.saturating_add(total) > max {
             return Err(refused(format!(
                 "its large files (Git LFS) come to {} MB, over the limit of {} MB; raise it with --max-mb",
@@ -599,6 +736,7 @@ fn read_version(hub: &Hub, scratch: &Scratch, w: &Want) -> Result<Version> {
             )));
         }
         hub.fetch_lfs(w.repo, w.signed_in, &pointers, |rel, data| {
+            mirrored(rel, &data, &mut v.warnings);
             v.files.insert(rel.to_string(), data);
         })?;
     }
@@ -701,16 +839,14 @@ impl Hub {
                         ..Req::default()
                     },
                     &mut |u| {
-                        // GitHub keeps them on its own hosts and on Amazon's
-                        // storage.
-                        let ok = ["github.com", "amazonaws.com", "githubusercontent.com"]
-                            .iter()
-                            .any(|h| {
-                                u.host == *h
-                                    || u.host.strip_suffix(h).is_some_and(|r| r.ends_with('.'))
-                            });
+                        // GitHub's own hosts, and its own store at Amazon:
+                        // any other name there can be anyone's.
+                        let ok = u.host == "github.com"
+                            || u.host == "github-cloud.s3.amazonaws.com"
+                            || u.host.ends_with(".githubusercontent.com");
                         if ok {
-                            Ok(())
+                            let a = self.outside().access.as_ref();
+                            a.map_or(Ok(()), |a| a.not_denied(&u.host))
                         } else {
                             Err(format!("GitHub sent a large file to {}", u.host))
                         }
@@ -781,6 +917,11 @@ fn write(root: &Path, path: &str, data: &[u8]) -> Result<()> {
         .create_new(true)
         .open(&tmp)
         .and_then(|mut f| f.write_all(data))
+        // The person's own choice, such as a script they made runnable.
+        .and_then(|()| match fs::metadata(&p) {
+            Ok(m) => fs::set_permissions(&tmp, m.permissions()),
+            Err(_) => Ok(()),
+        })
         .and_then(|()| fs::rename(&tmp, &p));
     if r.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -792,7 +933,15 @@ fn read_here(root: &Path, path: &str) -> Result<Option<Vec<u8>>> {
     let p = inside(root, path)?;
     match fs::read(&p) {
         Ok(d) => Ok(Some(d)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        // A file where a folder should be: nothing is there either.
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
         Err(e) if p.is_dir() => Err(refused(format!("{path} is a folder here: {e}"))),
         Err(e) => Err(e.into()),
     }
@@ -825,6 +974,69 @@ pub fn from_root(root: &Path, cwd: &Path, dest: &str) -> Result<String> {
     Ok(parts.join("/"))
 }
 
+/// Removes `gone` and writes `writes`, or leaves everything as it was.
+fn apply(root: &Path, gone: &[String], writes: &[(String, Vec<u8>)]) -> Result<()> {
+    let mut before: Vec<(&str, Option<Vec<u8>>)> = Vec::new();
+    let mut made: Vec<PathBuf> = Vec::new();
+    let mut go = || -> Result<()> {
+        for p in gone {
+            before.push((p, read_here(root, p)?));
+            let at = inside(root, p)?;
+            fs::remove_file(&at)?;
+            // Folders it leaves empty go too: a file may take the name.
+            let mut d = at.parent();
+            while let Some(x) = d.filter(|x| *x != root) {
+                if fs::remove_dir(x).is_err() {
+                    break;
+                }
+                d = x.parent();
+            }
+        }
+        for (p, data) in writes {
+            before.push((p, read_here(root, p)?));
+            let mut d = inside(root, p)?.parent().map(Path::to_path_buf);
+            while let Some(x) = d.filter(|x| !x.exists()) {
+                d = x.parent().map(Path::to_path_buf);
+                made.push(x);
+            }
+            write(root, p, data)?;
+        }
+        Ok(())
+    };
+    let r = go();
+    if let Err(e) = r {
+        let mut lost = Vec::new();
+        // Back, newest first. What was written goes before what was there
+        // returns, so a folder and a file can take turns under one name.
+        for (p, old) in before.iter().rev() {
+            if old.is_none()
+                && let Ok(at) = inside(root, p)
+            {
+                let _ = fs::remove_file(at);
+            }
+        }
+        made.sort_by_key(|d| std::cmp::Reverse(d.as_os_str().len()));
+        for d in &made {
+            let _ = fs::remove_dir(d);
+        }
+        for (p, old) in before.iter().rev() {
+            if let Some(old) = old
+                && write(root, p, old).is_err()
+            {
+                lost.push(*p);
+            }
+        }
+        if lost.is_empty() {
+            return Err(e);
+        }
+        return Err(GithubError::Answer(format!(
+            "{e}; and these could not be put back: {}",
+            lost.join(", ")
+        )));
+    }
+    Ok(())
+}
+
 fn page(repo: &str, commit: &str, path: &str, single: bool) -> String {
     let kind = if single { "blob" } else { "tree" };
     if path.is_empty() {
@@ -834,10 +1046,10 @@ fn page(repo: &str, commit: &str, path: &str, single: bool) -> String {
     }
 }
 
-fn save_record(root: &Path, record: &str, o: &Origin) -> Result<()> {
+fn record_bytes(o: &Origin) -> Result<Vec<u8>> {
     let mut raw = serde_json::to_vec_pretty(o).map_err(io::Error::other)?;
     raw.push(b'\n');
-    write(root, record, &raw)
+    Ok(raw)
 }
 
 /// Brings all or a part of a GitHub repository into the folder `root` as
@@ -902,6 +1114,7 @@ pub fn get(hub: &Hub, root: &Path, spec: &Spec, dest: Option<&str>, opts: &GetOp
         url: page(&spec.repo.to_string(), &v.commit, &v.path, v.single),
         fetched: crate::repo::utc_time(now()),
         license: v.license.clone(),
+        parts: v.parts.clone(),
         include: opts.include.clone(),
         exclude: opts.exclude.clone(),
         control_files: opts.control_files,
@@ -976,16 +1189,19 @@ fn place_files(
         record: place.record.clone(),
         skipped: origin.skipped.clone(),
         license: origin.license.as_ref().map(|l| l.spdx.clone()),
+        concern: concern_of(origin.license.as_ref(), &origin.parts),
         warnings,
         bytes: files.values().map(|d| d.len() as u64).sum(),
         dry_run: opts.dry_run,
         ..Got::default()
     };
-    if let Some(old) = read_here(root, &place.record)?
+    check_place(place, &files.keys().collect::<Vec<_>>(), opts.control_files)?;
+    let old = read_here(root, &place.record)?;
+    if let Some(old) = &old
         && !opts.force
     {
-        let from = serde_json::from_slice::<Origin>(&old)
-            .map(|o| o.url)
+        let from = serde_json::from_slice::<Origin>(old)
+            .map(|o| clean_line(&o.url))
             .unwrap_or_default();
         return Err(refused(format!(
             "{} already holds files from {from}. `sc origins update` brings them up to date; --force starts over",
@@ -1017,17 +1233,58 @@ fn place_files(
                 .join(", ")
         )));
     }
+    // Starting over: what the import before left and nobody edited goes.
+    let mut gone = Vec::new();
+    if old.is_some()
+        && let Ok(o) = load_record(root, &place.record)
+    {
+        for (rel, h) in o.files.iter().filter(|(rel, _)| !files.contains_key(*rel)) {
+            let p = place.file(rel);
+            match read_here(root, &p)? {
+                Some(d) if hash(&d) == *h => gone.push(p),
+                Some(_) => got.warnings.push(format!(
+                    "{p} came with the import before and was edited here, so it stays; nothing says where it is from now"
+                )),
+                None => {}
+            }
+        }
+    }
+    got.removed.clone_from(&gone);
     if !opts.dry_run {
+        // The record first: files stopped half way are then known as an
+        // import with some missing, never as files from nowhere.
+        let mut writes = vec![(place.record.clone(), record_bytes(origin)?)];
         let new: BTreeSet<&String> = got.written.iter().collect();
         for (rel, data) in files {
             let p = place.file(rel);
             if new.contains(&p) {
-                write(root, &p, data)?;
+                writes.push((p, data.clone()));
             }
         }
-        save_record(root, &place.record, origin)?;
+        apply(root, &gone, &writes)?;
     }
     Ok(got)
+}
+
+/// `u` as a record keeps it. The record is stored with the files, so a query
+/// that may hold a sign-in is left out.
+fn kept_address(u: &crate::net::Url) -> String {
+    let q = u.path.split_once('?').map_or("", |(_, q)| q);
+    let secret = q.len() > 100
+        || q.split('&').any(|p| {
+            let k = p.split('=').next().unwrap_or("").to_ascii_lowercase();
+            [
+                "key", "tok", "sig", "secret", "auth", "pass", "session", "sid", "cred", "jwt",
+                "code",
+            ]
+            .iter()
+            .any(|w| k.contains(w))
+        });
+    if secret {
+        u.to_string().split('?').next().unwrap_or("").to_string()
+    } else {
+        u.to_string()
+    }
 }
 
 /// Saves a file from the web into `root` with a record of where it came
@@ -1091,16 +1348,14 @@ pub fn save_web(
             "{full:?} is not a safe file name; choose one"
         )));
     }
-    if file.to_ascii_lowercase().starts_with(".sc-")
-        || file.ends_with(RECORD)
-        || is_control(&full)
-        || crate::policy::Policy::parse("public **\n")
-            .expect("a valid rule")
-            .classify(&full)
-            == crate::policy::Class::Never
-    {
+    if let Some(why) = never_here(&full) {
         return Err(refused(format!(
-            "{file} is a kind of file that is not brought in from the web: it would set rules, steer agents or hold keys"
+            "{file} is not brought in from the web: {why}"
+        )));
+    }
+    if is_control(&full) {
+        return Err(refused(format!(
+            "{file} is not brought in from the web: it tells agents or editors what to do"
         )));
     }
     let origin = Origin {
@@ -1112,13 +1367,14 @@ pub fn save_web(
         commit: String::new(),
         // The address asked for: a redirect often ends at a signed one that
         // stops working within the hour.
-        url: asked.to_string(),
+        url: kept_address(&asked),
         fetched: crate::repo::utc_time(now()),
         license: license.map(|l| License {
             spdx: l.into(),
             file: String::new(),
             text: String::new(),
         }),
+        parts: BTreeMap::new(),
         include: vec![],
         exclude: vec![],
         control_files: false,
@@ -1174,6 +1430,22 @@ fn load_record(root: &Path, record: &str) -> Result<Origin> {
             "it names the unsafe path {:?}",
             clean_line(f)
         )));
+    }
+    let place = Place {
+        dir: parent(record).to_string(),
+        record: record.to_string(),
+    };
+    for f in o.files.keys() {
+        let p = place.file(f);
+        if let Some(why) = never_here(&p) {
+            return Err(bad(&format!("it names {:?}: {why}", clean_line(f))));
+        }
+        if !o.control_files && is_control(&p) {
+            return Err(bad(&format!(
+                "it names {:?}, which tells agents what to do",
+                clean_line(f)
+            )));
+        }
     }
     Ok(o)
 }
@@ -1233,7 +1505,7 @@ pub fn list(root: &Path) -> Result<Vec<Found>> {
                 }
             }
             Ok(Found {
-                concern: concern(origin.license.as_ref()),
+                concern: concern_of(origin.license.as_ref(), &origin.parts),
                 record,
                 origin,
                 edited,
@@ -1290,6 +1562,7 @@ pub fn update(hub: &Hub, root: &Path, record: &str, opts: &GetOpts) -> Result<Go
             url: o.url,
             commit,
             record: record.into(),
+            concern: concern_of(o.license.as_ref(), &o.parts),
             license: o.license.map(|l| l.spdx),
             up_to_date: true,
             dry_run: opts.dry_run,
@@ -1325,6 +1598,7 @@ pub fn update(hub: &Hub, root: &Path, record: &str, opts: &GetOpts) -> Result<Go
         skipped: new.skipped.clone(),
         warnings: new.warnings.clone(),
         license: new.license.as_ref().map(|l| l.spdx.clone()),
+        concern: concern_of(new.license.as_ref(), &new.parts),
         bytes: new.files.values().map(|d| d.len() as u64).sum(),
         dry_run: opts.dry_run,
         ..Got::default()
@@ -1336,10 +1610,60 @@ pub fn update(hub: &Hub, root: &Path, record: &str, opts: &GetOpts) -> Result<Go
             say(o.license.as_ref()),
             say(new.license.as_ref())
         ));
+    } else if let (Some(a), Some(b)) = (&o.license, &new.license)
+        && !a.text.split_whitespace().eq(b.text.split_whitespace())
+    {
+        got.warnings.push(format!(
+            "its licence changed: the text of {} is not the same as before; read it",
+            b.file
+        ));
     }
+    for (f, id) in &new.parts {
+        if o.parts.get(f) != Some(id) {
+            got.warnings.push(format!(
+                "its licence changed for a part: {} now reads as {id}",
+                clean_line(f)
+            ));
+        }
+    }
+    let mut gone = Vec::new();
+    for (rel, h) in &o.files {
+        if new.files.contains_key(rel) {
+            continue;
+        }
+        let p = place.file(rel);
+        match read_here(root, &p)? {
+            Some(ours) if hash(&ours) == *h => {
+                got.removed.push(p.clone());
+                gone.push(p);
+            }
+            Some(_) => got.warnings.push(format!(
+                "{p} is gone at the source; you edited it, so it stays"
+            )),
+            None => {}
+        }
+    }
+    check_place(
+        &place,
+        &new.files.keys().collect::<Vec<_>>(),
+        opts.control_files,
+    )?;
+    let gone_set: BTreeSet<&String> = gone.iter().collect();
     let mut writes: Vec<(String, Vec<u8>)> = Vec::new();
     for (rel, theirs) in &new.files {
         let p = place.file(rel);
+        // A file that became a folder, or a folder that became a file: in
+        // order, if what stood there goes with this update.
+        if let Some(x) = in_its_way(root, &p, &gone_set)? {
+            return Err(refused(format!(
+                "{p} is new at the source, but {x} is in its way here; move that first"
+            )));
+        }
+        if inside(root, &p)?.is_dir() {
+            got.written.push(p.clone());
+            writes.push((p, theirs.clone()));
+            continue;
+        }
         let ours = read_here(root, &p)?;
         let known = o.files.get(rel);
         match ours {
@@ -1382,57 +1706,72 @@ pub fn update(hub: &Hub, root: &Path, record: &str, opts: &GetOpts) -> Result<Go
                     writes.push((p, text.into_bytes()));
                 } else {
                     // Not text: yours stays, theirs is put beside it.
+                    // Never over a file of yours that has that name.
+                    let mut beside = format!("{p}.theirs");
+                    for n in 2.. {
+                        match read_here(root, &beside)? {
+                            Some(d) if d != *theirs => beside = format!("{p}.theirs-{n}"),
+                            _ => break,
+                        }
+                    }
+                    got.warnings
+                        .push(format!("the new version of {p} is in {beside}"));
                     got.conflicts.push(p.clone());
-                    writes.push((format!("{p}.theirs"), theirs.clone()));
+                    writes.push((beside, theirs.clone()));
                 }
             }
-        }
-    }
-    let mut gone = Vec::new();
-    for (rel, h) in &o.files {
-        if new.files.contains_key(rel) {
-            continue;
-        }
-        let p = place.file(rel);
-        match read_here(root, &p)? {
-            Some(ours) if hash(&ours) == *h => {
-                got.removed.push(p.clone());
-                gone.push(p);
-            }
-            Some(_) => got.warnings.push(format!(
-                "{p} is gone at the source; you edited it, so it stays"
-            )),
-            None => {}
         }
     }
     if opts.dry_run {
         return Ok(got);
     }
-    for (p, d) in &writes {
-        write(root, p, d)?;
-    }
-    for p in &gone {
-        fs::remove_file(inside(root, p)?)?;
-    }
-    save_record(
-        root,
-        record,
-        &Origin {
-            reference,
-            commit,
-            url: got.url.clone(),
-            fetched: crate::repo::utc_time(now()),
-            license: new.license,
-            files: new
-                .files
-                .iter()
-                .map(|(k, d)| (k.clone(), hash(d)))
-                .collect(),
-            skipped: new.skipped,
-            ..o
-        },
-    )?;
+    let next = Origin {
+        reference,
+        commit,
+        url: got.url.clone(),
+        fetched: crate::repo::utc_time(now()),
+        license: new.license,
+        parts: new.parts,
+        files: new
+            .files
+            .iter()
+            .map(|(k, d)| (k.clone(), hash(d)))
+            .collect(),
+        skipped: new.skipped,
+        ..o
+    };
+    // The record last: stopped half way, the files that were already written
+    // are found to match when this is run again.
+    writes.push((record.to_string(), record_bytes(&next)?));
+    apply(root, &gone, &writes)?;
     Ok(got)
+}
+
+/// A file here that keeps `p` from being written, unless it is in `gone`.
+fn in_its_way(root: &Path, p: &str, gone: &BTreeSet<&String>) -> Result<Option<String>> {
+    for (i, _) in p.match_indices('/') {
+        let up = p[..i].to_string();
+        if inside(root, &up)?.is_file() && !gone.contains(&up) {
+            return Ok(Some(up));
+        }
+    }
+    let at = inside(root, p)?;
+    if !at.is_dir() {
+        return Ok(None);
+    }
+    let mut stack = vec![p.to_string()];
+    while let Some(d) = stack.pop() {
+        for e in fs::read_dir(root.join(&d))? {
+            let e = e?;
+            let x = format!("{d}/{}", e.file_name().to_string_lossy());
+            if e.file_type()?.is_dir() {
+                stack.push(x);
+            } else if !gone.contains(&x) {
+                return Ok(Some(x));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// The credits a product owes: each import, where it came from and its
@@ -1582,6 +1921,42 @@ mod tests {
             "vscode/x",
         ] {
             assert!(!is_control(p), "{p}");
+        }
+    }
+
+    #[test]
+    fn t168_what_cannot_be_finished_is_undone() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        fs::create_dir_all(root.join("old/deep")).unwrap();
+        fs::write(root.join("old/deep/gone"), "g").unwrap();
+        fs::write(root.join("mine"), "m").unwrap();
+        let w = |p: &str| (p.to_string(), b"new".to_vec());
+        // The last one cannot be: `mine` is a file.
+        let writes = [w("mine"), w("old"), w("a/b/c"), w("mine/x")];
+        let r = apply(root, &["old/deep/gone".into()], &writes);
+        assert!(r.is_err());
+        assert_eq!(fs::read(root.join("mine")).unwrap(), b"m");
+        assert_eq!(fs::read(root.join("old/deep/gone")).unwrap(), b"g");
+        assert!(!root.join("a").exists());
+        assert_eq!(fs::read_dir(root).unwrap().count(), 2);
+        // Without it, all of it is done.
+        apply(root, &["old/deep/gone".into()], &writes[..3]).unwrap();
+        assert_eq!(fs::read(root.join("old")).unwrap(), b"new");
+    }
+
+    #[test]
+    fn a_kept_address_holds_no_sign_in() {
+        let k = |u: &str| kept_address(&crate::net::Url::parse(u).unwrap());
+        assert_eq!(
+            k("https://a.example/t.png?v=2"),
+            "https://a.example/t.png?v=2"
+        );
+        for q in ["token=x", "v=1&X-Amz-Signature=x", "apikey=1"] {
+            assert_eq!(
+                k(&format!("https://a.example/t.png?{q}")),
+                "https://a.example/t.png"
+            );
         }
     }
 
