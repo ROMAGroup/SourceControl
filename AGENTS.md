@@ -29,8 +29,8 @@ foundation.
   1.3 transport, the public/private/never policy, the secret scanner, the
   `sc` CLI and the HTML report.
 
-There is no network server or review UI yet. The UI will be Dart (AOT) +
-Flutter, usable by agents as fully as by people (studio lead, 2026-12-18;
+There is no network server or review UI yet. The desktop UI has started in
+`app/` (one screen, no desktop build yet): Dart (AOT) + Flutter, usable by agents as fully as by people (studio lead, 2026-12-18;
 handbook standards/agent-operable-ui.md). scui, the earlier Rust UI engine
 prototype in `ui/`, gets no new work; its code stays for reference.
 Flutter's budgets, including about 280 MB idle memory (studio lead,
@@ -45,6 +45,7 @@ cargo xtask audit     # cargo-audit, cargo-deny, secret scan of this repo, unsaf
 cargo xtask bench     # speed numbers (release build); paste them with any speed claim
 cargo run -p sc -- --help
 (cd ui && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test)  # UI engine, own workspace
+(cd app && flutter analyze && flutter test)   # Flutter UI; full steps in app/README.md
 ```
 Paste the `summary` block from each in the PR. `NOT RUN` is not a pass.
 The summary times each step; CI fails a job that breaks the handbook's
@@ -72,6 +73,7 @@ tested (paused)".
 | `docs/agents/` | Security workflow and role briefs for agents. |
 | `docs/security/` | Threat model, crypto choices, data placement, research, audits, red-team reports. |
 | `ui/` | scui, the frozen UI engine prototype: `scui/` core, `shell/` window and `listbench`, `bench/measure.py`, `baseline/` GPUI comparison app. Own Cargo workspace. |
+| `app/` | The Flutter desktop UI: shows what `sc` reports, agent-operable ([app/README.md](app/README.md)). |
 | `docs/ui/` | Product and design context for any human-facing UI; `engine.md` for scui. |
 | `BUILD.md` | Brief for the next build stage. No decisions in it. |
 
