@@ -617,7 +617,7 @@ fn rotate_beside(reader: impl FnOnce(&Path, &Path, &AtomicBool) + Send + 'static
 }
 
 /// Longer than a rotation of one small entry needs to reach its renames, and
-/// well under the 2 s that `retry_io` waits.
+/// well under the 2 s or more that `retry_io` waits.
 const READ_HOLD: Duration = Duration::from_millis(800);
 
 fn wait_until(done: &AtomicBool, mut f: impl FnMut() -> bool) {
