@@ -3,14 +3,16 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
-import 'package:flutter/semantics.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sc_app/main.dart';
 import 'package:sc_app/model.dart';
 import 'package:sc_app/sc_source.dart';
+import 'package:sc_app/theme.dart';
 
 // Captured from `sc status --json` and `sc log --json`.
 const statusJson =
@@ -66,6 +68,10 @@ Future<String?> errorFrom(String sc) async {
   expect(m.loading, isFalse);
   return m.error;
 }
+
+/// The largest difference in one channel, 0 to 1.
+double colorGap(Color a, Color b) =>
+    [(a.r - b.r).abs(), (a.g - b.g).abs(), (a.b - b.b).abs()].reduce(math.max);
 
 void main() {
   test('parses sc JSON and dumps the whole screen', () async {
@@ -248,6 +254,270 @@ void main() {
         tester.widget<Text>(find.text(path)).style?.fontWeight;
     expect(weight('a.txt'), FontWeight.w700);
     expect(weight('notes/plan.md'), isNull);
+  });
+
+  /// [n] changed files, `f0` up.
+  FakeScSource many(int n) => FakeScSource(
+    statusValue: Status(
+      branch: 'main',
+      head: null,
+      merging: null,
+      changes: [
+        for (var i = 0; i < n; i++)
+          Change(path: 'f$i', change: 'added', visibility: 'public'),
+      ],
+    ),
+    commits: fake().commits,
+  );
+
+  Future<ChangesModel> show(WidgetTester tester, int n, Size size) async {
+    addTearDown(tester.view.reset);
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = size;
+    final m = ChangesModel(many(n), clock: fixedClock);
+    await tester.pumpWidget(ScApp(key: UniqueKey(), model: m));
+    await m.refresh();
+    await tester.pumpAndSettle();
+    return m;
+  }
+
+  Future<void> press(WidgetTester tester, LogicalKeyboardKey key) async {
+    await tester.sendKeyEvent(key);
+    await tester.pumpAndSettle();
+  }
+
+  // Edges blend a little with what is beside them.
+  Matcher isColor(Color c) =>
+      within(distance: 0.04, from: c, distanceFunction: colorGap);
+
+  ScrollPosition changesList(WidgetTester tester) =>
+      tester.state<ScrollableState>(find.byType(Scrollable).first).position;
+
+  // 1204 puts the panels' edges on whole pixels.
+  for (final size in const [Size(1204, 700), Size(604, 700)]) {
+    final layout = size.width < 900 ? 'stacked' : 'side by side';
+
+    testWidgets('a long list builds only the rows near the screen, $layout', (
+      tester,
+    ) async {
+      final handle = tester.ensureSemantics();
+      final m = await show(tester, 5000, size);
+      expect(find.text('added').evaluate().length, inInclusiveRange(10, 60));
+      expect((m.dumpState()['changes']! as List).length, 5000);
+      // Nor is its box drawn whole: that tall, it loses its corners.
+      void boxIsNearTheScreen() => expect(
+        find.byType(CustomScrollView).first,
+        paints..something((method, args) {
+          if (method != #drawRRect) return false;
+          final height = (args.first as RRect).height;
+          if (height < 100) return false; // History, or a badge
+          expect(height, inInclusiveRange(400, 740));
+          return true;
+        }),
+      );
+      boxIsNearTheScreen();
+
+      // The keyboard walks past the last row on screen.
+      for (var i = 0; i < 42; i++) {
+        await press(tester, LogicalKeyboardKey.tab);
+      }
+      await press(tester, LogicalKeyboardKey.enter);
+      expect(m.selected, 'f40');
+
+      // An agent scrolls to a row, as the README says, and taps it by id.
+      final row = find.bySemanticsIdentifier('change:f300');
+      await tester.scrollUntilVisible(
+        row,
+        400,
+        scrollable: find.byType(Scrollable).first,
+        maxScrolls: 10000,
+      );
+      await tester.tap(row);
+      await tester.pumpAndSettle();
+      expect(m.selected, 'f300');
+
+      final list = changesList(tester);
+      list.jumpTo(list.maxScrollExtent);
+      await tester.pumpAndSettle();
+      await tester.tap(find.bySemanticsIdentifier('change:f4999'));
+      await tester.pumpAndSettle();
+      expect(m.selected, 'f4999');
+      expect(find.text('added').evaluate().length, lessThan(60));
+      boxIsNearTheScreen();
+      expect(find.text('first'), findsOneWidget); // History
+      handle.dispose();
+    });
+
+    testWidgets('the keyboard only reaches what is on screen, $layout', (
+      tester,
+    ) async {
+      for (final n in [0, 3]) {
+        final m = await show(tester, n, size);
+        final seen = <String?>[];
+        for (var i = 0; i < n + 1; i++) {
+          await press(tester, LogicalKeyboardKey.tab);
+          m.select(null);
+          final before = (m.source as FakeScSource).calls;
+          await press(tester, LogicalKeyboardKey.enter);
+          final refreshed = (m.source as FakeScSource).calls > before;
+          seen.add(refreshed ? 'refresh' : m.selected);
+        }
+        expect(seen, ['refresh', for (var i = 0; i < n; i++) 'f$i']);
+        // Round again: nothing hidden sits between the last and the first.
+        await press(tester, LogicalKeyboardKey.tab);
+        final before = (m.source as FakeScSource).calls;
+        await press(tester, LogicalKeyboardKey.enter);
+        expect((m.source as FakeScSource).calls, before + 1);
+      }
+    });
+
+    testWidgets('a focused row keeps focus when it scrolls away, $layout', (
+      tester,
+    ) async {
+      final m = await show(tester, 5000, size);
+      for (var i = 0; i < 7; i++) {
+        await press(tester, LogicalKeyboardKey.tab);
+      }
+      final list = changesList(tester);
+      list.jumpTo(list.maxScrollExtent);
+      await tester.pumpAndSettle();
+      await press(tester, LogicalKeyboardKey.enter);
+      expect(m.selected, 'f5');
+
+      // Kept only while it has the focus.
+      final f5 = find.text('f5', skipOffstage: false);
+      expect(f5, findsOneWidget);
+      FocusManager.instance.primaryFocus!.unfocus();
+      await tester.pumpAndSettle();
+      expect(f5, findsNothing);
+    });
+
+    testWidgets('a panel is a box with round corners and one line, $layout', (
+      tester,
+    ) async {
+      Future<Color Function(double, double)> pixels() async {
+        final layer = tester.binding.renderViews.first.debugLayer!;
+        final data = (await tester.runAsync(() async {
+          final image = await (layer as OffsetLayer).toImage(
+            Offset.zero & size,
+          );
+          final bytes = await image.toByteData();
+          image.dispose();
+          return bytes!;
+        }))!;
+        return (double x, double y) {
+          final i = (y.toInt() * size.width.toInt() + x.toInt()) * 4;
+          return Color.fromARGB(
+            data.getUint8(i + 3),
+            data.getUint8(i),
+            data.getUint8(i + 1),
+            data.getUint8(i + 2),
+          );
+        };
+      }
+
+      addTearDown(tester.platformDispatcher.clearPlatformBrightnessTestValue);
+      await show(tester, 5000, size);
+      final list = changesList(tester);
+      final box = tester.getRect(find.byType(CustomScrollView).first);
+      for (final t in [Tokens.light, Tokens.dark]) {
+        // Changing the colours in place repaints the box.
+        tester.platformDispatcher.platformBrightnessTestValue = t.isDark
+            ? Brightness.dark
+            : Brightness.light;
+        list.jumpTo(0);
+        await tester.pumpAndSettle();
+        var at = await pixels();
+        expect(at(box.left, box.top), isColor(t.ground), reason: 'corner');
+        expect(at(box.center.dx, box.top), isColor(t.line), reason: 'top line');
+        expect(
+          at(box.center.dx, box.top + 4),
+          isColor(t.panel),
+          reason: 'inside',
+        );
+        expect(
+          at(box.left, box.center.dy),
+          isColor(t.line),
+          reason: 'left line',
+        );
+        expect(
+          at(box.right - 1, box.center.dy),
+          isColor(t.line),
+          reason: 'right line',
+        );
+
+        // Scrolled, the box runs off both ends of the list.
+        list.jumpTo(100000);
+        await tester.pumpAndSettle();
+        at = await pixels();
+        for (final y in [box.top, box.bottom - 1]) {
+          expect(at(box.left, y), isColor(t.line), reason: 'side line at $y');
+          expect(
+            at(box.left + 4, y),
+            isColor(t.panel),
+            reason: 'no end line at $y',
+          );
+        }
+      }
+
+      // A short list has a box that ends with it.
+      await show(tester, 2, size);
+      final at = await pixels();
+      final last = tester.getRect(find.text('f1'));
+      double y = last.bottom;
+      while (colorGap(at(box.center.dx, y), Tokens.dark.panel) < 0.01) {
+        y++;
+      }
+      expect(at(box.center.dx, y), isColor(Tokens.dark.line));
+      expect(y - last.bottom, inInclusiveRange(12, 28));
+      expect(
+        at(box.left, y),
+        isColor(Tokens.dark.ground),
+        reason: 'lower corner',
+      );
+    });
+
+    testWidgets('titles are headings and no row is cut, $layout', (
+      tester,
+    ) async {
+      final handle = tester.ensureSemantics();
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      for (final scale in [1.0, 2.0]) {
+        tester.platformDispatcher.textScaleFactorTestValue = scale;
+        // The test font is wide: at 604 and double size the top bar is full.
+        await show(tester, 2, Size(math.max(size.width, 880), 700));
+        for (final title in ['Changes', 'History']) {
+          expect(
+            tester.getSemantics(find.text(title)),
+            isSemantics(label: title, isHeader: true),
+          );
+        }
+        // The longest word `sc` uses for a change fits in a row.
+        final row = tester.getSize(find.bySemanticsIdentifier('change:f0'));
+        final word = TextPainter(
+          text: TextSpan(
+            text: 'reclassified',
+            style: tester
+                .renderObject<RenderParagraph>(find.text('added').first)
+                .text
+                .style,
+          ),
+          textDirection: TextDirection.ltr,
+          textScaler: TextScaler.linear(scale),
+        )..layout(maxWidth: 96);
+        expect(row.height, greaterThanOrEqualTo(word.height + 16));
+        word.dispose();
+      }
+      handle.dispose();
+    });
+  }
+
+  test('a folder that is not there is not blamed on sc', () async {
+    final m = ChangesModel(
+      CliScSource(sc: Platform.resolvedExecutable, repo: '/no/such/folder'),
+    );
+    await m.refresh();
+    expect(m.error, 'There is no folder /no/such/folder.');
   });
 
   group('sc that cannot be read becomes words, not a crash', () {

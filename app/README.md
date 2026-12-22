@@ -20,17 +20,21 @@ SC_BIN="$PWD/../target/debug/sc" flutter test   # headless, no GPU
 Without `SC_BIN` the test against a real `sc` is skipped; CI sets it.
 
 Not there yet:
-- The platform folders, so there is no desktop program to start: the
-  options in `lib/main.dart` (`--repo`, `--sc`, `--agent`, `--dump-state`)
-  are tested as code only.
-- The rows are built all at once. Long lists need lazy rows before the
-  scrolling budget in [docs/ui/engine.md](../docs/ui/engine.md) is measured.
+- The platform folders, so there is no desktop program to start. To try one,
+  work on a copy: `cp -r app /tmp/sc-app && cd /tmp/sc-app && flutter create
+  --platforms=linux . && flutter build linux --release`, then start
+  `build/linux/x64/release/bundle/sc_app --repo <dir> --sc <path to sc>`.
+  Checked by hand on Linux 2026-12-22, `--agent` and `--dump-state` too; not
+  on Windows since.
+- The scrolling budget in [docs/ui/engine.md](../docs/ui/engine.md) is not
+  measured yet.
 
 ## For agents
 | Need | How |
 |---|---|
 | Read a control | `Semantics.identifier`: `refresh`, `branch`, `error`, `change:<path>`, `commit:<first 12 of id>`. |
 | Parse the screen | `ChangesModel.dumpState()`, schema `roma.ui-state/1`; in a running app the `ext.roma.state` service extension (with `--agent`), or `--dump-state` to print it once and exit. |
+| Find a row far down | Only rows near the screen exist as controls; the state dump lists all of them. Scroll to one before acting: `tester.scrollUntilVisible(row, 400, scrollable: find.byType(Scrollable).first, maxScrolls: 10000)`. |
 | Act | Tap by identifier (`find.bySemanticsIdentifier`), or Tab and Enter. The same reads work without the app: `sc status --json`, `sc log --json`. |
 | Watch | `--agent` writes one JSON line per action, state change and error to stderr. |
 | Simulate | `FakeScSource` and an injected clock (see `test/`). |
