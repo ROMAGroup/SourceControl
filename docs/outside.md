@@ -138,8 +138,9 @@ and `sc status`, `sc diff` and `sc commit` work there. The copy is deleted
 only when all of its work is confirmed on its branch in your repository.
 
 - **What is not on the branch is named, and its copy kept**: files that are
-  private here, never stored (`.env`, keys, a `never` rule) or no plain
-  files (links). Build output is not: `target` and `node_modules` at the top,
+  private here, never stored (`.env`, keys, a `never` rule), no plain files
+  (links) or named in letters that cannot be stored as they are. `sc agent
+  forget` asks for `--force` before it deletes such a copy. Build output is not: `target` and `node_modules` at the top,
   and `.git` or `.sc` folders anywhere, go with the copy.
 - **Its programs end with the run**: at its end, at the time limit, on Ctrl-C
   and when `sc` itself is killed. A server it left running is stopped too.
@@ -150,7 +151,8 @@ only when all of its work is confirmed on its branch in your repository.
 - `--shell` lets it run commands, to build and test. **It can then do what
   your account can do**, unless its harness confines it.
 - `--with-private` gives it the private files; then only hosts you listed are
-  open to it.
+  open to it, and its closing words stay out of the commit message, which is
+  not private. The first line of your task is in it all the same.
 - Of your environment it gets what any program needs and its own harness's
   sign-in. `--env NAME` passes on more.
 
@@ -266,9 +268,12 @@ github-repo ROMAGroup/*  # with `account`: the only repositories it is used for
   environment. A second, tiny `sc` waits on a pipe and ends them when the
   first one dies, which no code in the first could do after `kill -9`.
 - **Loosening what is private needs a person who can see it.** An agent's
-  run may only add stricter rules. Without the vault, nobody can loosen
-  `.sc-visibility` without `--allow-exposure`; and a merge, or the next
-  commit after a pull, asks before a private file becomes public.
+  run may only add stricter rules, and so may any commit of an agent. Where
+  there are private files and no vault, a person needs `--allow-exposure`. A
+  merge, or the next commit after a pull, asks before a private file becomes
+  public, and before a new `never` rule stops storing one.
+- **What is not seen is not deleted.** Without the vault, a merge, switch or
+  pull that would bring other private files stops and asks for it.
 - **MCP by hand**: the few messages needed are about 100 lines; an MCP
   library would bring an async runtime and a web server.
 

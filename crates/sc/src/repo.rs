@@ -92,12 +92,15 @@ pub enum RepoError {
     Exposure(Vec<String>),
     /// A looser policy, where nobody can see what it would open.
     #[error(
-        "commit refused: in .sc-visibility, {0}. That can make private files public, and without the vault it cannot be seen which. A person makes this change, with the vault open"
+        "commit refused: in .sc-visibility, {0}. That can make private files public, now or later, and without the vault it cannot be seen which. A person makes this change: with the vault open, or with --allow-exposure"
     )]
     Looser(String),
     /// Public files an agent would take away from everyone.
     #[error("commit refused: .sc-visibility here takes {} file(s) out of what is public: {}. This commit would delete them for everyone who takes it. A person makes this change (with the vault open, private files are kept)", .0.len(), .0.join(", "))]
     Hidden(Vec<String>),
+    /// A policy change would take private files out of the repository.
+    #[error("commit refused: .sc-visibility now says `never` for {} private file(s) this repository holds: {}. Later versions of them would be kept nowhere. Change the rule, or a person confirms with --allow-exposure{}", .0.len(), .0.join(", "), if .1.is_empty() { String::new() } else { format!(". That also makes {} file(s) public that were not: {}", .1.len(), .1.join(", ")) })]
+    Dropped(Vec<String>, Vec<String>),
     /// Private files exist but no vault is configured.
     #[error(
         "{0} private file(s) need the vault: set SC_VAULT_DIR and SC_VAULT_KEY_FILE (see README), or pass --skip-private to leave them out of this commit"
@@ -142,6 +145,7 @@ impl RepoError {
             | RepoError::Exposure(_)
             | RepoError::Looser(_)
             | RepoError::Hidden(_)
+            | RepoError::Dropped(..)
             | RepoError::NothingToCommit(_)
             | RepoError::Dirty(_)
             | RepoError::Conflicts(_)
@@ -1601,6 +1605,18 @@ impl Repo {
         {
             return Ok(m);
         }
+        // The same token names the same private files: a commit made without
+        // the vault, as an agent's, carries its parent's. Those of the
+        // current commit are at hand.
+        if let Some(h) = self.head()?
+            && h != commit_id
+            && self.read_commit(&h)?.private.as_ref() == Some(token)
+            && let Ok(raw) = read_capped(&self.local_private_path(&h), MAX_META)
+            && let Ok(m) = serde_json::from_slice::<PrivateManifest>(&raw)
+        {
+            self.save_local_private(commit_id, &m)?;
+            return Ok(m);
+        }
         let v = v.ok_or(RepoError::NeedVault(1))?;
         let mut raw = Vec::new();
         v.get(&manifest_name(&self.id, token), &mut raw)?;
@@ -1683,6 +1699,35 @@ impl Repo {
             }
             r => r,
         }
+    }
+
+    /// Two commits, to turn the working files of `from` into those of `to`.
+    /// Refuses when the private files of only `from` can be seen: they would
+    /// read as deleted in `to`, and be removed here.
+    fn side_by_side(
+        &self,
+        from: Option<&str>,
+        to: &str,
+        v: Option<&Vault>,
+    ) -> Result<(Snapshot, Snapshot)> {
+        let a = match from {
+            Some(f) => self.snapshot_visible(f, v)?,
+            None => Snapshot::new(),
+        };
+        let b = self.snapshot(to, v).or_else(|e| match e {
+            RepoError::NeedVault(_) if v.is_none() => {
+                let n = a.values().filter(|e| e.class == Class::Private).count();
+                if n > 0 {
+                    return Err(RepoError::Usage(format!(
+                        "the private files of {} differ from the {n} here, and only the vault tells how. Set SC_VAULT_DIR and SC_VAULT_KEY_FILE (see README) and run this again. Nothing was changed",
+                        &to[..12]
+                    )));
+                }
+                self.snapshot_visible(to, v)
+            }
+            e => Err(e),
+        })?;
+        Ok((a, b))
     }
 
     fn head_snapshot(&self, v: Option<&Vault>) -> Result<Snapshot> {
@@ -1988,8 +2033,8 @@ impl Repo {
     }
 
     /// True when a commit holds files as private that its own policy calls
-    /// public: a policy change nobody was asked about. The next commit would
-    /// publish them.
+    /// public or `never`: a policy change nobody was asked about. The next
+    /// commit would publish them, or drop them from the repository.
     fn opens_private(&self, s: &Snapshot, v: Option<&Vault>) -> Result<bool> {
         if !s.values().any(|e| e.class == Class::Private) {
             return Ok(false);
@@ -1998,7 +2043,7 @@ impl Repo {
             return Ok(false);
         };
         Ok(s.iter()
-            .any(|(p, e)| e.class == Class::Private && pol.classify(p) == Class::Public))
+            .any(|(p, e)| e.class == Class::Private && pol.classify(p) != Class::Private))
     }
 
     // ---- commit ----
@@ -2130,14 +2175,20 @@ impl Repo {
         if let (true, Some(c)) = (blind, &parent_commit) {
             // Private files this side cannot see: a looser policy could open
             // any of them, and `exposure` below would not know (T173).
+            let hidden = c.private.is_some() && !parent_snap.contains_key(policy::POLICY_FILE);
             let old = self.policy_text(&parent_snap, v)?;
             let new = fs::read_to_string(self.root.join(policy::POLICY_FILE)).unwrap_or_default();
             let sure = opts.allow_exposure && opts.by.agent.is_none();
-            if c.private.is_some()
+            // An agent does not loosen them for files to come either.
+            if (c.private.is_some() || opts.by.agent.is_some())
                 && !sure
                 && let Some(why) = policy::looser(&old, &new)
             {
-                return Err(RepoError::Looser(why));
+                return Err(RepoError::Looser(if hidden {
+                    "nobody can tell what changed: the file is itself private, or was never committed".into()
+                } else {
+                    why
+                }));
             }
         }
         // Files that are public here and that the working policy takes out
@@ -2166,11 +2217,26 @@ impl Repo {
             }
         }
 
+        // Private files that are still here and are not to be stored any
+        // more: this commit would read as deleting them, and later versions
+        // would be lost. Asked, whoever wrote the rule.
+        let dropped: Vec<String> = parent_snap
+            .iter()
+            .filter(|(p, e)| {
+                e.class == Class::Private
+                    && pol.classify(p) == Class::Never
+                    && self.root.join(p).exists()
+            })
+            .map(|(p, _)| p.clone())
+            .collect();
         // A policy change that makes files public needs a person.
         let exposed = match &parent {
             Some(_) => self.exposure(parent.as_deref(), &parent_snap, &pol, &files, v)?,
             None => vec![],
         };
+        if !dropped.is_empty() && (!opts.allow_exposure || opts.by.agent.is_some()) {
+            return Err(RepoError::Dropped(dropped, exposed));
+        }
         if !exposed.is_empty() && !opts.allow_exposure {
             return Err(RepoError::Exposure(exposed));
         }
@@ -2986,11 +3052,7 @@ impl Repo {
             return Err(RepoError::Dirty(dirty));
         }
         // Without the vault, private files are left exactly as they are.
-        let cur = match self.head()? {
-            Some(h) => self.snapshot_visible(&h, v)?,
-            None => Snapshot::new(),
-        };
-        let next = self.snapshot_visible(&target, v)?;
+        let (cur, next) = self.side_by_side(self.head()?.as_deref(), &target, v)?;
         self.checkout(&cur, &next, v)?;
         refs.head = name.to_string();
         self.write_refs(&refs)?;
@@ -3015,6 +3077,11 @@ impl Repo {
                 continue;
             }
             let abs = self.root.join(p);
+            if !cur.contains_key(p) && abs.is_dir() {
+                return Err(RepoError::Usage(format!(
+                    "refused: {p} is a file there and a folder here. Rename one of them first"
+                )));
+            }
             if !cur.contains_key(p) && abs.exists() {
                 // Untracked file in the way: only fine if identical.
                 let same = hash_file(&abs, e.class == Class::Public)? == e.key;
@@ -3131,8 +3198,7 @@ impl Repo {
             });
         }
         let base = self.merge_base(&ours, &theirs)?;
-        let o = self.snapshot_visible(&ours, v)?;
-        let t = self.snapshot_visible(&theirs, v)?;
+        let (o, t) = self.side_by_side(Some(&ours), &theirs, v)?;
         let here = self.current_branch()?;
         let gov = self.branch_rules(&here, Some(&ours), v)?;
         let protected_branch = gov.is_protected_branch(&here);
@@ -6929,11 +6995,8 @@ impl Repo {
             }
         }
         if current {
-            let cur = match &old {
-                Some(o) => self.snapshot_visible(o, v)?,
-                None => Snapshot::new(),
-            };
-            self.checkout(&cur, &self.snapshot_visible(&tip, v)?, v)?;
+            let (cur, next) = self.side_by_side(old.as_deref(), &tip, v)?;
+            self.checkout(&cur, &next, v)?;
         }
         self.move_branch(&mut refs, branch, Some(tip), "pull", by)?;
         res.outcome = if old.is_some() { "pulled" } else { "created" };

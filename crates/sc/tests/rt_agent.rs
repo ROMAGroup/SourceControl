@@ -1275,7 +1275,8 @@ fn rtb_4_a_killed_sc_leaves_nothing_running() {
     let w = PathBuf::from(r["workspace"].as_str().unwrap());
     assert!(!w.join(".sc/local/merge.json").exists());
     assert!(ok(hub.net.sc(&w).args(["status"])).contains("b.txt"));
-    ok(hub.net.sc(&d).args(["agent", "forget", &id]));
+    // Its work is only there, so it takes a second word.
+    ok(hub.net.sc(&d).args(["agent", "forget", &id, "--force"]));
 }
 
 /// A stopped run whose harness somehow lives on (its guard was ended too)

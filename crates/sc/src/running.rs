@@ -83,7 +83,14 @@ impl Running {
         });
         let _ = self.child.kill();
         let _ = self.child.wait();
-        self.guard = None;
+        if let Some(g) = &mut self.guard {
+            g.ended();
+        }
+    }
+
+    /// The guard, to keep it while the run's work is brought home.
+    pub fn guard(&mut self) -> Option<Guard> {
+        self.guard.take()
     }
 }
 
@@ -120,6 +127,13 @@ impl Guard {
             let _ = writeln!(to, "{id}").and_then(|()| to.flush());
         }
     }
+
+    /// The program has ended: its number may soon be another program's.
+    fn ended(&mut self) {
+        if let Some(to) = &mut self.to {
+            let _ = to.write_all(b"ended\n").and_then(|()| to.flush());
+        }
+    }
 }
 
 impl Drop for Guard {
@@ -142,6 +156,7 @@ pub fn stand_guard(run: &str, mut from: impl Read) -> bool {
         return false;
     }
     let id = said.lines().next().and_then(|l| l.parse::<u32>().ok());
+    let id = id.filter(|_| !said.contains("ended\n"));
     end_all(id, run, &mut || {});
     true
 }

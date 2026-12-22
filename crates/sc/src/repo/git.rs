@@ -1086,17 +1086,14 @@ impl Repo {
                         "a merge is in progress: commit or `sc merge --abort` first".into(),
                     ));
                 }
-                let cur = match &old {
-                    Some(o) => {
-                        let dirty = self.dirty_paths()?;
-                        if !dirty.is_empty() {
-                            return Err(RepoError::Dirty(dirty));
-                        }
-                        self.snapshot_visible(o, v)?
+                if old.is_some() {
+                    let dirty = self.dirty_paths()?;
+                    if !dirty.is_empty() {
+                        return Err(RepoError::Dirty(dirty));
                     }
-                    None => Snapshot::new(),
-                };
-                self.checkout(&cur, &self.snapshot_visible(&new, v)?, v)?;
+                }
+                let (cur, next) = self.side_by_side(old.as_deref(), &new, v)?;
+                self.checkout(&cur, &next, v)?;
             }
             self.move_branch(&mut refs, &b, Some(new.clone()), "import", by)?;
             let outcome = match &old {

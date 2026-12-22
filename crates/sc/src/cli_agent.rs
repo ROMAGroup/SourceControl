@@ -92,7 +92,12 @@ pub enum AgentCmd {
         json: bool,
     },
     /// Delete the record and copy of a run. The branch with its work stays.
-    Forget { run: String },
+    Forget {
+        run: String,
+        /// Also when its copy holds work that is on no branch.
+        #[arg(long)]
+        force: bool,
+    },
     /// Agent programs that can be used, and which are installed.
     Harnesses {
         #[arg(long)]
@@ -214,7 +219,7 @@ fn report(r: &Run) -> String {
     }
     if !r.left_out.is_empty() {
         s.push_str(&format!(
-            "\nNOT on the branch, because they are private here, never stored (keys, .env, `never` rules) or no plain files: {}{}. They are in {}",
+            "\nNOT on the branch, because they are private here, never stored (keys, .env, `never` rules), no plain files, or named in letters that cannot be stored as they are: {}{}. They are in {}",
             r.left_out
                 .iter()
                 .map(|p| clean_line(p))
@@ -332,6 +337,11 @@ pub fn agent(cmd: AgentCmd, who: &Who) -> Res {
                 Some(here()?.root().to_path_buf())
             };
             let v = agent::list(root.as_deref())?;
+            for id in agent::damaged()? {
+                eprintln!(
+                    "sc: the record of run {id} cannot be read; `sc agent forget {id} --force` deletes it"
+                );
+            }
             if json {
                 println!("{}", serde_json::to_string(&v)?);
             } else if v.is_empty() {
@@ -401,9 +411,9 @@ pub fn agent(cmd: AgentCmd, who: &Who) -> Res {
                 );
             }
         }
-        AgentCmd::Forget { run } => {
-            agent::forget(&run)?;
-            println!("forgot {run}; a branch with its work stays");
+        AgentCmd::Forget { run, force } => {
+            agent::forget(&run, force)?;
+            println!("forgot {run}; what it brought to a branch stays there");
         }
         AgentCmd::Harnesses { json } => {
             let v = agent::harnesses()?;

@@ -615,15 +615,64 @@ pub fn list(root: Option<&Path>) -> Result<Vec<Run>> {
     Ok(v)
 }
 
-/// Deletes a run's folder: its record, transcript and workspace. The
-/// branch with its work stays.
-pub fn forget(id: &str) -> Result<()> {
-    if read(id)?.outcome == Outcome::Running {
-        return Err(AgentError::Refused(format!("{id} is still running")));
+/// Runs whose record cannot be read, by id.
+pub fn damaged() -> Result<Vec<String>> {
+    let mut v: Vec<String> = fs::read_dir(runs_dir()?)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|id| good_name(id) && read(id).is_err())
+        .collect();
+    v.sort();
+    Ok(v)
+}
+
+/// Deletes a run's folder: its record, transcript and copy. The branch with
+/// its work stays. Refuses without `force` when the copy holds work that is
+/// nowhere else.
+pub fn forget(id: &str, force: bool) -> Result<()> {
+    let d = dir_of(id)?;
+    if fs::symlink_metadata(&d).is_err() {
+        return usage(format!("there is no run called {id}"));
+    }
+    let only = |what: String| {
+        Err(AgentError::Refused(format!(
+            "{what}. Look in {}, then use --force to delete it",
+            d.join("work").display()
+        )))
+    };
+    match read(id) {
+        Ok(r) if r.outcome == Outcome::Running => {
+            return Err(AgentError::Refused(format!("{id} is still running")));
+        }
+        Ok(r) if !force && r.workspace.exists() => {
+            // Without a transcript its harness never started.
+            let lost = matches!(r.outcome, Outcome::Refused | Outcome::Stopped)
+                && d.join("transcript.jsonl").exists();
+            if lost && r.commit.is_none() {
+                return only(format!(
+                    "the work of {id} is on no branch, only in its copy"
+                ));
+            }
+            if !r.left_out.is_empty() {
+                return only(format!(
+                    "{} file(s) of {id} are not on its branch, only in its copy",
+                    r.left_out.len() + r.more_left_out
+                ));
+            }
+        }
+        Ok(_) => {}
+        // Someone may be working on it, whatever its record says.
+        Err(_) if fs::File::open(d.join("lock")).is_ok_and(|f| f.try_lock_shared().is_err()) => {
+            return Err(AgentError::Refused(format!("{id} is still running")));
+        }
+        Err(e) if !force => return only(format!("{e}, so nobody can tell what is in it")),
+        Err(_) => {}
     }
     // Its programs hold this one, whatever became of `sc`. They may be
     // ending just now.
-    let d = dir_of(id)?;
     let until = Instant::now() + Duration::from_secs(2);
     while let Ok(f) = fs::File::open(d.join("errors.log"))
         && f.try_lock().is_err()
@@ -635,7 +684,7 @@ pub fn forget(id: &str) -> Result<()> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    fs::remove_dir_all(d)?;
+    remove(&d)?;
     Ok(())
 }
 
@@ -1319,6 +1368,8 @@ pub fn run(
         more_left_out: 0,
         usage: Usage::default(),
     };
+    // Before the copy: stopped while it is made, it can be seen and deleted.
+    save(&r)?;
     let ready = prepare(repo, &r, ask, person, v, &dir.join("repo")).and_then(|()| {
         let mut g = Command::new(std::env::current_exe()?);
         g.args(["agent", "guard", "--run", &r.id]).current_dir(&dir);
@@ -1333,7 +1384,6 @@ pub fn run(
             return Err(e);
         }
     };
-    save(&r)?;
 
     // The harness's own search sends what the agent types to a search
     // service, so it is on only where any site may be opened.
@@ -1364,8 +1414,16 @@ pub fn run(
     let started = Running::start(&mut c, &r.id, Some(guard));
     // Our own hold on the error output, which is also a lock.
     drop(c);
+    // Kept until its copy is in order: should this program be stopped before
+    // that, the guard does it.
+    let mut guard = None;
     let ended = match started {
-        Ok(mut p) => drive(&mut p, prompt, &dir, ask.limit, &mut reader, &mut r, tell),
+        Ok(mut p) => {
+            let e = drive(&mut p, prompt, &dir, ask.limit, &mut reader, &mut r, tell);
+            p.end();
+            guard = p.guard();
+            e
+        }
         Err(e) => Err(AgentError::Usage(format!(
             "could not start {}: {e}",
             program.display()
@@ -1408,6 +1466,7 @@ pub fn run(
     } else {
         hand_over(&dir, &r.workspace);
     }
+    drop(guard);
     drop(lock);
     Ok(r)
 }
@@ -1482,6 +1541,14 @@ fn prepare(
                 ".sc-visibility is private here, so the agent's copy would be without its rules. Add `public .sc-visibility` to it and commit that, or use --with-private".into(),
             ));
         }
+    }
+    if repo.root().join(policy::POLICY_FILE).exists()
+        && !r.workspace.join(policy::POLICY_FILE).exists()
+    {
+        return Err(AgentError::Refused(format!(
+            ".sc-visibility is not in the last commit of {}, so the agent's copy would be without its rules. Commit it first (it is itself private unless it says `public .sc-visibility`)",
+            r.base_branch
+        )));
     }
     if !ask.project_settings
         && let Some(f) = ask
@@ -1563,9 +1630,23 @@ fn remove(p: &Path) -> io::Result<()> {
     }
 }
 
+/// Removes every `.git` and `.sc` the agent made: settings in one can run a
+/// program as the person who uses Git there.
+fn drop_data(dir: &Path) {
+    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().to_lowercase();
+        if name == ".git" || name == DATA {
+            let _ = remove(&e.path());
+        } else if e.file_type().is_ok_and(|t| t.is_dir()) {
+            drop_data(&e.path());
+        }
+    }
+}
+
 /// Leaves a copy that stays in order for the person: with the data `sc` kept
 /// in place of what the agent made of its own, so `sc` can be used in it.
 fn hand_over(dir: &Path, workspace: &Path) {
+    drop_data(workspace);
     let own = workspace.join(DATA);
     if remove(&own).is_ok() {
         let _ = fs::rename(dir.join("repo").join(DATA), own);
@@ -1610,6 +1691,8 @@ fn left_behind(work: &Path, pol: &Policy, vault: bool) -> Result<Vec<String>> {
         for e in fs::read_dir(&dir)? {
             let e = e?;
             let name = e.file_name().to_string_lossy().into_owned();
+            // Stored under a name with a stand-in letter: its copy stays.
+            let odd = e.file_name().to_str().is_none();
             let t = e.file_type()?;
             if t.is_dir() {
                 let skip = policy::SKIP_ANYWHERE.contains(&name.as_str())
@@ -1622,7 +1705,7 @@ fn left_behind(work: &Path, pol: &Policy, vault: bool) -> Result<Vec<String>> {
             let p = format!("{rel}{name}");
             let class = pol.classify(&p);
             let stored = class == Class::Public || (class == Class::Private && vault);
-            if !t.is_file() || !stored {
+            if !t.is_file() || !stored || odd {
                 out.push(p);
             } else if e.metadata()?.len() > crate::repo::MAX_PUBLIC_FILE {
                 return Err(AgentError::Refused(format!(
@@ -1677,13 +1760,16 @@ fn bring_home(repo: &Repo, r: &mut Run, give: Option<&Vault>) -> Result<()> {
         model: r.model.clone(),
     };
     let title: String = clean_line(&r.task).chars().take(72).collect();
+    // A message is not private: whoever has the repository reads it.
+    let words = if r.private {
+        "(The agent had the private files, so its closing words are only in the run's record.)"
+            .into()
+    } else {
+        shortened(&r.summary, WORDS_IN_COMMIT)
+    };
     let made = work.commit(
         &CommitOpts {
-            message: format!(
-                "{title}\n\n{}\n\nAgent run: {}",
-                shortened(&r.summary, WORDS_IN_COMMIT),
-                r.id
-            ),
+            message: format!("{title}\n\n{words}\n\nAgent run: {}", r.id),
             by: by.clone(),
             allow_exposure: false,
             skip_private: give.is_none(),
