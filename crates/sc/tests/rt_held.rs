@@ -325,7 +325,8 @@ fn two(w: &W, main: &str, b: &str) -> PathBuf {
     let d = w.repo(main);
     w.ok(&d, true, &["switch", "-c", "b"]);
     put(&d, "b.txt", "b\n");
-    w.rules(&d, b, "b");
+    put(&d, ".sc-visibility", b);
+    w.ok(&d, true, &["commit", "-m", "b", "--allow-exposure"]);
     w.ok(&d, true, &["switch", "main"]);
     d
 }
@@ -430,33 +431,87 @@ fn private_rules_without_the_vault_keep_everything_closed() {
     }
 }
 
-/// First `never`, then private by the next branch, then open: it stays
-/// `never` until somebody is asked.
+/// First `never`, then private by the next branch, then open by what an
+/// undo goes back to: it stays `never` until somebody is asked.
 #[test]
 fn never_is_not_forgotten_on_the_way() {
     let w = W::new();
     let d = two(&w, NEVER, OPEN);
+    w.ok(&d, true, &["switch", "b"]);
     w.ok(&d, true, &["switch", "-c", "p"]);
-    put(&d, "p.txt", "p\n");
     w.rules(&d, PRIVATE, "p");
     w.ok(&d, true, &["switch", "main"]);
     put(&d, "local/plan.txt", SECRET);
-    w.ok(&d, false, &["switch", "p"]);
+    w.ok(&d, true, &["switch", "p"]);
     assert!(!w.sc(&d, true, &["commit", "-m", "x"]));
     assert!(w.log.borrow().contains("were never stored"));
-    // Put aside so that the switches go on, and back.
-    let away = w.top.path().join("away");
-    fs::rename(d.join("local"), &away).unwrap();
-    w.ok(&d, true, &["switch", "main"]);
-    fs::rename(&away, d.join("local")).unwrap();
     w.ok(&d, true, &["undo"]);
-    w.ok(&d, true, &["undo"]);
-    put(&d, ".sc-visibility", PRIVATE);
-    assert!(
-        !w.sc(&d, true, &["commit", "-m", "x"]),
-        "{}",
-        w.log.borrow()
+    w.log.borrow_mut().clear();
+    assert!(!w.sc(&d, true, &["commit", "-m", "x"]));
+    assert!(w.log.borrow().contains("were never stored"));
+    // A person can say yes to it.
+    w.ok(&d, true, &["commit", "-m", "x", "--allow-exposure"]);
+    put(&d, "local/plan.txt", "changed\n");
+    w.ok(&d, true, &BOT);
+    w.shut(&d, SECRET);
+}
+
+/// A `never` file that got another name after the rules changed.
+#[test]
+fn a_held_file_under_another_name_is_known() {
+    let w = W::new();
+    let d = two(&w, NEVER, OPEN);
+    put(
+        &d,
+        "local/plan.txt",
+        &format!("{SECRET}, and long enough\n"),
     );
+    w.ok(&d, true, &["switch", "b"]);
+    fs::rename(d.join("local/plan.txt"), d.join("moved.txt")).unwrap();
+    assert!(!w.sc(&d, true, &BOT));
+    w.shut(&d, SECRET);
+}
+
+/// What the other side had in private is known after the merge is given up.
+#[test]
+fn a_copy_of_their_private_file_after_an_abort() {
+    let w = W::new();
+    let d = two(&w, OPEN, PRIVATE);
+    w.ok(&d, true, &["switch", "b"]);
+    put(
+        &d,
+        "local/plan.txt",
+        &format!("{SECRET}, and long enough\n"),
+    );
+    w.ok(&d, true, &["commit", "-m", "plan"]);
+    w.ok(&d, true, &["switch", "main"]);
+    put(&d, "b.txt", "ours\n");
+    w.ok(&d, true, &["commit", "-m", "ours"]);
+    assert!(!w.sc(&d, true, &["merge", "b"]));
+    fs::copy(d.join("local/plan.txt"), d.join("copy.txt")).unwrap();
+    w.ok(&d, true, &["merge", "--abort"]);
+    assert!(!w.sc(&d, true, &BOT), "{}", w.log.borrow());
+    w.shut(&d, SECRET);
+}
+
+/// Rules that say nothing readable close everything, also where there is no
+/// commit yet to say more.
+#[test]
+fn rules_that_do_not_parse_close_everything() {
+    let w = W::new();
+    let from = w.repo(OPEN);
+    let d = w.top.path().join("new");
+    fs::create_dir_all(&d).unwrap();
+    w.ok(&d, false, &["init"]);
+    put(&d, "local/plan.txt", SECRET);
+    put(&d, ".sc-visibility", "publick **\n");
+    // The same repository, as a clone that has nothing yet.
+    fs::copy(from.join(".sc/config.json"), d.join(".sc/config.json")).unwrap();
+    w.ok(&from, true, &["push", "--to", d.to_str().unwrap()]);
+    put(&d, ".sc-visibility", OPEN);
+    assert!(!w.sc(&d, true, &BOT), "{}", w.log.borrow());
+    assert!(w.log.borrow().contains("public that were not"));
+    w.shut(&d, SECRET);
 }
 
 /// What a branch has of its own is not what was held under that name.
@@ -475,6 +530,22 @@ fn a_tracked_file_is_not_the_held_one() {
         w.ok(&d, true, &["switch", "b"]);
     }
     put(&d, "local/a", "edited\n");
+    w.ok(&d, true, &BOT);
+}
+
+/// A private file that a switch took away leaves its name free.
+#[test]
+fn a_file_that_left_with_its_branch_does_not_hold_its_name() {
+    let w = W::new();
+    let d = two(&w, PRIVATE, OPEN);
+    put(
+        &d,
+        "local/plan.txt",
+        &format!("{SECRET}, and long enough\n"),
+    );
+    w.ok(&d, true, &["commit", "-m", "plan"]);
+    w.ok(&d, true, &["switch", "b"]);
+    put(&d, "local/plan.txt", "for everyone\n");
     w.ok(&d, true, &BOT);
 }
 
@@ -515,4 +586,40 @@ fn undo_waits_for_the_end_of_a_merge() {
     assert!(!w.sc(&d, true, &["undo"]));
     w.ok(&d, true, &["merge", "--abort"]);
     w.ok(&d, true, &["undo"]);
+}
+
+/// A commit without the vault opens the rules while a private file is away,
+/// and carries it along. Back again, it stays closed, whatever the rules of
+/// that commit say of its path.
+#[test]
+fn a_private_file_carried_under_open_rules_stays_closed() {
+    for edit in [false, true] {
+        for vault in [true, false] {
+            let w = W::new();
+            let d = two(&w, OPEN, OPEN);
+            w.rules(&d, PRIVATE, "closed");
+            put(
+                &d,
+                "local/plan.txt",
+                &format!("{SECRET}, and long enough\n"),
+            );
+            w.ok(&d, true, &["commit", "-m", "plan"]);
+            let away = w.top.path().join("away");
+            fs::rename(d.join("local"), &away).unwrap();
+            put(&d, ".sc-visibility", OPEN);
+            w.ok(&d, false, &["commit", "-m", "open", "--skip-private"]);
+            fs::rename(&away, d.join("local")).unwrap();
+            if edit {
+                put(&d, "local/plan.txt", &format!("{SECRET}, and edited\n"));
+            }
+            w.ok(&d, vault, &["switch", "-c", "e"]);
+            w.ok(&d, vault, &["undo"]);
+            assert!(
+                !w.sc(&d, vault, &["commit", "-m", "x"]),
+                "{}",
+                w.log.borrow()
+            );
+            w.shut(&d, SECRET);
+        }
+    }
 }

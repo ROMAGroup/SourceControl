@@ -1107,6 +1107,7 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             let v = vault_opt()?;
             let id = r.resolve(&rev)?;
             let data = r.read_file(&id, &path, v.as_ref())?;
+            r.shown(&id, &path, v.as_ref());
             use std::io::Write;
             std::io::stdout().lock().write_all(&data)?;
         }

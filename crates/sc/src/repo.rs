@@ -110,10 +110,10 @@ pub enum RepoError {
     #[error("commit refused: {} public file(s) contain what looks like a secret: {}. Move the secret to `sc vault put`, or make the file private in .sc-visibility", .0.len(), .0.join(", "))]
     Blocked(Vec<String>),
     /// A policy change would make files public.
-    #[error("commit refused: this makes {} file(s) public that were not: {}. Mark them `private` or `never` in .sc-visibility, or a person must confirm with --allow-exposure", .0.len(), .0.join(", "))]
+    #[error("commit refused: this makes {} file(s) public that were not, by name or by contents: {}. Mark them `private` or `never` in .sc-visibility, or a person must confirm with --allow-exposure", .0.len(), some_of(.0))]
     Exposure(Vec<String>),
     /// The commit would store files that were never to be stored.
-    #[error("commit refused: {} file(s) that were never stored would go into the vault: {}. Mark them `never` in .sc-visibility, or a person must confirm with --allow-exposure", .0.len(), .0.join(", "))]
+    #[error("commit refused: {} file(s) that were never stored would go into the vault: {}. Mark them `never` in .sc-visibility, or a person must confirm with --allow-exposure", .0.len(), some_of(.0))]
     NoLongerNever(Vec<String>),
     /// Private files exist but no vault is configured.
     #[error(
@@ -462,10 +462,13 @@ struct LocalMerge {
     /// Files that are private on a side the merge took them from.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     from_private: Vec<String>,
+    /// New files here that the merge gave other contents than theirs have.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    wrote: Snapshot,
 }
 
 /// One file in a snapshot.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
     /// Visibility class when stored.
     pub class: Class,
@@ -869,6 +872,15 @@ fn framed(kind: &str, data: &[u8]) -> Vec<u8> {
     v.push(b'\n');
     v.extend_from_slice(data);
     v
+}
+
+/// A list of names for a message: a rule can open thousands of files.
+fn some_of(names: &[String]) -> String {
+    const SHOWN: usize = 20;
+    match names.len().checked_sub(SHOWN) {
+        None | Some(0) => names.join(", "),
+        Some(n) => format!("{} and {n} more", names[..SHOWN].join(", ")),
+    }
 }
 
 fn content_hash(data: &[u8]) -> String {
@@ -1988,8 +2000,7 @@ impl Repo {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let index = self.read_index();
-        let policy_hash =
-            content_hash(&fs::read(self.root.join(policy::POLICY_FILE)).unwrap_or_default());
+        let policy_hash = content_hash(pol.text().as_bytes());
         let same_policy = index.policy == policy_hash;
         let mut files = Vec::new();
         for f in self.walk()? {
@@ -2213,6 +2224,18 @@ impl Repo {
                 gov::GOV_FILE
             )));
         }
+        // What goes into the commit as its rules is what the files in it were
+        // judged by, also when the file changes while this runs.
+        let rules = pol.text().as_bytes();
+        if let Some(e) = entries.iter().find(|e| e.rel == policy::POLICY_FILE)
+            && e.key
+                != match e.class {
+                    Class::Public => blob_id(rules),
+                    _ => content_hash(rules),
+                }
+        {
+            return Err(RepoError::Changed(policy::POLICY_FILE.into()));
+        }
         // A rules file nobody can read would stop every branch it binds,
         // and `main`'s binds them all.
         if entries.iter().any(|e| e.rel == gov::GOV_FILE) {
@@ -2301,7 +2324,7 @@ impl Repo {
             parent_snap: &parent_snap,
             merge: merge.as_ref(),
         };
-        let more = self.more_open(&before, &files, v)?;
+        let more = self.more_open(&before, &pol, &files, v)?;
         if !opts.allow_exposure {
             if !more.public.is_empty() {
                 return Err(RepoError::Exposure(more.public));
@@ -2681,7 +2704,7 @@ impl Repo {
         self.hold_for_commit(&before, &new_snap, &more, v)?;
         refs.branches.insert(branch.clone(), id.clone());
         self.write_refs(&refs)?;
-        self.release(&more, &files)?;
+        self.release(&id, &new_snap, &more, &files)?;
         if merge.is_some() {
             let _ = fs::remove_file(self.dir.join("local").join("merge.json"));
         }
@@ -2899,6 +2922,9 @@ impl Repo {
     /// Checks every object, ref and reachable commit. Empty means healthy.
     pub fn fsck(&self) -> Result<Vec<String>> {
         let mut bad = Vec::new();
+        if let Err(e) = self.read_held() {
+            bad.push(e.to_string());
+        }
         let objects = self.dir.join("objects");
         let mut found: Vec<(String, PathBuf)> = Vec::new();
         for shard in fs::read_dir(&objects)? {
@@ -3069,7 +3095,7 @@ impl Repo {
         self.checkout(&cur, &next, &BTreeMap::new(), &work, v)?;
         refs.head = name.to_string();
         self.write_refs(&refs)?;
-        Ok(())
+        self.landed(&next)
     }
 
     /// Whether the changed files `dirty` are already as `next` has them: what
@@ -3118,8 +3144,9 @@ impl Repo {
     /// `work` is the tree as [`Repo::refuse_dirty`] found it.
     /// `texts` are contents to write in place of what `next` says (merged
     /// files). Checks everything before the first working file changes.
-    /// Files of one's own that the rules in `next` would open are held first
-    /// (`repo/held.rs`).
+    /// Files of one's own that the rules in `next` would open are held first,
+    /// and so is what is private in `next`, until the caller has written down
+    /// where the tree is now and says [`Repo::landed`] (`repo/held.rs`).
     fn checkout(
         &self,
         cur: &Snapshot,
@@ -3179,14 +3206,15 @@ impl Repo {
         // Everything is read, checked against its id and written beside its
         // place before any working file changes, so a damaged object or a
         // full disk stops the switch with the files untouched.
+        let gone: HashSet<&Path> = targets[writes..].iter().map(|t| &*t.abs).collect();
         self.hold(
             Some(next),
             None,
-            &|p| cur.contains_key(p) || next.contains_key(p),
+            &|p| next.contains_key(p) || gone.contains(&*self.root.join(p)),
+            true,
             v,
         )?;
         self.place(&targets, v)?;
-        self.replaced_by(next)?;
         for t in &targets[writes..] {
             let mut d = t.abs.parent();
             while let Some(dir) = d {
@@ -3286,6 +3314,7 @@ impl Repo {
             self.checkout(&found, &t, &BTreeMap::new(), &work, v)?;
             let head = refs.head.clone();
             self.move_branch(&mut refs, &head, Some(theirs.clone()), "fast-forward", by)?;
+            self.landed(&t)?;
             return Ok(MergeResult {
                 outcome: "fast-forward",
                 commit: Some(theirs),
@@ -3298,6 +3327,23 @@ impl Repo {
         let lines: Vec<String> = plan.conflicts.iter().map(conflict_line).collect();
         let _lock = self.lock()?;
         self.still_at(&self.read_refs()?, &ours)?;
+        let o = self.snapshot_visible(&ours, v)?;
+        let mut wrote = Snapshot::new();
+        for (p, e) in &plan.result {
+            if o.contains_key(p) {
+                continue;
+            }
+            let entry = match plan.contents.get(p) {
+                Some(text) => Entry {
+                    class: Class::Private,
+                    key: content_hash(text),
+                },
+                None => e.clone(),
+            };
+            if t.get(p) != Some(&entry) {
+                wrote.insert(p.clone(), entry);
+            }
+        }
         // Write the merged tree.
         self.checkout(&found, &plan.result, &plan.contents, &work, v)?;
         let state = serde_json::to_vec(&LocalMerge {
@@ -3307,6 +3353,7 @@ impl Repo {
             freeze_override,
             conflicts: plan.conflicts.clone(),
             from_private: plan.from_private.clone(),
+            wrote,
             // Both sides brought changes: text that merges cleanly can
             // still break the build, so the result itself is checked.
             needs_checks: protected_branch
@@ -3315,6 +3362,7 @@ impl Repo {
         })
         .map_err(|e| RepoError::Corrupt(e.to_string()))?;
         vault::write_atomic(&self.dir.join("local").join("merge.json"), &state)?;
+        self.landed(&plan.result)?;
         drop(_lock);
         if !plan.conflicts.is_empty() {
             return Ok(MergeResult {
@@ -3774,7 +3822,12 @@ impl Repo {
             .ok_or_else(|| RepoError::Usage("no merge in progress".into()))?;
         let head = self.head_snapshot(v)?;
         let theirs = self.snapshot(&state.theirs, v)?;
-        let pol = Policy::load(&self.root)?;
+        // Conflict marks in the rules themselves: those of the commit that
+        // this goes back to do.
+        let pol = match Policy::load(&self.root) {
+            Ok(p) => p,
+            Err(_) => self.rules_or_private(&head, v)?,
+        };
         let listed = self.working_entries(&pol)?;
         let work = as_snapshot(listed.iter().cloned());
         let was = |p: &str, e| Was::Holds(e, seen_in(&listed, p));
@@ -3792,13 +3845,20 @@ impl Repo {
             } else {
                 hash_file(&self.root.join(p), t.class == Class::Public)?
             };
-            if key == t.key {
+            let as_merged = || -> Result<bool> {
+                Ok(match state.wrote.get(p) {
+                    Some(w) => w.key == hash_file(&self.root.join(p), w.class == Class::Public)?,
+                    None => false,
+                })
+            };
+            if key == t.key || as_merged()? {
                 targets.push(Target::new(&self.root, p, To::Gone, was(p, now)));
             } else if t.class == Class::Private {
                 edited.push(p.as_str());
             }
         }
         if !edited.is_empty() {
+            self.hold_private(&edited)?;
             return Err(RepoError::Usage(format!(
                 "{} came with the merge from private files and you edited {} since. Move or delete {} first, so that aborting does not leave {} where the next commit takes {}",
                 edited.join(", "),
@@ -3821,7 +3881,7 @@ impl Repo {
         }
         let moved: HashSet<&Path> = targets.iter().map(|t| t.abs.as_path()).collect();
         let leaves = |p: &str| moved.contains(self.root.join(p).as_path());
-        self.hold(Some(&head), Some(&theirs), &leaves, v)?;
+        self.hold(Some(&head), Some(&theirs), &leaves, false, v)?;
         self.place(&targets, v)?;
         fs::remove_file(self.dir.join("local").join("merge.json"))?;
         Ok(())
@@ -3877,7 +3937,8 @@ impl Repo {
                 Some(o) => Some(self.snapshot_visible(o, v)?),
                 None => None,
             };
-            self.hold(to.as_ref(), None, &|_| false, v)?;
+            self.unsay(current.as_deref(), last.old.as_deref())?;
+            self.hold(to.as_ref(), None, &|_| false, false, v)?;
         }
         self.move_branch(&mut refs, &branch, last.old.clone(), "undo", by)?;
         Ok(last)
@@ -6714,7 +6775,7 @@ impl Repo {
             // The first commit here comes from outside, beside files that
             // are here already.
             let to = self.snapshot_visible(tip, v)?;
-            self.hold(Some(&to), None, &|_| false, v)?;
+            self.hold(Some(&to), None, &|_| false, false, v)?;
         }
         self.move_branch(refs, branch, Some(tip.to_string()), "push", by)?;
         Ok(if old.is_some() { "pushed" } else { "created" })
@@ -7280,6 +7341,7 @@ impl Repo {
         if let Some(old) = &backup {
             self.back_up(&mut refs, branch, old, by)?;
         }
+        let mut here = None;
         if current {
             let cur = match &old {
                 Some(o) => self.snapshot_visible(o, v)?,
@@ -7287,8 +7349,12 @@ impl Repo {
             };
             let next = self.snapshot_visible(&tip, v)?;
             self.checkout(&cur, &next, &BTreeMap::new(), &work, v)?;
+            here = Some(next);
         }
         self.move_branch(&mut refs, branch, Some(tip), "pull", by)?;
+        if let Some(next) = here {
+            self.landed(&next)?;
+        }
         res.outcome = if old.is_some() { "pulled" } else { "created" };
         Ok(res)
     }

@@ -1144,6 +1144,7 @@ impl Repo {
                 });
                 continue;
             }
+            let mut here = None;
             if refs.head == b && !self.bare {
                 if self.read_merge_state().is_some() {
                     return Err(RepoError::Usage(
@@ -1162,6 +1163,7 @@ impl Repo {
                 };
                 let next = self.snapshot_visible(&new, v)?;
                 self.checkout(&cur, &next, &BTreeMap::new(), &work, v)?;
+                here = Some(next);
             }
             let mut outcome = match &old {
                 None => "created",
@@ -1177,6 +1179,9 @@ impl Repo {
                 outcome = "replaced";
             }
             self.move_branch(&mut refs, &b, Some(new.clone()), "import", by)?;
+            if let Some(next) = here {
+                self.landed(&next)?;
+            }
             res.branches.push(BridgedBranch {
                 name: b,
                 tip: new,
@@ -1237,16 +1242,21 @@ impl Repo {
         }
         self.check_received_locks(&refs, Some(&at), new)?;
         self.check_received_names(&refs, Some(&at), new)?;
+        let mut here = None;
         if refs.head == branch && !self.bare {
             let next = self.snapshot_visible(new, v)?;
             let mut cur = self.snapshot_visible(&at, v)?;
             let work = self.clean_or_going_on(&mut cur, &next)?;
             self.checkout(&cur, &next, &BTreeMap::new(), &work, v)?;
+            here = Some(next);
         }
         if over {
             self.back_up(&mut refs, branch, &at, by)?;
         }
         self.move_branch(&mut refs, branch, Some(new.to_string()), "rewritten", by)?;
+        if let Some(next) = here {
+            self.landed(&next)?;
+        }
         Ok(true)
     }
 

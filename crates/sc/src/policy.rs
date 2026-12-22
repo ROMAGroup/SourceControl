@@ -17,7 +17,7 @@
 
 use crate::scan::{self, Finding, Severity};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -29,7 +29,7 @@ mod stored;
 pub const POLICY_FILE: &str = ".sc-visibility";
 
 /// Where a file's contents may live.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Class {
     /// Plaintext in the public view of the repository.
@@ -588,6 +588,8 @@ pub struct Explanation {
 
 /// A parsed policy.
 pub struct Policy {
+    /// The text it was read from.
+    text: String,
     rules: Vec<Rule>,
     never: GlobSet,
     allow: GlobSet,
@@ -646,6 +648,7 @@ impl Policy {
             });
         }
         Ok(Policy {
+            text: text.to_string(),
             rules,
             never: set(HARD_NEVER),
             allow: set(HARD_ALLOW),
@@ -660,6 +663,12 @@ impl Policy {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Policy::parse(""),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// The text of these rules: what to compare the file with, so that one
+    /// read decides (the file can change at any time).
+    pub(crate) fn text(&self) -> &str {
+        &self.text
     }
 
     /// Whether both hold the same rules in the same order.
