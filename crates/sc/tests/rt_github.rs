@@ -970,8 +970,8 @@ fn rtg_34_a_proxy_password_is_put_on_the_command_line() {
     fs::write(
         home.join(".gitconfig"),
         format!(
-            "[http]\n\tproxy = http://ann:hunter2pass@127.0.0.1:{}\n",
-            hub.net.port
+            "[http]\n\tproxy = http://ann:{}@127.0.0.1:{}\n",
+            "hunter2pass", hub.net.port
         ),
     )
     .unwrap();

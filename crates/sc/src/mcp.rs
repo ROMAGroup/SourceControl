@@ -405,7 +405,7 @@ impl Server {
                     },
                 )?;
                 let end = p.from.saturating_add(p.text.chars().count());
-                let mut t = for_agent(&p.url, &format!("{}\n\n{}", p.title, p.text));
+                let mut t = p.for_agent(&format!("{}\n\n{}", p.title, p.text));
                 if p.status >= 400 {
                     t = format!("the site answered with status {}\n{t}", p.status);
                 }
@@ -417,7 +417,7 @@ impl Server {
                 }
                 t
             }
-            "web_save" => gh::got_text(&origin::save_web(
+            "web_save" => got(&origin::save_web(
                 &self.outside()?,
                 self.root()?,
                 text("url")?,
@@ -491,7 +491,7 @@ impl Server {
                     &gh::releases_text(&self.hub()?.releases(&r, 10)?),
                 )
             }
-            "github_get" => gh::got_text(&origin::get(
+            "github_get" => got(&origin::get(
                 &self.hub()?,
                 self.root()?,
                 &Spec::parse(text("source")?)?,
@@ -507,7 +507,7 @@ impl Server {
             "origins_update" => {
                 let root = self.root()?;
                 let rec = gh::record_for(root, &self.dest(text("path")?)?)?;
-                gh::got_text(&origin::update(
+                got(&origin::update(
                     &self.hub()?,
                     root,
                     &rec,
@@ -670,6 +670,11 @@ pub fn serve(run: Option<&str>, who: &Who) -> Res<()> {
 
 fn wrong(id: Value, code: i32, m: String) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": m}})
+}
+
+/// What an import did, for an agent: file names come from the source.
+fn got(g: &origin::Got) -> String {
+    for_agent("an import", &gh::got_text(g))
 }
 
 #[cfg(test)]

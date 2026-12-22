@@ -143,6 +143,7 @@ only when all of its work is confirmed on its branch in your repository.
   and `.git` or `.sc` folders anywhere, go with the copy.
 - **Its programs end with the run**: at its end, at the time limit, on Ctrl-C
   and when `sc` itself is killed. A server it left running is stopped too.
+  The time limit is the harness's: saving its work afterwards is not counted.
 - A task with a secret in it does not start: a task goes into the history.
   Pass secrets with `--env`.
 
