@@ -26,12 +26,20 @@ SC_BIN="$PWD/../target/debug/sc" flutter test   # headless, no GPU
 Without `SC_BIN` the test against a real `sc` is skipped; CI sets it.
 
 Not there yet:
-- The platform folders, so there is no desktop program to start: the
-  options in `lib/main.dart` (`--repo`, `--sc`, `--screen`, `--agent`,
-  `--dump-state`)
-  are tested as code only.
+- An installer, and a macOS folder (macOS is paused).
 - The rows are built all at once. Long lists need lazy rows before the
   scrolling budget in [docs/ui/engine.md](../docs/ui/engine.md) is measured.
+
+## The program
+```sh
+flutter build windows --release    # or linux; needs that system's C++ tools
+```
+The program is in `build/windows/x64/runner/Release/` (`sourcecontrol.exe`)
+or `build/linux/x64/release/bundle/` (`sourcecontrol`). Put `sc` in the same
+folder, or say where it is with `--sc` or `SC_BIN`. Start it in a repository,
+or with `--repo DIR`. `--screen agents` opens on another screen.
+`linux/` and `windows/` are what `flutter create` makes; only names changed.
+`platforms.yml` builds and starts both.
 
 ## For agents
 | Need | How |

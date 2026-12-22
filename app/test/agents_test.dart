@@ -331,6 +331,22 @@ void main() {
     expect(m.screen, Screen.agents);
   });
 
+  test('sc beside the program is found; --sc and SC_BIN still win', () {
+    final dir = Directory.systemTemp.createTempSync('sc-app-');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final program = '${dir.path}/sourcecontrol';
+    expect(scBeside(program, windows: false), isNull);
+    File('${dir.path}/sc.exe').createSync();
+    expect(scBeside(program, windows: false), isNull);
+    final sc = scBeside(program, windows: true);
+    expect(sc, endsWith('sc.exe'));
+    Options o(List<String> a, [Map<String, String> env = const {}]) =>
+        Options.parse(a, env, windows: true, beside: sc);
+    expect(o([]).sc, sc);
+    expect(o([], {'SC_BIN': 'e'}).sc, 'e');
+    expect(o(['--sc', 's'], {'SC_BIN': 'e'}).sc, 's');
+  });
+
   test('an import is named by where it is', () {
     String place(String record) => Import(
       record: record,

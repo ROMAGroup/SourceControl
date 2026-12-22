@@ -40,3 +40,66 @@ jobs:
       # test on 2026-12-22.
       - run: cargo test --manifest-path ui/Cargo.toml --no-fail-fast
         if: ${{ !cancelled() }}
+  app:
+    # The desktop program itself: build it, start it on a real repository and
+    # read what it shows. Its tests run on every PR (ci.yml).
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: windows
+            file: windows/flutter_windows_3.50.3-stable.zip
+            sha256: 83e0f5179acbef95a2f01db609753820296834fb7b4e15907a425726fb9963b3
+            out: build/windows/x64/runner/Release
+          - os: ubuntu-latest
+            target: linux
+            file: linux/flutter_linux_3.50.3-stable.tar.xz
+            sha256: 2e33e549e2dc61593bad95296ca55da2bae072c2d84e9c010d80a982037364ce
+            out: build/linux/x64/release/bundle
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v7
+      - name: Flutter SDK
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL -o sdk "https://storage.googleapis.com/flutter_infra_release/releases/stable/${{ matrix.file }}"
+          echo "${{ matrix.sha256 }}  sdk" | sha256sum -c -
+          case "${{ matrix.file }}" in
+            *.zip) unzip -q sdk ;;
+            *) tar -xf sdk ;;
+          esac
+          echo "$PWD/flutter/bin" >> "$GITHUB_PATH"
+      - name: GTK and a display
+        if: matrix.target == 'linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q ninja-build libgtk-3-dev xvfb
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked -p sc
+        working-directory: .
+      - run: flutter config --no-analytics
+      - run: flutter pub get --enforce-lockfile
+      - run: flutter build ${{ matrix.target }} --release
+      - name: Start it on a real repository
+        run: |
+          exe=; run=
+          [ "${{ matrix.target }}" = windows ] && exe=.exe || run="xvfb-run -a"
+          cp "../target/debug/sc$exe" "${{ matrix.out }}/"
+          out="$PWD/${{ matrix.out }}"
+          repo=$(mktemp -d)
+          cd "$repo"
+          "$out/sc$exe" init
+          echo hi > a.txt
+          for s in changes agents imports; do
+            $run "$out/sourcecontrol$exe" --screen "$s" --dump-state > dump.txt
+            cat dump.txt
+            grep -q "\"screen\":\"$s\"" dump.txt
+            grep -q '"error":null' dump.txt
+          done

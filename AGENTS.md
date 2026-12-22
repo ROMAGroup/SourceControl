@@ -30,7 +30,7 @@ foundation.
   `sc` CLI and the HTML report.
 
 There is no network server or review UI yet. The desktop UI has started in
-`app/` (three screens, no desktop build yet): Dart (AOT) + Flutter, usable by agents as fully as by people (studio lead, 2026-12-18;
+`app/` (three screens): Dart (AOT) + Flutter, usable by agents as fully as by people (studio lead, 2026-12-18;
 handbook standards/agent-operable-ui.md). scui, the earlier Rust UI engine
 prototype in `ui/`, gets no new work.
 Flutter's budgets are in [docs/ui/engine.md](docs/ui/engine.md). What to build next: [BUILD.md](BUILD.md).

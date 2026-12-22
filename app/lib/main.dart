@@ -1,8 +1,8 @@
 // Entry point. Flags:
 //   --repo <dir>   repository to show (default: current directory)
-//   --sc <path>    the sc binary (default: $SC_BIN, then `sc` on PATH; on
-//                  Windows one of the two is required, because `sc` there
-//                  is Windows' own Service Control)
+//   --sc <path>    the sc binary (default: $SC_BIN, then the one beside this
+//                  program, then `sc` on PATH; never the last on Windows,
+//                  where `sc` is Windows' own Service Control)
 //   --agent        log events as JSON lines to stderr and register the
 //                  read-only `ext.roma.state` service extension
 //   --screen <s>   changes (default), agents or imports
@@ -35,6 +35,7 @@ class Options {
     List<String> args,
     Map<String, String> env, {
     required bool windows,
+    String? beside,
   }) {
     final values = <String, String>{};
     final flags = <String>{};
@@ -52,11 +53,11 @@ class Options {
       }
     }
     final fromEnv = env['SC_BIN'] ?? '';
-    final sc = values['--sc'] ?? (fromEnv.isEmpty ? null : fromEnv);
+    final sc = values['--sc'] ?? (fromEnv.isEmpty ? beside : fromEnv);
     if (sc == null && windows) {
       throw const FormatException(
-        'Say where SourceControl is with --sc or SC_BIN: on Windows, plain '
-        '"sc" is Service Control.',
+        'Put sc.exe beside this program, or say where it is with --sc or '
+        'SC_BIN: on Windows, plain "sc" is Service Control.',
       );
     }
     final name = values['--screen'];
@@ -82,10 +83,27 @@ class Options {
   final Screen screen;
 }
 
+/// The `sc` in the same folder as [program], if there is one.
+String? scBeside(String program, {required bool windows}) {
+  final f = File(
+    '${File(program).parent.path}${Platform.pathSeparator}'
+    '${windows ? 'sc.exe' : 'sc'}',
+  );
+  return f.existsSync() ? f.path : null;
+}
+
 Future<void> main(List<String> args) async {
   final Options o;
   try {
-    o = Options.parse(args, Platform.environment, windows: Platform.isWindows);
+    o = Options.parse(
+      args,
+      Platform.environment,
+      windows: Platform.isWindows,
+      beside: scBeside(
+        Platform.resolvedExecutable,
+        windows: Platform.isWindows,
+      ),
+    );
   } on FormatException catch (e) {
     stderr.writeln(e.message);
     exit(2);
