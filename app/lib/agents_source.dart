@@ -19,6 +19,8 @@ class AgentRun {
     required this.shell,
     required this.private,
     required this.started,
+    this.moreFiles = 0,
+    this.moreLeftOut = 0,
   });
 
   factory AgentRun.fromJson(Map<String, Object?> j) => AgentRun(
@@ -40,6 +42,8 @@ class AgentRun {
     shell: j['shell']! as bool,
     private: j['private']! as bool,
     started: j['started']! as int,
+    moreFiles: j['more_files'] as int? ?? 0,
+    moreLeftOut: j['more_left_out'] as int? ?? 0,
   );
 
   final String id, harness, task, branch, base, summary;
@@ -48,8 +52,14 @@ class AgentRun {
   /// `stopped`.
   final String outcome;
   final String? why;
+
+  /// What it changed, and what it made that is not on its branch: private
+  /// here, never stored, or no plain file. `sc` names some and counts the rest.
   final List<String> files, leftOut;
+  final int moreFiles, moreLeftOut;
   final bool shell, private;
+
+  int get changed => files.length + moreFiles;
 
   /// Seconds since 1970, UTC.
   final int started;
@@ -116,6 +126,15 @@ class Import {
 
   final String record, url;
   final String? license, concern;
+
+  /// Where it is here: a folder, or one file.
+  String get place {
+    if (record == 'sc-origin.json') return 'the whole repository';
+    return record.endsWith('/sc-origin.json')
+        ? record.substring(0, record.length - 'sc-origin.json'.length)
+        : record.replaceFirst(RegExp(r'\.sc-origin\.json$'), '');
+  }
+
   final int files, edited, missing;
 }
 

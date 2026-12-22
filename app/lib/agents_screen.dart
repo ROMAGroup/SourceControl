@@ -374,7 +374,7 @@ class _RunsPanel extends StatelessWidget {
                           ),
                         ),
                         Text(
-                          '${r.harness} · ${_count(r.files.length, 'file', 'files')} changed',
+                          '${r.harness} · ${_count(r.changed, 'file', 'files')} changed',
                           style: TextStyle(color: tokens.muted, fontSize: 12),
                         ),
                       ],
@@ -437,19 +437,29 @@ class _RunPanel extends StatelessWidget {
               if (run.files.isNotEmpty) ...[
                 head('Changed'),
                 for (final f in run.files) Text(f, style: data),
+                if (run.moreFiles > 0)
+                  Text('and ${run.moreFiles} more', style: muted),
                 head('To take it'),
                 Text('sc diff ${_short(run.base)} ${run.branch}', style: data),
                 Text('sc merge ${run.branch}', style: data),
               ],
               if (run.leftOut.isNotEmpty) ...[
-                head('Not on the branch: private here'),
+                head('Not on the branch'),
+                Text(
+                  'Private here, never stored, or not a plain file. '
+                  '`sc agent show ${run.id}` says where its copy is.',
+                  style: muted,
+                ),
                 for (final f in run.leftOut) Text(f, style: data),
+                if (run.moreLeftOut > 0)
+                  Text('and ${run.moreLeftOut} more', style: muted),
               ],
               head('Reached outside'),
               if (reached.isEmpty) Text('Nothing', style: muted),
               for (final e in reached.reversed)
                 Text(
-                  '${e.outcome == 'ok' ? '' : '${e.outcome}: '}${e.target}',
+                  '${e.outcome == 'ok' ? '' : '${e.outcome}: '}${e.target}'
+                  '${e.why == null ? '' : ' (${e.why})'}',
                   style: data,
                 ),
             ],
@@ -479,81 +489,91 @@ class ImportsScreen extends StatelessWidget {
         where: all == null
             ? 'Not loaded'
             : _count(all.length, 'import', 'imports'),
-        child: ListView(
-          padding: const EdgeInsets.all(24),
-          children: [
-            Panel(
-              title: 'Brought in from elsewhere',
-              tokens: t,
-              children: [
-                if (all == null)
-                  Empty('Press Refresh to read this repository.', t)
-                else if (all.isEmpty)
-                  Empty(
-                    'Nothing yet. `sc github get OWNER/NAME` brings files in '
-                    'and keeps their licence.',
-                    t,
-                  ),
-                for (final i in all ?? const <Import>[])
-                  Semantics(
-                    identifier: ImportsModel.importId(i.record),
-                    container: true,
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 16,
-                        vertical: 8,
-                      ),
-                      child: Row(
-                        children: [
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  i.record,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                    fontFamily: mono,
-                                    fontSize: 13,
-                                  ),
-                                ),
-                                Text(
-                                  'from ${i.url}',
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    color: t.muted,
-                                    fontSize: 12,
-                                  ),
-                                ),
-                                Text(
-                                  '${_count(i.files, 'file', 'files')}'
-                                  '${i.edited == 0 ? '' : ', ${i.edited} edited here'}'
-                                  '${i.missing == 0 ? '' : ', ${i.missing} missing'}',
-                                  style: TextStyle(
-                                    color: t.muted,
-                                    fontSize: 12,
-                                  ),
-                                ),
-                                if (i.concern case final c?)
-                                  Text('Before you ship it: $c'),
-                              ],
-                            ),
-                          ),
-                          const SizedBox(width: 12),
-                          Badge(
-                            i.license ?? 'No licence found',
-                            i.concern == null ? t.muted : t.error,
-                          ),
-                        ],
-                      ),
+        child: LayoutBuilder(
+          builder: (context, box) => ListView(
+            padding: EdgeInsets.all(box.maxWidth < 640 ? 16 : 24),
+            children: [
+              Panel(
+                title: 'Brought in from elsewhere',
+                tokens: t,
+                children: [
+                  if (all == null)
+                    Empty('Press Refresh to read this repository.', t)
+                  else if (all.isEmpty)
+                    Empty(
+                      'Nothing yet. `sc github get OWNER/NAME` brings files in '
+                      'and keeps their licence.',
+                      t,
+                    )
+                  else
+                    Empty(
+                      '`sc origins update` brings in newer versions and keeps '
+                      'your edits.',
+                      t,
                     ),
-                  ),
-                const SizedBox(height: 8),
-              ],
-            ),
-          ],
+                  for (final i in all ?? const <Import>[]) _ImportRow(i, t),
+                  const SizedBox(height: 8),
+                ],
+              ),
+            ],
+          ),
         ),
       );
     },
   );
+}
+
+class _ImportRow extends StatelessWidget {
+  const _ImportRow(this.i, this.t);
+  final Import i;
+  final Tokens t;
+
+  @override
+  Widget build(BuildContext context) {
+    final small = TextStyle(color: t.muted, fontSize: 12);
+    return Semantics(
+      identifier: ImportsModel.importId(i.record),
+      container: true,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    i.place,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontFamily: mono, fontSize: 13),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Badge(
+                  i.license ?? 'No licence found',
+                  i.concern == null ? t.muted : t.error,
+                ),
+              ],
+            ),
+            Text(
+              'from ${i.url}',
+              overflow: TextOverflow.ellipsis,
+              style: small,
+            ),
+            Text(
+              '${_count(i.files, 'file', 'files')}'
+              '${i.edited == 0 ? '' : ', ${i.edited} edited here'}'
+              '${i.missing == 0 ? '' : ', ${i.missing} missing'}',
+              style: small,
+            ),
+            if (i.concern case final c?)
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Text('Before you ship it: $c'),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
 }

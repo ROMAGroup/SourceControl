@@ -42,6 +42,8 @@ Flat. Borders, not shadows.
 ### Buttons
 Filter buttons are a toggle group with `aria-pressed`; pressed is ink-filled.
 Hover changes the border in 150ms. Visible focus ring on every control.
+### Tabs (app)
+In the rail, under the title. The one showing is white, bold and underlined.
 ### Tables
 Columns: path, visibility badge, status word, reason
 plus findings ("github-token at line 3, column 9").

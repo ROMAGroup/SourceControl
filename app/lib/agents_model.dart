@@ -194,7 +194,8 @@ class AgentsModel extends ScreenModel {
     const Control('task', 'textfield', 'What should the agent do?'),
     for (final h in installed)
       Control(harnessId(h.name), 'radio', 'Use ${h.name}'),
-    Control('start', 'button', 'Start', enabled: canStart),
+    if (loadedAt == null || installed.isNotEmpty)
+      Control('start', 'button', 'Start', enabled: canStart),
     for (final r in runs)
       Control(
         runId(r.id),
@@ -221,14 +222,24 @@ class AgentsModel extends ScreenModel {
           'task': r.task,
           'branch': r.branch,
           'why': r.why,
+          'summary': r.summary,
           'files': r.files,
+          'more_files': r.moreFiles,
           'left_out': r.leftOut,
+          'more_left_out': r.moreLeftOut,
+          'shell': r.shell,
+          'private': r.private,
           'started': r.started,
         },
     ],
     'reached': [
       for (final e in reached)
-        {'tool': e.tool, 'target': e.target, 'outcome': e.outcome},
+        {
+          'tool': e.tool,
+          'target': e.target,
+          'outcome': e.outcome,
+          'why': e.why,
+        },
     ],
   };
 }
@@ -262,7 +273,7 @@ class ImportsModel extends ScreenModel {
       Control(
         importId(i.record),
         'row',
-        '${i.url}, licence ${i.license ?? 'none found'}'
+        '${i.place} from ${i.url}, licence ${i.license ?? 'none found'}'
             '${i.concern == null ? '' : ', needs a look'}',
       ),
   ];
@@ -275,6 +286,7 @@ class ImportsModel extends ScreenModel {
         {
           'id': importId(i.record),
           'record': i.record,
+          'place': i.place,
           'url': i.url,
           'license': i.license,
           'files': i.files,

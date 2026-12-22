@@ -32,15 +32,17 @@ class Rail extends StatelessWidget {
         tabs,
         Row(
           children: [
-            const Text(
-              'SourceControl',
-              style: TextStyle(
-                color: Color(0xFFFFFFFF),
-                fontSize: 20,
-                fontWeight: FontWeight.w600,
+            if (MediaQuery.sizeOf(context).width >= 480) ...const [
+              Text(
+                'SourceControl',
+                style: TextStyle(
+                  color: Color(0xFFFFFFFF),
+                  fontSize: 20,
+                  fontWeight: FontWeight.w600,
+                ),
               ),
-            ),
-            const SizedBox(width: 16),
+              SizedBox(width: 16),
+            ],
             Expanded(
               child: Semantics(
                 identifier: id,
@@ -207,11 +209,18 @@ class Badge extends StatelessWidget {
   final Color color;
   @override
   Widget build(BuildContext context) => Container(
+    // Long words are cut, so they never push the rest off the row.
+    constraints: const BoxConstraints(maxWidth: 200),
     padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
     decoration: BoxDecoration(
       border: Border.all(color: color),
       borderRadius: BorderRadius.circular(999),
     ),
-    child: Text(text, style: TextStyle(color: color, fontSize: 12)),
+    child: Text(
+      text,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: TextStyle(color: color, fontSize: 12),
+    ),
   );
 }
