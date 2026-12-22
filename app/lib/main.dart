@@ -46,7 +46,8 @@ class Options {
         throw FormatException('Unknown option: $a');
       }
     }
-    final sc = values['--sc'] ?? env['SC_BIN'];
+    final fromEnv = env['SC_BIN'] ?? '';
+    final sc = values['--sc'] ?? (fromEnv.isEmpty ? null : fromEnv);
     if (sc == null && windows) {
       throw const FormatException(
         'Say where SourceControl is with --sc or SC_BIN: on Windows, plain '

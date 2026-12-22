@@ -123,7 +123,7 @@ void main() {
     expect(events.every((e) => e['schema'] == 'roma.ui-state/1'), isTrue);
   });
 
-  testWidgets('every control has an id that is in the state dump', (
+  testWidgets('the screen and the state dump hold the same ids', (
     tester,
   ) async {
     final handle = tester.ensureSemantics();
@@ -136,8 +136,10 @@ void main() {
       for (final c in m.dumpState()['controls']! as List) (c as Map)['id'],
     };
     final onScreen = <String>{};
+    final ids = <String>{};
     void visit(SemanticsNode n) {
       final data = n.getSemanticsData();
+      if (data.identifier.isNotEmpty) ids.add(data.identifier);
       if (data.hasAction(SemanticsAction.tap)) {
         expect(
           data.identifier,
@@ -157,6 +159,7 @@ void main() {
     }
     expect(onScreen, isNotEmpty);
     expect(dumped, containsAll(onScreen));
+    expect(ids, {...dumped, 'branch'});
     handle.dispose();
   });
 
@@ -260,6 +263,29 @@ void main() {
         'sc status failed (exit 4).',
       );
     });
+    test('a failure in its own words', () async {
+      final sc = fakeSc('');
+      File(sc).writeAsStringSync('#!/bin/sh\necho "sc: no repo" >&2\nexit 2\n');
+      expect(await errorFrom(sc), 'sc: no repo');
+    });
+    test('output that is not text', () async {
+      final sc = fakeSc('');
+      File(sc).writeAsStringSync("#!/bin/sh\nprintf '\\377\\376'\n");
+      expect(await errorFrom(sc), startsWith('Could not read'));
+    });
+    test('a relative path never runs a program from the repository', () async {
+      final repo = Directory.systemTemp.createTempSync('sc-app-');
+      addTearDown(() => repo.deleteSync(recursive: true));
+      Directory('${repo.path}/bin').createSync();
+      File('${repo.path}/bin/sc').writeAsStringSync('#!/bin/sh\ntouch ran\n');
+      Process.runSync('chmod', ['+x', '${repo.path}/bin/sc']);
+      final m = ChangesModel(CliScSource(sc: 'bin/sc', repo: repo.path));
+      await m.refresh();
+      expect(File('${repo.path}/ran').existsSync(), isFalse);
+      expect(m.error, startsWith('Could not run ${Directory.current.path}/'));
+      // A bare name is still looked up on PATH.
+      expect(CliScSource(sc: 'sc', repo: repo.path).sc, 'sc');
+    });
   }, skip: Platform.isWindows ? 'the stand-in sc is a shell script' : false);
 
   group('options', () {
@@ -286,8 +312,100 @@ void main() {
     });
     test('Windows never falls back to its own sc', () {
       expect(() => parse([], windows: true), refused);
+      expect(() => parse([], env: {'SC_BIN': ''}, windows: true), refused);
       expect(parse([], env: {'SC_BIN': 'e'}, windows: true).sc, 'e');
     });
+  });
+
+  testWidgets('an agent reads loading, selection and visibility by id', (
+    tester,
+  ) async {
+    final handle = tester.ensureSemantics();
+    final source = SlowScSource();
+    final m = ChangesModel(source, clock: fixedClock);
+    await tester.pumpWidget(ScApp(model: m));
+    final read = m.refresh();
+    await tester.pump();
+    expect(m.dumpState()['loading'], isTrue);
+    expect(find.text('Loading…'), findsOneWidget);
+    Map<Object?, Object?> refresh() =>
+        (m.dumpState()['controls']! as List).first as Map<Object?, Object?>;
+    expect(refresh()['enabled'], isFalse);
+    SemanticsNode node(String id) =>
+        tester.getSemantics(find.bySemanticsIdentifier(id));
+    expect(node('refresh'), isSemantics(isButton: true, isEnabled: false));
+    source.gate.complete();
+    await read;
+    await tester.pumpAndSettle();
+    expect(m.dumpState()['loading'], isFalse);
+    expect(refresh()['enabled'], isTrue);
+    expect(node('refresh'), isSemantics(isButton: true, isEnabled: true));
+
+    expect(node('change:notes/plan.md').label, contains('private'));
+    await tester.tap(find.bySemanticsIdentifier('change:a.txt'));
+    await tester.pumpAndSettle();
+    expect(node('change:a.txt'), isSemantics(isSelected: true));
+    await tester.tap(find.bySemanticsIdentifier('change:a.txt'));
+    await tester.pumpAndSettle();
+    expect(m.dumpState()['selected'], isNull);
+    expect(node('change:a.txt'), isSemantics(isSelected: false));
+    handle.dispose();
+  });
+
+  testWidgets('a merge in progress shows, on screen and in the dump', (
+    tester,
+  ) async {
+    final source = fake()
+      ..statusValue = const Status(
+        branch: 'main',
+        head: null,
+        merging: 'topic',
+        changes: [
+          Change(path: 'a.txt', change: 'reclassified', visibility: 'private'),
+        ],
+      );
+    final m = ChangesModel(source, clock: fixedClock);
+    await tester.pumpWidget(ScApp(model: m));
+    await m.refresh();
+    await tester.pumpAndSettle();
+    expect(find.text('main, merging'), findsOneWidget);
+    expect(find.text('reclassified'), findsOneWidget);
+    expect(m.dumpState()['merging'], 'topic');
+  });
+
+  testWidgets('long words from sc never push Refresh off a narrow screen', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(640, 600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final events = <String>[];
+    final source = fake()
+      ..statusValue = const Status(
+        branch: 'claude/project-thread-4cy5bc-changes-screen-long-paths',
+        head: null,
+        merging: null,
+        changes: [],
+      );
+    final m = ChangesModel(source, clock: fixedClock, onEvent: events.add);
+    await tester.pumpWidget(ScApp(model: m));
+    await m.refresh();
+    source.error = ScError('status', 1, 'a line\n' * 60);
+    await m.refresh();
+    await tester.pumpAndSettle();
+    expect(events.where((e) => e.contains('"event":"error"')), hasLength(1));
+    await tester.tap(find.bySemanticsIdentifier('refresh'));
+    await tester.pumpAndSettle();
+    expect(source.calls, 3);
+  });
+
+  test('a screen closed while a read runs is left alone', () async {
+    final source = SlowScSource();
+    final m = ChangesModel(source, clock: fixedClock);
+    final read = m.refresh();
+    m.dispose();
+    source.gate.complete();
+    await read;
   });
 
   testWidgets('the keyboard reaches and presses Refresh', (tester) async {

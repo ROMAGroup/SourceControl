@@ -19,7 +19,7 @@ class Change {
 
   final String path;
 
-  /// `added`, `modified` or `deleted`, as `sc status` says.
+  /// `added`, `modified`, `deleted` or `reclassified`, as `sc status` says.
   final String change;
 
   /// `public`, `private` or `never`.
@@ -102,7 +102,12 @@ class ScError implements Exception {
 
 /// Runs the `sc` binary in [repo].
 class CliScSource implements ScSource {
-  CliScSource({required this.sc, required this.repo});
+  /// A path to [sc] counts from where the app was started. Left as typed it
+  /// would count from [repo], and a repository could plant a program there.
+  CliScSource({required String sc, required this.repo})
+    : sc = sc.contains(Platform.pathSeparator) || sc.contains('/')
+          ? File(sc).absolute.path
+          : sc;
   final String sc;
   final String repo;
 

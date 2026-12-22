@@ -1,6 +1,6 @@
 // The "Changes" screen: branch, changed files and recent history.
-// Every fact and control carries a Semantics identifier that matches its id
-// in ChangesModel.dumpState().
+// Every control, commit and the branch carries a Semantics identifier that
+// matches its id in ChangesModel.dumpState().
 import 'package:flutter/widgets.dart';
 
 import 'model.dart';
@@ -38,7 +38,11 @@ class ChangesScreen extends StatelessWidget {
                       horizontal: 24,
                       vertical: 10,
                     ),
-                    child: Text('Error: $e', style: TextStyle(color: t.ink)),
+                    // sc can say a lot; the screen under it stays in reach.
+                    constraints: const BoxConstraints(maxHeight: 160),
+                    child: SingleChildScrollView(
+                      child: Text('Error: $e', style: TextStyle(color: t.ink)),
+                    ),
                   ),
                 ),
               Expanded(
@@ -107,16 +111,20 @@ class _Rail extends StatelessWidget {
             ),
           ),
           const SizedBox(width: 16),
-          Semantics(
-            identifier: 'branch',
-            label: 'Branch $where',
-            excludeSemantics: true,
-            child: Text(
-              where,
-              style: TextStyle(color: tokens.railText, fontFamily: mono),
+          Expanded(
+            child: Semantics(
+              identifier: 'branch',
+              label: 'Branch $where',
+              excludeSemantics: true,
+              child: Text(
+                where,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(color: tokens.railText, fontFamily: mono),
+              ),
             ),
           ),
-          const Spacer(),
+          const SizedBox(width: 16),
           if (model.loading)
             Padding(
               padding: const EdgeInsets.only(right: 12),
@@ -228,7 +236,7 @@ class _ChangesPanel extends StatelessWidget {
                   model.select(model.selected == c.path ? null : c.path),
               child: Container(
                 color: model.selected == c.path
-                    ? tokens.classColor('public').withValues(alpha: 0.10)
+                    ? tokens.focus.withValues(alpha: 0.10)
                     : null,
                 padding: const EdgeInsets.symmetric(
                   horizontal: 16,
@@ -237,7 +245,7 @@ class _ChangesPanel extends StatelessWidget {
                 child: Row(
                   children: [
                     SizedBox(
-                      width: 72,
+                      width: 96, // "reclassified" on one line
                       child: Text(
                         c.change,
                         style: TextStyle(color: tokens.muted, fontSize: 13),

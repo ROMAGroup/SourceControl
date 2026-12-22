@@ -51,6 +51,14 @@ class ChangesModel extends ChangeNotifier {
   static String commitId(String id) =>
       'commit:${id.substring(0, id.length < 12 ? id.length : 12)}';
 
+  bool _disposed = false;
+
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
+  }
+
   void _emit(String event, [Map<String, Object?> data = const {}]) {
     final cb = _onEvent;
     if (cb == null) return;
@@ -87,7 +95,7 @@ class ChangesModel extends ChangeNotifier {
       _emit('error', {'message': error});
     } finally {
       loading = false;
-      notifyListeners();
+      if (!_disposed) notifyListeners();
       _emit('state', {
         'changes': status?.changes.length ?? 0,
         'error': error != null,
