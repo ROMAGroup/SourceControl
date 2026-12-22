@@ -8,7 +8,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        sab: [head, back]
+        sab: [head, first, second, back, noback]
     runs-on: windows-latest
     steps:
       - run: git config --global core.autocrlf false
@@ -16,10 +16,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - if: matrix.sab != 'head'
         run: git apply sab/${{ matrix.sab }}.patch
-      - run: cargo test -p sc --test redteam_vault_lock --no-run
+      - run: cargo test -p sc --lib --test redteam_vault_lock --no-run
       - shell: bash
         run: |
-          run() { echo "$1"; shift; cargo test -q -p sc --test redteam_vault_lock -- "$@" 2>&1 | grep -E "test result|panicked|could not restore" || true; }
-          for i in 1 2 3; do run "alone $i" rv_24; done
-          for i in 1 2 3 4 5; do run "suite as the PR would have it $i" --skip rv_x --skip rv_y; done
-          for i in 1 2 3; do run "suite under the reader stress $i"; done
+          f() { grep -E "^test result|panicked|could not|FAILED" || true; }
+          for i in 1 2 3; do echo "alone $i"; cargo test -q -p sc --lib rv_24 2>&1 | f; done
+          for i in 1 2; do echo "all unit tests $i"; cargo test -q -p sc --lib 2>&1 | f; done
+          echo "lock suite"; cargo test -q -p sc --test redteam_vault_lock 2>&1 | f
+          echo "under load"
+          cargo test -q -p sc --test redteam_vault_lock >/dev/null 2>&1 & cargo test -q -p sc --lib vault >/dev/null 2>&1 &
+          for i in 1 2 3; do cargo test -q -p sc --lib rv_24 2>&1 | f; done; wait

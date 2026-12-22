@@ -294,11 +294,13 @@ fn check_name(name: &str) -> Result<(), VaultError> {
 }
 
 /// Runs a file operation, retrying briefly on Windows when another handle is
-/// in the way. On Windows, replacing a file that another thread or process
-/// has open, renaming a directory with a file open inside it, or opening a
-/// file that is being replaced, fails with "access denied" (os error 5) or a sharing violation (32) for a moment; on Unix
-/// both just work. Without the retry, parallel readers and writers of one
-/// vault fail at random on Windows (`rt_parallel_writers_*`).
+/// in the way (for at least 2 s, longer on a busy machine). On Windows,
+/// replacing a file that another thread or process has open, renaming a
+/// directory with a file open inside it, or opening a file that is being
+/// replaced, fails with "access denied" (os error 5) or a sharing violation
+/// (32) for a moment; on Unix all of them just work. Without the retry,
+/// parallel readers and writers of one vault fail at random on Windows
+/// (`rt_parallel_writers_*`).
 pub(crate) fn retry_io<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     let mut attempt = 0u64;
     loop {
@@ -1382,5 +1384,62 @@ mod tests {
 
     fn contains(hay: &[u8], needle: &[u8]) -> bool {
         hay.windows(needle.len()).any(|w| w == needle)
+    }
+
+    /// RV-24: the last resort of a rotation. The copy cannot move into place
+    /// because a reader never lets go of it, and another reader is still in
+    /// the old vault when that rename gives up. Putting the old vault back
+    /// must wait for that reader, or no vault is left at the path.
+    #[cfg(windows)]
+    #[test]
+    fn rv_24_a_failed_swap_puts_the_old_vault_back_despite_a_reader() {
+        let d = tempfile::tempdir().unwrap();
+        let (dir, copy) = (d.path().join("v"), d.path().join("v.rotating"));
+        let (old_key, new_key) = (Key::generate().unwrap(), Key::generate().unwrap());
+        let v = Vault::init(&dir, &old_key).unwrap();
+        v.put("a", &b"1"[..]).unwrap();
+
+        let wait_for = |what: &str, f: &dyn Fn() -> bool| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !f() {
+                assert!(std::time::Instant::now() < end, "never saw {what}");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        let (finished, rotation_over) = std::sync::mpsc::channel::<()>();
+        let err = std::thread::scope(|s| {
+            s.spawn(|| {
+                let rotation_over = rotation_over;
+                let header = copy.join("vault.json");
+                wait_for("the copy", &|| header.exists());
+                let in_copy = retry_io(|| File::open(&header)).unwrap();
+                wait_for("the old vault moved away", &|| !dir.exists());
+                let retired = fs::read_dir(d.path())
+                    .unwrap()
+                    .map(|e| e.unwrap().path())
+                    .find(|p| p.to_string_lossy().contains("v.retired-"))
+                    .unwrap();
+                let in_old = File::open(retired.join("index")).unwrap();
+                // Time a wait that gives up while the rotation's own one
+                // does, then stay half as long again: past the end of the
+                // second rename, well inside the roll-back's wait.
+                let began = std::time::Instant::now();
+                retry_io(|| fs::rename(&retired, d.path().join("elsewhere"))).unwrap_err();
+                std::thread::sleep(began.elapsed() / 2);
+                drop(in_old);
+                let _ = rotation_over.recv();
+                drop(in_copy);
+            });
+            let r = v.rotate(&new_key, None);
+            drop(finished);
+            r.map(|_| ()).unwrap_err().to_string()
+        });
+
+        assert!(err.contains("the old vault is unchanged"), "{err}");
+        for (path, key) in [(&dir, &old_key), (&copy, &new_key)] {
+            let mut out = Vec::new();
+            Vault::open(path, key).unwrap().get("a", &mut out).unwrap();
+            assert_eq!(out, b"1", "{}", path.display());
+        }
     }
 }

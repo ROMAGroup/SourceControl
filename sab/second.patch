@@ -1,8 +1,8 @@
 diff --git a/crates/sc/src/vault.rs b/crates/sc/src/vault.rs
-index 68a85fd..2970dec 100644
+index 0ea2509..a72d9e6 100644
 --- a/crates/sc/src/vault.rs
 +++ b/crates/sc/src/vault.rs
-@@ -583,7 +583,7 @@ impl Vault {
+@@ -585,7 +585,7 @@ impl Vault {
              let _ = fs::remove_dir_all(&tmp);
              return Err(e.into());
          }
