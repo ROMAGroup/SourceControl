@@ -735,8 +735,14 @@ fn s4_ctrl_c_makes_an_update_go_on_without_a_base() {
         let o = p.wait_with_output().unwrap();
         let t = fs::read_to_string(d.join("lib/a.txt")).unwrap();
         println!("{n} {:?} {:?}", t0.elapsed(), o);
-        if t != "MINE\n2\n3\n4\n5\n" {
-            bad.push(format!("{n}: {:?} {t:?}", o.status));
+        // Either nothing happened, or it was all done before the signal came
+        // and says so. Joining without the old version leaves conflict marks.
+        let out = String::from_utf8_lossy(&o.stdout);
+        let untouched = t == "MINE\n2\n3\n4\n5\n" && !out.contains("brought in");
+        let done =
+            t == "MINE\n2\n3\n4\nTHEIRS\n" && out.contains("joined with your edits: lib/a.txt");
+        if !untouched && !done {
+            bad.push(format!("{n}: {:?} {t:?} {out}", o.status));
         }
     }
     assert!(bad.is_empty(), "{bad:#?}");
