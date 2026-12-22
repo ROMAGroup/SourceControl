@@ -32,6 +32,9 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Its own key leaves out the profiles, so a changed one was never saved.
+          key: ${{ hashFiles('Cargo.toml') }}
       - run: cargo xtask check
       # `check` already ran the red-team suites with every other test; `fuzz`
       # adds the part it lacks, so the suites don't run twice (handbook: speed.md).
@@ -109,6 +112,8 @@ jobs:
       # A real sc, so a change to its JSON that breaks the app fails here.
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ hashFiles('Cargo.toml') }}
       - run: cargo build --locked -p sc
         working-directory: .
       - run: flutter test
