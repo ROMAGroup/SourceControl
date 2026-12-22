@@ -329,12 +329,14 @@ impl Resolver for Guarded {
     }
 }
 
-const INTERNAL: &str = "internal address";
+/// A name that leads inside, found while connecting: nothing was sent. A type
+/// of its own, so no words a site sends can pass for it.
+#[derive(Debug, thiserror::Error)]
+#[error("{0} leads to {1}, which is not on the public internet")]
+struct Internal(String, IpAddr);
 
 fn internal(host: &str, ip: IpAddr) -> ureq::Error {
-    ureq::Error::Io(std::io::Error::other(format!(
-        "{INTERNAL}: {host} leads to {ip}, which is not on the public internet"
-    )))
+    ureq::Error::Io(std::io::Error::other(Internal(host.into(), ip)))
 }
 
 /// A finished reply.
@@ -381,6 +383,17 @@ pub struct Req<'a> {
     /// Longest the whole request may take, redirects included (default:
     /// five minutes, and more for a large `limit`).
     pub time: Option<Duration>,
+}
+
+/// Where a fetch is, for whoever limits and records it.
+#[derive(Debug)]
+pub enum Step<'a> {
+    /// This address comes next: may it be asked?
+    Ask(&'a Url),
+    /// It is allowed and public; the request goes out now.
+    Send(&'a Url),
+    /// It answered with this status and another address.
+    Moved(&'a Url, u16),
 }
 
 /// The HTTPS client.
@@ -437,13 +450,13 @@ impl Client {
         })
     }
 
-    /// Fetches `url`. `allow` is asked before every hop, redirects included,
-    /// and says why not in its error.
+    /// Fetches `url`, telling `step` before every request, redirects
+    /// included, and after every redirect; an error from it stops the fetch.
     pub fn fetch(
         &self,
         url: &Url,
         req: &Req,
-        allow: &mut dyn FnMut(&Url) -> std::result::Result<(), String>,
+        step: &mut dyn FnMut(Step<'_>) -> std::result::Result<(), String>,
     ) -> Result<Reply> {
         let limit = if req.limit == 0 { 16 << 20 } else { req.limit };
         // A slow drip must not hold a command forever: a floor of about
@@ -455,8 +468,11 @@ impl Client {
         let mut at = url.clone();
         let mut strayed = false;
         for hop in 0..=MAX_HOPS {
-            self.check_address(&at)?;
-            allow(&at).map_err(NetError::NotAllowed)?;
+            step(Step::Ask(&at)).map_err(NetError::NotAllowed)?;
+            check_address(&at, self.proxied, &mut |host, port| {
+                Ok((host, port).to_socket_addrs()?.collect())
+            })?;
+            step(Step::Send(&at)).map_err(NetError::NotAllowed)?;
             // Once another host was involved, headers never go out again,
             // not even back to the first one.
             strayed |= at.host != url.host || at.port != url.port;
@@ -488,6 +504,7 @@ impl Client {
             if matches!(status, 301 | 302 | 303 | 307 | 308)
                 && let Some(to) = res.headers().get("location").and_then(|v| v.to_str().ok())
             {
+                step(Step::Moved(&at, status)).map_err(NetError::NotAllowed)?;
                 if req.body.is_some() {
                     return Err(NetError::Failed(format!(
                         "{site} redirected a request that sends data; not followed"
@@ -556,55 +573,58 @@ impl Client {
             url.site()
         )))
     }
+}
 
-    /// Refuses an address that is not on the public internet. Without a
-    /// proxy the resolver checks again what it connects to; through one, the
-    /// proxy does the connecting, so this is the check: a name this computer
-    /// cannot resolve is left to the proxy.
-    fn check_address(&self, u: &Url) -> Result<()> {
-        let bare = u.host.trim_start_matches('[').trim_end_matches(']');
-        if let Ok(ip) = bare.parse::<IpAddr>() {
-            if !is_public_ip(ip) {
-                return Err(NetError::Refused(format!(
-                    "{} is not on the public internet",
-                    u.site()
-                )));
-            }
-            return Ok(());
-        }
-        if u.host == "localhost" || u.host.ends_with(".localhost") || u.host.ends_with(".internal")
-        {
+/// Refuses an address that is not on the public internet. Without a
+/// proxy the resolver checks again what it connects to; through one, the
+/// proxy does the connecting, so this is the check: a name this computer
+/// cannot resolve is left to the proxy.
+fn check_address(
+    u: &Url,
+    proxied: bool,
+    look_up: &mut dyn FnMut(&str, u16) -> std::io::Result<Vec<SocketAddr>>,
+) -> Result<()> {
+    let bare = u.host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        if !is_public_ip(ip) {
             return Err(NetError::Refused(format!(
                 "{} is not on the public internet",
                 u.site()
             )));
         }
-        if self.proxied
-            && let Ok(addrs) = (u.host.as_str(), u.port).to_socket_addrs()
-            && let Some(a) = addrs
-                .collect::<Vec<SocketAddr>>()
-                .iter()
-                .find(|a| !is_public_ip(a.ip()))
-        {
-            return Err(NetError::Refused(format!(
-                "{} leads to {}, which is not on the public internet",
-                u.host,
-                a.ip()
-            )));
-        }
-        Ok(())
+        return Ok(());
     }
+    if u.host == "localhost" || u.host.ends_with(".localhost") || u.host.ends_with(".internal") {
+        return Err(NetError::Refused(format!(
+            "{} is not on the public internet",
+            u.site()
+        )));
+    }
+    if proxied
+        && let Ok(addrs) = look_up(&u.host, u.port)
+        && let Some(a) = addrs.iter().find(|a| !is_public_ip(a.ip()))
+    {
+        return Err(NetError::Refused(format!(
+            "{} leads to {}, which is not on the public internet",
+            u.host,
+            a.ip()
+        )));
+    }
+    Ok(())
 }
 
 fn failed(at: &str, e: ureq::Error) -> NetError {
-    let text = e.to_string();
-    if let Some(i) = text.find(INTERNAL) {
-        return NetError::Refused(text[i + INTERNAL.len() + 2..].to_string());
-    }
     match e {
+        ureq::Error::Io(e) if inside(&e).is_some() => {
+            NetError::Refused(inside(&e).expect("just seen").to_string())
+        }
         ureq::Error::HostNotFound => NetError::Failed(format!("{at}: no such host")),
-        _ => NetError::Failed(format!("{at}: {text}")),
+        e => NetError::Failed(format!("{at}: {e}")),
     }
+}
+
+fn inside(e: &std::io::Error) -> Option<&Internal> {
+    e.get_ref()?.downcast_ref()
 }
 
 #[cfg(test)]
@@ -700,6 +720,20 @@ mod tests {
     }
 
     /// A name is refused by what it leads to, before anything is sent.
+    #[test]
+    fn t150_a_name_that_leads_inside_is_refused_before_a_proxy_is_asked() {
+        let u = Url::parse("https://a.example/").unwrap();
+        let to = |ip: &str| {
+            let a: SocketAddr = format!("{ip}:443").parse().unwrap();
+            let out = "93.184.215.14:443".parse().unwrap();
+            check_address(&u, true, &mut |_, _| Ok(vec![out, a]))
+        };
+        assert!(to("93.184.215.15").is_ok());
+        for ip in ["127.0.0.1", "10.0.0.8", "169.254.169.254"] {
+            assert!(matches!(to(ip), Err(NetError::Refused(_))), "{ip}");
+        }
+    }
+
     #[test]
     fn t150_a_name_that_leads_inside_is_refused() {
         let c = Client::through(None).unwrap();

@@ -18,7 +18,7 @@
 //! SourceControl gives an agent. They do not confine a shell: an agent that
 //! may run commands can do what the person's own account can do.
 
-use crate::net::{Client, NetError, Reply, Req, Url};
+use crate::net::{Client, NetError, Reply, Req, Step, Url};
 use crate::repo::By;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -645,7 +645,8 @@ impl Outside {
     /// Fetches with the caller's own rule, recording every address asked,
     /// redirects included. An address holding something that looks like a
     /// secret is refused, for people too: it would be sent to that site and
-    /// kept in its logs.
+    /// kept in its logs. One a site redirects to is asked: download links are
+    /// often signed, and what the site itself put there is no secret of ours.
     pub fn fetch(
         &self,
         tool: &str,
@@ -677,35 +678,31 @@ impl Outside {
                 return Err(e.into());
             }
         };
-        // The address last asked for, and what stopped the record.
-        let mut last = u.without_query();
+        // The address last looked at, its line in the record if the request
+        // went out, and what stopped the record. Once a line says `sent`,
+        // nothing the site answers can end it as `refused`.
+        let mut last = for_record(&u);
         let mut sent: Option<Sent> = None;
         let mut broke: Option<AccessError> = None;
-        let done = self.client.fetch(&u, req, &mut |hop| {
-            if let Some(s) = sent.take()
-                && let Err(e) = self.ended(s, "redirected", None, 0, None)
-            {
-                broke = Some(e);
-                return Err("the record cannot be written".into());
-            }
-            last = hop.without_query();
-            // A redirect can carry a secret as well as an address can.
-            if secret_in(&hop.to_string()).is_some() {
-                last = format!("{} (the rest left out)", hop.site());
-                return Err(format!(
-                    "{} was given an address that holds what looks like a secret",
-                    hop.site()
-                ));
-            }
-            allow(hop)?;
-            match self.sending(tool, &last) {
-                Ok(s) => sent = Some(s),
-                Err(e) => {
-                    broke = Some(e);
-                    return Err("the record cannot be written".into());
+        let done = self.client.fetch(&u, req, &mut |step| {
+            let kept = match step {
+                Step::Ask(hop) => {
+                    last = for_record(hop);
+                    return allow(hop);
                 }
-            }
-            Ok(())
+                Step::Send(_) => self.sending(tool, &last).map(|s| sent = Some(s)),
+                Step::Moved(from, status) => {
+                    last = format!("an address {} redirects to", from.site());
+                    match sent.take() {
+                        Some(s) => self.ended(s, "redirected", Some(status), 0, None),
+                        None => Ok(()),
+                    }
+                }
+            };
+            kept.map_err(|e| {
+                broke = Some(e);
+                "the record cannot be written".into()
+            })
         });
         if let Some(e) = broke {
             return Err(e);
@@ -724,6 +721,26 @@ impl Outside {
         }
         Ok(done?)
     }
+}
+
+/// An address as the record keeps it: without its query, and without its path
+/// where that holds something like a secret.
+fn for_record(u: &Url) -> String {
+    let s = u.without_query();
+    if secret_in(&s).is_some() {
+        return format!("{} (the rest left out)", u.site());
+    }
+    s
+}
+
+/// `url` as text that may be shown or kept: a signed address without its
+/// signature.
+pub fn shown_address(url: &Url) -> String {
+    let s = url.to_string();
+    if secret_in(&s).is_some() {
+        return for_record(url);
+    }
+    s
 }
 
 /// A request that was recorded as sent; [`Outside::ended`] says how it went.

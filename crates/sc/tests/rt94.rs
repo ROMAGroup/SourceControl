@@ -363,15 +363,20 @@ fn rv94_12_t151_headers_stop_at_the_first_host() {
 }
 #[test]
 fn rv94_13_a_page_of_line_breaks_takes_linear_time() {
-    let t = std::time::Instant::now();
-    html_text(&"<pre>\n".repeat(4_000), None);
-    let small = t.elapsed();
-    let t = std::time::Instant::now();
-    html_text(&"<pre>\n".repeat(16_000), None);
+    // The best of three: other work on this machine slows one or two.
+    let took = |n: usize| {
+        let h = "<pre>\n".repeat(n);
+        let one = || {
+            let t = std::time::Instant::now();
+            html_text(&h, None);
+            t.elapsed()
+        };
+        one().min(one()).min(one())
+    };
+    let (small, big) = (took(4_000), took(16_000));
     assert!(
-        t.elapsed() < small * 8,
-        "4 times the page took {:?} against {small:?}",
-        t.elapsed()
+        big < small * 8,
+        "4 times the page took {big:?} against {small:?}"
     );
 }
 
@@ -433,8 +438,8 @@ fn rv94_7_guards_nothing_tested() {
     let e = fails(&mut bot(&net, "https://docs.example.com/0"), 2);
     assert!(e.contains("redirected more than"), "{e}");
     assert_eq!(net.asked().len(), 6);
-    // Each hop is on record.
-    assert_eq!(log(&net).matches("\"redirected\"").count(), 5);
+    // Each hop is on record, the last answer too.
+    assert_eq!(log(&net).matches("\"redirected\"").count(), 6);
 
     // A name that leads inside is refused behind a proxy too.
     let net = Net::start(&["localtest.me"], |_| Answer::html("inside"));

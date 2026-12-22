@@ -56,6 +56,8 @@ github-repo ROMAGroup/*  # with `account`: the only repositories it is used for
   reached and what was refused, newest first (`--run`, `--refused`, `--json`).
   Every address is there, redirects included, and is written down before the
   request goes out: `sent` with nothing after it means no answer came.
+  `refused` always means that nothing was sent; a site that sends the agent
+  on reads `redirected`, whatever comes of the next address.
 - A file with a mistake in it opens nothing.
 - **Private files close the open web.** Where an agent can read private
   files, it may only open hosts you listed. That is so when the working
@@ -75,13 +77,16 @@ github-repo ROMAGroup/*  # with `account`: the only repositories it is used for
   unpacking), time and redirects.
 - **One gate** (`access.rs`, `Outside`): every request for a person or agent
   passes the limits and is recorded. An address that seems to hold a secret
-  is refused. An agent's request that cannot be recorded fails.
+  is refused; one a site redirects to is asked, since download links are
+  often signed, and the record leaves the signature out. An agent's request
+  that cannot be recorded fails.
 - **The limits live with the person, never in a repository.** A cloned
   repository must not be able to widen them.
 - **A run's limits lie inside yours.** Both are kept and both are asked, so
   there is no combining to get wrong.
 - **Our messages hold no site's words**: only its name, never its path,
-  content type or redirect address.
+  content type or redirect address. The full address of a page stands inside
+  the border with its text.
 - **Someone else's words are marked.** Text handed to an agent sits inside a
   border with a random number the text cannot forge, says who wrote it, and
   has no control or invisible characters. This lowers the odds of an agent
@@ -104,7 +109,8 @@ github-repo ROMAGroup/*  # with `account`: the only repositories it is used for
   makes more, refused ones included, pushes its oldest out.
 - Text hidden by a style sheet, by unusual inline styles or by its colour
   matching the background is shown to the agent. A page nested more than 512
-  deep is cut there, and says so.
+  deep, or built so that reading it would take very long, is cut there, and
+  says so.
 - Pages built by scripts in the browser come out nearly empty.
 - Secrets in addresses are found by pattern; an encoded one passes.
 
