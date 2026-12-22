@@ -31,10 +31,12 @@
 //! JSON, so older results in `ui/bench/results/` stay comparable. Two
 //! readings are taken differently, because reading a child's resource usage
 //! at `wait4` needs `unsafe` here: CPU time at exit is read from
-//! `/proc/<pid>/stat` while the exited app is not yet reaped (the kernel
-//! sums the same per-thread times `wait4` reports, in clock ticks rather
+//! `/proc/<pid>/stat` while the exited app is not yet reaped (its threads
+//! and the children it waited for, as `wait4` counts, in clock ticks rather
 //! than microseconds), and peak memory is the app's `VmHWM`, read every
 //! 10 ms and when it prints `FRAMES`, until its memory is released at exit.
+//! That is the app alone: `wait4` also counted a child's peak, so measure
+//! the app itself, or a wrapper script that ends in `exec`.
 #![forbid(unsafe_code)]
 
 mod args;
@@ -178,7 +180,7 @@ impl Run {
             let st = procfs::stat(pid).map_err(|e| format!("/proc/{pid}/stat: {e}"))?;
             let alone = || procfs::task_count(pid).map(|n| n <= 1).unwrap_or(false);
             if st.state == 'Z' && alone() {
-                let cpu = st.cpu_ticks as f64 / self.tick;
+                let cpu = (st.cpu_ticks + st.child_ticks) as f64 / self.tick;
                 self.child.wait().map_err(|e| format!("wait: {e}"))?;
                 self.reaped = true;
                 return Ok(cpu);
@@ -483,6 +485,53 @@ mod tests {
         assert_eq!(get(&t, "fps"), 80.0);
         assert!(get(&t, "peak_rss_mb") > 0.0);
 
+        // The numbers themselves: CPU before the first frame is left out,
+        // times are in ms, memory in MB.
+        let spin = |n: u32| format!("i=0; while [ $i -lt {n} ]; do i=$((i+1)); done");
+        let units = script(
+            &dir,
+            "units",
+            &format!(
+                "{}\n{first}\n{}\nsleep 0.1\necho 'FRAMES 1'",
+                spin(1_000_000),
+                spin(200_000)
+            ),
+        );
+        let t = busy_trial(&units, "anim", &args(&units), tick).unwrap();
+        let (cpu, startup) = (get(&t, "cpu_ms_per_frame"), get(&t, "startup_ms"));
+        assert!(cpu >= 10.0 && cpu < startup / 2.0, "{t:?}");
+        assert!(get(&t, "peak_rss_mb") < 100.0, "{t:?}");
+        // An app that never rests uses most of a core. Then it ignores
+        // SIGTERM, so only SIGKILL ends it, 5 s later.
+        let spinner = script(
+            &dir,
+            "spinner",
+            &format!("trap '' TERM\necho $$ > \"$0.pid\"\n{first}\nwhile :; do :; done"),
+        );
+        let started = Instant::now();
+        let t = idle_trial(&spinner, &args(&spinner), tick).unwrap();
+        assert!((20.0..150.0).contains(&get(&t, "cpu_pct")), "{t:?}");
+        assert!(get(&t, "startup_ms") < 1000.0, "{t:?}");
+        assert!(started.elapsed() >= Duration::from_secs(5));
+        let pid = std::fs::read_to_string(dir.join("spinner.pid")).unwrap();
+        assert!(procfs::stat(pid.trim().parse().unwrap()).is_err());
+        // CPU time of a child the app waited for counts.
+        let parent = script(
+            &dir,
+            "parent",
+            &format!("{first}\nsh -c '{}'\necho 'FRAMES 1'", spin(500_000)),
+        );
+        let t = busy_trial(&parent, "anim", &args(&parent), tick).unwrap();
+        assert!(get(&t, "cpu_ms_per_frame") >= 50.0, "{t:?}");
+        // One wakeup per nap, about ten a second.
+        let naps = script(
+            &dir,
+            "naps",
+            &format!("{first}\nwhile :; do sleep 0.1; done"),
+        );
+        let t = idle_trial(&naps, &args(&naps), tick).unwrap();
+        assert!((3.0..200.0).contains(&get(&t, "wakeups_per_s")), "{t:?}");
+
         // Whole seconds arrive as `1.0`, as before the port.
         let whole = script(
             &dir,
@@ -524,8 +573,10 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(4));
 
         // No first frame: an error with the output, as soon as it exits.
-        let silent = script(&dir, "silent", "echo 'cannot open display'");
+        let silent = script(&dir, "silent", "echo 'cannot open display' >&2");
+        let started = Instant::now();
         let err = busy_trial(&silent, "anim", &args(&silent), tick).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(4));
         assert!(
             err.contains("no first frame") && err.contains("cannot open display"),
             "{err}"

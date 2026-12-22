@@ -5,6 +5,11 @@
 # CI's no-python job runs it; scripts/no-python-test.sh tests it.
 shopt -s nocasematch
 bad=0
+count=$(git ls-files | wc -l)
+if [ "$count" = 0 ]; then
+  echo "::error::git lists no files here, so nothing was checked. Run this from the repo root."
+  exit 1
+fi
 runs_python='^#!.*(python|pypy|uv[[:space:]]+run)'
 while IFS= read -r -d '' f; do
   case "${f##*/}" in
@@ -25,4 +30,4 @@ if [ "$bad" = 1 ]; then
   echo "::error::Python is not allowed in SourceControl (studio lead's rule). Remove the files above."
   exit 1
 fi
-echo "No Python files among $(git ls-files | wc -l) tracked files."
+echo "No Python files among $count tracked files."

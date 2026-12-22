@@ -23,5 +23,10 @@ done
 if [ "$(run run.sh '#!/bin/sh\n# names uv run and pypy only in a comment\necho hi\n')" != 0 ]; then
   echo "FALSE POSITIVE: a shell script"; fails=1
 fi
+empty=$(mktemp -d)
+if (cd "$empty" && bash "$check" > /dev/null 2>&1); then
+  echo "MISSED: a folder with no repository"; fails=1
+fi
+rm -rf "$empty"
 [ "$fails" = 0 ] && echo "no-python test: all cases pass"
 exit "$fails"

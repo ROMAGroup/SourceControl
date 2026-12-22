@@ -12,21 +12,23 @@ pub struct Stat {
     pub state: char,
     /// User plus system CPU time of every thread, in clock ticks.
     pub cpu_ticks: u64,
+    /// The same for child processes it has waited for.
+    pub child_ticks: u64,
 }
 
 /// Parses `/proc/<pid>/stat`. The command name in parentheses may hold
 /// spaces and `)`, so fields are counted after the last `)`: state is the
-/// first, utime the 12th and stime the 13th (fields 3, 14 and 15 in
-/// proc(5)).
+/// first, utime the 12th and stime the 13th, then the same two for its
+/// children (fields 3 and 14 to 17 in proc(5)).
 pub fn parse_stat(text: &str) -> Option<Stat> {
     let (_, rest) = text.rsplit_once(')')?;
     let f: Vec<&str> = rest.split_whitespace().collect();
     let state = f.first()?.chars().next()?;
-    let utime: u64 = f.get(11)?.parse().ok()?;
-    let stime: u64 = f.get(12)?.parse().ok()?;
+    let ticks = |i: usize| f.get(i)?.parse::<u64>().ok();
     Some(Stat {
         state,
-        cpu_ticks: utime + stime,
+        cpu_ticks: ticks(11)? + ticks(12)?,
+        child_ticks: ticks(13)? + ticks(14)?,
     })
 }
 
@@ -89,15 +91,22 @@ pub fn field<'a>(st: &'a HashMap<String, String>, key: &str) -> io::Result<&'a s
     st.get(key).map(String::as_str).ok_or_else(|| bad(key))
 }
 
+/// A thread that ended: its file is gone, or (ESRCH) it went between being
+/// opened and being read.
+fn ended(e: &io::Error) -> bool {
+    const ESRCH: i32 = 3;
+    e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(ESRCH)
+}
+
 /// Context switches of every thread of `pid`, voluntary and not. A thread
-/// that ends while being read is skipped, as before.
+/// that ends while being read is skipped.
 pub fn ctx_switches(pid: u32) -> io::Result<u64> {
     let mut total = 0;
     for entry in fs::read_dir(format!("/proc/{pid}/task"))? {
         let tid = entry?.file_name();
         let st = match status(&format!("{pid}/task/{}", tid.to_string_lossy())) {
             Ok(st) => st,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) if ended(&e) => continue,
             Err(e) => return Err(e),
         };
         for key in ["voluntary_ctxt_switches", "nonvoluntary_ctxt_switches"] {
@@ -142,16 +151,17 @@ mod tests {
     fn stat_counts_fields_after_the_last_paren() {
         // A real line, with a command name holding spaces and ") ".
         let line = "4242 (list) bench) S 1 4242 4242 0 -1 4194560 1200 0 0 0 \
-                    37 12 0 0 20 0 3 0 99999 1000000 2000 18446744073709551615";
+                    37 12 5 6 20 0 3 0 99999 1000000 2000 18446744073709551615";
         let s = parse_stat(line).unwrap();
         assert_eq!(s.state, 'S');
-        assert_eq!(s.cpu_ticks, 49);
+        assert_eq!((s.cpu_ticks, s.child_ticks), (49, 11));
         let zombie = "7 (x) Z 1 7 7 0 -1 4227084 0 0 0 0 500 25 0 0 20 0 1 0 1 0 0";
         assert_eq!(
             parse_stat(zombie),
             Some(Stat {
                 state: 'Z',
-                cpu_ticks: 525
+                cpu_ticks: 525,
+                child_ticks: 0,
             })
         );
     }
@@ -186,6 +196,25 @@ mod tests {
         assert_eq!(count_cpu_list(""), None);
         assert_eq!(count_cpu_list("3-1"), None);
         assert_eq!(count_cpu_list("x"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ctx_switches_skips_threads_that_end() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    while !stop.load(Ordering::Relaxed) {
+                        let _ = std::thread::spawn(|| {}).join();
+                    }
+                });
+            }
+            let bad = (0..5000).find_map(|_| ctx_switches(std::process::id()).err());
+            stop.store(true, Ordering::Relaxed);
+            assert!(bad.is_none(), "{bad:?}");
+        });
     }
 
     #[cfg(target_os = "linux")]
