@@ -349,15 +349,17 @@ void main() {
       addTearDown(() => dir.deleteSync(recursive: true));
       final home = Directory('${dir.path}/home')..createSync();
       final repo = Directory('${dir.path}/repo')..createSync();
-      final robot = File('${dir.path}/robot')
+      final env = {'SC_HOME': home.path};
+      final win = Platform.isWindows;
+      final robot = File('${dir.path}/robot${win ? '.bat' : ''}')
         ..writeAsStringSync(
-          '#!/bin/sh\ncat > task.txt\necho made > new.txt\necho all done\n',
+          win
+              ? '@findstr "^" > task.txt\r\n@echo made> new.txt\r\n'
+                    '@echo all done\r\n'
+              : '#!/bin/sh\ncat > task.txt\necho made > new.txt\n'
+                    'echo all done\n',
         );
-      final sc = File('${dir.path}/sc')
-        ..writeAsStringSync(
-          '#!/bin/sh\nSC_HOME="${home.path}" exec "$real" "\$@"\n',
-        );
-      Process.runSync('chmod', ['+x', robot.path, sc.path]);
+      if (!win) Process.runSync('chmod', ['+x', robot.path]);
       File('${home.path}/harnesses.json').writeAsStringSync(
         jsonEncode({
           'robot': {
@@ -368,7 +370,12 @@ void main() {
         }),
       );
       Future<void> run(List<String> a) async {
-        final r = await Process.run(sc.path, a, workingDirectory: repo.path);
+        final r = await Process.run(
+          real,
+          a,
+          workingDirectory: repo.path,
+          environment: env,
+        );
         expect(r.exitCode, 0, reason: '${r.stderr}');
       }
 
@@ -377,7 +384,9 @@ void main() {
       await run(['commit', '-m', 'first', '--person', 'tester']);
 
       final m = appOf(
-        agents: CliAgentsSource(CliScSource(sc: sc.path, repo: repo.path)),
+        agents: CliAgentsSource(
+          CliScSource(sc: real, repo: repo.path, environment: env),
+        ),
       );
       await m.refresh();
       expect(m.error, isNull);
@@ -397,7 +406,10 @@ void main() {
       expect(File('${repo.path}/new.txt').existsSync(), false);
       await m.agents.merge();
       expect(m.agents.error, isNull);
-      expect(File('${repo.path}/new.txt').readAsStringSync(), 'made\n');
+      expect(
+        File('${repo.path}/new.txt').readAsStringSync(),
+        win ? 'made\r\n' : 'made\n',
+      );
       await m.show(Screen.imports);
       expect(m.error, isNull);
       expect(m.imports.imports, isEmpty);

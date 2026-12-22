@@ -107,12 +107,18 @@ class ScError implements Exception {
 class CliScSource implements ScSource {
   /// A path to [sc] counts from where the app was started. Left as typed it
   /// would count from [repo], and a repository could plant a program there.
-  CliScSource({required String sc, required this.repo})
-    : sc = sc.contains(Platform.pathSeparator) || sc.contains('/')
-          ? File(sc).absolute.path
-          : sc;
+  ///
+  /// [environment] is what it gets besides the app's own.
+  CliScSource({
+    required String sc,
+    required this.repo,
+    this.environment = const {},
+  }) : sc = sc.contains(Platform.pathSeparator) || sc.contains('/')
+           ? File(sc).absolute.path
+           : sc;
   final String sc;
   final String repo;
+  final Map<String, String> environment;
 
   /// Runs one command and reads its JSON with [parse]. Every way it can go
   /// wrong (no such program, a failure, output in another shape) is an
@@ -151,7 +157,12 @@ class CliScSource implements ScSource {
 
   Future<(int, String, String)> _start(List<String> args, String input) async {
     try {
-      final p = await Process.start(sc, args, workingDirectory: repo);
+      final p = await Process.start(
+        sc,
+        args,
+        workingDirectory: repo,
+        environment: environment,
+      );
       final out = p.stdout.transform(utf8.decoder).join();
       final err = p.stderr.transform(utf8.decoder).join();
       try {

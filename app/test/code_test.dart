@@ -372,19 +372,20 @@ void main() {
       final dir = Directory.systemTemp.createTempSync('sc-app-');
       addTearDown(() => dir.deleteSync(recursive: true));
       final repo = Directory('${dir.path}/repo')..createSync();
-      final sc = File('${dir.path}/sc')
-        ..writeAsStringSync(
-          '#!/bin/sh\nSC_HOME="${dir.path}/home" exec "$real" "\$@"\n',
-        );
-      Process.runSync('chmod', ['+x', sc.path]);
       File('${repo.path}/a.txt').writeAsStringSync('walk\n');
       File('${repo.path}/.sc-visibility').writeAsStringSync('public **\n');
-      final cli = CliScSource(sc: sc.path, repo: repo.path);
+      final cli = CliScSource(
+        sc: real,
+        repo: repo.path,
+        environment: {'SC_HOME': '${dir.path}/home'},
+      );
+      final win = Platform.isWindows;
+      final find = '${win ? 'findstr' : 'grep'} jump a.txt';
       await cli.say(['init']);
       final app = appOf(code: CliCodeSource(cli), changes: cli);
       final e = app.environment;
       await e.refresh();
-      e.typeLine('test grep jump a.txt');
+      e.typeLine('test $find');
       await e.putLine();
       e
         ..typeVarName('MODE')
@@ -396,7 +397,7 @@ void main() {
       await e.setSecret();
       await e.choose('agent.permissions', 'confined');
       expect(e.error, isNull);
-      expect(e.env!.tasks['test'], 'grep jump a.txt');
+      expect(e.env!.tasks['test'], find);
       expect(e.env!.here, {'MODE': 'a b'});
       expect(e.env!.secrets.single.isSet, true);
       expect(
@@ -427,12 +428,13 @@ void main() {
       m.type('jump\n');
       await m.runTask('test');
       await ended();
-      expect((m.job!.state, m.output, m.error), ('passed', 'jump\n', null));
-      m.setCommand(r'echo $MODE $API_KEY');
+      String said() => m.output.replaceAll('\r', '');
+      expect((m.job!.state, said(), m.error), ('passed', 'jump\n', null));
+      m.setCommand(win ? 'echo %MODE% %API_KEY%' : r'echo $MODE $API_KEY');
       await m.runCommand();
       await ended();
-      expect(m.output, 'a b [secret API_KEY]\n');
-      m.setCommand('sleep 60');
+      expect(said(), 'a b [secret API_KEY]\n');
+      m.setCommand(win ? 'ping -n 60 127.0.0.1' : 'sleep 60');
       await m.runCommand();
       await m.stop();
       await ended();
