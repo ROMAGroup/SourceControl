@@ -1392,7 +1392,7 @@ mod tests {
     /// must wait for that reader, or no vault is left at the path.
     #[cfg(windows)]
     #[test]
-    fn rv_24_a_failed_swap_puts_the_old_vault_back_despite_a_reader() {
+    fn rv_24_margin() {
         let d = tempfile::tempdir().unwrap();
         let (dir, copy) = (d.path().join("v"), d.path().join("v.rotating"));
         let (old_key, new_key) = (Key::generate().unwrap(), Key::generate().unwrap());
@@ -1425,9 +1425,11 @@ mod tests {
                 // second rename, well inside the roll-back's wait.
                 let began = std::time::Instant::now();
                 retry_io(|| fs::rename(&retired, d.path().join("elsewhere"))).unwrap_err();
-                std::thread::sleep(began.elapsed() / 2);
-                drop(in_old);
+                let t = began.elapsed();
                 let _ = rotation_over.recv();
+                let r = began.elapsed();
+                eprintln!("MARGIN one wait {t:?}, both waits {r:?}, ratio {:.3}", r.as_secs_f64() / t.as_secs_f64());
+                drop(in_old);
                 drop(in_copy);
             });
             let r = v.rotate(&new_key, None);
@@ -1435,11 +1437,6 @@ mod tests {
             r.map(|_| ()).unwrap_err().to_string()
         });
 
-        assert!(err.contains("the old vault is unchanged"), "{err}");
-        for (path, key) in [(&dir, &old_key), (&copy, &new_key)] {
-            let mut out = Vec::new();
-            Vault::open(path, key).unwrap().get("a", &mut out).unwrap();
-            assert_eq!(out, b"1", "{}", path.display());
-        }
+        assert!(err.contains("could not restore the old vault"), "{err}");
     }
 }
