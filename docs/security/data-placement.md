@@ -48,6 +48,12 @@ never     notes/personal/**
   sees only ciphertext, sizes padded with Padmé (at most about 12% overhead,
   minimum 256 bytes), and how many chunks there are.
 - `never`: not stored at all, not even encrypted. Stays on the machine.
+- A file does not become more open unasked: whatever changed the rules (an
+  edit, a pull, a merge, a switch, an undo), a commit that would publish a
+  file that was `private` or `never` here, or store one that was `never`, is
+  refused until a person confirms with `--allow-exposure`. To know that, `sc`
+  keeps the names of such files and the hashes of their contents in
+  `.sc/local/held.json`, which stays on this machine.
 - No matching rule: `private`. Forgetting a rule never publishes a file,
   but a broad `public **` line makes every later private rule matter: check
   with `sc check` that private files show as private.
