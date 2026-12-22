@@ -29,6 +29,14 @@ pub struct Pick {
     reference: Option<String>,
 }
 
+impl Pick {
+    pub fn at(r: Option<&str>) -> Pick {
+        Pick {
+            reference: r.map(String::from),
+        }
+    }
+}
+
 #[derive(Subcommand)]
 pub enum GithubCmd {
     /// Sign in, for private repositories, code search and higher limits.
@@ -221,7 +229,7 @@ pub enum OriginsCmd {
 
 type Res = Result<ExitCode, Box<dyn std::error::Error>>;
 
-fn plain_repo(text: &str) -> Result<RepoName, Box<dyn std::error::Error>> {
+pub fn plain_repo(text: &str) -> Result<RepoName, Box<dyn std::error::Error>> {
     let s = Spec::parse(text)?;
     if !s.path.is_empty() || s.ref_and_path.is_some() {
         return Err(format!("{text:?} names a place inside a repository; give OWNER/NAME").into());
@@ -232,7 +240,7 @@ fn plain_repo(text: &str) -> Result<RepoName, Box<dyn std::error::Error>> {
 /// Splits a pasted `/tree/` address for the API, which takes the branch
 /// apart from the path. Only branch names without `/` can be told apart
 /// without asking, which is nearly all of them.
-fn api_place(
+pub fn api_place(
     s: Spec,
     pick: &Pick,
 ) -> Result<(RepoName, String, Option<String>), Box<dyn std::error::Error>> {
@@ -299,6 +307,22 @@ pub fn threads_text(list: &[github::Thread]) -> String {
         s.push_str("none");
     }
     s.trim_end().to_string()
+}
+
+/// A list of issues, without what they say.
+pub fn thread_list(v: &[github::Thread]) -> String {
+    if v.is_empty() {
+        return "none".into();
+    }
+    v.iter()
+        .map(|t| {
+            threads_text(&[github::Thread {
+                body: String::new(),
+                ..t.clone()
+            }])
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 pub fn info_text(i: &github::RepoInfo) -> String {
@@ -786,23 +810,11 @@ fn threads(
     if json {
         println!("{}", serde_json::to_string(&v)?);
     } else {
-        let mut text = threads_text(&v);
-        if number.is_none() {
-            // One entry in a list is still a list.
-            text = v
-                .iter()
-                .map(|t| {
-                    threads_text(&[github::Thread {
-                        body: String::new(),
-                        ..t.clone()
-                    }])
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            if text.is_empty() {
-                text = "none".into();
-            }
-        }
+        let text = if number.is_some() {
+            threads_text(&v)
+        } else {
+            thread_list(&v)
+        };
         show(hub, &r.git_url(), &text);
     }
     Ok(())
@@ -850,6 +862,49 @@ pub fn web_save(
     finish_got(&g, json)
 }
 
+/// The record of the import at `p`, a path from the root.
+pub fn record_for(root: &std::path::Path, p: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let p = p.trim_end_matches('/');
+    let names = [
+        p.to_string(),
+        format!("{p}/{}", origin::RECORD),
+        format!("{p}.{}", origin::RECORD),
+    ];
+    origin::records(root)?
+        .into_iter()
+        .find(|a| names.contains(a))
+        .ok_or_else(|| format!("{p:?} was not brought in from elsewhere").into())
+}
+
+/// Every import, in words.
+pub fn origins_text(v: &[origin::Found]) -> String {
+    if v.is_empty() {
+        return "nothing here was brought in from elsewhere".into();
+    }
+    v.iter()
+        .map(|f| {
+            format!(
+                "{}\n    from {}\n    {} file(s), licence {}{}",
+                f.record,
+                access::clean_line(&f.origin.url),
+                f.origin.files.len(),
+                access::clean_line(
+                    f.origin
+                        .license
+                        .as_ref()
+                        .map_or("none found", |l| l.spdx.as_str())
+                ),
+                match (f.edited.len(), f.missing.len()) {
+                    (0, 0) => String::new(),
+                    (e, 0) => format!(", {e} edited here"),
+                    (e, m) => format!(", {e} edited here, {m} missing"),
+                }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 pub fn origins(cmd: Option<OriginsCmd>, who: &Who) -> Res {
     let r = here()?;
     match cmd.unwrap_or(OriginsCmd::List { json: false }) {
@@ -857,28 +912,8 @@ pub fn origins(cmd: Option<OriginsCmd>, who: &Who) -> Res {
             let v = origin::list(r.root())?;
             if json {
                 println!("{}", serde_json::to_string(&v)?);
-            } else if v.is_empty() {
-                println!("nothing here was brought in from elsewhere");
             } else {
-                for f in &v {
-                    println!(
-                        "{}\n    from {}\n    {} file(s), licence {}{}",
-                        f.record,
-                        access::clean_line(&f.origin.url),
-                        f.origin.files.len(),
-                        access::clean_line(
-                            f.origin
-                                .license
-                                .as_ref()
-                                .map_or("none found", |l| l.spdx.as_str())
-                        ),
-                        match (f.edited.len(), f.missing.len()) {
-                            (0, 0) => String::new(),
-                            (e, 0) => format!(", {e} edited here"),
-                            (e, m) => format!(", {e} edited here, {m} missing"),
-                        }
-                    );
-                }
+                println!("{}", origins_text(&v));
             }
         }
         OriginsCmd::Check { json } => {
@@ -910,20 +945,10 @@ pub fn origins(cmd: Option<OriginsCmd>, who: &Who) -> Res {
             json,
         } => {
             let hub = Hub::new(outside(who)?)?;
-            let all = origin::records(r.root())?;
             let chosen: Vec<String> = match &path {
                 Some(p) => {
                     let p = origin::from_root(r.root(), &std::env::current_dir()?, p)?;
-                    let names = [
-                        p.clone(),
-                        format!("{p}/{}", origin::RECORD),
-                        format!("{p}.{}", origin::RECORD),
-                    ];
-                    let v: Vec<_> = all.into_iter().filter(|a| names.contains(a)).collect();
-                    if v.is_empty() {
-                        return Err(format!("{p:?} was not brought in from elsewhere").into());
-                    }
-                    v
+                    vec![record_for(r.root(), &p)?]
                 }
                 None if pick.reference.is_some() => {
                     return Err("--ref needs the folder or file to update".into());

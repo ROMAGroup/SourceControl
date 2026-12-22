@@ -1064,13 +1064,16 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 println!("\n    {}\n", c.message.replace('\n', "\n    "));
                 changes_text(&changes);
                 if patch {
-                    print_patches(
-                        &r,
-                        c.parents.first().map(String::as_str),
-                        Some(&id),
-                        &changes,
-                        v.as_ref(),
-                    )?;
+                    print!(
+                        "{}",
+                        patches(
+                            &r,
+                            c.parents.first().map(String::as_str),
+                            Some(&id),
+                            &changes,
+                            v.as_ref(),
+                        )
+                    );
                 }
             }
         }
@@ -1099,7 +1102,10 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             if json {
                 println!("{}", json!({ "from": a, "to": b, "changes": changes }));
             } else {
-                print_patches(&r, a.as_deref(), b.as_deref(), &changes, v.as_ref())?;
+                print!(
+                    "{}",
+                    patches(&r, a.as_deref(), b.as_deref(), &changes, v.as_ref())
+                );
             }
         }
         RepoCmd::Cat { rev, path } => {
@@ -1793,13 +1799,15 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
     Ok(ExitCode::SUCCESS)
 }
 
-fn print_patches(
+/// The changes as one patch.
+pub fn patches(
     r: &Repo,
     from: Option<&str>,
     to: Option<&str>,
     changes: &[sc::repo::Change],
     v: Option<&vault::Vault>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> String {
+    let mut out = String::new();
     for c in changes {
         let old = match from {
             Some(f) if c.change != "added" => r.read_file(f, &c.path, v).ok(),
@@ -1818,14 +1826,16 @@ fn print_patches(
             }
         };
         match (text(&old), text(&new)) {
-            (Some(a), Some(b)) => print!(
-                "{}",
-                merge::unified(&a, &b, &format!("a/{}", c.path), &format!("b/{}", c.path))
-            ),
-            _ => println!("binary file {} {}", c.path, c.change),
+            (Some(a), Some(b)) => out.push_str(&merge::unified(
+                &a,
+                &b,
+                &format!("a/{}", c.path),
+                &format!("b/{}", c.path),
+            )),
+            _ => out.push_str(&format!("binary file {} {}\n", c.path, c.change)),
         }
     }
-    Ok(())
+    out
 }
 
 fn git(args: &[&str]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {

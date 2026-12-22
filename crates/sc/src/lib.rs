@@ -10,6 +10,7 @@
 #![warn(missing_docs)]
 
 pub mod access;
+pub mod agent;
 pub mod audit;
 pub mod config;
 pub mod crypto;

@@ -6829,6 +6829,30 @@ impl Repo {
         v: Option<&Vault>,
         remote_vault: Option<&Vault>,
     ) -> Result<(Repo, Vec<SyncResult>)> {
+        Repo::clone_some(src, dst, None, by, v, remote_vault)
+    }
+
+    /// [`Repo::clone_from`] with only `branch`, which becomes the current
+    /// one: a small copy for one piece of work.
+    pub fn clone_branch(
+        src: &Path,
+        dst: &Path,
+        branch: &str,
+        by: &By,
+        v: Option<&Vault>,
+        remote_vault: Option<&Vault>,
+    ) -> Result<Repo> {
+        Ok(Repo::clone_some(src, dst, Some(branch), by, v, remote_vault)?.0)
+    }
+
+    fn clone_some(
+        src: &Path,
+        dst: &Path,
+        only: Option<&str>,
+        by: &By,
+        v: Option<&Vault>,
+        remote_vault: Option<&Vault>,
+    ) -> Result<(Repo, Vec<SyncResult>)> {
         let from = Repo::open(src)?;
         if dst.join(DIR).exists() {
             return Err(RepoError::Setup(format!(
@@ -6848,10 +6872,14 @@ impl Repo {
         vault::write_atomic(&repo.dir.join("config.json"), &cfg)?;
         let src_refs = from.read_refs()?;
         let mut refs = repo.read_refs()?;
-        refs.head = src_refs.head.clone();
+        refs.head = only.map_or_else(|| src_refs.head.clone(), String::from);
         repo.write_refs(&refs)?;
         let mut out = Vec::new();
-        for b in src_refs.branches.keys() {
+        for b in src_refs
+            .branches
+            .keys()
+            .filter(|b| only.is_none_or(|o| o == b.as_str()))
+        {
             out.push(repo.pull_inner(src, b, false, by, v, remote_vault, false)?);
         }
         repo.set_remote(src)?;
