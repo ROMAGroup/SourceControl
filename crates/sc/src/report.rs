@@ -181,6 +181,12 @@ pub fn render(title: &str, reports: &[FileReport], s: &Summary) -> String {
                 f.column
             ));
         }
+        if r.more > 0 {
+            h.push_str(&format!(
+                "<span class=\"finding\">and {} more</span>",
+                r.more
+            ));
+        }
         h.push_str("</td></tr>");
     }
     h.push_str(&format!(

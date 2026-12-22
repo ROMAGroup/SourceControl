@@ -43,7 +43,7 @@ never     notes/personal/**
 ```
 - `public`: stored in plaintext, shown in the public view. Blocked if the
   secret scan finds a credential; flagged for review if it finds a possible
-  server address or the file could not be scanned (binary or over 8 MiB).
+  server address or the file is binary, where only readable text is checked.
 - `private`: encrypted into the vault before leaving the machine. The server
   sees only ciphertext, sizes padded with Padmé (at most about 12% overhead,
   minimum 256 bytes), and how many chunks there are.
