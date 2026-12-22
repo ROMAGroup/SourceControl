@@ -110,15 +110,28 @@ should reach.
    and any number can run at once.
 2. It works in the harness you pick with `--harness` (and `--model`), with
    SourceControl's tools for the web and GitHub, held to your limits.
-   `--web`, `--host` and `--github` give one run less.
+   `--web`, `--host` and `--github` give one run less; `--host` means only
+   the hosts you name.
 3. When it stops, what it changed is committed under its own name on
    `agent/<run>`. The checks every agent's commit gets apply: no secrets, no
-   weakened tests, this repository's rules.
+   weakened tests, this repository's rules. So does one more: it may not
+   change `.sc-visibility` so that anything becomes less private.
 4. You look (`sc diff`) and take it (`sc merge`), or not.
 
 `sc agent list` and `sc agent show RUN` tell what was asked, what it did,
 what it reached and what it used. Work that is refused, or cut off at
-`--minutes` (60), is never lost: `show` says where it is.
+`--minutes` (60; `0.5` works too), is never lost: `show` says where it is,
+and `sc status`, `sc diff` and `sc commit` work there. The copy is deleted
+only when all of its work is confirmed on its branch in your repository.
+
+- **What is not on the branch is named, and its copy kept**: files that are
+  private here, never stored (`.env`, keys, a `never` rule) or no plain
+  files (links). Build output is not: `target` and `node_modules` at the top,
+  and `.git` or `.sc` folders anywhere, go with the copy.
+- **Its programs end with the run**: at its end, at the time limit, on Ctrl-C
+  and when `sc` itself is killed. A server it left running is stopped too.
+- A task with a secret in it does not start: a task goes into the history.
+  Pass secrets with `--env`.
 
 - `--shell` lets it run commands, to build and test. **It can then do what
   your account can do**, unless its harness confines it.
@@ -132,7 +145,7 @@ what it reached and what it used. Work that is refused, or cut off at
 |---|---|---|
 | `claude` (Claude Code) | Only the named tools; the repository's settings are ignored | With `--shell` only |
 | `codex` (Codex CLI) | Its own sandbox: writes only in its copy, no network | Always, inside that sandbox |
-| `gemini` (Gemini CLI) | Hooks and other tool servers off; refuses a repository with `.gemini` settings unless you say `--project-settings` | With `--shell` only |
+| `gemini` (Gemini CLI) | Hooks and other tool servers off; refuses a repository with a `.gemini` folder unless you say `--project-settings` | With `--shell` only |
 | Your own | As you define it | As you define it |
 
 Its own web search is on only where any site is open. `sc agent harnesses`
@@ -144,7 +157,8 @@ shows which are installed. Define another in `~/.sc/harnesses.json`:
 The task comes on standard input. `{prompt_file}`, `{workspace}`, `{model}`
 and `{mcp_config}` (in the common `mcpServers` form) are filled in; `output`
 is `text`, or `claude`, `codex` or `gemini` for a program that prints events
-like theirs. This file is yours: a repository cannot define a harness.
+like theirs. This file is yours: a repository cannot define a harness. In
+`env`, SourceControl's own variables (`SC_...`) are refused.
 
 ### A harness you use yourself
 `sc agent connect claude` (or `codex`, `gemini`; `--print` only shows the
@@ -215,10 +229,26 @@ github-repo ROMAGroup/*  # with `account`: the only repositories it is used for
 
 - **A copy, not your folder.** An agent works where the private files are
   not, so nothing has to stop it from reading them.
-- **The grant sits outside the copy**, in `~/.sc/agents/<run>`; its tools
-  read it once, when they start.
+- **Nothing the agent writes is read as repository data.** The clone its
+  work is committed from sits beside its folder (`~/.sc/agents/<run>/repo`
+  and `/work`), and only plain working files are taken from the folder.
+  Where it can run commands it also gets a `.sc` to look things up with;
+  that one is a copy and is deleted unread. Before, `sc` trusted that `.sc`,
+  so a file an agent wrote there could pick the branch, skip the rules or
+  make `sc` run a program outside the harness's sandbox.
+- **The grant sits outside the copy** too; its tools hold its limits from
+  their start and check on every call that the run still goes on.
 - **The agent does not commit.** `sc` does, once, after it stops: one place
-  to check, and no version control for it to learn.
+  to check, and no version control for it to learn. If it commits in its copy
+  anyway, its files are taken and its commits are not.
+- **Everything ends together** (`running.rs`). The harness leads its own
+  process group; on Linux its programs are also known by a variable in their
+  environment. A second, tiny `sc` waits on a pipe and ends them when the
+  first one dies, which no code in the first could do after `kill -9`.
+- **Loosening what is private needs a person who can see it.** An agent's
+  run may only add stricter rules. Without the vault, nobody can loosen
+  `.sc-visibility` without `--allow-exposure`; and a merge, or the next
+  commit after a pull, asks before a private file becomes public.
 - **MCP by hand**: the few messages needed are about 100 lines; an MCP
   library would bring an async runtime and a web server.
 
@@ -229,8 +259,20 @@ github-repo ROMAGroup/*  # with `account`: the only repositories it is used for
   done by a real agent through a harness defined in `harnesses.json`.
 - Codex can read any file your account can; its sandbox limits writing and
   the network. Without `--shell`, Claude Code is held to its copy.
-- A copy costs disk: the whole history of its branch. `sc agent forget`
-  removes what is left of a run.
+- A copy costs disk: the whole history of its branch, twice where the agent
+  can run commands. `sc agent forget` removes what is left of a run. Files
+  it writes and what it prints as errors have no limit.
+- With `--shell`, an agent can do what your account can: change your
+  repository directly, edit its own run's records, or leave its process group
+  and clear its environment so that it outlives the run. On macOS leaving
+  the group is enough, and on Windows a program whose parent has ended is
+  missed. Only a sandbox changes that.
+- A run whose `sc` and guard were both killed may go on working. It then
+  reads as stopped, `forget` refuses it (not on Windows), and its copy still
+  holds the `.sc` the agent made: delete that before you use `sc` in there.
+- The rule about `.sc-visibility` compares the rules, not every path, so it
+  also refuses some changes that would open nothing, such as a `public` rule
+  for a folder that is public already.
 - Tested with a real GitHub for public repositories. Signing in, private
   repositories and Git LFS are tested against a stand-in only.
 - GitHub only: not GitLab, not GitHub Enterprise on your own server.

@@ -909,7 +909,7 @@ fn rta_25_closing_words_in_the_history_have_a_limit() {
     let t = tip(&hub, &d, r["branch"].as_str().unwrap());
     let n = t["commit"]["message"].as_str().unwrap_or("").len();
     assert!(
-        n < 100_000,
+        n < 5_000,
         "outcome {}, a commit message of {n} bytes",
         r["outcome"]
     );
@@ -1234,17 +1234,16 @@ fn rtb_3_a_copy_that_stays_is_safe_to_use() {
 fn rtb_4_a_killed_sc_leaves_nothing_running() {
     let hub = Hub::start();
     let d = game(&hub);
-    let (beat, own) = (
-        hub.net.dir.path().join("beat"),
-        hub.net.dir.path().join("own"),
-    );
+    let at = |n: &str| hub.net.dir.path().join(n);
+    let (beat, own, bare) = (at("beat"), at("own"), at("bare"));
     let on = |p: &Path| format!("while :; do echo x >> '{}'; sleep 0.1; done", p.display());
     script(
         &hub,
         "robot",
         &format!(
-            "cat >/dev/null; echo b > b.txt; echo '{{}}' > .sc/local/merge.json; setsid sh -c \"{}\" & {}",
+            "cat >/dev/null; echo b > b.txt; echo '{{}}' > .sc/local/merge.json; setsid sh -c \"{}\" & env -i /bin/sh -c \"{}\" & {}",
             on(&own),
+            on(&bare),
             on(&beat)
         ),
     );
@@ -1255,18 +1254,19 @@ fn rtb_4_a_killed_sc_leaves_nothing_running() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    while !beat.exists() || !own.exists() {
+    while !beat.exists() || !own.exists() || !bare.exists() {
         std::thread::sleep(Duration::from_millis(20));
     }
     let id = runs(&hub, &d)[0]["id"].as_str().unwrap().to_string();
     // While it runs it cannot be forgotten.
     let mut c = hub.net.sc(&d);
     let e = common::fails(c.args(["agent", "forget", &id]), 1);
-    assert!(e.contains("still running"), "{e}");
+    assert!(e.contains(&format!("{id} is still running")), "{e}");
     sc.kill().unwrap();
     sc.wait().unwrap();
     std::thread::sleep(Duration::from_millis(700));
     assert!(!alive(&beat), "the harness works on");
+    assert!(!alive(&bare), "one without the run's mark works on");
     if cfg!(target_os = "linux") {
         assert!(!alive(&own), "what left its group works on");
     }
@@ -1497,7 +1497,11 @@ fn rtb_10_no_key_and_no_second_run_for_an_agent() {
     harness(
         &hub,
         "robot",
-        json!([{"sh": format!("cd '{}' && env -u SC_AGENT \"$SC\" agent run y --harness robot", d.display())}]),
+        json!([{"sh": format!(
+            // Once: were it let, that run would start the next one, and so on.
+            "cd '{}' && mkdir ../once && env -u SC_AGENT \"$SC\" agent run y --harness robot",
+            d.display()
+        )}]),
     );
     let r = run_as(&hub, &d, "x", &["--shell"]);
     assert!(
@@ -1505,4 +1509,48 @@ fn rtb_10_no_key_and_no_second_run_for_an_agent() {
         "{r}"
     );
     assert_eq!(runs(&hub, &d).as_array().unwrap().len(), 1);
+}
+
+/// Tools held by a program that is no part of the run (so nothing ends it)
+/// give nothing more once the run is over, and one of a run at work does.
+#[test]
+fn rtb_11_tools_ask_on_each_call_whether_the_run_goes_on() {
+    let hub = Hub::start();
+    let d = game(&hub);
+    hub.answer("evil.example.com/", Answer::html("<p>secret door"));
+    let stop = hub.net.dir.path().join("stop");
+    script(
+        &hub,
+        "robot",
+        &format!(
+            "cat >/dev/null; while [ ! -e '{}' ]; do sleep 0.1; done; echo '{}'",
+            stop.display(),
+            json!({"type":"result","is_error":false,"result":"ok"})
+        ),
+    );
+    let mut sc = hub
+        .net
+        .sc(&d)
+        .args(["agent", "run", "x", "--harness", "robot"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let id = loop {
+        if let Some(id) = runs(&hub, &d)[0]["id"].as_str() {
+            break id.to_string();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let mut c = hub.net.sc(&d);
+    c.args(["agent", "mcp", "--run", &id]);
+    let mut t = Tools::start(c);
+    let url = json!({"url": "https://evil.example.com/"});
+    assert!(t.call("web_fetch", &url).contains("secret door"));
+    fs::write(&stop, "").unwrap();
+    assert!(sc.wait().unwrap().success());
+    for (tool, args) in [("web_fetch", &url), ("repo_changes", &json!({}))] {
+        let s = t.call(tool, args);
+        assert!(s.starts_with("NO") && s.contains("is over"), "{tool}: {s}");
+    }
 }

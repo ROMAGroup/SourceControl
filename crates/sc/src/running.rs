@@ -17,11 +17,13 @@
 
 use std::io::{self, Read, Write};
 use std::process::{Child, Command, Stdio};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 /// Names the run in the environment of all its programs.
 pub const MARK: &str = "SC_AGENT_RUN";
 /// How long programs get to stop by themselves.
+#[cfg(unix)]
 const GRACE: Duration = Duration::from_secs(5);
 
 /// A started program that ends, with what it started, when this is dropped.
