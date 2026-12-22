@@ -1,0 +1,21 @@
+diff --git a/crates/sc/src/vault.rs b/crates/sc/src/vault.rs
+index 0ea2509..8e3274d 100644
+--- a/crates/sc/src/vault.rs
++++ b/crates/sc/src/vault.rs
+@@ -1421,11 +1421,13 @@ mod tests {
+                     .unwrap();
+                 let in_old = File::open(retired.join("index")).unwrap();
+                 // Time a wait that gives up while the rotation's own one
+-                // does, then stay half as long again: past the end of the
+-                // second rename, well inside the roll-back's wait.
++                // does, then stay a little longer: past the end of the second
++                // rename, well inside the roll-back's wait of at least 2 s.
++                // Not a share of the measured time: on a loaded runner that
++                // can outlast the roll-back.
+                 let began = std::time::Instant::now();
+                 retry_io(|| fs::rename(&retired, d.path().join("elsewhere"))).unwrap_err();
+-                std::thread::sleep(began.elapsed() / 2);
++                std::thread::sleep(std::time::Duration::from_millis(500));
+                 drop(in_old);
+                 let _ = rotation_over.recv();
+                 drop(in_copy);
