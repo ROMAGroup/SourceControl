@@ -715,12 +715,15 @@ pub struct FileReport {
 
 /// Classifies and scans one file's contents.
 pub fn check_file(policy: &Policy, rel: &str, data: Option<&[u8]>) -> FileReport {
+    check_scanned(policy, rel, data.map(scan::scan_bytes))
+}
+
+/// [`check_file`] with the scan already done, for contents read piece by
+/// piece. No scan: not a regular file.
+pub fn check_scanned(policy: &Policy, rel: &str, scan: Option<scan::ScanResult>) -> FileReport {
     let class = policy.classify(rel);
-    let (findings, skipped) = match data {
-        Some(d) => {
-            let r = scan::scan_bytes(d);
-            (r.findings, r.skipped)
-        }
+    let (findings, skipped) = match scan {
+        Some(r) => (r.findings, r.skipped),
         None => (vec![], Some("not a regular file")),
     };
     let worst = findings.iter().map(|f| f.severity).max();
@@ -784,12 +787,8 @@ pub fn check_tree(root: &Path, policy: &Policy) -> io::Result<Vec<FileReport>> {
             }
             let rel = rel_path(root, &path);
             if ft.is_file() {
-                let mut data = Vec::new();
-                use io::Read;
-                fs::File::open(&path)?
-                    .take(scan::MAX_SCAN as u64 + 1)
-                    .read_to_end(&mut data)?;
-                out.push(check_file(policy, &rel, Some(&data)));
+                let scan = scan::scan_reader(fs::File::open(&path)?, scan::cores())?;
+                out.push(check_scanned(policy, &rel, Some(scan)));
             } else {
                 out.push(check_file(policy, &rel, None));
             }

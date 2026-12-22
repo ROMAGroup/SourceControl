@@ -370,7 +370,9 @@ fn secrets(ctx: &AuditContext) -> Vec<AuditFinding> {
         if c.change == "deleted" || !c.public {
             continue;
         }
-        let Ok(data) = fs::read(ctx.dir.join(&c.path)) else {
+        let scan =
+            fs::File::open(ctx.dir.join(&c.path)).and_then(|f| scan::scan_reader(f, scan::cores()));
+        let Ok(r) = scan else {
             out.push(AuditFinding {
                 severity: Severity::High,
                 rule: "secret:unreadable".into(),
@@ -380,7 +382,6 @@ fn secrets(ctx: &AuditContext) -> Vec<AuditFinding> {
             });
             continue;
         };
-        let r = scan::scan_bytes(&data);
         for f in r.findings {
             out.push(AuditFinding {
                 severity: match f.severity {
@@ -430,18 +431,21 @@ enum Text {
     /// (RT AU-5): a risky line in a file with one NUL is still found.
     Read(String, Option<String>),
     /// Too large to read; reported, never skipped in silence (RT AU-7).
-    TooLarge(usize),
+    TooLarge(u64),
     /// Could not be read.
     Unreadable,
 }
 
 fn texts(ctx: &AuditContext, c: &ChangedPath) -> Text {
-    let Ok(data) = fs::read(ctx.dir.join(&c.path)) else {
+    // Its size first: a file too large to judge is not read at all.
+    let file = ctx.dir.join(&c.path);
+    let size = fs::metadata(&file).map_or(0, |m| m.len());
+    if size > scan::MAX_SCAN as u64 {
+        return Text::TooLarge(size);
+    }
+    let Ok(data) = fs::read(&file) else {
         return Text::Unreadable;
     };
-    if data.len() > scan::MAX_SCAN {
-        return Text::TooLarge(data.len());
-    }
     let old = (ctx.base_file)(&c.path).map(|b| String::from_utf8_lossy(&b).into_owned());
     Text::Read(String::from_utf8_lossy(&data).into_owned(), old)
 }
