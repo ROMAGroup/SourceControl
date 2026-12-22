@@ -588,3 +588,69 @@ fn rv_16_upgrade_racing_rotation_never_restores_the_old_header() {
         assert!(matches!(Vault::open(&dir, &k), Err(VaultError::WrongKey)));
     }
 }
+
+/// Rotates a small vault while `reader` runs beside it, then checks that the
+/// new key opens it and nothing half-done is left. `reader` gets the vault,
+/// the copy's path and a flag that is set once the rotation is over.
+fn rotate_beside(reader: impl FnOnce(&Path, &Path, &AtomicBool) + Send + 'static) {
+    let (_d, dir, k) = new_vault();
+    let copy = dir.with_file_name("v.rotating");
+    let done = Arc::new(AtomicBool::new(false));
+    let (ready, go) = mpsc::channel();
+    let h = {
+        let (dir, copy, done) = (dir.clone(), copy.clone(), done.clone());
+        std::thread::spawn(move || {
+            ready.send(()).unwrap();
+            reader(&dir, &copy, &done);
+        })
+    };
+    go.recv().unwrap();
+    let nk = Key::generate().unwrap();
+    let r = Vault::open(&dir, &k).unwrap().rotate(&nk, None);
+    done.store(true, Ordering::Relaxed);
+    h.join().unwrap();
+    r.map(|_| ()).expect("a reader made the rotation fail");
+    let mut out = Vec::new();
+    Vault::open(&dir, &nk).unwrap().get("a", &mut out).unwrap();
+    assert_eq!(out, b"1");
+    assert!(!copy.exists());
+}
+
+/// Longer than a rotation of one small entry needs to reach its renames, and
+/// well under the 2 s that `retry_io` waits.
+const READ_HOLD: Duration = Duration::from_millis(800);
+
+fn wait_until(done: &AtomicBool, mut f: impl FnMut() -> bool) {
+    while !f() && !done.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// RV-22: on Windows a directory with a file open inside it cannot be
+/// renamed, so one reader at the wrong moment made a rotation fail with
+/// "Access is denied" (CI, 2026-12-22, `rv_14`). Other systems allow it.
+#[test]
+fn rv_22_rotation_waits_for_a_reader_of_the_old_vault() {
+    rotate_beside(|dir, copy, done| {
+        let f = fs::File::open(dir.join("index")).unwrap();
+        wait_until(done, || copy.exists());
+        std::thread::sleep(READ_HOLD);
+        drop(f);
+    });
+}
+
+/// RV-23: the same for the second rename, which moves the copy into place. It
+/// matters more: until it is done there is no vault at the path.
+#[test]
+fn rv_23_rotation_waits_for_a_reader_of_the_new_copy() {
+    rotate_beside(|dir, copy, done| {
+        let mut f = None;
+        wait_until(done, || {
+            f = fs::File::open(copy.join("vault.json")).ok();
+            f.is_some()
+        });
+        wait_until(done, || !dir.exists());
+        std::thread::sleep(READ_HOLD);
+        drop(f);
+    });
+}
