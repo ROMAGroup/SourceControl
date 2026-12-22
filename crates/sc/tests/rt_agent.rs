@@ -1554,3 +1554,25 @@ fn rtb_11_tools_ask_on_each_call_whether_the_run_goes_on() {
         assert!(s.starts_with("NO") && s.contains("is over"), "{tool}: {s}");
     }
 }
+
+/// A program that hid from the end of the run and still writes: the work is
+/// not called safe, and the copy stays.
+#[test]
+fn rtb_12_a_folder_that_still_changes_is_not_deleted() {
+    let hub = Hub::start();
+    let d = game(&hub);
+    let stop = hub.net.dir.path().join("stop");
+    script(
+        &hub,
+        "robot",
+        &format!(
+            "cat >/dev/null; env -i setsid /bin/sh -c 'i=0; while [ ! -e {} ] && [ $i -lt 9000 ]; do i=$((i+1)); echo x > f$i; sleep 0.001; done' >/dev/null 2>&1 & sleep 0.2; echo '{}'",
+            stop.display(),
+            json!({"type":"result","is_error":false,"result":"ok"})
+        ),
+    );
+    let r = run(&hub, &d);
+    fs::write(&stop, "").unwrap();
+    assert_eq!(r["outcome"], "refused", "{r}");
+    assert!(dir_of(&hub, &r).join("work/f1").is_file());
+}
