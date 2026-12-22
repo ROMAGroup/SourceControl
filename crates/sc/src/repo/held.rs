@@ -434,9 +434,7 @@ impl Repo {
             // Moving or copying what is closed to a more open path counts
             // too (RT-H11), unless it is as open somewhere already.
             let plain = f.plain.as_str();
-            let known = public.contains(f.blob.as_str())
-                || f.class == Class::Private && private.contains(plain);
-            if f.len > 0 && !known && p != policy::POLICY_FILE {
+            if f.len > 0 && !public.contains(f.blob.as_str()) {
                 let long = f.len >= MIN_CONTENTS;
                 was.push((private.contains(plain)).then_some(Class::Private));
                 was.push((new_private.contains(plain)).then_some(Class::Private));
@@ -517,27 +515,17 @@ impl Repo {
                 said.contents.insert(f.plain.clone(), g);
             }
         }
-        let plain: HashMap<&str, &str> = files
-            .iter()
-            .map(|f| (f.rel.as_str(), f.plain.as_str()))
-            .collect();
         for (p, h) in &was.now.files {
-            // (A name that is not readable text cannot be looked up.)
+            // (A name that is not text counts as gone: its contents are known.)
             let gone = || {
                 h.hash.is_some()
-                    && !p.contains(char::REPLACEMENT_CHARACTER)
                     && fs::symlink_metadata(self.root.join(p))
                         .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
             };
             if names.contains(&fold_name(p)) {
                 said.files.insert(p.clone(), h.clone());
-            } else if let Some(e) = new.get(p) {
-                let as_it_was = |k: &&String| {
-                    **k == e.key || plain.get(p.as_str()).is_some_and(|x| *x == k.as_str())
-                };
-                if let Some(hash) = h.hash.as_ref().filter(|k| !as_it_was(k)) {
-                    held.now.note(hash.clone(), h.never, p);
-                }
+            } else if new.contains_key(p) {
+                // It says itself what it is.
             } else if gone() {
                 if let Some(hash) = h.hash.clone() {
                     held.now.note(hash, h.never, p);

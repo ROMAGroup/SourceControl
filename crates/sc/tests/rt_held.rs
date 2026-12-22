@@ -431,6 +431,21 @@ fn private_rules_without_the_vault_keep_everything_closed() {
     }
 }
 
+/// The rules of the commit that is undone are private, and there is no vault
+/// to read them with: they may have closed anything.
+#[test]
+fn an_undo_of_rules_that_cannot_be_read_holds_everything() {
+    let w = W::new();
+    let d = w.repo(OPEN);
+    let hidden = "public **\nprivate .sc-visibility\nnever local/**\n";
+    w.rules(&d, hidden, "hidden");
+    put(&d, "local/plan.txt", SECRET);
+    put(&d, ".sc-visibility", OPEN);
+    w.ok(&d, false, &["undo"]);
+    assert!(!w.sc(&d, false, &BOT), "{}", w.log.borrow());
+    w.shut(&d, SECRET);
+}
+
 /// First `never`, then private by the next branch, then open by what an
 /// undo goes back to: it stays `never` until somebody is asked.
 #[test]
@@ -476,15 +491,18 @@ fn a_held_file_under_another_name_is_known() {
 #[test]
 fn a_copy_of_their_private_file_after_an_abort() {
     let w = W::new();
-    let d = two(&w, OPEN, PRIVATE);
-    w.ok(&d, true, &["switch", "b"]);
+    let r = two(&w, OPEN, PRIVATE);
+    w.ok(&r, true, &["switch", "b"]);
     put(
-        &d,
+        &r,
         "local/plan.txt",
         &format!("{SECRET}, and long enough\n"),
     );
-    w.ok(&d, true, &["commit", "-m", "plan"]);
-    w.ok(&d, true, &["switch", "main"]);
+    w.ok(&r, true, &["commit", "-m", "plan"]);
+    w.ok(&r, true, &["switch", "main"]);
+    // A clone, where their branch was never the current one.
+    w.ok(w.top.path(), true, &["clone", "r", "clone"]);
+    let d = w.top.path().join("clone");
     put(&d, "b.txt", "ours\n");
     w.ok(&d, true, &["commit", "-m", "ours"]);
     assert!(!w.sc(&d, true, &["merge", "b"]));
@@ -622,4 +640,148 @@ fn a_private_file_carried_under_open_rules_stays_closed() {
             w.shut(&d, SECRET);
         }
     }
+}
+
+/// Their private file, moved to a public name while the merge waits.
+#[test]
+fn a_private_file_of_theirs_moved_during_a_merge() {
+    let w = W::new();
+    let d = w.repo(PRIVATE);
+    w.ok(&d, true, &["switch", "-c", "b"]);
+    put(&d, "a.txt", "theirs\n");
+    put(
+        &d,
+        "local/plan.txt",
+        &format!("{SECRET}, and long enough\n"),
+    );
+    w.ok(&d, true, &["commit", "-m", "theirs"]);
+    w.ok(&w.top.path().join("r"), true, &["switch", "main"]);
+    put(&d, "a.txt", "ours\n");
+    w.ok(&d, true, &["commit", "-m", "ours"]);
+    w.ok(w.top.path(), true, &["clone", "r", "clone"]);
+    let d = w.top.path().join("clone");
+    assert!(!w.sc(&d, true, &["merge", "b"]));
+    fs::rename(d.join("local/plan.txt"), d.join("moved.txt")).unwrap();
+    put(&d, "a.txt", "both\n");
+    assert!(!w.sc(&d, true, &BOT), "{}", w.log.borrow());
+    w.shut(&d, SECRET);
+}
+
+/// The same text in the open and in private, as a licence: one more copy in
+/// the open tells nobody anything new.
+#[test]
+fn a_copy_of_what_is_public_anyway_does_not_ask() {
+    let w = W::new();
+    let d = w.repo(PRIVATE);
+    for p in ["LICENSE", "local/LICENSE"] {
+        put(&d, p, "All rights reserved, as ever.\n");
+        w.ok(&d, true, &["commit", "-m", p]);
+    }
+    put(&d, "docs/LICENSE", "All rights reserved, as ever.\n");
+    w.ok(&d, true, &BOT);
+}
+
+/// Before there are rules everything is private, the first rules too: that
+/// they are written is no question.
+#[test]
+fn the_first_rules_do_not_ask() {
+    let w = W::new();
+    let d = w.top.path().join("r");
+    fs::create_dir_all(&d).unwrap();
+    w.ok(&d, false, &["init"]);
+    put(&d, "a.txt", "a\n");
+    w.ok(&d, true, &["commit", "-m", "first"]);
+    put(&d, ".sc-visibility", "public .sc-visibility\n");
+    w.ok(&d, true, &BOT);
+}
+
+/// Carried along by a commit without the vault under open rules, and edited:
+/// the next one without the vault knows it from the list of private files.
+#[test]
+fn a_carried_private_file_stays_closed_without_the_vault() {
+    let w = W::new();
+    let d = w.repo(PRIVATE);
+    put(&d, "local/plan.txt", "a plan of some length\n");
+    w.ok(&d, true, &["commit", "-m", "plan"]);
+    let away = w.top.path().join("away");
+    fs::rename(d.join("local"), &away).unwrap();
+    put(&d, ".sc-visibility", OPEN);
+    w.ok(&d, false, &["commit", "-m", "open", "--skip-private"]);
+    fs::rename(&away, d.join("local")).unwrap();
+    put(&d, "local/plan.txt", SECRET);
+    let blind = ["--agent", "bot", "commit", "-m", "x", "--skip-private"];
+    assert!(!w.sc(&d, false, &blind), "{}", w.log.borrow());
+    w.shut(&d, SECRET);
+}
+
+/// Their private file, left out of the merge by the person who settled it,
+/// is known when a copy of it turns up later.
+#[test]
+fn a_private_file_of_theirs_that_the_merge_left_out() {
+    let w = W::new();
+    let r = w.repo(PRIVATE);
+    w.ok(&r, true, &["switch", "-c", "b"]);
+    put(&r, "a.txt", "theirs\n");
+    put(
+        &r,
+        "local/plan.txt",
+        &format!("{SECRET}, and long enough\n"),
+    );
+    w.ok(&r, true, &["commit", "-m", "theirs"]);
+    w.ok(&r, true, &["switch", "main"]);
+    put(&r, "a.txt", "ours\n");
+    w.ok(&r, true, &["commit", "-m", "ours"]);
+    w.ok(w.top.path(), true, &["clone", "r", "clone"]);
+    let d = w.top.path().join("clone");
+    assert!(!w.sc(&d, true, &["merge", "b"]));
+    let away = w.top.path().join("away");
+    fs::rename(d.join("local/plan.txt"), &away).unwrap();
+    put(&d, "a.txt", "both\n");
+    w.ok(&d, true, &["commit", "-m", "merged"]);
+    fs::rename(&away, d.join("copy.txt")).unwrap();
+    assert!(!w.sc(&d, true, &BOT), "{}", w.log.borrow());
+    w.shut(&d, SECRET);
+}
+
+/// A yes counts for the file, also when its name is spelled another way,
+/// and so does taking it back.
+#[test]
+fn a_yes_counts_for_a_name_in_another_case() {
+    let w = W::new();
+    let d = two(&w, NEVER, OPEN);
+    put(&d, "local/Plan.txt", "one\n");
+    w.ok(&d, true, &["switch", "b"]);
+    fs::remove_file(d.join("local/Plan.txt")).unwrap();
+    put(&d, "local/plan.txt", "two\n");
+    assert!(!w.sc(&d, true, &BOT));
+    w.ok(&d, true, &["commit", "-m", "yes", "--allow-exposure"]);
+    w.ok(&d, true, &["undo"]);
+    put(&d, "local/plan.txt", SECRET);
+    assert!(!w.sc(&d, true, &BOT));
+    w.shut(&d, SECRET);
+    // An undo of the undo is the yes again.
+    put(&d, "local/plan.txt", "two\n");
+    w.ok(&d, true, &["undo"]);
+    put(&d, "local/plan.txt", "three\n");
+    w.ok(&d, true, &BOT);
+}
+
+/// Too large to be known by its contents: its name stays held while it is
+/// away. An empty one says nothing.
+#[test]
+fn a_large_file_is_held_by_its_name_and_an_empty_one_is_not() {
+    let w = W::new();
+    let d = two(&w, NEVER, OPEN);
+    let large = format!("{SECRET}\n{}", "x".repeat(2 << 20));
+    put(&d, "local/large", &large);
+    put(&d, "local/empty", "");
+    w.ok(&d, true, &["switch", "b"]);
+    fs::remove_dir_all(d.join("local")).unwrap();
+    put(&d, "c.txt", "c\n");
+    w.ok(&d, true, &BOT);
+    put(&d, "local/empty", "");
+    w.ok(&d, true, &BOT);
+    put(&d, "local/large", &large);
+    assert!(!w.sc(&d, true, &BOT), "{}", w.log.borrow());
+    w.shut(&d, SECRET);
 }

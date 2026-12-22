@@ -158,24 +158,30 @@ fn hole_merge_killed_before_merge_json_publishes_their_private_file() {
 /// that close it are not (`strace -e inject=rename:signal=SIGKILL:when=6`).
 #[test]
 fn hole_pull_killed_before_the_rules_arrive_publishes_a_private_file() {
-    let w = W::new();
-    let r = w.repo(OPEN);
-    let d = clone(&w, &r);
-    put(&r, "local/plan.txt", &long("theirs"));
-    w.rules(&r, PRIVATE, "plan");
-    // Not a kill, but near its end: the files are here, and that the branch
-    // moved cannot be written.
-    let (journal, kept) = (d.join(".sc/journal.jsonl"), w.top.path().join("kept"));
-    fs::rename(&journal, &kept).unwrap();
-    fs::create_dir(&journal).unwrap();
-    assert!(!w.sc(&d, true, &["pull"]));
-    assert!(d.join("local/plan.txt").exists());
-    fs::remove_dir(&journal).unwrap();
-    fs::rename(&kept, &journal).unwrap();
-    // What the kill leaves: the new folder, and still the old rules.
-    put(&d, ".sc-visibility", OPEN);
-    w.sc(&d, true, &BOT);
-    w.shut(&d, SECRET);
+    for open_before in [false, true] {
+        let w = W::new();
+        let r = w.repo(OPEN);
+        if open_before {
+            put(&r, "local/plan.txt", "nothing in it yet\n");
+            w.ok(&r, true, &["commit", "-m", "empty plan"]);
+        }
+        let d = clone(&w, &r);
+        put(&r, "local/plan.txt", &long("theirs"));
+        w.rules(&r, PRIVATE, "plan");
+        // Not a kill, but near its end: the files are here, and that the branch
+        // moved cannot be written.
+        let (journal, kept) = (d.join(".sc/journal.jsonl"), w.top.path().join("kept"));
+        fs::rename(&journal, &kept).unwrap();
+        fs::create_dir(&journal).unwrap();
+        assert!(!w.sc(&d, true, &["pull"]));
+        assert!(d.join("local/plan.txt").exists());
+        fs::remove_dir(&journal).unwrap();
+        fs::rename(&kept, &journal).unwrap();
+        // What the kill leaves: the new folder, and still the old rules.
+        put(&d, ".sc-visibility", OPEN);
+        w.sc(&d, true, &BOT);
+        w.shut(&d, SECRET);
+    }
 }
 
 /// The rules are read once to class the files and again to compare them
