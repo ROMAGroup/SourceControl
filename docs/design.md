@@ -171,6 +171,12 @@ about 2 KB each) with the number of files. `repo/stream.rs`.
   that limit chance matches are expected about once in 7 TB (worked out from
   8 million random values); none came in 240 GB of random bytes and 3.5 GB
   of gzip and xz output.
+- **Code that only leads to a secret is not refused** in files up to 8 MiB:
+  `let key = read_key(&path)?`, `KEY=$(server gen-key)`,
+  `KEY_FILE=/run/secrets/app.pem`. Texts quoted in a call are judged
+  themselves, so a default given to `env.get` is refused like any password,
+  and so is a call that goes on in the next line. The exact rule is at
+  `scan::is_assigned_secret`. In a larger file all of these are refused.
 - **Findings are cut at 1,000 of each severity a file.** The first are named
   and the rest counted ("and N more"), in `sc check`, its HTML and JSON,
   `sc leaks` and the secret audit. A secret after a million addresses is
