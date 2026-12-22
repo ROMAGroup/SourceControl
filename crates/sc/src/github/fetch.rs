@@ -881,7 +881,7 @@ fn watched(
     };
     let out = drain(child.stdout.take().map(|s| Box::new(s) as _), 256 << 20);
     let err = drain(child.stderr.take().map(|s| Box::new(s) as _), 64 << 10);
-    let mut pause = 5;
+    let started = Instant::now();
     let status = loop {
         if let Some(s) = child.try_wait()? {
             break s;
@@ -901,8 +901,11 @@ fn watched(
                 time.as_secs() / 60
             )));
         }
-        std::thread::sleep(Duration::from_millis(pause));
-        pause = (pause * 2).min(200);
+        // Looks again after a tenth of the time so far: a short fetch is not
+        // held up, and a long one is not measured all the time.
+        std::thread::sleep(
+            (started.elapsed() / 10).clamp(Duration::from_millis(2), Duration::from_millis(200)),
+        );
     };
     if STOPPED.load(SeqCst) {
         // Ctrl-C reaches git as well, which then ends by itself.

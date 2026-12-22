@@ -296,9 +296,14 @@ fn test_binaries(json_lines: &str) -> Vec<TestBinary> {
 /// The test files that take longest, longest first. They start first: one
 /// that starts last keeps every other core waiting for it. A file missing
 /// here still runs, after these.
-const LONGEST: [&str; 6] = [
+const LONGEST: [&str; 11] = [
+    "rv_follow2.rs",
+    "rv_follow.rs",
+    "github.rs",
     "large_files.rs",
     "rules_add_to_main.rs",
+    "rt_github.rs",
+    "rv_fix.rs",
     "review4_pr43.rs",
     "lib.rs",
     "redteam_rules_index.rs",
