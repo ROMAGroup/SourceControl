@@ -34,7 +34,7 @@ Not there yet:
 |---|---|
 | Read a control | `Semantics.identifier`: `refresh`, `branch`, `error`, `change:<path>`, `commit:<first 12 of id>`. |
 | Parse the screen | `ChangesModel.dumpState()`, schema `roma.ui-state/1`; in a running app the `ext.roma.state` service extension (with `--agent`), or `--dump-state` to print it once and exit. |
-| Find a row far down | Only rows near the screen exist as controls; the state dump lists all of them. Scroll to one before acting: `tester.scrollUntilVisible(row, 400, scrollable: find.byType(Scrollable).first, maxScrolls: 10000)`. |
+| Find a row far down | Only rows near the screen exist as controls; the state dump lists all of them. Scroll to one before acting: `tester.scrollUntilVisible(row, 400, scrollable: find.byType(Scrollable).first, maxScrolls: 10000)`; for a row above, make 400 negative. |
 | Act | Tap by identifier (`find.bySemanticsIdentifier`), or Tab and Enter. The same reads work without the app: `sc status --json`, `sc log --json`. |
 | Watch | `--agent` writes one JSON line per action, state change and error to stderr. |
 | Simulate | `FakeScSource` and an injected clock (see `test/`). |

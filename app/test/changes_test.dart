@@ -435,6 +435,9 @@ void main() {
           isColor(t.panel),
           reason: 'inside',
         );
+        // Its rows are painted over it. The test font draws solid blocks.
+        final word = tester.getRect(find.text('added').first).center;
+        expect(at(word.dx, word.dy), isColor(t.muted), reason: 'a row');
         expect(
           at(box.left, box.center.dy),
           isColor(t.line),
