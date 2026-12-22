@@ -361,7 +361,7 @@ struct LocalMerge {
     /// The branch's checks must pass on the merged result before it commits.
     #[serde(default)]
     needs_checks: bool,
-    /// Files the merge wrote from both sides where one side's was private.
+    /// Files that are private on a side the merge took them from.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     from_private: Vec<String>,
 }
@@ -523,7 +523,7 @@ struct MergePlan {
     auto: Vec<AutoNote>,
     /// Files both sides changed since the base.
     shared: Vec<String>,
-    /// Files in `contents` where one side's was private.
+    /// Files that are private on a side they were taken from.
     from_private: Vec<String>,
 }
 
@@ -2691,10 +2691,14 @@ impl Repo {
             Some(m) => self.snapshot_visible(&m.theirs, v)?,
             None => Snapshot::new(),
         };
-        let private_there = |p: &String| {
-            theirs.get(p).is_some_and(|e| e.class == Class::Private)
-                || merge.is_some_and(|m| m.from_private.contains(p))
-        };
+        let private_there: HashSet<&String> = merge.iter().flat_map(|m| &m.from_private).collect();
+        // Contents that anyone can already read are not made public again.
+        let public_already: HashSet<&str> = parent_snap
+            .values()
+            .chain(theirs.values())
+            .filter(|e| e.class == Class::Public)
+            .map(|e| e.key.as_str())
+            .collect();
         let private_hashes: HashSet<&str> = parent_snap
             .values()
             .chain(cached.values())
@@ -2716,10 +2720,9 @@ impl Repo {
             let by_class = was.is_some_and(|e| e.class == Class::Private);
             let by_move = !data.is_empty()
                 && private_hashes.contains(content_hash(data).as_str())
-                && [parent_snap, &theirs]
-                    .iter()
-                    .all(|s| s.get(p).is_none_or(|e| e.class != Class::Public));
-            if by_rule || by_class || by_move || private_there(p) {
+                && !public_already
+                    .contains(crypto::hex(&crypto::public_id(data.object())).as_str());
+            if by_rule || by_class || by_move || private_there.contains(p) {
                 out.push(p.clone());
             }
         }
@@ -3469,6 +3472,19 @@ impl Repo {
             if eb != eo && eb != et {
                 shared.push(p.clone());
             }
+            // Whose copy ends up here: private there, private here, whatever
+            // the rules that win say (RV96-17). `sc resolve` can still take
+            // either of two that both changed.
+            let from: &[Option<&Entry>] = if eo == et || eb == et {
+                &[eo]
+            } else if eb == eo {
+                &[et]
+            } else {
+                &[eo, et]
+            };
+            if from.iter().flatten().any(|e| e.class == Class::Private) {
+                from_private.push(p.clone());
+            }
             if eo == et || eb == et {
                 continue; // same on both sides, or only ours changed
             }
@@ -3531,9 +3547,6 @@ impl Repo {
                                     m.pieces,
                                     "conflict markers are in the file; edit it, or `sc resolve <path> --take ours|theirs|both`".into(),
                                 ));
-                            }
-                            if x.class == Class::Private || y.class == Class::Private {
-                                from_private.push(p.clone());
                             }
                             contents.insert(p.clone(), text.into_bytes());
                         }
@@ -3768,6 +3781,36 @@ impl Repo {
         let theirs = self.snapshot(&state.theirs, v)?;
         let pol = Policy::load(&self.root)?;
         let work = self.working_snapshot(&pol)?;
+        // What came from the other side goes. Compared by contents: the same
+        // file is private there and can be public by the rules here, and one
+        // left behind would be in the next commit for anyone to read.
+        let mut theirs_here = Vec::new();
+        let mut edited = Vec::new();
+        for (p, t) in &theirs {
+            if head.contains_key(p) || !work.contains_key(p) {
+                continue;
+            }
+            let data = FileBytes::read(&self.root.join(p))?;
+            let key = match t.class {
+                Class::Public => crypto::hex(&crypto::public_id(data.object())),
+                _ => content_hash(&data),
+            };
+            if key == t.key {
+                theirs_here.push(p);
+            } else if t.class == Class::Private {
+                edited.push(p.as_str());
+            }
+        }
+        if !edited.is_empty() {
+            return Err(RepoError::Usage(format!(
+                "{} came with the merge from private files and you edited {} since. Move or delete {} first, so that aborting does not leave {} where the next commit takes {}",
+                edited.join(", "),
+                if edited.len() == 1 { "it" } else { "them" },
+                if edited.len() == 1 { "it" } else { "them" },
+                if edited.len() == 1 { "it" } else { "them" },
+                if edited.len() == 1 { "it" } else { "them" },
+            )));
+        }
         for (p, e) in &head {
             if work.get(p) != Some(e) {
                 check_stored_path(p)?;
@@ -3778,10 +3821,8 @@ impl Repo {
                 vault::write_atomic(&abs, &self.read_entry(e, v)?)?;
             }
         }
-        for (p, e) in &work {
-            if !head.contains_key(p) && theirs.get(p) == Some(e) {
-                fs::remove_file(self.root.join(p))?;
-            }
+        for p in theirs_here {
+            fs::remove_file(self.root.join(p))?;
         }
         fs::remove_file(self.dir.join("local").join("merge.json"))?;
         Ok(())

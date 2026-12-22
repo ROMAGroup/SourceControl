@@ -1419,3 +1419,40 @@ fn t168_licences_are_found_wherever_they_stand() {
     let r = g("top", &["--include", "/*.rs"]);
     assert!(r["concern"].is_null(), "{r:#}");
 }
+
+/// One shared repository follows GitHub; everyone else works against it and
+/// never asks GitHub (docs/design.md, "Where it runs").
+#[test]
+fn a_shared_repository_follows_github_for_everyone() {
+    let hub = Hub::start();
+    let w = engine(&hub);
+    let top = hub.net.dir.path().to_path_buf();
+    let host = top.join("host");
+    fs::create_dir_all(&host).unwrap();
+    let at = |d: &Path, a: &[&str]| ok(hub.net.sc(d).args(a));
+    at(&host, &["init", "--bare"]);
+    at(&host, &["github", "connect", "ann/engine"]);
+    at(&host, &["github", "pull"]);
+    at(&top, &["clone", "host", "mine"]);
+    let mine = top.join("mine");
+    assert_eq!(read(&mine, "README.md"), "# Engine\n");
+    at(&mine, &["branch", "work"]);
+    at(&mine, &["switch", "work"]);
+    fs::write(mine.join("new.txt"), "mine\n").unwrap();
+    at(&mine, &["commit", "-m", "mine"]);
+    // New on GitHub, then in the shared one, then here.
+    put(&w, &[("README.md", b"# Engine 2\n")]);
+    hub.commit("ann/engine", "two");
+    at(&host, &["github", "pull"]);
+    let asked = hub.net.connected().len();
+    at(&mine, &["pull", "github/main"]);
+    at(&mine, &["merge", "github/main"]);
+    assert_eq!(read(&mine, "README.md"), "# Engine 2\n");
+    at(&mine, &["push"]);
+    assert!(at(&host, &["branch"]).contains("work"));
+    assert_eq!(
+        hub.net.connected().len(),
+        asked,
+        "only the host asks GitHub"
+    );
+}

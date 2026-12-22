@@ -657,11 +657,16 @@ pub fn github(cmd: GithubCmd, who: &Who) -> Res {
                     ),
                 }
                 if let Some(l) = follows {
-                    println!(
+                    let t = format!(
                         "this repository follows {} ({})",
                         l.repo,
-                        l.branches.join(", ")
+                        l.branches
+                            .iter()
+                            .map(|b| access::clean_line(b))
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     );
+                    show(&hub, "what this repository follows", &t);
                 }
             }
         }

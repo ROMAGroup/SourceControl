@@ -665,6 +665,17 @@ impl Repo {
         by: &By,
         v: Option<&Vault>,
     ) -> Result<ImportResult> {
+        // Git's copy of what this repository follows: `sc github pull` brings
+        // it in, after checks that this way would go round.
+        let inside = |p: &Path| fs::canonicalize(p).ok();
+        if let (Some(s), Some(own)) = (inside(src), inside(&self.dir))
+            && s.starts_with(&own)
+        {
+            return Err(RepoError::Usage(format!(
+                "{} is SourceControl's own; `sc github pull` brings in what is there",
+                src.display()
+            )));
+        }
         self.import(src, opts, None, by, v)
     }
 

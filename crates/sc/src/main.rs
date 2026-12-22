@@ -167,6 +167,7 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     };
+    sc::github::fetch::end();
     sc::repo::tidy();
     r
 }

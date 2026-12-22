@@ -18,6 +18,7 @@ pub const PREFIX: &str = "github/";
 /// Default limit on one fetch.
 pub const DEFAULT_MAX: u64 = 4 << 30;
 const FILE: &str = "github.json";
+const COPY: &str = "github.git";
 
 /// Which repository this one follows.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -144,6 +145,12 @@ pub fn connect(
         public: refs.public,
         as_marked: as_marked && !refs.public,
     };
+    // Nothing here yet, no rules either: as a clone would have it. A shared
+    // repository that everyone clones from can follow GitHub this way.
+    let rules = repo.root().join(crate::policy::POLICY_FILE);
+    if refs.public && repo.head()?.is_none() && !rules.exists() {
+        fs::write(&rules, open_rules(name))?;
+    }
     save(repo, &l)?;
     Ok((l, refs.public))
 }
@@ -152,14 +159,14 @@ pub fn connect(
 /// Not kept for a private one: its files would lie here in the open, next
 /// to a vault that encrypts them.
 enum Copy {
-    Kept(PathBuf),
+    Kept(fetch::Kept),
     Passing(Scratch),
 }
 
 impl Copy {
     fn path(&self) -> &Path {
         match self {
-            Copy::Kept(p) => p,
+            Copy::Kept(k) => k.path(),
             Copy::Passing(s) => s.path(),
         }
     }
@@ -191,9 +198,7 @@ fn bring(
     // As when it was first asked: files that came in private stay so.
     let private = !l.public && !l.as_marked;
     let copy = if refs.public && !private {
-        let p = local(repo).join("github.git");
-        fetch::open_kept(&p)?;
-        Copy::Kept(p)
+        Copy::Kept(fetch::Kept::open(&local(repo).join(COPY))?)
     } else {
         Copy::Passing(scratch)
     };
@@ -221,7 +226,11 @@ fn bring(
         !refs.public,
         opts.max_bytes,
     )?;
+    if let Copy::Kept(k) = &copy {
+        k.seal();
+    }
     before_import(copy.path(), &refs)?;
+    fetch::go_on()?;
     if private {
         for b in &branches {
             if let Some((f, whose)) = marked_public(copy.path(), &refs.branches[b], repo.root())? {
@@ -322,6 +331,7 @@ pub fn pull(hub: &Hub, repo: &Repo, by: &By, v: Option<&Vault>, opts: &PullOpts)
         Ok(())
     })?;
     if !opts.no_merge && l.branches.contains(&p.branch) {
+        fetch::go_on()?;
         let m = repo.merge(&format!("{PREFIX}{}", p.branch), by, v)?;
         p.merged = Some(m.outcome.to_string());
     }
@@ -387,6 +397,13 @@ fn steering(
     Ok(found)
 }
 
+/// Rules for the files of a public repository that has none of its own.
+fn open_rules(name: &RepoName) -> String {
+    format!(
+        "# From https://github.com/{name}, which anyone can read.\n# Put a `private` line below for files that must not be public.\npublic **\n"
+    )
+}
+
 /// Makes a new repository in `dir` that follows `name`, with its history.
 #[allow(clippy::too_many_arguments)]
 pub fn clone(
@@ -407,6 +424,7 @@ pub fn clone(
             dir.display()
         )));
     }
+    let _going = made.then(|| fetch::gone_if_stopped(dir));
     let r = (|| {
         let scratch = Scratch::new()?;
         let refs = hub.refs(scratch.path(), name)?;
@@ -461,10 +479,7 @@ pub fn clone(
                     t
                 }
                 None if !refs.public => return Ok(()),
-                None => format!(
-                        "# From https://github.com/{name}, which anyone can read.\n# Put a `private` line below for files that must not be public.\npublic **\n"
-                    )
-                    .into_bytes(),
+                None => open_rules(name).into_bytes(),
             };
             fs::write(dir.join(crate::policy::POLICY_FILE), text)?;
             Ok(())

@@ -5,6 +5,10 @@ the web, bring in GitHub repositories (all of one or a part), and use
 whichever agent program you prefer. This page is the feature plan and the
 security design. Asked for by the studio lead, 2026-12-22.
 
+SourceControl's home will be a machine ROMA runs itself, with GitHub as a
+source: [design.md](design.md#where-it-runs-direction) says what that asks of
+this feature. A shared repository can follow GitHub for everyone today.
+
 Threats: T150 to T189 in [security/threat-model.md](security/threat-model.md).
 Research: [security/research/outside.md](security/research/outside.md).
 
@@ -75,7 +79,7 @@ back to Git unchanged.
   that came as pointers (Git LFS) are listed.
 - An agent does not choose what a repository follows, and does not clone or
   pull files that steer agents and are new here, on any branch; a person
-  does.
+  does. (One that can run commands can fetch them itself: T166.)
 
 **Look around**: `sc github view|ls|cat|search|issues|prs|releases`.
 
@@ -98,11 +102,14 @@ with its text, and each file's hash as it arrived. Commit it.
 - `sc origins credits`: the credits file a product owes, with the licence of
   every part.
 
-Licences are looked for in every folder above a file that came in, whether
-the licence file itself was chosen or not. They are recognised by their text,
+Licences are looked for in every folder of the files that came in, and above
+them up to the first with a `LICENSE` of its own, whether the licence file
+itself was chosen or not. They are recognised by their text,
 for common ones only. MIT, BSD, ISC, Zlib, Boost, Apache 2.0, CC0, OFL and
 Unlicense count as such only when nothing is left beside their own words, a
-name and a heading; anything more reads `unknown`, for a person. What someone
+name where one belongs, copyright lines and a heading of up to four words;
+anything more reads `unknown`, for a person. A term dressed up as a short
+name or heading can still pass. What someone
 took out of a text is not seen, but for the right to sell in MIT's. The other
 Creative Commons licences are known by their name, so terms added to CC-BY are
 seen only in the usual phrases. Several licences beside each other, or one for
@@ -265,8 +272,9 @@ github-repo ROMAGroup/*  # with `account`: the only repositories it is used for
   answers without your sign-in.
 - **No plain copy of private work**: Git's copy of a public repository stays
   in `.sc/local` to make pulls quick; that of a private one is deleted. The
-  kept one is not believed: its settings are written afresh and links in it
-  refused before each use, since an agent may be able to write there.
+  kept one is not believed, since an agent may be able to write there: its
+  settings are written afresh, and if its packs are not exactly those the
+  last pull left (their hashes are in `~/.sc/kept`) it is fetched anew.
 
 - **A copy, not your folder.** An agent works where the private files are
   not, so nothing has to stop it from reading them.
