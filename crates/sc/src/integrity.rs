@@ -569,8 +569,8 @@ fn is_code(path: &str) -> bool {
     )
 }
 
-/// Largest file read for analysis.
-pub(crate) const MAX_READ: usize = 32 << 20;
+/// Largest file read for analysis. (Small in this crate's own unit tests.)
+pub(crate) const MAX_READ: usize = if cfg!(test) { 1 << 20 } else { 32 << 20 };
 
 /// File contents as text. Bytes that are not UTF-8 are replaced rather than
 /// making the whole file unreadable: the patterns are ASCII, and one odd

@@ -1050,17 +1050,15 @@ impl Repo {
                         "a merge is in progress: commit or `sc merge --abort` first".into(),
                     ));
                 }
-                let cur = match &old {
+                let (cur, work) = match &old {
                     Some(o) => {
-                        let dirty = self.dirty_paths()?;
-                        if !dirty.is_empty() {
-                            return Err(RepoError::Dirty(dirty));
-                        }
-                        self.snapshot_visible(o, v)?
+                        let work = self.refuse_dirty()?;
+                        (self.snapshot_visible(o, v)?, work)
                     }
-                    None => Snapshot::new(),
+                    None => Default::default(),
                 };
-                self.checkout(&cur, &self.snapshot_visible(&new, v)?, v)?;
+                let next = self.snapshot_visible(&new, v)?;
+                self.checkout(&cur, &next, &BTreeMap::new(), &work, v)?;
             }
             self.move_branch(&mut refs, &b, Some(new.clone()), "import", by)?;
             res.branches.push(BridgedBranch {

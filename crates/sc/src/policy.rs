@@ -75,6 +75,46 @@ const HARD_ALLOW: &[&str] = &["**/.env.example", "**/*.example.pem"];
 pub(crate) const SKIP_ANYWHERE: &[&str] = &[".git", ".sc"];
 pub(crate) const SKIP_AT_ROOT: &[&str] = &["target", "node_modules"];
 
+/// What the name of a file or folder on its way into the working tree
+/// starts with (`repo/stream.rs`): then 16 hex digits, `-` and a number. No
+/// commit can hold such a name: `~` and a digit is refused in one
+/// (`repo::bad_component`), by older `sc`s too.
+pub(crate) const STAGED: &str = ".sc-stage~0-";
+
+/// Whether `name` is that of a staged file or folder: not the user's, so
+/// never listed, classified, scanned or committed.
+pub(crate) fn is_staged(name: &str) -> bool {
+    name.strip_prefix(STAGED)
+        .and_then(|n| n.split_once('-'))
+        .is_some_and(|(id, n)| {
+            id.len() == 16
+                && id.bytes().all(|b| b.is_ascii_hexdigit())
+                && !n.is_empty()
+                && n.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
+/// Opens a file that was listed as a plain file. If a pipe, a device or a
+/// link has taken its place since, that is `NotFound`: the file is gone.
+/// Never waits for the other end of a pipe, as a plain open would.
+pub(crate) fn open_plain(path: &Path) -> io::Result<fs::File> {
+    let mut how = fs::OpenOptions::new();
+    how.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut how, libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    let gone = || {
+        let what = format!("{} is no longer a plain file", path.display());
+        io::Error::new(io::ErrorKind::NotFound, what)
+    };
+    match how.open(path) {
+        Ok(f) if f.metadata()?.is_file() => Ok(f),
+        Ok(_) => Err(gone()),
+        // A link, a socket or a folder does not open at all.
+        Err(_) if fs::symlink_metadata(path).is_ok_and(|m| !m.is_file()) => Err(gone()),
+        Err(e) => Err(e),
+    }
+}
+
 /// Builds a user rule with gitignore-like meaning, so a rule does what people
 /// expect instead of silently matching nothing:
 /// - `*` and `?` never cross `/`; `**` does.
@@ -707,8 +747,11 @@ pub struct FileReport {
     pub class: Class,
     /// Overall verdict.
     pub verdict: Verdict,
-    /// Suspected secrets (never the secret itself).
+    /// Suspected secrets (never the secret itself): the first
+    /// [`scan::MAX_FINDINGS`] of each severity.
     pub findings: Vec<Finding>,
+    /// How many more there were.
+    pub more: usize,
     /// Plain-language reason for the verdict.
     pub reason: String,
 }
@@ -722,9 +765,9 @@ pub fn check_file(policy: &Policy, rel: &str, data: Option<&[u8]>) -> FileReport
 /// piece. No scan: not a regular file.
 pub fn check_scanned(policy: &Policy, rel: &str, scan: Option<scan::ScanResult>) -> FileReport {
     let class = policy.classify(rel);
-    let (findings, skipped) = match scan {
-        Some(r) => (r.findings, r.skipped),
-        None => (vec![], Some("not a regular file")),
+    let (findings, more, skipped) = match scan {
+        Some(r) => (r.findings, r.more.total(), r.skipped),
+        None => (vec![], 0, Some("not a regular file")),
     };
     let worst = findings.iter().map(|f| f.severity).max();
     let (verdict, reason) = match (class, worst, skipped) {
@@ -753,6 +796,7 @@ pub fn check_scanned(policy: &Policy, rel: &str, scan: Option<scan::ScanResult>)
         class,
         verdict,
         findings,
+        more,
         reason,
     }
 }
@@ -776,8 +820,11 @@ pub fn check_tree(root: &Path, policy: &Policy) -> io::Result<Vec<FileReport>> {
         for e in entries {
             let ft = e.file_type()?;
             let path = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
+            if is_staged(&name) {
+                continue;
+            }
             if ft.is_dir() {
-                let name = e.file_name().to_string_lossy().into_owned();
                 let skip = SKIP_ANYWHERE.contains(&name.as_str())
                     || (dir == root && SKIP_AT_ROOT.contains(&name.as_str()));
                 if !skip {
@@ -787,7 +834,7 @@ pub fn check_tree(root: &Path, policy: &Policy) -> io::Result<Vec<FileReport>> {
             }
             let rel = rel_path(root, &path);
             if ft.is_file() {
-                let scan = scan::scan_reader(fs::File::open(&path)?, scan::cores())?;
+                let scan = scan::scan_reader(open_plain(&path)?, scan::cores())?;
                 out.push(check_scanned(policy, &rel, Some(scan)));
             } else {
                 out.push(check_file(policy, &rel, None));
@@ -810,6 +857,10 @@ pub(crate) fn any_not_public(root: &Path, policy: &Policy) -> io::Result<bool> {
                 || (dir == root && SKIP_AT_ROOT.contains(&name.as_str()));
             if skip {
                 continue;
+            }
+            // Left by a crash, or being written now: it may be private.
+            if is_staged(&name) {
+                return Ok(true);
             }
             if e.file_type()?.is_dir() {
                 stack.push(e.path());

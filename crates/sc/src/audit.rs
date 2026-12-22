@@ -370,8 +370,8 @@ fn secrets(ctx: &AuditContext) -> Vec<AuditFinding> {
         if c.change == "deleted" || !c.public {
             continue;
         }
-        let scan =
-            fs::File::open(ctx.dir.join(&c.path)).and_then(|f| scan::scan_reader(f, scan::cores()));
+        let scan = crate::policy::open_plain(&ctx.dir.join(&c.path))
+            .and_then(|f| scan::scan_reader(f, scan::cores()));
         let Ok(r) = scan else {
             out.push(AuditFinding {
                 severity: Severity::High,
@@ -382,12 +382,13 @@ fn secrets(ctx: &AuditContext) -> Vec<AuditFinding> {
             });
             continue;
         };
+        let grade = |s| match s {
+            scan::Severity::Block => Severity::High,
+            scan::Severity::Warn => Severity::Medium,
+        };
         for f in r.findings {
             out.push(AuditFinding {
-                severity: match f.severity {
-                    scan::Severity::Block => Severity::High,
-                    scan::Severity::Warn => Severity::Medium,
-                },
+                severity: grade(f.severity),
                 rule: format!("secret:{}", f.kind),
                 path: Some(c.path.clone()),
                 line: Some(f.line as u64),
@@ -396,6 +397,22 @@ fn secrets(ctx: &AuditContext) -> Vec<AuditFinding> {
                     f.kind
                 ),
             });
+        }
+        for (s, more) in [
+            (scan::Severity::Block, r.more.block),
+            (scan::Severity::Warn, r.more.warn),
+        ] {
+            if more > 0 {
+                out.push(AuditFinding {
+                    severity: grade(s),
+                    rule: "secret:more".into(),
+                    path: Some(c.path.clone()),
+                    line: None,
+                    message: format!(
+                        "{more} more like this in this file are not listed one by one"
+                    ),
+                });
+            }
         }
         if let Some(why) = r.skipped {
             out.push(AuditFinding {

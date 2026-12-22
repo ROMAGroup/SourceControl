@@ -1400,6 +1400,10 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                             f.column
                         );
                     }
+                    if l.more > 0 {
+                        let c = short(&l.commit);
+                        println!("LEAK {} in commit {c}: and {} more", l.path, l.more);
+                    }
                 }
                 println!(
                     "These are already public in history. Rotate each secret now (assume it is known), then store the new one with `sc vault put`."
@@ -1894,7 +1898,7 @@ fn guard(json: bool) -> Res {
             policy::check_file(&policy::Policy::parse("public **")?, &path, Some(&data));
         match (r.class, as_public.verdict) {
             (policy::Class::Never, _) => blocked.push(json!({ "path": path, "reason": "key, .env or credential file: never commit it" })),
-            (_, policy::Verdict::Block) => blocked.push(json!({ "path": path, "reason": as_public.reason, "findings": as_public.findings })),
+            (_, policy::Verdict::Block) => blocked.push(json!({ "path": path, "reason": as_public.reason, "findings": as_public.findings, "more": as_public.more })),
             (policy::Class::Private, _) if has_policy => warned.push(json!({ "path": path, "reason": ".sc-visibility marks it private, but Git stores it in plaintext" })),
             _ => {}
         }

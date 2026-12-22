@@ -541,6 +541,39 @@ fn t141_a_command_audit_sees_only_what_the_resolution_wrote() {
     assert_eq!(fs::read_to_string(out.join("base")).unwrap(), parent);
 }
 
+/// The copy an audit of a resolution runs on keeps each unchanged file's
+/// permissions, so a script in it still runs.
+#[cfg(unix)]
+#[test]
+fn an_audit_of_a_resolution_can_run_the_trees_scripts() {
+    use std::os::unix::fs::PermissionsExt;
+    let out = tempfile::tempdir().unwrap();
+    let ran = out.path().join("ran");
+    let rules = format!(
+        "{RULES}audit spy ls -l \"$SC_AUDIT_DIR/src\" >> '{}'; exit 0\n",
+        ran.display()
+    );
+    let e = repo_with(&rules);
+    let tool = branch(&e, "tool", "src/run.sh", "#!/bin/sh\necho it ran\n");
+    let v = e.repo.verify(&tool, "main", None, &person("ci"), None);
+    v.unwrap();
+    e.repo.merge("tool", &agent(), None).unwrap();
+    let run = e.root.join("src/run.sh");
+    fs::set_permissions(run, fs::Permissions::from_mode(0o755)).unwrap();
+    conflicting(&e, "fn a() {\n    two();\n}\n");
+    fs::remove_file(&ran).unwrap();
+    assert_eq!(
+        e.repo.merge("feat", &agent(), None).unwrap().outcome,
+        "conflicts"
+    );
+    put(&e.root, "src/a.rs", "fn a() {\n    one();\n    two();\n}\n");
+    commit(&e, "merge feat", agent()).unwrap();
+
+    let ls = fs::read_to_string(ran).unwrap();
+    let run = ls.lines().find(|l| l.ends_with("run.sh")).unwrap();
+    assert!(run.starts_with("-rwx"), "{ls}");
+}
+
 /// T141 (R81-2): the branch's own approval, given before the merge
 /// commit's findings were recorded, does not cover new lines its conflict
 /// resolution wrote, even when `feat` itself needed that approval.

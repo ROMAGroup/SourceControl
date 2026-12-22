@@ -279,12 +279,51 @@ fn a_large_text_file_is_fully_scanned() {
     assert!(e.repo.leaks().unwrap().is_empty());
 }
 
+/// In a file over 8 MiB a tab next to the `=` or `:` hides an assigned
+/// secret (a tab once counted as garbage). `"password":\t"..."` is what
+/// cJSON_Print writes.
+#[test]
+fn a_tab_does_not_hide_a_secret_in_a_large_file() {
+    let value = "k9#Fq2!zLp0@xW7v";
+    let pad = "nothing to see on this line\n".repeat(9 * MIB / 28);
+    let mut missed = vec![];
+    for line in [
+        format!("password = \"{value}\"\n"),
+        format!("\"password\":\t\"{value}\"\n"),
+        format!("API_KEY\t= {value}\n"),
+        format!("db_password\t:=\t{value}\n"),
+    ] {
+        for (size, pad) in [("small", ""), ("large", &pad)] {
+            let e = env("public **\n");
+            e.put("dump.json", format!("{pad}{line}"));
+            if e.commit_by(By::default()).is_ok() {
+                missed.push(format!("{size}: {line:?}"));
+            }
+        }
+    }
+    assert!(missed.is_empty(), "stored in the clear: {missed:#?}");
+}
+
+/// The same for a value or key with one byte that is not UTF-8
+/// (Latin-1 or Windows-1252 text) before its 12th character.
+#[test]
+fn latin1_does_not_hide_a_secret_in_a_large_file() {
+    let pad = "nothing to see on this line\n".repeat(9 * MIB / 28);
+    let e = env("public **\n");
+    let line = b"password = \"Gr\xFCn-k9#Fq2!zLp0@xW7v\"\n";
+    e.put("s.ini", line);
+    assert!(e.commit_by(By::default()).is_err(), "small is blocked");
+    e.put("s.ini", [pad.as_bytes(), line].concat());
+    assert!(e.commit_by(By::default()).is_err(), "large is stored");
+}
+
 /// `sc leaks` reads large files in history to the end too.
 #[test]
 fn leaks_reads_large_files_in_history() {
     let e = env("private **\n");
     let line = "nothing to see on this line\n";
-    let data = format!("{}{}\n", line.repeat(9 * MIB / line.len()), secret());
+    let secrets = format!("{}\n", secret()).repeat(1002);
+    let data = format!("{}{secrets}", line.repeat(9 * MIB / line.len()));
     e.put("log.txt", &data);
     e.commit();
     assert!(
@@ -318,6 +357,8 @@ fn leaks_reads_large_files_in_history() {
     assert_eq!(leaks.len(), 1);
     assert_eq!(leaks[0].path, "log.txt");
     assert_eq!(leaks[0].findings[0].kind, "aws-access-key");
+    // The first thousand are named, the rest counted.
+    assert_eq!((leaks[0].findings.len(), leaks[0].more), (1000, 2));
 }
 
 /// Padding a file does not hide it from the test-integrity judge: past what
@@ -643,10 +684,19 @@ mod limited {
         let was = tree(&e.root);
         let out = sc(&e.root, "ulimit -f 2048", &["switch", "side"]);
         assert_eq!(out.status.code(), None, "not killed: {out:?}");
-        assert_eq!(tree(&e.root), was);
+        // Beside the working files are what it staged, which no command of
+        // `sc` sees, and nothing else.
+        let (staged, rest): (Vec<_>, Vec<_>) = tree(&e.root).into_iter().partition(|(p, _)| {
+            let name = p.file_name().unwrap().to_string_lossy();
+            name.starts_with(".sc-stage~0-")
+        });
+        assert!(!staged.is_empty());
+        assert_eq!(rest, was);
+        assert_eq!(e.repo.status().unwrap(), vec![]);
         assert_eq!(e.stages().len(), 1);
         assert!(sc(&e.root, "", &["branch", "other"]).status.success());
         assert_eq!(e.stages(), Vec::<PathBuf>::new());
+        assert_eq!(tree(&e.root), was);
         e.switch("side").unwrap();
         assert_eq!(e.repo.status().unwrap(), vec![]);
     }
@@ -731,5 +781,44 @@ mod limited {
         assert_eq!(&end, b"\0\0the end");
         assert!(c.fsck().unwrap().is_empty());
         assert_eq!(c.status().unwrap(), vec![]);
+    }
+
+    /// Millions of findings in one file do not grow memory either: the first
+    /// are kept and the rest counted, in every report, and a secret after
+    /// all of them still blocks.
+    #[test]
+    fn a_log_of_addresses_is_scanned_in_flat_memory() {
+        let e = env("public **\n");
+        let lines = 60 * MIB / 8;
+        let log = "9.1.2.3\n".repeat(lines);
+        e.put("access.log", &log);
+        let limit = "ulimit -v 300000";
+        let out = sc(&e.root, limit, &["commit", "-m", "log"]);
+        assert!(out.status.success(), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("access.log"));
+        let text = |out: Output| String::from_utf8(out.stdout).unwrap();
+        let more = format!("and {} more", lines - 1000);
+        let html = e.d.path().join("r.html");
+        let check = text(sc(
+            &e.root,
+            limit,
+            &["check", "--html", html.to_str().unwrap()],
+        ));
+        assert_eq!(check.matches("ipv4-address at ").count(), 1000);
+        assert_eq!(check.matches(&more).count(), 1, "{more}");
+        let html = fs::read_to_string(html).unwrap();
+        assert_eq!(html.matches("ipv4-address at line").count(), 1000);
+        assert_eq!(html.matches(&more).count(), 1);
+        let json = text(sc(&e.root, limit, &["check", "--json"]));
+        let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let files = json["files"].as_array().unwrap();
+        let file = files.iter().find(|f| f["path"] == "access.log").unwrap();
+        assert_eq!(file["more"], lines - 1000);
+
+        e.put("access.log", format!("{log}{}\n", secret()));
+        let out = sc(&e.root, limit, &["commit", "-m", "log"]);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let check = text(sc(&e.root, limit, &["check"]));
+        assert!(check.contains(&format!("aws-access-key at {}:1", lines + 1)));
     }
 }

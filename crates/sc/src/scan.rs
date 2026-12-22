@@ -117,10 +117,16 @@ const TRIGGERS: [(&str, &str); 15] = [
     ),
     ("sc-vault-key", "-key-v1:"),
     ("aws-secret-key", r"(?i:aws)|\xC5\xBF"),
-    // Three groups in a row, as `is_server_ipv6` wants.
+    // What `is_server_ipv6` wants: three groups with a `::` before, between
+    // or after them, or eight (here: five). A time of day, which most lines
+    // of a log have, is neither.
     (
         "ipv6-address",
-        "[0-9A-Fa-f]::?[0-9A-Fa-f]{1,4}::?[0-9A-Fa-f]",
+        "[[:xdigit:]]::[[:xdigit:]]{1,4}:[[:xdigit:]]\
+         |[[:xdigit:]]:[[:xdigit:]]{1,4}::[[:xdigit:]]\
+         |::[[:xdigit:]]{1,4}:[[:xdigit:]]{1,4}:[[:xdigit:]]\
+         |[[:xdigit:]]:[[:xdigit:]]{1,4}:[[:xdigit:]]{1,4}::\
+         |[[:xdigit:]](?::[[:xdigit:]]{1,4}){3}:[[:xdigit:]]",
     ),
     ("ipv4-address", r"[0-9]\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]"),
 ];
@@ -129,14 +135,25 @@ fn trigger_patterns() -> Vec<String> {
     TRIGGERS.iter().map(|t| format!("(?-u:{})", t.1)).collect()
 }
 
+/// Which rule is `ipv4-address`: the last. It has its own search
+/// ([`addresses`]), because a log can hold millions of addresses.
+const IPV4: usize = TRIGGERS.len() - 1;
+
 /// Finds the next line to read. Most files have none, and then the rules
 /// themselves are never built.
 fn any_trigger() -> &'static bytes::Regex {
     static RE: OnceLock<bytes::Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        bytes::Regex::new(&trigger_patterns().join("|"))
-            .expect("built-in secret triggers must compile")
-    })
+    RE.get_or_init(|| one_of(&trigger_patterns()))
+}
+
+/// [`any_trigger`] but [`IPV4`]'s.
+fn other_trigger() -> &'static bytes::Regex {
+    static RE: OnceLock<bytes::Regex> = OnceLock::new();
+    RE.get_or_init(|| one_of(&trigger_patterns()[..IPV4]))
+}
+
+fn one_of(patterns: &[String]) -> bytes::Regex {
+    bytes::Regex::new(&patterns.join("|")).expect("built-in secret triggers must compile")
 }
 
 /// Tells which rules to read a line with, by their number.
@@ -171,13 +188,23 @@ fn is_placeholder(v: &str) -> bool {
 /// ranges from RFC 5737. Anything else might be a real server.
 fn is_safe_ip(v: &str) -> bool {
     let parts: Vec<u32> = v.split('.').filter_map(|p| p.parse().ok()).collect();
-    if parts.len() != 4 || parts.iter().any(|&p| p > 255) {
-        return true; // not an address at all (for example a version number like 1.2.300.4)
-    }
-    matches!(
-        (parts[0], parts[1], parts[2]),
-        (127, _, _) | (0, 0, 0) | (192, 0, 2) | (198, 51, 100) | (203, 0, 113) | (255, 255, 255)
-    )
+    // Else not an address at all.
+    <[u32; 4]>::try_from(parts).map_or(true, is_safe_quad)
+}
+
+/// [`is_safe_ip`] of an address's four numbers.
+fn is_safe_quad(q: [u32; 4]) -> bool {
+    // Not an address: for example a version number like 1.2.300.4.
+    q.iter().any(|&p| p > 255)
+        || matches!(
+            (q[0], q[1], q[2]),
+            (127, _, _)
+                | (0, 0, 0)
+                | (192, 0, 2)
+                | (198, 51, 100)
+                | (203, 0, 113)
+                | (255, 255, 255)
+        )
 }
 
 /// IPv6 addresses that could be a real server: parses, at least three
@@ -222,9 +249,10 @@ fn entropy(s: &str) -> f64 {
 
 /// Scans text and returns findings in order of position.
 pub fn scan_text(text: &str) -> Vec<Finding> {
-    let mut hits = Vec::new();
-    scan_block(text.as_bytes(), Place::default(), usize::MAX, &mut hits);
-    in_order(hits)
+    let mut found = Found::default();
+    let all = Place::default();
+    scan_block(text.as_bytes(), all, usize::MAX, [false; 2], &mut found);
+    found.finish().0
 }
 
 /// Where a block of text sits in its file.
@@ -242,27 +270,153 @@ struct Place {
     large: bool,
 }
 
+/// Most findings of each severity named for one file. More of them tell a
+/// person nothing new, and a log of addresses has millions.
+pub const MAX_FINDINGS: usize = 1000;
+
 /// A finding and the number of its rule, which orders findings that start
 /// at one place.
 type Hit = (Finding, usize);
 
-fn in_order(mut hits: Vec<Hit>) -> Vec<Finding> {
-    hits.sort_by_key(|(f, rule)| (f.line, f.column, *rule));
-    hits.into_iter().map(|(f, _)| f).collect()
+/// What a scan found: the first [`MAX_FINDINGS`] of each severity, and how
+/// many there were.
+#[derive(Default)]
+struct Found {
+    hits: Vec<Hit>,
+    all: Count,
+}
+
+/// A number of findings of each severity.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Count {
+    /// Possible server details.
+    pub warn: usize,
+    /// Secrets.
+    pub block: usize,
+}
+
+impl Count {
+    /// Those of one severity.
+    pub fn of(&mut self, s: Severity) -> &mut usize {
+        match s {
+            Severity::Warn => &mut self.warn,
+            Severity::Block => &mut self.block,
+        }
+    }
+
+    /// Both together.
+    pub fn total(self) -> usize {
+        self.warn + self.block
+    }
+
+    /// Which severities have all the findings that are kept.
+    fn full(self) -> [bool; 2] {
+        [self.warn, self.block].map(|n| n >= MAX_FINDINGS)
+    }
+}
+
+impl Found {
+    /// Adds findings that all come after those already here, except among
+    /// themselves.
+    fn add(&mut self, later: impl IntoIterator<Item = Found>) {
+        for f in later {
+            self.hits.extend(f.hits);
+            self.all.warn += f.all.warn;
+            self.all.block += f.all.block;
+        }
+        self.hits.sort_by_key(|(f, rule)| (f.line, f.column, *rule));
+        let mut left = Count {
+            warn: MAX_FINDINGS,
+            block: MAX_FINDINGS,
+        };
+        self.hits.retain(|(f, _)| {
+            let left = left.of(f.severity);
+            let keep = *left > 0;
+            *left = left.saturating_sub(1);
+            keep
+        });
+    }
+
+    /// The findings in order, and how many more there were.
+    fn finish(mut self) -> (Vec<Finding>, Count) {
+        self.add([]);
+        let mut more = self.all;
+        for (f, _) in &self.hits {
+            *more.of(f.severity) -= 1;
+        }
+        (self.hits.into_iter().map(|(f, _)| f).collect(), more)
+    }
+}
+
+/// Counts lines and columns up to positions asked for in rising order.
+struct Position<'a> {
+    block: &'a [u8],
+    at: Place,
+    /// Up to here, and its line's number and start.
+    done: usize,
+    line: usize,
+    start: usize,
+    /// Bytes from the start of the line to `done`, as text.
+    column: usize,
+}
+
+impl Position<'_> {
+    fn new(block: &[u8], at: Place) -> Position<'_> {
+        Position {
+            block,
+            at,
+            done: 0,
+            line: 0,
+            start: 0,
+            column: 0,
+        }
+    }
+
+    /// The finding of `rule` at byte `to`, the start of a character.
+    fn finding(&mut self, rule: &Rule, to: usize) -> Finding {
+        let part = &self.block[self.done..to];
+        let mut from = self.done;
+        if let Some(nl) = part.iter().rposition(|b| *b == b'\n') {
+            self.line += count_lines(part);
+            self.start = self.done + nl + 1;
+            self.column = 0;
+            from = self.start;
+        }
+        self.column += String::from_utf8_lossy(&self.block[from..to]).len();
+        self.done = to;
+        // Only the first line can have begun in the block before.
+        let before = if self.start == 0 { self.at.column } else { 0 };
+        Finding {
+            kind: rule.kind,
+            line: self.at.line + self.line + 1,
+            column: before + self.column + 1,
+            severity: rule.severity,
+        }
+    }
 }
 
 /// Runs every rule over the lines of `block`, for matches that start before
-/// `until`. A rule only ever matches inside one line.
+/// `until`. A rule only ever matches inside one line. `full` says which
+/// severities, warn and block, are only to be counted: the text before the
+/// block had enough of them.
 ///
 /// The whole block is searched once for the [`TRIGGERS`], and only lines
 /// that hold one are read rule by rule: many times faster than starting
 /// every rule on every line. Bytes that are not UTF-8 read as U+FFFD, so
 /// columns after them on a line are those of the line read that way.
-fn scan_block(block: &[u8], at: Place, until: usize, hits: &mut Vec<Hit>) {
+fn scan_block(block: &[u8], at: Place, until: usize, full: [bool; 2], found: &mut Found) {
+    // Findings of each rule kept here: a rule's come in order, so the first
+    // of each make up the first of all.
+    let mut kept = [0; TRIGGERS.len()];
+    let mut keep = |n: usize| {
+        kept[n] += 1;
+        !full[usize::from(rules()[n].severity == Severity::Block)] && kept[n] <= MAX_FINDINGS
+    };
     let mut pos = at.from;
+    let mut trigger = any_trigger();
     // Line ends before `counted`.
     let (mut lines, mut counted) = (0, 0);
-    while let Some(m) = any_trigger().find_at(block, pos) {
+    while let Some(m) = trigger.find_at(block, pos) {
         let is_end = |b: &u8| *b == b'\n';
         let start = block[..m.start()]
             .iter()
@@ -279,6 +433,20 @@ fn scan_block(block: &[u8], at: Place, until: usize, hits: &mut Vec<Hit>) {
                 .unwrap_or(&block[start..e]),
             None => &block[start..],
         };
+        let matched = each_trigger().matches(raw);
+        if matched.matched(IPV4) && !std::ptr::eq(trigger, other_trigger()) {
+            // All addresses from here on at once, then the other rules.
+            trigger = other_trigger();
+            let rule = &rules()[IPV4];
+            let mut place = Position::new(block, at);
+            addresses(block, start.max(at.from), until, |s| {
+                *found.all.of(rule.severity) += 1;
+                if keep(IPV4) {
+                    found.hits.push((place.finding(rule, s), IPV4));
+                }
+            });
+            continue;
+        }
         lines += count_lines(&block[counted..start]);
         counted = start;
         // Only the first line can have begun in the block before.
@@ -288,17 +456,21 @@ fn scan_block(block: &[u8], at: Place, until: usize, hits: &mut Vec<Hit>) {
             (0, 0)
         };
         let (line, from, until) = read_line(raw, from, until.saturating_sub(start));
-        for n in &each_trigger().matches(raw) {
+        for n in matched.iter().filter(|n| *n != IPV4) {
             let rule = &rules()[n];
             for column in matches_in(rule, &line, from, at.large) {
-                if column < until {
+                if column >= until {
+                    continue;
+                }
+                *found.all.of(rule.severity) += 1;
+                if keep(n) {
                     let finding = Finding {
                         kind: rule.kind,
                         line: at.line + lines + 1,
                         column: before + column + 1,
                         severity: rule.severity,
                     };
-                    hits.push((finding, n));
+                    found.hits.push((finding, n));
                 }
             }
         }
@@ -307,6 +479,110 @@ fn scan_block(block: &[u8], at: Place, until: usize, hits: &mut Vec<Hit>) {
             None => break,
         }
     }
+}
+
+/// Calls `found` with the start of every address the `ipv4-address` rule
+/// finds in `block[from..]` that starts before `until`. The same ones, but
+/// in one pass over the bytes: the rule itself, started on each line of a
+/// log, takes a hundred times longer.
+fn addresses(block: &[u8], from: usize, until: usize, mut found: impl FnMut(usize)) {
+    let digit = |i: usize| block.get(i).is_some_and(u8::is_ascii_digit);
+    let word = |i: usize| {
+        block
+            .get(i)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    };
+    let mut i = from;
+    while i < block.len().min(until) {
+        // A run of digits, dots and bytes that are not ASCII, which may be
+        // digits too: a match is always inside one.
+        let start = i;
+        let (mut dots, mut ascii) = (0, true);
+        while let Some(b) = block.get(i)
+            && (b.is_ascii_digit() || *b == b'.' || !b.is_ascii())
+        {
+            dots += usize::from(*b == b'.');
+            ascii &= b.is_ascii();
+            i += 1;
+        }
+        let end = i;
+        // Past the byte that ended the run.
+        i += 1;
+        if dots < 3 {
+            continue;
+        }
+        let before = |s: usize| s.checked_sub(1);
+        if ascii && before(start).is_none_or(|b| block[b].is_ascii()) {
+            let mut s = start;
+            while s < end {
+                match quad(&block[s..end]) {
+                    // `\b` on both sides; inside the run a dot is there.
+                    Some((q, len))
+                        if !before(s).is_some_and(word) && (s + len < end || !word(end)) =>
+                    {
+                        if s < until && !is_safe_quad(q) {
+                            found(s);
+                        }
+                        s += len;
+                    }
+                    _ => {
+                        while digit(s) && s < end {
+                            s += 1;
+                        }
+                    }
+                }
+                while s < end && !digit(s) {
+                    s += 1;
+                }
+            }
+            continue;
+        }
+        let first = before(start).map_or(start, |b| char_start(block, b));
+        let part = &block[first..(end + 1).min(block.len())];
+        let (text, from, _) = read_line(part, start - first, usize::MAX);
+        for column in matches_in(&rules()[IPV4], &text, from, false) {
+            let s = first + raw_offset(part, column);
+            if s < until {
+                found(s);
+            }
+        }
+    }
+}
+
+/// The four numbers of an address at the start of `run`, which is digits
+/// and dots, and its length.
+fn quad(run: &[u8]) -> Option<([u32; 4], usize)> {
+    let mut q = [0; 4];
+    let mut i = 0;
+    for (n, part) in q.iter_mut().enumerate() {
+        if n > 0 {
+            i += usize::from(*run.get(i)? == b'.');
+        }
+        let len = run[i..].iter().take(4).take_while(|b| b.is_ascii_digit());
+        let len = len.count();
+        if !(1..=3).contains(&len) {
+            return None;
+        }
+        for b in &run[i..i + len] {
+            *part = *part * 10 + u32::from(b - b'0');
+        }
+        i += len;
+    }
+    Some((q, i))
+}
+
+/// Where in `raw` the character is that starts at byte `column` of `raw`
+/// read as text.
+fn raw_offset(raw: &[u8], column: usize) -> usize {
+    let (mut at, mut text) = (0, 0);
+    for c in raw.utf8_chunks() {
+        if column < text + c.valid().len() {
+            break;
+        }
+        at += c.valid().len() + c.invalid().len();
+        text += c.valid().len() + char::REPLACEMENT_CHARACTER.len_utf8();
+    }
+    at + (column - text)
 }
 
 /// A line as text, and where its bytes `from` and `until` are in it.
@@ -350,7 +626,7 @@ fn matches_in(rule: &Rule, line: &str, from: usize, large: bool) -> Vec<usize> {
         }
         if let Some(g) = rule.value_group {
             let Some(v) = caps.get(g) else { continue };
-            let Some(v) = readable(rule, line, whole, v, large) else {
+            let Some(v) = readable(rule, line, m, v, large) else {
                 continue;
             };
             if rule.kind == "ipv4-address" {
@@ -375,36 +651,75 @@ fn matches_in(rule: &Rule, line: &str, from: usize, large: bool) -> Vec<usize> {
 /// Two rules take any character but white space in a value, so in enough
 /// compressed or random bytes they match by chance: about once in a
 /// gigabyte, which would refuse every large commit of game assets. In a file
-/// over [`MAX_SCAN`] they count only what a person could read: a value ends
-/// at the first byte that is not text, and what is left of it must still be
-/// one. Smaller files are judged as before.
+/// over [`MAX_SCAN`] such a match does not count when what it matched is
+/// plainly not text. What that lets through that a smaller file is refused
+/// for is exactly this, and docs/design.md ("Large files") says so:
+///
+/// - `assigned-secret`: a value that is not text ([`is_text`]) however many
+///   of its characters, from 12 on, are taken from its start, and up to its
+///   first control byte.
+/// - `url-credentials`: one that is not text, or has a control byte, from
+///   the user name to the first character of the host.
+///
+/// Text in Latin-1 or Windows-1252 is text here: a few of its bytes are not
+/// UTF-8.
 fn readable<'a>(
     rule: &Rule,
     line: &'a str,
-    start: usize,
+    whole: regex::Match<'a>,
     value: regex::Match<'a>,
     large: bool,
 ) -> Option<&'a str> {
-    let least = match rule.kind {
-        "assigned-secret" if large => 12,
-        // What follows the value is part of the match, so all of it counts.
-        "url-credentials" if large => value.as_str().len(),
-        _ => return Some(value.as_str()),
-    };
-    let garbage = |c: char| c == char::REPLACEMENT_CHARACTER || c.is_control();
-    if line[start..value.start()].contains(garbage) {
-        return None;
-    }
     let v = value.as_str();
-    let v = &v[..v.find(garbage).unwrap_or(v.len())];
-    (v.len() >= least).then_some(v)
+    let control = |c: char| c.is_ascii_control();
+    match rule.kind {
+        "assigned-secret" if large => {
+            let (mut odd, mut end) = (0, None);
+            for (n, (i, c)) in v.char_indices().enumerate() {
+                if control(c) {
+                    break;
+                }
+                odd += usize::from(is_odd(c));
+                if n + 1 >= 12 && is_text(odd, n + 1) {
+                    end = Some(i + c.len_utf8());
+                }
+            }
+            Some(&v[..end?])
+        }
+        "url-credentials" if large => {
+            let user = whole.start() + whole.as_str().find("://")? + 3;
+            let host = line[value.end()..].chars().take(2).map(char::len_utf8);
+            let all = &line[user..value.end() + host.sum::<usize>()];
+            let odd = all.chars().filter(|c| is_odd(*c)).count();
+            (!all.contains(control) && is_text(odd, all.chars().count())).then_some(v)
+        }
+        _ => Some(v),
+    }
+}
+
+/// A character that was not UTF-8, or a control character above ASCII,
+/// which no text has.
+fn is_odd(c: char) -> bool {
+    c == char::REPLACEMENT_CHARACTER || c.is_control()
+}
+
+/// Whether `n` characters, `odd` of which are [`is_odd`], pass for text: at
+/// most one in eight. So a password of 12 to 15 letters can have an umlaut,
+/// and one of 16 two. Random bytes, which compressed files look like, then
+/// match either rule about once in 7 TB; with one in six it is once in 1 TB,
+/// with one in four in 200 GB, and with no limit in 2 GB.
+fn is_text(odd: usize, n: usize) -> bool {
+    odd * 8 <= n
 }
 
 /// Outcome of scanning raw bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ScanResult {
-    /// Findings, if the content was scanned.
+    /// Findings, if the content was scanned: the first [`MAX_FINDINGS`] of
+    /// each severity.
     pub findings: Vec<Finding>,
+    /// How many more there were. None is worse than those in `findings`.
+    pub more: Count,
     /// Why the content was not (fully) scanned, if it wasn't.
     pub skipped: Option<&'static str>,
 }
@@ -443,7 +758,7 @@ pub struct Scanner {
     /// A NUL in the first 8 KiB.
     binary: bool,
     at: Place,
-    hits: Vec<Hit>,
+    found: Found,
     threads: usize,
     /// [`MAX_SCAN`], [`BLOCK`] and [`OVERLAP`]; smaller in tests.
     whole: usize,
@@ -470,7 +785,7 @@ impl Scanner {
                 large: true,
                 ..Place::default()
             },
-            hits: Vec::new(),
+            found: Found::default(),
             threads: threads.max(1),
             whole: MAX_SCAN,
             block: BLOCK,
@@ -496,10 +811,13 @@ impl Scanner {
         if self.seen > self.whole as u64 {
             self.scan(true);
         } else {
-            scan_block(&self.rest, Place::default(), usize::MAX, &mut self.hits);
+            let all = Place::default();
+            scan_block(&self.rest, all, usize::MAX, [false; 2], &mut self.found);
         }
+        let (findings, more) = self.found.finish();
         ScanResult {
-            findings: in_order(self.hits),
+            findings,
+            more,
             skipped: self.binary.then_some(BINARY),
         }
     }
@@ -538,15 +856,16 @@ impl Scanner {
             done = self.rest.len();
         }
         let next = AtomicUsize::new(0);
+        let full = self.found.all.full();
         let work = || {
-            let mut hits = Vec::new();
+            let mut found = Found::default();
             while let Some((block, at, until)) = blocks.get(next.fetch_add(1, Relaxed)) {
-                scan_block(block, *at, *until, &mut hits);
+                scan_block(block, *at, *until, full, &mut found);
             }
-            hits
+            found
         };
         let helpers = self.threads.min(blocks.len()).saturating_sub(1);
-        let found: Vec<Vec<Hit>> = std::thread::scope(|s| {
+        let found: Vec<Found> = std::thread::scope(|s| {
             let others: Vec<_> = (0..helpers).map(|_| s.spawn(work)).collect();
             let mut found = vec![work()];
             for h in others {
@@ -555,7 +874,7 @@ impl Scanner {
             found
         });
         self.at = at;
-        self.hits.extend(found.into_iter().flatten());
+        self.found.add(found);
         self.rest.drain(..done);
     }
 }
@@ -582,10 +901,12 @@ pub fn scan_bytes(data: &[u8]) -> ScanResult {
         }
         return s.finish();
     }
-    let mut hits = Vec::new();
-    scan_block(data, Place::default(), usize::MAX, &mut hits);
+    let mut found = Found::default();
+    scan_block(data, Place::default(), usize::MAX, [false; 2], &mut found);
+    let (findings, more) = found.finish();
     ScanResult {
-        findings: in_order(hits),
+        findings,
+        more,
         skipped: data[..data.len().min(8192)].contains(&0).then_some(BINARY),
     }
 }
@@ -762,6 +1083,11 @@ mod tests {
             format!("aws x secret y: {}/", fake("", 39)),
             format!("{}.1.2.3", 10),
             format!("[{}:1:2::3]:80", "fe80"),
+            format!("{}:0:0:4:5:6:7:8", "fe80"),
+            format!("::{}:2:3", "fe80"),
+            format!("{}:2:3::", "fe80"),
+            format!("{}::2:3", "fe80"),
+            "12:34:56".into(),
             "a::b::c d::e 1:2 ::".into(),
             "password=your-secret-here".into(),
         ]
@@ -837,6 +1163,302 @@ mod tests {
         }
     }
 
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(2000))]
+
+        /// The one pass for addresses finds what the rule itself finds,
+        /// also around digits outside ASCII and bytes that are no text, and
+        /// where a match may start and must stop.
+        #[test]
+        fn addresses_are_those_of_the_rule(
+            parts in proptest::collection::vec(
+                proptest::sample::select(vec![
+                    &b"1"[..], b"9", b"25", b"127", b"203", b"256", b"0", b"1234",
+                    b".", b".", b".", b".", b".", b".", b".", b"8.8.4.4", b"1.2.3",
+                    b"x", b"_", b" ", b"\n", b"-", b"\xFF", b"\xD9", b"\xC3\xA9",
+                    "\u{663}".as_bytes(), "\u{E9}".as_bytes(), "\u{2026}".as_bytes(),
+                ]),
+                0..40,
+            ),
+            from in 0usize..12,
+            until in 0usize..90,
+        ) {
+            let data = parts.concat();
+            let rule = &rules()[IPV4];
+            let mut all = Vec::new();
+            addresses(&data, 0, usize::MAX, |s| all.push(s));
+            let mut place = Position::new(&data, Place::default());
+            let found: Vec<_> = all.iter().map(|s| place.finding(rule, *s)).collect();
+            let mut want = plain::scan(&data);
+            want.retain(|f| f.kind == "ipv4-address");
+            proptest::prop_assert_eq!(&found, &want);
+            // The parts of a long line: each starts and stops anywhere a
+            // character does.
+            let line = data.split(|b| *b == b'\n').next().unwrap();
+            let cut = |n: usize| char_start(line, n.min(line.len()));
+            let (from, until) = (cut(from), cut(until));
+            if std::str::from_utf8(line).is_ok() {
+                let text = std::str::from_utf8(line).unwrap();
+                let mut want = matches_in(rule, text, from, false);
+                want.retain(|s| *s < until);
+                let mut got = Vec::new();
+                addresses(line, from, until, |s| got.push(s));
+                proptest::prop_assert_eq!(got, want);
+            }
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(4000))]
+
+        /// No IPv6 address lacks its trigger, whatever its groups are and
+        /// wherever its `::` is.
+        #[test]
+        fn no_ipv6_address_lacks_its_trigger(
+            parts in proptest::collection::vec(
+                proptest::sample::select(vec![
+                    "1", "fe80", "a", "0", "12345", ":", ":", ":", ":", "::", "[", "]", " ", "g",
+                ]),
+                0..24,
+            ),
+        ) {
+            let text = parts.concat();
+            proptest::prop_assert_eq!(plain::scan(text.as_bytes()), scan_text(&text));
+        }
+    }
+
+    /// A piece of a long line that starts after a letter outside ASCII still
+    /// knows it: an address does not start inside a word.
+    #[test]
+    fn an_address_knows_what_the_piece_before_ended_with() {
+        for (before, found) in [
+            ("\u{E9}", false),
+            ("\u{2026}", true),
+            ("x", false),
+            ("-", true),
+        ] {
+            let line = format!("{before}{}.9.8.7", 10);
+            let mut got = Vec::new();
+            addresses(line.as_bytes(), before.len(), usize::MAX, |s| got.push(s));
+            assert_eq!(got.len(), usize::from(found), "{line}");
+        }
+    }
+
+    /// Past [`MAX_FINDINGS`] of a severity the rest are counted, not kept;
+    /// the first are the ones named, and a secret after a million warnings
+    /// is still named. However the contents arrive.
+    #[test]
+    fn a_flood_of_findings_is_cut_but_hides_none() {
+        let ip = format!("{}.9.8.7", 10);
+        let key = fake("AKIA", 16);
+        // Lines of one address, one line of all, and with another trigger.
+        for (sep, n) in [
+            ("\n", 3000),
+            (" ", 3000),
+            (" 1:2:3 ::1\n", 3000),
+            ("\n", 1_200_000),
+        ] {
+            for at_end in [true, false] {
+                let flood = format!("{ip}{sep}").repeat(n);
+                let text = if at_end {
+                    format!("{flood}\n{key}\n{key}")
+                } else {
+                    format!("{key}\n{key}\n{flood}")
+                };
+                let lines = flood.matches('\n').count();
+                let mut s = Scanner::new(3);
+                for p in text.as_bytes().chunks(700_001) {
+                    s.feed(p);
+                }
+                for r in [scan_bytes(text.as_bytes()), s.finish()] {
+                    let of = |s: Severity| -> Vec<&Finding> {
+                        r.findings.iter().filter(|f| f.severity == s).collect()
+                    };
+                    let (warn, block) = (of(Severity::Warn), of(Severity::Block));
+                    assert_eq!((warn.len(), r.more.warn), (MAX_FINDINGS, n - MAX_FINDINGS));
+                    let first = if at_end { lines + 2 } else { 1 };
+                    let places: Vec<_> = block.iter().map(|f| (f.line, f.column)).collect();
+                    assert_eq!(places, [(first, 1), (first + 1, 1)]);
+                    let at = if at_end { 1 } else { 3 };
+                    for (i, f) in warn.iter().enumerate() {
+                        let want = if lines == 0 {
+                            (at, 1 + i * (ip.len() + 1))
+                        } else {
+                            (at + i, 1)
+                        };
+                        assert_eq!((f.line, f.column), want);
+                    }
+                    assert!(r.findings.is_sorted_by_key(|f| (f.line, f.column)));
+                }
+            }
+        }
+        // One line, longer than a block: its pieces overlap, and nothing in
+        // the overlap counts twice.
+        let n = MAX_SCAN / (ip.len() + 1) + 200_000;
+        let r = scan_bytes(format!("{ip} ").repeat(n).as_bytes());
+        assert_eq!(
+            (r.findings.len(), r.more.warn),
+            (MAX_FINDINGS, n - MAX_FINDINGS)
+        );
+        // A block holds no more findings than can be named, or none when
+        // there are enough already.
+        for (full, kept) in [(false, MAX_FINDINGS), (true, 0)] {
+            let mut found = Found::default();
+            let block = format!("{ip}\n{key}\n").repeat(MAX_FINDINGS + 5);
+            let all = Place::default();
+            scan_block(block.as_bytes(), all, usize::MAX, [full; 2], &mut found);
+            assert_eq!(found.hits.len(), 2 * kept);
+            assert_eq!(found.all.total(), 2 * (MAX_FINDINGS + 5));
+        }
+        // Secrets are cut and counted too.
+        let r = scan_bytes(format!("{key}\n").repeat(1001).as_bytes());
+        assert_eq!(
+            (r.findings.len(), r.more.block, r.more.total()),
+            (1000, 1, 1)
+        );
+    }
+
+    /// In a file over [`MAX_SCAN`] an assignment gets the verdict it gets in
+    /// a small one, whatever stands around the `=` or `:`, and also when a
+    /// few bytes are Latin-1. Values with bytes no text has are the only
+    /// ones that differ.
+    #[test]
+    fn a_large_file_gets_the_verdict_of_a_small_one() {
+        // A fixed sequence, so a failure can be run again.
+        let mut state = 7u64;
+        let mut pick = |n: usize| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 33) as usize) % n
+        };
+        let keys = [
+            "password",
+            "\"password\"",
+            "API_KEY",
+            "db_pwd",
+            "'secret'",
+            "x-api-key",
+            "\tpasswd",
+            "client_secret_2",
+            "Access-Token",
+            "PRIVATE_KEY",
+            "pa\u{17F}\u{17F}word",
+            "user",
+        ];
+        let gaps = [
+            "", " ", "\t", "\t\t", "  \t ", "\r", "\x0b", "\x0c", "\u{A0}", "\u{85}",
+        ];
+        let ops = ["=", ":", ":=", "::=", "?=", "==", ": ", ":\t", " -> "];
+        let quotes = ["", "\"", "'"];
+        let ends = [
+            "\n",
+            "\r\n",
+            "\t# note\n",
+            "\u{85}\n",
+            ",\n",
+            ";\n",
+            "\t\r\n",
+        ];
+        let plain: Vec<char> = (33u8..127).map(char::from).collect();
+        let mut lines: Vec<Vec<u8>> = Vec::new();
+        let mut latin = 0;
+        while lines.len() < 4000 {
+            let mut line = Vec::new();
+            let url = pick(5) == 0;
+            let q = quotes[pick(3)];
+            if url {
+                line.extend(format!("{}db://us\u{E9}r{}:", gaps[pick(10)], pick(99)).bytes());
+            } else {
+                for part in [
+                    keys[pick(12)],
+                    gaps[pick(10)],
+                    ops[pick(9)],
+                    gaps[pick(10)],
+                    q,
+                ] {
+                    line.extend(part.bytes());
+                }
+            }
+            let n = 3 + pick(28);
+            for _ in 0..n {
+                line.extend(plain[pick(94)].to_string().bytes());
+            }
+            // At most one in eight of the shortest value that counts.
+            if pick(3) == 0 && n >= 12 {
+                let k = line.len() - 1 - pick(n);
+                if line[k].is_ascii_alphanumeric() && line[k + 1..].iter().all(|b| *b != b'@') {
+                    line[k] = 0xE4 + pick(20) as u8;
+                    latin += 1;
+                }
+            }
+            line.extend(if url { "@host/x\n" } else { q }.bytes());
+            line.extend(ends[pick(7)].bytes());
+            lines.push(line);
+        }
+        assert!(latin > 500);
+        let kinds = |r: &ScanResult, line: usize| -> Vec<(&str, usize)> {
+            let on = r.findings.iter().filter(|f| f.line == line);
+            on.map(|f| (f.kind, f.column)).collect()
+        };
+        let pad = b"nothing to see on this line\n".repeat(MAX_SCAN / 28 + 1);
+        let before = count_lines(&pad);
+        let mut found = 0;
+        for some in lines.chunks(500) {
+            let mut large = pad.clone();
+            large.extend(some.concat());
+            let large = scan_bytes(&large);
+            let mut at = before;
+            for line in some {
+                let small = scan_bytes(line);
+                for i in 1..=count_lines(line) {
+                    let want = kinds(&small, i);
+                    found += want.len();
+                    let line = String::from_utf8_lossy(line);
+                    assert_eq!(kinds(&large, at + i), want, "{line:?}");
+                }
+                at += count_lines(line);
+            }
+        }
+        // Not only lines that nothing is found in, nor only the others.
+        assert!((1000..3500).contains(&found), "{found}");
+    }
+
+    /// What a large file is let through with, and what not.
+    #[test]
+    fn a_large_file_is_let_through_only_with_bytes_no_text_has() {
+        let pad = "nothing to see on this line\n".repeat(MAX_SCAN / 28 + 1);
+        let found = |line: &[u8]| {
+            let small = scan_bytes(line).findings.len();
+            assert_eq!(small, 1, "{:?}", String::from_utf8_lossy(line));
+            let large = scan_bytes(&[pad.as_bytes(), line].concat());
+            large.findings.len() == 1
+        };
+        // (In parts, or this file would look like one that holds secrets.)
+        let pw = |v: &[u8]| [b"pass", &b"word="[..], v].concat();
+        let url = |u: &[u8], v: &[u8], h: &[u8]| [b"db:/", &b"/"[..], u, b":", v, b"@", h].concat();
+        for (line, counts) in [
+            (pw(b"k9#Fq2!zLp0@"), true),
+            (pw(b"k9#Fq2!zL\xFC0@"), true),
+            (pw(b"k9#F\xE4q2!zL\xFC0@"), false),
+            (pw(b"k9#F\xE4q2!zL\xFC0@Wx7v"), true),
+            // Text for long enough, then garbage; and the other way round.
+            (pw(b"k9#Fq2!zLp0@\x01\x02\xFF\xFE\xFD"), true),
+            (pw(b"k9#Fq2!zLp0\x01@k9#Fq2!zLp0"), false),
+            (pw(b"\xFF\xFE\xFD\x99k9#Fq2!zLp0@"), false),
+            (url(b"adm", b"Zq8!", b"h"), true),
+            (url(b"adm", b"Z\xFC8!", b"h"), true),
+            (url(b"\xE4dm", b"Z\xFC8!", b"h"), false),
+            (url(b"a\x01m", b"Zq8!", b"h"), false),
+            (url(b"adm", b"Z\x7F8!", b"h"), false),
+            (url(b"adm", b"Zq8!", b"\x02h"), false),
+            // What follows the host's first character does not matter.
+            (url(b"adm", b"Zq8!", b"h\x02\xFF\xFF\xFF\xFF"), true),
+        ] {
+            assert_eq!(found(&line), counts, "{:?}", String::from_utf8_lossy(&line));
+        }
+    }
+
     /// A large file is read to its end: a secret past [`MAX_SCAN`], one
     /// across the edge of a block, and one in a line longer than a block are
     /// all found, each once and at its place.
@@ -867,6 +1489,12 @@ mod tests {
         let r = scan_bytes(&long);
         assert_eq!(r.skipped, None);
         assert_eq!(places(r), want);
+
+        // An address too, which has a search of its own.
+        let ip = format!("{}.9.8.7", 10);
+        let mut long = vec![b' '; MAX_SCAN + 3 * BLOCK];
+        long[MAX_SCAN + BLOCK..][..ip.len()].copy_from_slice(ip.as_bytes());
+        assert_eq!(places(scan_bytes(&long)), [(1, MAX_SCAN + BLOCK + 1)]);
 
         let mut lines = "0123456789abcde\n".repeat((MAX_SCAN + BLOCK) / 16);
         let n = lines.len() / 16;

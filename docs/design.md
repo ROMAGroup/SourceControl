@@ -155,27 +155,57 @@ about 2 KB each) with the number of files. `repo/stream.rs`.
   every rule needs (`TRIGGERS`), and only lines with one are read rule by
   rule: 290 to 420 MB/s per core, binary files included. (Slow case: a line
   of a megabyte or more with non-ASCII letters and near misses in it, about
-  12 MB/s.) In files over 8 MiB, the two rules that take any character in a value
-  (`url-credentials`, `assigned-secret`) count only readable text: random
-  bytes match them by chance about once in 2 GB, which would refuse every
-  large commit of game assets. Not covered: a secret longer than 64 KiB in a
-  line longer than 1 MiB; compressed or encoded secrets, as before.
-- **Checkout is all or nothing up to the renames.** Every file a switch,
-  pull, clone, merge or `merge --abort` writes goes to
-  `.sc/local/stage-<random>/` first and is checked against its id. Only then
-  are they renamed into place, a new directory as a whole. A damaged object,
-  a full disk or a crash before that leaves every working file as it was. A
-  file edited meanwhile stops the command. The price: a switch needs free
-  space for all the files it writes, not one at a time. Where a rename
-  cannot be (another disk, or a shared folder that gives files its own
-  group) the file is copied beside its place and renamed there.
-- **The stage** is readable only by its owner, because private files pass
-  through it as plaintext, on the disk that holds them as plaintext anyway.
-  It is removed when the command ends; one a crash left is removed by the
-  next command that takes the repository lock, which no running command
-  shares.
+  12 MB/s.) Not covered: a secret longer than 64 KiB in a line longer than
+  1 MiB; compressed or encoded secrets, as before.
+- **A large file is refused for what a small one is, except values that are
+  not text.** Two rules, `assigned-secret` and `url-credentials`, take any
+  character but white space in a value, so random bytes match them about once
+  in 2 GB, which would refuse every large commit of game assets. In a file
+  over 8 MiB they let through exactly this: an assigned value with a control
+  byte (below 0x20, or 0x7F) before its 12th character, or whose first 12 or
+  more characters are never at most one in eight not UTF-8; and a URL that
+  has a control byte, or more than one character in eight not UTF-8, from
+  the user name to the first character of the host. White space of any kind
+  around the value does not matter, and text in Latin-1 with a few umlauts
+  still counts (one in a value of 12 to 15 characters, two from 16). With
+  that limit chance matches are expected about once in 7 TB (worked out from
+  8 million random values); none came in 240 GB of random bytes and 3.5 GB
+  of gzip and xz output.
+- **Findings are cut at 1,000 of each severity a file.** The first are named
+  and the rest counted ("and N more"), in `sc check`, its HTML and JSON,
+  `sc leaks` and the secret audit. A secret after a million addresses is
+  still named and still blocks. Addresses have a search of their own, one
+  pass over the bytes: a 285 MB log of them scans in about half a second.
+- **Checkout is all or nothing up to the renames** (`Repo::place`). Every
+  file a switch, pull, clone, merge or `merge --abort` writes, merged texts
+  too, is first written under a hidden name and checked against its id. Then
+  every file the command will replace **or remove** is checked to be what it
+  was when the command found the tree clean: by size, times and inode, and
+  by its contents when those differ or were too fresh to tell. If one was
+  edited meanwhile, the command refuses and nothing has changed. Only then
+  come the renames, a new directory as a whole, and the removals. A damaged
+  object, a full disk or a crash before that leaves every working file as it
+  was. The price: a switch needs free space for all the files it writes, not
+  one at a time. Not covered: an edit in the moment between that check and
+  the file's own rename (under a second for 20,000 files), as before.
+- **A staged file is made in the folder it is for**, as
+  `.sc-stage~0-<random>-<n>`, so it gets the permissions, access list
+  (inherited ones on Windows, default ones on Linux) and group any new file
+  gets there, and is never readable by more people than the file it becomes.
+  Staging in one place and moving files out gave them that place's instead.
+  No list, status, check, scan or commit of `sc` sees such names, no commit
+  can hold one, and an older `sc` refuses to commit one (`~0` is not allowed
+  in a stored name). After a crash an empty mark, `.sc/local/stage-<random>`,
+  tells the next command that takes the repository lock to search the tree
+  for that one name and remove it; no running command shares the lock.
 - **Private files** are sealed chunk by chunk from the working file, and
-  travel vault to vault chunk by chunk, each checked against its hash.
+  travel vault to vault chunk by chunk, each checked against its hash. The
+  chunks get their names in the vault only when all of a write is good, so
+  a refused commit leaves none. (Removing them afterwards could take one
+  another writer had just found and relied on.)
+- **A pipe, device or link put in a file's place** meanwhile is a file that
+  changed: working files are opened without waiting and without following
+  links, and what was opened is checked to be a plain file.
 - **Limits.** A file can be 512 GiB (a private one's vault manifest must
   stay readable). What needs a whole file in memory (`cat`, `diff`, a merge
   of two texts, the Git bridge) stops at 2 GiB with a clear error. Large
@@ -328,16 +358,24 @@ Large changes, measured back to back on the Linux cloud container (4 cores,
 
 | | Before | Peak memory | After | Peak memory |
 |---|---|---|---|---|
-| Commit 20,000 files, 87 MB (median of 6) | 3,828 ms | 126 MB | 2,252 ms | 132 MB |
-| Clone them (median of 6) | 2,359 ms | 116 MB | 2,014 ms | 31 MB |
-| Commit one file more (median of 18) | 211 ms | 40 MB | 210 ms | 39 MB |
-| Commit 200,000 files, 1.6 GB (2 runs) | 59-62 s | 1,815 MB | 22-35 s | 468 MB |
-| Commit one 1.5 GB file | 2,464 ms | 1,440 MB | 4,198 ms | 66 MB |
-| Clone it | 2,878 ms | 1,438 MB | 1,973 ms | 11 MB |
-| Commit 40 files of 50 MB | 1,853 ms | 1,917 MB | 3,100 ms | 55 MB |
-| Clone them | 2,406 ms | 1,917 MB | 1,652 ms | 11 MB |
-| Commit a private 1.5 GB file | 6,730 ms | 1,443 MB | 5,570 ms | 23 MB |
-| Switch to it | 3,238 ms | 1,441 MB | 2,367 ms | 11 MB |
+| Commit 20,000 files, 87 MB (median of 6) | 4,686 ms | 126 MB | 2,488 ms | 136 MB |
+| Clone them (median of 6; runs vary by 1 s) | 2,710 ms | 116 MB | 2,850 ms | 36 MB |
+| Switch to a branch that adds them (median of 12) | 240 ms | | 206 ms | |
+| Switch that replaces all of them (median of 16) | 1,109 ms | | 1,135 ms | |
+| Switch that replaces one of them (median of 60) | 130 ms | | 126 ms | |
+| Commit one file more (median of 18) | 191 ms | 40 MB | 201 ms | 42 MB |
+| Commit 200,000 files, 1.6 GB (2 runs)* | 59-62 s | 1,815 MB | 22-35 s | 468 MB |
+| Commit one 1.5 GB file | 2,552 ms | 1,440 MB | 3,674 ms | 67 MB |
+| Clone it | 2,670 ms | 1,438 MB | 1,940 ms | 11 MB |
+| Commit a 285 MB log of addresses | 447 ms | 283 MB | 1,033 ms | 62 MB |
+| Commit a 285 MB web server log | 452 ms | 288 MB | 978 ms | 62 MB |
+| Commit 40 files of 50 MB* | 1,853 ms | 1,917 MB | 3,100 ms | 55 MB |
+| Clone them* | 2,406 ms | 1,917 MB | 1,652 ms | 11 MB |
+| Commit a private 1.5 GB file | 6,628 ms | 1,443 MB | 4,800 ms | 25 MB |
+| Switch to it | 3,233 ms | 1,441 MB | 2,284 ms | 12 MB |
+
+(*) and the table below: measured before staged files moved into their own
+folders and the scan of addresses got its own search.
 
 Committing large files got slower because they are now scanned for secrets;
 before, they were not.

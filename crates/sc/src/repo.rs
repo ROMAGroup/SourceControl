@@ -37,7 +37,7 @@ mod locks;
 mod stream;
 pub use git::{BridgedBranch, ExportResult, GitOrigin, ImportOpts, ImportResult};
 pub use locks::{FileLock, LockEvent};
-use stream::{ChangedFile, Target};
+use stream::{ChangedFile, Target, To, Was};
 
 /// Directory holding repository data, at the repository root.
 pub const DIR: &str = ".sc";
@@ -49,14 +49,15 @@ pub const DIR: &str = ".sc";
 pub const FORMAT: u32 = 3;
 /// Largest object read into memory. Files can be larger: they are streamed
 /// ([`stream`]), and only what needs one whole (a diff, a merge of text,
-/// `sc cat`) stops here.
-const MAX_OBJECT: u64 = 1 << 31;
+/// `sc cat`) stops here. (Both limits are small in this crate's own unit
+/// tests, which so need no huge files.)
+const MAX_OBJECT: u64 = if cfg!(test) { 2 << 20 } else { 1 << 31 };
 /// Largest file shown or compared, for callers.
 pub const MAX_IN_MEMORY: u64 = MAX_OBJECT;
 /// Largest file a commit stores, public or private. A private file this
 /// size has a vault manifest of about 35 MiB, well under what the vault
 /// reads back (64 MiB).
-pub const MAX_FILE: u64 = 1 << 39;
+pub const MAX_FILE: u64 = if cfg!(test) { 6 << 20 } else { 1 << 39 };
 /// Largest public blob object: such a file and its `sc-blob\n` header.
 const MAX_BLOB: u64 = MAX_FILE + BLOB_HEAD.len() as u64;
 /// Largest metadata file read (refs, config, local state).
@@ -267,7 +268,22 @@ struct StatIndex {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct StatEntry(u64, u128, u128, u64, bool, String);
 
+/// How the file `p` of a listed tree looked, if that says anything.
+fn seen_in(work: &[WorkEntry], p: &str) -> Option<Stamp> {
+    let at = work.binary_search_by(|e| e.rel.as_str().cmp(p)).ok()?;
+    work[at].seen
+}
+
+fn as_snapshot(work: impl IntoIterator<Item = WorkEntry>) -> Snapshot {
+    let entry = |e: WorkEntry| {
+        let (class, key) = (e.class, e.key);
+        (e.rel, Entry { class, key })
+    };
+    work.into_iter().map(entry).collect()
+}
+
 /// A file in the working tree, hashed (or taken from the stat index).
+#[derive(Clone)]
 struct WorkEntry {
     rel: String,
     abs: PathBuf,
@@ -275,6 +291,41 @@ struct WorkEntry {
     key: String,
     /// Size when it was listed.
     size: u64,
+    /// How to tell without reading it that it still is what was listed.
+    /// `None` when it was changed so recently that it cannot be told.
+    seen: Option<Stamp>,
+}
+
+/// What the file system says about a file besides its contents: size,
+/// modification time, change time and inode (as in [`WorkFile`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp(u64, u128, u128, u64);
+
+impl Stamp {
+    fn of(m: &fs::Metadata) -> Stamp {
+        let mtime_ns = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        let (ctime_ns, ino) = change_stamp(m);
+        Stamp(m.len(), mtime_ns, ctime_ns, ino)
+    }
+
+    /// Whether any edit after `now_ns` must give another stamp: the times
+    /// in this one are more than a tick of the file system's clock older.
+    /// Times in whole seconds are taken to come from one that ticks every
+    /// two (FAT); others tick at least every 16 ms.
+    fn settled(&self, now_ns: u128) -> bool {
+        let Stamp(_, mtime, ctime, _) = *self;
+        let whole = |ns: u128| ns.is_multiple_of(1_000_000_000);
+        let tick = if whole(mtime) && whole(ctime) {
+            2_000_000_000
+        } else {
+            50_000_000
+        };
+        mtime != 0 && mtime.max(ctime) + tick < now_ns
+    }
 }
 
 /// Runs `f` over `items` on a few threads, keeping order. Small inputs run inline.
@@ -286,13 +337,14 @@ fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> 
 /// such as flushing a file to disk).
 ///
 /// Items are handed out a few at a time as threads become free, so one
-/// thread is not left with all the large files.
+/// thread is not left with all the large files. Of many, some hundreds at a
+/// time: threads that work in one directory wait for each other.
 fn par_map_min<T: Sync, R: Send>(items: &[T], min: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let threads = crate::scan::cores().min(items.len().max(1));
     if items.len() < min || threads < 2 {
         return items.iter().map(f).collect();
     }
-    let share = (items.len() / (threads * 16)).clamp(1, 64);
+    let share = (items.len() / (threads * 16)).clamp(1, 512);
     let next = AtomicUsize::new(0);
     let work = || {
         let mut out: Vec<(usize, Vec<R>)> = Vec::new();
@@ -746,8 +798,17 @@ fn hash_file(path: &Path, public: bool) -> io::Result<String> {
     if public {
         h.update(BLOB_HEAD);
     }
-    h.update_reader(fs::File::open(path)?)?;
+    h.update_reader(policy::open_plain(path)?)?;
     Ok(crypto::hex(h.finalize().as_bytes()))
+}
+
+/// `fs::copy` of a working file, permissions too, that never waits for a
+/// pipe put in its place.
+fn copy_plain(from: &Path, to: &Path) -> io::Result<()> {
+    let mut from = policy::open_plain(from)?;
+    let mut to = fs::File::create(to)?;
+    io::copy(&mut from, &mut to)?;
+    to.set_permissions(from.metadata()?.permissions())
 }
 
 /// A changed file's bytes, read once into a buffer that already starts
@@ -901,6 +962,7 @@ struct WorkFile {
     rel: String,
     abs: PathBuf,
     size: u64,
+    /// Last modification, in ns since 1970.
     mtime_ns: u128,
     /// Inode change time in ns (0 where the OS has none). A copy that puts
     /// the old modification time back (`cp -p`, `touch -r`) cannot set it.
@@ -1067,7 +1129,7 @@ impl Repo {
         let p = self.dir.join("lock");
         let held =
             crate::lockfile::lock(&p, crate::lockfile::wait()?)?.ok_or(RepoError::Locked(p))?;
-        stream::sweep_stages(&self.dir.join("local"));
+        stream::sweep_stages(&self.root, &self.dir.join("local"));
         Ok(held)
     }
 
@@ -1756,6 +1818,9 @@ impl Repo {
                 let e = e?;
                 let ft = e.file_type()?;
                 let name = e.file_name().to_string_lossy().into_owned();
+                if policy::is_staged(&name) {
+                    continue;
+                }
                 if ft.is_dir() {
                     let skip = policy::SKIP_ANYWHERE.contains(&name.as_str())
                         || (*dir == self.root && policy::SKIP_AT_ROOT.contains(&name.as_str()));
@@ -1771,17 +1836,11 @@ impl Repo {
                         .map(|c| c.as_os_str().to_string_lossy())
                         .collect::<Vec<_>>()
                         .join("/");
-                    let meta = e.metadata()?;
-                    let mtime_ns = meta
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map_or(0, |d| d.as_nanos());
-                    let (ctime_ns, ino) = change_stamp(&meta);
+                    let Stamp(size, mtime_ns, ctime_ns, ino) = Stamp::of(&e.metadata()?);
                     files.push(WorkFile {
                         rel,
                         abs,
-                        size: meta.len(),
+                        size,
                         mtime_ns,
                         ctime_ns,
                         ino,
@@ -1913,7 +1972,9 @@ impl Repo {
             );
             dirty |= index.files.get(&f.rel) != Some(&entry);
             fresh.files.insert(f.rel.clone(), entry);
+            let seen = Stamp(f.size, f.mtime_ns, f.ctime_ns, f.ino);
             out.push(WorkEntry {
+                seen: seen.settled(started_ns).then_some(seen),
                 rel: f.rel,
                 abs: f.abs,
                 class,
@@ -1937,30 +1998,43 @@ impl Repo {
     }
 
     fn working_snapshot(&self, pol: &Policy) -> Result<Snapshot> {
-        Ok(self
-            .working_entries(pol)?
-            .into_iter()
-            .map(|e| {
-                (
-                    e.rel,
-                    Entry {
-                        class: e.class,
-                        key: e.key,
-                    },
-                )
-            })
-            .collect())
+        Ok(as_snapshot(self.working_entries(pol)?))
     }
 
     /// Changes in the working tree against the current commit. Needs no
     /// vault: private hashes come from the local cache.
     pub fn status(&self) -> Result<Vec<Change>> {
+        let (head, work) = self.head_and_working()?;
+        Ok(diff_snapshots(&head, &as_snapshot(work)))
+    }
+
+    /// The current commit's files, and the working tree's in the same order.
+    fn head_and_working(&self) -> Result<(Snapshot, Vec<WorkEntry>)> {
         let pol = Policy::load(&self.root)?;
         let head = self.head_snapshot(None).or_else(|e| match e {
             RepoError::NeedVault(_) => self.head_public_only(),
             e => Err(e),
         })?;
-        Ok(diff_snapshots(&head, &self.working_snapshot(&pol)?))
+        Ok((head, self.working_entries(&pol)?))
+    }
+
+    /// Refuses unless the working tree is exactly the current commit. Gives
+    /// the tree as it was found, for [`Repo::checkout`].
+    fn refuse_dirty(&self) -> Result<Vec<WorkEntry>> {
+        let (head, work) = self.head_and_working()?;
+        let same = |((p, h), w): ((&String, &Entry), &WorkEntry)| {
+            *p == w.rel && h.class == w.class && h.key == w.key
+        };
+        if head.len() == work.len() && head.iter().zip(&work).all(same) {
+            return Ok(work);
+        }
+        let changes = diff_snapshots(&head, &as_snapshot(work.iter().cloned()));
+        if changes.is_empty() {
+            return Ok(work);
+        }
+        Err(RepoError::Dirty(
+            changes.into_iter().map(|c| c.path).collect(),
+        ))
     }
 
     /// True when the working tree holds a file that is not public: private
@@ -2226,7 +2300,7 @@ impl Repo {
                     if let Some(d) = to.parent() {
                         fs::create_dir_all(d)?;
                     }
-                    fs::copy(&e.abs, &to)?;
+                    copy_plain(&e.abs, &to)?;
                 }
                 Ok::<_, RepoError>(run_checks(&dir, &gov.checks))
             })();
@@ -2753,8 +2827,8 @@ impl Repo {
                         scanner.feed(b);
                         Ok(())
                     })?;
-                    let findings: Vec<_> = scanner
-                        .finish()
+                    let scan = scanner.finish();
+                    let findings: Vec<_> = scan
                         .findings
                         .into_iter()
                         .filter(|f| f.severity == crate::scan::Severity::Block)
@@ -2764,6 +2838,7 @@ impl Repo {
                             commit: id.clone(),
                             path,
                             findings,
+                            more: scan.more.block,
                         });
                     }
                 }
@@ -2807,7 +2882,7 @@ impl Repo {
         // Read in small pieces: memory stays flat however large an object is.
         let checked = par_map(&found, |(name, path)| {
             (|| -> io::Result<bool> {
-                let f = fs::File::open(path)?;
+                let f = policy::open_plain(path)?;
                 if f.metadata()?.len() > MAX_BLOB {
                     return Ok(false);
                 }
@@ -2934,98 +3009,92 @@ impl Repo {
             refs.head = name.to_string();
             return self.write_refs(&refs);
         }
-        let dirty = self.dirty_paths()?;
-        if !dirty.is_empty() {
-            return Err(RepoError::Dirty(dirty));
-        }
+        let work = self.refuse_dirty()?;
         // Without the vault, private files are left exactly as they are.
         let cur = match self.head()? {
             Some(h) => self.snapshot_visible(&h, v)?,
             None => Snapshot::new(),
         };
         let next = self.snapshot_visible(&target, v)?;
-        self.checkout(&cur, &next, v)?;
+        self.checkout(&cur, &next, &BTreeMap::new(), &work, v)?;
         refs.head = name.to_string();
         self.write_refs(&refs)?;
         Ok(())
     }
 
-    fn dirty_paths(&self) -> Result<Vec<String>> {
-        Ok(self.status()?.into_iter().map(|c| c.path).collect())
-    }
-
-    /// Makes the working tree go from `cur` to `next`: writes changed files,
-    /// removes files `next` does not have. Checks everything before writing.
-    fn checkout(&self, cur: &Snapshot, next: &Snapshot, v: Option<&Vault>) -> Result<()> {
+    /// Makes the working tree go from `cur`, which it was found to be, to
+    /// `next`: writes changed files, removes files `next` does not have.
+    /// `work` is the tree as [`Repo::refuse_dirty`] found it.
+    /// `texts` are contents to write in place of what `next` says (merged
+    /// files). Checks everything before the first working file changes.
+    fn checkout(
+        &self,
+        cur: &Snapshot,
+        next: &Snapshot,
+        texts: &BTreeMap<String, Vec<u8>>,
+        work: &[WorkEntry],
+        v: Option<&Vault>,
+    ) -> Result<()> {
         // Two paths that differ only in case are one file on Windows and
         // macOS: refuse such a tree everywhere (RT-H12b).
         let folded = case_folded(next)?;
+        let was = |p: &str, e| Was::Holds(e, seen_in(work, p));
         let mut targets: Vec<Target> = Vec::new();
-        let mut safe_dirs: HashSet<PathBuf> = HashSet::new();
         for (p, e) in next {
             check_stored_path(p)?;
-            if cur.get(p) == Some(e) {
+            let text = texts.get(p);
+            let old = cur.get(p);
+            if old == Some(e) && text.is_none() {
+                continue;
+            }
+            let to = text.map_or(To::Stored(e), |t| To::Text(t));
+            if let Some(old) = old {
+                targets.push(Target::new(&self.root, p, to, was(p, old)));
                 continue;
             }
             let abs = self.root.join(p);
             // (A directory there, not a link to one, is refused by `place`.)
             let dir = || fs::symlink_metadata(&abs).is_ok_and(|m| m.is_dir());
-            if !cur.contains_key(p) && abs.exists() && !dir() {
+            if abs.exists() && !dir() {
                 // Untracked file in the way: only fine if identical.
-                let same = hash_file(&abs, e.class == Class::Public)? == e.key;
-                if !same {
+                let public = e.class == Class::Public;
+                let there = match hash_file(&abs, public) {
+                    // A link, or gone again.
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                    there => Some(there?),
+                };
+                // (A merged text is always for a file that is tracked.)
+                if text.is_some() || there.as_ref() != Some(&e.key) {
                     return Err(RepoError::Usage(format!(
                         "refused: {p} is not tracked here and would be overwritten. Move it away first"
                     )));
                 }
                 continue;
             }
-            self.refuse_linked_parent(p, &mut safe_dirs)?;
-            targets.push(Target::new(&self.root, p, e));
+            let was = Was::now(&abs)?;
+            targets.push(Target::new(&self.root, p, to, was));
         }
-        // Everything is read, checked against its id and written beside the
-        // tree before any working file changes, so a damaged object or a
-        // full disk stops the switch with the files untouched.
-        self.place(&targets, v)?;
-        for p in cur.keys() {
+        let writes = targets.len();
+        for (p, e) in cur {
             // A case-only rename: on Windows and macOS the new name is the
-            // same file, already written above, so do not delete it (RT-H12c).
+            // same file, written by then, so do not delete it (RT-H12c).
             if !next.contains_key(p) && !folded.contains(&p.to_lowercase()) {
                 check_stored_path(p)?;
-                let abs = self.root.join(p);
-                match fs::remove_file(&abs) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e.into()),
-                }
-                let mut d = abs.parent().map(Path::to_path_buf);
-                while let Some(dir) = d {
-                    if dir == self.root || fs::remove_dir(&dir).is_err() {
-                        break;
-                    }
-                    d = dir.parent().map(Path::to_path_buf);
-                }
+                targets.push(Target::new(&self.root, p, To::Gone, was(p, e)));
             }
         }
-        Ok(())
-    }
-
-    /// Refuses a path with a symlink among its parents: it could redirect a
-    /// write outside the tree. `safe` remembers parents already looked at.
-    fn refuse_linked_parent(&self, p: &str, safe: &mut HashSet<PathBuf>) -> Result<()> {
-        let mut a = self.root.clone();
-        for part in p.split('/').take(p.split('/').count() - 1) {
-            a.push(part);
-            if safe.contains(&a) {
-                continue;
+        // Everything is read, checked against its id and written beside its
+        // place before any working file changes, so a damaged object or a
+        // full disk stops the switch with the files untouched.
+        self.place(&targets, v)?;
+        for t in &targets[writes..] {
+            let mut d = t.abs.parent();
+            while let Some(dir) = d {
+                if dir == self.root || fs::remove_dir(dir).is_err() {
+                    break;
+                }
+                d = dir.parent();
             }
-            if fs::symlink_metadata(&a).is_ok_and(|m| m.file_type().is_symlink()) {
-                return Err(RepoError::Usage(format!(
-                    "refused: {} is a symlink",
-                    a.display()
-                )));
-            }
-            safe.insert(a.clone());
         }
         Ok(())
     }
@@ -3059,10 +3128,7 @@ impl Repo {
                 "a merge is already in progress: commit or `sc merge --abort`".into(),
             ));
         }
-        let dirty = self.dirty_paths()?;
-        if !dirty.is_empty() {
-            return Err(RepoError::Dirty(dirty));
-        }
+        let work = self.refuse_dirty()?;
         if self.ancestors(&ours)?.contains(&theirs) {
             return Ok(MergeResult {
                 outcome: "up-to-date",
@@ -3112,7 +3178,7 @@ impl Repo {
             let _lock = self.lock()?;
             let mut refs = self.read_refs()?;
             self.still_at(&refs, &ours)?;
-            self.checkout(&o, &t, v)?;
+            self.checkout(&o, &t, &BTreeMap::new(), &work, v)?;
             let head = refs.head.clone();
             self.move_branch(&mut refs, &head, Some(theirs.clone()), "fast-forward", by)?;
             return Ok(MergeResult {
@@ -3128,19 +3194,7 @@ impl Repo {
         let _lock = self.lock()?;
         self.still_at(&self.read_refs()?, &ours)?;
         // Write the merged tree.
-        let mut merged_snap = plan.result.clone();
-        for p in plan.contents.keys() {
-            merged_snap.remove(p);
-        }
-        self.checkout(&o, &merged_snap, v)?;
-        for (p, data) in &plan.contents {
-            check_stored_path(p)?;
-            let abs = self.root.join(p);
-            if let Some(d) = abs.parent() {
-                fs::create_dir_all(d)?;
-            }
-            vault::write_atomic(&abs, data)?;
-        }
+        self.checkout(&o, &plan.result, &plan.contents, &work, v)?;
         let state = serde_json::to_vec(&LocalMerge {
             theirs: theirs.clone(),
             branch: branch.to_string(),
@@ -3570,7 +3624,11 @@ impl Repo {
                     }
                 };
                 match side.get(&c.path) {
-                    Some(e) => self.place(&[Target::new(&self.root, &c.path, e)], v)?,
+                    Some(e) => {
+                        let was = Was::now(&abs)?;
+                        let t = Target::new(&self.root, &c.path, To::Stored(e), was);
+                        self.place(&[t], v)?;
+                    }
                     None => match fs::remove_file(&abs) {
                         Ok(()) => {}
                         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -3596,22 +3654,27 @@ impl Repo {
         let head = self.head_snapshot(v)?;
         let theirs = self.snapshot(&state.theirs, v)?;
         let pol = Policy::load(&self.root)?;
-        let work = self.working_snapshot(&pol)?;
+        let listed = self.working_entries(&pol)?;
+        let work = as_snapshot(listed.iter().cloned());
+        let was = |p: &str, e| Was::Holds(e, seen_in(&listed, p));
         let mut targets = Vec::new();
-        let mut safe_dirs = HashSet::new();
         for (p, e) in &head {
-            if work.get(p) != Some(e) {
+            let now = work.get(p);
+            if now != Some(e) {
                 check_stored_path(p)?;
-                self.refuse_linked_parent(p, &mut safe_dirs)?;
-                targets.push(Target::new(&self.root, p, e));
+                let was = match now {
+                    Some(now) => was(p, now),
+                    None => Was::now(&self.root.join(p))?,
+                };
+                targets.push(Target::new(&self.root, p, To::Stored(e), was));
+            }
+        }
+        for (p, e) in &work {
+            if !head.contains_key(p) && theirs.get(p) == Some(e) {
+                targets.push(Target::new(&self.root, p, To::Gone, was(p, e)));
             }
         }
         self.place(&targets, v)?;
-        for (p, e) in &work {
-            if !head.contains_key(p) && theirs.get(p) == Some(e) {
-                fs::remove_file(self.root.join(p))?;
-            }
-        }
         fs::remove_file(self.dir.join("local").join("merge.json"))?;
         Ok(())
     }
@@ -4059,6 +4122,8 @@ impl Repo {
         let a = self.head_snapshot(v)?;
         let pol = Policy::load(&self.root)?;
         let entries = self.working_entries(&pol)?;
+        #[cfg(test)]
+        stream::tests::judged();
         let failed = std::cell::RefCell::new(None);
         let mut lazy: Vec<LazyChange> = Vec::new();
         let mut seen = HashSet::new();
@@ -4604,7 +4669,7 @@ impl Repo {
                 match changed.get(e.rel.as_str()) {
                     Some(f) => f.copy_to(&mut fs::File::create(&to)?)?,
                     None => {
-                        fs::copy(&e.abs, &to)?;
+                        copy_plain(&e.abs, &to)?;
                     }
                 }
             }
@@ -5692,8 +5757,11 @@ pub struct Leak {
     pub commit: String,
     /// Path.
     pub path: String,
-    /// What was found (never the value).
+    /// What was found (never the value): the first
+    /// [`crate::scan::MAX_FINDINGS`].
     pub findings: Vec<crate::scan::Finding>,
+    /// How many more there were.
+    pub more: usize,
 }
 
 /// What a push, pull or clone did.
@@ -6986,16 +7054,14 @@ impl Repo {
             // And the names a push would be refused (RN2-12).
             self.check_received_names(&refs, old.as_deref(), &tip)?;
         }
+        let mut work = Vec::new();
         if current {
             if self.read_merge_state().is_some() {
                 return Err(RepoError::Usage(
                     "a merge is in progress: commit or `sc merge --abort` first".into(),
                 ));
             }
-            let dirty = self.dirty_paths()?;
-            if !dirty.is_empty() {
-                return Err(RepoError::Dirty(dirty));
-            }
+            work = self.refuse_dirty()?;
         }
         // The replaced history is kept on a backup branch, made only now
         // that nothing else can refuse the pull (RH-18). A name already
@@ -7022,7 +7088,8 @@ impl Repo {
                 Some(o) => self.snapshot_visible(o, v)?,
                 None => Snapshot::new(),
             };
-            self.checkout(&cur, &self.snapshot_visible(&tip, v)?, v)?;
+            let next = self.snapshot_visible(&tip, v)?;
+            self.checkout(&cur, &next, &BTreeMap::new(), &work, v)?;
         }
         self.move_branch(&mut refs, branch, Some(tip), "pull", by)?;
         res.outcome = if old.is_some() { "pulled" } else { "created" };
@@ -7070,7 +7137,7 @@ impl Repo {
 }
 
 #[cfg(test)]
-mod stream_tests {
+pub(super) mod stream_tests {
     use super::*;
 
     fn sample(n: usize) -> Vec<u8> {
@@ -7176,7 +7243,7 @@ mod stream_tests {
     }
 
     #[cfg(unix)]
-    fn flushed() -> Vec<PathBuf> {
+    pub(super) fn flushed() -> Vec<PathBuf> {
         FLUSHED.with(|f| std::mem::take(&mut *f.borrow_mut()))
     }
 

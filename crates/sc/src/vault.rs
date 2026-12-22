@@ -21,7 +21,7 @@
 
 use crate::crypto::{self, CryptoError, Key, ObjectId};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -334,6 +334,48 @@ impl Read for EntryReader<'_> {
                 .checked_sub(data.len() as u64)
                 .ok_or_else(|| damaged("entry longer than its manifest"))?;
             self.now = io::Cursor::new(data);
+        }
+    }
+}
+
+/// Objects one write has sealed and flushed, still under temporary names.
+/// They get their own names only once the whole write is known to be good,
+/// so one that fails (a file that changed while it was read, a rotated
+/// vault) leaves nothing. Taking objects back after they were placed would
+/// not do: another writer may have found one there and relied on it.
+#[derive(Default)]
+struct Unplaced {
+    ids: HashSet<ObjectId>,
+    /// Temporary and final path.
+    files: Vec<(PathBuf, PathBuf)>,
+}
+
+impl Unplaced {
+    /// Gives every object its name and flushes the directories, so an index
+    /// written after this never names an object a crash can take away.
+    fn place(mut self) -> io::Result<()> {
+        #[cfg(unix)]
+        let dirs: HashSet<PathBuf> = self
+            .files
+            .iter()
+            .filter_map(|(_, path)| path.parent().map(Path::to_path_buf))
+            .collect();
+        while let Some((tmp, path)) = self.files.last() {
+            retry_io(|| fs::rename(tmp, path))?;
+            self.files.pop();
+        }
+        #[cfg(unix)]
+        for d in dirs {
+            File::open(d)?.sync_all()?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Unplaced {
+    fn drop(&mut self) {
+        for (tmp, _) in &self.files {
+            let _ = fs::remove_file(tmp);
         }
     }
 }
@@ -962,18 +1004,24 @@ impl Vault {
     /// Stores one object and returns its id. Identical plaintext is stored
     /// once, but an existing copy is only trusted after it opens and matches;
     /// a damaged copy is replaced.
-    fn put_object(&self, plain: &[u8], made: &mut Vec<PathBuf>) -> Result<ObjectId, VaultError> {
+    /// Seals one object into `made`, unless the vault or `made` has it.
+    fn put_object(&self, plain: &[u8], made: &mut Unplaced) -> Result<ObjectId, VaultError> {
         let id = crypto::private_id(&self.ids, plain);
         let path = self.object_path(&id);
-        if path.exists() && self.get_object(&id, MAX_META).is_ok() {
+        if made.ids.contains(&id) || (path.exists() && self.get_object(&id, MAX_META).is_ok()) {
             return Ok(id);
         }
-        made.push(path.clone());
         let sealed = crypto::seal(&self.enc, &Self::aad(&id), &pad(plain))?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        write_atomic(&path, &sealed)?;
+        let dir = path.parent().expect("an object is in a shard");
+        fs::create_dir_all(dir)?;
+        let mut rnd = [0u8; 8];
+        getrandom::fill(&mut rnd).map_err(|_| io::Error::other("random failed"))?;
+        let tmp = dir.join(format!(".tmp-{}", crypto::hex(&rnd)));
+        made.files.push((tmp.clone(), path));
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(&sealed)?;
+        f.sync_all()?;
+        made.ids.insert(id);
         Ok(id)
     }
 
@@ -1078,15 +1126,9 @@ impl Vault {
         Ok(lock)
     }
 
-    /// Writes an entry's chunks and manifest; returns the manifest id. The
-    /// entry is not visible until the index names it.
-    /// Writes an entry's objects; `made` collects the paths this call
-    /// created, so a write that turns out stale can take them back.
-    fn store(
-        &self,
-        mut reader: impl Read,
-        made: &mut Vec<PathBuf>,
-    ) -> Result<ObjectId, VaultError> {
+    /// Writes an entry's chunks and manifest into `made`; returns the
+    /// manifest id. The entry is not visible until the index names it.
+    fn store(&self, mut reader: impl Read, made: &mut Unplaced) -> Result<ObjectId, VaultError> {
         let mut chunks = Vec::new();
         let mut len = 0u64;
         let mut buf = vec![0u8; CHUNK_SIZE];
@@ -1115,25 +1157,6 @@ impl Vault {
         self.put_object(&manifest, made)
     }
 
-    /// [`Vault::lock_for_write`] after objects were written outside the
-    /// lock. If the vault was rotated meanwhile, the objects just written
-    /// are sealed under the retired key: they are removed, so the rotated
-    /// vault holds nothing it cannot read (RV-1). Their ids are keyed by the
-    /// old key, so they cannot be any object the new vault uses.
-    fn locked_or_clean(&self, made: &[PathBuf]) -> Result<IndexLock, VaultError> {
-        match self.lock_for_write() {
-            Ok(l) => Ok(l),
-            Err(e) => {
-                if matches!(e, VaultError::Setup(ref m) if m.contains("open it again")) {
-                    for p in made {
-                        let _ = fs::remove_file(p);
-                    }
-                }
-                Err(e)
-            }
-        }
-    }
-
     /// Stores everything `reader` yields under `name`, replacing any old entry.
     /// Returns the index counter after the write.
     pub fn put(&self, name: &str, reader: impl Read) -> Result<u64, VaultError> {
@@ -1141,11 +1164,14 @@ impl Vault {
         // Checked again under the lock; this one avoids writing objects
         // under a stale key.
         self.ensure_current()?;
-        let mut made = Vec::new();
+        let mut made = Unplaced::default();
         let mid = self.store(reader, &mut made)?;
-        let _lock = self.locked_or_clean(&made)?;
+        // If the vault was rotated meanwhile this fails, and what was just
+        // sealed under the retired key goes with `made` (RV-1).
+        let _lock = self.lock_for_write()?;
         let mut index = self.read_index()?;
         index.counter = next_counter(index.counter)?;
+        made.place()?;
         index.entries.insert(name.to_string(), crypto::hex(&mid));
         self.write_index(&index)?;
         Ok(index.counter)
@@ -1169,7 +1195,7 @@ impl Vault {
         }
         self.ensure_current()?;
         let mut ids = Vec::with_capacity(items.len());
-        let mut made = Vec::new();
+        let mut made = Unplaced::default();
         for (name, source) in items {
             let mid = match source {
                 Source::Bytes(data) => self.store(*data, &mut made)?,
@@ -1183,9 +1209,10 @@ impl Vault {
             };
             ids.push((name.clone(), mid));
         }
-        let _lock = self.locked_or_clean(&made)?;
+        let _lock = self.lock_for_write()?;
         let mut index = self.read_index()?;
         index.counter = next_counter(index.counter)?;
+        made.place()?;
         for (name, mid) in ids {
             index.entries.insert(name, crypto::hex(&mid));
         }
@@ -1350,6 +1377,67 @@ fn parse_id(hex: &str) -> Result<ObjectId, VaultError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Objects have only temporary names until a write is known to be good,
+    /// one for the same contents however often they come, and none at all
+    /// when it is not.
+    #[test]
+    fn a_write_places_nothing_before_it_is_good() {
+        let (d, _, v) = setup();
+        let files = || {
+            let mut out = Vec::new();
+            for shard in fs::read_dir(d.path().join("v/objects")).unwrap() {
+                for o in fs::read_dir(shard.unwrap().path()).unwrap() {
+                    out.push(o.unwrap().file_name().to_string_lossy().into_owned());
+                }
+            }
+            out
+        };
+        let was = files();
+        let zeros = vec![0u8; 3 * CHUNK_SIZE];
+        let store = || {
+            let mut made = Unplaced::default();
+            v.store(&zeros[..], &mut made).unwrap();
+            made
+        };
+        let made = store();
+        let now = files();
+        assert_eq!(now.len(), was.len() + 2, "a chunk and a manifest");
+        assert_eq!(now.iter().filter(|f| f.starts_with(".tmp-")).count(), 2);
+        drop(made);
+        assert_eq!(files().len(), was.len());
+        store().place().unwrap();
+        let now = files();
+        assert_eq!(now.len(), was.len() + 2);
+        assert!(!now.iter().any(|f| f.starts_with(".tmp-")));
+    }
+
+    /// An entry whose chunks hold more or less than its manifest says is
+    /// damaged, however it is read.
+    #[test]
+    fn an_entry_of_another_length_than_its_manifest_is_refused() {
+        let (_d, _, v) = setup();
+        v.put("a", &[7u8; 1000][..]).unwrap();
+        let chunks = v.manifest("a").unwrap().chunks;
+        for (len, fine) in [(999, false), (1000, true), (1001, false)] {
+            let chunks = chunks.clone();
+            let raw = serde_json::to_vec(&Manifest { len, chunks }).unwrap();
+            let mut made = Unplaced::default();
+            let id = v.put_object(&raw, &mut made).unwrap();
+            made.place().unwrap();
+            let mut index = v.read_index().unwrap();
+            index.entries.insert("b".into(), crypto::hex(&id));
+            index.counter = next_counter(index.counter).unwrap();
+            v.write_index(&index).unwrap();
+            let mut out = Vec::new();
+            let read = v.open_entry("b").unwrap().read_to_end(&mut out);
+            assert_eq!(read.is_ok(), fine, "{len}");
+            if let Err(e) = read {
+                assert!(matches!(from_read(e), VaultError::Corrupt(_)));
+            }
+            assert_eq!(v.get("b", io::sink()).is_ok(), fine, "{len}");
+        }
+    }
 
     fn setup() -> (tempfile::TempDir, Key, Vault) {
         let d = tempfile::tempdir().unwrap();

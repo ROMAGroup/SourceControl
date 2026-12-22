@@ -242,9 +242,10 @@ a guess at a private finding). Then:
   it, no files outside the copy) is the next safety step; it needs an OS
   sandbox per platform, so it is its own research task.
 - The secret audit and the risky-code audit are patterns: they miss what
-  has no recognisable shape. A clean result is not proof. The
-  secret audit reads files of any size; the risky-code audit does not read
-  one over 8 MiB and says so in a finding.
+  has no recognisable shape. A clean result is not proof. The secret audit
+  reads files of any size and names the first 1,000 findings of each
+  severity in one (`secret:more` counts the rest). The risky-code audit does
+  not read one over 8 MiB and says so in a finding.
 
 ## AgentEvals
 `sc audits --json` is the plug-in point. AgentEvals can run it on agents'
