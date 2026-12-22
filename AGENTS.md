@@ -29,7 +29,7 @@ foundation.
   1.3 transport, the public/private/never policy, the secret scanner, the
   `sc` CLI and the HTML report.
 
-There is no network server or review UI yet. The desktop UI has started in
+There is no network server yet ([where it will run](docs/design.md#where-it-runs-direction)) or review UI. The desktop UI has started in
 `app/` (one screen, no desktop build yet): Dart (AOT) + Flutter, usable by agents as fully as by people (studio lead, 2026-12-18;
 handbook standards/agent-operable-ui.md). scui, the earlier Rust UI engine
 prototype in `ui/`, gets no new work.
@@ -64,7 +64,7 @@ tested (paused)".
 | `crates/sc/tests/history.rs` | History and governance tests; attacks named `t4x_...`/`t5x_...` after threat ids. |
 | `crates/sc/src/{net,access,web}.rs` | Everything that goes outside: the one HTTPS client, agent limits, reading pages ([docs/outside.md](docs/outside.md)). |
 | `crates/sc/src/github*`, `origin.rs`, `cli_github.rs` | GitHub: signing in, looking around, importing files or history; where imports came from and their licences. |
-| `crates/sc/tests/{outside,github,rt94,rt94b,rt96,rt_github}.rs`, `tests/common/` | The real `sc` against a stand-in internet and a stand-in GitHub; `rt*` from red teams. |
+| `crates/sc/tests/{outside,github,rt94,rt94b,rt96,rv_fix,rt_github}.rs`, `tests/common/` | The real `sc` against a stand-in internet and a stand-in GitHub; `rt*` from red teams. |
 | `crates/sc/tests/integrity.rs` | Test integrity, checks, the new merge and sync; attacks named `t6x_...`. |
 | `crates/sc/examples/bench.rs` | The benchmark behind `cargo xtask bench`. |
 | `docs/governance.md` | How business control works and its limits. |

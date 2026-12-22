@@ -91,8 +91,8 @@ the network, the 100-client benchmark, and packing objects.
 
 ## 3b. Repository size
 - **Need:** one repository can hold at least **1 TB** of content and history
-  (studio lead, 2026-12-01). Where the server runs is not decided, so storage
-  must not assume one provider.
+  (studio lead, 2026-12-01). The server is a machine ROMA runs itself, so
+  storage must not need a cloud provider.
 - **Must:** clone, fetch and status stay usable at that size (people and
   agents don't download the whole terabyte to work on a part of it).
 - **Done when:** a test or benchmark fills a repository past 1 TB (generated
@@ -214,6 +214,7 @@ Git LFS, symlinks and submodules; files over 2 GiB.
 
 ## Open decisions
 - TODO(lead): which sections to build first.
-- TODO(lead): where the server runs (self-hosted or cloud) and who operates
-  it. Known so far: it must hold at least 1 TB per repository.
+- TODO(lead): which machine the server is and who operates it. Decided: it is
+  one ROMA runs itself, not a cloud provider's service (docs/design.md, "Where
+  it runs"), and it must hold at least 1 TB per repository.
 - TODO(lead): whether the code safety monitor may ever see private contents.

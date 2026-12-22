@@ -204,6 +204,36 @@ machine. `sc clone`, `sc push`, `sc pull`.
 - **Not built yet:** sync over the network (the TLS transport and wire
   framing exist but are not connected to this), and partial clones.
 
+## Where it runs (direction)
+Decided by the studio lead, 2026-12-22: SourceControl's home is **a machine
+ROMA runs itself**, the studio's own "cloud". GitHub is a place it reads from
+and keeps in step with, never the main home. The agent program (harness) may
+run on another computer, and the host passes results back to it. The host is
+not built yet; what is built must not stand in its way.
+
+Rules for new work:
+- **Do not assume one computer.** The repository, the person, the GitHub
+  sign-in and the harness can each be on a different one. What a feature
+  needs from another machine goes through a command or a message with a
+  documented form, never through a shared disk path.
+- **Shared state lives with the shared repository**, not in one person's copy.
+- **A sign-in or key stays on the machine that uses it.** The host talks to
+  GitHub with its own; a harness elsewhere gets results, never the sign-in.
+- **The host works without a private key.** It stores private files as
+  ciphertext (see "Sync"), so nothing it must do may need to read them.
+- **No server details in the repo** (AGENTS.md).
+
+How today's parts fit, and what is missing:
+| Part | Today | Missing for the host |
+|------|-------|----------------------|
+| Shared repository | `sc init --bare`; everyone clones, pushes, pulls and lands through a directory | the same over the network, with an identity for each person and agent (BUILD.md sections 2 and 10) |
+| GitHub | The shared repository can follow GitHub itself (`sc github connect`, `pull` in it); people then need no GitHub access (`github::a_shared_repository_follows_github_for_everyone`) | pulling on a schedule or when GitHub calls; sending work back to GitHub is still `sc git export` by a person |
+| Imported files | Their record is a file in the repository, so it goes wherever the repository goes | nothing |
+| Limits and record of what agents reach | In the folder of the person who runs `sc` (`~/.sc`) | one set per person and agent on the host, set by an owner |
+| Agents' tools | A harness starts `sc` and talks to it over standard input and output, so the two can be joined by anything that carries bytes, SSH included | a network entrance with a sign-in of its own |
+| Agent runs | Harness and working copy on one computer | a run whose copy is on the host and whose harness is elsewhere: progress, results and questions passed back while it goes on |
+| Private files | Vault to vault, unreadable on the way | sharing keys between people |
+
 ## Vault rollback
 The server stores the vault, so it can serve an older copy that still
 authenticates (threat T5). Every index write raises a counter; the client

@@ -14,6 +14,7 @@ const TEXTS: &[(&str, &str)] = &[
     ("BSD", include_str!("licences/BSD-3-Clause.txt")),
     ("BSD", BSD_WORDS),
     ("ISC", include_str!("licences/ISC.txt")),
+    ("ISC", ISC_WORDS),
     ("Zlib", include_str!("licences/Zlib.txt")),
     ("BSL-1.0", include_str!("licences/BSL-1.0.txt")),
     ("Unlicense", include_str!("licences/Unlicense.txt")),
@@ -22,9 +23,10 @@ const TEXTS: &[(&str, &str)] = &[
     ("OFL-1.1", include_str!("licences/OFL-1.1.txt")),
     ("CC0-1.0", include_str!("licences/CC0-1.0.txt")),
 ];
-const MIT_NAMES: &str = "The MIT License (MIT). MIT/X11 License. MIT License, also known as the Expat License. This project is licensed under the MIT license. Licensed under the MIT license. See http://opensource.org/licenses/MIT https://opensource.org/license/mit/";
+const MIT_NAMES: &str = "The MIT License (MIT). MIT/X11 License. MIT License, also known as the Expat License. NON-INFRINGEMENT. sub-license. This project is licensed under the MIT license. Licensed under the MIT license. See http://opensource.org/licenses/MIT https://opensource.org/license/mit/";
 /// Wordings of the BSD licences that differ from our copies and mean the same.
-const BSD_WORDS: &str = "BSD 3-Clause License. BSD 2-Clause License. The BSD 3-Clause License. New BSD License. Modified BSD License. Simplified BSD License. All rights reserved. * Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer. * Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution. BY THE REGENTS AND CONTRIBUTORS \"AS IS\" AND ANY EXPRESS. IN NO EVENT SHALL THE REGENTS OR CONTRIBUTORS BE LIABLE. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE. IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE. nor the names of any contributors may be used. nor the names of other contributors may be used. The name of the author may not be used to endorse or promote products derived from this software without specific prior written permission";
+const BSD_WORDS: &str = "BSD 3-Clause License. BSD 2-Clause License. The BSD 3-Clause License. New BSD License. Modified BSD License. Simplified BSD License. All rights reserved. * Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer. * Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution. BY THE REGENTS AND CONTRIBUTORS \"AS IS\" AND ANY EXPRESS. IN NO EVENT SHALL THE REGENTS OR CONTRIBUTORS BE LIABLE. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE. IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE. nor the names of any contributors may be used. nor the names of other contributors may be used. Neither the names of. BY THE AUTHORS AND CONTRIBUTORS \"AS IS\". BY THE AUTHOR AND CONTRIBUTORS \"AS IS\". The views and conclusions contained in the software and documentation are those of the authors and should not be interpreted as representing official policies, either expressed or implied, of. The name of the author may not be used to endorse or promote products derived from this software without specific prior written permission";
+const ISC_WORDS: &str = "This file is automatically added by @npmcli/template-oss. Do not edit. ISC License. The ISC License. THE SOFTWARE IS PROVIDED \"AS IS\" AND THE COPYRIGHT HOLDER DISCLAIMS ALL WARRANTIES. THE SOFTWARE IS PROVIDED \"AS IS\" AND NPM DISCLAIMS ALL WARRANTIES";
 const APACHE_NOTICE: &str = "Copyright 2026 Someone Licensed under the Apache License, Version 2.0 (the \"License\"); you may not use this file except in compliance with the License. You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0 https://www.apache.org/licenses/LICENSE-2.0 Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on an \"AS IS\" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the specific language governing permissions and limitations under the License.";
 
 /// Words that no name or heading needs, and a term someone added may.
@@ -65,14 +67,26 @@ const NAME_GOES_HERE: &[[&str; 2]] = &[
     ["provided", "by"],
     ["name", "of"],
     ["the", "name"],
-    ["names", "of"],
     ["event", "shall"],
 ];
+/// Most words of a name there, and of a heading above it all.
+const NAME: usize = 8;
+const HEADING: usize = 4;
+/// Most words of a copyright line.
+const COPYRIGHT: usize = 14;
 
+/// The words of a line. Scripts that put no space between words count each
+/// letter as one, or a whole sentence would be a single word.
 fn words(line: &str) -> impl Iterator<Item = String> + '_ {
     line.split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
-        .map(str::to_lowercase)
+        .flat_map(|w| {
+            if w.chars().any(|c| c >= '\u{e00}') {
+                w.chars().map(String::from).collect()
+            } else {
+                vec![w.to_lowercase()]
+            }
+        })
 }
 
 fn says_something(w: &str) -> bool {
@@ -80,18 +94,44 @@ fn says_something(w: &str) -> bool {
 }
 
 /// A line that names who holds the copyright, and says nothing else. The old
-/// "All rights reserved" may stand under it (`after` one).
+/// "All rights reserved" may end it, or stand under one (`after`).
 fn is_copyright(line: &str, after: bool) -> bool {
-    if after && words(line).eq(["all", "rights", "reserved"]) {
+    const RESERVED: [&str; 3] = ["all", "rights", "reserved"];
+    if after && words(line).eq(RESERVED) {
         return true;
     }
     let l = line
         .trim_start_matches(|c: char| !c.is_alphanumeric() && c != '(' && c != '\u{a9}')
         .to_lowercase();
-    ["copyright", "(c)", "\u{a9}", "portions copyright"]
-        .iter()
-        .any(|k| l.starts_with(k))
-        && !words(&l).any(|w| says_something(&w))
+    // `(c)` also starts an item of a list, so there a year goes with it.
+    let named = ["copyright", "portions copyright"];
+    let signed = ["(c)", "\u{a9}"];
+    if !(named.iter().any(|k| l.starts_with(k))
+        || signed.iter().any(|k| l.starts_with(k)) && l.contains(|c: char| c.is_ascii_digit()))
+    {
+        return false;
+    }
+    // Addresses say nothing, whatever they are made of.
+    let bare: Vec<&str> = l
+        .split_whitespace()
+        .filter(|w| !w.contains('@') && !w.contains("://"))
+        .collect();
+    let bare = bare.join(" ");
+    let mut all: Vec<String> = words(&bare).collect();
+    if all.ends_with(&RESERVED.map(String::from)) {
+        all.truncate(all.len() - 3);
+    }
+    // A second sentence is a term, not a name. `Inc.` and `J.` end none.
+    let sentences = bare
+        .match_indices(". ")
+        .filter(|(i, _)| {
+            let before = words(&bare[..*i]).last().unwrap_or_default();
+            before.chars().count() > 1
+                && !["inc", "ltd", "co", "corp", "st", "sta", "jr", "dr"].contains(&before.as_str())
+                && !words(&bare[*i..]).take(3).eq(RESERVED)
+        })
+        .count();
+    sentences == 0 && all.len() <= COPYRIGHT && !all.iter().any(|w| says_something(w))
 }
 
 /// Whether `text` holds words beside those of the licence `family`.
@@ -134,9 +174,13 @@ fn has_more(text: &str, family: &str) -> bool {
             && NAME_GOES_HERE
                 .iter()
                 .any(|[a, b]| mine[i - 2] == *a && mine[i - 1] == *b);
-        // A heading before it, a name where one belongs, another way to
-        // write a word or two.
-        let room = if i < first || slot { 14 } else { 2 };
+        let room = if slot {
+            NAME
+        } else if i < first {
+            HEADING
+        } else {
+            0
+        };
         if run.len() > room || run.iter().any(|w| says_something(w)) {
             return true;
         }
@@ -295,6 +339,10 @@ mod tests {
         "The files in art/ are Copyright Bob. All rights reserved.",
         "Copyright Bob, who does not allow use in games.",
         "Companies pay Bob first and then ask him for a key to it all here.",
+        "Copyright (c) 2026 Ann. Every company that ships it owes Ann ten percent of its revenue.",
+        "(c) Every company that ships it owes Ann ten percent of all of its revenue, each year.",
+        "Copyright (c) 2026 Ann. Kommerzielle Nutzung ist verboten.",
+        "\u{672c}\u{8f6f}\u{4ef6}\u{7981}\u{6b62}\u{7528}\u{4e8e}\u{4efb}\u{4f55}\u{5546}\u{4e1a}\u{7528}\u{9014}\u{3002}",
     ];
 
     #[test]
@@ -334,6 +382,17 @@ mod tests {
         let mit = include_str!("licences/MIT.txt");
         assert_eq!(recognise(&mit.replace('"', "\u{201d}")), "MIT");
         assert_eq!(recognise(&mit.replace("and/or sell", "")), "unknown");
+        // A word or two put in.
+        for (a, b) in [
+            ("any person", "any academic person"),
+            ("free of charge", "free of charge for students"),
+            ("to permit persons", "to permit friendly persons"),
+            ("restriction,", "restriction, noncommercially,"),
+            ("so, subject", "so, at home, subject"),
+        ] {
+            assert!(mit.contains(a), "{a}");
+            assert_eq!(recognise(&mit.replace(a, b)), "unknown", "{b}");
+        }
         assert_eq!(recognise(&format!("{mit}\n{bsd}")), "unknown");
     }
 }

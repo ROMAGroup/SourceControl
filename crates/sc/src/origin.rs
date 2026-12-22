@@ -407,55 +407,88 @@ const NOT_A_TEXT: &[&str] = &[
     "svg", "swift", "toml", "ts", "tsx", "vue", "webp", "xml", "yaml", "yml", "zig",
 ];
 
-/// A file that holds terms: `LICENSE`, `LICENSE-MIT`, `LICENSE_ART.txt`,
-/// `GPL-LICENSE.txt`, `COPYING.LESSER`, or anything in a `LICENSES` folder.
-fn is_license_name(path: &str) -> bool {
+/// What a file's name says about terms in it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Named {
+    /// The terms of what lies beside it: `LICENSE`, `LICENSE-MIT`,
+    /// `COPYING.LESSER`, `UNLICENSE`, or anything in a `LICENSES` folder.
+    Own,
+    /// Terms of something: `GPL-LICENSE.txt`, `THIRD-PARTY-LICENSES.txt`,
+    /// `EULA.txt`, `COPYRIGHT`.
+    Other,
+    No,
+}
+
+fn is_terms_folder(name: &str) -> bool {
+    ["licenses", "licences", "license", "licence"].contains(&name.to_ascii_lowercase().as_str())
+}
+
+fn license_name(path: &str) -> Named {
     let path = path.to_ascii_lowercase();
     let (dir, name) = path.rsplit_once('/').unwrap_or(("", &path));
     let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
     if stem.is_empty() || NOT_A_TEXT.contains(&ext) {
-        return false;
+        return Named::No;
     }
-    let in_folder = matches!(dir.rsplit('/').next(), Some("licenses" | "licences"));
-    in_folder
-        || name.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| {
-            matches!(
-                w,
-                "license" | "licence" | "licenses" | "licences" | "copying" | "unlicense" | "ofl"
-            )
-        })
+    let term = |w: &str| {
+        matches!(
+            w,
+            "license"
+                | "licence"
+                | "licenses"
+                | "licences"
+                | "copying"
+                | "unlicense"
+                | "ofl"
+                | "eula"
+                | "copyright"
+        )
+    };
+    let mut words = name.split(|c: char| !c.is_ascii_alphanumeric());
+    let first = words.next().unwrap_or("");
+    if is_terms_folder(dir.rsplit('/').next().unwrap_or(""))
+        || (term(first) && !["eula", "copyright"].contains(&first))
+    {
+        Named::Own
+    } else if term(first) || words.any(term) {
+        Named::Other
+    } else {
+        Named::No
+    }
 }
 
 /// Every licence file of a tree by the folder it speaks for. One in
 /// `LICENSES/` speaks for the folder that holds that one.
-struct Terms<'a>(HashMap<&'a str, Vec<&'a TreeFile>>);
+struct Terms<'a>(HashMap<&'a str, Vec<(Named, &'a TreeFile)>>);
 
 impl<'a> Terms<'a> {
     fn of(all: &'a [TreeFile]) -> Terms<'a> {
-        let mut by: HashMap<&str, Vec<&TreeFile>> = HashMap::new();
+        let mut by: HashMap<&str, Vec<_>> = HashMap::new();
         for f in all {
-            if !matches!(f.mode, 0o100644 | 0o100755) || !is_license_name(&f.path) {
+            let named = license_name(&f.path);
+            if named == Named::No || !matches!(f.mode, 0o100644 | 0o100755 | 0o120000) {
                 continue;
             }
             let dir = parent(&f.path);
-            by.entry(dir).or_default().push(f);
-            let last = dir.rsplit('/').next().unwrap_or("");
-            if ["licenses", "licences"].contains(&last.to_ascii_lowercase().as_str()) {
-                by.entry(parent(dir)).or_default().push(f);
+            by.entry(dir).or_default().push((named, f));
+            if is_terms_folder(dir.rsplit('/').next().unwrap_or("")) {
+                by.entry(parent(dir)).or_default().push((named, f));
             }
         }
         Terms(by)
     }
 
-    /// Those for `dir`: in the nearest folder, going up from it, that has
-    /// any.
+    /// Those for `dir`: in it and going up from it, as far as the first
+    /// folder that has terms of its own.
     fn above(&self, mut dir: &str) -> Vec<&'a TreeFile> {
+        let mut out = Vec::new();
         loop {
-            match self.0.get(dir) {
-                Some(l) => return l.clone(),
-                None if dir.is_empty() => return vec![],
-                None => dir = parent(dir),
+            let here = self.0.get(dir).map(Vec::as_slice).unwrap_or_default();
+            out.extend(here.iter().map(|(_, f)| *f));
+            if dir.is_empty() || here.iter().any(|(n, _)| *n == Named::Own) {
+                return out;
             }
+            dir = parent(dir);
         }
     }
 
@@ -467,7 +500,7 @@ impl<'a> Terms<'a> {
         for (f, _) in files {
             let mut dir = parent(&f.path);
             while dir.len() > top.len() && seen.insert(dir) {
-                for l in self.0.get(dir).into_iter().flatten() {
+                for (_, l) in self.0.get(dir).into_iter().flatten() {
                     out.insert(&l.path, l);
                 }
                 dir = parent(dir);
@@ -477,19 +510,46 @@ impl<'a> Terms<'a> {
     }
 }
 
-/// The text of a licence file, as far as it is kept.
-fn license_text(data: &[u8]) -> String {
-    crate::web::clean_text(&String::from_utf8_lossy(
+/// The text of a licence file, as far as it is kept, and the licence it is.
+/// Of one that goes on, nobody here read the rest.
+fn license_text(data: &[u8]) -> (String, &'static str) {
+    let t = crate::web::clean_text(&String::from_utf8_lossy(
         &data[..data.len().min(MAX_LICENSE)],
-    ))
+    ));
+    let id = if data.len() > MAX_LICENSE {
+        "unknown"
+    } else {
+        recognise(&t)
+    };
+    (t, id)
 }
 
-fn read_license(dir: &Path, files: &[&TreeFile], max: u64) -> Result<Option<License>> {
+/// Where a link at `at` in a tree leads, if to a file of that tree.
+fn follow<'a>(all: &HashMap<&str, &'a TreeFile>, at: &str, to: &[u8]) -> Option<&'a TreeFile> {
+    let to = std::str::from_utf8(to).ok()?;
+    let mut parts: Vec<&str> = parent(at).split('/').filter(|p| !p.is_empty()).collect();
+    if to.starts_with('/') {
+        return None;
+    }
+    for p in to.split('/') {
+        match p {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            p => parts.push(p),
+        }
+    }
+    all.get(parts.join("/").as_str())
+        .copied()
+        .filter(|f| matches!(f.mode, 0o100644 | 0o100755))
+}
+
+fn read_license(dir: &Path, files: &[TreeFile], max: u64) -> Result<Option<License>> {
     let ids: Vec<String> = files.iter().map(|f| f.id.clone()).collect();
     let (mut names, mut spdx, mut text) = (vec![], vec![], String::new());
     fetch::contents(dir, &ids, max.min(16 << 20), |i, data| {
-        let t = license_text(&data);
-        let id = recognise(&t);
+        let (t, id) = license_text(&data);
         if !spdx.contains(&id) {
             spdx.push(id);
         }
@@ -672,13 +732,53 @@ fn read_version(hub: &Hub, scratch: &Scratch, w: &Want) -> Result<Version> {
         .into_iter()
         .collect();
     hub.fetch_files(dir, w.repo, &ids, w.signed_in, max)?;
+    // A licence that is a link: the text it leads to counts. One that leads
+    // out of the tree, nobody can read here.
+    let links: Vec<&TreeFile> = licences
+        .iter()
+        .chain(&of_parts)
+        .copied()
+        .filter(|f| f.mode == 0o120000)
+        .collect();
+    let mut led: HashMap<&str, TreeFile> = HashMap::new();
+    if !links.is_empty() {
+        let by_path: HashMap<&str, &TreeFile> = all.iter().map(|f| (f.path.as_str(), f)).collect();
+        let ids: Vec<String> = links.iter().map(|f| f.id.clone()).collect();
+        fetch::contents(dir, &ids, max, |i, to| {
+            if let Some(f) = follow(&by_path, &links[i].path, &to) {
+                led.insert(
+                    &links[i].path,
+                    TreeFile {
+                        path: links[i].path.clone(),
+                        ..f.clone()
+                    },
+                );
+            }
+            Ok(())
+        })?;
+        let ids: BTreeSet<String> = led.values().map(|f| f.id.clone()).collect();
+        let ids: Vec<String> = ids.into_iter().collect();
+        hub.fetch_files(dir, w.repo, &ids, w.signed_in, max)?;
+    }
+    for f in links.iter().filter(|f| !led.contains_key(f.path.as_str())) {
+        v.parts.insert(from_top(&f.path, &prefix), "unknown".into());
+    }
+    let read = |l: Vec<&TreeFile>| -> Vec<TreeFile> {
+        l.into_iter()
+            .filter_map(|f| match f.mode {
+                0o120000 => led.get(f.path.as_str()).cloned(),
+                _ => Some(f.clone()),
+            })
+            .collect()
+    };
+    let (licences, of_parts) = (read(licences), read(of_parts));
     v.license = read_license(dir, &licences, max)?;
     let part_ids: Vec<String> = of_parts.iter().map(|f| f.id.clone()).collect();
     let mut room = MAX_PART_TEXTS;
     fetch::contents(dir, &part_ids, max, |i, data| {
-        let rel = of_parts[i].path[prefix.len()..].to_string();
-        let t = license_text(&data);
-        v.parts.insert(rel.clone(), recognise(&t).into());
+        let rel = from_top(&of_parts[i].path, &prefix);
+        let (t, id) = license_text(&data);
+        v.parts.insert(rel.clone(), id.into());
         if let Some(left) = room.checked_sub(t.len()) {
             room = left;
             v.part_texts.insert(rel, t);
@@ -724,6 +824,14 @@ fn read_version(hub: &Hub, scratch: &Scratch, w: &Want) -> Result<Version> {
         })?;
     }
     Ok(v)
+}
+
+/// `path` from the folder that was asked for, `prefix`; one above it whole.
+fn from_top(path: &str, prefix: &str) -> String {
+    match path.strip_prefix(prefix) {
+        Some(p) => p.to_string(),
+        None => format!("/{path}"),
+    }
 }
 
 fn parent(p: &str) -> &str {
@@ -959,6 +1067,7 @@ pub fn from_root(root: &Path, cwd: &Path, dest: &str) -> Result<String> {
 
 /// Removes `gone` and writes `writes`, or leaves everything as it was.
 fn apply(root: &Path, gone: &[String], writes: &[(String, Vec<u8>)]) -> Result<()> {
+    fetch::go_on()?;
     let mut before: Vec<(&str, Option<Vec<u8>>)> = Vec::new();
     let mut made: Vec<PathBuf> = Vec::new();
     let mut go = || -> Result<()> {
@@ -1220,14 +1329,14 @@ fn place_files(
     // Names that only changed between upper and lower case: on Windows and
     // macOS the old one and the new one are the same file, so the old goes
     // first and the new is written, even when the contents are the same.
-    let renamed: BTreeMap<&String, &String> = before
+    let renamed: BTreeMap<&String, Before> = before
         .as_ref()
         .map(|o| respelled(root, place, &o.files, files))
         .unwrap_or_default();
     let mut in_the_way = Vec::new();
     for (rel, data) in files {
         let p = place.file(rel);
-        if renamed.contains_key(rel) {
+        if renamed.get(rel).is_some_and(|b| b.stands) {
             got.written.push(p);
             continue;
         }
@@ -1252,14 +1361,14 @@ fn place_files(
     // Starting over: what the import before left and nobody edited goes.
     let mut gone = Vec::new();
     if let Some(o) = &before {
-        let respelled: BTreeSet<&String> = renamed.values().copied().collect();
+        gone.extend(old_spellings(place, &renamed));
+        let moved: BTreeSet<&String> = renamed.values().map(|b| b.name).collect();
         for (rel, h) in o.files.iter().filter(|(rel, _)| !files.contains_key(*rel)) {
+            if moved.contains(rel) {
+                continue;
+            }
             let p = place.file(rel);
             match read_here(root, &p)? {
-                Some(_) if respelled.contains(rel) => {
-                    gone.push(p);
-                    continue;
-                }
                 Some(d) if hash(&d) == *h => gone.push(p),
                 Some(_) => got.warnings.push(format!(
                     "{p} came with the import before and was edited here, so it stays; nothing says where it is from now"
@@ -1270,7 +1379,7 @@ fn place_files(
     }
     got.removed = gone
         .iter()
-        .filter(|p| !renamed.values().any(|r| place.file(r) == **p))
+        .filter(|p| !renamed.values().any(|b| place.file(b.name) == **p))
         .cloned()
         .collect();
     if !opts.dry_run {
@@ -1672,6 +1781,8 @@ pub fn update(hub: &Hub, root: &Path, record: &str, opts: &GetOpts) -> Result<Go
         Err(GithubError::Access(e)) => return Err(e.into()),
         Err(_) => BTreeMap::new(),
     };
+    // Not gone at the source, only stopped: without it, edits would clash.
+    fetch::go_on()?;
     let mut got = Got {
         url: page(&o.repo, &commit, &o.path, new.single),
         commit: commit.clone(),
@@ -1714,10 +1825,10 @@ pub fn update(hub: &Hub, root: &Path, record: &str, opts: &GetOpts) -> Result<Go
     }
     // See `place_files`: one file under an old and a new spelling.
     let renamed = respelled(root, &place, &o.files, &new.files);
-    let respelled: BTreeSet<&String> = renamed.values().copied().collect();
+    let moved: BTreeSet<&String> = renamed.values().map(|b| b.name).collect();
     let mut gone = Vec::new();
     for (rel, h) in &o.files {
-        if new.files.contains_key(rel) || respelled.contains(rel) {
+        if new.files.contains_key(rel) || moved.contains(rel) {
             continue;
         }
         let p = place.file(rel);
@@ -1737,12 +1848,7 @@ pub fn update(hub: &Hub, root: &Path, record: &str, opts: &GetOpts) -> Result<Go
         &new.files.keys().collect::<Vec<_>>(),
         opts.control_files,
     )?;
-    for r in &respelled {
-        let p = place.file(r);
-        if read_here(root, &p)?.is_some() {
-            gone.push(p);
-        }
-    }
+    gone.extend(old_spellings(&place, &renamed));
     let gone_set: BTreeSet<&String> = gone.iter().collect();
     let mut writes: Vec<(String, Vec<u8>)> = Vec::new();
     for (rel, theirs) in &new.files {
@@ -1759,13 +1865,15 @@ pub fn update(hub: &Hub, root: &Path, record: &str, opts: &GetOpts) -> Result<Go
             writes.push((p, theirs.clone()));
             continue;
         }
-        // What it was called here until now.
-        let had = renamed.get(rel).copied().unwrap_or(rel);
-        let ours = read_here(root, &place.file(had))?;
+        // What it was called there until now, and what it is called here.
+        let before = renamed.get(rel);
+        let had = before.map_or(rel, |b| b.name);
+        let here = before.filter(|b| b.stands).map_or(rel, |b| b.name);
+        let ours = read_here(root, &place.file(here))?;
         let known = o.files.get(had);
         // Under a new spelling even an unchanged file is written.
         let kept = |writes: &mut Vec<(String, Vec<u8>)>, ours: &[u8]| {
-            if had != rel {
+            if here != rel {
                 writes.push((place.file(rel), ours.to_vec()));
             }
         };
@@ -1861,14 +1969,14 @@ pub fn update(hub: &Hub, root: &Path, record: &str, opts: &GetOpts) -> Result<Go
 }
 
 /// Files of `new` that are files of `old` with another upper or lower case
-/// letter in their name: new name to old. Where the new name already stands
-/// on its own, on a disk that tells the two apart, they are two files.
+/// letter in their name, by the new name. Where both names stand on their
+/// own, on a disk that tells them apart, they are two files.
 fn respelled<'a>(
     root: &Path,
     place: &Place,
     old: &'a BTreeMap<String, String>,
     new: &'a BTreeMap<String, Vec<u8>>,
-) -> BTreeMap<&'a String, &'a String> {
+) -> BTreeMap<&'a String, Before<'a>> {
     let gone: HashMap<String, &String> = old
         .keys()
         .filter(|r| !new.contains_key(*r))
@@ -1876,8 +1984,30 @@ fn respelled<'a>(
         .collect();
     new.keys()
         .filter(|r| !gone.is_empty() && !old.contains_key(*r))
-        .filter_map(|r| Some((r, *gone.get(&fold_name(r))?)))
-        .filter(|(r, _)| !stands(root, &place.file(r)))
+        .filter_map(|r| {
+            let name = *gone.get(&fold_name(r))?;
+            let old = stands(root, &place.file(name));
+            let both = old && stands(root, &place.file(r));
+            (!both).then_some((r, Before { name, stands: old }))
+        })
+        .collect()
+}
+
+/// A file's name before its case changed at the source.
+struct Before<'a> {
+    name: &'a String,
+    /// It is still called that here. If not, it was renamed here too, or is
+    /// gone; then nothing is removed, for on Windows and macOS the old name
+    /// would still open the file under its new one.
+    stands: bool,
+}
+
+/// The old spellings to take away before the new ones are written.
+fn old_spellings(place: &Place, renamed: &BTreeMap<&String, Before>) -> Vec<String> {
+    renamed
+        .values()
+        .filter(|b| b.stands)
+        .map(|b| place.file(b.name))
         .collect()
 }
 
@@ -2170,6 +2300,10 @@ mod tests {
     fn t168_licence_files_are_known_by_name() {
         for n in [
             "LICENSE",
+            "EULA.txt",
+            "COPYRIGHT",
+            "THIRD-PARTY-LICENSES.txt",
+            "license/gpl-3.0.txt",
             "LICENSE.md",
             "LICENSE-MIT",
             "LICENSE_ART.txt",
@@ -2181,7 +2315,7 @@ mod tests {
             "LICENSES/GPL-3.0.txt",
             "a/licenses/Font-1.0",
         ] {
-            assert!(is_license_name(n), "{n}");
+            assert!(license_name(n) != Named::No, "{n}");
         }
         for n in [
             "license.rs",
@@ -2192,7 +2326,7 @@ mod tests {
             ".license",
             "a.txt",
         ] {
-            assert!(!is_license_name(n), "{n}");
+            assert!(license_name(n) == Named::No, "{n}");
         }
     }
 }

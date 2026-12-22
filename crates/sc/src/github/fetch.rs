@@ -13,7 +13,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
 /// Settings of the person's Git that say how to reach the internet from
@@ -35,16 +35,42 @@ const MAX_LISTING: u64 = 128 << 20;
 const ASK_TIME: Duration = Duration::from_secs(5 * 60);
 const FETCH_TIME: Duration = Duration::from_secs(60 * 60);
 
-/// Temporary folders of this process, and whether it was told to stop.
+/// Folders of this process that go when it is told to stop: temporary ones,
+/// which can hold the files of a private repository, and a clone half made.
 static OPEN: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// It was told to stop.
 static STOPPED: AtomicBool = AtomicBool::new(false);
+/// The command has come to its end because of that.
+static ENDED: AtomicBool = AtomicBool::new(false);
 
 fn open_folders() -> std::sync::MutexGuard<'static, Vec<PathBuf>> {
     OPEN.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Has `dir` deleted when the program is told to stop, until the answer is
+/// dropped.
+pub(super) fn gone_if_stopped(dir: &Path) -> impl Drop + use<> {
+    struct Entry(PathBuf);
+    impl Drop for Entry {
+        fn drop(&mut self) {
+            open_folders().retain(|o| *o != self.0);
+        }
+    }
+    open_folders().push(dir.to_path_buf());
+    Entry(dir.to_path_buf())
+}
+
+/// The last thing a command does: when it was told to stop, it waits here
+/// for that to be finished, so that it always ends the same way.
+pub fn end() {
+    if STOPPED.load(SeqCst) {
+        ENDED.store(true, SeqCst);
+        std::thread::sleep(Duration::from_secs(20));
+    }
+}
+
 /// From here on Ctrl-C (and being asked to end) deletes what is in [`OPEN`]
-/// first: it can hold the files of a private repository.
+/// before the program ends.
 fn tidy_when_stopped() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -59,23 +85,19 @@ fn tidy_when_stopped() {
             if rt.block_on(asked_to_stop(&ready)).is_err() {
                 return;
             }
-            STOPPED.store(true, Relaxed);
-            // The folders git is writing in are its own to close first; the
-            // thread that watches it looks every fifth of a second.
-            let end = Instant::now() + Duration::from_secs(3);
-            loop {
-                let left: Vec<PathBuf> = open_folders().clone();
-                let gone = left
-                    .iter()
-                    .filter(|d| std::fs::remove_dir_all(d).is_err() && d.exists())
-                    .count()
-                    == 0;
-                if (gone && !BUSY.load(Relaxed)) || Instant::now() > end {
-                    crate::repo::tidy();
-                    std::process::exit(130);
-                }
-                std::thread::sleep(Duration::from_millis(20));
+            STOPPED.store(true, SeqCst);
+            // Time for the command to stop git and come to its own end.
+            let end = Instant::now() + Duration::from_secs(2);
+            while !ENDED.load(SeqCst) && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
             }
+            // Held to the end, so no new folder is made meanwhile.
+            let left = open_folders();
+            for d in left.iter() {
+                let _ = remove_dir(d);
+            }
+            crate::repo::tidy();
+            std::process::exit(130);
         });
         // Set up before the first folder is made. It fails only where there
         // are no signals to wait for.
@@ -83,20 +105,44 @@ fn tidy_when_stopped() {
     });
 }
 
-/// Whether [`watched`] has a program running.
-static BUSY: AtomicBool = AtomicBool::new(false);
+/// The signals this program was started to ignore, as `nohup` and a shell's
+/// `&` do: they stay ignored. Bit 0 is signal 1. Linux only; elsewhere none
+/// is known, so a hangup, which `nohup` is about, is never listened for.
+#[cfg(unix)]
+fn ignored() -> Option<u64> {
+    let t = std::fs::read_to_string("/proc/self/status").ok()?;
+    let mask = t.lines().find_map(|l| l.strip_prefix("SigIgn:"))?;
+    u64::from_str_radix(mask.trim(), 16).ok()
+}
 
 #[cfg(unix)]
 async fn asked_to_stop(ready: &std::sync::mpsc::Sender<()>) -> std::io::Result<()> {
-    use tokio::signal::unix::{SignalKind, signal};
-    let mut int = signal(SignalKind::interrupt())?;
-    let mut term = signal(SignalKind::terminate())?;
-    let mut hup = signal(SignalKind::hangup())?;
+    use tokio::signal::unix::{Signal, SignalKind, signal};
+    let ignored = ignored();
+    let on = |kind: SignalKind, unknown: bool| -> std::io::Result<Option<Signal>> {
+        let bit = 1u64 << (kind.as_raw_value() - 1);
+        if ignored.map_or(unknown, |m| m & bit == 0) {
+            signal(kind).map(Some)
+        } else {
+            Ok(None)
+        }
+    };
+    let mut int = on(SignalKind::interrupt(), true)?;
+    let mut term = on(SignalKind::terminate(), true)?;
+    let mut hup = on(SignalKind::hangup(), false)?;
     let _ = ready.send(());
+    async fn told(s: &mut Option<Signal>) {
+        match s {
+            Some(s) => {
+                s.recv().await;
+            }
+            None => std::future::pending().await,
+        }
+    }
     tokio::select! {
-        _ = int.recv() => {}
-        _ = term.recv() => {}
-        _ = hup.recv() => {}
+        _ = told(&mut int) => {}
+        _ = told(&mut term) => {}
+        _ = told(&mut hup) => {}
     }
     Ok(())
 }
@@ -123,6 +169,9 @@ impl Scratch {
     pub fn new() -> Result<Scratch> {
         tidy_when_stopped();
         let mut open = open_folders();
+        if STOPPED.load(SeqCst) {
+            return Err(stopped());
+        }
         let dir = crate::repo::scratch_dir("github")?;
         open.push(dir.clone());
         drop(open);
@@ -157,57 +206,143 @@ pub fn init_bare(dir: &Path) -> Result<()> {
     run(&mut c, "init", None).map(|_| ())
 }
 
-/// Opens Git's kept copy at `dir`, or makes it. Whoever can write in the
-/// project can write in it, so nothing in it that git acts on is believed:
-/// its settings can name a program to run, and other files send it to
-/// objects elsewhere (RV96-13). What stays is objects, which git checks
-/// against their ids, and refs, which the fetch sets again.
-pub fn open_kept(dir: &Path) -> Result<()> {
-    // A link would have git write somewhere else.
-    match std::fs::symlink_metadata(dir) {
-        Ok(m) if m.is_symlink() || !m.is_dir() => std::fs::remove_file(dir)?,
-        Ok(_) if holds_a_link(dir)? => remove_dir(dir)?,
-        _ => {}
-    }
-    std::fs::create_dir_all(dir)?;
-    for d in [dir.to_path_buf(), dir.join("objects")] {
-        for e in std::fs::read_dir(&d).into_iter().flatten() {
-            let e = e?;
-            let name = e.file_name();
-            let keep = if d == dir {
-                ["HEAD", "objects", "refs", "packed-refs"]
-                    .iter()
-                    .any(|k| name == *k)
-            } else {
-                name != "info"
-            };
-            if keep {
-                continue;
-            }
-            if e.file_type()?.is_dir() {
-                remove_dir(&e.path())?;
-            } else {
-                std::fs::remove_file(e.path())?;
-            }
-        }
-    }
-    init_bare(dir)?;
-    std::fs::write(
-        dir.join("config"),
-        "[core]\n\trepositoryformatversion = 0\n\tbare = true\n",
-    )?;
-    Ok(())
+/// Git's copy of a repository, kept in the project so that a pull brings only
+/// what is new. Whoever can write in the project can write in it, so nothing
+/// in it is believed: its settings could name a program to run, other files
+/// send git elsewhere, and git does not check the objects it finds against
+/// their ids (RV96-13). The packs it had after the last pull are listed with
+/// their hashes in the person's own folder; if they are not exactly those,
+/// the copy is made anew. Everything else git acts on is written afresh.
+#[derive(Debug)]
+pub struct Kept {
+    dir: PathBuf,
+    /// Where the hashes are; `None` when the person's folder is unknown, and
+    /// then the copy is made anew each time.
+    seal: Option<PathBuf>,
 }
 
-fn holds_a_link(dir: &Path) -> Result<bool> {
-    for e in std::fs::read_dir(dir)? {
-        let e = e?;
-        let t = e.file_type()?;
-        if t.is_symlink() || (t.is_dir() && holds_a_link(&e.path())?) {
-            return Ok(true);
+/// More packs than this and git gets slow: time to start again with one.
+const MAX_PACKS: usize = 60;
+
+impl Kept {
+    /// Opens the copy at `dir`, or makes it.
+    pub fn open(dir: &Path) -> Result<Kept> {
+        let full = std::path::absolute(dir)?;
+        let name = blake3::hash(full.to_string_lossy().as_bytes()).to_hex();
+        let k = Kept {
+            dir: full,
+            seal: crate::access::home()
+                .ok()
+                .map(|h| h.join("kept").join(format!("{}.json", &name[..32]))),
+        };
+        let was: Option<BTreeMap<String, String>> = k
+            .seal
+            .as_ref()
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|d| serde_json::from_slice(&d).ok());
+        let sound = was.is_some_and(|w| {
+            w.len() <= MAX_PACKS * 3 && k.tidy().is_ok() && k.packs().is_ok_and(|p| p == w)
+        });
+        if !sound {
+            match std::fs::symlink_metadata(&k.dir) {
+                Ok(m) if m.is_symlink() || !m.is_dir() => std::fs::remove_file(&k.dir)?,
+                Ok(_) => remove_dir(&k.dir)?,
+                Err(_) => {}
+            }
+        }
+        std::fs::create_dir_all(&k.dir)?;
+        init_bare(&k.dir)?;
+        for (f, text) in [
+            (
+                "config",
+                "[core]\n\trepositoryformatversion = 0\n\tbare = true\n",
+            ),
+            ("HEAD", "ref: refs/heads/none\n"),
+        ] {
+            std::fs::write(k.dir.join(f), text)?;
+        }
+        Ok(k)
+    }
+
+    /// Where it is.
+    pub fn path(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Removes everything but packs, refs and `HEAD`. An error for a link:
+    /// git would write where it leads.
+    fn tidy(&self) -> std::io::Result<()> {
+        fn walk(dir: &Path, keep: &dyn Fn(&str) -> bool) -> std::io::Result<()> {
+            for e in std::fs::read_dir(dir)? {
+                let e = e?;
+                let t = e.file_type()?;
+                if t.is_symlink() {
+                    return Err(std::io::ErrorKind::Other.into());
+                }
+                if !keep(&e.file_name().to_string_lossy()) {
+                    if t.is_dir() {
+                        remove_dir(&e.path())?;
+                    } else {
+                        std::fs::remove_file(e.path())?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        fn refs(dir: &Path) -> std::io::Result<()> {
+            walk(dir, &|n| !n.ends_with(".lock"))?;
+            for e in std::fs::read_dir(dir)? {
+                let e = e?;
+                if e.file_type()?.is_dir() {
+                    refs(&e.path())?;
+                }
+            }
+            Ok(())
+        }
+        if std::fs::symlink_metadata(&self.dir)?.is_symlink() {
+            return Err(std::io::ErrorKind::Other.into());
+        }
+        walk(&self.dir, &|n| {
+            ["objects", "refs", "packed-refs"].contains(&n)
+        })?;
+        let objects = self.dir.join("objects");
+        walk(&objects, &|n| n == "pack")?;
+        walk(&objects.join("pack"), &is_pack)?;
+        refs(&self.dir.join("refs"))
+    }
+
+    /// Its packs and their hashes.
+    fn packs(&self) -> std::io::Result<BTreeMap<String, String>> {
+        let mut out = BTreeMap::new();
+        for e in std::fs::read_dir(self.dir.join("objects").join("pack"))? {
+            let e = e?;
+            let name = e.file_name().to_string_lossy().into_owned();
+            if is_pack(&name) {
+                let mut h = blake3::Hasher::new();
+                h.update_reader(std::fs::File::open(e.path())?)?;
+                out.insert(name, h.finalize().to_hex().to_string());
+            }
+        }
+        Ok(out)
+    }
+
+    /// Notes what it holds now, after git filled it. If that fails, the next
+    /// pull only takes longer.
+    pub fn seal(&self) {
+        let Some(at) = &self.seal else { return };
+        let done = (|| {
+            let raw = serde_json::to_vec(&self.packs()?).map_err(std::io::Error::other)?;
+            std::fs::create_dir_all(at.parent().expect("in a folder"))?;
+            crate::vault::write_atomic(at, &raw).map_err(std::io::Error::other)
+        })();
+        if done.is_err() {
+            let _ = std::fs::remove_file(at);
         }
     }
-    Ok(false)
+}
+
+fn is_pack(name: &str) -> bool {
+    [".pack", ".idx", ".rev"].iter().any(|e| name.ends_with(e))
 }
 
 fn spawn_err(e: std::io::Error) -> GithubError {
@@ -386,6 +521,9 @@ impl Hub {
             "http.lowSpeedTime=60",
             "-c",
             "gc.auto=0",
+            "-c",
+            // Everything arrives as one pack: see `Kept`.
+            "fetch.unpackLimit=1",
             "-c",
             "maintenance.auto=false",
         ]);
@@ -658,16 +796,7 @@ fn watched(
     max: u64,
     time: Duration,
 ) -> Result<Vec<u8>> {
-    /// Clears [`BUSY`] however this ends.
-    struct Running;
-    impl Drop for Running {
-        fn drop(&mut self) {
-            BUSY.store(false, Relaxed);
-        }
-    }
     let end = Instant::now() + time;
-    BUSY.store(true, Relaxed);
-    let _running = Running;
     let mut child = c
         .stdin(if input.is_some() {
             Stdio::piped()
@@ -709,9 +838,9 @@ fn watched(
         if let Some(s) = child.try_wait()? {
             break s;
         }
-        if STOPPED.load(Relaxed) {
+        if STOPPED.load(SeqCst) {
             stop(&mut child);
-            return Err(GithubError::Answer("stopped".into()));
+            return Err(stopped());
         }
         if size_of(dir) > max {
             stop(&mut child);
@@ -727,6 +856,10 @@ fn watched(
         std::thread::sleep(Duration::from_millis(pause));
         pause = (pause * 2).min(200);
     };
+    if STOPPED.load(SeqCst) {
+        // Ctrl-C reaches git as well, which then ends by itself.
+        return Err(stopped());
+    }
     let (out, err) = (
         out.join().unwrap_or_default(),
         err.join().unwrap_or_default(),
@@ -758,6 +891,19 @@ fn watched(
             format!("git could not read it: {said}")
         },
     ))
+}
+
+/// An error once this program was told to stop: before each step that
+/// changes something of the person's.
+pub fn go_on() -> Result<()> {
+    if STOPPED.load(SeqCst) {
+        return Err(stopped());
+    }
+    Ok(())
+}
+
+fn stopped() -> GithubError {
+    GithubError::Answer("stopped".into())
 }
 
 fn too_big(max: u64) -> GithubError {
@@ -995,38 +1141,68 @@ mod tests {
         assert!(e.contains("more files"), "{e}");
     }
 
-    /// Everything in Git's kept copy that git would act on is made afresh,
-    /// and a link in it is followed by nobody (RV96-13).
+    /// Nothing in Git's kept copy that git would act on is believed, and a
+    /// link in it is followed by nobody (RV96-13).
     #[test]
     fn t162_the_kept_copy_is_not_believed() {
         let d = tempfile::tempdir().unwrap();
         let g = d.path().join("github.git");
-        open_kept(&g).unwrap();
+        let k = Kept {
+            dir: g.clone(),
+            seal: Some(d.path().join("seal")),
+        };
+        let fill = || {
+            init_bare(&g).unwrap();
+            std::fs::create_dir_all(g.join("objects/pack")).unwrap();
+            std::fs::write(g.join("objects/pack/pack-1.pack"), "one").unwrap();
+        };
+        fill();
+        k.seal();
         for f in ["config", "config.worktree", "commondir", "info/attributes"] {
             std::fs::create_dir_all(g.join("info")).unwrap();
             std::fs::write(g.join(f), "[core]\n\tpager = x\n").unwrap();
         }
-        std::fs::create_dir_all(g.join("objects/info")).unwrap();
-        std::fs::write(g.join("objects/info/alternates"), "/x\n").unwrap();
-        std::fs::create_dir_all(g.join("objects/ab")).unwrap();
-        open_kept(&g).unwrap();
-        assert!(g.join("objects/ab").exists());
-        assert!(!g.join("objects/info/alternates").exists());
-        for f in ["config.worktree", "commondir", "info"] {
+        for f in ["info/alternates", "ab/cd", "pack/multi-pack-index"] {
+            let p = g.join("objects").join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "x").unwrap();
+        }
+        std::fs::write(g.join("refs/heads/a.lock"), "").unwrap();
+        let sound = || {
+            k.tidy().is_ok()
+                && k.packs().unwrap()
+                    == serde_json::from_slice(&std::fs::read(k.seal.as_ref().unwrap()).unwrap())
+                        .unwrap()
+        };
+        assert!(sound());
+        for f in [
+            "config",
+            "config.worktree",
+            "commondir",
+            "info",
+            "objects/info",
+            "objects/ab",
+            "objects/pack/multi-pack-index",
+            "refs/heads/a.lock",
+        ] {
             assert!(!g.join(f).exists(), "{f}");
         }
-        let config = std::fs::read_to_string(g.join("config")).unwrap();
-        assert!(!config.contains("pager"));
-        // A link anywhere: all of it is made again, and what it led to stays.
+        // Another pack, or other bytes in the one it had.
+        std::fs::write(g.join("objects/pack/pack-2.pack"), "two").unwrap();
+        assert!(!sound());
+        std::fs::remove_file(g.join("objects/pack/pack-2.pack")).unwrap();
+        assert!(sound());
+        std::fs::write(g.join("objects/pack/pack-1.pack"), "two").unwrap();
+        assert!(!sound());
+        fill();
+        // A link anywhere git writes.
         let mine = d.path().join("mine");
         std::fs::create_dir_all(mine.join("x")).unwrap();
-        std::os::unix::fs::symlink(&mine, g.join("refs/heads/github")).unwrap();
-        open_kept(&g).unwrap();
-        assert!(!g.join("refs/heads/github").exists());
-        std::fs::remove_dir_all(&g).unwrap();
-        std::os::unix::fs::symlink(&mine, &g).unwrap();
-        open_kept(&g).unwrap();
-        assert!(mine.join("x").exists() && g.join("HEAD").is_file());
-        assert!(!mine.join("HEAD").exists());
+        for at in ["refs/heads/github", "objects/pack/p.pack", "objects/ab"] {
+            std::os::unix::fs::symlink(&mine, g.join(at)).unwrap();
+            assert!(k.tidy().is_err(), "{at}");
+            std::fs::remove_file(g.join(at)).unwrap();
+        }
+        assert!(mine.join("x").exists());
     }
 }
