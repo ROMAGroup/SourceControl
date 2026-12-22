@@ -625,11 +625,11 @@ fn hole_rules_opened_while_a_commit_reads_the_tree() {
     }
 }
 
-/// Private files that came with a merge are held only while it is on its
-/// way. Afterwards their names are free where nobody has them.
+/// Private files that came with a merge or a pull are held only while it is on
+/// its way. Afterwards their names are free where nobody has them.
 #[test]
 fn alarm_a_file_that_a_merge_brought_holds_its_name() {
-    for ends in ["fast-forward", "abort"] {
+    for ends in ["fast-forward", "abort", "pull"] {
         let w = W::new();
         let r = w.repo(PRIVATE);
         w.ok(&r, true, &["switch", "-c", "c"]);
@@ -645,7 +645,12 @@ fn alarm_a_file_that_a_merge_brought_holds_its_name() {
             w.ok(&r, true, &["commit", "-m", "ours"]);
         }
         let d = clone(&w, &r);
-        assert_eq!(w.sc(&d, true, &["merge", "b"]), ends != "abort");
+        if ends == "pull" {
+            w.ok(&r, true, &["merge", "b"]);
+            w.ok(&d, true, &["pull"]);
+        } else {
+            assert_eq!(w.sc(&d, true, &["merge", "b"]), ends != "abort");
+        }
         if ends == "abort" {
             w.ok(&d, true, &["merge", "--abort"]);
         }
