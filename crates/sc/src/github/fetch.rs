@@ -1,0 +1,619 @@
+//! Moving Git objects from GitHub with the installed `git`, over https only
+//! (docs/outside.md, threats T162 to T164).
+//!
+//! On top of the bridge's rules for a hostile repository
+//! (`crate::repo::git_command`): only https to the address given here, no
+//! redirects, no credential helper and none of the caller's Git settings
+//! except those for its proxy and certificates, a limit on how much arrives,
+//! and the sign-in in the environment, never on the command line.
+
+use super::{GithubError, Hub, RepoName, Result};
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+/// Settings of the person's Git that say how to reach the internet from
+/// this computer. Nothing else of theirs applies: an `insteadOf` rule could
+/// send the request elsewhere.
+const NETWORK_SETTINGS: &[&str] = &[
+    "http.proxy",
+    "http.sslCAInfo",
+    "http.sslBackend",
+    "http.schannelCheckRevoke",
+    "http.schannelUseSSLCAInfo",
+];
+
+/// A temporary bare Git repository, deleted when dropped.
+#[derive(Debug)]
+pub struct Scratch(PathBuf);
+
+impl Scratch {
+    /// Makes an empty one.
+    pub fn new() -> Result<Scratch> {
+        let dir = crate::repo::scratch_dir("github")?;
+        let s = Scratch(dir.join("git"));
+        init_bare(&s.0)?;
+        Ok(s)
+    }
+
+    /// Where it is.
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if let Some(d) = self.0.parent() {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+}
+
+/// Makes an empty bare Git repository at `dir`, if there is none.
+pub fn init_bare(dir: &Path) -> Result<()> {
+    if dir.join("HEAD").is_file() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dir)?;
+    let mut c = crate::repo::git_command(dir);
+    c.args(["init", "-q", "--bare", "--template=", "."]);
+    run(&mut c, "init", None).map(|_| ())
+}
+
+fn spawn_err(e: std::io::Error) -> GithubError {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        GithubError::Usage(
+            "git is not installed or not on PATH; it is needed to read GitHub".into(),
+        )
+    } else {
+        e.into()
+    }
+}
+
+/// Runs a local git command, with `input` on its standard input.
+fn run(c: &mut Command, what: &str, input: Option<&[u8]>) -> Result<Vec<u8>> {
+    let mut child = c
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(spawn_err)?;
+    let feed = input.map(|i| {
+        let mut to = child.stdin.take().expect("piped");
+        let i = i.to_vec();
+        std::thread::spawn(move || {
+            let _ = to.write_all(&i);
+        })
+    });
+    let out = child.wait_with_output()?;
+    if let Some(f) = feed {
+        let _ = f.join();
+    }
+    if out.status.success() {
+        return Ok(out.stdout);
+    }
+    Err(GithubError::Answer(format!(
+        "git {what} failed: {}",
+        crate::access::clean_line(
+            String::from_utf8_lossy(&out.stderr)
+                .trim()
+                .lines()
+                .last()
+                .unwrap_or("no message")
+        )
+    )))
+}
+
+fn setting(dir: &Path, key: &str) -> Option<String> {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(["config", "--get", key])
+        .env("GIT_DIR", dir)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let v = String::from_utf8(out.stdout).ok()?.trim().to_string();
+    (out.status.success() && !v.is_empty()).then_some(v)
+}
+
+/// Bytes on disk under `dir`.
+fn size_of(dir: &Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    rd.flatten()
+        .map(|e| match e.metadata() {
+            Ok(m) if m.is_dir() => size_of(&e.path()),
+            Ok(m) => m.len(),
+            Err(_) => 0,
+        })
+        .sum()
+}
+
+/// One file of a Git tree.
+#[derive(Debug, Clone)]
+pub struct TreeFile {
+    /// Path from the root.
+    pub path: String,
+    /// Git's mode.
+    pub mode: u32,
+    /// Object id.
+    pub id: String,
+}
+
+/// Branches and tags of a repository.
+#[derive(Debug, Clone, Default)]
+pub struct Refs {
+    /// The default branch.
+    pub head: Option<String>,
+    /// Branch or tag to commit. Branches first when both have a name.
+    pub branches: BTreeMap<String, String>,
+    /// Tag to commit.
+    pub tags: BTreeMap<String, String>,
+    /// Anyone can read it: it answered without a sign-in.
+    pub public: bool,
+}
+
+impl Refs {
+    /// The commit `name` stands for: a branch, a tag or a whole commit id.
+    pub fn resolve(&self, name: &str) -> Option<String> {
+        self.branches
+            .get(name)
+            .or_else(|| self.tags.get(name))
+            .cloned()
+            .or_else(|| is_id(name).then(|| name.to_ascii_lowercase()))
+    }
+
+    /// Splits `REF/PATH` of a pasted address at the longest branch or tag
+    /// name it starts with, or after a commit id.
+    pub fn split(&self, both: &str) -> Option<(String, String)> {
+        let ends = both
+            .match_indices('/')
+            .map(|(i, _)| i)
+            .chain([both.len()])
+            .collect::<Vec<_>>();
+        ends.into_iter()
+            .rev()
+            .find(|&i| self.resolve(&both[..i]).is_some())
+            .map(|i| {
+                (
+                    both[..i].to_string(),
+                    both[i..].trim_start_matches('/').to_string(),
+                )
+            })
+    }
+}
+
+fn is_id(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+impl Hub {
+    /// A git command in `dir` that may reach `repo`'s address and no other.
+    fn git(&self, dir: &Path, signed_in: bool, repo: &RepoName) -> Result<Command> {
+        let mut c = crate::repo::git_command(dir);
+        c.args([
+            "-c",
+            "protocol.https.allow=always",
+            "-c",
+            "credential.helper=",
+            "-c",
+            "http.followRedirects=false",
+            "-c",
+            "http.sslVerify=true",
+            "-c",
+            "http.lowSpeedLimit=1000",
+            "-c",
+            "http.lowSpeedTime=60",
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "maintenance.auto=false",
+        ]);
+        let mut set = |k: &str, v: &str| {
+            c.arg("-c").arg(format!("{k}={v}"));
+        };
+        for k in NETWORK_SETTINGS {
+            if let Some(v) = setting(dir, k) {
+                set(k, &v);
+            }
+        }
+        // The certificate file this program itself trusts.
+        for k in ["GIT_SSL_CAINFO", "SSL_CERT_FILE"] {
+            if let Ok(v) = std::env::var(k)
+                && !v.is_empty()
+            {
+                set("http.sslCAInfo", &v);
+                if cfg!(windows) {
+                    set("http.sslBackend", "openssl");
+                }
+            }
+        }
+        // An empty file instead of the person's settings.
+        let none = dir.join("sc-no-settings");
+        if !none.exists() {
+            std::fs::write(&none, "")?;
+        }
+        c.env("GIT_CONFIG_GLOBAL", &none)
+            .env_remove(super::TOKEN_VAR);
+        if signed_in && let Some(t) = self.token_for(repo)? {
+            c.env("GIT_CONFIG_COUNT", "1")
+                .env("GIT_CONFIG_KEY_0", "http.https://github.com/.extraHeader")
+                .env("GIT_CONFIG_VALUE_0", t.basic());
+        }
+        Ok(c)
+    }
+
+    /// Runs a git command that uses the network, records it, and stops it
+    /// when `dir` grows by more than `limit` bytes.
+    fn go(
+        &self,
+        tool: &str,
+        dir: &Path,
+        repo: &RepoName,
+        c: &mut Command,
+        input: Option<&[u8]>,
+        limit: u64,
+    ) -> Result<Vec<u8>> {
+        if let Some(a) = &self.out.access {
+            a.allows_repo(&repo.owner, &repo.name, false)
+                .or_else(|w| {
+                    self.out
+                        .note(tool, &repo.git_url(), "refused", None, 0, Some(w.clone()))
+                        .map_err(|e| e.to_string())?;
+                    Err(w)
+                })
+                .map_err(crate::net::NetError::NotAllowed)?;
+        }
+        let before = size_of(dir);
+        let r = watched(c, dir, input, before + limit);
+        let got = size_of(dir).saturating_sub(before);
+        match &r {
+            Ok(_) => self
+                .out
+                .note(tool, &repo.git_url(), "ok", None, got, None)?,
+            Err(e) => self.out.note(
+                tool,
+                &repo.git_url(),
+                "failed",
+                None,
+                got,
+                Some(e.to_string()),
+            )?,
+        }
+        r
+    }
+
+    /// Branches, tags and whether anyone can read the repository. Asks
+    /// without the sign-in first: an answer proves the repository is public.
+    pub fn refs(&self, dir: &Path, repo: &RepoName) -> Result<Refs> {
+        let ask = |signed_in: bool| -> Result<Vec<u8>> {
+            let mut c = self.git(dir, signed_in, repo)?;
+            c.args(["ls-remote", "--symref", "--"])
+                .arg(repo.git_url())
+                .args(["HEAD", "refs/heads/*", "refs/tags/*"]);
+            self.go("github_refs", dir, repo, &mut c, None, 1 << 30)
+        };
+        let (raw, public) = match ask(false) {
+            Ok(r) => (r, true),
+            Err(e) if matches!(&e, GithubError::Answer(_)) && self.token_for(repo)?.is_some() => {
+                (ask(true)?, false)
+            }
+            Err(e) => return Err(e),
+        };
+        let mut r = Refs {
+            public,
+            ..Refs::default()
+        };
+        for line in String::from_utf8_lossy(&raw).lines() {
+            let Some((a, name)) = line.split_once('\t') else {
+                continue;
+            };
+            if let Some(t) = a.strip_prefix("ref: refs/heads/") {
+                if name == "HEAD" {
+                    r.head = Some(t.to_string());
+                }
+            } else if !is_id(a) {
+                continue;
+            } else if let Some(b) = name.strip_prefix("refs/heads/") {
+                r.branches.insert(b.into(), a.into());
+            } else if let Some(t) = name.strip_prefix("refs/tags/") {
+                // `v1^{}` is the commit an annotated tag points to, and
+                // comes after the tag's own line.
+                r.tags
+                    .insert(t.strip_suffix("^{}").unwrap_or(t).into(), a.into());
+            }
+        }
+        Ok(r)
+    }
+
+    /// Brings one commit and its folders, without file contents.
+    pub fn fetch_tree(
+        &self,
+        dir: &Path,
+        repo: &RepoName,
+        commit: &str,
+        signed_in: bool,
+        limit: u64,
+    ) -> Result<()> {
+        if !is_id(commit) {
+            return Err(GithubError::Usage(format!("bad commit id {commit:?}")));
+        }
+        let mut c = self.git(dir, signed_in, repo)?;
+        c.args([
+            "fetch",
+            "-q",
+            "--depth=1",
+            "--filter=blob:none",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--recurse-submodules=no",
+            "--",
+        ])
+        .arg(repo.git_url())
+        .arg(format!("{commit}:refs/sc/{commit}"));
+        self.go("github_fetch", dir, repo, &mut c, None, limit)
+            .map(|_| ())
+    }
+
+    /// Brings the contents of the files `ids`.
+    pub fn fetch_files(
+        &self,
+        dir: &Path,
+        repo: &RepoName,
+        ids: &[String],
+        signed_in: bool,
+        limit: u64,
+    ) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut c = self.git(dir, signed_in, repo)?;
+        c.args([
+            "-c",
+            "fetch.negotiationAlgorithm=noop",
+            "fetch",
+            "-q",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--recurse-submodules=no",
+            "--filter=blob:none",
+            "--stdin",
+            "--",
+        ])
+        .arg(repo.git_url());
+        let list = ids.join("\n") + "\n";
+        self.go(
+            "github_fetch",
+            dir,
+            repo,
+            &mut c,
+            Some(list.as_bytes()),
+            limit,
+        )
+        .map(|_| ())
+    }
+
+    /// Brings branches with their whole history; each lands in `dir` under
+    /// `refs/heads/<prefix><branch>`.
+    pub fn fetch_history(
+        &self,
+        dir: &Path,
+        repo: &RepoName,
+        branches: &[String],
+        prefix: &str,
+        signed_in: bool,
+        limit: u64,
+    ) -> Result<()> {
+        let mut c = self.git(dir, signed_in, repo)?;
+        c.args([
+            "fetch",
+            "-q",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--recurse-submodules=no",
+            "--",
+        ])
+        .arg(repo.git_url());
+        for b in branches {
+            crate::repo::check_branch_name(b)?;
+            c.arg(format!("+refs/heads/{b}:refs/heads/{prefix}{b}"));
+        }
+        self.go("github_fetch", dir, repo, &mut c, None, limit)
+            .map(|_| ())
+    }
+}
+
+/// Runs `c`, stopping it when `dir` holds more than `max` bytes.
+fn watched(c: &mut Command, dir: &Path, input: Option<&[u8]>, max: u64) -> Result<Vec<u8>> {
+    let mut child = c
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(spawn_err)?;
+    if let Some(i) = input {
+        let mut to = child.stdin.take().expect("piped");
+        let i = i.to_vec();
+        std::thread::spawn(move || {
+            let _ = to.write_all(&i);
+        });
+    }
+    // Read both pipes to the end, keeping a bounded part.
+    let drain = |r: Option<Box<dyn Read + Send>>, cap: usize| {
+        std::thread::spawn(move || {
+            let mut keep = Vec::new();
+            let mut buf = vec![0u8; 64 << 10];
+            if let Some(mut r) = r {
+                while let Ok(n) = r.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    let room = cap.saturating_sub(keep.len()).min(n);
+                    keep.extend_from_slice(&buf[..room]);
+                }
+            }
+            keep
+        })
+    };
+    let out = drain(child.stdout.take().map(|s| Box::new(s) as _), 256 << 20);
+    let err = drain(child.stderr.take().map(|s| Box::new(s) as _), 64 << 10);
+    let mut pause = 5;
+    let status = loop {
+        if let Some(s) = child.try_wait()? {
+            break s;
+        }
+        if size_of(dir) > max {
+            stop(&mut child);
+            return Err(too_big(max));
+        }
+        std::thread::sleep(Duration::from_millis(pause));
+        pause = (pause * 2).min(200);
+    };
+    let (out, err) = (
+        out.join().unwrap_or_default(),
+        err.join().unwrap_or_default(),
+    );
+    if size_of(dir) > max {
+        return Err(too_big(max));
+    }
+    if status.success() {
+        return Ok(out);
+    }
+    let err = String::from_utf8_lossy(&err);
+    let said = crate::access::clean_line(
+        err.trim()
+            .lines()
+            .rfind(|l| l.contains("fatal") || l.contains("error"))
+            .unwrap_or("no message"),
+    );
+    Err(GithubError::Answer(
+        if said.contains("could not read Username")
+            || said.contains("not found")
+            || said.contains("Authentication failed")
+        {
+            "GitHub has no repository there that you can see. For a private one, sign in with `sc github login`".into()
+        } else if said.contains("redirect") || said.contains("error: 301") {
+            "GitHub says the repository has moved; `sc github view` shows its name now".into()
+        } else {
+            format!("git could not read it: {said}")
+        },
+    ))
+}
+
+fn too_big(max: u64) -> GithubError {
+    GithubError::Refused(format!(
+        "it is larger than the limit of {} MB; raise it with --max-mb, or bring in a part",
+        max >> 20
+    ))
+}
+
+fn stop(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// The files of a fetched commit.
+pub fn tree(dir: &Path, commit: &str) -> Result<Vec<TreeFile>> {
+    let mut c = crate::repo::git_command(dir);
+    c.args(["ls-tree", "-r", "-z", "--full-tree", commit]);
+    let raw = run(&mut c, "ls-tree", None)?;
+    raw.split(|b| *b == 0)
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            let bad = || GithubError::Answer("git listed a file that cannot be read".into());
+            let tab = l.iter().position(|b| *b == b'\t').ok_or_else(bad)?;
+            let head = std::str::from_utf8(&l[..tab]).map_err(|_| bad())?;
+            let mut h = head.split(' ');
+            let mode = h
+                .next()
+                .and_then(|m| u32::from_str_radix(m, 8).ok())
+                .ok_or_else(bad)?;
+            let id = h.nth(1).filter(|i| is_id(i)).ok_or_else(bad)?;
+            let path = std::str::from_utf8(&l[tab + 1..]).map_err(|_| {
+                GithubError::Refused(format!(
+                    "a file name in it is not UTF-8: {}",
+                    crate::access::clean_line(&String::from_utf8_lossy(&l[tab + 1..]))
+                ))
+            })?;
+            Ok(TreeFile {
+                path: path.into(),
+                mode,
+                id: id.into(),
+            })
+        })
+        .collect()
+}
+
+/// Reads fetched file contents, handing each to `f` in order.
+pub fn contents(
+    dir: &Path,
+    ids: &[String],
+    mut f: impl FnMut(usize, Vec<u8>) -> Result<()>,
+) -> Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let mut c = crate::repo::git_command(dir);
+    let mut child = c
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(spawn_err)?;
+    let mut to = child.stdin.take().expect("piped");
+    let list = ids.join("\n") + "\n";
+    let feed = std::thread::spawn(move || {
+        let _ = to.write_all(list.as_bytes());
+    });
+    let mut from = std::io::BufReader::new(child.stdout.take().expect("piped"));
+    let r = (|| {
+        for (i, id) in ids.iter().enumerate() {
+            use std::io::BufRead;
+            let mut head = String::new();
+            from.read_line(&mut head)?;
+            let mut h = head.split_whitespace();
+            let size = match (
+                h.next(),
+                h.next(),
+                h.next().and_then(|s| s.parse::<u64>().ok()),
+            ) {
+                (Some(got), Some("blob"), Some(n)) if got == id && n < 1 << 31 => n,
+                _ => {
+                    return Err(GithubError::Answer(format!(
+                        "GitHub did not send the file with id {id}, or it is over 2 GB"
+                    )));
+                }
+            };
+            let mut data = vec![0; size as usize];
+            from.read_exact(&mut data)?;
+            from.read_exact(&mut [0u8; 1])?;
+            f(i, data)?;
+        }
+        Ok(())
+    })();
+    stop(&mut child);
+    let _ = feed.join();
+    r
+}
+
+/// Sets the current branch of the bare repository `dir`.
+pub(super) fn set_head(dir: &Path, branch: &str) -> Result<()> {
+    crate::repo::check_branch_name(branch)?;
+    let mut c = crate::repo::git_command(dir);
+    c.args(["symbolic-ref", "HEAD", &format!("refs/heads/{branch}")]);
+    run(&mut c, "symbolic-ref", None).map(|_| ())
+}

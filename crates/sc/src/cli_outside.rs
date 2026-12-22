@@ -5,8 +5,9 @@
 use crate::cli_repo::Who;
 use clap::Subcommand;
 use sc::access::{self, Access, AccessError, Outside};
+use sc::github::GithubError;
 use sc::net::NetError;
-use sc::repo::Repo;
+use sc::repo::{Repo, RepoError};
 use sc::web;
 use std::path::Path;
 use std::process::ExitCode;
@@ -26,6 +27,22 @@ pub enum WebCmd {
         /// Print HTML as it is instead of as text.
         #[arg(long)]
         raw: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Save a file from the web (a picture, a font, a release file) into
+    /// this repository, with a record of where it came from.
+    Save {
+        url: String,
+        /// File or folder to save it as or in.
+        dest: Option<String>,
+        /// The licence its page names, as an SPDX id (CC0-1.0, MIT...).
+        #[arg(long)]
+        license: Option<String>,
+        #[arg(long)]
+        force: bool,
+        #[arg(long, default_value_t = 512)]
+        max_mb: u64,
         #[arg(long)]
         json: bool,
     },
@@ -61,13 +78,23 @@ pub fn finish(r: Res) -> ExitCode {
         Ok(c) => c,
         Err(e) => {
             eprintln!("sc: {e}");
-            let refused = matches!(
+            let net = |e: &AccessError| {
+                matches!(
+                    e,
+                    AccessError::Net(NetError::Refused(_) | NetError::NotAllowed(_))
+                )
+            };
+            let code = match (
                 e.downcast_ref::<AccessError>(),
-                Some(AccessError::Net(
-                    NetError::Refused(_) | NetError::NotAllowed(_)
-                ))
-            );
-            ExitCode::from(if refused { 1 } else { 2 })
+                e.downcast_ref::<GithubError>(),
+                e.downcast_ref::<RepoError>(),
+            ) {
+                (Some(a), _, _) | (_, Some(GithubError::Access(a)), _) if net(a) => 1,
+                (_, Some(GithubError::Refused(_)), _) => 1,
+                (_, Some(GithubError::Repo(r)), _) | (_, _, Some(r)) => r.exit_code(),
+                _ => 2,
+            };
+            ExitCode::from(code)
         }
     }
 }
@@ -78,13 +105,13 @@ pub fn private_here(dir: &Path) -> Result<bool, Box<dyn std::error::Error>> {
     match Repo::discover(dir) {
         Ok(r) => Ok(r.has_private_files()?),
         // Not in a repository: nothing here says what is private.
-        Err(sc::repo::RepoError::Setup(_)) => Ok(false),
+        Err(RepoError::Setup(_)) => Ok(false),
         Err(e) => Err(e.into()),
     }
 }
 
 /// Whoever is asking, for a command typed in the current folder.
-fn outside(who: &Who) -> Result<Outside, Box<dyn std::error::Error>> {
+pub fn outside(who: &Who) -> Result<Outside, Box<dyn std::error::Error>> {
     let by = who.by();
     let private = by.agent.is_some() && private_here(&std::env::current_dir()?)?;
     Ok(Outside::new(&by, None, None, private)?)
@@ -92,6 +119,22 @@ fn outside(who: &Who) -> Result<Outside, Box<dyn std::error::Error>> {
 
 pub fn web(cmd: WebCmd, who: &Who) -> Res {
     match cmd {
+        WebCmd::Save {
+            url,
+            dest,
+            license,
+            force,
+            max_mb,
+            json,
+        } => crate::cli_github::web_save(
+            &url,
+            dest.as_deref(),
+            license.as_deref(),
+            force,
+            max_mb,
+            json,
+            who,
+        ),
         WebCmd::Fetch {
             url,
             from,

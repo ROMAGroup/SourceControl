@@ -119,7 +119,7 @@ fn no_hooks() -> Result<&'static Path> {
 /// RG-1, RG-2), the file-system monitor, replace refs, and the caller's
 /// `GIT_*` variables. Git does not look above `dir` for a repository
 /// (RG-5, RG-6).
-fn git(dir: &Path) -> Command {
+pub(crate) fn git(dir: &Path) -> Command {
     let mut c = Command::new("git");
     for (k, _) in std::env::vars_os() {
         if k.to_string_lossy().starts_with("GIT_") {

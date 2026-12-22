@@ -6,6 +6,8 @@
 //! it, so nothing in the product is switched off or replaced for a test.
 #![allow(dead_code)]
 
+pub mod hub;
+
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
