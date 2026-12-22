@@ -203,7 +203,8 @@ fn commit_refuses_a_file_still_holding_this_merges_markers() {
 /// committed, and then `cat`, `clone` and `switch` failed on that history
 /// for good. Commit refuses it up front, before reading it.
 /// Linux only: the test file is sparse, which Linux file systems keep
-/// without writing 2 GiB to disk.
+/// without writing it to disk. (The limit was 2 GiB until files were
+/// streamed; the rule is the same.)
 #[cfg(target_os = "linux")]
 #[test]
 fn commit_refuses_a_public_file_too_large_to_read_back() {
@@ -212,7 +213,7 @@ fn commit_refuses_a_public_file_too_large_to_read_back() {
     commit(&e, "1", person("p")).unwrap();
     let head = e.repo.resolve("main").unwrap();
     let f = fs::File::create(e.root.join("big.bin")).unwrap();
-    f.set_len(1 << 31).unwrap();
+    f.set_len(sc::repo::MAX_FILE + 1).unwrap();
     drop(f);
     let msg = commit(&e, "big", person("p")).unwrap_err().to_string();
     assert!(
@@ -556,6 +557,39 @@ fn t46_protected_change_needs_an_owner_who_did_not_write_it() {
         )
         .ok();
     assert!(g.e.repo.merge("feat", &person("x"), None).is_err());
+}
+
+/// T149: a rule that names everything binds everything. `protect **`,
+/// `owner **` and `agent-deny * **` matched no file, so all of it landed on
+/// `main` with nobody asked.
+#[test]
+fn t149_a_rule_for_everything_covers_everything() {
+    for rule in ["protect **", "owner ** bob"] {
+        let g = governed(rule);
+        put(&g.e, "src/s.rs", "direct\n");
+        assert!(
+            matches!(
+                commit(&g.e, "direct", agent("claude", "p")),
+                Err(RepoError::Governance(_))
+            ),
+            "{rule}: committed straight onto main"
+        );
+        put(&g.e, "src/s.rs", "s\n");
+        let tip = feature(&g, "top.txt", agent("claude", "p"));
+        let go = || g.e.repo.merge("feat", &agent("claude", "p"), None);
+        assert!(matches!(go(), Err(RepoError::Governance(_))), "{rule}");
+        g.e.repo
+            .approve(&tip, "main", &g.bob, "bob", false, "", &person("bob"))
+            .unwrap();
+        assert_eq!(go().unwrap().outcome, "merged", "{rule}");
+    }
+    let g = governed("agent-deny * **");
+    put(&g.e, "top.txt", "x\n");
+    assert!(matches!(
+        commit(&g.e, "x", agent("claude", "p")),
+        Err(RepoError::Governance(_))
+    ));
+    commit(&g.e, "x", person("p")).unwrap();
 }
 
 #[test]

@@ -75,11 +75,18 @@ class Pressable extends StatefulWidget {
   State<Pressable> createState() => _PressableState();
 }
 
-class _PressableState extends State<Pressable> {
-  bool _focused = false, _hovered = false;
+class _PressableState extends State<Pressable>
+    with AutomaticKeepAliveClientMixin {
+  bool _focused = false, _hovered = false, _hasFocus = false;
+
+  /// A focused row scrolled out of a lazy list is kept, so the keyboard
+  /// stays where the person left it.
+  @override
+  bool get wantKeepAlive => _hasFocus;
 
   @override
   Widget build(BuildContext context) {
+    super.build(context);
     final t = Tokens.of(context);
     final on = widget.onPressed;
     return FocusableActionDetector(
@@ -87,6 +94,10 @@ class _PressableState extends State<Pressable> {
       mouseCursor: on == null
           ? SystemMouseCursors.basic
           : SystemMouseCursors.click,
+      onFocusChange: (v) {
+        _hasFocus = v;
+        updateKeepAlive();
+      },
       onShowFocusHighlight: (v) => setState(() => _focused = v),
       onShowHoverHighlight: (v) => setState(() => _hovered = v),
       actions: {

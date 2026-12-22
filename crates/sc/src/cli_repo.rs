@@ -3,7 +3,7 @@
 //! (secret, exposure, conflict, dirty tree, nothing to commit), 2 usage or setup.
 
 use clap::Subcommand;
-use sc::repo::{By, CommitOpts, Repo, RepoError};
+use sc::repo::{By, CommitOpts, MAX_IN_MEMORY, Repo, RepoError};
 use sc::{config, merge, policy, vault};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -1400,6 +1400,10 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                             f.column
                         );
                     }
+                    if l.more > 0 {
+                        let c = short(&l.commit);
+                        println!("LEAK {} in commit {c}: and {} more", l.path, l.more);
+                    }
                 }
                 println!(
                     "These are already public in history. Rotate each secret now (assume it is known), then store the new one with `sc vault put`."
@@ -1805,15 +1809,36 @@ fn print_patches(
     v: Option<&vault::Vault>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     for c in changes {
+        // A side too large to hold is no text to compare, not an empty file.
+        let mut large = false;
+        let mut stored = |rev: &str| match r.read_file(rev, &c.path, v) {
+            Err(RepoError::TooLarge(..)) => {
+                large = true;
+                None
+            }
+            data => data.ok(),
+        };
         let old = match from {
-            Some(f) if c.change != "added" => r.read_file(f, &c.path, v).ok(),
+            Some(f) if c.change != "added" => stored(f),
             _ => None,
         };
         let new = match to {
-            Some(t) if c.change != "deleted" => r.read_file(t, &c.path, v).ok(),
-            None if c.change != "deleted" => std::fs::read(r.root().join(&c.path)).ok(),
+            Some(t) if c.change != "deleted" => stored(t),
+            None if c.change != "deleted" => {
+                let file = r.root().join(&c.path);
+                large |= std::fs::metadata(&file).is_ok_and(|m| m.len() > MAX_IN_MEMORY);
+                if large {
+                    None
+                } else {
+                    std::fs::read(file).ok()
+                }
+            }
             _ => None,
         };
+        if large {
+            println!("file too large to compare {} {}", c.path, c.change);
+            continue;
+        }
         let text = |d: &Option<Vec<u8>>| -> Option<String> {
             match d {
                 None => Some(String::new()),
@@ -1872,8 +1897,11 @@ fn guard(json: bool) -> Res {
         let as_public =
             policy::check_file(&policy::Policy::parse("public **")?, &path, Some(&data));
         match (r.class, as_public.verdict) {
+            // Left by a checkout that was cut off. Its name says nothing of
+            // the file it was to be, which may be a private one.
+            _ if path.split('/').any(policy::is_staged) => blocked.push(json!({ "path": path, "reason": "half-written by an sc command that was cut off, and may be private: never commit it. The next sc command that changes the repository removes it" })),
             (policy::Class::Never, _) => blocked.push(json!({ "path": path, "reason": "key, .env or credential file: never commit it" })),
-            (_, policy::Verdict::Block) => blocked.push(json!({ "path": path, "reason": as_public.reason, "findings": as_public.findings })),
+            (_, policy::Verdict::Block) => blocked.push(json!({ "path": path, "reason": as_public.reason, "findings": as_public.findings, "more": as_public.more })),
             (policy::Class::Private, _) if has_policy => warned.push(json!({ "path": path, "reason": ".sc-visibility marks it private, but Git stores it in plaintext" })),
             _ => {}
         }

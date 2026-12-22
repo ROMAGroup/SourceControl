@@ -493,6 +493,9 @@ fn check(root: &Path, json: bool, html: Option<&Path>, strict: bool) -> Res {
             for f in &r.findings {
                 println!("         {} at {}:{}", f.kind, f.line, f.column);
             }
+            if r.more > 0 {
+                println!("         and {} more", r.more);
+            }
         }
         println!(
             "{} files: {} public, {} private, {} not stored; {} need review, {} blocked",

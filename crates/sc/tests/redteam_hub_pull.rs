@@ -601,7 +601,6 @@ fn rh_15_take_remote_replaces_a_branch_main_protects_but_its_own_tip_lacks_rules
 /// RH-16: the forward pull of the same legacy branch with unapproved
 /// commits (same blind spot for a plain move forward).
 #[test]
-#[ignore = "shared with push: a branch's rules come from its own tip only; issue #42"]
 fn rh_16_forward_pull_onto_a_branch_main_protects_but_its_tip_lacks_rules() {
     let w = world("", "");
     w.repo.switch("main", None, false, &person("p")).unwrap();
@@ -626,7 +625,11 @@ fn rh_16_forward_pull_onto_a_branch_main_protects_but_its_tip_lacks_rules() {
     for b in ["legacy", "main"] {
         push_to(&w, &t2, b).unwrap();
     }
-    let y = on(&w, "legacy", false, "q", "y\n", agent("claude", "p"));
+    // By a client that skips its own checks: `sc` refuses this commit now.
+    w.repo.switch("legacy", None, false, &person("p")).unwrap();
+    let y = addrules::as_older_sc(&w.root, || {
+        on(&w, "legacy", false, "q", "y\n", agent("claude", "p"))
+    });
     eprintln!(
         "RH16 same commit pushed to a twin hub: {:?}",
         push_to(&w, &t2, "legacy").map(|r| r.outcome)

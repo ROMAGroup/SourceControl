@@ -125,6 +125,10 @@ class CliScSource implements ScSource {
         stderrEncoding: utf8,
       );
     } on ProcessException catch (e) {
+      // The system says "no such file" for the folder too; don't blame `sc`.
+      if (!Directory(repo).existsSync()) {
+        throw ScError(args.first, e.errorCode, 'There is no folder $repo.');
+      }
       throw ScError(args.first, e.errorCode, 'Could not run $sc: ${e.message}');
     } on FormatException {
       throw ScError(args.first, 0, _unreadable(args.first));

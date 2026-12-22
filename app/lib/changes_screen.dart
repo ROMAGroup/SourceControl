@@ -1,6 +1,9 @@
 // The "Changes" screen: branch, changed files and recent history.
 // Every control, commit and the branch carries a Semantics identifier that
 // matches its id in ChangesModel.dumpState().
+import 'dart:math' as math;
+
+import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 
 import 'model.dart';
@@ -58,10 +61,12 @@ class ChangesScreen extends StatelessWidget {
                     return Padding(
                       padding: EdgeInsets.all(box.maxWidth < 640 ? 16 : 24),
                       child: box.maxWidth < 900
-                          ? ListView(
-                              children: [
+                          ? CustomScrollView(
+                              slivers: [
                                 changes,
-                                const SizedBox(height: 16),
+                                const SliverToBoxAdapter(
+                                  child: SizedBox(height: 16),
+                                ),
                                 history,
                               ],
                             )
@@ -70,12 +75,12 @@ class ChangesScreen extends StatelessWidget {
                               children: [
                                 Expanded(
                                   flex: 3,
-                                  child: SingleChildScrollView(child: changes),
+                                  child: CustomScrollView(slivers: [changes]),
                                 ),
                                 const SizedBox(width: 16),
                                 Expanded(
                                   flex: 2,
-                                  child: SingleChildScrollView(child: history),
+                                  child: CustomScrollView(slivers: [history]),
                                 ),
                               ],
                             ),
@@ -167,40 +172,100 @@ class _Rail extends StatelessWidget {
   }
 }
 
+/// A titled box around [slivers]. A sliver itself, so a long list inside it
+/// builds only the rows near the screen.
 class _Panel extends StatelessWidget {
   const _Panel({
     required this.title,
     required this.tokens,
-    required this.children,
+    required this.slivers,
   });
   final String title;
   final Tokens tokens;
-  final List<Widget> children;
+  final List<Widget> slivers;
 
   @override
-  Widget build(BuildContext context) => Container(
-    decoration: BoxDecoration(
-      color: tokens.panel,
-      border: Border.all(color: tokens.line),
-      borderRadius: BorderRadius.circular(8),
-    ),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 14, 16, 8),
-          child: Semantics(
-            header: true,
-            child: Text(
-              title,
-              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+  Widget build(BuildContext context) => _Frame(
+    fill: tokens.panel,
+    line: tokens.line,
+    child: SliverPadding(
+      padding: const EdgeInsets.fromLTRB(1, 1, 1, 9), // inside the border
+      sliver: SliverMainAxisGroup(
+        slivers: [
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 14, 16, 8),
+              child: Semantics(
+                header: true,
+                child: Text(
+                  title,
+                  style: const TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
             ),
           ),
-        ),
-        ...children,
-      ],
+          ...slivers,
+        ],
+      ),
     ),
   );
+}
+
+/// Draws a panel's rounded box behind a sliver, but never more of it than
+/// just past the screen: a box as tall as thousands of rows loses its
+/// corners and thickens its edges (seen with `DecoratedSliver`).
+class _Frame extends SingleChildRenderObjectWidget {
+  const _Frame({required this.fill, required this.line, super.child});
+  final Color fill, line;
+
+  @override
+  _RenderFrame createRenderObject(BuildContext context) =>
+      _RenderFrame(fill, line);
+
+  @override
+  void updateRenderObject(BuildContext context, _RenderFrame frame) => frame
+    ..fill = fill
+    ..line = line
+    ..markNeedsPaint();
+}
+
+class _RenderFrame extends RenderProxySliver {
+  _RenderFrame(this.fill, this.line);
+  Color fill, line;
+
+  /// Far enough past the screen to hide the corners.
+  static const _past = 16.0;
+
+  /// The box, measured from where this sliver starts painting.
+  Rect get _box {
+    final top = -constraints.scrollOffset;
+    return Rect.fromLTRB(
+      0,
+      math.max(top, -_past),
+      constraints.crossAxisExtent,
+      math.min(
+        top + geometry!.scrollExtent,
+        constraints.remainingPaintExtent + _past,
+      ),
+    );
+  }
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    if (geometry!.visible) {
+      final r = RRect.fromRectAndRadius(
+        _box.shift(offset),
+        const Radius.circular(8),
+      );
+      context.canvas
+        ..drawRRect(r, Paint()..color = fill)
+        ..drawDRRect(r, r.deflate(1), Paint()..color = line);
+    }
+    super.paint(context, offset);
+  }
 }
 
 class _Empty extends StatelessWidget {
@@ -208,9 +273,11 @@ class _Empty extends StatelessWidget {
   final String text;
   final Tokens tokens;
   @override
-  Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
-    child: Text(text, style: TextStyle(color: tokens.muted)),
+  Widget build(BuildContext context) => SliverToBoxAdapter(
+    child: Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
+      child: Text(text, style: TextStyle(color: tokens.muted)),
+    ),
   );
 }
 
@@ -225,61 +292,66 @@ class _ChangesPanel extends StatelessWidget {
     return _Panel(
       title: 'Changes',
       tokens: tokens,
-      children: [
+      slivers: [
         if (model.status == null)
           _Empty('Press Refresh to read this repository.', tokens)
         else if (changes.isEmpty)
           _Empty('No changes. Edit a file, then press Refresh.', tokens),
-        for (final c in changes)
-          Semantics(
-            identifier: ChangesModel.changeId(c.path),
-            selected: model.selected == c.path,
-            button: true,
-            child: Pressable(
-              radius: 0,
-              onPressed: () =>
-                  model.select(model.selected == c.path ? null : c.path),
-              child: Container(
-                color: model.selected == c.path
-                    ? tokens.focus.withValues(alpha: 0.10)
-                    : null,
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: 8,
-                ),
-                child: Row(
-                  children: [
-                    SizedBox(
-                      width: 96, // "reclassified" on one line
-                      child: Text(
-                        c.change,
-                        style: TextStyle(color: tokens.muted, fontSize: 13),
-                      ),
-                    ),
-                    Expanded(
-                      child: Text(
-                        c.path,
-                        overflow: TextOverflow.ellipsis,
-                        // Bold too: colour alone never marks a state.
-                        style: TextStyle(
-                          fontFamily: mono,
-                          fontSize: 13,
-                          fontWeight: model.selected == c.path
-                              ? FontWeight.w700
-                              : null,
-                        ),
-                      ),
-                    ),
-                    _Badge(c.visibility, tokens.classColor(c.visibility)),
-                  ],
-                ),
-              ),
+        // Every row is as tall as the prototype, so a jump to the end of a
+        // long list does not lay out what it skips.
+        SliverPrototypeExtentList.builder(
+          // Measured, never shown, so it must not take the keyboard.
+          prototypeItem: ExcludeFocus(
+            child: _row(
+              const Change(path: 'a', change: 'reclassified', visibility: 'a'),
             ),
           ),
-        const SizedBox(height: 8),
+          itemCount: changes.length,
+          itemBuilder: (context, i) => _row(changes[i]),
+        ),
       ],
     );
   }
+
+  Widget _row(Change c) => Semantics(
+    identifier: ChangesModel.changeId(c.path),
+    selected: model.selected == c.path,
+    button: true,
+    child: Pressable(
+      radius: 0,
+      onPressed: () => model.select(model.selected == c.path ? null : c.path),
+      child: Container(
+        color: model.selected == c.path
+            ? tokens.focus.withValues(alpha: 0.10)
+            : null,
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        child: Row(
+          children: [
+            SizedBox(
+              width: 96, // "reclassified" on one line
+              child: Text(
+                c.change,
+                style: TextStyle(color: tokens.muted, fontSize: 13),
+              ),
+            ),
+            Expanded(
+              child: Text(
+                c.path,
+                overflow: TextOverflow.ellipsis,
+                // Bold too: colour alone never marks a state.
+                style: TextStyle(
+                  fontFamily: mono,
+                  fontSize: 13,
+                  fontWeight: model.selected == c.path ? FontWeight.w700 : null,
+                ),
+              ),
+            ),
+            _Badge(c.visibility, tokens.classColor(c.visibility)),
+          ],
+        ),
+      ),
+    ),
+  );
 }
 
 class _Badge extends StatelessWidget {
@@ -306,31 +378,41 @@ class _HistoryPanel extends StatelessWidget {
   Widget build(BuildContext context) => _Panel(
     title: 'History',
     tokens: tokens,
-    children: [
+    slivers: [
       if (model.status != null && model.commits.isEmpty)
         _Empty('Nothing committed yet.', tokens),
-      for (final c in model.commits)
-        Semantics(
-          identifier: ChangesModel.commitId(c.id),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(c.message, maxLines: 2, overflow: TextOverflow.ellipsis),
-                Text(
-                  '${c.by.isEmpty ? 'unknown' : c.by} · ${ChangesModel.commitId(c.id).substring(7)}',
-                  style: TextStyle(
-                    color: tokens.muted,
-                    fontSize: 12,
-                    fontFamily: mono,
-                  ),
+      SliverList.list(
+        children: [
+          for (final c in model.commits)
+            Semantics(
+              identifier: ChangesModel.commitId(c.id),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 6,
                 ),
-              ],
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      c.message,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    Text(
+                      '${c.by.isEmpty ? 'unknown' : c.by} · ${ChangesModel.commitId(c.id).substring(7)}',
+                      style: TextStyle(
+                        color: tokens.muted,
+                        fontSize: 12,
+                        fontFamily: mono,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
             ),
-          ),
-        ),
-      const SizedBox(height: 8),
+        ],
+      ),
     ],
   );
 }
