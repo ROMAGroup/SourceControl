@@ -476,16 +476,46 @@ impl Vault {
     /// for example because another process rotated it since. Writing with a
     /// stale data key would leave entries nobody can read.
     fn ensure_current(&self) -> Result<(), VaultError> {
-        let stale = || {
-            VaultError::Setup(format!(
-                "{} changed (rotated or re-keyed) since it was opened; open it again",
-                self.dir.display()
-            ))
-        };
         match unlock(&self.dir, &self.user) {
             Ok((data, _, _)) if crypto::ct_eq(data.expose(), self.data.expose()) => Ok(()),
-            Ok(_) | Err(VaultError::WrongKey) => Err(stale()),
+            Ok(_) | Err(VaultError::WrongKey) => Err(self.changed()),
             Err(e) => Err(e),
+        }
+    }
+
+    /// The error of a handle whose vault on disk has another data key.
+    fn changed(&self) -> VaultError {
+        VaultError::Setup(format!(
+            "{} changed (rotated or re-keyed) since it was opened; open it again. If nobody changed its keys, treat it as tampered with",
+            self.dir.display()
+        ))
+    }
+
+    /// Whether the vault on disk has another data key than this handle. An
+    /// unreadable or damaged `vault.json` is not that: it is `false`.
+    fn key_changed(&self) -> bool {
+        match unlock(&self.dir, &self.user) {
+            Ok((data, _, _)) => !crypto::ct_eq(data.expose(), self.data.expose()),
+            Err(e) => matches!(e, VaultError::WrongKey),
+        }
+    }
+
+    /// Explains why reading the index or an object failed with `e`. Readers
+    /// take no lock, so another process may have changed the vault's keys
+    /// since this handle opened it: everything there is then sealed under
+    /// another key, and is not damaged (issue #93). Always an error, and
+    /// never data: whoever stores the vault can swap `vault.json` too, and
+    /// so choose this message over the one about tampering (T142).
+    fn explain(&self, e: VaultError) -> VaultError {
+        let unreadable = match &e {
+            VaultError::Corrupt(_) => true,
+            VaultError::Io(io) => io.kind() == io::ErrorKind::NotFound,
+            _ => false,
+        };
+        if unreadable && self.key_changed() {
+            self.changed()
+        } else {
+            e
         }
     }
 
@@ -891,6 +921,10 @@ impl Vault {
     }
 
     fn get_object(&self, id: &ObjectId, cap: u64) -> Result<Vec<u8>, VaultError> {
+        self.open_object(id, cap).map_err(|e| self.explain(e))
+    }
+
+    fn open_object(&self, id: &ObjectId, cap: u64) -> Result<Vec<u8>, VaultError> {
         let path = self.object_path(id);
         // Objects and shard directories are always plain files and directories
         // we created. A symlink means someone rearranged the store.
@@ -933,6 +967,10 @@ impl Vault {
     }
 
     fn load_index(&self) -> Result<Index, VaultError> {
+        self.open_index().map_err(|e| self.explain(e))
+    }
+
+    fn open_index(&self) -> Result<Index, VaultError> {
         let sealed = read_capped(&self.dir.join("index"), MAX_META)?;
         let plain = crypto::open(&self.enc, b"sc-index-v1", &sealed)
             .map_err(|_| VaultError::Corrupt("index".into()))?;
@@ -1195,6 +1233,10 @@ impl Vault {
                     bad.push(name);
                 }
             }
+        }
+        // Keys changed while this ran: what did not open is not damaged.
+        if !bad.is_empty() && self.key_changed() {
+            return Err(self.changed());
         }
         Ok(bad)
     }
