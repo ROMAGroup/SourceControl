@@ -325,8 +325,8 @@ github-repo ROMAGroup/*  # with `account`: the only repositories it is used for
 - Unless confined, an agent can do what your account can: change your
   repository directly, edit its own run's records, or leave its process group
   and clear its environment so that it outlives the run. On macOS leaving
-  the group is enough, and on Windows a program whose parent has ended is
-  missed. Only a sandbox changes that.
+  the group is enough, and on Windows asking to be started outside the run's
+  job. Only a sandbox changes that.
 - A run whose `sc` and guard were both killed may go on working. It then
   reads as stopped, `forget` refuses it (not on Windows), and its copy still
   holds the `.sc` the agent made: delete that before you use `sc` in there.

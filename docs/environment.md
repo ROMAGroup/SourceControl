@@ -55,6 +55,12 @@ put where a deleted project was. `sc settings` lists what can be set:
 | `agent.merge` | `off` | `on`: merge what passes, where the branch's rules allow it |
 | `agent.cache` | `on` | runs start from the build output of the last one |
 
+**An agent can still send secrets out.** Its commands get the project's
+secrets and what `inherit` lets through, and it has the network. Hiding keeps
+them out of logs and the history; it does not stop an agent that was talked
+into it, by a web page for example. Give a project only secrets you could
+replace, or use `confined`: such an agent gets none.
+
 ## What an agent does
 `sc agent run` gives it a copy of the project ([outside.md](outside.md#agents)).
 There it has the harness's own tools and these: `run`, `task` and `job` for
@@ -108,15 +114,16 @@ None of this stops an agent or asks a person:
 - **Everything a command started ends with it**, whether it is done, is
   stopped, runs out of time, or `sc` is killed. So `sc exec -- 'server &'`
   leaves nothing running; `--detach` does. On macOS a program that left its
-  group gets away, and so does one that hides on purpose.
+  group gets away, and so does one that hides on purpose, or that asks
+  Windows for a place outside its job.
 - **Two who save the same file**: the second is told, and nothing is lost.
 
 ## Limits, stated plainly
 - **Full means full.** An agent with every permission can do what your
   account can: read your files, use the network, change other projects.
-  Hiding secrets keeps them out of logs, not out of the hands of an agent
-  that a web page has talked into sending them. Use `confined`, or
-  a computer or container of its own, where that matters. The host will be one.
+  An agent can still send secrets out, too (see the settings above). Use
+  `confined`, or a computer or container of its own, where that matters. The
+  host will be one.
 - What it installs outside its copy stays, and is not on the list.
 - Your limits on the web and GitHub (`~/.sc/access`) hold SourceControl's
   tools. They are yours: no setting an agent can change loosens them. Its

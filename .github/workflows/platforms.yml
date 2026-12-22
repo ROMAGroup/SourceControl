@@ -91,7 +91,8 @@ jobs:
           curl -fsSL -o sdk "https://storage.googleapis.com/flutter_infra_release/releases/stable/${{ matrix.file }}"
           echo "${{ matrix.sha256 }}  sdk" | sha256sum -c -
           case "${{ matrix.file }}" in
-            *.zip) unzip -q sdk ;;
+            # Windows' own tar reads zip; Git's bash there has no unzip.
+            *.zip) /c/Windows/System32/tar.exe -xf sdk ;;
             *) tar -xf sdk ;;
           esac
           echo "$PWD/flutter/bin" >> "$GITHUB_PATH"

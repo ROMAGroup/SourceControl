@@ -606,7 +606,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         name: "inherit",
         default: "most",
-        about: "Which of your own variables agents' commands get: most (not those that look like credentials), all, or basic (only what programs need to start)",
+        about: "Which of your own variables agents' commands get: most (not those that look like credentials), all, or basic (only what programs need to start). An agent can send what it gets out, secrets too",
         choices: &["most", "all", "basic"],
     },
     Setting {
