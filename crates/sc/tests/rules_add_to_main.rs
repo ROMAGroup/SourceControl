@@ -630,13 +630,21 @@ fn mains_checks_and_runners_still_decide() {
 /// blocks is read from each one's own line.
 #[test]
 fn an_audit_redefined_as_never_blocking_still_blocks() {
-    let finds = "audit a block=low sh -c 'echo \"[{\\\"rule\\\":\\\"r\\\",\\\"severity\\\":\\\"high\\\",\\\"message\\\":\\\"m\\\"}]\" > \"$SC_AUDIT_OUT\"'\n";
+    let finding = r#"{"rule":"r","severity":"high","message":"m"}"#;
+    let finds = if cfg!(windows) {
+        format!("audit a block=low echo {finding}>>\"%SC_AUDIT_FINDINGS%\" & exit /b 1\n")
+    } else {
+        format!("audit a block=low printf '%s\\n' '{finding}' >> \"$SC_AUDIT_FINDINGS\"; exit 1\n")
+    };
+    let finds = finds.as_str();
     let never = "audit a block=never builtin:secrets\n";
     for (main, own) in [(finds, never), (never, finds)] {
         let w = world(&format!("branch rel\n{main}"), own);
         let x = w.work("z", person("p"));
         let rep = w.r.run_audits(&x, "rel", Some("a"), None).unwrap();
         assert_eq!(rep.audits.len(), 2);
+        // Blocked by what it found, not because it could not run.
+        assert!(rep.audits.iter().all(|a| a.completed), "{:?}", rep.audits);
         w.r.verify(&x, "rel", None, &person("p"), None).unwrap();
         let rec = w.r.check_records(&x).unwrap().pop().unwrap();
         let gov = w.r.branch_rules("rel", tip(&w.r, "rel").as_deref(), None);
