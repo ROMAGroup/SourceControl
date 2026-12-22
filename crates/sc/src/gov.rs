@@ -21,7 +21,7 @@
 //! the branch being merged, so a change cannot approve its own rules.
 
 use crate::crypto;
-use globset::{Glob, GlobBuilder, GlobMatcher};
+use globset::{Glob, GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
 use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -41,43 +41,52 @@ pub struct GovError {
     pub msg: String,
 }
 
-fn path_glob(raw: &str) -> Result<GlobMatcher, globset::Error> {
+/// Matches the paths a rule names. Two patterns, never one `{x,x/**}`: in
+/// braces globset reads `**` as `*` with no folder in front (so `protect **`
+/// covered nothing at all), and a comma in a name splits it.
+fn path_glob(raw: &str) -> Result<GlobSet, globset::Error> {
     let anchored = raw.starts_with('/');
-    let mut pat = raw
-        .trim_start_matches('/')
-        .trim_end_matches('/')
-        .to_string();
-    if pat.is_empty() {
-        pat = "**".into();
+    let mut pat = raw.trim_start_matches('/').trim_end_matches('/');
+    // `**/**` and the like name everything, as `**` does.
+    while let Some(rest) = pat.strip_prefix("**/")
+        && (rest == "**" || rest.starts_with("**/"))
+    {
+        pat = rest;
     }
-    if !anchored && !pat.contains('/') {
-        pat = format!("**/{pat}");
-    }
+    let pat = match pat {
+        "" => "**".to_string(),
+        p if anchored || p.contains('/') || p == "**" => p.to_string(),
+        p => format!("**/{p}"),
+    };
+    let mut b = GlobSetBuilder::new();
     // A rule naming a directory covers everything inside it.
-    let pat = format!("{{{pat},{pat}/**}}");
-    // Case-insensitive: Windows and macOS treat Build/ and build/ as one
-    // folder, so a rule must not be dodged by changing case.
-    Ok(GlobBuilder::new(&pat)
-        .literal_separator(true)
-        .case_insensitive(true)
-        .build()?
-        .compile_matcher())
+    for p in [format!("{pat}/**"), pat] {
+        // Case-insensitive: Windows and macOS treat Build/ and build/ as one
+        // folder, so a rule must not be dodged by changing case.
+        b.add(
+            GlobBuilder::new(&p)
+                .literal_separator(true)
+                .case_insensitive(true)
+                .build()?,
+        );
+    }
+    b.build()
 }
 
 struct PathRule {
-    glob: GlobMatcher,
+    glob: GlobSet,
     line: usize,
 }
 
 struct OwnerRule {
-    glob: GlobMatcher,
+    glob: GlobSet,
     owners: Vec<String>,
     line: usize,
 }
 
 struct AgentDeny {
     agent: GlobMatcher,
-    path: GlobMatcher,
+    path: GlobSet,
     line: usize,
 }
 
@@ -116,8 +125,8 @@ pub struct Governance {
     /// Audits and red teams (`audit` lines), in file order. See `docs/audits.md`.
     pub audits: Vec<crate::audit::AuditRule>,
     runners: BTreeMap<String, [u8; 32]>,
-    tests: Vec<GlobMatcher>,
-    holdout: Vec<GlobMatcher>,
+    tests: Vec<GlobSet>,
+    holdout: Vec<GlobSet>,
 }
 
 /// How findings that a change weakens tests are handled.
@@ -1926,5 +1935,44 @@ mod tests {
             a.verify(&g, "fork", &c, "main").is_err() && a.verify(&g, "r", &c, "release").is_err(),
             "replay in another repository must fail"
         );
+    }
+    /// A rule that names everything must cover everything: `protect **`
+    /// matched no file at all, so a branch that said "all of it needs a
+    /// person" let any agent merge anything.
+    #[test]
+    fn every_way_to_name_a_path_covers_it() {
+        let all = ["main.txt", "a/b", "a/b/c.rs", ".hidden", "a/.x/y"];
+        for (glob, yes, no) in [
+            ("**", &all[..], &[][..]),
+            ("/**", &all[..], &[]),
+            ("**/", &all[..], &[]),
+            ("**/*", &all[..], &[]),
+            ("**/**", &all[..], &[]),
+            ("*", &all[..], &[]),
+            ("/", &all[..], &[]),
+            ("a/**", &["a/b", "A/b/c.rs"], &["main.txt", "x/a/b"]),
+            ("a/", &["a/b", "x/a/b"], &["ab", "b/c"]),
+            ("**/b", &["b", "a/b", "a/b/c.rs"], &["ab", "a/bc"]),
+            ("a/**/c.rs", &["a/c.rs", "a/b/c.rs"], &["c.rs"]),
+            ("{a,z}/**", &["a/b", "z/q"], &["main.txt"]),
+            ("**/**x/y", &["a/bx/y", "x/y"], &["a/b"]),
+            // A comma belongs to the name.
+            ("a,b.txt", &["a,b.txt", "x/a,b.txt"], &["a", "b.txt"]),
+        ] {
+            for rule in ["protect GLOB", "owner GLOB bob", "agent-deny * GLOB"] {
+                let g = Governance::parse(&rule.replace("GLOB", glob)).unwrap();
+                let hit = |p: &str| g.protection(p).is_some() || g.agent_denied("x", p).is_some();
+                for p in yes {
+                    assert!(hit(p), "`{rule}` with {glob} leaves out {p}");
+                }
+                for p in no {
+                    assert!(!hit(p), "`{rule}` with {glob} takes in {p}");
+                }
+            }
+            let g = Governance::parse(&format!("tests {glob}\nholdout {glob}")).unwrap();
+            for p in yes {
+                assert!(g.is_listed_test(p) && g.is_holdout(p), "{glob}: {p}");
+            }
+        }
     }
 }
