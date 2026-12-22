@@ -5,6 +5,7 @@
 //                  is Windows' own Service Control)
 //   --agent        log events as JSON lines to stderr and register the
 //                  read-only `ext.roma.state` service extension
+//   --screen <s>   changes (default), agents or imports
 //   --dump-state   read the repository once, print the state dump, exit
 import 'dart:convert';
 import 'dart:developer' as developer;
@@ -12,6 +13,9 @@ import 'dart:io';
 
 import 'package:flutter/widgets.dart';
 
+import 'agents_model.dart';
+import 'agents_screen.dart';
+import 'agents_source.dart';
 import 'changes_screen.dart';
 import 'model.dart';
 import 'sc_source.dart';
@@ -23,6 +27,7 @@ class Options {
     required this.sc,
     required this.agent,
     required this.dumpState,
+    this.screen = Screen.changes,
   });
 
   /// Throws a [FormatException] with words for the person who typed it.
@@ -35,7 +40,7 @@ class Options {
     final flags = <String>{};
     for (var i = 0; i < args.length; i++) {
       final a = args[i];
-      if (a == '--repo' || a == '--sc') {
+      if (a == '--repo' || a == '--sc' || a == '--screen') {
         if (i + 1 == args.length || args[i + 1].startsWith('--')) {
           throw FormatException('$a needs a value.');
         }
@@ -54,11 +59,19 @@ class Options {
         '"sc" is Service Control.',
       );
     }
+    final name = values['--screen'];
+    final screen = name == null
+        ? Screen.changes
+        : Screen.values.where((s) => s.name == name).firstOrNull;
+    if (screen == null) {
+      throw FormatException('--screen is changes, agents or imports: $name');
+    }
     return Options(
       repo: values['--repo'] ?? Directory.current.path,
       sc: sc ?? 'sc',
       agent: flags.contains('--agent'),
       dumpState: flags.contains('--dump-state'),
+      screen: screen,
     );
   }
 
@@ -66,6 +79,7 @@ class Options {
   final String sc;
   final bool agent;
   final bool dumpState;
+  final Screen screen;
 }
 
 Future<void> main(List<String> args) async {
@@ -76,9 +90,14 @@ Future<void> main(List<String> args) async {
     stderr.writeln(e.message);
     exit(2);
   }
-  final model = ChangesModel(
-    CliScSource(sc: o.sc, repo: o.repo),
-    onEvent: o.agent ? stderr.writeln : null,
+  final onEvent = o.agent ? stderr.writeln : null;
+  final sc = CliScSource(sc: o.sc, repo: o.repo);
+  final source = CliAgentsSource(sc);
+  final model = AppModel(
+    changes: ChangesModel(sc, onEvent: onEvent),
+    agents: AgentsModel(source, onEvent: onEvent),
+    imports: ImportsModel(source, onEvent: onEvent),
+    screen: o.screen,
   );
 
   if (o.dumpState) {
@@ -97,13 +116,18 @@ Future<void> main(List<String> args) async {
     );
   }
 
-  runApp(ScApp(model: model));
+  runApp(ScApp.all(app: model));
   await model.refresh();
 }
 
 class ScApp extends StatelessWidget {
-  const ScApp({super.key, required this.model});
-  final ChangesModel model;
+  /// The Changes screen alone.
+  const ScApp({super.key, required ChangesModel this.model}) : app = null;
+
+  /// Every screen, with tabs.
+  const ScApp.all({super.key, required AppModel this.app}) : model = null;
+  final ChangesModel? model;
+  final AppModel? app;
 
   @override
   Widget build(BuildContext context) => WidgetsApp(
@@ -114,6 +138,9 @@ class ScApp extends StatelessWidget {
       settings: settings,
       pageBuilder: (c, _, _) => builder(c),
     ),
-    home: ChangesScreen(model: model),
+    home: switch (app) {
+      final a? => AppScreens(model: a),
+      null => ChangesScreen(model: model!),
+    },
   );
 }

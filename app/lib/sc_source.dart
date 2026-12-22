@@ -114,22 +114,34 @@ class CliScSource implements ScSource {
   /// Runs one command and reads its JSON with [parse]. Every way it can go
   /// wrong (no such program, a failure, output in another shape) is an
   /// [ScError], so the screen always has words to show.
-  Future<T> _run<T>(List<String> args, T Function(Object? json) parse) async {
+  Future<T> run<T>(
+    List<String> args,
+    T Function(Object? json) parse, {
+    String input = '',
+    Set<int> okCodes = const {0},
+  }) async {
     final ProcessResult r;
     try {
-      r = await Process.run(
-        sc,
-        [...args, '--json'],
-        workingDirectory: repo,
-        stdoutEncoding: utf8,
-        stderrEncoding: utf8,
-      );
+      final p = await Process.start(sc, [
+        ...args,
+        '--json',
+      ], workingDirectory: repo);
+      final out = p.stdout.transform(utf8.decoder).join();
+      final err = p.stderr.transform(utf8.decoder).join();
+      try {
+        p.stdin.write(input);
+        await p.stdin.close();
+      } on IOException {
+        // It ended without reading; its exit code says why.
+      }
+      final [o, e] = await Future.wait([out, err]);
+      r = ProcessResult(p.pid, await p.exitCode, o, e);
     } on ProcessException catch (e) {
       throw ScError(args.first, e.errorCode, 'Could not run $sc: ${e.message}');
     } on FormatException {
       throw ScError(args.first, 0, _unreadable(args.first));
     }
-    if (r.exitCode != 0) {
+    if (!okCodes.contains(r.exitCode) || (r.stdout as String).isEmpty) {
       throw ScError(args.first, r.exitCode, (r.stderr as String).trim());
     }
     try {
@@ -147,10 +159,10 @@ class CliScSource implements ScSource {
 
   @override
   Future<Status> status() =>
-      _run(['status'], (j) => Status.fromJson(j! as Map<String, Object?>));
+      run(['status'], (j) => Status.fromJson(j! as Map<String, Object?>));
 
   @override
-  Future<List<Commit>> log({int limit = 20}) => _run(
+  Future<List<Commit>> log({int limit = 20}) => run(
     ['log', '--limit', '$limit'],
     (j) => [
       for (final e in j! as List<Object?>)
