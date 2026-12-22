@@ -295,8 +295,8 @@ fn check_name(name: &str) -> Result<(), VaultError> {
 
 /// Runs a file operation, retrying briefly on Windows when another handle is
 /// in the way. On Windows, replacing a file that another thread or process
-/// has open, or opening one that is being replaced, fails with "access
-/// denied" (os error 5) or a sharing violation (32) for a moment; on Unix
+/// has open, renaming a directory with a file open inside it, or opening a
+/// file that is being replaced, fails with "access denied" (os error 5) or a sharing violation (32) for a moment; on Unix
 /// both just work. Without the retry, parallel readers and writers of one
 /// vault fail at random on Windows (`rt_parallel_writers_*`).
 pub(crate) fn retry_io<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
@@ -577,13 +577,15 @@ impl Vault {
                 return Err(e);
             }
         };
-        if let Err(e) = fs::rename(&dir, &retired) {
+        // Windows will not rename a directory while a file inside it is open,
+        // and readers take no lock: wait for them (RV-22, RV-23).
+        if let Err(e) = retry_io(|| fs::rename(&dir, &retired)) {
             let _ = fs::remove_dir_all(&tmp);
             return Err(e.into());
         }
-        if let Err(e) = fs::rename(&tmp, &dir) {
+        if let Err(e) = retry_io(|| fs::rename(&tmp, &dir)) {
             // Put the old vault back; the copy stays at `tmp` for a person.
-            let back = fs::rename(&retired, &dir);
+            let back = retry_io(|| fs::rename(&retired, &dir));
             return Err(VaultError::Setup(format!(
                 "could not move the rotated vault into place ({e}); {}",
                 match back {
