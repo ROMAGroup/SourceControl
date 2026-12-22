@@ -269,7 +269,26 @@ fn test_binaries(json_lines: &str) -> Vec<TestBinary> {
         .collect();
     out.sort_by(|a, b| a.exe.cmp(&b.exe));
     out.dedup_by(|a, b| a.exe == b.exe);
+    out.sort_by_key(|b| start_order(&b.target));
     out
+}
+
+/// The test files that take longest, longest first. They start first: one
+/// that starts last keeps every other core waiting for it. A file missing
+/// here still runs, after these.
+const LONGEST: [&str; 6] = [
+    "large_files.rs",
+    "rules_add_to_main.rs",
+    "review4_pr43.rs",
+    "lib.rs",
+    "redteam_rules_index.rs",
+    "agents.rs",
+];
+
+fn start_order(target: &str) -> usize {
+    let file = target.rsplit(['/', '\\']).next();
+    let at = LONGEST.iter().position(|l| Some(*l) == file);
+    at.unwrap_or(LONGEST.len())
 }
 
 /// Whether the artifact was built with the test profile: a test binary.
@@ -542,6 +561,24 @@ mod tests {
         let unix = bins.iter().find(|b| b.exe.starts_with('/')).unwrap();
         assert_eq!(unix.exe, "/w/target/xtask-2");
         assert_eq!(unix.dir, std::path::Path::new("/w/xtask"));
+    }
+
+    #[test]
+    fn the_longest_binaries_start_first_and_none_is_lost() {
+        let line = |exe: &str, src: &str| {
+            format!(
+                r#"{{"reason":"compiler-artifact","manifest_path":"/w/Cargo.toml","target":{{"src_path":"{src}"}},"profile":{{"test":true}},"executable":"{exe}"}}"#
+            )
+        };
+        let json = [
+            line("/t/a", "/w/tests/a.rs"),
+            line("/t/lib", "/w/src/lib.rs"),
+            line("/t/not", "/w/tests/not_large_files.rs"),
+            line("/t/z", "C:\\\\w\\\\tests\\\\large_files.rs"),
+        ];
+        let bins = super::test_binaries(&json.join("\n"));
+        let order: Vec<&str> = bins.iter().map(|b| b.exe.as_str()).collect();
+        assert_eq!(order, ["/t/z", "/t/lib", "/t/a", "/t/not"]);
     }
 
     use super::{Outcome, TestBinary, binary_command, run_binaries, tests_outcome};

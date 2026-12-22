@@ -6,3 +6,10 @@ members = ["crates/sc", "xtask"]
 edition = "2024"
 license-file = "LICENSE"
 publish = false
+
+# Tests hash, encrypt and scan hundreds of megabytes. Unoptimised, the crates
+# that do it took most of the test time (handbook speed.md: 5 minutes a job).
+# Only other people's code: `sc` itself keeps debug assertions and overflow
+# checks, and so do these crates.
+[profile.dev.package."*"]
+opt-level = 2
