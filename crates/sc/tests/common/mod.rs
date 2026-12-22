@@ -31,6 +31,8 @@ pub struct Answer {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// Sent again and again after `body`, with this pause, without end.
+    pub drip: Option<(Vec<u8>, std::time::Duration)>,
 }
 
 impl Answer {
@@ -39,6 +41,7 @@ impl Answer {
             status,
             headers: vec![("content-type".into(), mime.into())],
             body: body.into(),
+            drip: None,
         }
     }
     pub fn html(body: &str) -> Answer {
@@ -60,6 +63,9 @@ type Handler = dyn Fn(&Asked) -> Answer + Send + Sync;
 
 pub struct Net {
     pub dir: tempfile::TempDir,
+    /// The authority's certificate, apart: next to a `.pem` file an agent
+    /// is held to listed hosts.
+    ca: tempfile::TempDir,
     pub port: u16,
     asked: Arc<Mutex<Vec<Asked>>>,
     connected: Arc<Mutex<Vec<String>>>,
@@ -91,7 +97,8 @@ impl Net {
             .push(rcgen::DnType::CommonName, "sc test CA");
         let ca_key = rcgen::KeyPair::generate().unwrap();
         let ca_cert = ca.self_signed(&ca_key).unwrap();
-        std::fs::write(dir.path().join("ca.pem"), ca_cert.pem()).unwrap();
+        let ca_dir = tempfile::tempdir().unwrap();
+        std::fs::write(ca_dir.path().join("ca.pem"), ca_cert.pem()).unwrap();
         let issuer = rcgen::Issuer::new(ca, ca_key);
         let names: Vec<String> = hosts.iter().map(|h| h.to_string()).collect();
         let key = rcgen::KeyPair::generate().unwrap();
@@ -136,6 +143,7 @@ impl Net {
         });
         Net {
             dir,
+            ca: ca_dir,
             port,
             asked,
             connected,
@@ -158,7 +166,7 @@ impl Net {
     }
 
     pub fn ca(&self) -> PathBuf {
-        self.dir.path().join("ca.pem")
+        self.ca.path().join("ca.pem")
     }
 
     pub fn access(&self, text: &str) {
@@ -266,6 +274,16 @@ fn serve(
         let mut out = format!("HTTP/1.1 {} X\r\n", r.status);
         for (k, v) in &r.headers {
             out.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if let Some((again, pause)) = &r.drip {
+            // No length: the reply lasts as long as the connection.
+            out.push_str("connection: close\r\n\r\n");
+            let mut ok = tls.write_all(out.as_bytes()).is_ok() && tls.write_all(&r.body).is_ok();
+            while ok {
+                ok = tls.write_all(again).is_ok() && tls.flush().is_ok();
+                std::thread::sleep(*pause);
+            }
+            return;
         }
         out.push_str(&format!("content-length: {}\r\n\r\n", r.body.len()));
         if tls.write_all(out.as_bytes()).is_err()

@@ -30,8 +30,10 @@ pub const HOME: &str = "SC_HOME";
 /// Name of the limits file.
 pub const ACCESS_FILE: &str = "access";
 const LOG_FILE: &str = "reach.jsonl";
-/// The log is moved aside once it grows past this; one older file is kept.
+/// The log is moved aside once it grows past this.
 const LOG_MAX: u64 = 8 << 20;
+/// Older files kept: 256 MB, over a million requests.
+const LOG_KEPT: usize = 32;
 const MAX_FILE: u64 = 256 << 10;
 
 /// Hosts that are GitHub: `github off` closes them for web reading too.
@@ -82,6 +84,10 @@ pub struct Access {
     /// `owner/name` patterns the sign-in may be used for (empty: all).
     #[serde(default)]
     pub repos: Vec<String>,
+    /// Limits that hold as well as these: the person's own, for a run that
+    /// was given limits of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub within: Option<Box<Access>>,
 }
 
 impl Default for Access {
@@ -92,6 +98,7 @@ impl Default for Access {
             deny_hosts: vec![],
             github: Github::Public,
             repos: vec![],
+            within: None,
         }
     }
 }
@@ -261,75 +268,39 @@ impl Access {
                 let raw = fs::read_to_string(&path).map_err(|e| bad(e.to_string()))?;
                 Access::parse(&raw).map_err(bad)
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Access::default()),
+            // A link to a file that is gone is a mistake, not "no file".
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound && fs::symlink_metadata(&path).is_err() =>
+            {
+                Ok(Access::default())
+            }
             Err(e) => Err(bad(e.to_string())),
         }
     }
 
-    /// The stricter of two sets of limits, field by field. A run can be
-    /// given less than the file allows, never more.
-    pub fn narrowed(&self, other: &Access) -> Access {
-        let web = self.web.min(other.web);
-        let mut hosts = match (self.web, other.web) {
-            (Web::Listed, Web::Listed) => {
-                let keep = |a: &[String], b: &[String]| -> Vec<String> {
-                    a.iter()
-                        .filter(|h| {
-                            let probe = h.strip_prefix("*.").map(|b| format!("x.{b}"));
-                            let probe = probe.as_deref().unwrap_or(h);
-                            b.iter().any(|p| host_matches(p, probe))
-                        })
-                        .cloned()
-                        .collect()
-                };
-                let mut v = keep(&self.hosts, &other.hosts);
-                v.extend(keep(&other.hosts, &self.hosts));
-                v
-            }
-            (Web::Listed, _) => self.hosts.clone(),
-            (_, Web::Listed) => other.hosts.clone(),
-            _ => vec![],
-        };
-        hosts.sort();
-        hosts.dedup();
-        let mut deny_hosts = self.deny_hosts.clone();
-        deny_hosts.extend(other.deny_hosts.iter().cloned());
-        deny_hosts.sort();
-        deny_hosts.dedup();
-        let repos = match (self.repos.is_empty(), other.repos.is_empty()) {
-            (true, _) => other.repos.clone(),
-            (_, true) => self.repos.clone(),
-            _ => {
-                let covers = |set: &[String], r: &str| {
-                    set.iter().any(|p| {
-                        p == r
-                            || p.strip_suffix("/*")
-                                .is_some_and(|o| r.split('/').next() == Some(o))
-                    })
-                };
-                let mut v: Vec<String> = self
-                    .repos
-                    .iter()
-                    .filter(|r| covers(&other.repos, r))
-                    .chain(other.repos.iter().filter(|r| covers(&self.repos, r)))
-                    .cloned()
-                    .collect();
-                v.sort();
-                v.dedup();
-                if v.is_empty() {
-                    // No repository in common: a pattern nothing matches,
-                    // since an empty list means all of them.
-                    v.push("-/-".into());
-                }
-                v
-            }
-        };
+    /// These limits and `run`'s together: what either refuses is refused.
+    /// Both are kept and both are asked, so a run can never be given more
+    /// than the person's file allows. Where `run` names no hosts or
+    /// repositories, these ones' hold.
+    pub fn narrowed(&self, run: &Access) -> Access {
+        let or =
+            |a: &Vec<String>, b: &Vec<String>| if a.is_empty() { b.clone() } else { a.clone() };
         Access {
-            web,
-            hosts,
-            deny_hosts,
-            github: self.github.min(other.github),
-            repos,
+            web: self.web.min(run.web),
+            hosts: if run.web == Web::Listed {
+                run.hosts.clone()
+            } else {
+                or(&run.hosts, &self.hosts)
+            },
+            deny_hosts: self
+                .deny_hosts
+                .iter()
+                .chain(&run.deny_hosts)
+                .cloned()
+                .collect(),
+            github: self.github.min(run.github),
+            repos: or(&run.repos, &self.repos),
+            within: Some(Box::new(self.clone())),
         }
     }
 
@@ -337,6 +308,9 @@ impl Access {
     /// files are readable where the agent works, so only hosts the person
     /// listed are open to it, whatever `web` says (T155).
     pub fn allows_host(&self, host: &str, private_here: bool) -> Result<(), String> {
+        if let Some(w) = &self.within {
+            w.allows_host(host, private_here)?;
+        }
         let in_list = |l: &[String]| l.iter().any(|p| host_matches(p, host));
         if in_list(&self.deny_hosts) {
             return Err(format!("{host} is on your deny-host list"));
@@ -353,7 +327,7 @@ impl Access {
                 "{host} is not on the list of hosts agents may open"
             )),
             Web::Open if private_here => Err(format!(
-                "private files are readable here, so an agent may only open hosts you listed, and {host} is not one: a page could talk it into sending those files out. Add `host {host}` to your access file, or run the agent with `sc agent run`, whose workspace holds no private files"
+                "private files are readable here (in the folder, its history or an open vault), so an agent may only open hosts you listed, and {host} is not one: a page could talk it into sending those files out. Add `host {host}` to your access file, or run the agent with `sc agent run`, whose workspace holds no private files"
             )),
             Web::Open => Ok(()),
         }
@@ -362,6 +336,9 @@ impl Access {
     /// May an agent read this GitHub repository, and with the person's
     /// sign-in or without?
     pub fn allows_repo(&self, owner: &str, name: &str, signed_in: bool) -> Result<(), String> {
+        if let Some(w) = &self.within {
+            w.allows_repo(owner, name, signed_in)?;
+        }
         let full = format!("{owner}/{name}").to_ascii_lowercase();
         match self.github {
             Github::Off => Err("GitHub is off for agents".into()),
@@ -402,11 +379,17 @@ pub struct Reached {
     /// The person it works for.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub person: Option<String>,
+    /// Ties the line written before a request to the one with its outcome.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub req: Option<String>,
     /// What it asked for: `web_fetch`, `github_read`...
     pub tool: String,
     /// The address without its query.
     pub target: String,
-    /// `ok`, `refused` or `failed`.
+    /// `ok`, `refused`, `failed`, `redirected` (it answered with another
+    /// address, whose own line follows) or `sent` (written before the
+    /// request went out; it stays when no answer came, as when the program
+    /// was stopped).
     pub outcome: String,
     /// HTTP status, when there was a reply.
     #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -434,7 +417,21 @@ pub fn record(e: &Reached) -> Result<(), AccessError> {
     let err = log_io(&path);
     fs::create_dir_all(&dir).map_err(&err)?;
     if fs::metadata(&path).is_ok_and(|m| m.len() > LOG_MAX) {
-        let _ = fs::rename(&path, dir.join(format!("{LOG_FILE}.1")));
+        // A name of its own each time: two programs that both see a full
+        // file never replace each other's.
+        let mut salt = [0u8; 4];
+        let _ = getrandom::fill(&mut salt);
+        let _ = fs::rename(
+            &path,
+            dir.join(format!(
+                "{LOG_FILE}.{:020}-{}",
+                nanos(),
+                crate::crypto::hex(&salt)
+            )),
+        );
+        for old in older(&dir).into_iter().rev().skip(LOG_KEPT) {
+            let _ = fs::remove_file(old);
+        }
     }
     let cut = |s: &str, n: usize| -> String { clean_line(s).chars().take(n).collect() };
     let e = Reached {
@@ -455,35 +452,77 @@ pub fn record(e: &Reached) -> Result<(), AccessError> {
     f.write_all(&line).map_err(&err)
 }
 
-/// The newest `limit` lines of the record, newest first, of one run or all.
+fn nanos() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos())
+}
+
+/// Files the record was moved aside to, oldest first.
+fn older(dir: &Path) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .and_then(|n| n.strip_prefix(LOG_FILE)?.strip_prefix('.'))
+                .is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()))
+        })
+        .map(|e| e.path())
+        .collect();
+    v.sort();
+    v
+}
+
+/// The newest `limit` requests of the record, newest first, of one run or
+/// all. The two lines of a request that was answered are given as one.
 pub fn records(run: Option<&str>, limit: usize) -> Result<Vec<Reached>, AccessError> {
     let dir = home()?;
-    let mut out = std::collections::VecDeque::new();
-    for name in [format!("{LOG_FILE}.1"), LOG_FILE.to_string()] {
-        let path = dir.join(name);
+    let mut all: Vec<Reached> = Vec::new();
+    let mut sent: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for path in older(&dir).into_iter().chain([dir.join(LOG_FILE)]) {
         let f = match fs::File::open(&path) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(log_io(&path)(e)),
         };
-        for line in io::BufReader::new(f).lines().map_while(io::Result::ok) {
-            // A line cut by a crash is skipped; the rest still reads.
-            let Ok(e) = serde_json::from_str::<Reached>(&line) else {
+        for line in io::BufReader::new(f).split(b'\n') {
+            let line = line.map_err(log_io(&path))?;
+            // A line cut by a crash is skipped; the rest still reads. One
+            // more was then written right behind it, so look for its start.
+            let text = String::from_utf8_lossy(&line);
+            let whole = serde_json::from_str::<Reached>(&text).ok().or_else(|| {
+                let i = text.rfind("{\"time\":")?;
+                serde_json::from_str(&text[i..]).ok()
+            });
+            let Some(e) = whole else { continue };
+            if run.is_some_and(|r| e.run.as_deref() != Some(r)) {
                 continue;
-            };
-            if run.is_none_or(|r| e.run.as_deref() == Some(r)) {
-                out.push_front(e);
-                out.truncate(limit);
+            }
+            match &e.req {
+                Some(id) if e.outcome == "sent" => {
+                    sent.insert(id.clone(), all.len());
+                    all.push(e);
+                }
+                Some(id) => match sent.remove(id) {
+                    Some(at) => all[at] = e,
+                    None => all.push(e),
+                },
+                None => all.push(e),
             }
         }
     }
-    Ok(out.into())
+    all.reverse();
+    all.truncate(limit);
+    Ok(all)
 }
 
 /// `s` on one line, without control or invisible characters.
 pub fn clean_line(s: &str) -> String {
     s.chars()
-        .filter(|c| !crate::text::is_format_char(*c))
+        .filter(|c| !crate::text::is_invisible(*c))
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()
 }
@@ -526,11 +565,10 @@ impl Outside {
         })
     }
 
-    /// Records something this agent did or was refused. A person's own
-    /// requests are not recorded. An agent's request that cannot be
-    /// recorded is an error, so nothing it does goes unseen.
-    pub fn note(
+    #[allow(clippy::too_many_arguments)]
+    fn line(
         &self,
+        req: Option<String>,
         tool: &str,
         target: &str,
         outcome: &str,
@@ -542,12 +580,11 @@ impl Outside {
             return Ok(());
         }
         record(&Reached {
-            time: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs()),
+            time: (nanos() / 1_000_000_000) as u64,
             run: self.run.clone(),
             agent: self.by.agent.clone(),
             person: self.by.person.clone(),
+            req,
             tool: tool.into(),
             target: target.into(),
             outcome: outcome.into(),
@@ -555,6 +592,44 @@ impl Outside {
             bytes,
             why,
         })
+    }
+
+    /// Records something this agent did or was refused. A person's own
+    /// requests are not recorded.
+    pub fn note(
+        &self,
+        tool: &str,
+        target: &str,
+        outcome: &str,
+        status: Option<u16>,
+        bytes: u64,
+        why: Option<String>,
+    ) -> Result<(), AccessError> {
+        self.line(None, tool, target, outcome, status, bytes, why)
+    }
+
+    /// Records a request before it is sent, so one whose program is stopped
+    /// is on record, and one that cannot be recorded is not sent.
+    pub fn sending(&self, tool: &str, target: &str) -> Result<Sent, AccessError> {
+        let s = Sent {
+            req: format!("{:x}-{:x}", std::process::id(), nanos()),
+            tool: tool.into(),
+            target: target.into(),
+        };
+        self.line(Some(s.req.clone()), tool, target, "sent", None, 0, None)?;
+        Ok(s)
+    }
+
+    /// Records how a request ended.
+    pub fn ended(
+        &self,
+        s: Sent,
+        outcome: &str,
+        status: Option<u16>,
+        bytes: u64,
+        why: Option<String>,
+    ) -> Result<(), AccessError> {
+        self.line(Some(s.req), &s.tool, &s.target, outcome, status, bytes, why)
     }
 
     /// Fetches a web address under the web limits.
@@ -567,9 +642,10 @@ impl Outside {
         })
     }
 
-    /// Fetches with the caller's own rule, recording the outcome. An
-    /// address holding something that looks like a secret is refused, for
-    /// people too: it would be sent to that site and kept in its logs.
+    /// Fetches with the caller's own rule, recording every address asked,
+    /// redirects included. An address holding something that looks like a
+    /// secret is refused, for people too: it would be sent to that site and
+    /// kept in its logs.
     pub fn fetch(
         &self,
         tool: &str,
@@ -577,44 +653,86 @@ impl Outside {
         req: &Req,
         allow: &mut dyn FnMut(&Url) -> Result<(), String>,
     ) -> Result<Reply, AccessError> {
-        let mut last = clean_line(url).chars().take(200).collect::<String>();
-        let done = (|| {
-            let u = Url::parse(url)?;
-            last = u.without_query();
-            if let Some(f) = secret_in(url) {
-                return Err(NetError::Refused(format!(
-                    "the address holds what looks like a secret ({f}); it would be sent to {}",
-                    u.host
-                )));
-            }
-            self.client.fetch(&u, req, &mut |hop| {
-                last = hop.without_query();
-                allow(hop)
-            })
-        })();
-        match done {
-            Ok(r) => {
-                let target = r.url.without_query();
-                self.note(
-                    tool,
-                    &target,
-                    "ok",
-                    Some(r.status),
-                    r.body.len() as u64,
-                    None,
-                )?;
-                Ok(r)
-            }
-            Err(e) => {
-                let outcome = match e {
-                    NetError::Refused(_) | NetError::NotAllowed(_) => "refused",
-                    _ => "failed",
-                };
-                self.note(tool, &last, outcome, None, 0, Some(e.to_string()))?;
-                Err(e.into())
-            }
+        // Before anything reads or repeats the address.
+        if let Some(f) = secret_in(url) {
+            let site = Url::parse(url).map_or_else(|_| "an address".into(), |u| u.site());
+            let e = NetError::Refused(format!(
+                "the address holds what looks like a secret ({f}); it would be sent to {site}"
+            ));
+            self.note(
+                tool,
+                &format!("{site} (the rest left out)"),
+                "refused",
+                None,
+                0,
+                Some(e.to_string()),
+            )?;
+            return Err(e.into());
         }
+        let u = match Url::parse(url) {
+            Ok(u) => u,
+            Err(e) => {
+                let at = crate::net::shown(url);
+                self.note(tool, &at, "refused", None, 0, Some(e.to_string()))?;
+                return Err(e.into());
+            }
+        };
+        // The address last asked for, and what stopped the record.
+        let mut last = u.without_query();
+        let mut sent: Option<Sent> = None;
+        let mut broke: Option<AccessError> = None;
+        let done = self.client.fetch(&u, req, &mut |hop| {
+            if let Some(s) = sent.take()
+                && let Err(e) = self.ended(s, "redirected", None, 0, None)
+            {
+                broke = Some(e);
+                return Err("the record cannot be written".into());
+            }
+            last = hop.without_query();
+            // A redirect can carry a secret as well as an address can.
+            if secret_in(&hop.to_string()).is_some() {
+                last = format!("{} (the rest left out)", hop.site());
+                return Err(format!(
+                    "{} was given an address that holds what looks like a secret",
+                    hop.site()
+                ));
+            }
+            allow(hop)?;
+            match self.sending(tool, &last) {
+                Ok(s) => sent = Some(s),
+                Err(e) => {
+                    broke = Some(e);
+                    return Err("the record cannot be written".into());
+                }
+            }
+            Ok(())
+        });
+        if let Some(e) = broke {
+            return Err(e);
+        }
+        let (outcome, status, bytes, why) = match &done {
+            Ok(r) => ("ok", Some(r.status), r.body.len() as u64, None),
+            Err(NetError::Refused(_) | NetError::NotAllowed(_)) => {
+                ("refused", None, 0, done.as_ref().err())
+            }
+            Err(e) => ("failed", None, 0, Some(e)),
+        };
+        let why = why.map(ToString::to_string);
+        match sent {
+            Some(s) => self.ended(s, outcome, status, bytes, why)?,
+            None => self.note(tool, &last, outcome, status, bytes, why)?,
+        }
+        Ok(done?)
     }
+}
+
+/// A request that was recorded as sent; [`Outside::ended`] says how it went.
+#[derive(Debug)]
+#[must_use]
+pub struct Sent {
+    req: String,
+    tool: String,
+    target: String,
 }
 
 /// The kind of secret an outgoing text seems to hold, read as written and
@@ -741,13 +859,48 @@ mod tests {
         let file = p("web listed\nhost docs.rs\nhost *.rust-lang.org\ndeny-host a.example");
         let n = file.narrowed(&p("web open\ndeny-host b.example"));
         assert_eq!(n.web, Web::Listed);
-        assert_eq!(
-            n.hosts,
-            file.hosts.iter().rev().cloned().collect::<Vec<_>>()
-        );
+        assert_eq!(n.hosts, file.hosts);
         assert_eq!(n.deny_hosts, ["a.example", "b.example"]);
         let n = file.narrowed(&p("web listed\nhost doc.rust-lang.org\nhost evil.example"));
-        assert_eq!(n.hosts, ["doc.rust-lang.org"]);
+        assert!(n.allows_host("doc.rust-lang.org", true).is_ok());
+        for no in ["evil.example", "docs.rs", "std.rust-lang.org"] {
+            assert!(n.allows_host(no, false).is_err(), "{no}");
+        }
+        // Whatever a run asks for, nothing the file refuses opens.
+        let texts = [
+            "web off",
+            "web open",
+            "web open\nhost docs.rs",
+            "web listed\nhost docs.rs",
+            "web listed\nhost *.docs.rs\nhost x.example",
+            "web open\ndeny-host docs.rs",
+            "web open\ngithub off",
+            "web listed\nhost github.com\ngithub account\ngithub-repo a/*",
+            "web off\ngithub account\ngithub-repo a/b",
+        ];
+        for f in texts {
+            for r in texts {
+                let (f, n) = (p(f), p(f).narrowed(&p(r)));
+                for private in [false, true] {
+                    for h in [
+                        "docs.rs",
+                        "a.docs.rs",
+                        "x.example",
+                        "github.com",
+                        "z.example",
+                    ] {
+                        let both = f.allows_host(h, private).is_ok();
+                        assert!(both || n.allows_host(h, private).is_err(), "{f:?} {r} {h}");
+                    }
+                }
+                for (o, name) in [("a", "b"), ("a", "c"), ("d", "e")] {
+                    for signed in [false, true] {
+                        let both = f.allows_repo(o, name, signed).is_ok();
+                        assert!(both || n.allows_repo(o, name, signed).is_err(), "{f:?} {r}");
+                    }
+                }
+            }
+        }
         let n = p("web open").narrowed(&p("web listed\nhost docs.rs"));
         assert_eq!((n.web, n.hosts), (Web::Listed, vec!["docs.rs".to_string()]));
         assert_eq!(p("web off").narrowed(&p("web open")).web, Web::Off);

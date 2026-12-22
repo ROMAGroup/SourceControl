@@ -123,6 +123,13 @@ pub const RECOVERY_PREFIX: &str = "sc-recovery-key-v1:";
 /// file. Never both.
 pub const VAULT_KEY: &str = "SC_VAULT_KEY";
 
+/// True when a vault and a key for it are set for this program, so it can
+/// read what is private.
+pub fn vault_is_set() -> bool {
+    let set = |k| std::env::var_os(k).is_some_and(|v| !v.is_empty());
+    set(VAULT_DIR) && (set(VAULT_KEY_FILE) || set(VAULT_KEY))
+}
+
 /// Parses key text: prefix, then 64 hex characters.
 pub fn parse_key(text: &str, kind: KeyKind) -> Result<Key, String> {
     let hex = text

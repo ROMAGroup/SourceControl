@@ -232,6 +232,8 @@ fn t154_an_agent_is_held_to_the_access_file_and_recorded() {
             ("ok", "https://docs.example.com/page?(3 bytes)"),
             ("ok", "https://docs.example.com/page"),
             ("refused", "https://other.example.com/page"),
+            // The site that answered with another address, then that one.
+            ("redirected", "https://docs.example.com/moved"),
             ("refused", "https://other.example.com/page"),
             ("refused", "https://docs.example.com/page"),
             ("refused", "https://www.github.com/page"),

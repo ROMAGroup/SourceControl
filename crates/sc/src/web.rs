@@ -77,10 +77,17 @@ pub fn fetch(out: &Outside, url: &str, part: Part) -> Result<Page, AccessError> 
         },
     )?;
     if !is_text(&r.mime, &r.body) {
+        // In our words: a site can write anything in its content type.
+        let what = match r.mime.split('/').next() {
+            Some("image") => "a picture",
+            Some("audio") => "a sound",
+            Some("video") => "a video",
+            Some("font") => "a font",
+            _ => "some other kind of file",
+        };
         return Err(crate::net::NetError::Failed(format!(
-            "{} is {}, not text",
-            r.url,
-            if r.mime.is_empty() { "binary" } else { &r.mime }
+            "what {} sent is {what}, not text",
+            r.url.site()
         ))
         .into());
     }
@@ -96,7 +103,12 @@ pub fn fetch(out: &Outside, url: &str, part: Part) -> Result<Page, AccessError> 
     Ok(Page {
         url: r.url.to_string(),
         status: r.status,
-        mime: r.mime,
+        mime: r
+            .mime
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || "/.+-_".contains(*c))
+            .take(80)
+            .collect(),
         title,
         text: text.chars().skip(part.from).take(part.chars).collect(),
         from: part.from.min(total),
@@ -149,9 +161,7 @@ fn win1252(b: u8) -> char {
 /// ones; keeps line breaks and tabs.
 pub fn clean_text(s: &str) -> String {
     s.chars()
-        .filter(|c| {
-            matches!(c, '\n' | '\t') || !(c.is_control() || crate::text::is_format_char(*c))
-        })
+        .filter(|c| matches!(c, '\n' | '\t') || !(c.is_control() || crate::text::is_invisible(*c)))
         .collect()
 }
 
@@ -198,7 +208,7 @@ const BLOCKS: &[&str] = &[
 /// Elements whose contents are not text for a reader.
 const DROPPED: &[&str] = &[
     "script", "style", "template", "svg", "math", "iframe", "object", "canvas", "audio", "video",
-    "noscript", "select", "head",
+    "noscript", "select", "head", "datalist", "noframes", "noembed",
 ];
 /// Elements with no end tag.
 const VOID: &[&str] = &[
@@ -207,8 +217,207 @@ const VOID: &[&str] = &[
 ];
 /// Elements whose contents run to their own end tag, whatever is inside.
 const RAW: &[&str] = &[
-    "script", "style", "iframe", "noscript", "textarea", "title", "xmp",
+    "script", "style", "iframe", "noscript", "textarea", "title", "xmp", "noframes", "noembed",
 ];
+/// Elements an end tag does not reach past, unless it is their own.
+const SCOPE: &[&str] = &[
+    "applet", "caption", "html", "table", "td", "th", "marquee", "object", "template", "svg",
+    "math", "select",
+];
+/// Elements besides [`BLOCKS`], [`SCOPE`] and [`DROPPED`] that the end tag
+/// of an ordinary one (`</b>`, `</span>`) does not close.
+const SPECIAL: &[&str] = &[
+    "button",
+    "center",
+    "dialog",
+    "dir",
+    "hgroup",
+    "listing",
+    "menu",
+    "search",
+    "tfoot",
+    "colgroup",
+    "frameset",
+    "plaintext",
+];
+/// Start tags that end an open paragraph (`</p>` may be left out).
+const ENDS_P: &[&str] = &[
+    "address",
+    "article",
+    "aside",
+    "blockquote",
+    "center",
+    "details",
+    "dialog",
+    "dd",
+    "dir",
+    "div",
+    "dl",
+    "dt",
+    "fieldset",
+    "figcaption",
+    "figure",
+    "footer",
+    "form",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "header",
+    "hgroup",
+    "hr",
+    "li",
+    "listing",
+    "main",
+    "menu",
+    "nav",
+    "ol",
+    "p",
+    "plaintext",
+    "pre",
+    "search",
+    "section",
+    "summary",
+    "table",
+    "ul",
+    "xmp",
+];
+/// What may stand in a `head`; anything else begins the body.
+const IN_HEAD: &[&str] = &[
+    "base", "basefont", "bgsound", "head", "html", "link", "meta", "noframes", "noscript",
+    "script", "style", "template", "title",
+];
+
+fn heading(n: &str) -> bool {
+    matches!(n, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+}
+
+struct Node {
+    name: String,
+    special: bool,
+    scope: bool,
+}
+
+/// The elements open at a point of the page, the way a browser keeps them
+/// where that decides what is hidden, and from which one on they are.
+#[derive(Default)]
+struct Open {
+    nodes: Vec<Node>,
+    /// How many of each name are open, so a tag that closes nothing costs
+    /// nothing.
+    count: std::collections::HashMap<String, usize>,
+    /// The outermost hidden one.
+    hidden: Option<usize>,
+}
+
+impl Open {
+    fn push(&mut self, name: &str, hide: bool) {
+        if hide && self.hidden.is_none() {
+            self.hidden = Some(self.nodes.len());
+        }
+        *self.count.entry(name.into()).or_default() += 1;
+        let scope = SCOPE.contains(&name);
+        self.nodes.push(Node {
+            name: name.into(),
+            special: scope
+                || BLOCKS.contains(&name)
+                || DROPPED.contains(&name)
+                || SPECIAL.contains(&name),
+            scope,
+        });
+    }
+
+    fn cut(&mut self, at: usize) {
+        for n in self.nodes.drain(at..) {
+            if let Some(c) = self.count.get_mut(&n.name) {
+                *c -= 1;
+            }
+        }
+        if self.hidden.is_some_and(|h| h >= at) {
+            self.hidden = None;
+        }
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.count.get(name).is_some_and(|n| *n > 0)
+    }
+
+    /// An end tag: closes the nearest element of that name with all inside
+    /// it, unless something it cannot reach past comes first.
+    fn end(&mut self, name: &str) {
+        let head = heading(name);
+        if !head && !self.has(name) {
+            return;
+        }
+        let own = SCOPE.contains(&name)
+            || BLOCKS.contains(&name)
+            || DROPPED.contains(&name)
+            || SPECIAL.contains(&name);
+        // A table's own parts close what is open in its cells.
+        let part = matches!(
+            name,
+            "table" | "tr" | "tbody" | "thead" | "tfoot" | "td" | "th"
+        );
+        for i in (0..self.nodes.len()).rev() {
+            let n = &self.nodes[i];
+            if n.name == name || (head && heading(&n.name)) {
+                return self.cut(i);
+            }
+            let wall = if own {
+                n.scope
+                    || (name == "p" && n.name == "button")
+                    || (name == "li" && matches!(n.name.as_str(), "ul" | "ol"))
+            } else {
+                n.special
+            };
+            if wall && !(part && matches!(n.name.as_str(), "td" | "th" | "caption")) {
+                return;
+            }
+        }
+    }
+
+    /// A start tag: closes what HTML lets a page leave open before it.
+    fn start(&mut self, name: &str) {
+        if self.nodes.last().is_some_and(|n| n.name == "head") && !IN_HEAD.contains(&name) {
+            self.cut(self.nodes.len() - 1);
+        }
+        let same: &[&str] = match name {
+            "li" => &["li"],
+            "dd" | "dt" => &["dd", "dt"],
+            _ => &[],
+        };
+        if same.iter().any(|n| self.has(n)) {
+            for i in (0..self.nodes.len()).rev() {
+                let n = &self.nodes[i];
+                if same.contains(&n.name.as_str()) {
+                    self.cut(i);
+                    break;
+                }
+                if n.special && !matches!(n.name.as_str(), "address" | "div" | "p") {
+                    break;
+                }
+            }
+        }
+        if ENDS_P.contains(&name) {
+            self.end("p");
+        }
+        match name {
+            "td" | "th" => {
+                self.end("td");
+                self.end("th");
+            }
+            "tr" => self.end("tr"),
+            "tbody" | "thead" | "tfoot" => {
+                for n in ["tbody", "thead", "tfoot"] {
+                    self.end(n);
+                }
+            }
+            _ => {}
+        }
+    }
+}
 
 struct Tag<'a> {
     name: String,
@@ -216,6 +425,17 @@ struct Tag<'a> {
     closed: bool,
     attrs: Vec<(String, &'a str)>,
 }
+
+/// Attributes that are read.
+const KEPT: &[&str] = &[
+    "hidden",
+    "aria-hidden",
+    "style",
+    "popover",
+    "open",
+    "alt",
+    "href",
+];
 
 /// Reads the tag starting at `s[0] == '<'`; returns it and its length.
 fn read_tag(s: &str) -> Option<(Tag<'_>, usize)> {
@@ -284,7 +504,9 @@ fn read_tag(s: &str) -> Option<(Tag<'_>, usize)> {
                 }
             }
         }
-        if t.attrs.len() < 64 {
+        // Only those that matter here, so a pile of others cannot push one
+        // out; the first of a name counts, as in a browser.
+        if KEPT.contains(&key.as_str()) && !t.attrs.iter().any(|(k, _)| *k == key) {
             t.attrs.push((key, val));
         }
     }
@@ -297,45 +519,98 @@ impl Tag<'_> {
 
     /// The page hides this element from a person.
     fn hidden(&self) -> bool {
-        if self.attr("hidden").is_some() || self.attr("aria-hidden") == Some("true") {
+        if self.attr("hidden").is_some()
+            || self.attr("popover").is_some()
+            || self.attr("aria-hidden") == Some("true")
+            || (self.name == "dialog" && self.attr("open").is_none())
+        {
             return true;
         }
         let Some(st) = self.attr("style") else {
             return false;
         };
-        let st: String = entities(st)
-            .to_ascii_lowercase()
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
-        st.split(';').any(|d| {
-            let (k, v) = d.split_once(':').unwrap_or((d, ""));
-            let v = v.trim_end_matches("!important");
-            let zero = |v: &str| {
-                let n: String = v
-                    .chars()
-                    .take_while(|c| c.is_ascii_digit() || *c == '.')
-                    .collect();
-                n.parse::<f64>().is_ok_and(|n| n == 0.0)
-            };
-            match k {
-                "display" => v == "none",
-                "visibility" => v == "hidden" || v == "collapse",
-                "opacity" | "font-size" => zero(v),
-                "color" => v == "transparent",
-                "left" | "top" | "text-indent" | "margin-left" => {
-                    v.strip_prefix('-').is_some_and(|n| {
-                        n.chars()
-                            .take_while(char::is_ascii_digit)
-                            .collect::<String>()
-                            .parse::<u64>()
-                            .is_ok_and(|n| n >= 900)
-                    })
-                }
-                _ => false,
-            }
-        })
+        hides(&entities(st).to_ascii_lowercase())
     }
+}
+
+/// An inline style that keeps the element from being seen. Common ways, not
+/// all of them.
+fn hides(style: &str) -> bool {
+    let mut st = String::with_capacity(style.len());
+    let mut rest = style;
+    while let Some(i) = rest.find("/*") {
+        st.push_str(&rest[..i]);
+        rest = rest[i + 2..].find("*/").map_or("", |e| &rest[i + e + 4..]);
+    }
+    st.push_str(rest);
+    st.retain(|c| !c.is_whitespace());
+    // An escape in a name or value has no use here but to hide it.
+    if st.contains('\\') {
+        return true;
+    }
+    let num = |v: &str| -> Option<f64> {
+        let n: String = v
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+'))
+            .collect();
+        n.parse().ok()
+    };
+    let zero = |v: &str| num(v) == Some(0.0);
+    let mut flat = false; // no height or width
+    let mut clipped = false; // and nothing shows outside it
+    for d in st.split(';') {
+        let (k, v) = d.split_once(':').unwrap_or((d, ""));
+        let v = v.trim_end_matches("!important");
+        let args = |f: &str| -> Option<Vec<&str>> {
+            let a = v.split_once(&format!("{f}("))?.1.split(')').next()?;
+            Some(a.split([',', '/']).collect())
+        };
+        let gone = match k {
+            "display" => v == "none",
+            "visibility" => v == "hidden" || v == "collapse",
+            "content-visibility" => v == "hidden",
+            "opacity" | "font-size" | "zoom" => zero(v),
+            "font" => v.starts_with("0") && zero(v),
+            "color" | "-webkit-text-fill-color" => {
+                v == "transparent"
+                    || (v.starts_with('#')
+                        && (v.len() == 5 && v.ends_with('0') || v.len() == 9 && v.ends_with("00")))
+                    || ["rgba", "rgb", "hsla", "hsl"]
+                        .iter()
+                        .filter_map(|f| args(f))
+                        .any(|a| a.len() == 4 && zero(a[3]))
+            }
+            "clip" => {
+                args("rect").is_some_and(|a| a.iter().all(|x| num(x).is_some_and(|n| n <= 1.0)))
+            }
+            "clip-path" => {
+                args("inset").is_some_and(|a| num(a[0]).is_some_and(|n| n >= 50.0))
+                    || args("circle").is_some_and(|a| zero(a[0]))
+            }
+            "transform" | "scale" => {
+                (k == "scale" && zero(v))
+                    || ["scale", "scalex", "scaley", "scale3d"]
+                        .iter()
+                        .filter_map(|f| args(f))
+                        .any(|a| zero(a[0]))
+            }
+            "left" | "top" | "right" | "bottom" | "text-indent" | "margin-left" | "margin-top"
+            | "margin" | "inset" => num(v).is_some_and(|n| n <= -900.0),
+            "height" | "width" | "max-height" | "max-width" => {
+                flat |= num(v).is_some_and(|n| n <= 1.0);
+                false
+            }
+            "overflow" | "overflow-x" | "overflow-y" => {
+                clipped |= matches!(v, "hidden" | "clip");
+                false
+            }
+            _ => false,
+        };
+        if gone {
+            return true;
+        }
+    }
+    flat && clipped
 }
 
 struct Writer {
@@ -368,7 +643,15 @@ impl Writer {
 
     fn gap(&mut self) {
         if self.breaks > 0 {
-            let have = self.out.len() - self.out.trim_end_matches('\n').len();
+            // Never looks back further than what is owed: a page can end in
+            // millions of line breaks.
+            let have = self
+                .out
+                .bytes()
+                .rev()
+                .take(self.breaks)
+                .take_while(|b| *b == b'\n')
+                .count();
             if !self.out.is_empty() {
                 for _ in have..self.breaks {
                     self.out.push('\n');
@@ -397,17 +680,27 @@ pub fn html_text(html: &str, base: Option<&Url>) -> (String, String) {
         pre: 0,
     };
     let mut title = String::new();
-    // Elements open inside a skipped part, outermost first.
-    let mut skip: Vec<String> = Vec::new();
+    let mut open = Open::default();
+    let mut too_deep = false;
     let mut link: Option<(String, usize)> = None;
     let mut rest = html;
     while let Some(lt) = rest.find('<') {
-        if skip.is_empty() {
+        if open.hidden.is_none() {
             w.text(&rest[..lt]);
         }
         rest = &rest[lt..];
         if let Some(c) = rest.strip_prefix("<!--") {
-            rest = c.find("-->").map_or("", |i| &c[i + 3..]);
+            // `<!-->` and `<!--->` are whole comments.
+            rest = if let Some(r) = c.strip_prefix('>').or_else(|| c.strip_prefix("->")) {
+                r
+            } else {
+                match (c.find("-->"), c.find("--!>")) {
+                    (Some(a), Some(b)) if b < a => &c[b + 4..],
+                    (Some(a), _) => &c[a + 3..],
+                    (None, Some(b)) => &c[b + 4..],
+                    (None, None) => "",
+                }
+            };
             continue;
         }
         if rest.starts_with("<!") || rest.starts_with("<?") {
@@ -415,7 +708,12 @@ pub fn html_text(html: &str, base: Option<&Url>) -> (String, String) {
             continue;
         }
         let Some((tag, len)) = read_tag(rest) else {
-            if skip.is_empty() {
+            if rest.starts_with("</") && rest.len() > 2 {
+                // `</` and no name: a browser reads a comment.
+                rest = rest.find('>').map_or("", |i| &rest[i + 1..]);
+                continue;
+            }
+            if open.hidden.is_none() {
                 w.text("<");
             }
             rest = &rest[1..];
@@ -424,38 +722,50 @@ pub fn html_text(html: &str, base: Option<&Url>) -> (String, String) {
         rest = &rest[len..];
         let name = tag.name.as_str();
         let void = VOID.contains(&name);
+        // `/>` closes an element only inside a drawing or formula.
+        let closed =
+            tag.closed && (open.has("svg") || open.has("math") || matches!(name, "svg" | "math"));
+        if !tag.end {
+            open.start(name);
+        }
         if !tag.end && RAW.contains(&name) {
             let (inside, after) = until_end(rest, name);
-            if name == "title" && title.is_empty() {
+            if name == "title" && title.is_empty() && !open.has("svg") {
                 let t = clean_text(&entities(inside));
                 title = t.split_whitespace().collect::<Vec<_>>().join(" ");
-            } else if name == "xmp" && skip.is_empty() && !tag.hidden() {
+            } else if name == "xmp" && open.hidden.is_none() && !tag.hidden() {
                 w.text(inside);
             }
             rest = after;
             continue;
         }
-        if !skip.is_empty() {
-            if tag.end {
-                // An end tag closes what was opened last by that name; one
-                // that matches nothing is ignored.
-                if let Some(i) = skip.iter().rposition(|n| n == name) {
-                    skip.truncate(i);
-                } else if matches!(name, "body" | "html") {
-                    skip.clear();
+        if tag.end {
+            // What follows `</body>` is still in the body, and still inside
+            // whatever is open there.
+            if !matches!(name, "body" | "html") {
+                let was = open.hidden.is_some();
+                open.end(name);
+                if was {
+                    continue;
                 }
-            } else if name == "body" && skip[0] == "head" {
-                skip.clear(); // a head that was never closed
-            } else if !void && !tag.closed && skip.len() < MAX_DEPTH {
-                skip.push(tag.name);
             }
-            continue;
-        }
-        if !tag.end && !void && (DROPPED.contains(&name) || tag.hidden()) {
-            if !tag.closed || !matches!(name, "svg" | "math") {
-                skip.push(tag.name);
+        } else {
+            let hide = !void && (DROPPED.contains(&name) || tag.hidden());
+            if name == "body" || name == "html" {
+                // Never closed, so one entry; hidden, it hides all.
+                if hide && !open.has(name) {
+                    open.push(name, true);
+                }
+            } else if !void && !closed {
+                if open.nodes.len() >= MAX_DEPTH {
+                    too_deep = true;
+                    break;
+                }
+                open.push(name, hide);
             }
-            continue;
+            if open.hidden.is_some() || hide {
+                continue;
+            }
         }
         if BLOCKS.contains(&name) {
             let para = matches!(
@@ -506,7 +816,12 @@ pub fn html_text(html: &str, base: Option<&Url>) -> (String, String) {
             _ => {}
         }
     }
-    if skip.is_empty() {
+    if too_deep {
+        // Past this a browser no longer nests, so what is hidden cannot be
+        // told apart.
+        w.breaks = 2;
+        w.text("[The rest of this page is nested too deeply to read.]");
+    } else if open.hidden.is_none() {
         w.text(rest);
     }
     (title, w.out.trim().to_string())
