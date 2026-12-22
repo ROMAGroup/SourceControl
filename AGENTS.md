@@ -64,6 +64,7 @@ tested (paused)".
 | `crates/sc/tests/transport.rs` | TLS tests over loopback with a throwaway CA. |
 | `crates/sc/tests/history.rs` | History and governance tests; attacks named `t4x_...`/`t5x_...` after threat ids. |
 | `crates/sc/tests/integrity.rs` | Test integrity, checks, the new merge and sync; attacks named `t6x_...`. |
+| `crates/sc/tests/growth/` | "Is it linear?" timing check for tests; use it instead of a limit in seconds. |
 | `crates/sc/examples/bench.rs` | The benchmark behind `cargo xtask bench`. |
 | `docs/governance.md` | How business control works and its limits. |
 | `docs/integrity.md` | How test cheating is detected and prevented, and what it misses. |

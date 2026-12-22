@@ -4,6 +4,8 @@
 
 use sc::policy::{Class, Policy};
 
+mod growth;
+
 /// globset reads `]` straight after `[`, `[!` or `[^` as a member of the
 /// class, so `[]}]` is one class holding `]` and `}`. The brace scan must
 /// read classes the same way, or the `,./secret` after it is never checked.
@@ -108,14 +110,15 @@ fn rv62_04_posix_class_hides_a_dot_alternative() {
 /// of #62 at 4e6c894, reviewer session_01DUMY7quPpC82noRBxBFaPL).
 #[test]
 fn rv62_05_unclosed_classes_do_not_take_quadratic_time() {
-    for rule in ["[".repeat(40_000), format!("{{{}}}", "[".repeat(40_000))] {
-        let t = std::time::Instant::now();
-        let _ = Policy::parse(&format!("private {rule}\n"));
-        let took = t.elapsed();
-        assert!(
-            took < std::time::Duration::from_secs(2),
-            "{} bytes took {took:?}",
-            rule.len()
+    for (open, close) in [("", ""), ("{", "}")] {
+        let parse = |n: usize| {
+            let _ = Policy::parse(&format!("private {open}{}{close}\n", "[".repeat(n)));
+        };
+        growth::assert_linear(
+            &format!("{open}[[[..{close}"),
+            std::time::Duration::from_secs(20),
+            || parse(40_000 / growth::STEP),
+            || parse(40_000),
         );
     }
 }
