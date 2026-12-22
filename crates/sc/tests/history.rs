@@ -558,6 +558,39 @@ fn t46_protected_change_needs_an_owner_who_did_not_write_it() {
     assert!(g.e.repo.merge("feat", &person("x"), None).is_err());
 }
 
+/// T149: a rule that names everything binds everything. `protect **`,
+/// `owner **` and `agent-deny * **` matched no file, so all of it landed on
+/// `main` with nobody asked.
+#[test]
+fn t149_a_rule_for_everything_covers_everything() {
+    for rule in ["protect **", "owner ** bob"] {
+        let g = governed(rule);
+        put(&g.e, "src/s.rs", "direct\n");
+        assert!(
+            matches!(
+                commit(&g.e, "direct", agent("claude", "p")),
+                Err(RepoError::Governance(_))
+            ),
+            "{rule}: committed straight onto main"
+        );
+        put(&g.e, "src/s.rs", "s\n");
+        let tip = feature(&g, "top.txt", agent("claude", "p"));
+        let go = || g.e.repo.merge("feat", &agent("claude", "p"), None);
+        assert!(matches!(go(), Err(RepoError::Governance(_))), "{rule}");
+        g.e.repo
+            .approve(&tip, "main", &g.bob, "bob", false, "", &person("bob"))
+            .unwrap();
+        assert_eq!(go().unwrap().outcome, "merged", "{rule}");
+    }
+    let g = governed("agent-deny * **");
+    put(&g.e, "top.txt", "x\n");
+    assert!(matches!(
+        commit(&g.e, "x", agent("claude", "p")),
+        Err(RepoError::Governance(_))
+    ));
+    commit(&g.e, "x", person("p")).unwrap();
+}
+
 #[test]
 fn owner_approval_lets_a_protected_change_land_and_evidence_shows_it() {
     let g = governed("");
