@@ -1420,12 +1420,13 @@ mod tests {
                     .find(|p| p.to_string_lossy().contains("v.retired-"))
                     .unwrap();
                 let in_old = File::open(retired.join("index")).unwrap();
-                // Time a wait that gives up while the rotation's own one
-                // does, then stay half as long again: past the end of the
-                // second rename, well inside the roll-back's wait.
-                let began = std::time::Instant::now();
+                // Give up on a rename at the same time as the rotation does,
+                // then stay 0.5 s more: past the end of its second rename,
+                // well inside the roll-back's own wait of about 2 s. A share
+                // of the first wait would not do: on a busy machine that one
+                // can be slow and the roll-back quick.
                 retry_io(|| fs::rename(&retired, d.path().join("elsewhere"))).unwrap_err();
-                std::thread::sleep(began.elapsed() / 2);
+                std::thread::sleep(std::time::Duration::from_millis(500));
                 drop(in_old);
                 let _ = rotation_over.recv();
                 drop(in_copy);
