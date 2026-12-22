@@ -17,7 +17,7 @@ Research: [security/research/outside.md](security/research/outside.md).
 |------|-----------|-------|
 | 1. Reach | `sc web fetch`: a page as text. `sc reach`: what agents may reach, and a record of what they did. The guarded HTTPS client under every other part. | Built |
 | 2. GitHub | `sc github get`: a whole repository or a part, as files, with where they came from and under which licence. `sc github clone`, `connect`, `pull`: a repository with its history, kept up to date. Look around (`view`, `ls`, `cat`, `search`, `issues`, `prs`). Sign in for private repositories. | Built |
-| 3. Agents | `sc agent run`: a task in an isolated workspace, in Claude Code, Codex, Gemini CLI or a program you name, with SourceControl's own tools for the repository, the web and GitHub. `sc agent mcp`: the same tools for any harness that speaks MCP. | Built |
+| 3. Agents | `sc agent run`: a task in an isolated workspace, in Claude Code, Codex, Gemini CLI or a program you name, with every permission ([environment.md](environment.md)) and SourceControl's own tools for the repository, the web and GitHub. `sc agent mcp`: the same tools for any harness that speaks MCP. | Built |
 | 4. Screens | The Flutter app shows agent runs, what they reached and where imported files came from. | Built |
 
 Extras beyond what was asked, and why each earns its place:
@@ -147,15 +147,17 @@ should reach.
    SourceControl's tools for the web and GitHub, held to your limits.
    `--web`, `--host` and `--github` give one run less; `--host` means only
    the hosts you name.
-3. When it stops, what it changed is committed under its own name on
+3. It builds and tests by itself; `sc` does so again when it stops, and
+   sends it back when that fails ([environment.md](environment.md)).
+4. When it is done, what it changed is committed under its own name on
    `agent/<run>`. The checks every agent's commit gets apply: no secrets, no
    weakened tests, this repository's rules. So does one more: it may not
    change `.sc-visibility` so that anything becomes less private.
-4. You look (`sc diff`) and take it (`sc merge`), or not.
+5. You look (`sc diff`) and take it (`sc merge`), or not.
 
 `sc agent list` and `sc agent show RUN` tell what was asked, what it did,
 what it reached and what it used. Work that is refused, or cut off at
-`--minutes` (60; `0.5` works too), is never lost: `show` says where it is,
+`--minutes` (240; `0.5` works too) or by `sc agent stop`, is never lost: `show` says where it is,
 and `sc status`, `sc diff` and `sc commit` work there. The copy is deleted
 only when all of its work is confirmed on its branch in your repository.
 
@@ -170,21 +172,27 @@ only when all of its work is confirmed on its branch in your repository.
 - A task with a secret in it does not start: a task goes into the history.
   Pass secrets with `--env`.
 
-- `--shell` lets it run commands, to build and test. **It can then do what
-  your account can do**, unless its harness confines it.
+- It has every permission, so **it can do what your account can do**.
+  `--confined` lets it edit the files of its copy and nothing else.
 - `--with-private` gives it the private files; then only hosts you listed are
   open to it, and its closing words stay out of the commit message, which is
   not private. The first line of your task is in it all the same.
-- Of your environment it gets what any program needs and its own harness's
-  sign-in. `--env NAME` passes on more.
+- Of your environment its commands get most, without what looks like a
+  credential (`sc settings`, `inherit`), and the project's variables and
+  secrets. `--env NAME` passes on more. Confined, it gets what any program
+  needs and its own harness's sign-in.
 
 ### Harnesses
-| Harness | Started with | Commands |
+| Harness | With every permission | `--confined` |
 |---|---|---|
-| `claude` (Claude Code) | Only the named tools; the repository's settings are ignored | With `--shell` only |
-| `codex` (Codex CLI) | Its own sandbox: writes only in its copy, no network | Always, inside that sandbox |
-| `gemini` (Gemini CLI) | Hooks and other tool servers off; refuses a repository with a `.gemini` folder unless you say `--project-settings` | With `--shell` only |
+| `claude` (Claude Code) | Asks nothing (as root: every tool named instead); commands may take as long as the run | Only the tools for files; no commands |
+| `codex` (Codex CLI) | No sandbox, asks nothing | Its own sandbox: writes only in its copy, no network; commands run inside it |
+| `gemini` (Gemini CLI) | Asks nothing | No commands |
 | Your own | As you define it | As you define it |
+
+Either way the repository's own harness settings and tool servers are off,
+and Gemini CLI refuses a repository with a `.gemini` folder unless you say
+`--project-settings`: a repository from elsewhere must not start programs.
 
 Its own web search is on only where any site is open. `sc agent harnesses`
 shows which are installed. Define another in `~/.sc/harnesses.json`:
@@ -281,7 +289,7 @@ github-repo ROMAGroup/*  # with `account`: the only repositories it is used for
 - **Nothing the agent writes is read as repository data.** The clone its
   work is committed from sits beside its folder (`~/.sc/agents/<run>/repo`
   and `/work`), and only plain working files are taken from the folder.
-  Where it can run commands it also gets a `.sc` to look things up with;
+  With every permission it also gets a `.sc` to look things up with;
   that one is a copy and is deleted unread. Before, `sc` trusted that `.sc`,
   so a file an agent wrote there could pick the branch, skip the rules or
   make `sc` run a program outside the harness's sandbox.
@@ -309,12 +317,12 @@ github-repo ROMAGroup/*  # with `account`: the only repositories it is used for
   tools, but no model has run in it here. Codex and Gemini CLI follow their
   published options and are tested against stand-ins only. A whole task was
   done by a real agent through a harness defined in `harnesses.json`.
-- Codex can read any file your account can; its sandbox limits writing and
-  the network. Without `--shell`, Claude Code is held to its copy.
+- Confined, Codex can still read any file your account can; its sandbox limits writing and
+  the network. `--confined`, Claude Code is held to its copy.
 - A copy costs disk: the whole history of its branch, twice where the agent
-  can run commands. `sc agent forget` removes what is left of a run. Files
+  has every permission. `sc agent forget` removes what is left of a run. Files
   it writes and what it prints as errors have no limit.
-- With `--shell`, an agent can do what your account can: change your
+- Unless confined, an agent can do what your account can: change your
   repository directly, edit its own run's records, or leave its process group
   and clear its environment so that it outlives the run. On macOS leaving
   the group is enough, and on Windows a program whose parent has ended is

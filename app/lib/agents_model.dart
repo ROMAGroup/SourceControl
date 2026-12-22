@@ -99,6 +99,9 @@ class AgentsModel extends ScreenModel {
   String? harness;
   String task = '';
 
+  /// The lines [selected] changed, once asked for.
+  String? diff;
+
   /// Runs started here and not ended yet.
   int working = 0;
 
@@ -120,7 +123,9 @@ class AgentsModel extends ScreenModel {
     harnesses = h;
     runs = r;
     if (!installed.any((x) => x.name == harness)) {
-      harness = installed.firstOrNull?.name;
+      harness =
+          (installed.where((x) => x.usual).firstOrNull ?? installed.firstOrNull)
+              ?.name;
     }
     if (run == null) {
       selected = null;
@@ -134,6 +139,7 @@ class AgentsModel extends ScreenModel {
     emit('action', {'id': id == null ? 'clear-selection' : runId(id)});
     selected = id;
     reached = const [];
+    diff = null;
     changed();
     if (id == null) return;
     try {
@@ -143,6 +149,40 @@ class AgentsModel extends ScreenModel {
     } on ScError catch (e) {
       failed(e);
     }
+    changed();
+  }
+
+  /// Ends the chosen run. What it did so far is on its branch then.
+  Future<void> stop() => _act('stop-run', (r) => source.stop(r.id));
+
+  Future<void> showDiff() => _act('show-diff', (r) async {
+    final d = await source.diff(r);
+    if (selected == r.id) diff = d;
+  }, reload: false);
+
+  /// Brings the work of the chosen run into the current branch.
+  Future<void> merge() => _act('merge-run', (r) async {
+    final why = await source.merge(r);
+    if (why != null) throw ScError('merge', 1, why);
+  });
+
+  Future<void> _act(
+    String id,
+    Future<void> Function(AgentRun) what, {
+    bool reload = true,
+  }) async {
+    final r = run;
+    if (r == null) return;
+    emit('action', {'id': id, 'run': r.id});
+    ScError? bad;
+    try {
+      await what(r);
+      error = null;
+    } on ScError catch (e) {
+      bad = e;
+    }
+    if (reload) await refresh();
+    if (bad != null) failed(bad);
     changed();
   }
 
@@ -202,6 +242,13 @@ class AgentsModel extends ScreenModel {
         'row',
         '${outcomeWords(r.outcome)}, ${r.harness}: ${r.task}',
       ),
+    if (run case final r?) ...[
+      if (r.running && !r.open)
+        const Control('stop-run', 'button', 'Stop this run'),
+      if (r.changed > 0 && diff == null)
+        const Control('show-diff', 'button', 'Show the lines'),
+      if (r.canMerge) const Control('merge-run', 'button', 'Merge its work'),
+    ],
   ];
 
   @override
@@ -230,6 +277,10 @@ class AgentsModel extends ScreenModel {
           'shell': r.shell,
           'private': r.private,
           'started': r.started,
+          'checks': {for (final c in r.checks) c.name: c.passed},
+          'notes': r.notes,
+          'sent_back': r.sentBack,
+          'merged': r.merged,
         },
     ],
     'reached': [
@@ -296,62 +347,4 @@ class ImportsModel extends ScreenModel {
         },
     ],
   };
-}
-
-/// Which screen is showing.
-enum Screen {
-  changes('Changes'),
-  agents('Agents'),
-  imports('Imports');
-
-  const Screen(this.title);
-  final String title;
-  String get id => 'screen:$name';
-}
-
-/// All the screens: what the running app shows, and what an agent reads.
-class AppModel extends ChangeNotifier {
-  AppModel({
-    required this.changes,
-    required this.agents,
-    required this.imports,
-    this.screen = Screen.changes,
-  });
-  final ChangesModel changes;
-  final AgentsModel agents;
-  final ImportsModel imports;
-  Screen screen;
-
-  Future<void> refresh() => switch (screen) {
-    Screen.changes => changes.refresh(),
-    Screen.agents => agents.refresh(),
-    Screen.imports => imports.refresh(),
-  };
-
-  String? get error => switch (screen) {
-    Screen.changes => changes.error,
-    Screen.agents => agents.error,
-    Screen.imports => imports.error,
-  };
-
-  Future<void> show(Screen s) async {
-    screen = s;
-    notifyListeners();
-    await refresh();
-  }
-
-  Map<String, Object?> dumpState() {
-    final d = switch (screen) {
-      Screen.changes => changes.dumpState(),
-      Screen.agents => agents.dumpState(),
-      Screen.imports => imports.dumpState(),
-    };
-    return {
-      ...d,
-      'controls': [
-        for (final s in Screen.values) Control(s.id, 'tab', s.title).toJson(),
-        ...d['controls']! as List<Object?>,
-      ],
-    };
-  }
 }

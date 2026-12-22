@@ -85,6 +85,8 @@ void main() {
     );
     expect((d['controls']! as List).map((c) => (c as Map)['id']), [
       'refresh',
+      'message',
+      'commit',
       'change:a.txt',
       'change:notes/plan.md',
       'commit:8def2f8eb675',
@@ -469,4 +471,57 @@ void main() {
         ? 'set SC_BIN to run against a real sc'
         : false,
   );
+
+  testWidgets('changes are committed with a message', (tester) async {
+    final source = FakeScSource(
+      statusValue: const Status(
+        branch: 'main',
+        head: null,
+        merging: null,
+        changes: [Change(path: 'a', change: 'added', visibility: 'public')],
+      ),
+    );
+    final m = ChangesModel(source);
+    await tester.pumpWidget(ScApp(model: m));
+    await m.refresh();
+    await tester.pumpAndSettle();
+    await m.commit();
+    expect(source.committed, isEmpty, reason: 'it needs a message');
+    await tester.enterText(find.byType(EditableText), ' Add a ');
+    await tester.pumpAndSettle();
+    source.error = const ScError('commit', 1, 'it holds a secret');
+    await tester.tap(find.bySemanticsIdentifier('commit'));
+    await tester.pumpAndSettle();
+    expect(m.dumpState()['error'], 'it holds a secret');
+    expect(m.dumpState()['message'], ' Add a ');
+    source.error = null;
+    await tester.tap(find.bySemanticsIdentifier('commit'));
+    await tester.pumpAndSettle();
+    expect(source.committed, ['Add a']);
+    expect(m.dumpState()['message'], '');
+    expect(m.dumpState()['changes'], isEmpty);
+  });
+
+  test('a message typed while committing is for the next commit', () async {
+    final source = _Slow();
+    final m = ChangesModel(source);
+    await m.refresh();
+    m.typeMessage('Add a');
+    final done = m.commit();
+    m.typeMessage('And b');
+    source.wait.complete();
+    await done;
+    expect(source.committed, ['Add a']);
+    expect(m.message, 'And b');
+  });
+}
+
+class _Slow extends FakeScSource {
+  _Slow() : super(statusValue: fake().statusValue);
+  final wait = Completer<void>();
+  @override
+  Future<void> commit(String message) async {
+    await wait.future;
+    await super.commit(message);
+  }
 }

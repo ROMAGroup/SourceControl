@@ -55,6 +55,18 @@ class Tokens {
     'private' => isDark ? const Color(0xFFC3A6F2) : const Color(0xFF6A3FB0),
     _ => muted,
   };
+
+  /// Code in the editor: words of the language, texts, numbers. Remarks are
+  /// [muted].
+  Color get codeWord =>
+      isDark ? const Color(0xFFC3A6F2) : const Color(0xFF6A3FB0);
+  Color get codeText =>
+      isDark ? const Color(0xFF9CCB9A) : const Color(0xFF2B6A3A);
+  Color get codeNumber =>
+      isDark ? const Color(0xFFE3B778) : const Color(0xFF8A5210);
+
+  /// It went well. Always beside a word.
+  Color get good => codeText;
 }
 
 const mono = 'monospace';

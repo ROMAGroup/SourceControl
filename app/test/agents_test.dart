@@ -3,15 +3,15 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/semantics.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:sc_app/agents_model.dart';
 import 'package:sc_app/agents_source.dart';
+import 'package:sc_app/app_model.dart';
 import 'package:sc_app/main.dart';
-import 'package:sc_app/model.dart';
 import 'package:sc_app/sc_source.dart';
+
+import 'common.dart';
 
 // Shaped like `sc agent list --json`, `sc agent show --json` and
 // `sc origins list --json`.
@@ -42,97 +42,17 @@ FakeAgentsSource fake() => FakeAgentsSource(
   runsValue: parse(runsJson, AgentRun.fromJson),
   harnessesValue: const [
     Harness('claude', installed: false),
-    Harness('robot', installed: true),
     Harness('other', installed: true),
+    Harness('robot', installed: true, usual: true),
   ],
   reachedValue: parse(reachedJson, Reached.fromJson),
   importsValue: parse(importsJson, Import.fromJson),
 );
 
-DateTime fixedClock() => DateTime.utc(2026, 12, 22, 6);
-
-AppModel appOf(
-  AgentsSource source, {
-  Screen screen = Screen.agents,
-  void Function(String)? onEvent,
-}) => AppModel(
-  changes: ChangesModel(
-    FakeScSource(
-      statusValue: const Status(
-        branch: 'main',
-        head: null,
-        merging: null,
-        changes: [],
-      ),
-    ),
-    clock: fixedClock,
-    onEvent: onEvent,
-  ),
-  agents: AgentsModel(source, clock: fixedClock, onEvent: onEvent),
-  imports: ImportsModel(source, clock: fixedClock, onEvent: onEvent),
-  screen: screen,
-);
-
-/// Every identifier on screen, and those of what can be tapped.
-({Set<String> all, Set<String> tappable}) onScreen(WidgetTester tester) {
-  final all = <String>{};
-  final tappable = <String>{};
-  void visit(SemanticsNode n) {
-    final data = n.getSemanticsData();
-    if (data.identifier.isNotEmpty) all.add(data.identifier);
-    if (data.hasAction(SemanticsAction.tap)) {
-      expect(
-        data.identifier,
-        isNotEmpty,
-        reason: 'tappable "${data.label}" has no identifier',
-      );
-      tappable.add(data.identifier);
-    }
-    n.visitChildren((c) {
-      visit(c);
-      return true;
-    });
-  }
-
-  for (final view in tester.binding.renderViews) {
-    visit(view.owner!.semanticsOwner!.rootSemanticsNode!);
-  }
-  return (all: all, tappable: tappable);
-}
-
-Set<Object?> dumped(AppModel m) => {
-  for (final c in m.dumpState()['controls']! as List) (c as Map)['id'],
-};
-
 void main() {
-  void big(WidgetTester tester, {Size size = const Size(1200, 1400)}) {
-    tester.view.physicalSize = size;
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.reset);
-  }
-
-  for (final s in Screen.values) {
-    testWidgets('${s.title}: the screen and the state dump hold the same ids', (
-      tester,
-    ) async {
-      big(tester);
-      final handle = tester.ensureSemantics();
-      final m = appOf(fake(), screen: s);
-      await tester.pumpWidget(ScApp.all(app: m));
-      await m.refresh();
-      await tester.pumpAndSettle();
-      final ids = onScreen(tester);
-      expect(m.dumpState()['screen'], s.name);
-      expect(ids.tappable, isNotEmpty);
-      expect(dumped(m), containsAll(ids.tappable));
-      expect(ids.all.difference({'where', 'branch'}), dumped(m));
-      handle.dispose();
-    });
-  }
-
   testWidgets('an agent moves between screens by id', (tester) async {
     big(tester);
-    final m = appOf(fake(), screen: Screen.changes);
+    final m = appOf(agents: fake(), screen: Screen.changes);
     await tester.pumpWidget(ScApp.all(app: m));
     await tester.tap(find.bySemanticsIdentifier('screen:agents'));
     await tester.pumpAndSettle();
@@ -151,7 +71,7 @@ void main() {
     final events = <Map<String, Object?>>[];
     final source = fake();
     final m = appOf(
-      source,
+      agents: source,
       onEvent: (l) => events.add(jsonDecode(l) as Map<String, Object?>),
     );
     await tester.pumpWidget(ScApp.all(app: m));
@@ -162,6 +82,7 @@ void main() {
     await tester.tap(find.bySemanticsIdentifier('start'));
     await tester.pumpAndSettle();
     expect(source.started, isEmpty);
+    expect(m.dumpState()['harness'], 'robot', reason: 'the usual one');
     // One that is not installed cannot be chosen.
     expect(find.bySemanticsIdentifier('harness:claude'), findsNothing);
 
@@ -190,7 +111,7 @@ void main() {
   ) async {
     big(tester);
     final source = fake();
-    final m = appOf(source);
+    final m = appOf(agents: source);
     await tester.pumpWidget(ScApp.all(app: m));
     await m.refresh();
     await tester.pumpAndSettle();
@@ -210,7 +131,7 @@ void main() {
     tester,
   ) async {
     big(tester);
-    final m = appOf(fake());
+    final m = appOf(agents: fake());
     await tester.pumpWidget(ScApp.all(app: m));
     await m.refresh();
     await tester.pumpAndSettle();
@@ -246,11 +167,61 @@ void main() {
     expect((d['reached']! as List)[1], containsPair('why', 'not on your list'));
   });
 
+  testWidgets('a run is looked at line by line, merged, or stopped', (
+    tester,
+  ) async {
+    big(tester);
+    final base = (jsonDecode(runsJson) as List).first as Map<String, Object?>;
+    final source = fake()
+      ..diffValue = '--- src/menu.rs\n+added line\n-gone line\n'
+      ..runsValue = [
+        AgentRun.fromJson({
+          ...base,
+          'sent_back': 2,
+          'notes': ['the agent changed how this project is tested'],
+          'checks': [
+            {'name': 'build', 'passed': true, 'seconds': 1.25, 'job': 'x'},
+            {'name': 'test', 'passed': false, 'seconds': 3, 'job': 'y'},
+          ],
+        }),
+        AgentRun.fromJson({
+          ...base,
+          'id': 'robot-2',
+          'outcome': 'running',
+          'files': <Object?>[],
+          'more_files': 0,
+        }),
+      ];
+    final m = appOf(agents: source);
+    await open(tester, m);
+    await tap(tester, 'run:robot-1222-aaaaaa');
+    expect(find.text('test failed in 3.0 s'), findsOneWidget);
+    expect(find.textContaining('mended 2 times'), findsOneWidget);
+    expect(find.text('Look at this first'), findsOneWidget);
+    expect(m.agents.run!.needsYou, true);
+    expect(id('stop-run'), findsNothing);
+    await tap(tester, 'show-diff');
+    expect(find.text('+added line'), findsOneWidget);
+    source.inTheWay = 'You and the agent changed the same lines';
+    await tap(tester, 'merge-run');
+    expect(source.merges, ['agent/robot-1222-aaaaaa']);
+    expect(m.dumpState()['error'], contains('the same lines'));
+    source.inTheWay = null;
+    await tap(tester, 'merge-run');
+    expect(m.dumpState()['error'], isNull);
+
+    await tap(tester, 'run:robot-2');
+    expect(id('merge-run'), findsNothing);
+    expect(find.text('+added line'), findsNothing);
+    await tap(tester, 'stop-run');
+    expect(source.stopped, ['robot-2']);
+  });
+
   testWidgets('imports show the licence, edits, and what needs a look', (
     tester,
   ) async {
     big(tester);
-    final m = appOf(fake(), screen: Screen.imports);
+    final m = appOf(agents: fake(), screen: Screen.imports);
     await tester.pumpWidget(ScApp.all(app: m));
     await m.refresh();
     await tester.pumpAndSettle();
@@ -267,7 +238,7 @@ void main() {
 
   testWidgets('no agent program installed: it says what to do', (tester) async {
     big(tester);
-    final m = appOf(FakeAgentsSource());
+    final m = appOf(agents: FakeAgentsSource(), screen: Screen.agents);
     await tester.pumpWidget(ScApp.all(app: m));
     await m.refresh();
     await tester.pumpAndSettle();
@@ -307,7 +278,7 @@ void main() {
           concern: long,
         ),
       ];
-    final m = appOf(source);
+    final m = appOf(agents: source);
     await tester.pumpWidget(ScApp.all(app: m));
     await m.refresh();
     await m.agents.select(source.runsValue.single.id);
@@ -320,10 +291,10 @@ void main() {
 
   testWidgets('the keyboard reaches every tab and choice', (tester) async {
     big(tester);
-    final m = appOf(fake(), screen: Screen.changes);
+    final m = appOf(agents: fake(), screen: Screen.changes);
     await tester.pumpWidget(ScApp.all(app: m));
-    // Refresh, Changes, then Agents.
-    for (var i = 0; i < 3; i++) {
+    // Refresh, Code, Changes, then Agents.
+    for (var i = 0; i < 4; i++) {
       await tester.sendKeyEvent(LogicalKeyboardKey.tab);
     }
     await tester.sendKeyEvent(LogicalKeyboardKey.enter);
@@ -364,7 +335,7 @@ void main() {
 
   test('--screen picks the screen; another name is refused', () {
     Options o(List<String> a) => Options.parse(a, const {}, windows: false);
-    expect(o([]).screen, Screen.changes);
+    expect(o([]).screen, Screen.code);
     expect(o(['--screen', 'imports']).screen, Screen.imports);
     expect(() => o(['--screen', 'x']), throwsFormatException);
   });
@@ -406,7 +377,7 @@ void main() {
       await run(['commit', '-m', 'first', '--person', 'tester']);
 
       final m = appOf(
-        CliAgentsSource(CliScSource(sc: sc.path, repo: repo.path)),
+        agents: CliAgentsSource(CliScSource(sc: sc.path, repo: repo.path)),
       );
       await m.refresh();
       expect(m.error, isNull);
@@ -421,6 +392,12 @@ void main() {
       expect(r.summary, 'all done');
       await m.agents.select(r.id);
       expect(m.agents.reached, isEmpty);
+      await m.agents.showDiff();
+      expect(m.agents.diff, contains('+made'));
+      expect(File('${repo.path}/new.txt').existsSync(), false);
+      await m.agents.merge();
+      expect(m.agents.error, isNull);
+      expect(File('${repo.path}/new.txt').readAsStringSync(), 'made\n');
       await m.show(Screen.imports);
       expect(m.error, isNull);
       expect(m.imports.imports, isEmpty);

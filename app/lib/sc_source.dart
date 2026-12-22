@@ -88,6 +88,9 @@ class Commit {
 abstract interface class ScSource {
   Future<Status> status();
   Future<List<Commit>> log({int limit});
+
+  /// Records every change here.
+  Future<void> commit(String message);
 }
 
 /// `sc` failed. [message] is its stderr, which never holds file contents.
@@ -120,12 +123,35 @@ class CliScSource implements ScSource {
     String input = '',
     Set<int> okCodes = const {0},
   }) async {
-    final ProcessResult r;
+    // Before what is only words to `sc`, or it would be one of them.
+    final cut = args.contains('--') ? args.indexOf('--') : args.length;
+    final (code, out, err) = await _start([
+      ...args.take(cut),
+      '--json',
+      ...args.skip(cut),
+    ], input);
+    if (!okCodes.contains(code) || out.isEmpty) {
+      throw ScError(args.first, code, err);
+    }
     try {
-      final p = await Process.start(sc, [
-        ...args,
-        '--json',
-      ], workingDirectory: repo);
+      return parse(jsonDecode(out));
+    } on FormatException {
+      throw ScError(args.first, 0, _unreadable(args.first));
+    } on TypeError {
+      throw ScError(args.first, 0, _unreadable(args.first));
+    }
+  }
+
+  /// Runs one command that has only words to say, and gives them.
+  Future<String> say(List<String> args, {String input = ''}) async {
+    final (code, out, err) = await _start(args, input);
+    if (code != 0) throw ScError(args.first, code, err);
+    return out;
+  }
+
+  Future<(int, String, String)> _start(List<String> args, String input) async {
+    try {
+      final p = await Process.start(sc, args, workingDirectory: repo);
       final out = p.stdout.transform(utf8.decoder).join();
       final err = p.stderr.transform(utf8.decoder).join();
       try {
@@ -135,20 +161,10 @@ class CliScSource implements ScSource {
         // It ended without reading; its exit code says why.
       }
       final [o, e] = await Future.wait([out, err]);
-      r = ProcessResult(p.pid, await p.exitCode, o, e);
+      return (await p.exitCode, o, e.trim());
     } on ProcessException catch (e) {
       throw ScError(args.first, e.errorCode, 'Could not run $sc: ${e.message}');
     } on FormatException {
-      throw ScError(args.first, 0, _unreadable(args.first));
-    }
-    if (!okCodes.contains(r.exitCode) || (r.stdout as String).isEmpty) {
-      throw ScError(args.first, r.exitCode, (r.stderr as String).trim());
-    }
-    try {
-      return parse(jsonDecode(r.stdout as String));
-    } on FormatException {
-      throw ScError(args.first, 0, _unreadable(args.first));
-    } on TypeError {
       throw ScError(args.first, 0, _unreadable(args.first));
     }
   }
@@ -169,6 +185,10 @@ class CliScSource implements ScSource {
         Commit.fromJson(e! as Map<String, Object?>),
     ],
   );
+
+  @override
+  Future<void> commit(String message) =>
+      run(['commit', '--message=$message'], (_) {});
 }
 
 /// Fixed data for tests and demos. Set [error] to make every call fail.
@@ -194,5 +214,18 @@ class FakeScSource implements ScSource {
   Future<List<Commit>> log({int limit = 20}) async {
     if (error case final e?) throw e;
     return commits.take(limit).toList();
+  }
+
+  final committed = <String>[];
+  @override
+  Future<void> commit(String message) async {
+    if (error case final e?) throw e;
+    committed.add(message);
+    statusValue = Status(
+      branch: statusValue.branch,
+      head: statusValue.head,
+      merging: null,
+      changes: const [],
+    );
   }
 }

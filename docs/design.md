@@ -20,6 +20,10 @@ How SourceControl works today and why. Security detail lives in
 | `gov` | Governance rules, signed approvals | See [governance.md](governance.md). Ed25519 from `ring`. |
 | `repo::git` | Git bridge: import and export | Drives Git's own plumbing (`cat-file --batch`, `fast-import`) instead of a Git library: no new crate, and Git checks its own formats. See [git-bridge.md](git-bridge.md). |
 | `repo::locks` | File locks | A table plus a hash-chained log in the shared repository, written under its repository lock; checked at commit and again when a push arrives. See [locks.md](locks.md). |
+| `env` | A project's environment: `.sc-env` and this computer's half | A line format like the other rule files: no parser to add, easy to merge. Secrets and settings go by the project's folder, never by a name in the repository. See [environment.md](environment.md). |
+| `jobs` | Commands with a record, their output kept, in the background or not | A watcher process per command outlives whoever started it and ends all of it. Output is masked before it reaches the disk. |
+| `hide` | Masks secrets in a stream | Holds back only as much as may be the start of a value, so output stays live. |
+| `files` | Files for an editor or a harness elsewhere | Paths stay inside the project, links included; a save names the state it was based on. |
 | `report` | HTML report | Self-contained, CSP-locked, escapes everything. Design rules in [ui/DESIGN.md](ui/DESIGN.md). |
 
 ## History
@@ -231,7 +235,8 @@ How today's parts fit, and what is missing:
 | Imported files | Their record is a file in the repository, so it goes wherever the repository goes | nothing |
 | Limits and record of what agents reach | In the folder of the person who runs `sc` (`~/.sc`) | one set per person and agent on the host, set by an owner |
 | Agents' tools | A harness starts `sc` and talks to it over standard input and output, so the two can be joined by anything that carries bytes, SSH included | a network entrance with a sign-in of its own |
-| Agent runs | Harness and working copy on one computer | a run whose copy is on the host and whose harness is elsewhere: progress, results and questions passed back while it goes on |
+| Agent runs | Harness and copy on one computer, or `sc agent open`: the copy, commands and secrets here and the harness elsewhere, working through `sc agent mcp --run ID` over anything that carries bytes ([environment.md](environment.md#a-harness-on-another-computer)) | starting such a run from the other computer without a shell account there |
+| Build and test environment | In the project (`.sc-env`) and on the computer that builds (`~/.sc/env`): secrets are used on the host and never sent to a harness | settings and secrets per person on one host |
 | Private files | Vault to vault, unreadable on the way | sharing keys between people |
 
 ## Vault rollback

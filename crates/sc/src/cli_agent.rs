@@ -7,7 +7,8 @@ use crate::cli_outside::describe;
 use crate::cli_repo::{Who, vault_opt};
 use clap::{Subcommand, ValueEnum};
 use sc::access::{self, Access, Github, Web, clean_line};
-use sc::agent::{self, Ask, Outcome, Run};
+use sc::agent::{self, Ask, Closed, Outcome, Run};
+use sc::env::Local;
 use sc::repo::{Repo, utc_time};
 use serde_json::json;
 use std::io::{Read, Write};
@@ -28,12 +29,84 @@ pub enum GithubArg {
     Account,
 }
 
+/// What an agent may do and gets, however it works.
+#[derive(clap::Args)]
+pub struct HowArgs {
+    /// Branch to start from (default: the current one).
+    #[arg(long)]
+    from: Option<String>,
+    /// Let it edit files and nothing else: no commands, no settings, no
+    /// secrets.
+    #[arg(long)]
+    confined: bool,
+    /// Every permission, also where the settings say confined.
+    #[arg(long, conflicts_with = "confined")]
+    full: bool,
+    /// Give it the private files. Only web hosts you listed stay open.
+    #[arg(long)]
+    with_private: bool,
+    /// Less of the web than your access file allows.
+    #[arg(long, value_enum)]
+    web: Option<WebArg>,
+    /// Only this host on the web, whatever --web says (repeat for more).
+    #[arg(long = "host")]
+    hosts: Vec<String>,
+    /// Less of GitHub than your access file allows.
+    #[arg(long, value_enum)]
+    github: Option<GithubArg>,
+    /// Pass this variable of your environment on to it, also when it looks
+    /// like a credential (repeat for more).
+    #[arg(long = "env")]
+    env: Vec<String>,
+}
+
+fn read_task(task: Option<&str>) -> std::io::Result<String> {
+    match task {
+        Some("-") | None => {
+            let mut t = String::new();
+            std::io::stdin().take(1 << 20).read_to_string(&mut t)?;
+            Ok(t)
+        }
+        Some(t) => Ok(t.to_string()),
+    }
+}
+
+/// What to run, with the settings for what was left out.
+fn ask_of(
+    repo: &Repo,
+    harness: agent::Harness,
+    task: String,
+    how: HowArgs,
+    who: &Who,
+) -> Result<Ask, Box<dyn std::error::Error>> {
+    let l = Local::load(repo.root())?;
+    let model = Some(l.setting("agent.model").to_string()).filter(|m| !m.is_empty());
+    Ok(Ask {
+        harness,
+        task,
+        model: who.by().model.or(model),
+        from: how.from,
+        access: asked_access(how.web, &how.hosts, how.github)?,
+        shell: how.full || (!how.confined && l.setting("agent.permissions") == "full"),
+        inherit: l.setting("inherit").into(),
+        rounds: l.setting("agent.rounds").parse()?,
+        merge: l.setting("agent.merge") == "on",
+        cache: l.setting("agent.cache") == "on",
+        private: how.with_private,
+        keep: false,
+        limit: Duration::from_secs_f64(l.setting("agent.minutes").parse::<f64>()? * 60.0),
+        env: how.env,
+        project_settings: false,
+    })
+}
+
 #[derive(Subcommand)]
 pub enum AgentCmd {
-    /// Give an agent a task. It works in its own copy of the current branch
-    /// (no private files), can read the web and GitHub within your limits,
-    /// and its work lands on a branch of its own for you to look at. Pick
-    /// its model with --model.
+    /// Give an agent a task. It works by itself, with every permission, in
+    /// its own copy of the current branch (no private files): it sets up,
+    /// builds, tests and mends until everything passes. Its work lands on a
+    /// branch of its own for you to look at. Pick its model with --model;
+    /// `sc settings` has what this uses when you leave it out.
     Run {
         /// What to do. `-` or nothing: read it from standard input.
         task: Option<String>,
@@ -41,32 +114,18 @@ pub enum AgentCmd {
         /// installed; `sc agent harnesses` lists them).
         #[arg(long)]
         harness: Option<String>,
-        /// Branch to start from (default: the current one).
-        #[arg(long)]
-        from: Option<String>,
-        /// Let it run commands, such as builds and tests. It can then do
-        /// what your account can do, unless its harness confines it.
-        #[arg(long)]
-        shell: bool,
-        /// Give it the private files. Only web hosts you listed stay open.
-        #[arg(long)]
-        with_private: bool,
-        /// Less of the web than your access file allows.
-        #[arg(long, value_enum)]
-        web: Option<WebArg>,
-        /// Only this host on the web, whatever --web says (repeat for more).
-        #[arg(long = "host")]
-        hosts: Vec<String>,
-        /// Less of GitHub than your access file allows.
-        #[arg(long, value_enum)]
-        github: Option<GithubArg>,
+        #[command(flatten)]
+        how: HowArgs,
         /// Stop it after this many minutes (0.5 is half of one).
-        #[arg(long, default_value_t = 60.0)]
-        minutes: f64,
-        /// Pass this variable of your environment on to it (repeat for
-        /// more). The rest of your environment stays with you.
-        #[arg(long = "env")]
-        env: Vec<String>,
+        #[arg(long)]
+        minutes: Option<f64>,
+        /// Send it back at most this often when its work does not pass.
+        #[arg(long)]
+        rounds: Option<usize>,
+        /// Merge its work into the branch it started from when everything
+        /// passes and that branch's rules allow it.
+        #[arg(long)]
+        merge: bool,
         /// Accept settings in the repository that make the harness run
         /// programs.
         #[arg(long)]
@@ -76,6 +135,51 @@ pub enum AgentCmd {
         keep: bool,
         #[arg(long)]
         json: bool,
+    },
+    /// Open a run for an agent whose harness is on another computer. It
+    /// works here through `sc agent mcp --run ID` (over SSH, for example)
+    /// or `sc agent tool`, until it calls `finish` or you close it.
+    Open {
+        /// What to do. `-` or nothing: read it from standard input.
+        task: Option<String>,
+        /// What to call the agent.
+        #[arg(long, default_value = "remote")]
+        name: String,
+        #[command(flatten)]
+        how: HowArgs,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Build, test and commit the work of an open run, and end it.
+    Close {
+        run: String,
+        /// What was done, for the history.
+        #[arg(long, default_value = "")]
+        words: String,
+        /// Also when the build or the tests fail.
+        #[arg(long)]
+        anyway: bool,
+        /// Throw its work away.
+        #[arg(long, conflicts_with = "anyway")]
+        discard: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop a run now. What it had done so far is brought to its branch.
+    Stop {
+        run: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Use one of the tools of a run from a command line: its name, and its
+    /// arguments as JSON (`-`: from standard input). Without a name: which
+    /// there are.
+    Tool {
+        #[arg(long)]
+        run: Option<String>,
+        name: Option<String>,
+        #[arg(default_value = "{}")]
+        args: String,
     },
     /// Agent runs of this repository, newest first.
     List {
@@ -122,6 +226,9 @@ pub enum AgentCmd {
     Mcp {
         #[arg(long)]
         run: Option<String>,
+        /// Also tools for files, for a harness on another computer.
+        #[arg(long)]
+        files: bool,
     },
 }
 
@@ -203,6 +310,24 @@ fn report(r: &Run) -> String {
     if !r.summary.is_empty() {
         s.push_str(&format!("\n\nThe agent says:\n{}\n", r.summary));
     }
+    for c in &r.checks {
+        s.push_str(&format!(
+            "\n{} {} in {:.1} s ({})",
+            c.name,
+            if c.passed { "passed" } else { "FAILED" },
+            c.seconds,
+            c.job
+        ));
+    }
+    if r.sent_back > 0 {
+        s.push_str(&format!("\nsent back {} time(s) before that", r.sent_back));
+    }
+    for n in &r.notes {
+        s.push_str(&format!("\nNOTE: {}", clean_line(n)));
+    }
+    if r.merged {
+        s.push_str(&format!("\nmerged into {}", r.base_branch));
+    }
     if r.commit.is_some() {
         s.push_str(&format!(
             "\n{} file(s) changed on {}:",
@@ -256,48 +381,43 @@ pub fn agent(cmd: AgentCmd, who: &Who) -> Res {
         AgentCmd::Run {
             task,
             harness,
-            from,
-            shell,
-            with_private,
-            web,
-            hosts,
-            github,
+            how,
             minutes,
-            env,
+            rounds,
+            merge,
             project_settings,
             keep,
             json,
         } => {
-            let task = match task.as_deref() {
-                Some("-") | None => {
-                    let mut t = String::new();
-                    std::io::stdin().take(1 << 20).read_to_string(&mut t)?;
-                    t
-                }
-                Some(t) => t.to_string(),
-            };
-            if !(minutes > 0.0 && minutes <= 7.0 * 24.0 * 60.0) {
+            let task = read_task(task.as_deref())?;
+            if minutes.is_some_and(|m| !(m > 0.0 && m <= 7.0 * 24.0 * 60.0)) {
                 return Err("--minutes takes more than 0 and at most a week (10080)".into());
             }
             let repo = here()?;
-            let v = if with_private { vault_opt()? } else { None };
-            let ask = Ask {
-                harness: agent::choose(harness.as_deref())?,
-                task,
-                model: who.by().model,
-                from,
-                access: asked_access(web, &hosts, github)?,
-                shell,
-                private: with_private,
-                keep,
-                limit: Duration::from_secs_f64(minutes * 60.0),
-                env,
-                project_settings,
-            };
+            let v = if how.with_private { vault_opt()? } else { None };
+            let set = Local::load(repo.root())?;
+            let harness = harness
+                .or_else(|| Some(set.setting("agent.harness").to_string()))
+                .filter(|h| !h.is_empty());
+            let mut ask = ask_of(&repo, agent::choose(harness.as_deref())?, task, how, who)?;
+            ask.keep = keep;
+            ask.project_settings = project_settings;
+            ask.merge |= merge;
+            if let Some(m) = minutes {
+                ask.limit = Duration::from_secs_f64(m * 60.0);
+            }
+            if let Some(n) = rounds {
+                ask.rounds = n.min(20);
+            }
             if !json {
                 note(&format!(
-                    "{} is working in its own copy",
-                    ask.harness.name()
+                    "{} is working in its own copy{}",
+                    ask.harness.name(),
+                    if ask.shell {
+                        ""
+                    } else {
+                        ", confined to its files"
+                    }
                 ));
                 let n = repo.status()?.len();
                 if n > 0 {
@@ -315,7 +435,7 @@ pub fn agent(cmd: AgentCmd, who: &Who) -> Res {
                 say(&serde_json::to_string(&r)?);
             } else {
                 say(&report(&r));
-                if r.commit.is_some() {
+                if r.commit.is_some() && !r.merged {
                     say(&format!(
                         "\nLook at it:  sc diff {} {}\nTake it:     sc merge {}",
                         &r.base[..12],
@@ -329,6 +449,66 @@ pub fn agent(cmd: AgentCmd, who: &Who) -> Res {
                 r.outcome,
                 Outcome::Done | Outcome::NoChanges
             ))));
+        }
+        AgentCmd::Open {
+            task,
+            name,
+            how,
+            json,
+        } => {
+            let repo = here()?;
+            let v = if how.with_private { vault_opt()? } else { None };
+            let ask = ask_of(
+                &repo,
+                agent::remote(&name)?,
+                read_task(task.as_deref())?,
+                how,
+                who,
+            )?;
+            let (r, words) = agent::open(&repo, &ask, &who.by(), v.as_ref(), &mut |s| {
+                note(&format!("  {s}"));
+            })?;
+            if json {
+                println!("{}", json!({ "run": r, "briefing": words }));
+            } else {
+                println!(
+                    "opened {}\nTools for a harness elsewhere (over SSH, say):  sc agent mcp --run {}\nOr one at a time:  sc agent tool --run {} NAME '{{...}}'\nClose it yourself:  sc agent close {}\n\nWhat to tell the agent:\n{words}",
+                    r.id, r.id, r.id, r.id
+                );
+            }
+        }
+        AgentCmd::Close {
+            run,
+            words,
+            anyway,
+            discard,
+            json,
+        } => {
+            let was = agent::read(&run)?;
+            let v = if was.private { vault_opt()? } else { None };
+            let repo = Repo::open(&was.repo)?;
+            let c = agent::close(&repo, &run, &words, v.as_ref(), anyway, discard, &mut |s| {
+                note(&format!("  {s}"));
+            })?;
+            match c {
+                Closed::Over(r) if json => println!("{}", serde_json::to_string(&r)?),
+                Closed::Over(r) => println!("{}", report(&r)),
+                Closed::NotYet(why) => {
+                    eprintln!("sc: {run} stays open: {why}");
+                    return Ok(ExitCode::from(1));
+                }
+            }
+        }
+        AgentCmd::Stop { run, json } => {
+            let r = agent::stop(&run)?;
+            if json {
+                println!("{}", serde_json::to_string(&r)?);
+            } else {
+                println!("{}", report(&r));
+            }
+        }
+        AgentCmd::Tool { run, name, args } => {
+            return crate::mcp::one(run.as_deref(), name.as_deref(), &args, who);
         }
         AgentCmd::List { all, json } => {
             let root = if all {
@@ -377,13 +557,17 @@ pub fn agent(cmd: AgentCmd, who: &Who) -> Res {
                 );
                 println!("\n{}", describe(&r.access).trim_end());
                 println!(
-                    "  files   {}\n  shell   {}",
+                    "  files   {}\n  rights  {}",
                     if r.private {
                         "private ones too"
                     } else {
                         "public ones only"
                     },
-                    if r.shell { "yes" } else { "no" }
+                    if r.shell {
+                        "every permission"
+                    } else {
+                        "confined to its files"
+                    }
                 );
                 println!("\nReached ({}):", reached.len());
                 for e in reached.iter().rev() {
@@ -418,9 +602,24 @@ pub fn agent(cmd: AgentCmd, who: &Who) -> Res {
         AgentCmd::Harnesses { json } => {
             let v = agent::harnesses()?;
             if json {
+                // The one a run here gets when none is named. Also outside
+                // a repository, where only what is installed counts.
+                let set = here()
+                    .ok()
+                    .and_then(|r| Local::load(r.root()).ok())
+                    .map(|l| l.setting("agent.harness").to_string())
+                    .filter(|h| !h.is_empty());
+                let used = set.or_else(|| {
+                    v.iter()
+                        .find(|h| h.find().is_some())
+                        .map(|h| h.name().to_string())
+                });
                 let l: Vec<_> = v
                     .iter()
-                    .map(|h| json!({ "name": h.name(), "program": h.find() }))
+                    .map(|h| {
+                        json!({ "name": h.name(), "program": h.find(),
+                            "default": Some(h.name()) == used.as_deref() })
+                    })
                     .collect();
                 println!("{}", serde_json::to_string(&l)?);
             } else {
@@ -474,7 +673,7 @@ pub fn agent(cmd: AgentCmd, who: &Who) -> Res {
             );
         }
         AgentCmd::Guard { run } => agent::stand_guard(&run)?,
-        AgentCmd::Mcp { run } => crate::mcp::serve(run.as_deref(), who)?,
+        AgentCmd::Mcp { run, files } => crate::mcp::serve(run.as_deref(), files, who)?,
     }
     Ok(ExitCode::SUCCESS)
 }

@@ -5,7 +5,7 @@
 //                  where `sc` is Windows' own Service Control)
 //   --agent        log events as JSON lines to stderr and register the
 //                  read-only `ext.roma.state` service extension
-//   --screen <s>   changes (default), agents or imports
+//   --screen <s>   code (default), changes, agents, environment or imports
 //   --dump-state   read the repository once, print the state dump, exit
 import 'dart:convert';
 import 'dart:developer' as developer;
@@ -14,9 +14,13 @@ import 'dart:io';
 import 'package:flutter/widgets.dart';
 
 import 'agents_model.dart';
-import 'agents_screen.dart';
 import 'agents_source.dart';
+import 'app_model.dart';
+import 'app_screens.dart';
 import 'changes_screen.dart';
+import 'code_model.dart';
+import 'code_source.dart';
+import 'env_model.dart';
 import 'model.dart';
 import 'sc_source.dart';
 import 'theme.dart';
@@ -27,7 +31,7 @@ class Options {
     required this.sc,
     required this.agent,
     required this.dumpState,
-    this.screen = Screen.changes,
+    this.screen = Screen.code,
   });
 
   /// Throws a [FormatException] with words for the person who typed it.
@@ -62,10 +66,12 @@ class Options {
     }
     final name = values['--screen'];
     final screen = name == null
-        ? Screen.changes
+        ? Screen.code
         : Screen.values.where((s) => s.name == name).firstOrNull;
     if (screen == null) {
-      throw FormatException('--screen is changes, agents or imports: $name');
+      throw FormatException(
+        '--screen is ${Screen.values.map((s) => s.name).join(', ')}: $name',
+      );
     }
     return Options(
       repo: values['--repo'] ?? Directory.current.path,
@@ -111,7 +117,10 @@ Future<void> main(List<String> args) async {
   final onEvent = o.agent ? stderr.writeln : null;
   final sc = CliScSource(sc: o.sc, repo: o.repo);
   final source = CliAgentsSource(sc);
+  final code = CliCodeSource(sc);
   final model = AppModel(
+    code: CodeModel(code, sc, onEvent: onEvent),
+    environment: EnvModel(code, onEvent: onEvent),
     changes: ChangesModel(sc, onEvent: onEvent),
     agents: AgentsModel(source, onEvent: onEvent),
     imports: ImportsModel(source, onEvent: onEvent),

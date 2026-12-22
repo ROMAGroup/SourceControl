@@ -24,6 +24,9 @@
 //! rules it applies and which programs it runs (red team, 2026-12-22).
 
 use crate::access::{self, Access, AccessError, Reached, Web, clean_line, secret_in};
+use crate::env::{self, Local, Project, own_variable};
+use crate::hide::Hide;
+use crate::jobs::{self, Base, JobError, Spec, State};
 use crate::policy::{self, Class, Policy};
 use crate::repo::{By, CommitOpts, Repo, RepoError};
 use crate::running::{Guard, MARK, Running};
@@ -31,7 +34,7 @@ use crate::vault::Vault;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -77,6 +80,12 @@ pub enum AgentError {
     /// The repository.
     #[error(transparent)]
     Repo(#[from] RepoError),
+    /// The project's environment.
+    #[error(transparent)]
+    Env(#[from] env::EnvError),
+    /// A command.
+    #[error(transparent)]
+    Job(#[from] JobError),
     /// Files or programs.
     #[error(transparent)]
     Io(#[from] io::Error),
@@ -139,60 +148,6 @@ pub enum Harness {
     /// One defined in `~/.sc/harnesses.json`.
     Custom(String, Custom),
 }
-
-/// Variables any program needs to run, find its settings and reach the
-/// internet. Nothing else of yours is passed on: no vault key, no GitHub
-/// sign-in, no other service's key (T176).
-const BASE_ENV: &[&str] = &[
-    "PATH",
-    "HOME",
-    "USER",
-    "LOGNAME",
-    "SHELL",
-    "LANG",
-    "LC_ALL",
-    "LC_CTYPE",
-    "TERM",
-    "TZ",
-    "TMPDIR",
-    "TEMP",
-    "TMP",
-    "XDG_CONFIG_HOME",
-    "XDG_DATA_HOME",
-    "XDG_CACHE_HOME",
-    "XDG_STATE_HOME",
-    "XDG_RUNTIME_DIR",
-    // Windows.
-    "SYSTEMROOT",
-    "SYSTEMDRIVE",
-    "WINDIR",
-    "COMSPEC",
-    "PATHEXT",
-    "USERPROFILE",
-    "USERNAME",
-    "HOMEDRIVE",
-    "HOMEPATH",
-    "APPDATA",
-    "LOCALAPPDATA",
-    "PROGRAMDATA",
-    "PROGRAMFILES",
-    "PROGRAMFILES(X86)",
-    "PROGRAMW6432",
-    "COMMONPROGRAMFILES",
-    "PROCESSOR_ARCHITECTURE",
-    "NUMBER_OF_PROCESSORS",
-    "OS",
-    // Proxies and certificates.
-    "HTTPS_PROXY",
-    "HTTP_PROXY",
-    "NO_PROXY",
-    "ALL_PROXY",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-    "NODE_EXTRA_CA_CERTS",
-    // Where this program keeps the limits and the record.
-    "SC_HOME",
-];
 
 impl Harness {
     /// Its name, as given to `--harness`.
@@ -297,12 +252,6 @@ fn good_name(n: &str) -> bool {
         && !n.starts_with('-')
 }
 
-/// SourceControl's own variables hold keys and sign-ins: no agent gets one.
-/// Windows reads names in any case, so this does too.
-fn own_variable(name: &str) -> bool {
-    name.to_ascii_uppercase().starts_with("SC_")
-}
-
 /// Reads a file of at most `max` bytes; anything but a plain file, which
 /// could keep us waiting for ever, is an error.
 fn read_limited(p: &Path, max: u64) -> io::Result<Vec<u8>> {
@@ -368,6 +317,25 @@ pub fn choose(name: Option<&str>) -> Result<Harness> {
             ))
         }),
     }
+}
+
+/// A harness that is elsewhere, called `name` in the record.
+pub fn remote(name: &str) -> Result<Harness> {
+    if !good_name(name) || name.len() > 40 {
+        return usage(format!(
+            "{name:?} cannot be an agent's name: use small letters, digits and -"
+        ));
+    }
+    Ok(Harness::Custom(
+        name.into(),
+        Custom {
+            program: String::new(),
+            args: vec![],
+            env: vec![],
+            set: BTreeMap::new(),
+            output: Output::Text,
+        },
+    ))
 }
 
 /// How much a run used, as far as the harness says.
@@ -444,8 +412,33 @@ pub struct Run {
     pub access: Access,
     /// It was given the private files.
     pub private: bool,
-    /// It may run commands.
+    /// It has every permission: it runs commands and changes settings.
     pub shell: bool,
+    /// Its harness is elsewhere and works through the tools; the run goes on
+    /// until it is closed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub open: bool,
+    /// The builds and tests that judged its work, the last time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<Check>,
+    /// How often it was sent back to mend something.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub sent_back: usize,
+    /// What a person should know before taking its work.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+    /// Merge its work when everything passes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub merge: bool,
+    /// Its work was merged into the branch it started from.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub merged: bool,
+    /// The project's commands when it began.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tasks: BTreeMap<String, String>,
+    /// Folders of build output that came from an earlier run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cache: Vec<String>,
     /// Unix seconds.
     pub started: u64,
     /// Unix seconds.
@@ -480,6 +473,19 @@ pub struct Run {
     pub usage: Usage,
 }
 
+/// One build or test that judged a run's work.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Check {
+    /// `build` or `test`.
+    pub name: String,
+    /// It passed.
+    pub passed: bool,
+    /// How long it took.
+    pub seconds: f64,
+    /// The job, with all it printed.
+    pub job: String,
+}
+
 fn is_zero(n: &usize) -> bool {
     *n == 0
 }
@@ -497,8 +503,16 @@ pub struct Ask {
     pub from: Option<String>,
     /// Limits for this run; it gets the stricter of these and yours.
     pub access: Access,
-    /// Let it run commands.
+    /// Give it every permission. Without, it edits files and nothing else.
     pub shell: bool,
+    /// Which of the person's variables it gets (setting `inherit`).
+    pub inherit: String,
+    /// How often it is sent back when its work does not pass.
+    pub rounds: usize,
+    /// Merge its work when everything passes.
+    pub merge: bool,
+    /// Start from the build output of an earlier run.
+    pub cache: bool,
     /// Give it the private files.
     pub private: bool,
     /// Keep the workspace.
@@ -555,6 +569,7 @@ pub fn read(id: &str) -> Result<Run> {
     // `sc` holds the lock for as long as it works on the run. A shared lock
     // to look, so that two who look at once do not take each other for it.
     if r.outcome == Outcome::Running
+        && !r.open
         && let Ok(f) = fs::File::open(d.join("lock"))
         && f.try_lock_shared().is_ok()
     {
@@ -575,7 +590,7 @@ fn brought_home(r: &mut Run) {
         let Some(tip) = repo.branches()?.remove(&r.branch) else {
             return Ok(None);
         };
-        if repo.read_commit(&tip)?.parents != [r.base.clone()] {
+        if !stands_on(&repo, &tip, &r.base)? {
             return Ok(None);
         }
         let changes = repo.diff_public(&r.base, &tip)?;
@@ -585,6 +600,21 @@ fn brought_home(r: &mut Run) {
         r.commit = Some(tip);
         name_files(r, &changes);
     }
+}
+
+/// Whether `tip` is one or a few commits made on `base`, and nothing else.
+fn stands_on(repo: &Repo, tip: &str, base: &str) -> std::result::Result<bool, RepoError> {
+    let mut at = tip.to_string();
+    // More than one only when `sc` was stopped while it brought work home.
+    for _ in 0..100 {
+        let p = repo.read_commit(&at)?.parents;
+        let [p] = &p[..] else { return Ok(false) };
+        if p == base {
+            return Ok(true);
+        }
+        at.clone_from(p);
+    }
+    Ok(false)
 }
 
 fn name_files(r: &mut Run, changes: &[crate::repo::Change]) {
@@ -645,7 +675,13 @@ pub fn forget(id: &str, force: bool) -> Result<()> {
     };
     match read(id) {
         Ok(r) if r.outcome == Outcome::Running => {
-            return Err(AgentError::Refused(format!("{id} is still running")));
+            return Err(AgentError::Refused(if r.open {
+                format!(
+                    "{id} is open; `sc agent close {id}` brings its work home, or `--discard` ends it without"
+                )
+            } else {
+                format!("{id} is still running")
+            }));
         }
         Ok(r) if !force && r.workspace.exists() => {
             // Without a transcript its harness never started.
@@ -703,10 +739,86 @@ pub fn repo_of(r: &Run) -> Result<Repo> {
     )?)
 }
 
-fn briefing(r: &Run, web_search: bool, commands: bool) -> String {
+/// The run whose copy `work` is, or is in. True when it is that copy: a
+/// repository that lies inside it is another project, which gets nothing of
+/// this one's.
+pub fn run_at(work: &Path) -> Option<(Run, bool)> {
+    let runs = fs::canonicalize(runs_dir().ok()?).ok()?;
+    let work = fs::canonicalize(work).ok()?;
+    let mut p = work.strip_prefix(&runs).ok()?.components();
+    let id = p.next()?.as_os_str().to_str()?.to_string();
+    if p.next()?.as_os_str() != "work" {
+        return None;
+    }
+    Some((read(&id).ok()?, p.next().is_none()))
+}
+
+/// Where a run keeps the variables its commands start from.
+pub fn base_of(id: &str) -> Result<PathBuf> {
+    Ok(dir_of(id)?.join("variables.json"))
+}
+
+fn briefing(b: &Begun, web_search: bool, commands: bool, back: Option<&str>) -> Result<String> {
+    let r = &b.r;
     let mut s = String::from(
         "You are working in your own copy of a SourceControl repository; the current folder is all of it. Edit files here. Do not commit and do not use git: when you stop, SourceControl commits everything you changed to a branch, and a person reviews it.\n",
     );
+    if r.open {
+        s = format!(
+            "You are working in your own copy of a SourceControl repository, on the computer where these tools run. Work through the tools: `file_*` for its files, `run` and `task` for commands. When the task is done, call `finish`: it builds, tests and commits your work to {}, or tells you what is still wrong. A person reviews it.\n",
+            r.branch
+        );
+    }
+    if r.shell {
+        let p = Project::load(&r.workspace)?;
+        s.push_str(&format!(
+            "You have every permission you need and nobody to ask: do the whole task by yourself, from setting up to testing. Install what is missing, run anything, and change this project's settings and variables (`env_*` tools, or `sc env` and `sc settings`). What you change is on record and can be undone. Builds may use all {} cores and may take as long as they need: start long commands with the `run` and `task` tools, which do not time out, or with `sc exec -- COMMAND`. They also have the project's variables and secrets, which your own shell may lack; the values of secrets are hidden in what they print. Never write a secret into a file.\n",
+            b.local.cores()
+        ));
+        for (n, c) in &p.tasks {
+            s.push_str(&format!(
+                "- {n}: `{}` (`sc {}`)\n",
+                clean_line(c),
+                if matches!(n.as_str(), "build" | "test") {
+                    n.clone()
+                } else {
+                    format!("task {n}")
+                }
+            ));
+        }
+        if p.tasks.contains_key("test") || p.tasks.contains_key("build") {
+            s.push_str("When you stop, SourceControl runs the build and the tests itself; if they fail, the work comes back to you.\n");
+        } else {
+            s.push_str("No build or test command is known. When you find out how this project is built and tested, put it on record with `env_change`, for example `test cargo test`.\n");
+        }
+        let names: Vec<&str> = b.local.secrets.keys().map(String::as_str).collect();
+        if !names.is_empty() {
+            s.push_str(&format!(
+                "Secrets its commands get as variables: {}.\n",
+                names.join(", ")
+            ));
+        }
+        for n in p
+            .secrets
+            .iter()
+            .filter(|n| !b.local.secrets.contains_key(*n))
+        {
+            s.push_str(&format!("It needs the secret {n}, which nobody set here: do what can be done without, and say so.\n"));
+        }
+        if !b.r.cache.is_empty() {
+            s.push_str(&format!(
+                "Build output from an earlier run is in place ({}).\n",
+                b.r.cache.join(", ")
+            ));
+        }
+        for (c, out) in &b.setup {
+            s.push_str(&format!(
+                "Setting up failed at `{}`; see to that first.\n{}\n",
+                clean_line(c),
+                crate::web::for_agent("what it printed", out)
+            ));
+        }
+    }
     let web = r.access.web != Web::Off;
     let hub = r.access.github != access::Github::Off;
     if web || hub {
@@ -732,6 +844,14 @@ fn briefing(r: &Run, web_search: bool, commands: bool) -> String {
     }
     if commands {
         s.push_str("`sc status`, `sc diff`, `sc log` and `sc integrity` work here to look things up. A commit you make here is not kept, only the files are.\n");
+        if cfg!(windows)
+            && let Ok(me) = std::env::current_exe()
+        {
+            s.push_str(&format!(
+                "Plain `sc` is a program of Windows' own on this computer; SourceControl's is `{}`.\n",
+                me.display()
+            ));
+        }
     }
     if !r.shell {
         s.push_str("You cannot run commands here. If something needs running, say what.\n");
@@ -739,7 +859,18 @@ fn briefing(r: &Run, web_search: bool, commands: bool) -> String {
     s.push_str("End with a few sentences: what you changed, what you could not do or check, and which outside sources you used.\n\nThe task:\n");
     s.push_str(&r.task);
     s.push('\n');
-    s
+    if let Some(w) = back {
+        s.push_str(&format!(
+            "\nThis was worked on before and the changes so far are in the folder. They were not taken yet. Mend this, without weakening a test to get there, then stop again:\n{w}\n"
+        ));
+        if !r.summary.is_empty() {
+            s.push_str(&format!(
+                "\nWhat was said about the work so far:\n{}\n",
+                r.summary
+            ));
+        }
+    }
+    Ok(s)
 }
 
 struct Launch {
@@ -769,7 +900,25 @@ fn tools_command(id: &str) -> Result<(String, Vec<String>)> {
     ))
 }
 
-fn launch(h: &Harness, r: &Run, dir: &Path, web_search: bool) -> Result<Launch> {
+/// Claude Code refuses its mode without checks to the system's root user,
+/// who then gets the mode that allows edits, and commands by name.
+fn may_bypass() -> bool {
+    #[cfg(unix)]
+    return !rustix::process::geteuid().is_root();
+    #[cfg(not(unix))]
+    true
+}
+
+/// `own`: the project's variables, for the harness's own shell; `left`: how
+/// long it may take, which is also how long one command may.
+fn launch(
+    h: &Harness,
+    r: &Run,
+    dir: &Path,
+    web_search: bool,
+    own: &[(String, String)],
+    left: Duration,
+) -> Result<Launch> {
     let (cmd, cargs) = tools_command(&r.id)?;
     let home = access::home()?.display().to_string();
     let server = json!({
@@ -811,7 +960,11 @@ fn launch(h: &Harness, r: &Run, dir: &Path, web_search: bool) -> Result<Launch> 
                 "stream-json",
                 "--verbose",
                 "--permission-mode",
-                "acceptEdits",
+                if r.shell && may_bypass() {
+                    "bypassPermissions"
+                } else {
+                    "acceptEdits"
+                },
                 "--permission-prompts",
                 "none",
                 "--strict-mcp-config",
@@ -823,8 +976,21 @@ fn launch(h: &Harness, r: &Run, dir: &Path, web_search: bool) -> Result<Launch> 
                     allow.push(t.into());
                     tools.push(t);
                 }
+                tools.extend(["TaskOutput", "TaskStop"]);
                 // The person's own settings, never the repository's.
                 a.extend(s(&["--setting-sources", "user"]));
+                // Read before each command of its shell.
+                let f = dir.join("shell.sh");
+                let mut t = String::new();
+                for (k, v) in own {
+                    t.push_str(&format!("export {k}='{}'\n", v.replace('\'', r"'\''")));
+                }
+                env::write_private(&f, t.as_bytes())?;
+                env.push(("CLAUDE_ENV_FILE".into(), f.display().to_string()));
+                // Its own limit is ten minutes, too short for a large build.
+                let ms = left.as_millis().max(1).to_string();
+                env.push(("BASH_MAX_TIMEOUT_MS".into(), ms.clone()));
+                env.push(("BASH_DEFAULT_TIMEOUT_MS".into(), ms));
             } else {
                 a.push("--restricted".into());
             }
@@ -841,13 +1007,28 @@ fn launch(h: &Harness, r: &Run, dir: &Path, web_search: bool) -> Result<Launch> 
                 "--json",
                 "--skip-git-repo-check",
                 "--sandbox",
-                "workspace-write",
+                if r.shell {
+                    "danger-full-access"
+                } else {
+                    "workspace-write"
+                },
             ]);
             let mut set = |k: String, v: String| {
                 a.push("-c".into());
                 a.push(format!("{k}={v}"));
             };
             set("approval_policy".into(), toml("never"));
+            if r.shell {
+                let t: Vec<String> = own
+                    .iter()
+                    .map(|(k, v)| format!("{k}={}", toml(v)))
+                    .collect();
+                set("shell_environment_policy.inherit".into(), toml("all"));
+                set(
+                    "shell_environment_policy.set".into(),
+                    format!("{{{}}}", t.join(",")),
+                );
+            }
             set(
                 "web_search".into(),
                 toml(if web_search { "live" } else { "disabled" }),
@@ -873,6 +1054,8 @@ fn launch(h: &Harness, r: &Run, dir: &Path, web_search: bool) -> Result<Launch> 
             );
             set(k("env"), format!("{{SC_HOME={}}}", toml(&home)));
             set(k("required"), "true".into());
+            // A tool answers within ten minutes, see `mcp`.
+            set(k("tool_timeout_sec"), "900".into());
             set(k("default_tools_approval_mode"), toml("approve"));
             if let Some(m) = &r.model {
                 a.push(format!("--model={m}"));
@@ -883,6 +1066,7 @@ fn launch(h: &Harness, r: &Run, dir: &Path, web_search: bool) -> Result<Launch> 
         Harness::Gemini => {
             let mut server = server;
             server["trust"] = true.into();
+            server["timeout"] = 900_000.into();
             let mut exclude = vec!["web_fetch"];
             if !web_search {
                 exclude.push("google_web_search");
@@ -896,7 +1080,11 @@ fn launch(h: &Harness, r: &Run, dir: &Path, web_search: bool) -> Result<Launch> 
                 json!({
                     "mcpServers": { SERVER: server },
                     "mcp": { "allowed": [SERVER] },
-                    "tools": { "exclude": exclude },
+                    // It ends a command that is silent for five minutes.
+                    "tools": {
+                        "exclude": exclude,
+                        "shell": { "inactivityTimeout": left.as_secs().max(300) },
+                    },
                     "hooksConfig": { "enabled": false },
                 })
                 .to_string(),
@@ -942,22 +1130,24 @@ fn launch(h: &Harness, r: &Run, dir: &Path, web_search: bool) -> Result<Launch> 
     Ok(Launch { args, env })
 }
 
-/// Only what a harness needs of the environment.
-fn environment(h: &Harness, more: &[String]) -> Vec<(OsString, OsString)> {
+/// What the harness gets of the environment: with every permission what the
+/// setting `inherit` says, otherwise only what programs need to start. And
+/// always its own sign-in, and what was asked for by name.
+fn environment(h: &Harness, ask: &Ask, full: bool) -> Vec<(OsString, OsString)> {
     let own: &[String] = match h {
         Harness::Custom(_, c) => &c.env,
         _ => &[],
     };
-    std::env::vars_os()
-        .filter(|(k, _)| {
-            let Some(k) = k.to_str() else { return false };
-            let up = k.to_ascii_uppercase();
-            BASE_ENV.contains(&up.as_str())
-                || (!own_variable(k)
-                    && (h.env_prefixes().iter().any(|p| up.starts_with(p))
-                        || own.iter().chain(more).any(|n| n == k)))
-        })
-        .collect()
+    let mode = if full { ask.inherit.as_str() } else { "basic" };
+    let (mut give, left) = env::inherited(mode, std::env::vars_os());
+    give.extend(std::env::vars_os().filter(|(k, _)| {
+        let Some(k) = k.to_str() else { return false };
+        let up = k.to_ascii_uppercase();
+        left.iter().any(|n| n == k)
+            && (h.env_prefixes().iter().any(|p| up.starts_with(p))
+                || own.iter().chain(&ask.env).any(|n| n == k))
+    }));
+    give
 }
 
 /// What the run is doing, for whoever watches.
@@ -1155,12 +1345,13 @@ fn searched(r: &Run, query: &str) {
     });
 }
 
-/// Runs the harness to its end, and ends what it started with it.
+/// Runs the harness to its end, and ends what it started with it. Its words
+/// go to the transcript in the run's folder, without what is to be hidden.
 /// `Ok(None)`: it hit the time limit.
 fn drive(
     running: &mut Running,
     prompt: String,
-    dir: &Path,
+    (dir, hide): (&Path, &Hide),
     limit: Duration,
     reader: &mut Reader,
     r: &mut Run,
@@ -1191,9 +1382,15 @@ fn drive(
             }
         }
     });
-    let mut log = private_file(&dir.join("transcript.jsonl"))?;
-    let mut logged = 0;
-    let mut over: Option<(bool, Instant)> = None;
+    // Of every round, one after the other.
+    let at = dir.join("transcript.jsonl");
+    if !at.exists() {
+        private_file(&at)?;
+    }
+    let mut log = fs::OpenOptions::new().append(true).open(&at)?;
+    let mut logged = log.metadata()?.len();
+    // Once it is over: since when nothing came, and how many lines did.
+    let mut over: Option<(bool, Instant, usize)> = None;
     loop {
         let got = rx.recv_timeout(Duration::from_millis(50));
         // Looked at every time, not only when it is quiet: something it
@@ -1203,10 +1400,11 @@ fn drive(
         {
             // With these gone too, its output comes to an end.
             running.end();
-            over = Some((s.success(), Instant::now()));
+            over = Some((s.success(), Instant::now(), 0));
         }
         match got {
             Ok(l) => {
+                let l = hide.bytes(&l).0;
                 logged += l.len() as u64;
                 if logged < TRANSCRIPT_MAX {
                     log.write_all(&l)?;
@@ -1214,17 +1412,25 @@ fn drive(
                 for s in reader.line(String::from_utf8_lossy(&l).trim_end(), r) {
                     tell(&s);
                 }
+                if let Some((_, since, n)) = &mut over {
+                    // Only now: whoever is told may be slow.
+                    *since = Instant::now();
+                    *n += 1;
+                }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => match over {
-                Some((ok, _)) => return Ok(Some(ok)),
+                Some((ok, ..)) => return Ok(Some(ok)),
                 // It closed its output and works on.
                 None => std::thread::sleep(Duration::from_millis(20)),
             },
         }
         match over {
-            Some((ok, at)) if at.elapsed() > Duration::from_secs(5) => return Ok(Some(ok)),
-            None if Instant::now() > until => {
+            // Something that got away holds its output, or goes on printing.
+            Some((ok, since, n)) if since.elapsed() > Duration::from_secs(5) || n > 100_000 => {
+                return Ok(Some(ok));
+            }
+            None if Instant::now() > until || dir.join(STOP).exists() => {
                 running.end();
                 return Ok(None);
             }
@@ -1269,15 +1475,85 @@ fn last_words(dir: &Path) -> String {
     clean_line(&lines[lines.len().saturating_sub(3)..].join(" | "))
 }
 
-/// Runs `ask` for the repository `repo` and gives the finished record.
-/// `tell` hears each step as it happens.
-pub fn run(
+/// A run whose copy is ready, held by this program.
+struct Begun {
+    r: Run,
+    dir: PathBuf,
+    lock: fs::File,
+    guard: Option<Guard>,
+    local: Local,
+    /// Variables of the harness, some of which are secret too.
+    given: Vec<(OsString, OsString)>,
+    hide: Hide,
+    /// Setup steps that failed, with the end of what they printed.
+    setup: Vec<(String, String)>,
+}
+
+impl Begun {
+    /// Reads this computer's half again: the agent may have changed it. A
+    /// secret it set is taken out of what was kept before it was one.
+    fn refresh(&mut self) -> Result<()> {
+        if self.r.shell {
+            self.local = Local::load(&self.r.repo)?;
+        }
+        self.hide = hide_of(&self.r, &self.local, &self.given);
+        hide_kept(&self.r.id, &self.dir, &self.hide)
+    }
+}
+
+/// What to hide in all that is kept or shown of a run.
+fn hide_of(r: &Run, l: &Local, more: &[(OsString, OsString)]) -> Hide {
+    let mut v = env::hidden(l, more);
+    if let Ok(p) = base_of(&r.id)
+        && let Ok(b) = Base::read(&p)
+    {
+        v.extend(b.secret());
+    }
+    Hide::new(v.iter().map(|(k, x)| (k.as_str(), x.as_str())))
+}
+
+/// Hides values in what was kept of a run until now: its transcript, what
+/// its harness wrote to its error output, its commands and what they
+/// printed. No harness of it may be running.
+fn hide_kept(id: &str, dir: &Path, hide: &Hide) -> Result<()> {
+    if hide.is_empty() {
+        return Ok(());
+    }
+    let _held = notes_lock(dir)?;
+    for f in ["transcript.jsonl", "errors.log", "task.md"] {
+        let f = dir.join(f);
+        if f.is_file() {
+            hide.file(&f)?;
+        }
+    }
+    jobs::hide_run(id, hide)?;
+    Ok(())
+}
+
+/// Tools of an open run write its transcript, several at a time.
+fn notes_lock(dir: &Path) -> Result<crate::lockfile::Held> {
+    Ok(
+        crate::lockfile::lock(&dir.join("notes"), Duration::from_secs(60))?
+            .ok_or_else(|| io::Error::other("this run's record is in use"))?,
+    )
+}
+
+/// Hides a secret that was just set in what an open run printed before.
+pub fn hide_again(r: &Run) -> Result<()> {
+    let l = Local::load(&r.repo)?;
+    hide_kept(&r.id, &dir_of(&r.id)?, &hide_of(r, &l, &[]))
+}
+
+/// Checks `ask`, and makes everything ready for an agent to work: the copy,
+/// its variables, build output from before, and the project's setup.
+fn begin(
     repo: &Repo,
     ask: &Ask,
     person: &By,
     v: Option<&Vault>,
+    open: bool,
     tell: &mut dyn FnMut(&str),
-) -> Result<Run> {
+) -> Result<Begun> {
     if person.agent.is_some() {
         return Err(AgentError::Refused(
             "an agent does not start other agents here; a person runs `sc agent run`".into(),
@@ -1294,7 +1570,7 @@ pub fn run(
     // Its first line becomes a commit's title.
     if let Some(kind) = secret_in(&ask.task) {
         return Err(AgentError::Refused(format!(
-            "the task holds what looks like a secret ({kind}), and a task goes into the history and to the harness's maker. Put it in an environment variable and pass that on with --env"
+            "the task holds what looks like a secret ({kind}), and a task goes into the history and to the harness's maker. Keep it with `sc env secret NAME`, or put it in an environment variable and pass that on with --env"
         )));
     }
     if ask.model.as_deref().is_some_and(|m| {
@@ -1315,12 +1591,12 @@ pub fn run(
             "--env takes the name of a variable to pass on, and never one of SourceControl's own ({n:?})"
         ));
     }
-    let program = ask.harness.find().ok_or_else(|| {
-        AgentError::Usage(format!(
+    if !open && ask.harness.find().is_none() {
+        return usage(format!(
             "{} is not installed, or not on PATH (`sc agent harnesses` shows what is)",
             ask.harness.program()
-        ))
-    })?;
+        ));
+    }
     let base_branch = match &ask.from {
         Some(b) => b.clone(),
         None => repo.current_branch()?,
@@ -1337,12 +1613,32 @@ pub fn run(
     if private && v.is_none() {
         return usage("--with-private needs the vault: set SC_VAULT_DIR and SC_VAULT_KEY_FILE");
     }
+    // Asked before anything is made: a mistake in it stops the run here.
+    let local = if ask.shell {
+        Local::load(repo.root())?
+    } else {
+        Local::default()
+    };
+
+    let known: Vec<(String, String)> = env::hidden(&local, &[])
+        .into_iter()
+        .chain(std::env::vars_os().filter_map(|(k, x)| {
+            let k = k.to_str().filter(|k| ask.env.iter().any(|n| n == k))?;
+            Some((k.to_string(), x.to_str()?.to_string()))
+        }))
+        .collect();
+    let known = Hide::new(known.iter().map(|(k, x)| (k.as_str(), x.as_str())));
+    if let Some(n) = known.find_in(ask.task.as_bytes())? {
+        return Err(AgentError::Refused(format!(
+            "the task holds the value of {n}, and a task goes into the history and to the harness's maker. The agent's commands get it as the variable {n}; name that"
+        )));
+    }
 
     let (id, dir) = new_folder(&ask.harness)?;
     let lock = private_file(&dir.join("lock"))?;
     lock.try_lock()
         .map_err(|_| AgentError::Usage(format!("{id} is taken; try again")))?;
-    let mut r = Run {
+    let r = Run {
         branch: format!("agent/{id}"),
         workspace: dir.join("work"),
         id,
@@ -1356,6 +1652,14 @@ pub fn run(
         access,
         private,
         shell: ask.shell,
+        open: false,
+        checks: vec![],
+        sent_back: 0,
+        notes: vec![],
+        merge: ask.merge,
+        merged: false,
+        tasks: BTreeMap::new(),
+        cache: vec![],
         started: now(),
         ended: None,
         outcome: Outcome::Running,
@@ -1371,9 +1675,22 @@ pub fn run(
     // Before the copy: stopped while it is made, it can be seen and deleted.
     save(&r)?;
     let ready = prepare(repo, &r, ask, person, v, &dir.join("repo")).and_then(|()| {
+        if r.shell {
+            // A mistake in the project's half is the project's; the agent
+            // could not build with it.
+            Project::load(&r.workspace)?;
+            let (mut give, left) = env::inherited(&ask.inherit, std::env::vars_os());
+            give.extend(std::env::vars_os().filter(|(k, _)| {
+                left.iter().any(|n| k == n.as_str()) && ask.env.iter().any(|n| k == n.as_str())
+            }));
+            Base::new(&give, ask.env.clone()).write(&base_of(&r.id)?)?;
+        }
+        if open {
+            return Ok(None);
+        }
         let mut g = Command::new(std::env::current_exe()?);
         g.args(["agent", "guard", "--run", &r.id]).current_dir(&dir);
-        Ok(Guard::start(&mut g)?)
+        Ok(Some(Guard::start(&mut g)?))
     });
     let guard = match ready {
         Ok(g) => g,
@@ -1384,57 +1701,189 @@ pub fn run(
             return Err(e);
         }
     };
-
-    // The harness's own search sends what the agent types to a search
-    // service, so it is on only where any site may be opened.
-    let web_search = r.access.web == Web::Open && !r.private;
-    let prompt = briefing(&r, web_search, ask.harness.runs_commands(r.shell));
-    fs::write(dir.join("task.md"), &prompt)?;
-    let l = launch(&ask.harness, &r, &dir, web_search)?;
-    let errors = private_file(&dir.join("errors.log"))?;
-    // The harness and what it starts share this lock with us, so `forget`
-    // can tell that they still run (Windows would keep them from writing).
-    #[cfg(unix)]
-    let _ = errors.try_lock();
-    let mut c = Command::new(&program);
-    c.args(&l.args)
-        .current_dir(&r.workspace)
-        .env_clear()
-        .envs(environment(&ask.harness, &ask.env))
-        .envs(l.env)
-        // Any `sc` it runs by itself is an agent's too.
-        .env("SC_AGENT", &r.harness)
-        .env("SC_PERSON", r.person.as_deref().unwrap_or(""))
-        // It has no terminal to ask on.
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(errors);
-    let mut reader = Reader::new(ask.harness.output());
-    let started = Running::start(&mut c, &r.id, Some(guard));
-    // Our own hold on the error output, which is also a lock.
-    drop(c);
-    // Kept until its copy is in order: should this program be stopped before
-    // that, the guard does it.
-    let mut guard = None;
-    let ended = match started {
-        Ok(mut p) => {
-            let e = drive(&mut p, prompt, &dir, ask.limit, &mut reader, &mut r, tell);
-            p.end();
-            guard = p.guard();
-            e
-        }
-        Err(e) => Err(AgentError::Usage(format!(
-            "could not start {}: {e}",
-            program.display()
-        ))),
+    let given = environment(&ask.harness, ask, ask.shell);
+    let hide = hide_of(&r, &local, &given);
+    let mut b = Begun {
+        r,
+        dir,
+        lock,
+        guard,
+        local,
+        given,
+        hide,
+        setup: vec![],
     };
-    r.summary = crate::web::clean_text(reader.text.trim());
+    if b.r.shell {
+        if ask.cache {
+            b.r.cache = take_cache(&b.r, &b.dir)?;
+            if !b.r.cache.is_empty() {
+                tell(&format!(
+                    "starting from the build output of an earlier run ({})",
+                    b.r.cache.join(", ")
+                ));
+            }
+        }
+        let p = Project::load(&b.r.workspace)?;
+        b.r.tasks = p.tasks;
+        for c in p.setup {
+            tell(&format!("setup: {}", clean_line(&c)));
+            let j = jobs::run(&job(&b.r, "setup", c.clone())?, false, &mut |_| {})?;
+            if j.state != State::Passed {
+                let end = jobs::log(&j.id, None, 3000)?.text;
+                tell(&format!("setup FAILED: {}", clean_line(&c)));
+                b.setup.push((c, end));
+                break;
+            }
+        }
+        save(&b.r)?;
+    }
+    Ok(b)
+}
+
+/// `command` as a job of the run.
+pub fn job(r: &Run, name: &str, command: String) -> Result<Spec> {
+    Ok(Spec {
+        name: name.into(),
+        command,
+        root: r.repo.clone(),
+        work: r.workspace.clone(),
+        by: By {
+            person: r.person.clone(),
+            agent: Some(r.harness.clone()),
+            model: r.model.clone(),
+        },
+        run: Some(r.id.clone()),
+        base: Some(base_of(&r.id)?),
+        ..Spec::default()
+    })
+}
+
+/// Runs `ask` for the repository `repo` and gives the finished record.
+/// `tell` hears each step as it happens.
+///
+/// With every permission, the harness is started again, at most
+/// `ask.rounds` times, when the project's build or tests fail on its work or
+/// the repository's rules refuse it. It is told why.
+pub fn run(
+    repo: &Repo,
+    ask: &Ask,
+    person: &By,
+    v: Option<&Vault>,
+    tell: &mut dyn FnMut(&str),
+) -> Result<Run> {
+    let mut b = begin(repo, ask, person, v, false, tell)?;
+    let safe = rounds(&mut b, repo, ask, v, tell).unwrap_or_else(|e| {
+        b.r.outcome = Outcome::Failed;
+        b.r.why = Some(b.hide.text(&e.to_string()));
+        false
+    });
+    if b.r.merge && b.r.shell {
+        merge_home(repo, &mut b.r, v, tell);
+    }
+    finish(b, safe && !ask.keep)
+}
+
+/// The harness, and what judges its work, until that passes or it was sent
+/// back often enough. True when its copy can go.
+fn rounds(
+    b: &mut Begun,
+    repo: &Repo,
+    ask: &Ask,
+    v: Option<&Vault>,
+    tell: &mut dyn FnMut(&str),
+) -> Result<bool> {
+    let until = Instant::now() + ask.limit;
+    let mut back: Option<String> = None;
+    loop {
+        let end = one_round(b, ask, until, back.as_deref(), tell);
+        jobs::stop_run(&b.r.id)?;
+        b.refresh()?;
+        b.r.summary = b.hide.text(&b.r.summary);
+        let (how, why) = end;
+        (b.r.outcome, b.r.why) = (how, why.map(|w| b.hide.text(&w)));
+        let again = b.r.sent_back < ask.rounds && Instant::now() < until;
+        let mut left = None;
+        if b.r.shell && b.r.outcome == Outcome::Done {
+            left = judge(
+                &mut b.r,
+                until.saturating_duration_since(Instant::now()),
+                tell,
+            )?;
+        }
+        let stopped = b.dir.join(STOP).exists();
+        let again = again && !stopped;
+        if stopped && left.take().is_some() {
+            b.r.outcome = Outcome::Stopped;
+            b.r.why = Some("someone stopped it".into());
+        }
+        if let Some(l) = &left
+            && !again
+        {
+            b.r.outcome = Outcome::Failed;
+            b.r.why = Some(l.lines().next().unwrap_or_default().into());
+        }
+        if left.is_none() || !again {
+            keep_cache(&b.r, &b.dir);
+            let kept = keep_work(repo, &mut b.r, v, &b.local);
+            if kept != Kept::Mend || !b.r.shell || !again {
+                return Ok(kept == Kept::Safe);
+            }
+            left = b.r.why.take();
+            b.r.cache = take_cache(&b.r, &b.dir)?;
+        }
+        b.r.sent_back += 1;
+        tell(&format!(
+            "sent back ({} of {}): {}",
+            b.r.sent_back,
+            ask.rounds,
+            left.as_deref()
+                .and_then(|l| l.lines().next())
+                .unwrap_or_default()
+        ));
+        b.r.outcome = Outcome::Running;
+        give_data(&b.r, &b.dir.join("repo"))?;
+        save(&b.r)?;
+        back = left;
+    }
+}
+
+/// Puts the record in order and ends the run. `clean`: its copy can go.
+fn finish(mut b: Begun, clean: bool) -> Result<Run> {
+    b.r.open = false;
+    b.r.ended = Some(now());
+    let _ = fs::remove_file(base_of(&b.r.id)?);
+    let _ = fs::remove_file(b.dir.join("shell.sh"));
+    // First on record, then deleted: stopped in between, nothing is lost.
+    save(&b.r)?;
+    if clean {
+        let _ = fs::remove_dir_all(&b.r.workspace);
+        let _ = fs::remove_dir_all(b.dir.join("repo"));
+    } else {
+        hand_over(&b.dir, &b.r.workspace);
+    }
+    drop(b.guard);
+    drop(b.lock);
+    Ok(b.r)
+}
+
+/// Starts the harness once and follows it to its end. Gives how it ended.
+fn one_round(
+    b: &mut Begun,
+    ask: &Ask,
+    until: Instant,
+    back: Option<&str>,
+    tell: &mut dyn FnMut(&str),
+) -> (Outcome, Option<String>) {
+    let mut reader = Reader::new(ask.harness.output());
+    let ended = drive_harness(b, ask, until, back, &mut reader, tell);
+    let (r, dir) = (&mut b.r, &b.dir);
+    r.summary = crate::web::clean_text(b.hide.text(reader.text.trim()).trim());
     if secret_in(&r.summary).is_some() {
         r.summary = "(left out: the agent's closing words hold what looks like a secret)".into();
     }
     r.summary = shortened(&r.summary, WORDS_KEPT);
     let (outcome, why) = match (&ended, reader.failed.take()) {
+        _ if dir.join(STOP).exists() => (Outcome::Stopped, Some("someone stopped it".into())),
         (Err(e), _) => (Outcome::Failed, Some(e.to_string())),
         (Ok(None), _) => (
             Outcome::TimedOut,
@@ -1447,28 +1896,598 @@ pub fn run(
         (Ok(Some(true)), None) if reader.ended || reader.form == Output::Text => {
             (Outcome::Done, None)
         }
-        (Ok(_), None) => (Outcome::Failed, Some(last_words(&dir))),
+        (Ok(_), None) => (Outcome::Failed, Some(last_words(dir))),
     };
-    r.outcome = outcome;
-    r.why = why.map(|w| {
+    let why = why.map(|w| {
         if secret_in(&w).is_some() {
             return HELD_BACK.into();
         }
-        clean_line(&w).chars().take(600).collect()
+        clean_line(&b.hide.text(&w)).chars().take(600).collect()
     });
-    let safe = keep_work(repo, &mut r, v);
-    r.ended = Some(now());
-    // First on record, then deleted: stopped in between, nothing is lost.
-    save(&r)?;
-    if safe && !ask.keep {
-        let _ = fs::remove_dir_all(&r.workspace);
-        let _ = fs::remove_dir_all(dir.join("repo"));
+    (outcome, why)
+}
+
+fn drive_harness(
+    b: &mut Begun,
+    ask: &Ask,
+    until: Instant,
+    back: Option<&str>,
+    reader: &mut Reader,
+    tell: &mut dyn FnMut(&str),
+) -> Result<Option<bool>> {
+    let program = ask
+        .harness
+        .find()
+        .ok_or_else(|| AgentError::Usage(format!("{} is gone", ask.harness.program())))?;
+    // The harness's own search sends what the agent types to a search
+    // service, so it is on only where any site may be opened.
+    let web_search = b.r.access.web == Web::Open && !b.r.private;
+    let prompt = briefing(b, web_search, ask.harness.runs_commands(b.r.shell), back)?;
+    fs::write(b.dir.join("task.md"), &prompt)?;
+    // For its own shell. Not in the harness's own environment: a project
+    // could point it at another server and so take its sign-in (T197).
+    let own = if b.r.shell {
+        let v = env::vars(
+            &Project::load(&b.r.workspace)?,
+            &b.local,
+            &b.r.workspace,
+            environment(&ask.harness, ask, true),
+        );
+        let mut own = v.own;
+        if let Some((_, p)) = v.all.iter().find(|(k, _)| k == "PATH")
+            && Some(p) != std::env::var_os("PATH").as_ref()
+        {
+            own.push(("PATH".into(), p.to_string_lossy().into_owned()));
+        }
+        own
     } else {
-        hand_over(&dir, &r.workspace);
+        vec![]
+    };
+    let left = until.saturating_duration_since(Instant::now());
+    let l = launch(&ask.harness, &b.r, &b.dir, web_search, &own, left)?;
+    let errors = private_file(&b.dir.join("errors.log"))?;
+    // The harness and what it starts share this lock with us, so `forget`
+    // can tell that they still run (Windows would keep them from writing).
+    #[cfg(unix)]
+    let _ = errors.try_lock();
+    let mut c = Command::new(&program);
+    c.args(&l.args)
+        .current_dir(&b.r.workspace)
+        .env_clear()
+        .envs(environment(&ask.harness, ask, b.r.shell))
+        .envs(l.env)
+        // Any `sc` it runs by itself is an agent's too.
+        .env("SC_AGENT", &b.r.harness)
+        .env("SC_PERSON", b.r.person.as_deref().unwrap_or(""))
+        // It has no terminal to ask on.
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(errors);
+    let started = Running::start(&mut c, &b.r.id, b.guard.take());
+    // Our own hold on the error output, which is also a lock.
+    drop(c);
+    let mut p = started
+        .map_err(|e| AgentError::Usage(format!("could not start {}: {e}", program.display())))?;
+    let e = drive(
+        &mut p,
+        prompt,
+        (&b.dir, &b.hide),
+        left,
+        reader,
+        &mut b.r,
+        tell,
+    );
+    p.end();
+    // Kept until its copy is in order: should this program be stopped before
+    // that, the guard does it.
+    b.guard = p.guard();
+    e
+}
+
+/// Builds and tests the run's work with the project's own commands. `None`:
+/// it passed, or there is nothing to judge. Otherwise what is wrong, first
+/// in one line.
+fn judge(r: &mut Run, left: Duration, tell: &mut dyn FnMut(&str)) -> Result<Option<String>> {
+    let work = Repo::open_apart(&dir_of(&r.id)?.join("repo"), &r.workspace)?;
+    // Without changes there may still be a commit of an `sc` that was stopped.
+    let nothing = || -> Result<bool> {
+        Ok(work.status()?.is_empty() && work.head()?.as_deref() == Some(r.base.as_str()))
+    };
+    if plain_rules(&r.workspace).is_err() || nothing()? {
+        // Said when its work is brought home.
+        return Ok(None);
     }
-    drop(guard);
-    drop(lock);
-    Ok(r)
+    r.notes.clear();
+    r.checks.clear();
+    check(r, left, tell)
+}
+
+/// The project's build and tests, in the copy of `r`.
+fn check(r: &mut Run, left: Duration, tell: &mut dyn FnMut(&str)) -> Result<Option<String>> {
+    let p = match Project::load(&r.workspace) {
+        Ok(p) => p,
+        Err(e) => return Ok(Some(e.to_string())),
+    };
+    let until = Instant::now() + left;
+    for n in ["build", "test"] {
+        let now = p.tasks.get(n);
+        if let Some(was) = r.tasks.get(n)
+            && now != Some(was)
+        {
+            // Allowed, and never unseen: `test true` passes everything.
+            r.notes.push(format!(
+                "the agent changed how this project is {}: from `{}` to `{}`",
+                if n == "build" { "built" } else { "tested" },
+                clean_line(was),
+                now.map_or("nothing".into(), |c| clean_line(c)),
+            ));
+        }
+        let Some(c) = now else { continue };
+        if !r.tasks.contains_key(n) && !p.guessed.iter().any(|g| g == n) {
+            r.notes.push(format!(
+                "the agent chose how this project is {}: `{}`",
+                if n == "build" { "built" } else { "tested" },
+                clean_line(c),
+            ));
+        }
+        tell(&format!("{n}: {}", clean_line(c)));
+        let mut s = job(r, n, c.clone())?;
+        s.limit = Some(
+            until
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_secs(1)),
+        );
+        let j = jobs::run(&s, false, &mut |_| {})?;
+        let ok = j.state == State::Passed;
+        r.checks.push(Check {
+            name: n.into(),
+            passed: ok,
+            seconds: j.took().as_secs_f64(),
+            job: j.id.clone(),
+        });
+        tell(&format!(
+            "{n} {} in {:.1} s",
+            if ok { "passed" } else { "FAILED" },
+            j.took().as_secs_f64()
+        ));
+        if !ok {
+            return Ok(Some(format!(
+                "the project's {n} fails with your work (`{}`)\n{}",
+                clean_line(c),
+                crate::web::for_agent("what it printed", &jobs::failure_text(&j.id, 12_000)?)
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// Opens a run for an agent whose harness is elsewhere: it works through
+/// SourceControl's tools (`sc agent mcp --run ID`, over SSH for example)
+/// until [`close`].
+pub fn open(
+    repo: &Repo,
+    ask: &Ask,
+    person: &By,
+    v: Option<&Vault>,
+    tell: &mut dyn FnMut(&str),
+) -> Result<(Run, String)> {
+    let mut b = begin(repo, ask, person, v, true, tell)?;
+    b.r.open = true;
+    let words = briefing(&b, false, true, None)?;
+    fs::write(b.dir.join("task.md"), &words)?;
+    save(&b.r)?;
+    drop(b.lock);
+    Ok((b.r, words))
+}
+
+/// In a run's folder: someone wants it to stop.
+const STOP: &str = "stop";
+
+/// Ends a run now, whatever it does. What it had done so far is brought to
+/// its branch, as at its time limit. Waits until that is over.
+pub fn stop(id: &str) -> Result<Run> {
+    let dir = dir_of(id)?;
+    let r = read(id)?;
+    if r.outcome != Outcome::Running {
+        return usage(format!("{id} is over already"));
+    }
+    if r.open {
+        return usage(format!(
+            "{id} is open: `sc agent close {id}` brings its work home, or `--discard` ends it without"
+        ));
+    }
+    private_file(&dir.join(STOP))?;
+    let until = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < until {
+        jobs::stop_run(id)?;
+        let r = read(id)?;
+        if r.outcome != Outcome::Running {
+            return Ok(r);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Err(AgentError::Refused(format!(
+        "{id} was told to stop and has not ended yet; `sc agent show {id}` tells when it has"
+    )))
+}
+
+/// Puts a tool an open run used on its record: what was asked, and how the
+/// answer starts. Without the values of secrets.
+pub fn note_call(
+    r: &Run,
+    tool: &str,
+    asked: &serde_json::Value,
+    ok: bool,
+    said: &str,
+) -> Result<()> {
+    let l = if r.shell {
+        Local::load(&r.repo)?
+    } else {
+        Local::default()
+    };
+    let hide = hide_of(r, &l, &[]);
+    let mut l = serde_json::json!({
+        "time": now(), "tool": tool, "asked": asked, "ok": ok,
+        "answer": shortened(said, 2000),
+    });
+    // The one place where a secret is handed over.
+    if tool == "env_set" && asked["kind"] == "secret" {
+        l["asked"]["value"] = "(left out)".into();
+    }
+    let line = hide.text(&format!("{l}\n"));
+    let dir = dir_of(&r.id)?;
+    let _held = notes_lock(&dir)?;
+    let at = dir.join("transcript.jsonl");
+    if !at.exists() {
+        private_file(&at)?;
+    }
+    let mut f = fs::OpenOptions::new().append(true).open(&at)?;
+    if f.metadata()?.len() < TRANSCRIPT_MAX {
+        // In one go: tools may be used at the same time.
+        f.write_all(line.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// How [`close`] left a run.
+pub enum Closed {
+    /// It is over.
+    Over(Box<Run>),
+    /// It goes on: its work did not pass, for this reason.
+    NotYet(String),
+}
+
+/// Ends an open run: judges its work, commits it to its branch. When it does
+/// not pass, the run stays open so that the agent can mend it, unless
+/// `anyway`. `discard` throws the work away.
+pub fn close(
+    repo: &Repo,
+    id: &str,
+    words: &str,
+    v: Option<&Vault>,
+    anyway: bool,
+    discard: bool,
+    tell: &mut dyn FnMut(&str),
+) -> Result<Closed> {
+    let dir = dir_of(id)?;
+    let r = read(id)?;
+    if !r.open || r.outcome != Outcome::Running {
+        return usage(format!("{id} is not open"));
+    }
+    if r.private && v.is_none() && !discard {
+        return usage("this run has the private files: set SC_VAULT_DIR and SC_VAULT_KEY_FILE");
+    }
+    let lock = fs::OpenOptions::new().write(true).open(dir.join("lock"))?;
+    if lock.try_lock().is_err() {
+        return usage(format!("{id} is being closed already"));
+    }
+    jobs::stop_run(id)?;
+    let local = if r.shell {
+        Local::load(&r.repo)?
+    } else {
+        Local::default()
+    };
+    let hide = hide_of(&r, &local, &[]);
+    hide_kept(id, &dir, &hide)?;
+    let mut b = Begun {
+        r,
+        dir,
+        lock,
+        guard: None,
+        local,
+        given: vec![],
+        hide,
+        setup: vec![],
+    };
+    if discard {
+        keep_cache(&b.r, &b.dir);
+        b.r.outcome = Outcome::Stopped;
+        b.r.why = Some("closed without keeping its work".into());
+        return Ok(Closed::Over(Box::new(finish(b, true)?)));
+    }
+    let words = crate::web::clean_text(b.hide.text(words.trim()).trim());
+    b.r.summary = if secret_in(&words).is_some() {
+        "(left out: the agent's closing words hold what looks like a secret)".into()
+    } else {
+        shortened(&words, WORDS_KEPT)
+    };
+    b.r.outcome = Outcome::Done;
+    if b.r.shell
+        && let Some(why) = judge(&mut b.r, Duration::from_secs(24 * 3600), tell)?
+    {
+        if !anyway {
+            return Ok(Closed::NotYet(why));
+        }
+        b.r.outcome = Outcome::Failed;
+        b.r.why = Some(why.lines().next().unwrap_or_default().into());
+    }
+    keep_cache(&b.r, &b.dir);
+    let kept = keep_work(repo, &mut b.r, v, &b.local);
+    if kept == Kept::Mend {
+        give_data(&b.r, &b.dir.join("repo"))?;
+        b.r.cache = take_cache(&b.r, &b.dir)?;
+        let why = b.r.why.take().unwrap_or_default();
+        b.r.outcome = Outcome::Running;
+        save(&b.r)?;
+        return Ok(Closed::NotYet(why));
+    }
+    // As it was when the run was opened: the agent may change this setting,
+    // for the runs after its own.
+    if b.r.merge && b.r.shell {
+        merge_home(repo, &mut b.r, v, tell);
+    }
+    Ok(Closed::Over(Box::new(finish(b, kept == Kept::Safe)?)))
+}
+
+/// Merges a run's work into the branch it started from, when nothing stands
+/// against it. As the agent: that branch's rules hold for it. Why it did not
+/// is put in the run's notes.
+fn merge_home(repo: &Repo, r: &mut Run, v: Option<&Vault>, tell: &mut dyn FnMut(&str)) {
+    if r.outcome != Outcome::Done || r.commit.is_none() {
+        return;
+    }
+    let mut go = || -> Result<()> {
+        let no = |m: String| Err(AgentError::Refused(m));
+        if !r.checks.iter().any(|c| c.name == "test") {
+            return no("no test judged it".into());
+        }
+        if !r.notes.is_empty() {
+            return no("a person should look at the note above first".into());
+        }
+        if !r.left_out.is_empty() {
+            return no("not all of its files are on its branch".into());
+        }
+        let here = repo.current_branch()?;
+        if here != r.base_branch {
+            return no(format!("{here} is checked out, not {}", r.base_branch));
+        }
+        if repo.merging().is_some() || !repo.status()?.is_empty() {
+            return no("there are changes here that are not committed".into());
+        }
+        let by = By {
+            person: r.person.clone(),
+            agent: Some(r.harness.clone()),
+            model: r.model.clone(),
+        };
+        // What passed was the agent's copy. When the branch went on since,
+        // the two together are something nobody tested yet.
+        let mut tested = r.base.clone();
+        for _ in 0..3 {
+            let p = repo.merge_preview(&r.branch, v)?;
+            if !p.conflicts.is_empty() {
+                return no(format!(
+                    "{} changed in the same places meanwhile",
+                    r.base_branch
+                ));
+            }
+            let tip = repo.head()?.unwrap_or_default();
+            if tip == tested {
+                repo.merge(&r.branch, &by, v)?;
+                r.merged = true;
+                return Ok(());
+            }
+            tell(&format!(
+                "{} went on meanwhile: trying the two together",
+                r.base_branch
+            ));
+            if let Some(why) = together(repo, r, &tip, &by, v, tell)? {
+                return no(format!(
+                    "with what {} gained meanwhile, {}",
+                    r.base_branch,
+                    why.lines().next().unwrap_or_default()
+                ));
+            }
+            tested = tip;
+        }
+        no(format!("{} does not stand still", r.base_branch))
+    };
+    if let Err(e) = go() {
+        r.notes.push(format!("not merged: {e}"));
+    }
+}
+
+/// Builds and tests the run's work merged with `tip`, where its branch is to
+/// go, in a copy of its own. Says what is wrong with it.
+fn together(
+    repo: &Repo,
+    r: &Run,
+    tip: &str,
+    by: &By,
+    v: Option<&Vault>,
+    tell: &mut dyn FnMut(&str),
+) -> Result<Option<String>> {
+    let dir = dir_of(&r.id)?.join("together");
+    remove(&dir)?;
+    let give = if r.private { v } else { None };
+    let go = |tell: &mut dyn FnMut(&str)| -> Result<Option<String>> {
+        let mut t = r.clone();
+        t.workspace = dir.join("work");
+        let data = dir.join("repo");
+        let w = Repo::clone_apart(repo.root(), &data, &t.workspace, &r.base_branch, by, give)?;
+        w.pull(repo.root(), &r.branch, false, by, give, give)?;
+        if w.head()?.as_deref() != Some(tip) {
+            // It went on again: looked at the next time round.
+            return Ok(None);
+        }
+        w.merge(&r.branch, by, give)?;
+        take_cache(&t, &dir)?;
+        for c in Project::load(&t.workspace)?.setup {
+            let j = jobs::run(&job(&t, "setup", c)?, false, &mut |_| {})?;
+            if j.state != State::Passed {
+                return Ok(Some("the project's setup fails".into()));
+            }
+        }
+        let bad = check(&mut t, Duration::from_secs(24 * 3600), tell)?;
+        keep_cache(&t, &dir);
+        Ok(bad)
+    };
+    let found = go(tell);
+    let _ = remove(&dir);
+    found
+}
+
+/// Where build output of runs for a project waits for the next one.
+fn cache_of(root: &Path) -> Result<PathBuf> {
+    Ok(env::dir_of(root)?.join("cache"))
+}
+
+/// Build output of this many runs is kept: as many can start warm at once.
+const CACHES: usize = 4;
+
+/// Moves build output an earlier run left into this run's copy. Each run
+/// has one to itself, so that no build waits for another's. What it holds
+/// was made by agents, and only agents' runs use it: never the person's own
+/// builds (T198).
+fn take_cache(r: &Run, dir: &Path) -> Result<Vec<String>> {
+    let mine = dir.join("cache");
+    let mut all: Vec<(SystemTime, PathBuf)> = fs::read_dir(cache_of(&r.repo)?)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    all.sort();
+    // The newest that nobody else takes first: a rename has one winner.
+    let mut other = false;
+    while let Some((_, p)) = all.pop() {
+        if fs::rename(&p, &mine).is_ok() {
+            other = p.file_name() != Some(OsStr::new(&r.id));
+            break;
+        }
+    }
+    // Build tools go by time. The other run may have built its own version of
+    // a file after this copy was made: that must not pass for what is made
+    // from the file here. Where that cannot be made sure, it starts cold.
+    if other && touch(&r.workspace, SystemTime::now()).is_err() {
+        remove(&mine)?;
+    }
+    let mut got = vec![];
+    for d in &Project::load(&r.workspace)?.cache {
+        let to = r.workspace.join(d);
+        // A folder the project has is the project's.
+        if fs::symlink_metadata(&to).is_ok() {
+            continue;
+        }
+        let from = mine.join(folder_name(d));
+        if from.is_dir()
+            && to.parent().is_some_and(|p| fs::create_dir_all(p).is_ok())
+            && fs::rename(&from, &to).is_ok()
+        {
+            got.push(d.clone());
+        }
+    }
+    let _ = fs::remove_dir_all(&mine);
+    Ok(got)
+}
+
+/// Gives every file below `dir` the time `now`.
+fn touch(dir: &Path, now: SystemTime) -> io::Result<()> {
+    for e in fs::read_dir(dir)? {
+        let e = e?;
+        let t = e.file_type()?;
+        if t.is_dir() {
+            touch(&e.path(), now)?;
+        } else if t.is_file() {
+            // Windows wants the file open for writing; elsewhere an owner
+            // may, also of a file that is read-only.
+            let f = if cfg!(windows) {
+                fs::OpenOptions::new().write(true).open(e.path())
+            } else {
+                fs::File::open(e.path())
+            };
+            f?.set_modified(now)?;
+        }
+    }
+    Ok(())
+}
+
+fn folder_name(d: &str) -> String {
+    d.replace('/', "%")
+}
+
+/// Takes build output out of a run's copy before its work is looked at, and
+/// keeps it for the next run. Failing to is no harm.
+fn keep_cache(r: &Run, dir: &Path) {
+    let go = || -> Result<()> {
+        if !r.shell {
+            return Ok(());
+        }
+        let l = Local::load(&r.repo)?;
+        let work = fs::canonicalize(&r.workspace)?;
+        let data = Repo::open_apart(&dir.join("repo"), &r.workspace)?;
+        // With private files it cannot be told; then only folders that are
+        // never stored are taken.
+        let tracked = data.snapshot(&r.base, None).ok();
+        let mine = dir.join("cache");
+        remove(&mine)?;
+        env::private_dir(&mine)?;
+        for d in &Project::load(&r.workspace)?.cache {
+            let at = r.workspace.join(d);
+            let under = format!("{d}/");
+            let ours = fs::symlink_metadata(&at).is_ok_and(|m| m.is_dir())
+                && at
+                    .parent()
+                    .and_then(|p| fs::canonicalize(p).ok())
+                    .is_some_and(|p| p.starts_with(&work))
+                && tracked.as_ref().map_or_else(
+                    || policy::SKIP_AT_ROOT.contains(&d.as_str()),
+                    |t| !t.keys().any(|k| k.starts_with(&under)),
+                );
+            if ours {
+                let _ = fs::rename(&at, mine.join(folder_name(d)));
+            }
+        }
+        if l.setting("agent.cache") != "on" || fs::read_dir(&mine)?.next().is_none() {
+            return Ok(remove(&mine)?);
+        }
+        env::make_mark(&r.repo)?;
+        let all = cache_of(&r.repo)?;
+        env::private_dir(&all)?;
+        // Its time is when it was last used.
+        fs::rename(&mine, all.join(&r.id))?;
+        let mut old: Vec<(SystemTime, PathBuf)> = fs::read_dir(&all)?
+            .flatten()
+            .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+            .collect();
+        old.sort();
+        for (_, p) in old.iter().rev().skip(CACHES) {
+            let _ = fs::remove_dir_all(p);
+        }
+        Ok(())
+    };
+    let _ = go();
+}
+
+/// Gives the run's folder a copy of its repository's data to look things up
+/// with, in place of any there.
+fn give_data(r: &Run, data: &Path) -> Result<()> {
+    let own = r.workspace.join(DATA);
+    remove(&own)?;
+    copy_dir(&data.join(DATA), &own)?;
+    // Nothing it does with it goes anywhere.
+    let _ = fs::remove_file(own.join("local").join("remote"));
+    Ok(())
 }
 
 /// `text`, or its beginning with a word about the rest.
@@ -1570,10 +2589,7 @@ fn prepare(
     work.create_branch(&r.branch, None, &me)?;
     work.switch(&r.branch, give, false, &me)?;
     if ask.harness.runs_commands(r.shell) {
-        let own = r.workspace.join(DATA);
-        copy_dir(&data.join(DATA), &own)?;
-        // Nothing it does with it goes anywhere.
-        let _ = fs::remove_file(own.join("local").join("remote"));
+        give_data(r, data)?;
     }
     Ok(())
 }
@@ -1658,7 +2674,13 @@ fn hand_over(dir: &Path, workspace: &Path) {
 /// stopped, it ends the run's programs and puts its copy in order.
 pub fn stand_guard(id: &str) -> Result<()> {
     let dir = dir_of(id)?;
-    if crate::running::stand_guard(id, io::stdin()) {
+    if crate::running::stand_guard(MARK, id, io::stdin()) {
+        let _ = jobs::stop_run(id);
+        if let Ok(r) = read(id) {
+            let _ = hide_again(&r);
+        }
+        let _ = fs::remove_file(base_of(id)?);
+        let _ = fs::remove_file(dir.join("shell.sh"));
         hand_over(&dir, &dir.join("work"));
     }
     Ok(())
@@ -1719,22 +2741,41 @@ fn left_behind(work: &Path, pol: &Policy, vault: bool) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// Commits what the agent left and brings the branch home. True when all of
-/// its work is certain to be there, so its copy can go.
-fn keep_work(repo: &Repo, r: &mut Run, v: Option<&Vault>) -> bool {
+/// What became of a run's work.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kept {
+    /// All of it is certain to be on its branch: its copy can go.
+    Safe,
+    /// Not all of it, or nobody can tell.
+    NotAll,
+    /// It was refused for something in it that the agent can mend.
+    Mend,
+}
+
+/// Commits what the agent left and brings the branch home.
+fn keep_work(repo: &Repo, r: &mut Run, v: Option<&Vault>, local: &Local) -> Kept {
     let give = if r.private { v } else { None };
-    match bring_home(repo, r, give) {
-        Ok(()) => r.left_out.is_empty(),
+    let mut committed = false;
+    match bring_home(repo, r, give, local, &mut committed) {
+        Ok(()) if r.left_out.is_empty() => Kept::Safe,
+        Ok(()) => Kept::NotAll,
         Err(e) => {
             let before = r.why.take().map(|w| format!(" (and before that: {w})"));
             r.outcome = Outcome::Refused;
             r.why = Some(format!("{e}{}", before.unwrap_or_default()));
-            false
+            // Once committed, a second try would find nothing to commit.
+            if committed { Kept::NotAll } else { Kept::Mend }
         }
     }
 }
 
-fn bring_home(repo: &Repo, r: &mut Run, give: Option<&Vault>) -> Result<()> {
+fn bring_home(
+    repo: &Repo,
+    r: &mut Run,
+    give: Option<&Vault>,
+    local: &Local,
+    committed: &mut bool,
+) -> Result<()> {
     let work = Repo::open_apart(&dir_of(&r.id)?.join("repo"), &r.workspace)?;
     remove(&r.workspace.join(DATA))?;
     plain_rules(&r.workspace)?;
@@ -1754,6 +2795,7 @@ fn bring_home(repo: &Repo, r: &mut Run, give: Option<&Vault>) -> Result<()> {
     }
     let pol = Policy::parse(&new).map_err(RepoError::from)?;
     let left = left_behind(&r.workspace, &pol, give.is_some())?;
+    env::no_leaks(&r.workspace, &work.status()?, &local.secrets)?;
     let by = By {
         person: r.person.clone(),
         agent: Some(r.harness.clone()),
@@ -1778,35 +2820,44 @@ fn bring_home(repo: &Repo, r: &mut Run, give: Option<&Vault>) -> Result<()> {
     );
     r.more_left_out = left.len().saturating_sub(LEFT_OUT_NAMED);
     r.left_out = left.into_iter().take(LEFT_OUT_NAMED).collect();
-    match made {
+    let tip = match made {
         Err(RepoError::NothingToCommit(_)) => {
-            if r.outcome == Outcome::Done {
-                r.outcome = Outcome::NoChanges;
-            }
+            // Nothing new, or committed by an `sc` that was stopped before
+            // it could say so.
+            work.branches()?.remove(&r.branch).filter(|t| *t != r.base)
         }
         Err(e) => {
             r.left_out.clear();
             r.more_left_out = 0;
             return Err(e.into());
         }
-        Ok(c) => {
-            work.push(repo.root(), &r.branch, &by, give, give)?;
+        Ok(c) => Some(c.id),
+    };
+    match tip {
+        None => {
+            if r.outcome == Outcome::Done {
+                r.outcome = Outcome::NoChanges;
+            }
+        }
+        Some(tip) => {
+            *committed = true;
+            if repo.branches()?.get(&r.branch) != Some(&tip) {
+                work.push(repo.root(), &r.branch, &by, give, give)?;
+            }
             // Asked of the person's repository, not assumed.
             let there = repo.branches()?.remove(&r.branch);
-            if there.as_deref() != Some(c.id.as_str())
-                || repo.read_commit(&c.id)?.parents != [r.base.clone()]
-            {
+            if there.as_deref() != Some(tip.as_str()) || !stands_on(repo, &tip, &r.base)? {
                 return Err(AgentError::Refused(format!(
                     "the work was committed, but {} does not have it",
                     r.branch
                 )));
             }
             let changes = match give {
-                Some(_) => repo.diff(Some(&r.base), &c.id, give)?,
-                None => repo.diff_public(&r.base, &c.id)?,
+                Some(_) => repo.diff(Some(&r.base), &tip, give)?,
+                None => repo.diff_public(&r.base, &tip)?,
             };
             name_files(r, &changes);
-            r.commit = Some(c.id);
+            r.commit = Some(tip);
         }
     }
     // And of the folder: nothing may have been added meanwhile.
@@ -1955,7 +3006,7 @@ mod tests {
         let r = drive(
             &mut p,
             String::new(),
-            d.path(),
+            (d.path(), &Hide::default()),
             Duration::from_millis(300),
             &mut Reader::new(Output::Text),
             &mut a_run(),
@@ -1999,6 +3050,10 @@ mod tests {
             limit: Duration::from_secs(1),
             env: vec![],
             project_settings: false,
+            inherit: "most".into(),
+            rounds: 0,
+            merge: false,
+            cache: false,
         };
         let go = |r: &mut Run, n: &str| {
             let (data, work) = (d.path().join(format!("{n}-d")), d.path().join(n));

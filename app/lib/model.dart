@@ -110,9 +110,49 @@ class ChangesModel extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// What is to be said about the changes here.
+  String message = '';
+  bool get canCommit =>
+      !loading &&
+      message.trim().isNotEmpty &&
+      (status?.changes.isNotEmpty ?? false);
+
+  void typeMessage(String text) {
+    if (text == message) return;
+    message = text;
+    notifyListeners();
+  }
+
+  /// Records every change here, under your name. `sc` refuses what may not
+  /// be recorded, and says why; then the message stays.
+  Future<void> commit() async {
+    if (!canCommit) return;
+    _emit('action', {'id': 'commit'});
+    loading = true;
+    notifyListeners();
+    ScError? bad;
+    final said = message;
+    try {
+      await source.commit(said.trim());
+      // What was typed meanwhile is for the next one.
+      if (message == said) message = '';
+    } on ScError catch (e) {
+      bad = e;
+    }
+    loading = false;
+    await refresh();
+    if (bad != null && !_disposed) {
+      error = bad.message.isEmpty ? 'sc commit failed.' : bad.message;
+      _emit('error', {'message': error});
+      notifyListeners();
+    }
+  }
+
   /// Every control on screen, in reading order.
   List<Control> controls() => [
     Control('refresh', 'button', 'Refresh', enabled: !loading),
+    const Control('message', 'textfield', 'What did you change?'),
+    Control('commit', 'button', 'Commit all', enabled: canCommit),
     for (final c in status?.changes ?? const <Change>[])
       Control(
         changeId(c.path),
@@ -134,6 +174,7 @@ class ChangesModel extends ChangeNotifier {
     'head': status?.head,
     'merging': status?.merging,
     'selected': selected,
+    'message': message,
     'changes': [
       for (final c in status?.changes ?? const <Change>[])
         {

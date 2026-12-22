@@ -1,0 +1,399 @@
+// The Environment screen: how the project is set up, built and tested, its
+// variables and secrets, and this computer's settings.
+import 'package:flutter/widgets.dart';
+
+import 'agents_screen.dart';
+import 'code_source.dart';
+import 'editor.dart';
+import 'env_model.dart';
+import 'parts.dart';
+import 'theme.dart';
+
+class EnvScreen extends StatelessWidget {
+  const EnvScreen({super.key, required this.model, this.tabs});
+  final EnvModel model;
+  final Widget? tabs;
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: model,
+    builder: (context, _) {
+      final t = Tokens.of(context);
+      final e = model.env;
+      return Frame(
+        model: model,
+        tabs: tabs,
+        where: e == null
+            ? 'Not loaded'
+            : 'Commands use ${countOf(e.cores, 'core', 'cores')}',
+        child: e == null
+            ? Empty('Press Refresh to read this project.', t)
+            : TwoPanes(
+                first: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    _project(t),
+                    const SizedBox(height: 16),
+                    _secrets(e, t),
+                    const SizedBox(height: 16),
+                    _here(e, t),
+                  ],
+                ),
+                second: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    _settings(e, t),
+                    const SizedBox(height: 16),
+                    _changes(t),
+                  ],
+                ),
+              ),
+      );
+    },
+  );
+
+  static const _pad = EdgeInsets.symmetric(horizontal: 16, vertical: 6);
+
+  Widget _form(List<Widget> fields, List<Widget> buttons) => Padding(
+    padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        for (final f in fields)
+          Padding(padding: const EdgeInsets.only(bottom: 8), child: f),
+        Wrap(spacing: 4, runSpacing: 4, children: buttons),
+      ],
+    ),
+  );
+
+  Widget _project(Tokens t) {
+    final m = model;
+    return Panel(
+      title: 'This project',
+      tokens: t,
+      children: [
+        Empty(
+          'Lines of .sc-env. It is part of the project: commit it and '
+          'everyone and every agent has them. Choose one to change it.',
+          t,
+        ),
+        for (final (l, guessed) in m.lines)
+          Semantics(
+            identifier: EnvModel.lineId(l),
+            button: true,
+            child: Pressable(
+              radius: 0,
+              onPressed: () => m.pickLine(l),
+              child: Padding(
+                padding: _pad,
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        l,
+                        style: const TextStyle(fontFamily: mono, fontSize: 13),
+                      ),
+                    ),
+                    if (guessed) ...[
+                      const SizedBox(width: 12),
+                      Text(
+                        'worked out',
+                        style: TextStyle(color: t.muted, fontSize: 12),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          ),
+        _form(
+          [
+            Field(
+              id: 'line',
+              label:
+                  'A line: test cargo test, task lint cargo clippy, '
+                  'setup npm ci, var MODE=dev, secret API_KEY',
+              text: m.line,
+              code: true,
+              onChanged: m.typeLine,
+              onSubmit: m.putLine,
+            ),
+          ],
+          [
+            Btn(
+              'Save line',
+              id: 'put-line',
+              main: true,
+              onPressed: m.line.trim().isEmpty ? null : m.putLine,
+            ),
+            Btn(
+              'Take it out',
+              id: 'drop-line',
+              onPressed: m.line.trim().isEmpty ? null : m.dropLine,
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Widget _secrets(Env e, Tokens t) {
+    final m = model;
+    return Panel(
+      title: 'Secrets',
+      tokens: t,
+      children: [
+        Empty(
+          'Kept on this computer, for its owner only. Commands and agents '
+          'get them; what they print shows the name instead, and a commit '
+          'that holds one is refused.',
+          t,
+        ),
+        for (final s in e.secrets)
+          Row(
+            children: [
+              Expanded(
+                child: Semantics(
+                  identifier: EnvModel.secretId(s.name),
+                  button: true,
+                  child: Pressable(
+                    radius: 0,
+                    onPressed: () => m.pickSecret(s.name),
+                    child: Padding(
+                      padding: _pad,
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              s.name,
+                              style: const TextStyle(
+                                fontFamily: mono,
+                                fontSize: 13,
+                              ),
+                            ),
+                          ),
+                          Badge(
+                            s.isSet ? 'set' : 'missing',
+                            s.isSet ? t.muted : t.error,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              if (s.isSet)
+                Btn(
+                  'Remove',
+                  id: EnvModel.dropSecretId(s.name),
+                  label: 'Remove ${s.name}',
+                  onPressed: () => m.removeSecret(s.name),
+                ),
+              const SizedBox(width: 12),
+            ],
+          ),
+        _form(
+          [
+            Field(
+              id: 'secret-name',
+              label: 'Name of the secret',
+              text: m.secretName,
+              code: true,
+              onChanged: m.typeSecretName,
+            ),
+            Field(
+              id: 'secret-value',
+              label: 'Value of the secret',
+              text: m.secret,
+              obscure: true,
+              onChanged: m.typeSecret,
+              onSubmit: m.setSecret,
+            ),
+          ],
+          [
+            Btn(
+              'Keep',
+              id: 'set-secret',
+              main: true,
+              onPressed: m.canSetSecret ? m.setSecret : null,
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Widget _here(Env e, Tokens t) {
+    final m = model;
+    return Panel(
+      title: 'Variables on this computer',
+      tokens: t,
+      children: [
+        if (e.here.isEmpty)
+          Empty('None. One set here wins over the same one in .sc-env.', t),
+        for (final MapEntry(key: n, value: v) in e.here.entries)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 2, 12, 2),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    '$n=$v',
+                    style: const TextStyle(fontFamily: mono, fontSize: 13),
+                  ),
+                ),
+                Btn(
+                  'Remove',
+                  id: EnvModel.varId(n),
+                  label: 'Remove $n',
+                  onPressed: () => m.removeVar(n),
+                ),
+              ],
+            ),
+          ),
+        _form(
+          [
+            Field(
+              id: 'var-name',
+              label: 'Name of the variable',
+              text: m.varName,
+              code: true,
+              onChanged: m.typeVarName,
+            ),
+            Field(
+              id: 'var-value',
+              label: 'Value of the variable',
+              text: m.varValue,
+              code: true,
+              onChanged: m.typeVarValue,
+              onSubmit: m.setVar,
+            ),
+          ],
+          [
+            Btn(
+              'Set',
+              id: 'set-var',
+              main: true,
+              onPressed: m.canSetVar ? m.setVar : null,
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Widget _settings(Env e, Tokens t) {
+    final m = model;
+    return Panel(
+      title: 'Settings on this computer',
+      tokens: t,
+      children: [
+        for (final s in e.settings)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 6, 16, 10),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  s.name,
+                  style: const TextStyle(fontWeight: FontWeight.w600),
+                ),
+                Padding(
+                  padding: const EdgeInsets.only(top: 2, bottom: 6),
+                  child: Text(s.about, style: TextStyle(color: t.muted)),
+                ),
+                if (s.choices.isEmpty)
+                  Field(
+                    id: EnvModel.settingId(s.name),
+                    label: s.name,
+                    showLabel: false,
+                    hint: 'Not set',
+                    text: m.shown(s),
+                    code: true,
+                    onChanged: (v) => m.typeSetting(s.name, v),
+                    onSubmit: () => m.saveSetting(s.name),
+                  ),
+                const SizedBox(height: 4),
+                Wrap(
+                  spacing: 4,
+                  runSpacing: 4,
+                  children: [
+                    for (final c in s.choices)
+                      Btn(
+                        c,
+                        id: EnvModel.choiceId(s.name, c),
+                        label: '${s.name}: $c',
+                        radio: true,
+                        on: s.value == c,
+                        onPressed: () => m.choose(s.name, c),
+                      ),
+                    if (s.choices.isEmpty)
+                      Btn(
+                        'Save',
+                        id: EnvModel.saveId(s.name),
+                        label: 'Save ${s.name}',
+                        onPressed: m.shown(s) == s.value
+                            ? null
+                            : () => m.saveSetting(s.name),
+                      ),
+                    if (s.changed)
+                      Btn(
+                        'Reset',
+                        id: EnvModel.resetId(s.name),
+                        label: 'Reset ${s.name}',
+                        onPressed: () => m.resetSetting(s.name),
+                      ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        const SizedBox(height: 8),
+      ],
+    );
+  }
+
+  Widget _changes(Tokens t) {
+    final m = model;
+    return Panel(
+      title: 'Changed on this computer',
+      tokens: t,
+      children: [
+        if (m.changes.isEmpty)
+          Empty(
+            'Nothing yet. What you or an agent changes here is listed, and '
+            'can be undone.',
+            t,
+          ),
+        for (final c in m.changes)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 4, 12, 4),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(EnvModel.words(c)),
+                      Text(
+                        c.by.isEmpty ? 'unknown' : c.by,
+                        style: TextStyle(color: t.muted, fontSize: 12),
+                      ),
+                    ],
+                  ),
+                ),
+                if (m.canUndo(c))
+                  Btn(
+                    'Undo',
+                    id: EnvModel.undoId(c.id),
+                    label: 'Undo: ${EnvModel.words(c)}',
+                    onPressed: () => m.undo(c.id),
+                  ),
+              ],
+            ),
+          ),
+        const SizedBox(height: 8),
+      ],
+    );
+  }
+}

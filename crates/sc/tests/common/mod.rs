@@ -7,6 +7,7 @@
 #![allow(dead_code)]
 
 pub mod hub;
+pub mod robot;
 
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use std::collections::BTreeMap;
@@ -191,7 +192,7 @@ impl Net {
 
 /// Removes what the machine running the tests may have set.
 pub fn clean(c: &mut Command) {
-    for (k, _) in std::env::vars_os() {
+    for (k, v) in std::env::vars_os() {
         let n = k.to_string_lossy().to_ascii_uppercase();
         if n.starts_with("SC_")
             || n.ends_with("_PROXY")
@@ -199,6 +200,13 @@ pub fn clean(c: &mut Command) {
             || n.starts_with("GIT_")
             || n.contains("GITHUB")
             || n == "GH_TOKEN"
+            // An agent's own session, whose texts a test would print.
+            || n.starts_with("CLAUDE")
+            || n.starts_with("CCR_")
+            || n.starts_with("ANTHROPIC")
+            || n.starts_with("AWS_")
+            || n.starts_with("CLOUDSDK_")
+            || (v.len() > 500 && n != "PATH")
         {
             c.env_remove(&k);
         }

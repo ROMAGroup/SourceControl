@@ -30,7 +30,7 @@ foundation.
   `sc` CLI and the HTML report.
 
 There is no network server yet ([where it will run](docs/design.md#where-it-runs-direction)) or review UI. The desktop UI has started in
-`app/` (three screens): Dart (AOT) + Flutter, usable by agents as fully as by people (studio lead, 2026-12-18;
+`app/` (five screens): Dart (AOT) + Flutter, usable by agents as fully as by people (studio lead, 2026-12-18;
 handbook standards/agent-operable-ui.md). scui (`ui/`) gets no new work.
 Flutter's budgets are in [docs/ui/engine.md](docs/ui/engine.md). What to build next: [BUILD.md](BUILD.md).
 
@@ -62,14 +62,12 @@ says "macOS: not tested (paused)".
 | `crates/sc/tests/history.rs` | History and governance tests; attacks named `t4x_...`/`t5x_...` after threat ids. |
 | `crates/sc/src/{net,access,web}.rs` | Everything that goes outside: the one HTTPS client, agent limits, reading pages ([docs/outside.md](docs/outside.md)). |
 | `crates/sc/src/github*`, `origin.rs`, `cli_github.rs` | GitHub: sign-in, looking around, importing; origins and licences. |
-| `crates/sc/src/{agent,cli_agent,mcp,running}.rs` | Agent runs in a harness, with tools over MCP. |
+| `crates/sc/src/{agent,mcp,running,env,jobs,hide,files}.rs`, `cli_{agent,env,files}.rs` | Agent runs and the coding environment ([docs/environment.md](docs/environment.md)). |
 | `crates/sc/tests/{outside,github,agent,rt*,rv_*}.rs`, `tests/common/` | The real `sc` against a stand-in internet, GitHub and harness; `r*` from red teams. |
 | `crates/sc/tests/integrity.rs` | Test integrity, checks, the new merge and sync; attacks named `t6x_...`. |
 | `crates/sc/tests/growth/` | "Is it linear?" timing check for tests; use it instead of a limit in seconds. |
 | `crates/sc/examples/bench.rs` | The benchmark behind `cargo xtask bench`. |
-| `docs/governance.md` | How business control works and its limits. |
-| `docs/integrity.md` | How test cheating is detected and prevented, and what it misses. |
-| `docs/merge.md` | How merging works and why. |
+| `docs/{governance,integrity,merge}.md` | Business control, test integrity, merging: how and their limits. |
 | `docs/audits.md` | Audits and red teams a project defines, and the example in `docs/audits/`. |
 | `xtask/` | Cross-platform repo tooling (`cargo xtask ...`). |
 | `scripts/no-python.sh` | CI's Python ban; `no-python-test.sh` tests it. |

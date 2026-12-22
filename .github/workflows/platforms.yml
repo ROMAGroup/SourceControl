@@ -106,8 +106,15 @@ jobs:
         working-directory: .
       - run: flutter config --no-analytics
       - run: flutter pub get --enforce-lockfile
+      # On every PR these run on Linux only. Here the app also works with a
+      # real sc: files, commands, environment.
+      - run: flutter test
+        env:
+          SC_BIN: ${{ github.workspace }}/target/debug/sc${{ matrix.target == 'windows' && '.exe' || '' }}
       - run: flutter build ${{ matrix.target }} --release
+        if: ${{ !cancelled() }}
       - name: Start it on a real repository
+        if: ${{ !cancelled() }}
         run: |
           exe=; run=
           [ "${{ matrix.target }}" = windows ] && exe=.exe || run="xvfb-run -a"
@@ -117,7 +124,7 @@ jobs:
           cd "$repo"
           "$out/sc$exe" init
           echo hi > a.txt
-          for s in changes agents imports; do
+          for s in code changes agents environment imports; do
             $run "$out/sourcecontrol$exe" --screen "$s" --dump-state > dump.txt
             cat dump.txt
             grep -q "\"screen\":\"$s\"" dump.txt

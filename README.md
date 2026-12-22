@@ -61,6 +61,11 @@ Working offline version control with business controls; no server yet.
   Claude Code, Codex, Gemini CLI or your own program a task in its own copy
   of the repository, with the web and GitHub within your limits. Its work
   waits on a branch for you, with a record of what it did and reached.
+- **A coding environment.** One description of how a project is set up,
+  built and tested, with variables, secrets and settings; agents have every
+  permission and work until the tests pass, also from another computer. The
+  desktop app edits, builds, tests and runs. See
+  [docs/environment.md](docs/environment.md).
 
 Not built yet: sync over the network, and the rest of [BUILD.md](BUILD.md).
 
@@ -113,8 +118,13 @@ sc github get ROMAGroup/Driftlight/engine vendor/engine   # a part, as files
 sc origins && sc origins update                           # licences; newer versions
 sc github clone ROMAGroup/Driftlight ../driftlight        # all of it, with history
 
+# Set up, build, test: docs/environment.md
+sc env && sc build && sc test                             # worked out from the files
+sc env put task lint cargo clippy && sc task lint
+sc jobs                                                   # what ran, and what it printed
+
 # Agents: docs/outside.md
-sc agent run "Fix the failing test in src/arena.rs" --harness claude --shell
+sc agent run "Fix the failing test in src/arena.rs" --harness claude   # builds and tests by itself
 sc agent list && sc merge agent/<run>
 sc agent connect claude                                  # the tools, in your own harness
 
@@ -145,6 +155,7 @@ forgets.
 - [docs/merge.md](docs/merge.md): how merging works and why
 - [docs/git-bridge.md](docs/git-bridge.md): importing from and exporting to Git
 - [docs/locks.md](docs/locks.md): file locks for files that cannot be merged
+- [docs/environment.md](docs/environment.md): the coding environment: build, test, settings, secrets, agents' permissions
 - [docs/outside.md](docs/outside.md): the web, GitHub and agent harnesses
 - [docs/security/](docs/security/): threat model, crypto, what lives where
 - [docs/agents/workflow.md](docs/agents/workflow.md): research, test, audit and red-team workflow

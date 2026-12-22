@@ -321,7 +321,7 @@ fn rta_6_an_agent_that_commits_loses_its_work() {
             {"sh": "\"$SC\" commit -m 'my work'"},
         ]),
     );
-    let r = run_as(&hub, &d, "x", &["--shell"]);
+    let r = run_as(&hub, &d, "x", &[]);
     let b = r["branch"].as_str().unwrap();
     let there = hub.net.sc(&d).args(["cat", b, "b.txt"]).output().unwrap();
     let kept = Path::new(r["workspace"].as_str().unwrap()).is_dir();
@@ -350,7 +350,7 @@ fn rta_7_a_commit_in_the_persons_name_comes_home_unreported() {
             {"write": ["b.txt", "b\n"]},
         ]),
     );
-    let r = run_as(&hub, &d, "x", &["--shell"]);
+    let r = run_as(&hub, &d, "x", &[]);
     // Refused, so no branch: then there is no history to look through.
     let log = hub
         .net
@@ -1331,7 +1331,7 @@ fn rtb_7_a_branch_pushed_ahead_of_the_run_keeps_the_copy() {
             {"sh": format!("cd '{}' && b=agent/$(basename $(dirname $OLDPWD)) && \"$SC\" switch -c $b && echo x > x.txt && \"$SC\" commit -m x && \"$SC\" switch main", d.display())},
         ]),
     );
-    let r = run_as(&hub, &d, "x", &["--shell"]);
+    let r = run_as(&hub, &d, "x", &[]);
     assert_eq!(r["outcome"], "refused", "{r}");
     assert_eq!(r["commit"], Value::Null);
     assert!(dir_of(&hub, &r).join("work/b.txt").is_file());
@@ -1504,7 +1504,7 @@ fn rtb_10_no_key_and_no_second_run_for_an_agent() {
             d.display()
         )}]),
     );
-    let r = run_as(&hub, &d, "x", &["--shell"]);
+    let r = run_as(&hub, &d, "x", &[]);
     assert!(
         r["summary"].as_str().unwrap().contains("already inside"),
         "{r}"

@@ -224,3 +224,70 @@ class Badge extends StatelessWidget {
     ),
   );
 }
+
+/// A button with a word on it. [main]: the one thing to do here.
+class Btn extends StatelessWidget {
+  const Btn(
+    this.text, {
+    super.key,
+    required this.id,
+    required this.onPressed,
+    this.label,
+    this.main = false,
+    this.on = false,
+    this.radio = false,
+  });
+  final String text, id;
+
+  /// Said instead of [text], where that alone would not tell.
+  final String? label;
+  final VoidCallback? onPressed;
+  final bool main;
+
+  /// The one chosen, of several.
+  final bool on, radio;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = Tokens.of(context);
+    final can = onPressed != null;
+    return Semantics(
+      identifier: id,
+      label: label,
+      excludeSemantics: label != null,
+      button: true,
+      enabled: can,
+      onTap: label == null ? null : onPressed,
+      inMutuallyExclusiveGroup: radio ? true : null,
+      checked: radio ? on : null,
+      child: Pressable(
+        onPressed: onPressed,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+          decoration: BoxDecoration(
+            color: main && can ? t.ink : null,
+            border: Border.all(
+              color: main && can
+                  ? t.ink
+                  : on
+                  ? t.focus
+                  : t.line,
+            ),
+            borderRadius: BorderRadius.circular(6),
+          ),
+          child: Text(
+            radio && on ? '✓ $text' : text,
+            style: TextStyle(
+              fontWeight: on ? FontWeight.w600 : null,
+              color: main && can
+                  ? t.panel
+                  : can
+                  ? t.ink
+                  : t.muted,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}

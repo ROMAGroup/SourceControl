@@ -3,6 +3,7 @@
 // matches its id in ChangesModel.dumpState().
 import 'package:flutter/widgets.dart';
 
+import 'editor.dart';
 import 'model.dart';
 import 'parts.dart';
 import 'sc_source.dart';
@@ -75,6 +76,30 @@ class _ChangesPanel extends StatelessWidget {
           Empty('Press Refresh to read this repository.', tokens)
         else if (changes.isEmpty)
           Empty('No changes. Edit a file, then press Refresh.', tokens),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+          child: Row(
+            children: [
+              Expanded(
+                child: Field(
+                  id: 'message',
+                  label: 'What did you change?',
+                  showLabel: false,
+                  text: model.message,
+                  onChanged: model.typeMessage,
+                  onSubmit: model.commit,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Btn(
+                'Commit all',
+                id: 'commit',
+                main: true,
+                onPressed: model.canCommit ? model.commit : null,
+              ),
+            ],
+          ),
+        ),
         for (final c in changes)
           Semantics(
             identifier: ChangesModel.changeId(c.path),

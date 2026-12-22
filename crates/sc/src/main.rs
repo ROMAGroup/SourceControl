@@ -2,6 +2,8 @@
 //! for agents. Exit codes: 0 ok, 1 check failed, 2 usage or setup error.
 
 mod cli_agent;
+mod cli_env;
+mod cli_files;
 mod cli_github;
 mod cli_outside;
 mod cli_repo;
@@ -56,6 +58,64 @@ enum Cmd {
     /// program you name, and see what it did.
     #[command(subcommand)]
     Agent(cli_agent::AgentCmd),
+    /// How this project is set up, built and tested: commands, variables,
+    /// secrets, and what was changed about them.
+    Env {
+        #[command(subcommand)]
+        cmd: Option<cli_env::EnvCmd>,
+    },
+    /// Settings of this project on this computer, agents' too.
+    Settings {
+        #[command(subcommand)]
+        cmd: Option<cli_env::SettingsCmd>,
+    },
+    /// Make a fresh copy of this project ready to build.
+    Setup {
+        #[command(flatten)]
+        how: cli_env::RunArgs,
+    },
+    /// Build this project, on every core.
+    Build {
+        #[command(flatten)]
+        how: cli_env::RunArgs,
+        /// More arguments for the build command.
+        #[arg(last = true)]
+        more: Vec<String>,
+    },
+    /// Test this project, on every core.
+    Test {
+        #[command(flatten)]
+        how: cli_env::RunArgs,
+        /// More arguments for the test command.
+        #[arg(last = true)]
+        more: Vec<String>,
+    },
+    /// Run another command this project names.
+    Task {
+        name: String,
+        #[command(flatten)]
+        how: cli_env::RunArgs,
+        /// More arguments for it.
+        #[arg(last = true)]
+        more: Vec<String>,
+    },
+    /// Run any command in this project's environment.
+    Exec {
+        #[command(flatten)]
+        how: cli_env::RunArgs,
+        /// One argument is a line for the shell; several are a program and
+        /// its arguments.
+        #[arg(required = true, trailing_var_arg = true)]
+        command: Vec<String>,
+    },
+    /// Commands that ran or run for this project, and what they printed.
+    Jobs {
+        #[command(subcommand)]
+        cmd: Option<cli_env::JobsCmd>,
+    },
+    /// Read, write and search this project's files, for an editor.
+    #[command(subcommand)]
+    Files(cli_files::FilesCmd),
     /// What agents may reach outside this repository, and what they did reach.
     Reach {
         #[command(subcommand)]
@@ -155,6 +215,7 @@ type Res = Result<ExitCode, Box<dyn std::error::Error>>;
 const STACK_BYTES: usize = 16 << 20;
 
 fn main() -> ExitCode {
+    sc::running::keep_own_output();
     let r = match std::thread::Builder::new()
         .name("sc".into())
         .stack_size(STACK_BYTES)
@@ -183,6 +244,15 @@ fn run() -> ExitCode {
         Cmd::Origins { cmd } => {
             return cli_outside::finish(cli_github::origins(cmd, &cli.who), &cli.who);
         }
+        Cmd::Env { cmd } => cli_env::env_cmd(cmd, &cli.who),
+        Cmd::Settings { cmd } => cli_env::settings_cmd(cmd, &cli.who),
+        Cmd::Setup { how } => cli_env::setup(&how, &cli.who),
+        Cmd::Build { how, more } => cli_env::task("build", &more, &how, &cli.who),
+        Cmd::Test { how, more } => cli_env::task("test", &more, &how, &cli.who),
+        Cmd::Task { name, how, more } => cli_env::task(&name, &more, &how, &cli.who),
+        Cmd::Exec { how, command } => cli_env::exec(&command, &how, &cli.who),
+        Cmd::Jobs { cmd } => cli_env::jobs_cmd(cmd),
+        Cmd::Files(cmd) => cli_files::files_cmd(cmd),
         Cmd::Reach { cmd } => return cli_outside::finish(cli_outside::reach(cmd), &cli.who),
         Cmd::Agent(cmd) => return cli_outside::finish(cli_agent::agent(cmd, &cli.who), &cli.who),
         Cmd::Key {

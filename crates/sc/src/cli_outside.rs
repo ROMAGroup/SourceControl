@@ -92,7 +92,8 @@ pub fn finish(r: Res, who: &Who) -> ExitCode {
                 );
             } else {
                 // Nobody may be reading any more; the exit code still counts.
-                let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("sc: {e}\n"));
+                let _ =
+                    std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("sc: {e}\n"));
             }
             let net = |e: &AccessError| {
                 matches!(

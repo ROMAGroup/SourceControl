@@ -1723,7 +1723,9 @@ pub(crate) fn shell(command: &str) -> std::process::Command {
     {
         use std::os::windows::process::CommandExt;
         let mut c = std::process::Command::new("cmd");
-        c.arg("/C").raw_arg(command);
+        // `/S` takes off the first and the last quote and nothing else;
+        // without it a command with two quoted parts loses quotes it needs.
+        c.raw_arg(format!("/S /C \"{command}\""));
         c
     }
     #[cfg(not(windows))]

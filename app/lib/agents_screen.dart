@@ -1,72 +1,14 @@
-// The Agents and Imports screens, and the switch between screens.
+// The Agents and Imports screens, and the frame around every screen.
 import 'package:flutter/widgets.dart';
 
 import 'agents_model.dart';
 import 'agents_source.dart';
-import 'changes_screen.dart';
 import 'parts.dart';
 import 'theme.dart';
 
-/// The whole app: one screen at a time, with tabs in the rail.
-class AppScreens extends StatelessWidget {
-  const AppScreens({super.key, required this.model});
-  final AppModel model;
-
-  @override
-  Widget build(BuildContext context) => ListenableBuilder(
-    listenable: model,
-    builder: (context, _) {
-      final tabs = _Tabs(model: model, tokens: Tokens.of(context));
-      return switch (model.screen) {
-        Screen.changes => ChangesScreen(model: model.changes, tabs: tabs),
-        Screen.agents => AgentsScreen(model: model.agents, tabs: tabs),
-        Screen.imports => ImportsScreen(model: model.imports, tabs: tabs),
-      };
-    },
-  );
-}
-
-class _Tabs extends StatelessWidget {
-  const _Tabs({required this.model, required this.tokens});
-  final AppModel model;
-  final Tokens tokens;
-
-  @override
-  Widget build(BuildContext context) => Wrap(
-    spacing: 4,
-    children: [
-      for (final s in Screen.values)
-        Semantics(
-          identifier: s.id,
-          button: true,
-          selected: model.screen == s,
-          child: Pressable(
-            onPressed: () => model.show(s),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-              child: Text(
-                s.title,
-                // Weight and underline too: never colour alone.
-                style: TextStyle(
-                  color: model.screen == s
-                      ? const Color(0xFFFFFFFF)
-                      : tokens.railText,
-                  fontWeight: model.screen == s ? FontWeight.w600 : null,
-                  decoration: model.screen == s
-                      ? TextDecoration.underline
-                      : null,
-                  decorationColor: const Color(0xFFFFFFFF),
-                ),
-              ),
-            ),
-          ),
-        ),
-    ],
-  );
-}
-
-class _Frame extends StatelessWidget {
-  const _Frame({
+class Frame extends StatelessWidget {
+  const Frame({
+    super.key,
     required this.model,
     required this.where,
     required this.child,
@@ -110,7 +52,7 @@ class _Frame extends StatelessWidget {
 }
 
 /// How many of [n], in words.
-String _count(int n, String one, String many) =>
+String countOf(int n, String one, String many) =>
     n == 0 ? 'No $many' : '$n ${n == 1 ? one : many}';
 
 class AgentsScreen extends StatelessWidget {
@@ -124,12 +66,12 @@ class AgentsScreen extends StatelessWidget {
     builder: (context, _) {
       final t = Tokens.of(context);
       final run = model.run;
-      return _Frame(
+      return Frame(
         model: model,
         tabs: tabs,
         where: model.loadedAt == null
             ? 'Not loaded'
-            : _count(model.runs.length, 'agent run', 'agent runs'),
+            : countOf(model.runs.length, 'agent run', 'agent runs'),
         child: TwoPanes(
           first: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -145,7 +87,7 @@ class AgentsScreen extends StatelessWidget {
                   tokens: t,
                   children: [Empty('Choose a run to see what it did.', t)],
                 )
-              : _RunPanel(run: run, reached: model.reached, tokens: t),
+              : _RunPanel(model: model, run: run, tokens: t),
         ),
       );
     },
@@ -207,8 +149,10 @@ class _StartPanelState extends State<_StartPanel> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Text(
-                'It works in its own copy, without private files. Its work '
-                'waits on a branch until you merge it.',
+                'It works by itself in its own copy, without private files: '
+                'it sets up, builds, tests and mends until everything '
+                'passes. Its work waits on a branch until you merge it. '
+                'Environment says what an agent may do.',
                 style: TextStyle(color: t.muted),
               ),
               const SizedBox(height: 10),
@@ -374,7 +318,7 @@ class _RunsPanel extends StatelessWidget {
                           ),
                         ),
                         Text(
-                          '${r.harness} · ${_count(r.changed, 'file', 'files')} changed',
+                          '${r.harness} · ${countOf(r.changed, 'file', 'files')} changed',
                           style: TextStyle(color: tokens.muted, fontSize: 12),
                         ),
                       ],
@@ -397,16 +341,17 @@ class _RunsPanel extends StatelessWidget {
 
 class _RunPanel extends StatelessWidget {
   const _RunPanel({
+    required this.model,
     required this.run,
-    required this.reached,
     required this.tokens,
   });
+  final AgentsModel model;
   final AgentRun run;
-  final List<Reached> reached;
   final Tokens tokens;
 
   @override
   Widget build(BuildContext context) {
+    final reached = model.reached;
     final muted = TextStyle(color: tokens.muted);
     final data = TextStyle(fontFamily: mono, fontSize: 13, color: tokens.ink);
     Widget head(String s) => Padding(
@@ -426,9 +371,48 @@ class _RunPanel extends StatelessWidget {
               Text(
                 '${outcomeWords(run.outcome)} · ${run.harness}'
                 '${run.shell ? ' · could run commands' : ''}'
-                '${run.private ? ' · had the private files' : ''}',
+                '${run.private ? ' · had the private files' : ''}'
+                '${run.sentBack == 0 ? '' : ' · mended ${countOf(run.sentBack, 'time', 'times')}'}'
+                '${run.merged ? ' · merged' : ''}',
                 style: muted,
               ),
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Wrap(
+                  spacing: 4,
+                  runSpacing: 4,
+                  children: [
+                    if (run.running && !run.open)
+                      Btn('Stop', id: 'stop-run', onPressed: model.stop),
+                    if (run.canMerge)
+                      Btn(
+                        'Merge',
+                        id: 'merge-run',
+                        main: true,
+                        onPressed: model.merge,
+                      ),
+                    if (run.changed > 0 && model.diff == null)
+                      Btn(
+                        'Show the lines',
+                        id: 'show-diff',
+                        onPressed: model.showDiff,
+                      ),
+                  ],
+                ),
+              ),
+              if (run.notes.isNotEmpty) ...[
+                head('Look at this first'),
+                for (final n in run.notes) Text(n),
+              ],
+              if (run.checks.isNotEmpty) ...[
+                head('Checked'),
+                for (final c in run.checks)
+                  Text(
+                    '${c.name} ${c.passed ? 'passed' : 'failed'} in '
+                    '${c.seconds.toStringAsFixed(1)} s',
+                    style: TextStyle(color: c.passed ? null : tokens.error),
+                  ),
+              ],
               if (run.why case final w?) ...[head('Why'), Text(w)],
               if (run.summary.isNotEmpty) ...[
                 head('What the agent says'),
@@ -442,6 +426,10 @@ class _RunPanel extends StatelessWidget {
                 head('To take it'),
                 Text('sc diff ${_short(run.base)} ${run.branch}', style: data),
                 Text('sc merge ${run.branch}', style: data),
+              ],
+              if (model.diff case final d?) ...[
+                head('Lines'),
+                _Lines(d, tokens),
               ],
               if (run.leftOut.isNotEmpty) ...[
                 head('Not on the branch'),
@@ -470,6 +458,44 @@ class _RunPanel extends StatelessWidget {
   }
 }
 
+/// A diff: what came and went, tinted, and marked with + and - too.
+class _Lines extends StatelessWidget {
+  const _Lines(this.diff, this.tokens);
+  final String diff;
+  final Tokens tokens;
+  static const _most = 1000;
+
+  @override
+  Widget build(BuildContext context) {
+    final all = diff.trimRight().split('\n');
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        for (final l in all.take(_most))
+          Container(
+            // The names of the files are not lines of them.
+            color: l.startsWith('+++ ') || l.startsWith('--- ')
+                ? null
+                : l.startsWith('+')
+                ? tokens.good.withValues(alpha: 0.12)
+                : l.startsWith('-')
+                ? tokens.error.withValues(alpha: 0.10)
+                : null,
+            child: Text(
+              l,
+              style: const TextStyle(fontFamily: mono, fontSize: 12),
+            ),
+          ),
+        if (all.length > _most)
+          Text(
+            'and ${all.length - _most} more lines',
+            style: TextStyle(color: tokens.muted),
+          ),
+      ],
+    );
+  }
+}
+
 String _short(String id) => id.length < 12 ? id : id.substring(0, 12);
 
 class ImportsScreen extends StatelessWidget {
@@ -483,12 +509,12 @@ class ImportsScreen extends StatelessWidget {
     builder: (context, _) {
       final t = Tokens.of(context);
       final all = model.imports;
-      return _Frame(
+      return Frame(
         model: model,
         tabs: tabs,
         where: all == null
             ? 'Not loaded'
-            : _count(all.length, 'import', 'imports'),
+            : countOf(all.length, 'import', 'imports'),
         child: LayoutBuilder(
           builder: (context, box) => ListView(
             padding: EdgeInsets.all(box.maxWidth < 640 ? 16 : 24),
@@ -561,7 +587,7 @@ class _ImportRow extends StatelessWidget {
               style: small,
             ),
             Text(
-              '${_count(i.files, 'file', 'files')}'
+              '${countOf(i.files, 'file', 'files')}'
               '${i.edited == 0 ? '' : ', ${i.edited} edited here'}'
               '${i.missing == 0 ? '' : ', ${i.missing} missing'}',
               style: small,
