@@ -1129,7 +1129,7 @@ impl Hub {
         }
         let v = self.post(
             "https://github.com/login/device/code",
-            &format!("client_id={client}&scope=repo"),
+            &format!("client_id={client}"),
         )?;
         let said = |v: &serde_json::Value| {
             let m = v["error_description"].as_str().or(v["error"].as_str());

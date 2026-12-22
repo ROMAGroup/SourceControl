@@ -73,13 +73,27 @@ pub enum ReachCmd {
 
 type Res = Result<ExitCode, Box<dyn std::error::Error>>;
 
-/// Turns an error into its message and exit code.
-pub fn finish(r: Res) -> ExitCode {
+/// Turns an error into its message and exit code. For an agent, what may
+/// hold a name or a sentence that GitHub or a repository chose is marked as
+/// someone else's, like every other word of theirs.
+pub fn finish(r: Res, who: &Who) -> ExitCode {
     match r {
         Ok(c) => c,
         Err(e) => {
-            // Nobody may be reading any more; the exit code still counts.
-            let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("sc: {e}\n"));
+            let theirs = e.is::<RepoError>()
+                || matches!(e.downcast_ref::<GithubError>(), Some(g) if !matches!(g, GithubError::Access(_)));
+            if theirs && who.by().agent.is_some() {
+                eprintln!(
+                    "sc: it did not work. {}",
+                    sc::web::for_agent(
+                        "this message, which can hold names chosen on GitHub",
+                        &e.to_string()
+                    )
+                );
+            } else {
+                // Nobody may be reading any more; the exit code still counts.
+                let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("sc: {e}\n"));
+            }
             let net = |e: &AccessError| {
                 matches!(
                     e,

@@ -108,12 +108,20 @@ const LIST_CAP: usize = 200;
 /// An empty directory used as `core.hooksPath`, so no hook ever runs.
 /// Made once per process with a random name, so nobody can plant one.
 fn no_hooks() -> Result<&'static Path> {
-    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    if let Some(d) = DIR.get() {
+    if let Some(d) = NO_HOOKS.get() {
         return Ok(d);
     }
     let d = scratch_dir("no-hooks")?;
-    Ok(DIR.get_or_init(|| d))
+    Ok(NO_HOOKS.get_or_init(|| d))
+}
+static NO_HOOKS: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Deletes the empty folder this process made for [`git`]: the last thing a
+/// program does.
+pub fn tidy() {
+    if let Some(d) = NO_HOOKS.get() {
+        let _ = fs::remove_dir(d);
+    }
 }
 
 /// `dir` as git takes it. The real path of a folder on Windows starts with

@@ -473,98 +473,114 @@ fn say_got(g: &Got, agent: bool) {
     }
 }
 
-fn pulled(p: &link::Pulled, json: bool, cloned: Option<&std::path::Path>) -> Res {
+fn pulled(p: &link::Pulled, json: bool, agent: bool, cloned: Option<&std::path::Path>) -> Res {
     if json {
         println!("{}", serde_json::to_string(p)?);
     } else {
-        println!(
-            "{} new commit(s) from {} ({})",
-            p.import.commits,
-            p.repo,
-            p.branches.join(", ")
-        );
-        if let Some(d) = cloned {
-            println!(
-                "your copy is in {}, on branch {}; `sc github pull` brings in what is new later",
-                d.display(),
-                p.branch
-            );
-            if !p.public {
-                println!("its files are private here, as on GitHub");
-            } else {
-                println!(
-                    "its files are marked public here, as on GitHub. Private work goes under a `private` line in .sc-visibility"
-                );
-            }
-        }
-        if p.other_branches > 0 && cloned.is_some() {
-            println!(
-                "{} other branch(es) left out; --branch or --all-branches brings them",
-                p.other_branches
-            );
-        }
-        for b in p
-            .import
-            .branches
-            .iter()
-            .filter(|b| b.outcome == "rewritten")
-        {
-            println!(
-                "GitHub's history was rewritten: {} now follows the new one",
-                b.name
-            );
-        }
-        match p.merged.as_deref() {
-            Some("conflicts") => println!(
-                "{} and GitHub's version changed the same lines: see `sc conflicts`, then `sc commit`",
-                p.branch
-            ),
-            Some(m) => println!("{}: {m}", p.branch),
-            None if cloned.is_none() => {
-                println!(
-                    "nothing merged into {}; `sc merge github/...` does",
-                    p.branch
-                )
-            }
-            None => {}
-        }
-        for (what, list) in [
-            ("symbolic links, not imported", &p.import.symlinks),
-            ("submodules, not imported", &p.import.submodules),
-            ("never stored", &p.import.never),
-            ("private, left out", &p.import.private_skipped),
-            ("look at these (scanner warning)", &p.import.review),
-            ("gone on GitHub, what came in stays", &p.gone_branches),
-            (
-                "left out, their names cannot be used here",
-                &p.unusable_branches,
-            ),
-            (
-                "large files (Git LFS), here as pointers only; `sc github get` brings them whole",
-                &p.large_files,
-            ),
-        ] {
-            if !list.is_empty() {
-                let more = list.len().saturating_sub(10);
-                let tail = if more > 0 {
-                    format!(" and {more} more")
-                } else {
-                    String::new()
-                };
-                println!(
-                    "{what}: {}{tail}",
-                    list.iter()
-                        .take(10)
-                        .map(|n| access::clean_line(n))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                );
-            }
+        let t = pulled_text(p, cloned);
+        if agent {
+            println!("{}", for_agent("a pull from GitHub", &t));
+        } else {
+            println!("{t}");
         }
     }
     Ok(ExitCode::from(u8::from(
         p.merged.as_deref() == Some("conflicts"),
     )))
+}
+
+/// What a pull or clone did, in words. Branches and files have names that
+/// GitHub's side chose.
+pub fn pulled_text(p: &link::Pulled, cloned: Option<&std::path::Path>) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = |s: String| lines.push(s);
+    let clean = |l: &[String]| {
+        l.iter()
+            .map(|n| access::clean_line(n))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    line(format!(
+        "{} new commit(s) from {} ({})",
+        p.import.commits,
+        p.repo,
+        clean(&p.branches)
+    ));
+    if let Some(d) = cloned {
+        line(format!(
+            "your copy is in {}, on branch {}; `sc github pull` brings in what is new later",
+            d.display(),
+            p.branch
+        ));
+        if !p.public {
+            line("its files are private here, as on GitHub".to_string());
+        } else {
+            line("its files are marked public here, as on GitHub. Private work goes under a `private` line in .sc-visibility".to_string());
+        }
+    }
+    if p.other_branches > 0 && cloned.is_some() {
+        line(format!(
+            "{} other branch(es) left out; --branch or --all-branches brings them",
+            p.other_branches
+        ));
+    }
+    for b in p
+        .import
+        .branches
+        .iter()
+        .filter(|b| b.outcome == "rewritten")
+    {
+        line(format!(
+            "GitHub's history was rewritten: {} now follows the new one",
+            b.name
+        ));
+    }
+    match p.merged.as_deref() {
+        Some("conflicts") => line(format!(
+            "{} and GitHub's version changed the same lines: see `sc conflicts`, then `sc commit`",
+            p.branch
+        )),
+        Some(m) => line(format!("{}: {m}", p.branch)),
+        None if cloned.is_none() => line(format!(
+            "nothing merged into {}; `sc merge github/...` does",
+            p.branch
+        )),
+        None => {}
+    }
+    for (what, list) in [
+        ("symbolic links, not imported", &p.import.symlinks),
+        ("submodules, not imported", &p.import.submodules),
+        ("never stored", &p.import.never),
+        ("private, left out", &p.import.private_skipped),
+        ("look at these (scanner warning)", &p.import.review),
+        ("gone on GitHub, what came in stays", &p.gone_branches),
+        (
+            "left out, their names cannot be used here",
+            &p.unusable_branches,
+        ),
+        (
+            "large files (Git LFS), here as pointers only; `sc github get` brings them whole",
+            &p.large_files,
+        ),
+    ] {
+        if !list.is_empty() {
+            let more = list.len().saturating_sub(10);
+            let tail = if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            };
+            line(format!(
+                "{what}: {}{tail}",
+                list.iter()
+                    .take(10)
+                    .map(|n| access::clean_line(n))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+    }
+    lines.join("\n")
 }
 
 pub fn github(cmd: GithubCmd, who: &Who) -> Res {
@@ -805,7 +821,7 @@ pub fn github(cmd: GithubCmd, who: &Who) -> Res {
                     max_bytes: mb(max_mb),
                 },
             )?;
-            return pulled(&p, json, Some(&dir));
+            return pulled(&p, json, hub.outside().access.is_some(), Some(&dir));
         }
         GithubCmd::Connect {
             repo,
@@ -845,7 +861,7 @@ pub fn github(cmd: GithubCmd, who: &Who) -> Res {
                     max_bytes: mb(max_mb),
                 },
             )?;
-            return pulled(&p, json, None);
+            return pulled(&p, json, hub.outside().access.is_some(), None);
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -948,6 +964,13 @@ pub fn origins_text(v: &[origin::Found]) -> String {
     }
     v.iter()
         .map(|f| {
+            if let Some(e) = &f.error {
+                return format!(
+                    "{}\n    CANNOT BE READ: {}",
+                    f.record,
+                    access::clean_line(e)
+                );
+            }
             format!(
                 "{}\n    from {}\n    {} file(s), licence {}{}",
                 f.record,
@@ -972,37 +995,54 @@ pub fn origins_text(v: &[origin::Found]) -> String {
 
 pub fn origins(cmd: Option<OriginsCmd>, who: &Who) -> Res {
     let r = here()?;
+    // The records hold names and addresses that the sources chose.
+    let say = |text: &str| {
+        if who.by().agent.is_some() {
+            println!("{}", for_agent("the records of imports", text));
+        } else {
+            println!("{text}");
+        }
+    };
     match cmd.unwrap_or(OriginsCmd::List { json: false }) {
         OriginsCmd::List { json } => {
             let v = origin::list(r.root())?;
             if json {
                 println!("{}", serde_json::to_string(&v)?);
             } else {
-                println!("{}", origins_text(&v));
+                say(&origins_text(&v));
             }
+            return Ok(ExitCode::from(u8::from(
+                v.iter().any(|f| f.error.is_some()),
+            )));
         }
         OriginsCmd::Check { json } => {
             let v = origin::list(r.root())?;
             let bad: Vec<_> = v
                 .iter()
-                .filter(|f| f.concern.is_some() || !f.missing.is_empty())
+                .filter(|f| f.concern.is_some() || !f.missing.is_empty() || f.error.is_some())
                 .collect();
             if json {
                 println!("{}", json!({ "ok": bad.is_empty(), "problems": bad }));
             } else {
+                let mut lines = Vec::new();
                 for f in &bad {
-                    if let Some(c) = &f.concern {
-                        println!("{}: {}", f.record, access::clean_line(c));
+                    if let Some(c) = f.concern.as_ref().or(f.error.as_ref()) {
+                        lines.push(format!("{}: {}", f.record, access::clean_line(c)));
                     }
                     if !f.missing.is_empty() {
-                        println!(
+                        lines.push(format!(
                             "{}: missing {}",
                             f.record,
                             access::clean_line(&f.missing.join(", "))
-                        );
+                        ));
                     }
                 }
-                println!("{} import(s), {} need a person to look", v.len(), bad.len());
+                lines.push(format!(
+                    "{} import(s), {} need a person to look",
+                    v.len(),
+                    bad.len()
+                ));
+                say(&lines.join("\n"));
             }
             return Ok(ExitCode::from(u8::from(!bad.is_empty())));
         }
@@ -1023,13 +1063,13 @@ pub fn origins(cmd: Option<OriginsCmd>, who: &Who) -> Res {
                     return Err("--ref needs the folder or file to update".into());
                 }
                 None => {
-                    // Files saved from the web have nothing to follow.
-                    let web: Vec<String> = origin::list(r.root())?
+                    // Files saved from the web have nothing to follow. A
+                    // record that cannot be read is tried, so it is told.
+                    origin::list(r.root())?
                         .into_iter()
-                        .filter(|f| f.origin.source == "github")
+                        .filter(|f| f.origin.source == "github" || f.error.is_some())
                         .map(|f| f.record)
-                        .collect();
-                    web
+                        .collect()
                 }
             };
             let mut done = Vec::new();
@@ -1080,7 +1120,7 @@ pub fn origins(cmd: Option<OriginsCmd>, who: &Who) -> Res {
                         p.display()
                     );
                 }
-                None => print!("{text}"),
+                None => say(text.trim_end()),
             }
         }
     }

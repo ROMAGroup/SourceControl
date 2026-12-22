@@ -155,7 +155,7 @@ type Res = Result<ExitCode, Box<dyn std::error::Error>>;
 const STACK_BYTES: usize = 16 << 20;
 
 fn main() -> ExitCode {
-    match std::thread::Builder::new()
+    let r = match std::thread::Builder::new()
         .name("sc".into())
         .stack_size(STACK_BYTES)
         .spawn(run)
@@ -166,18 +166,24 @@ fn main() -> ExitCode {
             eprintln!("sc: could not start: {e}");
             ExitCode::from(2)
         }
-    }
+    };
+    sc::repo::tidy();
+    r
 }
 
 fn run() -> ExitCode {
     let cli = Cli::parse();
     let r = match cli.cmd {
         Cmd::Repo(cmd) => return cli_repo::run(cmd, &cli.who),
-        Cmd::Web(cmd) => return cli_outside::finish(cli_outside::web(cmd, &cli.who)),
-        Cmd::Github(cmd) => return cli_outside::finish(cli_github::github(cmd, &cli.who)),
-        Cmd::Origins { cmd } => return cli_outside::finish(cli_github::origins(cmd, &cli.who)),
-        Cmd::Agent(cmd) => return cli_outside::finish(cli_agent::agent(cmd, &cli.who)),
-        Cmd::Reach { cmd } => return cli_outside::finish(cli_outside::reach(cmd)),
+        Cmd::Web(cmd) => return cli_outside::finish(cli_outside::web(cmd, &cli.who), &cli.who),
+        Cmd::Github(cmd) => {
+            return cli_outside::finish(cli_github::github(cmd, &cli.who), &cli.who);
+        }
+        Cmd::Origins { cmd } => {
+            return cli_outside::finish(cli_github::origins(cmd, &cli.who), &cli.who);
+        }
+        Cmd::Reach { cmd } => return cli_outside::finish(cli_outside::reach(cmd), &cli.who),
+        Cmd::Agent(cmd) => return cli_outside::finish(cli_agent::agent(cmd, &cli.who), &cli.who),
         Cmd::Key {
             cmd: KeyCmd::New { path },
         } => key_new(&path),

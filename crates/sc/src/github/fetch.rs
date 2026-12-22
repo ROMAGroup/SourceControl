@@ -12,6 +12,8 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 /// Settings of the person's Git that say how to reach the internet from
@@ -33,6 +35,85 @@ const MAX_LISTING: u64 = 128 << 20;
 const ASK_TIME: Duration = Duration::from_secs(5 * 60);
 const FETCH_TIME: Duration = Duration::from_secs(60 * 60);
 
+/// Temporary folders of this process, and whether it was told to stop.
+static OPEN: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+static STOPPED: AtomicBool = AtomicBool::new(false);
+
+fn open_folders() -> std::sync::MutexGuard<'static, Vec<PathBuf>> {
+    OPEN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// From here on Ctrl-C (and being asked to end) deletes what is in [`OPEN`]
+/// first: it can hold the files of a private repository.
+fn tidy_when_stopped() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let (ready, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            if rt.block_on(asked_to_stop(&ready)).is_err() {
+                return;
+            }
+            STOPPED.store(true, Relaxed);
+            // The folders git is writing in are its own to close first; the
+            // thread that watches it looks every fifth of a second.
+            let end = Instant::now() + Duration::from_secs(3);
+            loop {
+                let left: Vec<PathBuf> = open_folders().clone();
+                let gone = left
+                    .iter()
+                    .filter(|d| std::fs::remove_dir_all(d).is_err() && d.exists())
+                    .count()
+                    == 0;
+                if (gone && !BUSY.load(Relaxed)) || Instant::now() > end {
+                    crate::repo::tidy();
+                    std::process::exit(130);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        // Set up before the first folder is made. It fails only where there
+        // are no signals to wait for.
+        let _ = wait.recv();
+    });
+}
+
+/// Whether [`watched`] has a program running.
+static BUSY: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+async fn asked_to_stop(ready: &std::sync::mpsc::Sender<()>) -> std::io::Result<()> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut int = signal(SignalKind::interrupt())?;
+    let mut term = signal(SignalKind::terminate())?;
+    let mut hup = signal(SignalKind::hangup())?;
+    let _ = ready.send(());
+    tokio::select! {
+        _ = int.recv() => {}
+        _ = term.recv() => {}
+        _ = hup.recv() => {}
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+async fn asked_to_stop(ready: &std::sync::mpsc::Sender<()>) -> std::io::Result<()> {
+    use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close};
+    let (mut c, mut b, mut x) = (ctrl_c()?, ctrl_break()?, ctrl_close()?);
+    let _ = ready.send(());
+    tokio::select! {
+        _ = c.recv() => {}
+        _ = b.recv() => {}
+        _ = x.recv() => {}
+    }
+    Ok(())
+}
+
 /// A temporary bare Git repository, deleted when dropped.
 #[derive(Debug)]
 pub struct Scratch(PathBuf);
@@ -40,7 +121,11 @@ pub struct Scratch(PathBuf);
 impl Scratch {
     /// Makes an empty one.
     pub fn new() -> Result<Scratch> {
+        tidy_when_stopped();
+        let mut open = open_folders();
         let dir = crate::repo::scratch_dir("github")?;
+        open.push(dir.clone());
+        drop(open);
         let s = Scratch(dir.join("git"));
         init_bare(&s.0)?;
         Ok(s)
@@ -56,6 +141,7 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         if let Some(d) = self.0.parent() {
             let _ = remove_dir(d);
+            open_folders().retain(|o| o != d);
         }
     }
 }
@@ -69,6 +155,59 @@ pub fn init_bare(dir: &Path) -> Result<()> {
     let mut c = crate::repo::git_command(dir);
     c.args(["init", "-q", "--bare", "--template=", "."]);
     run(&mut c, "init", None).map(|_| ())
+}
+
+/// Opens Git's kept copy at `dir`, or makes it. Whoever can write in the
+/// project can write in it, so nothing in it that git acts on is believed:
+/// its settings can name a program to run, and other files send it to
+/// objects elsewhere (RV96-13). What stays is objects, which git checks
+/// against their ids, and refs, which the fetch sets again.
+pub fn open_kept(dir: &Path) -> Result<()> {
+    // A link would have git write somewhere else.
+    match std::fs::symlink_metadata(dir) {
+        Ok(m) if m.is_symlink() || !m.is_dir() => std::fs::remove_file(dir)?,
+        Ok(_) if holds_a_link(dir)? => remove_dir(dir)?,
+        _ => {}
+    }
+    std::fs::create_dir_all(dir)?;
+    for d in [dir.to_path_buf(), dir.join("objects")] {
+        for e in std::fs::read_dir(&d).into_iter().flatten() {
+            let e = e?;
+            let name = e.file_name();
+            let keep = if d == dir {
+                ["HEAD", "objects", "refs", "packed-refs"]
+                    .iter()
+                    .any(|k| name == *k)
+            } else {
+                name != "info"
+            };
+            if keep {
+                continue;
+            }
+            if e.file_type()?.is_dir() {
+                remove_dir(&e.path())?;
+            } else {
+                std::fs::remove_file(e.path())?;
+            }
+        }
+    }
+    init_bare(dir)?;
+    std::fs::write(
+        dir.join("config"),
+        "[core]\n\trepositoryformatversion = 0\n\tbare = true\n",
+    )?;
+    Ok(())
+}
+
+fn holds_a_link(dir: &Path) -> Result<bool> {
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        let t = e.file_type()?;
+        if t.is_symlink() || (t.is_dir() && holds_a_link(&e.path())?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn spawn_err(e: std::io::Error) -> GithubError {
@@ -186,6 +325,14 @@ pub struct Refs {
 }
 
 impl Refs {
+    /// `commit` is the newest of some branch or tag.
+    pub fn is_tip(&self, commit: &str) -> bool {
+        self.branches
+            .values()
+            .chain(self.tags.values())
+            .any(|c| c == commit)
+    }
+
     /// The commit `name` stands for: a branch, a tag or a whole commit id.
     pub fn resolve(&self, name: &str) -> Option<String> {
         self.branches
@@ -464,6 +611,7 @@ impl Hub {
             "--no-tags",
             "--no-write-fetch-head",
             "--recurse-submodules=no",
+            "--stdin",
             "--",
         ])
         .arg(repo.git_url());
@@ -482,12 +630,22 @@ impl Hub {
                 run(&mut d, "update-ref", None)?;
             }
         }
+        // Not as arguments: Windows takes about 32,000 characters of them.
+        let mut list = String::new();
         for b in branches {
             crate::repo::check_branch_name(b)?;
-            c.arg(format!("+refs/heads/{b}:refs/heads/{prefix}{b}"));
+            list.push_str(&format!("+refs/heads/{b}:refs/heads/{prefix}{b}\n"));
         }
-        self.go("github_fetch", dir, repo, &mut c, None, limit, FETCH_TIME)
-            .map(|_| ())
+        self.go(
+            "github_fetch",
+            dir,
+            repo,
+            &mut c,
+            Some(list.as_bytes()),
+            limit,
+            FETCH_TIME,
+        )
+        .map(|_| ())
     }
 }
 
@@ -500,7 +658,16 @@ fn watched(
     max: u64,
     time: Duration,
 ) -> Result<Vec<u8>> {
+    /// Clears [`BUSY`] however this ends.
+    struct Running;
+    impl Drop for Running {
+        fn drop(&mut self) {
+            BUSY.store(false, Relaxed);
+        }
+    }
     let end = Instant::now() + time;
+    BUSY.store(true, Relaxed);
+    let _running = Running;
     let mut child = c
         .stdin(if input.is_some() {
             Stdio::piped()
@@ -541,6 +708,10 @@ fn watched(
     let status = loop {
         if let Some(s) = child.try_wait()? {
             break s;
+        }
+        if STOPPED.load(Relaxed) {
+            stop(&mut child);
+            return Err(GithubError::Answer("stopped".into()));
         }
         if size_of(dir) > max {
             stop(&mut child);
@@ -757,7 +928,13 @@ pub fn contents(
         }
         Ok(())
     })();
-    stop(&mut child);
+    if r.is_ok() {
+        // It has given all it was asked for and ends by itself.
+        drop(from);
+        child.wait()?;
+    } else {
+        stop(&mut child);
+    }
     let _ = feed.join();
     r
 }
@@ -810,5 +987,46 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(e.contains("it broke") && !e.contains("SYSTEM"), "{e}");
+    }
+
+    #[test]
+    fn t164_a_listing_without_end_is_cut_off() {
+        let e = listing(&mut sh("yes 'a file'")).unwrap_err().to_string();
+        assert!(e.contains("more files"), "{e}");
+    }
+
+    /// Everything in Git's kept copy that git would act on is made afresh,
+    /// and a link in it is followed by nobody (RV96-13).
+    #[test]
+    fn t162_the_kept_copy_is_not_believed() {
+        let d = tempfile::tempdir().unwrap();
+        let g = d.path().join("github.git");
+        open_kept(&g).unwrap();
+        for f in ["config", "config.worktree", "commondir", "info/attributes"] {
+            std::fs::create_dir_all(g.join("info")).unwrap();
+            std::fs::write(g.join(f), "[core]\n\tpager = x\n").unwrap();
+        }
+        std::fs::create_dir_all(g.join("objects/info")).unwrap();
+        std::fs::write(g.join("objects/info/alternates"), "/x\n").unwrap();
+        std::fs::create_dir_all(g.join("objects/ab")).unwrap();
+        open_kept(&g).unwrap();
+        assert!(g.join("objects/ab").exists());
+        assert!(!g.join("objects/info/alternates").exists());
+        for f in ["config.worktree", "commondir", "info"] {
+            assert!(!g.join(f).exists(), "{f}");
+        }
+        let config = std::fs::read_to_string(g.join("config")).unwrap();
+        assert!(!config.contains("pager"));
+        // A link anywhere: all of it is made again, and what it led to stays.
+        let mine = d.path().join("mine");
+        std::fs::create_dir_all(mine.join("x")).unwrap();
+        std::os::unix::fs::symlink(&mine, g.join("refs/heads/github")).unwrap();
+        open_kept(&g).unwrap();
+        assert!(!g.join("refs/heads/github").exists());
+        std::fs::remove_dir_all(&g).unwrap();
+        std::os::unix::fs::symlink(&mine, &g).unwrap();
+        open_kept(&g).unwrap();
+        assert!(mine.join("x").exists() && g.join("HEAD").is_file());
+        assert!(!mine.join("HEAD").exists());
     }
 }
