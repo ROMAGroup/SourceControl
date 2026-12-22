@@ -3682,12 +3682,10 @@ impl Repo {
     /// that branch, and new ones in a shared repository, which reads every
     /// branch's freezes. Asked where a branch takes commits from elsewhere
     /// and wherever `main` moves, except filling a new clone, which can only
-    /// show what is there. Rules this caller may not read (an old private
-    /// file, no vault) are not judged here: they stop what needs them, as
-    /// before (RT-H1).
+    /// show what is there.
     fn check_rules_parse(&self, branch: &str, tip: &str, v: Option<&Vault>) -> Result<()> {
         match self.own_rules(Some(tip), v) {
-            Ok(_) | Err(RepoError::NeedVault(_)) => Ok(()),
+            Ok(_) => Ok(()),
             Err(RepoError::Usage(why)) => Err(RepoError::Usage(format!(
                 "{} at {} does not parse, so {branch} cannot take it: nothing could be judged there. {why}. Mend the file on a branch from before it broke",
                 gov::GOV_FILE,
@@ -3841,7 +3839,10 @@ impl Repo {
         };
         Ok(match main {
             Some(m) if m.hash != own_file.hash => vec![
-                Governance::merge(m.clone(), own_file.clone(), branch),
+                {
+                    let day = (self.read_commit(landed)?.time / 86_400) as i64;
+                    Governance::merge(m.clone(), own_file.clone(), branch, day)
+                },
                 own_file,
                 m,
             ],
@@ -3880,7 +3881,9 @@ impl Repo {
             _ => None,
         };
         Ok(match (main, own) {
-            (Some(main), Some(own)) => Governance::merge(main, own, branch),
+            (Some(main), Some(own)) => {
+                Governance::merge(main, own, branch, (now() / 86_400) as i64)
+            }
             (main, own) => main.or(own).unwrap_or_else(no_rules),
         })
     }
@@ -6531,12 +6534,7 @@ impl Repo {
         tip: &str,
         v: Option<&Vault>,
     ) -> Result<()> {
-        // The shared repository also refuses rules on `main` it cannot read:
-        // they would stop every branch here.
         self.check_rules_parse(branch, tip, v)?;
-        if branch == "main" {
-            self.own_rules(Some(tip), v)?;
-        }
         match old {
             // The first branch of an empty repository sets up its rules.
             None if refs.branches.is_empty() => {}

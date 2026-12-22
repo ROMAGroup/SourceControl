@@ -22,7 +22,7 @@ fn parse(text: &str) -> Governance {
     Governance::parse(text).unwrap()
 }
 fn merged(main: &str, own: &str) -> Governance {
-    Governance::merge(parse(main), parse(own), "rel")
+    Governance::merge(parse(main), parse(own), "rel", 20_000)
 }
 fn pk(k: &Key) -> String {
     gov::public_key_hex(k).unwrap()
@@ -771,28 +771,33 @@ fn a_broken_rules_file_does_not_reach_main() {
     assert_eq!(tip(&w.r, "main"), before);
 }
 
-/// A commit on top of `parent` with a rules file nobody can read, made by
-/// hand: `sc commit` refuses it.
+type Json = serde_json::Value;
+
+/// An object of the repository as it is stored, without its first line.
+fn read_object(root: &Path, id: &str) -> Json {
+    let raw = fs::read(root.join(".sc/objects").join(&id[..2]).join(&id[2..])).unwrap();
+    let start = raw.iter().position(|b| *b == b'\n').unwrap() + 1;
+    serde_json::from_slice(&raw[start..]).unwrap()
+}
+/// Stores an object made by hand.
+fn write_object(root: &Path, kind: &str, body: &str) -> String {
+    let full = format!("sc-{kind}\n{body}");
+    let id = sc::crypto::hex(&sc::crypto::public_id(full.as_bytes()));
+    let at = root.join(".sc/objects").join(&id[..2]).join(&id[2..]);
+    fs::create_dir_all(at.parent().unwrap()).unwrap();
+    fs::write(at, full).unwrap();
+    id
+}
+
+/// A commit on top of `parent` with a rules file nobody can read: `sc
+/// commit` refuses it.
 fn broken_rules_on(root: &Path, parent: &str) -> String {
-    let at = |id: &str| root.join(".sc/objects").join(&id[..2]).join(&id[2..]);
-    let read = |id: &str| -> serde_json::Value {
-        let raw = fs::read(at(id)).unwrap();
-        let start = raw.iter().position(|b| *b == b'\n').unwrap() + 1;
-        serde_json::from_slice(&raw[start..]).unwrap()
-    };
-    let write = |kind: &str, body: &str| {
-        let full = format!("sc-{kind}\n{body}");
-        let id = sc::crypto::hex(&sc::crypto::public_id(full.as_bytes()));
-        fs::create_dir_all(at(&id).parent().unwrap()).unwrap();
-        fs::write(at(&id), full).unwrap();
-        id
-    };
-    let mut c = read(parent);
-    let mut tree = read(c["tree"].as_str().unwrap());
-    tree["files"][".sc-governance"] = write("blob", "nonsense\n").into();
-    c["tree"] = write("tree", &tree.to_string()).into();
+    let mut c = read_object(root, parent);
+    let mut tree = read_object(root, c["tree"].as_str().unwrap());
+    tree["files"][".sc-governance"] = write_object(root, "blob", "nonsense\n").into();
+    c["tree"] = write_object(root, "tree", &tree.to_string()).into();
     c["parents"] = serde_json::json!([parent]);
-    write("commit", &c.to_string())
+    write_object(root, "commit", &c.to_string())
 }
 
 /// Nothing takes a broken rules file to `main`, where it stops every branch,
@@ -891,6 +896,147 @@ fn on_a_branch_main_freezes_its_checks_and_runners_still_decide() {
     for own in ["", "holdout q\n"] {
         assert!(!frozen_takes(own, "q", "test ! -e q", ours, &ci), "{own:?}");
     }
+}
+
+/// Freeze lines stay in `main`'s file. Before and after its days one changes
+/// nothing: the branch's own test lines steer its replay and its own runner
+/// signs.
+#[test]
+fn a_freeze_guards_only_while_it_lasts() {
+    let main = |days: &str| format!("freeze rel {days}\ncheck m true\nrunner ci {}\n", hex(1));
+    let own = format!(
+        "tests cases/**\nholdout q\ncheck z sh s\nrunner mine {}\n",
+        hex(2)
+    );
+    // `merged` asks about 2024-10-04.
+    for (days, over) in [
+        ("2024-10-04 2024-10-04", false),
+        ("2024-10-01 2024-10-03", true),
+        ("2024-10-05 2024-10-09", true),
+    ] {
+        let g = merged(&main(days), &own);
+        assert_eq!(g.is_listed_test("cases/a"), over, "{days}");
+        assert_eq!(g.is_holdout("q"), over, "{days}");
+        assert_eq!(g.is_check_script("s"), over, "{days}");
+    }
+
+    let (ci, mine) = (Key::generate().unwrap(), Key::generate().unwrap());
+    let own = format!("branch rel\nrunner mine {}\n", pk(&mine));
+    let lands = |freeze: &str| {
+        let w = world(
+            &format!("{freeze}check m true\nrunner ci {}\n", pk(&ci)),
+            &own,
+        );
+        let p = person("p");
+        let x = w.work("z", p.clone());
+        w.r.verify(&x, "rel", Some(("mine", &mine)), &p, None)
+            .unwrap();
+        w.r.merge("work", &p, None)
+            .map(|m| m.outcome)
+            .map_err(|e| e.to_string())
+    };
+    for freeze in [
+        "",
+        "freeze rel 2000-01-01 2000-01-02\n",
+        "freeze rel 2999-01-01 2999-01-02\n",
+    ] {
+        assert_eq!(lands(freeze), Ok("merged"), "{freeze:?}");
+    }
+}
+
+/// By every way in, with other rules in either file: a freeze of `main`'s
+/// that is over or to come changes no answer, and one that is on refuses.
+/// `gov::tests::a_freeze_guards_like_branch_*` has every kind of line.
+#[test]
+fn every_way_in_takes_a_freeze_only_while_it_lasts() {
+    let lines = [
+        "branch rel\nprotect q\n",
+        "branch rel\nholdout q\n",
+        "branch rel\ncheck t cat q\n",
+        "hold\n",
+    ];
+    let ask = |line: &str, mains: bool, freeze: &str| {
+        let with = format!("{}{freeze}", if mains { line } else { "approvals 2\n" });
+        let own = if mains { "approvals 2\n" } else { line };
+        every_way(&with, own, "q", &person("p"))
+    };
+    std::thread::scope(|s| {
+        for line in lines {
+            s.spawn(move || {
+                for mains in [true, false] {
+                    let without = ask(line, mains, "");
+                    for days in ["2000-01-01 2000-01-02", "2999-01-01 2999-01-02"] {
+                        let r = ask(line, mains, &format!("freeze rel {days}\n"));
+                        assert_eq!(r, without, "{line:?} main's: {mains}, {days}");
+                    }
+                    let r = ask(line, mains, &format!("freeze rel {FROZEN}\n"));
+                    assert!(r.iter().all(|x| !x.1), "{line:?} main's: {mains}: {r:?}");
+                }
+            });
+        }
+    });
+}
+
+/// Evidence asks which freeze a commit met on its own day, not today: this
+/// one landed long before `main`'s freeze, signed by the branch's runner.
+#[test]
+fn evidence_asks_for_the_freeze_of_the_commits_day() {
+    let problem = |freeze: &str| {
+        let [ci, mine, alice] = [(); 3].map(|()| Key::generate().unwrap());
+        let main = format!(
+            "freeze rel {freeze}\nrunner ci {}\napprover alice {}\n",
+            pk(&ci),
+            pk(&alice)
+        );
+        let own = format!(
+            "branch rel\nprotect q\ncheck t true\nrunner mine {}\n",
+            pk(&mine)
+        );
+        let w = world(&main, &own);
+        let p = person("mallory");
+        let x = w.work("q", p.clone());
+        w.r.verify(&x, "rel", Some(("mine", &mine)), &p, None)
+            .unwrap();
+        w.approve(&x, &alice, "alice", false);
+        let mut landed = read_object(&w.root, &x);
+        landed["parents"] = serde_json::json!([tip(&w.r, "rel").unwrap(), x]);
+        landed["time"] = 86_400.into();
+        let id = write_object(&w.root, "commit", &landed.to_string());
+        set_ref(&w.root, "rel", &id);
+        verdict(&w.r, &id)
+    };
+    assert_eq!(problem("2000-01-01 2999-12-31"), None);
+    assert!(problem("1970-01-01 1970-01-03").is_some());
+}
+
+/// The branch's own `tests` line puts its expected output back in a replay,
+/// unless `main` has frozen the branch today and so decides what is a test.
+#[test]
+fn own_tests_lines_steer_the_replay_outside_a_freeze() {
+    let replay = |freeze: &str| {
+        let own = "branch rel\ncheck t sh ci/run.sh\ntests cases/**\n";
+        let w = world(&format!("approvals 1\n{freeze}"), own);
+        let p = person("mallory");
+        w.r.switch("work", None, true, &p).unwrap();
+        as_older_sc(&w.root, || {
+            put(&w.root, "code", "good\n");
+            put(&w.root, "cases/expect", "good\n");
+            put(&w.root, "ci/run.sh", "cmp code cases/expect\n");
+            set_ref(&w.root, "rel", &commit(&w.r, "base", person("p")));
+        });
+        put(&w.root, "code", "bad\n");
+        put(&w.root, "cases/expect", "bad\n");
+        let x = commit(&w.r, "bad", p.clone());
+        w.r.verify(&x, "rel", None, &p, None).unwrap().record.replay
+    };
+    for freeze in [
+        "",
+        "freeze rel 2000-01-01 2000-01-02\n",
+        "freeze rel 2999-01-01 2999-01-02\n",
+    ] {
+        assert_eq!(replay(freeze), "failed", "{freeze:?}");
+    }
+    assert_ne!(replay(&format!("freeze rel {FROZEN}\n")), "failed");
 }
 
 /// What lands on a frozen branch is exactly what was approved, whoever also

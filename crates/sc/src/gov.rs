@@ -345,14 +345,16 @@ impl Governance {
     /// - `tests` and `holdout` lines, and the scripts `check` and `audit`
     ///   lines name, can hide code from a replay or an audit, so on a branch
     ///   `main` protects or freezes only `main`'s do that.
-    pub fn merge(mut main: Governance, mut own: Governance, branch: &str) -> Governance {
+    ///
+    /// `day` is the day the answer is for: a freeze of `main`'s guards only
+    /// while it lasts, and its line stays in the file afterwards.
+    pub fn merge(mut main: Governance, mut own: Governance, branch: &str, day: i64) -> Governance {
         if main.hash == own.hash {
             return main;
         }
         // A freeze guards as `branch` does: the shared repository asks for
         // `main`'s checks and approvals there too (review of #97).
-        let guards =
-            main.is_protected_branch(branch) || main.freezes.iter().any(|f| f.branch == branch);
+        let guards = main.is_protected_branch(branch) || main.frozen(branch, day).is_some();
         let mut g = Governance {
             branches: [&main.branches[..], &own.branches[..]].concat(),
             min_approvals: main.min_approvals.max(own.min_approvals),
@@ -1974,6 +1976,97 @@ fn normalize_script_path(p: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every kind of line in both files, with a freeze of `main`'s on the
+    /// branch that is absent, over, to come or on (reviews of #97). Over and
+    /// to come must answer like absent; on must guard as `branch` does.
+    #[test]
+    fn a_freeze_guards_like_branch_and_only_while_it_lasts() {
+        let k = |n: u8| format!("{n:02x}").repeat(32);
+        let lines = [
+            String::new(),
+            "branch rel".into(),
+            "protect q".into(),
+            "owner q ann".into(),
+            format!("approver ann {}", k(1)),
+            format!("approver bob {}", k(2)),
+            "approvals 3".into(),
+            "agent-deny * q".into(),
+            "freeze rel 2024-10-04 2024-10-04".into(),
+            "hold".into(),
+            "integrity off".into(),
+            "integrity review".into(),
+            "check t sh q".into(),
+            "audit a block=low sh q".into(),
+            format!("runner ci {}", k(3)),
+            format!("runner mine {}", k(4)),
+            "tests q".into(),
+            "holdout q".into(),
+        ];
+        // What each question about the merged rules answers. `line`s aside,
+        // nothing else of a file is ever asked.
+        let answers = |g: &Governance| {
+            let per_file: Vec<_> = g
+                .files()
+                .iter()
+                .map(|f| {
+                    (
+                        f.protects_path("q"),
+                        f.min_approvals,
+                        format!("{:?} {:?}", f.approvers, f.runners),
+                    )
+                })
+                .collect();
+            (
+                (g.is_protected_branch("rel"), g.frozen("rel", DAY).is_some()),
+                (g.protection("q"), g.agent_denied("x", "q")),
+                (
+                    g.is_listed_test("q"),
+                    g.is_holdout("q"),
+                    g.is_check_script("q"),
+                ),
+                (g.min_approvals, g.hold, g.integrity, g.needs_record()),
+                (
+                    g.checks.clone(),
+                    format!("{:?}", g.audits),
+                    g.approver_names(),
+                ),
+                per_file,
+            )
+        };
+        const DAY: i64 = 20_000; // 2024-10-04
+        let merge = |main: &str, own: &str| {
+            let g = |t: &str| Governance::parse(t).unwrap();
+            Governance::merge(g(main), g(own), "rel", DAY)
+        };
+        for main in &lines {
+            for own in &lines {
+                let with = |last: &str| answers(&merge(&format!("{main}\n{last}\n"), own));
+                let absent = with("");
+                for (when, days) in [
+                    ("over", "2024-10-01 2024-10-03"),
+                    ("to come", "2024-10-05 2024-10-31"),
+                    ("another branch's", "2024-10-04 2024-10-04"),
+                ] {
+                    let b = if when == "another branch's" {
+                        "other"
+                    } else {
+                        "rel"
+                    };
+                    let r = with(&format!("freeze {b} {days}"));
+                    assert_eq!(r, absent, "{when}: main {main:?}, own {own:?}");
+                }
+                let mut on = with("freeze rel 2024-10-01 2024-10-31");
+                if main == "branch rel" {
+                    continue; // named twice is an error, and it guards anyway
+                }
+                let branch = with("branch rel");
+                assert!(on.0.1, "main {main:?}, own {own:?}");
+                on.0 = branch.0;
+                assert_eq!(on, branch, "on: main {main:?}, own {own:?}");
+            }
+        }
+    }
 
     #[test]
     fn parses_every_rule_and_names_bad_lines() {
