@@ -597,11 +597,25 @@ fn launch(h: &Harness, r: &Run, dir: &Path, web_search: bool) -> Result<Launch> 
     let args = match h {
         Harness::Claude => {
             let mut allow = vec![format!("mcp__{SERVER}")];
-            let mut deny = vec!["WebFetch"];
+            // Named one by one: its other tools publish, send messages or
+            // start things in the person's account.
+            let mut tools = vec![
+                "Read",
+                "Edit",
+                "Write",
+                "NotebookEdit",
+                "Glob",
+                "Grep",
+                "Task",
+                "TaskCreate",
+                "TaskUpdate",
+                "TaskList",
+                "TodoWrite",
+                "ToolSearch",
+            ];
             if web_search {
                 allow.push("WebSearch".into());
-            } else {
-                deny.push("WebSearch");
+                tools.push("WebSearch");
             }
             let mut a = s(&[
                 "-p",
@@ -617,15 +631,17 @@ fn launch(h: &Harness, r: &Run, dir: &Path, web_search: bool) -> Result<Launch> 
             ]);
             a.push(mcp.display().to_string());
             if r.shell {
-                allow.push("Bash".into());
-                allow.push("PowerShell".into());
+                for t in ["Bash", "PowerShell"] {
+                    allow.push(t.into());
+                    tools.push(t);
+                }
                 // The person's own settings, never the repository's.
                 a.extend(s(&["--setting-sources", "user"]));
             } else {
                 a.push("--restricted".into());
             }
             a.push(format!("--allowedTools={}", allow.join(",")));
-            a.push(format!("--disallowedTools={}", deny.join(",")));
+            a.push(format!("--tools={}", tools.join(",")));
             if let Some(m) = &r.model {
                 a.push(format!("--model={m}"));
             }
@@ -1430,6 +1446,37 @@ mod tests {
             assert!(dir_of(bad).is_err(), "{bad:?}");
         }
         assert!(dir_of("claude-20261222-abcdef").is_ok());
+    }
+
+    #[test]
+    fn t177_a_run_that_takes_too_long_is_ended() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = if cfg!(windows) {
+            let mut c = Command::new("ping");
+            c.args(["-n", "30", "127.0.0.1"]);
+            c
+        } else {
+            let mut c = Command::new("sleep");
+            c.arg("30");
+            c
+        };
+        let child = c
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let t = Instant::now();
+        let r = drive(
+            child,
+            String::new(),
+            d.path(),
+            Duration::from_millis(300),
+            &mut Reader::new(Output::Text),
+            &mut a_run(),
+            &mut |_| {},
+        );
+        assert!(matches!(r, Ok(None)));
+        assert!(t.elapsed() < Duration::from_secs(15));
     }
 
     #[test]
