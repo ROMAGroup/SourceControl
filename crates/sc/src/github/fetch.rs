@@ -25,6 +25,10 @@ const NETWORK_SETTINGS: &[&str] = &[
     "http.schannelUseSSLCAInfo",
 ];
 
+/// Most bytes of a listing of files: over a million of them. A few small
+/// folders can list each other into billions.
+const MAX_LISTING: u64 = 128 << 20;
+
 /// Longest git may take to list branches, and to bring files.
 const ASK_TIME: Duration = Duration::from_secs(5 * 60);
 const FETCH_TIME: Duration = Duration::from_secs(60 * 60);
@@ -222,12 +226,12 @@ impl Hub {
             "-c",
             "maintenance.auto=false",
         ]);
-        let mut set = |k: &str, v: &str| {
-            c.arg("-c").arg(format!("{k}={v}"));
-        };
+        // In the environment, not on the command line: a proxy's address can
+        // hold a password.
+        let mut set: Vec<(String, String)> = Vec::new();
         for k in NETWORK_SETTINGS {
             if let Some(v) = setting(dir, k) {
-                set(k, &v);
+                set.push((k.to_string(), v));
             }
         }
         // The certificate file this program itself trusts.
@@ -235,23 +239,37 @@ impl Hub {
             if let Ok(v) = std::env::var(k)
                 && !v.is_empty()
             {
-                set("http.sslCAInfo", &v);
+                set.push(("http.sslCAInfo".into(), v));
                 if cfg!(windows) {
-                    set("http.sslBackend", "openssl");
+                    set.push(("http.sslBackend".into(), "openssl".into()));
                 }
             }
         }
-        // An empty file instead of the person's settings.
+        // An empty file and folder instead of the person's settings. The
+        // folder matters: git's HTTP library reads a sign-in from `.netrc`
+        // there, and so would answer as someone who is signed in.
         let none = dir.join("sc-no-settings");
         if !none.exists() {
             std::fs::write(&none, "")?;
         }
+        let home = dir.join("sc-no-home");
+        std::fs::create_dir_all(&home)?;
         c.env("GIT_CONFIG_GLOBAL", &none)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("XDG_CONFIG_HOME", &home)
+            .env_remove("NETRC")
+            // Empty: ask nobody. Without it git runs SSH_ASKPASS.
+            .env("GIT_ASKPASS", "")
+            .env_remove("SSH_ASKPASS")
             .env_remove(super::TOKEN_VAR);
         if signed_in && let Some(t) = self.token_for(repo)? {
-            c.env("GIT_CONFIG_COUNT", "1")
-                .env("GIT_CONFIG_KEY_0", "http.https://github.com/.extraHeader")
-                .env("GIT_CONFIG_VALUE_0", t.basic());
+            set.push(("http.https://github.com/.extraHeader".into(), t.basic()));
+        }
+        c.env("GIT_CONFIG_COUNT", set.len().to_string());
+        for (i, (k, v)) in set.iter().enumerate() {
+            c.env(format!("GIT_CONFIG_KEY_{i}"), k)
+                .env(format!("GIT_CONFIG_VALUE_{i}"), v);
         }
         Ok(c)
     }
@@ -283,7 +301,9 @@ impl Hub {
             );
         }
         if let Some(a) = &self.out.access
-            && let Err(w) = a.allows_repo(&repo.owner, &repo.name, false)
+            && let Err(w) = a
+                .allows_repo(&repo.owner, &repo.name, false)
+                .and_then(|()| a.not_denied("github.com"))
         {
             return refused(&at, w);
         }
@@ -431,6 +451,21 @@ impl Hub {
             "--",
         ])
         .arg(repo.git_url());
+        // A branch that is gone would stand in the way of a new one below
+        // its name (`feature` and `feature/two`).
+        let want: Vec<String> = branches
+            .iter()
+            .map(|b| format!("refs/heads/{prefix}{b}"))
+            .collect();
+        let mut had = crate::repo::git_command(dir);
+        had.args(["for-each-ref", "--format=%(refname)", "refs/heads/"]);
+        for r in String::from_utf8_lossy(&run(&mut had, "for-each-ref", None)?).lines() {
+            if !want.iter().any(|w| w == r) {
+                let mut d = crate::repo::git_command(dir);
+                d.args(["update-ref", "-d", r]);
+                run(&mut d, "update-ref", None)?;
+            }
+        }
         for b in branches {
             crate::repo::check_branch_name(b)?;
             c.arg(format!("+refs/heads/{b}:refs/heads/{prefix}{b}"));
@@ -550,11 +585,73 @@ fn stop(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// Runs a git command that lists files, up to [`MAX_LISTING`].
+fn listing(c: &mut Command) -> Result<Vec<u8>> {
+    let mut child = c
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(spawn_err)?;
+    let mut raw = Vec::new();
+    let r = child
+        .stdout
+        .take()
+        .expect("piped")
+        .take(MAX_LISTING + 1)
+        .read_to_end(&mut raw);
+    if raw.len() as u64 > MAX_LISTING {
+        stop(&mut child);
+        return Err(GithubError::Refused(
+            "it lists more files than can be brought in".into(),
+        ));
+    }
+    r?;
+    if !child.wait()?.success() {
+        return Err(GithubError::Answer("git could not list its files".into()));
+    }
+    Ok(raw)
+}
+
+/// Files of a fetched commit, with their contents here, that stand in for
+/// large ones kept by Git LFS.
+pub fn pointers(dir: &Path, commit: &str) -> Result<Vec<String>> {
+    let mut c = crate::repo::git_command(dir);
+    c.args(["ls-tree", "-r", "-l", "-z", "--full-tree", commit]);
+    let (mut ids, mut paths) = (vec![], vec![]);
+    for l in listing(&mut c)?.split(|b| *b == 0) {
+        let Some(tab) = l.iter().position(|b| *b == b'\t') else {
+            continue;
+        };
+        let head = String::from_utf8_lossy(&l[..tab]);
+        let mut h = head.split_whitespace();
+        let (mode, id, size) = (h.next(), h.nth(1), h.next());
+        // A pointer is about 130 bytes, never more than 200.
+        if mode.is_some_and(|m| m.starts_with("100"))
+            && size
+                .and_then(|s| s.parse::<u64>().ok())
+                .is_some_and(|n| (100..=200).contains(&n))
+            && let Some(id) = id
+        {
+            ids.push(id.to_string());
+            paths.push(String::from_utf8_lossy(&l[tab + 1..]).into_owned());
+        }
+    }
+    let mut out = Vec::new();
+    contents(dir, &ids, u64::MAX, |i, d| {
+        if d.starts_with(b"version https://git-lfs") {
+            out.push(paths[i].clone());
+        }
+        Ok(())
+    })?;
+    Ok(out)
+}
+
 /// The files of a fetched commit.
 pub fn tree(dir: &Path, commit: &str) -> Result<Vec<TreeFile>> {
     let mut c = crate::repo::git_command(dir);
     c.args(["ls-tree", "-r", "-z", "--full-tree", commit]);
-    let raw = run(&mut c, "ls-tree", None)?;
+    let raw = listing(&mut c)?;
     raw.split(|b| *b == 0)
         .filter(|l| !l.is_empty())
         .map(|l| {
@@ -582,10 +679,12 @@ pub fn tree(dir: &Path, commit: &str) -> Result<Vec<TreeFile>> {
         .collect()
 }
 
-/// Reads fetched file contents, handing each to `f` in order.
+/// Reads fetched file contents, at most `max` bytes together, handing each
+/// to `f` in order.
 pub fn contents(
     dir: &Path,
     ids: &[String],
+    max: u64,
     mut f: impl FnMut(usize, Vec<u8>) -> Result<()>,
 ) -> Result<()> {
     if ids.is_empty() {
@@ -605,6 +704,7 @@ pub fn contents(
         let _ = to.write_all(list.as_bytes());
     });
     let mut from = std::io::BufReader::new(child.stdout.take().expect("piped"));
+    let mut left = max;
     let r = (|| {
         for (i, id) in ids.iter().enumerate() {
             use std::io::BufRead;
@@ -623,6 +723,8 @@ pub fn contents(
                     )));
                 }
             };
+            // Before the room for it is taken.
+            left = left.checked_sub(size).ok_or_else(|| too_big(max))?;
             let mut data = vec![0; size as usize];
             from.read_exact(&mut data)?;
             from.read_exact(&mut [0u8; 1])?;

@@ -166,6 +166,25 @@ impl Hub {
         Hub { net, root, extra }
     }
 
+    /// Makes a vault; the settings that open it.
+    #[allow(dead_code)] // only some test files use it
+    pub fn vault(&self) -> Vec<(String, PathBuf)> {
+        let top = self.net.dir.path();
+        let key = top.join("vault.key");
+        super::ok(self.net.sc(top).args(["key", "new"]).arg(&key));
+        let v = vec![
+            ("SC_VAULT_DIR".to_string(), top.join("vault")),
+            ("SC_VAULT_KEY_FILE".to_string(), key),
+        ];
+        super::ok(
+            self.net
+                .sc(top)
+                .envs(v.clone())
+                .args(["vault", "init", "--no-recovery"]),
+        );
+        v
+    }
+
     pub fn answer(&self, at: &str, a: Answer) {
         self.extra.lock().unwrap().answers.insert(at.into(), a);
     }

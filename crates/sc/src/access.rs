@@ -18,7 +18,7 @@
 //! SourceControl gives an agent. They do not confine a shell: an agent that
 //! may run commands can do what the person's own account can do.
 
-use crate::net::{Client, NetError, Reply, Req, Url};
+use crate::net::{Client, NetError, Reply, Req, Step, Url};
 use crate::repo::By;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -333,6 +333,17 @@ impl Access {
         }
     }
 
+    /// Refuses a host on the `deny-host` list, whatever else is allowed.
+    pub fn not_denied(&self, host: &str) -> Result<(), String> {
+        if let Some(w) = &self.within {
+            w.not_denied(host)?;
+        }
+        if self.deny_hosts.iter().any(|p| host_matches(p, host)) {
+            return Err(format!("{host} is on your deny-host list"));
+        }
+        Ok(())
+    }
+
     /// May an agent read this GitHub repository, and with the person's
     /// sign-in or without?
     pub fn allows_repo(&self, owner: &str, name: &str, signed_in: bool) -> Result<(), String> {
@@ -645,8 +656,8 @@ impl Outside {
     /// Fetches with the caller's own rule, recording every address asked,
     /// redirects included. An address holding something that looks like a
     /// secret is refused, for people too: it would be sent to that site and
-    /// kept in its logs. An address the site itself gave (a redirect, or
-    /// `req.given`) is asked: download links are often signed that way.
+    /// kept in its logs. One a site gave (a redirect, `req.given`) is asked: download links are
+    /// often signed, and what the site itself put there is no secret of ours.
     pub fn fetch(
         &self,
         tool: &str,
@@ -680,27 +691,31 @@ impl Outside {
                 return Err(e.into());
             }
         };
-        // The address last asked for, and what stopped the record.
+        // The address last looked at, its line in the record if the request
+        // went out, and what stopped the record. Once a line says `sent`,
+        // nothing the site answers can end it as `refused`.
         let mut last = for_record(&u);
         let mut sent: Option<Sent> = None;
         let mut broke: Option<AccessError> = None;
-        let done = self.client.fetch(&u, req, &mut |hop| {
-            if let Some(s) = sent.take()
-                && let Err(e) = self.ended(s, "redirected", None, 0, None)
-            {
-                broke = Some(e);
-                return Err("the record cannot be written".into());
-            }
-            last = for_record(hop);
-            allow(hop)?;
-            match self.sending(tool, &last) {
-                Ok(s) => sent = Some(s),
-                Err(e) => {
-                    broke = Some(e);
-                    return Err("the record cannot be written".into());
+        let done = self.client.fetch(&u, req, &mut |step| {
+            let kept = match step {
+                Step::Ask(hop) => {
+                    last = for_record(hop);
+                    return allow(hop);
                 }
-            }
-            Ok(())
+                Step::Send(_) => self.sending(tool, &last).map(|s| sent = Some(s)),
+                Step::Moved(from, status) => {
+                    last = format!("an address {} redirects to", from.site());
+                    match sent.take() {
+                        Some(s) => self.ended(s, "redirected", Some(status), 0, None),
+                        None => Ok(()),
+                    }
+                }
+            };
+            kept.map_err(|e| {
+                broke = Some(e);
+                "the record cannot be written".into()
+            })
         });
         if let Some(e) = broke {
             return Err(e);

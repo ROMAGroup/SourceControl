@@ -155,6 +155,10 @@ pub enum GithubCmd {
         /// Follow every branch.
         #[arg(long, conflicts_with = "branches")]
         all_branches: bool,
+        /// For a repository that is private on GitHub: its files are still
+        /// public here where the rules in .sc-visibility say so.
+        #[arg(long)]
+        as_marked: bool,
         #[arg(long)]
         skip_private: bool,
         #[arg(long, default_value_t = link::DEFAULT_MAX >> 20)]
@@ -169,6 +173,10 @@ pub enum GithubCmd {
         branches: Vec<String>,
         #[arg(long, conflicts_with = "branches")]
         all_branches: bool,
+        /// For a repository that is private on GitHub: its files are still
+        /// public here where the rules in .sc-visibility say so.
+        #[arg(long)]
+        as_marked: bool,
     },
     /// Bring in what is new on GitHub and merge it into the current branch.
     Pull {
@@ -378,22 +386,28 @@ pub fn releases_text(v: &[github::Release]) -> String {
 
 /// What an import did, in words.
 pub fn got_text(g: &Got) -> String {
+    // Names come from the source: one line each, whatever they hold.
+    let clean = access::clean_line;
+    let names = |l: &[String]| l.iter().map(|n| clean(n)).collect::<Vec<_>>().join(", ");
     let mut s = String::new();
     if g.up_to_date {
-        return format!("{} is up to date", g.record);
+        return format!("{} is up to date", clean(&g.record));
+    }
+    if let Some(e) = &g.error {
+        return format!("{}: NOT UPDATED: {}", clean(&g.record), clean(e));
     }
     let would = if g.dry_run { "would bring" } else { "brought" };
     s.push_str(&format!(
         "{would} in {} file(s), {} KB, from {}\n",
         g.written.len() + g.merged.len(),
         g.bytes.div_ceil(1024),
-        g.url
+        clean(&g.url)
     ));
     if !g.commit.is_empty() {
         s.push_str(&format!("commit {}\n", g.commit));
     }
     for w in g.written.iter().take(20) {
-        s.push_str(&format!("  {w}\n"));
+        s.push_str(&format!("  {}\n", clean(w)));
     }
     if g.written.len() > 20 {
         s.push_str(&format!("  and {} more\n", g.written.len() - 20));
@@ -407,12 +421,12 @@ pub fn got_text(g: &Got) -> String {
         ("NEEDS YOU, both sides changed", &g.conflicts),
     ] {
         if !list.is_empty() {
-            s.push_str(&format!("{what}: {}\n", list.join(", ")));
+            s.push_str(&format!("{what}: {}\n", names(list)));
         }
     }
     let (few, more) = g.skipped.split_at(g.skipped.len().min(20));
     for k in few {
-        s.push_str(&format!("left out {}: {}\n", k.path, k.why));
+        s.push_str(&format!("left out {}: {}\n", clean(&k.path), clean(&k.why)));
     }
     if !more.is_empty() {
         s.push_str(&format!("left out {} more (see the record)\n", more.len()));
@@ -422,31 +436,33 @@ pub fn got_text(g: &Got) -> String {
         g.license.as_deref().unwrap_or("NONE FOUND")
     ));
     for w in &g.warnings {
-        s.push_str(&format!("look at this: {w}\n"));
+        s.push_str(&format!("look at this: {}\n", clean(w)));
+    }
+    if let Some(c) = &g.concern {
+        s.push_str(&format!("before you ship this: {}\n", clean(c)));
     }
     if !g.dry_run {
-        s.push_str(&format!("where they came from is in {}", g.record));
+        s.push_str(&format!("where they came from is in {}", clean(&g.record)));
     }
     s.trim_end().to_string()
 }
 
-fn finish_got(g: &Got, json: bool) -> Res {
+fn finish_got(g: &Got, json: bool, agent: bool) -> Res {
     if json {
         println!("{}", serde_json::to_string(g)?);
     } else {
-        println!("{}", got_text(g));
-        let l = g.license.as_ref().map(|s| origin::License {
-            spdx: s.clone(),
-            file: String::new(),
-            text: String::new(),
-        });
-        if let Some(c) = origin::concern(l.as_ref())
-            && !g.up_to_date
-        {
-            println!("before you ship this: {c}");
-        }
+        say_got(g, agent);
     }
     Ok(ExitCode::from(u8::from(!g.conflicts.is_empty())))
+}
+
+fn say_got(g: &Got, agent: bool) {
+    let t = got_text(g);
+    if agent {
+        println!("{}", for_agent("an import", &t));
+    } else {
+        println!("{t}");
+    }
 }
 
 fn pulled(p: &link::Pulled, json: bool, cloned: Option<&std::path::Path>) -> Res {
@@ -465,7 +481,9 @@ fn pulled(p: &link::Pulled, json: bool, cloned: Option<&std::path::Path>) -> Res
                 d.display(),
                 p.branch
             );
-            if p.public {
+            if !p.public {
+                println!("its files are private here, as on GitHub");
+            } else {
                 println!(
                     "its files are marked public here, as on GitHub. Private work goes under a `private` line in .sc-visibility"
                 );
@@ -475,6 +493,17 @@ fn pulled(p: &link::Pulled, json: bool, cloned: Option<&std::path::Path>) -> Res
             println!(
                 "{} other branch(es) left out; --branch or --all-branches brings them",
                 p.other_branches
+            );
+        }
+        for b in p
+            .import
+            .branches
+            .iter()
+            .filter(|b| b.outcome == "rewritten")
+        {
+            println!(
+                "GitHub's history was rewritten: {} now follows the new one",
+                b.name
             );
         }
         match p.merged.as_deref() {
@@ -497,6 +526,15 @@ fn pulled(p: &link::Pulled, json: bool, cloned: Option<&std::path::Path>) -> Res
             ("never stored", &p.import.never),
             ("private, left out", &p.import.private_skipped),
             ("look at these (scanner warning)", &p.import.review),
+            ("gone on GitHub, what came in stays", &p.gone_branches),
+            (
+                "left out, their names cannot be used here",
+                &p.unusable_branches,
+            ),
+            (
+                "large files (Git LFS), here as pointers only; `sc github get` brings them whole",
+                &p.large_files,
+            ),
         ] {
             if !list.is_empty() {
                 let more = list.len().saturating_sub(10);
@@ -507,7 +545,11 @@ fn pulled(p: &link::Pulled, json: bool, cloned: Option<&std::path::Path>) -> Res
                 };
                 println!(
                     "{what}: {}{tail}",
-                    list.iter().take(10).cloned().collect::<Vec<_>>().join(", ")
+                    list.iter()
+                        .take(10)
+                        .map(|n| access::clean_line(n))
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 );
             }
         }
@@ -554,6 +596,7 @@ pub fn github(cmd: GithubCmd, who: &Who) -> Res {
             );
         }
         GithubCmd::Logout => {
+            hub.person_only()?;
             if github::sign_out()? {
                 println!(
                     "signed out here. The token itself stays valid until you delete it at https://github.com/settings/tokens or /settings/applications"
@@ -724,13 +767,14 @@ pub fn github(cmd: GithubCmd, who: &Who) -> Res {
                     max_bytes: mb(max_mb),
                 },
             )?;
-            return finish_got(&g, json);
+            return finish_got(&g, json, hub.outside().access.is_some());
         }
         GithubCmd::Clone {
             repo,
             dir,
             branches,
             all_branches,
+            as_marked,
             skip_private,
             max_mb,
             json,
@@ -744,6 +788,7 @@ pub fn github(cmd: GithubCmd, who: &Who) -> Res {
                 &r,
                 &branches,
                 all_branches,
+                as_marked,
                 &who.by(),
                 v.as_ref(),
                 &link::PullOpts {
@@ -758,9 +803,16 @@ pub fn github(cmd: GithubCmd, who: &Who) -> Res {
             repo,
             branches,
             all_branches,
+            as_marked,
         } => {
-            let (l, _) =
-                link::connect(&hub, &here()?, &plain_repo(&repo)?, &branches, all_branches)?;
+            let (l, _) = link::connect(
+                &hub,
+                &here()?,
+                &plain_repo(&repo)?,
+                &branches,
+                all_branches,
+                as_marked,
+            )?;
             println!(
                 "this repository now follows {} ({}); `sc github pull` brings it in",
                 l.repo,
@@ -860,17 +912,21 @@ pub fn web_save(
             ..GetOpts::default()
         },
     )?;
-    finish_got(&g, json)
+    finish_got(&g, json, who.by().agent.is_some())
 }
 
 /// The record of the import at `p`, a path from the root.
 pub fn record_for(root: &std::path::Path, p: &str) -> Result<String, Box<dyn std::error::Error>> {
     let p = p.trim_end_matches('/');
-    let names = [
-        p.to_string(),
-        format!("{p}/{}", origin::RECORD),
-        format!("{p}.{}", origin::RECORD),
-    ];
+    let names = if p.is_empty() {
+        [origin::RECORD.to_string(), String::new(), String::new()]
+    } else {
+        [
+            p.to_string(),
+            format!("{p}/{}", origin::RECORD),
+            format!("{p}.{}", origin::RECORD),
+        ]
+    };
     origin::records(root)?
         .into_iter()
         .find(|a| names.contains(a))
@@ -931,7 +987,11 @@ pub fn origins(cmd: Option<OriginsCmd>, who: &Who) -> Res {
                         println!("{}: {}", f.record, access::clean_line(c));
                     }
                     if !f.missing.is_empty() {
-                        println!("{}: missing {}", f.record, f.missing.join(", "));
+                        println!(
+                            "{}: missing {}",
+                            f.record,
+                            access::clean_line(&f.missing.join(", "))
+                        );
                     }
                 }
                 println!("{} import(s), {} need a person to look", v.len(), bad.len());
@@ -967,7 +1027,7 @@ pub fn origins(cmd: Option<OriginsCmd>, who: &Who) -> Res {
             let mut done = Vec::new();
             let mut code = 0;
             for rec in chosen {
-                let g = origin::update(
+                let g = match origin::update(
                     &hub,
                     r.root(),
                     &rec,
@@ -977,10 +1037,19 @@ pub fn origins(cmd: Option<OriginsCmd>, who: &Who) -> Res {
                         max_bytes: mb(max_mb),
                         ..GetOpts::default()
                     },
-                )?;
-                code |= u8::from(!g.conflicts.is_empty());
+                ) {
+                    Ok(g) => g,
+                    Err(e) if path.is_some() => return Err(e.into()),
+                    // The others still get their turn.
+                    Err(e) => Got {
+                        record: rec,
+                        error: Some(e.to_string()),
+                        ..Got::default()
+                    },
+                };
+                code |= u8::from(!g.conflicts.is_empty() || g.error.is_some());
                 if !json {
-                    println!("{}", got_text(&g));
+                    say_got(&g, hub.outside().access.is_some());
                 }
                 done.push(g);
             }
