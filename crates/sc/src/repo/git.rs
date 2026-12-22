@@ -1240,15 +1240,12 @@ impl Repo {
         self.check_received_locks(&refs, Some(&at), new)?;
         self.check_received_names(&refs, Some(&at), new)?;
         if refs.head == branch && !self.bare {
+            let next = self.snapshot_visible(new, v)?;
             let dirty = self.dirty_paths()?;
-            if !dirty.is_empty() {
+            if !self.already_there(&dirty, &next)? {
                 return Err(RepoError::Dirty(dirty));
             }
-            self.checkout(
-                &self.snapshot_visible(&at, v)?,
-                &self.snapshot_visible(new, v)?,
-                v,
-            )?;
+            self.checkout(&self.snapshot_visible(&at, v)?, &next, v)?;
         }
         if over {
             self.back_up(&mut refs, branch, &at, by)?;

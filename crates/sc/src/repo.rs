@@ -3030,6 +3030,27 @@ impl Repo {
         Ok(self.status()?.into_iter().map(|c| c.path).collect())
     }
 
+    /// Whether the changed files `dirty` are already as `next` has them: what
+    /// a move to `next` leaves when it is stopped before the branch moves.
+    /// Going on then loses nothing.
+    fn already_there(&self, dirty: &[String], next: &Snapshot) -> Result<bool> {
+        for p in dirty {
+            check_stored_path(p)?;
+            let abs = self.root.join(p);
+            let there = match (next.get(p), fs::symlink_metadata(&abs)) {
+                (Some(e), Ok(m)) => {
+                    m.is_file() && hash_file(&abs, e.class == Class::Public)? == e.key
+                }
+                (None, Err(e)) => e.kind() == io::ErrorKind::NotFound,
+                _ => false,
+            };
+            if !there {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Makes the working tree go from `cur` to `next`: writes changed files,
     /// removes files `next` does not have. Checks everything before writing.
     fn checkout(&self, cur: &Snapshot, next: &Snapshot, v: Option<&Vault>) -> Result<()> {
@@ -3148,7 +3169,10 @@ impl Repo {
             ));
         }
         let dirty = self.dirty_paths()?;
-        if !dirty.is_empty() {
+        if !dirty.is_empty()
+            && !(self.is_ancestor(&ours, &theirs)?
+                && self.already_there(&dirty, &self.snapshot_visible(&theirs, v)?)?)
+        {
             return Err(RepoError::Dirty(dirty));
         }
         if self.ancestors(&ours)?.contains(&theirs) {

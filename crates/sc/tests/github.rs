@@ -1618,8 +1618,11 @@ fn rv96_29_pushes_between_pulls_do_not_stop_it() {
     at(&mine, &["commit", "-m", "wrong place"]);
     let err = fails(hub.net.sc(&mine).args(["push"]), 2);
     assert!(err.contains("github/main only follows GitHub"), "{err}");
+    at(&mine, &["switch", "main"]);
+    put(&mine, &[("more.txt", b"more\n")]);
+    at(&mine, &["commit", "-m", "more"]);
     let err = fails(hub.net.sc(&mine).args(["land", "--onto", "github/main"]), 2);
-    assert!(err.contains("github/main"), "{err}");
+    assert!(err.contains("github/main only follows GitHub"), "{err}");
     let err = fails(hub.net.sc(&host).args(["branch", "github/other"]), 2);
     assert!(err.contains("only follows GitHub"), "{err}");
     put(&w, &[("last.txt", b"last\n")]);

@@ -608,3 +608,100 @@ fn g14_private_files_of_ours_on_the_shared_main() {
     );
     assert!(as_told, "the three commands it names do not do: {said}");
 }
+
+/// A new path from GitHub does not come in beside private files, whose names
+/// the shared repository cannot read, even where our rules make it public.
+#[test]
+fn g15_a_new_path_does_not_land_beside_private_files() {
+    let w = World::new(&[("a.rs", b"a\n")]);
+    let host = w.following("host", true);
+    w.at(&w.top, &["clone", "host", "mine"]);
+    let mine = w.top.join("mine");
+    let rules = b"public **\nprivate plan.rs\n";
+    put(
+        &mine,
+        &[(".sc-visibility", rules), ("plan.rs", b"SECRET\n")],
+    );
+    let vault = w.hub.vault();
+    for a in [&["commit", "-m", "ours"][..], &["push"]] {
+        let mut c = w.hub.net.sc(&mine);
+        let r = run(c.envs(vault.clone()).args(a));
+        assert_eq!(r.0, Some(0), "{}", r.1);
+    }
+    w.theirs(&[("Plan.rs", b"theirs\n")], "same name on Windows");
+    let (code, said) = w.go(&host, &["github", "pull"]);
+    assert!(
+        code == Some(1) && said.contains("Plan.rs is new, and main holds private files"),
+        "{code:?} {said}"
+    );
+    assert!(
+        !w.go(&host, &["cat", "main", "Plan.rs"])
+            .1
+            .contains("theirs")
+    );
+}
+
+/// After a rewrite on GitHub, an agent's pull does not move a branch along,
+/// with no rule that names agents either.
+#[test]
+fn g16_an_agent_does_not_move_a_branch_along() {
+    for bare in [false, true] {
+        let w = World::new(&[("a.rs", b"a\n")]);
+        w.theirs(&[("b.rs", b"b\n")], "dropped later");
+        let d = w.following("mine", bare);
+        w.rewrite(&[("c.rs", b"c\n")], "instead");
+        let (_, said) = w.go(&d, &["--agent", "bot", "github", "pull"]);
+        assert_eq!(w.go(&d, &["cat", "main", "b.rs"]).0, Some(0), "{said}");
+        assert_ne!(w.go(&d, &["cat", "main", "c.rs"]).0, Some(0), "{said}");
+        // A person's does.
+        let (_, said) = w.go(&d, &["github", "pull"]);
+        assert_eq!(w.go(&d, &["cat", "main", "c.rs"]).0, Some(0), "{said}");
+    }
+}
+
+/// A pull stopped after it wrote the files and before the branch moved: the
+/// next one goes on. Anything of ours among those files still stops it.
+#[test]
+fn g17_a_pull_stopped_between_the_files_and_the_branch_goes_on() {
+    for rewrite in [false, true] {
+        for ours in ["none", "other text", "a file more", "back again"] {
+            let w = World::new(&[("a.rs", b"a\n")]);
+            w.theirs(&[("password.txt", b"oops\n")], "oops");
+            let d = w.following("mine", false);
+            fs::remove_file(w.w.join("password.txt")).unwrap();
+            if rewrite {
+                w.rewrite(&[("b.rs", b"b\n")], "without");
+            } else {
+                w.theirs(&[("b.rs", b"b\n")], "without");
+            }
+            // As it was left.
+            fs::remove_file(d.join("password.txt")).unwrap();
+            put(&d, &[("b.rs", b"b\n")]);
+            match ours {
+                "other text" => put(&d, &[("b.rs", b"mine\n")]),
+                "a file more" => put(&d, &[("c.rs", b"mine\n")]),
+                "back again" => put(&d, &[("password.txt", b"mine\n")]),
+                _ => {}
+            }
+            let (code, said) = w.go(&d, &["github", "pull"]);
+            let moved = w.go(&d, &["cat", "main", "b.rs"]).0 == Some(0);
+            assert_eq!(moved, ours == "none", "{rewrite} {ours}: {said}");
+            assert_eq!(code, Some(i32::from(!moved)), "{rewrite} {ours}: {said}");
+            if moved {
+                assert!(!has(&w, &d, "password.txt"), "{said}");
+                let status = w.go(&d, &["status"]).1;
+                assert!(
+                    status.contains("nothing") || status.contains("clean"),
+                    "{status}"
+                );
+            } else {
+                let name = match ours {
+                    "other text" => "b.rs",
+                    "a file more" => "c.rs",
+                    _ => "password.txt",
+                };
+                assert_eq!(fs::read(d.join(name)).unwrap(), b"mine\n", "{said}");
+            }
+        }
+    }
+}
