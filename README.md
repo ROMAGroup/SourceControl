@@ -50,6 +50,9 @@ Working offline version control with business controls; no server yet.
   until `sc unlock`, nobody else can commit or push a change to it. A
   person can break a stale lock, with the reason recorded.
   See [docs/locks.md](docs/locks.md).
+- **Reads the web, with limits on agents.** `sc web fetch` gives a page as
+  text. `sc reach` shows what your agents may open and what they did open.
+  See [docs/outside.md](docs/outside.md).
 
 Not built yet: sync over the network, and the rest of [BUILD.md](BUILD.md).
 
@@ -92,6 +95,10 @@ sc git import ../game-git                        # whole history; again for new 
 sc git export ../game-out.git                    # back to Git (public files only)
 sc hook install                                  # every git commit runs `sc guard`
 
+# Read the web; see and limit what agents reach: docs/outside.md
+sc web fetch https://docs.rs/serde
+sc reach && sc reach log
+
 # The vault
 export SC_VAULT_DIR=/tmp/sc-vault SC_VAULT_KEY_FILE=/tmp/sc-vault.key
 sc key new "$SC_VAULT_KEY_FILE"
@@ -119,6 +126,7 @@ forgets.
 - [docs/merge.md](docs/merge.md): how merging works and why
 - [docs/git-bridge.md](docs/git-bridge.md): importing from and exporting to Git
 - [docs/locks.md](docs/locks.md): file locks for files that cannot be merged
+- [docs/outside.md](docs/outside.md): the web, GitHub and agent harnesses
 - [docs/security/](docs/security/): threat model, crypto, what lives where
 - [docs/agents/workflow.md](docs/agents/workflow.md): research, test, audit and red-team workflow
 

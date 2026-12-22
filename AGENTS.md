@@ -63,6 +63,8 @@ tested (paused)".
 | `crates/sc/tests/redteam.rs` | One test per attack: `t<n>_...` for threat-model ids, `rt_...` for red-team findings. |
 | `crates/sc/tests/transport.rs` | TLS tests over loopback with a throwaway CA. |
 | `crates/sc/tests/history.rs` | History and governance tests; attacks named `t4x_...`/`t5x_...` after threat ids. |
+| `crates/sc/src/{net,access,web}.rs` | Everything that goes outside: the one HTTPS client, agent limits, reading pages ([docs/outside.md](docs/outside.md)). |
+| `crates/sc/tests/outside.rs`, `tests/common/` | The real `sc` against a stand-in internet. |
 | `crates/sc/tests/integrity.rs` | Test integrity, checks, the new merge and sync; attacks named `t6x_...`. |
 | `crates/sc/tests/growth/` | "Is it linear?" timing check for tests; use it instead of a limit in seconds. |
 | `crates/sc/examples/bench.rs` | The benchmark behind `cargo xtask bench`. |
@@ -96,6 +98,8 @@ tested (paused)".
   on them. Tests may still call `python3` to check other people's repos.
 - **Never lose data** (handbook, tools area): storage changes need crash and
   corruption tests and must keep old data readable.
+- **One way out**: every network request goes through `access::Outside` and
+  `net::Client`. Never open a connection another way.
 - **New crates**: name them in the PR with why; `cargo xtask audit` must pass.
 - **Agents never approve.** Never create, hold or use an approver key
   (`sc-approver-key-v1:`), and never run `sc approve`. Approvals are a

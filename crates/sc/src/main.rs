@@ -1,6 +1,7 @@
 //! `sc`: command-line interface. Human-readable output by default, `--json`
 //! for agents. Exit codes: 0 ok, 1 check failed, 2 usage or setup error.
 
+mod cli_outside;
 mod cli_repo;
 
 use clap::{Parser, Subcommand};
@@ -35,6 +36,14 @@ enum Cmd {
     Vault {
         #[command(subcommand)]
         cmd: VaultCmd,
+    },
+    /// Read web pages as text, within the limits you set for agents.
+    #[command(subcommand)]
+    Web(cli_outside::WebCmd),
+    /// What agents may reach outside this repository, and what they did reach.
+    Reach {
+        #[command(subcommand)]
+        cmd: Option<cli_outside::ReachCmd>,
     },
     /// Check what a directory would publish: visibility class and secret scan per file.
     Check {
@@ -148,6 +157,8 @@ fn run() -> ExitCode {
     let cli = Cli::parse();
     let r = match cli.cmd {
         Cmd::Repo(cmd) => return cli_repo::run(cmd, &cli.who),
+        Cmd::Web(cmd) => return cli_outside::finish(cli_outside::web(cmd, &cli.who)),
+        Cmd::Reach { cmd } => return cli_outside::finish(cli_outside::reach(cmd)),
         Cmd::Key {
             cmd: KeyCmd::New { path },
         } => key_new(&path),
