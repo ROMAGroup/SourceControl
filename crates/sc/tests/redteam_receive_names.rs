@@ -11,6 +11,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+mod growth;
+
 struct Lab {
     d: tempfile::TempDir,
     root: PathBuf,
@@ -409,27 +411,39 @@ fn rn2_13_a_bad_name_claimed_private_is_still_checked() {
     assert!(r.is_err(), "bad name under a private rule accepted: {r:?}");
 }
 
-/// RN2-14: cost on a large tree (100,000 files in 1,000 directories). The
-/// first push (old = none) and a push adding one file each build and fold
-/// every path; a push that adds no path should not. Prints timings; fails
-/// only when a push takes more than 20 s.
+/// RN2-14: cost on a large tree (100 files to a directory). The first push
+/// (old = none) and a push adding one file each build and fold every path;
+/// a push that adds no path should not. Each must grow in line with the
+/// tree: 64,000 files may not take over 8 times as long as 16,000 (linear:
+/// 4, quadratic: 16), whatever the machine's speed or load (issue #91).
 #[test]
 fn rn2_14_cost_on_a_large_tree() {
-    use std::time::Instant;
+    growth::assert_linear_steps(
+        &["create", "add one path", "edit only"],
+        std::time::Duration::from_secs(200),
+        || large_tree_pushes(16_000),
+        || large_tree_pushes(16_000 * growth::STEP),
+    );
+}
+
+/// How long three pushes to a new hub take: `files` files, then one more,
+/// then new contents for all of them.
+fn large_tree_pushes(files: usize) -> Vec<std::time::Duration> {
     let l = Lab::new();
-    let names: Vec<String> = (0..100_000)
-        .map(|i| format!("d{:04}/file-{i}.txt", i % 1000))
+    let names: Vec<String> = (0..files)
+        .map(|i| format!("d{:04}/file-{i}.txt", i % (files / 100)))
         .collect();
     let mut paths: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+    let push = |id: &str| {
+        let clock = growth::Clock::start();
+        l.push("main", id).unwrap();
+        clock.elapsed()
+    };
     let big = l.forge(&[&l.head()], &paths);
-    let t = Instant::now();
-    l.push("main", &big).unwrap();
-    let first = t.elapsed();
+    let first = push(&big);
     paths.push("added.txt");
     let c2 = l.forge(&[&big], &paths);
-    let t = Instant::now();
-    l.push("main", &c2).unwrap();
-    let add_one = t.elapsed();
+    let add_one = push(&c2);
     // Contents change only: no path added.
     let blob = write_obj(&l.root, "blob", b"changed");
     let pol = write_obj(&l.root, "blob", POLICY.as_bytes());
@@ -440,12 +454,10 @@ fn rn2_14_cost_on_a_large_tree() {
     all.push((".sc-visibility".into(), pol));
     let t3 = tree_of(&l.root, &all);
     let c3 = mk_commit(&l.root, &[&c2], &t3);
-    let t = Instant::now();
-    l.push("main", &c3).unwrap();
-    let edit = t.elapsed();
-    eprintln!("RN2-14 timings: create {first:?}, add one path {add_one:?}, edit only {edit:?}");
-    for (n, d) in [("create", first), ("add one", add_one), ("edit", edit)] {
-        assert!(d.as_secs() < 20, "{n} took {d:?}");
-    }
+    let edit = push(&c3);
+    eprintln!(
+        "RN2-14, {files} files: create {first:?}, add one path {add_one:?}, edit only {edit:?}"
+    );
     let _ = &l.d;
+    vec![first, add_one, edit]
 }
