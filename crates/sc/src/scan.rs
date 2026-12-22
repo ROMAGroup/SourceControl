@@ -199,8 +199,8 @@ fn is_placeholder(v: &str) -> bool {
 ///   `PRIVATE_KEY_FILE=/run/secrets/app.pem`, `APIKeyEnv: DefaultAPIKeyEnv`.
 ///
 /// A call or command that goes on in the next line ([`Rest::goes_on`]) is
-/// refused like a value: no rule reads the two lines together. Lines below
-/// that begin with `.`, `||` and the like belong to it ([`Rest::continued`]).
+/// refused like a value: no rule reads the two lines together. A secret in
+/// the lines below is looked for too ([`Rest::continued`]).
 ///
 /// Not seen, as in any text: a password under 12 characters, one with
 /// spaces, one put together from parts. Nor one in a call that is written
@@ -287,13 +287,18 @@ enum End {
     Open,
 }
 
+/// Words that join code to what is before and after them.
+const ON: [&str; 10] = [
+    "or", "and", "not", "else", "if", "in", "unless", "when", "then", "do",
+];
+
 impl End {
     fn of(code: &str) -> End {
         let code = code.trim_end();
         let last = code.rsplit(char::is_whitespace).next().unwrap_or_default();
         if code.ends_with([';', ',']) {
             End::Closed
-        } else if ["or", "and", "not", "else", "if", "in"].contains(&last)
+        } else if ON.contains(&last)
             || last.chars().all(|c| "?.:".contains(c))
             || !last.ends_with(|c: char| c.is_alphanumeric() || ")]}\"'`?.:_".contains(c))
         {
@@ -387,6 +392,7 @@ impl Rest<'_> {
     }
 
     fn last(&mut self, line: &str) -> [Option<usize>; 3] {
+        const CODE: &str = "/._-:=~${}@+,(&*<>|?[]!)\"'`;\\";
         static TEXTS: OnceLock<Regex> = OnceLock::new();
         *self.last.get_or_insert_with(|| {
             let re = TEXTS.get_or_init(|| {
@@ -408,20 +414,36 @@ impl Rest<'_> {
                     continue;
                 }
                 last[1] = Some(start);
-                if !is_words(bare, "/._-:=~${}@+,(&*<>|?[]!)\"'`;\\") {
+                if !is_words(bare, CODE) {
                     last[2] = Some(start);
                 }
+            }
+            // The same without the spaces: `f(a,b=...)`.
+            at = 0;
+            for w in line.split_inclusive(|c: char| c.is_whitespace() || ",;=<".contains(c)) {
+                let bare = w.trim_matches(|c: char| c.is_whitespace() || "()'\"`;,=<".contains(c));
+                if bare.len() >= 12 && !is_words(bare, CODE) && looks_secret(bare) {
+                    last[2] = last[2].max(Some(at));
+                }
+                at += w.len();
             }
             last
         })
     }
 
-    /// Whether the lines below that go on with this one hold a secret, or
-    /// leave a bracket open or run on for so long that one could:
-    /// `.unwrap_or("...")` under `std::env::var("DB_PASSWORD")`.
+    /// Whether a secret in the lines below could belong to this one, like
+    /// `.unwrap_or("...")` under `std::env::var("DB_PASSWORD")`:
+    /// - the next line holds one and does not assign it to something else,
+    ///   however it begins. There are too many ways to go on to list them;
+    /// - so does one after it, as long as each begins with an operator or
+    ///   one of the words [`ON`];
+    /// - lines that begin with an operator leave a bracket open, or run on
+    ///   for so long that one could follow.
+    ///
+    /// Blank lines and comments between are passed over.
     fn continued(&mut self, line: &str) -> bool {
-        const BETWEEN: [&str; 4] = ["//", "#", "/*", "*"];
-        const STARTS: [&str; 9] = [".", "?", ":", "|", "&", "+", "or ", "[", "%"];
+        const NOTES: [&str; 4] = ["//", "#", "/*", "*"];
+        const OPERATORS: &str = ".?:|&+-<[%";
         // Few, because each of a million lines can ask for those below it.
         const LINES: usize = 8;
         const MOST: usize = 512;
@@ -431,35 +453,39 @@ impl Rest<'_> {
             return false;
         }
         // Code in a comment goes on in the comment.
-        let noted = BETWEEN.iter().any(|b| line.trim_start().starts_with(b));
+        let noted = NOTES.iter().any(|n| line.trim_start().starts_with(n));
         *self.more.get_or_insert_with(|| {
             let read = &below[..below.len().min(MOST)];
             let mut lines = read.split(|b| *b == b'\n').enumerate().peekable();
             while let Some((n, raw)) = lines.next() {
-                let cut = lines.peek().is_none() && read.len() < below.len();
+                let last = lines.peek().is_none();
+                let cut = last && read.len() < below.len();
                 let text = String::from_utf8_lossy(raw);
                 let mut line = text.trim();
                 if noted {
                     line = line.trim_start_matches(['/', '*', '#', ' ', '\t']);
                 }
-                let between =
-                    !noted && line.is_empty() || BETWEEN.iter().any(|s| line.starts_with(s));
-                let over = line.is_empty() && lines.peek().is_none();
-                if over || !between && !STARTS.iter().any(|s| line.starts_with(s)) {
-                    // Too little of it to tell how it begins.
-                    return cut && line.len() < 3;
+                if line.is_empty() && (noted || last) {
+                    return cut;
                 }
-                if cut || n == LINES {
+                let note = NOTES.iter().any(|n| line.starts_with(n));
+                let word = ON.contains(&line.split(' ').next().unwrap_or_default());
+                let operator = !note && line.starts_with(|c| OPERATORS.contains(c));
+                let [quoted, _, bare] = Rest::default().last(line);
+                if let Some(at) = quoted.max(bare)
+                    && (operator || word || !assigns(&line[..at]))
+                {
                     return true;
                 }
-                if between {
-                    continue;
-                }
-                let [quoted, _, word] = Rest::default().last(line);
                 let calls = Calls::of(line);
                 let open = calls.end == End::Open || calls.open.iter().any(Option::is_some);
-                if quoted.or(word).is_some() || open {
+                if operator && open
+                    || (operator || word || line.is_empty() || note) && (cut || n == LINES)
+                {
                     return true;
+                }
+                if !(operator || word || note || line.is_empty()) {
+                    return false;
                 }
             }
             false
@@ -468,8 +494,7 @@ impl Rest<'_> {
 
     /// Whether a secret stands on its own after `at`.
     fn any_after(&mut self, line: &str, at: usize) -> bool {
-        let [quoted, word, _] = self.last(line);
-        quoted.max(word).is_some_and(|p| p >= at)
+        self.last(line).into_iter().flatten().any(|p| p >= at)
     }
 
     /// The same for a call that starts at `at` and is known to be words up to
@@ -478,6 +503,17 @@ impl Rest<'_> {
         let [quoted, _, word] = self.last(line);
         quoted.is_some_and(|p| p >= at) || word.is_some_and(|p| p >= end) || self.continued(line)
     }
+}
+
+/// Whether `code` assigns what is after it to a name: `other = `, `other: `.
+fn assigns(code: &str) -> bool {
+    let b = code.as_bytes();
+    let equals = (0..b.len()).any(|i| {
+        b[i] == b'='
+            && !matches!(b.get(i + 1), Some(b'=' | b'>' | b'~'))
+            && !(i > 0 && matches!(b[i - 1], b'=' | b'!' | b'<' | b'>'))
+    });
+    equals || code.contains(": ")
 }
 
 /// Whether an identifier ends with the word `w`: `KEY_FILE`, `keyFile`,
@@ -1416,6 +1452,13 @@ mod tests {
             // Outside quotes, after a call that is only code.
             format!("password = {}() or {v}", "read_password"),
             format!("password = {}()  # {v}", "read_password"),
+            format!("password = {}(value,{v})", "secret_from"),
+            format!("password = {}(a,b={v})", "secret_from"),
+            format!("DB_{}=$(decode-secret <<<{v})", "PASSWORD"),
+            format!(
+                "DB_{}=$(get-secret || printf {})",
+                "PASSWORD", "summer-dragon-tiger42"
+            ),
             // A name that says "file" does not excuse a generated value, or
             // one of small words, and `profile` is not `file`.
             format!("API_KEY_FILE={hex}"),
@@ -1507,6 +1550,17 @@ mod tests {
             " if x else\n",
             " || # note\n",
             " // note\n    + ",
+            "\n    if prod\n    else ",
+            "\n    if prod else ",
+            "\n    # locally\n    if prod\n    else ",
+            "\n    and ",
+            " do\n    ",
+            "\n    // ",
+            "\n    <> ",
+            "\n    - 1\n    - ",
+            "\n    * ",
+            "\n    unless x\n    ? ",
+            "\n    ",
             "[\n",
             " {\n",
             "\n\n    || ",
@@ -1529,6 +1583,44 @@ mod tests {
         for end in ["?", "??", ";", ",", "?;  // a note", " }", "`.", ""] {
             let text = format!("{call}{end}\nlet other = \"{v}\";");
             assert!(kinds(&text).is_empty(), "{text}");
+        }
+        // The next statement, whatever it begins with.
+        for below in [
+            "if password == \"\" {\n\treturn\n}",
+            "if not password:\n    pass",
+            "else\n    exit",
+            "}",
+            "- name: other",
+        ] {
+            let text = format!("{call}\n{below}\nother = \"{v}\"\n");
+            assert!(kinds(&text).is_empty(), "{text}");
+        }
+        for other in [
+            "other = ",
+            "other := ",
+            "other: ",
+            "a == b, other = ",
+            "f(b=",
+        ] {
+            let text = format!("{call}\n{other}\"{v}\"");
+            assert!(kinds(&text).is_empty(), "{text}");
+        }
+        for other in ["f(", "a == ", "a => ", "a != ", "a <= "] {
+            let text = format!("{call}\n{other}\"{v}\"");
+            assert_eq!(kinds(&text), ["assigned-secret"], "{text}");
+        }
+        // Without quotes, and cut off before it can be told how it begins.
+        assert_eq!(kinds(&format!("{call}\n    else {v}")), ["assigned-secret"]);
+        let cut = format!("{call}\n{}|| x", " ".repeat(511));
+        assert_eq!(kinds(&cut), ["assigned-secret"]);
+        for below in [
+            format!("{}|| x", " ".repeat(600)),
+            format!("    if f(a=1) else \"{v}\""),
+            format!("    else \"{}\"", "summer-dragon-tiger42"),
+            format!("    .unwrap_or_else(|_| {{\n        log();\n        \"{v}\".into()"),
+        ] {
+            let text = format!("{call}\n{below}");
+            assert_eq!(kinds(&text), ["assigned-secret"], "{text}");
         }
         // A paragraph of a comment, and a field, end where the next begins.
         assert!(kinds(&noted(&format!("\n/// || \"{v}\""))).is_empty());
