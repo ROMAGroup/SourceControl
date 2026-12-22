@@ -70,9 +70,10 @@ tested (paused)".
 | `docs/merge.md` | How merging works and why. |
 | `docs/audits.md` | Audits and red teams a project defines, and the example in `docs/audits/`. |
 | `xtask/` | Cross-platform repo tooling (`cargo xtask ...`). |
+| `scripts/no-python.sh` | CI's Python ban; `no-python-test.sh` tests it. |
 | `docs/agents/` | Security workflow and role briefs for agents. |
 | `docs/security/` | Threat model, crypto choices, data placement, research, audits, red-team reports. |
-| `ui/` | scui, the frozen UI engine prototype: `scui/` core, `shell/` window and `listbench`, `bench/measure.py`, `baseline/` GPUI comparison app. Own Cargo workspace. |
+| `ui/` | scui, the frozen UI engine prototype: `scui/` core, `shell/` window and `listbench`, `bench/` (`measure`, the benchmark runner, and its results), `baseline/` GPUI comparison app. Own Cargo workspace. |
 | `app/` | The Flutter desktop UI: shows what `sc` reports, agent-operable ([app/README.md](app/README.md)). |
 | `docs/ui/` | Product and design context for any human-facing UI; `engine.md` for scui. |
 | `BUILD.md` | Brief for the next build stage. No decisions in it. |
@@ -90,6 +91,8 @@ tested (paused)".
 - **Private by default.** A path no `.sc-visibility` rule matches is private.
   Never add code that publishes a file the policy did not mark `public`.
 - **`#![forbid(unsafe_code)]`** in `crates/sc`. Why: nothing here needs it.
+- **No Python files** (studio lead, 2026-12-18): CI's `no-python` job fails
+  on them. Tests may still call `python3` to check other people's repos.
 - **Never lose data** (handbook, tools area): storage changes need crash and
   corruption tests and must keep old data readable.
 - **New crates**: name them in the PR with why; `cargo xtask audit` must pass.

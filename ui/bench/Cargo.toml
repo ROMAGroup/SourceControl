@@ -1,0 +1,12 @@
+[package]
+name = "uibench"
+version = "0.1.0"
+description = "Measures apps that follow the listbench protocol: startup, idle memory, CPU and wakeups, CPU per frame (Linux)"
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+# Standard library only: it reads /proc and runs the apps it measures.
+[[bin]]
+name = "measure"
+path = "src/main.rs"

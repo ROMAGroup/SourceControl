@@ -11,6 +11,18 @@ concurrency:
 jobs:
   repo-standard:
     uses: ROMAGroup/DevelopmentHandbook/.github/workflows/repo-standard.yml@main
+  no-python:
+    # The studio lead banned Python in SourceControl: no Python source,
+    # notebooks, packaging files or scripts whose first line runs Python
+    # (scripts/no-python.sh, tested by scripts/no-python-test.sh).
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@v7
+      - name: test the check
+        run: bash scripts/no-python-test.sh
+      - name: no Python files
+        run: bash scripts/no-python.sh
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -104,7 +116,7 @@ jobs:
           SC_BIN: ${{ github.workspace }}/target/debug/sc
   budget:
     # Fails a run that breaks the time budgets (handbook: speed.md).
-    needs: [repo-standard, check, audit, ui, app]
+    needs: [repo-standard, no-python, check, audit, ui, app]
     if: ${{ !cancelled() }}
     permissions:
       actions: read

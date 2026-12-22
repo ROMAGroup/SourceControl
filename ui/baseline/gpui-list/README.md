@@ -9,7 +9,8 @@ Apache-2.0 and is used here as a dependency, unmodified.
 # Linux needs: libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev
 #              libvulkan-dev (or Mesa's lavapipe with no GPU)
 cargo build --release --manifest-path ui/baseline/gpui-list/Cargo.toml
-python3 ui/bench/measure.py \
+cargo build --release --manifest-path ui/Cargo.toml -p scui-shell -p uibench
+ui/target/release/measure \
   --app gpui=ui/baseline/gpui-list/target/release/gpui-list \
   --app scui=ui/target/release/listbench --trials 3
 ```
