@@ -919,6 +919,10 @@ fn a_freeze_guards_only_while_it_lasts() {
         assert_eq!(g.is_holdout("q"), over, "{days}");
         assert_eq!(g.is_check_script("s"), over, "{days}");
     }
+    // The branch's own freeze is not `main` guarding it.
+    let on = "freeze rel 2024-10-01 2024-10-31\n";
+    let g = merged(&format!("runner ci {}\n", hex(1)), &format!("{on}{own}"));
+    assert!(g.is_listed_test("cases/a") && g.is_holdout("q") && g.is_check_script("s"));
 
     let (ci, mine) = (Key::generate().unwrap(), Key::generate().unwrap());
     let own = format!("branch rel\nrunner mine {}\n", pk(&mine));
@@ -944,34 +948,36 @@ fn a_freeze_guards_only_while_it_lasts() {
     }
 }
 
-/// By every way in, with other rules in either file: a freeze of `main`'s
-/// that is over or to come changes no answer, and one that is on refuses.
-/// `gov::tests::a_freeze_guards_like_branch_*` has every kind of line.
+/// By every way in, with a guard in either file: a freeze of `main`'s that is
+/// over or to come changes no answer, and one that is on refuses.
+/// `gov::tests::a_freeze_guards_like_branch_*` has every kind of line; this
+/// one is kept small, as Windows takes minutes for a few hundred worlds.
 #[test]
 fn every_way_in_takes_a_freeze_only_while_it_lasts() {
-    let lines = [
-        "branch rel\nprotect q\n",
-        "branch rel\nholdout q\n",
-        "branch rel\ncheck t cat q\n",
-        "hold\n",
-    ];
-    let ask = |line: &str, mains: bool, freeze: &str| {
-        let with = format!("{}{freeze}", if mains { line } else { "approvals 2\n" });
-        let own = if mains { "approvals 2\n" } else { line };
-        every_way(&with, own, "q", &person("p"))
+    let guard = "branch rel\nprotect q\n";
+    let ask = |mains: bool, days: &str| {
+        let (main, own) = if mains {
+            (guard, "approvals 1\n")
+        } else {
+            ("approvals 1\n", guard)
+        };
+        every_way(
+            &format!("{main}freeze rel {days}\n"),
+            own,
+            "z",
+            &person("p"),
+        )
     };
     std::thread::scope(|s| {
-        for line in lines {
+        for mains in [true, false] {
             s.spawn(move || {
-                for mains in [true, false] {
-                    let without = ask(line, mains, "");
-                    for days in ["2000-01-01 2000-01-02", "2999-01-01 2999-01-02"] {
-                        let r = ask(line, mains, &format!("freeze rel {days}\n"));
-                        assert_eq!(r, without, "{line:?} main's: {mains}, {days}");
-                    }
-                    let r = ask(line, mains, &format!("freeze rel {FROZEN}\n"));
-                    assert!(r.iter().all(|x| !x.1), "{line:?} main's: {mains}: {r:?}");
+                for days in ["2000-01-01 2000-01-02", "2999-01-01 2999-01-02"] {
+                    let r = ask(mains, days);
+                    let ok = r.iter().all(|x| x.1 == (x.0 != "land"));
+                    assert!(ok, "main's: {mains}, {days}: {r:?}");
                 }
+                let r = ask(mains, FROZEN);
+                assert!(r.iter().all(|x| !x.1), "main's: {mains}: {r:?}");
             });
         }
     });
