@@ -4,24 +4,22 @@ on:
 permissions:
   contents: read
 jobs:
-  margin:
+  timing:
     strategy:
       fail-fast: false
       matrix:
-        runner: [1, 2, 3, 4, 5, 6]
+        runner: [1, 2, 3, 4, 5]
     runs-on: windows-latest
     steps:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test -p sc --lib --test redteam_vault_lock --no-run
       - shell: bash
         run: |
-          set +e +o pipefail
-          m() { grep -E "MARGIN|^test result|panicked|could not"; }
-          for i in 1 2 3; do echo "== as CI runs it $i"; cargo test -q -p sc --lib -- --nocapture 2>&1 | m; done
-          for i in 1 2 3 4 5 6 7 8; do echo "== alone $i"; cargo test -q -p sc --lib -- --nocapture rv_24_margin 2>&1 | m; done
-          echo "== with two other test programs"
-          cargo test -q -p sc --test redteam_vault_lock >/dev/null 2>&1 & cargo test -q -p sc --lib vault -- --skip rv_24 >/dev/null 2>&1 &
-          for i in 1 2 3 4; do cargo test -q -p sc --lib -- --nocapture rv_24_margin 2>&1 | m; done
-          exit 0
+          git worktree add ../main 9755ffecf3ab6a42a0d446d1bbafc4f2425d9fe1
+          git worktree add ../head 2dc4a8343c568cb60aa3d1286c24ea7c7b392c48
+          for v in main head; do (cd ../$v && cargo test -p sc --test redteam_receive_names --no-run); done
+          t() { (cd ../$1 && shift && cargo test -q -p sc --test redteam_receive_names -- --nocapture "$@" 2>&1 | grep -E "RN2-14 timings|took|^test result" || true); }
+          for i in 1 2 3; do for v in head main main head; do echo "== $v"; t $v rn2_14; done; done
