@@ -78,7 +78,8 @@ pub fn finish(r: Res) -> ExitCode {
     match r {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("sc: {e}");
+            // Nobody may be reading any more; the exit code still counts.
+            let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("sc: {e}\n"));
             let net = |e: &AccessError| {
                 matches!(
                     e,

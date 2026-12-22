@@ -26,6 +26,7 @@ pub mod policy;
 mod python_stdlib;
 pub mod repo;
 pub mod report;
+pub mod running;
 pub mod scan;
 pub mod text;
 pub mod transport;

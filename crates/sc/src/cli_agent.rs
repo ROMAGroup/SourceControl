@@ -10,7 +10,7 @@ use sc::access::{self, Access, Github, Web, clean_line};
 use sc::agent::{self, Ask, Outcome, Run};
 use sc::repo::{Repo, utc_time};
 use serde_json::json;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -54,15 +54,15 @@ pub enum AgentCmd {
         /// Less of the web than your access file allows.
         #[arg(long, value_enum)]
         web: Option<WebArg>,
-        /// Only this host on the web (repeat for more).
+        /// Only this host on the web, whatever --web says (repeat for more).
         #[arg(long = "host")]
         hosts: Vec<String>,
         /// Less of GitHub than your access file allows.
         #[arg(long, value_enum)]
         github: Option<GithubArg>,
-        /// Stop it after this many minutes.
-        #[arg(long, default_value_t = 60)]
-        minutes: u64,
+        /// Stop it after this many minutes (0.5 is half of one).
+        #[arg(long, default_value_t = 60.0)]
+        minutes: f64,
         /// Pass this variable of your environment on to it (repeat for
         /// more). The rest of your environment stays with you.
         #[arg(long = "env")]
@@ -105,12 +105,30 @@ pub enum AgentCmd {
         #[arg(long)]
         print: bool,
     },
+    /// Waits for the `sc` that runs an agent, to end the agent's programs
+    /// should that one be stopped. `sc agent run` starts this itself.
+    #[command(hide = true)]
+    Guard {
+        #[arg(long)]
+        run: String,
+    },
     /// The tools themselves, over MCP on standard input and output. A
     /// harness starts this; people do not.
     Mcp {
         #[arg(long)]
         run: Option<String>,
     },
+}
+
+/// Progress, for whoever watches. Nobody watching (`| head -1`, a closed
+/// terminal) is no reason to stop, as `eprintln!` would.
+fn note(s: &str) {
+    let _ = writeln!(std::io::stderr(), "{s}");
+}
+
+/// The same for what a finished run prints: it is on record already.
+fn say(s: &str) {
+    let _ = writeln!(std::io::stdout(), "{s}");
 }
 
 type Res = Result<ExitCode, Box<dyn std::error::Error>>;
@@ -134,7 +152,8 @@ fn asked_access(
     a.web = match web {
         Some(WebArg::Off) => Web::Off,
         Some(WebArg::Listed) => Web::Listed,
-        None if !hosts.is_empty() => Web::Listed,
+        // Naming hosts means only those, also next to `--web open`.
+        _ if !hosts.is_empty() => Web::Listed,
         _ => Web::Open,
     };
     a.github = match github {
@@ -182,24 +201,30 @@ fn report(r: &Run) -> String {
     if r.commit.is_some() {
         s.push_str(&format!(
             "\n{} file(s) changed on {}:",
-            r.files.len(),
+            r.files.len() + r.more_files,
             r.branch
         ));
         for f in r.files.iter().take(30) {
             s.push_str(&format!("\n  {:<9} {}", f.change, clean_line(&f.path)));
         }
-        if r.files.len() > 30 {
-            s.push_str(&format!("\n  and {} more", r.files.len() - 30));
+        let n = r.files.len() + r.more_files;
+        if n > 30 {
+            s.push_str(&format!("\n  and {} more", n - 30));
         }
     }
     if !r.left_out.is_empty() {
         s.push_str(&format!(
-            "\nNOT on the branch, because .sc-visibility makes them private: {}. They are in {}",
+            "\nNOT on the branch, because they are private here, never stored (keys, .env, `never` rules) or no plain files: {}{}. They are in {}",
             r.left_out
                 .iter()
                 .map(|p| clean_line(p))
                 .collect::<Vec<_>>()
                 .join(", "),
+            if r.more_left_out > 0 {
+                format!(" and {} more", r.more_left_out)
+            } else {
+                String::new()
+            },
             r.workspace.display()
         ));
     } else if matches!(
@@ -207,7 +232,10 @@ fn report(r: &Run) -> String {
         Outcome::Refused | Outcome::Stopped | Outcome::Failed | Outcome::TimedOut
     ) && r.workspace.is_dir()
     {
-        s.push_str(&format!("\nIts copy is still in {}", r.workspace.display()));
+        s.push_str(&format!(
+            "\nIts copy is still in {} (`sc status` works there)",
+            r.workspace.display()
+        ));
     }
     s
 }
@@ -237,6 +265,9 @@ pub fn agent(cmd: AgentCmd, who: &Who) -> Res {
                 }
                 Some(t) => t.to_string(),
             };
+            if !(minutes > 0.0 && minutes <= 7.0 * 24.0 * 60.0) {
+                return Err("--minutes takes more than 0 and at most a week (10080)".into());
+            }
             let repo = here()?;
             let v = if with_private { vault_opt()? } else { None };
             let ask = Ask {
@@ -248,37 +279,40 @@ pub fn agent(cmd: AgentCmd, who: &Who) -> Res {
                 shell,
                 private: with_private,
                 keep,
-                limit: Duration::from_secs(minutes.clamp(1, 7 * 24 * 60) * 60),
+                limit: Duration::from_secs_f64(minutes * 60.0),
                 env,
                 project_settings,
             };
             if !json {
-                eprintln!("{} is working in its own copy", ask.harness.name());
+                note(&format!(
+                    "{} is working in its own copy",
+                    ask.harness.name()
+                ));
                 let n = repo.status()?.len();
                 if n > 0 {
-                    eprintln!(
+                    note(&format!(
                         "{n} change(s) here are not committed, so it does not see them (`sc commit` first if it should)"
-                    );
+                    ));
                 }
             }
             let r = agent::run(&repo, &ask, &who.by(), v.as_ref(), &mut |s| {
                 if !json {
-                    eprintln!("  {s}");
+                    note(&format!("  {s}"));
                 }
             })?;
             if json {
-                println!("{}", serde_json::to_string(&r)?);
+                say(&serde_json::to_string(&r)?);
             } else {
-                println!("{}", report(&r));
+                say(&report(&r));
                 if r.commit.is_some() {
-                    println!(
+                    say(&format!(
                         "\nLook at it:  sc diff {} {}\nTake it:     sc merge {}",
                         &r.base[..12],
                         r.branch,
                         r.branch
-                    );
+                    ));
                 }
-                println!("What it did: sc agent show {}", r.id);
+                say(&format!("What it did: sc agent show {}", r.id));
             }
             return Ok(ExitCode::from(u8::from(!matches!(
                 r.outcome,
@@ -423,6 +457,7 @@ pub fn agent(cmd: AgentCmd, who: &Who) -> Res {
                 h.name()
             );
         }
+        AgentCmd::Guard { run } => agent::stand_guard(&run)?,
         AgentCmd::Mcp { run } => crate::mcp::serve(run.as_deref(), who)?,
     }
     Ok(ExitCode::SUCCESS)

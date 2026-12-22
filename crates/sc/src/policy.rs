@@ -872,6 +872,33 @@ pub fn summarize(reports: &[FileReport]) -> Summary {
     s
 }
 
+/// What makes the policy `new` less strict than `old` for some path, in
+/// words, or `None` when it surely is for none. A policy is a list where the
+/// last rule that matches wins, so `new` is as strict when it is `old` with
+/// nothing but strict rules put in: `never` anywhere, `private` where no
+/// `never` comes before. Anything else counts as looser, even where it
+/// happens not to be.
+pub fn looser(old: &str, new: &str) -> Option<String> {
+    if old == new {
+        return None;
+    }
+    let (Ok(o), Ok(n)) = (Policy::parse(old), Policy::parse(new)) else {
+        return Some("its rules changed, and one of the two versions cannot be read".into());
+    };
+    let words = |r: &Rule| r.text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut kept = o.rules.iter().peekable();
+    let mut after_never = false;
+    for r in &n.rules {
+        if let Some(k) = kept.next_if(|k| words(k) == words(r)) {
+            after_never |= k.class == Class::Never;
+        } else if r.class == Class::Public || (r.class == Class::Private && after_never) {
+            return Some(format!("line {} (`{}`) is new here", r.line, words(r)));
+        }
+    }
+    kept.next()
+        .map(|k| format!("`{}` is gone or moved", words(k)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1040,5 +1067,32 @@ mod tests {
             check_file(&p, "big.bin", Some(&[0, 1, 2])).verdict,
             Verdict::Review
         );
+    }
+
+    #[test]
+    fn t173_a_looser_policy_is_seen() {
+        let old = "public **\nprivate story/**\nnever *.psd\n";
+        for same in [
+            old,
+            "# why\npublic   **\nprivate story/**\nnever *.psd",
+            "public **\nprivate story/**\nnever *.psd\nnever art/**\n",
+            "public **\nprivate story/**\nprivate plans/**\nnever *.psd\n",
+        ] {
+            assert_eq!(looser(old, same), None, "{same}");
+        }
+        for loose in [
+            "",
+            "public **\n",
+            "public **\nnever *.psd\n",
+            "private story/**\npublic **\nnever *.psd\n",
+            "public **\nprivate story/**\nnever *.psd\npublic story/end.md\n",
+            "public **\nprivate story/**\nnever *.psd\nprivate art/**\n",
+            "public **\nprivate stories/**\nnever *.psd\n",
+            "nonsense",
+        ] {
+            assert!(looser(old, loose).is_some(), "{loose}");
+        }
+        assert!(looser("", "public a\n").is_some());
+        assert_eq!(looser("", "private a\n"), None);
     }
 }

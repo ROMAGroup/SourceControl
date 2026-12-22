@@ -22,6 +22,8 @@ type Res<T> = Result<T, Box<dyn std::error::Error>>;
 const LINE_MAX: u64 = 4 << 20;
 /// Most characters of someone else's text handed over at once.
 const PART: usize = web::DEFAULT_CHARS;
+/// Most messages taken at once: each may answer with a long text.
+const BATCH_MAX: usize = 50;
 /// Newest protocol revision spoken; older ones named here work the same
 /// for what this server uses.
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -77,6 +79,24 @@ impl Server {
 
     fn hub(&self) -> Res<Hub> {
         Ok(Hub::new(self.outside()?)?)
+    }
+
+    /// The repository the tools look at. A run's data is not in its folder.
+    fn repo(&self) -> Res<Repo> {
+        Ok(match &self.run {
+            Some(r) => agent::repo_of(r)?,
+            None => Repo::open(self.root()?)?,
+        })
+    }
+
+    /// A run's tools end with it, also for a program that still holds them.
+    fn still_on(&self) -> Res<()> {
+        if let Some(r) = &self.run
+            && !agent::read(&r.id).is_ok_and(|now| now.outcome == Outcome::Running)
+        {
+            return Err(format!("the run {} is over", r.id).into());
+        }
+        Ok(())
     }
 
     fn root(&self) -> Res<&PathBuf> {
@@ -295,6 +315,7 @@ impl Server {
     }
 
     fn call(&self, name: &str, a: &Value) -> Res<String> {
+        self.still_on()?;
         // A tool that is not offered is not there, whatever is asked.
         if !self.tools()?.iter().any(|t| t["name"] == name) {
             return Err(format!("there is no tool called {:?} here", clean_line(name)).into());
@@ -311,10 +332,10 @@ impl Server {
         };
         let repo = |k: &str| -> Res<RepoName> { gh::plain_repo(text(k)?) };
         let place = || gh::api_place(Spec::parse(text("place")?)?, &gh::Pick::at(opt("ref")));
-        let from = num("from").unwrap_or(0) as usize;
+        let from = usize::try_from(num("from").unwrap_or(0)).unwrap_or(usize::MAX);
         Ok(match name {
             "repo_changes" => {
-                let r = Repo::open(self.root()?)?;
+                let r = self.repo()?;
                 let ch = r.status()?;
                 if ch.is_empty() {
                     "nothing changed since the last commit".into()
@@ -329,7 +350,7 @@ impl Server {
                 }
             }
             "repo_history" => {
-                let r = Repo::open(self.root()?)?;
+                let r = self.repo()?;
                 let Some(h) = r.head()? else {
                     return Ok("no commits yet".into());
                 };
@@ -383,7 +404,7 @@ impl Server {
                         raw: false,
                     },
                 )?;
-                let end = p.from + p.text.chars().count();
+                let end = p.from.saturating_add(p.text.chars().count());
                 let mut t = for_agent(&p.url, &format!("{}\n\n{}", p.title, p.text));
                 if p.status >= 400 {
                     t = format!("the site answered with status {}\n{t}", p.status);
@@ -436,7 +457,7 @@ impl Server {
                     .into());
                 }
                 let t = web::clean_text(&String::from_utf8_lossy(&d));
-                let more = format!("from: {} gives the next part", from + PART);
+                let more = format!("from: {} gives the next part", from.saturating_add(PART));
                 for_agent(&format!("{}/{p}", r.git_url()), &part(&t, from, &more))
             }
             "github_issues" => {
@@ -512,6 +533,21 @@ impl Server {
         Ok(d)
     }
 
+    /// The answer to one message, if it gets one.
+    fn reply(&self, m: &Value) -> Option<Value> {
+        let Some(method) = m["method"].as_str() else {
+            // An answer to something never asked, or not a request.
+            return (m.get("result").is_none() && m.get("error").is_none())
+                .then(|| wrong(Value::Null, -32600, "not a request".into()));
+        };
+        // A notification gets no answer.
+        let id = m.get("id").filter(|i| !i.is_null())?.clone();
+        Some(match self.answer(method, &m["params"]) {
+            Ok(r) => json!({"jsonrpc": "2.0", "id": id, "result": r}),
+            Err((code, msg)) => wrong(id, code, msg),
+        })
+    }
+
     fn answer(&self, method: &str, params: &Value) -> Result<Value, (i32, String)> {
         match method {
             "initialize" => {
@@ -549,10 +585,10 @@ impl Server {
 fn part(t: &str, from: usize, more: &str) -> String {
     let mut s: String = t.chars().skip(from).take(PART).collect();
     let total = t.chars().count();
-    if from + PART < total {
+    let end = from.saturating_add(PART);
+    if end < total {
         s.push_str(&format!(
-            "\n[characters {from} to {} of {total}; {more}]",
-            from + PART
+            "\n[characters {from} to {end} of {total}; {more}]"
         ));
     }
     s
@@ -593,7 +629,6 @@ pub fn serve(run: Option<&str>, who: &Who) -> Res<()> {
         writeln!(to, "{v}")?;
         to.flush()
     };
-    let wrong = |id: Value, code: i32, m: String| json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": m}});
     loop {
         let mut line = Vec::new();
         if (&mut from).take(LINE_MAX).read_until(b'\n', &mut line)? == 0 {
@@ -610,20 +645,29 @@ pub fn serve(run: Option<&str>, who: &Who) -> Res<()> {
             say(wrong(Value::Null, -32700, "not JSON".into()))?;
             continue;
         };
-        let Some(method) = m["method"].as_str() else {
-            // An answer to something never asked, or not a request.
-            if m.get("result").is_none() && m.get("error").is_none() {
-                say(wrong(Value::Null, -32600, "not a request".into()))?;
+        match m {
+            // Several at once: in the 2025-03-26 revision, and harmless in
+            // the others.
+            Value::Array(v) if !v.is_empty() => {
+                if v.len() > BATCH_MAX {
+                    let m = format!("at most {BATCH_MAX} messages at once");
+                    say(wrong(Value::Null, -32600, m))?;
+                    continue;
+                }
+                let a: Vec<Value> = v.iter().filter_map(|m| server.reply(m)).collect();
+                if !a.is_empty() {
+                    say(Value::Array(a))?;
+                }
             }
-            continue;
-        };
-        // A notification gets no answer.
-        let Some(id) = m.get("id").filter(|i| !i.is_null()).cloned() else {
-            continue;
-        };
-        say(match server.answer(method, &m["params"]) {
-            Ok(r) => json!({"jsonrpc": "2.0", "id": id, "result": r}),
-            Err((code, msg)) => wrong(id, code, msg),
-        })?;
+            m => {
+                if let Some(a) = server.reply(&m) {
+                    say(a)?;
+                }
+            }
+        }
     }
+}
+
+fn wrong(id: Value, code: i32, m: String) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": m}})
 }
