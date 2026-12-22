@@ -11,6 +11,7 @@
 use crate::access::{Outside, clean_line};
 use crate::github::fetch::{self, Scratch, TreeFile};
 use crate::github::{GithubError, Hub, RepoName, Spec};
+pub use crate::licence::recognise;
 use crate::net::Req;
 use crate::repo::{check_checkout_paths, check_stored_path, fold_name};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
@@ -30,7 +31,12 @@ const SCHEMA: &str = "roma.sc-origin/1";
 pub const DEFAULT_MAX: u64 = 1 << 30;
 /// Most licence text kept.
 const MAX_LICENSE: usize = 128 << 10;
+/// Most text kept of the licences for parts.
+const MAX_PART_TEXTS: usize = 1 << 20;
 const MAX_RECORD: u64 = 64 << 20;
+/// Most folders inside each other. A few thousand would fit in a path, and
+/// each check of one would take its time.
+const MAX_DEEP: usize = 100;
 /// Largest Git LFS pointer file.
 const LFS_POINTER: usize = 1024;
 
@@ -40,6 +46,7 @@ const LFS_POINTER: usize = 1024;
 const CONTROL: &[&str] = &[
     "AGENTS.md",
     "AGENTS.override.md",
+    "AGENT.md",
     "CLAUDE.md",
     "CLAUDE.local.md",
     "GEMINI.md",
@@ -49,6 +56,7 @@ const CONTROL: &[&str] = &[
     ".windsurfrules",
     ".clinerules",
     ".roorules",
+    ".rules",
     ".goosehints",
     ".mcp.json",
     ".aider.conf.yml",
@@ -67,6 +75,10 @@ const CONTROL_DIRS: &[&str] = &[
     ".roo",
     ".opencode",
     ".agents",
+    ".kiro",
+    ".junie",
+    ".amazonq",
+    ".continue",
     ".vscode",
     ".idea",
     ".zed",
@@ -133,6 +145,10 @@ pub struct Origin {
     /// the SPDX id it reads as.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub parts: BTreeMap<String, String>,
+    /// The text of each of those, for the credits: the file itself may not
+    /// be among the ones brought in.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub part_texts: BTreeMap<String, String>,
     /// Only these patterns were brought in.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub include: Vec<String>,
@@ -215,11 +231,14 @@ fn refused(m: impl Into<String>) -> GithubError {
 /// True for a file that tells agents or editors what to do. Names are
 /// compared as a disk that ignores case and Unicode form would.
 pub(crate) fn is_control(path: &str) -> bool {
+    // Folded once: a path can have thousands of parts.
+    static FOLDED: std::sync::LazyLock<[BTreeSet<String>; 2]> = std::sync::LazyLock::new(|| {
+        [CONTROL, CONTROL_DIRS].map(|l| l.iter().map(|c| fold_name(c)).collect())
+    });
     let path = fold_name(path);
-    let is = |l: &[&str], p: &str| l.iter().any(|c| fold_name(c) == p);
     let last = path.rsplit('/').next().unwrap_or("");
-    is(CONTROL, last)
-        || path.split('/').any(|p| is(CONTROL_DIRS, p))
+    FOLDED[0].contains(last)
+        || path.split('/').any(|p| FOLDED[1].contains(p))
         || GITHUB_CONTROL
             .iter()
             .any(|c| path.starts_with(c) || path.contains(&format!("/{c}")))
@@ -227,12 +246,12 @@ pub(crate) fn is_control(path: &str) -> bool {
 
 /// Why a file may never be brought in at `path`, whoever asks.
 fn never_here(path: &str) -> Option<&'static str> {
-    let name = fold_name(path.rsplit('/').next().unwrap_or(""));
     let record = |p: &str| {
         let p = fold_name(p);
         p == RECORD || p.ends_with(&format!(".{RECORD}"))
     };
-    if name.starts_with(".sc-") {
+    // A folder of that name too: it would stand where the file belongs.
+    if path.split('/').any(|p| fold_name(p).starts_with(".sc-")) {
         Some("it would set rules for this repository")
     } else if path.split('/').any(record) {
         Some("a record of someone else's import")
@@ -278,10 +297,11 @@ fn globs(list: &[String]) -> Result<Option<GlobSet>> {
     let mut b = GlobSetBuilder::new();
     for g in list {
         let bad = |e: globset::Error| GithubError::Usage(format!("pattern {g:?}: {e}"));
+        // As in .sc-visibility: no `/` means any depth, one in front means
+        // the top, and a folder stands for everything in it.
+        let top = g.starts_with('/');
         let g = g.trim_start_matches('/').trim_end_matches('/');
-        // As in .sc-visibility: no `/` means any depth, and a folder
-        // stands for everything in it.
-        let base = if g.contains('/') {
+        let base = if top || g.contains('/') {
             g.to_string()
         } else {
             format!("**/{g}")
@@ -305,122 +325,6 @@ fn hash(data: &[u8]) -> String {
 }
 
 // ---- licences ----
-
-/// The licence a text is, as an SPDX id. Looks for the sentences that make
-/// each one what it is; a text with none of them is `unknown`.
-pub fn recognise(text: &str) -> &'static str {
-    let t = text
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase();
-    let has = |s: &str| t.contains(s);
-    // Conditions added to a licence make it another one, and so does a file
-    // long enough to hold several.
-    if [
-        "commons clause",
-        "business source license",
-        "server side public license",
-        "elastic license",
-        "non-commercial use only",
-        "noncommercial use only",
-        "non-commercial purposes only",
-        "additional condition",
-        "additional restriction",
-    ]
-    .iter()
-    .any(|s| has(s))
-    {
-        return "unknown";
-    }
-    let start = |s: &str| t.chars().take(600).collect::<String>().contains(s);
-    if start("gnu affero general public license") {
-        return "AGPL-3.0";
-    }
-    if start("gnu lesser general public license") {
-        return if start("version 2.1") {
-            "LGPL-2.1"
-        } else {
-            "LGPL-3.0"
-        };
-    }
-    if start("gnu general public license") {
-        return if start("version 2") {
-            "GPL-2.0"
-        } else {
-            "GPL-3.0"
-        };
-    }
-    if start("mozilla public license") && has("2.0") {
-        return "MPL-2.0";
-    }
-    if has("apache license") && has("version 2.0") && has("terms and conditions for use") {
-        return "Apache-2.0";
-    }
-    let short = t.len() < 4000;
-    if short
-        && has("permission is hereby granted, free of charge")
-        && has("the software is provided \"as is\"")
-    {
-        return if has("the above copyright notice and this permission notice") {
-            "MIT"
-        } else {
-            "MIT-0"
-        };
-    }
-    if short && has("redistribution and use in source and binary forms") {
-        return if has("neither the name") {
-            "BSD-3-Clause"
-        } else {
-            "BSD-2-Clause"
-        };
-    }
-    if has("permission to use, copy, modify, and/or distribute this software for any purpose") {
-        return if has("provided that the above copyright notice") {
-            "ISC"
-        } else {
-            "0BSD"
-        };
-    }
-    if has("this is free and unencumbered software released into the public domain") {
-        return "Unlicense";
-    }
-    if has("boost software license") {
-        return "BSL-1.0";
-    }
-    if has("sil open font license") && has("1.1") {
-        return "OFL-1.1";
-    }
-    if has("altered source versions must be plainly marked as such") {
-        return "Zlib";
-    }
-    if has("cc0 1.0") {
-        return "CC0-1.0";
-    }
-    // Longest names first: each shorter one is part of a longer one.
-    for (name, id) in [
-        (
-            "attribution-noncommercial-sharealike 4.0",
-            "CC-BY-NC-SA-4.0",
-        ),
-        (
-            "attribution-noncommercial-noderivatives 4.0",
-            "CC-BY-NC-ND-4.0",
-        ),
-        ("attribution-noncommercial 4.0", "CC-BY-NC-4.0"),
-        ("attribution-sharealike 4.0", "CC-BY-SA-4.0"),
-        ("attribution-noderivatives 4.0", "CC-BY-ND-4.0"),
-        ("attribution 4.0", "CC-BY-4.0"),
-    ] {
-        if has(name) {
-            return id;
-        }
-    }
-    if has("all rights reserved") && !has("permission is") && !has("redistribution") {
-        return "all-rights-reserved";
-    }
-    "unknown"
-}
 
 /// Why a person should look at this licence before the files ship in a
 /// closed product, or `None` when it only asks for credit.
@@ -494,40 +398,97 @@ fn concern_of(license: Option<&License>, parts: &BTreeMap<String, String>) -> Op
     })
 }
 
-fn is_license_name(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    let stem = n.split('.').next().unwrap_or("");
-    ["license", "licence", "copying", "unlicense", "ofl"]
-        .iter()
-        .any(|k| stem == *k || stem.starts_with(&format!("{k}-")))
+/// Kinds of file that hold a program, data or a picture, never a licence,
+/// whatever word is in their name.
+const NOT_A_TEXT: &[&str] = &[
+    "bat", "c", "cc", "cfg", "cmake", "cpp", "cs", "css", "csv", "cxx", "dart", "ex", "exs", "gif",
+    "go", "h", "hpp", "ico", "ini", "java", "jpeg", "jpg", "js", "json", "jsx", "kt", "lock",
+    "lua", "m", "mjs", "php", "pl", "png", "ps1", "py", "rb", "rs", "scala", "scss", "sh", "sql",
+    "svg", "swift", "toml", "ts", "tsx", "vue", "webp", "xml", "yaml", "yml", "zig",
+];
+
+/// A file that holds terms: `LICENSE`, `LICENSE-MIT`, `LICENSE_ART.txt`,
+/// `GPL-LICENSE.txt`, `COPYING.LESSER`, or anything in a `LICENSES` folder.
+fn is_license_name(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    let (dir, name) = path.rsplit_once('/').unwrap_or(("", &path));
+    let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
+    if stem.is_empty() || NOT_A_TEXT.contains(&ext) {
+        return false;
+    }
+    let in_folder = matches!(dir.rsplit('/').next(), Some("licenses" | "licences"));
+    in_folder
+        || name.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| {
+            matches!(
+                w,
+                "license" | "licence" | "licenses" | "licences" | "copying" | "unlicense" | "ofl"
+            )
+        })
 }
 
-/// Licence files that apply to `path`: those in the nearest folder, going
-/// up from it, that has any.
-fn license_files<'a>(all: &'a [TreeFile], path: &str) -> Vec<&'a TreeFile> {
-    let mut dir = path;
-    loop {
-        let here: Vec<&TreeFile> = all
-            .iter()
-            .filter(|f| {
-                let (d, n) = f.path.rsplit_once('/').unwrap_or(("", &f.path));
-                d == dir && is_license_name(n) && matches!(f.mode, 0o100644 | 0o100755)
-            })
-            .collect();
-        if !here.is_empty() || dir.is_empty() {
-            return here;
+/// Every licence file of a tree by the folder it speaks for. One in
+/// `LICENSES/` speaks for the folder that holds that one.
+struct Terms<'a>(HashMap<&'a str, Vec<&'a TreeFile>>);
+
+impl<'a> Terms<'a> {
+    fn of(all: &'a [TreeFile]) -> Terms<'a> {
+        let mut by: HashMap<&str, Vec<&TreeFile>> = HashMap::new();
+        for f in all {
+            if !matches!(f.mode, 0o100644 | 0o100755) || !is_license_name(&f.path) {
+                continue;
+            }
+            let dir = parent(&f.path);
+            by.entry(dir).or_default().push(f);
+            let last = dir.rsplit('/').next().unwrap_or("");
+            if ["licenses", "licences"].contains(&last.to_ascii_lowercase().as_str()) {
+                by.entry(parent(dir)).or_default().push(f);
+            }
         }
-        dir = dir.rsplit_once('/').map_or("", |(d, _)| d);
+        Terms(by)
     }
+
+    /// Those for `dir`: in the nearest folder, going up from it, that has
+    /// any.
+    fn above(&self, mut dir: &str) -> Vec<&'a TreeFile> {
+        loop {
+            match self.0.get(dir) {
+                Some(l) => return l.clone(),
+                None if dir.is_empty() => return vec![],
+                None => dir = parent(dir),
+            }
+        }
+    }
+
+    /// Those in the folders of `files` below `top`: for a part of them. Each
+    /// folder is looked at once, however many files are in it.
+    fn below(&self, top: &str, files: &[(&'a TreeFile, String)]) -> Vec<&'a TreeFile> {
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        let mut out: BTreeMap<&str, &'a TreeFile> = BTreeMap::new();
+        for (f, _) in files {
+            let mut dir = parent(&f.path);
+            while dir.len() > top.len() && seen.insert(dir) {
+                for l in self.0.get(dir).into_iter().flatten() {
+                    out.insert(&l.path, l);
+                }
+                dir = parent(dir);
+            }
+        }
+        out.into_values().collect()
+    }
+}
+
+/// The text of a licence file, as far as it is kept.
+fn license_text(data: &[u8]) -> String {
+    crate::web::clean_text(&String::from_utf8_lossy(
+        &data[..data.len().min(MAX_LICENSE)],
+    ))
 }
 
 fn read_license(dir: &Path, files: &[&TreeFile], max: u64) -> Result<Option<License>> {
     let ids: Vec<String> = files.iter().map(|f| f.id.clone()).collect();
     let (mut names, mut spdx, mut text) = (vec![], vec![], String::new());
     fetch::contents(dir, &ids, max.min(16 << 20), |i, data| {
-        let t = crate::web::clean_text(&String::from_utf8_lossy(
-            &data[..data.len().min(MAX_LICENSE)],
-        ));
+        let t = license_text(&data);
         let id = recognise(&t);
         if !spdx.contains(&id) {
             spdx.push(id);
@@ -542,7 +503,10 @@ fn read_license(dir: &Path, files: &[&TreeFile], max: u64) -> Result<Option<Lice
     if names.is_empty() {
         return Ok(None);
     }
-    text.truncate(text.floor_char_boundary(MAX_LICENSE));
+    if text.len() > MAX_LICENSE {
+        text.truncate(text.floor_char_boundary(MAX_LICENSE));
+        text.push_str("\n\n[cut here: the rest is in the files named above]");
+    }
     // `LICENSE-MIT` beside `LICENSE-APACHE` is a choice. With any other
     // text beside them, it may be that each is for a part.
     let open = spdx.iter().all(|s| {
@@ -578,6 +542,7 @@ struct Version {
     files: BTreeMap<String, Vec<u8>>,
     license: Option<License>,
     parts: BTreeMap<String, String>,
+    part_texts: BTreeMap<String, String>,
     skipped: Vec<Skipped>,
     warnings: Vec<String>,
     single: bool,
@@ -611,6 +576,7 @@ fn read_version(hub: &Hub, scratch: &Scratch, w: &Want) -> Result<Version> {
         files: BTreeMap::new(),
         license: None,
         parts: BTreeMap::new(),
+        part_texts: BTreeMap::new(),
         skipped: vec![],
         warnings: vec![],
         single,
@@ -635,7 +601,9 @@ fn read_version(hub: &Hub, scratch: &Scratch, w: &Want) -> Result<Version> {
         {
             continue;
         }
+        let deep = rel.bytes().filter(|b| *b == b'/').count() > MAX_DEEP;
         let why = match f.mode {
+            _ if deep => Some(format!("it is more than {MAX_DEEP} folders down")),
             0o120000 => Some("a symbolic link; SourceControl stores files only".to_string()),
             0o160000 => Some("a submodule: another repository, bring it in on its own".into()),
             0o100644 | 0o100755 | 0o100664 => None,
@@ -686,17 +654,37 @@ fn read_version(hub: &Hub, scratch: &Scratch, w: &Want) -> Result<Version> {
     }
     check_checkout_paths("the import", take.iter().map(|(_, r)| r), true)
         .map_err(|e| refused(e.to_string()))?;
-    let licences = license_files(&all, if single { parent(w.path) } else { w.path });
+    // Looked for over every file that is taken, not only among them: which
+    // files were chosen says nothing about whose terms they are under.
+    let terms = Terms::of(&all);
+    let top = if single { parent(w.path) } else { w.path };
+    let licences = terms.above(top);
+    let of_parts: Vec<&TreeFile> = terms
+        .below(top, &take)
+        .into_iter()
+        .filter(|f| !licences.iter().any(|l| l.path == f.path))
+        .collect();
     let ids: Vec<String> = take
         .iter()
         .map(|(f, _)| f.id.clone())
-        .chain(licences.iter().map(|f| f.id.clone()))
+        .chain(licences.iter().chain(&of_parts).map(|f| f.id.clone()))
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
     hub.fetch_files(dir, w.repo, &ids, w.signed_in, max)?;
     v.license = read_license(dir, &licences, max)?;
-    let read: BTreeSet<&str> = licences.iter().map(|f| f.path.as_str()).collect();
+    let part_ids: Vec<String> = of_parts.iter().map(|f| f.id.clone()).collect();
+    let mut room = MAX_PART_TEXTS;
+    fetch::contents(dir, &part_ids, max, |i, data| {
+        let rel = of_parts[i].path[prefix.len()..].to_string();
+        let t = license_text(&data);
+        v.parts.insert(rel.clone(), recognise(&t).into());
+        if let Some(left) = room.checked_sub(t.len()) {
+            room = left;
+            v.part_texts.insert(rel, t);
+        }
+        Ok(())
+    })?;
     let mut bytes = 0u64;
     let mut pointers: Vec<(String, Pointer)> = Vec::new();
     let take_ids: Vec<String> = take.iter().map(|(f, _)| f.id.clone()).collect();
@@ -710,12 +698,7 @@ fn read_version(hub: &Hub, scratch: &Scratch, w: &Want) -> Result<Version> {
     };
     fetch::contents(dir, &take_ids, max, |i, data| {
         bytes += data.len() as u64;
-        let (f, rel) = &take[i];
-        if is_license_name(rel.rsplit('/').next().unwrap_or("")) && !read.contains(f.path.as_str())
-        {
-            let t = String::from_utf8_lossy(&data[..data.len().min(MAX_LICENSE)]).into_owned();
-            v.parts.insert(rel.clone(), recognise(&t).into());
-        }
+        let rel = &take[i].1;
         if let Some(p) = Pointer::parse(&data) {
             pointers.push((rel.clone(), p));
         } else {
@@ -1049,6 +1032,13 @@ fn page(repo: &str, commit: &str, path: &str, single: bool) -> String {
 fn record_bytes(o: &Origin) -> Result<Vec<u8>> {
     let mut raw = serde_json::to_vec_pretty(o).map_err(io::Error::other)?;
     raw.push(b'\n');
+    // One that could never be read again.
+    if raw.len() as u64 > MAX_RECORD {
+        return Err(refused(format!(
+            "it is {} files, too many for one record; bring it in part by part",
+            o.files.len()
+        )));
+    }
     Ok(raw)
 }
 
@@ -1115,6 +1105,7 @@ pub fn get(hub: &Hub, root: &Path, spec: &Spec, dest: Option<&str>, opts: &GetOp
         fetched: crate::repo::utc_time(now()),
         license: v.license.clone(),
         parts: v.parts.clone(),
+        part_texts: v.part_texts.clone(),
         include: opts.include.clone(),
         exclude: opts.exclude.clone(),
         control_files: opts.control_files,
@@ -1122,6 +1113,7 @@ pub fn get(hub: &Hub, root: &Path, spec: &Spec, dest: Option<&str>, opts: &GetOp
         skipped: v.skipped.clone(),
     };
     let mut warnings = v.warnings.clone();
+    warnings.extend(not_a_tip(&refs, &commit, &spec.repo));
     if !refs.public {
         warnings.push(format!(
             "{} is a private repository: check who may see its files here before you publish them",
@@ -1129,6 +1121,18 @@ pub fn get(hub: &Hub, root: &Path, spec: &Spec, dest: Option<&str>, opts: &GetOp
         ));
     }
     place_files(root, &place, &v.files, &origin, opts, warnings)
+}
+
+/// A warning when `commit` is not the newest of any branch or tag. GitHub
+/// serves every fork's commits under the first repository's name, so an
+/// address with a commit in it can be a stranger's work.
+fn not_a_tip(refs: &fetch::Refs, commit: &str, repo: &RepoName) -> Option<String> {
+    (!refs.is_tip(commit)).then(|| {
+        format!(
+            "commit {} is not the newest of any branch or tag of {repo}. It may be an older one, or come from someone else's copy: GitHub shows those under {repo}'s name too. Unless you know it, take a branch or tag",
+            &commit[..12]
+        )
+    })
 }
 
 fn place(root: &Path, v: &Version, repo: &RepoName, dest: Option<&str>) -> Result<Place> {
@@ -1212,9 +1216,21 @@ fn place_files(
             }
         )));
     }
+    let before = old.and_then(|_| load_record(root, &place.record).ok());
+    // Names that only changed between upper and lower case: on Windows and
+    // macOS the old one and the new one are the same file, so the old goes
+    // first and the new is written, even when the contents are the same.
+    let renamed: BTreeMap<&String, &String> = before
+        .as_ref()
+        .map(|o| respelled(root, place, &o.files, files))
+        .unwrap_or_default();
     let mut in_the_way = Vec::new();
     for (rel, data) in files {
         let p = place.file(rel);
+        if renamed.contains_key(rel) {
+            got.written.push(p);
+            continue;
+        }
         match read_here(root, &p)? {
             Some(old) if old == *data => got.unchanged += 1,
             Some(_) if !opts.force => in_the_way.push(p),
@@ -1235,12 +1251,15 @@ fn place_files(
     }
     // Starting over: what the import before left and nobody edited goes.
     let mut gone = Vec::new();
-    if old.is_some()
-        && let Ok(o) = load_record(root, &place.record)
-    {
+    if let Some(o) = &before {
+        let respelled: BTreeSet<&String> = renamed.values().copied().collect();
         for (rel, h) in o.files.iter().filter(|(rel, _)| !files.contains_key(*rel)) {
             let p = place.file(rel);
             match read_here(root, &p)? {
+                Some(_) if respelled.contains(rel) => {
+                    gone.push(p);
+                    continue;
+                }
                 Some(d) if hash(&d) == *h => gone.push(p),
                 Some(_) => got.warnings.push(format!(
                     "{p} came with the import before and was edited here, so it stays; nothing says where it is from now"
@@ -1249,7 +1268,11 @@ fn place_files(
             }
         }
     }
-    got.removed.clone_from(&gone);
+    got.removed = gone
+        .iter()
+        .filter(|p| !renamed.values().any(|r| place.file(r) == **p))
+        .cloned()
+        .collect();
     if !opts.dry_run {
         // The record first: files stopped half way are then known as an
         // import with some missing, never as files from nowhere.
@@ -1272,13 +1295,16 @@ fn kept_address(u: &crate::net::Url) -> String {
     let q = u.path.split_once('?').map_or("", |(_, q)| q);
     let secret = q.len() > 100
         || q.split('&').any(|p| {
-            let k = p.split('=').next().unwrap_or("").to_ascii_lowercase();
-            [
-                "key", "tok", "sig", "secret", "auth", "pass", "session", "sid", "cred", "jwt",
-                "code",
-            ]
-            .iter()
-            .any(|w| k.contains(w))
+            let (k, v) = p.split_once('=').unwrap_or((p, ""));
+            let k = k.to_ascii_lowercase();
+            // Under any name, a long value may be one.
+            (if v.is_empty() { k.len() } else { v.len() }) > 16
+                || [
+                    "key", "tok", "sig", "secret", "auth", "pass", "session", "sid", "cred", "jwt",
+                    "code",
+                ]
+                .iter()
+                .any(|w| k.contains(w))
         });
     if secret {
         u.to_string().split('?').next().unwrap_or("").to_string()
@@ -1375,6 +1401,7 @@ pub fn save_web(
             text: String::new(),
         }),
         parts: BTreeMap::new(),
+        part_texts: BTreeMap::new(),
         include: vec![],
         exclude: vec![],
         control_files: false,
@@ -1410,6 +1437,9 @@ pub struct Found {
     pub missing: Vec<String>,
     /// Why a person should look at its licence.
     pub concern: Option<String>,
+    /// Why the record could not be read; then `origin` says nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 fn load_record(root: &Path, record: &str) -> Result<Origin> {
@@ -1484,35 +1514,72 @@ pub fn records(root: &Path) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// Every import, with what changed since.
+/// Every import, with what changed since. One that cannot be read is in the
+/// list and says so: it must not hide the others.
 pub fn list(root: &Path) -> Result<Vec<Found>> {
-    records(root)?
+    Ok(records(root)?
         .into_iter()
         .map(|record| {
-            let origin = load_record(root, &record)?;
-            let dir = parent(&record).to_string();
+            let origin = match load_record(root, &record) {
+                Ok(o) => o,
+                Err(e) => {
+                    return Found {
+                        record,
+                        origin: Origin::unreadable(),
+                        edited: vec![],
+                        missing: vec![],
+                        concern: None,
+                        error: Some(e.to_string()),
+                    };
+                }
+            };
+            let place = Place {
+                dir: parent(&record).to_string(),
+                record: record.clone(),
+            };
             let (mut edited, mut missing) = (vec![], vec![]);
             for (rel, h) in &origin.files {
-                let p = if dir.is_empty() {
-                    rel.clone()
-                } else {
-                    format!("{dir}/{rel}")
-                };
-                match read_here(root, &p)? {
-                    None => missing.push(p),
-                    Some(d) if hash(&d) != *h => edited.push(p),
-                    _ => {}
+                let p = place.file(rel);
+                match read_here(root, &p) {
+                    Ok(None) => missing.push(p),
+                    Ok(Some(d)) if hash(&d) == *h => {}
+                    // Also when a link or a folder took its place.
+                    _ => edited.push(p),
                 }
             }
-            Ok(Found {
+            Found {
                 concern: concern_of(origin.license.as_ref(), &origin.parts),
                 record,
                 origin,
                 edited,
                 missing,
-            })
+                error: None,
+            }
         })
-        .collect()
+        .collect())
+}
+
+impl Origin {
+    fn unreadable() -> Origin {
+        Origin {
+            schema: SCHEMA.into(),
+            source: String::new(),
+            repo: String::new(),
+            path: String::new(),
+            reference: String::new(),
+            commit: String::new(),
+            url: String::new(),
+            fetched: String::new(),
+            license: None,
+            parts: BTreeMap::new(),
+            part_texts: BTreeMap::new(),
+            include: vec![],
+            exclude: vec![],
+            control_files: false,
+            files: BTreeMap::new(),
+            skipped: vec![],
+        }
+    }
 }
 
 /// Brings the import `record` up to the newest version of what it follows
@@ -1584,6 +1651,20 @@ pub fn update(hub: &Hub, root: &Path, record: &str, opts: &GetOpts) -> Result<Go
         )
     };
     let new = want(&commit)?;
+    // A single file's record stands beside it, so a folder of the same name
+    // would be poured out there, over the project's own files (RV96-1).
+    let was_single = record.rsplit('/').next() != Some(RECORD);
+    if new.single != was_single {
+        let (was, is) = if was_single {
+            ("a file", "a folder")
+        } else {
+            ("a folder", "a file")
+        };
+        return Err(refused(format!(
+            "{} was {was} and is {is} at the source now, so it is not brought up to date. If you want it, bring it in anew with `sc github get`, into a folder of its own",
+            clean_line(&o.path)
+        )));
+    }
     // The version it came from: the common ground of the merge. Only
     // believed where it matches the hashes in the record.
     let old = match want(&o.commit) {
@@ -1618,17 +1699,25 @@ pub fn update(hub: &Hub, root: &Path, record: &str, opts: &GetOpts) -> Result<Go
             b.file
         ));
     }
+    got.warnings.extend(not_a_tip(&refs, &commit, &repo));
     for (f, id) in &new.parts {
-        if o.parts.get(f) != Some(id) {
+        let same = |a: Option<&String>, b: Option<&String>| match (a, b) {
+            (Some(a), Some(b)) => a.split_whitespace().eq(b.split_whitespace()),
+            _ => true,
+        };
+        if o.parts.get(f) != Some(id) || !same(o.part_texts.get(f), new.part_texts.get(f)) {
             got.warnings.push(format!(
                 "its licence changed for a part: {} now reads as {id}",
                 clean_line(f)
             ));
         }
     }
+    // See `place_files`: one file under an old and a new spelling.
+    let renamed = respelled(root, &place, &o.files, &new.files);
+    let respelled: BTreeSet<&String> = renamed.values().copied().collect();
     let mut gone = Vec::new();
     for (rel, h) in &o.files {
-        if new.files.contains_key(rel) {
+        if new.files.contains_key(rel) || respelled.contains(rel) {
             continue;
         }
         let p = place.file(rel);
@@ -1648,6 +1737,12 @@ pub fn update(hub: &Hub, root: &Path, record: &str, opts: &GetOpts) -> Result<Go
         &new.files.keys().collect::<Vec<_>>(),
         opts.control_files,
     )?;
+    for r in &respelled {
+        let p = place.file(r);
+        if read_here(root, &p)?.is_some() {
+            gone.push(p);
+        }
+    }
     let gone_set: BTreeSet<&String> = gone.iter().collect();
     let mut writes: Vec<(String, Vec<u8>)> = Vec::new();
     for (rel, theirs) in &new.files {
@@ -1664,8 +1759,16 @@ pub fn update(hub: &Hub, root: &Path, record: &str, opts: &GetOpts) -> Result<Go
             writes.push((p, theirs.clone()));
             continue;
         }
-        let ours = read_here(root, &p)?;
-        let known = o.files.get(rel);
+        // What it was called here until now.
+        let had = renamed.get(rel).copied().unwrap_or(rel);
+        let ours = read_here(root, &place.file(had))?;
+        let known = o.files.get(had);
+        // Under a new spelling even an unchanged file is written.
+        let kept = |writes: &mut Vec<(String, Vec<u8>)>, ours: &[u8]| {
+            if had != rel {
+                writes.push((place.file(rel), ours.to_vec()));
+            }
+        };
         match ours {
             // New at the source, or deleted here on purpose.
             None if known.is_none() => {
@@ -1678,15 +1781,21 @@ pub fn update(hub: &Hub, root: &Path, record: &str, opts: &GetOpts) -> Result<Go
                     "{p} changed at the source; you deleted it, so it stays away"
                 ));
             }
-            Some(ours) if ours == *theirs => got.unchanged += 1,
+            Some(ours) if ours == *theirs => {
+                got.unchanged += 1;
+                kept(&mut writes, &ours);
+            }
             Some(ours) if known == Some(&hash(&ours)) => {
                 got.written.push(p.clone());
                 writes.push((p, theirs.clone()));
             }
             // Edited here, unchanged there.
-            Some(_) if known == Some(&hash(theirs)) => got.unchanged += 1,
+            Some(ours) if known == Some(&hash(theirs)) => {
+                got.unchanged += 1;
+                kept(&mut writes, &ours);
+            }
             Some(ours) => {
-                let base = old.get(rel).filter(|b| known == Some(&hash(b)));
+                let base = old.get(had).filter(|b| known == Some(&hash(b)));
                 let texts = (
                     base.map_or(Some(""), |b| std::str::from_utf8(b).ok()),
                     std::str::from_utf8(&ours).ok(),
@@ -1695,6 +1804,7 @@ pub fn update(hub: &Hub, root: &Path, record: &str, opts: &GetOpts) -> Result<Go
                 if let (Some(b), Some(m), Some(t)) = texts
                     && !ours.contains(&0)
                     && !theirs.contains(&0)
+                    && known.is_some()
                 {
                     let (text, conflicts) =
                         crate::merge::merge3(b, m, t, &format!("{} {}", o.repo, &commit[..12]));
@@ -1705,8 +1815,9 @@ pub fn update(hub: &Hub, root: &Path, record: &str, opts: &GetOpts) -> Result<Go
                     }
                     writes.push((p, text.into_bytes()));
                 } else {
-                    // Not text: yours stays, theirs is put beside it.
-                    // Never over a file of yours that has that name.
+                    // Not text, or a file of yours that never came from
+                    // there: yours stays, theirs is put beside it. Never
+                    // over a file of yours that has that name.
                     let mut beside = format!("{p}.theirs");
                     for n in 2.. {
                         match read_here(root, &beside)? {
@@ -1717,6 +1828,7 @@ pub fn update(hub: &Hub, root: &Path, record: &str, opts: &GetOpts) -> Result<Go
                     got.warnings
                         .push(format!("the new version of {p} is in {beside}"));
                     got.conflicts.push(p.clone());
+                    kept(&mut writes, &ours);
                     writes.push((beside, theirs.clone()));
                 }
             }
@@ -1732,6 +1844,7 @@ pub fn update(hub: &Hub, root: &Path, record: &str, opts: &GetOpts) -> Result<Go
         fetched: crate::repo::utc_time(now()),
         license: new.license,
         parts: new.parts,
+        part_texts: new.part_texts,
         files: new
             .files
             .iter()
@@ -1745,6 +1858,38 @@ pub fn update(hub: &Hub, root: &Path, record: &str, opts: &GetOpts) -> Result<Go
     writes.push((record.to_string(), record_bytes(&next)?));
     apply(root, &gone, &writes)?;
     Ok(got)
+}
+
+/// Files of `new` that are files of `old` with another upper or lower case
+/// letter in their name: new name to old. Where the new name already stands
+/// on its own, on a disk that tells the two apart, they are two files.
+fn respelled<'a>(
+    root: &Path,
+    place: &Place,
+    old: &'a BTreeMap<String, String>,
+    new: &'a BTreeMap<String, Vec<u8>>,
+) -> BTreeMap<&'a String, &'a String> {
+    let gone: HashMap<String, &String> = old
+        .keys()
+        .filter(|r| !new.contains_key(*r))
+        .map(|r| (fold_name(r), r))
+        .collect();
+    new.keys()
+        .filter(|r| !gone.is_empty() && !old.contains_key(*r))
+        .filter_map(|r| Some((r, *gone.get(&fold_name(r))?)))
+        .filter(|(r, _)| !stands(root, &place.file(r)))
+        .collect()
+}
+
+/// Whether `path` is here, spelled exactly so.
+fn stands(root: &Path, path: &str) -> bool {
+    let mut at = root.to_path_buf();
+    path.split('/').all(|part| {
+        let here = fs::read_dir(&at)
+            .is_ok_and(|d| d.flatten().any(|e| e.file_name().to_str() == Some(part)));
+        at.push(part);
+        here
+    })
 }
 
 /// A file here that keeps `p` from being written, unless it is in `gone`.
@@ -1780,6 +1925,14 @@ pub fn credits(found: &[Found]) -> String {
     let mut s = String::from("# Third-party credits\n\nMade by `sc origins credits`.\n");
     for f in found {
         let o = &f.origin;
+        if let Some(e) = &f.error {
+            s.push_str(&format!(
+                "\n## {}\n\nThis record cannot be read, so its credits are missing here: {}\n",
+                clean_line(&f.record),
+                clean_line(e)
+            ));
+            continue;
+        }
         let name = if o.source == "github" {
             let p = if o.path.is_empty() {
                 String::new()
@@ -1812,6 +1965,22 @@ pub fn credits(found: &[Found]) -> String {
                 }
             }
             None => s.push_str("- Licence: none found\n"),
+        }
+        for (part, id) in &o.parts {
+            s.push_str(&format!(
+                "\n### A part of it: {}\n\n- Licence: {}\n",
+                clean_line(part),
+                clean_line(id)
+            ));
+            match o.part_texts.get(part) {
+                Some(t) => {
+                    s.push('\n');
+                    for line in t.lines() {
+                        s.push_str(&format!("    {line}\n"));
+                    }
+                }
+                None => s.push_str(&format!("- Its text: <{}>\n", clean_line(&o.url))),
+            }
         }
     }
     s
@@ -1995,5 +2164,35 @@ mod tests {
             assert!(f("", bad).is_err(), "{bad}");
         }
         assert!(from_root(&root.join("a"), root, "x").is_err());
+    }
+
+    #[test]
+    fn t168_licence_files_are_known_by_name() {
+        for n in [
+            "LICENSE",
+            "LICENSE.md",
+            "LICENSE-MIT",
+            "LICENSE_ART.txt",
+            "LICENSE.MIT",
+            "a/GPL-LICENSE.txt",
+            "COPYING.LESSER",
+            "UNLICENSE",
+            "fonts/OFL.txt",
+            "LICENSES/GPL-3.0.txt",
+            "a/licenses/Font-1.0",
+        ] {
+            assert!(is_license_name(n), "{n}");
+        }
+        for n in [
+            "license.rs",
+            "src/license_check.py",
+            "licensing.md",
+            "licenses/list.json",
+            "license-tool/README.md",
+            ".license",
+            "a.txt",
+        ] {
+            assert!(!is_license_name(n), "{n}");
+        }
     }
 }

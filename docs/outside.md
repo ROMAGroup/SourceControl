@@ -45,7 +45,8 @@ from an agent (a person's step; see "Open decisions").
 **Files, without history** (`sc github get SOURCE [FOLDER]`). SOURCE is
 `OWNER/NAME`, `OWNER/NAME/PATH` or an address copied from GitHub, for a
 whole repository, a folder or one file; `--ref` picks a branch, tag or
-commit, `--include`/`--exclude` some of the files, `--dry-run` shows what
+commit, `--include`/`--exclude` some of the files (`/docs` is the one at the
+top, `docs` any), `--dry-run` shows what
 would come. Only the chosen files are downloaded, Git LFS files included.
 They become ordinary files here: look, then `sc commit`.
 - A file of yours in the way stops it; nothing is written.
@@ -53,6 +54,8 @@ They become ordinary files here: look, then `sc commit`.
   names some systems cannot hold, `.sc` settings, and files that steer
   agents or editors (`AGENTS.md`, `.claude`, `.vscode`...) unless you ask
   with `--with-agent-files`. The last also counts where the files would go.
+- A commit that is not the newest of a branch or tag comes with a warning:
+  GitHub shows commits from anyone's copy under the first repository's name.
 - It comes in whole or not at all: a write that fails undoes the rest.
 - `--force` starts over: files of the import before that you never edited go.
 
@@ -63,14 +66,16 @@ merge. It uses [the Git bridge](git-bridge.md), so its rules hold: a secret
 anywhere in the history refuses it (then `get` still works), and commits go
 back to Git unchanged.
 - Files of a public repository are marked public here. Those of a private one
-  are private and go to the vault; if its own `.sc-visibility` marks files
-  public, nothing comes in until a person says `--as-marked`.
+  are private and go to the vault; if its own `.sc-visibility`, or the one
+  here, marks its files public, nothing comes in until a person says
+  `--as-marked`. A merge that would make them public later asks again.
 - A followed repository that turns private stops the pull.
 - When GitHub's history was rewritten, `github/<branch>` follows and says so.
 - Branches gone on GitHub, names that cannot be used here and large files
   that came as pointers (Git LFS) are listed.
 - An agent does not choose what a repository follows, and does not clone or
-  pull files that steer agents and are new here; a person does.
+  pull files that steer agents and are new here, on any branch; a person
+  does.
 
 **Look around**: `sc github view|ls|cat|search|issues|prs|releases`.
 
@@ -85,13 +90,23 @@ with its text, and each file's hash as it arrived. Commit it.
 - `sc origins check`: exit 1 if a licence needs a person (none found, or one
   with conditions a closed product cannot meet) or files are missing.
 - `sc origins update [PATH]`: the newer version, joined with your edits; a
-  clash leaves conflict marks and exits 1. Says if the licence changed. With
-  several imports, one that fails does not stop the others.
-- `sc origins credits`: the credits file a product owes.
+  clash leaves conflict marks and exits 1. A file of yours that never came
+  from there stays as it is, with theirs beside it. Says if the licence
+  changed. With several imports, one that fails, or whose record is damaged,
+  does not stop the others. A file that became a folder at the source, or
+  the reverse, is refused: bring it in anew.
+- `sc origins credits`: the credits file a product owes, with the licence of
+  every part.
 
-Licences are recognised by their text, for common ones only. Several beside
-each other, one for a part of the files, or a common one with conditions
-added count by the strictest. The result is a pointer for a person and not
+Licences are looked for in every folder above a file that came in, whether
+the licence file itself was chosen or not. They are recognised by their text,
+for common ones only. MIT, BSD, ISC, Zlib, Boost, Apache 2.0, CC0, OFL and
+Unlicense count as such only when nothing is left beside their own words, a
+name and a heading; anything more reads `unknown`, for a person. What someone
+took out of a text is not seen, but for the right to sell in MIT's. The other
+Creative Commons licences are known by their name, so terms added to CC-BY are
+seen only in the usual phrases. Several licences beside each other, or one for
+a part, count by the strictest. The result is a pointer for a person and not
 legal advice.
 
 ### Signing in
@@ -162,7 +177,9 @@ github-repo ROMAGroup/*  # with `account`: the only repositories it is used for
   there is no combining to get wrong.
 - **Our messages hold no site's words**: only its name, never its path,
   content type or redirect address. The full address of a page stands inside
-  the border with its text.
+  the border with its text. Messages about GitHub and imports can hold names
+  of files and branches; for an agent they stand inside a border too. `--json`
+  has no border: it is for programs, and names are in their own fields.
 - **Someone else's words are marked.** Text handed to an agent sits inside a
   border with a random number the text cannot forge, says who wrote it, and
   has no control or invisible characters. This lowers the odds of an agent
@@ -181,14 +198,16 @@ github-repo ROMAGroup/*  # with `account`: the only repositories it is used for
 - **Public is proved, not assumed**: a repository counts as public only if it
   answers without your sign-in.
 - **No plain copy of private work**: Git's copy of a public repository stays
-  in `.sc/local` to make pulls quick; that of a private one is deleted.
+  in `.sc/local` to make pulls quick; that of a private one is deleted. The
+  kept one is not believed: its settings are written afresh and links in it
+  refused before each use, since an agent may be able to write there.
 
 ## Limits, stated plainly
 - Tested with a real GitHub for public repositories. Signing in, private
   repositories and Git LFS are tested against a stand-in only.
 - An import stopped by `kill -9` or a power cut can leave files missing
   (`sc origins check` names them), and Git's passing copy in the temporary
-  folder, also of a private repository.
+  folder, also of a private repository. Ctrl-C deletes that copy.
 - GitHub only: not GitLab, not GitHub Enterprise on your own server.
 - Pull request heads and wikis are not imported.
 - The limits bind the tools SourceControl gives an agent. An agent that can

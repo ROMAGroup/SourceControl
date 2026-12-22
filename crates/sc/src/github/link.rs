@@ -192,7 +192,7 @@ fn bring(
     let private = !l.public && !l.as_marked;
     let copy = if refs.public && !private {
         let p = local(repo).join("github.git");
-        fetch::init_bare(&p)?;
+        fetch::open_kept(&p)?;
         Copy::Kept(p)
     } else {
         Copy::Passing(scratch)
@@ -224,9 +224,9 @@ fn bring(
     before_import(copy.path(), &refs)?;
     if private {
         for b in &branches {
-            if let Some(f) = marked_public(copy.path(), &refs.branches[b], repo.root())? {
+            if let Some((f, whose)) = marked_public(copy.path(), &refs.branches[b], repo.root())? {
                 return Err(GithubError::Refused(format!(
-                    "{name} is private on GitHub, but the rules in {} would make its files public here, {f} among them. --as-marked goes by those rules; or change them first",
+                    "{name} is private on GitHub, but {whose} {} would make its files public here, {f} among them. --as-marked goes by those rules, on `sc github clone` or `connect`; or change them first",
                     crate::policy::POLICY_FILE
                 )));
             }
@@ -296,19 +296,28 @@ pub fn pull(hub: &Hub, repo: &Repo, by: &By, v: Option<&Vault>, opts: &PullOpts)
                 .into(),
         )
     })?;
-    let branch = repo.current_branch()?;
     let mut p = bring(hub, repo, &l, by, v, opts, |copy, refs| {
-        // An agent does not bring in what steers the next one.
-        if hub.outside().by.agent.is_some()
-            && let Some(at) = refs
-                .branches
-                .get(&branch)
-                .filter(|_| l.branches.contains(&branch))
-            && let Some(f) = steering(copy, at, Some(repo.root()))?
-        {
-            return Err(GithubError::Refused(format!(
-                "it changes {f}, which tells agents what to do; a person pulls it"
-            )));
+        // An agent does not bring in what steers the next one: not on any
+        // branch, for a merge takes it from there (RV96-8).
+        if hub.outside().by.agent.is_none() {
+            return Ok(());
+        }
+        for b in &l.branches {
+            let Some(at) = refs.branches.get(b) else {
+                continue;
+            };
+            let had = |path: &str, data: &[u8]| {
+                fs::read(repo.root().join(path)).is_ok_and(|d| d == data)
+                    || repo
+                        .read_file_at(&format!("{PREFIX}{b}"), path, v)
+                        .is_some_and(|d| d == data)
+            };
+            if let Some(f) = steering(copy, at, &had)? {
+                return Err(GithubError::Refused(format!(
+                    "its branch {} changes {f}, which tells agents what to do; a person pulls it",
+                    crate::access::clean_line(b)
+                )));
+            }
         }
         Ok(())
     })?;
@@ -319,40 +328,50 @@ pub fn pull(hub: &Hub, repo: &Repo, by: &By, v: Option<&Vault>, opts: &PullOpts)
     Ok(p)
 }
 
-/// The first file of `commit` that would be public here: by its own rules, or
-/// where it has none by those of `root`.
-fn marked_public(copy: &Path, commit: &str, root: &Path) -> Result<Option<String>> {
+/// The first file of `commit` that would be public here, and whose rules say
+/// so: its own, which hold on its branch, or those of `root`, which can win
+/// when it is merged.
+fn marked_public(copy: &Path, commit: &str, root: &Path) -> Result<Option<(String, &'static str)>> {
     let files = fetch::tree(copy, commit)?;
     let own = files
         .iter()
         .find(|f| f.path == crate::policy::POLICY_FILE && f.mode & 0o170000 == 0o100000);
-    let mut text = Vec::new();
-    match own {
-        Some(f) => fetch::contents(copy, std::slice::from_ref(&f.id), 1 << 20, |_, d| {
-            text = d;
+    let mut texts = Vec::new();
+    if let Some(f) = own {
+        fetch::contents(copy, std::slice::from_ref(&f.id), 1 << 20, |_, d| {
+            texts.push((d, "its own"));
             Ok(())
-        })?,
-        None => match fs::read(root.join(crate::policy::POLICY_FILE)) {
-            Ok(t) => text = t,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        },
+        })?;
     }
-    let rules = crate::policy::Policy::parse(&String::from_utf8_lossy(&text)).map_err(|e| {
-        GithubError::Usage(format!(
-            "its {} does not parse: {e}",
-            crate::policy::POLICY_FILE
-        ))
-    })?;
-    Ok(files
-        .iter()
-        .find(|f| rules.classify(&f.path) == crate::policy::Class::Public)
-        .map(|f| crate::access::clean_line(&f.path)))
+    match fs::read(root.join(crate::policy::POLICY_FILE)) {
+        Ok(t) => texts.push((t, "the rules here in")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    for (text, whose) in texts {
+        let rules = crate::policy::Policy::parse(&String::from_utf8_lossy(&text)).map_err(|e| {
+            GithubError::Usage(format!(
+                "{whose} {} does not parse: {e}",
+                crate::policy::POLICY_FILE
+            ))
+        })?;
+        if let Some(f) = files
+            .iter()
+            .find(|f| rules.classify(&f.path) == crate::policy::Class::Public)
+        {
+            return Ok(Some((crate::access::clean_line(&f.path), whose)));
+        }
+    }
+    Ok(None)
 }
 
 /// The first file of `commit` that steers agents or editors and is not the
-/// same under `here`.
-fn steering(copy: &Path, commit: &str, here: Option<&Path>) -> Result<Option<String>> {
+/// one that `had` says a person already brought in.
+fn steering(
+    copy: &Path,
+    commit: &str,
+    had: &dyn Fn(&str, &[u8]) -> bool,
+) -> Result<Option<String>> {
     let files: Vec<_> = fetch::tree(copy, commit)?
         .into_iter()
         .filter(|f| crate::origin::is_control(&f.path) && f.mode & 0o170000 == 0o100000)
@@ -360,8 +379,7 @@ fn steering(copy: &Path, commit: &str, here: Option<&Path>) -> Result<Option<Str
     let ids: Vec<String> = files.iter().map(|f| f.id.clone()).collect();
     let mut found = None;
     fetch::contents(copy, &ids, 64 << 20, |i, data| {
-        let same = here.is_some_and(|r| fs::read(r.join(&files[i].path)).is_ok_and(|d| d == data));
-        if !same && found.is_none() {
+        if found.is_none() && !had(&files[i].path, &data) {
             found = Some(crate::access::clean_line(&files[i].path));
         }
         Ok(())
@@ -411,12 +429,18 @@ pub fn clone(
         let mut p = bring(hub, &repo, &l, by, v, opts, |copy, refs| {
             fetch::set_head(copy, &format!("{PREFIX}{first}"))?;
             let at = refs.branches[&first].clone();
-            if hub.outside().by.agent.is_some()
-                && let Some(f) = steering(copy, &at, None)?
+            for b in l
+                .branches
+                .iter()
+                .filter(|_| hub.outside().by.agent.is_some())
             {
-                return Err(GithubError::Refused(format!(
-                    "it holds {f}, which tells agents what to do. A person clones it, or `sc github get {name}` brings in the rest"
-                )));
+                if let Some(c) = refs.branches.get(b)
+                    && let Some(f) = steering(copy, c, &|_, _| false)?
+                {
+                    return Err(GithubError::Refused(format!(
+                        "it holds {f}, which tells agents what to do. A person clones it, or `sc github get {name}` brings in the rest"
+                    )));
+                }
             }
             // Which files are public here: as the repository itself says,
             // and where it says nothing, all: anyone can read them on

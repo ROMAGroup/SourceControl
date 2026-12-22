@@ -34,7 +34,7 @@ mod git;
 pub(crate) use git::{for_git, git as git_command};
 mod graph;
 mod locks;
-pub use git::{BridgedBranch, ExportResult, GitOrigin, ImportOpts, ImportResult};
+pub use git::{BridgedBranch, ExportResult, GitOrigin, ImportOpts, ImportResult, tidy};
 pub use locks::{FileLock, LockEvent};
 
 /// Directory holding repository data, at the repository root.
@@ -88,7 +88,7 @@ pub enum RepoError {
     #[error("commit refused: {} public file(s) contain what looks like a secret: {}. Move the secret to `sc vault put`, or make the file private in .sc-visibility", .0.len(), .0.join(", "))]
     Blocked(Vec<String>),
     /// A policy change would make files public.
-    #[error("commit refused: this change to .sc-visibility makes {} file(s) public that were not: {}. A person must confirm with --allow-exposure", .0.len(), .0.join(", "))]
+    #[error("commit refused: this makes {} file(s) public that were not: {}. Mark them `private` in .sc-visibility, or a person must confirm with --allow-exposure", .0.len(), .0.join(", "))]
     Exposure(Vec<String>),
     /// Private files exist but no vault is configured.
     #[error(
@@ -347,6 +347,9 @@ struct LocalMerge {
     /// The branch's checks must pass on the merged result before it commits.
     #[serde(default)]
     needs_checks: bool,
+    /// Files the merge wrote from both sides where one side's was private.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    from_private: Vec<String>,
 }
 
 /// Whether `data` still holds a line `sc merge` writes around a conflict
@@ -506,6 +509,8 @@ struct MergePlan {
     auto: Vec<AutoNote>,
     /// Files both sides changed since the base.
     shared: Vec<String>,
+    /// Files in `contents` where one side's was private.
+    from_private: Vec<String>,
 }
 
 /// Seconds since the Unix epoch as `YYYY-MM-DD HH:MM UTC`.
@@ -1673,6 +1678,19 @@ impl Repo {
         }
     }
 
+    /// Contents of `path` on branch `branch`, if both are there and can be
+    /// read.
+    pub(crate) fn read_file_at(
+        &self,
+        branch: &str,
+        path: &str,
+        v: Option<&Vault>,
+    ) -> Option<Vec<u8>> {
+        let commit = self.resolve(branch).ok()?;
+        let s = self.snapshot_visible(&commit, v).ok()?;
+        self.read_entry(s.get(path)?, v).ok()
+    }
+
     /// Contents of one file in a commit.
     pub fn read_file(&self, commit: &str, path: &str, v: Option<&Vault>) -> Result<Vec<u8>> {
         let s = self.snapshot(commit, v)?;
@@ -2077,7 +2095,14 @@ impl Repo {
 
         // A policy change that makes files public needs a person.
         let exposed = match &parent {
-            Some(_) => self.exposure(parent.as_deref(), &parent_snap, &pol, &files, v)?,
+            Some(_) => self.exposure(
+                parent.as_deref(),
+                &parent_snap,
+                merge.as_ref(),
+                &pol,
+                &files,
+                v,
+            )?,
             None => vec![],
         };
         if !exposed.is_empty() && !opts.allow_exposure {
@@ -2479,6 +2504,7 @@ impl Repo {
         &self,
         parent: Option<&str>,
         parent_snap: &Snapshot,
+        merge: Option<&LocalMerge>,
         pol: &Policy,
         files: &[(String, Class, FileBytes)],
         v: Option<&Vault>,
@@ -2505,9 +2531,20 @@ impl Repo {
             (None, Some(p)) => self.snapshot(p, None).unwrap_or_default(),
             _ => Snapshot::new(),
         };
+        // The branch being merged in is a parent as well: what is private
+        // there stays so, whichever side's rules the merge keeps (RV96-17).
+        let theirs = match merge {
+            Some(m) => self.snapshot_visible(&m.theirs, v)?,
+            None => Snapshot::new(),
+        };
+        let private_there = |p: &String| {
+            theirs.get(p).is_some_and(|e| e.class == Class::Private)
+                || merge.is_some_and(|m| m.from_private.contains(p))
+        };
         let private_hashes: HashSet<&str> = parent_snap
             .values()
             .chain(cached.values())
+            .chain(theirs.values())
             .filter(|e| e.class == Class::Private)
             .map(|e| e.key.as_str())
             .collect();
@@ -2521,8 +2558,10 @@ impl Repo {
             let by_rule = old_text != new_text && old.classify(p) != Class::Public;
             let by_move = !data.is_empty()
                 && private_hashes.contains(content_hash(data).as_str())
-                && parent_snap.get(p).is_none_or(|e| e.class != Class::Public);
-            if by_rule || by_move {
+                && [parent_snap, &theirs]
+                    .iter()
+                    .all(|s| s.get(p).is_none_or(|e| e.class != Class::Public));
+            if by_rule || by_move || private_there(p) {
                 out.push(p.clone());
             }
         }
@@ -3112,6 +3151,7 @@ impl Repo {
             approved,
             freeze_override,
             conflicts: plan.conflicts.clone(),
+            from_private: plan.from_private.clone(),
             // Both sides brought changes: text that merges cleanly can
             // still break the build, so the result itself is checked.
             needs_checks: protected_branch
@@ -3258,6 +3298,7 @@ impl Repo {
         let mut result = o.clone();
         let mut contents: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         let mut shared = Vec::new();
+        let mut from_private = Vec::new();
         let paths: BTreeSet<&String> = o.keys().chain(t.keys()).chain(b.keys()).collect();
         for p in paths {
             let (eb, eo, et) = (b.get(p), o.get(p), t.get(p));
@@ -3327,6 +3368,9 @@ impl Repo {
                                     "conflict markers are in the file; edit it, or `sc resolve <path> --take ours|theirs|both`".into(),
                                 ));
                             }
+                            if x.class == Class::Private || y.class == Class::Private {
+                                from_private.push(p.clone());
+                            }
                             contents.insert(p.clone(), text.into_bytes());
                         }
                         _ => conflicts.push(conflict(
@@ -3363,6 +3407,7 @@ impl Repo {
             conflicts,
             auto,
             shared,
+            from_private,
         })
     }
 
@@ -5760,9 +5805,8 @@ fn moves(
 
 /// Checks that a set of file paths can all be checked out together (each
 /// path on its own is [`check_stored_path`]'s job): no two differ only in case, and no path is inside another
-/// that is a file (RT2-X01). Every directory above each path is looked up,
-/// not just the neighbouring path in sorted order: `x.txt` sorts between
-/// `x` and `x/y`. With `fold_dirs`, a file and a directory that differ only
+/// that is a file (RT2-X01; `x.txt` sorts between `x` and `x/y`, so `/` is
+/// sorted first). With `fold_dirs`, a file and a directory that differ only
 /// in case (`X` and `x/y`) are refused too: that is for new commits, which
 /// must work on Windows and macOS. Reading history leaves it off, so a tree
 /// an older build accepted stays readable.
@@ -5803,20 +5847,35 @@ pub(crate) fn check_checkout_paths<'a>(
             ));
         }
     }
-    let exact: HashSet<&str> = paths.iter().map(|p| p.as_str()).collect();
-    for p in &paths {
-        // Each directory above `p` is folded on its own: folding can change
-        // a string's length, so an index into the folded whole path would
-        // cut in the wrong place or inside a character (RA-3, RA-4).
-        let clash = p
-            .match_indices('/')
-            .map(|(i, _)| i)
-            .find(|&i| exact.contains(&p[..i]) || (fold_dirs && folded.contains(&fold(&p[..i]))));
-        if let Some(i) = clash {
-            return Err(format!(
-                "{what}: {p:?} is inside {:?}, which is also a file",
-                &p[..i]
-            ));
+    // Sorted with `/` before every other character, what is inside a name
+    // comes right after it. So neighbours tell, in one pass: looking up every
+    // folder above every path takes time that grows with the square of the
+    // depth (RV96-15).
+    let mut spellings: Vec<Vec<(String, &String)>> =
+        vec![paths.iter().map(|p| ((*p).clone(), *p)).collect()];
+    if fold_dirs {
+        spellings.push(paths.iter().map(|p| (fold(p), *p)).collect());
+    }
+    for mut list in spellings {
+        let key = |c: u8| if c == b'/' { 0 } else { c };
+        list.sort_unstable_by(|a, b| a.0.bytes().map(key).cmp(b.0.bytes().map(key)));
+        for w in list.windows(2) {
+            let ((file, _), (inside, p)) = (&w[0], &w[1]);
+            if inside
+                .strip_prefix(file.as_str())
+                .is_some_and(|r| r.starts_with('/'))
+            {
+                // Counted in folders, not characters: folding can change a
+                // string's length (RA-3, RA-4).
+                let i = p
+                    .match_indices('/')
+                    .nth(file.matches('/').count())
+                    .map_or(p.len(), |(i, _)| i);
+                return Err(format!(
+                    "{what}: {p:?} is inside {:?}, which is also a file",
+                    &p[..i]
+                ));
+            }
         }
     }
     Ok(())
@@ -7081,5 +7140,49 @@ mod stream_tests {
             let e = b.copy_object_from(&a, "blob", &tid).unwrap_err();
             assert!(e.to_string().contains("not a plain file"), "{e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod checkout_paths_tests {
+    use super::check_checkout_paths;
+
+    fn check(list: &[&str], fold: bool) -> Result<(), String> {
+        let l: Vec<String> = list.iter().map(|s| s.to_string()).collect();
+        check_checkout_paths("t", &l, fold)
+    }
+
+    #[test]
+    fn a_file_that_is_also_a_folder_is_found_wherever_it_sorts() {
+        for (list, dir) in [
+            (vec!["x", "x.txt", "x/y"], "x"),
+            (vec!["x/y/z", "x/y", "x-y", "x y/a"], "x/y"),
+            (vec!["a/b/c/d", "a/b/c.d", "a/b/c-d", "a/b"], "a/b"),
+        ] {
+            for fold in [false, true] {
+                let e = check(&list, fold).unwrap_err();
+                assert!(e.contains(&format!("is inside {dir:?}")), "{e}");
+            }
+        }
+        check(&["x", "xy/z", "x.txt", "x-/a", "X.d/x"], true).unwrap();
+        // Another spelling of the folder, longer or shorter once folded.
+        for (file, inside, dir) in [
+            ("X", "x/y", "x"),
+            ("stra\u{df}e/a", "STRASSE/A/b", "STRASSE/A"),
+            ("caf\u{e9}", "cafe\u{301}/b", "cafe\u{301}"),
+        ] {
+            let e = check(&[file, inside], true).unwrap_err();
+            assert!(e.contains(&format!("is inside {dir:?}")), "{e}");
+            check(&[file, inside], false).unwrap();
+        }
+    }
+
+    #[test]
+    fn t164_deep_folders_take_no_time() {
+        let deep = "a/".repeat(2000);
+        let l: Vec<String> = (0..500).map(|i| format!("{i}/{deep}f")).collect();
+        let t = std::time::Instant::now();
+        check_checkout_paths("t", &l, true).unwrap();
+        assert!(t.elapsed().as_secs() < 20, "{:?}", t.elapsed());
     }
 }
