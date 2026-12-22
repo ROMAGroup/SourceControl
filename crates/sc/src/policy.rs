@@ -23,6 +23,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use unicode_normalization::UnicodeNormalization;
 
+mod stored;
+
 /// File name of the policy file at the repository root.
 pub const POLICY_FILE: &str = ".sc-visibility";
 
@@ -163,7 +165,7 @@ fn check_rule_form(glob: &str, class: Class) -> Result<(), String> {
     // check stays linear in the rule's length (red team of #68): the brace
     // scan reads a class as one character, and what replaces it holds no
     // `{`, `,` or `}`.
-    let written = match classes_as_written(
+    let (written, classes) = match classes_as_written(
         glob_inner,
         class == Class::Private,
         class != Class::Public,
@@ -193,17 +195,51 @@ fn check_rule_form(glob: &str, class: Class) -> Result<(), String> {
                 "{glob:?} would match nothing: write the path from the repository root, without ./, ../ or //, like `secret/**`"
             ));
         }
-        // No stored name ends in `.` (`repo::bad_component`), so a private
-        // part that can only end in one, literal or as a class like `[.]`,
-        // protects nothing (#73). A `never` rule may still name such a
-        // working-tree file.
-        if class == Class::Private && inner.split('/').any(|seg| seg.ends_with('.')) {
-            return Err(format!(
-                "{glob:?}: part of this rule can never match, since no stored file or folder name can end in . or a space; drop the trailing dot, like `secret/**`"
-            ));
+        // No stored name ends in `.` or a space, holds a Windows short name
+        // or is a device name (`repo::bad_component`), so a private part
+        // that can only match such names protects nothing (#73, #84). A
+        // `never` rule may still name such a working-tree file.
+        if class != Class::Private {
+            continue;
+        }
+        for seg in inner.split('/') {
+            if let Some(why) = stored::never_stored(seg, &classes) {
+                return Err(unstorable_part(glob, seg, &classes, why));
+            }
         }
     }
     Ok(())
+}
+
+/// The message for a part of the `private` rule `glob` that no stored name
+/// can match: what is wrong, and what to write instead.
+fn unstorable_part(
+    glob: &str,
+    seg: &str,
+    classes: &[stored::ClassSet],
+    why: stored::Never,
+) -> String {
+    let part: String = seg
+        .chars()
+        .map(|c| match stored::class_of(c, classes) {
+            Some(class) => class.text.clone(),
+            None => c.to_string(),
+        })
+        .collect();
+    match why {
+        stored::Never::ShortName => format!(
+            "{glob:?}: {part:?} can never match, since no stored file or folder name holds ~ and a digit, as Windows short names like SECRE~1 do; write the full name (`dir /x` on Windows shows both), like `secret-plans/**`"
+        ),
+        stored::Never::Device => format!(
+            "{glob:?}: {part:?} can never match, since no stored file or folder can have a name Windows keeps for devices (con, prn, aux, nul, com0 to com9, lpt0 to lpt9, with any extension); rename it and write the new name, or write `never` instead of `private` to leave it out of SourceControl"
+        ),
+        stored::Never::OwnFolder => format!(
+            "{glob:?}: {part:?} can never match, since .git and .sc folders are never stored; there is nothing in them to protect, so drop this rule"
+        ),
+        stored::Never::Ending => format!(
+            "{glob:?}: part of this rule can never match, since no stored file or folder name can end in . or a space; drop the trailing dot, like `secret/**`"
+        ),
+    }
 }
 
 /// What, outside its `[...]` classes, makes an NFC rule match no stored
@@ -302,25 +338,12 @@ fn class_members(body: &str) -> (bool, Vec<(char, char)>) {
     (negated, ranges)
 }
 
-/// What a `[...]` class can match, as far as the form check cares.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ClassReads {
-    /// No character a path part can hold (`[/]`; for a `private` rule also
-    /// `[:]`).
-    Nothing,
-    /// Only `.` (`[.]`, `[./]`; for a `private` rule also `[.:]`, and a
-    /// class that can only match `.` or a space, like `[!!--/-~]`, since
-    /// no stored name ends in either: red team of #73).
-    Dot,
-    /// Some ordinary character.
-    Other,
-}
-
-/// Reads a `[...]` class body (between `[` and its closing `]`). A class
+/// The ASCII characters a `[...]` class body (between `[` and its closing
+/// `]`) can match in a path part: bit `c` for character `c`. A class
 /// never matches `/`: globset drops it from classes with literal_separator.
 /// With `storable_only` (a `private` rule), members no stored path can hold
 /// ([`crate::repo::unstorable_char`]: `:`, `\`, control and format
-/// characters) are ignored too, so `[.:]` reads as `.` (red team of #68).
+/// characters) are left out too, so `[.:]` reads as `.` (red team of #68).
 /// A `never` rule keeps them: it may rightly name a working-tree file with
 /// `:` in it, which `sc commit` tells people to mark `never`.
 ///
@@ -334,73 +357,79 @@ enum ClassReads {
 /// since `a` is a member and so `A` goes too (review of #68). Folding is
 /// ASCII only: the Kelvin sign in a class does not match `k` (a lone one
 /// works only because NFC rewrites it to `K` before this is read).
-fn class_reads(body: &str, storable_only: bool, ignore_case: bool) -> ClassReads {
+fn class_matches(body: &str, storable_only: bool, ignore_case: bool) -> u128 {
     let (negated, ranges) = class_members(body);
     let holds = |c: char| ranges.iter().any(|&(lo, hi)| lo <= c && c <= hi);
-    let member = |b: u8| {
-        let c = char::from(b);
+    let member = |c: char| {
         holds(c)
             || (ignore_case && (holds(c.to_ascii_lowercase()) || holds(c.to_ascii_uppercase())))
     };
     // NUL is in no file name on any OS, so it never counts, even in a
     // `never` rule (review of #68).
-    // In a `private` rule a space counts as a dot: no stored name ends in
-    // either (`repo::bad_component`), so a part that can only end in one
-    // protects nothing (#73). A `never` rule may name such a file.
-    let other = |c: char| {
-        c != '.'
-            && c != '/'
-            && c != '\0'
-            && !(storable_only && (c == ' ' || crate::repo::unstorable_char(c)))
-    };
-    let matches = |b: u8| negated != member(b);
-    let dot = matches(b'.') || (storable_only && matches(b' '));
-    let has_other = (0u8..=0x7f).any(|b| matches(b) && other(char::from(b)));
-    match (dot, has_other) {
-        (_, true) => ClassReads::Other,
-        (true, false) => ClassReads::Dot,
-        (false, false) => ClassReads::Nothing,
-    }
+    let possible =
+        |c: char| c != '/' && c != '\0' && !(storable_only && crate::repo::unstorable_char(c));
+    (0u8..=0x7f)
+        .filter(|&b| {
+            let c = char::from(b);
+            negated != member(c) && possible(c)
+        })
+        .fold(0, |set, b| set | 1 << b)
 }
 
 /// Why [`classes_as_written`] refused a rule.
 enum ClassError {
     /// A `[` with no closing `]`; globset refuses it too.
     Unclosed,
-    /// A class that can match nothing ([`ClassReads::Nothing`]).
+    /// A class that can match nothing ([`class_matches`]).
     MatchesNothing,
 }
 
 /// `glob` with each `[...]` class replaced by what it stands for in the
-/// form check ([`class_reads`]): `.` for a class that can only match `.`,
-/// `x` for any other class that can match something, so a `/` inside a
-/// class is not read as a folder break. One pass: it stops at the first
-/// `[` that never closes, since no later one can close either.
+/// form check ([`class_matches`]): `.` for a class that can only match `.`,
+/// else a single character: one that names the class in the returned list
+/// ([`stored::class_char`]) for a `private` rule (`storable_only`), or `x`.
+/// So a `/` inside a class is not read as a folder break. One pass: it stops
+/// at the first `[` that never closes, since no later one can close either.
 fn classes_as_written(
     glob: &str,
     storable_only: bool,
     ignore_case: bool,
-) -> Result<String, ClassError> {
+) -> Result<(String, Vec<stored::ClassSet>), ClassError> {
     let b = glob.as_bytes();
     let mut out = String::with_capacity(glob.len());
+    let mut classes = Vec::new();
+    // A literal that looks like a class would be read as one; to the form
+    // check it is an ordinary character, like any other outside ASCII.
+    let literal = |out: &mut String, text: &str| {
+        out.extend(
+            text.chars()
+                .map(|c| if stored::looks_like_class(c) { 'x' } else { c }),
+        );
+    };
     let mut last = 0;
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'[' {
             let end = class_end(b, i).ok_or(ClassError::Unclosed)?;
-            out.push_str(&glob[last..i]);
-            match class_reads(&glob[i + 1..end], storable_only, ignore_case) {
-                ClassReads::Nothing => return Err(ClassError::MatchesNothing),
-                ClassReads::Dot => out.push('.'),
-                ClassReads::Other => out.push('x'),
+            literal(&mut out, &glob[last..i]);
+            let set = class_matches(&glob[i + 1..end], storable_only, ignore_case);
+            if set == 0 {
+                return Err(ClassError::MatchesNothing);
+            } else if set == 1 << b'.' {
+                out.push('.');
+            } else if storable_only {
+                out.push(stored::class_char(classes.len()));
+                classes.push(stored::ClassSet::new(&glob[i..=end], set));
+            } else {
+                out.push('x');
             }
             last = end + 1;
             i = end;
         }
         i += 1;
     }
-    out.push_str(&glob[last..]);
-    Ok(out)
+    literal(&mut out, &glob[last..]);
+    Ok((out, classes))
 }
 
 /// Every path `{a,b}` alternatives in `glob` spell out (`{x,y}/z` gives

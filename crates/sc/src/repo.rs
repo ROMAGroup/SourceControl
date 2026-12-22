@@ -653,8 +653,9 @@ pub(crate) fn unstorable_char(c: char) -> bool {
 /// empty, `.`/`..`, `.sc`/`.git` in any case (and with Windows' ignored
 /// trailing dots and spaces), a trailing dot or space, or a Windows device
 /// name such as `CON` or `nul.txt`. Refused everywhere so a tree that is
-/// safe on one OS is safe on all of them.
-fn bad_component(c: &str) -> bool {
+/// safe on one OS is safe on all of them. A `private` rule that can only
+/// match such names is refused (`policy::stored`).
+pub(crate) fn bad_component(c: &str) -> bool {
     if c.is_empty() || c == "." || c == ".." || c.ends_with('.') || c.ends_with(' ') {
         return true;
     }

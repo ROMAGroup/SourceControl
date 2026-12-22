@@ -5,6 +5,8 @@
 use sc::policy::{Class, Policy};
 use std::time::{Duration, Instant};
 
+mod growth;
+
 /// The check reads a class as `.` only when every member is `.` or `/`,
 /// and as an ordinary character otherwise. But a stored path never holds
 /// `:` or a control or format character (`check_stored_path` in repo.rs
@@ -87,19 +89,21 @@ fn rt68_01c_negated_class_that_leaves_only_a_dot() {
 #[test]
 fn rt68_03_unclosed_classes_in_many_alternatives_are_refused_quickly() {
     let groups = "{a,b}".repeat(10);
-    for rule in [
-        format!("{groups}{}", "[".repeat(4096 - groups.len())),
-        format!("{groups}{}", "[!".repeat((4096 - groups.len()) / 2)),
+    for (unit, most) in [
+        ("[", 4096 - groups.len()),
+        ("[!", (4096 - groups.len()) / 2),
     ] {
-        assert!(rule.len() <= 4096);
-        let t = Instant::now();
-        let r = Policy::parse(&format!("private {rule}\n"));
-        let took = t.elapsed();
-        assert!(r.is_err(), "an unclosed class must be refused");
-        assert!(
-            took < Duration::from_secs(2),
-            "one {}-byte rule took {took:?} to refuse",
-            rule.len()
+        let refuse = |n: usize| {
+            let rule = format!("{groups}{}", unit.repeat(n));
+            assert!(rule.len() <= 4096);
+            let r = Policy::parse(&format!("private {rule}\n"));
+            assert!(r.is_err(), "an unclosed class must be refused");
+        };
+        growth::assert_linear(
+            unit,
+            Duration::from_secs(20),
+            || refuse(most / growth::STEP),
+            || refuse(most),
         );
     }
 }
