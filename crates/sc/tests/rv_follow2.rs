@@ -710,7 +710,8 @@ fn g17_a_pull_stopped_between_the_files_and_the_branch_goes_on() {
 /// its history, as it does for any change.
 #[test]
 fn g18_a_rewrite_does_not_take_a_locked_file() {
-    for bare in [false, true] {
+    // `seen`: it came in before the lock, and only the branch is behind.
+    for (bare, seen) in [(false, false), (false, true), (true, false), (true, true)] {
         let w = World::new(&[("a.rs", b"a\n"), (".sc-visibility", b"public **\n")]);
         let d = w.following("mine", bare);
         let at = if bare {
@@ -720,16 +721,22 @@ fn g18_a_rewrite_does_not_take_a_locked_file() {
         } else {
             d.clone()
         };
+        if seen {
+            w.rewrite(&[("a.rs", b"b\n")], "again");
+            w.at(&d, &["github", "pull", "--no-merge"]);
+        }
         w.at(&at, &["lock", "a.rs"]);
-        w.rewrite(&[("a.rs", b"b\n")], "again");
+        if !seen {
+            w.rewrite(&[("a.rs", b"b\n")], "again");
+        }
         let (_, said) = w.go(&d, &["--person", "bob", "github", "pull"]);
         let now = w.at(&d, &["cat", "main", "a.rs"]);
-        assert_eq!(now, "a\n", "bare {bare}: {said}");
-        assert!(said.contains("lock"), "bare {bare}: {said}");
+        assert_eq!(now, "a\n", "bare {bare} seen {seen}: {said}");
+        assert!(said.contains("lock"), "bare {bare} seen {seen}: {said}");
         w.at(&at, &["unlock", "a.rs"]);
         let (_, said) = w.go(&d, &["github", "pull"]);
         let now = w.at(&d, &["cat", "main", "a.rs"]);
-        assert_eq!(now, "b\n", "bare {bare}: {said}");
+        assert_eq!(now, "b\n", "bare {bare} seen {seen}: {said}");
     }
 }
 
@@ -819,4 +826,20 @@ fn g21_our_open_rules_do_not_open_a_private_repository() {
             }
         }
     }
+}
+
+/// A shared repository with nothing of its own takes what GitHub adds, but
+/// not GitHub's rules: what is public here is a person's to say.
+#[test]
+fn g22_new_rules_from_github_do_not_land_in_the_shared_repository() {
+    let w = World::new(&[("a.rs", b"a\n")]);
+    let host = w.following("host", true);
+    w.theirs(&[("b.rs", b"b\n")], "two");
+    w.at(&host, &["github", "pull"]);
+    assert!(has(&w, &host, "b.rs"));
+    w.theirs(&[(".sc-visibility", b"public **\n# theirs\n")], "rules");
+    let (_, said) = w.go(&host, &["github", "pull"]);
+    let rules = w.go(&host, &["cat", "main", ".sc-visibility"]).1;
+    assert!(!rules.contains("theirs"), "{said}");
+    assert!(said.contains(".sc-visibility changed"), "{said}");
 }

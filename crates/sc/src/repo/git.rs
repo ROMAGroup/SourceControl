@@ -1684,4 +1684,35 @@ mod tests {
         assert_eq!(ident_name(&c.committer), "B");
         assert!(parse_commit(&id, b"tree zz\n\nm", 40).is_err());
     }
+
+    /// Private files that changed and cannot be read could be rules.
+    #[test]
+    fn rules_that_cannot_be_read_are_not_the_same() {
+        let d = tempfile::tempdir().unwrap();
+        let key = crate::crypto::Key::generate().unwrap();
+        let v = Vault::init(&d.path().join("v"), &key).unwrap();
+        let repo = Repo::init(&d.path().join("r")).unwrap();
+        let commit = |name: &str, text: &str| {
+            fs::write(repo.root().join(name), text).unwrap();
+            let by = By {
+                person: Some("tester".into()),
+                agent: None,
+                model: None,
+            };
+            let opts = CommitOpts {
+                message: name.into(),
+                by,
+                allow_exposure: false,
+                skip_private: false,
+            };
+            repo.commit(&opts, Some(&v)).unwrap().id
+        };
+        fs::write(repo.root().join(policy::POLICY_FILE), "public *.rs\n").unwrap();
+        let (a, b) = (commit("plan.txt", "one"), commit("plan.txt", "two"));
+        let c = commit("a.rs", "a");
+        fs::remove_dir_all(repo.dir.join("local").join("private")).unwrap();
+        assert!(!repo.same_rules(&a, &b, None).unwrap());
+        assert!(repo.same_rules(&b, &c, None).unwrap());
+        assert!(repo.same_rules(&a, &b, Some(&v)).unwrap());
+    }
 }
