@@ -1976,6 +1976,7 @@ pub(super) mod tests {
             e.put("secret/small.txt", "2");
             let vault = e._d.path().join("v");
             let (was, objects) = (count(&vault), stored(&e.repo));
+            let entries = e.vault.list().unwrap().len();
             at(&JUDGED, move || {
                 *data.last_mut().unwrap() ^= 1;
                 fs::write(&p, data).unwrap();
@@ -1986,9 +1987,8 @@ pub(super) mod tests {
                 "{file}: {r:?}"
             );
             assert_eq!(e.repo.head().unwrap().unwrap(), tip);
-            if file.starts_with("secret") {
-                assert_eq!(count(&vault), was);
-            }
+            assert_eq!(count(&vault), was, "{file}");
+            assert_eq!(e.vault.list().unwrap().len(), entries, "{file}");
             assert_eq!(stored(&e.repo), objects);
             e.commit().unwrap();
             assert!(e.vault.verify().unwrap().is_empty());

@@ -2437,7 +2437,11 @@ impl Repo {
             )?;
         }
 
-        // Private data first, all in one vault index write.
+        // Large public files are read again here. If one changed, the commit
+        // is refused while the vault still holds nothing of it.
+        self.store_large(&files)?;
+
+        // Then private data, all in one vault index write.
         let parent_private: BTreeMap<&String, &String> = parent_snap
             .iter()
             .filter(|(_, e)| e.class == Class::Private)
@@ -2489,7 +2493,6 @@ impl Repo {
             Some(t)
         };
 
-        self.store_large(&files)?;
         let tree_id = self.write_tree(&tree_files, &mut batch)?;
         let mut parents: Vec<String> = parent.iter().cloned().collect();
         if let Some(m) = &merge {

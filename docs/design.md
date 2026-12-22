@@ -155,7 +155,7 @@ about 2 KB each) with the number of files. `repo/stream.rs`.
   every rule needs (`TRIGGERS`), and only lines with one are read rule by
   rule: 290 to 420 MB/s per core, binary files included. (Slow case: a line
   of a megabyte or more with non-ASCII letters and near misses in it, about
-  12 MB/s.) Not covered: a secret longer than 64 KiB in a line longer than
+  8 MB/s.) Not covered: a secret longer than 64 KiB in a line longer than
   1 MiB; compressed or encoded secrets, as before.
 - **A large file is refused for what a small one is, except values that are
   not text.** Two rules, `assigned-secret` and `url-credentials`, take any
@@ -197,15 +197,19 @@ about 2 KB each) with the number of files. `repo/stream.rs`.
   can hold one, and an older `sc` refuses to commit one (`~0` is not allowed
   in a stored name). After a crash an empty mark, `.sc/local/stage-<random>`,
   tells the next command that takes the repository lock to search the tree
-  for that one name and remove it; no running command shares the lock.
+  for that one name and remove it; no running command shares the lock. Until
+  then Git, in a folder that is a Git repository too, does see such a name,
+  and `sc guard` refuses it: it says nothing of what the file is.
 - **Private files** are sealed chunk by chunk from the working file, and
   travel vault to vault chunk by chunk, each checked against its hash. The
   chunks get their names in the vault only when all of a write is good, so
-  a refused commit leaves none. (Removing them afterwards could take one
+  a refused commit leaves none, and large public files are read again before
+  the vault is written at all. (Removing them afterwards could take one
   another writer had just found and relied on.)
 - **A pipe, device or link put in a file's place** meanwhile is a file that
   changed: working files are opened without waiting and without following
-  links, and what was opened is checked to be a plain file.
+  links, and what was opened is checked to be a plain file. (On Windows a
+  link put there between the listing and the read is followed, as before.)
 - **Limits.** A file can be 512 GiB (a private one's vault manifest must
   stay readable). What needs a whole file in memory (`cat`, `diff`, a merge
   of two texts, the Git bridge) stops at 2 GiB with a clear error. Large

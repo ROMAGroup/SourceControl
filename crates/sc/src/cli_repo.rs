@@ -1897,6 +1897,9 @@ fn guard(json: bool) -> Res {
         let as_public =
             policy::check_file(&policy::Policy::parse("public **")?, &path, Some(&data));
         match (r.class, as_public.verdict) {
+            // Left by a checkout that was cut off. Its name says nothing of
+            // the file it was to be, which may be a private one.
+            _ if path.split('/').any(policy::is_staged) => blocked.push(json!({ "path": path, "reason": "half-written by an sc command that was cut off, and may be private: never commit it. The next sc command that changes the repository removes it" })),
             (policy::Class::Never, _) => blocked.push(json!({ "path": path, "reason": "key, .env or credential file: never commit it" })),
             (_, policy::Verdict::Block) => blocked.push(json!({ "path": path, "reason": as_public.reason, "findings": as_public.findings, "more": as_public.more })),
             (policy::Class::Private, _) if has_policy => warned.push(json!({ "path": path, "reason": ".sc-visibility marks it private, but Git stores it in plaintext" })),

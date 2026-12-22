@@ -1412,6 +1412,32 @@ mod tests {
         assert!(!now.iter().any(|f| f.starts_with(".tmp-")));
     }
 
+    /// T103 for the write a commit and a push make: when the keys change
+    /// while it seals its files, it is refused, and the vault holds nothing
+    /// sealed under the old key.
+    #[test]
+    fn a_commits_write_leaves_nothing_in_a_vault_rotated_meanwhile() {
+        let (d, k, v) = setup();
+        v.put("kept", &b"kept"[..]).unwrap();
+        let dir = d.path().join("v");
+        let new = Key::generate().unwrap();
+        let rotate_then_read = || -> io::Result<Box<dyn Read>> {
+            let other = Vault::open(&dir, &k).unwrap();
+            other.rotate(&new, None).unwrap();
+            Ok(Box::new(&b"sealed under the old key"[..]))
+        };
+        let items = [
+            ("one".to_string(), Source::Bytes(b"sealed before")),
+            ("two".to_string(), Source::Open(Box::new(rotate_then_read))),
+        ];
+        let r = v.put_all(&items);
+        assert!(matches!(r, Err(VaultError::Setup(_))), "{r:?}");
+        let v = Vault::open(&dir, &new).unwrap();
+        assert_eq!(v.verify().unwrap(), Vec::<String>::new());
+        let names: Vec<_> = v.list().unwrap().into_iter().map(|e| e.name).collect();
+        assert_eq!(names, ["kept"]);
+    }
+
     /// An entry whose chunks hold more or less than its manifest says is
     /// damaged, however it is read.
     #[test]

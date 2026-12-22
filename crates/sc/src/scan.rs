@@ -1459,6 +1459,22 @@ mod tests {
         }
     }
 
+    /// Two pieces of a long line share more than the longest secret: a token
+    /// of 4,000 characters is found whole wherever a piece ends in it, once.
+    #[test]
+    fn a_long_secret_in_a_long_line_is_not_cut() {
+        let part = |n| fake("eyJ", n);
+        let token = format!("{}.{}.{}", part(30), part(3_900), part(40));
+        for before in [1, 100, 2_000, token.len() - 1] {
+            let mut line = vec![b' '; MAX_SCAN + 3 * BLOCK];
+            let at = BLOCK - before;
+            line[at..at + token.len()].copy_from_slice(token.as_bytes());
+            let r = scan_bytes(&line);
+            let found: Vec<_> = r.findings.iter().map(|f| (f.kind, f.column)).collect();
+            assert_eq!(found, [("jwt", at + 1)], "{before} before the cut");
+        }
+    }
+
     /// A large file is read to its end: a secret past [`MAX_SCAN`], one
     /// across the edge of a block, and one in a line longer than a block are
     /// all found, each once and at its place.

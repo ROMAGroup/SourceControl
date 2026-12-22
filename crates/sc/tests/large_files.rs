@@ -73,6 +73,78 @@ impl Env {
     }
 }
 
+/// Stages every file under `root` in Git, as people do in a folder that is
+/// a Git repository too, and asks `sc guard`, which Git's hook runs.
+fn guard(root: &Path) -> (Option<i32>, String) {
+    let run = |program: &str, args: &[&str]| {
+        let out = std::process::Command::new(program)
+            .args(args)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
+        (out.status.code(), said)
+    };
+    for args in [&["init", "-q"][..], &["add", "-A"]] {
+        let (code, said) = run("git", args);
+        assert_eq!(code, Some(0), "git {args:?}: {said}");
+    }
+    run(env!("CARGO_BIN_EXE_sc"), &["guard"])
+}
+
+/// A new folder is staged whole beside its place, so a private file in it no
+/// longer has the path its rule names. What a killed command leaves of it is
+/// not "safe to commit" to Git, which would keep it in plaintext (T145).
+#[test]
+fn guard_refuses_a_private_folder_a_killed_checkout_left() {
+    let e = env("public **\nprivate secret/**\n");
+    fs::remove_dir_all(e.root.join(".sc")).unwrap();
+    e.put("secret/plan.txt", "the plan");
+    let (code, said) = guard(&e.root);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(said.contains("WARN   secret/plan.txt"), "{said}");
+    // The names `Staging::name` gives, at the root and deeper.
+    let mut was = e.root.join("secret");
+    e.put("sub/x.txt", "x");
+    for to in [
+        ".sc-stage~0-0123456789abcdef-0",
+        "sub/.sc-stage~0-0123456789abcdef-12",
+    ] {
+        fs::rename(&was, e.root.join(to)).unwrap();
+        was = e.root.join(to);
+        let (code, said) = guard(&e.root);
+        assert_eq!(code, Some(1), "{said}");
+        assert!(said.contains(&format!("BLOCK  {to}/plan.txt")), "{said}");
+    }
+}
+
+/// `sc check` says nothing of what is in a file that is never stored, so it
+/// does not read one: this one, all holes, has 64 GiB.
+#[cfg(target_os = "linux")]
+#[test]
+fn check_does_not_read_a_file_that_is_never_stored() {
+    let e = env("public **\nnever *.img\n");
+    let image = fs::File::create(e.root.join("vm.img")).unwrap();
+    image.set_len(64 << 30).unwrap();
+    let mut check = std::process::Command::new(env!("CARGO_BIN_EXE_sc"))
+        .arg("check")
+        .current_dir(&e.root)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    // It takes milliseconds; reading 64 GiB takes minutes on any machine.
+    for _ in 0..600 {
+        if let Some(status) = check.try_wait().unwrap() {
+            assert!(status.success());
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    check.kill().unwrap();
+    check.wait().unwrap();
+    panic!("sc check reads the image");
+}
+
 fn stages(root: &Path) -> Vec<PathBuf> {
     fs::read_dir(root.join(".sc/local"))
         .unwrap()
@@ -694,6 +766,12 @@ mod limited {
         assert_eq!(rest, was);
         assert_eq!(e.repo.status().unwrap(), vec![]);
         assert_eq!(e.stages().len(), 1);
+        // Git does see it, so the hook that guards Git refuses it.
+        let (code, said) = guard(&e.root);
+        assert_eq!(code, Some(1), "{said}");
+        let name = staged[0].0.file_name().unwrap().to_string_lossy();
+        assert!(said.contains(&format!("BLOCK  {name}")), "{said}");
+        fs::remove_dir_all(e.root.join(".git")).unwrap();
         assert!(sc(&e.root, "", &["branch", "other"]).status.success());
         assert_eq!(e.stages(), Vec::<PathBuf>::new());
         assert_eq!(tree(&e.root), was);

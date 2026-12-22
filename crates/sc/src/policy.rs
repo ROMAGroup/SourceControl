@@ -83,7 +83,7 @@ pub(crate) const STAGED: &str = ".sc-stage~0-";
 
 /// Whether `name` is that of a staged file or folder: not the user's, so
 /// never listed, classified, scanned or committed.
-pub(crate) fn is_staged(name: &str) -> bool {
+pub fn is_staged(name: &str) -> bool {
     name.strip_prefix(STAGED)
         .and_then(|n| n.split_once('-'))
         .is_some_and(|(id, n)| {
@@ -834,8 +834,13 @@ pub fn check_tree(root: &Path, policy: &Policy) -> io::Result<Vec<FileReport>> {
             }
             let rel = rel_path(root, &path);
             if ft.is_file() {
-                let scan = scan::scan_reader(open_plain(&path)?, scan::cores())?;
-                out.push(check_scanned(policy, &rel, Some(scan)));
+                // Nothing is said of what is in a file that is never stored,
+                // so it is not read: it can be a disk image of many GB.
+                let scan = match policy.classify(&rel) {
+                    Class::Never => None,
+                    _ => Some(scan::scan_reader(open_plain(&path)?, scan::cores())?),
+                };
+                out.push(check_scanned(policy, &rel, scan));
             } else {
                 out.push(check_file(policy, &rel, None));
             }
