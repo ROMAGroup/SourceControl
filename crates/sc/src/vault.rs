@@ -587,7 +587,7 @@ impl Vault {
         }
         if let Err(e) = retry_io(|| fs::rename(&tmp, &dir)) {
             // Put the old vault back; the copy stays at `tmp` for a person.
-            let back = fs::rename(&retired, &dir);
+            let back = retry_io(|| fs::rename(&retired, &dir));
             return Err(VaultError::Setup(format!(
                 "could not move the rotated vault into place ({e}); {}",
                 match back {
