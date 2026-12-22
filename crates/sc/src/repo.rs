@@ -5733,14 +5733,19 @@ fn write_unflushed(path: &Path, data: &[u8]) -> io::Result<()> {
 /// owner: with a vault it can hold private files in plaintext (RT AU-10).
 pub(crate) fn scratch_dir(what: &str) -> Result<PathBuf> {
     let d = std::env::temp_dir().join(format!("sc-{what}-{}", random_hex(8)?));
-    let mut b = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        b.mode(0o700);
-    }
-    b.create(&d)?;
+    owner_dir(&d)?;
     Ok(d)
+}
+
+/// Makes a new directory that only its owner can open.
+pub(crate) fn owner_dir(d: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    return {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(d)
+    };
+    #[cfg(not(unix))]
+    fs::create_dir(d)
 }
 
 fn last_line(s: &str) -> &str {

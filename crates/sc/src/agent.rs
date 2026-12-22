@@ -1435,13 +1435,7 @@ fn new_folder(h: &Harness) -> Result<(String, PathBuf)> {
         let mut salt = [0u8; 3];
         getrandom::fill(&mut salt).map_err(|e| io::Error::other(e.to_string()))?;
         let id = format!("{}-{day}-{}", h.name(), crate::crypto::hex(&salt));
-        let mut b = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            b.mode(0o700);
-        }
-        match b.create(dir_of(&id)?) {
+        match crate::repo::owner_dir(&dir_of(&id)?) {
             // Another run's, now or earlier.
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e.into()),
