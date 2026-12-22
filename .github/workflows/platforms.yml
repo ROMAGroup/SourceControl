@@ -36,4 +36,7 @@ jobs:
       - run: cargo test --workspace --no-fail-fast
       # The UI engine's own workspace (docs/ui/engine.md); builds the window
       # shell with both backends on Windows (and macOS once it is back on).
+      # Runs even when the step above failed: a failure there hid a broken UI
+      # test on 2026-12-22.
       - run: cargo test --manifest-path ui/Cargo.toml --no-fail-fast
+        if: ${{ !cancelled() }}
