@@ -116,6 +116,26 @@ fn no_hooks() -> Result<&'static Path> {
     Ok(DIR.get_or_init(|| d))
 }
 
+/// `dir` as git takes it. The real path of a folder on Windows starts with
+/// `\\?\`, and git cannot read a settings file named that way.
+pub(crate) fn for_git(dir: &Path) -> PathBuf {
+    match dir.to_str() {
+        Some(d) if cfg!(windows) => without_verbatim(d).into(),
+        _ => dir.to_path_buf(),
+    }
+}
+
+fn without_verbatim(d: &str) -> String {
+    if let Some(share) = d.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{share}");
+    }
+    match d.strip_prefix(r"\\?\") {
+        // Only a drive's path means the same without it.
+        Some(p) if p.as_bytes().get(1) == Some(&b':') => p.into(),
+        _ => d.into(),
+    }
+}
+
 /// A `git` command for `dir` with a clean environment. Assumes any git
 /// call can be steered by the repository's own config, and closes the
 /// ways that run code: hooks (an empty hooks directory), fetching from
@@ -130,7 +150,7 @@ pub(crate) fn git(dir: &Path) -> Command {
             c.env_remove(k);
         }
     }
-    let abs = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let abs = for_git(&std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf()));
     if let Some(parent) = abs.parent() {
         c.env("GIT_CEILING_DIRECTORIES", parent);
     }
@@ -1412,6 +1432,19 @@ impl Repo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn git_gets_windows_paths_it_can_read() {
+        for (from, to) in [
+            (r"\\?\C:\a\b", r"C:\a\b"),
+            (r"\\?\UNC\pc\share\a", r"\\pc\share\a"),
+            (r"C:\a", r"C:\a"),
+            (r"\\?\Volume{1}\a", r"\\?\Volume{1}\a"),
+            ("/tmp/a", "/tmp/a"),
+        ] {
+            assert_eq!(without_verbatim(from), to);
+        }
+    }
 
     #[test]
     fn idents_that_could_inject_are_refused() {
