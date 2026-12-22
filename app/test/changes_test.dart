@@ -164,6 +164,7 @@ void main() {
   });
 
   testWidgets('an sc failure shows as an error with its words', (tester) async {
+    final handle = tester.ensureSemantics();
     final m = ChangesModel(
       fake()..error = const ScError('status', 2, 'sc: not a repository'),
       clock: fixedClock,
@@ -173,6 +174,11 @@ void main() {
     await tester.pump();
     expect(find.bySemanticsIdentifier('error'), findsOneWidget);
     expect(find.text('Error: sc: not a repository'), findsOneWidget);
+    expect(
+      tester.getSemantics(find.bySemanticsIdentifier('error')),
+      isSemantics(label: 'Error: sc: not a repository', isLiveRegion: true),
+    );
+    handle.dispose();
     expect(m.dumpState()['error'], 'sc: not a repository');
   });
 
@@ -333,13 +339,19 @@ void main() {
     expect(refresh()['enabled'], isFalse);
     SemanticsNode node(String id) =>
         tester.getSemantics(find.bySemanticsIdentifier(id));
-    expect(node('refresh'), isSemantics(isButton: true, isEnabled: false));
+    expect(
+      node('refresh'),
+      isSemantics(isButton: true, isEnabled: false, hasTapAction: false),
+    );
     source.gate.complete();
     await read;
     await tester.pumpAndSettle();
     expect(m.dumpState()['loading'], isFalse);
     expect(refresh()['enabled'], isTrue);
-    expect(node('refresh'), isSemantics(isButton: true, isEnabled: true));
+    expect(
+      node('refresh'),
+      isSemantics(isButton: true, isEnabled: true, hasTapAction: true),
+    );
 
     expect(node('change:notes/plan.md').label, contains('private'));
     await tester.tap(find.bySemanticsIdentifier('change:a.txt'));
@@ -376,7 +388,7 @@ void main() {
   testWidgets('long words from sc never push Refresh off a narrow screen', (
     tester,
   ) async {
-    tester.view.physicalSize = const Size(640, 600);
+    tester.view.physicalSize = const Size(640, 240);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
     final events = <String>[];

@@ -31,17 +31,22 @@ class ChangesScreen extends StatelessWidget {
               if (model.error case final e?)
                 Semantics(
                   identifier: 'error',
+                  label: 'Error: $e',
                   liveRegion: true,
+                  excludeSemantics: true,
                   child: Container(
                     color: t.error.withValues(alpha: 0.14),
                     padding: const EdgeInsets.symmetric(
                       horizontal: 24,
                       vertical: 10,
                     ),
-                    // sc can say a lot; the screen under it stays in reach.
-                    constraints: const BoxConstraints(maxHeight: 160),
-                    child: SingleChildScrollView(
-                      child: Text('Error: $e', style: TextStyle(color: t.ink)),
+                    // The start says what went wrong; the label and the state
+                    // dump hold all of it.
+                    child: Text(
+                      'Error: $e',
+                      maxLines: 6,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(color: t.ink),
                     ),
                   ),
                 ),
