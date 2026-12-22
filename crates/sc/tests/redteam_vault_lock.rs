@@ -679,9 +679,13 @@ fn rv_24_roll_back_waits_for_a_reader_of_the_old_vault() {
                 .find(|p| p.to_string_lossy().contains("v.retired-"))
                 .expect("no retired vault");
             let g = fs::File::open(old.join("index")).unwrap();
-            // `retry_io` gives up after about 2 s: let go of the old vault
-            // 1 s into the roll-back, and of the copy only at the end.
-            std::thread::sleep(Duration::from_secs(3));
+            // Let go of the old vault about halfway through the roll-back's
+            // wait, and of the copy only at the end. `retry_io` waits longer
+            // where the system timer is coarse, so go through its own sleeps
+            // once (the second rename) and a half (the roll-back).
+            for n in (1..=200u64).chain(1..=100) {
+                std::thread::sleep(Duration::from_millis(n.min(10)));
+            }
             drop(g);
             wait_until(&done, || false);
             drop(f);
@@ -750,4 +754,24 @@ fn rv_x_rotations_under_constant_readers() {
     }
     println!("rotations failed: {} of 30, slowest {worst:?}", fails.len());
     assert!(fails.is_empty(), "{fails:?}");
+}
+
+/// Reviewer's measurement: how long a rotation waits before it gives up.
+#[cfg(windows)]
+#[test]
+fn rv_y_how_long_the_first_rename_waits() {
+    let (_d, dir, k) = new_vault();
+    let f = fs::File::open(dir.join("index")).unwrap();
+    let t = Instant::now();
+    let r = Vault::open(&dir, &k)
+        .unwrap()
+        .rotate(&Key::generate().unwrap(), None);
+    println!(
+        "gave up after {:?}: {:?}",
+        t.elapsed(),
+        r.err().map(|e| e.to_string())
+    );
+    drop(f);
+    assert!(Vault::open(&dir, &k).is_ok());
+    assert!(!dir.with_file_name("v.rotating").exists());
 }

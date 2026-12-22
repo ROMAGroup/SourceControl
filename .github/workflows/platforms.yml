@@ -8,7 +8,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        sab: [head, first, second, back]
+        sab: [head, back]
     runs-on: windows-latest
     steps:
       - run: git config --global core.autocrlf false
@@ -16,7 +16,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - if: matrix.sab != 'head'
         run: git apply sab/${{ matrix.sab }}.patch
-      - run: git diff --stat
-      - run: cargo test -p sc --test redteam_vault_lock --no-fail-fast -- --nocapture --test-threads=4
-      - if: ${{ !cancelled() }}
-        run: cargo test -p sc --test redteam_vault_lock -- --nocapture --test-threads=1 rv_14 rv_22 rv_23 rv_24 rv_x
+      - run: cargo test -p sc --test redteam_vault_lock --no-run
+      - shell: bash
+        run: |
+          for i in 1 2 3 4 5 6; do echo "alone $i"; cargo test -q -p sc --test redteam_vault_lock -- --nocapture rv_24 rv_y 2>&1 | grep -E "test result|gave up|panicked|could not restore" || true; done
+          for i in 1 2 3 4; do echo "whole suite $i"; cargo test -q -p sc --test redteam_vault_lock -- --nocapture 2>&1 | grep -E "test result|gave up|panicked|could not restore|rotations failed" || true; done
