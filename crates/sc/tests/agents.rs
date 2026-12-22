@@ -520,7 +520,7 @@ fn t89_a_freeze_stops_landings_even_fast_forwards() {
 /// (`redteam_agents::ra_8_*`, inherent).
 #[test]
 fn t90_a_fast_forward_landing_does_not_walk_the_whole_history() {
-    fn run(n: usize) -> Duration {
+    fn repo(n: usize) -> Two {
         let t = two("public **\n", &[("x", "1\n")]);
         for i in 0..n {
             fs::write(t.ra.join("x"), format!("{i}\n")).unwrap();
@@ -528,28 +528,35 @@ fn t90_a_fast_forward_landing_does_not_walk_the_whole_history() {
         }
         t.a.push(&t.h, "main", &agent(1), None, None).unwrap();
         t.a.switch("next", None, true, &agent(1)).unwrap();
-        // The best of several landings: one alone was sometimes slowed by
-        // whatever else the machine was doing (CI, 2026-12-22). A walk of
-        // the whole history slows every one of them.
-        (0..5)
-            .map(|i| {
-                fs::write(t.ra.join("y"), format!("{i}\n")).unwrap();
-                commit(&t.a, "y", agent(1));
-                // Fresh handles, as each command has: nothing remembered
-                // from the landing before.
-                let a = Repo::open(&t.ra).unwrap();
-                let hub = Repo::open(&t.h).unwrap();
-                hub.branches().unwrap();
-                let s = Instant::now();
-                let r = a.land(&t.h, "next", "main", &agent(1), None, None).unwrap();
-                assert_eq!(r.outcome, "fast-forward");
-                s.elapsed()
-            })
-            .min()
-            .unwrap()
+        t
     }
-    let short = run(5);
-    let long = run(1500);
+    fn land(t: &Two, i: usize) -> Duration {
+        fs::write(t.ra.join("y"), format!("{i}\n")).unwrap();
+        commit(&t.a, "y", agent(1));
+        // Fresh handles, as each command has: nothing remembered from the
+        // landing before.
+        let a = Repo::open(&t.ra).unwrap();
+        let hub = Repo::open(&t.h).unwrap();
+        hub.branches().unwrap();
+        let s = Instant::now();
+        let r = a.land(&t.h, "next", "main", &agent(1), None, None).unwrap();
+        assert_eq!(r.outcome, "fast-forward");
+        s.elapsed()
+    }
+    let few = repo(5);
+    let many = repo(1500);
+    // The best of several landings, the two repositories in turns: whatever
+    // else the machine does (CI, 2026-12-22: tests that write gigabytes) then
+    // slows both. A walk of the whole history slows every landing in `many`,
+    // however often it is tried.
+    let (mut short, mut long) = (Duration::MAX, Duration::MAX);
+    for i in 0..40 {
+        short = short.min(land(&few, i));
+        long = long.min(land(&many, i));
+        if i >= 4 && long < short * 3 + Duration::from_millis(5) {
+            break;
+        }
+    }
     println!("fast-forward landing: {short:?} on 5 commits, {long:?} on 1500");
     assert!(
         long < short * 3 + Duration::from_millis(5),

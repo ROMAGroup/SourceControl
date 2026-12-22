@@ -27,6 +27,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
+          # Its own key leaves out the profiles, so a changed one was never saved.
+          key: ${{ hashFiles('Cargo.toml') }}
           workspaces: |
             .
             ui
