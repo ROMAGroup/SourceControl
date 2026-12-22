@@ -31,6 +31,9 @@ audit      secrets builtin:secrets # an audit or red team: see audits.md
   [integrity.md](integrity.md). `audit` is explained in [audits.md](audits.md).
 - Globs work as in `.sc-visibility`. They ignore case, so `Build/` cannot
   dodge a `build/` rule. `**` alone names every file.
+- Of several `owner` lines that match a path, the last one decides alone. Put
+  `owner **` first and narrower ones after it: written last, it takes over
+  every path the others named, and their owners are no longer asked.
 - On a protected branch, `.sc-visibility` and `.sc-governance` are always
   protected. Making files public, or loosening a rule, therefore always
   needs a person.

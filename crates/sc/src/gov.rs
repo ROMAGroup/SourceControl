@@ -46,16 +46,10 @@ pub struct GovError {
 /// covered nothing at all), and a comma in a name splits it.
 fn path_glob(raw: &str) -> Result<GlobSet, globset::Error> {
     let anchored = raw.starts_with('/');
-    let mut pat = raw.trim_start_matches('/').trim_end_matches('/');
-    // `**/**` and the like name everything, as `**` does.
-    while let Some(rest) = pat.strip_prefix("**/")
-        && (rest == "**" || rest.starts_with("**/"))
-    {
-        pat = rest;
-    }
+    let pat = raw.trim_start_matches('/').trim_end_matches('/');
     let pat = match pat {
         "" => "**".to_string(),
-        p if anchored || p.contains('/') || p == "**" => p.to_string(),
+        p if anchored || p.contains('/') => p.to_string(),
         p => format!("**/{p}"),
     };
     let mut b = GlobSetBuilder::new();
@@ -1936,6 +1930,17 @@ mod tests {
             "replay in another repository must fail"
         );
     }
+    /// The last `owner` line that matches decides, whatever is named before:
+    /// `owner **` after another takes over what that one had.
+    #[test]
+    fn the_last_owner_line_decides() {
+        let g = Governance::parse("owner src/net/** dana\nowner ** bob\n").unwrap();
+        assert_eq!(g.owners_of("src/net/a.rs").unwrap().0, ["bob"]);
+        let g = Governance::parse("owner ** bob\nowner src/net/** dana\n").unwrap();
+        assert_eq!(g.owners_of("src/net/a.rs").unwrap().0, ["dana"]);
+        assert_eq!(g.owners_of("a.rs").unwrap().0, ["bob"]);
+    }
+
     /// A rule that names everything must cover everything: `protect **`
     /// matched no file at all, so a branch that said "all of it needs a
     /// person" let any agent merge anything.
@@ -1956,6 +1961,11 @@ mod tests {
             ("a/**/c.rs", &["a/c.rs", "a/b/c.rs"], &["c.rs"]),
             ("{a,z}/**", &["a/b", "z/q"], &["main.txt"]),
             ("**/**x/y", &["a/bx/y", "x/y"], &["a/b"]),
+            // From the root only, and one folder deep.
+            ("/a", &["a", "a/b"], &["x/a", "x/a/b"]),
+            ("/main.txt", &["main.txt"], &["a/main.txt"]),
+            ("a/*.rs", &["a/c.rs"], &["a/b/c.rs", "c.rs"]),
+            ("/*.txt", &["main.txt"], &["a/main.txt"]),
             // A comma belongs to the name.
             ("a,b.txt", &["a,b.txt", "x/a,b.txt"], &["a", "b.txt"]),
         ] {
