@@ -925,6 +925,11 @@ fn looking_around() {
         json!([
         {"path": "src/a.rs", "type": "file", "size": 5}, {"path": "src/b", "type": "dir", "size": 0}]),
     );
+    // The top folder: GitHub refuses a slash at the end of the address.
+    api(
+        "/repos/ann/engine/contents",
+        json!([{"path": "top.txt", "type": "file", "size": 5}]),
+    );
     hub.answer(
         "raw.githubusercontent.com/ann/engine/HEAD/a%20b.txt",
         Answer::new(200, "text/plain", "hello\u{1b}[31m"),
@@ -969,6 +974,7 @@ fn looking_around() {
         "https://github.com/ann/engine/tree/main/src",
     ]);
     assert!(v.contains("src/a.rs") && v.contains("src/b/"), "{v}");
+    assert!(sc(&["github", "ls", "ann/engine"]).contains("top.txt"));
     assert_eq!(
         sc(&["github", "cat", "ann/engine/a b.txt"]),
         "hello\u{1b}[31m"

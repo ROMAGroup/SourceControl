@@ -397,6 +397,15 @@ pub fn got_text(g: &Got) -> String {
         g.bytes.div_ceil(1024),
         g.url
     ));
+    if !g.commit.is_empty() {
+        s.push_str(&format!("commit {}\n", g.commit));
+    }
+    for w in g.written.iter().take(20) {
+        s.push_str(&format!("  {w}\n"));
+    }
+    if g.written.len() > 20 {
+        s.push_str(&format!("  and {} more\n", g.written.len() - 20));
+    }
     if g.unchanged > 0 {
         s.push_str(&format!("{} file(s) here already match\n", g.unchanged));
     }
@@ -895,7 +904,7 @@ pub fn origins_text(v: &[origin::Found]) -> String {
                         .map_or("none found", |l| l.spdx.as_str())
                 ),
                 match (f.edited.len(), f.missing.len()) {
-                    (0, 0) => String::new(),
+                    (0, 0) => ", none edited here".into(),
                     (e, 0) => format!(", {e} edited here"),
                     (e, m) => format!(", {e} edited here, {m} missing"),
                 }

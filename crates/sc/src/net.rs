@@ -562,6 +562,9 @@ fn failed(at: &Url, e: ureq::Error) -> NetError {
         return NetError::Refused(text[i + INTERNAL.len() + 2..].to_string());
     }
     match e {
+        ureq::Error::ConnectProxyFailed(m) => NetError::Failed(format!(
+            "{at}: the proxy this network goes through did not let it pass ({m})"
+        )),
         ureq::Error::HostNotFound => NetError::Failed(format!("{}: no such host", at.host)),
         _ => NetError::Failed(format!("{at}: {text}")),
     }

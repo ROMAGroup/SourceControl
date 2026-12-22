@@ -741,11 +741,10 @@ impl Hub {
         let q = reference
             .map(|b| format!("?ref={}", escape_value(b)))
             .unwrap_or_default();
-        let v = self.json(
-            "github_list",
-            Some(r),
-            &format!("/repos/{r}/contents/{}{q}", escape(path)),
-        )?;
+        // GitHub refuses the slash an empty path would leave.
+        let at = format!("/repos/{r}/contents/{}", escape(path));
+        let at = at.trim_end_matches('/');
+        let v = self.json("github_list", Some(r), &format!("{at}{q}"))?;
         let one = |v: &serde_json::Value| Item {
             path: text(&v["path"]),
             kind: text(&v["type"]),

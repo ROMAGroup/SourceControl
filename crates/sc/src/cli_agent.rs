@@ -337,9 +337,13 @@ pub fn agent(cmd: AgentCmd, who: &Who) -> Res {
                 );
                 println!("\nReached ({}):", reached.len());
                 for e in reached.iter().rev() {
+                    let outcome = match e.status {
+                        Some(s) if s >= 400 => format!("got {s}"),
+                        _ => clean_line(&e.outcome),
+                    };
                     println!(
                         "  {:<8} {:<14} {}{}",
-                        clean_line(&e.outcome),
+                        outcome,
                         clean_line(&e.tool),
                         clean_line(&e.target),
                         e.why

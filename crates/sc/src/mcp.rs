@@ -99,8 +99,15 @@ impl Server {
             add(
                 "repo_changes",
                 true,
-                "What changed in the working folder since the last commit, as a patch.",
-                args_schema(&[], &[]),
+                "What changed in the working folder since the last commit, as a patch or a list of names.",
+                args_schema(
+                    &[(
+                        "names",
+                        "boolean",
+                        "Only the names (default: the whole patch)",
+                    )],
+                    &[],
+                ),
             );
             add(
                 "repo_history",
@@ -251,9 +258,13 @@ impl Server {
                             (
                                 "include",
                                 "list",
-                                "Only files matching these patterns, such as *.rs",
+                                "Only files matching one of these patterns, read from the source's own top folder: *.rs (any folder), docs/** (all below docs), LICENSE",
                             ),
-                            ("exclude", "list", "Not files matching these patterns"),
+                            (
+                                "exclude",
+                                "list",
+                                "Not files matching one of these patterns",
+                            ),
                         ],
                         &["source", "path"],
                     ),
@@ -307,6 +318,11 @@ impl Server {
                 let ch = r.status()?;
                 if ch.is_empty() {
                     "nothing changed since the last commit".into()
+                } else if a["names"] == true {
+                    ch.iter()
+                        .map(|c| format!("{} {}", c.change, clean_line(&c.path)))
+                        .collect::<Vec<_>>()
+                        .join("\n")
                 } else {
                     let t = patches(&r, r.head()?.as_deref(), None, &ch, None);
                     part(&t, 0, "the rest is not shown")
