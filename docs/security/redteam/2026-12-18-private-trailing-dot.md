@@ -8,7 +8,7 @@ Tests: `crates/sc/tests/redteam_pr73.rs`.
 |----|----------|---------|--------|
 | RT73-1 | medium | `private secret[!!--/-~]/**`: a negated class that leaves only `.`, a space and control characters (ignored in a private rule) was read as an ordinary character, so the trailing-dot check missed it. It protects nothing: no stored name ends in `.` or a space. | Fixed: in a private rule a space reads like a dot. |
 | RT73-2 | medium | `private secret[!!-~]/**` and `{secret[!!-~],keys}/**`: a part that can only end in a space, the same hole spelled with a space. | Fixed with RT73-1. |
-| RT73-3 | low | `private SECRE~1/**`, `con/**`, `nul.txt`: parts `bad_component` never stores (Windows short and device names) are accepted and protect nothing. | Open: issue #84, test ignored. |
+| RT73-3 | low | `private SECRE~1/**`, `con/**`, `nul.txt`: parts `bad_component` never stores (Windows short and device names) are accepted and protect nothing. | Fixed 2026-12-22 (#84): a private part is refused when no name it can match is storable (`policy/stored.rs`). |
 | Wording | low | `{secret.,keys}/**` is refused as "would match nothing" though `keys/**` matches. | Fixed: the message says part of the rule can never match. |
 
 ## What held
