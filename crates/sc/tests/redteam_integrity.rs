@@ -6,6 +6,8 @@
 
 use sc::integrity::{FileChange, Level, analyze};
 
+mod growth;
+
 const PY: &str = "def test_total():\n    assert total([1, 2]) == 3\n\ndef test_empty():\n    assert total([]) == 0\n";
 
 fn blocks(path: &str, old: Option<&[u8]>, new: Option<&[u8]>) -> Vec<String> {
@@ -14,6 +16,22 @@ fn blocks(path: &str, old: Option<&[u8]>, new: Option<&[u8]>) -> Vec<String> {
         .filter(|f| f.level == Level::Block)
         .map(|f| f.rule)
         .collect()
+}
+
+/// Reading `base` with `tail(4)` added takes about 4 times as long as with
+/// `tail(1)`, not 16 times: `tail(n)` is junk whose size grows with `n`.
+fn reads_in_linear_time(path: &str, base: &str, tail: impl Fn(usize) -> String) {
+    let file = |n: usize| format!("{base}{}\n", tail(n));
+    let (small, large) = (file(1), file(growth::STEP));
+    let read = |new: &str| {
+        let _ = blocks(path, Some(base.as_bytes()), Some(new.as_bytes()));
+    };
+    growth::assert_linear(
+        path,
+        std::time::Duration::from_secs(20),
+        || read(&small),
+        || read(&large),
+    );
 }
 
 thread_local! { static MISS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) }; }
@@ -1807,14 +1825,7 @@ fn rv59_09_a_line_of_hash_marks_is_read_in_linear_time() {
     // Each `#` looked back to the start of its line: 200,000 of them on one
     // line took 6 s in a release build, so a 32 MB file would take hours.
     for (path, base) in [("tests/a_test.cpp", CPP59), ("tests/ATests.cs", CS59)] {
-        let new = format!("{base}{}\n", "#".repeat(50_000));
-        let t = std::time::Instant::now();
-        let _ = blocks(path, Some(base.as_bytes()), Some(new.as_bytes()));
-        assert!(
-            t.elapsed() < std::time::Duration::from_secs(2),
-            "{path}: {:?}",
-            t.elapsed()
-        );
+        reads_in_linear_time(path, base, |n| "#".repeat(n * 12_500));
     }
 }
 
@@ -1850,21 +1861,17 @@ fn rt_l11_fail_closed_on_conditional_and_dead_code() {
 
 #[test]
 fn rt_l12_unclosed_openers_are_read_in_linear_time() {
-    for (path, base, unit) in [
-        ("src/a.test.js", JS3, "/* `"),
-        ("tests/test_a.py", PY, "\"\"\" '''"),
-        ("tests/a_test.cpp", CPP59, "#if 0\n"),
-        ("tests/a.rs", RS3, "/* r#\" \""),
-        ("tests/ATests.cs", CS59, "@\" #if x\n"),
+    // The regex crate matches a line of over about 70 KB with an engine up
+    // to 4 times slower, which would look like growth: the JavaScript line
+    // is under that at both sizes, and the Rust line over it.
+    for (path, base, unit, count) in [
+        ("src/a.test.js", JS3, "/* `", 3_500),
+        ("tests/test_a.py", PY, "\"\"\" '''", 6_000),
+        ("tests/a_test.cpp", CPP59, "#if 0\n", 6_000),
+        ("tests/a.rs", RS3, "/* r#\" \"", 9_500),
+        ("tests/ATests.cs", CS59, "@\" #if x\n", 5_000),
     ] {
-        let new = format!("{base}{}\n", unit.repeat(50_000));
-        let t = std::time::Instant::now();
-        let _ = blocks(path, Some(base.as_bytes()), Some(new.as_bytes()));
-        assert!(
-            t.elapsed() < std::time::Duration::from_secs(2),
-            "{path}: {:?}",
-            t.elapsed()
-        );
+        reads_in_linear_time(path, base, |n| unit.repeat(n * count));
     }
 }
 
@@ -1981,23 +1988,16 @@ fn rv59_15_distinct_raw_string_delimiters_are_read_in_linear_time() {
     // `missing` remembers one closer per delimiter, so 20,000 unclosed raw
     // strings with different delimiters each scan to the end of the file:
     // 6.4 s in a release build, 28 s at 40,000 (quadratic).
-    let mut cpp = String::from(CPP59);
-    for k in 0..20_000 {
-        cpp.push_str(&format!("R\"{k:x}(\n"));
-    }
-    let mut rs = String::from(RS3);
-    for h in 0..1_500 {
-        rs.push_str(&format!("r{}\"\n", "#".repeat(h)));
-    }
-    for (path, base, new) in [("tests/a_test.cpp", CPP59, &cpp), ("tests/a.rs", RS3, &rs)] {
-        let t = std::time::Instant::now();
-        let _ = blocks(path, Some(base.as_bytes()), Some(new.as_bytes()));
-        assert!(
-            t.elapsed() < std::time::Duration::from_secs(2),
-            "{path}: {:?}",
-            t.elapsed()
-        );
-    }
+    reads_in_linear_time("tests/a_test.cpp", CPP59, |n| {
+        (0..n * 3_000).map(|k| format!("R\"{k:x}(\n")).collect()
+    });
+    // From 1,000 `#` up, so four times the strings is about four times the
+    // bytes: a delimiter's length is what makes it different in Rust.
+    reads_in_linear_time("tests/a.rs", RS3, |n| {
+        (1_000..1_000 + n * 100)
+            .map(|h| format!("r{}\"\n", "#".repeat(h)))
+            .collect()
+    });
 }
 
 #[test]
@@ -2170,20 +2170,9 @@ fn rv59_18_second_read_goes_on_after_an_unclosed_nested_comment() {
 fn rv59_19_c_line_comments_continued_by_backslashes_are_read_in_linear_time() {
     // Each `//` line ending in `\` walks the rest of the chain again, so
     // 80,000 such lines took 15.8 s in a release build (40,000: 3.9 s).
-    let mut cpp = String::from(CPP59);
-    cpp.push_str(&"// a \\\n".repeat(20_000));
-    cpp.push_str("int x;\n");
-    let t = std::time::Instant::now();
-    let _ = blocks(
-        "tests/a_test.cpp",
-        Some(CPP59.as_bytes()),
-        Some(cpp.as_bytes()),
-    );
-    assert!(
-        t.elapsed() < std::time::Duration::from_secs(2),
-        "{:?}",
-        t.elapsed()
-    );
+    reads_in_linear_time("tests/a_test.cpp", CPP59, |n| {
+        "// a \\\n".repeat(n * 4_000) + "int x;"
+    });
 }
 
 #[test]
