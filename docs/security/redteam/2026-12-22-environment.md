@@ -36,5 +36,10 @@ Held: paths out of the project, pipes, links; `confined`; `kill -9` of a run
 with its harness; four runs that merge at once; 60 jobs starting under
 constant looking.
 
-Not tested: Windows and macOS (Windows runs the same tests before the
-merge), harnesses of real makers.
+On Windows, where every test ran too, two more came up and are fixed. A
+program whose parent had ended went on after its command; a job object holds
+it now (`ends::t177_*`). A command in the background kept whoever read the
+output of `sc` waiting to its end, because Windows passes on every handle
+(`env::a_job_in_the_background_*`).
+
+Not tested: macOS (paused), harnesses of real makers.
