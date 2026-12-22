@@ -55,7 +55,7 @@ impl Scratch {
 impl Drop for Scratch {
     fn drop(&mut self) {
         if let Some(d) = self.0.parent() {
-            let _ = std::fs::remove_dir_all(d);
+            let _ = remove_dir(d);
         }
     }
 }
@@ -130,6 +130,21 @@ fn setting(dir: &Path, key: &str) -> Option<String> {
         .ok()?;
     let v = String::from_utf8(out.stdout).ok()?.trim().to_string();
     (out.status.success() && !v.is_empty()).then_some(v)
+}
+
+/// Deletes a folder. On Windows a program that has just ended, or a virus
+/// scanner, can hold a file in it for a moment.
+pub(super) fn remove_dir(dir: &Path) -> std::io::Result<()> {
+    let mut tries = 0;
+    loop {
+        match std::fs::remove_dir_all(dir) {
+            Err(e) if cfg!(windows) && tries < 60 && e.kind() != std::io::ErrorKind::NotFound => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            r => return r,
+        }
+    }
 }
 
 /// Bytes on disk under `dir`.
@@ -307,16 +322,31 @@ impl Hub {
         {
             return refused(&at, w);
         }
-        let sent = self.out.sending(tool, &at)?;
-        let before = size_of(dir);
-        let r = watched(c, dir, input, before.saturating_add(limit), time);
-        let got = size_of(dir).saturating_sub(before);
-        let (how, why) = match &r {
-            Ok(_) => ("ok", None),
-            Err(e) => ("failed", Some(e.to_string())),
-        };
-        self.out.ended(sent, how, None, got, why)?;
-        r
+        let mut tries = 0;
+        loop {
+            let sent = self.out.sending(tool, &at)?;
+            let before = size_of(dir);
+            let r = watched(c, dir, input, before.saturating_add(limit), time);
+            let got = size_of(dir).saturating_sub(before);
+            let (how, why) = match &r {
+                Ok(_) => ("ok", None),
+                Err(e) => ("failed", Some(e.to_string())),
+            };
+            self.out.ended(sent, how, None, got, why)?;
+            // On Windows git now and then finds its own settings file in
+            // use, by one of its own programs or a virus scanner.
+            match &r {
+                Err(GithubError::Answer(m))
+                    if cfg!(windows)
+                        && tries < 3
+                        && m.contains("while reading the configuration files") =>
+                {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(100 * tries));
+                }
+                _ => return r,
+            }
+        }
     }
 
     /// Branches, tags and whether anyone can read the repository. Asks
@@ -581,6 +611,15 @@ fn too_big(max: u64) -> GithubError {
 }
 
 fn stop(child: &mut Child) {
+    // Elsewhere what git started ends when its pipes close; on Windows it
+    // goes on writing and keeps the folder from being deleted.
+    #[cfg(windows)]
+    let _ = Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &child.id().to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
     let _ = child.kill();
     let _ = child.wait();
 }

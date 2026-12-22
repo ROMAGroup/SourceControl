@@ -453,12 +453,12 @@ pub fn clone(
     if r.is_err() {
         // Only what this made: the folder was new or empty.
         if made {
-            let _ = fs::remove_dir_all(dir);
+            let _ = fetch::remove_dir(dir);
         } else {
             for e in fs::read_dir(dir).into_iter().flatten().flatten() {
                 let p = e.path();
                 let _ = if e.file_type().is_ok_and(|t| t.is_dir()) {
-                    fs::remove_dir_all(p)
+                    fetch::remove_dir(&p)
                 } else {
                     fs::remove_file(p)
                 };
