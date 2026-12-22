@@ -125,8 +125,9 @@ pub struct Governance {
     /// Two files merged ([`Governance::merge`]): `main`'s, then the
     /// branch's own. Empty for a single file.
     files: Vec<Governance>,
-    /// Merged, and `main` protects the branch: only `main`'s `tests` and
-    /// `holdout` lines decide what a replay and the audits put back or skip.
+    /// Merged, and `main` protects or freezes the branch: only `main`'s
+    /// `tests` and `holdout` lines and check scripts decide what a replay
+    /// and the audits put back or skip.
     main_steers: bool,
 }
 
@@ -341,21 +342,24 @@ impl Governance {
     /// - approvals are counted per file, each against the approvers and
     ///   owners that file lists (`Repo::approval_problem`);
     /// - a check record's signature must satisfy both runner lists;
-    /// - `tests` and `holdout` lines can hide code from a replay or an
-    ///   audit, so on a branch `main` protects only `main`'s do that.
+    /// - `tests` and `holdout` lines, and the scripts `check` and `audit`
+    ///   lines name, can hide code from a replay or an audit, so on a branch
+    ///   `main` protects or freezes only `main`'s do that.
     pub fn merge(mut main: Governance, mut own: Governance, branch: &str) -> Governance {
         if main.hash == own.hash {
             return main;
         }
-        let protects = main.is_protected_branch(branch);
-        let guards = protects || main.freezes.iter().any(|f| f.branch == branch);
+        // A freeze guards as `branch` does: the shared repository asks for
+        // `main`'s checks and approvals there too (review of #97).
+        let guards =
+            main.is_protected_branch(branch) || main.freezes.iter().any(|f| f.branch == branch);
         let mut g = Governance {
             branches: [&main.branches[..], &own.branches[..]].concat(),
             min_approvals: main.min_approvals.max(own.min_approvals),
             hold: main.hold || own.hold,
             hash: format!("{}+{}", main.hash, own.hash),
             integrity: main.integrity.min(own.integrity),
-            main_steers: protects,
+            main_steers: guards,
             ..Governance::default()
         };
         // One name with two commands is two checks: both run.
@@ -383,8 +387,8 @@ impl Governance {
         } else if main.approvers.is_empty() && !guards {
             main.approvers.clone_from(&own.approvers);
         }
-        // Where `main` asks for no checks, the branch's own runners do.
-        if !protects && !own.runners.is_empty() {
+        // Where `main` asks for no checks, the branch's own runners answer.
+        if !guards && !own.runners.is_empty() {
             main.runners.clear();
         }
         g.files = vec![main, own];
@@ -402,8 +406,8 @@ impl Governance {
         }
     }
 
-    /// The files whose `tests` and `holdout` lines a replay and the audits
-    /// follow.
+    /// The files whose `tests` and `holdout` lines and check scripts a
+    /// replay and the audits follow.
     fn steering(&self) -> &[Governance] {
         if self.main_steers {
             &self.files()[..1]
@@ -490,20 +494,24 @@ impl Governance {
     /// steered by it (`make` reads the Makefile). Whoever can edit such a
     /// file decides what the check does, so it is protected, and a replay
     /// puts it back. A script whose directory the command hides is
-    /// matched by name wherever it sits (`command_scripts`).
+    /// matched by name wherever it sits (`command_scripts`). In merged rules
+    /// this is what a replay and the audits follow; what is protected is
+    /// asked of each file (`protects_path`).
     pub fn is_check_script(&self, path: &str) -> bool {
         let p = normalize_script_path(&path.to_ascii_lowercase());
         // An audit's script decides what the audit finds, exactly as a
         // check's decides whether it passes.
-        let audit_cmds = self.audits.iter().filter_map(|a| match &a.kind {
-            crate::audit::AuditKind::Command(c) => Some(c.as_str()),
+        let audit_cmd = |a: &crate::audit::AuditRule| match &a.kind {
+            crate::audit::AuditKind::Command(c) => Some(c.clone()),
             crate::audit::AuditKind::Builtin(_) => None,
-        });
-        self.checks
+        };
+        self.steering()
             .iter()
-            .map(|(_, c)| c.as_str())
-            .chain(audit_cmds)
-            .any(|cmd| command_scripts(cmd).iter().any(|s| script_matches(s, &p)))
+            .flat_map(|g| {
+                let checks = g.checks.iter().map(|(_, c)| c.clone());
+                checks.chain(g.audits.iter().filter_map(audit_cmd))
+            })
+            .any(|cmd| command_scripts(&cmd).iter().any(|s| script_matches(s, &p)))
     }
 
     /// Whether a path is a held-out test: always taken from the protected

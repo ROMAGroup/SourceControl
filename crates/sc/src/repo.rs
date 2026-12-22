@@ -2868,6 +2868,7 @@ impl Repo {
                 RepoError::Usage("commit something first: a branch needs a commit".into())
             })?,
         };
+        self.check_rules_parse(name, &id, None)?;
         self.check_new_protected_branch(&refs, name, &id)?;
         // In the repository that holds the locks, a branch at a commit no
         // branch has (an undone one, say) is checked like a push (RV-6).
@@ -3087,6 +3088,7 @@ impl Repo {
         // the approved commit.
         let frozen_here = gov.frozen(&here, (now() / 86_400) as i64).is_some();
         if base.as_deref() == Some(ours.as_str()) && !protected_branch && !frozen_here {
+            self.check_rules_parse(&here, &theirs, v)?;
             let _lock = self.lock()?;
             let mut refs = self.read_refs()?;
             self.still_at(&refs, &ours)?;
@@ -3622,6 +3624,7 @@ impl Repo {
             .ok_or_else(|| RepoError::Usage(format!("nothing to undo on {branch}")))?;
         if let Some(old) = &last.old {
             self.read_commit(old)?;
+            self.check_rules_parse(&branch, old, v)?;
             // In the repository that holds the locks, an undo of an undo
             // brings commits back like a push would: check them (RV-6).
             if self.remote().is_none() {
@@ -3672,6 +3675,26 @@ impl Repo {
         let mut cache = self.rules.lock().expect("rules cache");
         cache.insert(e.key.clone(), g.clone());
         Ok(Some(g))
+    }
+
+    /// Refuses a commit whose rules file does not parse. On `main` it would
+    /// stop every branch, `main`'s own repair included; on any other it stops
+    /// that branch, and new ones in a shared repository, which reads every
+    /// branch's freezes. Asked where a branch takes commits from elsewhere
+    /// and wherever `main` moves, except filling a new clone, which can only
+    /// show what is there. Rules this caller may not read (an old private
+    /// file, no vault) are not judged here: they stop what needs them, as
+    /// before (RT-H1).
+    fn check_rules_parse(&self, branch: &str, tip: &str, v: Option<&Vault>) -> Result<()> {
+        match self.own_rules(Some(tip), v) {
+            Ok(_) | Err(RepoError::NeedVault(_)) => Ok(()),
+            Err(RepoError::Usage(why)) => Err(RepoError::Usage(format!(
+                "{} at {} does not parse, so {branch} cannot take it: nothing could be judged there. {why}. Mend the file on a branch from before it broke",
+                gov::GOV_FILE,
+                &tip[..12]
+            ))),
+            Err(e) => Err(e),
+        }
     }
 
     /// The rules that bound `branch` at `commit` when `landed` first came
@@ -5230,10 +5253,13 @@ impl Repo {
             if protected_branch || frozen {
                 let before = self.snapshot(p1, v)?;
                 let after = self.snapshot(&id, v)?;
-                let changed: Vec<Change> = if protected_branch {
-                    self.guarded(gov, &before, &after, v)
-                } else {
+                // A freeze asks more than protection does, so it decides
+                // when both hold: adding `branch` to a rules file must not
+                // narrow what is compared (review of #97).
+                let changed: Vec<Change> = if frozen {
                     diff_snapshots(&before, &after)
+                } else {
+                    self.guarded(gov, &before, &after, v)
                 };
                 let protected: Vec<String> = changed.iter().map(|ch| ch.path.clone()).collect();
                 if c.parents.len() > 2 {
@@ -6505,8 +6531,9 @@ impl Repo {
         tip: &str,
         v: Option<&Vault>,
     ) -> Result<()> {
-        // `main`'s rules bind every branch: a file nobody can read there
-        // would stop them all, `main`'s own repair included.
+        // The shared repository also refuses rules on `main` it cannot read:
+        // they would stop every branch here.
+        self.check_rules_parse(branch, tip, v)?;
         if branch == "main" {
             self.own_rules(Some(tip), v)?;
         }
@@ -6969,6 +6996,9 @@ impl Repo {
         // A forward move or a new branch, judged as a push would be.
         if hub && backup.is_none() {
             self.check_received_rules(&refs, branch, old.as_deref(), &tip, v)?;
+        }
+        if judge {
+            self.check_rules_parse(branch, &tip, v)?;
         }
         if hub {
             // File locks bind every move here, a replacement included.

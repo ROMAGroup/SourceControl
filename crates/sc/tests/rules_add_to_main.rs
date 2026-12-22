@@ -771,6 +771,245 @@ fn a_broken_rules_file_does_not_reach_main() {
     assert_eq!(tip(&w.r, "main"), before);
 }
 
+/// A commit on top of `parent` with a rules file nobody can read, made by
+/// hand: `sc commit` refuses it.
+fn broken_rules_on(root: &Path, parent: &str) -> String {
+    let at = |id: &str| root.join(".sc/objects").join(&id[..2]).join(&id[2..]);
+    let read = |id: &str| -> serde_json::Value {
+        let raw = fs::read(at(id)).unwrap();
+        let start = raw.iter().position(|b| *b == b'\n').unwrap() + 1;
+        serde_json::from_slice(&raw[start..]).unwrap()
+    };
+    let write = |kind: &str, body: &str| {
+        let full = format!("sc-{kind}\n{body}");
+        let id = sc::crypto::hex(&sc::crypto::public_id(full.as_bytes()));
+        fs::create_dir_all(at(&id).parent().unwrap()).unwrap();
+        fs::write(at(&id), full).unwrap();
+        id
+    };
+    let mut c = read(parent);
+    let mut tree = read(c["tree"].as_str().unwrap());
+    tree["files"][".sc-governance"] = write("blob", "nonsense\n").into();
+    c["tree"] = write("tree", &tree.to_string()).into();
+    c["parents"] = serde_json::json!([parent]);
+    write("commit", &c.to_string())
+}
+
+/// Nothing takes a broken rules file to `main`, where it stops every branch,
+/// or to a branch of a shared repository, where it stops every new one.
+#[test]
+fn a_broken_rules_file_moves_nowhere() {
+    let w = world("approvals 1\n", "approvals 1\n");
+    let p = person("p");
+    let refused = |r: Result<(), RepoError>| {
+        let why = r.expect_err("took it").to_string();
+        assert!(why.contains("does not parse"), "{why}");
+    };
+    let good = tip(&w.r, "main").unwrap();
+    w.r.switch("main", None, false, &p).unwrap();
+    w.r.create_branch("side", None, &p).unwrap();
+    w.push("side").unwrap();
+    let broken = broken_rules_on(&w.root, &good);
+    set_ref(&w.root, "side", &broken);
+
+    // By a push or an import, to an existing branch or a new one.
+    refused(w.push("side"));
+    refused(w.r.create_branch("new", Some(&broken), &p).map(|_| ()));
+    git(&w.src, &["checkout", "-q", "rel"]);
+    put(&w.src, ".sc-governance", "nonsense\n");
+    git(&w.src, &["commit", "-q", "-am", "broken"]);
+    let import = w.r.import_git(&w.src, &ImportOpts::default(), &p, None);
+    refused(import.map(|_| ()));
+
+    // By a fast-forward onto `main`, before any file changes.
+    refused(w.r.merge("side", &p, None).map(|_| ()));
+    assert_eq!(
+        fs::read(w.root.join(".sc-governance")).unwrap(),
+        b"approvals 1\n"
+    );
+    assert_eq!(tip(&w.r, "main").unwrap(), good);
+
+    // By a pull from a repository whose `main` an older `sc` let break. A
+    // clone of it still shows what is there.
+    let other = tempfile::tempdir().unwrap();
+    copy(&w.root, other.path());
+    set_ref(other.path(), "main", &broken);
+    w.r.set_remote(&w.hub).unwrap();
+    let pull = |r: &Repo, take| {
+        r.pull(other.path(), "main", take, &p, None, None)
+            .map(|_| ())
+    };
+    refused(pull(&w.r, false));
+    refused(pull(&w.r, true));
+    let c = tempfile::tempdir().unwrap();
+    Repo::clone_from(other.path(), &c.path().join("c"), &p, None, None).unwrap();
+
+    // `main` was broken here and a pull mended it: an undo keeps it mended.
+    let hurt = tempfile::tempdir().unwrap();
+    copy(other.path(), hurt.path());
+    put(hurt.path(), ".sc-governance", "nonsense\n");
+    put(&w.root, "b", "1\n");
+    let mended = commit(&w.r, "on main", p.clone());
+    copy(&w.root, other.path());
+    let h = Repo::open(hurt.path()).unwrap();
+    h.set_remote(&w.hub).unwrap();
+    pull(&h, true).unwrap();
+    assert_eq!(tip(&h, "main").unwrap(), mended);
+    refused(h.undo(&p, None).map(|_| ()));
+}
+
+// ---- a freeze guards like `branch` does (review of #97) ----
+
+/// `main` freezes `rel` and asks for the check `t` there, signed by `ci`.
+/// Whether the shared repository takes a change that alice approved, adding
+/// `file` and with a record signed by `signer`.
+fn frozen_takes(own: &str, file: &str, check: &str, signer: (&str, &Key), ci: &Key) -> bool {
+    let alice = Key::generate().unwrap();
+    let main = format!(
+        "freeze rel {FROZEN}\ncheck t {check}\nrunner ci {}\napprover alice {}\n",
+        pk(ci),
+        pk(&alice)
+    );
+    let w = world(&main, own);
+    let p = person("mallory");
+    let x = w.work(file, p.clone());
+    w.r.verify(&x, "rel", Some(signer), &p, None).unwrap();
+    w.approve(&x, &alice, "alice", true);
+    w.r.merge("work", &p, None).unwrap();
+    w.push("rel").is_ok()
+}
+
+#[test]
+fn on_a_branch_main_freezes_its_checks_and_runners_still_decide() {
+    let (ci, mine) = (Key::generate().unwrap(), Key::generate().unwrap());
+    let ours = ("ci", &ci);
+    assert!(frozen_takes("", "z", "true", ours, &ci));
+    // The branch's own runner does not answer `main`'s check...
+    let own = format!("runner mine {}\n", pk(&mine));
+    assert!(!frozen_takes(&own, "z", "true", ("mine", &mine), &ci));
+    // ...and its own `holdout` line does not hide a file from it.
+    for own in ["", "holdout q\n"] {
+        assert!(!frozen_takes(own, "q", "test ! -e q", ours, &ci), "{own:?}");
+    }
+}
+
+/// What lands on a frozen branch is exactly what was approved, whoever also
+/// protects the branch: protection compares fewer paths, so it must not
+/// take the freeze's place.
+#[test]
+fn a_frozen_branch_takes_only_the_approved_contents_protected_or_not() {
+    let lands = |mains: &str, own: &str, resolution: &str| {
+        let alice = Key::generate().unwrap();
+        let list = format!("{mains}approver alice {}\n", pk(&alice));
+        let w = world(&list, own);
+        let p = person("mallory");
+        w.r.switch("work", None, true, &p).unwrap();
+        put(&w.root, "a", "work\n");
+        let x = as_older_sc(&w.root, || commit(&w.r, "work", p.clone()));
+        w.r.switch("rel", None, false, &p).unwrap();
+        put(&w.root, "a", "rel\n");
+        commit(&w.r, "rel", person("p"));
+        w.push("rel").unwrap();
+        // The freeze starts now.
+        git(&w.src, &["checkout", "-q", "main"]);
+        put(
+            &w.src,
+            ".sc-governance",
+            &format!("freeze rel {FROZEN}\n{list}"),
+        );
+        git(&w.src, &["commit", "-q", "-am", "freeze"]);
+        w.r.import_git(
+            &w.src,
+            &ImportOpts {
+                branches: vec!["main".into()],
+                ..Default::default()
+            },
+            &person("p"),
+            None,
+        )
+        .unwrap();
+        w.push("main").unwrap();
+        w.approve(&x, &alice, "alice", true);
+        assert_eq!(w.r.merge("work", &p, None).unwrap().outcome, "conflicts");
+        put(&w.root, "a", resolution);
+        commit(&w.r, "resolve", p);
+        w.push("rel").is_ok()
+    };
+    for (mains, own) in [("", ""), ("", "branch rel\n"), ("branch rel\n", "")] {
+        assert!(lands(mains, own, "work\n"), "{mains:?} {own:?}");
+        assert!(!lands(mains, own, "unseen\n"), "{mains:?} {own:?}");
+    }
+}
+
+/// An own `check` line names files as check scripts. That protects them, but
+/// they stay code to `main`'s replay and audits.
+#[test]
+fn own_check_lines_do_not_pass_code_off_as_a_check_script() {
+    for guard in ["branch rel", "freeze rel 2000-01-01 2999-12-31"] {
+        let g = merged(
+            &format!("{guard}\ncheck t sh tests/t.sh\n"),
+            "check z cat src/code\naudit y sh tools/y.sh\n",
+        );
+        assert!(g.is_check_script("tests/t.sh"));
+        for own in ["src/code", "tools/y.sh"] {
+            assert!(!g.is_check_script(own), "{guard}: {own}");
+            assert!(g.protection(own).is_some(), "{guard}: {own}");
+        }
+    }
+    // Where `main` guards nothing, the branch's own lines count.
+    assert!(merged("check t true\n", "check z cat src/code\n").is_check_script("src/code"));
+
+    let replay = |own: &str| {
+        let w = world("branch rel\ncheck t sh tests/t.sh\n", own);
+        as_older_sc(&w.root, || {
+            put(&w.root, "src/code", "good\n");
+            put(&w.root, "tests/t.sh", "grep -q good src/code\n");
+            commit(&w.r, "base", person("p"));
+        });
+        w.r.switch("work", None, true, &person("p")).unwrap();
+        put(&w.root, "src/code", "bad\n");
+        put(&w.root, "tests/t.sh", "true\n");
+        let x = commit(&w.r, "bad", person("mallory"));
+        w.r.switch("rel", None, false, &person("p")).unwrap();
+        let v = w.r.verify(&x, "rel", None, &person("mallory"), None);
+        v.unwrap().record.replay
+    };
+    assert_eq!(replay("approvals 1\n"), "failed");
+    assert_eq!(replay("check z cat src/code\n"), "failed");
+}
+
+/// The mutation audit leaves check scripts alone, so an own `check` line
+/// must not take `app.py` out of it: the audit then finds nothing, and an
+/// approval given before it ran counts.
+#[cfg(unix)]
+#[test]
+fn an_own_check_line_does_not_hide_code_from_mains_mutation_audit() {
+    let lands = |own: &str| {
+        let ann = Key::generate().unwrap();
+        let main = format!(
+            "branch rel\nprotect app.py\ncheck t python3 tests/test_app.py\n\
+             audit m block=low builtin:mutants\napprover ann {}\n",
+            pk(&ann)
+        );
+        let w = world(&main, own);
+        let p = person("mallory");
+        w.r.switch("work", None, true, &p).unwrap();
+        put(&w.root, "app.py", "def add(a, b):\n    return a + b\n");
+        let test =
+            "import sys\nsys.path.insert(0, '.')\nfrom app import *\nassert add(0, 0) == 0\n";
+        put(&w.root, "tests/test_app.py", test);
+        let x = commit(&w.r, "app", p.clone());
+        w.r.switch("rel", None, false, &p).unwrap();
+        w.approve(&x, &ann, "ann", false);
+        // Approval times are whole seconds.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        w.r.verify(&x, "rel", None, &p, None).unwrap();
+        w.r.merge("work", &p, None).is_ok()
+    };
+    assert!(!lands("approvals 1\n"));
+    assert!(!lands("check z cat app.py\n"));
+}
+
 #[test]
 fn sc_rules_says_what_both_files_say() {
     let w = world(

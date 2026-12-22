@@ -44,8 +44,10 @@ audit      secrets builtin:secrets # an audit or red team: see audits.md
 - **A branch's own `.sc-governance` adds to `main`'s**; it never replaces or
   loosens them (studio lead's decision, issue #44). See the next section.
 - `main` itself, and a repository with no `main`, read only their own file.
-- A file that does not parse is refused in a commit and on its way to
-  `main`: it would stop every branch.
+- A file that does not parse is refused in a commit, and a commit that
+  holds one is refused by a push, import, merge, pull, undo and new branch:
+  on `main` it would stop every branch. A new clone still takes it, so it
+  can be mended.
 
 ## Two files: `main`'s and the branch's own
 The strictest wins, line by line. Whatever `main`'s file alone refuses on a
@@ -61,8 +63,9 @@ path that judges a change asks for the result (`Repo::branch_rules`).
 | `integrity` | The stricter. No line counts as `strict`, as in one file. |
 | `check` | All of both, `main`'s first. The same name with another command is another check, and both run. |
 | `audit` | The same. The same name and command runs once and blocks at the lower severity, with `main`'s timeout. |
-| `runner` | The signer must be in both lists, with the same key. On a branch `main` does not protect, the branch's own list alone, if it has one. |
-| `tests`, `holdout` | Both add findings and protection. Only `main`'s decide what a replay puts back, what comes from the target branch and what audits skip, on a branch `main` protects: `tests src/**` in the other file would test the old code. |
+| `runner` | The signer must be in both lists, with the same key. On a branch `main` neither protects nor freezes, the branch's own list alone, if it has one. |
+| `tests`, `holdout`, and the scripts `check` and `audit` lines name | Both add findings and protection. On a branch `main` protects or freezes, only `main`'s decide what a replay puts back, what comes from the target branch and what audits skip: `tests src/**` in the other file would test the old code. |
+| Protected and frozen at once | The freeze decides what must match the approval: everything, not only the protected paths. |
 
 - A branch `main` protects can only start from a branch `main` protected too,
   not from one that only protects itself.
