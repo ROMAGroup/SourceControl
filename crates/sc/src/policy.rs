@@ -793,6 +793,46 @@ pub(crate) fn any_not_public(root: &Path, policy: &Policy) -> io::Result<bool> {
     Ok(false)
 }
 
+/// Most files looked at by [`secret_files_near`].
+const NEAR_MAX: usize = 100_000;
+
+/// True when a file that is never stored (an `.env`, a key) lies in `dir`,
+/// or in the Git checkout it is part of. For folders that are no
+/// SourceControl repository, where nothing else says what is private. Too
+/// many files to look at count as yes.
+pub fn secret_files_near(dir: &Path) -> io::Result<bool> {
+    let root = dir
+        .ancestors()
+        .find(|d| d.join(".git").exists())
+        .unwrap_or(dir);
+    let policy = Policy::parse("public **").expect("a fixed rule");
+    let mut left = NEAR_MAX;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let entries = match fs::read_dir(&d) {
+            Ok(e) => e,
+            // What cannot be listed here cannot be read by an agent either.
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied && d != root => continue,
+            Err(e) => return Err(e),
+        };
+        for e in entries {
+            let e = e?;
+            left -= 1;
+            if left == 0 {
+                return Ok(true);
+            }
+            if e.file_type()?.is_dir() {
+                if !SKIP_ANYWHERE.contains(&e.file_name().to_string_lossy().as_ref()) {
+                    stack.push(e.path());
+                }
+            } else if policy.classify(&rel_path(root, &e.path())) != Class::Public {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Totals for a set of reports.
 #[derive(Debug, Default, Serialize, PartialEq, Eq)]
 pub struct Summary {

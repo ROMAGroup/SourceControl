@@ -697,6 +697,7 @@ impl Hub {
                     &Req {
                         headers,
                         limit: p.size.max(1),
+                        given: true,
                         ..Req::default()
                     },
                     &mut |u| {
@@ -1059,7 +1060,8 @@ pub fn save_web(
     if r.status != 200 {
         return Err(GithubError::Answer(format!(
             "{} answered with status {}; nothing was saved",
-            r.url, r.status
+            r.url.site(),
+            r.status
         )));
     }
     let last = |u: &str| -> String {
@@ -1108,7 +1110,9 @@ pub fn save_web(
         path: String::new(),
         reference: String::new(),
         commit: String::new(),
-        url: r.url.to_string(),
+        // The address asked for: a redirect often ends at a signed one that
+        // stops working within the hour.
+        url: asked.to_string(),
         fetched: crate::repo::utc_time(now()),
         license: license.map(|l| License {
             spdx: l.into(),

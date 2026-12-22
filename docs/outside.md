@@ -116,9 +116,14 @@ github-repo ROMAGroup/*  # with `account`: the only repositories it is used for
 - **Defaults**, with no file: `web open`, `github public`.
 - `sc reach` shows the limits in words; `sc reach log` shows what agents
   reached and what was refused, newest first (`--run`, `--refused`, `--json`).
+  Every address is there, redirects included, and is written down before the
+  request goes out: `sent` with nothing after it means no answer came.
 - A file with a mistake in it opens nothing.
-- **Private files close the open web.** Where private files or `.env` files
-  are readable, an agent may only open hosts you listed. A page can hold
+- **Private files close the open web.** Where an agent can read private
+  files, it may only open hosts you listed. That is so when the working
+  folder or any commit of this repository holds some, when `SC_VAULT_DIR` and
+  a key are set, and, outside a repository, when an `.env` or key file lies
+  in the folder or its Git checkout. A page can hold
   text that talks an agent into sending what it can read to the page's
   owner; without private files at hand there is nothing worth sending.
 - For the same reason `github account` with `web open` is refused.
@@ -135,6 +140,10 @@ github-repo ROMAGroup/*  # with `account`: the only repositories it is used for
   is refused. An agent's request that cannot be recorded fails.
 - **The limits live with the person, never in a repository.** A cloned
   repository must not be able to widen them.
+- **A run's limits lie inside yours.** Both are kept and both are asked, so
+  there is no combining to get wrong.
+- **Our messages hold no site's words**: only its name, never its path,
+  content type or redirect address.
 - **Someone else's words are marked.** Text handed to an agent sits inside a
   border with a random number the text cannot forge, says who wrote it, and
   has no control or invisible characters. This lowers the odds of an agent
@@ -164,8 +173,14 @@ github-repo ROMAGroup/*  # with `account`: the only repositories it is used for
   run commands can do what your account can do: only a sandbox changes that.
 - Agent names are self-reported (T56), so an agent that leaves out its name
   is treated as a person when it types commands. `sc agent run` sets it.
-- Through a proxy (`HTTPS_PROXY`), the proxy resolves names. A name this
+- Through a proxy (`HTTPS_PROXY`), the proxy resolves names, so the address
+  checked here and the one it connects to can differ, and a name this
   computer cannot resolve is left to the proxy's own rules.
+- The record keeps the newest 256 MB, over a million requests. An agent that
+  makes more, refused ones included, pushes its oldest out.
+- Text hidden by a style sheet, by unusual inline styles or by its colour
+  matching the background is shown to the agent. A page nested more than 512
+  deep is cut there, and says so.
 - Pages built by scripts in the browser come out nearly empty.
 - Secrets in addresses are found by pattern; an encoded one passes.
 

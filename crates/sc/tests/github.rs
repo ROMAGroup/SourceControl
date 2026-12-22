@@ -494,16 +494,21 @@ fn large_files_come_from_lfs_and_are_checked() {
         )
     };
     let at = "github.com/ann/art.git/info/lfs/objects/batch";
-    hub.answer(at, batch("https://objects.githubusercontent.com/o/1?sig=2"));
+    // Signed as GitHub's storage signs: with an id that looks like a key.
+    let signed = format!(
+        "objects.githubusercontent.com/o/1?X-Amz-Credential=AKIA{}%2F20261222&sig=2",
+        "Q7RZ".repeat(4)
+    );
+    hub.answer(at, batch(&format!("https://{signed}")));
     hub.answer(
-        "objects.githubusercontent.com/o/1?sig=2",
+        &signed,
         Answer::new(200, "application/octet-stream", big.clone()),
     );
     ok(hub.net.sc(&d).args(["github", "get", "ann/art", "art"]));
     assert_eq!(fs::read(d.join("art/a/hero.psd")).unwrap(), big);
     // Not the bytes the pointer names.
     hub.answer(
-        "objects.githubusercontent.com/o/1?sig=2",
+        &signed,
         Answer::new(200, "application/octet-stream", vec![8u8; 100_000]),
     );
     let err = fails(hub.net.sc(&d).args(["github", "get", "ann/art", "b"]), 1);
@@ -925,6 +930,11 @@ fn looking_around() {
         json!([
         {"path": "src/a.rs", "type": "file", "size": 5}, {"path": "src/b", "type": "dir", "size": 0}]),
     );
+    // The top folder: GitHub refuses a slash at the end of the address.
+    api(
+        "/repos/ann/engine/contents",
+        json!([{"path": "top.txt", "type": "file", "size": 5}]),
+    );
     hub.answer(
         "raw.githubusercontent.com/ann/engine/HEAD/a%20b.txt",
         Answer::new(200, "text/plain", "hello\u{1b}[31m"),
@@ -969,6 +979,7 @@ fn looking_around() {
         "https://github.com/ann/engine/tree/main/src",
     ]);
     assert!(v.contains("src/a.rs") && v.contains("src/b/"), "{v}");
+    assert!(sc(&["github", "ls", "ann/engine"]).contains("top.txt"));
     assert_eq!(
         sc(&["github", "cat", "ann/engine/a b.txt"]),
         "hello\u{1b}[31m"
@@ -1080,4 +1091,60 @@ fn a_file_from_the_web_keeps_its_origin() {
         ]),
         1,
     );
+}
+
+#[test]
+fn a_signed_download_works_and_its_signature_is_not_kept() {
+    // Release files are at an address that sends you to a signed one, which
+    // looks like a secret but is the site's own.
+    let hub = Hub::start();
+    let d = hub.sc_repo("game");
+    let key = format!("AKIA{}", "Q7RZ".repeat(4));
+    let signed = format!("objects.githubusercontent.com/f/1?X-Amz-Credential={key}&sig=2");
+    let at = "github.com/ann/engine/releases/download/v1/tree.png";
+    hub.answer(at, Answer::to(302, &format!("https://{signed}")));
+    hub.answer(&signed, Answer::new(200, "text/plain", "leaves"));
+    let bot = |a: &[&str]| {
+        let mut c = hub.net.sc(&d);
+        c.args(["--agent", "bot", "web"]).args(a);
+        c
+    };
+    let url = format!("https://{at}");
+    ok(&mut bot(&["save", &url, "art/tree.png"]));
+    assert_eq!(read(&d, "art/tree.png"), "leaves");
+    let record = read(&d, "art/tree.png.sc-origin.json");
+    assert!(record.contains(&url) && !record.contains("Amz"), "{record}");
+    let page = ok(&mut bot(&["fetch", &url]));
+    assert!(page.contains("leaves") && !page.contains(&key), "{page}");
+    let log = fs::read_to_string(hub.net.home().join("reach.jsonl")).unwrap();
+    assert!(
+        log.contains("objects.githubusercontent.com/f/1") && !log.contains(&key),
+        "{log}"
+    );
+    // The same words in an address we were given are still refused.
+    fails(&mut bot(&["fetch", &format!("https://{signed}")]), 1);
+}
+
+#[test]
+fn t157_git_is_on_record_before_it_runs() {
+    let hub = Hub::start();
+    engine(&hub);
+    let d = hub.sc_repo("game");
+    let mut c = hub.net.sc(&d);
+    c.args(["--agent", "bot", "github", "get", "ann/engine", "a"]);
+    // What cannot be recorded is not asked for.
+    fs::create_dir_all(hub.net.home().join("reach.jsonl")).unwrap();
+    fails(&mut c, 2);
+    assert!(hub.net.asked().is_empty(), "{:?}", hub.net.asked());
+    fs::remove_dir(hub.net.home().join("reach.jsonl")).unwrap();
+    // A name that looks like a secret is not sent, and is not kept.
+    let key = format!("ghp_{}", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
+    let mut c = hub.net.sc(&d);
+    c.args(["--agent", "bot", "github", "get"])
+        .arg(format!("ann/{key}"))
+        .arg("a");
+    fails(&mut c, 1);
+    assert!(hub.net.asked().is_empty(), "{:?}", hub.net.asked());
+    let log = fs::read_to_string(hub.net.home().join("reach.jsonl")).unwrap();
+    assert!(log.contains("refused") && !log.contains(&key), "{log}");
 }

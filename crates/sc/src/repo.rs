@@ -1905,6 +1905,24 @@ impl Repo {
         Ok(policy::any_not_public(&self.root, &pol)?)
     }
 
+    /// True when any commit on any branch holds private files. They stay
+    /// readable, with the vault, after they are deleted from the working
+    /// tree.
+    pub fn has_private_history(&self) -> Result<bool> {
+        let mut seen = HashSet::new();
+        let mut q: Vec<String> = self.branches()?.into_values().collect();
+        while let Some(id) = q.pop() {
+            if seen.insert(id.clone()) {
+                let c = self.read_commit(&id)?;
+                if c.private.is_some() {
+                    return Ok(true);
+                }
+                q.extend(c.parents);
+            }
+        }
+        Ok(false)
+    }
+
     fn head_public_only(&self) -> Result<Snapshot> {
         let Some(h) = self.head()? else {
             return Ok(Snapshot::new());

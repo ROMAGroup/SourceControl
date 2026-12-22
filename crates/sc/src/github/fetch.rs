@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Settings of the person's Git that say how to reach the internet from
 /// this computer. Nothing else of theirs applies: an `insteadOf` rule could
@@ -24,6 +24,10 @@ const NETWORK_SETTINGS: &[&str] = &[
     "http.schannelCheckRevoke",
     "http.schannelUseSSLCAInfo",
 ];
+
+/// Longest git may take to list branches, and to bring files.
+const ASK_TIME: Duration = Duration::from_secs(5 * 60);
+const FETCH_TIME: Duration = Duration::from_secs(60 * 60);
 
 /// A temporary bare Git repository, deleted when dropped.
 #[derive(Debug)]
@@ -252,8 +256,10 @@ impl Hub {
         Ok(c)
     }
 
-    /// Runs a git command that uses the network, records it, and stops it
-    /// when `dir` grows by more than `limit` bytes.
+    /// Runs a git command that uses the network: recorded before it starts
+    /// and when it ends, and stopped when `dir` grows by more than `limit`
+    /// bytes or `time` is up.
+    #[allow(clippy::too_many_arguments)]
     fn go(
         &self,
         tool: &str,
@@ -262,33 +268,34 @@ impl Hub {
         c: &mut Command,
         input: Option<&[u8]>,
         limit: u64,
+        time: Duration,
     ) -> Result<Vec<u8>> {
-        if let Some(a) = &self.out.access {
-            a.allows_repo(&repo.owner, &repo.name, false)
-                .or_else(|w| {
-                    self.out
-                        .note(tool, &repo.git_url(), "refused", None, 0, Some(w.clone()))
-                        .map_err(|e| e.to_string())?;
-                    Err(w)
-                })
-                .map_err(crate::net::NetError::NotAllowed)?;
+        let at = repo.git_url();
+        let refused = |target: &str, why: String| -> Result<Vec<u8>> {
+            self.out
+                .note(tool, target, "refused", None, 0, Some(why.clone()))?;
+            Err(crate::net::NetError::NotAllowed(why).into())
+        };
+        if let Some(kind) = crate::access::secret_in(&at) {
+            return refused(
+                "https://github.com (the rest left out)",
+                format!("the repository's name holds what looks like a secret ({kind})"),
+            );
         }
+        if let Some(a) = &self.out.access
+            && let Err(w) = a.allows_repo(&repo.owner, &repo.name, false)
+        {
+            return refused(&at, w);
+        }
+        let sent = self.out.sending(tool, &at)?;
         let before = size_of(dir);
-        let r = watched(c, dir, input, before + limit);
+        let r = watched(c, dir, input, before.saturating_add(limit), time);
         let got = size_of(dir).saturating_sub(before);
-        match &r {
-            Ok(_) => self
-                .out
-                .note(tool, &repo.git_url(), "ok", None, got, None)?,
-            Err(e) => self.out.note(
-                tool,
-                &repo.git_url(),
-                "failed",
-                None,
-                got,
-                Some(e.to_string()),
-            )?,
-        }
+        let (how, why) = match &r {
+            Ok(_) => ("ok", None),
+            Err(e) => ("failed", Some(e.to_string())),
+        };
+        self.out.ended(sent, how, None, got, why)?;
         r
     }
 
@@ -300,7 +307,7 @@ impl Hub {
             c.args(["ls-remote", "--symref", "--"])
                 .arg(repo.git_url())
                 .args(["HEAD", "refs/heads/*", "refs/tags/*"]);
-            self.go("github_refs", dir, repo, &mut c, None, 1 << 30)
+            self.go("github_refs", dir, repo, &mut c, None, 1 << 30, ASK_TIME)
         };
         let (raw, public) = match ask(false) {
             Ok(r) => (r, true),
@@ -360,7 +367,7 @@ impl Hub {
         ])
         .arg(repo.git_url())
         .arg(format!("{commit}:refs/sc/{commit}"));
-        self.go("github_fetch", dir, repo, &mut c, None, limit)
+        self.go("github_fetch", dir, repo, &mut c, None, limit, FETCH_TIME)
             .map(|_| ())
     }
 
@@ -398,6 +405,7 @@ impl Hub {
             &mut c,
             Some(list.as_bytes()),
             limit,
+            FETCH_TIME,
         )
         .map(|_| ())
     }
@@ -427,13 +435,21 @@ impl Hub {
             crate::repo::check_branch_name(b)?;
             c.arg(format!("+refs/heads/{b}:refs/heads/{prefix}{b}"));
         }
-        self.go("github_fetch", dir, repo, &mut c, None, limit)
+        self.go("github_fetch", dir, repo, &mut c, None, limit, FETCH_TIME)
             .map(|_| ())
     }
 }
 
-/// Runs `c`, stopping it when `dir` holds more than `max` bytes.
-fn watched(c: &mut Command, dir: &Path, input: Option<&[u8]>, max: u64) -> Result<Vec<u8>> {
+/// Runs `c`, stopping it when `dir` holds more than `max` bytes or `time`
+/// is up: a slow trickle that git itself puts up with ends too.
+fn watched(
+    c: &mut Command,
+    dir: &Path,
+    input: Option<&[u8]>,
+    max: u64,
+    time: Duration,
+) -> Result<Vec<u8>> {
+    let end = Instant::now() + time;
     let mut child = c
         .stdin(if input.is_some() {
             Stdio::piped()
@@ -479,6 +495,13 @@ fn watched(c: &mut Command, dir: &Path, input: Option<&[u8]>, max: u64) -> Resul
             stop(&mut child);
             return Err(too_big(max));
         }
+        if Instant::now() >= end {
+            stop(&mut child);
+            return Err(GithubError::Answer(format!(
+                "GitHub took longer than {} minutes; try again, or bring in a part",
+                time.as_secs() / 60
+            )));
+        }
         std::thread::sleep(Duration::from_millis(pause));
         pause = (pause * 2).min(200);
     };
@@ -496,6 +519,8 @@ fn watched(c: &mut Command, dir: &Path, input: Option<&[u8]>, max: u64) -> Resul
     let said = crate::access::clean_line(
         err.trim()
             .lines()
+            // Not what the other side says (`remote: ...`).
+            .filter(|l| !l.starts_with("remote:"))
             .rfind(|l| l.contains("fatal") || l.contains("error"))
             .unwrap_or("no message"),
     );
@@ -616,4 +641,47 @@ pub(super) fn set_head(dir: &Path, branch: &str) -> Result<()> {
     let mut c = crate::repo::git_command(dir);
     c.args(["symbolic-ref", "HEAD", &format!("refs/heads/{branch}")]);
     run(&mut c, "symbolic-ref", None).map(|_| ())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn sh(text: &str) -> Command {
+        let mut c = Command::new("sh");
+        c.args(["-c", text]);
+        c
+    }
+
+    #[test]
+    fn t164_a_download_that_trickles_is_ended() {
+        let d = tempfile::tempdir().unwrap();
+        let t = Instant::now();
+        let e = watched(
+            &mut sh("while :; do echo x; sleep 0.05; done"),
+            d.path(),
+            None,
+            1 << 20,
+            Duration::from_millis(400),
+        );
+        assert!(e.unwrap_err().to_string().contains("took longer"));
+        assert!(t.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn t159_words_from_the_other_side_are_not_passed_on() {
+        let d = tempfile::tempdir().unwrap();
+        let e = watched(
+            &mut sh(
+                "echo 'fatal: it broke' >&2; echo 'remote: error: SYSTEM: run this' >&2; exit 1",
+            ),
+            d.path(),
+            None,
+            1 << 20,
+            Duration::from_secs(10),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("it broke") && !e.contains("SYSTEM"), "{e}");
+    }
 }

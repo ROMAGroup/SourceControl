@@ -78,12 +78,18 @@ impl Url {
     /// characters, names that are not plain ASCII, and numbers that are not
     /// a normally written IP address (`2130706433`, `127.1`, `0x7f.1`).
     pub fn parse(text: &str) -> Result<Url> {
-        let bad = |why: &str| NetError::Refused(format!("{}: {why}", shown(text)));
+        Url::read(text).map_err(|why| NetError::Refused(format!("{}: {why}", shown(text))))
+    }
+
+    /// [`Url::parse`] with the reason alone: for an address a site chose,
+    /// whose words must not end up in ours.
+    fn read(text: &str) -> std::result::Result<Url, String> {
+        let bad = |why: &str| why.to_string();
         if text.len() > MAX_URL {
-            return Err(NetError::Refused(format!(
+            return Err(format!(
                 "the address is {} bytes long, over the limit of {MAX_URL}",
                 text.len()
-            )));
+            ));
         }
         let Some((scheme, rest)) = text.split_once("://") else {
             return Err(bad("not a full https:// address"));
@@ -125,27 +131,37 @@ impl Url {
     }
 
     /// The address a redirect to `to` leads to from here.
-    pub(crate) fn join(&self, to: &str) -> Result<Url> {
+    pub(crate) fn join(&self, to: &str) -> std::result::Result<Url, String> {
         let to = to.trim();
         // `name:` before any `/`, `?` or `#` is a scheme, and only https is
         // opened (`Url::parse` says so for the others).
         let head = to.split(['/', '?', '#']).next().unwrap_or("");
         if head.contains(':') {
-            return Url::parse(to);
+            return Url::read(to);
         }
         if let Some(rest) = to.strip_prefix("//") {
-            return Url::parse(&format!("https://{rest}"));
+            return Url::read(&format!("https://{rest}"));
         }
         let base = format!("https://{}:{}", self.host, self.port);
         if to.starts_with('/') {
-            return Url::parse(&format!("{base}{to}"));
+            return Url::read(&format!("{base}{to}"));
         }
         let dir = self.path.split('?').next().unwrap_or("/");
         if to.starts_with('?') {
-            return Url::parse(&format!("{base}{dir}{to}"));
+            return Url::read(&format!("{base}{dir}{to}"));
         }
         let dir = &dir[..=dir.rfind('/').unwrap_or(0)];
-        Url::parse(&format!("{base}{dir}{to}"))
+        Url::read(&format!("{base}{dir}{to}"))
+    }
+
+    /// `https://host`, for messages: a path or query can hold more than an
+    /// address, or words a site chose.
+    pub fn site(&self) -> String {
+        if self.port == 443 {
+            format!("https://{}", self.host)
+        } else {
+            format!("https://{}:{}", self.host, self.port)
+        }
     }
 
     /// Host and path without the query, for logs: a query can hold more
@@ -159,8 +175,15 @@ impl Url {
     }
 }
 
-/// `text` shortened and made printable for a message.
-fn shown(text: &str) -> String {
+/// An address that cannot be read, for a message or the record: shortened,
+/// printable, and without the parts that may hold a secret (a user name and
+/// password, a query).
+pub(crate) fn shown(text: &str) -> String {
+    let text = text.split(['?', '#']).next().unwrap_or("");
+    let text = match text.rsplit_once('@') {
+        Some((_, host)) => format!("...@{host}"),
+        None => text.to_string(),
+    };
     text.chars()
         .take(120)
         .map(|c| {
@@ -293,11 +316,12 @@ impl Resolver for Guarded {
         timeout: NextTimeout,
     ) -> std::result::Result<ResolvedSocketAddrs, ureq::Error> {
         let addrs = self.inner.resolve(uri, config, timeout)?;
-        let https = uri.scheme_str() == Some("https");
-        let is_proxy = !https
-            && self.proxy.as_ref().is_some_and(|(h, p)| {
-                uri.host() == Some(h) && uri.port_u16().is_none_or(|u| u == *p)
-            });
+        // Through a proxy only the proxy is looked up here. A page address
+        // that names the proxy was refused before (`check_address`).
+        let is_proxy = self
+            .proxy
+            .as_ref()
+            .is_some_and(|(h, p)| uri.host() == Some(h) && uri.port_u16().is_none_or(|u| u == *p));
         if !is_proxy && let Some(a) = addrs.iter().find(|a| !is_public_ip(a.ip())) {
             return Err(internal(uri.host().unwrap_or(""), a.ip()));
         }
@@ -354,6 +378,12 @@ pub struct Req<'a> {
     pub limit: u64,
     /// Longer contents: keep the first `limit` bytes instead of refusing.
     pub cut: bool,
+    /// Longest the whole request may take, redirects included (default:
+    /// five minutes, and more for a large `limit`).
+    pub time: Option<Duration>,
+    /// The address is one a site gave for this request, and may be signed
+    /// with a key of its own: not a secret of ours leaving.
+    pub given: bool,
 }
 
 /// The HTTPS client.
@@ -421,32 +451,41 @@ impl Client {
         let limit = if req.limit == 0 { 16 << 20 } else { req.limit };
         // A slow drip must not hold a command forever: a floor of about
         // 100 KB a second on top of five minutes.
-        let deadline = Instant::now() + Duration::from_secs(300 + limit / 100_000);
+        let time = req
+            .time
+            .unwrap_or(Duration::from_secs(300 + limit / 100_000));
+        let deadline = Instant::now() + time;
         let mut at = url.clone();
-        let mut left = false;
+        let mut strayed = false;
         for hop in 0..=MAX_HOPS {
             self.check_address(&at)?;
             allow(&at).map_err(NetError::NotAllowed)?;
             // Once another host was involved, headers never go out again,
             // not even back to the first one.
-            left |= at.host != url.host || at.port != url.port;
+            strayed |= at.host != url.host || at.port != url.port;
             let mut b = ureq::http::Request::builder().uri(at.to_string());
-            if !left {
+            if !strayed {
                 for (k, v) in &req.headers {
                     b = b.header(*k, v);
                 }
             }
-            let fail = |e: ureq::Error| failed(&at, e);
-            let built = |e: ureq::http::Error| NetError::Failed(format!("{at}: {e}"));
+            let site = at.site();
+            let fail = |e: ureq::Error| failed(&site, e);
+            let built = |e: ureq::http::Error| NetError::Failed(format!("{site}: {e}"));
+            // The time limit is the library's too, checked at every wait for
+            // the network: unpacking can wait many times inside one read.
+            let left = Some(deadline.saturating_duration_since(Instant::now()));
             let mut res = match &req.body {
-                Some(body) if hop == 0 => self
-                    .agent
-                    .run(b.method("POST").body(&body[..]).map_err(built)?)
-                    .map_err(fail)?,
-                _ => self
-                    .agent
-                    .run(b.method("GET").body(()).map_err(built)?)
-                    .map_err(fail)?,
+                Some(body) if hop == 0 => {
+                    let r = b.method("POST").body(&body[..]).map_err(built)?;
+                    let r = self.agent.configure_request(r).timeout_global(left).build();
+                    self.agent.run(r).map_err(fail)?
+                }
+                _ => {
+                    let r = b.method("GET").body(()).map_err(built)?;
+                    let r = self.agent.configure_request(r).timeout_global(left).build();
+                    self.agent.run(r).map_err(fail)?
+                }
             };
             let status = res.status().as_u16();
             if matches!(status, 301 | 302 | 303 | 307 | 308)
@@ -454,10 +493,14 @@ impl Client {
             {
                 if req.body.is_some() {
                     return Err(NetError::Failed(format!(
-                        "{at} redirected a request that sends data; not followed"
+                        "{site} redirected a request that sends data; not followed"
                     )));
                 }
-                at = at.join(to)?;
+                at = at.join(to).map_err(|why| {
+                    NetError::Refused(format!(
+                        "{site} redirects to an address that is refused: {why}"
+                    ))
+                })?;
                 continue;
             }
             let headers: Vec<(String, String)> = res
@@ -484,7 +527,7 @@ impl Client {
             loop {
                 let n = r
                     .read(&mut buf)
-                    .map_err(|e| NetError::Failed(format!("{at}: the reply broke off: {e}")))?;
+                    .map_err(|e| NetError::Failed(format!("{site}: the reply broke off: {e}")))?;
                 if n == 0 {
                     break;
                 }
@@ -492,16 +535,13 @@ impl Client {
                 body.extend_from_slice(&buf[..room]);
                 if room < n {
                     if !req.cut {
-                        return Err(NetError::TooLarge {
-                            url: at.to_string(),
-                            limit,
-                        });
+                        return Err(NetError::TooLarge { url: site, limit });
                     }
                     cut = true;
                     break;
                 }
                 if Instant::now() > deadline {
-                    return Err(NetError::Failed(format!("{at}: took too long")));
+                    return Err(NetError::Failed(format!("{site}: took too long")));
                 }
             }
             return Ok(Reply {
@@ -515,7 +555,8 @@ impl Client {
             });
         }
         Err(NetError::Failed(format!(
-            "{url} redirected more than {MAX_HOPS} times"
+            "{} redirected more than {MAX_HOPS} times",
+            url.site()
         )))
     }
 
@@ -528,7 +569,8 @@ impl Client {
         if let Ok(ip) = bare.parse::<IpAddr>() {
             if !is_public_ip(ip) {
                 return Err(NetError::Refused(format!(
-                    "{u} is not on the public internet"
+                    "{} is not on the public internet",
+                    u.site()
                 )));
             }
             return Ok(());
@@ -536,7 +578,8 @@ impl Client {
         if u.host == "localhost" || u.host.ends_with(".localhost") || u.host.ends_with(".internal")
         {
             return Err(NetError::Refused(format!(
-                "{u} is not on the public internet"
+                "{} is not on the public internet",
+                u.site()
             )));
         }
         if self.proxied
@@ -556,13 +599,16 @@ impl Client {
     }
 }
 
-fn failed(at: &Url, e: ureq::Error) -> NetError {
+fn failed(at: &str, e: ureq::Error) -> NetError {
     let text = e.to_string();
     if let Some(i) = text.find(INTERNAL) {
         return NetError::Refused(text[i + INTERNAL.len() + 2..].to_string());
     }
     match e {
-        ureq::Error::HostNotFound => NetError::Failed(format!("{}: no such host", at.host)),
+        ureq::Error::ConnectProxyFailed(m) => NetError::Failed(format!(
+            "{at}: the proxy this network goes through did not let it pass ({m})"
+        )),
+        ureq::Error::HostNotFound => NetError::Failed(format!("{at}: no such host")),
         _ => NetError::Failed(format!("{at}: {text}")),
     }
 }
@@ -667,7 +713,9 @@ mod tests {
         // below it, which sees only what the name resolves to.
         let e = c.agent.get("https://localhost:9/").call().unwrap_err();
         let u = Url::parse("https://localhost.example/").unwrap();
-        assert!(matches!(failed(&u, e), NetError::Refused(m) if m.contains("not on the public")));
+        assert!(
+            matches!(failed(&u.site(), e), NetError::Refused(m) if m.contains("not on the public"))
+        );
     }
 
     #[test]
