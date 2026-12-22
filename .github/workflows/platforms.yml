@@ -8,25 +8,25 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        sab: [asis, fixed, fixed-back]
-        runner: [1, 2, 3, 4]
+        sab: [head, back]
+        runner: [1, 2, 3]
         include:
-          - {sab: fixed-noback, runner: 1}
+          - {sab: noback, runner: 1}
     runs-on: windows-latest
     steps:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - if: matrix.sab != 'asis'
+      - if: matrix.sab != 'head'
         run: git apply sab/${{ matrix.sab }}.patch
       - run: cargo test -p sc --lib --test redteam_vault_lock --no-run
       - shell: bash
         run: |
           set +e +o pipefail
           m() { grep -E "^test result|panicked|could not"; }
-          for i in 1 2 3; do echo "== as CI runs it $i"; cargo test -q -p sc --lib 2>&1 | m; done
-          for i in 1 2 3; do
+          echo "== as CI runs it"; cargo test -q -p sc --lib 2>&1 | m
+          for i in 1 2 3 4; do
             cargo test -q -p sc --test redteam_vault_lock >/dev/null 2>&1 & cargo test -q -p sc --lib vault -- --skip rv_24 >/dev/null 2>&1 &
-            echo "== with two other test programs $i"; cargo test -q -p sc --lib rv_24 2>&1 | m; wait
+            echo "== under load $i"; cargo test -q -p sc --lib rv_24 2>&1 | m; wait
           done
           exit 0

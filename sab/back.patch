@@ -1,0 +1,13 @@
+diff --git a/crates/sc/src/vault.rs b/crates/sc/src/vault.rs
+index e3e5c01..8646729 100644
+--- a/crates/sc/src/vault.rs
++++ b/crates/sc/src/vault.rs
+@@ -587,7 +587,7 @@ impl Vault {
+         }
+         if let Err(e) = retry_io(|| fs::rename(&tmp, &dir)) {
+             // Put the old vault back; the copy stays at `tmp` for a person.
+-            let back = retry_io(|| fs::rename(&retired, &dir));
++            let back = fs::rename(&retired, &dir);
+             return Err(VaultError::Setup(format!(
+                 "could not move the rotated vault into place ({e}); {}",
+                 match back {
