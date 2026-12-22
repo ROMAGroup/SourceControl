@@ -770,6 +770,29 @@ pub fn check_tree(root: &Path, policy: &Policy) -> io::Result<Vec<FileReport>> {
     Ok(out)
 }
 
+/// True as soon as one file under `root` is not public. Reads names only.
+/// Build output at the root is left out, as it is from commits.
+pub(crate) fn any_not_public(root: &Path, policy: &Policy) -> io::Result<bool> {
+    let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for e in fs::read_dir(&dir)? {
+            let e = e?;
+            let name = e.file_name().to_string_lossy().into_owned();
+            let skip = SKIP_ANYWHERE.contains(&name.as_str())
+                || (dir == root && SKIP_AT_ROOT.contains(&name.as_str()));
+            if skip {
+                continue;
+            }
+            if e.file_type()?.is_dir() {
+                stack.push(e.path());
+            } else if policy.classify(&rel_path(root, &e.path())) != Class::Public {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Totals for a set of reports.
 #[derive(Debug, Default, Serialize, PartialEq, Eq)]
 pub struct Summary {

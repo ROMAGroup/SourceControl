@@ -36,7 +36,7 @@ fn tls_err(e: impl std::fmt::Display) -> TransportError {
     TransportError::Tls(e.to_string())
 }
 
-fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+pub(crate) fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     // rustls 0.23.48 deprecates ring's provider because ring has no
     // post-quantum key exchange. ring stays the documented choice
     // (docs/security/crypto.md) until switching providers is decided.
@@ -77,12 +77,12 @@ pub fn server_config(
     key: PrivateKeyDer<'static>,
     client_ca: Option<RootCertStore>,
 ) -> Result<Arc<ServerConfig>, TransportError> {
-    let builder = ServerConfig::builder_with_provider(provider())
+    let builder = ServerConfig::builder_with_provider(crypto_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(tls_err)?;
     let builder = match client_ca {
         Some(ca) => {
-            let v = WebPkiClientVerifier::builder_with_provider(Arc::new(ca), provider())
+            let v = WebPkiClientVerifier::builder_with_provider(Arc::new(ca), crypto_provider())
                 .build()
                 .map_err(tls_err)?;
             builder.with_client_cert_verifier(v)
@@ -100,7 +100,7 @@ pub fn client_config(
     roots: RootCertStore,
     identity: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
 ) -> Result<Arc<ClientConfig>, TransportError> {
-    let builder = ClientConfig::builder_with_provider(provider())
+    let builder = ClientConfig::builder_with_provider(crypto_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(tls_err)?
         .with_root_certificates(roots);

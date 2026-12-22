@@ -1,0 +1,98 @@
+# Reaching outside: GitHub, the web and agent harnesses
+
+While you work locally in SourceControl, you and the agents you run can read
+the web, bring in GitHub repositories (all of one or a part), and use
+whichever agent program you prefer. This page is the feature plan and the
+security design. Asked for by the studio lead, 2026-12-22.
+
+Threats: T150 to T189 in [security/threat-model.md](security/threat-model.md).
+Research: [security/research/outside.md](security/research/outside.md).
+
+## Parts
+| Part | Gives you | State |
+|------|-----------|-------|
+| 1. Reach | `sc web fetch`: a page as text. `sc reach`: what agents may reach, and a record of what they did. The guarded HTTPS client under every other part. | Built |
+| 2. GitHub | `sc github get`: a whole repository or a part, as files, with where they came from and under which licence. `sc github clone`, `connect`, `pull`: a repository with its history, kept up to date. Look around (`view`, `ls`, `cat`, `search`, `issues`, `prs`). Sign in for private repositories. | Next |
+| 3. Agents | `sc agent run`: a task in an isolated workspace, in Claude Code, Codex, Gemini CLI or a program you name, with SourceControl's own tools for the repository, the web and GitHub. `sc agent mcp`: the same tools for any harness that speaks MCP. | Planned |
+| 4. Screens | The Flutter app shows agent runs, what they reached and where imported files came from. | Planned |
+
+Extras beyond what was asked, and why each earns its place:
+- **Origins** (part 2). A game that ships someone's code or art owes them
+  their licence terms. Every import records source, exact commit, licence
+  text and file hashes, so credits and updates are a command, not a hunt.
+- **Update an import** (part 2). Copied code rots. A three-way merge brings
+  upstream changes in and keeps local edits.
+- **Large files in Git LFS** (part 2). Game repositories keep art there; an
+  import that brings pointer files instead of pictures is useless.
+- **A record and limits for agents** (part 1). Letting agents out is only
+  acceptable if you can see where they went and say where they may go.
+
+Left out, with the reason: a web search of our own (it needs a paid or
+scraped service, and every harness brings its own search); posting to GitHub
+from an agent (a person's step; see "Open decisions").
+
+## Reading the web
+`sc web fetch <url> [--from n] [--chars n] [--raw] [--json]`
+- https only. HTML becomes text with headings, lists and links; scripts and
+  anything the page hides from a person are dropped. JSON and plain text
+  come as they are; a picture or archive is refused.
+- At most 8 MiB is read and 40,000 characters shown at once; `--from` gives
+  the next part.
+- Exit 1 when the address is refused or the site answers with an error
+  status, 2 for network trouble.
+
+## What agents may reach
+A person is not limited. An agent (`--agent`, `SC_AGENT`, or one started by
+`sc agent run`) is held to `~/.sc/access` (`$SC_HOME/access`):
+```text
+web open                 # off, listed or open
+host docs.rs             # opened by `web listed`; *.example.com for subdomains
+deny-host ads.example    # never opened
+github public            # off, public, or account (also what your sign-in sees)
+github-repo ROMAGroup/*  # with `account`: the only repositories it is used for
+```
+- **Defaults**, with no file: `web open`, `github public`.
+- `sc reach` shows the limits in words; `sc reach log` shows what agents
+  reached and what was refused, newest first (`--run`, `--refused`, `--json`).
+- A file with a mistake in it opens nothing.
+- **Private files close the open web.** Where private files or `.env` files
+  are readable, an agent may only open hosts you listed. A page can hold
+  text that talks an agent into sending what it can read to the page's
+  owner; without private files at hand there is nothing worth sending.
+- For the same reason `github account` with `web open` is refused.
+
+## Design
+- **One client** (`net.rs`), so no caller can forget a guard: https only,
+  certificates checked against the operating system's roots, every address a
+  name leads to must be public, the connection goes to the addresses that
+  were checked, redirects followed one at a time under the same rules,
+  request headers never sent past the first host, limits on size (after
+  unpacking), time and redirects.
+- **One gate** (`access.rs`, `Outside`): every request for a person or agent
+  passes the limits and is recorded. An address that seems to hold a secret
+  is refused. An agent's request that cannot be recorded fails.
+- **The limits live with the person, never in a repository.** A cloned
+  repository must not be able to widen them.
+- **Someone else's words are marked.** Text handed to an agent sits inside a
+  border with a random number the text cannot forge, says who wrote it, and
+  has no control or invisible characters. This lowers the odds of an agent
+  obeying a page; it does not remove them. What does the protecting is what
+  the agent can reach and that its work is reviewed.
+- **HTTP library:** `ureq` 3 on the `rustls` and `ring` already here, with
+  the system's roots from `rustls-native-certs`. Small, blocking, and its
+  resolver can be replaced, which the address check needs. `reqwest` pulls
+  in far more; our own HTTP code would be one more parser to get wrong.
+
+## Limits, stated plainly
+- The limits bind the tools SourceControl gives an agent. An agent that can
+  run commands can do what your account can do: only a sandbox changes that.
+- Agent names are self-reported (T56), so an agent that leaves out its name
+  is treated as a person when it types commands. `sc agent run` sets it.
+- Through a proxy (`HTTPS_PROXY`), the proxy resolves names. A name this
+  computer cannot resolve is left to the proxy's own rules.
+- Pages built by scripts in the browser come out nearly empty.
+- Secrets in addresses are found by pattern; an encoded one passes.
+
+## Open decisions
+- May agents post to GitHub (push a branch, open a pull request) from
+  SourceControl? Default: no; a person exports with `sc git export`.

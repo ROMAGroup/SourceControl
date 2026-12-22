@@ -1894,6 +1894,16 @@ impl Repo {
         Ok(diff_snapshots(&head, &self.working_snapshot(&pol)?))
     }
 
+    /// True when the working tree holds a file that is not public: private
+    /// ones, and those never stored (keys, `.env` files).
+    pub fn has_private_files(&self) -> Result<bool> {
+        if self.bare {
+            return Ok(false);
+        }
+        let pol = Policy::load(&self.root)?;
+        Ok(policy::any_not_public(&self.root, &pol)?)
+    }
+
     fn head_public_only(&self) -> Result<Snapshot> {
         let Some(h) = self.head()? else {
             return Ok(Snapshot::new());
