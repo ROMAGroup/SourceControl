@@ -1673,7 +1673,11 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             if outside_repo(&rel) {
                 return refuse_outside(&rel, json);
             }
-            let owners = g.owners_of(&rel).map(|(o, _)| o.to_vec());
+            let named = g.files().iter().filter_map(|g| g.owners_of(&rel));
+            let owners = named.map(|(o, _)| o.to_vec()).reduce(|mut a, b| {
+                a.extend(b.into_iter().filter(|o| !a.contains(o)).collect::<Vec<_>>());
+                a
+            });
             let protection = g.protection(&rel);
             let agent = by.agent.clone();
             let denied = agent.as_deref().and_then(|a| g.agent_denied(a, &rel));

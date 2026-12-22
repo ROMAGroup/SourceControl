@@ -41,8 +41,8 @@ Not tested: concurrent pushes of `main` and a follower in one moment (read of `m
 | RM-10 | Fixed | `verify` reads the branch's rules through `branch_rules`, as do `integrity_for_merge`, `integrity_working` and the evidence summary (same class, untested). | `rm_10_*` |
 | RM-11 | Fixed | `sc rules --branch` reports the rules the branch follows. | `rm_11_*` |
 | RM-16 | Fixed | A Git import judges an agent's changes by `branch_rules`, for an existing branch and for each branch a new one is compared with. | `rm_16_*` |
-| RM-2, 2b | Decided (#44), not yet built | An own rules file adds to `main`'s instead of replacing it; built by the rules-layer consolidation. | `rm_2*` (ignored with that reason) |
-| RM-3, 8, 9, 9b | Accepted (#44) | `main`'s rules file needs no approval beyond `main`'s own protection. | `rm_3`, `rm_8`, `rm_9*` (ignored with that reason) |
+| RM-2, 2b, 3 | Fixed (#44) | An own rules file adds to `main`'s instead of replacing it (`Governance::merge`), so an empty one changes nothing, whoever brings it. | `rm_2*`, `rm_3`, `rules_add_to_main::*` |
+| RM-8, 9, 9b | Accepted (#44) | `main`'s rules file needs no approval beyond `main`'s own protection. | `rm_8`, `rm_9*` (ignored with that reason) |
 | RM-7 | Accepted limit | No `main`: followers have no rules. Getting there needs shell access to the hub (T55). | `rm_7` (ignored) |
 
 Each fix removed on purpose fails its test: `verify` (`rm_10`), `sc rules` (`rm_11`), import (`rm_16`).

@@ -1244,10 +1244,18 @@ mod tests {
         // A link anywhere git writes.
         let mine = d.path().join("mine");
         std::fs::create_dir_all(mine.join("x")).unwrap();
-        for at in ["refs", "objects/pack/p.pack", "objects/ab"] {
+        for at in [
+            "packed-refs",
+            "refs/heads/github",
+            "objects/pack/p.pack",
+            "objects/ab",
+        ] {
+            fill();
             std::os::unix::fs::symlink(&mine, g.join(at)).unwrap();
-            assert!(k.tidy().is_err(), "{at}");
-            std::fs::remove_file(g.join(at)).unwrap();
+            // A link among the refs goes with them; any other stops it.
+            assert_eq!(k.tidy().is_ok(), at.starts_with("refs/"), "{at}");
+            assert!(mine.join("x").exists(), "{at}");
+            let _ = std::fs::remove_file(g.join(at));
         }
         assert!(mine.join("x").exists());
     }

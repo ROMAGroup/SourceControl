@@ -40,8 +40,44 @@ audit      secrets builtin:secrets # an audit or red team: see audits.md
   Deleting the file, or never having one, does not leave a branch without
   rules: commits, merges, undo, pushes, landings and the shared
   repository all judge it by the rules on `main` (studio lead's decision,
-  issue #42). `main` itself, and a repository with no `main`, read only
-  their own file.
+  issue #42).
+- **A branch's own `.sc-governance` adds to `main`'s**; it never replaces or
+  loosens them (studio lead's decision, issue #44). See the next section.
+- `main` itself, and a repository with no `main`, read only their own file.
+- A file that does not parse is refused in a commit, and a commit that
+  holds one is refused by a push, import, merge, pull, undo and new branch:
+  on `main` it would stop every branch. On a branch, start again from the
+  commit before it. Where `main` already has one (an `sc` from before this
+  rule let it in), nothing on that copy works until `main` is good again:
+  `sc pull --take-remote` it from a copy where it is.
+
+## Two files: `main`'s and the branch's own
+The strictest wins, line by line. Whatever `main`'s file alone refuses on a
+branch, the two together refuse. `Governance::merge` does this, and every
+path that judges a change asks for the result (`Repo::branch_rules`).
+
+| Line | The two together |
+|------|------------------|
+| `branch`, `protect`, `agent-deny`, `freeze`, `hold` | All lines of both. One file can name the branch and the other the path. |
+| `approvals` | The higher number. |
+| `approver` | Not pooled. What `main` asks for on a branch it protects or freezes needs approvers `main` lists, by the keys `main` lists. What the branch's file asks for needs its own. A person in both files counts for both. A file with no `approver` lines uses the other's, except that a branch cannot supply approvers `main` lacks for a branch `main` guards. |
+| `owner` | An owner from each file that names one for the path. |
+| `integrity` | The stricter. No line counts as `strict`, as in one file. |
+| `check` | All of both, `main`'s first. The same name with another command is another check, and both run. |
+| `audit` | The same. The same name and command runs once and blocks at the lower severity, with `main`'s timeout. |
+| `runner` | The signer must be in both lists, with the same key. On a branch `main` neither protects nor has frozen today, the branch's own list alone, if it has one. |
+| `tests`, `holdout`, and the scripts `check` and `audit` lines name | Both add findings and protection. On a branch `main` protects, or has frozen today, only `main`'s decide what a replay puts back, what comes from the target branch and what audits skip: `tests src/**` in the other file would test the old code. |
+| Protected and frozen at once | The freeze decides what must match the approval: everything, not only the protected paths. So a push asks the approvers of every file that guards the branch about every changed path. |
+
+- A branch `main` protects can only start from a branch `main` protected too,
+  not from one that only protects itself.
+- An old copy of `main`'s file still binds: a rule `main` has dropped stays on
+  a branch until its own copy drops it.
+- If `main` changes a runner's key, a branch that lists the old one takes no
+  signed result. Take the branch out of `main`'s `branch` lines, or put the
+  old key back, while its file is updated.
+- A line number in a refusal can be in either file; `main`'s is looked up
+  first.
 
 ## How work flows
 1. **Routine work lands without a person.** Commits and merges that touch
@@ -104,6 +140,14 @@ audit      secrets builtin:secrets # an audit or red team: see audits.md
   Private file names appear as `(private file)`. It re-checks everything from history, so a change that skipped the local
   check (for example by someone editing `.sc` by hand) shows up as a
   violation.
+  On a branch with its own rules file, a change is a violation if it broke
+  that file, or `main`'s as it stood when the change landed, each read alone.
+  Until issue #44 was built the own file replaced `main`'s, so older changes
+  that skipped `main`'s rules now show. A change that breaks only a rule the
+  two files make together (one protects the branch, the other names the path)
+  is refused on its way in, but not reported afterwards: history does not
+  say whether an older `sc`, which had no such rule, took it. On a clone,
+  `main` as it stood goes by commit times, which their authors set.
 - `sc rules <path>` says who owns a path, whether changing it needs
   approval, and whether the current agent may change it. It reads the
   path as the file system would, links included; a path outside the
