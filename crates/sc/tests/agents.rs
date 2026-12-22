@@ -527,9 +527,7 @@ fn t90_a_fast_forward_landing_does_not_walk_the_whole_history() {
                 let hub = Repo::open(&t.h).unwrap();
                 hub.branches().unwrap();
                 let s = Instant::now();
-                let r = a
-                    .land(&t.h, "next", "main", &agent(1), None, None)
-                    .unwrap();
+                let r = a.land(&t.h, "next", "main", &agent(1), None, None).unwrap();
                 assert_eq!(r.outcome, "fast-forward");
                 s.elapsed()
             })
@@ -540,7 +538,7 @@ fn t90_a_fast_forward_landing_does_not_walk_the_whole_history() {
     let long = run(1500);
     println!("fast-forward landing: {short:?} on 5 commits, {long:?} on 1500");
     assert!(
-        long < short * 4 + Duration::from_millis(10),
+        long < short * 3 + Duration::from_millis(5),
         "fast-forward landing took {long:?} on 1500 commits vs {short:?} on 5"
     );
 }
