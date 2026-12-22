@@ -671,3 +671,32 @@ pub fn serve(run: Option<&str>, who: &Who) -> Res<()> {
 fn wrong(id: Value, code: i32, m: String) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": m}})
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t175_a_place_is_inside_the_repository() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Server {
+            by: By::default(),
+            run: None,
+            root: Some(d.path().into()),
+        };
+        for bad in ["..", "../x", "a/../../x", "/etc", "\\x", "C:\\x", "a:b"] {
+            assert!(s.dest(bad).is_err(), "{bad}");
+        }
+        assert_eq!(s.dest("a/../b/./c").unwrap(), "b/c");
+        assert_eq!(s.dest("a\\b/").unwrap(), "a/b/");
+        assert_eq!(s.dest(".").unwrap(), "");
+    }
+
+    #[test]
+    fn t175_a_part_from_anywhere() {
+        assert_eq!(part("abc", 1, ""), "bc");
+        assert_eq!(part("abc", usize::MAX, ""), "");
+        let t = part(&"x".repeat(PART + 1), 0, "more");
+        assert!(t.ends_with("more]"));
+    }
+}

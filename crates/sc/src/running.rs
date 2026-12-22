@@ -56,6 +56,7 @@ impl Running {
     pub fn start(c: &mut Command, run: &str, mut guard: Option<Guard>) -> io::Result<Running> {
         apart(c);
         c.env(MARK, run);
+        // On an error the guard is told so, by being dropped.
         let child = c.spawn()?;
         if let Some(g) = &mut guard {
             g.watch(child.id());
@@ -80,9 +81,7 @@ impl Running {
         });
         let _ = self.child.kill();
         let _ = self.child.wait();
-        if let Some(g) = self.guard.take() {
-            g.dismiss();
-        }
+        self.guard = None;
     }
 }
 
@@ -92,7 +91,8 @@ impl Drop for Running {
     }
 }
 
-/// A second `sc` that ends the run's programs when this one is gone.
+/// A second `sc` that ends the run's programs when this one is gone without
+/// having dropped this.
 pub struct Guard {
     child: Child,
     to: Option<std::process::ChildStdin>,
@@ -118,8 +118,10 @@ impl Guard {
             let _ = writeln!(to, "{id}").and_then(|()| to.flush());
         }
     }
+}
 
-    fn dismiss(mut self) {
+impl Drop for Guard {
+    fn drop(&mut self) {
         if let Some(mut to) = self.to.take() {
             let _ = to.write_all(b"done\n");
         }

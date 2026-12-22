@@ -1319,7 +1319,7 @@ pub fn run(
         more_left_out: 0,
         usage: Usage::default(),
     };
-    let ready = prepare(repo, &r, ask, person, v).and_then(|()| {
+    let ready = prepare(repo, &r, ask, person, v, &dir.join("repo")).and_then(|()| {
         let mut g = Command::new(std::env::current_exe()?);
         g.args(["agent", "guard", "--run", &r.id]).current_dir(&dir);
         Ok(Guard::start(&mut g)?)
@@ -1456,13 +1456,19 @@ fn new_folder(h: &Harness) -> Result<(String, PathBuf)> {
     }
 }
 
-/// Makes the run's copy of the repository.
-fn prepare(repo: &Repo, r: &Run, ask: &Ask, person: &By, v: Option<&Vault>) -> Result<()> {
+/// Makes the run's copy of the repository, with its data in `data`.
+fn prepare(
+    repo: &Repo,
+    r: &Run,
+    ask: &Ask,
+    person: &By,
+    v: Option<&Vault>,
+    data: &Path,
+) -> Result<()> {
     let give = if r.private { v } else { None };
-    let data = dir_of(&r.id)?.join("repo");
     let work = Repo::clone_apart(
         repo.root(),
-        &data,
+        data,
         &r.workspace,
         &r.base_branch,
         person,
@@ -1528,12 +1534,36 @@ fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Lets us into folders the agent closed, so they can be removed.
+fn open_up(p: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o700));
+        for e in fs::read_dir(p).into_iter().flatten().flatten() {
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                open_up(&e.path());
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = p;
+}
+
 /// Removes whatever is at `p` itself, never what a link there leads to.
 fn remove(p: &Path) -> io::Result<()> {
     match fs::symlink_metadata(p) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
-        Ok(m) if m.is_dir() => fs::remove_dir_all(p),
+        Ok(m) if m.is_dir() => fs::remove_dir_all(p).or_else(|_| {
+            #[cfg(unix)]
+            if let Some(up) = p.parent() {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(up, fs::Permissions::from_mode(0o700))?;
+            }
+            open_up(p);
+            fs::remove_dir_all(p)
+        }),
         // A link to a folder is removed as a folder on Windows.
         Ok(_) => fs::remove_file(p).or_else(|_| fs::remove_dir(p)),
     }
@@ -1853,6 +1883,63 @@ mod tests {
         );
         assert!(matches!(r, Ok(None)));
         assert!(t.elapsed() < Duration::from_secs(15));
+    }
+
+    #[test]
+    fn a_branch_that_moves_as_the_run_starts_stops_it() {
+        let d = tempfile::tempdir().unwrap();
+        let repo = Repo::init(d.path()).unwrap();
+        let by = By::default();
+        let commit = |text: &str| {
+            fs::write(d.path().join(".sc-visibility"), "public **\n").unwrap();
+            fs::write(d.path().join("a.txt"), text).unwrap();
+            repo.commit(
+                &CommitOpts {
+                    message: text.into(),
+                    ..CommitOpts::default()
+                },
+                None,
+            )
+            .unwrap()
+            .id
+        };
+        let mut r = a_run();
+        let old = commit("1");
+        r.base = commit("2");
+        r.repo = d.path().into();
+        let ask = Ask {
+            harness: Harness::Claude,
+            task: "x".into(),
+            model: None,
+            from: None,
+            access: r.access.clone(),
+            shell: false,
+            private: false,
+            keep: false,
+            limit: Duration::from_secs(1),
+            env: vec![],
+            project_settings: false,
+        };
+        let go = |r: &mut Run, n: &str| {
+            let (data, work) = (d.path().join(format!("{n}-d")), d.path().join(n));
+            r.workspace = work;
+            prepare(&repo, r, &ask, &by, None, &data)
+        };
+        go(&mut r, "w1").unwrap();
+        // Without commands there is no `.sc` in it to be misled by.
+        assert!(r.workspace.join("a.txt").is_file() && !r.workspace.join(".sc").exists());
+        r.base = old;
+        let e = go(&mut r, "w2").unwrap_err();
+        assert!(e.to_string().contains("just moved"), "{e}");
+    }
+
+    #[test]
+    fn t175_a_model_name_is_a_name() {
+        assert_eq!(model_name(&json!(" m\u{1b}[2J\n1 ")).unwrap(), "m [2J 1");
+        assert_eq!(model_name(&json!("x".repeat(900))).unwrap().len(), 200);
+        for no in [json!(""), json!(" \n"), json!(3), Value::Null] {
+            assert_eq!(model_name(&no), None);
+        }
     }
 
     #[test]

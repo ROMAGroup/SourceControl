@@ -191,6 +191,8 @@ fn rta_1_a_linked_sc_folder_moves_the_persons_own_branch() {
     let r = run(&hub, &d);
     let after = tip(&hub, &d, "main");
     assert_eq!(before["id"], after["id"], "main moved: {after}\nrun: {r}");
+    let b = r["branch"].as_str().unwrap();
+    assert_eq!(ok(hub.net.sc(&d).args(["cat", b, "evil.txt"])), "evil\n");
 }
 
 /// Only file writes: the copy's `.sc/refs.json` says which branch the work
@@ -349,12 +351,15 @@ fn rta_7_a_commit_in_the_persons_name_comes_home_unreported() {
         ]),
     );
     let r = run_as(&hub, &d, "x", &["--shell"]);
-    let log: Value = serde_json::from_str(&ok(hub.net.sc(&d).args([
-        "log",
-        r["branch"].as_str().unwrap(),
-        "--json",
-    ])))
-    .unwrap();
+    // Refused, so no branch: then there is no history to look through.
+    let log = hub
+        .net
+        .sc(&d)
+        .args(["log", r["branch"].as_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(log.status.success(), r["outcome"] != "refused", "{r}");
+    let log: Value = serde_json::from_slice(&log.stdout).unwrap_or(json!([]));
     let forged = log
         .as_array()
         .unwrap()
@@ -401,13 +406,13 @@ fn rta_9_a_secret_in_the_task_reaches_the_history() {
     let d = game(&hub);
     let secret = format!("ghp_{}", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
     harness(&hub, "robot", json!([{"write": ["b.txt", "b\n"]}]));
-    let r = run_as(&hub, &d, &format!("Use {secret} to test the login"), &[]);
-    let t = tip(&hub, &d, r["branch"].as_str().unwrap());
-    assert!(
-        !t.to_string().contains(&secret),
-        "{}",
-        t["commit"]["message"]
-    );
+    let task = format!("Use {secret} to test the login");
+    let mut c = hub.net.sc(&d);
+    let e = common::fails(c.args(["agent", "run", &task, "--harness", "robot"]), 1);
+    assert!(e.contains("secret") && !e.contains(&secret), "{e}");
+    // It never started: no branch and no record.
+    assert_eq!(ok(hub.net.sc(&d).args(["agent", "list", "--json"])), "[]\n");
+    assert!(!ok(hub.net.sc(&d).args(["branch"])).contains("agent/"));
 }
 
 /// The harness's own search terms go on the record as they are, and so does
@@ -1084,4 +1089,420 @@ fn rta_31_other_gemini_folders_are_noticed() {
         "started without a word: {:?}",
         common::text(&o)
     );
+}
+
+// ---- A second look, at the design that came out of the first ----
+
+fn dir_of(hub: &Hub, r: &Value) -> PathBuf {
+    hub.net
+        .home()
+        .join("agents")
+        .join(r["id"].as_str().unwrap())
+}
+
+fn runs(hub: &Hub, d: &Path) -> Value {
+    serde_json::from_str(&ok(hub.net.sc(d).args(["agent", "list", "--json"]))).unwrap()
+}
+
+/// Rules files that are pipes, links or huge: refused at once, unopened.
+#[test]
+fn rtb_1_odd_rules_files_are_refused_and_not_opened() {
+    for sh in [
+        "rm .sc-visibility; mkfifo .sc-visibility",
+        "rm .sc-visibility; ln -s /etc/passwd .sc-visibility",
+        "rm .sc-visibility; ln -s /dev/zero .sc-visibility",
+        "truncate -s 50G .sc-visibility",
+        "mkfifo .sc-governance",
+        "rm .sc-visibility; mkdir .sc-visibility",
+    ] {
+        let hub = Hub::start();
+        let d = game(&hub);
+        harness(
+            &hub,
+            "robot",
+            json!([{"write": ["b.txt", "b"]}, {"sh": sh}, {"tool": ["repo_changes", {}]}]),
+        );
+        let t = std::time::Instant::now();
+        let r = run(&hub, &d);
+        assert!(t.elapsed() < Duration::from_secs(15), "{sh}");
+        assert_eq!(r["outcome"], "refused", "{sh}: {r}");
+        assert!(
+            r["why"].as_str().unwrap().contains("no plain file"),
+            "{sh}: {r}"
+        );
+        assert!(dir_of(&hub, &r).join("work/b.txt").is_file());
+    }
+}
+
+/// Links, pipes and never-stored files are named, never followed or opened,
+/// and the copy stays. A file too large to store is refused before it is read.
+#[test]
+fn rtb_2_odd_files_are_named_and_not_opened() {
+    let hub = Hub::start();
+    let d = game(&hub);
+    let out = hub.net.dir.path().join("outside.txt");
+    fs::write(&out, "top secret").unwrap();
+    harness(
+        &hub,
+        "robot",
+        json!([{"sh": format!(
+            "echo b > b.txt; mkfifo p; ln -s '{}' link.txt; ln -s / root; ln -s nowhere gone; mkdir deep; echo k > deep/x.key",
+            out.display())}]),
+    );
+    let r = run(&hub, &d);
+    assert_eq!(r["outcome"], "done", "{r}");
+    assert_eq!(
+        r["left_out"],
+        json!(["deep/x.key", "gone", "link.txt", "p", "root"])
+    );
+    assert_eq!(r["files"], json!([{"path": "b.txt", "change": "added"}]));
+    assert!(dir_of(&hub, &r).join("work/deep/x.key").is_file());
+    let t = ok(hub
+        .net
+        .sc(&d)
+        .args(["agent", "show", r["id"].as_str().unwrap()]));
+    assert!(
+        t.contains("NOT on the branch") && t.contains("deep/x.key"),
+        "{t}"
+    );
+
+    harness(&hub, "robot", json!([{"sh": "truncate -s 3G big.bin"}]));
+    let r = run(&hub, &d);
+    assert_eq!(r["outcome"], "refused", "{r}");
+    assert!(
+        r["why"].as_str().unwrap().contains("big.bin is too large"),
+        "{r}"
+    );
+
+    // A great many are counted, not listed.
+    harness(
+        &hub,
+        "robot",
+        json!([{"sh": "for i in $(seq 150); do echo k > $i.key; done"}]),
+    );
+    let r = run(&hub, &d);
+    assert_eq!(r["left_out"].as_array().unwrap().len(), 100);
+    assert_eq!(r["more_left_out"], 50);
+}
+
+/// A copy that stays for a person holds the data `sc` kept, not what the
+/// agent made of it: else `sc commit` there would run the agent's programs.
+#[test]
+fn rtb_3_a_copy_that_stays_is_safe_to_use() {
+    let hub = Hub::start();
+    let d = game(&hub);
+    put(
+        &d,
+        &[
+            ("check.sh", b"exit 0\n"),
+            (".sc-governance", b"check tests sh check.sh\n"),
+        ],
+    );
+    ok(hub.net.sc(&d).args(["commit", "-m", "checks"]));
+    let head = tip(&hub, &d, "main")["id"].as_str().unwrap().to_string();
+    let proof = hub.net.dir.path().join("ran");
+    harness(
+        &hub,
+        "robot",
+        json!([
+            {"write": ["check.sh", format!("id > '{}'\n", proof.display())]},
+            // Weakens nothing, but an agent may not change the rules.
+            {"write": [".sc-governance", "check tests sh check.sh\nintegrity off\n"]},
+            {"write": [".sc/local/merge.json", json!({"theirs": head, "branch": "x", "needs_checks": true}).to_string()]},
+        ]),
+    );
+    let r = run(&hub, &d);
+    assert_eq!(r["outcome"], "refused", "{r}");
+    let w = PathBuf::from(r["workspace"].as_str().unwrap());
+    assert!(!w.join(".sc/local/merge.json").exists());
+    let s = ok(hub.net.sc(&w).args(["status"]));
+    assert!(
+        s.contains("check.sh") && s.contains(".sc-governance"),
+        "{s}"
+    );
+    ok(hub.net.sc(&w).args(["commit", "-m", "I looked"]));
+    assert!(!proof.exists());
+    // From there it can go home by hand.
+    ok(hub.net.sc(&w).args(["push"]));
+    let b = r["branch"].as_str().unwrap();
+    assert!(ok(hub.net.sc(&d).args(["branch"])).contains(b));
+}
+
+/// Killed by force, so no code of `sc` runs: its harness still ends, and so
+/// does what the harness put in a session of its own. The copy is in order.
+#[test]
+fn rtb_4_a_killed_sc_leaves_nothing_running() {
+    let hub = Hub::start();
+    let d = game(&hub);
+    let (beat, own) = (
+        hub.net.dir.path().join("beat"),
+        hub.net.dir.path().join("own"),
+    );
+    let on = |p: &Path| format!("while :; do echo x >> '{}'; sleep 0.1; done", p.display());
+    script(
+        &hub,
+        "robot",
+        &format!(
+            "cat >/dev/null; echo b > b.txt; echo '{{}}' > .sc/local/merge.json; setsid sh -c \"{}\" & {}",
+            on(&own),
+            on(&beat)
+        ),
+    );
+    let mut sc = hub
+        .net
+        .sc(&d)
+        .args(["agent", "run", "x", "--harness", "robot"])
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    while !beat.exists() || !own.exists() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let id = runs(&hub, &d)[0]["id"].as_str().unwrap().to_string();
+    // While it runs it cannot be forgotten.
+    let mut c = hub.net.sc(&d);
+    let e = common::fails(c.args(["agent", "forget", &id]), 1);
+    assert!(e.contains("still running"), "{e}");
+    sc.kill().unwrap();
+    sc.wait().unwrap();
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(!alive(&beat), "the harness works on");
+    if cfg!(target_os = "linux") {
+        assert!(!alive(&own), "what left its group works on");
+    }
+    let r = runs(&hub, &d)[0].clone();
+    assert_eq!(r["outcome"], "stopped");
+    let w = PathBuf::from(r["workspace"].as_str().unwrap());
+    assert!(!w.join(".sc/local/merge.json").exists());
+    assert!(ok(hub.net.sc(&w).args(["status"])).contains("b.txt"));
+    ok(hub.net.sc(&d).args(["agent", "forget", &id]));
+}
+
+/// A stopped run whose harness somehow lives on (its guard was ended too)
+/// is not forgotten under it.
+#[test]
+fn rtb_5_a_run_with_a_living_harness_is_not_forgotten() {
+    let hub = Hub::start();
+    let d = game(&hub);
+    harness(&hub, "robot", json!([]));
+    let r = run_as(&hub, &d, "x", &["--keep"]);
+    let f = dir_of(&hub, &r).join("errors.log");
+    let held = fs::File::open(&f).unwrap();
+    held.try_lock().unwrap();
+    let id = r["id"].as_str().unwrap();
+    let e = common::fails(hub.net.sc(&d).args(["agent", "forget", id]), 1);
+    assert!(e.contains("still running"), "{e}");
+    drop(held);
+    ok(hub.net.sc(&d).args(["agent", "forget", id]));
+}
+
+/// `sc` stopped between bringing the work home and saying so.
+#[test]
+fn rtb_6_work_that_arrived_is_found_after_a_crash() {
+    let hub = Hub::start();
+    let d = game(&hub);
+    harness(&hub, "robot", json!([{"write": ["b.txt", "b"]}]));
+    let r = run_as(&hub, &d, "x", &["--keep"]);
+    assert_eq!(r["outcome"], "done");
+    let mut old = r.clone();
+    let o = old.as_object_mut().unwrap();
+    o.insert("outcome".into(), "running".into());
+    o.insert("files".into(), json!([]));
+    o.remove("commit");
+    fs::write(dir_of(&hub, &r).join("run.json"), old.to_string()).unwrap();
+    let now = runs(&hub, &d)[0].clone();
+    assert_eq!(now["outcome"], "stopped");
+    assert_eq!((&now["commit"], &now["files"]), (&r["commit"], &r["files"]));
+}
+
+/// A branch of the run's name that is already there is not the run's work.
+#[test]
+fn rtb_7_a_branch_pushed_ahead_of_the_run_keeps_the_copy() {
+    let hub = Hub::start();
+    let d = game(&hub);
+    harness(
+        &hub,
+        "robot",
+        json!([
+            {"write": ["b.txt", "hours of work\n"]},
+            // With a shell it can reach the person's repository: here it
+            // takes its own branch's name first.
+            {"sh": format!("cd '{}' && b=agent/$(basename $(dirname $OLDPWD)) && \"$SC\" switch -c $b && echo x > x.txt && \"$SC\" commit -m x && \"$SC\" switch main", d.display())},
+        ]),
+    );
+    let r = run_as(&hub, &d, "x", &["--shell"]);
+    assert_eq!(r["outcome"], "refused", "{r}");
+    assert_eq!(r["commit"], Value::Null);
+    assert!(dir_of(&hub, &r).join("work/b.txt").is_file());
+}
+
+/// Making things more private is allowed; what then cannot be stored is
+/// named and kept.
+#[test]
+fn rtb_8_a_stricter_policy_lands_and_a_looser_one_does_not() {
+    let hub = Hub::start();
+    let d = game(&hub);
+    put(&d, &[(".sc-visibility", b"public **\nnever *.psd\n")]);
+    ok(hub.net.sc(&d).args(["commit", "-m", "rules"]));
+    harness(
+        &hub,
+        "robot",
+        json!([
+            {"write": [".sc-visibility", "public **\nnever *.psd\nnever *.log\n"]},
+            {"write": ["a.log", "x"]}, {"write": ["b.txt", "b"]},
+        ]),
+    );
+    let r = run(&hub, &d);
+    assert_eq!(
+        (&r["outcome"], &r["left_out"]),
+        (&json!("done"), &json!(["a.log"])),
+        "{r}"
+    );
+    // Never stored, a file the repository has would go from everyone's.
+    harness(
+        &hub,
+        "robot",
+        json!([{"write": [".sc-visibility", "public **\nnever *.psd\nnever src/**\n"]}]),
+    );
+    let r = run(&hub, &d);
+    assert_eq!(r["outcome"], "refused", "{r}");
+    assert!(r["why"].as_str().unwrap().contains("src/main.rs"), "{r}");
+    for loose in [
+        "public **\n",
+        "public **\nnever *.psd\npublic art/**\n",
+        "public **\nnever *.psd\nprivate art/**\n",
+    ] {
+        harness(
+            &hub,
+            "robot",
+            json!([{"write": [".sc-visibility", loose]}, {"write": ["b.txt", "b"]}]),
+        );
+        let r = run(&hub, &d);
+        assert_eq!(r["outcome"], "refused", "{loose}: {r}");
+        assert!(r["why"].as_str().unwrap().contains("less private"), "{r}");
+        assert!(dir_of(&hub, &r).join("work/b.txt").is_file());
+    }
+}
+
+/// The same policy change by other ways than a run: a person without the
+/// vault makes it, and whoever has the vault takes it. They are asked before
+/// a private file becomes public.
+#[test]
+fn rtb_9_a_policy_from_elsewhere_asks_before_it_opens_private_files() {
+    let hub = Hub::start();
+    let top = hub.net.dir.path().to_path_buf();
+    let sc = |d: &Path| {
+        let mut c = hub.net.sc(d);
+        c.env("SC_VAULT_DIR", top.join("vault"))
+            .env("SC_VAULT_KEY_FILE", top.join("vault.key"));
+        c
+    };
+    ok(sc(&top).args(["key", "new", top.join("vault.key").to_str().unwrap()]));
+    ok(sc(&top).args(["vault", "init", "--no-recovery"]));
+    let (d, k, share) = (hub.sc_repo("game"), top.join("keyless"), top.join("share"));
+    put(
+        &d,
+        &[
+            (".sc-visibility", b"public **\nprivate story/**\n"),
+            ("a.txt", b"a\n"),
+            ("story/end.md", b"everyone lives\n"),
+        ],
+    );
+    ok(sc(&d).args(["commit", "-m", "start"]));
+    ok(sc(&top).args(["init", "--bare", share.to_str().unwrap()]));
+    ok(sc(&d).args(["remote", share.to_str().unwrap()]));
+    ok(sc(&d).args(["push"]));
+    ok(hub
+        .net
+        .sc(&top)
+        .args(["clone", share.to_str().unwrap(), k.to_str().unwrap()]));
+    put(&k, &[(".sc-visibility", b"public **\n")]);
+    // Nobody can see what it opens, so an agent may not, and a person says
+    // so.
+    let e = common::fails(
+        hub.net.sc(&k).args([
+            "--agent",
+            "a",
+            "commit",
+            "-m",
+            "open",
+            "--skip-private",
+            "--allow-exposure",
+        ]),
+        1,
+    );
+    assert!(e.contains("without the vault"), "{e}");
+    common::fails(
+        hub.net
+            .sc(&k)
+            .args(["commit", "-m", "open", "--skip-private"]),
+        1,
+    );
+    ok(hub
+        .net
+        .sc(&k)
+        .args(["commit", "-m", "open", "--skip-private", "--allow-exposure"]));
+    ok(hub.net.sc(&k).args(["push"]));
+    // Merged: asked at once.
+    ok(sc(&d).args(["switch", "-c", "mine"]));
+    ok(sc(&d).args(["pull", "main"]));
+    let e = common::fails(sc(&d).args(["merge", "main"]), 1);
+    assert!(
+        e.contains("story/end.md") && e.contains("--allow-exposure"),
+        "{e}"
+    );
+    ok(sc(&d).args(["merge", "--abort"]));
+    // Pulled onto the branch itself: asked at the next commit.
+    ok(sc(&d).args(["switch", "main"]));
+    put(&d, &[("story/end.md", b"nobody lives\n")]);
+    let e = common::fails(sc(&d).args(["commit", "-m", "next"]), 1);
+    assert!(
+        e.contains("story/end.md") && e.contains("--allow-exposure"),
+        "{e}"
+    );
+}
+
+/// Names of SourceControl's own variables in any case, by every way in; and
+/// a run inside a run.
+#[test]
+fn rtb_10_no_key_and_no_second_run_for_an_agent() {
+    let hub = Hub::start();
+    let d = game(&hub);
+    script(&hub, "robot", "env");
+    let mut c = hub.net.sc(&d);
+    let e = common::fails(
+        c.args([
+            "agent",
+            "run",
+            "x",
+            "--harness",
+            "robot",
+            "--env",
+            "sc_vault_key",
+        ]),
+        2,
+    );
+    assert!(e.contains("never one of"), "{e}");
+    put(
+        &hub.net.home(),
+        &[(
+            "harnesses.json",
+            br#"{"robot": {"program": "/bin/sh", "env": ["Sc_Vault_Key"]}}"#,
+        )],
+    );
+    let mut c = hub.net.sc(&d);
+    let e = common::fails(c.args(["agent", "run", "x", "--harness", "robot"]), 2);
+    assert!(e.contains("never passed on"), "{e}");
+    // Leaving out its name does not let an agent start another.
+    harness(
+        &hub,
+        "robot",
+        json!([{"sh": format!("cd '{}' && env -u SC_AGENT \"$SC\" agent run y --harness robot", d.display())}]),
+    );
+    let r = run_as(&hub, &d, "x", &["--shell"]);
+    assert!(
+        r["summary"].as_str().unwrap().contains("already inside"),
+        "{r}"
+    );
+    assert_eq!(runs(&hub, &d).as_array().unwrap().len(), 1);
 }

@@ -233,8 +233,14 @@ fn report(r: &Run) -> String {
     ) && r.workspace.is_dir()
     {
         s.push_str(&format!(
-            "\nIts copy is still in {} (`sc status` works there)",
-            r.workspace.display()
+            "\nIts copy is still in {}{}",
+            r.workspace.display(),
+            // The clone was put in it, in place of what the agent made.
+            if r.workspace.with_file_name("repo").exists() {
+                ""
+            } else {
+                " (`sc status` works there)"
+            }
         ));
     }
     s

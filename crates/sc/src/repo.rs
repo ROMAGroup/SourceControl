@@ -96,7 +96,7 @@ pub enum RepoError {
     )]
     Looser(String),
     /// Public files an agent would take away from everyone.
-    #[error("commit refused: .sc-visibility here no longer makes {} file(s) public: {}. Without the vault this commit would delete them for everyone. A person makes this change, with the vault open", .0.len(), .0.join(", "))]
+    #[error("commit refused: .sc-visibility here takes {} file(s) out of what is public: {}. This commit would delete them for everyone who takes it. A person makes this change (with the vault open, private files are kept)", .0.len(), .0.join(", "))]
     Hidden(Vec<String>),
     /// Private files exist but no vault is configured.
     #[error(
@@ -2139,14 +2139,29 @@ impl Repo {
             {
                 return Err(RepoError::Looser(why));
             }
-            // Files turned private are left out of this commit, which reads
-            // as deleted for everyone who takes it.
-            let hidden: Vec<String> = entries
+        }
+        // Files that are public here and that the working policy takes out
+        // of the tree: this commit would read as deleting them, and whoever
+        // takes it loses them. With the vault, private ones are carried.
+        // (A repository that came from Git may hold files of a kind never
+        // stored here; that is not this change's doing.)
+        if opts.by.agent.is_some() && parent.is_some() {
+            let new = fs::read_to_string(self.root.join(policy::POLICY_FILE)).unwrap_or_default();
+            let changed = self.policy_text(&parent_snap, v)? != new;
+            let hidden: Vec<String> = parent_snap
                 .iter()
-                .filter(|e| e.class == Class::Private && parent_snap.contains_key(&e.rel))
-                .map(|e| e.rel.clone())
+                .filter(|(p, e)| {
+                    e.class == Class::Public
+                        && match pol.classify(p) {
+                            Class::Public => false,
+                            Class::Private => blind,
+                            Class::Never => changed,
+                        }
+                        && self.root.join(p).exists()
+                })
+                .map(|(p, _)| p.clone())
                 .collect();
-            if !hidden.is_empty() && opts.by.agent.is_some() {
+            if !hidden.is_empty() {
                 return Err(RepoError::Hidden(hidden));
             }
         }

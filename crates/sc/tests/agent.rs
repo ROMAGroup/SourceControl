@@ -818,3 +818,155 @@ fn t172_t177_built_in_harnesses_are_started_safely() {
     let s = fs::read_to_string(&out).unwrap();
     assert!(line(&s, "local") && line(&s, "--agent"), "{s}");
 }
+
+/// Which guards a built-in harness is started with, where each matters.
+#[cfg(unix)]
+#[test]
+fn t170_t172_what_a_built_in_harness_may_use() {
+    use std::os::unix::fs::PermissionsExt;
+    let hub = Hub::start();
+    let top = hub.net.dir.path().to_path_buf();
+    let (bin, out) = (top.join("bin"), top.join("args"));
+    let ends = [
+        (
+            "claude",
+            r#"{"type":"result","is_error":false,"result":"ok"}"#,
+        ),
+        ("codex", r#"{"type":"turn.completed","usage":{}}"#),
+        ("gemini", r#"{"type":"result","status":"success"}"#),
+    ];
+    for (name, end) in ends {
+        put(&bin, &[(name, format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\ncat \"$GEMINI_CLI_SYSTEM_SETTINGS_PATH\" >> '{0}' 2>/dev/null\ncat > /dev/null\necho '{end}'\n", out.display()).as_bytes())]);
+        fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let sc = |d: &Path| {
+        let mut c = hub.net.sc(d);
+        c.env("SC_VAULT_DIR", top.join("vault"))
+            .env("SC_VAULT_KEY_FILE", top.join("vault.key"))
+            .env(
+                "PATH",
+                format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+            );
+        c
+    };
+    ok(sc(&top).args(["key", "new", top.join("vault.key").to_str().unwrap()]));
+    ok(sc(&top).args(["vault", "init", "--no-recovery"]));
+    let d = hub.sc_repo("game");
+    put(
+        &d,
+        &[
+            (".sc-visibility", b"public **\nprivate story/**\n"),
+            ("a.txt", b"a\n"),
+            ("story/end.md", b"everyone lives\n"),
+        ],
+    );
+    ok(sc(&d).args(["commit", "-m", "start"]));
+    let go = |h: &str, more: &[&str]| -> (String, Value) {
+        let r: Value = serde_json::from_str(&ok(sc(&d)
+            .args(["agent", "run", "x", "--json", "--harness", h])
+            .args(more)))
+        .unwrap();
+        (fs::read_to_string(&out).unwrap(), r)
+    };
+    let settings = |s: &str| -> Value { serde_json::from_str(s.lines().last().unwrap()).unwrap() };
+
+    // The harness's own search goes to a search service: never with private
+    // files at hand, though the web is open otherwise.
+    for (h, on) in [
+        ("claude", "WebSearch"),
+        ("codex", "web_search='live'"),
+        ("gemini", "google_web_search"),
+    ] {
+        let has = |s: &str| s.contains(on) != (h == "gemini");
+        assert!(has(&go(h, &[]).0), "{h}");
+        assert!(
+            !has(&go(h, &["--with-private"]).0),
+            "{h} with private files"
+        );
+        assert!(!has(&go(h, &["--host", "docs.rs"]).0), "{h} with one host");
+    }
+    // Gemini CLI: nothing from elsewhere runs or connects.
+    let (s, _) = go("gemini", &[]);
+    let v = settings(&s);
+    assert_eq!(v["hooksConfig"]["enabled"], false, "{v}");
+    assert_eq!(v["mcp"]["allowed"], json!(["sourcecontrol"]), "{v}");
+    let off = v["tools"]["exclude"].to_string();
+    assert!(
+        off.contains("run_shell_command") && off.contains("web_fetch"),
+        "{off}"
+    );
+    let (s, _) = go("gemini", &["--shell"]);
+    assert!(
+        !settings(&s)["tools"]["exclude"]
+            .to_string()
+            .contains("run_shell_command")
+    );
+    // Codex: the copy is untrusted, in a form its dots cannot break.
+    let (s, r) = go("codex", &[]);
+    let want = format!(
+        "projects={{'{}'={{trust_level='untrusted'}}}}",
+        r["workspace"].as_str().unwrap()
+    );
+    assert!(s.lines().any(|l| l == want), "{want}: {s}");
+    // What was said may hold anything: for the person's eyes only.
+    let run = hub
+        .net
+        .home()
+        .join("agents")
+        .join(r["id"].as_str().unwrap());
+    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&run), 0o700);
+    for f in ["transcript.jsonl", "errors.log"] {
+        assert_eq!(mode(&run.join(f)), 0o600, "{f}");
+    }
+    // An agent does not hand itself tools elsewhere.
+    fs::remove_file(&out).unwrap();
+    let e = fails(
+        sc(&d).args(["--agent", "a", "agent", "connect", "claude"]),
+        1,
+    );
+    assert!(e.contains("a person connects") && !out.exists(), "{e}");
+}
+
+#[test]
+fn t175_messages_too_long_or_many_are_refused() {
+    let hub = Hub::start();
+    let d = game(&hub);
+    let start = || {
+        let mut c = hub.net.sc(&d);
+        c.args(["agent", "mcp"]);
+        Tools::start(c)
+    };
+    let mut t = start();
+    let ping = json!({"jsonrpc": "2.0", "id": 1, "method": "ping"});
+    let note = json!({"jsonrpc": "2.0", "method": "notifications/x"});
+    t.send(&json!([ping, note, 3]).to_string());
+    let v = t.next();
+    assert_eq!((v.as_array().unwrap().len(), &v[0]["id"]), (2, &json!(1)));
+    assert_eq!(v[1]["error"]["code"], -32600);
+    t.send(&json!([note]).to_string());
+    t.send(&Value::from(vec![ping; 51]).to_string());
+    assert_eq!(t.next()["error"]["code"], -32600);
+    // One line without an end does not fill the memory: it is cut off.
+    let mut t = start();
+    let mut to = t.to.take().unwrap();
+    let w = std::thread::spawn(move || {
+        let part = vec![b' '; 1 << 20];
+        (0..64).take_while(|_| to.write_all(&part).is_ok()).count()
+    });
+    assert_eq!(t.next()["error"]["message"], "message too long");
+    assert!(w.join().unwrap() < 64, "it read all of it");
+}
+
+#[test]
+fn a_run_takes_part_of_a_minute() {
+    let hub = Hub::start();
+    let d = game(&hub);
+    harness(&hub, &[("robot", json!([]))]);
+    for bad in ["0", "-1", "NaN", "inf", "20000"] {
+        let mut c = hub.net.sc(&d);
+        c.args(["agent", "run", "x", "--harness", "robot"])
+            .arg(format!("--minutes={bad}"));
+        fails(&mut c, 2);
+    }
+}
