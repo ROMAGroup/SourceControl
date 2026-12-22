@@ -680,12 +680,18 @@ fn rv_24_roll_back_waits_for_a_reader_of_the_old_vault() {
                 .expect("no retired vault");
             let g = fs::File::open(old.join("index")).unwrap();
             // Let go of the old vault about halfway through the roll-back's
-            // wait, and of the copy only at the end. `retry_io` waits longer
-            // where the system timer is coarse, so go through its own sleeps
-            // once (the second rename) and a half (the roll-back).
+            // wait, and of the copy only at the end. How long `retry_io`
+            // waits depends on the machine, so make the same refused renames
+            // here: once for the second rename, half again for the roll-back.
+            let busy = tempfile::tempdir().unwrap();
+            let from = busy.path().join("a");
+            fs::create_dir(&from).unwrap();
+            let b = fs::File::create(from.join("open")).unwrap();
             for n in (1..=200u64).chain(1..=100) {
+                fs::rename(&from, busy.path().join("b")).unwrap_err();
                 std::thread::sleep(Duration::from_millis(n.min(10)));
             }
+            drop(b);
             drop(g);
             wait_until(&done, || false);
             drop(f);

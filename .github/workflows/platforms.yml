@@ -19,5 +19,7 @@ jobs:
       - run: cargo test -p sc --test redteam_vault_lock --no-run
       - shell: bash
         run: |
-          for i in 1 2 3 4 5 6; do echo "alone $i"; cargo test -q -p sc --test redteam_vault_lock -- --nocapture rv_24 rv_y 2>&1 | grep -E "test result|gave up|panicked|could not restore" || true; done
-          for i in 1 2 3 4; do echo "whole suite $i"; cargo test -q -p sc --test redteam_vault_lock -- --nocapture 2>&1 | grep -E "test result|gave up|panicked|could not restore|rotations failed" || true; done
+          run() { echo "$1"; shift; cargo test -q -p sc --test redteam_vault_lock -- "$@" 2>&1 | grep -E "test result|panicked|could not restore" || true; }
+          for i in 1 2 3; do run "alone $i" rv_24; done
+          for i in 1 2 3 4 5; do run "suite as the PR would have it $i" --skip rv_x --skip rv_y; done
+          for i in 1 2 3; do run "suite under the reader stress $i"; done
