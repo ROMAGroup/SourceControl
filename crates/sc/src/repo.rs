@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod git;
-pub(crate) use git::git as git_command;
+pub(crate) use git::{for_git, git as git_command};
 mod graph;
 mod locks;
 pub use git::{BridgedBranch, ExportResult, GitOrigin, ImportOpts, ImportResult};

@@ -222,6 +222,7 @@ fn is_id(s: &str) -> bool {
 impl Hub {
     /// A git command in `dir` that may reach `repo`'s address and no other.
     fn git(&self, dir: &Path, signed_in: bool, repo: &RepoName) -> Result<Command> {
+        let dir = &crate::repo::for_git(dir);
         let mut c = crate::repo::git_command(dir);
         c.args([
             "-c",
@@ -322,31 +323,16 @@ impl Hub {
         {
             return refused(&at, w);
         }
-        let mut tries = 0;
-        loop {
-            let sent = self.out.sending(tool, &at)?;
-            let before = size_of(dir);
-            let r = watched(c, dir, input, before.saturating_add(limit), time);
-            let got = size_of(dir).saturating_sub(before);
-            let (how, why) = match &r {
-                Ok(_) => ("ok", None),
-                Err(e) => ("failed", Some(e.to_string())),
-            };
-            self.out.ended(sent, how, None, got, why)?;
-            // On Windows git now and then finds its own settings file in
-            // use, by one of its own programs or a virus scanner.
-            match &r {
-                Err(GithubError::Answer(m))
-                    if cfg!(windows)
-                        && tries < 3
-                        && m.contains("while reading the configuration files") =>
-                {
-                    tries += 1;
-                    std::thread::sleep(Duration::from_millis(100 * tries));
-                }
-                _ => return r,
-            }
-        }
+        let sent = self.out.sending(tool, &at)?;
+        let before = size_of(dir);
+        let r = watched(c, dir, input, before.saturating_add(limit), time);
+        let got = size_of(dir).saturating_sub(before);
+        let (how, why) = match &r {
+            Ok(_) => ("ok", None),
+            Err(e) => ("failed", Some(e.to_string())),
+        };
+        self.out.ended(sent, how, None, got, why)?;
+        r
     }
 
     /// Branches, tags and whether anyone can read the repository. Asks
