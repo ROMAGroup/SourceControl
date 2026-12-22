@@ -705,3 +705,118 @@ fn g17_a_pull_stopped_between_the_files_and_the_branch_goes_on() {
         }
     }
 }
+
+/// A file somebody locked holds a branch where it is when GitHub rewrites
+/// its history, as it does for any change.
+#[test]
+fn g18_a_rewrite_does_not_take_a_locked_file() {
+    for bare in [false, true] {
+        let w = World::new(&[("a.rs", b"a\n"), (".sc-visibility", b"public **\n")]);
+        let d = w.following("mine", bare);
+        let at = if bare {
+            // Locks of a shared repository are taken from a copy of it.
+            w.at(&w.top, &["clone", "mine", "copy"]);
+            w.top.join("copy")
+        } else {
+            d.clone()
+        };
+        w.at(&at, &["lock", "a.rs"]);
+        w.rewrite(&[("a.rs", b"b\n")], "again");
+        let (_, said) = w.go(&d, &["--person", "bob", "github", "pull"]);
+        let now = w.at(&d, &["cat", "main", "a.rs"]);
+        assert_eq!(now, "a\n", "bare {bare}: {said}");
+        assert!(said.contains("lock"), "bare {bare}: {said}");
+        w.at(&at, &["unlock", "a.rs"]);
+        let (_, said) = w.go(&d, &["github", "pull"]);
+        let now = w.at(&d, &["cat", "main", "a.rs"]);
+        assert_eq!(now, "b\n", "bare {bare}: {said}");
+    }
+}
+
+/// Going on from GitHub's is refused while a merge waits: what was settled
+/// in it would be lost.
+#[test]
+fn g19_no_going_on_from_githubs_during_a_merge() {
+    let w = World::new(&[("a.rs", b"a\n")]);
+    let d = w.following("mine", false);
+    w.at(&d, &["switch", "-c", "x"]);
+    put(&d, &[("a.rs", b"x\n")]);
+    w.at(&d, &["commit", "-m", "x"]);
+    w.at(&d, &["switch", "main"]);
+    put(&d, &[("a.rs", b"mine\n")]);
+    w.at(&d, &["commit", "-m", "mine"]);
+    w.rewrite(&[("b.rs", b"b\n")], "again");
+    assert_eq!(w.go(&d, &["merge", "x"]).0, Some(1));
+    put(&d, &[("a.rs", b"settled\n")]);
+    let (code, said) = w.go(&d, &["github", "pull", "--take-github"]);
+    assert!(
+        code != Some(0) && said.contains("a merge is in progress"),
+        "{said}"
+    );
+    assert_eq!(fs::read(d.join("a.rs")).unwrap(), b"settled\n");
+    assert_eq!(w.at(&d, &["cat", "main", "a.rs"]), "mine\n");
+}
+
+/// Uncommitted files that are as the other side has them are only a stopped
+/// move where the branch would just move along. In a real merge they are
+/// changes like any other.
+#[test]
+fn g20_a_merge_does_not_take_uncommitted_files_for_its_own() {
+    let w = World::new(&[("a.rs", b"a\n")]);
+    let d = w.following("mine", false);
+    w.at(&d, &["switch", "-c", "x"]);
+    put(&d, &[("b.rs", b"b\n")]);
+    w.at(&d, &["commit", "-m", "x"]);
+    w.at(&d, &["switch", "main"]);
+    put(&d, &[("c.rs", b"c\n")]);
+    w.at(&d, &["commit", "-m", "mine"]);
+    put(&d, &[("b.rs", b"b\n")]);
+    let (code, said) = w.go(&d, &["merge", "x"]);
+    assert!(code == Some(1) && said.contains("uncommitted"), "{said}");
+}
+
+/// A private repository does not come in where our own rules would make its
+/// files public: that is a person's to say.
+#[test]
+fn g21_our_open_rules_do_not_open_a_private_repository() {
+    let w = World::new(&[("plan.rs", b"SECRETPLAN\n")]);
+    w.hub.make_private("ann/engine");
+    let mut login = w.hub.net.sc(&w.top);
+    login
+        .args(["github", "login", "--with-token"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null());
+    let mut login = login.spawn().unwrap();
+    use std::io::Write;
+    let token = common::hub::TOKEN.as_bytes();
+    login.stdin.take().unwrap().write_all(token).unwrap();
+    assert!(login.wait().unwrap().success());
+    let d = w.fresh("own", false);
+    put(&d, &[(".sc-visibility", b"public **\n"), ("a.rs", b"a\n")]);
+    w.at(&d, &["commit", "-m", "ours"]);
+    let v = w.hub.vault();
+    let mut said = String::new();
+    for a in [
+        &["github", "connect", "ann/engine"][..],
+        &["github", "pull"],
+    ] {
+        let mut c = w.hub.net.sc(&d);
+        said += &format!("{:?}\n", run(c.envs(v.clone()).args(a)));
+    }
+    assert!(said.contains("--as-marked"), "{said}");
+    let mut st = vec![d.join(".sc")];
+    while let Some(x) = st.pop() {
+        for e in fs::read_dir(&x).unwrap().flatten() {
+            if e.path().is_dir() {
+                st.push(e.path());
+            } else {
+                let raw = fs::read(e.path()).unwrap();
+                assert!(
+                    !raw.windows(10).any(|w| w == b"SECRETPLAN"),
+                    "{:?}\n{said}",
+                    e.path()
+                );
+            }
+        }
+    }
+}
