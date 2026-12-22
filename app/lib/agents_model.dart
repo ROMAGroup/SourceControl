@@ -10,11 +10,9 @@ import 'sc_source.dart';
 
 /// What every screen's state can do.
 abstract class ScreenModel extends ChangeNotifier {
-  ScreenModel({
-    DateTime Function()? clock,
-    void Function(String line)? onEvent,
-  }) : _clock = clock ?? DateTime.now,
-       _onEvent = onEvent;
+  ScreenModel({DateTime Function()? clock, void Function(String line)? onEvent})
+    : _clock = clock ?? DateTime.now,
+      _onEvent = onEvent;
 
   final DateTime Function() _clock;
   final void Function(String line)? _onEvent;

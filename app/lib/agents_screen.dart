@@ -143,9 +143,7 @@ class AgentsScreen extends StatelessWidget {
               ? Panel(
                   title: 'Run',
                   tokens: t,
-                  children: [
-                    Empty('Choose a run to see what it did.', t),
-                  ],
+                  children: [Empty('Choose a run to see what it did.', t)],
                 )
               : _RunPanel(run: run, reached: model.reached, tokens: t),
         ),
@@ -353,8 +351,7 @@ class _RunsPanel extends StatelessWidget {
           button: true,
           child: Pressable(
             radius: 0,
-            onPressed: () =>
-                model.select(model.selected == r.id ? null : r.id),
+            onPressed: () => model.select(model.selected == r.id ? null : r.id),
             child: Container(
               color: model.selected == r.id
                   ? tokens.focus.withValues(alpha: 0.10)

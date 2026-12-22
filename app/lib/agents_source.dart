@@ -35,8 +35,7 @@ class AgentRun {
         (f! as Map<String, Object?>)['path']! as String,
     ],
     leftOut: [
-      for (final f in j['left_out'] as List<Object?>? ?? const [])
-        f! as String,
+      for (final f in j['left_out'] as List<Object?>? ?? const []) f! as String,
     ],
     shell: j['shell']! as bool,
     private: j['private']! as bool,
@@ -147,10 +146,11 @@ class CliAgentsSource implements AgentsSource {
       sc.run(['agent', 'harnesses'], (j) => _list(j, Harness.fromJson));
 
   @override
-  Future<List<Reached>> reached(String run) => sc.run(
-    ['agent', 'show', run],
-    (j) => _list((j! as Map<String, Object?>)['reached'], Reached.fromJson),
-  );
+  Future<List<Reached>> reached(String run) => sc.run([
+    'agent',
+    'show',
+    run,
+  ], (j) => _list((j! as Map<String, Object?>)['reached'], Reached.fromJson));
 
   /// The task goes in on standard input: as an argument, one that starts
   /// with a dash would be read as an option. Exit 1 is a run that ended
