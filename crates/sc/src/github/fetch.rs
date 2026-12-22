@@ -453,13 +453,14 @@ fn setting(dir: &Path, key: &str) -> Option<String> {
     (out.status.success() && !v.is_empty()).then_some(v)
 }
 
-/// Deletes a folder. On Windows a program that has just ended, or a virus
-/// scanner, can hold a file in it for a moment.
+/// Deletes a folder, and tries again while it is still there: a program that
+/// is just ending can still write in it or delete its own files (RV96-38),
+/// and on Windows it, or a virus scanner, can hold a file for a moment.
 pub(super) fn remove_dir(dir: &Path) -> std::io::Result<()> {
     let mut tries = 0;
     loop {
         match std::fs::remove_dir_all(dir) {
-            Err(e) if cfg!(windows) && tries < 60 && e.kind() != std::io::ErrorKind::NotFound => {
+            Err(_) if tries < 60 && std::fs::symlink_metadata(dir).is_ok() => {
                 tries += 1;
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -1258,5 +1259,27 @@ mod tests {
             let _ = std::fs::remove_file(g.join(at));
         }
         assert!(mine.join("x").exists());
+    }
+
+    /// RV96-38: a program that still writes in the folder while it goes.
+    #[test]
+    fn rv96_38_a_folder_that_is_still_written_to_goes_too() {
+        for _ in 0..20 {
+            let top = tempfile::tempdir().unwrap();
+            let dir = top.path().join("s-git");
+            std::fs::create_dir(&dir).unwrap();
+            let (d, go) = (dir.clone(), std::time::Instant::now());
+            let busy = std::thread::spawn(move || {
+                let mut n = 0;
+                while go.elapsed() < Duration::from_millis(60) {
+                    n += 1;
+                    let _ = std::fs::write(d.join(format!("{n}")), b"x");
+                }
+            });
+            std::thread::sleep(Duration::from_millis(20));
+            let _ = remove_dir(&dir);
+            busy.join().unwrap();
+            assert!(!dir.exists());
+        }
     }
 }
