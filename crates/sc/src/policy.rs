@@ -662,6 +662,14 @@ impl Policy {
         }
     }
 
+    /// Whether both hold the same rules in the same order.
+    pub(crate) fn same_rules(&self, other: &Policy) -> bool {
+        self.rules
+            .iter()
+            .map(|r| &r.text)
+            .eq(other.rules.iter().map(|r| &r.text))
+    }
+
     /// Class of a path relative to the repository root, with `/` separators.
     pub fn classify(&self, rel: &str) -> Class {
         let rel: String = rel.nfc().collect();
