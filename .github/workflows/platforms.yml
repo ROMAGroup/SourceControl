@@ -4,25 +4,25 @@ on:
 permissions:
   contents: read
 jobs:
-  sabotage:
+  timing:
     strategy:
       fail-fast: false
       matrix:
-        sab: [head, first, second, back, noback]
+        runner: [1, 2, 3]
     runs-on: windows-latest
     steps:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
-      - if: matrix.sab != 'head'
-        run: git apply sab/${{ matrix.sab }}.patch
-      - run: cargo test -p sc --lib --test redteam_vault_lock --no-run
       - shell: bash
         run: |
-          f() { grep -E "^test result|panicked|could not|FAILED" || true; }
-          for i in 1 2 3; do echo "alone $i"; cargo test -q -p sc --lib rv_24 2>&1 | f; done
-          for i in 1 2; do echo "all unit tests $i"; cargo test -q -p sc --lib 2>&1 | f; done
-          echo "lock suite"; cargo test -q -p sc --test redteam_vault_lock 2>&1 | f
-          echo "under load"
-          cargo test -q -p sc --test redteam_vault_lock >/dev/null 2>&1 & cargo test -q -p sc --lib vault >/dev/null 2>&1 &
-          for i in 1 2 3; do cargo test -q -p sc --lib rv_24 2>&1 | f; done; wait
+          git worktree add ../main 9755ffecf3ab6a42a0d446d1bbafc4f2425d9fe1
+          git worktree add ../head 2dc4a8343c568cb60aa3d1286c24ea7c7b392c48
+          for v in main head; do (cd ../$v && cargo test -p sc --test redteam_receive_names --no-run); done
+          t() { (cd ../$1 && shift && cargo test -q -p sc --test redteam_receive_names -- --nocapture "$@" 2>&1 | grep -E "RN2-14 timings|took|^test result" || true); }
+          for i in 1 2; do for v in main head; do
+            echo "== $v alone $i"; t $v rn2_14
+            echo "== $v whole file $i"; t $v
+          done; done
