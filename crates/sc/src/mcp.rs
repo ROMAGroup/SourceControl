@@ -65,7 +65,7 @@ impl Server {
             // but holds nothing it did not already know.
             (Some(r), _) => r.private,
             (None, Some(d)) => private_here(d)?,
-            (None, None) => false,
+            (None, None) => private_here(&std::env::current_dir()?)?,
         };
         Ok(Outside::new(
             &self.by,

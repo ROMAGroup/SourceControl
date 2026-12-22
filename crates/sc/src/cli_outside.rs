@@ -108,13 +108,16 @@ pub fn finish(r: Res) -> ExitCode {
     }
 }
 
-/// True when private files are readable from the current folder: it is in a
-/// repository whose working tree holds some.
+/// True when an agent in `dir` can read private files: in the working
+/// folder, in this repository's history, in the vault when it is open to
+/// this program, or, outside a repository, an `.env` or key file near by.
 pub fn private_here(dir: &Path) -> Result<bool, Box<dyn std::error::Error>> {
+    if sc::config::vault_is_set() {
+        return Ok(true);
+    }
     match Repo::discover(dir) {
-        Ok(r) => Ok(r.has_private_files()?),
-        // Not in a repository: nothing here says what is private.
-        Err(RepoError::Setup(_)) => Ok(false),
+        Ok(r) => Ok(r.has_private_files()? || r.has_private_history()?),
+        Err(RepoError::Setup(_)) => Ok(sc::policy::secret_files_near(dir)?),
         Err(e) => Err(e.into()),
     }
 }
@@ -260,7 +263,15 @@ pub fn describe(a: &Access) -> String {
     s.push_str(&match a.web {
         Web::Off => "  web     nothing\n".to_string(),
         Web::Listed if a.hosts.is_empty() => "  web     nothing (no `host` lines)\n".to_string(),
-        Web::Listed => format!("  web     only {}\n", list(&a.hosts)),
+        Web::Listed => format!(
+            "  web     only {}{}\n",
+            list(&a.hosts),
+            match &a.within {
+                Some(w) if w.web == Web::Listed && w.hosts != a.hosts =>
+                    format!(", and of those only {}", list(&w.hosts)),
+                _ => String::new(),
+            }
+        ),
         Web::Open => format!(
             "  web     any public site; where private files are readable, only {}\n",
             if a.hosts.is_empty() {
