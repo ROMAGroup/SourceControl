@@ -1,6 +1,8 @@
 //! History and governance: functional tests plus attacks (`t4x_...` names
 //! match threat ids in docs/security/threat-model.md).
 
+mod addrules;
+
 use sc::crypto::Key;
 use sc::gov;
 use sc::repo::{By, CommitOpts, Repo, RepoError};
@@ -737,7 +739,10 @@ fn t51_agent_deny_is_rechecked_at_merge() {
     );
     commit(&g.e, "drop rule", person("p")).unwrap();
     put(&g.e, ".github/ci.yml", "x");
-    commit(&g.e, "ci", agent("claude", "p")).unwrap();
+    // `main`'s rule still binds the branch (issue #44); a client that skips
+    // that check makes the commit all the same.
+    assert!(commit(&g.e, "ci", agent("claude", "p")).is_err());
+    addrules::as_older_sc(&g.e.root, || commit(&g.e, "ci", agent("claude", "p"))).unwrap();
     g.e.repo.switch("main", None, false, &person("x")).unwrap();
     g.e.repo
         .approve("feat", "main", &g.bob, "bob", false, "", &person("bob"))

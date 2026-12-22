@@ -19,6 +19,7 @@
 //! protected, so neither can be weakened without a person's approval.
 //! Governance is always read from the protected branch itself, never from
 //! the branch being merged, so a change cannot approve its own rules.
+//! A branch's own file adds to `main`'s: [`Governance::merge`] (issue #44).
 
 use crate::crypto;
 use globset::{Glob, GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
@@ -67,17 +68,20 @@ fn path_glob(raw: &str) -> Result<GlobSet, globset::Error> {
     b.build()
 }
 
+#[derive(Clone)]
 struct PathRule {
     glob: GlobSet,
     line: usize,
 }
 
+#[derive(Clone)]
 struct OwnerRule {
     glob: GlobSet,
     owners: Vec<String>,
     line: usize,
 }
 
+#[derive(Clone)]
 struct AgentDeny {
     agent: GlobMatcher,
     path: GlobSet,
@@ -98,7 +102,7 @@ pub struct Freeze {
 }
 
 /// A parsed governance file.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Governance {
     branches: Vec<String>,
     protect: Vec<PathRule>,
@@ -121,10 +125,17 @@ pub struct Governance {
     runners: BTreeMap<String, [u8; 32]>,
     tests: Vec<GlobSet>,
     holdout: Vec<GlobSet>,
+    /// Two files merged ([`Governance::merge`]): `main`'s, then the
+    /// branch's own. Empty for a single file.
+    files: Vec<Governance>,
+    /// Merged, and `main` protects or freezes the branch: only `main`'s
+    /// `tests` and `holdout` lines and check scripts decide what a replay
+    /// and the audits put back or skip.
+    main_steers: bool,
 }
 
-/// How findings that a change weakens tests are handled.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+/// How findings that a change weakens tests are handled, strictest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum IntegrityMode {
     /// Agents cannot commit a change with blocking findings at all, and on
@@ -326,6 +337,90 @@ impl Governance {
         Ok(g)
     }
 
+    /// The rules that bind `branch`: `main`'s and the branch's own file
+    /// together (studio lead's decision on issue #44). The own file only ever
+    /// adds: whatever `main`'s file alone refuses, the two together refuse.
+    /// docs/governance.md has the choice made for each kind of line. The
+    /// ones where simply joining the lists would loosen `main`'s rules:
+    /// - approvals are counted per file, each against the approvers and
+    ///   owners that file lists (`Repo::approval_problem`);
+    /// - a check record's signature must satisfy both runner lists;
+    /// - `tests` and `holdout` lines, and the scripts `check` and `audit`
+    ///   lines name, can hide code from a replay or an audit, so on a branch
+    ///   `main` protects or freezes only `main`'s do that.
+    ///
+    /// `day` is the day the answer is for: a freeze of `main`'s guards only
+    /// while it lasts, and its line stays in the file afterwards.
+    pub fn merge(mut main: Governance, mut own: Governance, branch: &str, day: i64) -> Governance {
+        if main.hash == own.hash {
+            return main;
+        }
+        // A freeze guards as `branch` does: the shared repository asks for
+        // `main`'s checks and approvals there too (review of #97).
+        let guards = main.is_protected_branch(branch) || main.frozen(branch, day).is_some();
+        let mut g = Governance {
+            branches: [&main.branches[..], &own.branches[..]].concat(),
+            min_approvals: main.min_approvals.max(own.min_approvals),
+            hold: main.hold || own.hold,
+            hash: format!("{}+{}", main.hash, own.hash),
+            integrity: main.integrity.min(own.integrity),
+            main_steers: guards,
+            ..Governance::default()
+        };
+        // One name with two commands is two checks: both run.
+        for c in main.checks.iter().chain(&own.checks) {
+            if !g.checks.contains(c) {
+                g.checks.push(c.clone());
+            }
+        }
+        for a in main.audits.iter().chain(&own.audits) {
+            match g.audits.iter_mut().find(|x| x.is_same_audit(a)) {
+                Some(x) => {
+                    x.block = match (x.block, a.block) {
+                        (Some(p), Some(q)) => Some(p.min(q)),
+                        (p, q) => p.or(q),
+                    }
+                }
+                None => g.audits.push(a.clone()),
+            }
+        }
+        // A file that lists no approvers relies on the other's. Never so
+        // for `main`'s demands on a branch it guards: a branch must not
+        // bring the person who approves what `main` asks for.
+        if own.approvers.is_empty() {
+            own.approvers.clone_from(&main.approvers);
+        } else if main.approvers.is_empty() && !guards {
+            main.approvers.clone_from(&own.approvers);
+        }
+        // Where `main` asks for no checks, the branch's own runners answer.
+        if !guards && !own.runners.is_empty() {
+            main.runners.clear();
+        }
+        g.files = vec![main, own];
+        g
+    }
+
+    /// The files these rules come from: `main`'s and the branch's own when
+    /// merged, or just these rules. A question any one rule can answer
+    /// ("is this path protected?") asks each of them.
+    pub fn files(&self) -> &[Governance] {
+        if self.files.is_empty() {
+            std::slice::from_ref(self)
+        } else {
+            &self.files
+        }
+    }
+
+    /// The files whose `tests` and `holdout` lines and check scripts a
+    /// replay and the audits follow.
+    fn steering(&self) -> &[Governance] {
+        if self.main_steers {
+            &self.files()[..1]
+        } else {
+            self.files()
+        }
+    }
+
     /// Whether `branch` is protected.
     pub fn is_protected_branch(&self, branch: &str) -> bool {
         self.branches.iter().any(|b| b == branch)
@@ -336,13 +431,16 @@ impl Governance {
         &self.branches
     }
 
-    /// Owners of a path (last matching owner rule wins), if any.
+    /// Owners of a path (last matching owner rule wins), if any. In merged
+    /// rules each file can name owners, and one of each must approve; this
+    /// gives the first file's that does.
     pub fn owners_of(&self, path: &str) -> Option<(&[String], usize)> {
-        self.owners
-            .iter()
-            .rev()
-            .find(|o| o.glob.is_match(path))
-            .map(|o| (o.owners.as_slice(), o.line))
+        self.files().iter().find_map(|g| {
+            let mut last_first = g.owners.iter().rev();
+            last_first
+                .find(|o| o.glob.is_match(path))
+                .map(|o| (o.owners.as_slice(), o.line))
+        })
     }
 
     /// Whether a change to `path` on a protected branch needs approval, and why.
@@ -353,7 +451,12 @@ impl Governance {
         {
             return Some("always protected: it controls what is public or who may approve".into());
         }
-        if self.is_holdout(path) {
+        self.files().iter().find_map(|g| g.protects_path(path))
+    }
+
+    /// Why this one file protects `path`, beyond [`ALWAYS_PROTECTED`].
+    pub(crate) fn protects_path(&self, path: &str) -> Option<String> {
+        if self.holdout.iter().any(|g| g.is_match(path)) {
             return Some("a held-out test: changing it needs a person".into());
         }
         if self.is_check_script(path) {
@@ -371,68 +474,63 @@ impl Governance {
 
     /// The deny rule stopping `agent` from changing `path`, if any.
     pub fn agent_denied(&self, agent: &str, path: &str) -> Option<usize> {
-        self.agent_deny
+        self.files()
             .iter()
+            .flat_map(|g| &g.agent_deny)
             .find(|d| d.agent.is_match(agent) && d.path.is_match(path))
             .map(|d| d.line)
     }
 
     /// The freeze covering `branch` on `day`, if any.
     pub fn frozen(&self, branch: &str, day: i64) -> Option<&Freeze> {
-        self.freezes
+        self.files()
             .iter()
+            .flat_map(|g| &g.freezes)
             .find(|f| f.branch == branch && (f.from_day..=f.to_day).contains(&day))
     }
 
     /// Whether `.sc-governance` names this path as a test file (`tests` lines).
     pub fn is_listed_test(&self, path: &str) -> bool {
-        self.tests.iter().any(|g| g.is_match(path))
+        let mut globs = self.steering().iter().flat_map(|g| &g.tests);
+        globs.any(|g| g.is_match(path))
     }
 
     /// Whether a check command names this path, or runs a tool that is
     /// steered by it (`make` reads the Makefile). Whoever can edit such a
     /// file decides what the check does, so it is protected, and a replay
     /// puts it back. A script whose directory the command hides is
-    /// matched by name wherever it sits (`command_scripts`).
+    /// matched by name wherever it sits (`command_scripts`). In merged rules
+    /// this is what a replay and the audits follow; what is protected is
+    /// asked of each file (`protects_path`).
     pub fn is_check_script(&self, path: &str) -> bool {
         let p = normalize_script_path(&path.to_ascii_lowercase());
         // An audit's script decides what the audit finds, exactly as a
         // check's decides whether it passes.
-        let audit_cmds = self.audits.iter().filter_map(|a| match &a.kind {
-            crate::audit::AuditKind::Command(c) => Some(c.as_str()),
+        let audit_cmd = |a: &crate::audit::AuditRule| match &a.kind {
+            crate::audit::AuditKind::Command(c) => Some(c.clone()),
             crate::audit::AuditKind::Builtin(_) => None,
-        });
-        self.checks
+        };
+        self.steering()
             .iter()
-            .map(|(_, c)| c.as_str())
-            .chain(audit_cmds)
-            .any(|cmd| command_scripts(cmd).iter().any(|s| script_matches(s, &p)))
+            .flat_map(|g| {
+                let checks = g.checks.iter().map(|(_, c)| c.clone());
+                checks.chain(g.audits.iter().filter_map(audit_cmd))
+            })
+            .any(|cmd| command_scripts(&cmd).iter().any(|s| script_matches(s, &p)))
     }
 
     /// Whether a path is a held-out test: always taken from the protected
     /// branch when checks run, whatever the change under test contains.
     pub fn is_holdout(&self, path: &str) -> bool {
-        self.holdout.iter().any(|g| g.is_match(path))
+        let mut globs = self.steering().iter().flat_map(|g| &g.holdout);
+        globs.any(|g| g.is_match(path))
     }
 
-    /// A runner's public key.
-    pub fn runner_key(&self, name: &str) -> Option<&[u8; 32]> {
-        self.runners.get(name)
-    }
-
-    /// Whether check results must be signed by a listed runner.
-    pub fn has_runners(&self) -> bool {
-        !self.runners.is_empty()
-    }
-
-    /// An approver's public key.
-    pub fn approver_key(&self, name: &str) -> Option<&[u8; 32]> {
-        self.approvers.get(name)
-    }
-
-    /// Approver names.
+    /// Approver names, from every file.
     pub fn approver_names(&self) -> Vec<String> {
-        self.approvers.keys().cloned().collect()
+        let names = self.files().iter().flat_map(|g| g.approvers.keys());
+        let names: std::collections::BTreeSet<&String> = names.collect();
+        names.into_iter().cloned().collect()
     }
 }
 
@@ -518,6 +616,8 @@ impl Approval {
 
     /// Checks the signature against the key `.sc-governance` lists for this
     /// approver, and that it approves `commit`. Returns why not, if not.
+    /// In merged rules either file's list will do: which file's demands it
+    /// counts toward is `Repo::approval_problem`'s to say.
     pub fn verify(
         &self,
         gov: &Governance,
@@ -537,15 +637,23 @@ impl Approval {
         if self.repository != repository {
             return Err("approves a commit in another repository".into());
         }
-        let listed = gov
-            .approver_key(&self.name)
-            .ok_or_else(|| format!("{} is not an approver in {GOV_FILE}", self.name))?;
-        if crypto::hex(listed) != self.key {
-            return Err(format!(
-                "signed with a key {GOV_FILE} does not list for {}",
-                self.name
-            ));
+        let keys = gov
+            .files()
+            .iter()
+            .filter_map(|g| g.approvers.get(&self.name));
+        let keys: Vec<&[u8; 32]> = keys.collect();
+        if keys.is_empty() {
+            return Err(format!("{} is not an approver in {GOV_FILE}", self.name));
         }
+        let listed = *keys
+            .iter()
+            .find(|k| crypto::hex(**k) == self.key)
+            .ok_or_else(|| {
+                format!(
+                    "signed with a key {GOV_FILE} does not list for {}",
+                    self.name
+                )
+            })?;
         let sig = crypto::unhex(&self.sig).ok_or("bad signature encoding")?;
         UnparsedPublicKey::new(&ED25519, listed)
             .verify(&self.signed_bytes(), &sig)
@@ -678,7 +786,7 @@ impl CheckRecord {
                 let block = gov
                     .audits
                     .iter()
-                    .find(|r| r.name == a.name)
+                    .find(|r| r.name == a.name && r.command() == a.command)
                     .and_then(|r| r.block);
                 a.blocking(block) > 0
             })
@@ -797,22 +905,31 @@ impl CheckRecord {
                 "has an audit with more than {MAX_AUDIT_COUNT} findings at one severity"
             ));
         }
-        if !gov.has_runners() {
+        // Merged rules: signed by a runner every file that lists any accepts.
+        let mut lists = gov.files().iter().map(|g| &g.runners);
+        let Some(first) = lists.find(|r| !r.is_empty()) else {
             return Ok(());
-        }
+        };
         let (Some(name), Some(key), Some(sig)) = (&self.runner, &self.key, &self.sig) else {
             return Err(format!("is not signed, and {GOV_FILE} lists runners"));
         };
-        let listed = gov
-            .runner_key(name)
-            .ok_or_else(|| format!("{name} is not a runner in {GOV_FILE}"))?;
-        if crypto::hex(listed) != *key {
-            return Err(format!(
-                "signed with a key {GOV_FILE} does not list for {name}"
-            ));
+        let listed = |list: &BTreeMap<String, [u8; 32]>| {
+            let k = *list
+                .get(name)
+                .ok_or_else(|| format!("{name} is not a runner in {GOV_FILE}"))?;
+            if crypto::hex(&k) != *key {
+                return Err(format!(
+                    "signed with a key {GOV_FILE} does not list for {name}"
+                ));
+            }
+            Ok(k)
+        };
+        let runner = listed(first)?;
+        for list in lists.filter(|r| !r.is_empty()) {
+            listed(list)?;
         }
         let sig = crypto::unhex(sig).ok_or("bad signature encoding")?;
-        UnparsedPublicKey::new(&ED25519, listed)
+        UnparsedPublicKey::new(&ED25519, runner)
             .verify(&self.signed_bytes(), &sig)
             .map_err(|_| "signature does not verify".to_string())
     }
@@ -1862,6 +1979,97 @@ fn normalize_script_path(p: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every kind of line in both files, with a freeze of `main`'s on the
+    /// branch that is absent, over, to come or on (reviews of #97). Over and
+    /// to come must answer like absent; on must guard as `branch` does.
+    #[test]
+    fn a_freeze_guards_like_branch_and_only_while_it_lasts() {
+        let k = |n: u8| format!("{n:02x}").repeat(32);
+        let lines = [
+            String::new(),
+            "branch rel".into(),
+            "protect q".into(),
+            "owner q ann".into(),
+            format!("approver ann {}", k(1)),
+            format!("approver bob {}", k(2)),
+            "approvals 3".into(),
+            "agent-deny * q".into(),
+            "freeze rel 2024-10-04 2024-10-04".into(),
+            "hold".into(),
+            "integrity off".into(),
+            "integrity review".into(),
+            "check t sh q".into(),
+            "audit a block=low sh q".into(),
+            format!("runner ci {}", k(3)),
+            format!("runner mine {}", k(4)),
+            "tests q".into(),
+            "holdout q".into(),
+        ];
+        // What each question about the merged rules answers. `line`s aside,
+        // nothing else of a file is ever asked.
+        let answers = |g: &Governance| {
+            let per_file: Vec<_> = g
+                .files()
+                .iter()
+                .map(|f| {
+                    (
+                        f.protects_path("q"),
+                        f.min_approvals,
+                        format!("{:?} {:?}", f.approvers, f.runners),
+                    )
+                })
+                .collect();
+            (
+                (g.is_protected_branch("rel"), g.frozen("rel", DAY).is_some()),
+                (g.protection("q"), g.agent_denied("x", "q")),
+                (
+                    g.is_listed_test("q"),
+                    g.is_holdout("q"),
+                    g.is_check_script("q"),
+                ),
+                (g.min_approvals, g.hold, g.integrity, g.needs_record()),
+                (
+                    g.checks.clone(),
+                    format!("{:?}", g.audits),
+                    g.approver_names(),
+                ),
+                per_file,
+            )
+        };
+        const DAY: i64 = 20_000; // 2024-10-04
+        let merge = |main: &str, own: &str| {
+            let g = |t: &str| Governance::parse(t).unwrap();
+            Governance::merge(g(main), g(own), "rel", DAY)
+        };
+        for main in &lines {
+            for own in &lines {
+                let with = |last: &str| answers(&merge(&format!("{main}\n{last}\n"), own));
+                let absent = with("");
+                for (when, days) in [
+                    ("over", "2024-10-01 2024-10-03"),
+                    ("to come", "2024-10-05 2024-10-31"),
+                    ("another branch's", "2024-10-04 2024-10-04"),
+                ] {
+                    let b = if when == "another branch's" {
+                        "other"
+                    } else {
+                        "rel"
+                    };
+                    let r = with(&format!("freeze {b} {days}"));
+                    assert_eq!(r, absent, "{when}: main {main:?}, own {own:?}");
+                }
+                let mut on = with("freeze rel 2024-10-01 2024-10-31");
+                if main == "branch rel" {
+                    continue; // named twice is an error, and it guards anyway
+                }
+                let branch = with("branch rel");
+                assert!(on.0.1, "main {main:?}, own {own:?}");
+                on.0 = branch.0;
+                assert_eq!(on, branch, "on: main {main:?}, own {own:?}");
+            }
+        }
+    }
 
     #[test]
     fn parses_every_rule_and_names_bad_lines() {

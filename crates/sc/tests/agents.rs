@@ -51,6 +51,20 @@ struct Outcome {
     wait: Duration,
 }
 
+/// Runs a command again when it only gave up waiting for the lock, as its
+/// message says to, three times at most. A hundred of them take turns, and
+/// on a slow Windows runner the last turn came after the 60 s one command
+/// waits: that says how fast the runner is, not that work is lost.
+fn queued<T>(mut f: impl FnMut() -> Result<T, RepoError>) -> Result<T, RepoError> {
+    for _ in 0..2 {
+        match f() {
+            Err(RepoError::Locked(_)) => {}
+            r => return r,
+        }
+    }
+    f()
+}
+
 /// 100 agents, each in its own clone, push their own branch and land it on
 /// `main` at the same moment. Every agent's branch arrives exactly as made,
 /// every agent lands on its first try, and every agent's file is in the
@@ -86,10 +100,10 @@ fn hundred_agents_push_at_once_and_nothing_is_lost() {
                     let own_tip = commit(&r, &format!("work {i}"), by.clone());
                     gate.wait();
                     let t0 = Instant::now();
-                    r.push(&h, &branch, &by, None, None).unwrap();
+                    queued(|| r.push(&h, &branch, &by, None, None)).unwrap();
                     // Land on main in one step: the shared repository
                     // merges, so there is nothing to race for.
-                    let res = r.land(&h, &branch, "main", &by, None, None);
+                    let res = queued(|| r.land(&h, &branch, "main", &by, None, None));
                     let landed = match res {
                         Ok(res) => matches!(res.outcome, "landed" | "fast-forward"),
                         Err(e) => panic!("agent {i}: unexpected refusal: {e}"),
@@ -514,23 +528,31 @@ fn t90_a_fast_forward_landing_does_not_walk_the_whole_history() {
         }
         t.a.push(&t.h, "main", &agent(1), None, None).unwrap();
         t.a.switch("next", None, true, &agent(1)).unwrap();
-        fs::write(t.ra.join("y"), "y\n").unwrap();
-        commit(&t.a, "y", agent(1));
-        // Warm this process's caches the same way for both sizes.
-        let hub = Repo::open(&t.h).unwrap();
-        hub.branches().unwrap();
-        let s = Instant::now();
-        let r =
-            t.a.land(&t.h, "next", "main", &agent(1), None, None)
-                .unwrap();
-        assert_eq!(r.outcome, "fast-forward");
-        s.elapsed()
+        // The best of several landings: one alone was sometimes slowed by
+        // whatever else the machine was doing (CI, 2026-12-22). A walk of
+        // the whole history slows every one of them.
+        (0..5)
+            .map(|i| {
+                fs::write(t.ra.join("y"), format!("{i}\n")).unwrap();
+                commit(&t.a, "y", agent(1));
+                // Fresh handles, as each command has: nothing remembered
+                // from the landing before.
+                let a = Repo::open(&t.ra).unwrap();
+                let hub = Repo::open(&t.h).unwrap();
+                hub.branches().unwrap();
+                let s = Instant::now();
+                let r = a.land(&t.h, "next", "main", &agent(1), None, None).unwrap();
+                assert_eq!(r.outcome, "fast-forward");
+                s.elapsed()
+            })
+            .min()
+            .unwrap()
     }
     let short = run(5);
     let long = run(1500);
     println!("fast-forward landing: {short:?} on 5 commits, {long:?} on 1500");
     assert!(
-        long < short * 4 + Duration::from_millis(10),
+        long < short * 3 + Duration::from_millis(5),
         "fast-forward landing took {long:?} on 1500 commits vs {short:?} on 5"
     );
 }
