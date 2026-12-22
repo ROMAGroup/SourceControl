@@ -78,7 +78,7 @@ fn rules() -> &'static [Rule] {
                 // `:=`, `::=` and `?=` assign too (Go, Make).
                 r#"(?i)(?:\b|_)(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?key|auth[_-]?token|access[_-]?token|client[_-]?secret|private[_-]?key)[a-z0-9_]*["']?\s*(?:==?|::?=|\?=|:\s|:["'])\s*["']?([^\s"',;]{12,})"#,
                 Some(1),
-                3.5,
+                ASSIGNED_ENTROPY,
             ),
             r("sc-vault-key", Block, r"sc-(?:vault|recovery|approver|runner)-key-v1:[0-9a-fA-F]{64}", None, 0.0),
             r(
@@ -182,6 +182,385 @@ fn is_placeholder(v: &str) -> bool {
         "env(",
     ];
     WORDS.iter().any(|w| l.contains(w)) || l.chars().all(|c| c == '*' || c == 'x')
+}
+
+/// What an `assigned-secret` match assigns: whether it is a secret, or only
+/// leads to one, so that publishing the line gives nothing away. `at` is
+/// where the value `v` starts in `line`, and `key` what is before it from
+/// the start of the match. Ordinary code was refused before:
+/// `let private_key = std::fs::read(&key_path)?`.
+///
+/// Three shapes only lead to a secret, each made of words ([`is_words`]):
+/// - a call, `webhook_secret_from_lookup(&get)`. The texts quoted after it
+///   on the line are judged in its place, a default given to `env.get` for
+///   one, and so is what stands there without quotes;
+/// - a command a shell runs, `$(server gen-key)`, judged the same way;
+/// - a name or path given to a name that says it holds one:
+///   `PRIVATE_KEY_FILE=/run/secrets/app.pem`, `APIKeyEnv: DefaultAPIKeyEnv`.
+///
+/// A call or command that goes on in the next line ([`Rest::goes_on`]) is
+/// refused like a value: no rule reads the two lines together. A secret in
+/// the lines below is looked for too ([`Rest::continued`]).
+///
+/// Not seen, as in any text: a password under 12 characters, one with
+/// spaces, one put together from parts. Nor one in a call that is written
+/// like a variable's name or a path ([`is_place`]).
+fn is_assigned_secret(line: &str, key: &str, at: usize, v: &str, rest: &mut Rest<'_>) -> bool {
+    let name = key.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
+    let quoted = key.ends_with(['"', '\'']);
+    // As written in a comment or in another text: `KEY_FILE=a/b.pem`.
+    let bare = v.trim_end_matches(['`', '.', '\\']);
+    let holds_a_name = ["env", "file", "path", "dir"]
+        .iter()
+        .any(|w| ends_with_word(name, w));
+    let says_what_it_is = || {
+        let l = v.to_ascii_lowercase();
+        ["key", "secret", "token", "passw"]
+            .iter()
+            .any(|w| l.contains(w))
+    };
+    if holds_a_name && (is_place(bare) || !quoted && is_words(bare, "") && says_what_it_is()) {
+        return false;
+    }
+    if let Some(command) = v.strip_prefix("$(")
+        && is_words(command.trim_end_matches(')'), "/._-")
+        && !rest.goes_on(line, at + 1)
+        && rest.calls.as_ref().is_some_and(|c| c.prints < Some(at))
+    {
+        return rest.any_after(line, at);
+    }
+    if !quoted
+        && let Some((function, given)) = v.split_once('(')
+        && function.len() >= 6
+        && is_words(function, "._:&*>-")
+        && is_words(given, "._:&*>-()|?[]!`\\")
+        && !rest.goes_on(line, at + function.len())
+    {
+        return rest.after_call(line, at, at + v.len());
+    }
+    looks_secret(v)
+}
+
+/// Random enough for a secret, and no placeholder.
+fn looks_secret(v: &str) -> bool {
+    !is_placeholder(v) && entropy(v) >= entropy_floor(ASSIGNED_ENTROPY, v)
+}
+
+/// Bits per character an `assigned-secret` has at least.
+const ASSIGNED_ENTROPY: f64 = 3.5;
+
+/// The name of a variable (`DB_PASSWORD`) or a path (`deploy/app.pem`).
+/// Words with only dashes, dots or small letters between are not enough:
+/// passwords people make up, and those Apple makes, are such. Nor is a slash
+/// alone: one base64 secret in 600 is words between slashes, by chance.
+fn is_place(v: &str) -> bool {
+    let variable = v.contains('_') && !v.bytes().any(|b| b.is_ascii_lowercase());
+    let path = v.contains('/') && v.contains(['.', '_', '-']) || v.starts_with("./");
+    let file = v.rsplit_once('.').is_some_and(|(_, e)| {
+        ["pem", "key", "env", "txt", "json", "toml", "yaml", "yml"].contains(&e)
+    });
+    (variable || path || file) && is_words(v, "/._-:~${}")
+}
+
+/// What the rest of a line says about the matches in it. Each answer is
+/// worked out once, however many matches ask: a line can be 1 MB of them.
+#[derive(Default)]
+struct Rest<'a> {
+    /// The lines after it.
+    below: &'a [u8],
+    /// [`Rest::continued`], once asked.
+    more: Option<bool>,
+    /// Where the last secret starts that stands in the line on its own: in
+    /// quotes, as a word, and as a word that is not code either.
+    last: Option<[Option<usize>; 3]>,
+    calls: Option<Calls>,
+}
+
+/// Whether the code of a line goes on in the next one.
+#[derive(Clone, Copy, PartialEq)]
+enum End {
+    /// It ends in `;` or `,`.
+    Closed,
+    /// It ends like a whole expression. The next line can still add to it.
+    Whole,
+    /// It ends in an operator, a word that wants more, or a backslash.
+    Open,
+}
+
+/// Words that join code to what is before and after them.
+const ON: [&str; 10] = [
+    "or", "and", "not", "else", "if", "in", "unless", "when", "then", "do",
+];
+
+impl End {
+    fn of(code: &str) -> End {
+        let code = code.trim_end();
+        let last = code.rsplit(char::is_whitespace).next().unwrap_or_default();
+        if code.ends_with([';', ',']) {
+            End::Closed
+        } else if ON.contains(&last)
+            || last.chars().all(|c| "?.:".contains(c))
+            || !last.ends_with(|c: char| c.is_alphanumeric() || ")]}\"'`?.:_".contains(c))
+        {
+            End::Open
+        } else {
+            End::Whole
+        }
+    }
+}
+
+/// The round brackets of a line, counted twice: with those in quoted texts
+/// and comments, and without. One in a text can hide that a call goes on, and
+/// an apostrophe can make code look like a text, so both counts have to agree,
+/// except on a call that is itself in a text.
+struct Calls {
+    /// Where the brackets are that the line opens and closes, in order.
+    closed: [Vec<usize>; 2],
+    /// Those that are in a quoted text or a comment.
+    quoted: Vec<usize>,
+    /// The last one that it opens and does not close.
+    open: [Option<usize>; 2],
+    /// How the line ends, without a comment.
+    end: End,
+    /// Where it last prints a text: `$(get-key || echo "...")`.
+    prints: Option<usize>,
+}
+
+impl Calls {
+    fn of(line: &str) -> Calls {
+        static TEXTS: OnceLock<Regex> = OnceLock::new();
+        let texts = TEXTS.get_or_init(|| {
+            Regex::new(r#""[^"]*"|'[^']*'|`[^`]*`"#).expect("built-in pattern must compile")
+        });
+        let mut texts = texts.find_iter(line).peekable();
+        let comment = [" #", "\t#", " //", "\t//"]
+            .iter()
+            .filter_map(|c| line.find(c));
+        let comment = comment.min().unwrap_or(line.len());
+        let mut opened = [vec![], vec![]];
+        let mut closed = [vec![], vec![]];
+        let mut quoted = vec![];
+        for (i, b) in line.bytes().enumerate() {
+            if !matches!(b, b'(' | b')') {
+                continue;
+            }
+            while texts.next_if(|t| t.end() <= i).is_some() {}
+            let in_text = i > comment || texts.peek().is_some_and(|t| t.start() < i);
+            if in_text {
+                quoted.push(i);
+            }
+            for count in 0..if in_text { 1 } else { 2 } {
+                if b == b'(' {
+                    opened[count].push(i);
+                } else {
+                    closed[count].extend(opened[count].pop());
+                }
+            }
+        }
+        closed.iter_mut().for_each(|c| c.sort_unstable());
+        Calls {
+            closed,
+            quoted,
+            open: opened.map(|o| o.last().copied()),
+            end: if comment > 0 {
+                End::of(&line[..comment])
+            } else {
+                End::of(line)
+            },
+            prints: ["echo ", "printf "]
+                .iter()
+                .filter_map(|w| line.rfind(w))
+                .max(),
+        }
+    }
+}
+
+impl Rest<'_> {
+    /// Whether the call whose bracket is at `at`, or what follows it, goes on
+    /// in the next line.
+    fn goes_on(&mut self, line: &str, at: usize) -> bool {
+        let calls = self.calls.get_or_insert_with(|| Calls::of(line));
+        let counts = if calls.quoted.binary_search(&at).is_ok() {
+            1
+        } else {
+            2
+        };
+        calls.end == End::Open
+            || (0..counts).any(|c| {
+                calls.closed[c].binary_search(&at).is_err() || calls.open[c].is_some_and(|o| o > at)
+            })
+    }
+
+    fn last(&mut self, line: &str) -> [Option<usize>; 3] {
+        const CODE: &str = "/._-:=~${}@+,(&*<>|?[]!)\"'`;\\";
+        static TEXTS: OnceLock<Regex> = OnceLock::new();
+        *self.last.get_or_insert_with(|| {
+            let re = TEXTS.get_or_init(|| {
+                Regex::new(r#""([^\s"]{12,})"|'([^\s']{12,})'|`([^\s`]{12,})`"#)
+                    .expect("built-in pattern must compile")
+            });
+            let quoted = re.captures_iter(line).filter_map(|c| {
+                let text = (1..4).find_map(|i| c.get(i))?;
+                let value = text.as_str().trim_end_matches('\\');
+                (looks_secret(value) && !is_place(value)).then_some(text.start())
+            });
+            let mut last = [quoted.last(), None, None];
+            let mut at = 0;
+            for w in line.split_inclusive(char::is_whitespace) {
+                let start = at;
+                at += w.len();
+                let bare = w.trim().trim_matches(|c| "()'\"`;".contains(c));
+                if bare.len() < 12 || is_words(bare, "/._-:=~${}@+,(") || !looks_secret(bare) {
+                    continue;
+                }
+                last[1] = Some(start);
+                if !is_words(bare, CODE) {
+                    last[2] = Some(start);
+                }
+            }
+            // The same without the spaces: `f(a,b=...)`.
+            at = 0;
+            for w in line.split_inclusive(|c: char| c.is_whitespace() || ",;=<".contains(c)) {
+                let bare = w.trim_matches(|c: char| c.is_whitespace() || "()'\"`;,=<".contains(c));
+                if bare.len() >= 12 && !is_words(bare, CODE) && looks_secret(bare) {
+                    last[2] = last[2].max(Some(at));
+                }
+                at += w.len();
+            }
+            last
+        })
+    }
+
+    /// Whether a secret in the lines below could belong to this one, like
+    /// `.unwrap_or("...")` under `std::env::var("DB_PASSWORD")`:
+    /// - the next line holds one and does not assign it to something else,
+    ///   however it begins. There are too many ways to go on to list them;
+    /// - so does one after it, as long as each begins with an operator or
+    ///   one of the words [`ON`];
+    /// - lines that begin with an operator leave a bracket open, or run on
+    ///   for so long that one could follow.
+    ///
+    /// Blank lines and comments between are passed over.
+    fn continued(&mut self, line: &str) -> bool {
+        const NOTES: [&str; 4] = ["//", "#", "/*", "*"];
+        const OPERATORS: &str = ".?:|&+-<[%";
+        // Few, because each of a million lines can ask for those below it.
+        const LINES: usize = 8;
+        const MOST: usize = 512;
+        let below = self.below;
+        let calls = self.calls.get_or_insert_with(|| Calls::of(line));
+        if calls.end == End::Closed {
+            return false;
+        }
+        // Code in a comment goes on in the comment.
+        let noted = NOTES.iter().any(|n| line.trim_start().starts_with(n));
+        *self.more.get_or_insert_with(|| {
+            let read = &below[..below.len().min(MOST)];
+            let mut lines = read.split(|b| *b == b'\n').enumerate().peekable();
+            while let Some((n, raw)) = lines.next() {
+                let last = lines.peek().is_none();
+                let cut = last && read.len() < below.len();
+                let text = String::from_utf8_lossy(raw);
+                let mut line = text.trim();
+                if noted {
+                    line = line.trim_start_matches(['/', '*', '#', ' ', '\t']);
+                }
+                if line.is_empty() && (noted || last) {
+                    return cut;
+                }
+                let note = NOTES.iter().any(|n| line.starts_with(n));
+                let word = ON.contains(&line.split(' ').next().unwrap_or_default());
+                let operator = !note && line.starts_with(|c| OPERATORS.contains(c));
+                let [quoted, _, bare] = Rest::default().last(line);
+                if let Some(at) = quoted.max(bare)
+                    && (operator || word || !assigns(&line[..at]))
+                {
+                    return true;
+                }
+                let calls = Calls::of(line);
+                let open = calls.end == End::Open || calls.open.iter().any(Option::is_some);
+                if operator && open
+                    || (operator || word || line.is_empty() || note) && (cut || n == LINES)
+                {
+                    return true;
+                }
+                if !(operator || word || note || line.is_empty()) {
+                    return false;
+                }
+            }
+            false
+        })
+    }
+
+    /// Whether a secret stands on its own after `at`.
+    fn any_after(&mut self, line: &str, at: usize) -> bool {
+        self.last(line).into_iter().flatten().any(|p| p >= at)
+    }
+
+    /// The same for a call that starts at `at` and is known to be words up to
+    /// `end`: more code can follow it.
+    fn after_call(&mut self, line: &str, at: usize, end: usize) -> bool {
+        let [quoted, _, word] = self.last(line);
+        quoted.is_some_and(|p| p >= at) || word.is_some_and(|p| p >= end) || self.continued(line)
+    }
+}
+
+/// Whether `code` assigns what is after it to a name: `other = `, `other: `.
+fn assigns(code: &str) -> bool {
+    let b = code.as_bytes();
+    let equals = (0..b.len()).any(|i| {
+        b[i] == b'='
+            && !matches!(b.get(i + 1), Some(b'=' | b'>' | b'~'))
+            && !(i > 0 && matches!(b[i - 1], b'=' | b'!' | b'<' | b'>'))
+    });
+    equals || code.contains(": ")
+}
+
+/// Whether an identifier ends with the word `w`: `KEY_FILE`, `keyFile`,
+/// `key_file`, but not `profile`.
+fn ends_with_word(name: &str, w: &str) -> bool {
+    let Some(i) = name.len().checked_sub(w.len()) else {
+        return false;
+    };
+    let Some((head, tail)) = name.split_at_checked(i) else {
+        return false;
+    };
+    tail.eq_ignore_ascii_case(w)
+        && (head.ends_with(['_', '-'])
+            || tail.starts_with(|c: char| c.is_ascii_uppercase())
+                && head.ends_with(|c: char| c.is_ascii_lowercase()))
+}
+
+/// Whether `v` is words with `between` between them. A word is at most 20
+/// letters and four digits after them (`sha256`), in one case or in humps
+/// (`readKeyFile`, `DefaultAPIKeyEnv`): each hump at most four capitals and
+/// then two small letters or more. Generated secrets put digits between
+/// letters, change case at every other letter or run on.
+fn is_words(v: &str, between: &str) -> bool {
+    v.split(|c| between.contains(c)).all(|word| {
+        let letters = word.trim_end_matches(|c: char| c.is_ascii_digit());
+        let b = letters.as_bytes();
+        let one_case = b.iter().all(u8::is_ascii_lowercase) || b.iter().all(u8::is_ascii_uppercase);
+        let humps = || {
+            let ends = |i: usize| i + 1 == b.len() || b[i + 1].is_ascii_uppercase();
+            let mut start = 0;
+            (0..b.len()).all(|i| {
+                if !(b[i].is_ascii_lowercase() && ends(i)) {
+                    return i + 1 < b.len();
+                }
+                let hump = &b[start..=i];
+                start = i + 1;
+                let small = hump.iter().rev().take_while(|c| c.is_ascii_lowercase());
+                let small = small.count();
+                let capitals = hump.len() - small;
+                small >= 2 && capitals <= 4 && hump[..capitals].iter().all(u8::is_ascii_uppercase)
+            })
+        };
+        letters.len() <= 20
+            && word.len() - letters.len() <= 4
+            && (!letters.is_empty() || word.is_empty() || word.len() <= 2)
+            && (one_case || humps())
+    })
 }
 
 /// Addresses safe to publish: loopback, unspecified, and the documentation
@@ -458,7 +837,7 @@ fn scan_block(block: &[u8], at: Place, until: usize, full: [bool; 2], found: &mu
         let (line, from, until) = read_line(raw, from, until.saturating_sub(start));
         for n in matched.iter().filter(|n| *n != IPV4) {
             let rule = &rules()[n];
-            for column in matches_in(rule, &line, from, at.large) {
+            for column in matches_in(rule, &line, from, at.large, end.map(|e| &block[e + 1..])) {
                 if column >= until {
                     continue;
                 }
@@ -540,7 +919,7 @@ fn addresses(block: &[u8], from: usize, until: usize, mut found: impl FnMut(usiz
         let first = before(start).map_or(start, |b| char_start(block, b));
         let part = &block[first..(end + 1).min(block.len())];
         let (text, from, _) = read_line(part, start - first, usize::MAX);
-        for column in matches_in(&rules()[IPV4], &text, from, false) {
+        for column in matches_in(&rules()[IPV4], &text, from, false, None) {
             let s = first + raw_offset(part, column);
             if s < until {
                 found(s);
@@ -607,8 +986,18 @@ fn count_lines(b: &[u8]) -> usize {
 }
 
 /// Where `rule` finds a secret in `line`, from byte `from` on.
-fn matches_in(rule: &Rule, line: &str, from: usize, large: bool) -> Vec<usize> {
+fn matches_in(
+    rule: &Rule,
+    line: &str,
+    from: usize,
+    large: bool,
+    below: Option<&[u8]>,
+) -> Vec<usize> {
     let mut out = Vec::new();
+    let mut rest = Rest {
+        below: below.unwrap_or_default(),
+        ..Rest::default()
+    };
     let mut pos = from;
     while pos <= line.len()
         && let Some(caps) = rule.re.captures_at(line, pos)
@@ -635,6 +1024,11 @@ fn matches_in(rule: &Rule, line: &str, from: usize, large: bool) -> Vec<usize> {
                 }
             } else if rule.kind == "ipv6-address" {
                 if !is_server_ipv6(v) {
+                    continue;
+                }
+            } else if rule.kind == "assigned-secret" && !large {
+                let at = caps.get(g).map_or(whole, |v| v.start());
+                if !is_assigned_secret(line, &line[whole..at], at, v, &mut rest) {
                     continue;
                 }
             } else if is_placeholder(v) || entropy(v) < entropy_floor(rule.min_entropy, v) {
@@ -976,6 +1370,420 @@ mod tests {
         );
     }
 
+    /// Lines from ROMA's own repositories that a commit or an import was
+    /// refused for, and the like.
+    #[test]
+    fn code_that_only_leads_to_a_secret_is_not_one() {
+        for line in [
+            "let webhook_secret = webhook_secret_from_lookup(&get)?;",
+            "let secret = webhook_secret_from_lookup(|k| std::env::var(k).ok())?;",
+            "let secret = Secret::new(SECRET.to_vec());",
+            "let private_key = std::fs::read(&key_path)",
+            "        private_key: Secret(private_key),",
+            "AppConfig { private_key: app::Secret::new(b\"not a key\".to_vec()), ..ok };",
+            "secret := filepath.Join(t.TempDir(), \"outside.txt\")",
+            "let access_key = base64::decode_config(&text, URL_SAFE)?;",
+            "Agent{Model: DefaultModel, APIKeyEnv: DefaultAPIKeyEnv,",
+            "c.Agent.APIKeyEnv = DefaultAPIKeyEnv",
+            "DASHBOARD_SECRET_KEY=$(dashboard-server gen-key)   # once; keep it",
+            "DASHBOARD_SECRET_KEY=\"$(dashboard-server gen-key)\"",
+            "GITHUB_PRIVATE_KEY_FILE=/run/secrets/github-app.pem",
+            "private_key_path: \"deploy/keys/server.pem\"",
+            "password = os.environ.get(\"PRODUCTION_DB_PASSWORD\", \"\")",
+            "private_key = load_private_key(\"deploy/keys/server.pem\", None)",
+            "SECRET_KEY = generate_secret_key(32)",
+        ] {
+            assert!(kinds(line).is_empty(), "{line}");
+        }
+    }
+
+    /// What looks a little like code but holds the secret itself.
+    #[test]
+    fn a_secret_in_code_is_still_found() {
+        let v = "k9#Fq2!zLp0@xW7v";
+        let hex = fake("", 32);
+        for line in [
+            format!("let private_key = decode_the_key(\"{v}\");"),
+            format!("let secret = Secret::new(b\"{hex}\".to_vec());"),
+            format!("secret := wrap_secret(first, '{v}')"),
+            format!(
+                "let secret = Secret::new(\"{}\");",
+                ["qwmzkxvb", "plasdfgh"].concat()
+            ),
+            format!("password = {}(rest", "aB3dE5fG7hJ9"),
+            format!("password = {}(rest", "xKqPzRtWbNmL"),
+            format!("password = \"{}\"", "Opened(the)DoorNow"),
+            format!("password = \"{}\"", "Welcome(home) everyone"),
+            format!("password = {}", "Open(theDoorNow)"),
+            format!("DB_PASSWORD={}", "MySecretPassword"),
+            format!("DB_PASSWORD={}", "$ecretPassword"),
+            format!("DB_PASSWORD=$({}", "aB3dE5fG7hJ9"),
+            format!("DB_PASSWORD=$(vault-helper decrypt {v})"),
+            format!("DB_{}=$(/usr/bin/printf %s '{v}')", "PASSWORD"),
+            format!(
+                "DB_{}=$(get-secret || echo {})",
+                "PASSWORD", "summer-dragon-tiger42"
+            ),
+            // A default, or a password people or Apple make up.
+            format!(
+                "password = os.environ.get(\"DB_PASSWORD\", \"{}\")",
+                "SuperSecretPassword"
+            ),
+            format!(
+                "password = os.environ.get(\"DB_PASSWORD\", \"{}\")",
+                "summer-dragon-tiger42"
+            ),
+            format!(
+                "SECRET_KEY = os.environ.get(\"SECRET_KEY\", \"{}\")",
+                "dev-secret-key-change"
+            ),
+            format!(
+                "{} = make_password(\"{}\")",
+                "password", "fyksug-qorhev-Zakpyb"
+            ),
+            format!(
+                "{} = make_password(\"{}\")",
+                "password", "ABCD-EFGH-IJKL-MNOP"
+            ),
+            format!(
+                "password = {}(`{}`)",
+                "decode_password", "summer-dragon-tiger42"
+            ),
+            // Outside quotes, after a call that is only code.
+            format!("password = {}() or {v}", "read_password"),
+            format!("password = {}()  # {v}", "read_password"),
+            format!("password = {}(value,{v})", "secret_from"),
+            format!("password = {}(a,b={v})", "secret_from"),
+            format!("DB_{}=$(decode-secret <<<{v})", "PASSWORD"),
+            format!(
+                "DB_{}=$(get-secret || printf {})",
+                "PASSWORD", "summer-dragon-tiger42"
+            ),
+            // A name that says "file" does not excuse a generated value, or
+            // one of small words, and `profile` is not `file`.
+            format!("API_KEY_FILE={hex}"),
+            format!("API_KEY_FILE={v}"),
+            format!("API_KEY_FILE={}", "fyksug-qorhev-Zakpyb"),
+            format!("API_KEY_FILE={}", "HorseBatteryStaple"),
+            format!("API_KEY_FILE=\"{}\"", "TheSecretPassword"),
+            format!("password_profile={}", "TheSecretPassword"),
+        ] {
+            assert_eq!(kinds(&line), ["assigned-secret"], "{line}");
+        }
+    }
+
+    /// Code that goes on in the lines below is not read as one, so the line
+    /// is refused where a secret could be there.
+    #[test]
+    fn a_call_that_goes_on_below_is_refused() {
+        let v = "k9#Fq2!zLp0@xW7v";
+        let get = |name: &str| format!("{name} = os.environ.get(\"DB_PASSWORD\"");
+        let read = format!("let {} = std::env::var(\"DB_PASSWORD\")", "password");
+        for (line, below) in [
+            (
+                format!("{} = bytes.fromhex(", "PRIVATE_KEY"),
+                format!("    \"{v}\")"),
+            ),
+            (format!("{},", get("password")), format!("    \"{v}\")")),
+            (
+                format!("{}, # ) the default", get("password")),
+                format!("    \"{v}\")"),
+            ),
+            (
+                format!("{}, \")\" +", get("password")),
+                format!("    \"{v}\")"),
+            ),
+            (
+                format!("{}, \")\",", get("password")),
+                format!("    \"{v}\")"),
+            ),
+            (
+                format!("{}) \\", get("password")),
+                format!("    or \"{v}\""),
+            ),
+            (format!("{}) or", get("password")), format!("    \"{v}\"")),
+            (
+                format!("{}).ljust(", get("password")),
+                format!("    \"{v}\")"),
+            ),
+            (
+                format!("DB_{}=$(vault-helper decrypt \\", "PASSWORD"),
+                format!("    '{v}')"),
+            ),
+            (read.clone(), format!("    .unwrap_or(\"{v}\".into());")),
+            (
+                read.clone(),
+                format!("    .ok()\n    .unwrap_or(\n        \"{v}\".into());"),
+            ),
+            (
+                read.clone(),
+                format!("    .ok()\r\n    .unwrap_or(\"{v}\".into());"),
+            ),
+        ] {
+            let text = format!("{line}\n{below}\n");
+            assert_eq!(kinds(&text), ["assigned-secret"], "{text}");
+            // `std::env::var` alone is let through, the rest is refused
+            // whatever is below.
+            assert_eq!(kinds(&line).is_empty(), line == read, "{line}");
+        }
+        for below in [
+            format!("let other = \"{v}\";"),
+            format!("    .context(\"no such variable\")?;\nlet other = \"{v}\";"),
+            format!("\n\nlet other = \"{v}\";"),
+            format!("// a note\nlet other = \"{v}\";"),
+        ] {
+            assert!(kinds(&format!("{read}\n{below}\n")).is_empty(), "{below}");
+        }
+        // Every other way to go on, with nothing said about brackets.
+        let call = format!("{} = my_secret_get(a)", "password");
+        for between in [
+            " +\n",
+            " &&\n",
+            " ??\n",
+            " ?\n",
+            " .\n",
+            " ..\n",
+            " <>\n",
+            " %\n",
+            " =\n",
+            " and\n",
+            " if x else\n",
+            " || # note\n",
+            " // note\n    + ",
+            "\n    if prod\n    else ",
+            "\n    if prod else ",
+            "\n    # locally\n    if prod\n    else ",
+            "\n    and ",
+            " do\n    ",
+            "\n    // ",
+            "\n    <> ",
+            "\n    - 1\n    - ",
+            "\n    * ",
+            "\n    unless x\n    ? ",
+            "\n    ",
+            "[\n",
+            " {\n",
+            "\n\n    || ",
+            "\n    // note\n    || ",
+            "\n    # note\n    or ",
+        ] {
+            let text = format!("{call}{between}\"{v}\"");
+            assert_eq!(kinds(&text), ["assigned-secret"], "{text}");
+        }
+        let open = format!("{call}.or(b,\n    \"{v}\")");
+        assert_eq!(kinds(&open), ["assigned-secret"]);
+        let noted = |below: &str| {
+            format!(
+                "/// `{call}`.\n/// {below}\n{}",
+                "/// more words\n".repeat(60)
+            )
+        };
+        assert!(kinds(&noted("A sentence.")).is_empty());
+        assert_eq!(kinds(&noted(&format!("|| \"{v}\""))), ["assigned-secret"]);
+        for end in ["?", "??", ";", ",", "?;  // a note", " }", "`.", ""] {
+            let text = format!("{call}{end}\nlet other = \"{v}\";");
+            assert!(kinds(&text).is_empty(), "{text}");
+        }
+        // The next statement, whatever it begins with.
+        for below in [
+            "if password == \"\" {\n\treturn\n}",
+            "if not password:\n    pass",
+            "else\n    exit",
+            "}",
+            "- name: other",
+        ] {
+            let text = format!("{call}\n{below}\nother = \"{v}\"\n");
+            assert!(kinds(&text).is_empty(), "{text}");
+        }
+        for other in [
+            "other = ",
+            "other := ",
+            "other: ",
+            "a == b, other = ",
+            "f(b=",
+        ] {
+            let text = format!("{call}\n{other}\"{v}\"");
+            assert!(kinds(&text).is_empty(), "{text}");
+        }
+        for other in ["f(", "a == ", "a => ", "a != ", "a <= "] {
+            let text = format!("{call}\n{other}\"{v}\"");
+            assert_eq!(kinds(&text), ["assigned-secret"], "{text}");
+        }
+        // Without quotes, and cut off before it can be told how it begins.
+        assert_eq!(kinds(&format!("{call}\n    else {v}")), ["assigned-secret"]);
+        let cut = format!("{call}\n{}|| x", " ".repeat(511));
+        assert_eq!(kinds(&cut), ["assigned-secret"]);
+        for below in [
+            format!("{}|| x", " ".repeat(600)),
+            format!("    if f(a=1) else \"{v}\""),
+            format!("    else \"{}\"", "summer-dragon-tiger42"),
+            format!("    .unwrap_or_else(|_| {{\n        log();\n        \"{v}\".into()"),
+        ] {
+            let text = format!("{call}\n{below}");
+            assert_eq!(kinds(&text), ["assigned-secret"], "{text}");
+        }
+        // A paragraph of a comment, and a field, end where the next begins.
+        assert!(kinds(&noted(&format!("\n/// || \"{v}\""))).is_empty());
+        assert!(kinds(&format!("{call},\n    ..other(\"{v}\")")).is_empty());
+        let other = format!("{call}\nlet other = {};", "1 + ".repeat(300));
+        assert!(kinds(&other).is_empty());
+        // Too long a chain to be sure of, in lines or in bytes.
+        let trims = |n: usize| format!("{read}\n{}", "    .trim()\n".repeat(n));
+        assert!(kinds(&trims(8)).is_empty());
+        assert_eq!(kinds(&trims(9)), ["assigned-secret"]);
+        let long = |n: usize| format!("{read}\n    .trim(){}\n", " ".repeat(n));
+        assert!(kinds(&long(400)).is_empty());
+        assert_eq!(kinds(&long(600)), ["assigned-secret"]);
+    }
+
+    #[test]
+    fn what_counts_as_words() {
+        let all = "/._-:~${}";
+        for yes in [
+            "",
+            "a",
+            "ab",
+            "readKeyFile",
+            "DefaultAPIKeyEnv",
+            "sha256",
+            "A_B",
+            "32",
+            "x/y.z",
+        ] {
+            assert!(is_words(yes, all), "{yes}");
+        }
+        for no in [
+            "sha25600",              // five digits
+            "a1b",                   // a digit between letters
+            "readFileABCDEName",     // five capitals together
+            "readMeFile",            // one small letter in a hump
+            "abcdefghijklmnopqrstu", // 21 letters
+            "123",
+            "a b",
+        ] {
+            assert!(!is_words(no, all), "{no}");
+        }
+        for yes in ["DB_PASSWORD", "deploy/app.pem", "./keys", "server.pem"] {
+            assert!(is_place(yes), "{yes}");
+        }
+        for no in [
+            "summer-dragon",
+            "db_password",
+            "wordy/words",
+            "summer.dragon",
+            "DBPASSWORD",
+        ] {
+            assert!(!is_place(no), "{no}");
+        }
+        for (name, w, is) in [
+            ("KEY_FILE", "file", true),
+            ("keyFile", "file", true),
+            ("key-file", "file", true),
+            ("profile", "file", false),
+            ("KEYFILE", "file", false),
+            ("ile", "file", false),
+            ("ключenv", "env", false),
+        ] {
+            assert_eq!(ends_with_word(name, w), is, "{name}");
+        }
+    }
+
+    /// In a file over 8 MiB the same code is still refused (docs/design.md).
+    #[test]
+    fn a_large_file_is_judged_without_looking_at_code() {
+        let mut found = Found::default();
+        let place = Place {
+            large: true,
+            ..Place::default()
+        };
+        let line = b"let webhook_secret = webhook_secret_from_lookup(&get)?;";
+        scan_block(line, place, usize::MAX, [false; 2], &mut found);
+        assert_eq!(found.finish().0.len(), 1);
+    }
+
+    /// A line of calls is read once, not once for each: four times the line
+    /// takes about four times as long. It took 35 s for 1 MB.
+    #[test]
+    fn a_line_full_of_calls_takes_time_in_line_with_its_length() {
+        // Put together from parts: this repository scans itself.
+        let secret = ["sec", "ret="].concat();
+        for unit in [
+            "@abcdef(ghijklm \"",
+            "@abcdef(ghijklm \"ab\" ",
+            "@$(abcdefghijkl ab ",
+            "@abcdefghijkl( ",
+            "@abcdefghijkl() ",
+            "@abcdefghijkl(')' ",
+            ".@abcdefghijkl()\n",
+        ] {
+            let unit = unit.replace('@', &secret);
+            let time = |n: usize| {
+                // Spaces at the end were read again for each call.
+                let line = unit.repeat(n) + &" ".repeat(unit.len() * n);
+                (0..3)
+                    .map(|_| {
+                        let t = std::time::Instant::now();
+                        std::hint::black_box(scan_text(&line));
+                        t.elapsed()
+                    })
+                    .min()
+                    .unwrap()
+            };
+            let (one, four) = (time(1_000), time(4_000));
+            let limit = one * 8 + std::time::Duration::from_millis(5);
+            assert!(four < limit, "{unit:?}: {one:?}, then {four:?}");
+        }
+    }
+
+    /// Generated secrets are not taken for code, whatever they are given to
+    /// and with or without quotes. With `SC_SCAN_ROUNDS=400000` six of
+    /// 4.8 million are.
+    #[test]
+    fn a_generated_secret_is_not_taken_for_code() {
+        let mut state = 11u64;
+        let mut pick = |n: usize| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 33) as usize) % n
+        };
+        let printable: Vec<u8> = (b'!'..=b'~').filter(|b| !b"\"',;<".contains(b)).collect();
+        let alphabets: [&[u8]; 4] = [
+            b"0123456789abcdef",
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
+            &printable,
+        ];
+        let rounds: usize = std::env::var("SC_SCAN_ROUNDS").map_or(5_000, |n| n.parse().unwrap());
+        let mut lost = Vec::new();
+        for alphabet in alphabets {
+            for _ in 0..rounds {
+                let n = 16 + pick(25);
+                let v: String = (0..n)
+                    .map(|_| alphabet[pick(alphabet.len())] as char)
+                    .collect();
+                if is_placeholder(&v) || entropy(&v) < entropy_floor(3.5, &v) {
+                    continue;
+                }
+                for line in [
+                    format!("password = {v}"),
+                    format!("API_KEY_FILE: \"{v}\""),
+                    format!("let secret = Secret::new(\"{v}\");"),
+                ] {
+                    if !kinds(&line).contains(&"assigned-secret") {
+                        lost.push(line);
+                    }
+                }
+            }
+        }
+        assert!(
+            lost.is_empty(),
+            "{} lost: {:?}",
+            lost.len(),
+            &lost[..lost.len().min(9)]
+        );
+    }
+
     #[test]
     fn ip_addresses_warn_except_safe_ranges() {
         let f = scan_text(&format!("server: {}.1.2.3", 10));
@@ -1027,6 +1835,11 @@ mod tests {
                             let fine = match rule.kind {
                                 "ipv4-address" => is_safe_ip(v),
                                 "ipv6-address" => !is_server_ipv6(v),
+                                "assigned-secret" => {
+                                    let at = caps.get(g).unwrap().start();
+                                    let key = &line[whole..at];
+                                    !is_assigned_secret(line, key, at, v, &mut Rest::default())
+                                }
                                 _ => {
                                     is_placeholder(v)
                                         || entropy(v) < entropy_floor(rule.min_entropy, v)
@@ -1199,7 +2012,7 @@ mod tests {
             let (from, until) = (cut(from), cut(until));
             if std::str::from_utf8(line).is_ok() {
                 let text = std::str::from_utf8(line).unwrap();
-                let mut want = matches_in(rule, text, from, false);
+                let mut want = matches_in(rule, text, from, false, None);
                 want.retain(|s| *s < until);
                 let mut got = Vec::new();
                 addresses(line, from, until, |s| got.push(s));
