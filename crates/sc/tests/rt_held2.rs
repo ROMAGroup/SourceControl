@@ -595,3 +595,62 @@ fn error_a_refusal_lists_every_file() {
     assert!(w.log.borrow().contains("30 file(s) public that were not"));
     assert!(w.log.borrow().contains(" and 10 more. Mark them"));
 }
+
+/// The other way round: opened after the files were judged by the closed
+/// rules. The commit may not hold rules that nobody was asked about.
+#[test]
+fn hole_rules_opened_while_a_commit_reads_the_tree() {
+    let w = W::new();
+    let d = w.repo(PRIVATE);
+    for i in 0..60 {
+        for j in 0..40 {
+            put(&d, &format!("many/{i}/{j}"), &format!("{i} {j}\n"));
+        }
+    }
+    put(&d, "local/plan.txt", &long("mine"));
+    w.ok(&d, true, &["commit", "-m", "many"]);
+    for i in 0..30 {
+        put(&d, ".sc-visibility", PRIVATE);
+        put(&d, "a.txt", &format!("{i}\n"));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(i));
+                put(&d, ".sc-visibility", OPEN);
+            });
+            w.sc(&d, true, &BOT);
+        });
+        w.log.borrow_mut().clear();
+        w.ok(&d, true, &["cat", "main", ".sc-visibility"]);
+        assert!(!w.log.borrow().ends_with(OPEN), "opened, at {i} ms");
+    }
+}
+
+/// Private files that came with a merge are held only while it is on its
+/// way. Afterwards their names are free where nobody has them.
+#[test]
+fn alarm_a_file_that_a_merge_brought_holds_its_name() {
+    for ends in ["fast-forward", "abort"] {
+        let w = W::new();
+        let r = w.repo(PRIVATE);
+        w.ok(&r, true, &["switch", "-c", "c"]);
+        w.rules(&r, "public **\n#\n", "open");
+        w.ok(&r, true, &["switch", "main"]);
+        w.ok(&r, true, &["switch", "-c", "b"]);
+        put(&r, "a.txt", "theirs\n");
+        put(&r, "local/plan.txt", &long("theirs"));
+        w.ok(&r, true, &["commit", "-m", "plan"]);
+        w.ok(&r, true, &["switch", "main"]);
+        if ends == "abort" {
+            put(&r, "a.txt", "ours\n");
+            w.ok(&r, true, &["commit", "-m", "ours"]);
+        }
+        let d = clone(&w, &r);
+        assert_eq!(w.sc(&d, true, &["merge", "b"]), ends != "abort");
+        if ends == "abort" {
+            w.ok(&d, true, &["merge", "--abort"]);
+        }
+        w.ok(&d, true, &["switch", "c"]);
+        put(&d, "local/plan.txt", "another one, for everyone\n");
+        w.ok(&d, true, &BOT);
+    }
+}

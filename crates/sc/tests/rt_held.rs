@@ -785,3 +785,18 @@ fn a_large_file_is_held_by_its_name_and_an_empty_one_is_not() {
     assert!(!w.sc(&d, true, &BOT), "{}", w.log.borrow());
     w.shut(&d, SECRET);
 }
+
+/// A yes for a copy of private contents, taken back: they are known again.
+#[test]
+fn an_undo_takes_back_a_yes_for_a_copy() {
+    let w = W::new();
+    let d = two(&w, PRIVATE, OPEN);
+    put(&d, "local/plan.txt", "a plan of some length\n");
+    w.ok(&d, true, &["commit", "-m", "plan"]);
+    fs::copy(d.join("local/plan.txt"), w.top.path().join("away")).unwrap();
+    w.ok(&d, true, &["switch", "b"]);
+    fs::copy(w.top.path().join("away"), d.join("copy.txt")).unwrap();
+    w.ok(&d, true, &["commit", "-m", "yes", "--allow-exposure"]);
+    w.ok(&d, true, &["undo"]);
+    assert!(!w.sc(&d, true, &BOT), "{}", w.log.borrow());
+}
