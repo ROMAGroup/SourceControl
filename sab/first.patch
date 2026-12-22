@@ -1,0 +1,13 @@
+diff --git a/crates/sc/src/vault.rs b/crates/sc/src/vault.rs
+index 68a85fd..d102d70 100644
+--- a/crates/sc/src/vault.rs
++++ b/crates/sc/src/vault.rs
+@@ -579,7 +579,7 @@ impl Vault {
+         };
+         // Windows will not rename a directory while a file inside it is open,
+         // and readers take no lock: wait for them (RV-22, RV-23).
+-        if let Err(e) = retry_io(|| fs::rename(&dir, &retired)) {
++        if let Err(e) = fs::rename(&dir, &retired) {
+             let _ = fs::remove_dir_all(&tmp);
+             return Err(e.into());
+         }

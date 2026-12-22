@@ -654,3 +654,100 @@ fn rv_23_rotation_waits_for_a_reader_of_the_new_copy() {
         drop(f);
     });
 }
+
+/// RV-24: the roll-back waits too. The second rename gives up (a reader
+/// holds the copy throughout) while another reader still holds a file in the
+/// old vault: the old vault must end up back at its path.
+#[cfg(windows)]
+#[test]
+fn rv_24_roll_back_waits_for_a_reader_of_the_old_vault() {
+    let (d, dir, k) = new_vault();
+    let copy = d.path().join("v.rotating");
+    let done = Arc::new(AtomicBool::new(false));
+    let h = {
+        let (dir, copy, done) = (dir.clone(), copy.clone(), done.clone());
+        std::thread::spawn(move || {
+            let mut f = None;
+            wait_until(&done, || {
+                f = fs::File::open(copy.join("vault.json")).ok();
+                f.is_some()
+            });
+            wait_until(&done, || !dir.exists());
+            let old = fs::read_dir(dir.parent().unwrap())
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| p.to_string_lossy().contains("v.retired-"))
+                .expect("no retired vault");
+            let g = fs::File::open(old.join("index")).unwrap();
+            // `retry_io` gives up after about 2 s: let go of the old vault
+            // 1 s into the roll-back, and of the copy only at the end.
+            std::thread::sleep(Duration::from_secs(3));
+            drop(g);
+            wait_until(&done, || false);
+            drop(f);
+        })
+    };
+    let nk = Key::generate().unwrap();
+    let e = match Vault::open(&dir, &k).unwrap().rotate(&nk, None) {
+        Ok(_) => panic!("the copy was held open, yet the swap went through"),
+        Err(e) => e.to_string(),
+    };
+    done.store(true, Ordering::Relaxed);
+    h.join().unwrap();
+    assert!(e.contains("the old vault is unchanged"), "{e}");
+    let mut out = Vec::new();
+    Vault::open(&dir, &k).unwrap().get("a", &mut out).unwrap();
+    assert_eq!(out, b"1");
+}
+
+/// Reviewer's stress: readers that never stop must not starve a rotation,
+/// and never see wrong data.
+#[test]
+fn rv_x_rotations_under_constant_readers() {
+    let (_d, dir, k) = new_vault();
+    let keys = Arc::new(Mutex::new(vec![k.clone()]));
+    let done = Arc::new(AtomicBool::new(false));
+    let hs: Vec<_> = (0..8)
+        .map(|_| {
+            let (dir, keys, done) = (dir.clone(), keys.clone(), done.clone());
+            std::thread::spawn(move || {
+                let (mut ok, mut other) = (0u32, std::collections::BTreeMap::new());
+                while !done.load(Ordering::Relaxed) {
+                    let k = keys.lock().unwrap().last().unwrap().clone();
+                    let mut out = Vec::new();
+                    match Vault::open(&dir, &k).and_then(|v| v.get("a", &mut out)) {
+                        Ok(_) => {
+                            assert_eq!(out, b"1");
+                            ok += 1;
+                        }
+                        Err(e) => {
+                            let s = e.to_string().replace(&*dir.to_string_lossy(), "<v>");
+                            *other.entry(s).or_insert(0u32) += 1;
+                        }
+                    }
+                }
+                (ok, other)
+            })
+        })
+        .collect();
+    let mut cur = k;
+    let (mut fails, mut worst) = (Vec::new(), Duration::ZERO);
+    for _ in 0..30 {
+        let nk = Key::generate().unwrap();
+        let t = Instant::now();
+        match Vault::open(&dir, &cur).unwrap().rotate(&nk, None) {
+            Ok(_) => {
+                cur = nk.clone();
+                keys.lock().unwrap().push(nk);
+            }
+            Err(e) => fails.push(e.to_string()),
+        }
+        worst = worst.max(t.elapsed());
+    }
+    done.store(true, Ordering::Relaxed);
+    for h in hs {
+        println!("reader: {:?}", h.join().unwrap());
+    }
+    println!("rotations failed: {} of 30, slowest {worst:?}", fails.len());
+    assert!(fails.is_empty(), "{fails:?}");
+}

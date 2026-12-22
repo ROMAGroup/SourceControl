@@ -1,0 +1,13 @@
+diff --git a/crates/sc/src/vault.rs b/crates/sc/src/vault.rs
+index 68a85fd..2970dec 100644
+--- a/crates/sc/src/vault.rs
++++ b/crates/sc/src/vault.rs
+@@ -583,7 +583,7 @@ impl Vault {
+             let _ = fs::remove_dir_all(&tmp);
+             return Err(e.into());
+         }
+-        if let Err(e) = retry_io(|| fs::rename(&tmp, &dir)) {
++        if let Err(e) = fs::rename(&tmp, &dir) {
+             // Put the old vault back; the copy stays at `tmp` for a person.
+             let back = retry_io(|| fs::rename(&retired, &dir));
+             return Err(VaultError::Setup(format!(
