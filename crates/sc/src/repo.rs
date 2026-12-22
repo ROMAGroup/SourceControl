@@ -34,6 +34,7 @@ mod git;
 pub(crate) use git::{for_git, git as git_command};
 mod graph;
 mod locks;
+pub(crate) use git::Mirror;
 pub use git::{BridgedBranch, ExportResult, GitOrigin, ImportOpts, ImportResult, tidy};
 pub use locks::{FileLock, LockEvent};
 
@@ -1007,7 +1008,7 @@ impl Repo {
 
     /// Takes the repository lock, waiting up to `SC_LOCK_WAIT` seconds for
     /// another command to finish.
-    fn lock(&self) -> Result<RepoLock> {
+    pub(crate) fn lock(&self) -> Result<RepoLock> {
         let p = self.dir.join("lock");
         crate::lockfile::lock(&p, crate::lockfile::wait()?)?.ok_or(RepoError::Locked(p))
     }
@@ -1167,6 +1168,67 @@ impl Repo {
         // Every caller holds the lock: remember the generations worked out.
         self.save_graph();
         self.write_refs(refs)
+    }
+
+    /// True for the shared side: no working tree.
+    pub fn is_bare(&self) -> bool {
+        self.bare
+    }
+
+    /// In a repository that follows one on GitHub, `github/...` moves with
+    /// GitHub alone: one commit or push of ours on it and it could never
+    /// follow again (RV96-29).
+    fn check_not_followed(&self, branch: &str) -> Result<()> {
+        if branch.starts_with(crate::github::link::PREFIX)
+            && crate::github::link::follows(&self.root)
+        {
+            return Err(RepoError::Usage(format!(
+                "{branch} only follows GitHub: `sc github pull` moves it and nothing else does. Work on a branch of your own (`sc switch -c NAME` takes your changes along)"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether `branch` holds commit `id`.
+    pub(crate) fn holds(&self, branch: &str, id: &str) -> Result<bool> {
+        match self.read_refs()?.branches.get(branch) {
+            Some(tip) => self.is_ancestor(id, tip),
+            None => Ok(false),
+        }
+    }
+
+    /// Whether `branch` holds a commit that `old` had and `new` has not: one
+    /// that was dropped when a history was rewritten. Not for ids that are no
+    /// commits here.
+    pub(crate) fn has_dropped(&self, branch: &str, old: &str, new: &str) -> bool {
+        let look = || -> Result<bool> {
+            let Some(mine) = self.read_refs()?.branches.get(branch).cloned() else {
+                return Ok(false);
+            };
+            let (had, has) = (self.ancestors(old)?, self.ancestors(new)?);
+            let mine = self.ancestors(&mine)?;
+            Ok(had.iter().any(|c| !has.contains(c) && mine.contains(c)))
+        };
+        look().unwrap_or(false)
+    }
+
+    /// Keeps `old`, about to leave `branch`, on a backup branch and names it.
+    /// A name already taken is never reused or skipped: a branch pushed under
+    /// the expected name would otherwise leave the old commits on no branch
+    /// (RH-13).
+    fn back_up(&self, refs: &mut Refs, branch: &str, old: &str, by: &By) -> Result<String> {
+        let base = format!("backup/{branch}-{}", &old[..8]);
+        let mut name = base.clone();
+        let mut n = 1;
+        while let Some(t) = refs.branches.get(&name) {
+            if t == old {
+                return Ok(name);
+            }
+            n += 1;
+            name = format!("{base}-{n}");
+        }
+        self.move_branch(refs, &name, Some(old.to_string()), "backup", by)?;
+        Ok(name)
     }
 
     /// Current branch name.
@@ -1974,6 +2036,7 @@ impl Repo {
     pub fn commit(&self, opts: &CommitOpts, v: Option<&Vault>) -> Result<CommitResult> {
         let _lock = self.lock()?;
         let mut refs = self.read_refs()?;
+        self.check_not_followed(&refs.head)?;
         let parent = refs.branches.get(&refs.head).cloned();
         let merge = self.read_merge_state();
         let pol = Policy::load(&self.root)?;
@@ -2620,7 +2683,7 @@ impl Repo {
     /// Whether `anc` is `desc` or one of its ancestors. Stops as soon as it
     /// meets `anc`, so checking a push that only adds commits reads just
     /// those commits, not the whole history.
-    fn is_ancestor(&self, anc: &str, desc: &str) -> Result<bool> {
+    pub(crate) fn is_ancestor(&self, anc: &str, desc: &str) -> Result<bool> {
         self.is_ancestor_fast(anc, desc)
     }
 
@@ -2892,6 +2955,7 @@ impl Repo {
         if refs.branches.contains_key(name) {
             return Err(RepoError::Usage(format!("branch {name:?} already exists")));
         }
+        self.check_not_followed(name)?;
         let id = match at {
             Some(r) => self.resolve(r)?,
             None => refs.branches.get(&refs.head).cloned().ok_or_else(|| {
@@ -3063,6 +3127,7 @@ impl Repo {
         let ours = self
             .head()?
             .ok_or_else(|| RepoError::Usage("commit something first".into()))?;
+        self.check_not_followed(&self.current_branch()?)?;
         if self.read_merge_state().is_some() {
             return Err(RepoError::Usage(
                 "a merge is already in progress: commit or `sc merge --abort`".into(),
@@ -6366,6 +6431,7 @@ impl Repo {
         if old.as_deref() == Some(tip) {
             return Ok("up-to-date");
         }
+        self.check_not_followed(branch)?;
         self.check_received_rules(refs, branch, old.as_deref(), tip, v)?;
         self.check_received_names(refs, old.as_deref(), tip)?;
         if !self.bare && refs.head == branch && old.is_some() {
@@ -6554,15 +6620,23 @@ impl Repo {
     /// Agent rules and freezes are checked as for a local merge,
     /// fast-forwards included. No new file contents are made, so nothing
     /// new needs a secret scan.
-    fn land_here(
+    ///
+    /// `follows`: `from` follows GitHub. Its history never holds rules or
+    /// private files of our own, so those standing on `onto` alone are no
+    /// reason to stop, or one of them would stop every pull (they are the
+    /// ones that hold). What comes in must then be public by them, and no
+    /// new path, which could be that of a private file, comes in beside them.
+    pub(crate) fn land_here(
         &self,
         from: &str,
         tip: &str,
         onto: &str,
+        follows: bool,
         by: &By,
         v: Option<&Vault>,
     ) -> Result<(&'static str, String)> {
         check_branch_name(onto)?;
+        self.check_not_followed(onto)?;
         let _lock = self.lock()?;
         let mut refs = self.read_refs()?;
         let Some(cur) = refs.branches.get(onto).cloned() else {
@@ -6622,7 +6696,13 @@ impl Repo {
             self.read_commit(&cur)?,
             self.read_commit(tip)?,
         );
-        if co.private != cb.private || ct.private != cb.private {
+        // Nothing of ours stands here, so nothing of ours can be hit.
+        if follows && ff && self.same_rules(&cur, tip, v)? {
+            self.receive_locked(&mut refs, onto, tip, by, v)?;
+            return Ok(("fast-forward", tip.to_string()));
+        }
+        let ours_private = co.private != cb.private;
+        if ours_private && !follows || ct.private != cb.private {
             return Err(local(format!(
                 "private files changed since {from} left {onto}"
             )));
@@ -6639,7 +6719,7 @@ impl Repo {
             .filter(|p| p.starts_with(".sc-"))
             .collect();
         for p in rules {
-            if !(sb.get(p) == so.get(p) && sb.get(p) == st.get(p)) {
+            if !((follows || sb.get(p) == so.get(p)) && sb.get(p) == st.get(p)) {
                 return Err(local(format!(
                     "{p} changed: what is public and the rules are merged by a person or an agent on its own side"
                 )));
@@ -6649,6 +6729,10 @@ impl Repo {
             self.receive_locked(&mut refs, onto, tip, by, v)?;
             return Ok(("fast-forward", tip.to_string()));
         }
+        let ours = match so.get(policy::POLICY_FILE) {
+            Some(e) => Policy::parse(&String::from_utf8_lossy(&self.get_object("blob", &e.key)?))?,
+            None => Policy::parse("")?,
+        };
         let mut files: BTreeMap<String, String> =
             so.iter().map(|(p, e)| (p.clone(), e.key.clone())).collect();
         let mut both = Vec::new();
@@ -6659,6 +6743,16 @@ impl Repo {
                 continue; // the same on both sides, or only ours changed
             }
             if eb == eo {
+                if follows && et.is_some() {
+                    if ours_private && eo.is_none() {
+                        return Err(local(format!(
+                            "{p} is new, and {onto} holds private files, whose names cannot be read here"
+                        )));
+                    }
+                    if ours.classify(p) != Class::Public {
+                        return Err(local(format!("{p} is not public by the rules on {onto}")));
+                    }
+                }
                 match et {
                     Some(e) => files.insert(p.clone(), e.key.clone()),
                     None => files.remove(p),
@@ -6768,7 +6862,7 @@ impl Repo {
         let mut res = self.push(remote, branch, by, v, remote_vault)?;
         let tip = res.tip.clone().expect("push reports its tip");
         let to = Repo::open(remote)?;
-        let (outcome, new_tip) = to.land_here(branch, &tip, onto, by, remote_vault)?;
+        let (outcome, new_tip) = to.land_here(branch, &tip, onto, false, by, remote_vault)?;
         res.branch = onto.to_string();
         res.outcome = outcome;
         res.tip = Some(new_tip);
@@ -6837,6 +6931,7 @@ impl Repo {
         if old.as_deref() == Some(tip.as_str()) {
             return Ok(res);
         }
+        self.check_not_followed(branch)?;
         let current = refs.head == branch && !self.bare;
         // A repository that holds the locks and rules itself (the hub)
         // checks what a pull brings like a push, before anything moves:
@@ -6907,24 +7002,9 @@ impl Repo {
             }
         }
         // The replaced history is kept on a backup branch, made only now
-        // that nothing else can refuse the pull (RH-18). A name already
-        // taken is never reused or skipped: a branch pushed under the
-        // expected name would otherwise leave the old commits on no branch
-        // (RH-13).
+        // that nothing else can refuse the pull (RH-18).
         if let Some(old) = &backup {
-            let base = format!("backup/{branch}-{}", &old[..8]);
-            let mut name = base.clone();
-            let mut n = 1;
-            while let Some(t) = refs.branches.get(&name) {
-                if t == old {
-                    break;
-                }
-                n += 1;
-                name = format!("{base}-{n}");
-            }
-            if !refs.branches.contains_key(&name) {
-                self.move_branch(&mut refs, &name, Some(old.clone()), "backup", by)?;
-            }
+            self.back_up(&mut refs, branch, old, by)?;
         }
         if current {
             let cur = match &old {

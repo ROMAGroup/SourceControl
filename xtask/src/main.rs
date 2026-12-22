@@ -3,6 +3,9 @@
 //! line per step, so an agent can paste the result into a PR honestly.
 //!
 //!   cargo xtask check     fmt, clippy, all tests (run before every PR)
+//!   cargo xtask check core|outside
+//!                         half of it, for CI's two jobs: `outside` runs the tests against
+//!                         a stand-in internet and GitHub, `core` all the rest
 //!   cargo xtask audit     dependency advisories and licences, secret scan of this repo, unsafe check
 //!   cargo xtask redteam   red-team, transport and history suites, then parsers under 20,000 random inputs each
 //!   cargo xtask fuzz      only the parsers under random inputs (CI runs this after `check`,
@@ -113,7 +116,11 @@ fn filtered_to_nothing(line: &str) -> bool {
 /// binary runs per core, each with one test thread (see `binary_command`).
 /// The same tests run, each binary's output is printed whole when it ends, and the
 /// "every test filtered out" check still applies. Doc tests run after.
-fn all_tests() -> Step {
+///
+/// `outside`: only the tests that use the stand-in internet (`true`) or only
+/// the others (`false`). They wait for processes most of the time and take
+/// about as long as all the others, so CI gives each half a job of its own.
+fn all_tests(outside: Option<bool>) -> Step {
     let name = "tests";
     println!("\n==> {name}: cargo test --workspace (test binaries in parallel), then --doc");
     let started = Instant::now();
@@ -146,17 +153,23 @@ fn all_tests() -> Step {
             secs: None,
         };
     }
+    let bins: Vec<_> = bins
+        .into_iter()
+        .filter(|b| outside.is_none_or(|o| o == uses_the_outside(b)))
+        .collect();
     let jobs = std::thread::available_parallelism().map_or(2, |n| n.get());
     let (failed, emptied) = run_binaries(bins, jobs);
     let (mut outcome, note) = tests_outcome(failed, emptied);
     if let Some(note) = note {
         println!("\n{note}");
     }
-    let mut doc = Command::new("cargo");
-    doc.args(["test", "--workspace", "--doc"]);
-    let doc = run_tests(doc, "cargo");
-    if outcome == Outcome::Pass && doc != Outcome::Pass {
-        outcome = doc;
+    if outside != Some(true) {
+        let mut doc = Command::new("cargo");
+        doc.args(["test", "--workspace", "--doc"]);
+        let doc = run_tests(doc, "cargo");
+        if outcome == Outcome::Pass && doc != Outcome::Pass {
+            outcome = doc;
+        }
     }
     Step {
         name,
@@ -167,6 +180,13 @@ fn all_tests() -> Step {
 
 /// A test binary cargo built: what it tests, where it is, where to run it
 /// (its package's directory, as `cargo test` does).
+/// Whether a test file runs against the stand-in internet: it then says
+/// `mod common;`. A file that cannot be read counts as one that does not, so
+/// it still runs, in the other half.
+fn uses_the_outside(b: &TestBinary) -> bool {
+    std::fs::read_to_string(&b.target).is_ok_and(|t| t.lines().any(|l| l.trim() == "mod common;"))
+}
+
 /// How one test binary is run. `--test-threads=1` because `jobs` binaries
 /// already run at once, one per core: left at its default, each binary
 /// would start a test thread per core too, so a 4-core runner ran about 16
@@ -329,7 +349,10 @@ fn optional(name: &'static str, sub: &'static str, args: &[&str]) -> Step {
     run(name, "cargo", &a, &[])
 }
 
-fn check() -> Vec<Step> {
+fn check(half: Option<&str>) -> Vec<Step> {
+    if half == Some("outside") {
+        return vec![all_tests(Some(true))];
+    }
     vec![
         run("format", "cargo", &["fmt", "--all", "--check"], &[]),
         run(
@@ -345,7 +368,7 @@ fn check() -> Vec<Step> {
             ],
             &[],
         ),
-        all_tests(),
+        all_tests(half.map(|_| false)),
     ]
 }
 
@@ -478,7 +501,13 @@ fn redteam() -> Vec<Step> {
 fn main() -> ExitCode {
     let task = std::env::args().nth(1).unwrap_or_default();
     let steps = match task.as_str() {
-        "check" => check(),
+        "check" => match std::env::args().nth(2).as_deref() {
+            half @ (None | Some("core" | "outside")) => check(half),
+            Some(other) => {
+                eprintln!("check takes core, outside or nothing, not {other:?}");
+                return ExitCode::from(2);
+            }
+        },
         "audit" => audit(),
         "redteam" => redteam(),
         "fuzz" => vec![fuzz()],
@@ -488,7 +517,7 @@ fn main() -> ExitCode {
             &["run", "--release", "-q", "-p", "sc", "--example", "bench"],
             &[],
         )],
-        "all" => [check(), audit(), redteam()]
+        "all" => [check(None), audit(), redteam()]
             .into_iter()
             .flatten()
             .collect(),
@@ -545,6 +574,33 @@ mod tests {
     }
 
     use super::{Outcome, TestBinary, binary_command, run_binaries, tests_outcome};
+
+    #[test]
+    fn a_test_file_is_in_one_half_of_the_check() {
+        let d = std::env::temp_dir().join(format!("xtask-half-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let bin = |name: &str, text: Option<&str>| {
+            let p = d.join(name);
+            if let Some(t) = text {
+                std::fs::write(&p, t).unwrap();
+            }
+            TestBinary {
+                target: p.display().to_string(),
+                exe: "x".into(),
+                dir: ".".into(),
+            }
+        };
+        assert!(super::uses_the_outside(&bin(
+            "a.rs",
+            Some("#![cfg(unix)]\nmod common;\n")
+        )));
+        assert!(!super::uses_the_outside(&bin(
+            "b.rs",
+            Some("mod growth;\n// mod common;\n")
+        )));
+        assert!(!super::uses_the_outside(&bin("gone.rs", None)));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn each_binary_runs_one_test_at_a_time() {

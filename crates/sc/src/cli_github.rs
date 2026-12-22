@@ -183,6 +183,14 @@ pub enum GithubCmd {
         /// Bring GitHub's branches in as `github/...` and merge nothing.
         #[arg(long)]
         no_merge: bool,
+        /// GitHub rewrote its history and dropped commits you have: keep them
+        /// and join the two.
+        #[arg(long, conflicts_with_all = ["no_merge", "take_github"])]
+        join: bool,
+        /// GitHub rewrote its history and dropped commits you have: go on from
+        /// GitHub's. Yours is kept on a `backup/...` branch.
+        #[arg(long, conflicts_with = "no_merge")]
+        take_github: bool,
         #[arg(long)]
         skip_private: bool,
         #[arg(long, default_value_t = link::DEFAULT_MAX >> 20)]
@@ -477,7 +485,7 @@ fn pulled(p: &link::Pulled, json: bool, agent: bool, cloned: Option<&std::path::
         }
     }
     Ok(ExitCode::from(u8::from(
-        p.merged.as_deref() == Some("conflicts"),
+        p.merged.as_deref() == Some("conflicts") || p.not_merged.is_some(),
     )))
 }
 
@@ -504,6 +512,13 @@ pub fn pulled_text(p: &link::Pulled, cloned: Option<&std::path::Path>) -> String
             d.display(),
             p.branch
         ));
+    } else if p.first {
+        line(format!(
+            "you are on {}, a branch of your own that starts where GitHub's is",
+            p.branch
+        ));
+    }
+    if p.first {
         if !p.public {
             line("its files are private here, as on GitHub".to_string());
         } else {
@@ -527,13 +542,24 @@ pub fn pulled_text(p: &link::Pulled, cloned: Option<&std::path::Path>) -> String
             b.name
         ));
     }
+    for b in &p.import.kept {
+        line(format!(
+            "commits that did not come from GitHub stood on a branch that follows it; they are kept on {b}"
+        ));
+    }
     match p.merged.as_deref() {
         Some("conflicts") => line(format!(
             "{} and GitHub's version changed the same lines: see `sc conflicts`, then `sc commit`",
             p.branch
         )),
         Some(m) => line(format!("{}: {m}", p.branch)),
-        None if cloned.is_none() => line(format!(
+        None if p.not_merged.is_some() => line(format!(
+            "{} stays as it was: {}",
+            p.branch,
+            access::clean_line(p.not_merged.as_deref().unwrap_or_default())
+        )),
+        None if p.note.is_some() => line(access::clean_line(p.note.as_deref().unwrap_or_default())),
+        None if !p.first => line(format!(
             "nothing merged into {}; `sc merge github/...` does",
             p.branch
         )),
@@ -816,6 +842,7 @@ pub fn github(cmd: GithubCmd, who: &Who) -> Res {
                     no_merge: true,
                     skip_private,
                     max_bytes: mb(max_mb),
+                    ..Default::default()
                 },
             )?;
             return pulled(&p, json, hub.outside().access.is_some(), Some(&dir));
@@ -842,6 +869,8 @@ pub fn github(cmd: GithubCmd, who: &Who) -> Res {
         }
         GithubCmd::Pull {
             no_merge,
+            join,
+            take_github,
             skip_private,
             max_mb,
             json,
@@ -856,6 +885,8 @@ pub fn github(cmd: GithubCmd, who: &Who) -> Res {
                     no_merge,
                     skip_private,
                     max_bytes: mb(max_mb),
+                    join,
+                    take_github,
                 },
             )?;
             return pulled(&p, json, hub.outside().access.is_some(), None);

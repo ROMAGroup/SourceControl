@@ -269,7 +269,7 @@ fn by_its_words(text: &str) -> &'static str {
     }
     if short
         && has("permission is hereby granted, free of charge")
-        && has("the software is provided \"as is\"")
+        && (has("the software is provided \"as is\"") || has("the software is provided 'as is'"))
     {
         return if has("the above copyright notice and this permission notice") {
             "MIT"
@@ -381,6 +381,11 @@ mod tests {
         assert_eq!(recognise(&three), "BSD-3-Clause");
         let mit = include_str!("licences/MIT.txt");
         assert_eq!(recognise(&mit.replace('"', "\u{201d}")), "MIT");
+        // As expressjs/express has it (RV96-27).
+        let express = mit
+            .replace('"', "'")
+            .replacen("MIT License", "(The MIT License)", 1);
+        assert_eq!(recognise(&express), "MIT");
         assert_eq!(recognise(&mit.replace("and/or sell", "")), "unknown");
         // A word or two put in.
         for (a, b) in [

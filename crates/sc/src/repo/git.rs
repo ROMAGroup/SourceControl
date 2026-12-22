@@ -32,6 +32,19 @@ pub struct GitOrigin {
     pub policy_added: bool,
 }
 
+/// How an import treats branches that only mirror the source's.
+#[derive(Debug, Default)]
+pub(crate) struct Mirror {
+    /// The source is private, so every file is private here, whatever any
+    /// policy says.
+    pub private: bool,
+    /// The visibility rules to go by where there is no file with them here.
+    pub rules: Option<Vec<u8>>,
+    /// Where the source's branches were when they last came in. A branch
+    /// that is anywhere else holds somebody's own work.
+    pub tips: HashMap<String, String>,
+}
+
 /// Options for [`Repo::import_git`].
 #[derive(Debug, Clone, Default)]
 pub struct ImportOpts {
@@ -56,6 +69,9 @@ pub struct BridgedBranch {
 /// What [`Repo::import_git`] did.
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct ImportResult {
+    /// Backup branches made for work that stood on a branch of the source's.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<String>,
     /// Branches and where they are now.
     pub branches: Vec<BridgedBranch>,
     /// Git commits imported now.
@@ -680,24 +696,23 @@ impl Repo {
     }
 
     /// [`Repo::import_git`] into branches that only mirror the source's: they
-    /// also move back when it rewrote its history. `private`: the source is,
-    /// so every file is private here, whatever any policy says.
+    /// also move back when it rewrote its history.
     pub(crate) fn import_mirror(
         &self,
         src: &Path,
         opts: &ImportOpts,
-        private: bool,
+        mirror: Mirror,
         by: &By,
         v: Option<&Vault>,
     ) -> Result<ImportResult> {
-        self.import(src, opts, Some(private), by, v)
+        self.import(src, opts, Some(mirror), by, v)
     }
 
     fn import(
         &self,
         src: &Path,
         opts: &ImportOpts,
-        mirror: Option<bool>,
+        mirror: Option<Mirror>,
         by: &By,
         v: Option<&Vault>,
     ) -> Result<ImportResult> {
@@ -741,6 +756,9 @@ impl Repo {
         let mut tips = Vec::new();
         for b in &branches {
             check_branch_name(b)?;
+            if mirror.is_none() {
+                self.check_not_followed(b)?;
+            }
             let out = run(
                 git(src).args([
                     "rev-parse",
@@ -790,9 +808,11 @@ impl Repo {
         let fresh: Vec<&String> = order.iter().filter(|s| !map.contains_key(*s)).collect();
 
         let import_text: Option<Vec<u8>> = match fs::read(self.root.join(policy::POLICY_FILE)) {
-            Ok(_) if mirror == Some(true) => None,
+            _ if mirror.as_ref().is_some_and(|m| m.private) => None,
             Ok(t) => Some(t),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                mirror.as_ref().and_then(|m| m.rules.clone())
+            }
             Err(e) => return Err(e.into()),
         };
         let mut pl = Planner {
@@ -1064,7 +1084,12 @@ impl Repo {
                 continue;
             }
             let refs = &seen;
-            self.check_received_rules(refs, b, old.as_deref(), new, v)?;
+            match old {
+                Some(o) if mirror.is_some() && !self.is_ancestor(o, new)? => {
+                    self.check_rewrite(b, o, v)?;
+                }
+                _ => self.check_received_rules(refs, b, old.as_deref(), new, v)?,
+            }
             // A branch new here is compared with where it forks from what
             // is already here, under that commit's rules (RV-4). With no
             // such commit, every file counts as added, under the rules of
@@ -1125,6 +1150,9 @@ impl Repo {
                         "a merge is in progress: commit or `sc merge --abort` first".into(),
                     ));
                 }
+                if old.is_none() {
+                    self.check_uncommitted_stay_private(&new, v)?;
+                }
                 let cur = match &old {
                     Some(o) => {
                         let dirty = self.dirty_paths()?;
@@ -1137,12 +1165,20 @@ impl Repo {
                 };
                 self.checkout(&cur, &self.snapshot_visible(&new, v)?, v)?;
             }
-            self.move_branch(&mut refs, &b, Some(new.clone()), "import", by)?;
-            let outcome = match &old {
+            let mut outcome = match &old {
                 None => "created",
                 Some(o) if !self.ancestors(&new)?.contains(o) => "rewritten",
                 _ => "updated",
             };
+            if outcome == "rewritten"
+                && let (Some(m), Some(o)) = (&mirror, &old)
+                && m.tips.get(&b) != Some(o)
+            {
+                // Not where the source left it: work of somebody's own.
+                res.kept.push(self.back_up(&mut refs, &b, o, by)?);
+                outcome = "replaced";
+            }
+            self.move_branch(&mut refs, &b, Some(new.clone()), "import", by)?;
             res.branches.push(BridgedBranch {
                 name: b,
                 tip: new,
@@ -1150,6 +1186,143 @@ impl Repo {
             });
         }
         Ok(res)
+    }
+
+    /// A branch that mirrors the source's goes back with it when the source
+    /// rewrote its history, but not where the rules here keep history.
+    fn check_rewrite(&self, branch: &str, old: &str, v: Option<&Vault>) -> Result<()> {
+        let gov = self.branch_rules(branch, Some(old), v)?;
+        let today = (now() / 86_400) as i64;
+        if gov.hold || gov.is_protected_branch(branch) || gov.frozen(branch, today).is_some() {
+            return Err(RepoError::Governance(format!(
+                "the source rewrote the history of {branch}, and the rules here keep that branch as it was (protected, held or frozen). Nothing was brought in"
+            )));
+        }
+        Ok(())
+    }
+
+    /// After the source rewrote its history from `old` to `new`: moves
+    /// `branch` along if it holds nothing of its own. `false`: it does, or a
+    /// rule keeps it as it was, and a person decides. `over`: that person
+    /// said to go on from the source's; what stands there is kept on a backup
+    /// branch.
+    pub(crate) fn follow_rewrite(
+        &self,
+        branch: &str,
+        old: &str,
+        new: &str,
+        over: bool,
+        by: &By,
+        v: Option<&Vault>,
+    ) -> Result<bool> {
+        // In a shared repository nobody looks: as for any landing there, what
+        // is public and the rules are a person's to change.
+        let _lock = self.lock()?;
+        let mut refs = self.read_refs()?;
+        let Some(at) = refs.branches.get(branch).cloned() else {
+            return Ok(false);
+        };
+        if over {
+            self.check_rewrite(branch, &at, v)?;
+            if self.read_merge_state().is_some() {
+                return Err(RepoError::Usage(
+                    "a merge is in progress: commit or `sc merge --abort` first".into(),
+                ));
+            }
+        } else if by.agent.is_some()
+            || !self.is_ancestor(&at, old)?
+            || self.read_merge_state().is_some()
+            || self.check_rewrite(branch, &at, v).is_err()
+            || self.bare && !self.same_rules(&at, new, v)?
+        {
+            return Ok(false);
+        }
+        self.check_received_locks(&refs, Some(&at), new)?;
+        self.check_received_names(&refs, Some(&at), new)?;
+        if refs.head == branch && !self.bare {
+            let dirty = self.dirty_paths()?;
+            if !dirty.is_empty() {
+                return Err(RepoError::Dirty(dirty));
+            }
+            self.checkout(
+                &self.snapshot_visible(&at, v)?,
+                &self.snapshot_visible(new, v)?,
+                v,
+            )?;
+        }
+        if over {
+            self.back_up(&mut refs, branch, &at, by)?;
+        }
+        self.move_branch(&mut refs, branch, Some(new.to_string()), "rewritten", by)?;
+        Ok(true)
+    }
+
+    /// Whether the `.sc-` files of two commits are the same. Not when private
+    /// files changed that cannot be read here: one of them could be a rule.
+    pub(crate) fn same_rules(&self, a: &str, b: &str, v: Option<&Vault>) -> Result<bool> {
+        if v.is_none() && self.read_commit(a)?.private != self.read_commit(b)?.private {
+            return Ok(false);
+        }
+        let (a, b) = (self.snapshot_visible(a, v)?, self.snapshot_visible(b, v)?);
+        let mut rules = a.keys().chain(b.keys()).filter(|p| p.starts_with(".sc-"));
+        Ok(rules.all(|p| a.get(p) == b.get(p)))
+    }
+
+    /// Before the first commit nothing says that a file here was private, so
+    /// no commit would ask before it stores it in the open (RV96-28). Refuses
+    /// `new` when its rules would make a file public that is private now.
+    fn check_uncommitted_stay_private(&self, new: &str, v: Option<&Vault>) -> Result<()> {
+        let files = self.snapshot_visible(new, v)?;
+        let Some(rules) = files.get(policy::POLICY_FILE) else {
+            return Ok(());
+        };
+        let text = self.read_entry(rules, v)?;
+        let then = Policy::parse(&String::from_utf8_lossy(&text))?;
+        let open = self
+            .working_snapshot(&Policy::load(&self.root)?)?
+            .into_iter()
+            .find(|(p, e)| {
+                e.class == Class::Private
+                    && !files.contains_key(p)
+                    && then.classify(p) == Class::Public
+            });
+        match open {
+            Some((p, _)) => Err(RepoError::Usage(format!(
+                "refused: {p} is yours, private and not committed yet, and the {} that comes in would make it public. Commit it first (that asks for a vault), or move it away",
+                policy::POLICY_FILE
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// In a repository that holds nothing but the branches that follow
+    /// GitHub: makes the first branch of one's own, where GitHub's is, and
+    /// makes it the current one. `own` names it for a branch of GitHub's;
+    /// `first`: which one, when the current branch does not say.
+    pub(crate) fn begin(&self, first: &str, own: &dyn Fn(&str) -> String, by: &By) -> Result<bool> {
+        let prefix = crate::github::link::PREFIX;
+        let _lock = self.lock()?;
+        let mut refs = self.read_refs()?;
+        if !refs
+            .branches
+            .keys()
+            .all(|b| b.starts_with(prefix) || b.starts_with("backup/"))
+        {
+            return Ok(false);
+        }
+        let from = [refs.head.clone(), format!("{prefix}{first}")]
+            .into_iter()
+            .find(|b| b.starts_with(prefix) && refs.branches.contains_key(b));
+        let Some(from) = from else {
+            return Ok(false);
+        };
+        let tip = refs.branches[&from].clone();
+        let name = own(&from[prefix.len()..]);
+        // Not judged as a new branch: like a first push it only says where
+        // the work here starts, at a commit that GitHub has.
+        refs.head = name.clone();
+        self.move_branch(&mut refs, &name, Some(tip), "branch", by)?;
+        Ok(true)
     }
 
     /// Checks that commit `id` here really is Git commit `sha`, before an

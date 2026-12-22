@@ -212,7 +212,8 @@ pub fn init_bare(dir: &Path) -> Result<()> {
 /// send git elsewhere, and git does not check the objects it finds against
 /// their ids (RV96-13). The packs it had after the last pull are listed with
 /// their hashes in the person's own folder; if they are not exactly those,
-/// the copy is made anew. Everything else git acts on is written afresh.
+/// the copy is made anew. Everything else git acts on is written afresh, its
+/// refs too, from that same list.
 #[derive(Debug)]
 pub struct Kept {
     dir: PathBuf,
@@ -235,13 +236,16 @@ impl Kept {
                 .ok()
                 .map(|h| h.join("kept").join(format!("{}.json", &name[..32]))),
         };
-        let was: Option<BTreeMap<String, String>> = k
+        let was: Option<Seal> = k
             .seal
             .as_ref()
             .and_then(|p| std::fs::read(p).ok())
             .and_then(|d| serde_json::from_slice(&d).ok());
         let sound = was.is_some_and(|w| {
-            w.len() <= MAX_PACKS * 3 && k.tidy().is_ok() && k.packs().is_ok_and(|p| p == w)
+            w.packs.len() <= MAX_PACKS * 3
+                && k.tidy().is_ok()
+                && k.packs().is_ok_and(|p| p == w.packs)
+                && k.make().and_then(|()| k.put_refs(&w.refs)).is_ok()
         });
         if !sound {
             match std::fs::symlink_metadata(&k.dir) {
@@ -249,9 +253,15 @@ impl Kept {
                 Ok(_) => remove_dir(&k.dir)?,
                 Err(_) => {}
             }
+            k.make()?;
         }
-        std::fs::create_dir_all(&k.dir)?;
-        init_bare(&k.dir)?;
+        Ok(k)
+    }
+
+    /// Makes what is missing of it and writes afresh what git acts on.
+    fn make(&self) -> Result<()> {
+        std::fs::create_dir_all(&self.dir)?;
+        init_bare(&self.dir)?;
         for (f, text) in [
             (
                 "config",
@@ -259,9 +269,9 @@ impl Kept {
             ),
             ("HEAD", "ref: refs/heads/none\n"),
         ] {
-            std::fs::write(k.dir.join(f), text)?;
+            std::fs::write(self.dir.join(f), text)?;
         }
-        Ok(k)
+        Ok(())
     }
 
     /// Where it is.
@@ -269,8 +279,20 @@ impl Kept {
         &self.dir
     }
 
-    /// Removes everything but packs, refs and `HEAD`. An error for a link:
-    /// git would write where it leads.
+    /// Sets the refs that the seal lists: git tells the other side by them
+    /// what it has, so that only what is new comes.
+    fn put_refs(&self, refs: &BTreeMap<String, String>) -> Result<()> {
+        let list: String = refs
+            .iter()
+            .map(|(r, id)| format!("create {r} {id}\n"))
+            .collect();
+        let mut c = crate::repo::git_command(&self.dir);
+        c.args(["update-ref", "--stdin"]);
+        run(&mut c, "update-ref", Some(list.as_bytes())).map(|_| ())
+    }
+
+    /// Removes everything but packs. An error for a link in the way: git
+    /// would write where it leads.
     fn tidy(&self) -> std::io::Result<()> {
         fn walk(dir: &Path, keep: &dyn Fn(&str) -> bool) -> std::io::Result<()> {
             for e in std::fs::read_dir(dir)? {
@@ -289,26 +311,13 @@ impl Kept {
             }
             Ok(())
         }
-        fn refs(dir: &Path) -> std::io::Result<()> {
-            walk(dir, &|n| !n.ends_with(".lock"))?;
-            for e in std::fs::read_dir(dir)? {
-                let e = e?;
-                if e.file_type()?.is_dir() {
-                    refs(&e.path())?;
-                }
-            }
-            Ok(())
-        }
         if std::fs::symlink_metadata(&self.dir)?.is_symlink() {
             return Err(std::io::ErrorKind::Other.into());
         }
-        walk(&self.dir, &|n| {
-            ["objects", "refs", "packed-refs"].contains(&n)
-        })?;
+        walk(&self.dir, &|n| n == "objects")?;
         let objects = self.dir.join("objects");
         walk(&objects, &|n| n == "pack")?;
-        walk(&objects.join("pack"), &is_pack)?;
-        refs(&self.dir.join("refs"))
+        walk(&objects.join("pack"), &is_pack)
     }
 
     /// Its packs and their hashes.
@@ -331,7 +340,11 @@ impl Kept {
     pub fn seal(&self) {
         let Some(at) = &self.seal else { return };
         let done = (|| {
-            let raw = serde_json::to_vec(&self.packs()?).map_err(std::io::Error::other)?;
+            let raw = serde_json::to_vec(&Seal {
+                packs: self.packs()?,
+                refs: refs_in(&self.dir).map_err(std::io::Error::other)?,
+            })
+            .map_err(std::io::Error::other)?;
             std::fs::create_dir_all(at.parent().expect("in a folder"))?;
             crate::vault::write_atomic(at, &raw).map_err(std::io::Error::other)
         })();
@@ -339,6 +352,40 @@ impl Kept {
             let _ = std::fs::remove_file(at);
         }
     }
+}
+
+/// What the kept copy held after the last pull.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Seal {
+    /// Its packs and their hashes.
+    packs: BTreeMap<String, String>,
+    /// Its refs and the commits they name.
+    refs: BTreeMap<String, String>,
+}
+
+/// The refs in `dir` and the commits they name.
+fn refs_in(dir: &Path) -> Result<BTreeMap<String, String>> {
+    let mut c = crate::repo::git_command(dir);
+    c.args(["for-each-ref", "--format=%(objectname) %(refname)"]);
+    let out = run(&mut c, "for-each-ref", None)?;
+    Ok(String::from_utf8_lossy(&out)
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .map(|(id, r)| (r.to_string(), id.to_string()))
+        .collect())
+}
+
+/// The commit each of `branches` is at in `dir`, where they lie under
+/// `prefix`. It can be another than GitHub named a moment before.
+pub fn tips(dir: &Path, prefix: &str, branches: &[String]) -> Result<BTreeMap<String, String>> {
+    let mut all = refs_in(dir)?;
+    branches
+        .iter()
+        .map(|b| match all.remove(&format!("refs/heads/{prefix}{b}")) {
+            Some(id) => Ok((b.clone(), id)),
+            None => Err(GithubError::Usage(format!("{b} did not come from GitHub"))),
+        })
+        .collect()
 }
 
 fn is_pack(name: &str) -> bool {
@@ -1169,10 +1216,9 @@ mod tests {
         }
         std::fs::write(g.join("refs/heads/a.lock"), "").unwrap();
         let sound = || {
-            k.tidy().is_ok()
-                && k.packs().unwrap()
-                    == serde_json::from_slice(&std::fs::read(k.seal.as_ref().unwrap()).unwrap())
-                        .unwrap()
+            let raw = std::fs::read(k.seal.as_ref().unwrap()).unwrap();
+            let was: Seal = serde_json::from_slice(&raw).unwrap();
+            k.tidy().is_ok() && k.packs().unwrap() == was.packs
         };
         assert!(sound());
         for f in [
@@ -1183,7 +1229,7 @@ mod tests {
             "objects/info",
             "objects/ab",
             "objects/pack/multi-pack-index",
-            "refs/heads/a.lock",
+            "refs",
         ] {
             assert!(!g.join(f).exists(), "{f}");
         }
@@ -1198,7 +1244,7 @@ mod tests {
         // A link anywhere git writes.
         let mine = d.path().join("mine");
         std::fs::create_dir_all(mine.join("x")).unwrap();
-        for at in ["refs/heads/github", "objects/pack/p.pack", "objects/ab"] {
+        for at in ["refs", "objects/pack/p.pack", "objects/ab"] {
             std::os::unix::fs::symlink(&mine, g.join(at)).unwrap();
             assert!(k.tidy().is_err(), "{at}");
             std::fs::remove_file(g.join(at)).unwrap();

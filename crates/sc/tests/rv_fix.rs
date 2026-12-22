@@ -170,6 +170,36 @@ fn m3_abort_leaves_the_private_file_and_the_next_commit_publishes_it() {
     assert!(!open(&e), "left behind: {left}, then {r:?}");
 }
 
+/// Giving up a merge never takes an edit along: a private file that came
+/// with it and was edited stops the abort, a public one stays.
+#[test]
+fn m3b_abort_keeps_what_you_edited() {
+    let e = env("public a*\npublic open*\n");
+    w(&e, "a.txt", "one\n");
+    commit(&e, p()).unwrap();
+    e.repo.create_branch("side", None, &p()).unwrap();
+    sw(&e, "side");
+    w(&e, "plan.txt", "the secret plan\n");
+    w(&e, "open.txt", "theirs\n");
+    w(&e, "a.txt", "side\n");
+    commit(&e, p()).unwrap();
+    sw(&e, "main");
+    w(&e, "a.txt", "main\n");
+    commit(&e, p()).unwrap();
+    let r = e.repo.merge("side", &p(), Some(&e.vault)).unwrap();
+    assert_eq!(r.outcome, "conflicts", "precondition");
+    w(&e, "open.txt", "theirs and mine\n");
+    w(&e, "plan.txt", "the secret plan, edited\n");
+    let err = e.repo.merge_abort(Some(&e.vault)).unwrap_err().to_string();
+    assert!(err.contains("plan.txt") && err.contains("edited"), "{err}");
+    let has = |f: &str| fs::read_to_string(e.root.join(f)).unwrap();
+    assert_eq!(has("plan.txt"), "the secret plan, edited\n");
+    fs::remove_file(e.root.join("plan.txt")).unwrap();
+    e.repo.merge_abort(Some(&e.vault)).unwrap();
+    assert_eq!(has("open.txt"), "theirs and mine\n");
+    assert_eq!(has("a.txt"), "main\n");
+}
+
 /// The merge is worked out with the vault, and committed without it.
 #[test]
 fn m4_commit_without_the_vault() {

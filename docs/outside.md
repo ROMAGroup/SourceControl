@@ -65,8 +65,10 @@ They become ordinary files here: look, then `sc commit`.
 
 **With history** (`sc github clone REPO`, or `sc github connect REPO` in a
 repository you have). `sc github pull` brings in what is new and merges it.
-GitHub's branches live here as `github/<branch>`; yours move only by that
-merge. It uses [the Git bridge](git-bridge.md), so its rules hold: a secret
+GitHub's branches live here as `github/<branch>` and move with GitHub only:
+commits, merges, pushes and imports of yours go on branches of your own. A
+first pull into an empty repository makes one, `main` or what GitHub calls
+it. It uses [the Git bridge](git-bridge.md), so its rules hold: a secret
 anywhere in the history refuses it (then `get` still works), and commits go
 back to Git unchanged.
 - Files of a public repository are marked public here. Those of a private one
@@ -74,7 +76,19 @@ back to Git unchanged.
   here, marks its files public, nothing comes in until a person says
   `--as-marked`. A merge that would make them public later asks again.
 - A followed repository that turns private stops the pull.
+- Files of your own that are private and not committed stop a first pull
+  whose rules would make them public; `connect` itself changes no file.
 - When GitHub's history was rewritten, `github/<branch>` follows and says so.
+  A branch of yours that holds nothing of your own goes along. Otherwise it
+  stays until a person says what becomes of the commits GitHub dropped:
+  `sc github pull --join` keeps them, `--take-github` goes on from GitHub's
+  and keeps yours on a `backup/...` branch. A branch that the rules here
+  protect, hold or freeze is not taken back.
+- **In a shared repository** (`sc init --bare`) a pull lands GitHub's changes
+  on `main` where that needs no judgment, as `sc land` does: not when both
+  sides changed a file, GitHub changed a `.sc-` file, a file is not public by
+  the rules here, or a new name could be that of a private file. It says why
+  and what to do in a clone, and exits 1.
 - Branches gone on GitHub, names that cannot be used here and large files
   that came as pointers (Git LFS) are listed.
 - An agent does not choose what a repository follows, and does not clone or

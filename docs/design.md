@@ -227,7 +227,7 @@ How today's parts fit, and what is missing:
 | Part | Today | Missing for the host |
 |------|-------|----------------------|
 | Shared repository | `sc init --bare`; everyone clones, pushes, pulls and lands through a directory | the same over the network, with an identity for each person and agent (BUILD.md sections 2 and 10) |
-| GitHub | The shared repository can follow GitHub itself (`sc github connect`, `pull` in it); people then need no GitHub access (`github::a_shared_repository_follows_github_for_everyone`) | pulling on a schedule or when GitHub calls; sending work back to GitHub is still `sc git export` by a person |
+| GitHub | The shared repository can follow GitHub itself (`sc github connect`, `pull` in it); people then need no GitHub access (`github::a_shared_repository_follows_github_for_everyone`) | pulling on a schedule or when GitHub calls; new files from GitHub landing by themselves once `main` holds private files (their names cannot be read there); sending work back to GitHub is still `sc git export` by a person |
 | Imported files | Their record is a file in the repository, so it goes wherever the repository goes | nothing |
 | Limits and record of what agents reach | In the folder of the person who runs `sc` (`~/.sc`) | one set per person and agent on the host, set by an owner |
 | Agents' tools | A harness starts `sc` and talks to it over standard input and output, so the two can be joined by anything that carries bytes, SSH included | a network entrance with a sign-in of its own |
