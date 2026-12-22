@@ -2,7 +2,7 @@
 //!
 //! It is both the prototype shell and the benchmark. The same workload is
 //! built with GPUI in `ui/baseline/gpui-list`, so the two can be measured
-//! side by side by `ui/bench/measure.py`.
+//! side by side by `measure` (`ui/bench`).
 //!
 //! Environment:
 //! - `SCUI_BACKEND` = `auto` (default), `cpu` or `gpu`.

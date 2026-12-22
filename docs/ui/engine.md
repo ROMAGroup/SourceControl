@@ -18,8 +18,9 @@ want". This settles BUILD.md's UI stack question: Rust, a GPUI-style
 retained scene, drawn on the CPU or the GPU, chosen per machine.
 
 ## What "better than GPUI" means
-Each line is measured by `ui/bench/measure.py` on the same list screen built
-in both (see Measurements). A claim without a number does not count.
+Each line is measured by `measure` (`ui/bench`; from `ui/`:
+`cargo run --release -p uibench --bin measure -- --help`) on the same list
+screen built in both (see Measurements). A claim without a number does not count.
 | What people notice | Measure | Budget for scui |
 |---|---|---|
 | Opens fast | first frame after launch | under 250 ms |

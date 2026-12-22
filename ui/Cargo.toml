@@ -5,7 +5,7 @@
 # docs/ui/engine.md.
 [workspace]
 resolver = "3"
-members = ["scui", "shell"]
+members = ["scui", "shell", "bench"]
 # The GPUI comparison app, built only by hand (its README).
 exclude = ["baseline"]
 
