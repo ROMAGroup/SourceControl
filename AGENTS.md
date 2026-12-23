@@ -59,20 +59,19 @@ tested (paused)".
 ## Layout
 | Path | What goes there |
 |------|-----------------|
-| `crates/sc/src/` | Library and `sc` CLI. One module per concern (`crypto`, `vault`, `packet`, `transport`, `policy`, `scan`, `config`, `report`, `repo`, `merge`, `gov`, `integrity`, `audit`); history commands in `cli_repo.rs`. |
+| `crates/sc/src/` | Library and `sc` CLI. One module per concern; history commands in `cli_repo.rs`. |
 | `crates/sc/tests/redteam.rs` | One test per attack: `t<n>_...` for threat-model ids, `rt_...` for red-team findings. |
 | `crates/sc/tests/transport.rs` | TLS tests over loopback with a throwaway CA. |
 | `crates/sc/tests/history.rs` | History and governance tests; attacks named `t4x_...`/`t5x_...` after threat ids. |
 | `crates/sc/src/{net,access,web}.rs` | Everything that goes outside: the one HTTPS client, agent limits, reading pages ([docs/outside.md](docs/outside.md)). |
 | `crates/sc/tests/outside.rs`, `tests/common/` | The real `sc` against a stand-in internet. |
 | `crates/sc/tests/integrity.rs` | Test integrity, checks, the new merge and sync; attacks named `t6x_...`. |
-| `crates/sc/tests/queue.rs` | The landing queue; attacks named `t20x_...`, more in `redteam_queue.rs`. |
 | `crates/sc/tests/growth/` | "Is it linear?" timing check for tests; use it instead of a limit in seconds. |
 | `crates/sc/examples/bench.rs` | The benchmark behind `cargo xtask bench`. |
 | `docs/governance.md` | How business control works and its limits. |
 | `docs/integrity.md` | How test cheating is detected and prevented, and what it misses. |
 | `docs/merge.md` | How merging works and why. |
-| `docs/queue.md` | The landing queue (`sc queue`): what it promises, its limits. |
+| `docs/queue.md` | The landing queue (`sc queue`). |
 | `docs/audits.md` | Audits and red teams a project defines, and the example in `docs/audits/`. |
 | `xtask/` | Cross-platform repo tooling (`cargo xtask ...`). |
 | `scripts/no-python.sh` | CI's Python ban; `no-python-test.sh` tests it. |

@@ -4,6 +4,8 @@
 #![cfg(unix)]
 
 mod queue_common;
+#[path = "queue_common/round2.rs"]
+mod round2;
 
 use queue_common::*;
 use sc::crypto::Key;

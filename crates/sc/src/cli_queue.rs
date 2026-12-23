@@ -4,7 +4,7 @@
 
 use crate::cli_repo::{Who, remote_vault, short, time, vault_opt};
 use clap::Subcommand;
-use sc::repo::{Lander, LanderOpts, QueueEntry, QueueState, QueueStatus, Repo, Step};
+use sc::repo::{Lander, LanderOpts, QueueEntry, QueueState, QueueStatus, Repo, RepoError, Step};
 use sc::{access, config};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -241,6 +241,8 @@ fn work(mut lander: Lander, once: bool, json: bool) -> Res {
     loop {
         let step = match lander.step() {
             Err(_) if is_stopped() => break,
+            // Another command is taking its time there; it ends by itself.
+            Err(RepoError::Locked(_)) if !once => continue,
             r => r?,
         };
         let idle = matches!(step, Step::Idle { .. });

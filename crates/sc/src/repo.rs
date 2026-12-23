@@ -4359,7 +4359,19 @@ impl Repo {
         branch: &str,
         start: Option<&str>,
     ) -> Result<CheckStatus> {
-        let r = match self.best_record(gov, commit, branch, start)? {
+        self.check_status_until(gov, commit, branch, start, results_count_until())
+    }
+
+    /// [`Repo::check_status`] by the results made until then.
+    fn check_status_until(
+        &self,
+        gov: &Governance,
+        commit: &str,
+        branch: &str,
+        start: Option<&str>,
+        until: u64,
+    ) -> Result<CheckStatus> {
+        let r = match self.best_record(gov, commit, branch, start, until)? {
             Ok(r) => r,
             Err(why) => return Ok(CheckStatus::Missing(why)),
         };
@@ -4395,6 +4407,7 @@ impl Repo {
         commit: &str,
         branch: &str,
         start: Option<&str>,
+        until: u64,
     ) -> Result<std::result::Result<CheckRecord, String>> {
         let mut why = "no check result is recorded for this commit".to_string();
         // The newest acceptable record by its own (signed) time decides, not
@@ -4404,6 +4417,9 @@ impl Repo {
         for r in self.check_records(commit)? {
             match r.verify(gov, &self.id, commit, branch) {
                 Err(e) => why = format!("a recorded result {e}"),
+                Ok(()) if r.time > until => {
+                    why = "a recorded result is dated in the future".into();
+                }
                 Ok(())
                     if !gov.audits.is_empty()
                         && !self.audits_cover(r.base.as_deref(), start)? =>
@@ -4652,6 +4668,18 @@ impl Repo {
         only: Option<&str>,
         v: Option<&Vault>,
     ) -> Result<AuditReport> {
+        self.run_audits_since(rev, into, None, only, v)
+    }
+
+    /// [`Repo::run_audits`] of what changed since the commit `from`.
+    fn run_audits_since(
+        &self,
+        rev: &str,
+        into: &str,
+        from: Option<&str>,
+        only: Option<&str>,
+        v: Option<&Vault>,
+    ) -> Result<AuditReport> {
         let commit = self.resolve(rev)?;
         let into_tip = self.branches()?.get(into).cloned().ok_or_else(|| {
             RepoError::Usage(format!("no branch named {into:?} to take the audits from"))
@@ -4676,7 +4704,10 @@ impl Repo {
             }
             None => gov.audits.iter().collect(),
         };
-        let mut base = self.merge_base(&into_tip, &commit)?;
+        let mut base = match from {
+            Some(from) => Some(from.to_string()),
+            None => self.merge_base(&into_tip, &commit)?,
+        };
         // A merge commit already on `into` is its own merge base, so the
         // usual diff is empty. Audit what its conflict resolution wrote
         // instead, against both parents, as `commit` does before such a
@@ -5482,6 +5513,12 @@ impl Repo {
         v: Option<&Vault>,
         today: Option<i64>,
     ) -> Result<EvidenceCommit> {
+        // A push is judged by what is there now (T212); `evidence` looks at
+        // every result.
+        let until = match today {
+            Some(_) => results_count_until(),
+            None => u64::MAX,
+        };
         let id = id.to_string();
         let p1 = c.parents.first().cloned();
         let mut item = EvidenceCommit {
@@ -5581,11 +5618,12 @@ impl Repo {
                         if gov.needs_record() {
                             // Edited tests whose originals fail still need approval.
                             if judged != theirs {
-                                match self.check_status(
+                                match self.check_status_until(
                                     gov,
                                     theirs,
                                     branch,
                                     theirs_start.as_deref(),
+                                    until,
                                 )? {
                                     CheckStatus::Passed {
                                         replay_failed,
@@ -5610,6 +5648,7 @@ impl Repo {
                                         theirs,
                                         branch,
                                         theirs_start.as_deref(),
+                                        until,
                                     )? {
                                         Ok(r) => {
                                             let blocked = r.blocking_audits(gov);
@@ -5628,7 +5667,13 @@ impl Repo {
                                     },
                                 }
                             }
-                            match self.check_status(gov, judged, branch, judged_start.as_deref())? {
+                            match self.check_status_until(
+                                gov,
+                                judged,
+                                branch,
+                                judged_start.as_deref(),
+                                until,
+                            )? {
                                 CheckStatus::Passed {
                                     replay_failed,
                                     audit_blocked,
@@ -6051,6 +6096,12 @@ fn both_sides(ours: Option<Vec<u8>>, theirs: Option<Vec<u8>>) -> Option<Vec<u8>>
     }
 }
 
+/// A result from the future would decide until that time comes, whatever is
+/// found in between (T212). A clock may be a minute ahead.
+fn results_count_until() -> u64 {
+    now().saturating_add(60)
+}
+
 /// How an audit with blocking findings is listed among the things a
 /// person must approve. A path with the same name would only need the
 /// same approval.
@@ -6216,7 +6267,7 @@ fn run_checks_within(
 }
 
 /// The hash of what a check printed until now (something it left running
-/// may still be printing), and its last 64 KiB.
+/// may still be printing), and its last 64 KiB as they are.
 fn output_end(p: &Path) -> Result<(String, String)> {
     use io::Seek;
     let mut f = match fs::File::open(p) {
@@ -6232,11 +6283,10 @@ fn output_end(p: &Path) -> Result<(String, String)> {
     f.seek(io::SeekFrom::Start(len.saturating_sub(64 << 10)))?;
     let mut end = Vec::new();
     f.take(64 << 10).read_to_end(&mut end)?;
-    let tail = String::from_utf8_lossy(&end)
-        .chars()
-        .filter(|c| !c.is_control() || *c == '\n')
-        .collect();
-    Ok((crypto::hex(h.finalize().as_bytes()), tail))
+    Ok((
+        crypto::hex(h.finalize().as_bytes()),
+        String::from_utf8_lossy(&end).into_owned(),
+    ))
 }
 
 /// One line for people about a conflict.
@@ -6666,6 +6716,11 @@ impl Repo {
     /// Copies approvals and check results for `commits` (and the tips they
     /// merged) that `to` does not have yet.
     fn send_records(&self, to: &Repo, commits: &[String]) -> Result<()> {
+        self.send_records_of(to, commits, true)
+    }
+
+    /// [`Repo::send_records`]; without `results`, approvals only.
+    fn send_records_of(&self, to: &Repo, commits: &[String], results: bool) -> Result<()> {
         // Read-check-append on the receiver's record files: under its lock,
         // so two senders cannot interleave or duplicate lines (RA-20).
         let _lock = to.lock()?;
@@ -6677,7 +6732,10 @@ impl Repo {
             for (from, dest) in [
                 (self.approvals_path(&id), to.approvals_path(&id)),
                 (self.checks_path(&id), to.checks_path(&id)),
-            ] {
+            ]
+            .into_iter()
+            .take(1 + usize::from(results))
+            {
                 if !from.exists() {
                     continue;
                 }
@@ -7365,6 +7423,21 @@ impl Repo {
         Ok(res)
     }
 
+    /// An empty repository at `dst` with the id of `from`.
+    fn init_copy_of(from: &Repo, dst: &Path) -> Result<Repo> {
+        fs::create_dir_all(dst)?;
+        let mut repo = Repo::init(dst)?;
+        repo.id = from.id.clone();
+        let cfg = serde_json::to_vec_pretty(&Config {
+            format: FORMAT,
+            id: repo.id.clone(),
+            bare: false,
+        })
+        .map_err(|e| RepoError::Corrupt(e.to_string()))?;
+        vault::write_atomic(&repo.dir.join("config.json"), &cfg)?;
+        Ok(repo)
+    }
+
     /// Makes a working copy of the repository at `src` in the new
     /// directory `dst`: every branch, the files of its current branch, and
     /// `src` remembered as the remote.
@@ -7382,16 +7455,7 @@ impl Repo {
                 dst.display()
             )));
         }
-        fs::create_dir_all(dst)?;
-        let mut repo = Repo::init(dst)?;
-        repo.id = from.id.clone();
-        let cfg = serde_json::to_vec_pretty(&Config {
-            format: FORMAT,
-            id: repo.id.clone(),
-            bare: false,
-        })
-        .map_err(|e| RepoError::Corrupt(e.to_string()))?;
-        vault::write_atomic(&repo.dir.join("config.json"), &cfg)?;
+        let repo = Repo::init_copy_of(&from, dst)?;
         let src_refs = from.read_refs()?;
         let mut refs = repo.read_refs()?;
         refs.head = src_refs.head.clone();

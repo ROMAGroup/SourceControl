@@ -7,13 +7,14 @@ back with the reason. Nobody rebases, waits or watches.
 
 Code: `crates/sc/src/repo/queue.rs` (the line), `repo/lander.rs` (what works
 through it), `cli_queue.rs`. Tests: `crates/sc/tests/queue.rs`, attacks in
-`redteam_queue.rs`. Threats T200 to T211 in [security/threat-model.md](security/threat-model.md). Why this
+`redteam_queue.rs`. Threats T200 to T212 in [security/threat-model.md](security/threat-model.md). Why this
 and not something else:
 [security/research/landing-queue.md](security/research/landing-queue.md).
 
 ## The promise
-**Every commit the queue moves `main` to passed the checks `main` then has, on
-exactly the files it holds, and holds everything `main` had before.** Two changes that each work
+**Every commit the queue moves `main` to passed the checks (`check` lines)
+`main` then has, on exactly the files it holds, and holds everything `main` had
+before.** Two changes that each work
 and only break together do not both land, though no line of theirs collides.
 
 ## Use it
@@ -44,17 +45,20 @@ Where the rules list runners, start it as one of them:
 1. **Can it land at all?** Locks, freezes, `agent-deny` and approvals are
    looked at first, before any time is spent on tests. One that waits for a
    person, a lock or a key stays in line and holds nobody up.
-2. **Merge.** On the bench, a private clone only the lander uses. A conflict
+2. **Merge.** On the bench, a private copy only the lander uses. A conflict
    sends it back with the files.
 3. **Test** with `sc verify`: `main`'s checks, the original tests against new
-   code, audits.
+   code, audits. What a person has to approve waits for that. On a branch that
+   is not protected nobody can approve, so it is sent back.
 4. **Land.** The tested commit is merged into `main` and pushed. A change to
    the rules or to held-out tests is judged by the old ones in step 3, so
-   what would be on `main` is tested by the new ones too before the push. If
+   what would be on `main` is tested by the new ones too before the push (new
+   audits look at this change only). A change that leaves no `check` line is
+   sent back: the queue could not go on. If
    `main` moved meanwhile (someone pushed by hand), it is merged and tested
    again.
 
-When a check fails, `main` is tested by itself first:
+When a check fails, `main` is tested by itself, unless it passed here before:
 - **`main` fails too:** nobody is blamed. The queue says `main` is broken and
   tries what is in line for a change that mends it. Every ten minutes it
   tests `main` again: the cause may have been outside.
@@ -64,11 +68,19 @@ When a check fails, `main` is tested by itself first:
   as unreliable.
 - **No check failed, but it could not be tested** (two names that differ only
   in case, a check that wrecks its own folder): the same, as long as `main`
-  can still be tested on a new bench. When it cannot, the fault is this
-  computer's, and the lander stops with the error.
+  can still be tested on a new bench. When it cannot, or the shared repository
+  cannot be read or written, the fault is not the entry's: the lander stops
+  with the error and nobody is blamed. (While another command only keeps it
+  locked, it waits.)
 
-A newer commit of a branch in line takes its place, or goes to the back when
-the older one was tried already.
+After 20 tries an entry is sent back whatever the reason. A newer commit of a
+branch in line, put there by whoever added it or a person, takes its place, or
+goes to the back when the older one was tried already.
+
+Results other people pushed are not used, since they may be made up: the
+lander goes by its own. An agent whose branch fails six times without landing
+(a try, another and being sent back, three times over) has to ask a person to
+put it in line again, and has at most 100 branches in line.
 
 An approval covers one exact commit, so an approved change is tested as
 itself, merged into `main`, and tested again when others landed since.
@@ -111,7 +123,12 @@ The queue is as public as the shared repository, so:
   next.
 - Checks run in a fresh copy each time, so a build starts cold.
 - Killed with no warning (`kill -9`, power), a lander leaves the check it ran
-  running until that ends by itself. Ctrl-C and a plain `kill` end both.
+  running until that ends by itself. Ctrl-C and a plain `kill` end both, but
+  not what a check moved into a session of its own (`setsid`), and on Windows
+  not what a check left running after it had ended.
+- An audit that looks at all files instead of what changed refuses an approved
+  change again when `main` moved since: that approval covers one commit, not
+  the merge.
 - Where the rules keep agents from some paths, a person or CI starts the
   lander: what it merges counts as its own.
 - **Names are what people say they are** (T56): an agent that calls itself

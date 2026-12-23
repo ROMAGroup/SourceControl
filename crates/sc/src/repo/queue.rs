@@ -34,9 +34,14 @@ const MAX_WHY: usize = 2_000;
 const MAX_OUTPUT: usize = 2_000;
 /// Most characters of file names kept with an entry.
 const MAX_NAMES: usize = 8_000;
-/// Times in a row a branch can be sent back before an agent has to ask a
-/// person to put it in line again.
-const AGENT_TRIES: usize = 3;
+/// Failures of a branch (a failed try or being sent back) since it last
+/// landed after which an agent has to ask a person to put it in line again:
+/// three rounds of a try, another and being sent back.
+const AGENT_FAILURES: u32 = 6;
+/// Most branches one agent can have in line.
+const AGENT_WAITING: usize = 100;
+/// Branches whose failures are remembered.
+const KEEP_FAILURES: usize = 1_000;
 
 /// Where an entry is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,16 +60,25 @@ pub enum QueueState {
 /// Why an entry stays in line without being tried.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Blocked {
-    /// `needs-approval`, `needs-key` or `locked`.
+    /// `needs-approval`, `needs-person`, `needs-key` or `locked`.
     pub kind: String,
     /// In words.
     pub why: String,
 }
 
+impl Blocked {
+    pub(super) fn new(kind: &str, why: &str) -> Blocked {
+        Blocked {
+            kind: clean(kind, 40),
+            why: clean(why, MAX_WHY),
+        }
+    }
+}
+
 /// Why an entry was sent back.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Why {
-    /// `check-failed`, `conflict` or `refused`.
+    /// `check-failed`, `conflict`, `needs-person` or `refused`.
     pub kind: String,
     /// In words, with what to do.
     pub summary: String,
@@ -163,6 +177,8 @@ impl Entry {
     }
 
     /// Another process may have written it: what is shown is cleaned.
+    /// Also done before it is written, so that what was written is what is
+    /// read.
     fn cleaned(mut self) -> Result<Entry> {
         let bad = |what: &str| RepoError::Corrupt(format!("queue entry {}: {what}", self.id));
         if check_branch_name(&self.branch).is_err() || check_branch_name(&self.onto).is_err() {
@@ -176,9 +192,7 @@ impl Entry {
         for l in [&mut self.needs, &mut self.flaky] {
             l.iter_mut().for_each(|s| *s = clean(s, MAX_NOTE));
         }
-        if let Some(b) = &mut self.blocked {
-            b.why = clean(&b.why, MAX_WHY);
-        }
+        self.blocked = self.blocked.map(|b| Blocked::new(&b.kind, &b.why));
         if let Some(w) = &mut self.why {
             w.summary = clean(&w.summary, MAX_WHY);
             w.check = w.check.as_ref().map(|c| clean(c, MAX_NOTE));
@@ -206,7 +220,7 @@ pub(super) fn some_names(names: Vec<String>) -> Vec<String> {
     kept
 }
 
-/// Printed text without characters that would act on a terminal.
+/// The end of printed text, without what would act on a terminal.
 pub(super) fn clean_output(s: &str) -> String {
     let s = all_shown(s);
     let skip = s.chars().count().saturating_sub(MAX_OUTPUT);
@@ -215,6 +229,7 @@ pub(super) fn clean_output(s: &str) -> String {
 
 /// [`clean_output`] without its limit.
 pub(super) fn all_shown(s: &str) -> String {
+    let s = crate::text::without_escapes(s, "");
     let shown = |c: &char| *c == '\n' || !c.is_control() && !crate::text::is_format_char(*c);
     s.chars().filter(shown).collect()
 }
@@ -256,6 +271,25 @@ pub(super) struct Table {
     /// By branch landed on.
     paused: BTreeMap<String, Pause>,
     broken: BTreeMap<String, Broken>,
+    /// By [`failures_of`].
+    failures: BTreeMap<String, Failures>,
+}
+
+/// How a branch did since it last landed, or since a person put it in line.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Failures {
+    count: u32,
+    /// The entry and commit last sent back.
+    sent_back: Option<(u64, String)>,
+    /// The commit that last failed a try, and how often it had by then.
+    tried: Option<(String, u32)>,
+    /// When the last one was.
+    time: u64,
+}
+
+/// What a branch's failures are kept under.
+fn failures_of(e: &Entry) -> String {
+    format!("{} {}", e.onto, e.branch)
 }
 
 /// One change to the line.
@@ -296,6 +330,7 @@ impl Table {
     /// is always what the log says.
     fn apply(&mut self, e: &QueueEvent) {
         if let Some(entry) = &e.entry {
+            self.count_failure(e, entry);
             self.next = self.next.max(entry.id.saturating_add(1));
             self.turns = self.turns.max(entry.turn.saturating_add(1));
             self.waiting.remove(&entry.id);
@@ -304,7 +339,12 @@ impl Table {
                 self.waiting.insert(entry.id, entry.clone());
             } else {
                 self.done.push_front(entry.clone());
-                self.done.truncate(KEEP_DONE);
+                if self.done.len() > KEEP_DONE {
+                    // What was only taken out goes first: it says least.
+                    let out = |d: &Entry| d.state == QueueState::Removed;
+                    let i = self.done.iter().rposition(out);
+                    self.done.remove(i.unwrap_or(self.done.len() - 1));
+                }
             }
         }
         let onto = e.onto.clone();
@@ -321,6 +361,28 @@ impl Table {
                 }
             }
             "works" => drop(self.broken.remove(&onto)),
+            _ => {}
+        }
+    }
+
+    fn count_failure(&mut self, e: &QueueEvent, entry: &Entry) {
+        let key = failures_of(entry);
+        match e.action.as_str() {
+            "landed" => drop(self.failures.remove(&key)),
+            "added" | "updated" if e.by.agent.is_none() => drop(self.failures.remove(&key)),
+            "failed" | "sent-back" => {
+                let f = self.failures.entry(key).or_default();
+                (f.count, f.time) = (f.count.saturating_add(1), e.time);
+                f.tried = Some((entry.commit.clone(), entry.failed));
+                if e.action == "sent-back" {
+                    f.sent_back = Some((entry.id, entry.commit.clone()));
+                }
+                if self.failures.len() > KEEP_FAILURES {
+                    let oldest = self.failures.iter().min_by_key(|(_, f)| f.time);
+                    let oldest = oldest.map(|(k, _)| k.clone());
+                    oldest.map(|k| self.failures.remove(&k));
+                }
+            }
             _ => {}
         }
     }
@@ -507,6 +569,7 @@ impl Repo {
         }
         for e in &mut events {
             (e.time, e.by, e.onto) = (now(), by.clone(), onto.to_string());
+            e.entry = e.entry.take().map(Entry::cleaned).transpose()?;
             t.apply(e);
         }
         fs::create_dir_all(self.dir.join(QUEUE_DIR))?;
@@ -579,6 +642,9 @@ impl Repo {
                     return Ok(old.clone());
                 }
                 if same_holder(&old.by, by) {
+                    if by.agent.is_some() {
+                        agent_may_retry(t, &e)?;
+                    }
                     (e.id, e.added) = (old.id, old.added);
                     // Its place too, unless it had its turn already: or
                     // whoever keeps pushing would keep everyone waiting.
@@ -591,13 +657,29 @@ impl Repo {
                     events.push(event("updated", &e));
                     return Ok(e);
                 }
+                if by.agent.is_some() {
+                    return Err(RepoError::Governance(format!(
+                        "{} is {}'s; only they or a person put a newer commit of it in line",
+                        old.name(),
+                        old.by.display()
+                    )));
+                }
                 // Someone else's newer commit does not get their place.
                 let mut old = old.clone();
                 old.finish(QueueState::Removed);
                 events.push(event("removed", &old));
             }
             if by.agent.is_some() {
-                self.agent_may_retry(t, &e)?;
+                agent_may_add(t, &e)?;
+                // Taken out and added again, it has the tries it had left.
+                if let Some(Failures {
+                    tried: Some((commit, n)),
+                    ..
+                }) = t.failures.get(&failures_of(&e))
+                    && *commit == e.commit
+                {
+                    e.failed = *n;
+                }
             }
             if t.waiting.len() >= MAX_WAITING {
                 return Err(RepoError::Governance(format!(
@@ -607,37 +689,6 @@ impl Repo {
             events.push(event("added", &e));
             Ok(e)
         })
-    }
-
-    /// An agent whose branch keeps being sent back stops using the machine:
-    /// after [`AGENT_TRIES`] in a row a person decides. The same commit is
-    /// not tried again for it at all.
-    fn agent_may_retry(&self, t: &Table, e: &Entry) -> Result<()> {
-        // Taking an entry out does not start the count again.
-        let of_branch = || {
-            let same = |d: &&Entry| d.branch == e.branch && d.onto == e.onto;
-            let ended = |d: &&Entry| d.state != QueueState::Removed;
-            t.done.iter().filter(same).filter(ended)
-        };
-        let back = |d: &&Entry| d.state == QueueState::SentBack;
-        if let Some(d) = of_branch().take_while(back).find(|d| d.commit == e.commit) {
-            return Err(RepoError::Governance(format!(
-                "exactly this commit was sent back as #{}: {} Commit a fix first",
-                d.id,
-                d.why.as_ref().map_or("", |w| w.summary.as_str())
-            )));
-        }
-        let tries = of_branch()
-            .take_while(back)
-            .take_while(|d| d.by.agent.is_some())
-            .count();
-        if tries >= AGENT_TRIES {
-            return Err(RepoError::Governance(format!(
-                "{} was sent back {tries} times in a row; a person puts it in line again",
-                e.branch
-            )));
-        }
-        Ok(())
     }
 
     /// Whether changes can land on `onto` here by a queue, or why not.
@@ -800,6 +851,42 @@ impl Repo {
         let p = self.queue_path("lander.lock");
         Ok(p.exists() && crate::lockfile::lock(&p, std::time::Duration::ZERO)?.is_none())
     }
+}
+
+/// Keeps one agent from filling the line.
+fn agent_may_add(t: &Table, e: &Entry) -> Result<()> {
+    let its = |o: &&Entry| o.by.agent == e.by.agent;
+    if t.waiting.values().filter(its).count() >= AGENT_WAITING {
+        return Err(RepoError::Governance(format!(
+            "{AGENT_WAITING} of this agent's branches are in line already; wait until some have landed"
+        )));
+    }
+    agent_may_retry(t, e)
+}
+
+/// An agent whose branch keeps failing stops using the machine: after
+/// [`AGENT_FAILURES`] a person decides. The commit last sent back is not
+/// tried again for it at all.
+fn agent_may_retry(t: &Table, e: &Entry) -> Result<()> {
+    let Some(f) = t.failures.get(&failures_of(e)) else {
+        return Ok(());
+    };
+    if let Some((id, commit)) = &f.sent_back
+        && *commit == e.commit
+    {
+        let why = t.entry(*id).and_then(|d| d.why.as_ref());
+        return Err(RepoError::Governance(format!(
+            "exactly this commit was sent back as #{id}. {} Commit a fix first",
+            why.map_or("", |w| w.summary.as_str())
+        )));
+    }
+    if f.count >= AGENT_FAILURES {
+        return Err(RepoError::Governance(format!(
+            "{} failed {} times since it last landed; a person puts it in line again",
+            e.branch, f.count
+        )));
+    }
+    Ok(())
 }
 
 fn people_only(by: &By, what: &str) -> Result<()> {
