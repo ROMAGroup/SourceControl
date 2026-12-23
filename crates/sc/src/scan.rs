@@ -261,6 +261,8 @@ fn is_place(v: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"/._-@".contains(&b));
     }
+    // A package of npm: `@studio/secrets-store`.
+    let v = v.strip_prefix('@').filter(|v| v.contains('/')).unwrap_or(v);
     let path = v.contains('/') && v.contains(['.', '_', '-', '{']);
     let file = has_ending(v);
     if !(variable || path || file) {
@@ -306,16 +308,28 @@ fn is_label(v: &str) -> bool {
                 .all(|c| c.is_alphabetic() || !c.is_ascii() || "_-.,!?".contains(c))
 }
 
-/// What a form's field has to be: `required|string|min:8|confirmed`.
+/// What a form's field has to be: `required|string|min:8|confirmed`. Rules
+/// can stand in a list too, `required_without:token`: one alone counts if it
+/// is one that names other fields.
 fn is_rules(v: &str) -> bool {
-    v.contains('|')
-        && v.split('|').all(|rule| {
-            let (name, value) = rule.split_once(':').unwrap_or((rule, ""));
-            let plain = |b: u8| b.is_ascii_alphanumeric() || b":_-.,/\\".contains(&b);
-            name.len() >= 2
-                && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
-                && value.bytes().all(plain)
-        })
+    let of_fields = v.split_once(':').is_some_and(|(rule, fields)| {
+        let small = |v: &str| {
+            v.bytes()
+                .all(|b| b.is_ascii_lowercase() || b"_,".contains(&b))
+        };
+        (rule.starts_with("required_") || ["same", "different"].contains(&rule))
+            && small(rule)
+            && small(fields)
+    });
+    of_fields
+        || v.contains('|')
+            && v.split('|').all(|rule| {
+                let (name, value) = rule.split_once(':').unwrap_or((rule, ""));
+                let plain = |b: u8| b.is_ascii_alphanumeric() || b":_-.,/\\".contains(&b);
+                name.len() >= 2
+                    && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+                    && value.bytes().all(plain)
+            })
 }
 
 /// What the rest of a line says about the matches in it. Each answer is
@@ -1185,13 +1199,18 @@ const NAME: &str = r"(?i)(?:\b|_)(?:password|passwd|pwd|secret|api[_-]?key|acces
 
 /// The type of a variable, up to what assigns: `: &'static str`,
 /// `: [u8; 32]`, `: Map<K, V>`. A comma outside of brackets ends it.
-const TYPE: &str = r#":\s*(?:\[[^\]=(){}"'`]*\]|[^:=(){}"'`,;\s])(?:[\[<][^\]>=(){}"'`]*[\]>]|[^=(){}"'`,;]|'[a-z_]+\b)*"#;
+const TYPE: &str = r#":\s*(?:\[[^\]=(){}"'`]*\]|[^:=(){}"'`,;\s])(?:[\[<](?:[^\[\]<>=(){}"'`]|[\[<][^\]>=(){}"'`]*[\]>])*[\]>]|[^=(){}"'`,;]|'[a-z_]+\b)*"#;
 
 /// Where a name in `line` is given a secret in quotes in a way the rule does
 /// not read: `password: &str = "..."`, `'password' => '...'`,
 /// `db['password'] = b"..."`, `password = ["..."]`, `set("password", "...")`.
 /// What is let through below a name ([`is_value`]) is here too.
 fn assigned_quoted(line: &str) -> Option<usize> {
+    // Asked first: it is quick, while a long line takes a while to search and
+    // the pattern takes tens of milliseconds to build in a debug build.
+    if !line.contains(['"', '\'', '`']) {
+        return None;
+    }
     static GIVES: OnceLock<Regex> = OnceLock::new();
     let gives = GIVES.get_or_init(|| {
         let pattern = [
@@ -1210,10 +1229,6 @@ fn assigned_quoted(line: &str) -> Option<usize> {
         ];
         Regex::new(&pattern.concat()).expect("built-in pattern must compile")
     });
-    // Quick to see, and a long line without one takes a while.
-    if !line.contains(['"', '\'', '`']) {
-        return None;
-    }
     gives.captures_iter(line).find_map(|c| {
         // The name can be an argument, `set("password", "...")`, but not one
         // text of a list.
@@ -1244,6 +1259,19 @@ fn assigned_quoted(line: &str) -> Option<usize> {
 /// `get(default="...")`. In curly ones it does not: a lock file has
 /// `"some-password": {` and then `"integrity": "sha512-..."`.
 fn assigned_below(line: &str, below: &[u8]) -> Option<usize> {
+    const LINES: usize = 8;
+    const MOST: usize = 512;
+    // The name is near the end of the line or it has a value. Only that part
+    // is read: a line can be long.
+    let line = line.trim_end();
+    let start = line.ceil_char_boundary(line.len().saturating_sub(MOST));
+    // Asked first, as the pattern is slow: a line it finds ends in one of
+    // these or in a comment.
+    let near = &line[start..];
+    let opened = |c: char| c.is_ascii_digit() || "=:([{>|-+\"'`\\".contains(c);
+    if !near.ends_with(opened) && !near.contains('#') && !near.contains("//") {
+        return None;
+    }
     static OPENS: OnceLock<Regex> = OnceLock::new();
     let opens = OPENS.get_or_init(|| {
         let pattern = [
@@ -1260,13 +1288,7 @@ fn assigned_below(line: &str, below: &[u8]) -> Option<usize> {
         Regex::new(&pattern.concat())
             .expect("built-in pattern must compile")
     });
-    const LINES: usize = 8;
-    const MOST: usize = 512;
-    // The name is near the end of the line or it has a value. Only that part
-    // is read: a line can be long.
-    let line = line.trim_end();
-    let start = line.ceil_char_boundary(line.len().saturating_sub(MOST));
-    let found = opens.captures(&line[start..])?;
+    let found = opens.captures(near)?;
     let name = start + found.get(0).map_or(0, |m| m.start());
     // `password:` is a key only where a key can be, not in `if password:`,
     // and `"a/b/password":` is the name of something else.
@@ -2085,6 +2107,7 @@ mod tests {
             format!("const {name}: &'static str =\n    \"{v}\";"),
             format!("const {name}: [u8; 32] =\n    hex!(\"{v}\");"),
             format!("let {name}: Map<&str, [u8; 32]> =\n    of(\"{v}\");"),
+            format!("{name}: Tuple[str, List[int], int] = (\n    \"{v}\", [1], 2)"),
             format!("{name} =\n    one()\n    or \"{v}\""),
             format!("\"{name}\":\n    \"{v}\""),
             format!("{name}: >-\n  {words}"),
@@ -2137,6 +2160,11 @@ mod tests {
             format!("{name}=(\n  {v}\n)"),
             format!("{name}: |-\n  tiger-moon42"),
             format!("{name}: >2\n  {v}"),
+            format!("{name}: >\n  {v}"),
+            format!("{name}: |+\n  {v}"),
+            format!("{name} = '\n{v}'"),
+            format!("{name} = `\n{v}`"),
+            format!("{name} = // of the shop\n  \"{v}\""),
             format!("{name} == \\\n  \"{v}\""),
             format!("{name} += (\n  \"{v}\"\n)"),
             format!("{name} := \n  \"{v}\""),
@@ -2175,6 +2203,7 @@ mod tests {
             format!("let {name}: &str = \"{v}\";"),
             format!("const {name}: [u8; 32] = hex!(\"{v}\");"),
             format!("const {name}: &[u8; 32] = b\"{v}\";"),
+            format!("{name}: Tuple[str, List[int], int] = (\"{v}\", [1], 2)"),
             format!("const {name}: Option<&'static str> = Some(\"{v}\");"),
             format!("private final String {name}: String = \"{v}\""),
             format!("var {name} string = \"{v}\""),
@@ -2241,6 +2270,9 @@ mod tests {
             format!("'/{name}' => 'Php\\\\Http\\\\UserController',"),
             format!("'{name}' => 'required|string|min:8|max:255|confirmed',"),
             format!("'{name}' => 'required|min_length[8]|matches[again]',"),
+            format!("'{name}' => ['required_without:token', 'string'],"),
+            format!("'{name}' => ['different:old_{name},email'],"),
+            format!("const {name} = require(\"@studio/tiger-store\");"),
             format!("{name} = (\n  'required|string|min:8|max:255'\n)"),
         ] {
             assert!(kinds(&text).is_empty(), "{text}");
@@ -2257,7 +2289,29 @@ mod tests {
             format!("'{name}' => 'tiger|k9Fq2zLp0xW7v'"),
             format!("'{name}' => 'x|tiger|moon42b'"),
             format!("'{name}' => 'tiger|moon:k9#Fq2!z'"),
+            // Like one rule, and like a package.
+            format!("'{name}' => 'tiger_moon:zebra_vows'"),
+            format!("'{name}' => 'required_without:k9Fq2zLp0'"),
+            format!("'{name}' => 'same:k9fq2zlp0xw7v'"),
+            format!("'{name}' => 'required_k9Fq2zLp0:token'"),
+            format!("'{name}' => '@tiger-moon-zebra.key'"),
+            format!("'{name}' => '@k9Fq2/zLp0xW7v.k'"),
         ] {
+            assert_eq!(kinds(&text), ["assigned-secret"], "{text}");
+        }
+    }
+
+    /// It is no label if it has a digit, and no file if its ending is unusual
+    /// or it has characters that names of files do not have.
+    #[test]
+    fn what_is_only_like_a_label_or_a_file_is_a_secret() {
+        let name = ["pass", "word"].concat();
+        for v in [
+            "tiger-key-42-moon",
+            "k9Fq2zLp0xW7v.abc",
+            "k9#Fq2!zLp0xW.pem",
+        ] {
+            let text = format!("'{name}' => '{v}'");
             assert_eq!(kinds(&text), ["assigned-secret"], "{text}");
         }
     }
