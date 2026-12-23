@@ -381,15 +381,39 @@ pub fn backup(d: &DataDir, keep: Keep) -> Result<PathBuf> {
     let from = connect(&d.db(), false)?;
     let made = copy(&from, &dir, "host", STEPS)?;
     // Only after the new one is known to be good.
-    thin_out(&dir, keep)?;
+    thin_out(&dir, &[("host", keep), UPDATES])?;
     Ok(made)
 }
 
-/// The copy made before the tables change.
+/// The copy made before the tables change. An update that fails is tried
+/// again at every start, so a good copy of the same rows is not made again.
 pub(crate) fn before_update(d: &DataDir, c: &Connection, from: u32, steps: &[Step]) -> Result<()> {
-    copy(c, &d.sub(BACKUPS)?, "update", &steps[..from as usize])?;
-    Ok(())
+    let steps = &steps[..from as usize];
+    let dir = d.sub(BACKUPS)?;
+    let rows = sum_up(c)?;
+    for b in list(d)? {
+        let name = b.file_name().unwrap_or_default().to_string_lossy();
+        if taken_at(&name).is_some_and(|t| t.0 == UPDATES.0)
+            && read_note(&b).is_ok_and(|n| {
+                n.schema == from && n.tables == rows && check_against(&b, &n, steps).is_ok()
+            })
+        {
+            return Ok(());
+        }
+    }
+    copy(c, &dir, UPDATES.0, steps)?;
+    thin_out(&dir, &[UPDATES])
 }
+
+/// Copies made before an update are few; the last three stay.
+const UPDATES: (&str, Keep) = (
+    "update",
+    Keep {
+        last: 3,
+        days: 0,
+        weeks: 0,
+    },
+);
 
 /// Every backup in `d`, newest first.
 pub fn list(d: &DataDir) -> Result<Vec<PathBuf>> {
@@ -437,7 +461,7 @@ fn week(at: &str) -> i64 {
     (days + 2).div_euclid(7)
 }
 
-fn thin_out(dir: &Path, keep: Keep) -> Result<()> {
+fn thin_out(dir: &Path, kinds: &[(&str, Keep)]) -> Result<()> {
     let _one = only_one(dir)?;
     let mut names: Vec<String> = Vec::new();
     for e in fs::read_dir(dir)? {
@@ -446,22 +470,12 @@ fn thin_out(dir: &Path, keep: Keep) -> Result<()> {
             names.push(e.file_name().to_string_lossy().into_owned());
         }
     }
-    for kind in ["host", "update"] {
+    for &(kind, keep) in kinds {
         let mut ours: Vec<(&str, &str)> = names
             .iter()
             .filter_map(|n| Some((n.as_str(), taken_at(n).filter(|t| t.0 == kind)?.1)))
             .collect();
         ours.sort_by(|a, b| (b.1, b.0).cmp(&(a.1, a.0)));
-        // Copies made before an update are few; the last three stay.
-        let keep = if kind == "update" {
-            Keep {
-                last: 3,
-                days: 0,
-                weeks: 0,
-            }
-        } else {
-            keep
-        };
         let stay = staying(&ours, keep);
         for (name, _) in ours.iter().filter(|(n, _)| !stay.contains(n)) {
             // The file before its note: a note alone is swept, a backup

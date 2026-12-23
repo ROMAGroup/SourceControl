@@ -1221,6 +1221,71 @@ mod tests {
     }
 
     #[test]
+    fn t220_an_update_is_copied_once_first_and_never_made_beside_a_host() {
+        const MORE: [Step; 2] = [
+            STEPS[0],
+            Step {
+                name: "more",
+                sql: "CREATE TABLE more (x INTEGER) STRICT; INSERT INTO more VALUES (1);",
+            },
+        ];
+        // `t` is there already, so this one cannot work.
+        const FAILS: [Step; 2] = [
+            STEPS[0],
+            Step {
+                name: "fails",
+                sql: "CREATE TABLE t (x INTEGER) STRICT;",
+            },
+        ];
+        let (_t, p) = place();
+        let start = |how, steps: &[Step]| {
+            let d = data(&p, how);
+            Db::open_with(&d, Settings::default(), steps, true).map(|db| (d, db))
+        };
+        let copies = || crate::backup::list(&data(&p, Use::Beside)).unwrap();
+        let fill = |x: i64| {
+            let (_d, db) = start(Use::Host, &STEPS[..1]).unwrap();
+            db.write("fill", LONG, move |tx| {
+                tx.run("CREATE TABLE IF NOT EXISTS t (x INTEGER) STRICT", [])?;
+                tx.run("INSERT INTO t VALUES (?1)", [x])
+            })
+            .unwrap();
+        };
+        fill(1);
+        assert!(copies().is_empty());
+        for _ in 0..4 {
+            assert!(start(Use::Host, &FAILS).is_err());
+            assert_eq!(copies().len(), 1, "one copy of the same rows");
+        }
+        for x in 2..7 {
+            fill(x);
+            assert!(start(Use::Host, &FAILS).is_err());
+        }
+        assert_eq!(copies().len(), 3, "old ones go");
+        // A copy that is damaged is not taken for one.
+        let bad = copies();
+        std::fs::write(&bad[0], b"x").unwrap();
+        bad[1..]
+            .iter()
+            .for_each(|b| std::fs::remove_file(b).unwrap());
+
+        let (d, db) = start(Use::Host, &STEPS[..1]).unwrap();
+        let e = start(Use::Beside, &MORE).map(|_| ()).unwrap_err();
+        assert!(e.to_string().contains("older version"), "{e}");
+        db.close().unwrap();
+        drop((db, d));
+
+        drop(start(Use::Host, &MORE).unwrap());
+        let new = copies().into_iter().find(|b| *b != bad[0]);
+        let c = Connection::open(new.expect("a new one was made")).unwrap();
+        assert_eq!(schema::version(&c, &MORE).unwrap(), 1, "from before");
+        let rows: i64 = c
+            .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 6);
+    }
+
+    #[test]
     fn t222_a_write_whose_time_ran_out_in_the_queue_is_not_started() {
         let (_t, p) = place();
         let (_d, db) = open(&p, Settings::default());
