@@ -1195,11 +1195,25 @@ fn matches_in(
 }
 
 /// A name that says it is of a secret, as in the rule `assigned-secret`.
-const NAME: &str = r"(?i)(?:\b|_)(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?key|auth[_-]?token|access[_-]?token|client[_-]?secret|private[_-]?key)[a-z0-9_]*";
+const NAME: &str = r"(?i)(?:(?-u:\b)|_)(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?key|auth[_-]?token|access[_-]?token|client[_-]?secret|private[_-]?key)[a-z0-9_]*";
+
+/// What a word is made of, for the patterns below: `\w`, and all else beyond
+/// ASCII. `\w` lists the letters of every script, which made the patterns
+/// large, and searching with them half as fast.
+const WORD: &str = r"0-9A-Za-z_\x{80}-\x{10FFFF}";
 
 /// The type of a variable, up to what assigns: `: &'static str`,
-/// `: [u8; 32]`, `: Map<K, V>`. A comma outside of brackets ends it.
-const TYPE: &str = r#":\s*(?:\[[^\]=(){}"'`]*\]|[^:=(){}"'`,;\s])(?:[\[<](?:[^\[\]<>=(){}"'`]|[\[<][^\]>=(){}"'`]*[\]>])*[\]>]|[^=(){}"'`,;]|'[a-z_]+\b)*"#;
+/// `: [u8; 32]`, `: Map<K, V>`. A comma or a semicolon outside of brackets
+/// ends it. Brackets can be nested seven deep.
+fn type_pattern() -> String {
+    let inside = r#"[^\[\]<>=(){}"'`]|'[a-z_]+(?-u:\b)"#;
+    let mut brackets = format!(r"[\[<](?:{inside})*[\]>]");
+    for _ in 0..6 {
+        brackets = format!(r"[\[<](?:{inside}|{brackets})*[\]>]");
+    }
+    let bare = r#"[^=(){}"'`,;]|'[a-z_]+(?-u:\b)"#;
+    format!(r#":\s*(?:{brackets}|[^:=(){{}}"'`,;\s])(?:{brackets}|{bare})*"#)
+}
 
 /// Where a name in `line` is given a secret in quotes in a way the rule does
 /// not read: `password: &str = "..."`, `'password' => '...'`,
@@ -1213,21 +1227,22 @@ fn assigned_quoted(line: &str) -> Option<usize> {
     }
     static GIVES: OnceLock<Regex> = OnceLock::new();
     let gives = GIVES.get_or_init(|| {
+        let kind = type_pattern();
         let pattern = [
             NAME,
             // The next argument.
             r#"(?:(["'`]\s*,)"#,
             // `x["..."]`, a type after a colon, and what assigns.
-            r#"|(?:\\?["'`]?(?:\s*\[\w*\]|\])*(?:\s*"#,
-            TYPE,
+            r#"|(?:\\?["'`]?(?:\s*\[[WORD]*\]|\])*(?:\s*"#,
+            &kind,
             // A type with no colon, `string = `. Not `type="password" id="..."`
             // nor `showPassword id="..."`, as forms have it.
-            r#")?|\s+[\w.*&<>\[\]]{1,60}\s)\s*(?:=[=>]?|::?=|\?\??=|\|\|=|\+=|->|<-|:))"#,
+            r#")?|\s+[WORD.*&<>\[\]]{1,60}\s)\s*(?:=[=>]?|::?=|\?\??=|\|\|=|\+=|->|<-|:))"#,
             // Brackets and calls around it.
-            r#"(?:\s*(?:[\w.&*!][\w.:&*!]{0,60})?[(\[{])*"#,
+            r#"(?:\s*(?:[WORD.&*!][WORD.:&*!]{0,60})?[(\[{])*"#,
             r#"\s*[a-z@$&]{0,2}\\?(?:"([^\s"]{12,})"|'([^\s']{12,})'|`([^\s`]{12,})`)"#,
         ];
-        Regex::new(&pattern.concat()).expect("built-in pattern must compile")
+        Regex::new(&pattern.concat().replace("WORD", WORD)).expect("built-in pattern must compile")
     });
     gives.captures_iter(line).find_map(|c| {
         // The name can be an argument, `set("password", "...")`, but not one
@@ -1274,18 +1289,19 @@ fn assigned_below(line: &str, below: &[u8]) -> Option<usize> {
     }
     static OPENS: OnceLock<Regex> = OnceLock::new();
     let opens = OPENS.get_or_init(|| {
+        let kind = type_pattern();
         let pattern = [
             NAME,
             r#"["'`]?\s*(?:"#,
-            TYPE,
+            &kind,
             // `::` assigns nothing.
             r#")?(==?|::?=|\?\??=|\|\|=|\+=|:)"#,
             // Nothing that is a value yet: brackets, opening quotes, YAML's
             // `>-`, and a comment.
-            r#"((?:\s*(?:[\w.&*! ][\w.:&*! ]{0,60})?[(\[{])*"#,
+            r#"((?:\s*(?:[WORD.&*! ][WORD.:&*! ]{0,60})?[(\[{])*"#,
             r#"\s*(?:[>|][-+0-9]*|(?:[a-z@$]{0,2}(?:"(?:"")?|'(?:'')?|`))?\\?))\s*(?:(?:#|//).*)?$"#,
         ];
-        Regex::new(&pattern.concat())
+        Regex::new(&pattern.concat().replace("WORD", WORD))
             .expect("built-in pattern must compile")
     });
     let found = opens.captures(near)?;
@@ -2108,6 +2124,9 @@ mod tests {
             format!("const {name}: [u8; 32] =\n    hex!(\"{v}\");"),
             format!("let {name}: Map<&str, [u8; 32]> =\n    of(\"{v}\");"),
             format!("{name}: Tuple[str, List[int], int] = (\n    \"{v}\", [1], 2)"),
+            format!("let {name}: Map<&'static str, [[u8; 32]; 2]> =\n    of(\"{v}\");"),
+            format!("let {name}: Map<Id, Arc<Lock<Vec<Option<u8>>>>> =\n    of(\"{v}\");"),
+            format!("{name} = gr\u{fc}n::of(\n    \"{v}\")"),
             format!("{name} =\n    one()\n    or \"{v}\""),
             format!("\"{name}\":\n    \"{v}\""),
             format!("{name}: >-\n  {words}"),
@@ -2204,6 +2223,18 @@ mod tests {
             format!("const {name}: [u8; 32] = hex!(\"{v}\");"),
             format!("const {name}: &[u8; 32] = b\"{v}\";"),
             format!("{name}: Tuple[str, List[int], int] = (\"{v}\", [1], 2)"),
+            format!("let {name}: Map<&'static str, Vec<u8>> = of(\"{v}\");"),
+            format!("let {name}: Map<Vec<u8>, &'a str> = of(\"{v}\");"),
+            format!("let {name}: [[u8; 32]; 2] = of(\"{v}\");"),
+            format!("let {name}: Map<Id, Map<Id, Vec<u8>>> = of(\"{v}\");"),
+            format!("let {name}: Map<Id, Arc<Lock<Vec<Option<u8>>>>> = of(\"{v}\");"),
+            format!("let {name}: Map<Id, A<B<C<D<E<Vec<&'a str>>>>>>> = of(\"{v}\");"),
+            format!("let {name}: [Arc<Lock<Vec<u8>>>; 32] = of(\"{v}\");"),
+            format!("{name}: Dict[str, Dict[str, List[int]], int] = of(\"{v}\")"),
+            format!("char \u{e9}{name}[] = \"{v}\";"),
+            format!("{name} = gr\u{fc}n::of(\"{v}\")"),
+            format!("{name}[gr\u{fc}n] = \"{v}\""),
+            format!("var {name} gr\u{fc}n = \"{v}\""),
             format!("const {name}: Option<&'static str> = Some(\"{v}\");"),
             format!("private final String {name}: String = \"{v}\""),
             format!("var {name} string = \"{v}\""),
@@ -2246,6 +2277,9 @@ mod tests {
             format!("{name} = ENV[\"#{{scheme}}_proxy_{name}\"]"),
             format!("{name} = [\"tiger-moon-42x\": 1]"),
             format!("{name}s to use \"summer-dragon-tiger42\""),
+            // The value of another name.
+            format!("f({name}: Vec<u8>, b: Vec<u8> = \"summer-dragon-tiger42\")"),
+            format!("{name}: String; b = \"summer-dragon-tiger42\""),
             format!("a {name} <a href=\"https://docs.studio.test/k9Fq2zLp0\">"),
             format!("{name}: &str = \"https://docs.studio.test/k9Fq2zLp0\";"),
         ] {

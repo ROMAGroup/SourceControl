@@ -26,7 +26,21 @@ use std::time::Instant;
 enum Outcome {
     Pass,
     Fail,
+    /// It could not run. That is no pass, so the command fails too.
     NotRun(String),
+    /// A tool that not every computer has is missing. CI has them all, so
+    /// there it fails.
+    Missing(String),
+}
+
+impl Outcome {
+    fn fails(&self, ci: bool) -> bool {
+        match self {
+            Outcome::Pass => false,
+            Outcome::Fail | Outcome::NotRun(_) => true,
+            Outcome::Missing(_) => ci,
+        }
+    }
 }
 
 struct Step {
@@ -54,7 +68,7 @@ fn run(name: &'static str, prog: &str, args: &[&str], env: &[(&str, &str)]) -> S
         }
     };
     let secs = match outcome {
-        Outcome::NotRun(_) => None,
+        Outcome::NotRun(_) | Outcome::Missing(_) => None,
         _ => Some(started.elapsed().as_secs()),
     };
     Step {
@@ -170,10 +184,16 @@ fn all_tests(part: Option<Part>) -> Step {
             secs: None,
         };
     }
-    let bins: Vec<_> = bins
-        .into_iter()
-        .filter(|b| part.is_none_or(|p| p == Part::of(&b.target)))
-        .collect();
+    let bins = match those_to_run(bins, part, &some) {
+        Ok(b) => b,
+        Err(why) => {
+            return Step {
+                name,
+                outcome: Outcome::NotRun(why),
+                secs: None,
+            };
+        }
+    };
     let jobs = std::thread::available_parallelism().map_or(2, |n| n.get());
     let (failed, emptied) = run_binaries(bins, jobs);
     let (mut outcome, note) = tests_outcome(failed, emptied);
@@ -253,6 +273,34 @@ impl Part {
             _ => Part::Core,
         }
     }
+}
+
+/// The binaries of this part, as long as they are all there: a test file
+/// that cargo did not build would be missed by nobody. `asked` is what
+/// [`part_of_the_tests`] asked for.
+fn those_to_run(
+    bins: Vec<TestBinary>,
+    part: Option<Part>,
+    asked: &[String],
+) -> Result<Vec<TestBinary>, String> {
+    let bins: Vec<_> = bins
+        .into_iter()
+        .filter(|b| part.is_none_or(|p| p == Part::of(&b.target)))
+        .collect();
+    let built = bins.iter().filter(|b| is_test_file(b)).count();
+    let wanted = asked.iter().filter(|a| *a == "--test").count();
+    if bins.is_empty() || (part.is_some() && built != wanted) {
+        return Err(format!(
+            "this part has {wanted} test files, and cargo built {built}"
+        ));
+    }
+    Ok(bins)
+}
+
+/// Whether it is a file of its package's `tests` folder, not unit tests.
+fn is_test_file(b: &TestBinary) -> bool {
+    let inside = b.target.strip_prefix(&*b.dir.to_string_lossy());
+    inside.is_some_and(|p| p.split(['/', '\\']).nth(1) == Some("tests"))
 }
 
 /// How one test binary is run. `--test-threads=1` because `jobs` binaries
@@ -432,7 +480,7 @@ fn optional(name: &'static str, sub: &'static str, args: &[&str]) -> Step {
     if !cargo_subcommand_installed(sub) {
         return Step {
             name,
-            outcome: Outcome::NotRun(format!(
+            outcome: Outcome::Missing(format!(
                 "cargo-{sub} not installed (cargo install --locked cargo-{sub})"
             )),
             secs: None,
@@ -624,16 +672,15 @@ fn main() -> ExitCode {
         }
     };
     println!("\n---- summary ({task}) ----");
+    let ci = std::env::var_os("CI").is_some();
     let mut failed = false;
     for s in &steps {
         let took = s.secs.map(|t| format!(" ({t}s)")).unwrap_or_default();
+        failed |= s.outcome.fails(ci);
         match &s.outcome {
             Outcome::Pass => println!("PASS     {}{took}", s.name),
-            Outcome::Fail => {
-                failed = true;
-                println!("FAIL     {}{took}", s.name)
-            }
-            Outcome::NotRun(why) => println!("NOT RUN  {} ({why})", s.name),
+            Outcome::Fail => println!("FAIL     {}{took}", s.name),
+            Outcome::NotRun(why) | Outcome::Missing(why) => println!("NOT RUN  {} ({why})", s.name),
         }
     }
     let total: u64 = steps.iter().filter_map(|s| s.secs).sum();
@@ -740,6 +787,52 @@ mod tests {
         all.sort();
         assert!(all.len() > 50, "{text}");
         assert_eq!(every, all);
+    }
+
+    /// Found in review (RV96-40): a step that could not run ended in success.
+    #[test]
+    fn what_did_not_run_is_no_success() {
+        let why = || "why".to_string();
+        for (outcome, here, ci) in [
+            (Outcome::Pass, false, false),
+            (Outcome::Fail, true, true),
+            (Outcome::NotRun(why()), true, true),
+            (Outcome::Missing(why()), false, true),
+        ] {
+            assert_eq!(outcome.fails(false), here, "{outcome:?}");
+            assert_eq!(outcome.fails(true), ci, "{outcome:?} in CI");
+        }
+    }
+
+    /// Also from review (FA-4, FA-5): too few test files built is no pass,
+    /// and a checkout in a folder called `tests` changes nothing.
+    #[test]
+    fn a_part_runs_only_when_all_its_test_files_were_built() {
+        let bin = |dir: &str, file: &str| TestBinary {
+            target: format!("{dir}{file}"),
+            exe: file.into(),
+            dir: dir.into(),
+        };
+        let bins = || {
+            vec![
+                bin("/tests/w/crates/sc", "/tests/a.rs"),
+                bin(r"C:\tests\w\crates\sc", r"\tests\b.rs"),
+                bin("/tests/w/crates/sc", "/src/lib.rs"),
+            ]
+        };
+        let half = |names: &[&str]| -> Vec<String> {
+            let tests = names.iter().flat_map(|n| ["--test", n]);
+            ["--lib"].into_iter().chain(tests).map(Into::into).collect()
+        };
+        let run = |half: Vec<String>| super::those_to_run(bins(), Some(super::Part::Core), &half);
+        assert_eq!(run(half(&["a", "b"])).unwrap().len(), 3);
+        for wrong in [&["a"][..], &["a", "b", "c"]] {
+            assert!(run(half(wrong)).unwrap_err().contains("cargo built 2"));
+        }
+        // All of them: nothing was asked for by name.
+        assert_eq!(super::those_to_run(bins(), None, &[]).unwrap().len(), 3);
+        assert!(super::those_to_run(vec![], None, &[]).is_err());
+        assert!(super::those_to_run(vec![], Some(super::Part::Outside), &[]).is_err());
     }
 
     #[test]

@@ -54,6 +54,18 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ hashFiles('Cargo.toml') }}
+      # Some of GitHub's machines lead api.github.com to themselves
+      # (127.0.0.2). `sc` refuses that, as it should, and nine tests failed
+      # twice on 2026-12-22. The tests talk to a stand-in, so any public
+      # address will do; nothing connects to it.
+      - name: api.github.com leads to a public address
+        run: |
+          getent ahosts api.github.com
+          if getent ahosts api.github.com | grep -q '^127\.'; then
+            sudo sed -i '/api\.github\.com/d' /etc/hosts
+            echo '140.82.112.6 api.github.com' | sudo tee -a /etc/hosts
+            getent ahosts api.github.com
+          fi
       - run: cargo xtask check outside
   queue:
     # The landing queue's tests, which run real landers and wait for them.
