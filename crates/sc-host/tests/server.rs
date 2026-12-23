@@ -1,164 +1,24 @@
 //! The host on the network, with honest clients and hostile ones.
 
-use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
-use sc::host::{Address, Client, HostError};
+mod hosted;
+
+use hosted::*;
+use rcgen::KeyPair;
+use sc::host::{Client, HostError};
 use sc::packet::{Frame, HEADER_LEN, Kind};
 use sc::sync::{Ask, Fault, FaultKind, Hello, Ready, Repositories};
 use sc::transport::{self, Framed};
 use sc_host::DbError;
-use sc_host::accounts::{self, Permission::*, Token};
+use sc_host::accounts;
 use sc_host::db::{self, Db};
 use sc_host::dir::{DataDir, Use};
 use sc_host::gate::Places;
-use sc_host::jobs::{End, Limits, Workers};
 use sc_host::limits::{Rate, Rates};
 use sc_host::record;
-use sc_host::server::{Server, Settings, StartError};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use sc_host::server::StartError;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
-use tokio::sync::oneshot;
-
-const LONG: Duration = Duration::from_secs(30);
-
-type Ca = CertifiedIssuer<'static, KeyPair>;
-
-fn ca() -> Ca {
-    let mut p = CertificateParams::new(vec![]).unwrap();
-    p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    CertifiedIssuer::self_signed(p, KeyPair::generate().unwrap()).unwrap()
-}
-
-fn private(p: &Path, text: &str) {
-    std::fs::write(p, text).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
-}
-
-/// Writes a certificate for localhost and its key into `dir`.
-fn certificate(ca: &Ca, dir: &Path) {
-    let kp = KeyPair::generate().unwrap();
-    let cert = CertificateParams::new(vec!["localhost".to_string()])
-        .unwrap()
-        .signed_by(&kp, ca)
-        .unwrap();
-    private(&dir.join("key.pem"), &kp.serialize_pem());
-    private(&dir.join("cert.pem"), &cert.pem());
-}
-
-struct Host {
-    tmp: tempfile::TempDir,
-    at: Address,
-    db: Arc<Db>,
-    log: Arc<Mutex<Vec<String>>>,
-    stop: Option<oneshot::Sender<()>>,
-    task: tokio::task::JoinHandle<Result<(), DbError>>,
-}
-
-fn data(tmp: &tempfile::TempDir) -> PathBuf {
-    std::fs::canonicalize(tmp.path()).unwrap().join("data")
-}
-
-async fn try_start(change: impl FnOnce(&mut Settings)) -> Result<Host, StartError> {
-    let tmp = tempfile::tempdir().unwrap();
-    let ca = ca();
-    private(&tmp.path().join("ca.pem"), &ca.as_ref().pem());
-    certificate(&ca, tmp.path());
-    let dir = DataDir::open(&data(&tmp), Use::Host).unwrap();
-    let db = Arc::new(Db::open(&dir, db::Settings::default()).unwrap());
-    db.write("people", LONG, |tx| {
-        accounts::add_account(tx, "ada", None, true, 1 << 30)?;
-        accounts::add_account(tx, "bob", None, false, 1 << 30)?;
-        accounts::add_repository(tx, "game", 1 << 30)?;
-        accounts::add_repository(tx, "hidden", 1 << 30)?;
-        accounts::set_grant(tx, "ada", "game", Some(Admin))?;
-        accounts::set_grant(tx, "bob", "game", Some(Read))
-    })
-    .unwrap();
-    let ws = Workers::start(
-        db.clone(),
-        Limits::default(),
-        1,
-        Box::new(|_, _| End::Done(String::new())),
-    )
-    .unwrap();
-    let mut set = Settings::new(tmp.path().join("cert.pem"), tmp.path().join("key.pem"));
-    set.floor = 0;
-    set.drain = Duration::from_secs(5);
-    change(&mut set);
-    let log = Arc::new(Mutex::new(Vec::new()));
-    let l = log.clone();
-    let say = Box::new(move |s: &str| l.lock().unwrap().push(s.to_string()));
-    let s = Server::bind(
-        dir,
-        db.clone(),
-        ws,
-        "127.0.0.1:0".parse().unwrap(),
-        set,
-        say,
-    )
-    .await?;
-    let at = Address {
-        name: "localhost".into(),
-        port: s.address().unwrap().port(),
-        ca: tmp.path().join("ca.pem"),
-    };
-    let (stop, stopped) = oneshot::channel();
-    let task = tokio::spawn(s.run(async { drop(stopped.await) }));
-    Ok(Host {
-        tmp,
-        at,
-        db,
-        log,
-        stop: Some(stop),
-        task,
-    })
-}
-
-async fn start(change: impl FnOnce(&mut Settings)) -> Host {
-    try_start(change).await.unwrap()
-}
-
-impl Host {
-    fn token(&self, who: &'static str) -> (i64, String) {
-        self.db
-            .write("token", LONG, move |tx| {
-                let t = Token::random()?;
-                let id = accounts::make_token(tx, &t, who, "", None, &[])?;
-                Ok::<_, accounts::AccountError>((id, t.reveal().to_string()))
-            })
-            .unwrap()
-    }
-
-    async fn sign_in(&self, token: &str) -> Result<Client, HostError> {
-        Client::connect(&self.at, Some(token.into())).await
-    }
-
-    async fn stranger(&self) -> Client {
-        Client::connect(&self.at, None).await.unwrap()
-    }
-
-    /// TLS done, nothing said yet.
-    async fn raw(&self) -> Framed<tokio_rustls::client::TlsStream<TcpStream>> {
-        let roots = transport::roots(&transport::load_certs(&self.at.ca).unwrap()).unwrap();
-        let cfg = transport::client_config(roots, None).unwrap();
-        transport::connect(&format!("127.0.0.1:{}", self.at.port), "localhost", cfg)
-            .await
-            .unwrap()
-    }
-
-    async fn end(mut self) -> (tempfile::TempDir, Vec<String>) {
-        drop(self.stop.take());
-        self.task.await.unwrap().unwrap();
-        let log = self.log.lock().unwrap().clone();
-        (self.tmp, log)
-    }
-}
 
 fn fault<T>(r: Result<T, HostError>) -> Fault {
     match r {

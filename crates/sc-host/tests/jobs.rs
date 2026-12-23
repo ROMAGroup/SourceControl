@@ -4,7 +4,7 @@ use sc_host::DbError;
 use sc_host::accounts::{add_account, add_repository};
 use sc_host::db::{Db, Settings, Tx};
 use sc_host::dir::{DataDir, Use};
-use sc_host::jobs::{self, End, Job, JobError, Limits, NewJob, State, Urgency, Workers};
+use sc_host::jobs::{self, Did, End, Job, JobError, Limits, NewJob, State, Urgency, Workers};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -418,8 +418,8 @@ fn t240_a_panic_or_a_silent_answer_never_stops_the_workers() {
         2,
         Box::new(|j, _| match j.kind.as_str() {
             "panics" => panic!("part of the test"),
-            "says too much" => End::Done("x".repeat(20_000)),
-            _ => End::Done(format!("did {}", j.key)),
+            "says too much" => End::Done("x".repeat(20_000)).into(),
+            _ => End::Done(format!("did {}", j.key)).into(),
         }),
     )
     .unwrap();
@@ -463,11 +463,11 @@ fn t240_a_long_job_keeps_its_lease_and_a_cancelled_one_hears_of_it() {
             };
             while t.elapsed() < long {
                 if h.stop() {
-                    return End::NotNow("told to stop".into(), Duration::ZERO);
+                    return End::NotNow("told to stop".into(), Duration::ZERO).into();
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
-            End::Done(String::new())
+            End::Done(String::new()).into()
         }),
     )
     .unwrap();
@@ -496,12 +496,12 @@ fn t238_stopping_waits_a_while_and_gives_back_the_rest() {
             if j.key == "stubborn" {
                 began.send(()).unwrap();
                 let _ = wait.lock().unwrap().recv();
-                return End::Done("too late".into());
+                return End::Done("too late".into()).into();
             }
             while !h.stop() {
                 std::thread::sleep(Duration::from_millis(2));
             }
-            End::NotNow("the host is stopping".into(), Duration::ZERO)
+            End::NotNow("the host is stopping".into(), Duration::ZERO).into()
         }),
     )
     .unwrap();
@@ -529,6 +529,61 @@ fn t238_stopping_waits_a_while_and_gives_back_the_rest() {
         State::Waiting,
         "its late answer does not count"
     );
+}
+
+#[test]
+fn t238_a_new_host_takes_back_what_the_last_one_held() {
+    let (_h, _d, db) = host();
+    let l = quick();
+    let id = add(&db, &l, NewJob::new("held", "k", 1)).unwrap().0;
+    assert!(claim(&db, &l, b"the last host").is_some());
+    let ws = Workers::start(db.clone(), l, 1, Box::new(|_, _| done().into())).unwrap();
+    wait_for("it runs again", || state(&db, id).0 == State::Done);
+    assert_eq!(state(&db, id).1, 2, "the try the last host died in counts");
+    drop(ws);
+}
+
+/// What belongs to a job's end is in the same write: both or neither.
+#[test]
+fn t238_what_a_job_changes_counts_once_or_not_at_all() {
+    let (_h, _d, db) = host();
+    let ws = Workers::start(
+        db.clone(),
+        quick(),
+        1,
+        Box::new(|j, _| Did {
+            end: done(),
+            also: Some(Arc::new({
+                let (id, bad) = (j.id, j.key == "bad" && j.tries == 1);
+                move |tx: &Tx<'_>| {
+                    tx.run("INSERT INTO done VALUES (?1)", [id])?;
+                    if bad {
+                        tx.run("INSERT INTO nowhere VALUES (1)", [])?;
+                    }
+                    Ok(())
+                }
+            })),
+        }),
+    )
+    .unwrap();
+    let a = add(&db, &quick(), NewJob::new("good", "k", 1)).unwrap().0;
+    let b = add(&db, &quick(), NewJob::new("bad", "k", 1)).unwrap().0;
+    wait_for("both end", || {
+        [a, b]
+            .iter()
+            .all(|i| !matches!(state(&db, *i).0, State::Waiting | State::Running))
+    });
+    assert_eq!(
+        (state(&db, a).0, state(&db, b).0),
+        (State::Done, State::Dead)
+    );
+    let rows = db
+        .read("done", |v| {
+            v.all("SELECT job FROM done", [], |r| r.get::<_, i64>(0))
+        })
+        .unwrap();
+    assert_eq!(rows, [a]);
+    drop(ws);
 }
 
 // ---- kill -9 ----

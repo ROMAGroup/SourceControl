@@ -645,11 +645,23 @@ fn t237_what_a_crash_cut_off_is_said() {
         .is_err(),
         "an act ends once"
     );
-    assert_eq!(db.write("start", LONG, record::end_cut_off).unwrap(), 1);
-    assert_eq!(db.write("start", LONG, record::end_cut_off).unwrap(), 0);
+    let start = |going: Vec<i64>| {
+        db.write("start", LONG, move |tx| record::end_cut_off(tx, &going))
+            .unwrap()
+    };
+    assert_eq!(start(vec![b]), 0, "a job in the queue goes on with it");
+    assert_eq!(start(vec![]), 1);
+    assert_eq!(start(vec![]), 0);
     let last = &db.read("last", |v| record::latest(v, 1)).unwrap()[0];
     assert_eq!((last.result, last.ends), (Outcome::CutOff, Some(b)));
     assert_eq!((last.who.as_str(), last.what.as_str()), ("ada", "push"));
+    // Put back by hand and done after all: said as well, not an error.
+    db.write("late", LONG, move |tx| {
+        record::end_again(tx, b, Outcome::Done, None)
+    })
+    .unwrap();
+    let last = &db.read("last", |v| record::latest(v, 1)).unwrap()[0];
+    assert_eq!((last.result, last.ends), (Outcome::Done, None));
 }
 
 #[test]

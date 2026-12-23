@@ -1,0 +1,1041 @@
+//! Push, pull and clone over the network: whole or not at all, by the
+//! repository's own rules, under the token's name.
+
+mod hosted;
+
+use hosted::*;
+use sc::host::{Client, HostError};
+use sc::packet::{self, Frame, Kind, MAX_PAYLOAD, Piece};
+use sc::remote::{Remote, RemoteError};
+use sc::repo::{By, CommitOpts, Repo, RepoError};
+use sc::sync::{Ask, Fault, FaultKind, Pushed, Refs, Upload};
+use sc::transport::Framed;
+use sc_host::accounts::{self, Permission::*};
+use sc_host::db::{self, Db};
+use sc_host::dir::{DataDir, Use};
+use sc_host::jobs::{self, State};
+use sc_host::limits::Rate;
+use sc_host::places;
+use sc_host::record::{self, Outcome};
+use sc_host::server::Settings;
+use sc_host::uploads::{self, Announced};
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::time::{Duration, Instant};
+use tokio::runtime::Runtime;
+
+fn by(person: &str) -> By {
+    By {
+        person: Some(person.into()),
+        ..By::default()
+    }
+}
+
+/// A host in the background, and a place for working copies.
+struct World {
+    rt: Runtime,
+    h: Host,
+    work: PathBuf,
+}
+
+impl World {
+    fn new(change: impl FnOnce(&mut Settings)) -> World {
+        let rt = Runtime::new().unwrap();
+        let h = rt.block_on(start(change));
+        h.db.write("more", LONG, |tx| {
+            accounts::set_grant(tx, "bob", "game", Some(Push))
+        })
+        .unwrap();
+        let work = std::fs::canonicalize(h.tmp.path()).unwrap().join("work");
+        std::fs::create_dir(&work).unwrap();
+        World { rt, h, work }
+    }
+
+    fn url(&self, repo: &str) -> String {
+        format!("sc://localhost:{}/{repo}", self.h.at.port)
+    }
+
+    fn remote(&self, token: &str, repo: &str) -> Remote {
+        Remote::new(&self.url(repo), self.h.at.ca.clone(), token).unwrap()
+    }
+
+    /// A working copy of `who`'s own, cloned from the host.
+    fn clone(&self, token: &str, name: &str, who: &str) -> Repo {
+        let url = self.url("game");
+        self.remote(token, "game")
+            .clone_to(&url, &self.work.join(name), &by(who))
+            .unwrap()
+            .0
+    }
+
+    /// The hosted repository itself.
+    fn hosted(&self) -> Repo {
+        Repo::open(&data(&self.h.tmp).join("repositories").join("1")).unwrap()
+    }
+
+    fn last_push(&self) -> record::Stored {
+        let l = self
+            .h
+            .db
+            .read("record", |v| record::latest(v, 100))
+            .unwrap();
+        l.into_iter()
+            .find(|l| l.what == "push" && l.result != Outcome::Started)
+            .unwrap()
+    }
+
+    /// Nothing of an upload is left: no room promised, no files.
+    fn clean(&self) {
+        let until = Instant::now() + LONG;
+        let uploads = data(&self.h.tmp).join("uploads");
+        loop {
+            let held = self.h.db.read("held", |v| {
+                v.one(
+                    "SELECT (SELECT count(*) FROM holds) + (SELECT count(*) FROM uploads)",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+            });
+            let files = std::fs::read_dir(&uploads).map_or(0, |d| d.count());
+            if held.unwrap() == Some(0) && files == 0 {
+                return;
+            }
+            assert!(Instant::now() < until, "something of an upload stayed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn end(self) {
+        self.rt.block_on(self.h.end());
+    }
+}
+
+fn put(r: &Repo, file: &str, text: impl AsRef<[u8]>) {
+    let p = r.root().join(file);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, text).unwrap();
+}
+
+fn commit(r: &Repo, who: &By, message: &str) -> String {
+    let o = CommitOpts {
+        message: message.into(),
+        by: who.clone(),
+        allow_exposure: true,
+        skip_private: false,
+    };
+    r.commit(&o, None).unwrap().id
+}
+
+/// A repository of its own with a public file.
+fn fresh(at: &Path, who: &str) -> Repo {
+    std::fs::create_dir_all(at).unwrap();
+    let r = Repo::init(at).unwrap();
+    put(&r, ".sc-visibility", "public **\n");
+    put(&r, "src/a.txt", "one\n");
+    commit(&r, &by(who), "first");
+    r
+}
+
+fn said(r: Result<impl Sized, RemoteError>) -> Fault {
+    match r {
+        Err(RemoteError::Host(HostError::Fault(f))) => f,
+        Err(e) => panic!("{e:?}"),
+        Ok(_) => panic!("it worked"),
+    }
+}
+
+#[test]
+fn push_clone_pull_and_push_back() {
+    let w = World::new(|_| {});
+    let (ada, bob) = (w.h.token("ada").1, w.h.token("bob").1);
+    let a = fresh(&w.work.join("a"), "ada");
+    // Enough for several messages, and one file larger than one.
+    let big: Vec<u8> = (0..3_000_000u32)
+        .flat_map(|i| i.wrapping_mul(2_654_435_761).to_le_bytes())
+        .take(5_000_001)
+        .collect();
+    put(&a, "art/big.bin", &big);
+    (0..300).for_each(|i| {
+        put(
+            &a,
+            &format!("many/{}/{i}.txt", i % 7),
+            format!("file {i}\n"),
+        )
+    });
+    let tip = commit(&a, &by("ada"), "more");
+    let r = w.remote(&ada, "game").push(&a, "main").unwrap();
+    assert_eq!(
+        (r.outcome, r.commits, r.tip.as_deref()),
+        ("created", 2, Some(tip.as_str()))
+    );
+    let hosted = w.hosted();
+    assert_eq!(
+        hosted.id(),
+        a.id(),
+        "an empty repository takes on the first one's id"
+    );
+    assert!(hosted.fsck().unwrap().is_empty());
+    w.clean();
+
+    let b = w.clone(&bob, "b", "bob");
+    assert_eq!(std::fs::read(b.root().join("art/big.bin")).unwrap(), big);
+    assert_eq!(b.head().unwrap(), Some(tip.clone()));
+    assert_eq!(b.host_remote(), Some(w.url("game")));
+    assert!(b.status().unwrap().is_empty() && b.fsck().unwrap().is_empty());
+    assert!(!b.parcel_dir().exists());
+
+    put(&b, "src/a.txt", "two\n");
+    let next = commit(&b, &by("bob"), "bob's");
+    let r = w.remote(&bob, "game").push(&b, "main").unwrap();
+    assert_eq!((r.outcome, r.commits), ("pushed", 1));
+    assert!(r.objects <= 4, "{} objects for one changed file", r.objects);
+    assert_eq!(
+        w.remote(&bob, "game").push(&b, "main").unwrap().outcome,
+        "up-to-date"
+    );
+    let r = w
+        .remote(&ada, "game")
+        .pull(&a, "main", false, &by("ada"), None)
+        .unwrap();
+    assert_eq!((r.outcome, r.commits), ("pulled", 1));
+    assert_eq!(std::fs::read(a.root().join("src/a.txt")).unwrap(), b"two\n");
+    assert_eq!(a.head().unwrap(), Some(next));
+
+    // Both moved: as from a directory, nothing here changes unasked.
+    put(&a, "x", "a");
+    commit(&a, &by("ada"), "a's");
+    put(&b, "x", "b");
+    commit(&b, &by("bob"), "b's");
+    w.remote(&ada, "game").push(&a, "main").unwrap();
+    assert_eq!(
+        said(w.remote(&bob, "game").push(&b, "main")).kind,
+        FaultKind::Refused
+    );
+    let r = w
+        .remote(&bob, "game")
+        .pull(&b, "main", false, &by("bob"), None)
+        .unwrap();
+    assert_eq!(r.outcome, "diverged");
+    let l = w.last_push();
+    assert_eq!((l.who.as_str(), l.result), ("bob", Outcome::Refused));
+    w.clean();
+    w.end();
+}
+
+#[test]
+fn t248_a_commit_in_someone_elses_name_is_refused() {
+    let w = World::new(|_| {});
+    let (ada, bob) = (w.h.token("ada").1, w.h.token("bob").1);
+    let a = fresh(&w.work.join("a"), "ada");
+    w.remote(&ada, "game").push(&a, "main").unwrap();
+    let b = w.clone(&bob, "b", "bob");
+    let main = b.head().unwrap().unwrap();
+    for (n, liar) in [
+        by("ada"),
+        By::default(),
+        By {
+            person: Some("Bob".into()),
+            ..By::default()
+        },
+    ]
+    .iter()
+    .enumerate()
+    {
+        let branch = format!("lie{n}");
+        b.switch("main", None, false, &by("bob")).unwrap();
+        b.switch(&branch, None, true, &by("bob")).unwrap();
+        put(&b, "src/a.txt", format!("a lie {n}"));
+        commit(&b, liar, "not me");
+        let f = said(w.remote(&bob, "game").push(&b, &branch));
+        assert_eq!(f.kind, FaultKind::Refused);
+        assert!(f.message.contains("signed in as bob"), "{}", f.message);
+    }
+    assert_eq!(
+        w.hosted().branches().unwrap(),
+        BTreeMap::from([("main".to_string(), main)])
+    );
+    // What others already brought here is no lie.
+    b.switch("main", None, false, &by("bob")).unwrap();
+    put(&b, "b.txt", "mine");
+    commit(&b, &by("bob"), "mine, on ada's");
+    w.remote(&bob, "game").push(&b, "main").unwrap();
+
+    // An agent's token stands for that agent only, a person's also for theirs.
+    w.h.db
+        .write("agent", LONG, |tx| {
+            accounts::add_account(tx, "helper", Some(("bob", "m1")), false, 1 << 30)?;
+            accounts::set_grant(tx, "helper", "game", Some(Push))
+        })
+        .unwrap();
+    let helper = w.h.token("helper").1;
+    let agent = By {
+        person: Some("bob".into()),
+        agent: Some("helper".into()),
+        model: Some("m1".into()),
+    };
+    put(&b, "b.txt", "by bob himself");
+    commit(&b, &by("bob"), "bob's");
+    assert_eq!(
+        said(w.remote(&helper, "game").push(&b, "main")).kind,
+        FaultKind::Refused
+    );
+    w.remote(&bob, "game").push(&b, "main").unwrap();
+    put(&b, "b.txt", "by the agent");
+    commit(&b, &agent, "helper's");
+    w.remote(&helper, "game").push(&b, "main").unwrap();
+    assert_eq!(w.last_push().who, "helper (m1) for bob");
+    let j = w.hosted().journal_entries().unwrap();
+    assert_eq!(
+        j.last().unwrap().by,
+        agent,
+        "the journal has the token's name"
+    );
+    // Someone with admin rights brings in others' work, like an old history.
+    put(&a, "c.txt", "by carol");
+    w.remote(&ada, "game")
+        .pull(&a, "main", false, &by("ada"), None)
+        .unwrap_err();
+    std::fs::remove_file(a.root().join("c.txt")).unwrap();
+    w.remote(&ada, "game")
+        .pull(&a, "main", false, &by("ada"), None)
+        .unwrap();
+    put(&a, "c.txt", "by carol");
+    commit(&a, &by("carol"), "carol's");
+    w.remote(&ada, "game").push(&a, "main").unwrap();
+    w.end();
+}
+
+#[test]
+fn t247_private_files_and_the_repositorys_rules_stop_a_push_whole() {
+    let w = World::new(|_| {});
+    let ada = w.h.token("ada").1;
+    let a = fresh(&w.work.join("a"), "ada");
+    let carol = sc::gov::public_key_hex(&sc::crypto::Key::generate().unwrap()).unwrap();
+    put(
+        &a,
+        ".sc-governance",
+        format!("branch main\nprotect src/\napprover carol {carol}\n"),
+    );
+    commit(&a, &by("ada"), "rules");
+    w.remote(&ada, "game").push(&a, "main").unwrap();
+    let before = w.hosted().branches().unwrap();
+    put(&a, "src/a.txt", "unapproved");
+    let o = CommitOpts {
+        message: "x".into(),
+        by: by("ada"),
+        allow_exposure: true,
+        skip_private: false,
+    };
+    // Locally the rules may refuse already; then go round them, as someone would.
+    if a.commit(&o, None).is_err() {
+        a.switch("side", None, true, &by("ada")).unwrap();
+        a.commit(&o, None).unwrap();
+        let side = a.head().unwrap().unwrap();
+        let p = a.root().join(".sc/refs.json");
+        let mut refs: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        refs["branches"]["main"] = side.into();
+        std::fs::write(&p, refs.to_string()).unwrap();
+    }
+    let f = said(w.remote(&ada, "game").push(&a, "main"));
+    assert!(f.message.contains("approv"), "{}", f.message);
+    assert_eq!(f.kind, FaultKind::Refused);
+    assert_eq!(
+        w.hosted().branches().unwrap(),
+        before,
+        "the rules of the host's `main` hold"
+    );
+
+    // Private files: said here, before anything is sent, and there as well.
+    let vault =
+        sc::vault::Vault::init(&w.work.join("vault"), &sc::crypto::Key::generate().unwrap())
+            .unwrap();
+    let c = w.clone(&ada, "c", "ada");
+    c.switch("design", None, true, &by("ada")).unwrap();
+    put(&c, ".sc-visibility", "public **\nprivate design/**\n");
+    put(&c, "design/plan.txt", "a secret plan");
+    c.commit(
+        &CommitOpts {
+            message: "p".into(),
+            by: by("ada"),
+            ..o
+        },
+        Some(&vault),
+    )
+    .unwrap();
+    match w.remote(&ada, "game").push(&c, "design") {
+        Err(RemoteError::Repo(RepoError::Usage(m))) => assert!(m.contains("private files"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    let tip = c.head().unwrap().unwrap();
+    let f =
+        w.rt.block_on(raw_push(&w, &ada, &c, "design", &tip, |_| {}))
+            .unwrap_err();
+    assert!(f.message.contains("private files"), "{}", f.message);
+    assert_eq!(w.hosted().branches().unwrap(), before);
+    w.clean();
+    w.end();
+}
+
+/// A connection by hand, signed in.
+async fn raw_hello(
+    w: &World,
+    token: &str,
+) -> Framed<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
+    let mut c = w.h.raw().await;
+    c.set_idle_timeout(LONG);
+    let hello = sc::sync::Hello {
+        protocol: 1,
+        token: Some(token.into()),
+    };
+    c.send(&sc::sync::frame(Kind::Hello, 0, &hello).unwrap())
+        .await
+        .unwrap();
+    c.recv().await.unwrap().unwrap();
+    c
+}
+
+/// A push by hand, with `twist` applied to what would be sent.
+async fn raw_push(
+    w: &World,
+    token: &str,
+    r: &Repo,
+    branch: &str,
+    tip: &str,
+    twist: impl FnOnce(&mut Vec<Vec<u8>>),
+) -> Result<Pushed, Fault> {
+    let mut c = raw_hello(w, token).await;
+    let out = r
+        .outgoing(
+            &[tip.to_string()],
+            &w.hosted()
+                .branches()
+                .unwrap()
+                .into_values()
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+    let ask = Ask::Push {
+        repository: "game".into(),
+        id: r.id().into(),
+        branch: branch.into(),
+        tip: tip.into(),
+        objects: out.objects.len() as u64,
+        bytes: out.bytes,
+    };
+    c.send(&sc::sync::frame(Kind::Ask, 1, &ask).unwrap())
+        .await
+        .unwrap();
+    let f = c.recv().await.unwrap().unwrap();
+    if f.kind == Kind::Error {
+        return Err(sc::sync::read(&f).unwrap());
+    }
+    let up: Upload = sc::sync::read(&f).unwrap();
+    let mut parts = Vec::new();
+    for hex in &out.objects {
+        let (total, bytes) = r.object_piece(hex, 0, MAX_PAYLOAD / 2).unwrap();
+        let id = packet::id_list(std::slice::from_ref(hex))
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let mut p = Vec::new();
+        Piece {
+            id,
+            total,
+            from: 0,
+            bytes: &bytes,
+        }
+        .put(&mut p);
+        parts.push(p);
+    }
+    twist(&mut parts);
+    for p in parts {
+        let _ = c.send(&Frame::new(Kind::Part, 1, p).unwrap()).await;
+    }
+    let ask = Ask::Finish {
+        upload: up.upload,
+        attempt: "a".repeat(32),
+        records: vec![],
+    };
+    let _ = c.send(&sc::sync::frame(Kind::Ask, 1, &ask).unwrap()).await;
+    let f = c.recv().await.unwrap().unwrap();
+    match f.kind {
+        Kind::Answer => Ok(sc::sync::read(&f).unwrap()),
+        _ => Err(sc::sync::read(&f).unwrap()),
+    }
+}
+
+#[test]
+fn t247_objects_that_are_wrong_missing_or_too_many_never_reach_the_repository() {
+    let w = World::new(|_| {});
+    let bob = w.h.token("bob").1;
+    let a = fresh(&w.work.join("a"), "bob");
+    let tip = a.head().unwrap().unwrap();
+    type Twist = fn(&mut Vec<Vec<u8>>);
+    let cases: [(&str, Twist); 8] = [
+        ("does not match its id", |p| *p[0].last_mut().unwrap() ^= 1),
+        ("missing", |p| drop(p.remove(0))),
+        ("is missing", |p| drop(p.pop())),
+        ("out of order", |p| p[0][39] = 0xff),
+        ("does not read", |p| p[0][47] = 1),
+        ("not read", |p| p[0][51] = 0xff),
+        ("no kind of object", |p| {
+            let junk = b"not an object of ours".to_vec();
+            let mut one = Vec::new();
+            Piece {
+                id: *blake3::hash(&junk).as_bytes(),
+                total: junk.len() as u64,
+                from: 0,
+                bytes: &junk,
+            }
+            .put(&mut one);
+            p[0] = one;
+        }),
+        ("more than was announced", |p| {
+            let one = p[0].clone();
+            p.extend(std::iter::repeat_n(one, 50));
+        }),
+    ];
+    for (what, twist) in cases {
+        let f =
+            w.rt.block_on(raw_push(&w, &bob, &a, "main", &tip, twist))
+                .expect_err(what);
+        assert!(
+            matches!(f.kind, FaultKind::Refused | FaultKind::BadRequest),
+            "{what}: {f:?}"
+        );
+        assert!(f.message.contains(what), "{what}: {}", f.message);
+        assert!(
+            !f.message.contains(w.h.tmp.path().to_str().unwrap()),
+            "{what}: {}",
+            f.message
+        );
+        assert!(w.hosted().branches().unwrap().is_empty(), "{what}");
+        assert!(w.hosted().fsck().unwrap().is_empty(), "{what}");
+    }
+    // The same push, honest, still works after all that.
+    assert_eq!(
+        w.remote(&bob, "game").push(&a, "main").unwrap().outcome,
+        "created"
+    );
+    assert!(w.hosted().fsck().unwrap().is_empty());
+    w.clean();
+    w.end();
+}
+
+#[test]
+fn t233_a_repository_opens_only_for_who_may() {
+    let w = World::new(|_| {});
+    let (ada, bob) = (w.h.token("ada").1, w.h.token("bob").1);
+    let a = fresh(&w.work.join("a"), "ada");
+    w.remote(&ada, "game").push(&a, "main").unwrap();
+    for name in ["hidden", "no-such-thing"] {
+        let f = said(w.remote(&bob, name).push(&a, "main"));
+        assert_eq!(f.kind, FaultKind::Unknown);
+        assert!(f.message.contains("no such repository"));
+        let url = w.url(name);
+        assert_eq!(
+            said(
+                w.remote(&bob, name)
+                    .clone_to(&url, &w.work.join("x"), &by("bob"))
+            )
+            .kind,
+            FaultKind::Unknown
+        );
+    }
+    w.h.db
+        .write("less", LONG, |tx| {
+            accounts::set_grant(tx, "bob", "game", Some(Read))
+        })
+        .unwrap();
+    let b = w.clone(&bob, "b", "bob");
+    put(&b, "b", "b");
+    commit(&b, &by("bob"), "b");
+    assert_eq!(
+        said(w.remote(&bob, "game").push(&b, "main")).kind,
+        FaultKind::NotAllowed
+    );
+    let begun = w.h.db.read("begun", |v| {
+        v.one("SELECT max(id) FROM uploads", [], |r| {
+            r.get::<_, Option<i64>>(0)
+        })
+    });
+    assert_eq!(
+        begun.unwrap().flatten(),
+        None,
+        "refused before it was stored"
+    );
+    // Only what was offered can be asked for.
+    w.rt.block_on(async {
+        let mut c = raw_hello(&w, &bob).await;
+        let ask = Ask::Fetch {
+            repository: "game".into(),
+            have: vec![],
+        };
+        c.send(&sc::sync::frame(Kind::Ask, 1, &ask).unwrap())
+            .await
+            .unwrap();
+        let refs: Refs = sc::sync::read(&c.recv().await.unwrap().unwrap()).unwrap();
+        assert_eq!(refs.branches.len(), 1);
+        assert_eq!(c.recv().await.unwrap().unwrap().kind, Kind::Offer);
+        c.send(&Frame::new(Kind::Want, 1, vec![7; 32]).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(c.recv().await.unwrap().unwrap().kind, Kind::Error);
+    });
+    w.end();
+}
+
+#[test]
+fn t236_a_push_that_does_not_fit_is_refused_before_it_is_sent() {
+    let w = World::new(|_| {});
+    let bob = w.h.token("bob").1;
+    let a = fresh(&w.work.join("a"), "bob");
+    let max = |n: i64| {
+        w.h.db
+            .write("max", LONG, move |tx| {
+                tx.run("UPDATE repositories SET max_bytes = ?1", [n])
+            })
+            .unwrap()
+    };
+    max(5000);
+    let f = said(w.remote(&bob, "game").push(&a, "main"));
+    assert_eq!(f.kind, FaultKind::Refused);
+    assert!(f.message.contains("bytes left"), "{}", f.message);
+    max(1 << 30);
+    w.remote(&bob, "game").push(&a, "main").unwrap();
+    w.clean();
+    let used = w.h.db.read("used", |v| {
+        v.one("SELECT (SELECT used_bytes FROM repositories WHERE id = 1), (SELECT used_bytes FROM accounts WHERE name = 'bob')", [], |r| {
+            Ok((r.get::<_, u64>(0)?, r.get::<_, u64>(1)?))
+        })
+    });
+    let (repo, person) = used.unwrap().unwrap();
+    assert_eq!(repo, person);
+    assert!((4 * 4096..60_000).contains(&repo), "{repo}");
+    w.end();
+}
+
+/// Passes bytes on to a host and breaks each connection after some of them.
+fn breaks_after(port: u16, bytes: Arc<AtomicU64>) -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for c in l.incoming() {
+            let (mut c, mut h) = (c.unwrap(), TcpStream::connect(("127.0.0.1", port)).unwrap());
+            let (mut c2, mut h2) = (c.try_clone().unwrap(), h.try_clone().unwrap());
+            let left = bytes.clone();
+            std::thread::spawn(move || drop(std::io::copy(&mut h2, &mut c2)));
+            std::thread::spawn(move || {
+                let mut b = [0u8; 4096];
+                while let Ok(n @ 1..) = c.read(&mut b) {
+                    let had = left.load(SeqCst);
+                    if had < n as u64 {
+                        // The next connection gets further.
+                        left.store(600_000, SeqCst);
+                        break;
+                    }
+                    left.store(had - n as u64, SeqCst);
+                    if h.write_all(&b[..n]).is_err() {
+                        break;
+                    }
+                }
+                let _ = c.shutdown(std::net::Shutdown::Both);
+                let _ = h.shutdown(std::net::Shutdown::Both);
+            });
+        }
+    });
+    at
+}
+
+#[test]
+fn t249_a_push_goes_on_after_a_break_without_sending_twice() {
+    let w = World::new(|_| {});
+    let bob = w.h.token("bob").1;
+    let a = fresh(&w.work.join("a"), "bob");
+    for i in 0..12u32 {
+        let noise: Vec<u8> = (0..20_000u32)
+            .flat_map(|n| (n * 31 + i).wrapping_mul(2_654_435_761).to_le_bytes())
+            .collect();
+        put(&a, &format!("f{i}"), noise);
+    }
+    commit(&a, &by("bob"), "a megabyte");
+    // Each connection lives for 600 KB, and all of it is a megabyte.
+    let port = breaks_after(w.h.at.port, Arc::new(AtomicU64::new(600_000)));
+    let url = format!("sc://localhost:{port}/game");
+    let shaky = Remote::new(&url, w.h.at.ca.clone(), &bob).unwrap();
+    let r = shaky
+        .with_pauses(vec![Duration::from_millis(20); 8])
+        .push(&a, "main")
+        .unwrap();
+    assert!(matches!(r.outcome, "created" | "up-to-date"));
+    assert!(w.hosted().fsck().unwrap().is_empty());
+    w.clean();
+    w.end();
+}
+
+#[test]
+fn t249_the_same_push_again_after_a_lost_answer_is_done_once() {
+    let w = World::new(|_| {});
+    let bob = w.h.token("bob").1;
+    let a = fresh(&w.work.join("a"), "bob");
+    let tip = a.head().unwrap().unwrap();
+    let first =
+        w.rt.block_on(raw_push(&w, &bob, &a, "main", &tip, |_| {}))
+            .unwrap();
+    assert_eq!(first.outcome, "created");
+    // `raw_push` always gives the same attempt; the branch moved on since.
+    put(&a, "later", "x");
+    commit(&a, &by("bob"), "later");
+    w.remote(&bob, "game").push(&a, "main").unwrap();
+    let again =
+        w.rt.block_on(raw_push(&w, &bob, &a, "main", &tip, |_| {}))
+            .unwrap();
+    assert_eq!(again, first, "the answer of then");
+    let pushes = w
+        .hosted()
+        .journal_entries()
+        .unwrap()
+        .iter()
+        .filter(|e| e.action == "push")
+        .count();
+    assert_eq!(pushes, 2);
+    w.clean();
+    // Somebody else's push under the same word is their own.
+    let ada = w.h.token("ada").1;
+    let other = w.rt.block_on(raw_push(&w, &ada, &a, "main", &tip, |_| {}));
+    assert!(other.is_err(), "the branch is past that commit: {other:?}");
+    w.end();
+}
+
+#[test]
+fn t244_a_token_revoked_during_a_push_ends_it() {
+    let w = World::new(|_| {});
+    let (id, bob) = w.h.token("bob");
+    let a = fresh(&w.work.join("a"), "bob");
+    let tip = a.head().unwrap().unwrap();
+    let db = w.h.db.clone();
+    let f =
+        w.rt.block_on(raw_push(&w, &bob, &a, "main", &tip, move |_| {
+            // Everything is announced and allowed; now, before it is sent.
+            db.write("revoke", LONG, move |tx| accounts::revoke(tx, id))
+                .unwrap();
+        }))
+        .unwrap_err();
+    assert_eq!(f.kind, FaultKind::SignIn);
+    assert!(w.hosted().branches().unwrap().is_empty());
+    w.end();
+}
+
+/// Not only at the end: a long transfer must not outlive its token.
+#[test]
+fn t244_a_token_revoked_during_a_transfer_ends_it_there() {
+    let w = World::new(|s| {
+        s.rates.bytes = [Rate {
+            burst: 300_000.0,
+            each_second: 500_000.0,
+        }; 4]
+    });
+    let (id, bob) = w.h.token("bob");
+    let a = fresh(&w.work.join("a"), "ada");
+    let noise: Vec<u8> = (0..350_000u32)
+        .flat_map(|n| n.wrapping_mul(2_654_435_761).to_le_bytes())
+        .collect();
+    put(&a, "f", &noise);
+    commit(&a, &by("ada"), "1.4 MB");
+    // Straight into it, so that this does not wait for the rate.
+    a.push(w.hosted().root(), "main", &by("ada"), None, None)
+        .unwrap();
+    let revoke = |id: i64| {
+        w.h.db
+            .write("revoke", LONG, move |tx| accounts::revoke(tx, id))
+            .unwrap()
+    };
+    let name = || "game".to_string();
+    w.rt.block_on(async {
+        // A pull: the first part comes, the next ones take seconds.
+        let mut c = raw_hello(&w, &bob).await;
+        let ask = Ask::Fetch {
+            repository: name(),
+            have: vec![],
+        };
+        c.send(&sc::sync::frame(Kind::Ask, 1, &ask).unwrap())
+            .await
+            .unwrap();
+        let mut parts = 0;
+        let end = loop {
+            let f = c.recv().await.unwrap().unwrap();
+            match f.kind {
+                Kind::Offer => c
+                    .send(&Frame::new(Kind::Want, 1, f.payload).unwrap())
+                    .await
+                    .unwrap(),
+                Kind::Part => {
+                    parts += 1;
+                    if parts == 1 {
+                        revoke(id);
+                    }
+                }
+                Kind::Error => break sc::sync::read::<Fault>(&f).unwrap(),
+                Kind::Answer if parts > 0 => panic!("all of it came"),
+                _ => {}
+            }
+        };
+        assert_eq!(end.kind, FaultKind::SignIn);
+        // A push: the part itself is answered with the fault, with no
+        // request to finish.
+        let (id, bob) = w.h.token("bob");
+        let mut c = raw_hello(&w, &bob).await;
+        let ask = Ask::Push {
+            repository: name(),
+            id: a.id().into(),
+            branch: "more".into(),
+            tip: "a".repeat(64),
+            objects: 1,
+            bytes: 100,
+        };
+        c.send(&sc::sync::frame(Kind::Ask, 1, &ask).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(c.recv().await.unwrap().unwrap().kind, Kind::Answer);
+        revoke(id);
+        let bytes = b"sc-blob\nhello";
+        let mut p = Vec::new();
+        Piece {
+            id: *blake3::hash(bytes).as_bytes(),
+            total: bytes.len() as u64,
+            from: 0,
+            bytes,
+        }
+        .put(&mut p);
+        c.send(&Frame::new(Kind::Part, 1, p).unwrap())
+            .await
+            .unwrap();
+        let f = c.recv().await.unwrap().unwrap();
+        assert_eq!(sc::sync::read::<Fault>(&f).unwrap().kind, FaultKind::SignIn);
+    });
+    w.end();
+}
+
+#[test]
+fn t235_transfers_are_slowed_to_their_rate_and_not_refused() {
+    let w = World::new(|s| {
+        s.rates.bytes = [Rate {
+            burst: 100_000.0,
+            each_second: 1_000_000.0,
+        }; 4]
+    });
+    let bob = w.h.token("bob").1;
+    let a = fresh(&w.work.join("a"), "bob");
+    let noise: Vec<u8> = (0..100_000u32)
+        .flat_map(|n| n.wrapping_mul(2_654_435_761).to_le_bytes())
+        .collect();
+    put(&a, "f", &noise);
+    commit(&a, &by("bob"), "400 KB");
+    w.remote(&bob, "game").push(&a, "main").unwrap();
+    let t = Instant::now();
+    let b = w.clone(&bob, "b", "bob");
+    assert!(
+        t.elapsed() >= Duration::from_millis(250),
+        "{:?}",
+        t.elapsed()
+    );
+    assert_eq!(std::fs::read(b.root().join("f")).unwrap(), noise);
+    w.end();
+}
+
+#[test]
+fn t249_many_people_push_at_once_and_nothing_is_lost() {
+    let w = World::new(|s| s.places.each_known = 200);
+    let bob = w.h.token("bob").1;
+    let a = fresh(&w.work.join("a"), "bob");
+    w.remote(&bob, "game").push(&a, "main").unwrap();
+    let n = 12;
+    let clones: Vec<Repo> = (0..n)
+        .map(|i| w.clone(&bob, &format!("c{i}"), "bob"))
+        .collect();
+    let gate = std::sync::Barrier::new(n);
+    let tips: Vec<(String, String)> = std::thread::scope(|s| {
+        let ts: Vec<_> = clones
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let (w, gate, bob) = (&w, &gate, &bob);
+                s.spawn(move || {
+                    let branch = format!("b{i}");
+                    c.switch(&branch, None, true, &by("bob")).unwrap();
+                    put(c, "same.txt", "the same object from everyone");
+                    put(c, &format!("own{i}.txt"), format!("{i}"));
+                    let tip = commit(c, &by("bob"), "mine");
+                    gate.wait();
+                    w.remote(bob, "game").push(c, &branch).unwrap();
+                    (branch, tip)
+                })
+            })
+            .collect();
+        ts.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    let have = w.hosted().branches().unwrap();
+    for (b, tip) in &tips {
+        assert_eq!(have.get(b), Some(tip));
+    }
+    assert!(w.hosted().fsck().unwrap().is_empty());
+    let dead =
+        w.h.db
+            .read("dead", |v| jobs::list(v, Some(State::Dead), 10))
+            .unwrap();
+    assert!(dead.is_empty(), "{dead:?}");
+    w.clean();
+    w.end();
+}
+
+#[test]
+fn t247_an_upload_nobody_ends_is_cleaned_up() {
+    let w = World::new(|s| s.reload = Duration::from_millis(50));
+    let bob = w.h.token("bob").1;
+    let a = fresh(&w.work.join("a"), "bob");
+    w.rt.block_on(async {
+        let mut c = Client::connect(&w.h.at, Some(bob.clone())).await.unwrap();
+        let ask = Ask::Push {
+            repository: "game".into(),
+            id: a.id().into(),
+            branch: "main".into(),
+            tip: a.head().unwrap().unwrap(),
+            objects: 9,
+            bytes: 9000,
+        };
+        let u: Upload = c.ask(&ask).await.unwrap();
+        // The same again goes on with the same one.
+        let mut c = Client::connect(&w.h.at, Some(bob.clone())).await.unwrap();
+        let v: Upload = c.ask(&ask).await.unwrap();
+        assert_eq!(u, v);
+    });
+    let held = || {
+        w.h.db
+            .read("held", |v| {
+                v.one("SELECT sum(bytes) FROM holds", [], |r| {
+                    r.get::<_, Option<i64>>(0)
+                })
+            })
+            .unwrap()
+    };
+    assert_eq!(
+        held(),
+        Some(Some(9000 + 9 * uploads::EACH as i64)),
+        "one promise, not two"
+    );
+    w.h.db
+        .write("a day later", LONG, |tx| {
+            tx.run("UPDATE uploads SET until = 1", [])
+        })
+        .unwrap();
+    // A directory without an upload, as a crash can leave one.
+    std::fs::create_dir_all(data(&w.h.tmp).join("uploads").join("777")).unwrap();
+    w.clean();
+    w.end();
+}
+
+/// A client that lost its connection asks again while the job of its first
+/// try still runs. Then there are two promises, and one push to end both.
+#[test]
+fn t249_a_push_asked_for_again_while_it_runs_leaves_no_promise() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let d = DataDir::open(&root.join("data"), Use::Host).unwrap();
+    let db = Db::open(&d, db::Settings::default()).unwrap();
+    let a = fresh(&root.join("a"), "bob");
+    let tip = a.head().unwrap().unwrap();
+    let what = Announced {
+        of: a.id().into(),
+        branch: "main".into(),
+        tip: tip.clone(),
+        objects: 9,
+        bytes: 9000,
+    };
+    let limits = jobs::Limits::default();
+    let (l, ask) = (limits.clone(), what.clone());
+    let (up, job) = db
+        .write("first try", LONG, move |tx| {
+            accounts::add_account(tx, "bob", None, false, 1 << 30)?;
+            let id = accounts::add_repository(tx, "game", 1 << 30)?;
+            accounts::set_grant(tx, "bob", "game", Some(Push))?;
+            let t = accounts::Token::random()?;
+            accounts::make_token(tx, &t, "bob", "", None, &[])?;
+            let who = accounts::sign_in(tx, &t)?.unwrap();
+            let place = accounts::Place {
+                id,
+                name: "game".into(),
+            };
+            let up = uploads::begin(tx, &who, &place, &ask, (1 << 40, 0)).unwrap();
+            uploads::hand_over(tx, &l, &who, &place, false, "::1".into(), up.id, "x").unwrap();
+            let job = jobs::claim(tx, &l, b"me")?.unwrap();
+            let again = uploads::begin(tx, &who, &place, &ask, (1 << 40, 0)).unwrap();
+            assert_eq!(again.id, up.id);
+            assert_ne!(again.hold, up.hold);
+            Ok::<_, accounts::AccountError>((up, job))
+        })
+        .unwrap();
+    // Its objects, put there by hand.
+    let into = places::open(&d, up.repository).unwrap();
+    let p = uploads::parcel(&d, &up).unwrap();
+    let out = a.outgoing(&[tip], &[]).unwrap();
+    for id in &out.objects {
+        let (total, bytes) = a.object_piece(id, 0, MAX_PAYLOAD).unwrap();
+        let mut o = p.incoming(id, total).unwrap();
+        o.add(&bytes).unwrap();
+        o.finish().unwrap();
+    }
+    uploads::seal(&d, &up, &[]).unwrap();
+    let did = uploads::push(&d, &limits, &job);
+    assert!(matches!(did.end, jobs::End::Done(_)), "{:?}", did.end);
+    let l = limits.clone();
+    let left = db
+        .write("end", LONG, move |tx| {
+            assert!(jobs::end(tx, &l, job.id, b"me", did.end)?);
+            did.also.unwrap()(tx)?;
+            tx.one("SELECT count(*) FROM holds", [], |r| r.get::<_, i64>(0))
+        })
+        .unwrap();
+    assert_eq!(left, Some(0));
+    assert_eq!(into.branches().unwrap().len(), 1);
+}
+
+#[test]
+fn t249_a_parcel_cut_off_while_it_was_made_is_made_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let into = fresh(&tmp.path().join("into"), "ada");
+    let at = tmp.path().join("parcel");
+    // Everything but the last step: it still has an id of its own.
+    Repo::init_bare(&at, None).unwrap();
+    let id = into.id().to_string();
+    assert_eq!(Repo::parcel(&at, &id, &into).unwrap().id(), id);
+    // And before that: no config yet.
+    std::fs::remove_file(at.join(".sc/config.json")).unwrap();
+    let p = Repo::parcel(&at, &id, &into).unwrap();
+    assert_eq!(p.id(), id);
+    // A file that was cut off half way takes no room from the next try.
+    let half = p.incoming(&"ab".repeat(32), 1000).unwrap();
+    std::mem::forget(half);
+    let objects = at.join(".sc/objects");
+    assert!(uploads::size_of(&objects).unwrap() > 0);
+    p.drop_halves().unwrap();
+    assert_eq!(uploads::size_of(&objects).unwrap(), 0);
+}
+
+#[test]
+fn a_repositorys_directory_is_whole_or_not_there() {
+    let w = World::new(|_| {});
+    let root = data(&w.h.tmp);
+    std::fs::remove_dir_all(root.join("repositories/2")).unwrap();
+    let half = root.join("repositories/.new-2");
+    std::fs::create_dir_all(half.join(".sc/objects")).unwrap();
+    let World { rt, h, .. } = w;
+    let (_tmp, _) = rt.block_on(h.end());
+    let d = sc_host::dir::DataDir::open(&root, sc_host::dir::Use::Host).unwrap();
+    let r = places::open(&d, 2).unwrap();
+    assert!(r.is_bare() && r.branches().unwrap().is_empty());
+}
