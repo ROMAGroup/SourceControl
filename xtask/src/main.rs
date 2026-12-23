@@ -25,7 +25,21 @@ use std::time::Instant;
 enum Outcome {
     Pass,
     Fail,
+    /// It could not run. That is no pass, so the command fails too.
     NotRun(String),
+    /// A tool that not every computer has is missing. CI has them all, so
+    /// there it fails.
+    Missing(String),
+}
+
+impl Outcome {
+    fn fails(&self, ci: bool) -> bool {
+        match self {
+            Outcome::Pass => false,
+            Outcome::Fail | Outcome::NotRun(_) => true,
+            Outcome::Missing(_) => ci,
+        }
+    }
 }
 
 struct Step {
@@ -53,7 +67,7 @@ fn run(name: &'static str, prog: &str, args: &[&str], env: &[(&str, &str)]) -> S
         }
     };
     let secs = match outcome {
-        Outcome::NotRun(_) => None,
+        Outcome::NotRun(_) | Outcome::Missing(_) => None,
         _ => Some(started.elapsed().as_secs()),
     };
     Step {
@@ -173,6 +187,19 @@ fn all_tests(outside: Option<bool>) -> Step {
         .into_iter()
         .filter(|b| outside.is_none_or(|o| o == uses_the_outside(&b.target)))
         .collect();
+    let (built, wanted) = (
+        test_files(&bins),
+        half.iter().filter(|a| *a == "--test").count(),
+    );
+    if bins.is_empty() || (outside.is_some() && built != wanted) {
+        return Step {
+            name,
+            outcome: Outcome::NotRun(format!(
+                "this half has {wanted} test files, and cargo built {built}"
+            )),
+            secs: None,
+        };
+    }
     let jobs = std::thread::available_parallelism().map_or(2, |n| n.get());
     let (failed, emptied) = run_binaries(bins, jobs);
     let (mut outcome, note) = tests_outcome(failed, emptied);
@@ -227,6 +254,12 @@ fn half_of_the_tests(root: &Path, outside: bool) -> std::io::Result<Vec<String>>
         }
     }
     Ok(args)
+}
+
+/// How many of `bins` are test files, not unit tests.
+fn test_files(bins: &[TestBinary]) -> usize {
+    let in_tests = |b: &&TestBinary| b.target.split(['/', '\\']).any(|p| p == "tests");
+    bins.iter().filter(in_tests).count()
 }
 
 /// Whether a test file runs against the stand-in internet: it then says
@@ -411,7 +444,7 @@ fn optional(name: &'static str, sub: &'static str, args: &[&str]) -> Step {
     if !cargo_subcommand_installed(sub) {
         return Step {
             name,
-            outcome: Outcome::NotRun(format!(
+            outcome: Outcome::Missing(format!(
                 "cargo-{sub} not installed (cargo install --locked cargo-{sub})"
             )),
             secs: None,
@@ -600,16 +633,15 @@ fn main() -> ExitCode {
         }
     };
     println!("\n---- summary ({task}) ----");
+    let ci = std::env::var_os("CI").is_some();
     let mut failed = false;
     for s in &steps {
         let took = s.secs.map(|t| format!(" ({t}s)")).unwrap_or_default();
+        failed |= s.outcome.fails(ci);
         match &s.outcome {
             Outcome::Pass => println!("PASS     {}{took}", s.name),
-            Outcome::Fail => {
-                failed = true;
-                println!("FAIL     {}{took}", s.name)
-            }
-            Outcome::NotRun(why) => println!("NOT RUN  {} ({why})", s.name),
+            Outcome::Fail => println!("FAIL     {}{took}", s.name),
+            Outcome::NotRun(why) | Outcome::Missing(why) => println!("NOT RUN  {} ({why})", s.name),
         }
     }
     let total: u64 = steps.iter().filter_map(|s| s.secs).sum();
@@ -717,6 +749,32 @@ mod tests {
         all.sort();
         assert!(all.len() > 50, "{text}");
         assert_eq!(both, all);
+    }
+
+    /// Found in review (RV96-40): a step that could not run ended in success.
+    #[test]
+    fn what_did_not_run_is_no_success() {
+        let why = || "why".to_string();
+        for (outcome, here, ci) in [
+            (Outcome::Pass, false, false),
+            (Outcome::Fail, true, true),
+            (Outcome::NotRun(why()), true, true),
+            (Outcome::Missing(why()), false, true),
+        ] {
+            assert_eq!(outcome.fails(false), here, "{outcome:?}");
+            assert_eq!(outcome.fails(true), ci, "{outcome:?} in CI");
+        }
+        let bin = |target: &str| TestBinary {
+            target: target.into(),
+            exe: "x".into(),
+            dir: ".".into(),
+        };
+        let bins = [
+            bin("/w/crates/sc/tests/a.rs"),
+            bin(r"C:\w\crates\sc\tests\b.rs"),
+            bin("/w/crates/sc/src/lib.rs"),
+        ];
+        assert_eq!(super::test_files(&bins), 2);
     }
 
     #[test]
