@@ -86,6 +86,17 @@ impl DataDir {
                 format!("another host already runs on {}", root.display())
             })?;
             locks.push(host);
+            // Those two files can be deleted, and the next program would make
+            // and lock new ones. The directory stays the same. (On Windows an
+            // open file keeps its name, and a directory cannot be locked.)
+            #[cfg(unix)]
+            {
+                let itself = File::open(&root)?;
+                taken(itself.try_lock(), || {
+                    format!("another program already runs on {}", root.display())
+                })?;
+                locks.push(itself);
+            }
         }
         if how != Use::Alone && root.join(RESTORING).exists() {
             return Err(bad(

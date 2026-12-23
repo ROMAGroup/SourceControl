@@ -179,6 +179,22 @@ mod unix {
     }
 
     #[test]
+    fn t227_deleting_the_lock_files_lets_no_second_host_in() {
+        let (_t, p) = place();
+        let data = p.join("data");
+        let host = DataDir::open(&data, Use::Host).unwrap();
+        for how in [Use::Host, Use::Alone] {
+            fs::remove_file(data.join("host.lock")).unwrap();
+            fs::remove_file(data.join("use.lock")).unwrap();
+            let e = DataDir::open(&data, how);
+            assert!(matches!(e, Err(DbError::InUse(_))), "{how:?}: {e:?}");
+        }
+        assert!(DataDir::for_command(&data).is_ok(), "beside it, as before");
+        drop(host);
+        start(&data).unwrap();
+    }
+
+    #[test]
     fn t227_links_are_refused() {
         let (_t, p) = place();
         let data = p.join("data");
