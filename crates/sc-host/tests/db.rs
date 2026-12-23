@@ -651,6 +651,25 @@ fn t226_damage_in_the_database_is_looked_for_after_a_crash() {
     assert!(matches!(e, DbError::Damaged(_)), "{e}");
 }
 
+#[test]
+fn t231_the_time_is_written_down_while_the_host_runs() {
+    let h = Host::new();
+    let (_d, db) = h.open(Settings {
+        keep_time: Duration::from_millis(5),
+        ..Settings::default()
+    });
+    let seen = || {
+        db.read("seen", |v| {
+            v.one("SELECT seen FROM clock", [], |r| r.get::<_, i64>(0))
+        })
+        .unwrap()
+    };
+    // Nobody writes: a kill now would not take it back far.
+    wait_for("a time", || seen().is_some());
+    let first = seen();
+    wait_for("a later time", || seen() > first);
+}
+
 /// Rounds: a few in CI; `SC_HOST_KILLS=300` for a long run.
 #[test]
 fn t226_kill_9_loses_no_answered_write_and_leaves_no_half() {

@@ -25,3 +25,10 @@ CREATE TRIGGER answers_removed AFTER DELETE ON answers BEGIN
     UPDATE answer_counts SET n = n - 1 WHERE scope = old.scope;
     DELETE FROM answer_counts WHERE scope = old.scope AND n = 0;
 END;
+
+-- The latest time this database has seen (ms since 1970), so that a clock set
+-- back over a restart does not make an expired token work again.
+CREATE TABLE clock (
+    id   INTEGER PRIMARY KEY CHECK (id = 1),
+    seen INTEGER NOT NULL
+) STRICT;

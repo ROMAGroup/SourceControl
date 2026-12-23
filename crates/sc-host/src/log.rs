@@ -6,6 +6,7 @@
 //! looked at before SQLite opens it. The format: sqlite.org/walformat.html.
 
 use crate::dir::beside;
+use crate::error::DbError;
 use std::fs::File;
 use std::io::{self, BufReader, Read};
 use std::path::Path;
@@ -70,6 +71,16 @@ fn promised(db: &Path, salt: &[u8]) -> io::Result<Option<u32>> {
         && &b[32..40] == salt
         && sum((0, 0), &b[..40], u32::from_ne_bytes) == (at(40), at(44));
     Ok(whole.then(|| at(16)))
+}
+
+/// Refuses the database `db`, which nobody has open, if its log lost changes.
+pub(crate) fn check(db: &Path) -> Result<(), DbError> {
+    match lost(db)? {
+        None => Ok(()),
+        Some(what) => Err(DbError::Damaged(format!(
+            "{what}; `sc-host db accept-loss` goes on without them"
+        ))),
+    }
 }
 
 /// What is missing from the log of the database `db`, which nobody has open.

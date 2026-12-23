@@ -91,6 +91,9 @@ enum DbCommand {
     /// Go on without the last changes, if the log that held them is damaged
     /// or gone (the host must be stopped)
     AcceptLoss,
+    /// Take this machine's clock as right, if it was once wrong and far ahead
+    /// (the host must be stopped)
+    AcceptClock,
     /// Make a checked copy, then drop old ones (also while the host runs)
     Backup,
     /// Put a backup in place of the database (the host must be stopped)
@@ -190,7 +193,9 @@ fn mb(bytes: u64) -> String {
 
 fn db(data: &std::path::Path, what: DbCommand) -> Result<Answer, DbError> {
     let how = match what {
-        DbCommand::Restore { check: false, .. } | DbCommand::AcceptLoss => Use::Alone,
+        DbCommand::Restore { check: false, .. }
+        | DbCommand::AcceptLoss
+        | DbCommand::AcceptClock => Use::Alone,
         _ => Use::Beside,
     };
     if !data.exists() {
@@ -205,6 +210,13 @@ fn db(data: &std::path::Path, what: DbCommand) -> Result<Answer, DbError> {
         _ => DataDir::open(data, how)?,
     };
     match what {
+        DbCommand::AcceptClock => {
+            backup::accept_clock(&d)?;
+            Ok(good(
+                "the time goes on from this machine's clock".into(),
+                json!({ "ok": true }),
+            ))
+        }
         DbCommand::AcceptLoss => {
             let aside = backup::accept_loss(&d)?;
             Ok(good(

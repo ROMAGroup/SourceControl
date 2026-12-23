@@ -5,7 +5,7 @@
 //! original, so a file with a backup's name is a backup. Beside it lies a
 //! note (`.json`) with a hash of the file, which shows later damage.
 
-use crate::clock::{now_ms, stamp};
+use crate::clock::{now_ms, stamp, wall_ms};
 use crate::db::{self, Db, Settings, connect, problems};
 use crate::dir::{self, DataDir, RESTORING, Use, beside, free_space, sync_dir};
 use crate::error::DbError;
@@ -336,7 +336,7 @@ pub fn check(backup: &Path) -> Result<Note> {
     {
         let d = DataDir::open(&scratch.0, Use::Host)?;
         copy_file(backup, &d.db())?;
-        Db::open(&d, Settings::default())?.close()?;
+        Db::open_with(&d, Settings::default(), STEPS, false)?.close()?;
     }
     Ok(note)
 }
@@ -605,6 +605,17 @@ pub fn accept_loss(d: &DataDir) -> Result<PathBuf> {
     c.query_row("PRAGMA journal_mode = DELETE", [], |_| Ok(()))?;
     c.close().map_err(|(_, e)| DbError::from(e))?;
     Ok(aside)
+}
+
+/// Takes the machine's clock as right although the database has seen a later
+/// time: that clock was wrong. `d` is opened [`Use::Alone`].
+pub fn accept_clock(d: &DataDir) -> Result<()> {
+    d.check_db_files()?;
+    log::check(&d.db())?;
+    let c = connect(&d.db(), true)?;
+    schema::version(&c, STEPS)?;
+    c.execute("UPDATE clock SET seen = ?1", [wall_ms()])?;
+    Ok(())
 }
 
 /// Everything wrong with the database in `d`, live or not; none if it is sound.

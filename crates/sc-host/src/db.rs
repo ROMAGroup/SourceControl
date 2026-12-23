@@ -10,7 +10,7 @@
 //! - Operations are named by a fixed text, never by their values, so what is
 //!   logged about them can hold nothing private.
 
-use crate::clock::{now_ms, ticks};
+use crate::clock::{self, now_ms, ticks};
 use crate::dir::{self, DataDir};
 use crate::error::DbError;
 use crate::log;
@@ -51,6 +51,8 @@ pub struct Settings {
     pub wal_end: u64,
     /// Largest size of the database, so it can never fill the disk.
     pub max_bytes: u64,
+    /// How often the time is written down for the next start.
+    pub keep_time: Duration,
     /// Longer operations are remembered in [`Status::slow`].
     pub slow: Duration,
     /// How long an answer to a finished request is kept for a repeat.
@@ -70,6 +72,7 @@ impl Default for Settings {
             wal_max: 64 << 20,
             wal_end: 1 << 30,
             max_bytes: 16 << 30,
+            keep_time: Duration::from_secs(60),
             slow: Duration::from_millis(250),
             answers_for: Duration::from_secs(24 * 3600),
             answers_each: 10_000,
@@ -87,6 +90,8 @@ const ANSWER_SAFE: Duration = Duration::from_secs(3600);
 const SLOW_KEPT: usize = 50;
 /// Why nothing is written after a save that failed on its way to the disk.
 const DISK_FAILED: &str = "the disk failed while saving";
+/// A clock further behind the latest time seen is not corrected in silence.
+const BEHIND: i64 = 3_600_000;
 
 /// A panic in one operation is caught before it can leave shared state half
 /// changed, so a poisoned lock holds good data.
@@ -399,6 +404,37 @@ pub(crate) fn alone<T>(c: &Connection, f: impl FnOnce(&Tx<'_>) -> Result<T>) -> 
     out
 }
 
+/// The latest time the database has seen, if it has seen any.
+fn time_seen(c: &Connection) -> Result<Option<i64>> {
+    Ok(c.query_row("SELECT seen FROM clock", [], |r| r.get(0))
+        .optional()?)
+}
+
+fn keep_time(c: &Connection) -> rusqlite::Result<usize> {
+    c.prepare_cached(
+        "INSERT INTO clock (id, seen) VALUES (1, ?1)
+         ON CONFLICT (id) DO UPDATE SET seen = max(seen, excluded.seen)",
+    )?
+    .execute([now_ms()])
+}
+
+/// Goes on from the latest time seen, or says that the clock cannot be right.
+fn check_clock(c: &Connection) -> Result<()> {
+    let Some(seen) = time_seen(c)? else {
+        return Ok(());
+    };
+    let now = clock::wall_ms();
+    if seen.saturating_sub(now) > BEHIND {
+        return Err(DbError::Unsafe(format!(
+            "this machine's clock says {}, but the database has already seen {}: set the clock right. If it was wrong then and is right now, run `sc-host db accept-clock`",
+            clock::stamp(now),
+            clock::stamp(seen)
+        )));
+    }
+    clock::not_before(seen);
+    Ok(())
+}
+
 /// The settings that keep a saved write saved. Each is read back: SQLite
 /// ignores one it cannot do without a word.
 fn durable(c: &Connection, max_bytes: u64) -> Result<()> {
@@ -450,28 +486,34 @@ pub(crate) fn problems(c: &Connection, quick: bool) -> Result<Vec<String>> {
 impl Db {
     /// Opens the database in `dir`, creating or updating it as needed.
     pub fn open(dir: &DataDir, set: Settings) -> Result<Db> {
-        Db::open_with(dir, set, STEPS)
+        Db::open_with(dir, set, STEPS, true)
     }
 
-    pub(crate) fn open_with(dir: &DataDir, set: Settings, steps: &[Step]) -> Result<Db> {
+    /// `timed`: not before the latest time it has seen. Only the rehearsal of
+    /// a backup, which nobody signs in to, goes without.
+    pub(crate) fn open_with(
+        dir: &DataDir,
+        set: Settings,
+        steps: &[Step],
+        timed: bool,
+    ) -> Result<Db> {
         let new = dir.check_db_files()?;
         let path = dir.db();
         // A log with something in it: the last run did not close cleanly.
         // Beside a running host it always has.
         let unclean = !dir.shared()
             && std::fs::metadata(dir::beside(&path, "-wal")).is_ok_and(|m| m.len() > 0);
-        if !dir.shared()
-            && let Some(what) = log::lost(&path)?
-        {
-            return Err(DbError::Damaged(format!(
-                "{what}; `sc-host db accept-loss` goes on without them"
-            )));
+        if !dir.shared() {
+            log::check(&path)?;
         }
         let mut conn = connect(&path, true)?;
         let from = schema::version(&conn, steps)?;
         durable(&conn, set.max_bytes)?;
         if unclean && let Some(p) = problems(&conn, true)?.into_iter().next() {
             return Err(DbError::Damaged(p));
+        }
+        if timed && from > 0 {
+            check_clock(&conn)?;
         }
         if (from as usize) < steps.len() {
             if dir.shared() {
@@ -522,6 +564,7 @@ impl Db {
                     stop,
                     again: None,
                     host,
+                    time_kept: Instant::now(),
                 }
                 .work(&rx)
             })?;
@@ -846,14 +889,24 @@ struct Writer {
     again: Option<Instant>,
     /// Not beside a running host, whose log is still in use.
     host: bool,
+    /// When the time was last written down.
+    time_kept: Instant,
 }
 
 impl Writer {
     fn work(mut self, rx: &Receiver<Item>) -> Result<()> {
-        while let Ok(first) = rx.recv() {
-            self.save(first, rx);
-            self.empty_log(false);
+        loop {
+            match rx.recv_timeout(self.s.set.keep_time) {
+                Ok(first) => {
+                    self.save(first, rx);
+                    self.empty_log(false);
+                }
+                // The time goes on when nobody writes, too.
+                Err(RecvTimeoutError::Timeout) => self.keep_time(),
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
         }
+        self.keep_time();
         if self.host
             && self.s.broken.check().is_ok()
             && let Err(e) = self.conn.pragma_update(None, "user_version", 0)
@@ -885,7 +938,20 @@ impl Writer {
         full(self)
     }
 
-    fn commit(&self) -> rusqlite::Result<()> {
+    fn keep_time(&mut self) {
+        if self.s.broken.check().is_ok()
+            && let Err(e) = keep_time(&self.conn)
+        {
+            self.s.broken.note_save(e);
+        }
+        self.time_kept = Instant::now();
+    }
+
+    fn commit(&mut self) -> rusqlite::Result<()> {
+        if self.time_kept.elapsed() >= self.s.set.keep_time {
+            keep_time(&self.conn)?;
+            self.time_kept = Instant::now();
+        }
         self.conn.execute_batch("COMMIT")?;
         #[cfg(test)]
         if self.s.fail_flush.swap(false, SeqCst) {
@@ -1120,6 +1186,37 @@ mod tests {
         let (_d, db) = open(&p, Settings::default());
         assert_eq!(all(&db), [1, 2], "2 was in the log, 3 and 4 never written");
         put(&db, 5).unwrap();
+    }
+
+    #[test]
+    fn t231_a_clock_set_back_over_a_restart_does_not_take_the_time_back() {
+        let (_t, p) = place();
+        let (d, db) = open(&p, Settings::default());
+        db.close().unwrap();
+        drop((db, d));
+        let seen_after = |ms: i64| {
+            let c = Connection::open(p.join(dir::DB_FILE)).unwrap();
+            let kept = time_seen(&c).unwrap().unwrap();
+            assert!((kept - clock::wall_ms()).abs() < BEHIND, "kept at the end");
+            let seen = clock::wall_ms() + ms;
+            c.execute("UPDATE clock SET seen = ?1", [seen]).unwrap();
+            seen
+        };
+        let seen = seen_after(BEHIND / 2);
+        let (d, db) = open(&p, Settings::default());
+        assert!(now_ms() >= seen);
+        db.close().unwrap();
+        drop((db, d));
+
+        seen_after(48 * 3_600_000);
+        let d = DataDir::open(&p, Use::Host).unwrap();
+        let e = Db::open(&d, Settings::default()).map(|_| ()).unwrap_err();
+        assert!(e.to_string().contains("accept-clock"), "{e}");
+        drop(d);
+        let d = DataDir::open(&p, Use::Alone).unwrap();
+        crate::backup::accept_clock(&d).unwrap();
+        drop(d);
+        open(&p, Settings::default());
     }
 
     #[test]
