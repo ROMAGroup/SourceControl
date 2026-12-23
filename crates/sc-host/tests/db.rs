@@ -16,6 +16,20 @@ struct Host {
     root: PathBuf,
 }
 
+/// [`DataDir::open`], patient: a program that another test starts holds this
+/// one's locks for a moment, until it runs.
+fn data(root: &Path, how: Use) -> DataDir {
+    let until = Instant::now() + LONG;
+    loop {
+        match DataDir::open(root, how) {
+            Err(DbError::InUse(_)) if Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            other => return other.unwrap(),
+        }
+    }
+}
+
 impl Host {
     fn new() -> Host {
         let tmp = tempfile::tempdir().unwrap();
@@ -24,7 +38,7 @@ impl Host {
     }
 
     fn open(&self, set: Settings) -> (DataDir, Db) {
-        let d = DataDir::open(&self.root, Use::Host).unwrap();
+        let d = data(&self.root, Use::Host);
         let db = Db::open(&d, set).unwrap();
         db.write("make test table", LONG, |tx| {
             tx.run(
@@ -601,7 +615,7 @@ fn t226_a_log_that_lost_answered_writes_is_refused_not_cut_short_in_silence() {
             None => std::fs::remove_file(&log).unwrap(),
         }
         let start = || {
-            let d = DataDir::open(&h.root, Use::Host).unwrap();
+            let d = data(&h.root, Use::Host);
             Db::open(&d, Settings::default()).map(|db| (d, db))
         };
         if !good {
@@ -611,7 +625,7 @@ fn t226_a_log_that_lost_answered_writes_is_refused_not_cut_short_in_silence() {
                 assert!(matches!(e, DbError::Damaged(_)), "{what}: {e}");
                 assert!(e.to_string().contains("accept-loss"), "{what}: {e}");
             }
-            let d = DataDir::open(&h.root, Use::Alone).unwrap();
+            let d = data(&h.root, Use::Alone);
             let aside = sc_host::backup::accept_loss(&d).unwrap();
             assert!(aside.join("host.db").exists());
             assert_eq!(aside.join("host.db-wal").exists(), harm.is_some());
@@ -646,7 +660,7 @@ fn t226_damage_in_the_database_is_looked_for_after_a_crash() {
     let page = raw.len() / 4096 / 2;
     raw[page * 4096..(page + 1) * 4096].fill(0xA5);
     std::fs::write(&file, raw).unwrap();
-    let d = DataDir::open(&h.root, Use::Host).unwrap();
+    let d = data(&h.root, Use::Host);
     let e = Db::open(&d, Settings::default()).map(|_| ()).unwrap_err();
     assert!(matches!(e, DbError::Damaged(_)), "{e}");
 }

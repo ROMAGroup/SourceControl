@@ -1105,6 +1105,7 @@ impl Writer {
 mod tests {
     use super::*;
     use crate::dir::Use;
+    use crate::dir::tests::data;
     use std::sync::mpsc::channel;
 
     const LONG: Duration = Duration::from_secs(30);
@@ -1116,7 +1117,7 @@ mod tests {
     }
 
     fn open(p: &Path, set: Settings) -> (DataDir, Arc<Db>) {
-        let d = DataDir::open(p, Use::Host).unwrap();
+        let d = data(p, Use::Host);
         let db = Db::open(&d, set).unwrap();
         db.write("table", LONG, |tx| {
             tx.run("CREATE TABLE IF NOT EXISTS t (x INTEGER) STRICT", [])
@@ -1209,11 +1210,11 @@ mod tests {
         drop((db, d));
 
         seen_after(48 * 3_600_000);
-        let d = DataDir::open(&p, Use::Host).unwrap();
+        let d = data(&p, Use::Host);
         let e = Db::open(&d, Settings::default()).map(|_| ()).unwrap_err();
         assert!(e.to_string().contains("accept-clock"), "{e}");
         drop(d);
-        let d = DataDir::open(&p, Use::Alone).unwrap();
+        let d = data(&p, Use::Alone);
         crate::backup::accept_clock(&d).unwrap();
         drop(d);
         open(&p, Settings::default());

@@ -274,6 +274,7 @@ fn copy_snapshot(from: &Connection, dir: &Path, kind: &str, steps: &[Step]) -> R
         blake3,
         tables,
     };
+    step("written", &partial);
     check_against(&partial, &note, steps)?;
     let done = dir.join(&name);
     write_new(&note_of(&done), &json(&note)?)?;
@@ -477,12 +478,15 @@ fn thin_out(dir: &Path, keep: Keep) -> Result<()> {
 /// another database would be mixed into it.
 const PARTS: [&str; 4] = ["-shm", "-wal", "-journal", ""];
 
+/// How the name of a directory with files that were put aside begins.
+const ASIDE: &str = "replaced-";
+
 /// A new directory for files that are put aside.
 fn new_aside(d: &DataDir) -> Result<PathBuf> {
     let mut rnd = [0u8; 4];
     getrandom::fill(&mut rnd).map_err(|_| io::Error::other("random failed"))?;
     d.sub(&format!(
-        "replaced-{}-{}",
+        "{ASIDE}{}-{}",
         stamp(now_ms()),
         sc::crypto::hex(&rnd)
     ))
@@ -504,40 +508,150 @@ pub struct Restored {
 pub fn restore(d: &DataDir, backup: &Path, keep_tokens: bool) -> Result<Restored> {
     // Sure that it can be used before anything is moved.
     let note = check(backup)?;
+    // First as it was before a restore that was cut off: what that one put
+    // aside is the present database, and tells which rights were taken away.
+    put_back(d)?;
     room_for(d.root(), note.bytes)?;
-    let marker = d.root().join(RESTORING);
-    if dir::plain_file(&marker)?.is_none() {
-        write_new(
-            &marker,
-            b"A restore moves files here. If it stopped, run it again.\n",
-        )?;
-        sync_dir(d.root())?;
+    let incoming = d.root().join(INCOMING);
+    let made = prepare(d, &incoming, backup, &note, keep_tokens).and_then(|tokens| {
+        let aside = new_aside(d)?;
+        let replaced = replace(d, &incoming, &aside);
+        if replaced.is_err() {
+            put_back(d)?;
+            let _ = fs::remove_dir(&aside);
+        }
+        replaced.map(|()| Restored {
+            replaced: aside,
+            tokens,
+        })
+    });
+    if made.is_err() {
+        let _ = remove_database(&incoming);
     }
-    let incoming = d.root().join(".restore.db");
-    let _ = fs::remove_file(&incoming);
-    copy_file(backup, &incoming)?;
-    if hash_file(&incoming)? != (note.bytes, note.blake3.clone()) {
+    made
+}
+
+/// The restored database until it takes its place.
+const INCOMING: &str = ".restore.db";
+/// In front of the name of the directory in the marker of a restore.
+const ASIDE_IS: &str = "put aside in: ";
+/// In the marker of a restore that found no database.
+const WAS_NONE: &str = "there was no database";
+
+/// Removes a database of our own and what a killed program left beside it,
+/// which SQLite would mix into the next one of that name.
+fn remove_database(p: &Path) -> Result<()> {
+    for part in PARTS {
+        match fs::remove_file(beside(p, part)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Makes the database that will take the place of the present one.
+fn prepare(
+    d: &DataDir,
+    incoming: &Path,
+    backup: &Path,
+    note: &Note,
+    keep_tokens: bool,
+) -> Result<u64> {
+    remove_database(incoming)?;
+    copy_file(backup, incoming)?;
+    step("copied", incoming);
+    if hash_file(incoming)? != (note.bytes, note.blake3.clone()) {
         return Err(DbError::NotSaved("the copy differs from the backup".into()));
     }
-    let tokens = make_current(d, &incoming, backup, keep_tokens)?;
-    let aside = new_aside(d)?;
+    let tokens = make_current(d, incoming, backup, keep_tokens)?;
+    step("made current", incoming);
+    let c = connect(incoming, false)?;
+    schema::version(&c, STEPS)?;
+    if let Some(p) = problems(&c, false)?.into_iter().next() {
+        return Err(DbError::Damaged(format!("the restored copy: {p}")));
+    }
+    Ok(tokens)
+}
+
+/// Puts the present database into `aside` and `incoming` in its place. The
+/// marker is there meanwhile and says where to look.
+fn replace(d: &DataDir, incoming: &Path, aside: &Path) -> Result<()> {
+    let marker = d.root().join(RESTORING);
+    let name = aside.file_name().unwrap_or_default().to_string_lossy();
+    let none = if dir::plain_file(&d.db())?.is_none() {
+        WAS_NONE
+    } else {
+        ""
+    };
+    write_new(
+        &marker,
+        format!(
+            "A restore moves files here. If it stopped, run it again.\n{ASIDE_IS}{name}\n{none}\n"
+        )
+        .as_bytes(),
+    )?;
+    sync_dir(d.root())?;
+    step("marked", &marker);
     for part in PARTS {
         let p = beside(&d.db(), part);
         if dir::plain_file(&p)?.is_some() {
             fs::rename(&p, beside(&aside.join(dir::DB_FILE), part))?;
+            step("put aside", &p);
         }
     }
-    sync_dir(&aside)?;
+    sync_dir(aside)?;
     sync_dir(d.root())?;
-    fs::rename(&incoming, d.db())?;
+    fs::rename(incoming, d.db())?;
+    step("in place", &marker);
     sync_dir(d.root())?;
     fs::remove_file(&marker)?;
+    step("done", &marker);
     sync_dir(d.root())?;
-    Ok(Restored {
-        replaced: aside,
-        tokens,
-    })
+    Ok(())
 }
+
+/// Undoes a restore that did not finish. Cut off itself, it goes on where it
+/// was: every file is either still aside or back.
+fn put_back(d: &DataDir) -> Result<()> {
+    let marker = d.root().join(RESTORING);
+    if dir::plain_file(&marker)?.is_none() {
+        return Ok(());
+    }
+    let said = fs::read_to_string(&marker)?;
+    // Written before anything was moved; one that was cut short says nothing.
+    let aside = said
+        .lines()
+        .find_map(|l| l.strip_prefix(ASIDE_IS))
+        .filter(|n| n.starts_with(ASIDE) && !n.contains(['/', '\\']))
+        .map(|n| d.root().join(n));
+    if let Some(aside) = aside.filter(|a| a.is_dir()) {
+        if said.lines().any(|l| l == WAS_NONE) {
+            // What is there now is from that restore.
+            remove_database(&d.db())?;
+        }
+        for part in PARTS.iter().rev() {
+            let p = beside(&aside.join(dir::DB_FILE), part);
+            if dir::plain_file(&p)?.is_some() {
+                fs::rename(&p, beside(&d.db(), part))?;
+                step("put back", &p);
+            }
+        }
+        sync_dir(d.root())?;
+        sync_dir(&aside)?;
+        let _ = fs::remove_dir(&aside);
+    }
+    fs::remove_file(&marker)?;
+    sync_dir(d.root())?;
+    Ok(())
+}
+
+/// A place in a backup or restore at which the tests stop the program or
+/// harm a file.
+#[cfg(not(test))]
+fn step(_name: &str, _file: &Path) {}
+#[cfg(test)]
+use tests::step;
 
 /// Updates the incoming database to today's tables and rights, before it
 /// takes its place, and writes the restore into its record.
@@ -634,6 +748,265 @@ pub fn check_database(d: &DataDir) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dir::tests::{data, patient};
+    use std::cell::RefCell;
+    use std::process::Command;
+
+    type Hook = Box<dyn FnMut(&str, &Path)>;
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn step(name: &str, file: &Path) {
+        HOOK.with_borrow_mut(|h| {
+            if let Some(h) = h {
+                h(name, file);
+            }
+        });
+    }
+
+    /// Does `f` while `hook` is told of every step.
+    fn with<T>(hook: impl FnMut(&str, &Path) + 'static, f: impl FnOnce() -> T) -> T {
+        HOOK.set(Some(Box::new(hook)));
+        let out = f();
+        HOOK.set(None);
+        out
+    }
+
+    /// Changes the text of a row, so that only a comparison can tell.
+    fn harm(file: &Path) {
+        let mut raw = fs::read(file).unwrap();
+        let i = raw.windows(8).position(|w| w == b"some row").unwrap();
+        raw[i] = b'S';
+        fs::write(file, raw).unwrap();
+    }
+
+    fn place() -> (tempfile::TempDir, PathBuf) {
+        let t = tempfile::tempdir().unwrap();
+        let p = fs::canonicalize(t.path()).unwrap().join("data");
+        (t, p)
+    }
+
+    fn rows(file: &Path) -> Vec<i64> {
+        let c = Connection::open(file).unwrap();
+        let mut s = c.prepare("SELECT x FROM t ORDER BY x").unwrap();
+        s.query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    /// A database with row 1, a backup of it, and row 2 that is only in the
+    /// log. Returns the backup.
+    fn two_rows(p: &Path) -> PathBuf {
+        let d = data(p, Use::Host);
+        let db = Db::open(&d, Settings::default()).unwrap();
+        db.write("rows", Duration::from_secs(30), |tx| {
+            tx.run("CREATE TABLE t (x INTEGER, y TEXT) STRICT", [])?;
+            tx.run("INSERT INTO t VALUES (1, 'some row')", [])
+        })
+        .unwrap();
+        db.close().unwrap();
+        let b = backup(&d, Keep::default()).unwrap();
+        let c = connect(&d.db(), true).unwrap();
+        c.execute("INSERT INTO t VALUES (2, 'later')", []).unwrap();
+        drop(c);
+        assert!(fs::metadata(beside(&d.db(), "-wal")).unwrap().len() > 0);
+        b
+    }
+
+    fn restore_in(p: &Path, b: &Path) -> Result<Restored> {
+        restore(&data(p, Use::Alone), b, true)
+    }
+
+    fn names(p: &Path) -> Vec<String> {
+        let mut n: Vec<String> = fs::read_dir(p)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        n.sort();
+        n
+    }
+
+    /// Not a test: the program the next one ends at a step of a restore.
+    #[test]
+    #[ignore = "started by t229_*"]
+    fn victim() {
+        let Some(root) = std::env::var_os("SC_HOST_VICTIM") else {
+            return;
+        };
+        let b = std::env::var_os("SC_HOST_BACKUP").unwrap();
+        let mut left: u32 = std::env::var("SC_HOST_STEPS").unwrap().parse().unwrap();
+        let stop = move |step: &str, _: &Path| {
+            if left == 0 {
+                println!("ends at: {step}");
+                // Nothing is tidied up, as after a kill.
+                std::process::exit(9);
+            }
+            left -= 1;
+        };
+        with(stop, || restore_in(Path::new(&root), Path::new(&b))).unwrap();
+    }
+
+    /// Runs [`victim`] for `steps` steps. `None` if it got to its end.
+    fn ended_after(p: &Path, b: &Path, steps: u32) -> Option<String> {
+        let o = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "backup::tests::victim"])
+            .args(["--ignored", "--nocapture"])
+            .env("SC_HOST_VICTIM", p)
+            .env("SC_HOST_BACKUP", b)
+            .env("SC_HOST_STEPS", steps.to_string())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&o.stdout).into_owned();
+        if o.status.success() {
+            return None;
+        }
+        assert_eq!(o.status.code(), Some(9), "{o:?}");
+        said.lines()
+            .find_map(|l| l.split("ends at: ").nth(1))
+            .map(str::to_string)
+    }
+
+    /// The restore is done, and what it replaced is whole, with its log.
+    fn is_restored(p: &Path, what: &str) {
+        let aside: Vec<String> = names(p)
+            .into_iter()
+            .filter(|n| n.starts_with(ASIDE) && !names(&p.join(n)).is_empty())
+            .collect();
+        assert_eq!(aside.len(), 1, "{what}: {:?}", names(p));
+        assert_eq!(rows(&p.join(&aside[0]).join("host.db")), [1, 2], "{what}");
+        for n in names(p) {
+            assert!(!n.starts_with(INCOMING) && n != RESTORING, "{what}: {n}");
+            assert!(!n.starts_with("host.db-"), "{what}: {n}");
+        }
+        assert_eq!(rows(&p.join("host.db")), [1], "{what}");
+        let d = data(p, Use::Host);
+        Db::open(&d, Settings::default()).unwrap();
+    }
+
+    #[test]
+    fn t229_a_restore_cut_off_at_any_step_starts_again_from_what_was_there() {
+        let mut cut = Vec::new();
+        for steps in 0.. {
+            let (_t, p) = place();
+            let b = two_rows(&p);
+            let Some(step) = ended_after(&p, &b, steps) else {
+                break;
+            };
+            let moved = names(&p).contains(&RESTORING.to_string());
+            let starts = patient(&p, Use::Host);
+            assert_eq!(starts.is_err(), moved, "{step}: {starts:?}");
+            drop(starts);
+            if !moved && step != "done" {
+                let c = connect(&p.join("host.db"), false).unwrap();
+                let n: i64 = c
+                    .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(n, 2, "{step}: nothing was moved");
+            }
+            if step != "done" {
+                // A second one is cut off while it puts things back.
+                let again = ended_after(&p, &b, steps % 3).unwrap();
+                restore_in(&p, &b).unwrap();
+                is_restored(&p, &format!("{step}, then {again}"));
+            }
+            cut.push(step);
+        }
+        for step in ["copied", "marked", "put aside", "in place", "done"] {
+            assert!(cut.iter().any(|c| c == step), "never at {step}: {cut:?}");
+        }
+    }
+
+    #[test]
+    fn t229_what_a_killed_restore_left_beside_its_copy_is_not_mixed_in() {
+        let (_t, p) = place();
+        let b = two_rows(&p);
+        // A journal of another database of that name, as a kill leaves it.
+        let old = p.join(INCOMING);
+        copy_file(&b, &old).unwrap();
+        let c = Connection::open(&old).unwrap();
+        c.execute_batch(
+            "INSERT INTO t VALUES (77, 'of the restore before');
+             PRAGMA cache_size = 1; BEGIN;
+             INSERT INTO t WITH RECURSIVE n(i) AS (SELECT 10 UNION ALL SELECT i + 1 FROM n WHERE i < 9000)
+             SELECT i, 'of the restore before' FROM n;",
+        )
+        .unwrap();
+        let journal = fs::read(beside(&old, "-journal")).unwrap();
+        drop(c);
+        assert!(journal.len() > 4096);
+        fs::remove_file(&old).unwrap();
+        fs::write(beside(&old, "-journal"), &journal).unwrap();
+        restore_in(&p, &b).unwrap();
+        is_restored(&p, "a journal was there");
+    }
+
+    #[test]
+    fn t229_a_copy_that_is_not_what_was_copied_is_never_used() {
+        let (_t, p) = place();
+        let b = two_rows(&p);
+        let before = names(&p);
+        let harm_at = |at: &'static str| {
+            move |step: &str, file: &Path| {
+                if step == at {
+                    harm(file);
+                }
+            }
+        };
+        assert!(with(harm_at("copied"), || restore_in(&p, &b)).is_err());
+        let wipe = |step: &str, file: &Path| {
+            if step == "made current" {
+                let mut raw = fs::read(file).unwrap();
+                let last = raw.len() - 4096;
+                raw[last..].fill(0xA5);
+                fs::write(file, raw).unwrap();
+            }
+        };
+        assert!(with(wipe, || restore_in(&p, &b)).is_err());
+        assert_eq!(names(&p), before, "nothing moved, nothing left over");
+        let d = data(&p, Use::Host);
+        let kept = list(&d).unwrap();
+        let made = with(harm_at("written"), || backup(&d, Keep::default()));
+        assert!(matches!(made, Err(DbError::Damaged(_))), "{made:?}");
+        assert_eq!(list(&d).unwrap(), kept);
+        Db::open(&d, Settings::default()).unwrap();
+        assert_eq!(rows(&d.db()), [1, 2]);
+    }
+
+    #[test]
+    fn t229_a_restore_that_fails_before_anything_moved_leaves_the_host_usable() {
+        let (_t, p) = place();
+        let b = two_rows(&p);
+        fs::create_dir(p.join(INCOMING)).unwrap();
+        assert!(restore_in(&p, &b).is_err());
+        fs::remove_dir(p.join(INCOMING)).unwrap();
+        // One that fails while it moves puts everything back.
+        let block = |step: &str, marker: &Path| {
+            if step == "marked" {
+                fs::remove_file(marker.with_file_name(INCOMING)).unwrap();
+            }
+        };
+        assert!(with(block, || restore_in(&p, &b)).is_err());
+        let d = data(&p, Use::Host);
+        Db::open(&d, Settings::default()).unwrap();
+        assert_eq!(rows(&d.db()), [1, 2]);
+        assert!(names(&p).iter().all(|n| !n.starts_with(ASIDE)));
+    }
+
+    #[test]
+    fn t230_no_copy_is_begun_on_a_disk_without_room() {
+        let (_t, p) = place();
+        let b = two_rows(&p);
+        dir::tests::FREE.set(Some(SPARE));
+        let d = data(&p, Use::Host);
+        assert!(matches!(backup(&d, Keep::default()), Err(DbError::Full)));
+        drop(d);
+        assert!(matches!(restore_in(&p, &b), Err(DbError::Full)));
+        dir::tests::FREE.set(None);
+        let d = data(&p, Use::Host);
+        assert_eq!(list(&d).unwrap(), [b]);
+    }
 
     #[test]
     fn only_our_own_names_are_backups() {

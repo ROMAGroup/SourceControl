@@ -399,12 +399,39 @@ pub(crate) fn only_owner(_p: &Path, _m: &fs::Metadata) -> Result<()> {
 
 /// Bytes free for this user on the disk that holds `p`.
 pub fn free_space(p: &Path) -> io::Result<u64> {
+    #[cfg(test)]
+    if let Some(n) = tests::FREE.get() {
+        return Ok(n);
+    }
     fs4::available_space(p)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    thread_local! {
+        /// The free space every disk has for this thread, instead of its own.
+        pub(crate) static FREE: Cell<Option<u64>> = const { Cell::new(None) };
+    }
+
+    /// [`DataDir::open`], patient: a program that another test starts holds this
+    /// one's locks for a moment, until it runs.
+    pub(crate) fn patient(p: &Path, how: Use) -> Result<DataDir> {
+        for _ in 0..10_000 {
+            match DataDir::open(p, how) {
+                Err(DbError::InUse(_)) => std::thread::sleep(Duration::from_millis(1)),
+                other => return other,
+            }
+        }
+        DataDir::open(p, how)
+    }
+
+    pub(crate) fn data(p: &Path, how: Use) -> DataDir {
+        patient(p, how).unwrap()
+    }
 
     #[test]
     fn network_drives_are_told_from_the_list_of_mounts() {
