@@ -88,6 +88,9 @@ enum Command {
 enum DbCommand {
     /// Look for damage in the whole database (also while the host runs)
     Check,
+    /// Go on without the last changes, if the log that held them is damaged
+    /// or gone (the host must be stopped)
+    AcceptLoss,
     /// Make a checked copy, then drop old ones (also while the host runs)
     Backup,
     /// Put a backup in place of the database (the host must be stopped)
@@ -187,7 +190,7 @@ fn mb(bytes: u64) -> String {
 
 fn db(data: &std::path::Path, what: DbCommand) -> Result<Answer, DbError> {
     let how = match what {
-        DbCommand::Restore { check: false, .. } => Use::Alone,
+        DbCommand::Restore { check: false, .. } | DbCommand::AcceptLoss => Use::Alone,
         _ => Use::Beside,
     };
     if !data.exists() {
@@ -196,8 +199,22 @@ fn db(data: &std::path::Path, what: DbCommand) -> Result<Answer, DbError> {
             data.display()
         )));
     }
-    let d = DataDir::open(data, how)?;
+    let d = match what {
+        // Alone if it can be: beside a host the log cannot be judged.
+        DbCommand::Check => DataDir::for_command(data)?,
+        _ => DataDir::open(data, how)?,
+    };
     match what {
+        DbCommand::AcceptLoss => {
+            let aside = backup::accept_loss(&d)?;
+            Ok(good(
+                format!(
+                    "going on without the changes that are gone; the files as they were are in {}\nCheck who may do what: a right taken away last may be back (`sc-host log show`, `sc-host token list`).",
+                    aside.display()
+                ),
+                json!({ "ok": true, "replaced": aside }),
+            ))
+        }
         DbCommand::Check => {
             let found = backup::check_database(&d)?;
             Ok(Answer {

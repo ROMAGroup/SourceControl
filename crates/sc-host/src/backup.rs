@@ -9,6 +9,7 @@ use crate::clock::{now_ms, stamp};
 use crate::db::{self, Db, Settings, connect, problems};
 use crate::dir::{self, DataDir, RESTORING, Use, beside, free_space, sync_dir};
 use crate::error::DbError;
+use crate::log;
 use crate::schema::{self, STEPS, Step};
 use crate::{accounts, record};
 use rusqlite::Connection;
@@ -259,6 +260,7 @@ fn copy_snapshot(from: &Connection, dir: &Path, kind: &str, steps: &[Step]) -> R
         }
         drop(b);
         // One file that needs nothing beside it.
+        to.pragma_update(None, "user_version", 0)?;
         to.query_row("PRAGMA journal_mode = DELETE", [], |_| Ok(()))?;
         to.close().map_err(|(_, e)| DbError::from(e))?;
     }
@@ -470,6 +472,22 @@ fn thin_out(dir: &Path, keep: Keep) -> Result<()> {
     Ok(())
 }
 
+/// The database file and what SQLite keeps beside it, in the order in which
+/// they are put aside: a database without its log is only older, a log beside
+/// another database would be mixed into it.
+const PARTS: [&str; 4] = ["-shm", "-wal", "-journal", ""];
+
+/// A new directory for files that are put aside.
+fn new_aside(d: &DataDir) -> Result<PathBuf> {
+    let mut rnd = [0u8; 4];
+    getrandom::fill(&mut rnd).map_err(|_| io::Error::other("random failed"))?;
+    d.sub(&format!(
+        "replaced-{}-{}",
+        stamp(now_ms()),
+        sc::crypto::hex(&rnd)
+    ))
+}
+
 /// What a restore did.
 #[derive(Debug, Clone, Serialize)]
 pub struct Restored {
@@ -502,16 +520,8 @@ pub fn restore(d: &DataDir, backup: &Path, keep_tokens: bool) -> Result<Restored
         return Err(DbError::NotSaved("the copy differs from the backup".into()));
     }
     let tokens = make_current(d, &incoming, backup, keep_tokens)?;
-    let mut rnd = [0u8; 4];
-    getrandom::fill(&mut rnd).map_err(|_| io::Error::other("random failed"))?;
-    let aside = d.sub(&format!(
-        "replaced-{}-{}",
-        stamp(now_ms()),
-        sc::crypto::hex(&rnd)
-    ))?;
-    // The log before the database: a database without its log is only older,
-    // a log beside another database would be mixed into it.
-    for part in ["-shm", "-wal", "-journal", ""] {
+    let aside = new_aside(d)?;
+    for part in PARTS {
         let p = beside(&d.db(), part);
         if dir::plain_file(&p)?.is_some() {
             fs::rename(&p, beside(&aside.join(dir::DB_FILE), part))?;
@@ -558,9 +568,53 @@ fn make_current(d: &DataDir, incoming: &Path, backup: &Path, keep_tokens: bool) 
     Ok(tokens)
 }
 
+/// Goes on with a database whose log no longer holds every saved change (see
+/// [`Db::open`]), without the changes that are gone. `d` is opened
+/// [`Use::Alone`]. The files as they were are put aside; returns where.
+pub fn accept_loss(d: &DataDir) -> Result<PathBuf> {
+    if d.root().join(RESTORING).exists() {
+        return Err(DbError::Unsafe(
+            "a restore did not finish: run `sc-host db restore` again".into(),
+        ));
+    }
+    d.check_db_files()?;
+    if log::lost(&d.db())?.is_none() {
+        return Err(DbError::Unsafe(
+            "nothing is missing from this database's log: nothing was done".into(),
+        ));
+    }
+    let size = |p: &Path| fs::metadata(p).map_or(0, |m| m.len());
+    let all: u64 = PARTS.iter().map(|p| size(&beside(&d.db(), p))).sum();
+    room_for(d.root(), all)?;
+    let aside = new_aside(d)?;
+    for part in PARTS {
+        let p = beside(&d.db(), part);
+        if p.exists() {
+            copy_file(&p, &beside(&aside.join(dir::DB_FILE), part))?;
+        }
+    }
+    sync_dir(&aside)?;
+    sync_dir(d.root())?;
+    let c = connect(&d.db(), true)?;
+    schema::version(&c, STEPS)?;
+    if let Some(p) = problems(&c, false)?.into_iter().next() {
+        return Err(DbError::Damaged(p));
+    }
+    c.pragma_update(None, "user_version", 0)?;
+    // Also empties the log into the database and removes it.
+    c.query_row("PRAGMA journal_mode = DELETE", [], |_| Ok(()))?;
+    c.close().map_err(|(_, e)| DbError::from(e))?;
+    Ok(aside)
+}
+
 /// Everything wrong with the database in `d`, live or not; none if it is sound.
 pub fn check_database(d: &DataDir) -> Result<Vec<String>> {
     d.check_db_files()?;
+    if !d.shared()
+        && let Some(what) = log::lost(&d.db())?
+    {
+        return Ok(vec![what.into()]);
+    }
     let c = db::connect(&d.db(), false)?;
     schema::version(&c, STEPS)?;
     problems(&c, false)

@@ -14,6 +14,7 @@ pub mod error;
 pub mod gate;
 pub mod jobs;
 pub mod limits;
+mod log;
 pub mod places;
 pub mod quota;
 pub mod record;

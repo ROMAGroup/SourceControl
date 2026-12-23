@@ -13,6 +13,7 @@
 use crate::clock::{now_ms, ticks};
 use crate::dir::{self, DataDir};
 use crate::error::DbError;
+use crate::log;
 use crate::schema::{self, STEPS, Step};
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Params, Row, ffi};
@@ -459,6 +460,13 @@ impl Db {
         // Beside a running host it always has.
         let unclean = !dir.shared()
             && std::fs::metadata(dir::beside(&path, "-wal")).is_ok_and(|m| m.len() > 0);
+        if !dir.shared()
+            && let Some(what) = log::lost(&path)?
+        {
+            return Err(DbError::Damaged(format!(
+                "{what}; `sc-host db accept-loss` goes on without them"
+            )));
+        }
         let mut conn = connect(&path, true)?;
         let from = schema::version(&conn, steps)?;
         durable(&conn, set.max_bytes)?;
@@ -475,6 +483,11 @@ impl Db {
                 crate::backup::before_update(dir, &conn, from, steps)?;
             }
             schema::migrate(&mut conn, from, steps)?;
+        }
+        if !dir.shared() {
+            conn.pragma_update(None, "user_version", log::IN_USE)?;
+            // In the file itself, where it is seen without the log.
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
         }
         let shared = Arc::new(Shared {
             path: path.clone(),
@@ -499,6 +512,7 @@ impl Db {
         let stop = Stopper::on(&mut conn)?;
         let (tx, rx) = sync_channel(shared.set.queue.max(1));
         let s = shared.clone();
+        let host = !dir.shared();
         let writer = std::thread::Builder::new()
             .name("db-writer".into())
             .spawn(move || {
@@ -507,6 +521,7 @@ impl Db {
                     conn,
                     stop,
                     again: None,
+                    host,
                 }
                 .work(&rx)
             })?;
@@ -829,6 +844,8 @@ struct Writer {
     stop: Stopper,
     /// When to try again to empty a log that something still reads.
     again: Option<Instant>,
+    /// Not beside a running host, whose log is still in use.
+    host: bool,
 }
 
 impl Writer {
@@ -836,6 +853,12 @@ impl Writer {
         while let Ok(first) = rx.recv() {
             self.save(first, rx);
             self.empty_log(false);
+        }
+        if self.host
+            && self.s.broken.check().is_ok()
+            && let Err(e) = self.conn.pragma_update(None, "user_version", 0)
+        {
+            self.s.broken.note_save(e);
         }
         self.empty_log(true);
         // What came of the last flush is for the next start to find out.

@@ -516,6 +516,141 @@ fn victim() {
     });
 }
 
+/// Starts [`victim`] on `root` and kills it after `many` answers. Returns all
+/// that it gave.
+fn killed_after(root: &Path, many: usize) -> Vec<i64> {
+    use std::io::{BufRead, BufReader};
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "victim", "--ignored", "--nocapture"])
+        .env("SC_HOST_VICTIM", root)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut saved = Vec::new();
+    let mut line = String::new();
+    while out.read_line(&mut line).unwrap() > 0 {
+        // The last one may be cut short; it then lacks its line end.
+        let whole = line
+            .strip_suffix('\n')
+            .and_then(|l| l.split("saved ").nth(1));
+        saved.extend(whole.and_then(|x| x.parse::<i64>().ok()));
+        line.clear();
+        if saved.len() == many {
+            child.kill().unwrap();
+        }
+    }
+    child.wait().unwrap();
+    saved
+}
+
+#[test]
+fn t226_a_log_that_lost_answered_writes_is_refused_not_cut_short_in_silence() {
+    const PAGE: usize = 24 + 4096;
+    type Harm = fn(&mut Vec<u8>);
+    const fn middle(len: usize) -> usize {
+        32 + PAGE * ((len - 32) / PAGE / 2)
+    }
+    let cases: [(&str, bool, Option<Harm>); 7] = [
+        ("as it was", true, Some(|_| {})),
+        // What a power cut leaves of a save that nobody was told about.
+        (
+            "a torn save at the end",
+            true,
+            Some(|log| {
+                let mut torn = log[log.len() - PAGE..].to_vec();
+                torn[..8].copy_from_slice(&[0, 0, 0, 2, 0, 0, 0, 9]);
+                for _ in 0..3 {
+                    log.extend(&torn);
+                }
+                log.extend([7; 100]);
+            }),
+        ),
+        (
+            "one bit",
+            false,
+            Some(|log| {
+                let at = middle(log.len());
+                log[at + 1000] ^= 1;
+            }),
+        ),
+        ("cut", false, Some(|log| log.truncate(middle(log.len())))),
+        (
+            "the last pages",
+            false,
+            Some(|log| {
+                let n = log.len();
+                log[n - 12 * PAGE..].fill(0);
+            }),
+        ),
+        ("its first bytes", false, Some(|log| log[17] ^= 1)),
+        ("removed", false, None),
+    ];
+    for (what, good, harm) in cases {
+        let h = Host::new();
+        drop(h.open(Settings::default()));
+        let saved = killed_after(&h.root, 200);
+        let log = h.root.join("host.db-wal");
+        match harm {
+            Some(harm) => {
+                let mut raw = std::fs::read(&log).unwrap();
+                harm(&mut raw);
+                std::fs::write(&log, raw).unwrap();
+            }
+            None => std::fs::remove_file(&log).unwrap(),
+        }
+        let start = || {
+            let d = DataDir::open(&h.root, Use::Host).unwrap();
+            Db::open(&d, Settings::default()).map(|db| (d, db))
+        };
+        if !good {
+            // Asked twice: a refused start leaves everything as it was.
+            for _ in 0..2 {
+                let e = start().map(|_| what).expect_err("started");
+                assert!(matches!(e, DbError::Damaged(_)), "{what}: {e}");
+                assert!(e.to_string().contains("accept-loss"), "{what}: {e}");
+            }
+            let d = DataDir::open(&h.root, Use::Alone).unwrap();
+            let aside = sc_host::backup::accept_loss(&d).unwrap();
+            assert!(aside.join("host.db").exists());
+            assert_eq!(aside.join("host.db-wal").exists(), harm.is_some());
+            assert!(
+                sc_host::backup::accept_loss(&d).is_err(),
+                "nothing is missing any more"
+            );
+        }
+        let (_d, db) = start().unwrap_or_else(|e| panic!("{what}: {e}"));
+        let have = db.read("all", all).unwrap();
+        let lost = saved.iter().filter(|x| !have.contains(x)).count();
+        assert_eq!(lost == 0, good, "{what}: {lost} lost");
+        add(&db, -1).unwrap();
+    }
+}
+
+#[test]
+fn t226_damage_in_the_database_is_looked_for_after_a_crash() {
+    let h = Host::new();
+    let (d, db) = h.open(Settings::default());
+    for x in 0..200 {
+        db.write("fill", LONG, move |tx| {
+            tx.run("INSERT INTO t VALUES (?1, zeroblob(2000))", [x])
+        })
+        .unwrap();
+    }
+    db.close().unwrap();
+    drop((db, d));
+    killed_after(&h.root, 1);
+    let file = h.root.join("host.db");
+    let mut raw = std::fs::read(&file).unwrap();
+    let page = raw.len() / 4096 / 2;
+    raw[page * 4096..(page + 1) * 4096].fill(0xA5);
+    std::fs::write(&file, raw).unwrap();
+    let d = DataDir::open(&h.root, Use::Host).unwrap();
+    let e = Db::open(&d, Settings::default()).map(|_| ()).unwrap_err();
+    assert!(matches!(e, DbError::Damaged(_)), "{e}");
+}
+
 /// Rounds: a few in CI; `SC_HOST_KILLS=300` for a long run.
 #[test]
 fn t226_kill_9_loses_no_answered_write_and_leaves_no_half() {
