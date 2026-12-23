@@ -420,12 +420,26 @@ pub(crate) fn retry_io<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T
 /// Writes `data` to `path` so that a crash leaves either the old file or the
 /// new one, never a partial file.
 pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
+    write_atomic_as(path, data, false)
+}
+
+/// [`write_atomic`]; with `owner_only`, nobody else on this computer may read
+/// the file (on Windows the folder decides).
+pub(crate) fn write_atomic_as(path: &Path, data: &[u8], owner_only: bool) -> io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     let mut rnd = [0u8; 8];
     getrandom::fill(&mut rnd).map_err(|_| io::Error::other("random failed"))?;
     let tmp = dir.join(format!(".tmp-{}", crypto::hex(&rnd)));
     let result = (|| {
-        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if owner_only {
+            std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        }
+        #[cfg(not(unix))]
+        let _ = owner_only;
+        let mut f = opts.open(&tmp)?;
         f.write_all(data)?;
         f.sync_all()?;
         drop(f);
