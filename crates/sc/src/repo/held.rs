@@ -119,6 +119,23 @@ impl Closed {
         self.files
             .insert(path.to_string(), HeldFile { never, hash });
     }
+
+    /// What is closed here or there. A name both have may stand for two
+    /// different files.
+    fn add(&mut self, there: Closed) {
+        for (p, h) in there.files {
+            let was = self.files.get(&p).and_then(|h| h.hash.clone());
+            if let Some(hash) = was.filter(|w| h.hash.as_ref() != Some(w)) {
+                self.note(hash, self.files[&p].never, Some(&p));
+            }
+            self.hold(&p, h.never, h.hash);
+        }
+        for (hash, g) in there.contents {
+            let now = self.contents.entry(hash).or_default();
+            now.never |= g.never;
+            now.names.extend(g.names);
+        }
+    }
 }
 
 /// How many can read a file of this class, as an order.
@@ -178,6 +195,11 @@ impl Repo {
                 ))
             }),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Held::default()),
+            // It is for its owner alone, and someone else may run this.
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                let why = format!("{}: {e}", self.held_path().display());
+                Err(io::Error::new(e.kind(), why).into())
+            }
             Err(e) => Err(e.into()),
         }
     }
@@ -411,10 +433,13 @@ impl Repo {
         v: Option<&Vault>,
     ) -> Result<MoreOpen> {
         let Held {
-            now: held,
+            now: mut held,
             rules: asked,
             ..
         } = self.read_held()?;
+        if let Some(for_) = &self.merges_for {
+            held.add(Repo::open(for_)?.read_held()?.now);
+        }
         // `None`: the same as here. A parent's rules file an older build
         // accepted but this one refuses (a rule form that matched nothing)
         // must not lock the repository: judge against "everything private",

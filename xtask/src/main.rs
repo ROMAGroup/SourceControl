@@ -43,6 +43,11 @@ impl Outcome {
     }
 }
 
+/// What tells `sc` that nobody is there (`started.rs` in crates/sc). Taken
+/// away for our tests, which try what a person does: `sc verify` runs them
+/// too.
+const STARTED_FOR: &str = "SOURCECONTROL_STARTED_FOR";
+
 struct Step {
     name: &'static str,
     outcome: Outcome,
@@ -83,6 +88,7 @@ fn run(name: &'static str, prog: &str, args: &[&str], env: &[(&str, &str)]) -> S
 /// without `--test` in front is a filter, so every suite ran 0 tests and
 /// the step still passed (found 2026-12-12 after a merge).
 fn run_tests(mut c: Command, prog: &str) -> Outcome {
+    c.env_remove(STARTED_FOR);
     c.stdout(Stdio::piped());
     let mut child = match c.spawn() {
         Ok(child) => child,
@@ -314,6 +320,7 @@ fn is_test_file(b: &TestBinary) -> bool {
 /// the core count, as plain `cargo test` does.
 fn binary_command(bin: &TestBinary) -> Command {
     let mut c = Command::new(&bin.exe);
+    c.env_remove(STARTED_FOR);
     c.arg("--test-threads=1").current_dir(&bin.dir);
     c
 }

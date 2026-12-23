@@ -480,7 +480,7 @@ fn run(c: &mut Command, what: &str, input: Option<&[u8]>) -> Result<Vec<u8>> {
 }
 
 fn setting(dir: &Path, key: &str) -> Option<String> {
-    let out = Command::new("git")
+    let out = crate::started::program("git")
         .current_dir(dir)
         .args(["config", "--get", key])
         .env("GIT_DIR", dir)
@@ -1007,7 +1007,7 @@ fn stop(child: &mut Child) {
     // Elsewhere what git started ends when its pipes close; on Windows it
     // goes on writing and keeps the folder from being deleted.
     #[cfg(windows)]
-    let _ = Command::new("taskkill")
+    let _ = crate::started::program("taskkill")
         .args(["/T", "/F", "/PID", &child.id().to_string()])
         .stdin(Stdio::null())
         .stdout(Stdio::null())

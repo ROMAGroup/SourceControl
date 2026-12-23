@@ -36,7 +36,7 @@
 //! cannot say "clean" never counts as clean.
 //! Design and limits: `docs/audits.md`.
 
-use crate::{integrity, scan};
+use crate::{integrity, scan, started};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -1380,8 +1380,9 @@ const PYTHON_SETTINGS: [&str; 4] = [
     "PYTHONUSERBASE",
 ];
 
-/// The environment a command audit runs in: no `SC_` setting, no Python
-/// setting that adds places to load code from, and `PYTHONSAFEPATH=1` so
+/// The environment a command audit runs in, on top of what every check gets
+/// ([`started::shell`]: no `SC_` setting): no Python setting that adds places
+/// to load code from, and `PYTHONSAFEPATH=1` so
 /// Python (3.11 and later) never puts the script's own directory or the
 /// current directory first on its search path. A planted `json.py` beside
 /// an audit script then cannot replace the standard library's, however
@@ -1389,8 +1390,7 @@ const PYTHON_SETTINGS: [&str; 4] = [
 /// longer finds `name` and fails closed (T130, thirteenth review of #51).
 fn isolate_env(c: &mut std::process::Command) {
     for (k, _) in std::env::vars_os() {
-        let u = k.to_string_lossy().to_ascii_uppercase();
-        if u.starts_with("SC_") || PYTHON_SETTINGS.contains(&u.as_str()) {
+        if PYTHON_SETTINGS.contains(&k.to_string_lossy().to_ascii_uppercase().as_str()) {
             c.env_remove(k);
         }
     }
@@ -1562,14 +1562,14 @@ fn run_shell(
     out: &Path,
 ) -> std::io::Result<Option<std::process::ExitStatus>> {
     let file = fs::File::create(out)?;
-    let mut c = shell(cmd);
+    let mut c = started::shell(cmd);
     // Its own process group, so everything it starts can be stopped with it.
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         c.process_group(0);
     }
-    c.current_dir(cwd).stdin(std::process::Stdio::null());
+    c.current_dir(cwd);
     // With a limit it goes through a pipe that is closed at the end: what a
     // check left running, which on Windows cannot always be found, then ends
     // at its next line instead of filling the disk.
@@ -1586,12 +1586,6 @@ fn run_shell(
     };
     if python_isolated {
         isolate_env(&mut c);
-    } else {
-        for (k, _) in std::env::vars_os() {
-            if k.to_string_lossy().to_ascii_uppercase().starts_with("SC_") {
-                c.env_remove(k);
-            }
-        }
     }
     for (k, v) in envs {
         c.env(k, v);
@@ -1691,7 +1685,7 @@ impl Kept {
 fn stop_tree(_leader: u32) {
     #[cfg(windows)]
     {
-        let _ = std::process::Command::new("taskkill")
+        let _ = started::program("taskkill")
             .args(["/T", "/F", "/PID", &_leader.to_string()])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -1705,7 +1699,7 @@ fn stop_tree(_leader: u32) {
 fn stop_group(_group: u32) {
     #[cfg(unix)]
     {
-        let _ = std::process::Command::new("kill")
+        let _ = started::program("kill")
             .args(["-KILL", "--", &format!("-{_group}")])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -1856,23 +1850,6 @@ fn parse_finding(line: &str) -> Option<AuditFinding> {
         line: r.line.filter(|n| *n > 0),
         message: clean(r.message.as_deref().unwrap_or(""), 500),
     })
-}
-
-/// A command run through the system shell, as checks are.
-pub(crate) fn shell(command: &str) -> std::process::Command {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let mut c = std::process::Command::new("cmd");
-        c.arg("/C").raw_arg(command);
-        c
-    }
-    #[cfg(not(windows))]
-    {
-        let mut c = std::process::Command::new("sh");
-        c.arg("-c").arg(command);
-        c
-    }
 }
 
 #[cfg(test)]

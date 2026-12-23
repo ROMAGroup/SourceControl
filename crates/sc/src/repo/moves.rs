@@ -392,6 +392,7 @@ impl Repo {
             action: to.way.word().to_string(),
             by: by.clone(),
             prev: String::new(),
+            secrets_allowed: self.secrets_let_in(),
         })?;
         // Every caller holds the lock: remember the generations worked out.
         self.save_graph();

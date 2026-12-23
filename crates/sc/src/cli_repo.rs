@@ -15,7 +15,8 @@ pub struct Who {
     /// Person responsible (default: SC_PERSON, then the OS user name).
     #[arg(long, global = true)]
     person: Option<String>,
-    /// Agent making the change (default: SC_AGENT).
+    /// Agent making the change (default: SC_AGENT; in what `sc` starts, such as
+    /// a check, the agent it was started for).
     #[arg(long, global = true)]
     agent: Option<String>,
     /// The agent's model (default: SC_MODEL).
@@ -25,7 +26,11 @@ pub struct Who {
 
 impl Who {
     pub fn by(&self) -> By {
-        let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+        // Also one that is no text: an agent is not a person for that.
+        let env = |k: &str| {
+            let v = std::env::var_os(k)?.to_string_lossy().into_owned();
+            (!v.trim().is_empty()).then_some(v)
+        };
         let clean = |s: String| -> String {
             s.chars()
                 .filter(|c| !c.is_control() && !sc::text::is_format_char(*c))
@@ -40,7 +45,10 @@ impl Who {
                 .or_else(|| env("USERNAME"))
                 .or_else(|| env("USER"))
                 .map(clean),
-            agent: self.agent.clone().or_else(|| env("SC_AGENT")).map(clean),
+            agent: (self.agent.clone())
+                .or_else(|| env("SC_AGENT"))
+                .or_else(sc::started::agent)
+                .map(clean),
             model: self.model.clone().or_else(|| env("SC_MODEL")).map(clean),
         }
     }
@@ -108,6 +116,11 @@ pub enum RepoCmd {
         /// kept closed.
         #[arg(long)]
         allow_exposure: bool,
+        /// A person lets one place through that looks like a secret and is
+        /// none, named as the refusal does. Written in the remote's journal.
+        /// Once for each.
+        #[arg(long, value_name = "COMMIT:PATH:LINE:COLUMN")]
+        allow_secret: Vec<String>,
         #[arg(long)]
         json: bool,
     },
@@ -727,9 +740,11 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             branch,
             to,
             allow_exposure,
+            allow_secret,
             json,
         } => {
-            let r = here_with(allow_exposure)?;
+            let mut r = here_with(allow_exposure)?;
+            r.allow_secrets(allow_secret);
             let remote = to
                 .or_else(|| r.remote())
                 .ok_or("no remote: pass --to <directory> or set one with `sc remote`")?;
@@ -742,6 +757,9 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             let res = r.push(&remote, &branch, &by, v.as_ref(), rv.as_ref())?;
             sync_report(&res, json, "to")?;
             say_opened(&r);
+            for f in r.secrets_let_in() {
+                eprintln!("sc: let through, and noted in the remote's journal: {f}");
+            }
         }
         RepoCmd::Land {
             branch,
@@ -1423,6 +1441,9 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                         e.new.as_deref().map_or("-", short),
                         e.by.display()
                     );
+                    for f in &e.secrets_allowed {
+                        println!("      let through though it looks like a secret: {f}");
+                    }
                 }
             }
         }
@@ -2039,7 +2060,7 @@ fn patch_of(
 }
 
 fn git(args: &[&str]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let out = std::process::Command::new("git")
+    let out = sc::started::program("git")
         .args(args)
         .output()
         .map_err(|e| format!("could not run git: {e}"))?;

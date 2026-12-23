@@ -7,6 +7,7 @@ use regex::{Regex, bytes};
 use serde::Serialize;
 use std::borrow::Cow;
 use std::io;
+use std::ops::Range;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
@@ -1144,6 +1145,8 @@ fn matches_in(
     below: Option<&[u8]>,
 ) -> Vec<usize> {
     let mut out = Vec::new();
+    // Where the values are that the rule found, in order.
+    let mut values: Vec<Range<usize>> = Vec::new();
     let mut rest = Rest {
         below: below.unwrap_or_default(),
         ..Rest::default()
@@ -1165,6 +1168,7 @@ fn matches_in(
         }
         if let Some(g) = rule.value_group {
             let Some(v) = caps.get(g) else { continue };
+            let at = v.range();
             let Some(v) = readable(rule, line, m, v, large) else {
                 continue;
             };
@@ -1177,21 +1181,47 @@ fn matches_in(
                     continue;
                 }
             } else if rule.kind == "assigned-secret" && !large {
-                let at = caps.get(g).map_or(whole, |v| v.start());
-                if !is_assigned_secret(line, &line[whole..at], at, v, &mut rest) {
+                if !is_assigned_secret(line, &line[whole..at.start], at.start, v, &mut rest) {
                     continue;
                 }
+                values.push(at);
             } else if is_placeholder(v) || entropy(v) < entropy_floor(rule.min_entropy, v) {
                 continue;
             }
         }
         out.push(whole);
     }
-    if rule.kind == "assigned-secret" && out.is_empty() && !large {
-        let below = || assigned_below(line, below?);
-        out.extend(assigned_quoted(line).or_else(below));
+    if rule.kind == "assigned-secret" && !large {
+        more_assigned(line, below, &values, &mut out);
     }
     out
+}
+
+/// Adds what [`assigned_quoted`] and [`assigned_below`] find beside the
+/// `values` that the rule found, in order: all of it, not the first. A person
+/// who lets one through has to be told of the others.
+fn more_assigned(line: &str, below: Option<&[u8]>, values: &[Range<usize>], out: &mut Vec<usize>) {
+    for (name, at) in assigned_quoted(line) {
+        // One value can have two names, and is one secret: that of
+        // `password = env.get("DB_PASSWORD", "...")`, where the rule takes the
+        // call for the value.
+        let next = values.partition_point(|v| v.end <= at.start);
+        let within = values.get(next).is_some_and(|v| v.start < at.end);
+        let of_the_call = next > 0 && {
+            let call = &values[next - 1];
+            let word = |c: char| c.is_alphanumeric() || "_-.".contains(c);
+            let first = line.get(call.end..name).unwrap_or_default();
+            line[call.clone()].ends_with('(')
+                && first.starts_with(['"', '\'', '`'])
+                && first[1..].chars().all(word)
+        };
+        if !within && !of_the_call {
+            out.push(name);
+        }
+    }
+    out.extend(below.and_then(|b| assigned_below(line, b)));
+    out.sort_unstable();
+    out.dedup();
 }
 
 /// A name that says it is of a secret, as in the rule `assigned-secret`.
@@ -1215,15 +1245,15 @@ fn type_pattern() -> String {
     format!(r#":\s*(?:{brackets}|[^:=(){{}}"'`,;\s])(?:{brackets}|{bare})*"#)
 }
 
-/// Where a name in `line` is given a secret in quotes in a way the rule does
-/// not read: `password: &str = "..."`, `'password' => '...'`,
+/// Where names in `line` are given secrets in quotes, each with where its
+/// value is, in ways the rule does not read: `password: &str = "..."`, `'password' => '...'`,
 /// `db['password'] = b"..."`, `password = ["..."]`, `set("password", "...")`.
 /// What is let through below a name ([`is_value`]) is here too.
-fn assigned_quoted(line: &str) -> Option<usize> {
+fn assigned_quoted(line: &str) -> Vec<(usize, Range<usize>)> {
     // Asked first: it is quick, while a long line takes a while to search and
     // the pattern takes tens of milliseconds to build in a debug build.
     if !line.contains(['"', '\'', '`']) {
-        return None;
+        return vec![];
     }
     static GIVES: OnceLock<Regex> = OnceLock::new();
     let gives = GIVES.get_or_init(|| {
@@ -1244,7 +1274,7 @@ fn assigned_quoted(line: &str) -> Option<usize> {
         ];
         Regex::new(&pattern.concat().replace("WORD", WORD)).expect("built-in pattern must compile")
     });
-    gives.captures_iter(line).find_map(|c| {
+    let hits = gives.captures_iter(line).filter_map(|c| {
         // The name can be an argument, `set("password", "...")`, but not one
         // text of a list.
         if let Some(comma) = c.get(1) {
@@ -1262,8 +1292,9 @@ fn assigned_quoted(line: &str) -> Option<usize> {
             is_file(v) || is_label(v) || is_identifier(&v.replace("::", ".").replace("\\\\", "."));
         let is = looks_secret(v) && !is_place(v) && !address && !named;
         let is = is && is_value(line, text.start(), v);
-        is.then(|| c.get(0).map_or(0, |m| m.start()))
-    })
+        is.then(|| (c.get(0).map_or(0, |m| m.start()), text.range()))
+    });
+    hits.collect()
 }
 
 /// Where a name in `line` is given a secret that starts in the lines below:
@@ -2764,6 +2795,7 @@ mod tests {
                 below = end.map_or(&[][..], |e| &below[e + 1..]);
                 for rule in rules() {
                     let before = out.len();
+                    let mut values = Vec::new();
                     for caps in rule.re.captures_iter(line) {
                         let whole = caps.get(0).map_or(0, |m| m.start());
                         if rule.kind == "openai-key" && line[whole..].starts_with("sk-ant-") {
@@ -2788,6 +2820,11 @@ mod tests {
                                 continue;
                             }
                         }
+                        values.extend(
+                            rule.value_group
+                                .and_then(|g| caps.get(g))
+                                .map(|v| v.range()),
+                        );
                         out.push(Finding {
                             kind: rule.kind,
                             line: li + 1,
@@ -2795,22 +2832,47 @@ mod tests {
                             severity: rule.severity,
                         });
                     }
-                    if rule.kind == "assigned-secret"
-                        && out.len() == before
-                        && let Some(at) =
-                            assigned_quoted(line).or_else(|| assigned_below(line, below))
-                    {
-                        out.push(Finding {
+                    if rule.kind == "assigned-secret" {
+                        let mut names: Vec<_> = out.drain(before..).map(|f| f.column - 1).collect();
+                        more_assigned(line, Some(below), &values, &mut names);
+                        out.extend(names.into_iter().map(|at| Finding {
                             kind: rule.kind,
                             line: li + 1,
                             column: at + 1,
                             severity: rule.severity,
-                        });
+                        }));
                     }
                 }
             }
             out.sort_by_key(|f| (f.line, f.column));
             out
+        }
+    }
+
+    /// Each secret of a line is found, whatever way it is given to its name.
+    /// One secret under two names is one.
+    #[test]
+    fn every_secret_of_a_line_is_found() {
+        let (a, b) = ("k9#Fq2!zLp0@xW7v", "Tz7kQw93LmXv2Rb8");
+        for (line, want) in [
+            (format!("password = '{a}'; api_key: &str = \"{b}\""), 2),
+            (format!("api_key: &str = \"{b}\"; password = '{a}'"), 2),
+            (
+                format!("f(\"password\", \"{a}\", g(\"api_key\", \"{b}\"))"),
+                2,
+            ),
+            (
+                format!("password => '{a}', secret => '{b}', pwd = '{a}'"),
+                3,
+            ),
+            (format!("password = env.get(\"DB_PASSWORD\", \"{a}\")"), 1),
+            (
+                format!("password = env.get(\"DB_PASSWORD\", \"{a}\"); set(\"api_key\", \"{b}\")"),
+                2,
+            ),
+            (format!("password = '{a}'; set(\"api_key\", \"{b}\")"), 2),
+        ] {
+            assert_eq!(kinds(&line), vec!["assigned-secret"; want], "{line}");
         }
     }
 
@@ -3190,7 +3252,7 @@ mod tests {
                     found += want.len();
                     let line = String::from_utf8_lossy(line);
                     // Only a small file is searched for this.
-                    if !assigned.re.is_match(&line) && assigned_quoted(&line).is_some() {
+                    if !assigned.re.is_match(&line) && !assigned_quoted(&line).is_empty() {
                         assert!(kinds(&large, at + i).is_empty(), "{line:?}");
                         continue;
                     }
