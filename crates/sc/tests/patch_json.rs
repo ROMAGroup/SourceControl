@@ -246,6 +246,45 @@ fn a_file_that_became_a_link_is_asked_for_by_its_name() {
     }
 }
 
+/// A folder that became a link to its neighbour, with the same file changed
+/// in both: the one asked for is the one named, however it is written.
+#[cfg(unix)]
+#[test]
+fn a_folder_that_became_a_link_does_not_change_whose_file_is_named() {
+    let w = W::new();
+    w.put("src/dir/x.rs", "dir\n");
+    w.put("src/real/x.rs", "real\n");
+    w.ok(&["commit", "-m", "first"]);
+    w.put("src/real/x.rs", "real 2\n");
+    fs::remove_dir_all(w.root.join("src/dir")).unwrap();
+    std::os::unix::fs::symlink("real", w.root.join("src/dir")).unwrap();
+    let other = w._d.path().join("other");
+    std::os::unix::fs::symlink(&w.root, &other).unwrap();
+    let there = other.join("src/dir/x.rs");
+    let names = ["src/dir/x.rs", "src/dir/../dir/x.rs", "src\\dir\\x.rs"];
+    for name in names.into_iter().chain(there.to_str()) {
+        let one = w.json(&["diff", "--json", "--path", name]);
+        assert_eq!(paths(&one), ["src/dir/x.rs"], "{name}");
+    }
+}
+
+/// Over 2 GiB: said, not read. The file is all hole, so it takes no room.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_too_large_to_compare_is_said_so() {
+    let w = W::new();
+    w.put("src/big.bin", "small\n");
+    w.ok(&["commit", "-m", "first"]);
+    let f = fs::File::options()
+        .write(true)
+        .open(w.root.join("src/big.bin"));
+    f.unwrap().set_len((1 << 31) + 1).unwrap();
+    let v = w.json(&["diff", "--json", "--patch"]);
+    assert_eq!(v["changes"][0]["no_patch"], "too-large");
+    let text = w.ok(&["diff"]);
+    assert_eq!(text, "file too large to compare src/big.bin modified\n");
+}
+
 /// A name that is no changed file's is the file it leads to.
 #[cfg(unix)]
 #[test]
