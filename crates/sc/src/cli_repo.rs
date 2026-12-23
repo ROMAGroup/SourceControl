@@ -460,10 +460,10 @@ pub enum ApproverCmd {
 }
 
 pub fn vault_opt() -> Result<Option<vault::Vault>, Box<dyn std::error::Error>> {
-    if std::env::var_os(config::VAULT_DIR).is_none() {
+    if std::env::var_os(config::VAULT_DIR).is_none() && config::vault_dir().is_err() {
         return Ok(None);
     }
-    let dir = config::path_var(config::VAULT_DIR)?;
+    let dir = config::vault_dir()?;
     let key = config::vault_key_from_env()?;
     Ok(Some(config::remember(vault::Vault::open(&dir, &key)?)?))
 }
@@ -669,7 +669,8 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
     match cmd {
         RepoCmd::Clone { src, dst } if host_url(&src).is_some() => {
             let url = src.to_string_lossy();
-            let (r, res) = Remote::open(&url)?.clone_to(&url, &dst, &by)?;
+            let v = vault_opt()?;
+            let (r, res) = Remote::open(&url)?.clone_to(&url, &dst, &by, v.as_ref())?;
             let objects: usize = res.iter().map(|x| x.objects).sum();
             println!(
                 "cloned into {}: {} branch(es), {objects} object(s); on {}",
@@ -677,6 +678,9 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 res.len(),
                 r.current_branch()?
             );
+            if let Some(why) = res.iter().find_map(|x| x.locked.as_deref()) {
+                println!("  {why}");
+            }
         }
         RepoCmd::Clone { src, dst } => {
             let v = vault_opt()?;
@@ -720,7 +724,8 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 None => r.current_branch()?,
             };
             if let Some(url) = host_url(&remote) {
-                let res = Remote::open(&url)?.push(&r, &branch)?;
+                let v = vault_opt()?;
+                let res = Remote::open(&url)?.push_with(&r, &branch, &by, v.as_ref())?;
                 sync_report(&res, json, "to")?;
                 return Ok(ExitCode::SUCCESS);
             }
@@ -1193,7 +1198,8 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 }
                 None => {
                     let cur = r.current_branch()?;
-                    let all = r.branches()?;
+                    let mut all = r.branches()?;
+                    all.remove(sc::repo::SEALED);
                     if json {
                         println!("{}", json!({ "current": cur, "branches": all }));
                     } else if all.is_empty() {
@@ -2173,7 +2179,7 @@ fn remote_vault(
     remote: &Path,
     create: bool,
 ) -> Result<Option<vault::Vault>, Box<dyn std::error::Error>> {
-    if std::env::var_os(config::VAULT_DIR).is_none() {
+    if std::env::var_os(config::VAULT_DIR).is_none() && config::vault_dir().is_err() {
         return Ok(None);
     }
     let key = config::vault_key_from_env()?;
@@ -2208,9 +2214,12 @@ fn sync_report(
             res.branch, res.commits, res.objects
         ),
     }
+    if let Some(why) = &res.locked {
+        println!("  {why}");
+    }
     if res.private > 0 {
         println!(
-            "  {} private item(s) copied between vaults (ciphertext only)",
+            "  {} private item(s) sent or taken over, encrypted all the way",
             res.private
         );
     }

@@ -173,6 +173,7 @@ impl Conn {
         s: u32,
         repository: &str,
         have: Vec<String>,
+        only: Vec<String>,
     ) -> Result<(), Bye> {
         let (w, p) = self.may(s, repository, Permission::Read).await?;
         self.heavy(s, &w, &p)?;
@@ -181,7 +182,10 @@ impl Conn {
         let (repo, refs, out, records) = self
             .work(s, move |h| {
                 let repo = places::open(&h.dir, id)?;
-                let refs = refs_of(&repo)?;
+                let mut refs = refs_of(&repo)?;
+                if !only.is_empty() {
+                    refs.branches.retain(|b, _| only.contains(b));
+                }
                 let tips: Vec<String> = refs.branches.values().cloned().collect();
                 let out: Outgoing = repo.outgoing(&tips, &have)?;
                 let records: Vec<Records> = repo.records_of(&out.commits)?;

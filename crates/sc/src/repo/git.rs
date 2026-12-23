@@ -1155,9 +1155,9 @@ impl Repo {
                     self.check_uncommitted_stay_private(&new, v)?;
                 }
                 let (cur, work) = match &old {
-                    Some(o) => {
+                    Some(_) => {
                         let work = self.refuse_dirty()?;
-                        (self.snapshot_visible(o, v)?, work)
+                        (self.head_here_visible(v)?, work)
                     }
                     None => Default::default(),
                 };
@@ -1245,7 +1245,7 @@ impl Repo {
         let mut here = None;
         if refs.head == branch && !self.bare {
             let next = self.snapshot_visible(new, v)?;
-            let mut cur = self.snapshot_visible(&at, v)?;
+            let mut cur = self.head_here_visible(v)?;
             let work = self.clean_or_going_on(&mut cur, &next)?;
             self.checkout(&cur, &next, &BTreeMap::new(), &work, v)?;
             here = Some(next);
@@ -1409,7 +1409,8 @@ impl Repo {
     pub fn export_git(&self, dst: &Path, branches: &[String]) -> Result<ExportResult> {
         let refs = self.read_refs()?;
         let names: Vec<String> = if branches.is_empty() {
-            refs.branches.keys().cloned().collect()
+            let own = refs.branches.keys().filter(|b| *b != SEALED);
+            own.cloned().collect()
         } else {
             branches.to_vec()
         };

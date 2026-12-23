@@ -2,246 +2,25 @@
 //! people join it with an invite and work from there, wherever they are.
 
 mod hosted;
+#[path = "hosted/programs.rs"]
+mod programs;
 
-use hosted::{LONG, ca, private};
+use hosted::{ca, private};
+use programs::*;
 use rcgen::{CertificateParams, KeyPair};
 use sc::host::{Client, Way};
 use sc::hosts::{Known, address};
 use sc::remote::RemoteError;
-use sc_host::accounts::{self, AccountError, Permission::*, Token, Who};
+use sc_host::accounts::{self, Permission::*, Token, Who};
 use sc_host::clock::now_ms;
-use sc_host::db::{self, Db, Tx};
+use sc_host::db::Tx;
 use sc_host::dir::{DataDir, Use};
 use sc_host::setup::{self, About};
 use serde_json::Value;
-use std::io::{BufRead, BufReader, Write};
-use std::net::TcpListener;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
-use std::sync::OnceLock;
+use std::path::Path;
 use std::time::Duration;
 
 const DAY: i64 = 24 * 3_600_000;
-
-/// The `sc` of this source, whatever this test was started with.
-fn sc() -> &'static Path {
-    static SC: OnceLock<PathBuf> = OnceLock::new();
-    SC.get_or_init(|| {
-        let done = Command::new(env!("CARGO"))
-            .args(["build", "-q", "-p", "sc", "--bin", "sc"])
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .status()
-            .unwrap();
-        assert!(done.success());
-        let here = Path::new(env!("CARGO_BIN_EXE_sc-host"));
-        here.with_file_name(format!("sc{}", std::env::consts::EXE_SUFFIX))
-    })
-}
-
-fn free_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
-}
-
-/// A machine that is a host, and people's computers.
-struct World {
-    _tmp: tempfile::TempDir,
-    root: PathBuf,
-    port: u16,
-    more: Vec<(&'static str, String)>,
-    host: Option<Child>,
-}
-
-impl Drop for World {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
-fn text(o: &Output) -> String {
-    format!(
-        "{}{}",
-        String::from_utf8_lossy(&o.stdout),
-        String::from_utf8_lossy(&o.stderr)
-    )
-}
-
-impl World {
-    fn new() -> World {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(tmp.path()).unwrap();
-        World {
-            _tmp: tmp,
-            root,
-            port: free_port(),
-            more: Vec::new(),
-            host: None,
-        }
-    }
-
-    fn host_command(&self) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_sc-host"));
-        for (k, _) in std::env::vars_os() {
-            if k.to_string_lossy().starts_with("SC_") {
-                c.env_remove(k);
-            }
-        }
-        c.env("SC_HOST_DATA", self.root.join("data"))
-            .env("SC_HOST_LISTEN", format!("127.0.0.1:{}", self.port))
-            .env("SC_HOST_FREE_GB", "0")
-            .envs(self.more.iter().map(|(k, v)| (k, v)));
-        c
-    }
-
-    fn try_host(&self, args: &[&str]) -> Output {
-        self.host_command().args(args).output().unwrap()
-    }
-
-    fn host(&self, args: &[&str]) -> String {
-        let o = self.try_host(args);
-        assert!(o.status.success(), "{args:?}: {}", text(&o));
-        String::from_utf8(o.stdout).unwrap()
-    }
-
-    /// Starts the host and waits until it listens.
-    fn run(&mut self) {
-        let mut child = self
-            .host_command()
-            .arg("run")
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
-        let mut said = Vec::new();
-        loop {
-            let Some(Ok(l)) = lines.next() else {
-                panic!("it did not start: {said:?}");
-            };
-            let up = l.ends_with(" ready");
-            said.push(l);
-            if up {
-                break;
-            }
-        }
-        std::thread::spawn(move || for _ in lines {});
-        self.host = Some(child);
-    }
-
-    fn stop(&mut self) {
-        if let Some(mut c) = self.host.take() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
-    }
-
-    fn computer(&self, name: &str) -> Computer {
-        let home = self.root.join(name);
-        std::fs::create_dir(&home).unwrap();
-        Computer {
-            home,
-            person: name.split('-').next().unwrap().into(),
-        }
-    }
-
-    fn invite(&self, who: &str) -> String {
-        let v = self.host(&["--json", "invite", who]);
-        let v: Value = serde_json::from_str(&v).unwrap();
-        v["invite"].as_str().unwrap().into()
-    }
-
-    fn db<T: Send + 'static>(
-        &self,
-        f: impl FnOnce(&Tx<'_>) -> Result<T, AccountError> + Send + 'static,
-    ) -> T {
-        let d = DataDir::for_command(&self.root.join("data")).unwrap();
-        let db = Db::open(&d, db::Settings::default()).unwrap();
-        let out = db.write("act", LONG, f).unwrap();
-        db.close().unwrap();
-        out
-    }
-}
-
-struct Computer {
-    home: PathBuf,
-    person: String,
-}
-
-impl Computer {
-    fn try_with(&self, env: &[(&str, &str)], stdin: &str, args: &[&str]) -> Output {
-        let mut c = Command::new(sc());
-        for (k, _) in std::env::vars_os() {
-            if k.to_string_lossy().starts_with("SC_") {
-                c.env_remove(k);
-            }
-        }
-        let mut p = c
-            .current_dir(if self.home.join("game/.sc").exists() {
-                self.home.join("game")
-            } else {
-                self.home.clone()
-            })
-            .env("SC_HOME", self.home.join("settings"))
-            .envs(env.iter().copied())
-            .args(["--person", &self.person])
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        // It may not want any.
-        let _ = p.stdin.take().unwrap().write_all(stdin.as_bytes());
-        p.wait_with_output().unwrap()
-    }
-
-    fn attempt(&self, args: &[&str]) -> Output {
-        self.try_with(&[], "", args)
-    }
-
-    fn sc(&self, args: &[&str]) -> String {
-        let o = self.attempt(args);
-        assert!(o.status.success(), "{args:?}: {}", text(&o));
-        String::from_utf8(o.stdout).unwrap()
-    }
-
-    fn join(&self, invite: &str) -> Output {
-        self.try_with(&[], &format!("{invite}\n"), &["host", "join", "-"])
-    }
-
-    fn joined(&self, invite: &str) {
-        let o = self.join(invite);
-        assert!(o.status.success(), "{}", text(&o));
-    }
-
-    fn known(&self) -> Value {
-        let t = std::fs::read(self.home.join("settings/hosts.json")).unwrap();
-        serde_json::from_slice(&t).unwrap()
-    }
-
-    fn devices(&self) -> Vec<Value> {
-        serde_json::from_str(&self.sc(&["host", "devices", "studio", "--json"])).unwrap()
-    }
-
-    fn work(&self, file: &str) {
-        let dir = self.home.join("game");
-        std::fs::write(dir.join(file), format!("{file} by {}", self.person)).unwrap();
-        self.sc(&["commit", "-m", file]);
-        self.sc(&["push"]);
-    }
-}
-
-/// A host called studio, with a repository, and ada, who may push to it.
-fn studio() -> World {
-    let mut w = World::new();
-    let at = format!("127.0.0.1:{}", w.port);
-    w.host(&["setup", "--name", "studio", "--at", &at]);
-    w.host(&["account", "add", "ada"]);
-    w.host(&["repository", "add", "game"]);
-    w.host(&["grant", "ada", "game", "admin"]);
-    w.run();
-    w
-}
 
 #[test]
 fn t251_people_join_with_an_invite_and_work_with_nothing_else_set() {

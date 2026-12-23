@@ -137,6 +137,7 @@ forgets.
 - [docs/integrity.md](docs/integrity.md): how test cheating is detected and prevented
 - [docs/merge.md](docs/merge.md): how merging works and why
 - [docs/git-bridge.md](docs/git-bridge.md): importing from and exporting to Git
+- [docs/private-files.md](docs/private-files.md): private files on a host that cannot read them, and who can
 - [docs/locks.md](docs/locks.md): file locks for files that cannot be merged
 - [docs/outside.md](docs/outside.md): the web, GitHub and agent harnesses
 - [docs/security/](docs/security/): threat model, crypto, what lives where

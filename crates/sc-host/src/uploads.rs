@@ -522,7 +522,9 @@ fn land(d: &DataDir, p: &Payload, handle: &Handle) -> Result<Option<(Pushed, u64
     let bytes = size_of(&at.join(".sc").join("objects"))?;
     parcel.check_parcel(&into, &p.tip, &p.by, p.others)?;
     // Judging can take long, and the job may be somebody else's by now.
-    if !parcel.check_secrets(&into, &p.tip, || handle.stop())? || handle.stop() {
+    // What is encrypted has nothing to find in it, and is checked to be that.
+    let open = p.branch != sc::repo::SEALED;
+    if open && !parcel.check_secrets(&into, &p.tip, || handle.stop())? || handle.stop() {
         return Ok(None);
     }
     let r = parcel.push(into.root(), &p.branch, &p.by, None, None)?;

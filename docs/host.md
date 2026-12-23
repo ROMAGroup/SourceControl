@@ -14,7 +14,8 @@ against: threats T220 on in [security/threat-model.md](security/threat-model.md)
 | Job queue | built |
 | Server: sign-in, health, numbers | built |
 | Clone, push and pull over the network | built, for public files |
-| Private files, file locks and `sc land` over the network | not yet: "Not done yet" below |
+| Private files, which the host cannot read | [private-files.md](private-files.md) |
+| File locks and `sc land` over the network | not yet: "Not done yet" below |
 
 ## Using a host
 Whoever runs the host makes an invite (`sc-host invite ada`) and sends it to
@@ -188,7 +189,9 @@ through only the addresses that need it, or put it behind a VPN, and set
    own rules (docs/governance.md). A refused push leaves nothing behind.
 
 **What the host checks on top,** because only it knows who is there:
-- **No private files.** Their contents are refused, by name of the commit.
+- **Private files only encrypted.** A commit that has some is taken once they
+  are there, on a branch that may only grow
+  ([private-files.md](private-files.md)).
 - **Every new commit is by the token's person,** and by the same agent if the
   token is an agent's. Else someone could write a change in another's name and
   approve it themselves. Bringing in others' commits (an imported history)
@@ -448,10 +451,6 @@ sc-host jobs cancel 12
 requests that changed them.
 
 ## Not done yet
-- **Private files over the network.** They travel vault to vault, and the host
-  has no vault to receive them. It needs a message for vault chunks (the host
-  stores them unread) and a way to share keys between people, which is open
-  (design.md, "Where it runs"). Until then a push with one is refused whole.
 - **File locks.** The host judges a push by its locks, but nobody can take or
   see one from elsewhere, so `sc lock` in such a working copy says so instead
   of keeping a lock that guards nothing. Needed: three requests (take,

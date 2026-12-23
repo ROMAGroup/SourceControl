@@ -105,7 +105,7 @@ fn t249_a_host_killed_while_people_push_loses_and_doubles_nothing() {
                         ..By::default()
                     };
                     let r = remote(t)
-                        .clone_to(url, &root.join(format!("{who}-copy")), &by)
+                        .clone_to(url, &root.join(format!("{who}-copy")), &by, None)
                         .unwrap()
                         .0;
                     r.switch(who, None, true, &by).unwrap();

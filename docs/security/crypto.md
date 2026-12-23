@@ -14,6 +14,7 @@ library. Adding or replacing one goes through the research stage of
 | Transport | TLS 1.3 only, optional mutual TLS, ALPN `sc/1` | `rustls` 0.23 with the `ring` provider, `tokio-rustls` 0.26 | Standard protocol; no TLS 1.2 fallback; client certificates identify agents. | Cure53 audited rustls in 2020 ([report](https://cure53.de/pentest-report_rustls.pdf)); rustls is now widely used in production. The current version has had no full re-audit we know of. |
 | HTTPS to outside sites | TLS 1.3 or 1.2, system roots | `ureq` 3 over the same `rustls` and `ring`; `rustls-native-certs` 0.8 reads the roots | Reads the web and GitHub ([outside.md](../outside.md)). Sites we do not run need 1.2 at times. | No audit of `ureq` known; the TLS is rustls (above). |
 | Approval signatures | Ed25519 (RFC 8032) | `ring` 0.17 (already the rustls crypto provider) | Standard signatures, deterministic, small keys; already in the dependency tree, so no new library. A person's approver key is a 32-byte seed in `sc-approver-key-v1:` text. | `ring`'s Ed25519 comes from BoringSSL; no audit of ring itself known. Research: [research/business-control.md](research/business-control.md). |
+| Share a repository's keys between people | HPKE (RFC 9180), authenticated mode: X25519, HKDF-SHA256, ChaCha20-Poly1305 | `hpke` 0.15, `x25519-dalek` 3 | A standard, in the exact form needed: sealed for one person, by one person. | Cloudflare reviewed `hpke` 0.8; the present version and `x25519-dalek` 3 have no audit we know of. Research: [research/sharing-keys.md](research/sharing-keys.md). |
 | The host's tokens and record | BLAKE3 `derive_key`, one label each | `blake3` 1.8 | A token is 256 random bits, so a fast hash is enough; the record's lines are chained with it. | As above. |
 | Randomness | OS CSPRNG | `getrandom` 0.4 | Direct OS source. | Small; widely used. |
 | Key memory | Wipe on drop, redacted `Debug` | `zeroize` 1.9 | Limits how long keys sit in memory. Not a guarantee: copies made by the OS or allocator are out of reach. | n/a |
@@ -38,6 +39,14 @@ library. Adding or replacing one goes through the research stage of
 - **Changing a key re-encrypts:** replacing a slot's key copies every entry
   into a new data key, so an old key plus an old `vault.json` opens nothing
   written afterwards.
+
+- **Private files on a host:** each is in a pack: `sc-pack-1`, 16 bytes that
+  name the key, a random salt of 16 bytes, then pieces of 1 MiB in the seal
+  format above. The key is an HKDF subkey of a ring key. The AAD is the
+  repository, the commit's token, the salt, the piece's number and whether it is
+  the last. A ring is `sc-ring-1`, the sender's public key, HPKE's
+  encapsulated key and its ciphertext, with the repository and the ring's
+  number as AAD ([../private-files.md](../private-files.md)).
 
 ## Not used, and why
 - AES-GCM: fine where AES hardware exists, but nonce misuse is catastrophic

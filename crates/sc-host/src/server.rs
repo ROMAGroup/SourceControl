@@ -960,7 +960,11 @@ impl Conn {
                 self.say(Kind::Answer, s, &json!({ "ok": true })).await
             }
             Ask::Refs { repository } => self.refs(s, &repository).await,
-            Ask::Fetch { repository, have } => self.fetch(s, &repository, have).await,
+            Ask::Fetch {
+                repository,
+                have,
+                branches,
+            } => self.fetch(s, &repository, have, branches).await,
             Ask::Push {
                 repository,
                 id,

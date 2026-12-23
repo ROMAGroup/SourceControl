@@ -617,9 +617,9 @@ fn writable(_file: &Path, _now: fs::Permissions) -> io::Result<()> {
 }
 
 /// Checks a private file's hash as the vault hands it over.
-struct HashTo<W> {
-    out: W,
-    hash: blake3::Hasher,
+pub(super) struct HashTo<W> {
+    pub(super) out: W,
+    pub(super) hash: blake3::Hasher,
 }
 
 impl<W: Write> Write for HashTo<W> {
@@ -636,10 +636,10 @@ impl<W: Write> Write for HashTo<W> {
 
 /// Fails at the end of a private file read from another vault unless it is
 /// what its name says.
-struct HashFrom<R> {
-    from: R,
-    hash: blake3::Hasher,
-    want: String,
+pub(super) struct HashFrom<R> {
+    pub(super) from: R,
+    pub(super) hash: blake3::Hasher,
+    pub(super) want: String,
 }
 
 impl<R: Read> Read for HashFrom<R> {

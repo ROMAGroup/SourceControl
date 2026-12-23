@@ -279,7 +279,8 @@ machine. `sc clone`, `sc push`, `sc pull`.
   missing ones.
 - **Private files** travel vault to vault (`<remote>/vault`), as ciphertext
   the remote cannot read. The remote never holds private names in
-  plaintext.
+  plaintext. A host has no vault: there they are on a branch, encrypted for
+  its members ([private-files.md](private-files.md)).
 - **The receiver applies its own rules** (see governance.md): branches only
   move forward, and protected branches re-judge every change.
 - **Landing (`sc land`).** Pushes a branch, then asks the remote to merge
@@ -302,8 +303,7 @@ machine. `sc clone`, `sc push`, `sc pull`.
   missing, the objects wait apart until all are there and right, and then the
   same push or pull as from a directory takes them. So there is one set of
   rules, not two. How: [host.md](host.md), "Push and pull".
-- **Not built yet:** private files, locks and landing over the network, and
-  partial clones.
+- **Not built yet:** locks and landing over the network, and partial clones.
 
 ## Where it runs (direction)
 Decided by the studio lead, 2026-12-22: SourceControl's home is **a machine
@@ -328,13 +328,13 @@ Rules for new work:
 How today's parts fit, and what is missing:
 | Part | Today | Missing for the host |
 |------|-------|----------------------|
-| Shared repository | `sc init --bare`; everyone clones, pushes, pulls and lands through a directory | landing, locks and private files over the network; clone, push and pull work, under the name of a token ([host.md](host.md)) |
+| Shared repository | `sc init --bare`; everyone clones, pushes, pulls and lands through a directory | landing and locks over the network; clone, push and pull work, under the name of a token ([host.md](host.md)) |
 | GitHub | The shared repository can follow GitHub itself (`sc github connect`, `pull` in it); people then need no GitHub access (`github::a_shared_repository_follows_github_for_everyone`) | pulling on a schedule or when GitHub calls; new files from GitHub landing by themselves once `main` holds private files (their names cannot be read there); sending work back to GitHub is still `sc git export` by a person |
 | Imported files | Their record is a file in the repository, so it goes wherever the repository goes | nothing |
 | Limits and record of what agents reach | In the folder of the person who runs `sc` (`~/.sc`) | one set per person and agent on the host, set by an owner |
 | Agents' tools | A harness starts `sc` and talks to it over standard input and output, so the two can be joined by anything that carries bytes, SSH included | a network entrance with a sign-in of its own |
 | Agent runs | Harness and working copy on one computer | a run whose copy is on the host and whose harness is elsewhere: progress, results and questions passed back while it goes on |
-| Private files | Vault to vault, unreadable on the way | sharing keys between people |
+| Private files | Unreadable for the host, keys sealed for each member ([private-files.md](private-files.md)) | nothing |
 
 ## Vault rollback
 The server stores the vault, so it can serve an older copy that still

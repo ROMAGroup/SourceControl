@@ -81,6 +81,7 @@ sensitive:
 - Where the upload came from (network address). Once uploads are tied to
   TLS client certificates (not built yet), also which agent or person sent it.
 Entry names are inside the encrypted index, not visible to the server.
+What a host learns: [../private-files.md](../private-files.md).
 
 ## Secrets that code needs
 Vault key files start with `sc-vault-key-v1:` so the scanner blocks a key

@@ -68,7 +68,7 @@ impl World {
     fn clone(&self, token: &str, name: &str, who: &str) -> Repo {
         let url = self.url("game");
         self.remote(token, "game")
-            .clone_to(&url, &self.work.join(name), &by(who))
+            .clone_to(&url, &self.work.join(name), &by(who), None)
             .unwrap()
             .0
     }
@@ -459,7 +459,9 @@ fn t247_private_files_and_the_repositorys_rules_stop_a_push_whole() {
         "the rules of the host's `main` hold"
     );
 
-    // Private files: said here, before anything is sent, and there as well.
+    // Private files go only encrypted. Without the vault that is said here,
+    // before anything is sent, and the host takes no commit that has some
+    // while they are not there.
     let vault =
         sc::vault::Vault::init(&w.work.join("vault"), &sc::crypto::Key::generate().unwrap())
             .unwrap();
@@ -477,7 +479,7 @@ fn t247_private_files_and_the_repositorys_rules_stop_a_push_whole() {
     )
     .unwrap();
     match w.remote(&ada, "game").push(&c, "design") {
-        Err(RemoteError::Repo(RepoError::Usage(m))) => assert!(m.contains("private files"), "{m}"),
+        Err(RemoteError::Repo(RepoError::NeedVault(1))) => {}
         other => panic!("{other:?}"),
     }
     let tip = c.head().unwrap().unwrap();
@@ -486,6 +488,10 @@ fn t247_private_files_and_the_repositorys_rules_stop_a_push_whole() {
             .unwrap_err();
     assert!(f.message.contains("private files"), "{}", f.message);
     assert_eq!(w.hosted().branches().unwrap(), before);
+    w.remote(&ada, "game")
+        .push_with(&c, "design", &by("ada"), Some(&vault))
+        .unwrap();
+    assert_eq!(w.hosted().branches().unwrap()["design"], tip);
     w.clean();
     w.end();
 }
@@ -942,7 +948,7 @@ fn t233_a_repository_opens_only_for_who_may() {
         assert_eq!(
             said(
                 w.remote(&bob, name)
-                    .clone_to(&url, &w.work.join("x"), &by("bob"))
+                    .clone_to(&url, &w.work.join("x"), &by("bob"), None)
             )
             .kind,
             FaultKind::Unknown
@@ -974,6 +980,7 @@ fn t233_a_repository_opens_only_for_who_may() {
     w.rt.block_on(async {
         let mut c = raw_hello(&w, &bob).await;
         let ask = Ask::Fetch {
+            branches: Vec::new(),
             repository: "game".into(),
             have: vec![],
         };
@@ -1008,6 +1015,7 @@ fn t247_a_place_no_object_has_is_refused() {
         w.rt.block_on(async {
             let mut c = raw_hello(&w, &ada).await;
             let ask = Ask::Fetch {
+                branches: Vec::new(),
                 repository: "game".into(),
                 have: vec![],
             };
@@ -1465,6 +1473,7 @@ fn t244_a_token_revoked_during_a_transfer_ends_it_there() {
         // A pull: the first part comes, the next ones take seconds.
         let mut c = raw_hello(&w, &bob).await;
         let ask = Ask::Fetch {
+            branches: Vec::new(),
             repository: name(),
             have: vec![],
         };
@@ -1916,7 +1925,7 @@ fn t249_a_large_file_gets_through_a_line_that_keeps_breaking() {
     w.clean();
 
     let (b, _) = shaky()
-        .clone_to(&url, &w.work.join("b"), &by("bob"))
+        .clone_to(&url, &w.work.join("b"), &by("bob"), None)
         .unwrap();
     let came = through.load(SeqCst);
     assert!(came < size * 3 / 2, "{came} bytes for a file of {size}");
@@ -1944,7 +1953,7 @@ fn t249_a_line_that_brings_nothing_forward_is_given_up() {
         let r = Remote::new(&url, ca, &bob)
             .unwrap()
             .with_pauses(vec![Duration::from_millis(20); 3])
-            .clone_to(&url, &to, &by("bob"));
+            .clone_to(&url, &to, &by("bob"), None);
         tell.send(r.err().map(|e| e.exit_code()))
     });
     let end = told.recv_timeout(LONG).expect("it goes on for ever");

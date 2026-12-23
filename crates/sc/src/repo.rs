@@ -37,12 +37,14 @@ mod graph;
 mod held;
 mod locks;
 mod parcel;
+mod sealed;
 mod stream;
 pub(crate) use git::Mirror;
 pub use git::{BridgedBranch, ExportResult, GitOrigin, ImportOpts, ImportResult, tidy};
 use held::Before;
 pub use locks::{FileLock, LockEvent};
 pub use parcel::{Incoming, Outgoing, Records};
+pub use sealed::{Absorbed, SEALED};
 use stream::{ChangedFile, Target, To, Was};
 
 /// Directory holding repository data, at the repository root.
@@ -119,9 +121,14 @@ pub enum RepoError {
     NoLongerNever(Vec<String>),
     /// Private files exist but no vault is configured.
     #[error(
-        "{0} private file(s) need the vault: set SC_VAULT_DIR and SC_VAULT_KEY_FILE (see README), or pass --skip-private to leave them out of this commit"
+        "{0} private file(s) need the vault: `sc private setup` makes one (docs/private-files.md), or set SC_VAULT_DIR and SC_VAULT_KEY_FILE, or pass --skip-private to leave them out of this commit"
     )]
     NeedVault(usize),
+    /// This vault does not have the private files of a commit.
+    #[error(
+        "the private files of commit {} are locked for you: `sc pull` once someone who can read them ran `sc private share` for you (docs/private-files.md). To commit public files next to them all the same: --skip-private", &.0[..12]
+    )]
+    NotShared(String),
     /// Nothing changed.
     #[error("nothing to commit: the working tree matches {0}")]
     NothingToCommit(String),
@@ -1339,8 +1346,14 @@ impl Repo {
 
     /// In a repository that follows one on GitHub, `github/...` moves with
     /// GitHub alone: one commit or push of ours on it and it could never
-    /// follow again (RV96-29).
+    /// follow again (RV96-29). Nor is the branch with the encrypted files one
+    /// to work on.
     fn check_not_followed(&self, branch: &str) -> Result<()> {
+        if branch == SEALED {
+            return Err(RepoError::Usage(format!(
+                "{SEALED} holds encrypted private files for `sc` alone: `sc push` and `sc pull` see to it (docs/private-files.md)"
+            )));
+        }
         if branch.starts_with(crate::github::link::PREFIX)
             && crate::github::link::follows(&self.root)
         {
@@ -1789,7 +1802,14 @@ impl Repo {
         }
         let v = v.ok_or(RepoError::NeedVault(1))?;
         let mut raw = Vec::new();
-        v.get(&manifest_name(&self.id, token), &mut raw)?;
+        match v.get(&manifest_name(&self.id, token), &mut raw) {
+            // Only where they are shared by key is that nothing to worry
+            // about. Anywhere else the vault lost them (RB-1).
+            Err(VaultError::NotFound(_)) if !self.bare && self.branches()?.contains_key(SEALED) => {
+                return Err(RepoError::NotShared(commit_id.into()));
+            }
+            r => r?,
+        };
         let m: PrivateManifest = serde_json::from_slice(&raw)
             .map_err(|e| RepoError::Corrupt(format!("private manifest: {e}")))?;
         for (p, h) in &m.files {
@@ -1863,7 +1883,7 @@ impl Repo {
     /// change may land use [`Repo::snapshot`], which refuses instead.
     fn snapshot_visible(&self, commit: &str, v: Option<&Vault>) -> Result<Snapshot> {
         match self.snapshot(commit, v) {
-            Err(RepoError::NeedVault(_)) if v.is_none() => {
+            Err(RepoError::NeedVault(_) | RepoError::NotShared(_)) => {
                 let c = self.read_commit(commit)?;
                 Ok((*self.public_snapshot(commit, &c)?).clone())
             }
@@ -2133,7 +2153,7 @@ impl Repo {
     /// The current commit's files, and the working tree's in the same order.
     fn head_and_working(&self) -> Result<(Snapshot, Vec<WorkEntry>)> {
         let pol = Policy::load(&self.root)?;
-        let head = self.head_snapshot(None).or_else(|e| match e {
+        let head = self.head_here(None).or_else(|e| match e {
             RepoError::NeedVault(_) => self.head_public_only(),
             e => Err(e),
         })?;
@@ -2185,6 +2205,23 @@ impl Repo {
             }
         }
         Ok(false)
+    }
+
+    /// The current commit's files as they stand in the folder: without the
+    /// private ones that never came here, since they could not be read then.
+    fn head_here(&self, v: Option<&Vault>) -> Result<Snapshot> {
+        match self.lacks_private() {
+            true => self.head_public_only(),
+            false => self.head_snapshot(v),
+        }
+    }
+
+    /// [`Repo::head_here`], as far as this side can see it.
+    fn head_here_visible(&self, v: Option<&Vault>) -> Result<Snapshot> {
+        match self.head_here(v) {
+            Err(RepoError::NeedVault(_) | RepoError::NotShared(_)) => self.head_public_only(),
+            r => r,
+        }
     }
 
     fn head_public_only(&self) -> Result<Snapshot> {
@@ -2270,6 +2307,18 @@ impl Repo {
         // unchanged, never dropped: the commit keeps its parent's private
         // manifest. This is how an agent without the key works next to
         // private files, including hidden tests.
+        // A vault that does not have them is as good as none.
+        let locked = match &parent {
+            Some(p) if opts.skip_private && v.is_some() => {
+                matches!(self.snapshot(p, v), Err(RepoError::NotShared(_)))
+            }
+            _ => false,
+        };
+        let v = v.filter(|_| !locked);
+        if let Some(v) = v {
+            // Else this commit would delete what never came here.
+            self.fill(v)?;
+        }
         let blind = v.is_none() && opts.skip_private;
         let parent_commit = match &parent {
             Some(p) => Some(self.read_commit(p)?),
@@ -2903,7 +2952,10 @@ impl Repo {
     pub fn leaks(&self) -> Result<Vec<Leak>> {
         let mut out = Vec::new();
         let mut seen_blobs = HashSet::new();
-        let mut starts: Vec<String> = self.branches()?.into_values().collect();
+        let mut all = self.branches()?;
+        // Nothing to read there, and a rule may take anything for a secret.
+        all.remove(SEALED);
+        let mut starts: Vec<String> = all.into_values().collect();
         starts.sort();
         starts.dedup();
         let mut seen_commits = HashSet::new();
@@ -3091,6 +3143,9 @@ impl Repo {
         if create {
             self.create_branch(name, None, by)?;
         }
+        if name == SEALED {
+            self.check_not_followed(name)?;
+        }
         let _lock = self.lock()?;
         let mut refs = self.read_refs()?;
         let target = refs.branches.get(name).cloned().ok_or_else(|| {
@@ -3111,10 +3166,7 @@ impl Repo {
         }
         let work = self.refuse_dirty()?;
         // Without the vault, private files are left exactly as they are.
-        let cur = match self.head()? {
-            Some(h) => self.snapshot_visible(&h, v)?,
-            None => Snapshot::new(),
-        };
+        let cur = self.head_here_visible(v)?;
         let next = self.snapshot_visible(&target, v)?;
         self.checkout(&cur, &next, &BTreeMap::new(), &work, v)?;
         refs.head = name.to_string();
@@ -3281,7 +3333,7 @@ impl Repo {
                 "a merge is already in progress: commit or `sc merge --abort`".into(),
             ));
         }
-        let mut found = self.snapshot_visible(&ours, v)?;
+        let mut found = self.head_here_visible(v)?;
         let work = if self.is_ancestor(&ours, &theirs)? {
             self.clean_or_going_on(&mut found, &self.snapshot_visible(&theirs, v)?)?
         } else {
@@ -6031,6 +6083,9 @@ pub struct SyncResult {
     pub private: usize,
     /// Commits whose private files could not be copied (no vault on one side).
     pub private_skipped: usize,
+    /// Why this person cannot read some private files that came, if so.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub locked: Option<String>,
 }
 
 /// What [`Repo::verify`] returns.
@@ -6726,14 +6781,17 @@ impl Repo {
         for id in commits {
             let c = self.read_commit(id)?;
             let Some(token) = &c.private else { continue };
+            // It may have come encrypted, before the commit.
+            if let Some(to) = to
+                && to.contains(&manifest_name(&self.id, token))?
+            {
+                continue;
+            }
             let (Some(from), Some(to)) = (from, to) else {
                 skipped += 1;
                 continue;
             };
             let mname = manifest_name(&self.id, token);
-            if to.contains(&mname)? {
-                continue;
-            }
             let mut raw = Vec::new();
             from.get(&mname, &mut raw)?;
             let m: PrivateManifest = serde_json::from_slice(&raw)
@@ -6778,6 +6836,11 @@ impl Repo {
         let old = refs.branches.get(branch).cloned();
         if old.as_deref() == Some(tip) {
             return Ok("up-to-date");
+        }
+        if branch == SEALED {
+            self.check_sealed(old.as_deref(), tip)?;
+            self.move_branch(refs, branch, Some(tip.to_string()), "push", by)?;
+            return Ok(if old.is_some() { "pushed" } else { "created" });
         }
         self.check_not_followed(branch)?;
         self.check_received_rules(refs, branch, old.as_deref(), tip, v)?;
@@ -6852,7 +6915,7 @@ impl Repo {
         self.check_rules_parse(branch, tip, v)?;
         match old {
             // The first branch of an empty repository sets up its rules.
-            None if refs.branches.is_empty() => {}
+            None if refs.branches.keys().all(|b| b == SEALED) => {}
             None => {
                 self.check_new_protected_branch(refs, branch, tip)?;
                 // A branch that is frozen today cannot be created from
@@ -7192,6 +7255,7 @@ impl Repo {
             objects,
             private,
             private_skipped,
+            locked: None,
         })
     }
 
@@ -7294,6 +7358,7 @@ impl Repo {
             objects,
             private,
             private_skipped,
+            locked: None,
         };
         let _lock = self.lock()?;
         let mut refs = self.read_refs()?;
@@ -7301,7 +7366,9 @@ impl Repo {
         if old.as_deref() == Some(tip.as_str()) {
             return Ok(res);
         }
-        self.check_not_followed(branch)?;
+        if branch != SEALED {
+            self.check_not_followed(branch)?;
+        }
         let current = refs.head == branch && !self.bare;
         // A repository that holds the locks and rules itself (the hub)
         // checks what a pull brings like a push, before anything moves:
@@ -7351,13 +7418,17 @@ impl Repo {
             }
         }
         // A forward move or a new branch, judged as a push would be.
-        if hub && backup.is_none() {
+        let sealed = branch == SEALED;
+        if hub && backup.is_none() && sealed {
+            self.check_sealed(old.as_deref(), &tip)?;
+        }
+        if hub && backup.is_none() && !sealed {
             self.check_received_rules(&refs, branch, old.as_deref(), &tip, v)?;
         }
         if judge {
             self.check_rules_parse(branch, &tip, v)?;
         }
-        if hub {
+        if hub && !sealed {
             // File locks bind every move here, a replacement included.
             self.check_received_locks(&refs, old.as_deref(), &tip)?;
             // And the names a push would be refused (RN2-12).
@@ -7379,10 +7450,7 @@ impl Repo {
         }
         let mut here = None;
         if current {
-            let cur = match &old {
-                Some(o) => self.snapshot_visible(o, v)?,
-                None => Snapshot::new(),
-            };
+            let cur = self.head_here_visible(v)?;
             let next = self.snapshot_visible(&tip, v)?;
             self.checkout(&cur, &next, &BTreeMap::new(), &work, v)?;
             here = Some(next);

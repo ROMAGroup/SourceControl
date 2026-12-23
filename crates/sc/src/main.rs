@@ -4,6 +4,7 @@
 mod cli_github;
 mod cli_host;
 mod cli_outside;
+mod cli_private;
 mod cli_repo;
 
 use clap::{Parser, Subcommand};
@@ -54,6 +55,9 @@ enum Cmd {
         #[arg(long, global = true)]
         json: bool,
     },
+    /// Who can read this repository's private files (docs/private-files.md).
+    #[command(subcommand)]
+    Private(cli_private::PrivateCmd),
     /// Files brought in from elsewhere: where from, which licence, updates.
     Origins {
         #[command(subcommand)]
@@ -177,6 +181,7 @@ fn main() -> ExitCode {
 
 fn run() -> ExitCode {
     let cli = Cli::parse();
+    config::for_agent(cli.who.by().agent.is_some());
     let r = match cli.cmd {
         Cmd::Repo(cmd) => return cli_repo::run(cmd, &cli.who),
         Cmd::Web(cmd) => return cli_outside::finish(cli_outside::web(cmd, &cli.who), &cli.who),
@@ -187,6 +192,7 @@ fn run() -> ExitCode {
             return cli_outside::finish(cli_github::origins(cmd, &cli.who), &cli.who);
         }
         Cmd::Host { cmd, json } => return cli_host::run(cmd, json, cli.who.by().person.as_deref()),
+        Cmd::Private(cmd) => return cli_private::run(cmd, &cli.who.by()),
         Cmd::Reach { cmd } => return cli_outside::finish(cli_outside::reach(cmd), &cli.who),
         Cmd::Key {
             cmd: KeyCmd::New { path },
@@ -218,7 +224,7 @@ fn key_new(path: &Path) -> Res {
 }
 
 fn open_vault(create: bool) -> Result<vault::Vault, Box<dyn std::error::Error>> {
-    let dir = config::path_var(config::VAULT_DIR)?;
+    let dir = config::vault_dir()?;
     let key = config::vault_key_from_env()?;
     Ok(config::remember(if create {
         vault::Vault::init(&dir, &key)?
@@ -288,7 +294,7 @@ fn vault_cmd(cmd: VaultCmd) -> Res {
             recovery_key,
             new_key_out,
         } => {
-            let dir = config::path_var(config::VAULT_DIR)?;
+            let dir = config::vault_dir()?;
             let rk = config::load_key_kind(&recovery_key, config::KeyKind::Recovery)?;
             let v = config::remember(vault::Vault::open(&dir, &rk)?)?;
             if v.opened_with() != vault::Slot::Recovery {
@@ -324,7 +330,7 @@ new key is stored. Copies already made elsewhere (server, backups) stay readable
             new_key_out,
             recovery_out,
         } => {
-            let dir = config::path_var(config::VAULT_DIR)?;
+            let dir = config::vault_dir()?;
             let key = match recovery_key {
                 Some(p) => config::load_key_kind(&p, config::KeyKind::Recovery)?,
                 None => config::vault_key_from_env()?,

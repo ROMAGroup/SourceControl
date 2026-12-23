@@ -8,7 +8,8 @@
 use crate::host::{Address, Client, HostError, PORT};
 use crate::hosts::Known;
 use crate::packet::{self, Kind, PIECE_HEADER, Piece};
-use crate::repo::{By, Incoming, Outgoing, Records, Repo, RepoError, SyncResult};
+use crate::repo::{Absorbed, By, Incoming, Outgoing, Records, Repo, RepoError, SEALED, SyncResult};
+use crate::ring::{self, Me, Person, Ring};
 use crate::sync::{Ask, FaultKind, Fetched, OFFER, PART, Pushed, Refs, Upload};
 use crate::vault::Vault;
 use std::cell::Cell;
@@ -41,6 +42,9 @@ const PAUSES: [Duration; 7] = [
 /// Why something with a host did not work.
 #[derive(Debug, thiserror::Error)]
 pub enum RemoteError {
+    /// These commits have private files, which go before them.
+    #[error("the private files of {} commit(s) go first", .0.len())]
+    PrivateFirst(Vec<String>),
     /// On this side.
     #[error(transparent)]
     Repo(#[from] RepoError),
@@ -64,6 +68,7 @@ impl RemoteError {
                 FaultKind::Busy | FaultKind::TooMuch | FaultKind::Stopping => 3,
                 _ => 2,
             },
+            RemoteError::PrivateFirst(_) => 2,
             RemoteError::Host(e) if e.lasting() => 2,
             RemoteError::Host(
                 HostError::Unreachable(_) | HostError::Nowhere { .. } | HostError::Silent,
@@ -96,6 +101,9 @@ impl RemoteError {
 }
 
 type Result<T> = std::result::Result<T, RemoteError>;
+
+/// Makes the new ring from the present one.
+type Change<'a> = &'a dyn Fn(&Ring) -> std::result::Result<Ring, ring::RingError>;
 
 /// How a [`Remote`] was named.
 #[derive(Clone)]
@@ -259,9 +267,155 @@ impl Remote {
         self.moved.set(before.is_some_and(nearer));
     }
 
-    /// [`Repo::push`] to the host. The host's name for the pusher is the
-    /// token's, whatever `sc` was told here.
+    /// [`Remote::push_with`] for a branch without private files.
     pub fn push(&self, repo: &Repo, branch: &str) -> Result<SyncResult> {
+        self.push_with(repo, branch, &By::default(), None)
+    }
+
+    /// [`Repo::push`] to the host. The host's name for the pusher is the
+    /// token's, whatever `sc` was told here. Private files go first and
+    /// encrypted (docs/private-files.md), which takes the vault.
+    pub fn push_with(
+        &self,
+        repo: &Repo,
+        branch: &str,
+        by: &By,
+        v: Option<&Vault>,
+    ) -> Result<SyncResult> {
+        match self.push_branch(repo, branch, false) {
+            Err(RemoteError::PrivateFirst(commits)) => {
+                let v = v.ok_or(RepoError::NeedVault(commits.len()))?;
+                self.send_private(repo, &commits, by, v, None)?;
+                let mut done = self.push_branch(repo, branch, true)?;
+                done.private = commits.len();
+                Ok(done)
+            }
+            done => done,
+        }
+    }
+
+    fn refs(&self) -> Result<Refs> {
+        let ask = Ask::Refs {
+            repository: self.repository.clone(),
+        };
+        self.run(async |c: &mut Client| Ok(c.ask(&ask).await?))
+    }
+
+    /// Brings what the host has of encrypted files here, and opens what this
+    /// person has the keys for.
+    fn take_private(
+        &self,
+        repo: &Repo,
+        by: &By,
+        v: &Vault,
+        also: Option<Person>,
+    ) -> Result<Absorbed> {
+        // A host nothing was pushed to yet does not even know which repository
+        // this is.
+        if self.refs()?.branches.contains_key(SEALED) {
+            let parcel = self.fetch(repo, vec![SEALED.into()])?;
+            repo.take_sealed(Some(&parcel), by)?;
+        } else {
+            repo.take_sealed(None, by)?;
+        }
+        let _ = std::fs::remove_dir_all(repo.parcel_dir());
+        Ok(repo.open_sealed(v, also)?)
+    }
+
+    /// Sends the private files of `commits`, encrypted, and the ring if it
+    /// changed. `change` makes the new ring from the present one; it runs
+    /// again when someone else was faster.
+    fn send_private(
+        &self,
+        repo: &Repo,
+        commits: &[String],
+        by: &By,
+        v: &Vault,
+        change: Option<Change>,
+    ) -> Result<()> {
+        let me = Me::in_vault(v).map_err(RepoError::from)?;
+        let mut tries = 5;
+        loop {
+            let found = self.take_private(repo, by, v, None)?;
+            let had = Ring::find(v, repo.id()).map_err(RepoError::from)?;
+            let ring = match (had, &by.person) {
+                (Some(r), _) => r,
+                (None, _) if repo.newest_ring()? > 0 => {
+                    return Err(RemoteError::Setup(not_yet(&found, &me)));
+                }
+                (None, Some(name)) => Ring::first(repo.id(), name, &me).map_err(RepoError::from)?,
+                (None, None) => {
+                    return Err(RemoteError::Setup(
+                        "say who you are (SC_PERSON): the first to send private files is the first who can read them".into(),
+                    ));
+                }
+            };
+            let mut ring = match change {
+                Some(f) => f(&ring).map_err(RepoError::from)?,
+                None => ring,
+            };
+            if change.is_some() {
+                // Whatever stands there under later numbers was not for us.
+                ring.number = ring.number.max(repo.newest_ring()? + 1);
+            }
+            if repo.seal(v, &me, &ring, commits, by)?.is_none() {
+                return Ok(());
+            }
+            let before = self.refs()?.branches.remove(SEALED);
+            match self.push_branch(repo, SEALED, true) {
+                Ok(_) => {
+                    ring.keep(v).map_err(RepoError::from)?;
+                    return Ok(());
+                }
+                Err(e) => {
+                    tries -= 1;
+                    // Someone else's came first: ours goes on top of it.
+                    let moved = self.refs()?.branches.remove(SEALED) != before
+                        || repo.sealed_parent()? != before;
+                    if tries == 0 || !moved {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Lets the person `name` with the key `who` read this repository's
+    /// private files. Returns this person's own key, for them to accept.
+    pub fn share(
+        &self,
+        repo: &Repo,
+        name: &str,
+        who: Person,
+        by: &By,
+        v: &Vault,
+    ) -> Result<Person> {
+        self.send_private(repo, &[], by, v, Some(&|r: &Ring| r.with(name, who)))?;
+        Ok(Me::in_vault(v).map_err(RepoError::from)?.public)
+    }
+
+    /// Takes `name` out of those who can read what is private from now on.
+    pub fn unshare(&self, repo: &Repo, name: &str, by: &By, v: &Vault) -> Result<()> {
+        self.send_private(repo, &[], by, v, Some(&|r: &Ring| r.without(name)))
+    }
+
+    /// Takes the ring that `who`, called `name`, sealed for this person.
+    pub fn accept(
+        &self,
+        repo: &Repo,
+        name: &str,
+        who: Person,
+        by: &By,
+        v: &Vault,
+    ) -> Result<Absorbed> {
+        ring::trust(v, name, who).map_err(RepoError::from)?;
+        let found = self.take_private(repo, by, v, Some(who))?;
+        repo.fill_private(v)?;
+        Ok(found)
+    }
+
+    /// `private_sent`: what its commits have of private files is there.
+    fn push_branch(&self, repo: &Repo, branch: &str, private_sent: bool) -> Result<SyncResult> {
         let tip = repo
             .branches()?
             .get(branch)
@@ -272,7 +426,11 @@ impl Remote {
             .map_err(|_| RepoError::Io(std::io::Error::other("random failed")))?;
         let attempt = crate::crypto::hex(&rnd);
         let done = self.run(async |c: &mut Client| {
-            let refs: Refs = c.ask(&Ask::Refs { repository: self.repository.clone() }).await?;
+            let refs: Refs = c
+                .ask(&Ask::Refs {
+                    repository: self.repository.clone(),
+                })
+                .await?;
             let have: Vec<String> = refs.branches.into_values().collect();
             let mut out = repo.outgoing(std::slice::from_ref(&tip), &have)?;
             // An approval given after an earlier push must still get there.
@@ -280,17 +438,15 @@ impl Remote {
             if !with_tip.contains(&tip) {
                 with_tip.push(tip.clone());
             }
-            for id in &out.commits {
-                if repo.read_commit(id)?.private.is_some() {
-                    return Err(RepoError::Usage(format!(
-                        "commit {} has private files, and a host cannot take those over the network yet. Nothing was pushed",
-                        &id[..12]
-                    ))
-                    .into());
+            if !private_sent {
+                let private = repo.with_private(&out.commits)?;
+                if !private.is_empty() {
+                    return Err(RemoteError::PrivateFirst(private));
                 }
             }
             let records = repo.records_of(&with_tip)?;
-            self.send(c, repo, branch, &tip, &mut out, &attempt, records).await
+            self.send(c, repo, branch, &tip, &mut out, &attempt, records)
+                .await
         })?;
         Ok(SyncResult {
             branch: branch.to_string(),
@@ -304,6 +460,7 @@ impl Remote {
             objects: done.objects,
             private: 0,
             private_skipped: 0,
+            locked: None,
         })
     }
 
@@ -343,12 +500,17 @@ impl Remote {
         Ok(c.same(&finish).await?)
     }
 
-    /// Fetches what the host has and `into` lacks into a parcel.
-    fn fetch(&self, into: &Repo) -> Result<Repo> {
+    /// Fetches what the host has on `only` (or all) of its branches and `into`
+    /// lacks into a parcel.
+    fn fetch(&self, into: &Repo, only: Vec<String>) -> Result<Repo> {
         let dir = into.parcel_dir();
         let have: Vec<String> = into.branches()?.into_values().take(1000).collect();
         self.run(async |c: &mut Client| {
-            let ask = Ask::Fetch { repository: self.repository.clone(), have: have.clone() };
+            let ask = Ask::Fetch {
+                repository: self.repository.clone(),
+                have: have.clone(),
+                branches: only.clone(),
+            };
             let Fetched { refs, objects, bytes } = c.ask(&ask).await?;
             if refs.id != into.id() {
                 return Err(RepoError::Usage(
@@ -386,13 +548,21 @@ impl Remote {
         by: &By,
         v: Option<&Vault>,
     ) -> Result<SyncResult> {
-        let parcel = self.fetch(repo)?;
+        // Without the vault the encrypted files are of no use here.
+        let mut only = vec![branch.to_string()];
+        only.extend(v.map(|_| SEALED.to_string()));
+        let parcel = self.fetch(repo, only)?;
         if !parcel.branches()?.contains_key(branch) {
             return Err(
                 RepoError::Usage(format!("the host has no branch named {branch:?}")).into(),
             );
         }
-        let done = repo.pull_parcel(&parcel, branch, take_remote, by, v)?;
+        let locked = open_private(repo, &parcel, by, v)?;
+        if let Some(v) = v {
+            repo.fill_private(v)?;
+        }
+        let mut done = repo.pull_parcel(&parcel, branch, take_remote, by, v)?;
+        done.locked = locked;
         // Everything in it is in the repository now, or not wanted.
         let _ = std::fs::remove_dir_all(repo.parcel_dir());
         Ok(done)
@@ -400,25 +570,76 @@ impl Remote {
 
     /// [`Repo::clone_from`] a host. If it is cut off, run it again: what
     /// arrived is still there.
-    pub fn clone_to(&self, url: &str, dst: &Path, by: &By) -> Result<(Repo, Vec<SyncResult>)> {
+    pub fn clone_to(
+        &self,
+        url: &str,
+        dst: &Path,
+        by: &By,
+        v: Option<&Vault>,
+    ) -> Result<(Repo, Vec<SyncResult>)> {
         let unfinished = Repo::open(dst).ok().filter(|r| {
             r.host_remote().as_deref() == Some(url) && r.branches().is_ok_and(|b| b.is_empty())
         });
         let repo = match unfinished {
             Some(r) => r,
             None => {
-                let ask = Ask::Refs {
-                    repository: self.repository.clone(),
-                };
-                let refs: Refs = self.run(async |c: &mut Client| Ok(c.ask(&ask).await?))?;
+                let refs = self.refs()?;
                 Repo::new_clone(dst, &refs.id, &refs.head, url)?
             }
         };
-        let parcel = self.fetch(&repo)?;
-        let done = repo.clone_parcel(&parcel, by)?;
+        let mut only = Vec::new();
+        if v.is_none() {
+            only.extend(self.refs()?.branches.into_keys().filter(|b| b != SEALED));
+        }
+        let parcel = self.fetch(&repo, only)?;
+        let locked = open_private(&repo, &parcel, by, v)?;
+        let mut done = repo.clone_parcel(&parcel, by, v)?;
+        if let Some(d) = done.first_mut() {
+            d.locked = locked;
+        }
         let _ = std::fs::remove_dir_all(repo.parcel_dir());
         Ok((repo, done))
     }
+}
+
+/// Why this person cannot read a repository's private files yet.
+fn not_yet(found: &Absorbed, me: &Me) -> String {
+    match found.stranger {
+        Some(p) => format!(
+            "someone whose key you did not accept yet lets you read this repository's private files. If this is the key they told you themselves, `sc private accept {p}`"
+        ),
+        None => format!(
+            "others have private files here, and you cannot read them yet. Send one of them your key, {}, and ask for `sc private share`",
+            me.public
+        ),
+    }
+}
+
+/// What came encrypted goes into the vault, before the commits it belongs to.
+/// Says what could not be opened, if anything.
+fn open_private(repo: &Repo, parcel: &Repo, by: &By, v: Option<&Vault>) -> Result<Option<String>> {
+    let Some(v) = v else { return Ok(None) };
+    repo.take_sealed(Some(parcel), by)?;
+    let found = repo.open_sealed(v, None)?;
+    let broken = (found.broken > 0).then(|| {
+        format!(
+            "the encrypted private files of {} commit(s) are damaged, or were never any: whoever made them has them (`sc log`)",
+            found.broken
+        )
+    });
+    if found.locked == 0 {
+        return Ok(broken);
+    }
+    let me = Me::in_vault(v).map_err(RepoError::from)?;
+    let has = Ring::find(v, repo.id()).map_err(RepoError::from)?.is_some();
+    Ok(Some(if has {
+        format!(
+            "the private files of {} commit(s) are locked for you: they were made after someone took you out of those who can read them",
+            found.locked
+        )
+    } else {
+        not_yet(&found, &me)
+    }))
 }
 
 /// Sends `wants`, many small ones to a message.

@@ -29,6 +29,7 @@ mod python_stdlib;
 pub mod remote;
 pub mod repo;
 pub mod report;
+pub mod ring;
 pub mod scan;
 pub mod sync;
 pub mod text;

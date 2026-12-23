@@ -509,8 +509,7 @@ impl Repo {
 
     /// What a host checks in a parcel before the ordinary push judges it,
     /// because only a host knows who is at the other end:
-    /// - no private files: their contents travel vault to vault, which does
-    ///   not work over the network yet;
+    /// - private files came before the commit they belong to, encrypted;
     /// - every new commit says it is by `by`, unless `others` (an admin
     ///   bringing in someone's work or an imported history). Otherwise a
     ///   person could write a change in someone else's name and approve it
@@ -524,11 +523,7 @@ impl Repo {
             }
             let c = self.read_commit(&id)?;
             let short = &id[..12];
-            if c.private.is_some() {
-                return Err(RepoError::Usage(format!(
-                    "commit {short} has private files, and the host cannot take those over the network yet: nothing was pushed"
-                )));
-            }
+            to.check_sealed_there(&id, &c)?;
             let own = c.by.person == by.person && (by.agent.is_none() || c.by.agent == by.agent);
             if !own && !others {
                 return Err(RepoError::Governance(format!(
@@ -630,11 +625,17 @@ impl Repo {
     }
 
     /// Fills a working copy just made by [`Repo::new_clone`].
-    pub fn clone_parcel(&self, parcel: &Repo, by: &By) -> Result<Vec<SyncResult>> {
+    pub fn clone_parcel(
+        &self,
+        parcel: &Repo,
+        by: &By,
+        v: Option<&Vault>,
+    ) -> Result<Vec<SyncResult>> {
         let refs = parcel.read_refs()?;
         refs.branches
             .keys()
-            .map(|b| self.pull_opened(parcel, b, false, by, None, None, false))
+            .filter(|b| *b != SEALED)
+            .map(|b| self.pull_opened(parcel, b, false, by, v, None, false))
             .collect()
     }
 

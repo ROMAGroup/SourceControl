@@ -107,6 +107,9 @@ pub enum Ask {
     /// each offer, and after an `End` from the host come the wanted ones and
     /// a [`Vec<Records>`](Records) as an answer.
     Fetch {
+        /// Only these branches; all if none is named.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        branches: Vec<String>,
         /// Which repository.
         repository: String,
         /// Commits the client has: its branches' tips.

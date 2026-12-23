@@ -277,6 +277,7 @@ impl Repo {
 
     /// The files of `next` stand here now, not the held ones of that name.
     pub(super) fn landed(&self, next: &Snapshot) -> Result<()> {
+        self.note_lacking(next)?;
         let was = self.read_held()?;
         let mut held = was.clone();
         for (p, h) in &was.now.files {
