@@ -1044,6 +1044,26 @@ fn t236_room_is_promised_before_it_is_taken_and_only_while_there_is_some() {
     w.grow(&again, 510_000_000, all).unwrap();
 }
 
+/// The machine's clock was a year ahead for a while, then was put right.
+#[test]
+fn t236_an_upload_from_a_wrong_clock_ends_like_any_other() {
+    let w = Shared::new(1 << 30);
+    let u = w.announce(0, "main", 1 << 30).unwrap();
+    w.grow(&u, 1000, 1 << 30).unwrap();
+    w.db.write("a year ahead", LONG, |tx| {
+        for t in ["holds", "uploads"] {
+            tx.run(&format!("UPDATE {t} SET until = until + 31536000000"), [])?;
+        }
+        uploads::sweep(tx, &jobs::Limits::default(), &[])
+    })
+    .unwrap();
+    assert!(w.held().1 <= 86_400_000, "{:?}", w.held());
+    // It keeps no room meanwhile, and its client can still go on with it.
+    w.announce(1, "main", 1 << 30).unwrap();
+    assert_eq!(w.held().0, 16 << 20);
+    assert_eq!(w.announce(0, "main", 9000).unwrap().id, u.id);
+}
+
 /// The disk's free space shrinks as an upload arrives. That must not count
 /// twice, or a push of more than half of it would stop half way.
 #[test]
