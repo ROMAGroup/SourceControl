@@ -92,6 +92,9 @@ enum QueueCmd {
 
 type Res = Result<ExitCode, Box<dyn std::error::Error>>;
 
+/// Said at every start, until checks run where they cannot do this (T210).
+const TRUST: &str = "note: the checks of every branch in line run with your rights, and could change the shared repository itself. Start a lander only where you trust everyone who can put a branch in line (docs/queue.md, \"Limits\")";
+
 pub fn run(args: QueueArgs, who: &Who) -> Res {
     let (onto, json) = (args.onto, args.json);
     let by = who.by();
@@ -229,6 +232,7 @@ pub fn run(args: QueueArgs, who: &Who) -> Res {
                 vault_opt()?,
                 hub_vault,
             )?;
+            eprintln!("{TRUST}");
             return work(lander, once, json);
         }
     }

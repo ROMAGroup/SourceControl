@@ -173,6 +173,9 @@ pub struct Lander {
     failures: HashMap<String, String>,
     /// The last answer for an entry, and what it was worked out from.
     seen: HashMap<u64, (String, Option<Blocked>)>,
+    /// Commits whose result here is not enough: the shared repository has a
+    /// newer, worse one from elsewhere.
+    distrusted: HashSet<String>,
     /// Something in the shared repository could not be read or written: no
     /// entry's fault.
     shared_fault: std::cell::Cell<bool>,
@@ -210,10 +213,21 @@ impl Lander {
             onto: opts.onto.clone(),
             trying: vec![],
         }));
+        let bench_at = bench.to_path_buf();
+        let bench_held = own_bench(&hub, bench)?;
+        // A lander that was killed left the copies it was testing.
+        let scratch = bench_at.join("copies");
+        if scratch.exists() {
+            let _ = fs::remove_dir_all(&scratch);
+        }
+        if !scratch.exists() {
+            stream::private_dir().create(&scratch)?;
+        }
         let (shown, at) = (live.clone(), hub.queue_path("live.json"));
         let limits = Arc::new(CheckLimits {
             each: opts.check_limit,
             stop: AtomicBool::new(false),
+            scratch: scratch.clone(),
             started: Box::new(move |check| {
                 let mut l = shown.lock().expect("live");
                 for t in &mut l.trying {
@@ -223,8 +237,6 @@ impl Lander {
             }),
             last: std::sync::Mutex::new(None),
         });
-        let bench_at = bench.to_path_buf();
-        let bench_held = own_bench(&hub, bench)?;
         let mut l = Lander {
             bench: open_bench(&hub, bench, false)?,
             bench_at,
@@ -241,6 +253,7 @@ impl Lander {
             looked: None,
             failures: HashMap::new(),
             seen: HashMap::new(),
+            distrusted: HashSet::new(),
             shared_fault: Default::default(),
             _held: [held, bench_held],
         };
@@ -277,6 +290,8 @@ impl Lander {
         if let Some(p) = table.pause(&onto) {
             return Ok(idle(format!("stopped by {}: {}", p.by.display(), p.why)));
         }
+        // It may have begun to follow GitHub while this one works.
+        self.hub.check_not_followed(&onto)?;
         let tip = self.follow()?;
         self.can_judge(&tip)?;
         if let Some(step) = self.settle_landed(&table, &tip)? {
@@ -719,7 +734,7 @@ impl Lander {
         if e.tries > MOST_TRIES {
             let onto = &self.opts.onto;
             let why = format!(
-                "it was tried {MOST_TRIES} times and never got through: {onto}, its rules or its approvals kept changing meanwhile. Put it in line again when they stand still."
+                "it was tried {MOST_TRIES} times and never got through: {onto}, its rules, its approvals or results from elsewhere kept changing meanwhile. Put it in line again when they stand still."
             );
             return self.send_back(&e, refused(why));
         }
@@ -737,7 +752,7 @@ impl Lander {
         // A new result would make an approval of what an audit found too
         // old, so this lander's own earlier one is used. (What lands is
         // tested in any case: `merge_tested`.)
-        if approved && self.has_result(&commit, tip)? {
+        if approved && !self.distrusted.remove(&commit) && self.has_result(&commit, tip)? {
             return self.land(&e, &commit, tip);
         }
         self.show(Some(&e));
@@ -802,6 +817,28 @@ impl Lander {
         Ok(matches!(status, CheckStatus::Passed { .. }))
     }
 
+    /// Whether the shared repository has a newer result of `commit` than the
+    /// bench, and a worse one: someone else's test failed there, or they say
+    /// so. It decides there, until this lander tests again.
+    fn outdone(&self, commit: &str, tip: &str) -> Result<bool> {
+        let onto = &self.opts.onto;
+        let gov = (self.bench).branch_rules(onto, Some(tip), self.v.as_ref())?;
+        let start = self.bench.merge_base(tip, commit)?;
+        let best = |r: &Repo| {
+            let until = results_count_until();
+            r.best_record(&gov, commit, onto, start.as_deref(), until)
+        };
+        let theirs = match self.shared(best(&self.hub))? {
+            Ok(r) => r,
+            Err(_) => return Ok(false),
+        };
+        let bad = !theirs.passed()
+            || theirs.replay == "failed"
+            || !theirs.blocking_audits(&gov).is_empty();
+        Ok(bad
+            && best(&self.bench)?.map_or(true, |ours| ours.time <= theirs.time && ours != theirs))
+    }
+
     /// Merges `e` onto `tip` on the bench. Gives the commit to test, or why
     /// it cannot be merged.
     fn combine(&mut self, e: &Queued, tip: &str) -> Result<std::result::Result<String, Why>> {
@@ -829,15 +866,20 @@ impl Lander {
         let (onto, v) = (&self.opts.onto, self.v.as_ref());
         // Results are told apart by the second, and of two in the same one
         // the failure counts: a second try is a new result only after it.
-        while self
-            .bench
-            .check_records(commit)?
-            .iter()
-            .any(|r| r.time == now())
-        {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let r = self.bench.verify(commit, onto, runner, &self.by, v)?;
+        // One from elsewhere can be dated a little ahead and still count.
+        let seen = loop {
+            let mut all = self.bench.check_records(commit)?;
+            all.extend(self.shared(self.hub.check_records(commit))?);
+            let until = results_count_until();
+            let seen = all.iter().map(|r| r.time).filter(|t| *t <= until).max();
+            match seen {
+                Some(t) if t == now() || t == until => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                seen => break seen.unwrap_or(0),
+            }
+        };
+        let r = (self.bench).verify_after(commit, onto, runner, &self.by, v, seen)?;
         let rec = &r.record;
         if let Some(c) = rec.checks.iter().find(|c| !c.ok) {
             let said = r.output.into_iter().find(|(n, _)| *n == c.name);
@@ -865,7 +907,7 @@ impl Lander {
         let v = self.v.as_ref();
         let gov = self.bench.branch_rules(&self.opts.onto, Some(commit), v)?;
         let snap = self.bench.snapshot(commit, v)?;
-        let dir = scratch_dir("queue")?;
+        let dir = self.bench.scratch("queue")?;
         let run = self
             .bench
             .export(&snap, &dir, v)
@@ -1113,7 +1155,7 @@ impl Lander {
         let landed = match self.merge_tested(e, commit, tip)? {
             Ok(c) => c,
             Err(NotLanded::Fails(check, said)) => return self.blame(e, tip, false, check, &said),
-            Err(NotLanded::Refused(err)) => return self.refused_late(e, tip, err),
+            Err(NotLanded::Refused(err)) => return self.refused_late(e, commit, tip, err),
         };
         // That may have taken a while. Taken out, replaced or stopped
         // meanwhile: no.
@@ -1135,7 +1177,9 @@ impl Lander {
                     what: format!("{onto} moved meanwhile; {} is tried again", e.name()),
                 });
             }
-            Err(err) if err.exit_code() == 1 => return self.refused_late(e, tip, err),
+            Err(err) if err.exit_code() == 1 => {
+                return self.refused_late(e, commit, tip, err);
+            }
             // The shared repository could not be written: not the entry's
             // fault. Anything else may be.
             Err(err @ (RepoError::Io(_) | RepoError::Locked(_) | RepoError::Vault(_))) => {
@@ -1276,7 +1320,13 @@ impl Lander {
 
     /// The rules refuse what passed the tests: something changed while it
     /// ran (a lock, a freeze), or only the merge itself shows it.
-    fn refused_late(&mut self, e: &Queued, tip: &str, err: RepoError) -> Result<Step> {
+    fn refused_late(
+        &mut self,
+        e: &Queued,
+        commit: &str,
+        tip: &str,
+        err: RepoError,
+    ) -> Result<Step> {
         self.reset(tip)?;
         self.seen.clear();
         if self.moved(tip)? {
@@ -1284,6 +1334,15 @@ impl Lander {
         }
         if let RepoError::Conflicts(files) = err {
             return self.send_back(e, self.conflict(e, files));
+        }
+        if self.outdone(commit, tip)? {
+            self.distrusted.insert(commit.to_string());
+            return Ok(Step::Again {
+                what: format!(
+                    "someone else's result says that {} fails; it is tested again",
+                    e.name()
+                ),
+            });
         }
         let day = (now() / 86_400) as i64;
         match self.judge_entry(e, tip, &self.opts.onto, day)? {

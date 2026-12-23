@@ -1089,3 +1089,158 @@ fn rt_h5_branches_that_go_away() {
     let r = l.step();
     assert!(matches!(r, Err(RepoError::Usage(_))), "{r:?}");
 }
+
+// ---- from the review of #114 ----
+
+/// A failure of `c` that says it was found `ahead` seconds from now, pushed
+/// by someone else.
+fn failure_from_elsewhere(q: &mut Q, c: &str, ahead: u64) {
+    let evil = agent("codex");
+    q.w.verify(c, "main", None, &evil, None).unwrap();
+    let p = q.w.root().join(".sc/checks").join(format!("{c}.jsonl"));
+    let mut r: serde_json::Value =
+        serde_json::from_str(fs::read_to_string(&p).unwrap().trim()).unwrap();
+    r["time"] = (r["time"].as_u64().unwrap() + ahead).into();
+    r["checks"][0]["ok"] = false.into();
+    fs::write(&p, format!("{r}\n")).unwrap();
+    q.w.create_branch("mine", Some(c), &evil).unwrap();
+    q.w.push(&q.hub, "mine", &evil, None, None).unwrap();
+}
+
+/// Dated as far ahead as still counts, too.
+#[test]
+fn rv114_a_made_up_failure_a_little_ahead_on_a_plain_change() {
+    for ahead in [0, 50, 60] {
+        let mut q = Q::new(&rules());
+        let c = q.branch("a", &[("f", "x")], &agent("ann-bot"));
+        let e = q.add("a", &agent("ann-bot"));
+        failure_from_elsewhere(&mut q, &c, ahead);
+        drain(&mut q.lander());
+        let e = q.entry(e.id);
+        assert_eq!((e.state, e.failed), (QueueState::Landed, 0), "{:?}", e.why);
+    }
+}
+
+#[test]
+fn rv114_a_made_up_failure_a_little_ahead_on_an_approved_change() {
+    let bob = Key::generate().unwrap();
+    let mut q = Q::new(&format!(
+        "{}protect core/\napprover bob {}\n",
+        rules(),
+        gov::public_key_hex(&bob).unwrap()
+    ));
+    let c = q.branch("a", &[("core/x", "x")], &person("ann"));
+    let by = person("bob");
+    q.w.approve("a", "main", &bob, "bob", false, "read", &by)
+        .unwrap();
+    let e = q.add("a", &person("ann"));
+    failure_from_elsewhere(&mut q, &c, 50);
+    drain(&mut q.lander());
+    let e = q.entry(e.id);
+    assert_eq!(e.state, QueueState::Landed, "{:?}", e.why);
+}
+
+/// Who approves tried it first where the check cannot work.
+#[test]
+fn rv114_the_approvers_own_failed_try_does_not_send_it_back() {
+    let bob = Key::generate().unwrap();
+    let ann = person("ann");
+    let tool = tempfile::NamedTempFile::new().unwrap();
+    let t = tool.path().display().to_string();
+    let mut q = Q::new(&format!(
+        "branch main\ncheck tests test -e {t} && {{ ! test -e tests/expected.txt || cmp src/value.txt tests/expected.txt; }}\napprover bob {}\n",
+        gov::public_key_hex(&bob).unwrap()
+    ));
+    let files = |v| [("src/value.txt", v), ("tests/expected.txt", v)];
+    q.branch("base", &files("3\n"), &ann);
+    q.add("base", &ann);
+    let mut l = q.lander();
+    drain(&mut l);
+    q.w.switch("main", None, false, &ann).unwrap();
+    q.w.pull(&q.hub, "main", false, &ann, None, None).unwrap();
+    let c = q.branch("a", &files("4\n"), &ann);
+    let e = q.add("a", &ann);
+    drain(&mut l);
+    assert!(q.entry(e.id).blocked.is_some());
+    std::thread::sleep(Duration::from_millis(1100));
+    let by = person("bob");
+    fs::rename(&t, format!("{t}.away")).unwrap();
+    q.w.verify(&c, "main", None, &by, None).unwrap();
+    fs::rename(format!("{t}.away"), &t).unwrap();
+    q.w.approve("a", "main", &bob, "bob", false, "read", &by)
+        .unwrap();
+    q.w.push(&q.hub, "a", &by, None, None).unwrap();
+    drain(&mut l);
+    let e = q.entry(e.id);
+    assert_eq!(e.state, QueueState::Landed, "{:?}", e.why);
+}
+
+/// A branch with the name of a commit does not stand in for it.
+#[test]
+fn rv114_a_whole_commit_id_is_that_commit() {
+    let mut q = Q::new(&rules());
+    let me = agent("claude");
+    let other = q.branch("g", &[("fine", "x")], &me);
+    let meant = q.branch("a", &[("other", "x")], &me);
+    let r = q.w.root().join(".sc/refs.json");
+    let s = fs::read_to_string(&r).unwrap();
+    let with = format!("\"{meant}\": \"{other}\", \"g\"");
+    fs::write(&r, s.replacen("\"g\"", &with, 1)).unwrap();
+    assert_eq!(q.w.branches().unwrap()[&meant], other);
+    let v = q.w.verify(&meant, "main", None, &me, None).unwrap();
+    assert_eq!(v.record.commit, meant);
+}
+
+/// Stopped between the two lines that put a person's newer commit in the
+/// place of someone else's, the branch is still in line.
+#[test]
+fn rv114_a_crash_while_one_is_replaced_leaves_the_branch_in_line() {
+    let mut q = Q::new(&rules());
+    q.put("a", &[("f", "x")]);
+    q.more("a", &[("f", "y")], &person("ann"));
+    let new = q.add("a", &person("ann"));
+    assert_eq!(q.w.queue_status("main").unwrap().waiting.len(), 1);
+    let log = q.hub.join(".sc/queue/log.jsonl");
+    let s = fs::read_to_string(&log).unwrap();
+    let cut = s.trim_end().rfind('\n').unwrap() + 1;
+    fs::write(&log, &s[..cut + 20]).unwrap();
+    fs::remove_file(q.hub.join(".sc/queue/state.json")).unwrap();
+    let line = q.w.queue_status("main").unwrap().waiting;
+    assert!(line.iter().any(|e| e.commit == new.commit), "{line:?}");
+    drain(&mut q.lander());
+    assert_eq!(q.state(new.id), QueueState::Landed);
+}
+
+/// A check that never stops printing does not fill the disk.
+#[test]
+fn rv114_a_check_that_prints_for_ever_is_stopped() {
+    let mut q = Q::new("check tests ! test -e loud || yes\n");
+    let e = q.put("a", &[("loud", "x")]);
+    let from = Instant::now();
+    let opts = LanderOpts {
+        retries: 0,
+        ..Default::default()
+    };
+    drain(&mut q.lander_with(opts, None).unwrap());
+    assert!(from.elapsed() < Duration::from_secs(60));
+    let why = q.entry(e.id).why.unwrap();
+    assert!(why.output.unwrap().contains("printed more than 64 MiB"));
+}
+
+/// A lander that was killed leaves the copy it tested, with what is private
+/// in it: the next one clears it.
+#[test]
+fn rv114_the_next_lander_clears_the_copies_of_one_that_was_killed() {
+    let q = Q::new(&rules());
+    drop(q.lander());
+    let left = q.d.path().join("bench/copies/sc-verify-0123/plans");
+    fs::create_dir_all(&left).unwrap();
+    fs::write(left.join("a"), "private").unwrap();
+    drop(q.lander());
+    assert_eq!(
+        fs::read_dir(q.d.path().join("bench/copies"))
+            .unwrap()
+            .count(),
+        0
+    );
+}

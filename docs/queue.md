@@ -23,6 +23,12 @@ folder), once:
 ```sh
 sc queue run                 # keeps working; Ctrl-C ends it, nothing is lost
 ```
+**Only where everyone who can put a branch in line is trusted.** The tests in
+a branch run with the lander's rights, and nothing keeps them from writing to
+the shared repository itself: then a commit is on `main` that no rule, test or
+person has seen. `sc queue run` says so at every start. Running checks where
+they cannot reach it comes next ([Limits](#limits), T210).
+
 Anyone, person or agent, from their own clone:
 ```sh
 sc queue add my-branch       # its commit as it is now; again after a fix
@@ -57,6 +63,10 @@ Where the rules list runners, start it as one of them:
    sent back: the queue could not go on. If
    `main` moved meanwhile (someone pushed by hand), it is merged and tested
    again.
+
+Results other people pushed do not stand in for a test: they may be made up.
+When one of them says that a commit fails which passed here, the lander tests
+it once more, and what it finds then is the newest result.
 
 When a check fails, `main` is tested by itself, unless it passed here before:
 - **`main` fails too:** nobody is blamed. The queue says `main` is broken and
@@ -113,17 +123,25 @@ The queue is as public as the shared repository, so:
   finds nothing in the last 64 KiB of it.
 - A reason that names a private file, or a folder of only private ones, or
   looks like a secret is replaced by where to see it.
+- A check sees the lander's environment, except `SC_...`. One that prints a
+  variable puts it in the queue, unless the scanner knows it for a secret: keep
+  keys out of the environment you start the lander in.
 
 ## Limits
 - **It runs the repository's checks with the rights of whoever started it**,
-  on code nobody may have read yet. Start it as an account that may do no
-  more than that (T131, T210).
+  on code nobody may have read yet (T131, T210). An account of its own keeps
+  them from the rest of the computer, not from the shared repository, which
+  that account must be able to write to. A runner's key file is within their
+  reach too. Until checks run in a sandbox: only branches of people and agents
+  you trust, and the rules list runners.
+- A check that prints more than 64 MiB is stopped and has failed.
 - One lander per shared repository, testing one change at a time: with slow
   checks the line is as slow as they are. Testing several together comes
   next.
 - Checks run in a fresh copy each time, so a build starts cold.
 - Killed with no warning (`kill -9`, power), a lander leaves the check it ran
-  running until that ends by itself. Ctrl-C and a plain `kill` end both, but
+  running until that ends by itself, and the copy it tested, private files too,
+  in the bench's folder until the next one starts. Ctrl-C and a plain `kill` end both, but
   not what a check moved into a session of its own (`setsid`), and on Windows
   not what a check left running after it had ended.
 - An audit that looks at all files instead of what changed refuses an approved

@@ -846,6 +846,12 @@ fn t209_nothing_lands_on_a_branch_that_follows_github() {
         let before = q.hub().branches().unwrap()["github/main"].clone();
         // In line before it follows, and after.
         let early = add("a").unwrap();
+        let opts = || LanderOpts {
+            onto: "github/main".into(),
+            ..Default::default()
+        };
+        // One that is at work already ends too, and blames nobody.
+        let at_work = q.lander_with(opts(), None).unwrap();
         let root = if shared { &q.hub } else { q.w.root() };
         let link = root.join(".sc/local/github.json");
         fs::create_dir_all(link.parent().unwrap()).unwrap();
@@ -853,11 +859,11 @@ fn t209_nothing_lands_on_a_branch_that_follows_github() {
         let e = add("b").unwrap_err();
         assert!(e.to_string().contains("only follows GitHub"), "{e}");
         if shared {
-            let opts = LanderOpts {
-                onto: "github/main".into(),
-                ..Default::default()
-            };
-            let e = q.lander_with(opts, None).err().unwrap();
+            let mut at_work = at_work;
+            let e = at_work.step().unwrap_err();
+            assert!(e.to_string().contains("only follows GitHub"), "{e}");
+            drop(at_work);
+            let e = q.lander_with(opts(), None).err().unwrap();
             assert!(e.to_string().contains("only follows GitHub"), "{e}");
             assert_eq!(q.state(early.id), QueueState::Waiting);
             assert_eq!(q.hub().branches().unwrap()["github/main"], before);

@@ -999,6 +999,8 @@ struct CheckLimits {
     each: std::time::Duration,
     /// Set to end the running check and refuse the rest.
     stop: AtomicBool,
+    /// Where copies to test and what checks print are put.
+    scratch: PathBuf,
     /// Told the name of each check as it starts.
     started: Box<dyn Fn(&str) + Send + Sync>,
     /// The last run of checks here: the commands, and the name and output
@@ -2448,7 +2450,7 @@ impl Repo {
         let gov = self.branch_rules(&refs.head, parent.as_deref(), v)?;
         let mut merged_checks: Option<Vec<CheckRun>> = None;
         if merge.as_ref().is_some_and(|m| m.needs_checks) {
-            let dir = scratch_dir("merged")?;
+            let dir = self.scratch("merged")?;
             let run = (|| {
                 for e in &entries {
                     let to = dir.join(&e.rel);
@@ -4597,6 +4599,14 @@ impl Repo {
         }
     }
 
+    /// A new folder for a copy to test.
+    fn scratch(&self, what: &str) -> Result<PathBuf> {
+        match &self.limits {
+            None => scratch_dir(what),
+            Some(l) => scratch_in(&l.scratch, what),
+        }
+    }
+
     /// Proves a commit: runs the checks that `into`'s rules name on a clean
     /// copy of exactly that commit, then **replays** them with every test
     /// file the change edited or deleted put back as it was. If the edited
@@ -4611,6 +4621,20 @@ impl Repo {
         runner: Option<(&str, &crypto::Key)>,
         by: &By,
         v: Option<&Vault>,
+    ) -> Result<Verified> {
+        self.verify_after(rev, into, runner, by, v, 0)
+    }
+
+    /// [`Repo::verify`], with a result that is newer than one dated `seen`:
+    /// for who tests again knowing of that one, from a clock that is ahead.
+    fn verify_after(
+        &self,
+        rev: &str,
+        into: &str,
+        runner: Option<(&str, &crypto::Key)>,
+        by: &By,
+        v: Option<&Vault>,
+        seen: u64,
     ) -> Result<Verified> {
         let commit = self.resolve(rev)?;
         let into_tip = self.branches()?.get(into).cloned().ok_or_else(|| {
@@ -4666,7 +4690,7 @@ impl Repo {
                 held_out += 1;
             }
         }
-        let dir = scratch_dir("verify")?;
+        let dir = self.scratch("verify")?;
         let result = (|| {
             self.export(&snap, &dir, v)?;
             let checks = self.run_checks(&dir, &gov.checks)?;
@@ -4735,7 +4759,7 @@ impl Repo {
                 .iter()
                 .flat_map(|r| r.audits.iter().map(gov::AuditSummary::of))
                 .collect(),
-            time: now(),
+            time: now().max(seen.saturating_add(1)),
             runner: None,
             key: None,
             sig: None,
@@ -4904,7 +4928,9 @@ impl Repo {
             }
         }
         let fresh_copy = || -> std::io::Result<PathBuf> {
-            let d = scratch_dir("audit-run").map_err(|e| std::io::Error::other(e.to_string()))?;
+            let d = self
+                .scratch("audit-run")
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
             if let Err(e) = self.export(&checks_snap, &d, v) {
                 let _ = fs::remove_dir_all(&d);
                 return Err(std::io::Error::other(e.to_string()));
@@ -4994,7 +5020,9 @@ impl Repo {
             .map(|(p, e)| (p.clone(), e.clone()))
             .collect();
         let fresh_copy = || -> std::io::Result<PathBuf> {
-            let d = scratch_dir("audit-run").map_err(|e| std::io::Error::other(e.to_string()))?;
+            let d = self
+                .scratch("audit-run")
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
             let made = (|| {
                 write_copy(&d)?;
                 for e in entries {
@@ -5065,10 +5093,10 @@ impl Repo {
         let stop = self.limits.as_ref().map_or(&never, |l| &l.stop);
         for r in &job.rules {
             let is_command = matches!(r.kind, audit::AuditKind::Command(_));
-            let dir = scratch_dir("audit")?;
-            let meta = scratch_dir("audit-meta")?;
+            let dir = self.scratch("audit")?;
+            let meta = self.scratch("audit-meta")?;
             let tools = if is_command {
-                Some(scratch_dir("audit-tools")?)
+                Some(self.scratch("audit-tools")?)
             } else {
                 None
             };
@@ -6254,7 +6282,11 @@ enum CheckStatus {
 /// A new directory in the system's temporary folder, readable only by its
 /// owner: with a vault it can hold private files in plaintext (RT AU-10).
 pub(crate) fn scratch_dir(what: &str) -> Result<PathBuf> {
-    let d = std::env::temp_dir().join(format!("sc-{what}-{}", random_hex(8)?));
+    scratch_in(&std::env::temp_dir(), what)
+}
+
+fn scratch_in(at: &Path, what: &str) -> Result<PathBuf> {
+    let d = at.join(format!("sc-{what}-{}", random_hex(8)?));
     stream::private_dir().create(&d)?;
     Ok(d)
 }
@@ -6341,7 +6373,7 @@ fn run_checks_within(
     checks: &[(String, String)],
     limits: &CheckLimits,
 ) -> Result<Vec<CheckRun>> {
-    let out_dir = scratch_dir("output")?;
+    let out_dir = scratch_in(&limits.scratch, "output")?;
     let out = out_dir.join("output.txt");
     let run = |(name, command): &(String, String)| -> Result<CheckRun> {
         if limits.stop.load(Relaxed) {
@@ -6358,10 +6390,18 @@ fn run_checks_within(
             Ok(Some(s)) => (Some(s), None),
             Ok(None) => (
                 None,
-                Some(format!(
-                    "stopped: it was still running after {} minute(s)",
-                    limits.each.as_secs().div_ceil(60)
-                )),
+                Some(match fs::metadata(&out) {
+                    Ok(m) if m.len() > audit::MOST_SAID => {
+                        format!(
+                            "stopped: it printed more than {} MiB",
+                            audit::MOST_SAID >> 20
+                        )
+                    }
+                    _ => format!(
+                        "stopped: it was still running after {} minute(s)",
+                        limits.each.as_secs().div_ceil(60)
+                    ),
+                }),
             ),
             Err(e) => (None, Some(format!("could not start: {e}"))),
         };

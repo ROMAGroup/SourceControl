@@ -1042,7 +1042,7 @@ fn checks_pass(
         let left = deadline.saturating_duration_since(Instant::now());
         // The project's own checks run in their usual environment; only an
         // audit's own command gets Python isolated.
-        match run_shell(cmd, dir, &envs, false, left, ctx.stop, out) {
+        match run_shell(cmd, dir, &envs, false, left, ctx.stop, u64::MAX, out) {
             Ok(Some(s)) if s.success() => {}
             Ok(Some(_)) => return ChecksOutcome::Failed,
             Ok(None) => {
@@ -1464,6 +1464,7 @@ fn command(cmd: &str, timeout_secs: u64, ctx: &AuditContext) -> CommandOutcome {
         true,
         Duration::from_secs(timeout_secs),
         ctx.stop,
+        u64::MAX,
         &out_path,
     ) {
         Err(e) => {
@@ -1537,14 +1538,19 @@ pub(crate) fn run_check(
     stop: &AtomicBool,
     out: &Path,
 ) -> std::io::Result<Option<std::process::ExitStatus>> {
-    run_shell(cmd, cwd, &[], false, timeout, stop, out)
+    run_shell(cmd, cwd, &[], false, timeout, stop, MOST_SAID, out)
 }
+
+/// Most that [`run_check`] lets a check print, so that one that never stops
+/// does not fill the disk others need.
+pub(crate) const MOST_SAID: u64 = 64 << 20;
 
 /// Runs a command through the shell in `cwd`, with no `SC_` settings but
 /// `envs` (and, for an audit command, Python isolated: `isolate_env`), no
 /// input, and everything it prints in `out`. `Ok(None)`: it did
-/// not finish in time, or `stop` was set, and it was stopped. On Unix, everything it started is
+/// not finish in time, printed more than `most` bytes, or `stop` was set, and it was stopped. On Unix, everything it started is
 /// stopped when it ends, before the caller reads what it wrote (RT AU-8).
+#[allow(clippy::too_many_arguments)]
 fn run_shell(
     cmd: &str,
     cwd: &Path,
@@ -1552,6 +1558,7 @@ fn run_shell(
     python_isolated: bool,
     timeout: Duration,
     stop: &AtomicBool,
+    most: u64,
     out: &Path,
 ) -> std::io::Result<Option<std::process::ExitStatus>> {
     let stdout = fs::File::create(out)?;
@@ -1583,7 +1590,9 @@ fn run_shell(
     let group = child.id();
     // A limit too long to represent is none.
     let deadline = Instant::now().checked_add(timeout);
-    let out_of_time = || deadline.is_some_and(|d| Instant::now() >= d) || stop.load(Relaxed);
+    let too_much = || most < u64::MAX && fs::metadata(out).is_ok_and(|m| m.len() > most);
+    let out_of_time =
+        || deadline.is_some_and(|d| Instant::now() >= d) || stop.load(Relaxed) || too_much();
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break Some(s),

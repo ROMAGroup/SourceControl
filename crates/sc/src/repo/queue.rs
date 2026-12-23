@@ -647,6 +647,7 @@ impl Repo {
                 why: None,
             };
             let same = |o: &&Entry| o.branch == branch && o.onto == onto;
+            let mut replaced = None;
             if let Some(old) = t.waiting.values().find(same) {
                 if old.commit == commit {
                     return Ok(old.clone());
@@ -677,7 +678,7 @@ impl Repo {
                 // Someone else's newer commit does not get their place.
                 let mut old = old.clone();
                 old.finish(QueueState::Removed);
-                events.push(event("removed", &old));
+                replaced = Some(event("removed", &old));
             }
             if by.agent.is_some() {
                 agent_may_add(t, &e)?;
@@ -696,7 +697,9 @@ impl Repo {
                     "{MAX_WAITING} branches are in line already; wait until some have landed"
                 )));
             }
+            // In this order: stopped in between, both are in line, not neither.
             events.push(event("added", &e));
+            events.extend(replaced);
             Ok(e)
         })
     }
