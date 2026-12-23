@@ -26,11 +26,18 @@ class _Slow extends FakeScSource {
   /// Set: every status waits for it.
   Completer<void>? gate;
 
+  /// An undo is refused, and what is read after it waits for [journalGate].
+  bool refuses = false;
+
   /// What is read after an undo waits for [gate].
   bool slowAfterUndo = false;
 
   @override
   Future<String> undo() async {
+    if (refuses) {
+      journalGate = Completer();
+      throw const ScError('undo', 2, 'main is protected');
+    }
     final was = await super.undo();
     if (slowAfterUndo) gate = Completer();
     return was;
@@ -632,6 +639,104 @@ void main() {
       await press();
       expect(source.did, leave ? isEmpty : ['resolve src/a.rs ours']);
     }
+  });
+
+  test('a yes about one merge is not taken for another', () async {
+    Status of(String branch, String commit) => Status(
+      branch: 'main',
+      head: id2,
+      merging: branch,
+      mergingCommit: commit,
+      changes: work().statusValue.changes,
+    );
+    final source = work(merging: 'topic', unsettled: [edited()])
+      ..statusValue = of('topic', 't1');
+    final m = ChangesModel(source, clock: slowly());
+    await m.refresh();
+    m.select('src/a.rs');
+    await settle();
+    await m.resolve('theirs');
+    expect(m.confirmingTake, 'theirs');
+    source
+      ..statusValue = of('other', 't2')
+      ..unsettled = const [clash];
+    await m.refreshQuietly();
+    expect(m.confirmingTake, isNull);
+    await m.takeYes();
+    expect(source.did, isEmpty);
+  });
+
+  test('leaving is not pressed through when this branch moved', () async {
+    var at = DateTime.utc(2026, 12, 23);
+    Status of(String head) => Status(
+      branch: 'main',
+      head: head,
+      merging: 'topic',
+      mergingCommit: 't1',
+      changes: work().statusValue.changes,
+    );
+    final source = work(merging: 'topic')..statusValue = of(id2);
+    final m = ChangesModel(source, clock: () => at);
+    await m.refresh();
+    m.abortMerge();
+    source.statusValue = of(id1);
+    await m.abortMergeYes();
+    expect(m.error, contains('another merge'));
+    at = at.add(const Duration(milliseconds: 200));
+    await m.abortMergeYes();
+    expect(source.did, isEmpty);
+  });
+
+  test('undo is not pressed on a commit that just came', () async {
+    var at = DateTime.utc(2026, 12, 23);
+    final source = work();
+    final m = ChangesModel(source, clock: () => at);
+    await m.refresh();
+    final id3 = 'c' * 64;
+    source
+      ..statusValue = Status(
+        branch: 'main',
+        head: id3,
+        merging: null,
+        changes: source.statusValue.changes,
+      )
+      ..moves = [
+        ...source.moves,
+        Move(branch: 'main', action: 'commit', now: id3),
+      ];
+    at = at.add(const Duration(seconds: 5));
+    await m.refreshQuietly();
+    at = at.add(const Duration(milliseconds: 50));
+    await m.undo();
+    expect(source.did, isEmpty);
+    at = at.add(const Duration(seconds: 1));
+    await m.undo();
+    expect(source.did, ['undo']);
+  });
+
+  test('Refresh is one more read, and not during something else', () async {
+    final source = _Slow(work())..journalGate = Completer();
+    source.journalGate!.complete();
+    final m = ChangesModel(source, clock: slowly());
+    await m.refresh();
+    source.journalGate = Completer();
+    source.logs = 0;
+    final all = [m.refreshQuietly()];
+    await settle();
+    all.addAll([m.refresh(), m.refresh()]);
+    source.journalGate!.complete();
+    await Future.wait(all);
+    expect(source.logs, 2);
+
+    // The read after something that was refused: that stays to be read.
+    source.refuses = true;
+    final undoing = m.undo();
+    await settle();
+    expect((m.quiet, m.held), (true, true));
+    final asked = m.refresh();
+    source.journalGate!.complete();
+    await Future.wait([undoing, asked]);
+    expect(m.error, 'main is protected');
   });
 
   testWidgets('no is not taken after yes was', (tester) async {

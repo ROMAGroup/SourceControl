@@ -969,6 +969,17 @@ void main() {
       expect((m.commits.length, m.message), (2, 'open it'));
     });
 
+    test('agreeing without the private files names that too', () async {
+      put('.sc-visibility', 'public **\nprivate plans/**\nprivate art/**\n');
+      run(['commit', '-m', 'close art']);
+      put('.sc-visibility', 'public **\nprivate plans/**\n');
+      put('art/a.txt', 'a\n');
+      final m = await model();
+      m.typeMessage('open it');
+      await m.commit(skipPrivate: true);
+      expect(m.error, contains('--allow-exposure --skip-private'));
+    });
+
     test('a name that looks like an option is settled too', () async {
       clashing('--take');
       final m = await model();

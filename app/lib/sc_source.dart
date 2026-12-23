@@ -543,7 +543,7 @@ class FakeScSource implements ScSource {
   List<Conflict> unsettled;
   List<Move> moves;
   ScError? error;
-  int calls = 0;
+  int calls = 0, logs = 0;
 
   /// The files that a commit says to look at.
   List<String> review = const [];
@@ -563,8 +563,10 @@ class FakeScSource implements ScSource {
   }
 
   @override
-  Future<List<Commit>> log({int limit = 20}) async =>
-      _or(commits.take(limit).toList());
+  Future<List<Commit>> log({int limit = 20}) async {
+    logs++;
+    return _or(commits.take(limit).toList());
+  }
 
   @override
   Future<List<Move>> journal() async => _or(moves);

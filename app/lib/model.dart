@@ -385,10 +385,14 @@ class ChangesModel extends ScreenModel {
     if (_waiting.isEmpty && message.isEmpty) message = _offered(newStatus);
     if (newStatus.merging == null ||
         newStatus.mergingCommit != was?.mergingCommit) {
+      // What was asked was about the merge before.
       confirmingAbort = false;
+      confirmingTake = null;
     }
-    // Undo became Redo, or another way round.
-    if (was != null && undoes != offered) moved();
+    // Undo became Redo, or is about another commit.
+    if (was != null && (undoes != offered || newStatus.head != was.head)) {
+      moved();
+    }
     if (changes.isEmpty) filter = '';
     if (shownConflict == null) confirmingTake = null;
     if (selected != null && !changes.any((c) => c.path == selected)) _close();
