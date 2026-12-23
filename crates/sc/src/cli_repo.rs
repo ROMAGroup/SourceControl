@@ -929,7 +929,7 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             if json {
                 println!(
                     "{}",
-                    json!({ "root": r.root(), "branch": branch, "head": r.head()?, "merging": merging, "changes": changes })
+                    json!({ "root": r.root().to_string_lossy(), "branch": branch, "head": r.head()?, "merging": merging, "changes": changes })
                 );
             } else {
                 println!("on branch {branch}");
@@ -1834,9 +1834,30 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
 /// Keeps the changes to `paths`; no paths keeps them all.
 fn only(r: &Repo, changes: &mut Vec<sc::repo::Change>, paths: &[String]) {
     if !paths.is_empty() {
-        let want: Vec<String> = paths.iter().map(|p| repo_path(r, p)).collect();
+        let changed = |p: &String| changes.iter().any(|c| c.path == *p);
+        // First as it is named: that file may be a link by now, and what the
+        // link leads to is another file.
+        let want: Vec<String> = paths
+            .iter()
+            .map(|p| {
+                as_named(r, p)
+                    .filter(changed)
+                    .unwrap_or_else(|| repo_path(r, p))
+            })
+            .collect();
         changes.retain(|c| want.contains(&c.path));
     }
+}
+
+/// A path as typed, from the current directory, as a repository path, with
+/// no link followed. None outside the repository.
+fn as_named(r: &Repo, p: &str) -> Option<String> {
+    let cwd = std::env::current_dir()
+        .and_then(std::fs::canonicalize)
+        .ok()?;
+    let root = std::fs::canonicalize(r.root()).ok()?;
+    let full = lexical(&cwd.join(p.replace('\\', "/")));
+    full.strip_prefix(&root).ok().map(slash_join)
 }
 
 /// The changes as data, each with its lines when `patch` asks for them.

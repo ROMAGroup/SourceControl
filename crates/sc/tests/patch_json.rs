@@ -11,17 +11,18 @@ struct W {
     root: PathBuf,
 }
 
+/// `sc` with no vault and nobody's settings.
+fn sc_command(dir: &Path, args: &[&str]) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_sc"));
+    c.args(args).current_dir(dir).env("SC_PERSON", "sam");
+    for k in ["SC_AGENT", "SC_MODEL", "SC_VAULT_DIR", "SC_VAULT_KEY_FILE"] {
+        c.env_remove(k);
+    }
+    c
+}
+
 fn sc(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_sc"))
-        .args(args)
-        .current_dir(dir)
-        .env("SC_PERSON", "sam")
-        .env_remove("SC_AGENT")
-        .env_remove("SC_MODEL")
-        .env_remove("SC_VAULT_DIR")
-        .env_remove("SC_VAULT_KEY_FILE")
-        .output()
-        .unwrap()
+    sc_command(dir, args).output().unwrap()
 }
 
 impl W {
@@ -205,4 +206,100 @@ fn a_forecast_says_where_the_branch_began() {
     let merged = of("merged");
     assert_eq!(merged["outcome"], "up-to-date");
     assert_eq!(merged["base"], merged["tip"], "it brings nothing");
+}
+
+/// A file is asked for by the name in the list of changes. What a link of
+/// that name leads to by now is another file.
+#[cfg(unix)]
+#[test]
+fn a_file_that_became_a_link_is_asked_for_by_its_name() {
+    let w = W::new();
+    w.put("src/a.rs", "a\n");
+    w.put("src/b.rs", "b\n");
+    w.put("src/dir/c.rs", "c\n");
+    w.ok(&["commit", "-m", "first"]);
+    w.put("src/b.rs", "b2\n");
+    fs::remove_file(w.root.join("src/a.rs")).unwrap();
+    std::os::unix::fs::symlink("b.rs", w.root.join("src/a.rs")).unwrap();
+    fs::remove_dir_all(w.root.join("src/dir")).unwrap();
+    std::os::unix::fs::symlink("/", w.root.join("src/dir")).unwrap();
+    for name in ["src/a.rs", "src/b.rs", "src/dir/c.rs"] {
+        let one = w.json(&["diff", "--json", "--path", name]);
+        assert_eq!(paths(&one), [name]);
+        // What stands here now does not change what a commit did.
+        let one = w.json(&["show", "--json", "--path", name]);
+        assert_eq!(paths(&one), [name]);
+    }
+}
+
+/// The folder's name is only told: one that is not text is no reason to
+/// fail.
+#[cfg(target_os = "linux")]
+#[test]
+fn status_as_data_works_in_a_folder_whose_name_is_not_text() {
+    use std::os::unix::ffi::OsStrExt;
+    let w = W::new();
+    let odd = w.root.join(std::ffi::OsStr::from_bytes(b"n\xffx"));
+    fs::create_dir(&odd).unwrap();
+    w.ok_in(&odd, &["init"]);
+    let v: Value = serde_json::from_str(&w.ok_in(&odd, &["status", "--json"])).unwrap();
+    assert_eq!(v["branch"], "main");
+    assert!(v["root"].as_str().unwrap().contains('n'));
+}
+
+#[test]
+fn between_two_commits_the_files_here_do_not_count() {
+    let w = W::new();
+    w.put("src/a.rs", "one\n");
+    w.put("src/zero.bin", "a\0b");
+    w.ok(&["commit", "-m", "first"]);
+    let id = || {
+        w.json(&["show", "--json"])["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let first = id();
+    w.put("src/a.rs", "two\n");
+    w.put("src/zero.bin", "a\0c");
+    w.ok(&["commit", "-m", "second"]);
+    w.put("src/a.rs", "three\n");
+    let v = w.json(&["diff", &first, &id(), "--json", "--patch"]);
+    let patch = v["changes"][0]["patch"].as_str().unwrap();
+    assert!(patch.contains("-one\n+two\n"), "{patch}");
+    // Text but for one NUL is still no text.
+    assert_eq!(v["changes"][1]["no_patch"], "binary");
+}
+
+/// Private lines come only with the vault. Without it the file is
+/// `unreadable`: not empty, and not a word of it.
+#[test]
+fn private_lines_need_the_vault() {
+    let w = W::new();
+    let (key, dir) = (w._d.path().join("key"), w._d.path().join("vault"));
+    let with = |args: &[&str]| {
+        let mut c = sc_command(&w.root, args);
+        c.env("SC_VAULT_DIR", &dir).env("SC_VAULT_KEY_FILE", &key);
+        let o = c.output().unwrap();
+        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(o.status.success(), "{args:?}: {err}");
+        String::from_utf8(o.stdout).unwrap()
+    };
+    w.ok(&["key", "new", key.to_str().unwrap()]);
+    with(&["vault", "init", "--no-recovery"]);
+    w.put("plan.md", "hidden one\n");
+    with(&["commit", "-m", "first"]);
+    w.put("plan.md", "hidden two\n");
+    with(&["commit", "-m", "second"]);
+    w.put("plan.md", "hidden three\n");
+    for what in ["diff", "show"] {
+        let args = [what, "--json", "--patch", "--path", "plan.md"];
+        let v: Value = serde_json::from_str(&with(&args)).unwrap();
+        let patch = v["changes"][0]["patch"].as_str().unwrap();
+        assert!(patch.contains("hidden two"), "{patch}");
+        let text = w.ok(&args);
+        assert!(!text.contains("hidden"), "{text}");
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["changes"][0]["no_patch"], "unreadable");
+    }
 }
