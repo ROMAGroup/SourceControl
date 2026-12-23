@@ -194,7 +194,7 @@ Closes threat T19 (server shows different history to different clients).
 
 ## 9b. The host
 **Started** ([docs/host.md](docs/host.md)): its database with
-backups, accounts, tokens, limits and the record. Left: the job queue, the
+backups, accounts, tokens, limits, the record and the job queue. Left: the
 server, push and pull over the network.
 
 ## 10. Permissions and roles

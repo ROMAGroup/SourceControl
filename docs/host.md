@@ -11,8 +11,8 @@ against: threats T220 on in [security/threat-model.md](security/threat-model.md)
 |------|-------|
 | Database, backups | built |
 | Accounts, tokens, limits, record | built; the server that applies them is not |
-| Job queue | next |
-| Server, push and pull over the network | after that |
+| Job queue | built; nothing uses it yet |
+| Server, push and pull over the network | next |
 
 ## The data directory
 One directory holds everything: `--data DIR` or `SC_HOST_DATA`, an absolute
@@ -143,6 +143,37 @@ Who did what, when, and how it ended: `sc-host log show`, `sc-host log verify`.
 - Floods of the same thing become one line a minute with a count.
 - No token, file name or text from a stranger goes in. It is never shortened;
   a line takes about 300 bytes.
+
+## Jobs
+`jobs.rs`: work that outlives a request, kept in the database and done by a
+few worker threads. It is **not** the landing queue, which decides what reaches
+a repository's `main` and keeps its own files; this one does the host's
+short work around it (taking in a push, cleaning up).
+```sh
+sc-host jobs list --dead     # given up, with the reason
+sc-host jobs requeue 12
+sc-host jobs cancel 12
+```
+- **A job runs at least once and counts exactly once.** Only who holds it can
+  end it, and what it changes in the database belongs into the write that ends
+  it. So a job's code must be safe to run again from the start.
+- **Holding** is a lease of 60 seconds that a running worker keeps renewing.
+  If it goes silent, the job goes to another and the late answer is refused.
+  When the host starts, everything the last one held is taken back.
+- **The same key is the same job,** as long as it is remembered (7 days after it
+  is done, 30 after it was given up).
+- **Failures** are tried again after 2 seconds, doubling up to 10 minutes, with
+  a random part so that they do not all come back together. After 5 tries a
+  job is given up, with its last reason. A try that could not run for a reason
+  outside it (disk full, repository locked) does not count. One the host died
+  in does, or a job that kills the host would do so for ever.
+- **Turns.** Repositories take turns, at most 2 jobs of one at a time, and
+  never two that change it. Within one, more urgent work passes the rest by a
+  minute or two, so nothing waits for ever.
+- **Limits:** 10,000 waiting in all, 1,000 for one repository, 500 for one
+  person. More is refused with "try again later".
+- **Stopping** takes no new jobs, waits for the running ones for a set time and
+  gives the rest back without counting the try.
 
 ## Speed
 `cargo run --release -p sc-host --example bench`. Numbers are in the pull
