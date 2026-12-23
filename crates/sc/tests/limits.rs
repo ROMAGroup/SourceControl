@@ -120,8 +120,12 @@ impl Desk {
         k
     }
 
+    /// With the separator of this system: `type` on Windows takes a `/` for an
+    /// option, so the probe could not read what lies in a folder.
     fn at(&self, rel: &str) -> PathBuf {
-        self.dir.path().join(rel)
+        let mut at = self.dir.path().to_path_buf();
+        at.extend(rel.split('/'));
+        at
     }
 
     fn env(&self, c: &mut Command) {
