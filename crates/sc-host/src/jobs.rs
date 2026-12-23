@@ -541,24 +541,24 @@ pub struct Counts {
     pub oldest_ms: i64,
 }
 
+/// Anyone may ask for these, so each part has an index that ended jobs do not
+/// make longer, except the count of those given up, which reads only them.
+const COUNT: &str = "SELECT (SELECT count(*) FROM jobs WHERE state = 'waiting'),
+    (SELECT count(*) FROM jobs WHERE state = 'running'),
+    (SELECT count(*) FROM jobs WHERE state = 'dead' AND ended IS NOT NULL),
+    (SELECT min(max(created, not_before)) FROM jobs WHERE state = 'waiting' AND not_before <= ?1)";
+
 /// Counts jobs.
 pub fn counts(v: &View<'_>) -> Result<Counts, DbError> {
     let now = steady_ms();
-    let c = v.one(
-        "SELECT (SELECT count(*) FROM jobs WHERE state = 'waiting'),
-                (SELECT count(*) FROM jobs WHERE state = 'running'),
-                (SELECT count(*) FROM jobs WHERE state = 'dead'),
-                (SELECT min(max(created, not_before)) FROM jobs WHERE state = 'waiting' AND not_before <= ?1)",
-        [now],
-        |r| {
-            Ok(Counts {
-                waiting: r.get(0)?,
-                running: r.get(1)?,
-                dead: r.get(2)?,
-                oldest_ms: r.get::<_, Option<i64>>(3)?.map_or(0, |t| (now - t).max(0)),
-            })
-        },
-    )?;
+    let c = v.one(COUNT, [now], |r| {
+        Ok(Counts {
+            waiting: r.get(0)?,
+            running: r.get(1)?,
+            dead: r.get(2)?,
+            oldest_ms: r.get::<_, Option<i64>>(3)?.map_or(0, |t| (now - t).max(0)),
+        })
+    })?;
     c.ok_or(DbError::Crashed("counting jobs"))
 }
 
@@ -930,5 +930,34 @@ impl Desk {
             }
             std::thread::sleep(every.min(Duration::from_millis(100)));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t239_counting_never_reads_every_job() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("migrations/0002_people.sql"))
+            .unwrap();
+        db.execute_batch(include_str!("migrations/0003_jobs.sql"))
+            .unwrap();
+        let mut q = db.prepare(&format!("EXPLAIN QUERY PLAN {COUNT}")).unwrap();
+        let plan: Vec<String> = q
+            .query_map([0], |r| r.get(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let jobs: Vec<_> = plan.iter().filter(|p| p.contains(" jobs")).collect();
+        assert_eq!(jobs.len(), 4, "{plan:?}");
+        assert!(
+            jobs.iter()
+                .all(|p| ["jobs_next", "jobs_running", "jobs_ended"]
+                    .iter()
+                    .any(|i| p.contains(i))),
+            "{plan:#?}"
+        );
     }
 }
