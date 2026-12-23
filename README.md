@@ -71,7 +71,9 @@ sc init demo && cd demo
 printf 'public **\nprivate design/**\n' > .sc-visibility
 echo 'fn main() {}' > main.rs
 sc commit -m "first" --agent claude --model opus   # who did it is recorded
-sc switch -c feature && echo '// more' >> main.rs && sc commit -m "more"
+sc switch -c feature && echo '// more' >> main.rs
+sc diff --path main.rs                           # one file's lines; `--json --patch`: as data
+sc commit -m "more"
 sc switch main && sc merge feature && sc log
 sc why design/plan.md                            # why is this private?
 sc undo                                          # changed your mind? (again to redo)
