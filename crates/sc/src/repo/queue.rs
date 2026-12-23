@@ -55,7 +55,7 @@ pub enum QueueState {
 /// Why an entry stays in line without being tried.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Blocked {
-    /// `needs-approval` or `locked`.
+    /// `needs-approval`, `needs-key` or `locked`.
     pub kind: String,
     /// In words.
     pub why: String,
@@ -101,6 +101,12 @@ pub struct Entry {
     /// A person put it at the front.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub first: bool,
+    /// Its place in line: the lowest is tried first. One that failed, or
+    /// was replaced after a try, gets the last.
+    pub turn: u64,
+    /// Times it was tested.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub tries: u32,
     /// Where it is.
     pub state: QueueState,
     /// Why it waits without being tried.
@@ -140,10 +146,9 @@ impl Entry {
         format!("#{} {}", self.id, self.branch)
     }
 
-    /// Order in line: what a person put first, then what has not failed
-    /// yet, then by number.
-    fn place(&self) -> (bool, bool, u64) {
-        (!self.first, self.failed > 0, self.id)
+    /// Order in line: what a person put first, then by turn.
+    fn place(&self) -> (bool, u64) {
+        (!self.first, self.turn)
     }
 
     pub(super) fn finish(&mut self, state: QueueState) {
@@ -203,9 +208,15 @@ pub(super) fn some_names(names: Vec<String>) -> Vec<String> {
 
 /// Printed text without characters that would act on a terminal.
 pub(super) fn clean_output(s: &str) -> String {
+    let s = all_shown(s);
     let skip = s.chars().count().saturating_sub(MAX_OUTPUT);
+    s.chars().skip(skip).collect()
+}
+
+/// [`clean_output`] without its limit.
+pub(super) fn all_shown(s: &str) -> String {
     let shown = |c: &char| *c == '\n' || !c.is_control() && !crate::text::is_format_char(*c);
-    s.chars().skip(skip).filter(shown).collect()
+    s.chars().filter(shown).collect()
 }
 
 /// The line stands still, and why.
@@ -238,6 +249,8 @@ pub(super) struct Table {
     last: String,
     /// The number the next entry gets.
     next: u64,
+    /// The turn the next one gets that goes to the back.
+    turns: u64,
     waiting: BTreeMap<u64, Entry>,
     done: VecDeque<Entry>,
     /// By branch landed on.
@@ -251,7 +264,7 @@ pub struct QueueEvent {
     /// Seconds since the Unix epoch.
     pub time: u64,
     /// `added`, `updated`, `first`, `removed`, `blocked`, `unblocked`,
-    /// `failed` (tried again), `flaky`, `landed`, `sent-back`, `paused`,
+    /// `trying`, `failed` (tried again), `flaky`, `landed`, `sent-back`, `paused`,
     /// `resumed`, `broken` or `works`.
     pub action: String,
     /// Who did it.
@@ -283,7 +296,8 @@ impl Table {
     /// is always what the log says.
     fn apply(&mut self, e: &QueueEvent) {
         if let Some(entry) = &e.entry {
-            self.next = self.next.max(entry.id + 1);
+            self.next = self.next.max(entry.id.saturating_add(1));
+            self.turns = self.turns.max(entry.turn.saturating_add(1));
             self.waiting.remove(&entry.id);
             self.done.retain(|d| d.id != entry.id);
             if entry.state == QueueState::Waiting {
@@ -327,6 +341,10 @@ impl Table {
         self.waiting
             .get(&id)
             .or_else(|| self.done.iter().find(|e| e.id == id))
+    }
+
+    pub(super) fn last_turn(&self) -> u64 {
+        self.turns
     }
 
     pub(super) fn pause(&self, onto: &str) -> Option<&Pause> {
@@ -501,7 +519,8 @@ impl Repo {
 
     /// Sends `branch` to the shared repository and puts its commit in line
     /// for `onto`. A branch already in line keeps its place and gets the
-    /// newer commit; the same commit changes nothing.
+    /// newer commit (at the back, when it was tried already); the same commit
+    /// changes nothing.
     pub fn queue_add(
         &self,
         branch: &str,
@@ -542,6 +561,8 @@ impl Repo {
                 added: now(),
                 note: clean(note, MAX_NOTE),
                 first: false,
+                turn: t.last_turn(),
+                tries: 0,
                 state: QueueState::Waiting,
                 blocked: None,
                 needs: vec![],
@@ -558,7 +579,12 @@ impl Repo {
                     return Ok(old.clone());
                 }
                 if same_holder(&old.by, by) {
-                    (e.id, e.first, e.added) = (old.id, old.first, old.added);
+                    (e.id, e.added) = (old.id, old.added);
+                    // Its place too, unless it had its turn already: or
+                    // whoever keeps pushing would keep everyone waiting.
+                    if old.tries == 0 {
+                        (e.first, e.turn) = (old.first, old.turn);
+                    }
                     if e.note.is_empty() {
                         e.note = old.note.clone();
                     }

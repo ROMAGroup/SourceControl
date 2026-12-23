@@ -207,6 +207,7 @@ pub fn run(args: QueueArgs, who: &Who) -> Res {
                 onto,
                 check_limit: Duration::from_secs(minutes.max(1).saturating_mul(60)),
                 retries,
+                ..Default::default()
             };
             let hub_vault = remote_vault(hub.root(), false)?;
             let lander = Lander::start(
@@ -279,9 +280,11 @@ fn wait_for_end() -> std::io::Result<()> {
         {
             use tokio::signal::unix::{SignalKind, signal};
             let mut term = signal(SignalKind::terminate())?;
+            let mut hang_up = signal(SignalKind::hangup())?;
             tokio::select! {
                 r = tokio::signal::ctrl_c() => r,
                 _ = term.recv() => Ok(()),
+                _ = hang_up.recv() => Ok(()),
             }
         }
         #[cfg(not(unix))]
@@ -290,7 +293,8 @@ fn wait_for_end() -> std::io::Result<()> {
 }
 
 fn wait_for(r: &Repo, id: u64, minutes: Option<u64>, json: bool) -> Res {
-    let until = minutes.and_then(|m| Instant::now().checked_add(Duration::from_secs(m * 60)));
+    let until =
+        minutes.and_then(|m| Instant::now().checked_add(Duration::from_secs(m.saturating_mul(60))));
     loop {
         let e = r.queue_entry(id)?;
         let late = until.is_some_and(|u| Instant::now() >= u);

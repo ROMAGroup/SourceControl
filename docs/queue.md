@@ -6,14 +6,14 @@ the merged files, and lands it when they pass. What breaks `main` is sent
 back with the reason. Nobody rebases, waits or watches.
 
 Code: `crates/sc/src/repo/queue.rs` (the line), `repo/lander.rs` (what works
-through it), `cli_queue.rs`. Tests: `crates/sc/tests/queue.rs`. Threats T200
-to T211 in [security/threat-model.md](security/threat-model.md). Why this
+through it), `cli_queue.rs`. Tests: `crates/sc/tests/queue.rs`, attacks in
+`redteam_queue.rs`. Threats T200 to T211 in [security/threat-model.md](security/threat-model.md). Why this
 and not something else:
 [security/research/landing-queue.md](security/research/landing-queue.md).
 
 ## The promise
-**Every commit the queue moves `main` to was tested as exactly the files it
-holds, and holds everything `main` had before.** Two changes that each work
+**Every commit the queue moves `main` to passed the checks `main` then has, on
+exactly the files it holds, and holds everything `main` had before.** Two changes that each work
 and only break together do not both land, though no line of theirs collides.
 
 ## Use it
@@ -43,20 +43,32 @@ Where the rules list runners, start it as one of them:
 ## What happens to an entry
 1. **Can it land at all?** Locks, freezes, `agent-deny` and approvals are
    looked at first, before any time is spent on tests. One that waits for a
-   person or a lock stays in line and holds nobody up.
+   person, a lock or a key stays in line and holds nobody up.
 2. **Merge.** On the bench, a private clone only the lander uses. A conflict
    sends it back with the files.
 3. **Test** with `sc verify`: `main`'s checks, the original tests against new
    code, audits.
-4. **Land.** The tested commit is merged into `main` and pushed. If `main`
-   moved meanwhile (someone pushed by hand), it is merged and tested again.
+4. **Land.** The tested commit is merged into `main` and pushed. A change to
+   the rules or to held-out tests is judged by the old ones in step 3, so
+   what would be on `main` is tested by the new ones too before the push. If
+   `main` moved meanwhile (someone pushed by hand), it is merged and tested
+   again.
 
 When a check fails, `main` is tested by itself first:
 - **`main` fails too:** nobody is blamed. The queue says `main` is broken and
-  tries what is in line for a change that mends it.
+  tries what is in line for a change that mends it. Every ten minutes it
+  tests `main` again: the cause may have been outside.
 - **Only with the change:** it goes to the back of the line and is tried once
-  more (`--retries`), then sent back. A check that failed and then passed on
-  the very same files is named as unreliable.
+  more (`--retries`), then sent back, after `main` passed by itself once
+  more. A check that failed and then passed on the very same files is named
+  as unreliable.
+- **No check failed, but it could not be tested** (two names that differ only
+  in case, a check that wrecks its own folder): the same, as long as `main`
+  can still be tested on a new bench. When it cannot, the fault is this
+  computer's, and the lander stops with the error.
+
+A newer commit of a branch in line takes its place, or goes to the back when
+the older one was tried already.
 
 An approval covers one exact commit, so an approved change is tested as
 itself, merged into `main`, and tested again when others landed since.
@@ -85,10 +97,10 @@ there, and a half-written bench is made again. The bench is by default in
 ## What everyone can read
 The queue is as public as the shared repository, so:
 - What a check printed is kept (its last 2,000 characters) only when the
-  tested commit has no private files and the secret scanner finds nothing in
-  it.
-- A reason that names a private file, or a folder of only private ones, is
-  replaced by where to see it.
+  tested commit and the branch have no private files and the secret scanner
+  finds nothing in the last 64 KiB of it.
+- A reason that names a private file, or a folder of only private ones, or
+  looks like a secret is replaced by where to see it.
 
 ## Limits
 - **It runs the repository's checks with the rights of whoever started it**,
@@ -100,6 +112,8 @@ The queue is as public as the shared repository, so:
 - Checks run in a fresh copy each time, so a build starts cold.
 - Killed with no warning (`kill -9`, power), a lander leaves the check it ran
   running until that ends by itself. Ctrl-C and a plain `kill` end both.
+- Where the rules keep agents from some paths, a person or CI starts the
+  lander: what it merges counts as its own.
 - **Names are what people say they are** (T56): an agent that calls itself
   someone else, or uses another branch name, gets around the limits meant for
   agents. They keep honest agents from wasting the machine. What lands is

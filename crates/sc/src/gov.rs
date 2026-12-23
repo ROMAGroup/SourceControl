@@ -498,6 +498,11 @@ impl Governance {
             .map(|d| d.line)
     }
 
+    /// Whether any rule keeps agents from some paths.
+    pub fn limits_agents(&self) -> bool {
+        self.files().iter().any(|g| !g.agent_deny.is_empty())
+    }
+
     /// The freeze covering `branch` on `day`, if any.
     pub fn frozen(&self, branch: &str, day: i64) -> Option<&Freeze> {
         self.files()

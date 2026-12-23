@@ -152,6 +152,9 @@ pub enum RepoError {
     /// A merge has conflicts to resolve.
     #[error("merge has {} conflict(s): {}. Fix the files, then `sc commit`; or `sc merge --abort`", .0.len(), .0.join(", "))]
     Conflicts(Vec<String>),
+    /// Told to end before it was done (`sc queue run`): it decided nothing.
+    #[error("stopped before it was done; nothing was decided")]
+    Stopped,
 }
 
 impl RepoError {
@@ -996,6 +999,15 @@ struct CheckLimits {
     stop: AtomicBool,
     /// Told the name of each check as it starts.
     started: Box<dyn Fn(&str) + Send + Sync>,
+    /// The last run of checks here: the commands, and the name and output
+    /// of the one that failed.
+    last: std::sync::Mutex<Option<LastRun>>,
+}
+
+/// See [`CheckLimits::last`].
+struct LastRun {
+    checks: Vec<(String, String)>,
+    failed: Option<(String, String)>,
 }
 
 /// A file in the working tree.
@@ -1359,6 +1371,11 @@ impl Repo {
                 .get(&refs.head)
                 .cloned()
                 .ok_or_else(|| RepoError::Usage("no commits yet".into()));
+        }
+        // A whole commit id is that commit, also where another client made
+        // a branch of that name.
+        if is_id(rev) && self.read_commit(rev).is_ok() {
+            return Ok(rev.to_string());
         }
         if let Some(id) = refs.branches.get(rev) {
             return Ok(id.clone());
@@ -4888,6 +4905,8 @@ impl Repo {
     /// next one reads (RT AU-3).
     fn run_audit_job(&self, job: &AuditJob, v: Option<&Vault>) -> Result<Vec<audit::AuditRun>> {
         let mut audits = Vec::with_capacity(job.rules.len());
+        let never = AtomicBool::new(false);
+        let stop = self.limits.as_ref().map_or(&never, |l| &l.stop);
         for r in &job.rules {
             let is_command = matches!(r.kind, audit::AuditKind::Command(_));
             let dir = scratch_dir("audit")?;
@@ -4914,6 +4933,7 @@ impl Repo {
                     checks: job.checks,
                     is_test_side: job.is_test_side,
                     fresh_copy: job.fresh_copy,
+                    stop,
                 };
                 Ok::<_, RepoError>(audit::run(r, &ctx))
             })();
@@ -4923,6 +4943,9 @@ impl Repo {
                 let _ = fs::remove_dir_all(t);
             }
             audits.push(result?);
+            if stop.load(Relaxed) {
+                return Err(RepoError::Stopped);
+            }
         }
         Ok(audits)
     }
@@ -6145,16 +6168,15 @@ fn run_checks_within(
     let out_dir = scratch_dir("output")?;
     let out = out_dir.join("output.txt");
     let run = |(name, command): &(String, String)| -> Result<CheckRun> {
-        let stopped = || RepoError::Checks("the checks were stopped before they ended".into());
         if limits.stop.load(Relaxed) {
-            return Err(stopped());
+            return Err(RepoError::Stopped);
         }
         (limits.started)(name);
         let t = std::time::Instant::now();
         let ended = audit::run_check(command, dir, limits.each, &limits.stop, &out);
         let ms = t.elapsed().as_millis() as u64;
         if limits.stop.load(Relaxed) {
-            return Err(stopped());
+            return Err(RepoError::Stopped);
         }
         let (status, said) = match ended {
             Ok(Some(s)) => (Some(s), None),
@@ -6181,12 +6203,20 @@ fn run_checks_within(
             tail,
         })
     };
-    let r = checks.iter().map(run).collect();
+    let r: Result<Vec<CheckRun>> = checks.iter().map(run).collect();
     let _ = fs::remove_dir_all(&out_dir);
+    if let Ok(runs) = &r {
+        let bad = runs.iter().find(|c| !c.ok);
+        *limits.last.lock().expect("last run") = Some(LastRun {
+            checks: checks.to_vec(),
+            failed: bad.map(|c| (c.name.clone(), c.tail.clone())),
+        });
+    }
     r
 }
 
-/// The hash of what a check printed, and its last 2,000 characters.
+/// The hash of what a check printed until now (something it left running
+/// may still be printing), and its last 64 KiB.
 fn output_end(p: &Path) -> Result<(String, String)> {
     use io::Seek;
     let mut f = match fs::File::open(p) {
@@ -6197,16 +6227,13 @@ fn output_end(p: &Path) -> Result<(String, String)> {
         Err(e) => return Err(e.into()),
     };
     let mut h = blake3::Hasher::new();
-    h.update_reader(&mut f)?;
     let len = f.metadata()?.len();
-    f.seek(io::SeekFrom::Start(len.saturating_sub(8_000)))?;
+    h.update_reader(io::Read::take(&mut f, len))?;
+    f.seek(io::SeekFrom::Start(len.saturating_sub(64 << 10)))?;
     let mut end = Vec::new();
-    f.take(8_000).read_to_end(&mut end)?;
-    let text = String::from_utf8_lossy(&end);
-    let skip = text.chars().count().saturating_sub(2_000);
-    let tail = text
+    f.take(64 << 10).read_to_end(&mut end)?;
+    let tail = String::from_utf8_lossy(&end)
         .chars()
-        .skip(skip)
         .filter(|c| !c.is_control() || *c == '\n')
         .collect();
     Ok((crypto::hex(h.finalize().as_bytes()), tail))

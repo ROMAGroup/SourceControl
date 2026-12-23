@@ -66,7 +66,7 @@ tested (paused)".
 | `crates/sc/src/{net,access,web}.rs` | Everything that goes outside: the one HTTPS client, agent limits, reading pages ([docs/outside.md](docs/outside.md)). |
 | `crates/sc/tests/outside.rs`, `tests/common/` | The real `sc` against a stand-in internet. |
 | `crates/sc/tests/integrity.rs` | Test integrity, checks, the new merge and sync; attacks named `t6x_...`. |
-| `crates/sc/tests/queue.rs` | The landing queue; attacks named `t20x_...`. |
+| `crates/sc/tests/queue.rs` | The landing queue; attacks named `t20x_...`, more in `redteam_queue.rs`. |
 | `crates/sc/tests/growth/` | "Is it linear?" timing check for tests; use it instead of a limit in seconds. |
 | `crates/sc/examples/bench.rs` | The benchmark behind `cargo xtask bench`. |
 | `docs/governance.md` | How business control works and its limits. |

@@ -319,6 +319,8 @@ pub struct AuditContext<'a> {
     /// Makes a new copy for a red team that runs the checks: the change
     /// with the target branch's held-out tests. The caller removes it.
     pub fresh_copy: &'a dyn Fn() -> std::io::Result<std::path::PathBuf>,
+    /// Set to end whatever runs. The result then means nothing.
+    pub stop: &'a AtomicBool,
 }
 
 /// Runs one audit.
@@ -1040,7 +1042,7 @@ fn checks_pass(
         let left = deadline.saturating_duration_since(Instant::now());
         // The project's own checks run in their usual environment; only an
         // audit's own command gets Python isolated.
-        match run_shell(cmd, dir, &envs, false, left, out) {
+        match run_shell(cmd, dir, &envs, false, left, ctx.stop, out) {
             Ok(Some(s)) if s.success() => {}
             Ok(Some(_)) => return ChecksOutcome::Failed,
             Ok(None) => {
@@ -1262,7 +1264,7 @@ fn mutants(ctx: &AuditContext, timeout_secs: u64) -> (bool, Vec<AuditFinding>) {
     let mut broken_runs = Vec::new();
     for (path, site) in &chosen {
         let left = budget.saturating_sub(start.elapsed());
-        if left < per_mutant.min(budget) / 2 {
+        if ctx.stop.load(Relaxed) || left < per_mutant.min(budget) / 2 {
             out_of_time += 1;
             continue;
         }
@@ -1461,6 +1463,7 @@ fn command(cmd: &str, timeout_secs: u64, ctx: &AuditContext) -> CommandOutcome {
         &envs,
         true,
         Duration::from_secs(timeout_secs),
+        ctx.stop,
         &out_path,
     ) {
         Err(e) => {
@@ -1525,23 +1528,6 @@ fn command(cmd: &str, timeout_secs: u64, ctx: &AuditContext) -> CommandOutcome {
     (completed, exit, findings, output_hash, tail)
 }
 
-/// Runs a command through the shell in `cwd`, with no `SC_` settings but
-/// `envs` (and, for an audit command, Python isolated: `isolate_env`), no
-/// input, and everything it prints in `out`. `Ok(None)`: it did
-/// not finish in time and was stopped. On Unix, everything it started is
-/// stopped when it ends, before the caller reads what it wrote (RT AU-8).
-fn run_shell(
-    cmd: &str,
-    cwd: &Path,
-    envs: &[(&str, &std::ffi::OsStr)],
-    python_isolated: bool,
-    timeout: Duration,
-    out: &Path,
-) -> std::io::Result<Option<std::process::ExitStatus>> {
-    let stop = AtomicBool::new(false);
-    run_shell_until(cmd, cwd, envs, python_isolated, timeout, &stop, out)
-}
-
 /// One of the rules' checks, in its usual environment, for at most
 /// `timeout` or until `stop` is set. What it prints goes to `out`.
 pub(crate) fn run_check(
@@ -1551,11 +1537,15 @@ pub(crate) fn run_check(
     stop: &AtomicBool,
     out: &Path,
 ) -> std::io::Result<Option<std::process::ExitStatus>> {
-    run_shell_until(cmd, cwd, &[], false, timeout, stop, out)
+    run_shell(cmd, cwd, &[], false, timeout, stop, out)
 }
 
-/// [`run_shell`] that also ends when `stop` is set.
-fn run_shell_until(
+/// Runs a command through the shell in `cwd`, with no `SC_` settings but
+/// `envs` (and, for an audit command, Python isolated: `isolate_env`), no
+/// input, and everything it prints in `out`. `Ok(None)`: it did
+/// not finish in time, or `stop` was set, and it was stopped. On Unix, everything it started is
+/// stopped when it ends, before the caller reads what it wrote (RT AU-8).
+fn run_shell(
     cmd: &str,
     cwd: &Path,
     envs: &[(&str, &std::ffi::OsStr)],
