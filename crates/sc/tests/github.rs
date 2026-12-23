@@ -638,11 +638,10 @@ fn a_clone_has_its_history_and_follows() {
 fn a_history_with_a_secret_is_refused_and_leaves_nothing() {
     let hub = Hub::start();
     let w = engine(&hub);
-    let secret = format!(
-        "token = \"ghp_{}\"\n",
-        "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"
-    );
-    put(&w, &[("conf.txt", secret.as_bytes())]);
+    // Put together from parts: the scan reads this repository too.
+    let made_up = ["a1B2c3D4e5F6", "g7H8i9J0k1L2", "m3N4o5P6q7R8"].concat();
+    let conf = format!("token = \"ghp_{made_up}\"\n");
+    put(&w, &[("conf.txt", conf.as_bytes())]);
     hub.commit("ann/engine", "oops");
     fs::remove_file(w.join("conf.txt")).unwrap();
     hub.commit("ann/engine", "removed");
