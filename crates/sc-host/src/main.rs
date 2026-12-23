@@ -54,6 +54,11 @@ enum Command {
         #[command(subcommand)]
         what: people::TokenCommand,
     },
+    /// Work that waits, runs or was given up
+    Jobs {
+        #[command(subcommand)]
+        what: people::JobsCommand,
+    },
     /// The record of who did what
     Log {
         #[command(subcommand)]
@@ -127,6 +132,7 @@ fn main() -> ExitCode {
         ) => people::grant(&d, account, repository, may),
         (Some(d), Command::Token { what }) => people::token(&d, what),
         (Some(d), Command::Log { what }) => people::log(&d, what),
+        (Some(d), Command::Jobs { what }) => people::jobs(&d, what),
     };
     match answer {
         Ok(a) => {

@@ -11,6 +11,7 @@ pub mod clock;
 pub mod db;
 pub mod dir;
 pub mod error;
+pub mod jobs;
 pub mod limits;
 pub mod places;
 pub mod quota;

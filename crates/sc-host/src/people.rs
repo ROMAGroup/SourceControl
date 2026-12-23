@@ -6,7 +6,7 @@ use clap::{Subcommand, ValueEnum};
 use sc_host::accounts::{self, AccountError, Permission, Token};
 use sc_host::db::{Db, Settings, Tx};
 use sc_host::dir::DataDir;
-use sc_host::{DbError, clock, places, record};
+use sc_host::{DbError, clock, jobs, places, record};
 use serde_json::json;
 use std::path::Path;
 use std::time::Duration;
@@ -113,6 +113,66 @@ pub enum LogCommand {
         #[arg(long)]
         tip: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+pub enum JobsCommand {
+    /// The newest jobs, and how many wait
+    List {
+        /// Only those that were given up
+        #[arg(long)]
+        dead: bool,
+    },
+    /// Put a job that was given up back in the queue
+    Requeue { id: i64 },
+    /// Cancel a job, or ask a running one to stop
+    Cancel { id: i64 },
+}
+
+pub fn jobs(data: &Path, what: JobsCommand) -> Result<Answer, AccountError> {
+    let change = |id, done: bool, said: &str, not: &str| {
+        if done {
+            Ok(good(format!("job {id} {said}"), json!({ "ok": true })))
+        } else {
+            Err(AccountError::Missing(format!("job {id} that {not}")))
+        }
+    };
+    match what {
+        JobsCommand::Requeue { id } => {
+            let did = write(data, "requeue job", move |tx| Ok(jobs::requeue(tx, id)?))?;
+            change(id, did, "waits again", "was given up")
+        }
+        JobsCommand::Cancel { id } => {
+            let did = write(data, "cancel job", move |tx| Ok(jobs::cancel(tx, id)?))?;
+            change(id, did, "is cancelled, or will stop soon", "has not ended")
+        }
+        JobsCommand::List { dead } => {
+            let (_d, db) = open(data)?;
+            let state = dead.then_some(jobs::State::Dead);
+            let (c, all) = db.read("list jobs", |v| {
+                Ok::<_, DbError>((jobs::counts(v)?, jobs::list(v, state, 100)?))
+            })?;
+            let mut text = format!(
+                "{} waiting (the oldest {} s), {} running, {} given up",
+                c.waiting,
+                c.oldest_ms / 1000,
+                c.running,
+                c.dead
+            );
+            for j in &all {
+                let why = j.reason.as_deref().unwrap_or("");
+                text += &format!(
+                    "\n{:>6}  {} {} (try {} of {}) {why}",
+                    j.id,
+                    j.kind,
+                    j.state.word(),
+                    j.tries,
+                    j.max_tries
+                );
+            }
+            Ok(good(text, json!({ "counts": c, "jobs": all })))
+        }
+    }
 }
 
 fn open(data: &Path) -> Result<(DataDir, Db), DbError> {
