@@ -196,3 +196,20 @@ fn printable(mut f: Fault) -> Fault {
         .collect();
     f
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// T245: a hostile host could otherwise move the cursor, change colours
+    /// or fill the screen of whoever reads its answer.
+    #[test]
+    fn t245_a_hosts_words_are_plain_text_and_not_many() {
+        let says = |s: &str| printable(Fault::new(FaultKind::Refused, s)).message;
+        assert_eq!(
+            says("no\u{1b}[2J\u{1b}]0;x\u{7} room\r\n\u{9b}1m\0\u{7f}é"),
+            "no[2J]0;x room1mé"
+        );
+        assert_eq!(says(&"é".repeat(5000)), "é".repeat(1000));
+    }
+}
