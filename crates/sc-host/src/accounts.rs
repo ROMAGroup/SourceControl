@@ -182,6 +182,11 @@ pub fn sign_in(v: &View<'_>, token: &Token) -> std::result::Result<Option<Who>, 
     )
 }
 
+/// Who token number `token` belongs to, if it still works.
+pub fn still(v: &View<'_>, token: i64) -> std::result::Result<Option<Who>, DbError> {
+    v.one(&format!("{WHO} AND t.id = ?1"), (token, now_ms()), who)
+}
+
 /// What a request may do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
@@ -213,7 +218,7 @@ pub fn allow(
     repository: &str,
     need: Permission,
 ) -> std::result::Result<Verdict, DbError> {
-    let Some(w) = v.one(&format!("{WHO} AND t.id = ?1"), (token, now_ms()), who)? else {
+    let Some(w) = still(v, token)? else {
         return Ok(Verdict::SignInAgain);
     };
     let found = v.one(
@@ -246,6 +251,27 @@ pub fn allow(
         Some((_, Some(_))) => Verdict::No(w),
         _ => Verdict::Unknown(w),
     })
+}
+
+/// The repositories the holder of `token` can see, and what they may do
+/// there: [`allow`]'s answer for each, so the two never differ.
+pub fn visible(
+    v: &View<'_>,
+    token: i64,
+) -> std::result::Result<Vec<(String, Permission)>, DbError> {
+    let names = v.all("SELECT name FROM repositories ORDER BY name", [], |r| {
+        r.get::<_, String>(0)
+    })?;
+    let mut out = Vec::new();
+    for n in names {
+        for p in [Permission::Admin, Permission::Push, Permission::Read] {
+            if let Verdict::Yes(_, place) = allow(v, token, &n, p)? {
+                out.push((place.name, p));
+                break;
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Notes that a token was used. Call it only when [`Who::due`].

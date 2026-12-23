@@ -1,0 +1,927 @@
+//! The network side: `sc/1` frames over TLS 1.3 ([`sc::transport`]), nothing
+//! else. Every connection has a place, a time limit at every step and a share
+//! of a fixed amount of memory; every request passes [`Conn::may`].
+
+use crate::accounts::{self, Permission, Token, Verdict, Who};
+use crate::clock;
+use crate::db::Db;
+use crate::dir::{DataDir, free_space};
+use crate::error::DbError;
+use crate::gate::{Gate, Pass, Places};
+use crate::jobs::{self, Workers};
+use crate::limits::{Cost, Key, Limiter, Rates, place_name, places};
+use crate::record::{self, Floods, Line, Outcome};
+use sc::packet::{Frame, Header, Kind};
+use sc::sync::{self, Ask, Fault, FaultKind, Hello, PROTOCOL, Ready, Repositories, Welcome};
+use sc::transport::{self, Framed, TransportError};
+use serde::Serialize;
+use serde_json::json;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::{Duration, Instant, SystemTime};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::time::timeout;
+
+/// How the host listens and what it allows. Times and sizes have defaults;
+/// addresses and files come from the environment (docs/host.md).
+#[derive(Debug, Clone)]
+pub struct Settings {
+    /// Certificate chain, PEM.
+    pub cert: PathBuf,
+    /// Its private key, PEM, readable by the host's user only.
+    pub key: PathBuf,
+    /// With this, clients also need a certificate signed by this CA.
+    pub client_ca: Option<PathBuf>,
+    /// Connections.
+    pub places: Places,
+    /// How much each may ask for.
+    pub rates: Rates,
+    /// Memory for the messages of all connections together, in bytes.
+    pub memory: usize,
+    /// Time for the TLS handshake, and then for the first message.
+    pub greet: Duration,
+    /// Time a signed-in client may be silent between requests.
+    pub idle: Duration,
+    /// Time for one message to come in or go out.
+    pub message: Duration,
+    /// Time for a request with all its messages.
+    pub request: Duration,
+    /// Free disk space below which the host is not ready and takes no uploads.
+    pub floor: u64,
+    /// Time running requests and jobs get when the host stops.
+    pub drain: Duration,
+    /// How often the certificate files are looked at for a change.
+    pub reload: Duration,
+}
+
+impl Settings {
+    /// The usual ones for a certificate and its key.
+    pub fn new(cert: PathBuf, key: PathBuf) -> Settings {
+        Settings {
+            cert,
+            key,
+            client_ca: None,
+            places: Places::default(),
+            rates: Rates::default(),
+            memory: 256 << 20,
+            greet: Duration::from_secs(10),
+            idle: Duration::from_secs(120),
+            message: Duration::from_secs(60),
+            request: Duration::from_secs(3600),
+            floor: 2 << 30,
+            drain: Duration::from_secs(30),
+            reload: Duration::from_secs(30),
+        }
+    }
+}
+
+/// Where the host's own lines go. They hold our words, names and numbers,
+/// never a token or a stranger's text.
+pub type Log = dyn Fn(&str) + Send + Sync;
+
+/// Addresses the limiter remembers.
+const ADDRESSES: usize = 100_000;
+/// Largest message before a sign-in, and largest request after it.
+const GREETING: usize = 4 << 10;
+const REQUEST: usize = 64 << 10;
+/// Blocking work (database, disk) at once.
+const HANDS: usize = 64;
+/// A backlog older than this means the workers do not get on.
+const STUCK: i64 = 15 * 60_000;
+
+struct Host {
+    dir: DataDir,
+    db: Arc<Db>,
+    workers: Workers,
+    set: Settings,
+    log: Box<Log>,
+    gate: Arc<Gate>,
+    limiter: Limiter,
+    floods: Floods,
+    memory: Arc<Semaphore>,
+    hands: Arc<Semaphore>,
+    tls: RwLock<Arc<rustls::ServerConfig>>,
+    ready: Mutex<Option<(Instant, Ready)>>,
+    stopping: watch::Receiver<bool>,
+    began: Instant,
+    seen: Seen,
+}
+
+#[derive(Default)]
+struct Seen {
+    connections: AtomicU64,
+    turned_away: AtomicU64,
+    requests: AtomicU64,
+    faults: AtomicU64,
+}
+
+/// A running host.
+pub struct Server {
+    host: Arc<Host>,
+    stop: watch::Sender<bool>,
+    listener: TcpListener,
+}
+
+/// Why the host does not start.
+#[derive(Debug, thiserror::Error)]
+pub enum StartError {
+    /// The database or data directory.
+    #[error(transparent)]
+    Db(#[from] DbError),
+    /// Certificate, key or CA.
+    #[error("certificate: {0}")]
+    Tls(#[from] TransportError),
+    /// The address, or another file error.
+    #[error("{0}")]
+    Io(#[from] std::io::Error),
+    /// A setting that would leave a door open.
+    #[error("{0}")]
+    Unsafe(String),
+}
+
+fn load_tls(s: &Settings) -> Result<Arc<rustls::ServerConfig>, StartError> {
+    let m = std::fs::metadata(&s.key)?;
+    crate::dir::only_owner(&s.key, &m)?;
+    let ca = match &s.client_ca {
+        Some(p) => Some(transport::roots(&transport::load_certs(p)?)?),
+        None => None,
+    };
+    Ok(transport::server_config(
+        transport::load_certs(&s.cert)?,
+        transport::load_key(&s.key)?,
+        ca,
+    )?)
+}
+
+/// When the certificate files last changed, to know when to read them again.
+fn stamps(s: &Settings) -> Vec<Option<SystemTime>> {
+    [Some(&s.cert), Some(&s.key), s.client_ca.as_ref()]
+        .into_iter()
+        .flatten()
+        .map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+        .collect()
+}
+
+fn check(s: &Settings) -> Result<(), StartError> {
+    let inside = |p: &Path| {
+        p.ancestors()
+            .any(|a| a.join(".sc").exists() || a.join(".git").exists())
+    };
+    let bad = if s.places.all == 0 || s.places.reserved >= s.places.all {
+        Some("at least one connection must be open to strangers, or nobody new can sign in")
+    } else if s.memory < 2 * sc::packet::MAX_PAYLOAD {
+        Some("the memory for messages must hold at least two of the largest")
+    } else if [s.greet, s.idle, s.message, s.request]
+        .iter()
+        .any(Duration::is_zero)
+    {
+        Some("a time limit of zero lets nobody in")
+    } else if inside(&std::fs::canonicalize(&s.key)?) {
+        Some(
+            "the private key is inside a repository: move it out, and make a new one if it was ever committed",
+        )
+    } else {
+        None
+    };
+    bad.map_or(Ok(()), |b| Err(StartError::Unsafe(b.into())))
+}
+
+impl Server {
+    /// Checks the settings, opens the certificate, and listens on `at`. The
+    /// database must be open and `workers` running.
+    pub async fn bind(
+        dir: DataDir,
+        db: Arc<Db>,
+        workers: Workers,
+        at: SocketAddr,
+        set: Settings,
+        log: Box<Log>,
+    ) -> Result<Server, StartError> {
+        check(&set)?;
+        let tls = RwLock::new(load_tls(&set)?);
+        let listener = TcpListener::bind(at).await?;
+        let (stop, stopping) = watch::channel(false);
+        let host = Host {
+            gate: Gate::new(set.places.clone()),
+            limiter: Limiter::new(set.rates.clone(), ADDRESSES),
+            floods: Floods::default(),
+            memory: Arc::new(Semaphore::new(set.memory)),
+            hands: Arc::new(Semaphore::new(HANDS)),
+            tls,
+            ready: Mutex::new(None),
+            stopping,
+            began: Instant::now(),
+            seen: Seen::default(),
+            dir,
+            db,
+            workers,
+            set,
+            log,
+        };
+        Ok(Server {
+            host: Arc::new(host),
+            stop,
+            listener,
+        })
+    }
+
+    /// The address it listens on.
+    pub fn address(&self) -> std::io::Result<SocketAddr> {
+        self.listener.local_addr()
+    }
+
+    /// Serves until `until` ends, then stops: no new connections, a while for
+    /// what runs, jobs given back, the database closed.
+    pub async fn run(self, until: impl Future<Output = ()>) -> Result<(), DbError> {
+        let h = self.host;
+        h.act("host.start", Outcome::Done, None).await?;
+        (h.log)("ready");
+        let care = tokio::spawn(h.clone().care());
+        let mut until = std::pin::pin!(until);
+        let mut tasks = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                () = &mut until => break,
+                Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+                got = self.listener.accept() => match got {
+                    Ok((tcp, from)) => match h.clone().admit(tcp, from.ip()) {
+                        Some(f) => drop(tasks.spawn(f)),
+                        None => { h.seen.turned_away.fetch_add(1, Relaxed); }
+                    },
+                    // Out of file handles, usually: a pause lets some close.
+                    Err(e) => {
+                        (h.log)(&format!("cannot take connections: {:?}", e.kind()));
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                },
+            }
+        }
+        drop(self.listener);
+        (h.log)("stopping");
+        let _ = self.stop.send(true);
+        let began = Instant::now();
+        let all = async { while tasks.join_next().await.is_some() {} };
+        if timeout(h.set.drain, all).await.is_err() {
+            (h.log)(&format!("{} connections did not end in time", tasks.len()));
+        }
+        tasks.shutdown().await;
+        care.abort();
+        let left = h
+            .set
+            .drain
+            .saturating_sub(began.elapsed())
+            .max(Duration::from_secs(1));
+        h.write_floods(true).await;
+        let h2 = h.clone();
+        let given_back = tokio::task::spawn_blocking(move || h2.workers.stop(left)).await;
+        h.act("host.stop", Outcome::Done, None).await?;
+        (h.log)(&format!(
+            "stopped; {} jobs wait for the next start",
+            given_back.unwrap_or(0)
+        ));
+        let h2 = h.clone();
+        tokio::task::spawn_blocking(move || h2.db.close())
+            .await
+            .unwrap_or(Err(DbError::Crashed("closing")))
+    }
+}
+
+/// A connection after its handshake.
+type Tls = Framed<tokio_rustls::server::TlsStream<TcpStream>>;
+
+/// Why a request or the whole connection does not go on.
+enum Bye {
+    /// This request is refused; the next one may be fine.
+    No(u32, Fault),
+    /// Said before the connection ends: what follows could not be understood.
+    Last(u32, Fault),
+    /// Ends without a word.
+    Silent,
+}
+
+impl From<TransportError> for Bye {
+    fn from(e: TransportError) -> Bye {
+        match e {
+            // The other side does not speak our language: say so once.
+            TransportError::Packet(_) => {
+                Bye::Last(0, Fault::new(FaultKind::BadRequest, "not an sc/1 message"))
+            }
+            _ => Bye::Silent,
+        }
+    }
+}
+
+fn fault_of(e: &DbError) -> Fault {
+    match e {
+        DbError::Busy { retry_after } => Fault {
+            retry_ms: u64::try_from(retry_after.as_millis()).ok(),
+            ..Fault::new(FaultKind::Busy, "the host is busy; try again soon")
+        },
+        DbError::TooLate | DbError::NotSaved(_) | DbError::TooSlow(_) => Fault {
+            retry_ms: Some(1000),
+            ..Fault::new(FaultKind::Busy, "the host is busy; try again soon")
+        },
+        DbError::Closed => Fault::new(
+            FaultKind::Stopping,
+            "the host is stopping; try again in a minute",
+        ),
+        DbError::Reused => Fault::new(
+            FaultKind::BadRequest,
+            "this request id was used for another request",
+        ),
+        DbError::Full => Fault::new(
+            FaultKind::Refused,
+            "the host has no room left: tell who runs it",
+        ),
+        // Its own words may name files or tables of the host.
+        _ => Fault::new(
+            FaultKind::Internal,
+            "something failed inside the host; who runs it can see what",
+        ),
+    }
+}
+
+impl Host {
+    /// Runs blocking work off the threads that serve the network, only so
+    /// much at once.
+    async fn blocking<T: Send + 'static>(
+        self: &Arc<Host>,
+        f: impl FnOnce(&Host) -> Result<T, DbError> + Send + 'static,
+    ) -> Result<T, DbError> {
+        let Ok(hand) = self.hands.clone().acquire_owned().await else {
+            return Err(DbError::Closed);
+        };
+        let h = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _hand = hand;
+            f(&h)
+        })
+        .await
+        .unwrap_or(Err(DbError::Crashed("a request")))
+    }
+
+    async fn act(
+        self: &Arc<Host>,
+        what: &'static str,
+        how: Outcome,
+        note: Option<String>,
+    ) -> Result<(), DbError> {
+        self.blocking(move |h| {
+            h.db.write("record", WAIT, move |tx| {
+                let l = Line {
+                    what,
+                    who: "(host)".into(),
+                    note,
+                    ..Line::default()
+                };
+                record::add(tx, &l, how, None, 1).map(|_| ())
+            })
+        })
+        .await
+    }
+
+    /// Counts something a stranger or a busy client can do thousands of times
+    /// and records it as a line a minute.
+    async fn flood(self: &Arc<Host>, what: &'static str, who: String, from: String) {
+        let key = format!("{who} {from}");
+        let Some(times) = self.floods.count(what, &key, Instant::now()) else {
+            return;
+        };
+        self.write_flood(what, who, Some(from), times).await;
+    }
+
+    async fn write_flood(
+        self: &Arc<Host>,
+        what: &'static str,
+        who: String,
+        address: Option<String>,
+        times: i64,
+    ) {
+        let _ = self
+            .blocking(move |h| {
+                h.db.write("record flood", WAIT, move |tx| {
+                    let l = Line {
+                        what,
+                        who,
+                        address,
+                        ..Line::default()
+                    };
+                    record::add(tx, &l, Outcome::Refused, None, times).map(|_| ())
+                })
+            })
+            .await;
+    }
+
+    async fn write_floods(self: &Arc<Host>, all: bool) {
+        for (what, key, times) in self.floods.rest(Instant::now(), all) {
+            self.write_flood(what, key, None, times).await;
+        }
+    }
+
+    /// Regular care: a changed certificate, and floods not yet written down.
+    async fn care(self: Arc<Host>) {
+        let mut have = stamps(&self.set);
+        loop {
+            tokio::time::sleep(self.set.reload).await;
+            let now = stamps(&self.set);
+            if now != have {
+                match load_tls(&self.set) {
+                    Ok(new) => {
+                        *self.tls.write().unwrap_or_else(PoisonError::into_inner) = new;
+                        have = now;
+                        (self.log)("new certificate in use");
+                    }
+                    // Half written, perhaps. The old one goes on.
+                    Err(_) => {
+                        (self.log)("the changed certificate cannot be used; the old one stays")
+                    }
+                }
+            }
+            self.write_floods(false).await;
+        }
+    }
+
+    /// Finds a place for a connection before anything is spent on it.
+    fn admit(
+        self: Arc<Host>,
+        tcp: TcpStream,
+        ip: IpAddr,
+    ) -> Option<impl Future<Output = ()> + Send + 'static> {
+        let pass = self.gate.enter(ip)?;
+        let wants: Vec<_> = places(ip)
+            .into_iter()
+            .flatten()
+            .map(|k| (k, Cost::Connections, 1.0))
+            .collect();
+        self.limiter.take(Instant::now(), &wants).ok()?;
+        self.seen.connections.fetch_add(1, Relaxed);
+        Some(async move {
+            let tls = self
+                .tls
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            let greet = self.set.greet;
+            let Ok(Ok(io)) = timeout(greet, transport::accept(tcp, tls)).await else {
+                return;
+            };
+            let c = Conn {
+                h: self,
+                io,
+                ip,
+                pass,
+                who: None,
+            };
+            c.serve().await;
+        })
+    }
+
+    /// Whether the host can really work: a row written and read back, room on
+    /// the disk, a queue that moves. Looked at once a second at most, since
+    /// anyone may ask.
+    async fn ready(self: &Arc<Host>) -> Ready {
+        let cached = || {
+            let c = self.ready.lock().unwrap_or_else(PoisonError::into_inner);
+            c.as_ref()
+                .filter(|(t, _)| t.elapsed() < Duration::from_secs(1))
+                .map(|c| c.1.clone())
+        };
+        if let Some(r) = cached() {
+            return r;
+        }
+        let looked = self
+            .blocking(|h| {
+                let mut not = Vec::new();
+                let now = clock::now_ms();
+                let short = Duration::from_secs(5);
+                let wrote = h.db.write("ready", short, move |tx| {
+                    tx.run("INSERT INTO ready (id, at) VALUES (1, ?1) ON CONFLICT (id) DO UPDATE SET at = excluded.at", [now])
+                });
+                let read = h.db.read("ready", |v| {
+                    Ok::<_, DbError>((
+                        v.one("SELECT at FROM ready WHERE id = 1", [], |r| r.get::<_, i64>(0))?,
+                        jobs::counts(v)?,
+                    ))
+                });
+                match (wrote, read) {
+                    (Ok(_), Ok((Some(at), c))) if at >= now => {
+                        if c.oldest_ms > STUCK {
+                            not.push("jobs".to_string());
+                        }
+                    }
+                    _ => not.push("database".into()),
+                }
+                if free_space(h.dir.root()).map_or(true, |f| f < h.set.floor) {
+                    not.push("disk".into());
+                }
+                Ok(Ready { ready: not.is_empty(), not })
+            })
+            .await;
+        let mut r = looked.unwrap_or_else(|_| Ready {
+            ready: false,
+            not: vec!["database".into()],
+        });
+        if *self.stopping.borrow() {
+            r = Ready {
+                ready: false,
+                not: vec!["stopping".into()],
+            };
+        }
+        *self.ready.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some((Instant::now(), r.clone()));
+        r
+    }
+
+    fn numbers(&self) -> Result<serde_json::Value, DbError> {
+        let (all, strangers) = self.gate.count();
+        let s = &self.seen;
+        Ok(json!({
+            "up_seconds": self.began.elapsed().as_secs(),
+            "connections": all,
+            "strangers": strangers,
+            "connections_so_far": s.connections.load(Relaxed),
+            "turned_away": s.turned_away.load(Relaxed),
+            "requests": s.requests.load(Relaxed),
+            "faults": s.faults.load(Relaxed),
+            "message_memory_free": self.memory.available_permits(),
+            "limit_buckets": self.limiter.len(),
+            "free_bytes": free_space(self.dir.root())?,
+            "database": self.db.status(),
+            "jobs": self.db.read("numbers", jobs::counts)?,
+        }))
+    }
+}
+
+const WAIT: Duration = Duration::from_secs(10);
+
+struct Conn {
+    h: Arc<Host>,
+    io: Tls,
+    ip: IpAddr,
+    pass: Pass,
+    who: Option<Who>,
+}
+
+impl Conn {
+    async fn serve(mut self) {
+        let mut stopping = self.h.stopping.clone();
+        if let Err(bye) = self.talk(&mut stopping).await {
+            if let Bye::No(stream, fault) | Bye::Last(stream, fault) = bye {
+                let _ = self.fault(stream, &fault).await;
+            }
+            let _ = timeout(Duration::from_secs(2), self.io.shutdown()).await;
+        }
+    }
+
+    async fn talk(&mut self, stopping: &mut watch::Receiver<bool>) -> Result<(), Bye> {
+        self.greet().await?;
+        loop {
+            self.io.set_idle_timeout(if self.who.is_some() {
+                self.h.set.idle
+            } else {
+                self.h.set.greet
+            });
+            let head = tokio::select! {
+                // Only between requests: one that runs gets its time to end.
+                _ = stopping.wait_for(|s| *s) => {
+                    let f = Fault::new(FaultKind::Stopping, "the host is stopping; try again in a minute");
+                    return Err(Bye::Last(0, f));
+                }
+                h = self.io.recv_header() => h?,
+            };
+            let Some(head) = head else { return Ok(()) };
+            let limit = self.h.set.request;
+            match timeout(limit, self.request(head)).await {
+                Ok(Err(Bye::No(stream, f))) if f.kind != FaultKind::SignIn => {
+                    self.fault(stream, &f).await?;
+                }
+                Ok(r) => r?,
+                Err(_) => {
+                    let f = Fault::new(FaultKind::TooMuch, "this request took too long");
+                    return Err(Bye::Last(head.stream, f));
+                }
+            }
+        }
+    }
+
+    async fn fault(&mut self, stream: u32, f: &Fault) -> Result<(), Bye> {
+        self.h.seen.faults.fetch_add(1, Relaxed);
+        self.say(Kind::Error, stream, f).await
+    }
+
+    /// Takes in one message, once there is memory for one of its size. Keep
+    /// the permit as long as the message.
+    async fn message(
+        &mut self,
+        head: Header,
+        most: usize,
+    ) -> Result<(Frame, OwnedSemaphorePermit), Bye> {
+        if head.len > most {
+            let f = Fault::new(FaultKind::BadRequest, "this message is too long");
+            return Err(Bye::Last(head.stream, f));
+        }
+        let n = u32::try_from(head.len).unwrap_or(u32::MAX);
+        let limit = self.h.set.message;
+        let room = self.h.memory.clone().acquire_many_owned(n);
+        let Ok(Ok(room)) = timeout(limit, room).await else {
+            let f = Fault {
+                retry_ms: Some(5000),
+                ..Fault::new(FaultKind::Busy, "the host is busy; try again soon")
+            };
+            return Err(Bye::Last(head.stream, f));
+        };
+        self.io.set_idle_timeout(limit);
+        Ok((self.io.recv_payload(head).await?, room))
+    }
+
+    /// Sends one message. A client that does not read it in time is let go:
+    /// what waits for it takes memory.
+    async fn say<T: Serialize>(&mut self, kind: Kind, stream: u32, v: &T) -> Result<(), Bye> {
+        let f = sync::frame(kind, stream, v).map_err(|_| Bye::Silent)?;
+        match timeout(self.h.set.message, self.io.send(&f)).await {
+            Ok(Ok(())) => Ok(()),
+            _ => Err(Bye::Silent),
+        }
+    }
+
+    async fn greet(&mut self) -> Result<(), Bye> {
+        let greet = self.h.set.greet;
+        self.io.set_idle_timeout(greet);
+        let late = |_| Bye::Silent;
+        let hello = timeout(greet, async {
+            let Some(head) = self.io.recv_header().await? else {
+                return Err(Bye::Silent);
+            };
+            if head.len > GREETING {
+                return Err(Bye::Last(
+                    0,
+                    Fault::new(FaultKind::BadRequest, "this message is too long"),
+                ));
+            }
+            Ok(self.io.recv_payload(head).await?)
+        })
+        .await
+        .map_err(late)??;
+        let hello: Hello = Some(&hello)
+            .filter(|f| f.kind == Kind::Hello)
+            .and_then(sync::read)
+            .ok_or_else(|| Bye::Last(0, Fault::new(FaultKind::BadRequest, "say hello first")))?;
+        if hello.protocol != PROTOCOL {
+            let f = format!(
+                "this host speaks version {PROTOCOL}, not {}: use a matching sc",
+                hello.protocol
+            );
+            return Err(Bye::Last(0, Fault::new(FaultKind::BadRequest, f)));
+        }
+        if let Some(text) = hello.token {
+            self.sign_in(text).await?;
+        }
+        let who = self.who.as_ref().map(|w| w.name.clone());
+        self.say(
+            Kind::Hello,
+            0,
+            &Welcome {
+                protocol: PROTOCOL,
+                who,
+            },
+        )
+        .await
+    }
+
+    /// Every bad token gets the same answer. A good one always works: what
+    /// others at this address got wrong only slows down more wrong ones.
+    async fn sign_in(&mut self, text: String) -> Result<(), Bye> {
+        let found = match Token::parse(&text) {
+            Some(t) => self
+                .h
+                .blocking(move |h| {
+                    let who = h.db.read("sign in", |v| accounts::sign_in(v, &t))?;
+                    if let Some(w) = who.as_ref().filter(|w| w.due()) {
+                        let id = w.token;
+                        // Only for people to look at; a full queue skips it.
+                        let _ =
+                            h.db.write("token used", WAIT, move |tx| accounts::used(tx, id));
+                    }
+                    Ok(who)
+                })
+                .await
+                .map_err(|e| self.failed(0, &e))?,
+            None => None,
+        };
+        if let Some(w) = found {
+            self.pass.welcome();
+            self.who = Some(w);
+            return Ok(());
+        }
+        let wants: Vec<_> = places(self.ip)
+            .into_iter()
+            .flatten()
+            .map(|k| (k, Cost::Failures, 1.0))
+            .collect();
+        let wait = self.h.limiter.take(Instant::now(), &wants).err();
+        self.h
+            .flood("sign-in", "(unknown)".into(), place_name(self.ip))
+            .await;
+        let f = Fault {
+            retry_ms: wait.and_then(|w| u64::try_from(w.as_millis()).ok()),
+            ..Fault::new(
+                FaultKind::SignIn,
+                "this token does not work here: it is wrong, expired or revoked",
+            )
+        };
+        if wait.is_some() {
+            // Guessing gets slow, and holds one of the few places for strangers.
+            tokio::time::sleep(Duration::from_secs(2).min(self.h.set.greet)).await;
+        }
+        Err(Bye::Last(0, f))
+    }
+
+    /// Tells the log what failed inside, and the client only that it did.
+    fn failed(&self, stream: u32, e: &DbError) -> Bye {
+        let f = fault_of(e);
+        if f.kind == FaultKind::Internal {
+            (self.h.log)(&format!("a request failed: {e}"));
+        }
+        Bye::No(stream, f)
+    }
+
+    /// The one gate every request about a repository goes through.
+    #[allow(dead_code)] // Used by push and pull, which come next.
+    async fn may(
+        &self,
+        stream: u32,
+        repository: &str,
+        need: Permission,
+    ) -> Result<(Who, accounts::Place), Bye> {
+        let no = |kind, text: &str| Err(Bye::No(stream, Fault::new(kind, text)));
+        let Some(w) = &self.who else {
+            return no(FaultKind::SignIn, "sign in first");
+        };
+        let (token, name) = (w.token, repository.to_string());
+        let v = self
+            .h
+            .blocking(move |h| h.db.read("may", |v| accounts::allow(v, token, &name, need)))
+            .await
+            .map_err(|e| self.failed(stream, &e))?;
+        match v {
+            Verdict::Yes(w, p) => Ok((w, p)),
+            Verdict::SignInAgain => no(FaultKind::SignIn, "this token does not work any more"),
+            Verdict::No(w) => {
+                self.h.flood("request", w.name, place_name(self.ip)).await;
+                no(
+                    FaultKind::NotAllowed,
+                    "you may not do this here: ask who runs the host",
+                )
+            }
+            Verdict::Unknown(_) => no(
+                FaultKind::Unknown,
+                "there is no such repository, or you may not see it",
+            ),
+        }
+    }
+
+    async fn request(&mut self, head: Header) -> Result<(), Bye> {
+        self.h.seen.requests.fetch_add(1, Relaxed);
+        let most = if self.who.is_some() {
+            REQUEST
+        } else {
+            GREETING
+        };
+        let (f, _room) = self.message(head, most).await?;
+        let s = f.stream;
+        if f.kind == Kind::Ping {
+            let pong = Frame {
+                kind: Kind::Pong,
+                ..f
+            };
+            let sent = timeout(self.h.set.message, self.io.send(&pong)).await;
+            return sent.map_err(|_| Bye::Silent)?.map_err(Bye::from);
+        }
+        let Some(ask) = Some(&f)
+            .filter(|f| f.kind == Kind::Ask)
+            .and_then(sync::read::<Ask>)
+        else {
+            return Err(Bye::No(
+                s,
+                Fault::new(
+                    FaultKind::BadRequest,
+                    "this host does not know this request",
+                ),
+            ));
+        };
+        self.limit(s).await?;
+        match ask {
+            Ask::Health {} => self.say(Kind::Answer, s, &json!({ "ok": true })).await,
+            Ask::Ready {} => {
+                let r = self.h.ready().await;
+                self.say(Kind::Answer, s, &r).await
+            }
+            Ask::Numbers {} => {
+                self.still(s, |w| w.host_admin).await?;
+                let n = self
+                    .h
+                    .blocking(Host::numbers)
+                    .await
+                    .map_err(|e| self.failed(s, &e))?;
+                self.say(Kind::Answer, s, &n).await
+            }
+            Ask::Repositories {} => {
+                let w = self.still(s, |_| true).await?;
+                let r = self
+                    .h
+                    .blocking(move |h| h.db.read("repositories", |v| accounts::visible(v, w.token)))
+                    .await
+                    .map_err(|e| self.failed(s, &e))?;
+                let repositories = r
+                    .into_iter()
+                    .map(|(n, p)| (n, p.word().to_string()))
+                    .collect();
+                self.say(Kind::Answer, s, &Repositories { repositories })
+                    .await
+            }
+        }
+    }
+
+    /// Counts one request against everyone it belongs to.
+    async fn limit(&self, stream: u32) -> Result<(), Bye> {
+        let mut wants: Vec<_> = places(self.ip).into_iter().flatten().collect();
+        if let Some(w) = &self.who {
+            wants.extend([Key::Token(w.token), Key::Person(w.person)]);
+        }
+        let wants: Vec<_> = wants
+            .into_iter()
+            .map(|k| (k, Cost::Requests, 1.0))
+            .collect();
+        let Err(wait) = self.h.limiter.take(Instant::now(), &wants) else {
+            return Ok(());
+        };
+        let who = self
+            .who
+            .as_ref()
+            .map_or("(unknown)".into(), |w| w.name.clone());
+        self.h.flood("request", who, place_name(self.ip)).await;
+        Err(Bye::No(
+            stream,
+            Fault {
+                retry_ms: u64::try_from(wait.as_millis().max(1)).ok(),
+                ..Fault::new(FaultKind::TooMuch, "too many requests: wait a moment")
+            },
+        ))
+    }
+
+    /// The account, if its token still works and `also` holds.
+    async fn still(&self, stream: u32, also: impl Fn(&Who) -> bool) -> Result<Who, Bye> {
+        let fault = |k, t: &str| Bye::No(stream, Fault::new(k, t));
+        let Some(w) = &self.who else {
+            return Err(fault(FaultKind::SignIn, "sign in first"));
+        };
+        let token = w.token;
+        let w = self
+            .h
+            .blocking(move |h| h.db.read("still", |v| accounts::still(v, token)))
+            .await
+            .map_err(|e| self.failed(stream, &e))?
+            .ok_or_else(|| fault(FaultKind::SignIn, "this token does not work any more"))?;
+        if !also(&w) {
+            return Err(fault(
+                FaultKind::NotAllowed,
+                "you may not do this here: ask who runs the host",
+            ));
+        }
+        Ok(w)
+    }
+}
+
+/// Ends when the system asks the program to stop: Ctrl-C, SIGTERM (systemd),
+/// or on Windows closing the window, signing out or shutting down.
+pub async fn asked_to_stop() {
+    let ctrl_c = async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(unix)]
+    let other = async {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut s) => drop(s.recv().await),
+            Err(_) => std::future::pending().await,
+        }
+    };
+    #[cfg(windows)]
+    let other = async {
+        use tokio::signal::windows::{ctrl_break, ctrl_close, ctrl_shutdown};
+        match (ctrl_break(), ctrl_close(), ctrl_shutdown()) {
+            (Ok(mut a), Ok(mut b), Ok(mut c)) => {
+                tokio::select! { _ = a.recv() => {}, _ = b.recv() => {}, _ = c.recv() => {} }
+            }
+            _ => std::future::pending().await,
+        }
+    };
+    #[cfg(not(any(unix, windows)))]
+    let other = std::future::pending::<()>();
+    tokio::select! { () = ctrl_c => {}, () = other => {} }
+}

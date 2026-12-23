@@ -1,0 +1,53 @@
+# systemd unit for the host (docs/host.md, "Running it"). Copy it to
+# /etc/systemd/system/, put the settings into /etc/sc-host/env (mode 600) and
+# the certificate and key into /etc/sc-host/, owned by the user sc-host.
+[Unit]
+Description=SourceControl host
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=sc-host
+Group=sc-host
+EnvironmentFile=/etc/sc-host/env
+Environment=SC_HOST_DATA=/var/lib/sc-host/data
+ExecStart=/usr/local/bin/sc-host run
+Restart=on-failure
+RestartSec=5
+# Longer than SC_HOST_STOP_SECONDS, or a clean stop is cut off.
+TimeoutStopSec=90
+UMask=0077
+StateDirectory=sc-host
+StateDirectoryMode=0700
+LimitNOFILE=8192
+MemoryMax=4G
+
+# The host needs its own directory, the network and nothing else.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+
+[Install]
+WantedBy=multi-user.target

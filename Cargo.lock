@@ -1149,12 +1149,16 @@ dependencies = [
  "clap",
  "fs4",
  "getrandom 0.4.4",
+ "rcgen",
  "rusqlite",
+ "rustls",
  "sc",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror",
+ "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

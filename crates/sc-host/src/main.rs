@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 mod people;
+mod run;
 
 use clap::{Parser, Subcommand};
 use sc_host::accounts::AccountError;
@@ -33,6 +34,18 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Run the host until it is asked to stop (settings: docs/host.md)
+    Run,
+    /// Ask a running host something, over the network
+    Ask {
+        what: run::Question,
+        /// Its name, as in its certificate, and port
+        #[arg(long, default_value = "localhost")]
+        host: String,
+        /// The CA that signed its certificate (or set SC_HOST_CA)
+        #[arg(long)]
+        ca: Option<PathBuf>,
+    },
     /// People and their agents
     Account {
         #[command(subcommand)]
@@ -115,10 +128,20 @@ fn main() -> ExitCode {
         .or_else(|| std::env::var_os("SC_HOST_DATA").map(PathBuf::from))
         .filter(|p| !p.as_os_str().is_empty());
     let answer = match (data, cli.command) {
+        (_, Command::Ask { what, host, ca }) => {
+            let ca = ca.or_else(|| std::env::var_os("SC_HOST_CA").map(PathBuf::from));
+            match ca {
+                Some(ca) => run::ask(what, &host, ca),
+                None => Err(AccountError::Bad(
+                    "say which CA signed the host's certificate: --ca FILE or SC_HOST_CA".into(),
+                )),
+            }
+        }
         (None, _) => Err(DbError::Unsafe(
             "say where the host's data is: --data DIR or SC_HOST_DATA".into(),
         )
         .into()),
+        (Some(d), Command::Run) => run::run(&d),
         (Some(d), Command::Db { what }) => db(&d, what).map_err(AccountError::from),
         (Some(d), Command::Account { what }) => people::account(&d, what),
         (Some(d), Command::Repository { what }) => people::repository(&d, what),
