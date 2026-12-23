@@ -60,7 +60,7 @@ pub(super) struct ChangedFile {
     pub class: Class,
     pub len: u64,
     /// The id of a public blob with these contents.
-    blob: String,
+    pub blob: String,
     /// The BLAKE3 hash of the contents.
     pub plain: String,
     /// The contents hold a NUL byte.

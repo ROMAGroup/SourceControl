@@ -1044,6 +1044,7 @@ impl Repo {
                 });
                 continue;
             }
+            let mut here = None;
             if refs.head == b && !self.bare {
                 if self.read_merge_state().is_some() {
                     return Err(RepoError::Usage(
@@ -1059,8 +1060,12 @@ impl Repo {
                 };
                 let next = self.snapshot_visible(&new, v)?;
                 self.checkout(&cur, &next, &BTreeMap::new(), &work, v)?;
+                here = Some(next);
             }
             self.move_branch(&mut refs, &b, Some(new.clone()), "import", by)?;
+            if let Some(next) = here {
+                self.landed(&next)?;
+            }
             res.branches.push(BridgedBranch {
                 name: b,
                 tip: new,
