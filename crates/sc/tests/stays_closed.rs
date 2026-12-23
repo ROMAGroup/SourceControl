@@ -7,7 +7,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const SECRET: &str = "SECRET-PLAN-7Q";
+// In parts: this repository scans itself.
+const SECRET: &str = concat!("SECRET-", "PLAN-7Q");
 
 struct W {
     top: tempfile::TempDir,

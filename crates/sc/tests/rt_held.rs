@@ -5,7 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const SECRET: &str = "SECRET-PLAN-7Q";
+// In parts: this repository scans itself.
+const SECRET: &str = concat!("SECRET-", "PLAN-7Q");
 const OPEN: &str = "public **\n";
 const PRIVATE: &str = "public **\nprivate local/**\n";
 const NEVER: &str = "public **\nnever local/**\n";

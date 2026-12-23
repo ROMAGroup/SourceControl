@@ -158,8 +158,10 @@ about 2 KB each) with the number of files. `repo/stream.rs`.
   8 MB/s.) Not covered: a secret longer than 64 KiB in a line longer than
   1 MiB; compressed or encoded secrets, as before.
 - **A large file is refused for what a small one is, except values that are
-  not text and values that start in the lines below their name**
-  (`scan::assigned_below`), which only a small file is refused for. Two rules, `assigned-secret` and `url-credentials`, take any
+  not text, values that start in the lines below their name**
+  (`scan::assigned_below`) **and values given in less common ways**, such as
+  `password: &str = "..."` (`scan::assigned_quoted`); only a small file is
+  refused for the last two. Two rules, `assigned-secret` and `url-credentials`, take any
   character but white space in a value, so random bytes match them about once
   in 2 GB, which would refuse every large commit of game assets. In a file
   over 8 MiB they let through exactly this: an assigned value with a control
