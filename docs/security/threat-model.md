@@ -39,7 +39,7 @@ listed honestly. Update this page in the same PR as any security change.
 | T14 | Key file readable by other users | Mitigated on Unix | Refuse key files with group/other permissions | `config::tests::world_readable_key_refused` |
 | T15 | Report page runs injected script from a file name | Mitigated | Every value HTML-escaped; CSP pins the one inline script by hash | `report::tests::escapes_hostile_paths` |
 | T16 | Secrets leak through error messages or logs | Mitigated for keys | `Key` has redacted `Debug`; findings never include the secret | `crypto::tests::debug_never_prints_key`, `report::tests::never_shows_secret_values` |
-| T17 | Two writers corrupt the index | Mitigated | Exclusive lock file; second writer is refused, not merged | `vault::tests::concurrent_writer_is_refused_not_lost` |
+| T17 | Two writers corrupt the index | Mitigated | Exclusive lock file; a second writer waits its turn, so neither change is lost | `vault::tests::concurrent_writer_waits_and_is_not_lost` |
 | T18 | Crash mid-write leaves a half-written file | Mitigated by design | Write to temp, fsync, rename, fsync dir | Not tested by fault injection yet |
 | T19 | Server serves different data to different clients (fork attack) | **Not mitigated** | Needs signed, chained history shared between clients. See BUILD.md. | none |
 | T20 | Everyday key lost or leaked | Mitigated (lost); partly (leaked) | Key slots: recovery key issues a new everyday key and revokes the old one; `rotate` re-encrypts under a new data key. Data an attacker copied before rotation stays readable to them. | `t30_*`, `t32_*` |
