@@ -19,10 +19,22 @@ struct Host {
     root: PathBuf,
 }
 
+/// [`DataDir::open`], patient: a program that another test starts holds this
+/// one's locks for a moment, until it runs.
+fn data(root: &Path, how: Use) -> DataDir {
+    for _ in 0..10_000 {
+        match DataDir::open(root, how) {
+            Err(DbError::InUse(_)) => std::thread::sleep(Duration::from_millis(1)),
+            other => return other.unwrap(),
+        }
+    }
+    panic!("{} is in use", root.display());
+}
+
 fn host() -> (Host, DataDir, Db) {
     let tmp = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(tmp.path()).unwrap().join("data");
-    let d = DataDir::open(&root, Use::Host).unwrap();
+    let d = data(&root, Use::Host);
     let db = Db::open(&d, Settings::default()).unwrap();
     // ada may push to `game` and read `tools`; her agent may push to both.
     act(&db, |tx| {
@@ -336,7 +348,7 @@ fn t234_a_restore_never_gives_back_what_was_taken_away() {
 
     let (code, said) = sc_host(&h.root, &["db", "restore", b.to_str().unwrap()]);
     assert_eq!((code, &said["tokens"]), (0, &2.into()), "{said}");
-    let d = DataDir::open(&h.root, Use::Host).unwrap();
+    let d = data(&h.root, Use::Host);
     let db = Db::open(&d, Settings::default()).unwrap();
     assert_eq!(ask(&db, kept, "newer", Read), "unknown", "it is the backup");
     assert_eq!(sign_in(&db, &kept_text).unwrap().name, "ada");
@@ -384,7 +396,7 @@ fn taken_since_a_backup(d: &DataDir, db: &Db) -> PathBuf {
 
 /// Accounts that are on, and what they may do.
 fn rights(root: &Path) -> (Vec<String>, Vec<(String, String)>) {
-    let d = DataDir::open(root, Use::Host).unwrap();
+    let d = data(root, Use::Host);
     let db = Db::open(&d, Settings::default()).unwrap();
     db.read("rights", |v| {
         Ok::<_, DbError>((
@@ -498,7 +510,7 @@ fn t234_a_restore_gives_no_number_out_again() {
         }
         let (code, said) = sc_host(&h.root, &["db", "restore", b.to_str().unwrap()]);
         assert_eq!(code, 0, "{said}");
-        let d = DataDir::open(&h.root, Use::Host).unwrap();
+        let d = data(&h.root, Use::Host);
         let db = Db::open(&d, Settings::default()).unwrap();
         if old_database {
             assert!(token(&db, "ada", &[]).0 > token_id);
@@ -515,7 +527,7 @@ fn t234_a_restore_gives_no_number_out_again() {
     let (code, said) = sc_host(&h.root, &["repository", "add", "other"]);
     assert_eq!(code, 2, "{said}");
     assert!(said.to_string().contains("is there already"), "{said}");
-    let d = DataDir::open(&h.root, Use::Host).unwrap();
+    let d = data(&h.root, Use::Host);
     let db = Db::open(&d, Settings::default()).unwrap();
     let left = db.read("left", |v| {
         v.one(
