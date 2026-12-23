@@ -355,6 +355,15 @@ pub(crate) fn connect(path: &Path, write: bool) -> Result<Connection> {
     Ok(c)
 }
 
+/// One write on a connection that nobody else uses, outside the queue.
+pub(crate) fn alone<T>(c: &Connection, f: impl FnOnce(&Tx<'_>) -> Result<T>) -> Result<T> {
+    c.execute_batch("BEGIN IMMEDIATE")?;
+    let broken = Broken::default();
+    let out = f(&Tx(View { c, broken: &broken }));
+    c.execute_batch(if out.is_ok() { "COMMIT" } else { "ROLLBACK" })?;
+    out
+}
+
 /// The settings that keep a saved write saved. Each is read back: SQLite
 /// ignores one it cannot do without a word.
 fn durable(c: &Connection, max_bytes: u64) -> Result<()> {
@@ -413,7 +422,9 @@ impl Db {
         let new = dir.check_db_files()?;
         let path = dir.db();
         // A log with something in it: the last run did not close cleanly.
-        let unclean = std::fs::metadata(dir::beside(&path, "-wal")).is_ok_and(|m| m.len() > 0);
+        // Beside a running host it always has.
+        let unclean = !dir.shared()
+            && std::fs::metadata(dir::beside(&path, "-wal")).is_ok_and(|m| m.len() > 0);
         let mut conn = connect(&path, true)?;
         let from = schema::version(&conn, steps)?;
         durable(&conn, set.max_bytes)?;
@@ -421,6 +432,11 @@ impl Db {
             return Err(DbError::Damaged(p));
         }
         if (from as usize) < steps.len() {
+            if dir.shared() {
+                return Err(DbError::Unsafe(
+                    "the running host is an older version: stop it before using this one".into(),
+                ));
+            }
             if !new && from > 0 {
                 crate::backup::before_update(dir, &conn, from, steps)?;
             }

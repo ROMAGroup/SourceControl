@@ -1,7 +1,5 @@
 //! Time for records and time limits. Records need the wall clock; limits
-//! must not move when someone sets that clock. This one reads the wall clock
-//! once and then only counts forward, so within one run a deadline or lease
-//! never jumps.
+//! must not move when someone sets that clock back.
 
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -16,10 +14,24 @@ fn start() -> &'static (Instant, Duration) {
     })
 }
 
-/// Milliseconds since 1970, never going back within one run.
-pub fn now_ms() -> i64 {
+fn ms(d: Duration) -> i64 {
+    i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
+}
+
+/// Milliseconds since 1970, counted from when this program started: it never
+/// goes back or jumps, but stands still while the machine sleeps.
+pub fn steady_ms() -> i64 {
     let (at, wall) = start();
-    i64::try_from((*wall + at.elapsed()).as_millis()).unwrap_or(i64::MAX)
+    ms(*wall + at.elapsed())
+}
+
+/// Milliseconds since 1970 for records and expiry dates. Setting the clock
+/// back does not make an expired token work again; after a sleep it is right.
+pub fn now_ms() -> i64 {
+    let wall = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    ms(wall).max(steady_ms())
 }
 
 /// Milliseconds since this program first asked for the time.

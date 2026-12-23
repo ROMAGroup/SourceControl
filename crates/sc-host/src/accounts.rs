@@ -1,0 +1,604 @@
+//! People, their agents, their tokens, and what each may do.
+//!
+//! A token is a random 256-bit value that is shown once. It decides the name
+//! everything is recorded under: what a client says about itself counts for
+//! nothing. [`allow`] is the one place that decides what a token may do, and
+//! it asks the database each time, so a revoked token stops at once.
+
+use crate::clock::now_ms;
+use crate::db::{Tx, View};
+use crate::error::DbError;
+use crate::record::{self, Line, Outcome, words};
+use rusqlite::{Connection, Row};
+use serde::Serialize;
+use std::fmt;
+use std::time::Duration;
+
+/// Every token starts with this, so scanners know one when they see it.
+pub const TOKEN_PREFIX: &str = "sct_";
+/// Longest life of a token.
+pub const LONGEST: Duration = Duration::from_secs(366 * DAY);
+/// Life of a person's token and of an agent's, if nothing is said.
+pub const USUAL: (Duration, Duration) =
+    (Duration::from_secs(90 * DAY), Duration::from_secs(7 * DAY));
+const DAY: u64 = 24 * 3600;
+/// Tokens one account can have that still work.
+const TOKENS_EACH: i64 = 50;
+/// `last_used` is written at most this often, not at every request.
+const LAST_USED_EVERY: i64 = 3_600_000;
+
+words! {
+    /// What an account may do with one repository. Each contains the ones
+    /// before it. The words are this system's permission keys (About's
+    /// org-model: `<area>.<action>`).
+    #[derive(PartialOrd, Ord)]
+    Permission {
+        /// Clone and pull.
+        Read = "repositories.read",
+        /// Also push.
+        Push = "repositories.push",
+        /// Also its settings and numbers.
+        Admin = "repositories.admin",
+    }
+}
+
+words! {
+    /// Who an account belongs to.
+    Kind {
+        /// A human.
+        Person = "person",
+        /// An AI agent, started by a person.
+        Agent = "agent",
+    }
+}
+
+/// Why something about an account was not done.
+#[derive(Debug, thiserror::Error)]
+pub enum AccountError {
+    /// Database trouble.
+    #[error(transparent)]
+    Db(#[from] DbError),
+    /// No such thing here.
+    #[error("there is no {0}")]
+    Missing(String),
+    /// The name is in use, also by one that differs only in case.
+    #[error("{0} exists already (upper and lower case count as the same)")]
+    Taken(String),
+    /// Not a usable value.
+    #[error("{0}")]
+    Bad(String),
+}
+
+type Result<T> = std::result::Result<T, AccountError>;
+
+/// A token's text. Printed only by the command that makes one.
+pub struct Token(String);
+
+impl Token {
+    /// A new random one.
+    pub fn random() -> std::result::Result<Token, DbError> {
+        let mut b = [0u8; 32];
+        getrandom::fill(&mut b).map_err(|_| std::io::Error::other("random failed"))?;
+        Ok(Token(format!("{TOKEN_PREFIX}{}", sc::crypto::hex(&b))))
+    }
+
+    /// Reads one, exactly as it was given out.
+    pub fn parse(s: &str) -> Option<Token> {
+        let hex = s.strip_prefix(TOKEN_PREFIX)?;
+        let lower = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+        (hex.len() == 64 && hex.bytes().all(lower)).then(|| Token(s.to_string()))
+    }
+
+    /// The text itself.
+    pub fn reveal(&self) -> &str {
+        &self.0
+    }
+
+    /// What is stored. A plain hash is enough: there is nothing to guess in
+    /// 256 random bits, and looking one up tells a stranger nothing about
+    /// how close a guess was.
+    fn hash(&self) -> [u8; 32] {
+        blake3::derive_key("sc-host token v1", self.0.as_bytes())
+    }
+}
+
+impl fmt::Debug for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Token(hidden)")
+    }
+}
+
+/// Who a good token belongs to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Who {
+    /// The token's number, for the record.
+    pub token: i64,
+    /// The account.
+    pub account: i64,
+    /// Person or agent.
+    pub kind: Kind,
+    /// The account's name.
+    pub name: String,
+    /// The person: the account itself, or who started the agent.
+    pub person: i64,
+    /// That person's name.
+    pub person_name: String,
+    /// An agent's model.
+    pub model: Option<String>,
+    /// May see the host's own numbers.
+    pub host_admin: bool,
+    #[serde(skip)]
+    limited: bool,
+    #[serde(skip)]
+    last_used: Option<i64>,
+}
+
+impl Who {
+    /// The name for commits, locks and the journal.
+    pub fn by(&self) -> sc::repo::By {
+        let agent = self.kind == Kind::Agent;
+        sc::repo::By {
+            person: Some(self.person_name.clone()),
+            agent: agent.then(|| self.name.clone()),
+            model: self.model.clone(),
+        }
+    }
+
+    /// Whether [`used`] has something to write.
+    pub fn due(&self) -> bool {
+        self.last_used
+            .is_none_or(|t| now_ms() - t >= LAST_USED_EVERY)
+    }
+}
+
+const WHO: &str =
+    "SELECT t.id, a.id, a.kind, a.name, p.id, p.name, a.model, a.host_admin, t.limited, t.last_used
+     FROM tokens AS t JOIN accounts AS a ON a.id = t.account
+     JOIN accounts AS p ON p.id = coalesce(a.person, a.id)
+     WHERE t.revoked IS NULL AND t.expires > ?2 AND a.active = 1 AND p.active = 1";
+
+fn who(r: &Row<'_>) -> rusqlite::Result<Who> {
+    Ok(Who {
+        token: r.get(0)?,
+        account: r.get(1)?,
+        kind: r.get(2)?,
+        name: r.get(3)?,
+        person: r.get(4)?,
+        person_name: r.get(5)?,
+        model: r.get(6)?,
+        host_admin: r.get(7)?,
+        limited: r.get(8)?,
+        last_used: r.get(9)?,
+    })
+}
+
+/// Who `token` belongs to, if it works now. `None` for every other reason,
+/// so an answer never tells a stranger which it was.
+pub fn sign_in(v: &View<'_>, token: &Token) -> std::result::Result<Option<Who>, DbError> {
+    v.one(
+        &format!("{WHO} AND t.hash = ?1"),
+        (&token.hash()[..], now_ms()),
+        who,
+    )
+}
+
+/// What a request may do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    /// Go on, as this account, in this repository.
+    Yes(Who, Place),
+    /// The token no longer works.
+    SignInAgain,
+    /// The repository can be seen, and this is not allowed there.
+    No(Who),
+    /// There is none, or this account may not know that there is.
+    Unknown(Who),
+}
+
+/// A repository, as the host holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Place {
+    /// Its number: also its directory's name.
+    pub id: i64,
+    /// Its name.
+    pub name: String,
+}
+
+/// The one place that decides whether the holder of token `token` may do
+/// `need` in `repository`. An agent never gets more than the person it works
+/// for, and a limited token never more than its limits.
+pub fn allow(
+    v: &View<'_>,
+    token: i64,
+    repository: &str,
+    need: Permission,
+) -> std::result::Result<Verdict, DbError> {
+    let Some(w) = v.one(&format!("{WHO} AND t.id = ?1"), (token, now_ms()), who)? else {
+        return Ok(Verdict::SignInAgain);
+    };
+    let found = v.one(
+        "SELECT r.id, r.name,
+                (SELECT permission FROM grants WHERE account = ?2 AND repository = r.id),
+                (SELECT permission FROM grants WHERE account = ?3 AND repository = r.id),
+                (SELECT permission FROM token_limits WHERE token = ?4 AND repository = r.id)
+         FROM repositories AS r WHERE r.name = ?1",
+        (repository, w.account, w.person, w.token),
+        |r| {
+            let own: Option<Permission> = r.get(2)?;
+            let persons: Option<Permission> = r.get(3)?;
+            let limit: Option<Permission> = r.get(4)?;
+            // `None` is less than any permission, so the least one counts.
+            let mut may = own.min(persons);
+            if w.limited {
+                may = may.min(limit);
+            }
+            Ok((
+                Place {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                },
+                may,
+            ))
+        },
+    )?;
+    Ok(match found {
+        Some((place, Some(may))) if may >= need => Verdict::Yes(w, place),
+        Some((_, Some(_))) => Verdict::No(w),
+        _ => Verdict::Unknown(w),
+    })
+}
+
+/// Notes that a token was used. Call it only when [`Who::due`].
+pub fn used(tx: &Tx<'_>, token: i64) -> std::result::Result<(), DbError> {
+    tx.run(
+        "UPDATE tokens SET last_used = ?2 WHERE id = ?1",
+        (token, now_ms()),
+    )?;
+    Ok(())
+}
+
+// ---- changes, each with its line in the record ----
+
+/// The name the record gives to whoever can run commands on this machine.
+pub const OPERATOR: &str = "(this machine)";
+
+fn note(tx: &Tx<'_>, what: &'static str, repository: Option<&str>, more: String) -> Result<()> {
+    let l = Line {
+        what,
+        who: OPERATOR.into(),
+        repository: repository.map(str::to_string),
+        note: Some(more),
+        ..Line::default()
+    };
+    record::add(tx, &l, Outcome::Done, None, 1)?;
+    Ok(())
+}
+
+/// A name that is safe in an address, a log and on a screen, and that no
+/// other can be mistaken for.
+fn check_name(what: &str, s: &str) -> Result<()> {
+    let ok = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
+    let edge = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
+    if s.len() > 64 || !s.chars().all(ok) || !edge(s.chars().next()) || !edge(s.chars().last()) {
+        return Err(AccountError::Bad(format!(
+            "the name of {what} is 1 to 64 letters, digits, `-`, `_` or `.`, and starts and ends with a letter or digit"
+        )));
+    }
+    Ok(())
+}
+
+fn account_id(v: &View<'_>, name: &str) -> Result<(i64, Kind)> {
+    v.one(
+        "SELECT id, kind FROM accounts WHERE name = ?1",
+        [name],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?
+    .ok_or_else(|| AccountError::Missing(format!("account named {name}")))
+}
+
+fn repository_id(v: &View<'_>, name: &str) -> Result<i64> {
+    v.one("SELECT id FROM repositories WHERE name = ?1", [name], |r| {
+        r.get(0)
+    })?
+    .ok_or_else(|| AccountError::Missing(format!("repository named {name}")))
+}
+
+/// Adds a person (`agent_of` is `None`; the name is their GitHub login) or an
+/// agent with the person who started it and its model.
+pub fn add_account(
+    tx: &Tx<'_>,
+    name: &str,
+    agent_of: Option<(&str, &str)>,
+    host_admin: bool,
+    max_bytes: u64,
+) -> Result<i64> {
+    check_name("an account", name)?;
+    if tx
+        .one("SELECT 1 FROM accounts WHERE name = ?1", [name], |_| Ok(()))?
+        .is_some()
+    {
+        return Err(AccountError::Taken(name.into()));
+    }
+    let (kind, person, model) = match agent_of {
+        None => (Kind::Person, None, None),
+        Some((person, model)) => {
+            let (id, kind) = account_id(tx, person)?;
+            if kind != Kind::Person {
+                return Err(AccountError::Bad(format!(
+                    "{person} is an agent: name the person who started this one"
+                )));
+            }
+            if host_admin {
+                return Err(AccountError::Bad("an agent cannot be a host admin".into()));
+            }
+            check_name("a model", model)?;
+            (Kind::Agent, Some(id), Some(model.to_string()))
+        }
+    };
+    tx.run(
+        "INSERT INTO accounts (kind, name, person, model, host_admin, max_bytes, created)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        rusqlite::params![kind, name, person, model, host_admin, max_bytes, now_ms()],
+    )?;
+    let id = tx.last_id();
+    note(tx, "account.add", None, format!("{} {name}", kind.word()))?;
+    Ok(id)
+}
+
+/// Switches an account off or on. Off stops all its tokens, and those of a
+/// person's agents, at once.
+pub fn set_active(tx: &Tx<'_>, name: &str, on: bool) -> Result<()> {
+    let (id, _) = account_id(tx, name)?;
+    tx.run("UPDATE accounts SET active = ?2 WHERE id = ?1", (id, on))?;
+    note(
+        tx,
+        if on { "account.on" } else { "account.off" },
+        None,
+        name.into(),
+    )
+}
+
+/// Adds a repository's row. Making its directory is the caller's.
+pub fn add_repository(tx: &Tx<'_>, name: &str, max_bytes: u64) -> Result<i64> {
+    check_name("a repository", name)?;
+    if repository_id(tx, name).is_ok() {
+        return Err(AccountError::Taken(name.into()));
+    }
+    tx.run(
+        "INSERT INTO repositories (name, max_bytes, created) VALUES (?1, ?2, ?3)",
+        (name, max_bytes, now_ms()),
+    )?;
+    let id = tx.last_id();
+    note(tx, "repository.add", Some(name), "added".into())?;
+    Ok(id)
+}
+
+/// Gives `account` a permission in `repository`, or takes it away (`None`).
+pub fn set_grant(
+    tx: &Tx<'_>,
+    account: &str,
+    repository: &str,
+    p: Option<Permission>,
+) -> Result<()> {
+    let ((a, _), r) = (account_id(tx, account)?, repository_id(tx, repository)?);
+    match p {
+        Some(p) => tx.run(
+            "INSERT INTO grants (account, repository, permission) VALUES (?1, ?2, ?3)
+             ON CONFLICT (account, repository) DO UPDATE SET permission = excluded.permission",
+            (a, r, p),
+        )?,
+        None => tx.run(
+            "DELETE FROM grants WHERE account = ?1 AND repository = ?2",
+            (a, r),
+        )?,
+    };
+    let what = p.map_or("nothing", Permission::word);
+    note(
+        tx,
+        "grant.set",
+        Some(repository),
+        format!("{account}: {what}"),
+    )
+}
+
+/// Makes a token for `account` that works for `life`. With `only`, it can do
+/// just that, whatever the account may do. Returns its number; the token is
+/// the caller's to show, once.
+pub fn make_token(
+    tx: &Tx<'_>,
+    token: &Token,
+    account: &str,
+    label: &str,
+    life: Option<Duration>,
+    only: &[(String, Permission)],
+) -> Result<i64> {
+    let (a, kind) = account_id(tx, account)?;
+    let usual = if kind == Kind::Person {
+        USUAL.0
+    } else {
+        USUAL.1
+    };
+    let life = life.unwrap_or(usual);
+    if life.is_zero() || life > LONGEST {
+        return Err(AccountError::Bad("a token works for 1 to 366 days".into()));
+    }
+    if label.chars().count() > 64 || label.chars().any(char::is_control) {
+        return Err(AccountError::Bad(
+            "a label is one line of at most 64 characters".into(),
+        ));
+    }
+    let now = now_ms();
+    let expires = now + i64::try_from(life.as_millis()).unwrap_or(i64::MAX / 2);
+    let limits = only
+        .iter()
+        .map(|(r, p)| Ok((repository_id(tx, r)?, *p)))
+        .collect::<Result<Vec<_>>>()?;
+    let id = insert_token(tx, token, a, label, !limits.is_empty(), now, expires)?;
+    for (r, p) in limits {
+        tx.run(
+            "INSERT OR REPLACE INTO token_limits (token, repository, permission) VALUES (?1, ?2, ?3)",
+            (id, r, p),
+        )?;
+    }
+    note(tx, "token.make", None, format!("token {id} for {account}"))?;
+    Ok(id)
+}
+
+fn insert_token(
+    tx: &Tx<'_>,
+    token: &Token,
+    account: i64,
+    label: &str,
+    limited: bool,
+    now: i64,
+    expires: i64,
+) -> Result<i64> {
+    let live = tx
+        .one(
+            "SELECT count(*) FROM tokens WHERE account = ?1 AND revoked IS NULL AND expires > ?2",
+            (account, now),
+            |r| r.get::<_, i64>(0),
+        )?
+        .unwrap_or(0);
+    if live >= TOKENS_EACH {
+        return Err(AccountError::Bad(format!(
+            "this account has {live} working tokens: revoke some first"
+        )));
+    }
+    tx.run(
+        "INSERT INTO tokens (account, hash, label, limited, created, expires) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        rusqlite::params![account, &token.hash()[..], label, limited, now, expires],
+    )?;
+    Ok(tx.last_id())
+}
+
+/// Ends a token for good, now.
+pub fn revoke(tx: &Tx<'_>, token: i64) -> Result<()> {
+    let n = tx.run(
+        "UPDATE tokens SET revoked = ?2 WHERE id = ?1 AND revoked IS NULL",
+        (token, now_ms()),
+    )?;
+    if n == 0 {
+        return Err(AccountError::Missing(format!("working token {token}")));
+    }
+    note(tx, "token.revoke", None, format!("token {token}"))
+}
+
+/// Replaces a working token by `new`, with the same account, label, limits
+/// and length of life. The old one goes on for `overlap` at most, so that
+/// whatever uses it can be changed without a gap.
+pub fn rotate(tx: &Tx<'_>, old: i64, new: &Token, overlap: Duration) -> Result<i64> {
+    let now = now_ms();
+    let (account, label, limited, life) = tx
+        .one(
+            "SELECT account, label, limited, expires - created FROM tokens
+             WHERE id = ?1 AND revoked IS NULL AND expires > ?2",
+            (old, now),
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, bool>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            },
+        )?
+        .ok_or_else(|| AccountError::Missing(format!("working token {old}")))?;
+    let id = insert_token(tx, new, account, &label, limited, now, now + life)?;
+    tx.run(
+        "INSERT INTO token_limits (token, repository, permission)
+         SELECT ?2, repository, permission FROM token_limits WHERE token = ?1",
+        (old, id),
+    )?;
+    let until = now + i64::try_from(overlap.as_millis()).unwrap_or(0);
+    tx.run(
+        "UPDATE tokens SET expires = max(created + 1, min(expires, ?2)) WHERE id = ?1",
+        (old, until),
+    )?;
+    note(tx, "token.rotate", None, format!("token {old} by {id}"))?;
+    Ok(id)
+}
+
+/// Takes from `new`, a database just restored, every right that `now`, the
+/// one it replaces, no longer gives: a restore must not bring back a revoked
+/// token or a person who left. Without `now` nobody can tell what was taken
+/// back since, so every token ends. Returns how many tokens still work.
+pub(crate) fn carry_over(
+    new: &Connection,
+    now: Option<&std::path::Path>,
+    keep_all: bool,
+) -> std::result::Result<u64, DbError> {
+    // A row missing in `now` counts as taken back.
+    if let Some(p) = now {
+        new.execute("ATTACH DATABASE ?1 AS was", [p.to_string_lossy()])?;
+        new.execute_batch(
+            "BEGIN IMMEDIATE;
+             UPDATE main.tokens SET expires = min(main.tokens.expires, o.expires)
+                 FROM was.tokens AS o WHERE o.hash = main.tokens.hash;
+             UPDATE main.tokens SET revoked = coalesce(
+                 (SELECT o.revoked FROM was.tokens AS o WHERE o.hash = main.tokens.hash), created)
+             WHERE revoked IS NULL AND NOT EXISTS
+                 (SELECT 1 FROM was.tokens AS o WHERE o.hash = main.tokens.hash AND o.revoked IS NULL);
+             UPDATE main.accounts SET active = 0 WHERE NOT EXISTS
+                 (SELECT 1 FROM was.accounts AS o WHERE o.id = main.accounts.id AND o.name = main.accounts.name AND o.active = 1);
+             UPDATE main.accounts SET host_admin = 0 WHERE NOT EXISTS
+                 (SELECT 1 FROM was.accounts AS o WHERE o.id = main.accounts.id AND o.host_admin = 1);
+             DELETE FROM main.grants WHERE NOT EXISTS
+                 (SELECT 1 FROM was.grants AS o WHERE o.account = main.grants.account
+                  AND o.repository = main.grants.repository AND o.permission = main.grants.permission);
+             COMMIT;
+             DETACH DATABASE was;",
+        )?;
+    } else if !keep_all {
+        new.execute(
+            "UPDATE tokens SET revoked = ?1 WHERE revoked IS NULL",
+            [now_ms()],
+        )?;
+    }
+    Ok(new.query_row(
+        "SELECT count(*) FROM tokens WHERE revoked IS NULL AND expires > ?1",
+        [now_ms()],
+        |r| r.get(0),
+    )?)
+}
+
+// ---- lists ----
+
+/// A token without its secret.
+#[derive(Debug, Clone, Serialize)]
+pub struct TokenInfo {
+    /// Its number.
+    pub id: i64,
+    /// Whose.
+    pub account: String,
+    /// What it is for.
+    pub label: String,
+    /// Made, in ms since 1970.
+    pub created: i64,
+    /// Works until.
+    pub expires: i64,
+    /// Ended by hand.
+    pub revoked: Option<i64>,
+    /// Last used, to within an hour.
+    pub last_used: Option<i64>,
+}
+
+/// Every token, newest first.
+pub fn tokens(v: &View<'_>) -> std::result::Result<Vec<TokenInfo>, DbError> {
+    v.all(
+        "SELECT t.id, a.name, t.label, t.created, t.expires, t.revoked, t.last_used
+         FROM tokens AS t JOIN accounts AS a ON a.id = t.account ORDER BY t.id DESC LIMIT 10000",
+        [],
+        |r| {
+            Ok(TokenInfo {
+                id: r.get(0)?,
+                account: r.get(1)?,
+                label: r.get(2)?,
+                created: r.get(3)?,
+                expires: r.get(4)?,
+                revoked: r.get(5)?,
+                last_used: r.get(6)?,
+            })
+        },
+    )
+}

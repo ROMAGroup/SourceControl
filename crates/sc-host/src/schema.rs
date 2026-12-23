@@ -16,10 +16,16 @@ pub(crate) struct Step {
 
 /// Every step, oldest first. Add at the end; never change one that shipped:
 /// a database that ran the old text refuses to open with another.
-pub(crate) const STEPS: &[Step] = &[Step {
-    name: "base",
-    sql: include_str!("migrations/0001_base.sql"),
-}];
+pub(crate) const STEPS: &[Step] = &[
+    Step {
+        name: "base",
+        sql: include_str!("migrations/0001_base.sql"),
+    },
+    Step {
+        name: "people",
+        sql: include_str!("migrations/0002_people.sql"),
+    },
+];
 
 /// What identifies a step's text, whatever line endings a checkout gave it.
 fn checksum(sql: &str) -> [u8; 32] {

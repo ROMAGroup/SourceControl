@@ -5,11 +5,16 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod accounts;
 pub mod backup;
 pub mod clock;
 pub mod db;
 pub mod dir;
 pub mod error;
+pub mod limits;
+pub mod places;
+pub mod quota;
+pub mod record;
 mod schema;
 
 pub use error::DbError;

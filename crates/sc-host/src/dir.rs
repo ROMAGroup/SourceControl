@@ -31,6 +31,7 @@ pub enum Use {
 #[derive(Debug)]
 pub struct DataDir {
     root: PathBuf,
+    how: Use,
     // The OS drops both when the process ends, however it ends.
     _locks: Vec<File>,
 }
@@ -93,8 +94,23 @@ impl DataDir {
         }
         Ok(DataDir {
             root,
+            how,
             _locks: locks,
         })
+    }
+
+    /// For a command that changes the database: alone if no host runs,
+    /// beside it if one does.
+    pub fn for_command(path: &Path) -> Result<DataDir> {
+        match DataDir::open(path, Use::Host) {
+            Err(DbError::InUse(_)) => DataDir::open(path, Use::Beside),
+            other => other,
+        }
+    }
+
+    /// Whether a host may be running on it now.
+    pub(crate) fn shared(&self) -> bool {
+        self.how == Use::Beside
     }
 
     /// The directory's real path.

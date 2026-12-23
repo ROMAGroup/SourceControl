@@ -10,6 +10,7 @@ use crate::db::{self, Db, Settings, connect, problems};
 use crate::dir::{self, DataDir, RESTORING, Use, beside, free_space, sync_dir};
 use crate::error::DbError;
 use crate::schema::{self, STEPS, Step};
+use crate::{accounts, record};
 use rusqlite::Connection;
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::types::ValueRef;
@@ -469,9 +470,20 @@ fn thin_out(dir: &Path, keep: Keep) -> Result<()> {
     Ok(())
 }
 
+/// What a restore did.
+#[derive(Debug, Clone, Serialize)]
+pub struct Restored {
+    /// Where the database that was there is now.
+    pub replaced: PathBuf,
+    /// Tokens that still work.
+    pub tokens: u64,
+}
+
 /// Puts `backup` in place of the database in `d` (opened [`Use::Alone`]).
-/// The database there now is kept aside, in the directory returned.
-pub fn restore(d: &DataDir, backup: &Path) -> Result<PathBuf> {
+/// Rights taken away since the backup stay taken away; without the present
+/// database nobody can tell which those are, so all tokens end unless
+/// `keep_tokens`.
+pub fn restore(d: &DataDir, backup: &Path, keep_tokens: bool) -> Result<Restored> {
     // Sure that it can be used before anything is moved.
     let note = check(backup)?;
     room_for(d.root(), note.bytes)?;
@@ -489,6 +501,7 @@ pub fn restore(d: &DataDir, backup: &Path) -> Result<PathBuf> {
     if hash_file(&incoming)? != (note.bytes, note.blake3.clone()) {
         return Err(DbError::NotSaved("the copy differs from the backup".into()));
     }
+    let tokens = make_current(d, &incoming, backup, keep_tokens)?;
     let mut rnd = [0u8; 4];
     getrandom::fill(&mut rnd).map_err(|_| io::Error::other("random failed"))?;
     let aside = d.sub(&format!(
@@ -510,7 +523,39 @@ pub fn restore(d: &DataDir, backup: &Path) -> Result<PathBuf> {
     sync_dir(d.root())?;
     fs::remove_file(&marker)?;
     sync_dir(d.root())?;
-    Ok(aside)
+    Ok(Restored {
+        replaced: aside,
+        tokens,
+    })
+}
+
+/// Updates the incoming database to today's tables and rights, before it
+/// takes its place, and writes the restore into its record.
+fn make_current(d: &DataDir, incoming: &Path, backup: &Path, keep_tokens: bool) -> Result<u64> {
+    let mut new = connect(incoming, true)?;
+    let from = schema::version(&new, STEPS)?;
+    schema::migrate(&mut new, from, STEPS)?;
+    let present = d.db();
+    let readable = dir::plain_file(&present)?.is_some()
+        && connect(&present, true).is_ok_and(|c| {
+            schema::version(&c, STEPS).is_ok_and(|v| v as usize == STEPS.len())
+                && problems(&c, true).is_ok_and(|p| p.is_empty())
+        });
+    let tokens = accounts::carry_over(&new, readable.then_some(&*present), keep_tokens)?;
+    let name = backup.file_name().unwrap_or_default().to_string_lossy();
+    db::alone(&new, |tx| {
+        let l = record::Line {
+            what: "database.restore",
+            who: accounts::OPERATOR.into(),
+            note: Some(format!("from {name}")),
+            ..Default::default()
+        };
+        record::add(tx, &l, record::Outcome::Done, None, 1)
+    })?;
+    new.query_row("PRAGMA journal_mode = DELETE", [], |_| Ok(()))?;
+    new.close().map_err(|(_, e)| DbError::from(e))?;
+    File::options().write(true).open(incoming)?.sync_all()?;
+    Ok(tokens)
 }
 
 /// Everything wrong with the database in `d`, live or not; none if it is sound.

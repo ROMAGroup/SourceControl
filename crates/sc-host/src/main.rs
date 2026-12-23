@@ -3,7 +3,10 @@
 
 #![forbid(unsafe_code)]
 
+mod people;
+
 use clap::{Parser, Subcommand};
+use sc_host::accounts::AccountError;
 use sc_host::backup::{self, Keep};
 use sc_host::dir::{DataDir, Use, free_space};
 use sc_host::{DbError, clock};
@@ -30,6 +33,32 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// People and their agents
+    Account {
+        #[command(subcommand)]
+        what: people::AccountCommand,
+    },
+    /// The repositories kept here
+    Repository {
+        #[command(subcommand)]
+        what: people::RepositoryCommand,
+    },
+    /// Say what an account may do in a repository
+    Grant {
+        account: String,
+        repository: String,
+        may: people::May,
+    },
+    /// What accounts sign in with
+    Token {
+        #[command(subcommand)]
+        what: people::TokenCommand,
+    },
+    /// The record of who did what
+    Log {
+        #[command(subcommand)]
+        what: people::LogCommand,
+    },
     /// The database: check it, back it up, put a backup back
     Db {
         #[command(subcommand)]
@@ -50,6 +79,10 @@ enum DbCommand {
         /// Only rehearse it: check the backup and open a scratch copy
         #[arg(long)]
         check: bool,
+        /// If the present database is gone or unreadable: let every token of
+        /// the backup work again, also ones revoked since it was made
+        #[arg(long)]
+        keep_tokens: bool,
     },
     /// Size, free space and backups
     Status,
@@ -79,8 +112,21 @@ fn main() -> ExitCode {
     let answer = match (data, cli.command) {
         (None, _) => Err(DbError::Unsafe(
             "say where the host's data is: --data DIR or SC_HOST_DATA".into(),
-        )),
-        (Some(d), Command::Db { what }) => db(&d, what),
+        )
+        .into()),
+        (Some(d), Command::Db { what }) => db(&d, what).map_err(AccountError::from),
+        (Some(d), Command::Account { what }) => people::account(&d, what),
+        (Some(d), Command::Repository { what }) => people::repository(&d, what),
+        (
+            Some(d),
+            Command::Grant {
+                account,
+                repository,
+                may,
+            },
+        ) => people::grant(&d, account, repository, may),
+        (Some(d), Command::Token { what }) => people::token(&d, what),
+        (Some(d), Command::Log { what }) => people::log(&d, what),
     };
     match answer {
         Ok(a) => {
@@ -95,8 +141,11 @@ fn main() -> ExitCode {
                 eprintln!("error: {e}");
             }
             ExitCode::from(match e {
-                DbError::Unsafe(_) | DbError::InUse(_) | DbError::Newer { .. } => 2,
-                e if e.passing() => 3,
+                AccountError::Bad(_)
+                | AccountError::Db(
+                    DbError::Unsafe(_) | DbError::InUse(_) | DbError::Newer { .. },
+                ) => 2,
+                AccountError::Db(e) if e.passing() => 3,
                 _ => 1,
             })
         }
@@ -143,7 +192,9 @@ fn db(data: &std::path::Path, what: DbCommand) -> Result<Answer, DbError> {
                 json!({ "backup": p, "bytes": n.bytes, "schema": n.schema, "at": n.at }),
             ))
         }
-        DbCommand::Restore { file, check: true } => {
+        DbCommand::Restore {
+            file, check: true, ..
+        } => {
             let n = backup::check(&file)?;
             let rows: u64 = n.tables.values().map(|t| t.rows).sum();
             Ok(good(
@@ -155,14 +206,17 @@ fn db(data: &std::path::Path, what: DbCommand) -> Result<Answer, DbError> {
                 json!({ "ok": true, "rows": rows, "at": n.at, "schema": n.schema }),
             ))
         }
-        DbCommand::Restore { file, check: false } => {
-            let aside = backup::restore(&d, &file)?;
+        DbCommand::Restore {
+            file, keep_tokens, ..
+        } => {
+            let r = backup::restore(&d, &file, keep_tokens)?;
             Ok(good(
                 format!(
-                    "restored; the database that was there is in {}",
-                    aside.display()
+                    "restored; {} tokens still work; the database that was there is in {}",
+                    r.tokens,
+                    r.replaced.display()
                 ),
-                json!({ "ok": true, "replaced": aside }),
+                json!({ "ok": true, "replaced": r.replaced, "tokens": r.tokens }),
             ))
         }
         DbCommand::Status => {
