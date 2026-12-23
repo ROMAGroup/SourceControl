@@ -33,7 +33,7 @@ pub enum Kind {
     Object = 3,
     /// Receiver confirms objects; payload is a list of 32-byte ids.
     Ack = 4,
-    /// Error report; payload is UTF-8 text.
+    /// Error report; payload is JSON ([`crate::sync::Fault`]).
     Error = 5,
     /// Liveness check; payload echoed back in [`Kind::Pong`].
     Ping = 6,
@@ -41,6 +41,10 @@ pub enum Kind {
     Pong = 7,
     /// Sender is done with this stream.
     End = 8,
+    /// A request; payload is JSON ([`crate::sync::Ask`]).
+    Ask = 9,
+    /// What a request is answered with; payload is JSON.
+    Answer = 10,
 }
 
 impl Kind {
@@ -54,6 +58,8 @@ impl Kind {
             6 => Kind::Ping,
             7 => Kind::Pong,
             8 => Kind::End,
+            9 => Kind::Ask,
+            10 => Kind::Answer,
             _ => return None,
         })
     }
@@ -301,7 +307,7 @@ mod tests {
         }
 
         #[test]
-        fn any_valid_frame_round_trips(kind in 1u8..=8, stream: u32,
+        fn any_valid_frame_round_trips(kind in 1u8..=10, stream: u32,
                                        payload in proptest::collection::vec(any::<u8>(), 0..2048)) {
             let f = Frame::new(Kind::from_u8(kind).unwrap(), stream, payload).unwrap();
             prop_assert_eq!(decode_one(&f.encode()).unwrap(), Some(f));
