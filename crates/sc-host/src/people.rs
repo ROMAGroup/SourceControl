@@ -192,6 +192,20 @@ fn write<T: Send + 'static>(
     Ok(out)
 }
 
+/// Writes into the record what the operator did to the database itself.
+pub fn noted(data: &Path, what: &'static str) -> Result<(), DbError> {
+    let (_d, db) = open(data)?;
+    db.write("note an act", WAIT, move |tx| {
+        let l = record::Line {
+            what,
+            who: accounts::OPERATOR.into(),
+            ..Default::default()
+        };
+        record::add(tx, &l, record::Outcome::Done, None, 1)
+    })?;
+    db.close()
+}
+
 fn done(text: String) -> Result<Answer, AccountError> {
     Ok(good(text, json!({ "ok": true })))
 }

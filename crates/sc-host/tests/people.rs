@@ -545,6 +545,58 @@ fn t234_first_uses_at_once_make_one_whole_repository() {
     }
 }
 
+#[test]
+fn t231_an_expired_token_stays_expired_when_the_clock_is_set_back() {
+    let (h, d, db) = host();
+    token(&db, "ada", &[]);
+    db.close().unwrap();
+    let b = sc_host::backup::backup(&d, Default::default()).unwrap();
+    drop((db, d));
+    let minute = 60_000;
+    // Seen by the last run: the clock was further, and the token expired.
+    let seen = |ms: i64| {
+        let c = rusqlite::Connection::open(h.root.join("host.db")).unwrap();
+        c.execute(
+            "UPDATE clock SET seen = ?1",
+            [sc_host::clock::now_ms() + ms],
+        )
+        .unwrap();
+    };
+    let list = || {
+        let o = Command::new(env!("CARGO_BIN_EXE_sc-host"))
+            .args(["token", "list", "--data"])
+            .arg(&h.root)
+            .output()
+            .unwrap();
+        let said = [o.stdout, o.stderr].concat();
+        (o.status.code().unwrap(), String::from_utf8(said).unwrap())
+    };
+    let c = rusqlite::Connection::open(h.root.join("host.db")).unwrap();
+    let expires = sc_host::clock::now_ms() + 10 * minute;
+    c.execute("UPDATE tokens SET expires = ?1", [expires])
+        .unwrap();
+    drop(c);
+    assert!(list().1.contains("works until"));
+    seen(30 * minute);
+    assert!(list().1.contains("expired"), "{:?}", list());
+    // Nor does a restore take the time back.
+    assert_eq!(
+        sc_host(&h.root, &["db", "restore", b.to_str().unwrap()]).0,
+        0
+    );
+    assert!(list().1.contains("expired"), "{:?}", list());
+    // A clock that was wrong by weeks: said, and there is a way out.
+    seen(20 * 24 * 60 * minute);
+    let (code, said) = list();
+    assert_eq!(code, 2);
+    assert!(said.contains("sc-host db accept-clock"), "{said}");
+    assert_eq!(sc_host(&h.root, &["db", "accept-clock"]).0, 0);
+    let (code, said) = list();
+    assert!(code == 0 && said.contains("works until"), "{said}");
+    let (_, l) = sc_host(&h.root, &["log", "show"]);
+    assert!(l.to_string().contains("database.accept-clock"), "{l}");
+}
+
 fn small_rates() -> Rates {
     let r = Rate {
         burst: 10.0,

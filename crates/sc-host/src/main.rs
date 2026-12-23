@@ -213,6 +213,8 @@ fn db(data: &std::path::Path, what: DbCommand) -> Result<Answer, DbError> {
     match what {
         DbCommand::AcceptClock => {
             backup::accept_clock(&d)?;
+            drop(d);
+            people::noted(data, "database.accept-clock")?;
             Ok(good(
                 "the time goes on from this machine's clock".into(),
                 json!({ "ok": true }),
@@ -220,6 +222,8 @@ fn db(data: &std::path::Path, what: DbCommand) -> Result<Answer, DbError> {
         }
         DbCommand::AcceptLoss => {
             let aside = backup::accept_loss(&d)?;
+            drop(d);
+            people::noted(data, "database.accept-loss")?;
             Ok(good(
                 format!(
                     "going on without the changes that are gone; the files as they were are in {}\nCheck who may do what: a right taken away last may be back (`sc-host log show`, `sc-host token list`).",
