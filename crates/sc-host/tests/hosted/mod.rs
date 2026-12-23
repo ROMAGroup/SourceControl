@@ -39,8 +39,12 @@ pub fn private(p: &Path, text: &str) {
 
 /// Writes a certificate for localhost and its key into `dir`.
 pub fn certificate(ca: &Ca, dir: &Path) {
+    certificate_for("localhost", ca, dir);
+}
+
+pub fn certificate_for(name: &str, ca: &Ca, dir: &Path) {
     let kp = KeyPair::generate().unwrap();
-    let cert = CertificateParams::new(vec!["localhost".to_string()])
+    let cert = CertificateParams::new(vec![name.to_string()])
         .unwrap()
         .signed_by(&kp, ca)
         .unwrap();
@@ -66,8 +70,7 @@ pub async fn try_start(change: impl FnOnce(&mut Settings)) -> Result<Host, Start
     let ca = ca();
     private(&tmp.path().join("ca.pem"), &ca.as_ref().pem());
     certificate(&ca, tmp.path());
-    let dir = Arc::new(DataDir::open(&data(&tmp), Use::Host).unwrap());
-    let db = Arc::new(Db::open(&dir, db::Settings::default()).unwrap());
+    let (dir, db) = opened(&tmp);
     db.write("people", LONG, |tx| {
         accounts::add_account(tx, "ada", None, true, 1 << 30)?;
         accounts::add_account(tx, "bob", None, false, 1 << 30)?;
@@ -80,6 +83,25 @@ pub async fn try_start(change: impl FnOnce(&mut Settings)) -> Result<Host, Start
     for id in 1..=2 {
         sc_host::places::open(&dir, id).unwrap();
     }
+    serve(tmp, "localhost", (dir, db), change).await
+}
+
+type Opened = (Arc<DataDir>, Arc<Db>);
+
+pub fn opened(tmp: &tempfile::TempDir) -> Opened {
+    let dir = Arc::new(DataDir::open(&data(tmp), Use::Host).unwrap());
+    let db = Arc::new(Db::open(&dir, db::Settings::default()).unwrap());
+    (dir, db)
+}
+
+/// Runs a host on what is in `tmp`: its data, `ca.pem`, and a certificate for
+/// `name`.
+pub async fn serve(
+    tmp: tempfile::TempDir,
+    name: &str,
+    (dir, db): Opened,
+    change: impl FnOnce(&mut Settings),
+) -> Result<Host, StartError> {
     let limits = Limits::default();
     let ws = uploads::workers(dir.clone(), db.clone(), limits.clone(), 2).unwrap();
     let mut set = Settings::new(tmp.path().join("cert.pem"), tmp.path().join("key.pem"));
@@ -99,7 +121,7 @@ pub async fn try_start(change: impl FnOnce(&mut Settings)) -> Result<Host, Start
     )
     .await?;
     let at = Address {
-        name: "localhost".into(),
+        name: name.into(),
         port: s.address().unwrap().port(),
         ca: tmp.path().join("ca.pem"),
     };

@@ -19,7 +19,7 @@ use std::process::ExitCode;
 #[command(
     name = "sc-host",
     version,
-    about = "Keeps SourceControl's shared repositories on ROMA's own machine"
+    about = "Keeps SourceControl's shared repositories on a machine of your own"
 )]
 struct Cli {
     /// The host's data directory (absolute; or set SC_HOST_DATA)

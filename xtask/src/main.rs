@@ -6,7 +6,10 @@
 //!   cargo xtask check core|outside
 //!                         half of it, for CI's two jobs: `outside` runs the tests against
 //!                         a stand-in internet and GitHub, `core` all the rest
-//!   cargo xtask audit     dependency advisories and licences, secret scan of this repo, unsafe check
+//!   cargo xtask audit     dependency advisories and licences, secret scan of this repo, details
+//!                         of real machines in it, unsafe check
+//!   cargo xtask details [file...]
+//!                         only the search for such details, or in the text of a pull request
 //!   cargo xtask redteam   red-team, transport and history suites, then parsers under 20,000 random inputs each
 //!   cargo xtask fuzz      only the parsers under random inputs (CI runs this after `check`,
 //!                         which already ran the suites, so they don't run twice)
@@ -15,6 +18,8 @@
 //!
 //! The summary shows how long each step took, so a step that gets slow is
 //! seen the day it happens.
+
+mod details;
 
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -445,6 +450,23 @@ fn check(half: Option<&str>) -> Vec<Step> {
     ]
 }
 
+fn machine_details(files: &[String]) -> Step {
+    println!("\n==> details of real machines and people");
+    let started = Instant::now();
+    Step {
+        name: "no details of real machines",
+        outcome: match details::check(files) {
+            Ok(true) => Outcome::Pass,
+            Ok(false) => Outcome::Fail,
+            Err(e) => {
+                println!("{e}");
+                Outcome::Fail
+            }
+        },
+        secs: Some(started.elapsed().as_secs()),
+    }
+}
+
 fn audit() -> Vec<Step> {
     let mut steps = vec![
         optional("advisories", "audit", &[]),
@@ -456,6 +478,7 @@ fn audit() -> Vec<Step> {
             &["run", "-q", "-p", "sc", "--", "check", "."],
             &[],
         ),
+        machine_details(&[]),
     ];
     println!("\n==> unsafe code");
     let forbids =
@@ -584,6 +607,9 @@ fn main() -> ExitCode {
             }
         },
         "audit" => audit(),
+        "details" => vec![machine_details(
+            &std::env::args().skip(2).collect::<Vec<_>>(),
+        )],
         "redteam" => redteam(),
         "fuzz" => vec![fuzz()],
         "bench" => vec![run(
@@ -597,7 +623,7 @@ fn main() -> ExitCode {
             .flatten()
             .collect(),
         _ => {
-            eprintln!("usage: cargo xtask <check|audit|redteam|fuzz|bench|all>");
+            eprintln!("usage: cargo xtask <check|audit|details|redteam|fuzz|bench|all>");
             return ExitCode::from(2);
         }
     };

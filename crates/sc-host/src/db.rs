@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 
 type Result<T> = std::result::Result<T, DbError>;
 
-/// Sizes and time limits. The defaults suit one host of ROMA's size.
+/// Sizes and time limits. The defaults suit the host of a small studio.
 #[derive(Debug, Clone)]
 pub struct Settings {
     /// Writes that may wait at once.

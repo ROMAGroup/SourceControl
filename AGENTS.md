@@ -29,7 +29,7 @@ foundation.
   1.3 transport, the public/private/never policy, the secret scanner, the
   `sc` CLI and the HTML report.
 
-There is no network server yet ([where it will run](docs/design.md#where-it-runs-direction)) or review UI. The desktop UI has started in
+The network server is [the host](docs/host.md). There is no review UI. The desktop UI has started in
 `app/` (one screen): Dart (AOT) + Flutter, usable by agents as fully as by people (studio lead, 2026-12-18;
 handbook standards/agent-operable-ui.md). scui, the earlier Rust UI engine
 prototype in `ui/`, gets no new work.
@@ -39,7 +39,7 @@ Flutter's budgets are in [docs/ui/engine.md](docs/ui/engine.md). What to build n
 ```sh
 cargo xtask check     # fmt --check, clippy -D warnings, all tests. Before every PR.
 cargo xtask redteam   # attack suite + parsers under 20,000 random inputs
-cargo xtask fuzz      # only those random inputs; CI runs check + fuzz so the suites run once
+cargo xtask fuzz      # only those random inputs
 cargo xtask audit     # cargo-audit, cargo-deny, secret scan of this repo, unsafe check
 cargo xtask bench     # speed numbers (release build); paste them with any speed claim
 cargo run -p sc -- --help
@@ -97,8 +97,9 @@ says "macOS: not tested (paused)".
   on them. Tests may still call `python3` to check other people's repos.
 - **Never lose data** (handbook, tools area): storage changes need crash and
   corruption tests and must keep old data readable.
-- **One way out**: every network request goes through `access::Outside` and
-  `net::Client`, or `host::Client` to our own host. No other way.
+- **One way out**: network requests go through `access::Outside` and `net::Client`,
+  or `host::Client` to the host (studio lead, 2026-12-23).
+- **Any machine can be the host**: its details stay out (`cargo xtask details`).
 - **New crates**: name them in the PR with why; `cargo xtask audit` must pass.
 - **Agents never approve.** Never create, hold or use an approver key
   (`sc-approver-key-v1:`), and never run `sc approve`. Approvals are a

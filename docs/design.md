@@ -20,7 +20,7 @@ How SourceControl works today and why. Security detail lives in
 | `gov` | Governance rules, signed approvals | See [governance.md](governance.md). Ed25519 from `ring`. |
 | `repo::git` | Git bridge: import and export | Drives Git's own plumbing (`cat-file --batch`, `fast-import`) instead of a Git library: no new crate, and Git checks its own formats. See [git-bridge.md](git-bridge.md). |
 | `repo::locks` | File locks | A table plus a hash-chained log in the shared repository, written under its repository lock; checked at commit and again when a push arrives. See [locks.md](locks.md). |
-| `sc-host` (own crate) | The program on ROMA's machine: database, backups, accounts, jobs, the server, push and pull | SQLite with one writing thread; repositories stay files changed only through `repo`. See [host.md](host.md). |
+| `sc-host` (own crate) | The program on a machine of your own: database, backups, accounts, jobs, the server, push and pull | SQLite with one writing thread; repositories stay files changed only through `repo`. See [host.md](host.md). |
 | `report` | HTML report | Self-contained, CSP-locked, escapes everything. Design rules in [ui/DESIGN.md](ui/DESIGN.md). |
 
 ## History

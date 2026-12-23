@@ -227,6 +227,114 @@ fn push_clone_pull_and_push_back() {
     w.end();
 }
 
+/// Every file below `at`, with what is in it.
+fn files(at: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut all = Vec::new();
+    let mut dirs = vec![at.to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                dirs.push(p);
+            } else {
+                let bytes = std::fs::read(&p).unwrap();
+                all.push((p, bytes));
+            }
+        }
+    }
+    all
+}
+
+/// Copies a directory as `cp -a` does, permissions included.
+fn copy(from: &Path, to: &Path) {
+    std::fs::create_dir(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let p = e.unwrap().path();
+        let q = to.join(p.file_name().unwrap());
+        if p.is_dir() {
+            copy(&p, &q);
+        } else {
+            std::fs::copy(&p, &q).unwrap();
+        }
+    }
+    std::fs::set_permissions(to, std::fs::metadata(from).unwrap().permissions()).unwrap();
+}
+
+#[test]
+fn a_host_moves_to_another_machine_and_no_repository_says_where_it_is() {
+    let w = World::new(|_| {});
+    let (ada, bob) = (w.h.token("ada").1, w.h.token("bob").1);
+    let a = fresh(&w.work.join("a"), "ada");
+    w.remote(&ada, "game").push(&a, "main").unwrap();
+    let b = w.clone(&bob, "b", "bob");
+    put(&b, "b.txt", "bob's");
+    commit(&b, &by("bob"), "bob's");
+    w.remote(&bob, "game").push(&b, "main").unwrap();
+    w.remote(&ada, "game")
+        .pull(&a, "main", false, &by("ada"), None)
+        .unwrap();
+    a.set_host_remote(&w.url("game")).unwrap();
+
+    // Where the host is, and what opens it, is nowhere but in the one file
+    // that never leaves a working copy.
+    let place = format!("localhost:{}", w.h.at.port);
+    let ca = w.h.at.ca.to_str().unwrap();
+    let has = |bytes: &[u8], what: &str| bytes.windows(what.len()).any(|x| x == what.as_bytes());
+    let hosted = data(&w.h.tmp).join("repositories");
+    let mut seen = Vec::new();
+    for at in [&w.work, &hosted] {
+        let all = files(at);
+        assert!(all.iter().any(|(_, t)| has(t, "bob's")), "objects are read");
+        for (p, bytes) in all {
+            for (what, name) in [
+                (&*place, "place"),
+                (ca, "CA"),
+                (&ada, "token"),
+                (&bob, "token"),
+            ] {
+                if has(&bytes, what) {
+                    seen.push((p.strip_prefix(at).unwrap().to_path_buf(), name));
+                }
+            }
+        }
+    }
+    seen.sort();
+    let only = |r: &str| (Path::new(r).join(".sc/local/remote"), "place");
+    assert_eq!(seen, [only("a"), only("b")]);
+
+    // The data goes to another machine, with another name.
+    let World { rt, h, .. } = w;
+    let (old, _) = rt.block_on(h.end());
+    let new = tempfile::tempdir().unwrap();
+    copy(&data(&old), &data(&new));
+    let ca = hosted::ca();
+    hosted::private(&new.path().join("ca.pem"), &ca.as_ref().pem());
+    hosted::certificate_for("127.0.0.1", &ca, new.path());
+    let there = hosted::opened(&new);
+    let h = rt
+        .block_on(hosted::serve(new, "127.0.0.1", there, |s| s.floor = 0))
+        .unwrap();
+    let url = format!("sc://127.0.0.1:{}/game", h.at.port);
+    b.set_host_remote(&url).unwrap();
+    put(&b, "b.txt", "after the move");
+    let tip = commit(&b, &by("bob"), "after the move");
+    let r = Remote::new(&b.host_remote().unwrap(), h.at.ca.clone(), &bob)
+        .unwrap()
+        .push(&b, "main")
+        .unwrap_or_else(|e| panic!("{e}: {:?}", h.log.lock().unwrap()));
+    assert_eq!(
+        (r.outcome, r.commits),
+        ("pushed", 1),
+        "the token still works"
+    );
+    Remote::new(&url, h.at.ca.clone(), &ada)
+        .unwrap()
+        .pull(&a, "main", false, &by("ada"), None)
+        .unwrap();
+    assert_eq!(a.head().unwrap(), Some(tip));
+    rt.block_on(h.end());
+}
+
 #[test]
 fn t248_a_commit_in_someone_elses_name_is_refused() {
     let w = World::new(|_| {});

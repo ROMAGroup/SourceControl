@@ -1,7 +1,7 @@
 # The host
 
-`sc-host` (`crates/sc-host`) is the program that will run on ROMA's own
-machine, keep the shared repositories and let people and agents reach them
+`sc-host` (`crates/sc-host`) is the program that runs on a machine of your
+own, keeps the shared repositories and lets people and agents reach them
 from other computers ([design.md](design.md), "Where it runs"). This page says
 how it works, how to run it and what it does not do yet. What it protects
 against: threats T220 on in [security/threat-model.md](security/threat-model.md).
@@ -39,6 +39,16 @@ sc-host run
 sc-host ask ready --host <name>:7420 --ca ca.pem     # exit code 0: it can work
 SC_TOKEN=... sc-host ask numbers --host <name>:7420 --ca ca.pem
 ```
+**Any machine will do:** nothing about one is built in. Its address, name,
+certificate and directory are settings, and so is what a client needs to reach
+it. They stay outside every public repository, this one too: `cargo xtask
+details` looks for ones that got in here. What a clone, pull or push writes
+down about the host is its address in the working copy's `.sc/local/remote`,
+which is never sent anywhere. To move the host, stop it, copy its data directory
+with the permissions (`cp -a`), give the new machine a certificate from the same
+CA and, if its name changed, run `sc remote` in each working copy. Tokens and
+permissions go on working.
+
 **Settings** come from the environment only:
 
 | Name | Usual | Meaning |

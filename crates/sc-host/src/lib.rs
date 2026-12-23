@@ -1,4 +1,4 @@
-//! SourceControl's host: the program on ROMA's own machine that keeps the
+//! SourceControl's host: the program on a machine of your own that keeps the
 //! shared repositories and lets people and agents reach them. How it works,
 //! how to run it and what is not done yet: `docs/host.md`.
 
