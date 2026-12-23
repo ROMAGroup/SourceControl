@@ -368,6 +368,24 @@ fn t234_a_restore_never_gives_back_what_was_taken_away() {
     assert_eq!(said["tokens"], 3);
 }
 
+#[test]
+fn t234_first_uses_at_once_make_one_whole_repository() {
+    let (_h, d, _db) = host();
+    for id in 1..40 {
+        let go = std::sync::Barrier::new(4);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    go.wait();
+                    sc_host::places::open(&d, id).unwrap();
+                });
+            }
+        });
+        let r = sc_host::places::open(&d, id).unwrap();
+        assert!(r.fsck().unwrap().is_empty() && r.branches().unwrap().is_empty());
+    }
+}
+
 fn small_rates() -> Rates {
     let r = Rate {
         burst: 10.0,
