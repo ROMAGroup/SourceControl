@@ -256,7 +256,49 @@ class Move {
   final String? now;
 }
 
-/// Where the app gets its state. Tests use [FakeScSource].
+/// The branches, by name with their newest commit, and the one you are on.
+class Branches {
+  const Branches({required this.current, required this.tips});
+
+  factory Branches.fromJson(Map<String, Object?> j) => Branches(
+    current: j['current']! as String,
+    tips: (j['branches']! as Map<String, Object?>).cast<String, String>(),
+  );
+  final String current;
+  final Map<String, String> tips;
+}
+
+/// What merging a branch into this one would do right now.
+class Forecast {
+  const Forecast({
+    required this.outcome,
+    this.branch = '',
+    this.tip = '',
+    this.by = '',
+    this.base,
+    this.conflicts = const [],
+  });
+
+  /// Reads one entry of `sc overlap --json`.
+  factory Forecast.fromJson(Map<String, Object?> j) => Forecast(
+    outcome: j['outcome']! as String,
+    branch: j['branch']! as String,
+    tip: j['tip']! as String,
+    by: j['by']! as String,
+    base: j['base'] as String?,
+    conflicts: (j['conflicts']! as List<Object?>).cast<String>(),
+  );
+
+  final String branch, tip, by;
+
+  /// `up-to-date`, `would-fast-forward`, `would-merge` or `would-conflict`.
+  final String outcome;
+
+  /// Where it left this branch; what it brings is counted from there.
+  final String? base;
+  final List<String> conflicts;
+}
+
 abstract interface class ScSource {
   Future<Status> status();
   Future<List<Commit>> log({int limit});
@@ -287,6 +329,25 @@ abstract interface class ScSource {
   /// Settles a file of a merge: `ours`, `theirs` or `both`.
   Future<void> resolve(String path, String take);
   Future<void> abortMerge();
+
+  Future<Branches> branches();
+
+  /// How each other branch would merge into this one.
+  Future<List<Forecast>> forecasts();
+  Future<Forecast> forecast(String branch);
+
+  /// Merges [branch] into this one. False: some files need a decision.
+  Future<bool> merge(String branch);
+
+  /// Goes to another branch, or to a new one made here.
+  Future<void> switchTo(String branch, {bool create});
+
+  /// What changed from one commit or branch to another.
+  Future<List<Change>> between(String from, String to);
+  Future<Patch> patchBetween(String from, String to, String path);
+
+  /// Makes the folder a repository.
+  Future<void> init();
 }
 
 /// `sc` failed. [message] is its stderr, which never holds file contents.
@@ -520,6 +581,59 @@ class CliScSource implements ScSource {
 
   @override
   Future<void> abortMerge() => say(['merge', '--abort']);
+
+  @override
+  Future<Branches> branches() =>
+      run(['branch'], (j) => Branches.fromJson(j! as Map<String, Object?>));
+
+  @override
+  Future<List<Forecast>> forecasts() =>
+      run(['overlap'], (j) => _all(j, Forecast.fromJson), okCodes: {0, 1});
+
+  @override
+  Future<Forecast> forecast(String branch) => run(
+    ['overlap', '--json', '--', branch],
+    (j) => _all(j, Forecast.fromJson).single,
+    okCodes: {0, 1},
+  );
+
+  // 1 is an answer: there are conflicts.
+  @override
+  Future<bool> merge(String branch) => run(
+    ['merge', '--json', '--', branch],
+    (j) => (j! as Map<String, Object?>)['outcome']! as String != 'conflicts',
+    okCodes: {0, 1},
+  );
+
+  @override
+  Future<void> switchTo(String branch, {bool create = false}) =>
+      say(['switch', if (create) '--create', '--', branch]);
+
+  @override
+  Future<List<Change>> between(String from, String to) => run([
+    'diff',
+    '--json',
+    '--',
+    from,
+    to,
+  ], (j) => _all((j! as Map<String, Object?>)['changes'], Change.fromJson));
+
+  @override
+  Future<Patch> patchBetween(String from, String to, String path) => run([
+    'diff',
+    '--patch',
+    '--path=$path',
+    '--json',
+    '--',
+    from,
+    to,
+  ], (j) => Patch.fromJson(j! as Map<String, Object?>));
+
+  @override
+  Future<void> init() async {
+    _root = null;
+    await say(['init']);
+  }
 }
 
 /// Fixed data for tests and demos. Set [error] to make every call fail.
@@ -531,13 +645,17 @@ class FakeScSource implements ScSource {
     this.details = const {},
     this.unsettled = const [],
     this.moves = const [],
+    this.others = const [],
     this.error,
   });
   Status statusValue;
 
+  /// The other branches. What each brings is under its name in [brings].
+  List<Forecast> others;
+  final brings = <String, List<Change>>{};
   List<Commit> commits;
 
-  /// By path; by `id path` for a file in a commit.
+  /// By path; by `id path` for a file in a commit or branch.
   Map<String, Patch> patches;
   Map<String, CommitDetail> details;
   List<Conflict> unsettled;
@@ -632,10 +750,82 @@ class FakeScSource implements ScSource {
     statusValue = _with(changes: const []);
   }
 
-  Status _with({required List<Change> changes}) => Status(
-    branch: statusValue.branch,
+  @override
+  Future<Branches> branches() async => _or(
+    Branches(
+      current: statusValue.branch,
+      tips: {
+        if (statusValue.head case final h?) statusValue.branch: h,
+        for (final f in others) f.branch: f.tip,
+      },
+    ),
+  );
+
+  @override
+  Future<List<Forecast>> forecasts() async => _or(others);
+
+  @override
+  Future<Forecast> forecast(String branch) async =>
+      _or(others.where((f) => f.branch == branch).firstOrNull) ??
+      (throw ScError('merge', 2, 'no branch named $branch'));
+
+  @override
+  Future<bool> merge(String branch) async {
+    final clash = (await forecast(branch)).conflicts;
+    did.add('merge $branch');
+    others = [
+      for (final f in others)
+        f.branch == branch && clash.isEmpty
+            ? Forecast(branch: branch, tip: f.tip, outcome: 'up-to-date')
+            : f,
+    ];
+    if (clash.isNotEmpty) {
+      statusValue = _with(changes: statusValue.changes, merging: branch);
+    }
+    return clash.isEmpty;
+  }
+
+  @override
+  Future<void> switchTo(String branch, {bool create = false}) async {
+    did.add(_or('switch ${create ? '--create ' : ''}$branch'));
+    others = [
+      for (final f in others)
+        if (f.branch != branch) f,
+      Forecast(
+        branch: statusValue.branch,
+        tip: statusValue.head ?? '',
+        outcome: 'up-to-date',
+      ),
+    ];
+    statusValue = _with(changes: statusValue.changes, branch: branch);
+  }
+
+  @override
+  Future<List<Change>> between(String from, String to) async {
+    final branch = _named(to);
+    await forecast(branch);
+    return brings[branch] ?? const [];
+  }
+
+  /// A branch goes by its last commit too.
+  String _named(String to) =>
+      others.where((f) => f.tip == to).firstOrNull?.branch ?? to;
+
+  @override
+  Future<Patch> patchBetween(String from, String to, String path) async =>
+      _or(patches['${_named(to)} $path'] ?? const Patch());
+
+  @override
+  Future<void> init() async => did.add(_or('init'));
+
+  Status _with({
+    required List<Change> changes,
+    String? merging,
+    String? branch,
+  }) => Status(
+    branch: branch ?? statusValue.branch,
     head: statusValue.head,
-    merging: null,
+    merging: merging,
     root: statusValue.root,
     changes: changes,
   );

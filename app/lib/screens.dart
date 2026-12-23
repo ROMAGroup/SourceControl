@@ -1,12 +1,49 @@
-// The Changes screen under its rail.
+// The whole app: one screen at a time under one rail, with tabs in it.
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
+import 'app_model.dart';
+import 'branches_screen.dart';
 import 'changes_screen.dart';
 import 'frame.dart';
 import 'model.dart';
 import 'parts.dart';
 import 'sc_source.dart';
 import 'theme.dart';
+
+class AppScreens extends StatelessWidget {
+  const AppScreens({super.key, required this.model});
+  final AppModel model;
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: model,
+    builder: (context, _) => ListenableBuilder(
+      // Another repository has other parts.
+      listenable: model.parts,
+      builder: (context, _) => CallbackShortcuts(
+        bindings: {
+          for (final (i, s) in Screen.values.indexed)
+            for (final mac in [false, true])
+              SingleActivator(_digits[i], control: !mac, meta: mac): () =>
+                  model.show(s),
+        },
+        child: _framed(
+          model.now,
+          model.changes.status,
+          Tokens.of(context),
+          tabs: _Tabs(model: model),
+          child: switch (model.screen) {
+            Screen.changes => ChangesScreen(model: model.changes),
+            Screen.branches => BranchesScreen(model: model.branches),
+          },
+        ),
+      ),
+    ),
+  );
+
+  static const _digits = [LogicalKeyboardKey.digit1, LogicalKeyboardKey.digit2];
+}
 
 /// The Changes screen alone.
 class ChangesAlone extends StatelessWidget {
@@ -25,28 +62,80 @@ class ChangesAlone extends StatelessWidget {
   );
 }
 
-Widget _framed(ScreenModel m, Status? s, Tokens t, {required Widget child}) =>
-    Frame(
-      folder: s?.root,
-      branch: s == null
-          ? null
-          : s.merging != null
-          ? '${s.branch}, merging'
-          : s.branch,
-      loading: m.loading && !m.quiet,
-      error: m.error,
-      onRefresh: m.refresh,
-      onBack: m.isOpen ? m.back : null,
-      bars: [
-        if (m.notice case final n?)
-          Bar(
-            n,
-            id: 'notice',
-            tint: m.look ? t.review : t.good,
-            actions: [Btn('Dismiss', id: 'dismiss', onPressed: m.dismiss)],
+Widget _framed(
+  ScreenModel m,
+  Status? s,
+  Tokens t, {
+  Widget? tabs,
+  required Widget child,
+}) => Frame(
+  folder: s?.root,
+  branch: s == null
+      ? null
+      : s.merging != null
+      ? '${s.branch}, merging'
+      : s.branch,
+  loading: m.loading && !m.quiet,
+  error: m.error,
+  onRefresh: m.refresh,
+  onBack: m.isOpen ? m.back : null,
+  tabs: tabs,
+  bars: [
+    if (m.notice case final n?)
+      Bar(
+        n,
+        id: 'notice',
+        tint: m.look ? t.review : t.good,
+        actions: [Btn('Dismiss', id: 'dismiss', onPressed: m.dismiss)],
+      ),
+    if (m is ChangesModel && s?.merging != null) MergeBar(model: m, tokens: t),
+  ],
+  child: child,
+);
+
+class _Tabs extends StatelessWidget {
+  const _Tabs({required this.model});
+  final AppModel model;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = Tokens.of(context);
+    const white = Color(0xFFFFFFFF);
+    return Wrap(
+      spacing: 4,
+      children: [
+        for (final s in Screen.values)
+          Semantics(
+            identifier: s.id,
+            button: true,
+            selected: model.screen == s,
+            child: Pressable(
+              onRail: true,
+              onPressed: () => model.show(s),
+              child: Container(
+                padding: const EdgeInsets.fromLTRB(8, 3, 8, 3),
+                // Weight and the line too: never colour alone.
+                decoration: BoxDecoration(
+                  border: Border(
+                    bottom: BorderSide(
+                      width: 2,
+                      color: model.screen == s
+                          ? white
+                          : const Color(0x00000000),
+                    ),
+                  ),
+                ),
+                child: Text(
+                  s.title,
+                  style: TextStyle(
+                    color: model.screen == s ? white : t.railText,
+                    fontWeight: model.screen == s ? FontWeight.w600 : null,
+                  ),
+                ),
+              ),
+            ),
           ),
-        if (m is ChangesModel && s?.merging != null)
-          MergeBar(model: m, tokens: t),
       ],
-      child: child,
     );
+  }
+}

@@ -1,5 +1,6 @@
 // The screen's state and actions, kept apart from widgets so agents and
 // tests can read and drive it (handbook standards/agent-operable-ui.md).
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
@@ -55,6 +56,7 @@ abstract class ScreenModel extends ChangeNotifier {
   /// pressed during one is done right after it.
   bool get held => busy || loading && !quiet;
   Future<void> _reading = Future.value();
+  Completer<void> _doing = Completer();
   String? error;
   Went? _errorFrom;
 
@@ -134,6 +136,15 @@ abstract class ScreenModel extends ChangeNotifier {
     await (_reading = _reload(quietly));
   }
 
+  /// Something was done elsewhere, so what is being read now may be from
+  /// before: read once more after it.
+  Future<void> readAgain() async {
+    while (busy || loading) {
+      await (busy ? _doing.future : _reading);
+    }
+    if (!_disposed) await refreshQuietly();
+  }
+
   Future<void> _reload(bool quietly) async {
     if (!quietly) emit('action', {'id': 'refresh'});
     loading = true;
@@ -177,11 +188,13 @@ abstract class ScreenModel extends ChangeNotifier {
   ]) async {
     emit('action', {'id': id, ...data});
     busy = true;
+    final done = _doing = Completer();
     changed();
     try {
       return await _perform(act);
     } finally {
       loading = busy = false;
+      done.complete();
       changed();
     }
   }
@@ -379,7 +392,7 @@ class ChangesModel extends ScreenModel {
       ...newStatus.changes,
     ];
     _last = _lastOf(moves, newStatus);
-    if (newStatus.merging != was?.merging && message == _offered(was)) {
+    if (_offered(newStatus) != _offered(was) && message == _offered(was)) {
       message = '';
     }
     if (_waiting.isEmpty && message.isEmpty) message = _offered(newStatus);

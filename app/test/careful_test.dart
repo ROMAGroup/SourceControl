@@ -1078,6 +1078,23 @@ void main() {
     await tester.pumpAndSettle();
   });
 
+  test('the offered words name the branch that is merged into', () async {
+    Status of(String branch) => Status(
+      branch: branch,
+      head: id2,
+      merging: 'topic',
+      mergingCommit: 't1',
+      changes: work().statusValue.changes,
+    );
+    final source = work(merging: 'topic')..statusValue = of('main');
+    final m = ChangesModel(source);
+    await m.refresh();
+    expect(m.message, 'Merge topic into main');
+    source.statusValue = of('dev');
+    await m.refreshQuietly();
+    expect(m.message, 'Merge topic into dev');
+  });
+
   test('the offered words go when the merge ends elsewhere', () async {
     final source = work(merging: 'topic');
     final m = ChangesModel(source);

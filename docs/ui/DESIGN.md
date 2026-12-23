@@ -46,8 +46,10 @@ Hover changes the border in 150ms. Visible focus ring on every control.
 Longer than 200px, or a third of a narrow window, is cut with an ellipsis, so
 the path beside it stays.
 ### Rail (app)
-Which repository, which branch, Refresh.
+Which repository, which branch, the tabs, Refresh: the same on every screen.
 In a narrow window the program's own name goes first.
+Tabs stand beside the branch, or under it when there is no room. The one
+showing is white, bold and underlined.
 ### Lists and what is open (app)
 Lists at the left, what is chosen beside them. Under 900 px it covers them,
 with Back in the top right corner where Close was. Each box scrolls inside
@@ -75,7 +77,8 @@ plus findings ("github-token at line 3, column 9").
 Say what to do: "No files match this filter." / "No files found under this path."
 
 ### Words (app)
-Say what a person sees happen: "Kept what main had", "clashes". An error says what to do next.
+Say what a person sees happen: "Merges into main without a clash", "clashes",
+"you are here". An error says what to do next.
 
 ## Do and don't
 - Do open filtered to "Needs attention" when anything needs attention.
