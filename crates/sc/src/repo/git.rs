@@ -32,6 +32,19 @@ pub struct GitOrigin {
     pub policy_added: bool,
 }
 
+/// How an import treats branches that only mirror the source's.
+#[derive(Debug, Default)]
+pub(crate) struct Mirror {
+    /// The source is private, so every file is private here, whatever any
+    /// policy says.
+    pub private: bool,
+    /// The visibility rules to go by where there is no file with them here.
+    pub rules: Option<Vec<u8>>,
+    /// Where the source's branches were when they last came in. A branch
+    /// that is anywhere else holds somebody's own work.
+    pub tips: HashMap<String, String>,
+}
+
 /// Options for [`Repo::import_git`].
 #[derive(Debug, Clone, Default)]
 pub struct ImportOpts {
@@ -48,13 +61,17 @@ pub struct BridgedBranch {
     pub name: String,
     /// Tip after the import: a SourceControl id (import) or a Git id (export).
     pub tip: String,
-    /// `created`, `updated` or `up-to-date`.
+    /// `created`, `updated`, `rewritten` (a mirror whose source rewrote its
+    /// history) or `up-to-date`.
     pub outcome: &'static str,
 }
 
 /// What [`Repo::import_git`] did.
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct ImportResult {
+    /// Backup branches made for work that stood on a branch of the source's.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<String>,
     /// Branches and where they are now.
     pub branches: Vec<BridgedBranch>,
     /// Git commits imported now.
@@ -92,6 +109,9 @@ pub struct ExportResult {
     pub created: bool,
 }
 
+/// Most files one Git commit may list. A few small trees can list each
+/// other into billions.
+const MAX_FILES: usize = 1_000_000;
 /// Flush imported objects to disk after this many bytes...
 const FLUSH_BYTES: usize = 64 << 20;
 /// ...or this many objects, whichever comes first.
@@ -104,12 +124,40 @@ const LIST_CAP: usize = 200;
 /// An empty directory used as `core.hooksPath`, so no hook ever runs.
 /// Made once per process with a random name, so nobody can plant one.
 fn no_hooks() -> Result<&'static Path> {
-    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    if let Some(d) = DIR.get() {
+    if let Some(d) = NO_HOOKS.get() {
         return Ok(d);
     }
     let d = scratch_dir("no-hooks")?;
-    Ok(DIR.get_or_init(|| d))
+    Ok(NO_HOOKS.get_or_init(|| d))
+}
+static NO_HOOKS: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Deletes the empty folder this process made for [`git`]: the last thing a
+/// program does.
+pub fn tidy() {
+    if let Some(d) = NO_HOOKS.get() {
+        let _ = fs::remove_dir(d);
+    }
+}
+
+/// `dir` as git takes it. The real path of a folder on Windows starts with
+/// `\\?\`, and git cannot read a settings file named that way.
+pub(crate) fn for_git(dir: &Path) -> PathBuf {
+    match dir.to_str() {
+        Some(d) if cfg!(windows) => without_verbatim(d).into(),
+        _ => dir.to_path_buf(),
+    }
+}
+
+fn without_verbatim(d: &str) -> String {
+    if let Some(share) = d.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{share}");
+    }
+    match d.strip_prefix(r"\\?\") {
+        // Only a drive's path means the same without it.
+        Some(p) if p.as_bytes().get(1) == Some(&b':') => p.into(),
+        _ => d.into(),
+    }
 }
 
 /// A `git` command for `dir` with a clean environment. Assumes any git
@@ -119,14 +167,14 @@ fn no_hooks() -> Result<&'static Path> {
 /// RG-1, RG-2), the file-system monitor, replace refs, and the caller's
 /// `GIT_*` variables. Git does not look above `dir` for a repository
 /// (RG-5, RG-6).
-fn git(dir: &Path) -> Command {
+pub(crate) fn git(dir: &Path) -> Command {
     let mut c = Command::new("git");
     for (k, _) in std::env::vars_os() {
         if k.to_string_lossy().starts_with("GIT_") {
             c.env_remove(k);
         }
     }
-    let abs = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let abs = for_git(&std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf()));
     if let Some(parent) = abs.parent() {
         c.env("GIT_CEILING_DIRECTORIES", parent);
     }
@@ -306,6 +354,7 @@ fn flatten(
     }
     let raw = cat.get(id, "tree")?;
     let mut out = Vec::new();
+    let many = || RepoError::Usage(format!("Git tree {id} lists more than {MAX_FILES} files"));
     let mut rest = &raw[..];
     while !rest.is_empty() {
         let bad = || RepoError::Usage(format!("Git tree {id} is malformed"));
@@ -329,7 +378,11 @@ fn flatten(
         let child = crypto::hex(&rest[nul + 1..nul + 1 + hash_len]);
         rest = &rest[nul + 1 + hash_len..];
         if mode == 0o040000 {
-            for (p, m, b) in flatten(cat, cache, &child, hash_len, depth + 1)?.iter() {
+            let inner = flatten(cat, cache, &child, hash_len, depth + 1)?;
+            if out.len() + inner.len() > MAX_FILES {
+                return Err(many());
+            }
+            for (p, m, b) in inner.iter() {
                 out.push((format!("{name}/{p}"), *m, b.clone()));
             }
         } else {
@@ -628,6 +681,41 @@ impl Repo {
         by: &By,
         v: Option<&Vault>,
     ) -> Result<ImportResult> {
+        // Git's copy of what this repository follows: `sc github pull` brings
+        // it in, after checks that this way would go round.
+        let inside = |p: &Path| fs::canonicalize(p).ok();
+        if let (Some(s), Some(own)) = (inside(src), inside(&self.dir))
+            && s.starts_with(&own)
+        {
+            return Err(RepoError::Usage(format!(
+                "{} is SourceControl's own; `sc github pull` brings in what is there",
+                src.display()
+            )));
+        }
+        self.import(src, opts, None, by, v)
+    }
+
+    /// [`Repo::import_git`] into branches that only mirror the source's: they
+    /// also move back when it rewrote its history.
+    pub(crate) fn import_mirror(
+        &self,
+        src: &Path,
+        opts: &ImportOpts,
+        mirror: Mirror,
+        by: &By,
+        v: Option<&Vault>,
+    ) -> Result<ImportResult> {
+        self.import(src, opts, Some(mirror), by, v)
+    }
+
+    fn import(
+        &self,
+        src: &Path,
+        opts: &ImportOpts,
+        mirror: Option<Mirror>,
+        by: &By,
+        v: Option<&Vault>,
+    ) -> Result<ImportResult> {
         if !src.is_dir() {
             return Err(RepoError::Usage(format!(
                 "{} is not a directory",
@@ -668,6 +756,9 @@ impl Repo {
         let mut tips = Vec::new();
         for b in &branches {
             check_branch_name(b)?;
+            if mirror.is_none() {
+                self.check_not_followed(b)?;
+            }
             let out = run(
                 git(src).args([
                     "rev-parse",
@@ -717,8 +808,11 @@ impl Repo {
         let fresh: Vec<&String> = order.iter().filter(|s| !map.contains_key(*s)).collect();
 
         let import_text: Option<Vec<u8>> = match fs::read(self.root.join(policy::POLICY_FILE)) {
+            _ if mirror.as_ref().is_some_and(|m| m.private) => None,
             Ok(t) => Some(t),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                mirror.as_ref().and_then(|m| m.rules.clone())
+            }
             Err(e) => return Err(e.into()),
         };
         let mut pl = Planner {
@@ -941,6 +1035,7 @@ impl Repo {
             let old = refs.branches.get(b).cloned();
             if let Some(o) = &old
                 && *o != new
+                && mirror.is_none()
                 && !self.ancestors(&new)?.contains(o)
             {
                 return Err(RepoError::Usage(format!(
@@ -989,7 +1084,12 @@ impl Repo {
                 continue;
             }
             let refs = &seen;
-            self.check_received_rules(refs, b, old.as_deref(), new, v)?;
+            match old {
+                Some(o) if mirror.is_some() && !self.is_ancestor(o, new)? => {
+                    self.check_rewrite(b, o, v)?;
+                }
+                _ => self.check_received_rules(refs, b, old.as_deref(), new, v)?,
+            }
             // A branch new here is compared with where it forks from what
             // is already here, under that commit's rules (RV-4). With no
             // such commit, every file counts as added, under the rules of
@@ -1051,6 +1151,9 @@ impl Repo {
                         "a merge is in progress: commit or `sc merge --abort` first".into(),
                     ));
                 }
+                if old.is_none() {
+                    self.check_uncommitted_stay_private(&new, v)?;
+                }
                 let (cur, work) = match &old {
                     Some(o) => {
                         let work = self.refuse_dirty()?;
@@ -1062,6 +1165,19 @@ impl Repo {
                 self.checkout(&cur, &next, &BTreeMap::new(), &work, v)?;
                 here = Some(next);
             }
+            let mut outcome = match &old {
+                None => "created",
+                Some(o) if !self.ancestors(&new)?.contains(o) => "rewritten",
+                _ => "updated",
+            };
+            if outcome == "rewritten"
+                && let (Some(m), Some(o)) = (&mirror, &old)
+                && m.tips.get(&b) != Some(o)
+            {
+                // Not where the source left it: work of somebody's own.
+                res.kept.push(self.back_up(&mut refs, &b, o, by)?);
+                outcome = "replaced";
+            }
             self.move_branch(&mut refs, &b, Some(new.clone()), "import", by)?;
             if let Some(next) = here {
                 self.landed(&next)?;
@@ -1069,10 +1185,147 @@ impl Repo {
             res.branches.push(BridgedBranch {
                 name: b,
                 tip: new,
-                outcome: if old.is_some() { "updated" } else { "created" },
+                outcome,
             });
         }
         Ok(res)
+    }
+
+    /// A branch that mirrors the source's goes back with it when the source
+    /// rewrote its history, but not where the rules here keep history.
+    fn check_rewrite(&self, branch: &str, old: &str, v: Option<&Vault>) -> Result<()> {
+        let gov = self.branch_rules(branch, Some(old), v)?;
+        let today = (now() / 86_400) as i64;
+        if gov.hold || gov.is_protected_branch(branch) || gov.frozen(branch, today).is_some() {
+            return Err(RepoError::Governance(format!(
+                "the source rewrote the history of {branch}, and the rules here keep that branch as it was (protected, held or frozen). Nothing was brought in"
+            )));
+        }
+        Ok(())
+    }
+
+    /// After the source rewrote its history from `old` to `new`: moves
+    /// `branch` along if it holds nothing of its own. `false`: it does, or a
+    /// rule keeps it as it was, and a person decides. `over`: that person
+    /// said to go on from the source's; what stands there is kept on a backup
+    /// branch.
+    pub(crate) fn follow_rewrite(
+        &self,
+        branch: &str,
+        old: &str,
+        new: &str,
+        over: bool,
+        by: &By,
+        v: Option<&Vault>,
+    ) -> Result<bool> {
+        // In a shared repository nobody looks: as for any landing there, what
+        // is public and the rules are a person's to change.
+        let _lock = self.lock()?;
+        let mut refs = self.read_refs()?;
+        let Some(at) = refs.branches.get(branch).cloned() else {
+            return Ok(false);
+        };
+        if over {
+            self.check_rewrite(branch, &at, v)?;
+            if self.read_merge_state().is_some() {
+                return Err(RepoError::Usage(
+                    "a merge is in progress: commit or `sc merge --abort` first".into(),
+                ));
+            }
+        } else if by.agent.is_some()
+            || !self.is_ancestor(&at, old)?
+            || self.read_merge_state().is_some()
+            || self.check_rewrite(branch, &at, v).is_err()
+            || self.bare && !self.same_rules(&at, new, v)?
+        {
+            return Ok(false);
+        }
+        self.check_received_locks(&refs, Some(&at), new)?;
+        self.check_received_names(&refs, Some(&at), new)?;
+        let mut here = None;
+        if refs.head == branch && !self.bare {
+            let next = self.snapshot_visible(new, v)?;
+            let mut cur = self.snapshot_visible(&at, v)?;
+            let work = self.clean_or_going_on(&mut cur, &next)?;
+            self.checkout(&cur, &next, &BTreeMap::new(), &work, v)?;
+            here = Some(next);
+        }
+        if over {
+            self.back_up(&mut refs, branch, &at, by)?;
+        }
+        self.move_branch(&mut refs, branch, Some(new.to_string()), "rewritten", by)?;
+        if let Some(next) = here {
+            self.landed(&next)?;
+        }
+        Ok(true)
+    }
+
+    /// Whether the `.sc-` files of two commits are the same. Not when private
+    /// files changed that cannot be read here: one of them could be a rule.
+    pub(crate) fn same_rules(&self, a: &str, b: &str, v: Option<&Vault>) -> Result<bool> {
+        if v.is_none() && self.read_commit(a)?.private != self.read_commit(b)?.private {
+            return Ok(false);
+        }
+        let (a, b) = (self.snapshot_visible(a, v)?, self.snapshot_visible(b, v)?);
+        let mut rules = a.keys().chain(b.keys()).filter(|p| p.starts_with(".sc-"));
+        Ok(rules.all(|p| a.get(p) == b.get(p)))
+    }
+
+    /// Before the first commit nothing says that a file here was private, so
+    /// no commit would ask before it stores it in the open (RV96-28). Refuses
+    /// `new` when its rules would make a file public that is private now.
+    fn check_uncommitted_stay_private(&self, new: &str, v: Option<&Vault>) -> Result<()> {
+        let files = self.snapshot_visible(new, v)?;
+        let Some(rules) = files.get(policy::POLICY_FILE) else {
+            return Ok(());
+        };
+        let text = self.read_entry(rules, v)?;
+        let then = Policy::parse(&String::from_utf8_lossy(&text))?;
+        let open = self
+            .working_snapshot(&Policy::load(&self.root)?)?
+            .into_iter()
+            .find(|(p, e)| {
+                e.class == Class::Private
+                    && !files.contains_key(p)
+                    && then.classify(p) == Class::Public
+            });
+        match open {
+            Some((p, _)) => Err(RepoError::Usage(format!(
+                "refused: {p} is yours, private and not committed yet, and the {} that comes in would make it public. Commit it first (that asks for a vault), or move it away",
+                policy::POLICY_FILE
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// In a repository that holds nothing but the branches that follow
+    /// GitHub: makes the first branch of one's own, where GitHub's is, and
+    /// makes it the current one. `own` names it for a branch of GitHub's;
+    /// `first`: which one, when the current branch does not say.
+    pub(crate) fn begin(&self, first: &str, own: &dyn Fn(&str) -> String, by: &By) -> Result<bool> {
+        let prefix = crate::github::link::PREFIX;
+        let _lock = self.lock()?;
+        let mut refs = self.read_refs()?;
+        if !refs
+            .branches
+            .keys()
+            .all(|b| b.starts_with(prefix) || b.starts_with("backup/"))
+        {
+            return Ok(false);
+        }
+        let from = [refs.head.clone(), format!("{prefix}{first}")]
+            .into_iter()
+            .find(|b| b.starts_with(prefix) && refs.branches.contains_key(b));
+        let Some(from) = from else {
+            return Ok(false);
+        };
+        let tip = refs.branches[&from].clone();
+        let name = own(&from[prefix.len()..]);
+        // Not judged as a new branch: like a first push it only says where
+        // the work here starts, at a commit that GitHub has.
+        refs.head = name.clone();
+        self.move_branch(&mut refs, &name, Some(tip), "branch", by)?;
+        Ok(true)
     }
 
     /// Checks that commit `id` here really is Git commit `sha`, before an
@@ -1384,6 +1637,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn git_gets_windows_paths_it_can_read() {
+        for (from, to) in [
+            (r"\\?\C:\a\b", r"C:\a\b"),
+            (r"\\?\UNC\pc\share\a", r"\\pc\share\a"),
+            (r"C:\a", r"C:\a"),
+            (r"\\?\Volume{1}\a", r"\\?\Volume{1}\a"),
+            ("/tmp/a", "/tmp/a"),
+        ] {
+            assert_eq!(without_verbatim(from), to);
+        }
+    }
+
+    #[test]
     fn idents_that_could_inject_are_refused() {
         assert!(valid_ident(
             "Ada Lovelace <ada@studio.example> 1700000000 +0530"
@@ -1417,5 +1683,36 @@ mod tests {
         assert_eq!(ident_time(&c.author), 5);
         assert_eq!(ident_name(&c.committer), "B");
         assert!(parse_commit(&id, b"tree zz\n\nm", 40).is_err());
+    }
+
+    /// Private files that changed and cannot be read could be rules.
+    #[test]
+    fn rules_that_cannot_be_read_are_not_the_same() {
+        let d = tempfile::tempdir().unwrap();
+        let key = crate::crypto::Key::generate().unwrap();
+        let v = Vault::init(&d.path().join("v"), &key).unwrap();
+        let repo = Repo::init(&d.path().join("r")).unwrap();
+        let commit = |name: &str, text: &str| {
+            fs::write(repo.root().join(name), text).unwrap();
+            let by = By {
+                person: Some("tester".into()),
+                agent: None,
+                model: None,
+            };
+            let opts = CommitOpts {
+                message: name.into(),
+                by,
+                allow_exposure: false,
+                skip_private: false,
+            };
+            repo.commit(&opts, Some(&v)).unwrap().id
+        };
+        fs::write(repo.root().join(policy::POLICY_FILE), "public *.rs\n").unwrap();
+        let (a, b) = (commit("plan.txt", "one"), commit("plan.txt", "two"));
+        let c = commit("a.rs", "a");
+        fs::remove_dir_all(repo.dir.join("local").join("private")).unwrap();
+        assert!(!repo.same_rules(&a, &b, None).unwrap());
+        assert!(repo.same_rules(&b, &c, None).unwrap());
+        assert!(repo.same_rules(&a, &b, Some(&v)).unwrap());
     }
 }

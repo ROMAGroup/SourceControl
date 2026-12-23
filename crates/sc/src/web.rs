@@ -420,7 +420,14 @@ impl Open {
             match &self.formats[i] {
                 None => return true,
                 Some(f) if f.name == name => {
+                    // One outside the table or cell this tag stands in is
+                    // not reached: a browser ignores the tag.
                     let open = f.node.is_some();
+                    let near = self.nodes.iter().rev().take_while(|n| !n.scope);
+                    self.work += self.nodes.len();
+                    if open && !near.into_iter().any(|n| Some(n.id) == f.node) {
+                        return false;
+                    }
                     self.formats.remove(i);
                     return open;
                 }
@@ -666,11 +673,22 @@ fn understood(k: &str, v: &str) -> bool {
     if word(&["inherit", "initial", "unset", "revert"]) {
         return true;
     }
-    let number = v
+    let digits = v
         .trim_start_matches(['+', '-'])
-        .starts_with(|c: char| c.is_ascii_digit() || c == '.')
-        && v.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'%' | b'+' | b'-'));
+        .trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
+    let some = v
+        .trim_start_matches(['+', '-'])
+        .starts_with(|c: char| c.is_ascii_digit() || c == '.');
+    let plain = some && digits.is_empty();
+    let share = some && digits == "%";
+    let length = plain && v.bytes().all(|b| !(b'1'..=b'9').contains(&b))
+        || share
+        || some
+            && [
+                "px", "em", "rem", "pt", "pc", "in", "cm", "mm", "q", "ex", "ch", "lh", "rlh",
+                "vw", "vh", "vmin", "vmax", "dvw", "dvh", "svh", "lvh",
+            ]
+            .contains(&digits);
     match k {
         "display" => word(&[
             "none",
@@ -711,8 +729,9 @@ fn understood(k: &str, v: &str) -> bool {
             })
         }
         "clip" | "clip-path" | "transform" | "scale" | "font" => word(&["none", "auto"]),
-        "font-size" => number || word(&["small", "medium", "large", "smaller", "larger"]),
-        _ => number || word(&["auto", "none", "normal", "max-content", "fit-content"]),
+        "opacity" | "zoom" => plain || share,
+        "font-size" => length || word(&["small", "medium", "large", "smaller", "larger"]),
+        _ => length || word(&["auto", "none", "normal", "max-content", "fit-content"]),
     }
 }
 
@@ -806,8 +825,7 @@ fn hides(style: &str) -> bool {
                     last[i] = (k, v, imp);
                 }
             }
-            // The first is kept as it is: if it is not understood, it
-            // hides nothing.
+            None if !understood(k, v) && !gone(k, v) => {}
             None if last.len() < 64 => last.push((k, v, imp)),
             None => return true,
         }
