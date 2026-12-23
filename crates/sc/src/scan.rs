@@ -261,10 +261,10 @@ fn is_place(v: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"/._-@".contains(&b));
     }
+    // A package of npm: `@studio/secrets-store`.
+    let v = v.strip_prefix('@').filter(|v| v.contains('/')).unwrap_or(v);
     let path = v.contains('/') && v.contains(['.', '_', '-', '{']);
-    let file = v.rsplit_once('.').is_some_and(|(_, e)| {
-        ["pem", "key", "env", "txt", "json", "toml", "yaml", "yml"].contains(&e)
-    });
+    let file = has_ending(v);
     if !(variable || path || file) {
         return false;
     }
@@ -274,6 +274,62 @@ fn is_place(v: &str) -> bool {
         Regex::new(r"\{\+?[A-Za-z_][A-Za-z0-9_.()]*\}").expect("built-in pattern must compile")
     });
     is_words(&holes.replace_all(v, ""), "/._-:~${}")
+}
+
+/// Whether `v` ends like the name of a file that holds a secret or settings.
+fn has_ending(v: &str) -> bool {
+    v.rsplit_once('.').is_some_and(|(_, e)| {
+        [
+            "pem", "key", "der", "p8", "crt", "bin", "env", "txt", "json", "toml", "yaml", "yml",
+        ]
+        .contains(&e)
+    })
+}
+
+/// The name of a file, whatever its words: `ed25519_test_key.p8`,
+/// `/Http/AccessTokenExtractorInterface.php`.
+fn is_file(v: &str) -> bool {
+    let ending = v.rsplit_once('.').map_or("", |(_, e)| e);
+    let short = (2..=4).contains(&ending.len()) && ending.bytes().all(|b| b.is_ascii_lowercase());
+    (has_ending(v) || v.contains('/') && short)
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
+}
+
+/// What a person reads or a page is made of: `new-password` and
+/// `password-confirm`, words with dashes of which one says what it is of, and
+/// words with letters outside ASCII, `mot_de_passe_oublié`. No digits.
+fn is_label(v: &str) -> bool {
+    let of = ["pass", "pwd", "secret", "key", "token"];
+    let dashed = v.bytes().all(|b| b.is_ascii_lowercase() || b == b'-');
+    dashed && of.iter().any(|w| v.contains(w))
+        || !v.is_ascii()
+            && v.chars()
+                .all(|c| c.is_alphabetic() || !c.is_ascii() || "_-.,!?".contains(c))
+}
+
+/// What a form's field has to be: `required|string|min:8|confirmed`. Rules
+/// can stand in a list too, `required_without:token`: one alone counts if it
+/// is one that names other fields.
+fn is_rules(v: &str) -> bool {
+    let of_fields = v.split_once(':').is_some_and(|(rule, fields)| {
+        let small = |v: &str| {
+            v.bytes()
+                .all(|b| b.is_ascii_lowercase() || b"_,".contains(&b))
+        };
+        (rule.starts_with("required_") || ["same", "different"].contains(&rule))
+            && small(rule)
+            && small(fields)
+    });
+    of_fields
+        || v.contains('|')
+            && v.split('|').all(|rule| {
+                let (name, value) = rule.split_once(':').unwrap_or((rule, ""));
+                let plain = |b: u8| b.is_ascii_alphanumeric() || b":_-.,/\\".contains(&b);
+                name.len() >= 2
+                    && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+                    && value.bytes().all(plain)
+            })
 }
 
 /// What the rest of a line says about the matches in it. Each answer is
@@ -1131,14 +1187,83 @@ fn matches_in(
         }
         out.push(whole);
     }
-    if rule.kind == "assigned-secret"
-        && out.is_empty()
-        && !large
-        && let Some(below) = below
-    {
-        out.extend(assigned_below(line, below));
+    if rule.kind == "assigned-secret" && out.is_empty() && !large {
+        let below = || assigned_below(line, below?);
+        out.extend(assigned_quoted(line).or_else(below));
     }
     out
+}
+
+/// A name that says it is of a secret, as in the rule `assigned-secret`.
+const NAME: &str = r"(?i)(?:(?-u:\b)|_)(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?key|auth[_-]?token|access[_-]?token|client[_-]?secret|private[_-]?key)[a-z0-9_]*";
+
+/// What a word is made of, for the patterns below: `\w`, and all else beyond
+/// ASCII. `\w` lists the letters of every script, which made the patterns
+/// large, and searching with them half as fast.
+const WORD: &str = r"0-9A-Za-z_\x{80}-\x{10FFFF}";
+
+/// The type of a variable, up to what assigns: `: &'static str`,
+/// `: [u8; 32]`, `: Map<K, V>`. A comma or a semicolon outside of brackets
+/// ends it. Brackets can be nested seven deep.
+fn type_pattern() -> String {
+    let inside = r#"[^\[\]<>=(){}"'`]|'[a-z_]+(?-u:\b)"#;
+    let mut brackets = format!(r"[\[<](?:{inside})*[\]>]");
+    for _ in 0..6 {
+        brackets = format!(r"[\[<](?:{inside}|{brackets})*[\]>]");
+    }
+    let bare = r#"[^=(){}"'`,;]|'[a-z_]+(?-u:\b)"#;
+    format!(r#":\s*(?:{brackets}|[^:=(){{}}"'`,;\s])(?:{brackets}|{bare})*"#)
+}
+
+/// Where a name in `line` is given a secret in quotes in a way the rule does
+/// not read: `password: &str = "..."`, `'password' => '...'`,
+/// `db['password'] = b"..."`, `password = ["..."]`, `set("password", "...")`.
+/// What is let through below a name ([`is_value`]) is here too.
+fn assigned_quoted(line: &str) -> Option<usize> {
+    // Asked first: it is quick, while a long line takes a while to search and
+    // the pattern takes tens of milliseconds to build in a debug build.
+    if !line.contains(['"', '\'', '`']) {
+        return None;
+    }
+    static GIVES: OnceLock<Regex> = OnceLock::new();
+    let gives = GIVES.get_or_init(|| {
+        let kind = type_pattern();
+        let pattern = [
+            NAME,
+            // The next argument.
+            r#"(?:(["'`]\s*,)"#,
+            // `x["..."]`, a type after a colon, and what assigns.
+            r#"|(?:\\?["'`]?(?:\s*\[[WORD]*\]|\])*(?:\s*"#,
+            &kind,
+            // A type with no colon, `string = `. Not `type="password" id="..."`
+            // nor `showPassword id="..."`, as forms have it.
+            r#")?|\s+[WORD.*&<>\[\]]{1,60}\s)\s*(?:=[=>]?|::?=|\?\??=|\|\|=|\+=|->|<-|:))"#,
+            // Brackets and calls around it.
+            r#"(?:\s*(?:[WORD.&*!][WORD.:&*!]{0,60})?[(\[{])*"#,
+            r#"\s*[a-z@$&]{0,2}\\?(?:"([^\s"]{12,})"|'([^\s']{12,})'|`([^\s`]{12,})`)"#,
+        ];
+        Regex::new(&pattern.concat().replace("WORD", WORD)).expect("built-in pattern must compile")
+    });
+    gives.captures_iter(line).find_map(|c| {
+        // The name can be an argument, `set("password", "...")`, but not one
+        // text of a list.
+        if let Some(comma) = c.get(1) {
+            let word = |c: char| c.is_alphanumeric() || "_-.".contains(c);
+            let name = line[..comma.start()].trim_end_matches(word);
+            let call = name.strip_suffix(['"', '\'', '`'])?.strip_suffix('(')?;
+            call.chars().next_back().filter(|c| c.is_alphanumeric())?;
+        }
+        let text = (2..5).find_map(|i| c.get(i))?;
+        let v = text.as_str().trim_end_matches('\\');
+        // Text for C ends in a zero.
+        let v = v.strip_suffix("\\0").unwrap_or(v);
+        let address = v.contains("://");
+        let named =
+            is_file(v) || is_label(v) || is_identifier(&v.replace("::", ".").replace("\\\\", "."));
+        let is = looks_secret(v) && !is_place(v) && !address && !named;
+        let is = is && is_value(line, text.start(), v);
+        is.then(|| c.get(0).map_or(0, |m| m.start()))
+    })
 }
 
 /// Where a name in `line` is given a secret that starts in the lines below:
@@ -1149,27 +1274,37 @@ fn matches_in(
 /// `get(default="...")`. In curly ones it does not: a lock file has
 /// `"some-password": {` and then `"integrity": "sha512-..."`.
 fn assigned_below(line: &str, below: &[u8]) -> Option<usize> {
-    static OPENS: OnceLock<Regex> = OnceLock::new();
-    let opens = OPENS.get_or_init(|| {
-        Regex::new(concat!(
-            r#"(?i)(?:\b|_)(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?key|auth[_-]?token|"#,
-            r#"access[_-]?token|client[_-]?secret|private[_-]?key)[a-z0-9_]*["'`]?\s*"#,
-            // A type, then what assigns. `::` does not.
-            r#"(?::\s*[^:=(){}"'\s][^=(){}"']{0,60})?(==?|::?=|\?\??=|\|\|=|\+=|:)"#,
-            // Nothing that is a value yet: brackets, opening quotes, YAML's
-            // `>-`, and a comment.
-            r#"((?:\s*(?:[\w.&*! ][\w.:&*! ]{0,60})?[(\[{])*"#,
-            r#"\s*(?:[>|][-+0-9]*|(?:[a-z@$]{0,2}(?:"(?:"")?|'(?:'')?|`))?\\?))\s*(?:(?:#|//).*)?$"#,
-        ))
-        .expect("built-in pattern must compile")
-    });
     const LINES: usize = 8;
     const MOST: usize = 512;
     // The name is near the end of the line or it has a value. Only that part
     // is read: a line can be long.
     let line = line.trim_end();
     let start = line.ceil_char_boundary(line.len().saturating_sub(MOST));
-    let found = opens.captures(&line[start..])?;
+    // Asked first, as the pattern is slow: a line it finds ends in one of
+    // these or in a comment.
+    let near = &line[start..];
+    let opened = |c: char| c.is_ascii_digit() || "=:([{>|-+\"'`\\".contains(c);
+    if !near.ends_with(opened) && !near.contains('#') && !near.contains("//") {
+        return None;
+    }
+    static OPENS: OnceLock<Regex> = OnceLock::new();
+    let opens = OPENS.get_or_init(|| {
+        let kind = type_pattern();
+        let pattern = [
+            NAME,
+            r#"["'`]?\s*(?:"#,
+            &kind,
+            // `::` assigns nothing.
+            r#")?(==?|::?=|\?\??=|\|\|=|\+=|:)"#,
+            // Nothing that is a value yet: brackets, opening quotes, YAML's
+            // `>-`, and a comment.
+            r#"((?:\s*(?:[WORD.&*! ][WORD.:&*! ]{0,60})?[(\[{])*"#,
+            r#"\s*(?:[>|][-+0-9]*|(?:[a-z@$]{0,2}(?:"(?:"")?|'(?:'')?|`))?\\?))\s*(?:(?:#|//).*)?$"#,
+        ];
+        Regex::new(&pattern.concat().replace("WORD", WORD))
+            .expect("built-in pattern must compile")
+    });
+    let found = opens.captures(near)?;
     let name = start + found.get(0).map_or(0, |m| m.start());
     // `password:` is a key only where a key can be, not in `if password:`,
     // and `"a/b/password":` is the name of something else.
@@ -1202,7 +1337,8 @@ fn assigned_below(line: &str, below: &[u8]) -> Option<usize> {
         }
         let whole = next.strip_prefix("- ").unwrap_or(next);
         let whole = whole.trim_end_matches(['"', '\'', '`', ';', ',', ')']);
-        let code = is_code(whole) || !block && whole.contains(['(', '[', '{', '<', '>']);
+        let rules = is_rules(whole.trim_start_matches(['"', '\'', '`']));
+        let code = rules || is_code(whole) || !block && whole.contains(['(', '[', '{', '<', '>']);
         let alone = plain && whole.len() >= 12 && !whole.contains(' ') && !code;
         if alone && looks_secret(whole) && !is_place(whole) || quotes_one(next, round > 0) {
             return Some(name);
@@ -1222,17 +1358,23 @@ fn quotes_one(line: &str, whatever: bool) -> bool {
     quoted.into_iter().any(|at| {
         let quote = line[..at].chars().next_back().unwrap_or('"');
         let text = line[at..].split(quote).next().unwrap_or_default();
-        let pattern = ["(?:", "[^/]", "[a-z", "[A-Z", "[0-9"]
-            .iter()
-            .any(|p| text.contains(p));
-        let hole = text.strip_prefix('{').and_then(|t| t.strip_suffix('}'));
-        let hole = hole.is_some_and(is_identifier);
-        !pattern
-            && !hole
-            && !is_code(text)
-            && !is_key(line, at)
-            && (whatever || !assigns(&line[..at]))
+        is_value(line, at, text) && (whatever || !assigns(&line[..at]))
     })
+}
+
+/// Whether the quoted `text` at `at` can be a value: no pattern, name, piece
+/// of code, key or list of rules.
+fn is_value(line: &str, at: usize, text: &str) -> bool {
+    let pattern = ["(?:", "[^/]", "[a-z", "[A-Z", "[0-9"]
+        .iter()
+        .any(|p| text.contains(p));
+    let hole = text.strip_prefix('{').and_then(|t| t.strip_suffix('}'));
+    let hole = hole.is_some_and(is_identifier);
+    // `data['the name']` is what `data` has under it.
+    let before = line[..at].trim_end_matches(['"', '\'', '`']);
+    let before = before.strip_suffix('[').unwrap_or_default();
+    let index = before.ends_with(|c: char| c.is_alphanumeric() || c == '_');
+    !pattern && !hole && !index && !is_rules(text) && !is_code(text) && !is_key(line, at)
 }
 
 /// `projects.secrets`, `AccessKeyId`, `client_secret`: words with no digit
@@ -1318,7 +1460,8 @@ fn nesting(code: &str, brackets: &str) -> i32 {
 /// UTF-8.
 ///
 /// The other way round, a small file is refused for a value that starts in
-/// the lines below its name ([`assigned_below`]) and a large one is not.
+/// the lines below its name ([`assigned_below`]) or is given to it in a way
+/// the rule does not read ([`assigned_quoted`]), and a large one is not.
 fn readable<'a>(
     rule: &Rule,
     line: &'a str,
@@ -1581,6 +1724,10 @@ pub fn scan_reader(mut r: impl io::Read, threads: usize) -> io::Result<ScanResul
 }
 
 #[cfg(test)]
+#[path = "../tests/growth/mod.rs"]
+mod growth;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1615,7 +1762,7 @@ mod tests {
     #[test]
     fn assigned_secret_needs_entropy_and_no_placeholder() {
         assert_eq!(
-            kinds("password = \"k9#Fq2!zLp0@xW7v\""),
+            kinds(&format!("password = \"{}\"", "k9#Fq2!zLp0@xW7v")),
             ["assigned-secret"]
         );
         assert!(kinds("password = \"changeme-please-now\"").is_empty());
@@ -1973,6 +2120,13 @@ mod tests {
             format!("{name} = (\n    get(default=\"{v}\")\n)"),
             format!("{name} = \\\n    \"{v}\""),
             format!("let {name}: &str =\n    \"{v}\";"),
+            format!("const {name}: &'static str =\n    \"{v}\";"),
+            format!("const {name}: [u8; 32] =\n    hex!(\"{v}\");"),
+            format!("let {name}: Map<&str, [u8; 32]> =\n    of(\"{v}\");"),
+            format!("{name}: Tuple[str, List[int], int] = (\n    \"{v}\", [1], 2)"),
+            format!("let {name}: Map<&'static str, [[u8; 32]; 2]> =\n    of(\"{v}\");"),
+            format!("let {name}: Map<Id, Arc<Lock<Vec<Option<u8>>>>> =\n    of(\"{v}\");"),
+            format!("{name} = gr\u{fc}n::of(\n    \"{v}\")"),
             format!("{name} =\n    one()\n    or \"{v}\""),
             format!("\"{name}\":\n    \"{v}\""),
             format!("{name}: >-\n  {words}"),
@@ -2025,6 +2179,11 @@ mod tests {
             format!("{name}=(\n  {v}\n)"),
             format!("{name}: |-\n  tiger-moon42"),
             format!("{name}: >2\n  {v}"),
+            format!("{name}: >\n  {v}"),
+            format!("{name}: |+\n  {v}"),
+            format!("{name} = '\n{v}'"),
+            format!("{name} = `\n{v}`"),
+            format!("{name} = // of the shop\n  \"{v}\""),
             format!("{name} == \\\n  \"{v}\""),
             format!("{name} += (\n  \"{v}\"\n)"),
             format!("{name} := \n  \"{v}\""),
@@ -2042,6 +2201,183 @@ mod tests {
         ] {
             assert_eq!(kinds(&text), ["assigned-secret"], "{text}");
         }
+    }
+
+    #[test]
+    fn every_way_to_assign_on_one_line_is_found() {
+        let v = "k9#Fq2!zLp0@xW7v";
+        let name = ["pass", "word"].concat();
+        for sign in [
+            "=", ":", "==", ":=", "::=", "=>", "?=", "+=", "||=", "??=", "->", "<-",
+        ] {
+            let text = format!("x {name} {sign} \"{v}\"");
+            let found = scan_text(&text);
+            assert_eq!(
+                found.iter().map(|f| f.column).collect::<Vec<_>>(),
+                [3],
+                "{text}"
+            );
+        }
+        for text in [
+            format!("let {name}: &str = \"{v}\";"),
+            format!("const {name}: [u8; 32] = hex!(\"{v}\");"),
+            format!("const {name}: &[u8; 32] = b\"{v}\";"),
+            format!("{name}: Tuple[str, List[int], int] = (\"{v}\", [1], 2)"),
+            format!("let {name}: Map<&'static str, Vec<u8>> = of(\"{v}\");"),
+            format!("let {name}: Map<Vec<u8>, &'a str> = of(\"{v}\");"),
+            format!("let {name}: [[u8; 32]; 2] = of(\"{v}\");"),
+            format!("let {name}: Map<Id, Map<Id, Vec<u8>>> = of(\"{v}\");"),
+            format!("let {name}: Map<Id, Arc<Lock<Vec<Option<u8>>>>> = of(\"{v}\");"),
+            format!("let {name}: Map<Id, A<B<C<D<E<Vec<&'a str>>>>>>> = of(\"{v}\");"),
+            format!("let {name}: [Arc<Lock<Vec<u8>>>; 32] = of(\"{v}\");"),
+            format!("{name}: Dict[str, Dict[str, List[int]], int] = of(\"{v}\")"),
+            format!("char \u{e9}{name}[] = \"{v}\";"),
+            format!("{name} = gr\u{fc}n::of(\"{v}\")"),
+            format!("{name}[gr\u{fc}n] = \"{v}\""),
+            format!("var {name} gr\u{fc}n = \"{v}\""),
+            format!("const {name}: Option<&'static str> = Some(\"{v}\");"),
+            format!("private final String {name}: String = \"{v}\""),
+            format!("var {name} string = \"{v}\""),
+            format!("char {name}[] = \"{v}\";"),
+            format!("char {name}[32] = \"{v}\";"),
+            format!("db['{name}'] = '{v}'"),
+            format!("db[\"{name}\"] => '{v}'"),
+            format!("'{name}' => '{v}',"),
+            format!(":{name} => `{v}`"),
+            format!("\\\"{name}\\\": \\\"{v}\\\""),
+            format!("{name} = b\"{v}\""),
+            format!("{name} = u'{v}'"),
+            format!("{name} = \"{v}\\0\""),
+            format!("{name} = @\"{v}\""),
+            format!("{name} = ( \"{v}\" )"),
+            format!("{name} = [\"{v}\"]"),
+            format!("{name} = str(\"{v}\")"),
+            format!("{name} = {{ \"{v}\" }}"),
+            format!("define('DB_{name}', '{v}')"),
+            format!("set(\"db.{name}\", str(\"{v}\"))"),
+            // Cut short by a comma or a semicolon before.
+            format!("{name} = \"k9#,Fq2;zLp0@xW7v\""),
+            // Not the first name of the line.
+            format!("{name}: &str = \"changeme-please-now\", {name}2: &str = \"{v}\""),
+        ] {
+            assert_eq!(kinds(&text), ["assigned-secret"], "{text}");
+        }
+        for text in [
+            // One text of a list, and a call that is not about the name.
+            format!("[\"{name}\", \"summer-dragon-tiger42\"]"),
+            format!("(\"{name}\", \"summer-dragon-tiger42\")"),
+            format!("log(\"the {name}\", \"summer-dragon-tiger42\")"),
+            format!("{name}: &[u8] = include_bytes!(\"ed25519_test_key.bin\");"),
+            format!("{name}: &[u8] = b\"AccessKeyIdentifier\\0\";"),
+            format!("{name}: &str = \"changeme-please-now\";"),
+            format!("{name}: &str = \"aaaaaaaaaaaaaaaa\";"),
+            format!("{name}: &str = data['_summer2dragon_tiger42'];"),
+            format!("{name}: &str = data_['_summer2dragon_tiger42'];"),
+            format!("{name}: &str = \"dragon::with_wings\";"),
+            format!("{name} = ENV[\"#{{scheme}}_proxy_{name}\"]"),
+            format!("{name} = [\"tiger-moon-42x\": 1]"),
+            format!("{name}s to use \"summer-dragon-tiger42\""),
+            // The value of another name.
+            format!("f({name}: Vec<u8>, b: Vec<u8> = \"summer-dragon-tiger42\")"),
+            format!("{name}: String; b = \"summer-dragon-tiger42\""),
+            format!("a {name} <a href=\"https://docs.studio.test/k9Fq2zLp0\">"),
+            format!("{name}: &str = \"https://docs.studio.test/k9Fq2zLp0\";"),
+        ] {
+            assert!(kinds(&text).is_empty(), "{text}");
+        }
+    }
+
+    /// Forms, and what says what may be typed in them.
+    #[test]
+    fn a_form_is_no_secret() {
+        let name = ["pass", "word"].concat();
+        for text in [
+            format!("<input type=\"{name}\" autoComplete=\"current-{name}\" required />"),
+            format!("<input type='{name}' id='tiger-moon-42x'>"),
+            format!("<input type=\"{name}\" name = \"tiger-moon-42x\">"),
+            format!("<label for=\"{name}\" class=\"col-form-label2\">"),
+            format!("<Field show_{name} className=\"tiger-moon-42x\" />"),
+            format!("<%= f.{name}_field :{name}, autocomplete: \"tiger-moon-42x\" %>"),
+            format!("error.of(\"{name}\", \"{name}-confirm\")"),
+            format!("'{name}Reset' => ['Restablecer_contrase\u{f1}a'],"),
+            format!("'{name}Listener' => '/Http/{name}ExtractorInterfaceListener.php',"),
+            format!("'/{name}' => 'Php\\\\Http\\\\UserController',"),
+            format!("'{name}' => 'required|string|min:8|max:255|confirmed',"),
+            format!("'{name}' => 'required|min_length[8]|matches[again]',"),
+            format!("'{name}' => ['required_without:token', 'string'],"),
+            format!("'{name}' => ['different:old_{name},email'],"),
+            format!("const {name} = require(\"@studio/tiger-store\");"),
+            format!("{name} = (\n  'required|string|min:8|max:255'\n)"),
+        ] {
+            assert!(kinds(&text).is_empty(), "{text}");
+        }
+        for text in [
+            format!("'{name}' => 'gr\u{fc}n-k9Fq2zLp0'"),
+            format!("'{name}' => 'gr\u{fc}n#tiger-moon'"),
+            format!("'{name}' => 'quick-zebra-vow-jumps'"),
+            format!("'{name}' => 'k9Fq2zLp0xW7/v.K3'"),
+            format!("'{name}' => 'k9Fq2/zLp0xW7v.k'"),
+            format!("'{name}' => 'k9#key-Fq2!zLp0'"),
+            format!("'{name}' => 'q|zebra|vows|jumpk'"),
+            format!("'{name}' => 'k9Fq2|zLp0xW7v'"),
+            format!("'{name}' => 'tiger|k9Fq2zLp0xW7v'"),
+            format!("'{name}' => 'x|tiger|moon42b'"),
+            format!("'{name}' => 'tiger|moon:k9#Fq2!z'"),
+            // Like one rule, and like a package.
+            format!("'{name}' => 'tiger_moon:zebra_vows'"),
+            format!("'{name}' => 'required_without:k9Fq2zLp0'"),
+            format!("'{name}' => 'same:k9fq2zlp0xw7v'"),
+            format!("'{name}' => 'required_k9Fq2zLp0:token'"),
+            format!("'{name}' => '@tiger-moon-zebra.key'"),
+            format!("'{name}' => '@k9Fq2/zLp0xW7v.k'"),
+        ] {
+            assert_eq!(kinds(&text), ["assigned-secret"], "{text}");
+        }
+    }
+
+    /// It is no label if it has a digit, and no file if its ending is unusual
+    /// or it has characters that names of files do not have.
+    #[test]
+    fn what_is_only_like_a_label_or_a_file_is_a_secret() {
+        let name = ["pass", "word"].concat();
+        for v in [
+            "tiger-key-42-moon",
+            "k9Fq2zLp0xW7v.abc",
+            "k9#Fq2!zLp0xW.pem",
+        ] {
+            let text = format!("'{name}' => '{v}'");
+            assert_eq!(kinds(&text), ["assigned-secret"], "{text}");
+        }
+    }
+
+    /// An address can be the secret, that of a webhook, and so can what
+    /// follows a user's name. In the lines below neither is left out.
+    #[test]
+    fn an_address_or_a_login_below_its_name_is_found() {
+        let name = ["SECRET", "_HOOK"].concat();
+        let url = "https://hooks.studio.test/T0AB1CD2E/aB3dE5gH7jK9mN1p";
+        for value in [
+            format!("env or \"{url}\""),
+            format!("\"{url}\"  # prod"),
+            format!("f\"{url}\" + x"),
+            format!("\"admin:Summer{}\"", "Dragon"),
+            format!("get(\"{}.key\")", "k9Fq2zLp0xW7vPq1"),
+        ] {
+            let text = format!("{name} = (\n    {value}\n)");
+            assert_eq!(kinds(&text), ["assigned-secret"], "{text}");
+        }
+    }
+
+    /// A key with dots in it is a name; with slashes it names something else.
+    #[test]
+    fn what_a_key_is_made_of() {
+        let v = "k9#Fq2!zLp0@xW7v";
+        let name = ["pass", "word"].concat();
+        for key in [format!("db.{name}"), format!("db-main_{name}")] {
+            let text = format!("{key}:\n  {v}");
+            assert_eq!(kinds(&text), ["assigned-secret"], "{text}");
+        }
+        assert!(kinds(&format!("\"db/{name}\":\n  \"{v}\"")).is_empty());
     }
 
     /// Each is, or is like, what other people's code has below such a name.
@@ -2305,6 +2641,7 @@ mod tests {
     /// takes about four times as long. It took 35 s for 1 MB.
     #[test]
     fn a_line_full_of_calls_takes_time_in_line_with_its_length() {
+        const N: usize = 4_000;
         // Put together from parts: this repository scans itself.
         let secret = ["sec", "ret="].concat();
         for unit in [
@@ -2320,21 +2657,15 @@ mod tests {
             "@a: ",
         ] {
             let unit = unit.replace('@', &secret);
-            let time = |n: usize| {
-                // Spaces at the end were read again for each call.
-                let line = unit.repeat(n) + &" ".repeat(unit.len() * n);
-                (0..3)
-                    .map(|_| {
-                        let t = std::time::Instant::now();
-                        std::hint::black_box(scan_text(&line));
-                        t.elapsed()
-                    })
-                    .min()
-                    .unwrap()
-            };
-            let (one, four) = (time(1_000), time(4_000));
-            let limit = one * 8 + std::time::Duration::from_millis(5);
-            assert!(four < limit, "{unit:?}: {one:?}, then {four:?}");
+            // Spaces at the end were read again for each call.
+            let line = |n: usize| unit.repeat(n) + &" ".repeat(unit.len() * n);
+            let (one, four) = (line(N), line(N * growth::STEP));
+            growth::assert_linear(
+                &unit,
+                std::time::Duration::from_secs(20),
+                || _ = std::hint::black_box(scan_text(&one)),
+                || _ = std::hint::black_box(scan_text(&four)),
+            );
         }
     }
 
@@ -2466,7 +2797,8 @@ mod tests {
                     }
                     if rule.kind == "assigned-secret"
                         && out.len() == before
-                        && let Some(at) = assigned_below(line, below)
+                        && let Some(at) =
+                            assigned_quoted(line).or_else(|| assigned_below(line, below))
                     {
                         out.push(Finding {
                             kind: rule.kind,
@@ -2843,6 +3175,8 @@ mod tests {
         };
         let pad = b"nothing to see on this line\n".repeat(MAX_SCAN / 28 + 1);
         let before = count_lines(&pad);
+        let assigned = rules().iter().find(|r| r.kind == "assigned-secret");
+        let assigned = assigned.unwrap();
         let mut found = 0;
         for some in lines.chunks(500) {
             let mut large = pad.clone();
@@ -2855,6 +3189,11 @@ mod tests {
                     let want = kinds(&small, i);
                     found += want.len();
                     let line = String::from_utf8_lossy(line);
+                    // Only a small file is searched for this.
+                    if !assigned.re.is_match(&line) && assigned_quoted(&line).is_some() {
+                        assert!(kinds(&large, at + i).is_empty(), "{line:?}");
+                        continue;
+                    }
                     assert_eq!(kinds(&large, at + i), want, "{line:?}");
                 }
                 at += count_lines(line);
