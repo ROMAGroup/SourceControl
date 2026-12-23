@@ -83,7 +83,10 @@ fn sent_back(shut: &str, commits: &[String], approve: bool, read: bool) {
     }
     // (A Git commit's rules are never more open than those here.)
     save(&root, commits.last().unwrap());
-    w.import_git(&g, &opts, &bot, Some(&v)).unwrap();
+    // The import asks a person too; what they say there is not for `main`.
+    let mut agreed = Repo::open(&root).unwrap();
+    agreed.confirm_exposure();
+    agreed.import_git(&g, &opts, &ann, Some(&v)).unwrap();
     save(&root, shut);
     let e = w.queue_add("side", "main", "", &bot, Some(&v), Some(&hv));
     let id = e.unwrap().id;

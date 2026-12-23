@@ -31,6 +31,15 @@ inside a SourceControl repository.
     later. A first pass reads and checks every new commit and writes
     nothing; only then does a second pass store them. Fix the history in
     Git (or make the path private) and import again;
+  - a file that comes in as public in any commit and is private here (T45):
+    by its contents, whatever its name, on any branch here or in a private
+    file not committed yet; or by its path, when the current commit has it as
+    private or its rules do and the `.sc-visibility` that lies here opens
+    them. The same as for a commit: mark it private, or a person agrees with
+    `--allow-exposure`, on `sc github pull` too; an agent cannot. Nothing is
+    asked about contents that a branch here has in the open already, that are
+    private only in the history that comes in, or that many files hold by
+    chance (under 16 bytes with fewer than 4 letters or digits);
   - a path that is unsafe on any OS (`.sc`, device names, trailing dots,
     names that clash by case or Unicode form);
   - a shallow clone (a parent is missing);
