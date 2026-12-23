@@ -27,7 +27,11 @@ each conflicting file:
 - every conflicting region with its **base, ours and theirs** text;
 - the **commits on each side that changed the file**: who (agent, model,
   person) and their message, so a resolver knows what each side wanted;
-- what is in the working tree now and how to settle it.
+- what the merge left in the working tree and how to settle it;
+- how the file stands **now**: `marks` (the merge's lines are still in it, so
+  `sc commit` refuses it) and `edited` (someone worked on it since, and
+  `sc resolve` would replace that). When one side deleted the file,
+  `deleted_by` says which: taking that side deletes it.
 
 `sc resolve <path> --take ours|theirs|both` settles a file from that data
 without editing markers. Editing the file by hand still works. `sc commit`
@@ -69,7 +73,7 @@ side's rules are kept.
 |---------|------|
 | `sc merge <branch>` | Merges; commits at once if clean and checks pass |
 | `sc merge <branch> --preview` | Says what would happen |
-| `sc overlap` | Forecast for every other branch |
+| `sc overlap [branch]` | Forecast for every other branch, or one |
 | `sc conflicts [--json]` | The conflicts of the merge in progress, as data |
 | `sc resolve <path> --take ours\|theirs\|both` | Settles one file |
 | `sc merge --abort` | Restores the files |

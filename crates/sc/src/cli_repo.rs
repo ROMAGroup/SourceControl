@@ -280,6 +280,8 @@ pub enum RepoCmd {
     /// Forecast: how each other branch would merge into this one right now,
     /// so collisions show up while they are still cheap to avoid.
     Overlap {
+        /// Only this branch.
+        branch: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -987,7 +989,7 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             if json {
                 println!(
                     "{}",
-                    json!({ "root": r.root().to_string_lossy(), "branch": branch, "head": r.head()?, "merging": merging, "changes": changes })
+                    json!({ "root": r.root().to_string_lossy(), "branch": branch, "head": r.head()?, "merging": merging, "merging_commit": r.merging_commit(), "changes": changes })
                 );
             } else {
                 println!("on branch {branch}");
@@ -1302,10 +1304,10 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 return Ok(ExitCode::from(1));
             }
         }
-        RepoCmd::Overlap { json } => {
+        RepoCmd::Overlap { branch, json } => {
             let r = here()?;
             let v = vault_opt()?;
-            let f = r.overlap(v.as_ref())?;
+            let f = r.overlap_of(branch.as_deref(), v.as_ref())?;
             if json {
                 println!("{}", serde_json::to_string(&f)?);
             } else if f.is_empty() {
@@ -1330,14 +1332,20 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
         }
         RepoCmd::Conflicts { json } => {
             let r = here()?;
-            let c = r.conflicts();
+            let c = r.conflicts_now()?;
             if json {
                 println!("{}", serde_json::to_string(&c)?);
             } else if c.is_empty() {
                 println!("no recorded conflicts");
             } else {
-                for c in &c {
-                    println!("{} ({})", c.path, c.kind);
+                for now in &c {
+                    let c = &now.conflict;
+                    let by_hand = if now.edited && !now.marks {
+                        ", edited: `sc commit` takes it as it is"
+                    } else {
+                        ""
+                    };
+                    println!("{} ({}{by_hand})", c.path, c.kind);
                     println!("  {}", c.hint);
                     for (side, list) in [("ours", &c.ours_by), ("theirs", &c.theirs_by)] {
                         for i in list.iter() {

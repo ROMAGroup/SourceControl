@@ -211,6 +211,16 @@ fn a_forecast_says_where_the_branch_began() {
     let merged = of("merged");
     assert_eq!(merged["outcome"], "up-to-date");
     assert_eq!(merged["base"], merged["tip"], "it brings nothing");
+
+    // One branch is the same answer, without the others.
+    let one = w.json(&["overlap", "--json", "--", "side"]);
+    assert_eq!(one.as_array().unwrap(), &[side]);
+    for no in ["main", "nowhere"] {
+        let o = sc(&w.root, &["overlap", "--json", no]);
+        assert_eq!(o.status.code(), Some(2), "{no}");
+        let said = String::from_utf8(o.stderr).unwrap();
+        assert!(said.contains("no other branch named"), "{said}");
+    }
 }
 
 /// A file is asked for by the name in the list of changes. What a link of
@@ -397,5 +407,83 @@ fn private_lines_need_the_vault() {
         assert!(!text.contains("hidden"), "{text}");
         let v: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(v["changes"][0]["no_patch"], "unreadable");
+    }
+}
+
+#[test]
+fn conflicts_say_how_each_file_stands_now() {
+    let w = W::new();
+    w.put("src/a.rs", "base\n");
+    w.ok(&["commit", "-m", "base"]);
+    w.ok(&["switch", "-c", "side"]);
+    w.put("src/a.rs", "theirs\n");
+    w.ok(&["commit", "-m", "theirs"]);
+    w.ok(&["switch", "main"]);
+    w.put("src/a.rs", "ours\n");
+    w.ok(&["commit", "-m", "ours"]);
+    assert_eq!(sc(&w.root, &["merge", "side"]).status.code(), Some(1));
+    let now = || -> Value {
+        let o = sc(&w.root, &["conflicts", "--json"]);
+        assert_eq!(o.status.code(), Some(1));
+        serde_json::from_slice::<Value>(&o.stdout).unwrap()[0].clone()
+    };
+    // Which commit is being merged: the branch may have others by now.
+    let side = w.json(&["branch", "--json"])["branches"]["side"].clone();
+    assert!(side.is_string(), "{side}");
+    assert_eq!(w.json(&["status", "--json"])["merging_commit"], side);
+    let c = now();
+    assert_eq!(
+        (&c["path"], &c["kind"]),
+        (&"src/a.rs".into(), &"text".into())
+    );
+    assert_eq!((&c["marks"], &c["edited"]), (&true.into(), &false.into()));
+    // Half settled: a commit still refuses it, so nothing may say otherwise.
+    let left = fs::read_to_string(w.root.join("src/a.rs")).unwrap();
+    w.put("src/a.rs", format!("{left}more\n"));
+    let c = now();
+    assert_eq!((&c["marks"], &c["edited"]), (&true.into(), &true.into()));
+    let said = String::from_utf8(sc(&w.root, &["conflicts"]).stdout).unwrap();
+    assert!(said.contains("src/a.rs (text)"), "{said}");
+    w.put("src/a.rs", "both\n");
+    let c = now();
+    assert_eq!((&c["marks"], &c["edited"]), (&false.into(), &true.into()));
+    let said = String::from_utf8(sc(&w.root, &["conflicts"]).stdout).unwrap();
+    assert!(
+        said.contains("(text, edited: `sc commit` takes it as it is)"),
+        "{said}"
+    );
+    w.ok(&["commit", "-m", "merged by hand"]);
+    assert!(w.json(&["status", "--json"])["merging_commit"].is_null());
+}
+
+/// Who deleted a file that the other side changed: taking that side
+/// deletes it.
+#[test]
+fn a_conflict_says_which_side_deleted_the_file() {
+    for ours_deletes in [true, false] {
+        let w = W::new();
+        w.put("src/a.rs", "base\n");
+        w.ok(&["commit", "-m", "base"]);
+        w.ok(&["switch", "-c", "side"]);
+        let side = |deletes: bool, name: &str| {
+            match deletes {
+                true => fs::remove_file(w.root.join("src/a.rs")).unwrap(),
+                false => w.put("src/a.rs", name),
+            }
+            w.ok(&["commit", "-m", name]);
+        };
+        side(!ours_deletes, "theirs");
+        w.ok(&["switch", "main"]);
+        side(ours_deletes, "ours");
+        assert_eq!(sc(&w.root, &["merge", "side"]).status.code(), Some(1));
+        let o = sc(&w.root, &["conflicts", "--json"]);
+        let c = &serde_json::from_slice::<Value>(&o.stdout).unwrap()[0];
+        let who = if ours_deletes { "ours" } else { "theirs" };
+        assert_eq!(
+            (&c["kind"], &c["deleted_by"]),
+            (&"delete-vs-change".into(), &who.into())
+        );
+        w.ok(&["resolve", "src/a.rs", "--take", who]);
+        assert!(!w.root.join("src/a.rs").exists(), "{who}");
     }
 }
