@@ -30,6 +30,11 @@ client must notice (see [threat-model.md](threat-model.md)).
 - `local/`: client only. It caches each commit's private path list and
   hashes so `sc status` works without the key. It is never synced, and a
   server must refuse it.
+- What decides what `sc` does with the person's rights is not in the project,
+  where an agent can write, but in `~/.sc` (`$SC_HOME`): `merges/` (a hash of
+  each merge in progress), `kept/` (Git's copies of the public repositories
+  pulled from) and `tmp/` (passing copies, private files among them, removed
+  when a command ends and, after a crash, a week later).
 - Approver keys (`sc-approver-key-v1:`): client only, kept by one person.
   The scanner blocks them in public files.
 

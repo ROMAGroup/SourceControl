@@ -595,7 +595,7 @@ fn f14_a_tampered_kept_copy_is_not_believed() {
             &["github", "clone", "ann/engine", "c", "--all-branches"],
         );
         let d = w.top.join("c");
-        let g = d.join(".sc/local/github.git");
+        let g = w.hub.kept().unwrap();
         let main = git(&w.w, &["rev-parse", "main"]);
         let next = git(&w.w, &["rev-parse", "next"]);
         let r = g.join("refs/heads/github/main");

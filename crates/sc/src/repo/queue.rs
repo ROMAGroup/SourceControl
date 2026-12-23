@@ -588,11 +588,11 @@ impl Repo {
             e.entry = e.entry.take().map(Entry::cleaned).transpose()?;
             t.apply(e);
         }
-        fs::create_dir_all(self.dir.join(QUEUE_DIR))?;
+        self.inner()?.make(QUEUE_DIR)?;
         t.format = 1;
-        t.last = chain::append(&self.queue_path("log.jsonl"), &mut events)?;
+        t.last = chain::append(self, &self.queue_path("log.jsonl"), &mut events)?;
         let raw = serde_json::to_vec(&t).map_err(|e| RepoError::Corrupt(e.to_string()))?;
-        vault::write_atomic(&self.queue_path("state.json"), &raw)?;
+        self.put(self.queue_path("state.json"), &raw)?;
         Ok(r)
     }
 

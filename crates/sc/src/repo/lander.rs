@@ -208,7 +208,7 @@ impl Lander {
                     .into(),
             ));
         }
-        fs::create_dir_all(hub.queue_path(""))?;
+        hub.inner()?.make("queue")?;
         let held = crate::lockfile::lock(&hub.queue_path("lander.lock"), LOCK_WAIT)?
             .ok_or_else(|| RepoError::Usage("a lander is already at work here".into()))?;
         let live = Arc::new(std::sync::Mutex::new(Live {
@@ -225,7 +225,7 @@ impl Lander {
         if !scratch.exists() {
             stream::private_dir().create(&scratch)?;
         }
-        let (shown, at) = (live.clone(), hub.queue_path("live.json"));
+        let (shown, at) = (live.clone(), hub.dir.clone());
         let limits = Arc::new(CheckLimits {
             each: opts.check_limit,
             stop: AtomicBool::new(false),
@@ -289,7 +289,7 @@ impl Lander {
         {
             let mut l = self.live.lock().expect("live");
             (l.trying, l.stopped) = (vec![], Some(why));
-            write_live(&self.hub.queue_path("live.json"), &l);
+            write_live(&self.hub.dir, &l);
         }
         r
     }
@@ -1459,7 +1459,7 @@ impl Lander {
                 let mut l = self.live.lock().expect("live");
                 l.trying.clear();
                 l.stopped = None;
-                write_live(&self.hub.queue_path("live.json"), &l);
+                write_live(&self.hub.dir, &l);
             }
         }
     }
@@ -1471,7 +1471,7 @@ impl Lander {
             check: String::new(),
             since: now(),
         }];
-        write_live(&self.hub.queue_path("live.json"), &l);
+        write_live(&self.hub.dir, &l);
     }
 }
 
@@ -1481,7 +1481,10 @@ impl Drop for Lander {
         if self.live.lock().is_ok_and(|l| l.stopped.is_some()) {
             return;
         }
-        let _ = fs::remove_file(self.hub.queue_path("live.json"));
+        let _ = self
+            .hub
+            .inner()
+            .and_then(|d| Ok(d.at("queue")?.remove_file("live.json")?));
     }
 }
 
@@ -1496,10 +1499,11 @@ impl Repo {
     }
 }
 
-/// Best effort: whoever watches sees it a little later.
-fn write_live(at: &Path, l: &Live) {
+/// Best effort: whoever watches sees it a little later. `dir` is the shared
+/// repository's own folder.
+fn write_live(dir: &Path, l: &Live) {
     if let Ok(raw) = serde_json::to_vec(l) {
-        let _ = vault::write_atomic(at, &raw);
+        let _ = Repo::inner_of(dir).map(|d| d.put("queue/live.json", &raw));
     }
 }
 

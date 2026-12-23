@@ -174,7 +174,7 @@ impl Repo {
             return Ok(());
         }
         let raw = serde_json::to_vec(held).map_err(|e| RepoError::Corrupt(e.to_string()))?;
-        Ok(vault::write_atomic_as(&self.held_path(), &raw, true)?)
+        Ok(self.inner()?.put_as("local/held.json", &raw, true, true)?)
     }
 
     /// The rules in `s`. `None` when they cannot be read here (private, and

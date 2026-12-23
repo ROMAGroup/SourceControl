@@ -221,8 +221,9 @@ github-repo ROMAGroup/*  # with `account`: the only repositories it is used for
 - **Public is proved, not assumed**: a repository counts as public only if it
   answers without your sign-in.
 - **No plain copy of private work**: Git's copy of a public repository stays
-  in `.sc/local` to make pulls quick; that of a private one is deleted. The
-  kept one is not believed, since an agent may be able to write there: its
+  in `~/.sc/kept` to make pulls quick, one per project; that of a private one
+  is deleted. It is not in the project, where an agent can write (T221), and
+  an older one there is removed. The kept one is not believed either: its
   settings are written afresh, and if its packs are not exactly those the
   last pull left (their hashes are in `~/.sc/kept`) it is fetched anew.
 

@@ -76,6 +76,11 @@ side's rules are kept.
 
 Exit code 1 means conflicts (or a would-be conflict); 0 means clean.
 
+A merge in progress is yours, on this computer and in this folder: `sc commit`
+and `sc resolve` refuse one that something else wrote or changed, because the
+commit that ends it runs the project's checks (T221). After moving the folder
+in the middle of a merge, abort it and merge again.
+
 ## Limits
 - Word-level merging can produce a line neither side wrote and that does
   not compile. It is reported, and the checks in idea 3 are the safety net;
