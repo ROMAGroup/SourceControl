@@ -30,7 +30,8 @@ inside a SourceControl repository.
   - a public file that looks like a secret in any commit, even one deleted
     later. A first pass reads and checks every new commit and writes
     nothing; only then does a second pass store them. Fix the history in
-    Git (or make the path private) and import again;
+    Git (or make the path private) and import again. Where none of it is a
+    real secret, a person answers for all of it once ([below](#keys-that-are-made-up));
   - a file that comes in as public in any commit and is private here (T45):
     by its contents, whatever its name, on any branch here or in a private
     file not committed yet; or by its path, when the current commit has it as
@@ -73,6 +74,43 @@ inside a SourceControl repository.
   above it (RG-6).
 - If the checkout is refused (an untracked file in the way), objects that
   passed every check stay on disk unreferenced; nothing moved.
+
+## Keys that are made up
+Tests and examples hold keys that open nothing. The scanner cannot tell, so an
+import, a commit and a push refuse them, and a person can answer once:
+
+1. With `--list-secrets FILE` the refusal looks through all of it, moves
+   nothing, and writes where each is: `COMMIT:PATH:LINE:COLUMN`, what it looks like and, from
+   GitHub, its page. Never what stands there. Those that say the same in
+   another version or file are listed apart, so only the different ones need
+   reading.
+2. The person looks at each. A real one is taken out of the history, and
+   replaced wherever it is used.
+3. The same command with `--allow-secrets-in FILE` lets in what is in the
+   list. `--allow-secret NAME` does it for one. A name holds the whole id of the
+   commit: another that starts the same can be made in seconds.
+
+It works for `sc github clone`, `sc github pull`, `sc git import`, `sc commit`
+(a name then starts with the id of the contents, as there is no commit yet)
+and `sc push`.
+- **A yes is for one place in one version of one file.** What is not in the
+  list still stops everything, and so does what a later pull brings. A change
+  to such a file is a new version: it is asked about again, also for the lines
+  that did not change.
+- **Only a person can**, by name, and not what an agent or a check started.
+- **The journal keeps who and what** (`sc journal`), and is where a yes is
+  looked up again: the same version on another branch is not asked about.
+  Taking the commit back does not take back the yes.
+- **When a pull has to merge such a file**, the merge waits with a new version
+  of it: `sc commit` takes the same options.
+- **Each repository goes by its own journal.** What was let into a clone is
+  asked again when it is pushed. The other way round, a clone merges what
+  people let into its shared repository (the one `sc remote` names), but takes
+  no new contents on that repository's word.
+- A file with over 1,000 of them, or whose name holds a hidden character, cannot
+  be let in. A history with over 100,000 is refused before all of it is read.
+- Git does not check what it reads from a folder against its id. So import a
+  copy of your own, not a folder that others can change after you looked.
 
 ## Export
 `sc git export <dir> [--branch b]... [--json]`. `<dir>` is created as a

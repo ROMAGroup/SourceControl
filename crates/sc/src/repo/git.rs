@@ -721,6 +721,18 @@ impl Repo {
         by: &By,
         v: Option<&Vault>,
     ) -> Result<ImportResult> {
+        self.only_noted(self.import_all(src, opts, mirror, by, v))
+    }
+
+    fn import_all(
+        &self,
+        src: &Path,
+        opts: &ImportOpts,
+        mirror: Option<Mirror>,
+        by: &By,
+        v: Option<&Vault>,
+    ) -> Result<ImportResult> {
+        self.may_allow_secrets(by)?;
         if !src.is_dir() {
             return Err(RepoError::Usage(format!(
                 "{} is not a directory",
@@ -851,6 +863,7 @@ impl Repo {
             true => Known::default(),
             false => self.known_private(&pl.import_pol, v)?,
         };
+        let mut asked = Asked::new(self, &mut pl, &in_run)?;
         let mut looked: HashSet<String> = HashSet::new();
         let mut path_sets: HashMap<String, [u8; 32]> = HashMap::new();
         let mut boundary: BTreeSet<String> = BTreeSet::new();
@@ -871,7 +884,6 @@ impl Repo {
                     )));
                 }
             }
-            let mut blocked = Vec::new();
             for f in &plan.files {
                 known.comes(f, short_sha);
                 if f.class != Class::Public {
@@ -888,10 +900,16 @@ impl Repo {
                 let data = pl.cat.get(&f.blob, "blob")?;
                 let hash = content_hash(&data);
                 known.holds(self, f, short_sha, &data, &hash)?;
-                match policy::check_file(&pl.import_pol, &f.path, Some(&data)).verdict {
+                let scan = crate::scan::scan_bytes(&data);
+                let secrets = Secrets::of(&scan);
+                match policy::check_scanned(&pl.import_pol, &f.path, Some(scan)).verdict {
+                    // The rest of the history is looked at first: a person
+                    // is asked about all of it once.
                     Verdict::Block => {
-                        blocked.push(format!("{} (Git commit {short_sha})", f.path));
-                        continue;
+                        asked.about(self, f, sha, data, secrets)?;
+                        if asked.found.len() >= answered::MOST {
+                            return asked.too_many(self);
+                        }
                     }
                     Verdict::Review => {
                         let path = f.path.clone();
@@ -900,9 +918,6 @@ impl Repo {
                     _ => {}
                 }
                 scanned.insert(f.blob.clone(), hash);
-            }
-            if !blocked.is_empty() {
-                return Err(RepoError::Blocked(blocked));
             }
             let mut set = blake3::Hasher::new();
             for f in &plan.files {
@@ -921,6 +936,7 @@ impl Repo {
                 pl.res.signatures_dropped += 1;
             }
         }
+        asked.done(self)?;
         // As a commit does, before anything is written (T45).
         let opens = known.opens();
         if !opens.is_empty() {
@@ -1693,6 +1709,155 @@ impl Repo {
             )?;
         }
         Ok(res)
+    }
+}
+
+/// What a history holds that looks like a secret, and what a person said of
+/// it.
+struct Asked {
+    /// By Git's id of the contents. What the person named, whether each was
+    /// named by itself, and whether it was asked about.
+    named: HashMap<(String, answered::Place), (String, bool, bool)>,
+    /// Let in here before; read when it is needed.
+    answered: Option<HashSet<answered::Spot>>,
+    alike: Alike,
+    /// The files, as the refusal names them.
+    files: Vec<String>,
+    found: Vec<LooksSecret>,
+}
+
+impl Asked {
+    fn new(r: &Repo, pl: &mut Planner, new: &HashSet<&str>) -> Result<Asked> {
+        let mut named = HashMap::new();
+        // Commit by commit, and of each only the files that are named: a list
+        // can name many commits of a large project.
+        let mut paths: HashMap<&str, HashSet<&str>> = HashMap::new();
+        for each in r.let_through.each() {
+            let (_, id, path, ..) = each?;
+            if new.contains(id) {
+                paths.entry(id).or_default().insert(path);
+            }
+        }
+        let mut files: HashMap<(&str, &str), String> = HashMap::new();
+        for (id, paths) in &paths {
+            for f in pl.plan(id)?.files {
+                if let Some(p) = paths.get(f.path.as_str()) {
+                    files.insert((id, p), f.blob);
+                }
+            }
+        }
+        for each in r.let_through.each() {
+            let (name, id, path, place, one) = each?;
+            let blob = files.get(&(id, path)).cloned();
+            match blob {
+                Some(b) => {
+                    let n = named
+                        .entry((b, place))
+                        .or_insert_with(|| (name.to_string(), one, false));
+                    n.1 |= one;
+                }
+                None if one => {
+                    return Err(RepoError::Usage(format!(
+                        "--allow-secret {name}: no commit that comes in has such a file"
+                    )));
+                }
+                // Of a list: that commit is here already, or gone.
+                None => {}
+            }
+        }
+        Ok(Asked {
+            named,
+            answered: None,
+            alike: Alike::default(),
+            files: vec![],
+            found: vec![],
+        })
+    }
+
+    /// The public file `f` of Git commit `sha` holds `secrets`.
+    fn about(
+        &mut self,
+        r: &Repo,
+        f: &PlannedFile,
+        sha: &str,
+        data: Vec<u8>,
+        secrets: Secrets,
+    ) -> Result<()> {
+        if self.answered.is_none() {
+            self.answered = Some(r.answered()?);
+        }
+        let blob = crypto::hex(&crypto::public_id(&framed("blob", &data)));
+        let text = answered::Text::new(data);
+        let before = self.found.len();
+        for (place, what) in secrets.at {
+            let spot = (blob.clone(), place);
+            if self.answered.as_ref().is_some_and(|a| a.contains(&spot)) {
+                continue;
+            }
+            let name = |id: &str| format!("{id}:{}:{}:{}", f.path, place.0, place.1);
+            if let Some(n) = self.named.get_mut(&(f.blob.clone(), place)) {
+                n.2 = true;
+                r.let_in(answered::noted(&name(&sha[..12]), &what, &blob));
+                continue;
+            }
+            let name = answered::can_name(&f.path).then(|| name(sha));
+            let same_as = match &name {
+                Some(n) => self.alike.of(text.at(place, &what), n),
+                None => None,
+            };
+            self.found.push(LooksSecret {
+                name,
+                what,
+                commit: Some(sha.to_string()),
+                path: f.path.clone(),
+                line: place.0,
+                column: place.1,
+                same_as,
+            });
+        }
+        if secrets.more > 0 {
+            self.found.push(LooksSecret {
+                name: None,
+                what: format!("{} more", secrets.more),
+                commit: Some(sha.to_string()),
+                path: f.path.clone(),
+                line: 0,
+                column: 0,
+                same_as: None,
+            });
+        }
+        if self.found.len() > before {
+            self.files
+                .push(format!("{} (Git commit {})", f.path, &sha[..12]));
+        }
+        Ok(())
+    }
+
+    /// Refuses it before all of it was looked at.
+    fn too_many<T>(mut self, r: &Repo) -> Result<T> {
+        let last = self.found.last().cloned();
+        self.found.extend(last.map(|l| LooksSecret {
+            name: None,
+            what: "too many to list, so maybe more after it".into(),
+            same_as: None,
+            ..l
+        }));
+        r.say_found(self.found);
+        Err(RepoError::Blocked(self.files))
+    }
+
+    /// Refuses what is left. All the history was looked at.
+    fn done(self, r: &Repo) -> Result<()> {
+        if !self.files.is_empty() {
+            r.say_found(self.found);
+            return Err(RepoError::Blocked(self.files));
+        }
+        if let Some((n, ..)) = self.named.values().find(|(_, one, asked)| *one && !asked) {
+            return Err(RepoError::Usage(format!(
+                "--allow-secret {n}: the import is not refused for this, so there is nothing to allow"
+            )));
+        }
+        Ok(())
     }
 }
 

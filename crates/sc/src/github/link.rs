@@ -5,7 +5,7 @@
 
 use super::fetch::{self, Scratch};
 use super::{GithubError, Hub, RepoName, Result};
-use crate::repo::{By, ImportOpts, ImportResult, Mirror, Repo, RepoError};
+use crate::repo::{By, ImportOpts, ImportResult, Mirror, Repo, RepoError, SecretsAsked};
 use crate::vault::Vault;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -272,6 +272,14 @@ pub struct PullOpts {
     /// GitHub rewrote its history: go on from GitHub's and keep yours on a
     /// backup branch.
     pub take_github: bool,
+    /// For a clone: what a person lets in though it looks like a secret
+    /// ([`Repo::allow_secrets`]), one by one and from a list. A pull has a
+    /// repository that knows.
+    pub allow_secrets: Vec<String>,
+    /// See `allow_secrets`.
+    pub allow_listed: Vec<String>,
+    /// Where a clone leaves what it was refused for, and what was let in.
+    pub asked: SecretsAsked,
 }
 
 fn bring(
@@ -468,7 +476,8 @@ fn begin(repo: &Repo, l: &Link, first: &str, by: &By) -> Result<bool> {
 fn hint(e: RepoError, name: &RepoName) -> GithubError {
     let way = match &e {
         RepoError::Blocked(files) => Some(format!(
-            "{name}'s history holds what looks like a secret in {}",
+            "{name}'s history holds what looks like a secret in {} public file(s), the first {}",
+            files.len(),
             files.first().cloned().unwrap_or_default()
         )),
         RepoError::Usage(m) if m.contains("not safe on every OS") || m.contains("Rename") => {
@@ -683,7 +692,10 @@ pub fn clone(
         let chosen = choose(&refs, name, branches, all)?;
         drop(scratch);
         fs::create_dir_all(dir)?;
-        let repo = Repo::init(dir)?;
+        let mut repo = Repo::init(dir)?;
+        repo.allow_secrets(opts.allow_secrets.clone());
+        repo.allow_listed(opts.allow_listed.clone());
+        repo.share_secrets(&opts.asked);
         let mut l = Link {
             repo: name.to_string(),
             branches: chosen.clone(),

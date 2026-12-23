@@ -3,7 +3,7 @@
 //! (secret, exposure, conflict, dirty tree, nothing to commit), 2 usage or setup.
 
 use clap::Subcommand;
-use sc::repo::{By, CommitOpts, MAX_IN_MEMORY, Repo, RepoError};
+use sc::repo::{By, CommitOpts, LooksSecret, MAX_IN_MEMORY, Repo, RepoError};
 use sc::{config, merge, policy, vault};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -74,6 +74,8 @@ pub enum GitCmd {
         /// kept closed.
         #[arg(long)]
         allow_exposure: bool,
+        #[command(flatten)]
+        secrets: SecretArgs,
         #[arg(long)]
         json: bool,
     },
@@ -116,11 +118,8 @@ pub enum RepoCmd {
         /// kept closed.
         #[arg(long)]
         allow_exposure: bool,
-        /// A person lets one place through that looks like a secret and is
-        /// none, named as the refusal does. Written in the remote's journal.
-        /// Once for each.
-        #[arg(long, value_name = "COMMIT:PATH:LINE:COLUMN")]
-        allow_secret: Vec<String>,
+        #[command(flatten)]
+        secrets: SecretArgs,
         #[arg(long)]
         json: bool,
     },
@@ -217,6 +216,8 @@ pub enum RepoCmd {
         /// Leave private files out when no vault is configured.
         #[arg(long)]
         skip_private: bool,
+        #[command(flatten)]
+        secrets: SecretArgs,
         #[arg(long)]
         json: bool,
     },
@@ -701,6 +702,127 @@ pub(crate) fn say_opened(r: &Repo) {
     }
 }
 
+/// What a person says of places that look like a secret.
+#[derive(clap::Args, Clone, Debug, Default)]
+pub struct SecretArgs {
+    /// A person lets one place through that looks like a secret and is none,
+    /// named as the refusal does. The journal keeps it. Once for each.
+    #[arg(long, value_name = "COMMIT:PATH:LINE:COLUMN")]
+    pub allow_secret: Vec<String>,
+    /// The same for every place in FILE, a list that --list-secrets wrote and
+    /// a person read through.
+    #[arg(long, value_name = "FILE")]
+    pub allow_secrets_in: Option<PathBuf>,
+    /// If this is refused for what looks like secrets, write where each is to
+    /// FILE (a new one), for a person to read through.
+    #[arg(long, value_name = "FILE")]
+    pub list_secrets: Option<PathBuf>,
+}
+
+/// What to say below a refusal.
+pub enum Hint {
+    /// It says itself how to go on.
+    Said,
+    /// The command that takes [`SecretArgs`].
+    Command(&'static str),
+}
+
+impl SecretArgs {
+    /// The names in the list the person gave.
+    pub fn listed(&self) -> Result<Vec<String>, RepoError> {
+        let Some(p) = &self.allow_secrets_in else {
+            return Ok(vec![]);
+        };
+        let text = std::fs::read_to_string(p)
+            .map_err(|e| RepoError::Usage(format!("{}: {e}", p.display())))?;
+        sc::repo::read_list(&text).map_err(|line| {
+            RepoError::Usage(format!(
+                "{}: line {line} is not of a list that --list-secrets wrote",
+                p.display()
+            ))
+        })
+    }
+
+    fn give(&self, r: &mut Repo) -> Result<(), RepoError> {
+        r.allow_secrets(self.allow_secret.clone());
+        r.allow_listed(self.listed()?);
+        Ok(())
+    }
+
+    /// After a refusal: writes the list, or says how to get it.
+    fn after(&self, e: RepoError, found: &[LooksSecret], hint: Hint) -> RepoError {
+        self.tell(found, hint, |_| None);
+        e
+    }
+
+    /// The same, where each place has a page to look at.
+    pub fn tell(
+        &self,
+        found: &[LooksSecret],
+        hint: Hint,
+        link: impl Fn(&LooksSecret) -> Option<String>,
+    ) {
+        if found.is_empty() {
+            return;
+        }
+        // What came in is here, and a merge of it waits. That is a commit's.
+        let waits = found.iter().all(|f| f.commit.is_none());
+        let hint = match hint {
+            Hint::Command(_) if waits => Hint::Command("sc commit"),
+            h => h,
+        };
+        if let Some(p) = &self.list_secrets {
+            let cmd = match hint {
+                Hint::Said => "sc push",
+                Hint::Command(c) => c,
+            };
+            let list = sc::repo::write_list(found, link);
+            let new = std::fs::File::create_new(p);
+            match new.and_then(|mut f| std::io::Write::write_all(&mut f, list.as_bytes())) {
+                Ok(()) => eprintln!(
+                    "sc: wrote {} place(s) to {}. A person reads it through, then runs `{cmd}` with --allow-secrets-in and that file",
+                    found.len(),
+                    p.display()
+                ),
+                Err(e) => eprintln!("sc: the list was not written to {}: {e}", p.display()),
+            }
+            return;
+        }
+        let Hint::Command(cmd) = hint else { return };
+        const SHOWN: usize = 5;
+        for f in found.iter().take(SHOWN) {
+            let at = match &f.name {
+                Some(n) => n.clone(),
+                None => sc::access::clean_line(&f.path),
+            };
+            eprintln!("sc:   {at} ({})", f.what);
+        }
+        if found.len() > SHOWN {
+            eprintln!("sc:   and {} more place(s)", found.len() - SHOWN);
+        }
+        eprintln!(
+            "sc: if none is a real secret, a person can say so: `{cmd} --list-secrets FILE` writes all of them down to look at, `--allow-secrets-in FILE` says yes to those in it, `--allow-secret NAME` to one"
+        );
+    }
+}
+
+/// Says what a person's yes was used for: a list can be long.
+pub fn say_let_in(all: &[String], journal: &str) {
+    const SHOWN: usize = 20;
+    for f in all.iter().take(SHOWN) {
+        eprintln!(
+            "sc: let through, and noted in {journal}: {}",
+            sc::repo::note_text(f)
+        );
+    }
+    if all.len() > SHOWN {
+        eprintln!(
+            "sc: and {} more, all in `sc journal` there",
+            all.len() - SHOWN
+        );
+    }
+}
+
 /// [`here`], and whether a person agrees to what this lets everyone read.
 fn here_with(allow_exposure: bool) -> Result<Repo, RepoError> {
     let mut r = here()?;
@@ -742,11 +864,11 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             branch,
             to,
             allow_exposure,
-            allow_secret,
+            secrets,
             json,
         } => {
             let mut r = here_with(allow_exposure)?;
-            r.allow_secrets(allow_secret);
+            secrets.give(&mut r)?;
             let remote = to
                 .or_else(|| r.remote())
                 .ok_or("no remote: pass --to <directory> or set one with `sc remote`")?;
@@ -756,12 +878,12 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             };
             let v = vault_opt()?;
             let rv = remote_vault(&remote, true)?;
-            let res = r.push(&remote, &branch, &by, v.as_ref(), rv.as_ref())?;
+            let res = r
+                .push(&remote, &branch, &by, v.as_ref(), rv.as_ref())
+                .map_err(|e| secrets.after(e, &r.secrets_found(), Hint::Said))?;
             sync_report(&res, json, "to")?;
             say_opened(&r);
-            for f in r.secrets_let_in() {
-                eprintln!("sc: let through, and noted in the remote's journal: {f}");
-            }
+            say_let_in(&r.secrets_let_in(), "the remote's journal");
         }
         RepoCmd::Land {
             branch,
@@ -875,16 +997,21 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             branches,
             skip_private,
             allow_exposure,
+            secrets,
             json,
         }) => {
-            let r = here_with(allow_exposure)?;
+            let mut r = here_with(allow_exposure)?;
+            secrets.give(&mut r)?;
             let v = vault_opt()?;
             let opts = sc::repo::ImportOpts {
                 branches,
                 skip_private,
             };
-            let res = r.import_git(&src, &opts, &by, v.as_ref())?;
+            let res = r.import_git(&src, &opts, &by, v.as_ref()).map_err(|e| {
+                secrets.after(e, &r.secrets_found(), Hint::Command("sc git import"))
+            })?;
             say_opened(&r);
+            say_let_in(&r.secrets_let_in(), "the journal");
             if json {
                 println!("{}", serde_json::to_string(&res)?);
             } else {
@@ -1044,12 +1171,14 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             message,
             allow_exposure,
             skip_private,
+            secrets,
             json,
         } => {
             if message.trim().is_empty() {
                 return Err("give a message with -m: say why, not just what".into());
             }
-            let r = here()?;
+            let mut r = here()?;
+            secrets.give(&mut r)?;
             let v = vault_opt()?;
             crate::cli_env::no_leaks(&r, &message)?;
             let res = r.commit(
@@ -1060,7 +1189,10 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                     skip_private,
                 },
                 v.as_ref(),
-            )?;
+            );
+            let res =
+                res.map_err(|e| secrets.after(e, &r.secrets_found(), Hint::Command("sc commit")))?;
+            say_let_in(&r.secrets_let_in(), "the journal");
             if json {
                 println!("{}", serde_json::to_string(&res)?);
             } else {
@@ -1284,7 +1416,18 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             let res = if preview {
                 r.merge_preview(&branch, v.as_ref())?
             } else {
-                r.merge(&branch, &by, v.as_ref())?
+                r.merge(&branch, &by, v.as_ref()).map_err(|e| {
+                    // One that only moves the branch cannot be answered here.
+                    let named = r.secrets_found().iter().any(|f| f.name.is_some());
+                    match named {
+                        true => SecretArgs::default().after(
+                            e,
+                            &r.secrets_found(),
+                            Hint::Command("sc commit"),
+                        ),
+                        false => e,
+                    }
+                })?
             };
             say_opened(&r);
             if json {
@@ -1457,7 +1600,10 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                         e.by.display()
                     );
                     for f in &e.secrets_allowed {
-                        println!("      let through though it looks like a secret: {f}");
+                        println!(
+                            "      let through though it looks like a secret: {}",
+                            sc::repo::note_text(f)
+                        );
                     }
                 }
             }

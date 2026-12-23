@@ -32,6 +32,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod answered;
+use answered::{Alike, Secrets};
+pub use answered::{LooksSecret, SecretsAsked, note_text, read_list, write_list};
 mod brought;
 mod chain;
 mod git;
@@ -120,7 +123,7 @@ pub enum RepoError {
     #[error("{0}")]
     Usage(String),
     /// Public files contain secrets.
-    #[error("commit refused: {} public file(s) contain what looks like a secret: {}. Move the secret to `sc vault put`, or make the file private in .sc-visibility", .0.len(), .0.join(", "))]
+    #[error("commit refused: {} public file(s) contain what looks like a secret: {}. Move the secret to `sc vault put`, or make the file private in .sc-visibility", .0.len(), all_of(.0))]
     Blocked(Vec<String>),
     /// Commits made elsewhere bring public files with secrets.
     #[error("{0}")]
@@ -1139,10 +1142,12 @@ pub struct Repo {
     /// that brought none.
     clean: std::sync::Mutex<HashSet<String>>,
     /// [`Repo::allow_secrets`].
-    secrets_ok: Vec<String>,
+    let_through: answered::Names,
     /// What of that came in here; the same for the repository that this one
     /// sends to.
-    let_in: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    let_in: std::sync::Arc<std::sync::Mutex<answered::LetIn>>,
+    /// [`Repo::secrets_found`].
+    found: std::sync::Arc<std::sync::Mutex<Vec<LooksSecret>>>,
 }
 
 /// Limits on checks for a caller that cannot wait for ever on one that
@@ -1233,8 +1238,9 @@ impl Repo {
             opened: Default::default(),
             merges_for: None,
             clean: Default::default(),
-            secrets_ok: vec![],
+            let_through: Default::default(),
             let_in: Default::default(),
+            found: Default::default(),
         };
         repo.write_refs(&Refs::new("main"))?;
         Ok(repo)
@@ -1296,8 +1302,9 @@ impl Repo {
             opened: Default::default(),
             merges_for: None,
             clean: Default::default(),
-            secrets_ok: vec![],
+            let_through: Default::default(),
             let_in: Default::default(),
+            found: Default::default(),
         })
     }
 
@@ -2565,7 +2572,7 @@ impl Repo {
 
     /// Records the working tree as a new commit on the current branch.
     pub fn commit(&self, opts: &CommitOpts, v: Option<&Vault>) -> Result<CommitResult> {
-        self.commit_as(opts, v, false)
+        self.only_noted(self.commit_as(opts, v, true, false))
     }
 
     /// As [`Repo::commit`], but never to end a merge: that commit runs the
@@ -2576,15 +2583,21 @@ impl Repo {
         opts: &CommitOpts,
         v: Option<&Vault>,
     ) -> Result<CommitResult> {
-        self.commit_as(opts, v, true)
+        self.only_noted(self.commit_as(opts, v, true, true))
     }
 
+    /// `asked`: what a person allows ([`Repo::allow_secrets`]) is about this
+    /// commit.
     fn commit_as(
         &self,
         opts: &CommitOpts,
         v: Option<&Vault>,
+        asked: bool,
         runs_nothing: bool,
     ) -> Result<CommitResult> {
+        if asked {
+            self.may_allow_secrets(&opts.by)?;
+        }
         let _lock = self.lock()?;
         let mut refs = self.read_refs()?;
         self.check_not_followed(&refs.head)?;
@@ -2734,14 +2747,16 @@ impl Repo {
         for f in &files {
             let Some(scan) = &f.scan else { continue };
             match policy::check_scanned(&pol, &f.rel, Some(scan.clone())).verdict {
-                Verdict::Block => blocked.push(f.rel.clone()),
+                Verdict::Block => blocked.push((f, Secrets::of(scan))),
                 Verdict::Review => review.push(f.rel.clone()),
                 _ => {}
             }
         }
-        if !blocked.is_empty() {
-            return Err(RepoError::Blocked(blocked));
-        }
+        let theirs = match &merge {
+            Some(m) if !blocked.is_empty() => self.snapshot_visible(&m.theirs, v)?,
+            _ => Snapshot::new(),
+        };
+        self.settle_secrets(blocked, &[&parent_snap, &theirs], asked)?;
 
         // Files that are public here and that the working policy takes out
         // of the tree: this commit would read as deleting them, and whoever
@@ -3181,7 +3196,7 @@ impl Repo {
             action: action.to_string(),
             by: opts.by.clone(),
             prev: String::new(),
-            secrets_allowed: vec![],
+            secrets_allowed: self.note_let_in(),
         };
         let (wrote, journaled) = std::thread::scope(|s| {
             let w = s.spawn(|| self.write_in_order(&batch));
@@ -3428,7 +3443,7 @@ impl Repo {
                     }
                     let scan = self.scan_blob(&blob)?;
                     let findings: Vec<_> =
-                        scan.findings.into_iter().filter(brought::blocks).collect();
+                        scan.findings.into_iter().filter(answered::blocks).collect();
                     if !findings.is_empty() {
                         out.push(Leak {
                             commit: id.clone(),
@@ -3913,7 +3928,7 @@ impl Repo {
                 auto: plan.auto,
             });
         }
-        let c = self.commit(
+        let c = self.commit_as(
             &CommitOpts {
                 message: message.to_string(),
                 by: by.clone(),
@@ -3921,6 +3936,8 @@ impl Repo {
                 skip_private: false,
             },
             v,
+            false,
+            false,
         )?;
         Ok(MergeResult {
             outcome: "merged",
@@ -8023,6 +8040,17 @@ impl Repo {
         v: Option<&Vault>,
         remote_vault: Option<&Vault>,
     ) -> Result<SyncResult> {
+        self.only_noted(self.push_all(remote, branch, by, v, remote_vault))
+    }
+
+    fn push_all(
+        &self,
+        remote: &Path,
+        branch: &str,
+        by: &By,
+        v: Option<&Vault>,
+        remote_vault: Option<&Vault>,
+    ) -> Result<SyncResult> {
         let mut to = Repo::open(remote)?;
         if to.id != self.id {
             // A bare repository nothing was ever pushed to takes the
@@ -8038,7 +8066,6 @@ impl Repo {
         }
         to.exposure_ok = self.exposure_ok;
         to.opened = self.opened.clone();
-        self.let_in.lock().expect("let in").clear();
         to.let_in = self.let_in.clone();
         let tip = self
             .branches()?
@@ -8054,7 +8081,7 @@ impl Repo {
             Some(o) if self.has_object(o) && self.is_ancestor(o, &tip)? => Some(o),
             _ => None,
         };
-        if old != Some(tip.as_str()) || !self.secrets_ok.is_empty() {
+        if old != Some(tip.as_str()) || !self.let_through.is_empty() {
             self.check_brought(&to, &refs, branch, old, &tip)?;
         }
         if old.is_some() || !refs.branches.contains_key(branch) {

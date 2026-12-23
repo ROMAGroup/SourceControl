@@ -184,8 +184,9 @@ own** rules to what arrives:
   the remote already has (approved after it was first pushed).
 - Unsafe file names in a tree are refused before anything is written, and so
   is a public file with a secret, in any commit the remote does not have yet.
-  Only a person can let one in, by name (`sc push --allow-secret`); the
-  remote's journal says who and what.
+  Only a person can let one in, by name or from a list they read
+  ([git-bridge.md](git-bridge.md#keys-that-are-made-up)); the remote's journal
+  says who and what.
 - `sc land` (the remote merges a branch by itself) refuses protected and
   held branches, and runs agent rules and freezes like any merge,
   fast-forwards included. For those, `sc queue` tests and lands branches in
