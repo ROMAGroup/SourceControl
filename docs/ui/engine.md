@@ -53,6 +53,52 @@ built-in Radeon 890M (Windows chose it over the RTX 5070). Not measured
 yet: the RTX, a low-memory machine, macOS, and first frame and idle CPU on
 a quiet PC.
 
+The two tables here are of a build with two more screens, for agents and
+imports, that are not in this repository yet. First, that app against the
+read-only one it replaced, both drawn with Impeller (cloud Linux, Mesa software GL, release builds, median of 3 runs
+each, one after the other, 2026-12-23):
+| Measure | Before | After |
+|---|---|---|
+| First frame, 7 changes | 355 ms | 389 ms |
+| First frame, 5,000 changes | 332 ms | 430 ms |
+| 5,000 changes on screen, after the first frame | 274 ms | 280 ms |
+| Idle memory, 7 / 5,000 changes | 292 / 300 MB | 299 / 302 MB |
+| Idle CPU | 0 | 0 |
+| CPU for 60 wheel steps, 5,000 changes | 4.28 s | 4.30 s |
+
+### Where the memory goes
+An empty Flutter window takes 272 MB in that setup, so the app itself is
+about 20 MB of it. Impeller, Flutter's renderer since 3.47, is the part that
+can be changed: with Skia the same screens look the same and take a quarter
+less, so the Linux runner asks for Skia (`linux/runner/my_application.cc`).
+Same machine and builds, median of 3 runs, 2026-12-23:
+| Measure | Impeller | Skia |
+|---|---|---|
+| Idle memory, empty window (1 run) | 272 MB | 208 MB |
+| Idle memory, 7 / 5,000 changes | 296 / 301 MB | 224 / 228 MB |
+| First frame, 7 / 5,000 changes | 535 / 448 ms | 406 / 331 ms |
+| CPU for 60 wheel steps, 5,000 changes | 4.39 s | 2.35 s |
+
+The app as it is here, with Skia, three runs each, same day: idle memory
+224 MB with 7 changes and 233 MB with 5,000, first frame 271 and 227 ms.
+
+**This choice ends when Flutter takes the switch away**, which it plans to.
+The app, 224 MB now, is then back at about 296 MB here, over the 280 MB
+budget: an empty window alone takes 272 MB with Impeller.
+Windows has the same switch (`set_impeller_switch` in `runner/main.cpp`). It
+isn't used there: the PC run above met the budget without it, and what it
+does on a real graphics card has not been measured.
+
+First frame is about at its budget in this setup, and misses it on some runs.
+
+### Screen readers on Linux
+Flutter 3.50.3 asks itself over D-Bus where its view is on the screen, and
+waits 25 seconds for its own answer. Every screen reader asks that, so the
+app froze for one (seen with AT-SPI, at-spi2-core 2.52). The Linux runner
+answers from the widget instead (`answer_where_the_view_is`). It names one of
+Flutter's inner types: after an update of Flutter, ask a button for its place
+again. No check in CI does that yet.
+
 ## How it works
 - **Scene:** each frame the app builds a flat list of keyed items (fills,
   text). Like GPUI, the scene is rebuilt from app state, so UI code stays

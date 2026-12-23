@@ -631,7 +631,7 @@ void main() {
 
     test('defaults and flags', () {
       final d = parse([]);
-      expect((d.sc, d.repo), ('sc', Directory.current.path));
+      expect((d.sc, d.repo), ('sc', null));
       expect((d.agent, d.dumpState), (false, false));
       final o = parse(['--agent', '--repo', 'r', '--dump-state', '--sc', 's']);
       expect((o.sc, o.repo, o.agent, o.dumpState), ('s', 'r', true, true));

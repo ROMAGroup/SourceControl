@@ -2,6 +2,8 @@
 
 #include <flutter_linux/flutter_linux.h>
 
+#include <initializer_list>
+
 #include "flutter/generated_plugin_registrant.h"
 
 struct _MyApplication {
@@ -11,8 +13,44 @@ struct _MyApplication {
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
 
+// Where the part that Flutter draws is on the screen.
+//
+// Flutter puts its accessible objects in an AtkPlug, inside an AtkSocket of
+// this same program. Asked where either is, ATK asks "the other program" over
+// D-Bus and waits, which is this one: a screen reader that asked where a
+// button is stopped the app for 25 seconds. The widget they are in knows it.
+static GtkWidget* flutter_view = nullptr;
+
+static void view_get_extents(AtkComponent* component, gint* x, gint* y,
+                             gint* width, gint* height, AtkCoordType type) {
+  gint none;
+  for (gint** out : {&x, &y, &width, &height}) {
+    if (*out == nullptr) *out = &none;
+    **out = -1;
+  }
+  if (flutter_view != nullptr) {
+    atk_component_get_extents(
+        ATK_COMPONENT(gtk_widget_get_accessible(flutter_view)), x, y, width,
+        height, type);
+  }
+}
+
+static void answer_where_the_view_is() {
+  for (GType of : {ATK_TYPE_SOCKET, ATK_TYPE_PLUG,
+                   g_type_from_name("FlViewAccessible")}) {
+    if (of == 0) continue;
+    gpointer type = g_type_class_ref(of);
+    auto* component = static_cast<AtkComponentIface*>(
+        g_type_interface_peek(type, ATK_TYPE_COMPONENT));
+    if (component != nullptr) component->get_extents = view_get_extents;
+    g_type_class_unref(type);
+  }
+}
+
 // Called when first Flutter frame received.
 static void first_frame_cb(MyApplication* self, FlView* view) {
+  // By now Flutter has made its accessible objects.
+  answer_where_the_view_is();
   gtk_widget_show(gtk_widget_get_toplevel(GTK_WIDGET(view)));
 }
 
@@ -39,12 +77,18 @@ static void my_application_activate(GApplication* application) {
   fl_dart_project_set_dart_entrypoint_arguments(
       project, self->dart_entrypoint_arguments);
 
+  // Draw with Skia: Impeller, Flutter's default since 3.47, takes about 70 MB
+  // more here and looks the same (docs/ui/engine.md). Flutter means to take
+  // this switch away one day.
+  fl_dart_project_set_enable_impeller(project, FALSE);
+
   FlView* view = fl_view_new(project);
   GdkRGBA background_color;
   // Background defaults to black, override it here if necessary, e.g. #00000000
   // for transparent.
   gdk_rgba_parse(&background_color, "#000000");
   fl_view_set_background_color(view, &background_color);
+  g_set_weak_pointer(&flutter_view, GTK_WIDGET(view));
   gtk_widget_show(GTK_WIDGET(view));
   gtk_container_add(GTK_CONTAINER(window), GTK_WIDGET(view));
 

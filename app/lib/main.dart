@@ -1,5 +1,6 @@
 // Entry point. Flags:
-//   --repo <dir>   repository to show (default: current directory)
+//   --repo <dir>   repository to show (default: the current directory's, then
+//                  the last one opened)
 //   --sc <path>    the sc binary (default: $SC_BIN, then the one beside this
 //                  program, then `sc` on PATH; never the last on Windows,
 //                  where `sc` is Windows' own Service Control)
@@ -16,6 +17,7 @@ import 'package:flutter/widgets.dart';
 
 import 'app_model.dart';
 import 'branches_model.dart';
+import 'folders_model.dart';
 import 'model.dart';
 import 'sc_source.dart';
 import 'screens.dart';
@@ -64,7 +66,7 @@ class Options {
       );
     }
     return Options(
-      repo: values['--repo'] ?? Directory.current.path,
+      repo: values['--repo'],
       sc: sc ?? (windows ? null : 'sc'),
       agent: flags.contains('--agent'),
       dumpState: flags.contains('--dump-state'),
@@ -72,13 +74,26 @@ class Options {
     );
   }
 
-  final String repo;
+  /// Null when none was asked for.
+  final String? repo;
 
   /// `null`: there is none to run, which the screen then says.
   final String? sc;
   final bool agent;
   final bool dumpState;
   final Screen screen;
+}
+
+/// Where to start when no repository was named: [current] when it is in one,
+/// else the last one opened that is still there, else nowhere: an app started
+/// from a menu starts in a folder that means nothing.
+Future<String?> startIn(String current, Disk disk, List<String> recent) async {
+  if (await repositoryOf(current, disk) != null) return current;
+  final there = await Future.wait(recent.map(disk.isRepo));
+  return [
+    for (final (i, r) in recent.indexed)
+      if (there[i]) r,
+  ].firstOrNull;
 }
 
 /// The `sc` in the same folder as [program], if there is one.
@@ -121,11 +136,43 @@ Future<void> main(List<String> args) async {
     exit(2);
   }
   final onEvent = o.agent ? stderr.writeln : null;
-  final sc = sourceFor(o.sc, o.repo);
-  final model = AppModel((
-    changes: ChangesModel(sc, onEvent: onEvent),
-    branches: BranchesModel(sc, onEvent: onEvent),
-  ), screen: o.screen);
+  Models open(String repo) {
+    final sc = sourceFor(o.sc, repo);
+    return (
+      changes: ChangesModel(sc, onEvent: onEvent),
+      branches: BranchesModel(sc, onEvent: onEvent),
+    );
+  }
+
+  const disk = RealDisk();
+  final recent = Recent.of(
+    Platform.environment,
+    RealDisk.homeIn(Platform.environment),
+  );
+  final repo =
+      o.repo ??
+      await startIn(
+        Directory.current.path,
+        disk,
+        o.dumpState ? const [] : recent.all,
+      );
+  final model = AppModel(
+    open(repo ?? Directory.current.path),
+    screen: o.screen,
+    asked: repo == null
+        ? null
+        : await repositoryOf(await disk.real(repo), disk),
+    open: open,
+    // A single read leaves no trace.
+    folders: o.dumpState
+        ? null
+        : FoldersModel(
+            disk,
+            recent,
+            make: (folder) => sourceFor(o.sc, folder).init(),
+            onEvent: onEvent,
+          ),
+  );
 
   if (o.dumpState) {
     await model.refresh();
@@ -153,7 +200,7 @@ Future<void> main(List<String> args) async {
   );
   // Files change in other programs: read again when the person comes back.
   AppLifecycleListener(onResume: model.refreshQuietly);
-  await model.refresh();
+  await model.start(repo);
 }
 
 class ScApp extends StatelessWidget {

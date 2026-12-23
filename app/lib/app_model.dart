@@ -3,6 +3,7 @@
 import 'package:flutter/foundation.dart';
 
 import 'branches_model.dart';
+import 'folders_model.dart';
 import 'model.dart';
 
 /// Which screen is showing.
@@ -20,12 +21,33 @@ typedef Models = ({ChangesModel changes, BranchesModel branches});
 
 /// All the screens: what the running app shows, and what an agent reads.
 class AppModel extends ChangeNotifier {
-  AppModel(this._models, {this.screen = Screen.changes}) {
+  /// [open] makes the screens of another repository; with it and [folders]
+  /// the app can go to one.
+  AppModel(
+    Models models, {
+    this.screen = Screen.changes,
+    this.folders,
+    this.open,
+    this.asked,
+  }) : _models = models {
     _wire();
+    folders?.onOpen = goTo;
   }
 
-  final Models _models;
+  final FoldersModel? folders;
+  final Models Function(String folder)? open;
+  Models _models;
   Screen screen;
+
+  /// The folder that was opened: its name shows even when nothing in it can
+  /// be read.
+  String? asked;
+
+  /// The repository's folder.
+  String? get folder => changes.status?.root ?? asked;
+
+  /// The folders are showing, instead of [screen].
+  bool choosing = false;
 
   ChangesModel get changes => _models.changes;
   BranchesModel get branches => _models.branches;
@@ -33,7 +55,7 @@ class AppModel extends ChangeNotifier {
   List<ScreenModel> get _all => [changes, branches];
 
   /// Everything that can change what is on screen.
-  Listenable get parts => Listenable.merge(_all);
+  Listenable get parts => Listenable.merge([..._all, ?folders]);
 
   void _wire() {
     branches.onMerged = ({required clean}) {
@@ -53,10 +75,12 @@ class AppModel extends ChangeNotifier {
     };
   }
 
-  ScreenModel get now => switch (screen) {
-    Screen.changes => changes,
-    Screen.branches => branches,
-  };
+  ScreenModel get now => choosing
+      ? folders!
+      : switch (screen) {
+          Screen.changes => changes,
+          Screen.branches => branches,
+        };
 
   /// Reads what is showing. The rail says which repository and branch on
   /// every screen, so those are read each time too.
@@ -65,21 +89,113 @@ class AppModel extends ChangeNotifier {
   Future<void> refreshQuietly() => _read((m) => m.refreshQuietly());
 
   Future<void> _read(Future<void> Function(ScreenModel m) read) async {
+    if (_starting) return;
+    final repo = _models;
     await read(now);
-    if (screen != Screen.changes) await changes.refreshQuietly();
+    if (!choosing && screen != Screen.changes) await changes.refreshQuietly();
+    if (repo != _models) return;
+    if (changes.status?.root case final r?) folders?.recent.add(r);
   }
 
   String? get error => now.error;
 
   Future<void> show(Screen s) async {
+    if (choosing && !canKeep) return;
+    // What was asked for among the folders is not wanted any more.
+    if (choosing) folders?.wish();
+    choosing = false;
     screen = s;
     notifyListeners();
     await refresh();
   }
 
+  /// Another repository can be gone to. Not while something is being done in
+  /// this one: how that went would never be told. Nor before it is known
+  /// which one to start with.
+  bool get canChoose =>
+      folders != null && !_starting && !_all.any((m) => m.busy);
+
+  /// What was being typed about the changes of each, for when it is opened
+  /// again.
+  final _drafts = <String, String>{};
+
+  /// Which one to start with is not known yet: nothing is read.
+  bool _starting = false;
+
+  /// Starts with [repo], or with the folders when that is none.
+  Future<void> start(String? repo) async {
+    final f = folders;
+    if (f == null) return refresh();
+    _starting = true;
+    final String? at;
+    final bool inOne, there;
+    try {
+      at = repo == null ? null : await f.disk.real(repo);
+      inOne = at != null && await repositoryOf(at, f.disk) != null;
+      there = at == null || inOne || await f.disk.exists(at);
+    } finally {
+      _starting = false;
+    }
+    if (inOne) return refresh();
+    // One that is no repository yet can become one.
+    if (at != null && there) f.at = at;
+    await chooseFolder();
+    if (!there) f.missing(repo!);
+  }
+
+  /// Shows the folders, to go to another repository.
+  Future<void> chooseFolder() async {
+    if (!canChoose) return;
+    choosing = true;
+    // Start beside this one: the next is often there.
+    final f = folders!, r = folder;
+    f.begin(r == null ? f.at : f.disk.above(r) ?? r);
+    notifyListeners();
+    await folders!.refresh();
+  }
+
+  /// There is one to go back to: not when the app started without any.
+  bool get canKeep => changes.status != null || changes.error != null;
+
+  /// Back to the repository that was showing.
+  void keepFolder() {
+    // The second press of a double click on the name is on this one.
+    if (folders?.tooSoon('keep-folder') ?? false) return;
+    folders?.wish();
+    choosing = false;
+    notifyListeners();
+  }
+
+  /// Goes to the repository in [folder].
+  Future<void> goTo(String named) async {
+    // Links and other ways to write it lead to the same one.
+    final still = folders?.wish();
+    final folder = await folders?.disk.real(named) ?? named;
+    if (still != null && !still()) return;
+    final old = _all;
+    if (old.any((m) => m.busy)) return;
+    if (this.folder case final f?) _drafts[f] = changes.draft;
+    branches.onMerged = null;
+    branches.onRead = null;
+    _models = open!(folder);
+    changes.message = _drafts[folder] ?? '';
+    // A double click opens it, and is not also for what is under it there.
+    for (final m in _all) {
+      m.moved();
+    }
+    asked = folder;
+    choosing = false;
+    _wire();
+    notifyListeners();
+    for (final m in old) {
+      m.dispose();
+    }
+    await refresh();
+  }
+
   @override
   void dispose() {
-    for (final m in _all) {
+    for (final m in [..._all, ?folders]) {
       m.dispose();
     }
     super.dispose();
@@ -89,10 +205,21 @@ class AppModel extends ChangeNotifier {
     final d = now.dumpState();
     return {
       ...d,
-      'folder': changes.status?.root,
+      'folder': folder,
       'branch': changes.status?.branch ?? d['branch'],
       'controls': [
-        for (final s in Screen.values) Control(s.id, 'tab', s.title).toJson(),
+        if (folders != null)
+          if (!choosing)
+            Control(
+              'open-folder',
+              'button',
+              'Open another repository',
+              enabled: canChoose,
+            ).toJson()
+          else if (canKeep)
+            const Control('keep-folder', 'button', 'Back').toJson(),
+        if (!choosing)
+          for (final s in Screen.values) Control(s.id, 'tab', s.title).toJson(),
         ...d['controls']! as List<Object?>,
       ],
     };

@@ -5,6 +5,7 @@ import 'package:flutter/widgets.dart';
 import 'app_model.dart';
 import 'branches_screen.dart';
 import 'changes_screen.dart';
+import 'folders_screen.dart';
 import 'frame.dart';
 import 'model.dart';
 import 'parts.dart';
@@ -27,16 +28,31 @@ class AppScreens extends StatelessWidget {
             for (final mac in [false, true])
               SingleActivator(_digits[i], control: !mac, meta: mac): () =>
                   model.show(s),
+          for (final mac in [false, true])
+            SingleActivator(LogicalKeyboardKey.keyO, control: !mac, meta: mac):
+                model.chooseFolder,
         },
         child: _framed(
           model.now,
           model.changes.status,
           Tokens.of(context),
-          tabs: _Tabs(model: model),
-          child: switch (model.screen) {
-            Screen.changes => ChangesScreen(model: model.changes),
-            Screen.branches => BranchesScreen(model: model.branches),
-          },
+          folder: model.folder,
+          onFolder: model.folders == null
+              ? null
+              : model.choosing
+              ? (model.canKeep ? model.keepFolder : null)
+              : model.canChoose
+              ? model.chooseFolder
+              : null,
+          hasOthers: model.folders != null,
+          choosing: model.choosing,
+          tabs: model.choosing ? null : _Tabs(model: model),
+          child: model.choosing
+              ? FoldersScreen(model: model.folders!)
+              : switch (model.screen) {
+                  Screen.changes => ChangesScreen(model: model.changes),
+                  Screen.branches => BranchesScreen(model: model.branches),
+                },
         ),
       ),
     ),
@@ -66,10 +82,17 @@ Widget _framed(
   ScreenModel m,
   Status? s,
   Tokens t, {
+  String? folder,
   Widget? tabs,
+  VoidCallback? onFolder,
+  bool hasOthers = false,
+  bool choosing = false,
   required Widget child,
 }) => Frame(
-  folder: s?.root,
+  onFolder: onFolder,
+  hasOthers: hasOthers,
+  choosing: choosing,
+  folder: folder ?? s?.root,
   branch: s == null
       ? null
       : s.merging != null
@@ -78,7 +101,11 @@ Widget _framed(
   loading: m.loading && !m.quiet,
   error: m.error,
   onRefresh: m.refresh,
-  onBack: m.isOpen ? m.back : null,
+  onBack: choosing
+      ? onFolder
+      : m.isOpen
+      ? m.back
+      : null,
   tabs: tabs,
   bars: [
     if (m.notice case final n?)
