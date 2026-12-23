@@ -103,6 +103,12 @@ class ChangesModel extends ChangeNotifier {
     }
   }
 
+  /// The first frame is on the screen.
+  void shown() => _emit('shown');
+
+  /// Something in the app itself failed, so the screen may be wrong.
+  void broke(String what) => _emit('broken', {'message': what});
+
   /// Selects one changed file, or clears the selection when [path] is null.
   void select(String? path) {
     _emit('action', {'id': path == null ? 'clear-selection' : changeId(path)});

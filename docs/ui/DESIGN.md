@@ -42,6 +42,10 @@ Flat. Borders, not shadows.
 ### Buttons
 Filter buttons are a toggle group with `aria-pressed`; pressed is ink-filled.
 Hover changes the border in 150ms. Visible focus ring on every control.
+### Badges (app)
+Longer than 200px is cut with an ellipsis, so the path beside it stays.
+### Rail (app)
+Under 480px the name goes, so that where you are and Refresh fit.
 ### Tables
 Columns: path, visibility badge, status word, reason
 plus findings ("github-token at line 3, column 9").
