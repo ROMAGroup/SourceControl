@@ -17,37 +17,72 @@ against: threats T220 on in [security/threat-model.md](security/threat-model.md)
 | Private files, file locks and `sc land` over the network | not yet: "Not done yet" below |
 
 ## Using a host
+Whoever runs the host makes an invite (`sc-host invite ada`) and sends it to
+you. Nothing else is needed: no account anywhere else, GitHub included.
 ```sh
-export SC_HOST_CA=/path/to/ca.pem    # the CA that signed the host's certificate
-export SC_TOKEN=...                  # from `sc-host token new`
-sc clone sc://host.example/game game
+sc host join -                       # then paste the invite; or a file with it
+sc clone sc://studio/game game       # `studio` is what the host calls itself
 cd game && sc pull && sc push        # as with a directory
-sc remote sc://host.example/game     # for a repository you have already
+sc remote sc://studio/game           # for a repository you have already
 ```
-- The address is `sc://host[:port]/repository`, port 7420 unless said. It is
-  kept in the working copy; the token never is, and an address with a name or
-  password in it is refused.
+- **An invite** has the host's addresses, its CA and a code that works once,
+  within 3 days unless said. `sc` makes a new token of its own and the host
+  exchanges the code for it, so the token that lasts was never in a mail or
+  chat. Whoever uses the invite first is that person to the host: if yours
+  "does not work", tell whoever sent it at once.
+- **Joined hosts** are in `~/.sc/hosts.json` (or `$SC_HOME`), for you alone to
+  read: addresses, CA and token. A working copy holds `sc://studio/game` only.
+- **From any network.** A host can have several addresses: at home, in a VPN,
+  from outside. `sc` tries them a third of a second apart and takes the first
+  that shows the right certificate. The token goes to no other: in another
+  network, the same address can be somebody else's computer. When an address
+  changes, `sc host at studio <address>...`; `sc host test studio` tries each.
+- **The sign-in goes on by itself.** A person's token lasts 90 days and is
+  replaced by a clone, pull or push in its last 45, for a year from the
+  invite. Then a new invite is needed, so that a token stolen and never missed
+  has an end. An agent's token and one with `--only` are never replaced.
+- **A lost computer:** `sc host devices studio` lists what can sign in as you
+  or your agents, `sc host revoke studio <number>` ends one now, from anywhere.
+  `sc host forget studio` ends and removes the one you are at.
+- **Without an invite,** the address can be written out,
+  `sc://host.example[:port]/game`, with the CA's file in `SC_HOST_CA`, the token
+  in `SC_TOKEN` and, if the host asks for one, a certificate of your own in
+  `SC_HOST_CLIENT_CERT` and `SC_HOST_CLIENT_KEY`. `sc host add` keeps these
+  under a name. The port is 7420 unless said.
 - `sc` talks only to a host whose certificate that CA signed. The CAs of web
-  browsers do not count, so a hostile address gets no token.
+  browsers do not count. An address with a name or password in it is refused.
 - Exit codes as always: 1 the host's rules say no, 3 trying again later may
   work, 2 anything else.
 
 ## Running it
 ```sh
-export SC_HOST_DATA=/var/lib/sc-host/data SC_HOST_CERT=... SC_HOST_KEY=...
+export SC_HOST_DATA=/var/lib/sc-host/data SC_HOST_LISTEN=0.0.0.0:7420
+sc-host setup --name studio --at host.example --at 192.0.2.7   # once
 sc-host run
-sc-host ask ready --host <name>:7420 --ca ca.pem     # exit code 0: it can work
-SC_TOKEN=... sc-host ask numbers --host <name>:7420 --ca ca.pem
+sc-host ask ready                    # exit code 0: it can work
+SC_TOKEN=... sc-host ask numbers     # for a host admin
 ```
+**`setup`** makes what a host needs, on the machine itself: its name, its
+addresses, a certificate authority of its own and a certificate. Nobody else
+issues or sees any of it. The certificate is for the name `sc-host`, not for an
+address, so a changed address needs no new one. It lasts 90 days; a new one is
+made at each start and every 30 days. The authority lasts 30 years and is what
+everyone who joined trusts: its key (`tls/ca.key` in the data directory) is
+as precious as the data. Run `setup` again to change the name or addresses;
+later invites have the new ones, and the authority stays.
+
+A certificate from elsewhere works too: name it with `SC_HOST_CERT` and
+`SC_HOST_KEY` in place of `setup`, and give people a token and the CA.
+
 **Any machine will do:** nothing about one is built in. Its address, name,
 certificate and directory are settings, and so is what a client needs to reach
 it. They stay outside every public repository, this one too: `cargo xtask
 details` looks for ones that got in here. What a clone, pull or push writes
 down about the host is its address in the working copy's `.sc/local/remote`,
 which is never sent anywhere. To move the host, stop it, copy its data directory
-with the permissions (`cp -a`), give the new machine a certificate from the same
-CA and, if its name changed, run `sc remote` in each working copy. Tokens and
-permissions go on working.
+with the permissions (`cp -a`), and start it there. The certificate authority is
+in it, so everyone who joined goes on trusting it; if its address changed, they
+say so with `sc host at`. Tokens and permissions go on working.
 
 **Settings** come from the environment only:
 
@@ -55,7 +90,7 @@ permissions go on working.
 |------|-------|---------|
 | `SC_HOST_DATA` | none | the data directory |
 | `SC_HOST_LISTEN` | `127.0.0.1:7420` | address and port; the usual one is reached from this machine only |
-| `SC_HOST_CERT`, `SC_HOST_KEY` | none | certificate chain and private key (PEM); the key for its owner only and outside any repository |
+| `SC_HOST_CERT`, `SC_HOST_KEY` | what `setup` made | certificate chain and private key (PEM); the key for its owner only and outside any repository |
 | `SC_HOST_CLIENT_CA` | none | with it, a client also needs a certificate signed by this CA |
 | `SC_HOST_FREE_GB` | 2 | disk space that always stays free |
 | `SC_HOST_STOP_SECONDS` | 30 | how long running work gets at a stop |
@@ -80,14 +115,16 @@ It does not start with settings that would leave a door open or let nobody in.
 `sc/1` frames (`crates/sc/src/packet.rs`) over TLS 1.3. No HTTP and nothing
 for a browser, so what browsers can be tricked into does not apply.
 1. The client says hello with a version and a token. The host answers with the
-   account's name.
+   account's name and until when the token works.
 2. The client asks, one request at a time (`crates/sc/src/sync.rs`), and gets an
    answer or a fault with a kind and, if waiting helps, for how long. A fault
    ends the connection only when the token stopped working or what follows
    could not be understood.
 3. Without a token it can ask for `health` (something answers) and `ready`
    (the host can work: a row was written and read back, the disk has room, no
-   job has waited for 15 minutes). Both answer in words only.
+   job has waited for 15 minutes). Both answer in words only. And it can ask to
+   join with an invite; a wrong code counts like a wrong token and ends the
+   connection.
 
 **What each connection gets:** 10 seconds for TLS and again for its hello, 2
 minutes of silence, a minute for one message in either direction, an hour for a
@@ -194,6 +231,7 @@ host.db            the database (with host.db-wal and host.db-shm while it runs)
 repositories/<n>   the shared repositories, changed only by `sc`'s own code
 uploads/<n>        pushes that are coming in; empty when none is
 backups/           copies of it, each with a .json note beside it
+host.json tls/     what `setup` made: name, addresses, certificate authority
 host.lock use.lock who is using it; the system frees them when a program ends.
                    On Linux and macOS the directory itself is locked too, so
                    deleting them lets no second host in
@@ -295,11 +333,11 @@ sc-host db status --json
 
 ## People, agents and tokens
 ```sh
-sc-host account add ada --host-admin             # a person, by GitHub login
+sc-host account add ada --host-admin             # a person
 sc-host account add builder --agent-of ada --model <exact model id>
 sc-host repository add game
 sc-host grant ada game push                      # read, push, admin or nothing
-sc-host token new ada --label laptop             # shown once
+sc-host invite ada --label laptop                # one text, for one computer
 sc-host token new builder --only game=read --days 1
 sc-host token rotate 3 --overlap-hours 24
 sc-host token revoke 3

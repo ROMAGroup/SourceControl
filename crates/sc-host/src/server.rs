@@ -2,7 +2,7 @@
 //! else. Every connection has a place, a time limit at every step and a share
 //! of a fixed amount of memory; every request passes [`Conn::may`].
 
-use crate::accounts::{self, Permission, Token, Verdict, Who};
+use crate::accounts::{self, AccountError, Permission, Token, Verdict, Who};
 use crate::clock;
 use crate::db::Db;
 use crate::dir::{DataDir, free_space};
@@ -13,7 +13,9 @@ use crate::limits::{Cost, Key, Limiter, Rates, place_name, places};
 use crate::record::{self, Floods, Line, Outcome};
 use crate::uploads::{self, Announced};
 use sc::packet::{Frame, Header, Kind};
-use sc::sync::{self, Ask, Fault, FaultKind, Hello, PROTOCOL, Ready, Repositories, Welcome};
+use sc::sync::{
+    self, Ask, Fault, FaultKind, Hello, PROTOCOL, Ready, Repositories, Signed, Welcome,
+};
 use sc::transport::{self, Framed, TransportError};
 use serde::Serialize;
 use serde_json::json;
@@ -88,6 +90,8 @@ const ADDRESSES: usize = 100_000;
 /// Largest message before a sign-in, and largest request after it.
 const GREETING: usize = 4 << 10;
 const REQUEST: usize = 256 << 10;
+const NO_INVITE: &str =
+    "this invite does not work: it was used, is too old or was taken back. Ask for a new one";
 /// Blocking work (database, disk) at once.
 const HANDS: usize = 64;
 /// A backlog older than this means the workers do not get on.
@@ -703,12 +707,14 @@ impl Conn {
             self.sign_in(text).await?;
         }
         let who = self.who.as_ref().map(|w| w.name.clone());
+        let expires = self.who.as_ref().map(|w| w.expires);
         self.say(
             Kind::Hello,
             0,
             &Welcome {
                 protocol: PROTOCOL,
                 who,
+                expires,
             },
         )
         .await
@@ -748,6 +754,16 @@ impl Conn {
             self.who = Some(w);
             return Ok(());
         }
+        Err(self
+            .wrong(
+                0,
+                "this token does not work here: it is wrong, expired or revoked",
+            )
+            .await)
+    }
+
+    /// Counts a wrong token or code against this address, and answers it.
+    async fn wrong(&self, stream: u32, text: &str) -> Bye {
         let wants: Vec<_> = places(self.ip)
             .into_iter()
             .flatten()
@@ -759,16 +775,71 @@ impl Conn {
             .await;
         let f = Fault {
             retry_ms: wait.and_then(|w| u64::try_from(w.as_millis()).ok()),
-            ..Fault::new(
-                FaultKind::SignIn,
-                "this token does not work here: it is wrong, expired or revoked",
-            )
+            ..Fault::new(FaultKind::SignIn, text)
         };
         if wait.is_some() {
             // Guessing gets slow, and holds one of the few places for strangers.
             tokio::time::sleep(Duration::from_secs(2).min(self.h.set.greet)).await;
         }
-        Err(Bye::Last(0, f))
+        Bye::Last(stream, f)
+    }
+
+    /// Exchanges an invite for a token (docs/host.md, "Joining").
+    async fn join(
+        &self,
+        s: u32,
+        code: &str,
+        token: &str,
+        label: Option<String>,
+    ) -> Result<Signed, Bye> {
+        let (Some(code), Some(new)) = (Token::parse(code), Token::parse(token)) else {
+            return Err(self.wrong(s, NO_INVITE).await);
+        };
+        let from = place_name(self.ip);
+        let done = self
+            .h
+            .blocking(move |h| {
+                Ok(h.db.write("join", WAIT, move |tx| {
+                    accounts::join(tx, &code, &new, label.as_deref(), &from)
+                }))
+            })
+            .await;
+        match done {
+            Ok(Ok(Some(w))) => Ok(Signed {
+                who: w.name,
+                expires: w.expires,
+            }),
+            Ok(Ok(None)) => Err(self.wrong(s, NO_INVITE).await),
+            Ok(Err(e)) => Err(self.said(s, e)),
+            Err(e) => Err(self.failed(s, &e)),
+        }
+    }
+
+    /// What of an account's trouble its owner may hear.
+    fn said(&self, s: u32, e: AccountError) -> Bye {
+        match e {
+            AccountError::Db(e) => self.failed(s, &e),
+            e => Bye::No(s, Fault::new(FaultKind::Refused, e.to_string())),
+        }
+    }
+
+    /// Work on their own tokens, for a person who is signed in as such: not
+    /// for an agent, and not with a token that was limited on purpose.
+    async fn tokens<T: Send + 'static>(
+        &self,
+        s: u32,
+        f: impl FnOnce(&crate::db::Tx<'_>, &Who, &str) -> Result<T, AccountError> + Send + 'static,
+    ) -> Result<T, Bye> {
+        let w = self.still(s, Who::for_themselves).await?;
+        let from = place_name(self.ip);
+        let done = self
+            .h
+            .blocking(move |h| Ok(h.db.write("tokens", WAIT, move |tx| f(tx, &w, &from))))
+            .await;
+        match done {
+            Ok(r) => r.map_err(|e| self.said(s, e)),
+            Err(e) => Err(self.failed(s, &e)),
+        }
     }
 
     /// Tells the log what failed inside, and the client only that it did.
@@ -858,6 +929,35 @@ impl Conn {
                     .await
                     .map_err(|e| self.failed(s, &e))?;
                 self.say(Kind::Answer, s, &n).await
+            }
+            Ask::Join { code, token, label } => {
+                let done = self.join(s, &code, &token, label).await?;
+                self.say(Kind::Answer, s, &done).await
+            }
+            Ask::Renew { token } => {
+                let Some(new) = Token::parse(&token) else {
+                    let f = Fault::new(FaultKind::BadRequest, "this is no token");
+                    return Err(Bye::No(s, f));
+                };
+                let w = self
+                    .tokens(s, move |tx, w, from| accounts::renew(tx, w, &new, from))
+                    .await?;
+                let done = Signed {
+                    who: w.name,
+                    expires: w.expires,
+                };
+                self.say(Kind::Answer, s, &done).await
+            }
+            Ask::Tokens {} => {
+                let l = self
+                    .tokens(s, |tx, w, _| Ok(accounts::own_tokens(tx, w)?))
+                    .await?;
+                self.say(Kind::Answer, s, &l).await
+            }
+            Ask::Revoke { id } => {
+                self.tokens(s, move |tx, w, from| accounts::revoke_own(tx, w, id, from))
+                    .await?;
+                self.say(Kind::Answer, s, &json!({ "ok": true })).await
             }
             Ask::Refs { repository } => self.refs(s, &repository).await,
             Ask::Fetch { repository, have } => self.fetch(s, &repository, have).await,

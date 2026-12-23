@@ -3,10 +3,11 @@
 
 use crate::{Answer, good};
 use clap::{Subcommand, ValueEnum};
+use sc::hosts::Invite;
 use sc_host::accounts::{self, AccountError, Permission, Token};
 use sc_host::db::{Db, Settings, Tx};
 use sc_host::dir::DataDir;
-use sc_host::{DbError, clock, jobs, places, record};
+use sc_host::{DbError, clock, jobs, places, record, setup};
 use serde_json::json;
 use std::path::Path;
 use std::time::Duration;
@@ -16,7 +17,7 @@ const DAY: u64 = 24 * 3600;
 
 #[derive(Subcommand)]
 pub enum AccountCommand {
-    /// Add a person (by GitHub login) or, with --agent-of, an agent
+    /// Add a person or, with --agent-of, an agent
     Add {
         name: String,
         /// The person who starts this agent
@@ -294,6 +295,47 @@ fn shown(id: i64, t: &Token) -> Answer {
         format!("token {id}, shown only now:\n{}", t.reveal()),
         json!({ "id": id, "token": t.reveal() }),
     )
+}
+
+pub fn invite(
+    data: &Path,
+    account: String,
+    label: String,
+    days: u64,
+    limits: &[String],
+) -> Result<Answer, AccountError> {
+    let limits = limits
+        .iter()
+        .map(|s| only(s))
+        .collect::<Result<Vec<_>, _>>()?;
+    let life = Duration::from_secs(days.saturating_mul(DAY));
+    let (about, ca) = {
+        let (d, _db) = open(data)?;
+        let about = setup::about(&d)?.ok_or_else(|| {
+            AccountError::Bad("this host has no name and address yet: `sc-host setup` first".into())
+        })?;
+        (about, setup::ca(&d)?)
+    };
+    let who = account.clone();
+    let (id, code) = write(data, "make invite", move |tx| {
+        let t = Token::random()?;
+        let id = accounts::make_invite(tx, &t, &account, &label, life, &limits)?;
+        Ok((id, t))
+    })?;
+    let text = Invite {
+        name: about.name,
+        at: about.at,
+        tls_name: setup::TLS_NAME.into(),
+        ca,
+        code: code.reveal().to_string(),
+    }
+    .text();
+    Ok(good(
+        format!(
+            "invite {id} for {who}, for one computer, within {days} days. Send it to {who} alone: whoever uses it first is {who} to this host.\nThere: `sc host join -`, then paste it.\n\n{text}"
+        ),
+        json!({ "id": id, "invite": text }),
+    ))
 }
 
 pub fn token(data: &Path, what: TokenCommand) -> Result<Answer, AccountError> {

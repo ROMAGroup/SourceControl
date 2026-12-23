@@ -34,14 +34,39 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Make this machine a host: a name, addresses and a certificate of its own
+    Setup {
+        /// A short name, as in `sc://studio/game`
+        #[arg(long)]
+        name: String,
+        /// Where people reach it, NAME[:PORT]; more than once for a machine
+        /// with another address from outside
+        #[arg(long, required = true, value_name = "ADDRESS")]
+        at: Vec<String>,
+    },
+    /// Make an invite: one text with which a person's computer joins, once
+    Invite {
+        /// The person or agent, added before with `sc-host account add`
+        account: String,
+        /// What the computer is called in the list of tokens
+        #[arg(long, default_value = "")]
+        label: String,
+        /// How long it waits to be used, 14 at most
+        #[arg(long, default_value_t = 3)]
+        days: u64,
+        /// Allow only this: REPOSITORY=read, =push or =admin (may be repeated)
+        #[arg(long, value_name = "REPOSITORY=MAY")]
+        only: Vec<String>,
+    },
     /// Run the host until it is asked to stop (settings: docs/host.md)
     Run,
     /// Ask a running host something, over the network
     Ask {
         what: run::Question,
-        /// Its name, as in its certificate, and port
-        #[arg(long, default_value = "localhost")]
-        host: String,
+        /// Its name, as in its certificate, and port (default: the host set up
+        /// here)
+        #[arg(long)]
+        host: Option<String>,
         /// The CA that signed its certificate (or set SC_HOST_CA)
         #[arg(long)]
         ca: Option<PathBuf>,
@@ -135,11 +160,12 @@ fn main() -> ExitCode {
         .or_else(|| std::env::var_os("SC_HOST_DATA").map(PathBuf::from))
         .filter(|p| !p.as_os_str().is_empty());
     let answer = match (data, cli.command) {
-        (_, Command::Ask { what, host, ca }) => {
+        (data, Command::Ask { what, host, ca }) => {
             let ca = ca.or_else(|| std::env::var_os("SC_HOST_CA").map(PathBuf::from));
-            match ca {
-                Some(ca) => run::ask(what, &host, ca),
-                None => Err(AccountError::Bad(
+            match (ca, data) {
+                (Some(ca), _) => run::ask(what, host.as_deref().unwrap_or("localhost"), ca),
+                (None, Some(d)) if host.is_none() => run::ask_here(what, &d),
+                _ => Err(AccountError::Bad(
                     "say which CA signed the host's certificate: --ca FILE or SC_HOST_CA".into(),
                 )),
             }
@@ -149,6 +175,16 @@ fn main() -> ExitCode {
         )
         .into()),
         (Some(d), Command::Run) => run::run(&d),
+        (Some(d), Command::Setup { name, at }) => run::set_up(&d, name, at),
+        (
+            Some(d),
+            Command::Invite {
+                account,
+                label,
+                days,
+                only,
+            },
+        ) => people::invite(&d, account, label, days, &only),
         (Some(d), Command::Db { what }) => db(&d, what).map_err(AccountError::from),
         (Some(d), Command::Account { what }) => people::account(&d, what),
         (Some(d), Command::Repository { what }) => people::repository(&d, what),

@@ -91,7 +91,7 @@ pub enum RepoCmd {
         bare: bool,
     },
     /// Make a working copy of the repository at SRC (a directory, or
-    /// sc://host/name with SC_HOST_CA and SC_TOKEN set) at DST.
+    /// sc://host/name on a host you joined with `sc host join`) at DST.
     Clone { src: PathBuf, dst: PathBuf },
     /// Show the remote (a directory or sc://host/name), or set it.
     Remote { path: Option<PathBuf> },
@@ -669,7 +669,7 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
     match cmd {
         RepoCmd::Clone { src, dst } if host_url(&src).is_some() => {
             let url = src.to_string_lossy();
-            let (r, res) = Remote::from_env(&url)?.clone_to(&url, &dst, &by)?;
+            let (r, res) = Remote::open(&url)?.clone_to(&url, &dst, &by)?;
             let objects: usize = res.iter().map(|x| x.objects).sum();
             println!(
                 "cloned into {}: {} branch(es), {objects} object(s); on {}",
@@ -720,7 +720,7 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 None => r.current_branch()?,
             };
             if let Some(url) = host_url(&remote) {
-                let res = Remote::from_env(&url)?.push(&r, &branch)?;
+                let res = Remote::open(&url)?.push(&r, &branch)?;
                 sync_report(&res, json, "to")?;
                 return Ok(ExitCode::SUCCESS);
             }
@@ -930,9 +930,7 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             };
             let v = vault_opt()?;
             let res = match host_url(&remote) {
-                Some(url) => {
-                    Remote::from_env(&url)?.pull(&r, &branch, take_remote, &by, v.as_ref())?
-                }
+                Some(url) => Remote::open(&url)?.pull(&r, &branch, take_remote, &by, v.as_ref())?,
                 None => {
                     let rv = remote_vault(&remote, false)?;
                     r.pull(&remote, &branch, take_remote, &by, v.as_ref(), rv.as_ref())?

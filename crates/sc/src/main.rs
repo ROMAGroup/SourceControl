@@ -2,6 +2,7 @@
 //! for agents. Exit codes: 0 ok, 1 check failed, 2 usage or setup error.
 
 mod cli_github;
+mod cli_host;
 mod cli_outside;
 mod cli_repo;
 
@@ -45,6 +46,14 @@ enum Cmd {
     /// one that follows it.
     #[command(subcommand)]
     Github(cli_github::GithubCmd),
+    /// The hosts you joined (docs/host.md): join, test, devices.
+    Host {
+        #[command(subcommand)]
+        cmd: cli_host::HostCmd,
+        /// Print JSON instead of text.
+        #[arg(long, global = true)]
+        json: bool,
+    },
     /// Files brought in from elsewhere: where from, which licence, updates.
     Origins {
         #[command(subcommand)]
@@ -177,6 +186,7 @@ fn run() -> ExitCode {
         Cmd::Origins { cmd } => {
             return cli_outside::finish(cli_github::origins(cmd, &cli.who), &cli.who);
         }
+        Cmd::Host { cmd, json } => return cli_host::run(cmd, json, cli.who.by().person.as_deref()),
         Cmd::Reach { cmd } => return cli_outside::finish(cli_outside::reach(cmd), &cli.who),
         Cmd::Key {
             cmd: KeyCmd::New { path },

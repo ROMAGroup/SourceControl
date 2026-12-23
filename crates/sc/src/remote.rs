@@ -6,6 +6,7 @@
 //! about, not repeated.
 
 use crate::host::{Address, Client, HostError, PORT};
+use crate::hosts::Known;
 use crate::packet::{self, Kind, PIECE_HEADER, Piece};
 use crate::repo::{By, Incoming, Outgoing, Records, Repo, RepoError, SyncResult};
 use crate::sync::{Ask, FaultKind, Fetched, OFFER, PART, Pushed, Refs, Upload};
@@ -21,6 +22,10 @@ pub const SCHEME: &str = "sc://";
 pub const HOST_CA: &str = "SC_HOST_CA";
 /// The token to sign in with.
 pub const TOKEN: &str = "SC_TOKEN";
+/// This client's own certificate and key, for a host that asks for one.
+pub const CLIENT_CERT: &str = "SC_HOST_CLIENT_CERT";
+/// See [`CLIENT_CERT`].
+pub const CLIENT_KEY: &str = "SC_HOST_CLIENT_KEY";
 
 /// Tries after a connection that broke, with these pauses.
 const PAUSES: [Duration; 7] = [
@@ -59,7 +64,10 @@ impl RemoteError {
                 FaultKind::Busy | FaultKind::TooMuch | FaultKind::Stopping => 3,
                 _ => 2,
             },
-            RemoteError::Host(HostError::Unreachable(_) | HostError::Silent) => 3,
+            RemoteError::Host(e) if e.lasting() => 2,
+            RemoteError::Host(
+                HostError::Unreachable(_) | HostError::Nowhere { .. } | HostError::Silent,
+            ) => 3,
             RemoteError::Host(HostError::Strange(_)) => 2,
         }
     }
@@ -75,8 +83,10 @@ impl RemoteError {
                 );
                 soon.then(|| Duration::from_millis(f.retry_ms.unwrap_or(500).min(60_000)))
             }
+            RemoteError::Host(e) if e.lasting() => None,
             RemoteError::Host(
                 HostError::Unreachable(_)
+                | HostError::Nowhere { .. }
                 | HostError::Silent
                 | HostError::Strange("it closed the connection"),
             ) => Some(Duration::ZERO),
@@ -87,10 +97,19 @@ impl RemoteError {
 
 type Result<T> = std::result::Result<T, RemoteError>;
 
+/// How a [`Remote`] was named.
+#[derive(Clone)]
+enum Where {
+    /// By an address, with the rest from the environment.
+    Address(Address, Option<(PathBuf, PathBuf)>),
+    /// By the name of a host this person joined ([`crate::hosts`]).
+    Known(String, Box<Known>),
+}
+
 /// A repository on a host.
 #[derive(Clone)]
 pub struct Remote {
-    at: Address,
+    at: Where,
     repository: String,
     token: String,
     pauses: Vec<Duration>,
@@ -100,6 +119,10 @@ pub struct Remote {
     /// How many objects were missing when this was asked last, and how many
     /// bytes of them were there.
     last: Cell<Option<(usize, u64)>>,
+}
+
+fn not_an_address() -> RemoteError {
+    RemoteError::Setup("a host's repository is written sc://host[:port]/name".into())
 }
 
 /// Splits `sc://host[:port]/repository`.
@@ -127,29 +150,48 @@ fn split(url: &str) -> Option<(String, u16, String)> {
 }
 
 impl Remote {
-    /// The repository `url` names, with the CA and the token from the
-    /// environment. They are never part of the address, which is stored.
-    pub fn from_env(url: &str) -> Result<Remote> {
+    /// The repository `url` names: on a host this person joined, or one whose
+    /// CA and token are in the environment. Neither is ever part of the
+    /// address, which is stored.
+    pub fn open(url: &str) -> Result<Remote> {
+        let (name, port, _) = split(url).ok_or_else(not_an_address)?;
+        // A port makes it an address.
+        match crate::hosts::find(&name)?.filter(|_| port == PORT) {
+            Some(k) => Remote::known(url, &name, k),
+            None => Remote::from_env(url),
+        }
+    }
+
+    /// The repository `url` names on the joined host `name`.
+    pub fn known(url: &str, name: &str, k: Known) -> Result<Remote> {
+        let mut r = Remote::new(url, PathBuf::new(), &k.token)?;
+        r.at = Where::Known(name.into(), Box::new(k));
+        Ok(r)
+    }
+
+    fn from_env(url: &str) -> Result<Remote> {
         let var = |name: &str| {
             std::env::var(name)
                 .ok()
                 .filter(|v| !v.trim().is_empty())
                 .ok_or_else(|| {
                     RemoteError::Setup(format!(
-                        "{name} is not set: a host needs it (docs/host.md, \"Using a host\")"
+                        "no host of this name was joined here (`sc host list`), and {name} is not set (docs/host.md, \"Using a host\")"
                     ))
                 })
         };
-        Remote::new(url, PathBuf::from(var(HOST_CA)?), var(TOKEN)?.trim())
+        let mut r = Remote::new(url, PathBuf::from(var(HOST_CA)?), var(TOKEN)?.trim())?;
+        if let (Ok(cert), Where::Address(_, own)) = (var(CLIENT_CERT), &mut r.at) {
+            *own = Some((cert.into(), var(CLIENT_KEY)?.into()));
+        }
+        Ok(r)
     }
 
     /// The repository `url` names, on a host whose certificate `ca` signed.
     pub fn new(url: &str, ca: PathBuf, token: &str) -> Result<Remote> {
-        let (name, port, repository) = split(url).ok_or_else(|| {
-            RemoteError::Setup("a host's repository is written sc://host[:port]/name".into())
-        })?;
+        let (name, port, repository) = split(url).ok_or_else(not_an_address)?;
         Ok(Remote {
-            at: Address { name, port, ca },
+            at: Where::Address(Address { name, port, ca }, None),
             repository,
             token: token.to_string(),
             pauses: PAUSES.to_vec(),
@@ -180,9 +222,17 @@ impl Remote {
         self.last.set(None);
         loop {
             self.moved.set(false);
-            let done = async {
-                let mut c = Client::connect(&self.at, Some(self.token.clone())).await?;
-                f(&mut c).await
+            let done: Result<T> = async {
+                let way = match &self.at {
+                    Where::Address(a, own) => a.way(own.as_ref())?,
+                    Where::Known(_, k) => k.way()?,
+                };
+                let mut c = Client::through(&way, Some(self.token.clone())).await?;
+                let done = f(&mut c).await?;
+                if let Where::Known(name, _) = &self.at {
+                    crate::hosts::keep_signed_in(name, &mut c).await;
+                }
+                Ok(done)
             }
             .await;
             let e = match done {

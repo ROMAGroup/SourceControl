@@ -16,6 +16,7 @@ pub mod crypto;
 pub mod github;
 pub mod gov;
 pub mod host;
+pub mod hosts;
 pub mod integrity;
 pub(crate) mod licence;
 pub mod lockfile;

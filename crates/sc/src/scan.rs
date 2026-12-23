@@ -83,6 +83,8 @@ fn rules() -> &'static [Rule] {
             r("sc-vault-key", Block, r"sc-(?:vault|recovery|approver|runner)-key-v1:[0-9a-fA-F]{64}", None, 0.0),
             // A sign-in to the host (crates/sc-host, docs/host.md).
             r("sc-host-token", Block, r"\bsct_[0-9a-f]{64}\b", None, 0.0),
+            // It has a code in it that works like one, once.
+            r("sc-host-invite", Block, r"sc-invite-v1:[0-9a-f]{64}", None, 0.0),
             r(
                 "aws-secret-key",
                 Block,
@@ -100,7 +102,7 @@ fn rules() -> &'static [Rule] {
 /// rule, in the order of [`rules`]. A line without any of these is not read
 /// further, so a trigger may be too broad but never too narrow
 /// (`triggers_miss_nothing`).
-const TRIGGERS: [(&str, &str); 16] = [
+const TRIGGERS: [(&str, &str); 17] = [
     ("private-key", "-----BEGIN "),
     ("aws-access-key", "AKIA|ASIA"),
     ("github-token", "gh[pousr]_|github_pat_"),
@@ -119,6 +121,7 @@ const TRIGGERS: [(&str, &str); 16] = [
     ),
     ("sc-vault-key", "-key-v1:"),
     ("sc-host-token", "sct_"),
+    ("sc-host-invite", "sc-invite-v1:"),
     ("aws-secret-key", r"(?i:aws)|\xC5\xBF"),
     // What `is_server_ipv6` wants: three groups with a `::` before, between
     // or after them, or eight (here: five). A time of day, which most lines

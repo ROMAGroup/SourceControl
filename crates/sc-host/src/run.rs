@@ -2,14 +2,14 @@
 
 use crate::{Answer, good};
 use clap::ValueEnum;
-use sc::host::{Address, Client};
+use sc::host::{Address, Client, Way};
 use sc::sync::{Ask, Ready, Repositories};
 use sc_host::accounts::AccountError;
 use sc_host::db::{self, Db};
 use sc_host::dir::{DataDir, Use};
 use sc_host::jobs::Limits;
 use sc_host::server::{Server, Settings, asked_to_stop};
-use sc_host::{DbError, clock, record, uploads};
+use sc_host::{DbError, clock, record, setup, uploads};
 use serde_json::json;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -50,16 +50,83 @@ fn say(line: &str) {
     eprintln!("{} {line}", clock::stamp(clock::now_ms()));
 }
 
-/// Runs the host until it is asked to stop.
-pub fn run(data: &Path) -> Result<Answer, AccountError> {
-    let bad = |e: String| AccountError::Bad(e);
-    let at: SocketAddr = var("SC_HOST_LISTEN")
+fn listen() -> Result<SocketAddr, AccountError> {
+    var("SC_HOST_LISTEN")
         .unwrap_or(format!("127.0.0.1:{}", sc::host::PORT))
         .parse()
         .map_err(|_| {
-            bad("SC_HOST_LISTEN must be an address and port, like 127.0.0.1:7420".into())
-        })?;
-    let mut set = Settings::new(need("SC_HOST_CERT")?.into(), need("SC_HOST_KEY")?.into());
+            AccountError::Bad(
+                "SC_HOST_LISTEN must be an address and port, like 127.0.0.1:7420".into(),
+            )
+        })
+}
+
+/// Makes this machine a host.
+pub fn set_up(data: &Path, name: String, at: Vec<String>) -> Result<Answer, AccountError> {
+    let dir = DataDir::for_command(data)?;
+    let about = setup::About { name, at };
+    setup::set_up(&dir, &about, clock::now_ms())?;
+    drop(dir);
+    let next = if listen()?.ip().is_loopback() {
+        "\nAs it is, it listens for this machine alone. For others: SC_HOST_LISTEN=0.0.0.0:7420, or the one address of this machine that they may use."
+    } else {
+        ""
+    };
+    Ok(good(
+        format!(
+            "this host is {}, reached at {}. Next: `sc-host run`, `sc-host account add`, `sc-host invite` (docs/host-setup.md).{next}",
+            about.name,
+            about.at.join(", ")
+        ),
+        json!(about),
+    ))
+}
+
+/// Makes a new certificate now and then, for as long as the host runs. The
+/// server sees the file change.
+async fn keep_certificate(dir: Arc<DataDir>) {
+    let mut made = clock::now_ms();
+    loop {
+        // Often, and by the clock on the wall: a machine that slept for
+        // months counts from the moment it is awake.
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        let now = clock::now_ms();
+        if (made..made + setup::RENEW_EVERY).contains(&now) {
+            continue;
+        }
+        let d = dir.clone();
+        match tokio::task::spawn_blocking(move || setup::renew(&d, now)).await {
+            Ok(Ok(_)) => made = now,
+            Ok(Err(e)) => say(&format!("no new certificate: {e}")),
+            Err(_) => {}
+        }
+    }
+}
+
+/// Runs the host until it is asked to stop.
+pub fn run(data: &Path) -> Result<Answer, AccountError> {
+    let bad = |e: String| AccountError::Bad(e);
+    let at = listen()?;
+    let given = match var("SC_HOST_CERT") {
+        Some(c) => Some((c.into(), need("SC_HOST_KEY")?.into())),
+        None => None,
+    };
+    // Before the database: nothing is written for a host that cannot start.
+    let dir = DataDir::open(data, Use::Host)?;
+    let own = given.is_none();
+    let (cert, key): (PathBuf, PathBuf) = match given {
+        Some(g) => g,
+        None if setup::about(&dir)?.is_some() => {
+            let f = setup::renew(&dir, clock::now_ms())?;
+            (f.cert, f.key)
+        }
+        None => {
+            return Err(bad(
+                "this host has no certificate: run `sc-host setup`, or name one with SC_HOST_CERT and SC_HOST_KEY (docs/host.md)".into(),
+            ));
+        }
+    };
+    let mut set = Settings::new(cert, key);
     set.client_ca = var("SC_HOST_CLIENT_CA").map(PathBuf::from);
     set.floor = number("SC_HOST_FREE_GB", 2)?.saturating_mul(1_000_000_000);
     set.drain = Duration::from_secs(number("SC_HOST_STOP_SECONDS", 30)?);
@@ -71,7 +138,6 @@ pub fn run(data: &Path) -> Result<Answer, AccountError> {
             set.places.all
         ));
     }
-    let dir = DataDir::open(data, Use::Host)?;
     let db = Arc::new(Db::open(&dir, db::Settings::default())?);
     let cut = db.write("cut off", Duration::from_secs(30), |tx| {
         record::end_cut_off(tx, &uploads::going(tx)?)
@@ -89,6 +155,9 @@ pub fn run(data: &Path) -> Result<Answer, AccountError> {
         .build()
         .map_err(DbError::from)?;
     rt.block_on(async {
+        if own {
+            tokio::spawn(keep_certificate(dir.clone()));
+        }
         let s = Server::bind(dir, db, (workers, limits), at, set, Box::new(say))
             .await
             .map_err(|e| bad(e.to_string()))?;
@@ -111,13 +180,34 @@ pub enum Question {
     Repositories,
 }
 
+/// Asks the host that was set up on this machine.
+pub fn ask_here(what: Question, data: &Path) -> Result<Answer, AccountError> {
+    let ca = {
+        let dir = DataDir::for_command(data)?;
+        setup::ca(&dir)?
+    };
+    let mut at = listen()?;
+    if at.ip().is_unspecified() {
+        at.set_ip(match at {
+            SocketAddr::V4(_) => std::net::Ipv4Addr::LOCALHOST.into(),
+            SocketAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
+        });
+    }
+    let way = sc::hosts::Known {
+        at: vec![at.to_string()],
+        tls_name: setup::TLS_NAME.into(),
+        ca,
+        token: String::new(),
+        client: None,
+    }
+    .way()
+    .map_err(|e| AccountError::Bad(e.to_string()))?;
+    question(what, &way)
+}
+
 /// Asks a running host. The token comes from `SC_TOKEN`, never an argument:
 /// other users of a machine can read those.
 pub fn ask(what: Question, host: &str, ca: PathBuf) -> Result<Answer, AccountError> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(DbError::from)?;
     let (name, port) = match host.rsplit_once(':') {
         Some((n, p)) if !n.contains(':') || n.starts_with('[') => {
             let port = p
@@ -132,9 +222,22 @@ pub fn ask(what: Question, host: &str, ca: PathBuf) -> Result<Answer, AccountErr
         port,
         ca,
     };
+    let way = at.way(None).map_err(no_answer)?;
+    question(what, &way)
+}
+
+fn no_answer(e: sc::host::HostError) -> AccountError {
+    AccountError::Missing(format!("answer: {e}"))
+}
+
+fn question(what: Question, way: &Way) -> Result<Answer, AccountError> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(DbError::from)?;
+    let bad = no_answer;
     rt.block_on(async {
-        let bad = |e: sc::host::HostError| AccountError::Missing(format!("answer: {e}"));
-        let mut c = Client::connect(&at, var("SC_TOKEN")).await.map_err(bad)?;
+        let mut c = Client::through(way, var("SC_TOKEN")).await.map_err(bad)?;
         Ok(match what {
             Question::Health => {
                 let v: serde_json::Value = c.ask(&Ask::Health {}).await.map_err(bad)?;

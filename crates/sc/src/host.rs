@@ -5,6 +5,7 @@
 use crate::packet::{Frame, Kind};
 use crate::sync::{self, Ask, Fault, FaultKind, Hello, PROTOCOL, Welcome};
 use crate::transport::{self, Framed, TransportError};
+use rustls::pki_types::CertificateDer;
 use serde::de::DeserializeOwned;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -20,6 +21,14 @@ pub enum HostError {
     /// No connection, or it broke.
     #[error("cannot reach the host: {0}")]
     Unreachable(#[from] TransportError),
+    /// The same at each of several addresses.
+    #[error("the host answers at none of its addresses: {said}")]
+    Nowhere {
+        /// Each address and what was wrong there.
+        said: String,
+        /// As [`HostError::lasting`], for all of them.
+        lasting: bool,
+    },
     /// It takes too long.
     #[error("the host does not answer")]
     Silent,
@@ -29,6 +38,17 @@ pub enum HostError {
     /// It answered something this version does not understand.
     #[error("the host answered in a way this version does not understand: {0}")]
     Strange(&'static str),
+}
+
+impl HostError {
+    /// Whether nothing but another certificate or setting can help.
+    pub fn lasting(&self) -> bool {
+        match self {
+            HostError::Unreachable(e) => e.lasting(),
+            HostError::Nowhere { lasting, .. } => *lasting,
+            _ => false,
+        }
+    }
 }
 
 /// Where a host is and how to know it.
@@ -42,6 +62,39 @@ pub struct Address {
     pub ca: PathBuf,
 }
 
+impl Address {
+    /// The way there, with a certificate of the client's own if the host
+    /// wants one.
+    pub fn way(&self, identity: Option<&(PathBuf, PathBuf)>) -> Result<Way, HostError> {
+        Ok(Way {
+            at: vec![(self.name.clone(), self.port)],
+            tls_name: self.name.clone(),
+            cas: transport::load_certs(&self.ca)?,
+            identity: identity.cloned(),
+        })
+    }
+}
+
+/// How to reach a host from wherever this computer is. A host at home has one
+/// address there and another from outside; whichever answers with the right
+/// certificate is it.
+#[derive(Debug, Clone)]
+pub struct Way {
+    /// Names or addresses, and ports, the usual one first.
+    pub at: Vec<(String, u16)>,
+    /// The name in the host's certificate, whatever its address.
+    pub tls_name: String,
+    /// The CAs one of which signed that certificate. No other is trusted.
+    pub cas: Vec<CertificateDer<'static>>,
+    /// Files with a certificate and key for this client, for a host that
+    /// asks for one (`SC_HOST_CLIENT_CA`).
+    pub identity: Option<(PathBuf, PathBuf)>,
+}
+
+/// How much later each further address is tried, so that the first wins when
+/// several work.
+const HEAD_START: Duration = Duration::from_millis(300);
+
 /// A signed-in connection.
 pub struct Client {
     io: Framed<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
@@ -49,32 +102,69 @@ pub struct Client {
     stream: u32,
     /// The account the token belongs to.
     pub who: Option<String>,
+    /// When the token stops working, in ms since 1970.
+    pub expires: Option<i64>,
 }
 
 impl Client {
     /// Connects to the host at `at` and signs in with `token`.
     pub async fn connect(at: &Address, token: Option<String>) -> Result<Client, HostError> {
-        let roots = transport::roots(&transport::load_certs(&at.ca)?)?;
-        let cfg = transport::client_config(roots, None)?;
-        // An IPv6 address needs brackets beside a port.
-        let to = match at.name.contains(':') {
-            true => format!("[{}]:{}", at.name, at.port),
-            false => format!("{}:{}", at.name, at.port),
+        Client::through(&at.way(None)?, token).await
+    }
+
+    /// The same, at whichever of the host's addresses answers first. The token
+    /// goes only to one whose certificate is right: in another network, the
+    /// host's address at home may be somebody else's computer.
+    pub async fn through(way: &Way, token: Option<String>) -> Result<Client, HostError> {
+        let identity = match &way.identity {
+            Some((cert, key)) => Some((transport::load_certs(cert)?, transport::load_key(key)?)),
+            None => None,
         };
-        let io = timeout(CONNECT, transport::connect(&to, &at.name, cfg))
-            .await
-            .map_err(|_| HostError::Silent)??;
+        let cfg = transport::client_config(transport::roots(&way.cas)?, identity)?;
+        let mut tries = tokio::task::JoinSet::new();
+        for (n, (name, port)) in (0u32..).zip(&way.at) {
+            // An IPv6 address needs brackets beside a port.
+            let to = match name.contains(':') {
+                true => format!("[{name}]:{port}"),
+                false => format!("{name}:{port}"),
+            };
+            let (cfg, tls_name) = (cfg.clone(), way.tls_name.clone());
+            tries.spawn(async move {
+                tokio::time::sleep(HEAD_START * n).await;
+                let io = timeout(CONNECT, transport::connect(&to, &tls_name, cfg)).await;
+                let io = io.map_err(|_| HostError::Silent);
+                io.and_then(|r| r.map_err(Into::into)).map_err(|e| (to, e))
+            });
+        }
+        let mut failed = Vec::new();
+        let io = loop {
+            match tries.join_next().await {
+                Some(Ok(Ok(io))) => break io,
+                Some(Ok(Err(e))) => failed.push(e),
+                Some(Err(_)) => {}
+                None if failed.len() == 1 => return Err(failed.remove(0).1),
+                None => {
+                    let said = failed.iter().map(|(to, e)| format!("{to}: {e}"));
+                    return Err(HostError::Nowhere {
+                        said: said.collect::<Vec<_>>().join("; "),
+                        lasting: failed.iter().all(|(_, e)| e.lasting()),
+                    });
+                }
+            }
+        };
+        drop(tries);
         let mut c = Client {
             io,
             stream: 0,
             who: None,
+            expires: None,
         };
         let hello = Hello {
             protocol: PROTOCOL,
             token,
         };
         let w: Welcome = c.exchange(Kind::Hello, Kind::Hello, 0, &hello).await?;
-        c.who = w.who;
+        (c.who, c.expires) = (w.who, w.expires);
         Ok(c)
     }
 

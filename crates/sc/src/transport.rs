@@ -32,6 +32,33 @@ pub enum TransportError {
     Timeout,
 }
 
+impl TransportError {
+    /// Whether a certificate is wrong, on either side, or a setting. Trying
+    /// again changes nothing about that.
+    pub fn lasting(&self) -> bool {
+        use rustls::AlertDescription as A;
+        let tls = match self {
+            TransportError::Tls(_) => return true,
+            TransportError::Io(e) => e.get_ref().and_then(|e| e.downcast_ref()),
+            _ => None,
+        };
+        match tls {
+            Some(rustls::Error::InvalidCertificate(_)) => true,
+            Some(rustls::Error::AlertReceived(a)) => matches!(
+                a,
+                A::BadCertificate
+                    | A::UnsupportedCertificate
+                    | A::CertificateRevoked
+                    | A::CertificateExpired
+                    | A::CertificateUnknown
+                    | A::UnknownCA
+                    | A::CertificateRequired
+            ),
+            _ => false,
+        }
+    }
+}
+
 fn tls_err(e: impl std::fmt::Display) -> TransportError {
     TransportError::Tls(e.to_string())
 }

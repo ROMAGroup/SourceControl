@@ -1,0 +1,419 @@
+//! Hosts this person joined: where each is and what opens it. Kept in
+//! `~/.sc/hosts.json` (or `$SC_HOME/hosts.json`), readable by its owner only,
+//! and never in a repository. A working copy names its host, `sc://studio/game`,
+//! so nothing that is shared says where the machine is (T250).
+//!
+//! A clone cannot say where it comes from before it is there. So the way in is
+//! an *invite*: one text, made on the host, with its addresses, its CA and a
+//! code that works once.
+
+use crate::access;
+use crate::crypto;
+use crate::host::{Client, HostError, PORT, Way};
+use crate::remote::RemoteError;
+use crate::sync::{Ask, Signed};
+use rustls::pki_types::{CertificateDer, pem::PemObject};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+
+const FILE: &str = "hosts.json";
+const MAX: u64 = 1 << 20;
+/// How an invite begins. The scanner blocks it in public files.
+pub const INVITE: &str = "sc-invite-v1:";
+/// A person's token is renewed when it is used this long before its end, in
+/// ms: whoever travels has weeks to do so without thinking of it.
+const RENEW_BEFORE: i64 = 45 * 24 * 3_600_000;
+
+type Result<T> = std::result::Result<T, RemoteError>;
+
+fn bad(m: impl Into<String>) -> RemoteError {
+    RemoteError::Setup(m.into())
+}
+
+/// One host.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Known {
+    /// Its addresses, `name[:port]`, the usual one first: at home, through a
+    /// VPN, from outside.
+    pub at: Vec<String>,
+    /// The name in its certificate.
+    pub tls_name: String,
+    /// The CA that signed it, PEM.
+    pub ca: String,
+    /// The token to sign in with.
+    pub token: String,
+    /// Files with a certificate and key for this client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<(PathBuf, PathBuf)>,
+}
+
+impl Known {
+    /// How to get there.
+    pub fn way(&self) -> Result<Way> {
+        let at = self.at.iter().map(|a| address(a)).collect::<Result<_>>()?;
+        let cas = CertificateDer::pem_slice_iter(self.ca.as_bytes())
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .ok()
+            .filter(|c| !c.is_empty())
+            .ok_or_else(|| bad("the host's CA does not read: join it again"))?;
+        Ok(Way {
+            at,
+            tls_name: self.tls_name.clone(),
+            cas,
+            identity: self.client.clone(),
+        })
+    }
+}
+
+/// Reads `name`, `name:port`, `192.0.2.1`, `[2001:db8::1]:port` or
+/// `2001:db8::1`.
+pub fn address(s: &str) -> Result<(String, u16)> {
+    let no = || bad(format!("{s:?} is not an address like host.example:7420"));
+    let (name, port) = if let Some(v6) = s.strip_prefix('[') {
+        let (name, rest) = v6.split_once(']').ok_or_else(no)?;
+        (name, rest.strip_prefix(':'))
+    } else if s.matches(':').count() > 1 {
+        (s, None)
+    } else {
+        s.split_once(':').map_or((s, None), |(n, p)| (n, Some(p)))
+    };
+    let port = port.map_or(Ok(PORT), str::parse).map_err(|_| no())?;
+    let fits = |c: char| c.is_ascii_alphanumeric() || "-_.:".contains(c);
+    if name.is_empty() || name.len() > 253 || port == 0 || !name.chars().all(fits) {
+        return Err(no());
+    }
+    Ok((name.to_string(), port))
+}
+
+/// A name for a host that reads as the host's part of an address.
+pub fn check_name(s: &str) -> Result<()> {
+    let edge = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
+    let ok = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
+    if s.len() > 64 || !s.chars().all(ok) || !edge(s.chars().next()) || !edge(s.chars().last()) {
+        return Err(bad(format!(
+            "{s:?} is not a name for a host: letters, digits, `-`, `_` and `.`, 64 at most"
+        )));
+    }
+    Ok(())
+}
+
+/// What `sc-host invite` prints and `sc host join` reads.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Invite {
+    /// What the host calls itself.
+    pub name: String,
+    /// As in [`Known`].
+    pub at: Vec<String>,
+    /// As in [`Known`].
+    pub tls_name: String,
+    /// As in [`Known`].
+    pub ca: String,
+    /// Works once, for the person it was made for.
+    pub code: String,
+}
+
+impl Invite {
+    /// As one line of text.
+    pub fn text(&self) -> String {
+        let raw = serde_json::to_vec(self).unwrap_or_default();
+        let sum = blake3::hash(&raw);
+        // The point says where it ends.
+        format!(
+            "{INVITE}{}{}.",
+            crypto::hex(&sum.as_bytes()[..4]),
+            crypto::hex(&raw)
+        )
+    }
+
+    /// Reads that text, with whatever a mail or chat put around and into it.
+    pub fn read(text: &str) -> Result<Invite> {
+        let no = || bad("this is no invite, or a part of it is missing: copy all of it");
+        let (_, rest) = text.split_once(INVITE).ok_or_else(no)?;
+        let (rest, _) = rest.split_once('.').ok_or_else(no)?;
+        let hex: String = rest.split_whitespace().collect();
+        let raw = crypto::unhex(&hex).ok_or_else(no)?;
+        let (sum, raw) = raw.split_at_checked(4).ok_or_else(no)?;
+        if blake3::hash(raw).as_bytes()[..4] != *sum {
+            return Err(no());
+        }
+        let i: Invite = serde_json::from_slice(raw).map_err(|_| no())?;
+        check_name(&i.name)?;
+        i.at.iter().try_for_each(|a| address(a).map(drop))?;
+        if i.at.is_empty() {
+            return Err(no());
+        }
+        Ok(i)
+    }
+}
+
+type All = BTreeMap<String, Known>;
+
+fn path() -> Result<PathBuf> {
+    let home = access::home().map_err(|e| bad(e.to_string()))?;
+    Ok(home.join(FILE))
+}
+
+fn read(path: &Path) -> Result<All> {
+    let trouble = |e: io::Error| bad(format!("{}: {e}", path.display()));
+    let f = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(All::new()),
+        Err(e) => return Err(trouble(e)),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if f.metadata().map_err(trouble)?.permissions().mode() & 0o077 != 0 {
+            return Err(bad(format!(
+                "{} is readable by other users; run `chmod 600` on it",
+                path.display()
+            )));
+        }
+    }
+    let mut text = Vec::new();
+    f.take(MAX).read_to_end(&mut text).map_err(trouble)?;
+    // Not what is wrong with it: that would quote a token.
+    serde_json::from_slice(&text).map_err(|_| {
+        bad(format!(
+            "{} does not read: repair or remove it",
+            path.display()
+        ))
+    })
+}
+
+/// Every host that was joined, by name.
+pub fn all() -> Result<All> {
+    read(&path()?)
+}
+
+/// The host `name`, if it was joined.
+pub fn find(name: &str) -> Result<Option<Known>> {
+    Ok(all()?.remove(name))
+}
+
+fn owner_only() -> fs::OpenOptions {
+    let mut o = fs::OpenOptions::new();
+    o.write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    o
+}
+
+/// Changes the list, one program at a time.
+pub fn change<T>(f: impl FnOnce(&mut All) -> Result<T>) -> Result<T> {
+    let path = path()?;
+    let trouble = |e: io::Error| bad(format!("{}: {e}", path.display()));
+    let dir = path.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(dir).map_err(trouble)?;
+    let lock = owner_only()
+        .create(true)
+        .truncate(false)
+        .open(dir.join("hosts.lock"))
+        .map_err(trouble)?;
+    lock.lock().map_err(trouble)?;
+    let mut all = read(&path)?;
+    let out = f(&mut all)?;
+    let text = serde_json::to_vec_pretty(&all).map_err(|e| trouble(e.into()))?;
+    let tmp = dir.join(format!("{FILE}.tmp"));
+    let _ = fs::remove_file(&tmp);
+    let done = owner_only()
+        .create_new(true)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(&text).and_then(|()| f.sync_all()))
+        .and_then(|()| fs::rename(&tmp, &path));
+    if done.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    done.map_err(trouble)?;
+    Ok(out)
+}
+
+/// A new token, as the host makes them too.
+fn new_token() -> Result<String> {
+    let mut b = [0u8; 32];
+    getrandom::fill(&mut b).map_err(|_| bad("the system gave no random bytes"))?;
+    Ok(format!("sct_{}", crypto::hex(&b)))
+}
+
+fn block<T>(f: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| bad(e.to_string()))?
+        .block_on(f)
+}
+
+/// Uses up an invite and remembers the host as `name`. Returns the account's
+/// name.
+pub fn join(invite: &Invite, name: &str, label: Option<String>) -> Result<String> {
+    check_name(name)?;
+    let token = new_token()?;
+    let k = Known {
+        at: invite.at.clone(),
+        tls_name: invite.tls_name.clone(),
+        ca: invite.ca.clone(),
+        token: token.clone(),
+        client: None,
+    };
+    if find(name)?.is_some_and(|old| old.ca != k.ca) {
+        return Err(bad(format!(
+            "you joined another host as {name:?}: choose a name with --as, or `sc host forget {name}` first"
+        )));
+    }
+    let way = k.way()?;
+    let ask = Ask::Join {
+        code: invite.code.clone(),
+        token,
+        label,
+    };
+    // Twice: the code works once, and an answer can get lost.
+    let signed: Signed = block(async {
+        for last in [false, true] {
+            let done = async { Client::through(&way, None).await?.ask(&ask).await }.await;
+            match done {
+                Err(HostError::Silent | HostError::Unreachable(_) | HostError::Strange(_))
+                    if !last => {}
+                done => return Ok(done?),
+            }
+        }
+        unreachable!("the last try returns")
+    })?;
+    change(|all| {
+        all.insert(name.into(), k);
+        Ok(())
+    })?;
+    Ok(signed.who)
+}
+
+/// Asks the joined host `name` something.
+pub fn ask<T: serde::de::DeserializeOwned>(name: &str, ask: &Ask) -> Result<T> {
+    let k = find(name)?.ok_or_else(|| bad(format!("no host named {name:?} was joined here")))?;
+    let way = k.way()?;
+    block(async {
+        let mut c = Client::through(&way, Some(k.token.clone())).await?;
+        Ok(c.ask(ask).await?)
+    })
+}
+
+/// Tries each address of `name` by itself: its answer in milliseconds, or
+/// what is wrong.
+pub fn try_each(name: &str) -> Result<Vec<(String, std::result::Result<u128, String>)>> {
+    let k = find(name)?.ok_or_else(|| bad(format!("no host named {name:?} was joined here")))?;
+    let way = k.way()?;
+    block(async {
+        let mut out = Vec::new();
+        for (said, one) in k.at.iter().zip(&way.at) {
+            let only = Way {
+                at: vec![one.clone()],
+                ..way.clone()
+            };
+            let began = std::time::Instant::now();
+            let got = Client::through(&only, Some(k.token.clone())).await;
+            out.push((
+                said.clone(),
+                got.map(|_| began.elapsed().as_millis())
+                    .map_err(|e| e.to_string()),
+            ));
+        }
+        Ok(out)
+    })
+}
+
+/// Renews the token of the connection `c` to `name` when it ends soon. What
+/// goes wrong is left for the next time: the work itself is done.
+pub(crate) async fn keep_signed_in(name: &str, c: &mut Client) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+    if c.expires.is_none_or(|e| e - now > RENEW_BEFORE) {
+        return;
+    }
+    let Ok(token) = new_token() else { return };
+    let ask = Ask::Renew {
+        token: token.clone(),
+    };
+    // If the answer is lost, the old token goes on, and the new one, which
+    // nobody has then, ends by itself.
+    if c.ask::<Signed>(&ask).await.is_ok() {
+        let _ = change(|all| {
+            if let Some(k) = all.get_mut(name) {
+                k.token = token;
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addresses_are_read_as_people_write_them() {
+        let ok = |s: &str| address(s).unwrap_or_else(|_| panic!("{s}"));
+        assert_eq!(ok("host.example"), ("host.example".into(), PORT));
+        assert_eq!(ok("192.0.2.1:99"), ("192.0.2.1".into(), 99));
+        assert_eq!(ok("[2001:db8::1]:99"), ("2001:db8::1".into(), 99));
+        assert_eq!(ok("2001:db8::1"), ("2001:db8::1".into(), PORT));
+        for no in [
+            "",
+            ":99",
+            "a:0",
+            "a:x",
+            "[2001:db8::1",
+            "a b",
+            "a/b",
+            "me@a",
+        ] {
+            assert!(address(no).is_err(), "{no}");
+        }
+    }
+
+    #[test]
+    fn t251_an_invite_survives_a_chat_and_a_cut_one_is_noticed() {
+        let i = Invite {
+            name: "studio".into(),
+            at: vec!["host.example".into(), "192.0.2.1:99".into()],
+            tls_name: "sc-host".into(),
+            ca: "-----BEGIN CERTIFICATE-----\n".into(),
+            code: "sct_x".into(),
+        };
+        let t = i.text();
+        assert!(Invite::read(&t).unwrap() == i);
+        let (a, b) = t.split_at(90);
+        assert!(
+            Invite::read(&format!("Here you go:\n  {a}\n  {b}\nBad feed? Ask.\n")).unwrap() == i
+        );
+        for cut in [
+            &t[..t.len() - 1],
+            &t[..t.len() - 3],
+            &t[..20],
+            "hello",
+            INVITE,
+            "",
+        ] {
+            assert!(Invite::read(cut).is_err(), "{cut}");
+        }
+        for odd in [
+            Invite {
+                at: vec![],
+                ..i.clone()
+            },
+            Invite {
+                at: vec!["a/b".into()],
+                ..i.clone()
+            },
+            Invite {
+                name: "../x".into(),
+                ..i.clone()
+            },
+        ] {
+            assert!(Invite::read(&odd.text()).is_err());
+        }
+    }
+}

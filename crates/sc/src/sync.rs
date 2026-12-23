@@ -53,10 +53,13 @@ pub struct Welcome {
     /// The account the token belongs to: the name everything goes under.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub who: Option<String>,
+    /// When the token stops working, in ms since 1970.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires: Option<i64>,
 }
 
 /// A request.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "ask", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Ask {
     /// Is anyone there?
@@ -65,6 +68,33 @@ pub enum Ask {
     Ready {},
     /// The host's own numbers, for a host admin.
     Numbers {},
+    /// Uses up an invite: from then on `token` works. The only request that
+    /// changes something without a sign-in. Answered with [`Signed`].
+    Join {
+        /// The invite's code.
+        code: String,
+        /// A new token, chosen by the client. So an answer that was lost can
+        /// be asked for again.
+        token: String,
+        /// What this computer is called in the list of tokens; the invite's
+        /// label if nothing is said.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
+    /// Makes `token`, new, work in place of the one that signed in, which
+    /// goes on for a day. Answered with [`Signed`].
+    Renew {
+        /// As in [`Ask::Join`].
+        token: String,
+    },
+    /// The tokens of the person who signed in and of their agents. Answered
+    /// with a list of [`TokenLine`].
+    Tokens {},
+    /// Ends one of those now: a computer was lost, say.
+    Revoke {
+        /// Its number.
+        id: i64,
+    },
     /// The repositories this token can see. Answered with [`Repositories`].
     Repositories {},
     /// A repository's branches. Answered with [`Refs`].
@@ -112,6 +142,43 @@ pub enum Ask {
         /// Approvals and check results that go with the commits.
         records: Vec<Records>,
     },
+}
+
+impl fmt::Debug for Ask {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Some hold a token.
+        let v = serde_json::to_value(self).unwrap_or_default();
+        write!(f, "Ask({})", v["ask"].as_str().unwrap_or("?"))
+    }
+}
+
+/// The answer to [`Ask::Join`] and [`Ask::Renew`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Signed {
+    /// The account's name.
+    pub who: String,
+    /// When the new token stops working, in ms since 1970.
+    pub expires: i64,
+}
+
+/// A token without its secret.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TokenLine {
+    /// Its number.
+    pub id: i64,
+    /// Whose: the person or one of their agents.
+    pub account: String,
+    /// What it is for.
+    pub label: String,
+    /// `works`, `expired` or `revoked`; of an invite `invite` until it is used,
+    /// then `used`.
+    pub state: String,
+    /// Works until, in ms since 1970.
+    pub expires: i64,
+    /// Last used, to within an hour.
+    pub last_used: Option<i64>,
+    /// The one asking.
+    pub this: bool,
 }
 
 /// The answer to [`Ask::Push`].

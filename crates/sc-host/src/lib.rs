@@ -20,6 +20,7 @@ pub mod quota;
 pub mod record;
 mod schema;
 pub mod server;
+pub mod setup;
 mod transfer;
 pub mod uploads;
 

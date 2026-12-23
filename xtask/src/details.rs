@@ -75,12 +75,13 @@ fn is_example(ip: IpAddr) -> bool {
     }
 }
 
-/// A host's name that is nobody's: `host.example`, `localhost`, `<name>`.
+/// A host's name that is nobody's: `host.example`, `localhost`, `<name>`, and
+/// `studio`, what the host in docs/host.md calls itself.
 fn is_example_host(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     let last = n.rsplit('.').next().unwrap_or("");
     n.is_empty()
-        || ["localhost", "host"].contains(&n.as_str())
+        || ["localhost", "host", "studio"].contains(&n.as_str())
         || USERS.contains(&n.as_str())
         || ["example", "test", "invalid"].contains(&last)
         || ["example.com", "example.org", "example.net"]
@@ -274,7 +275,7 @@ mod tests {
     #[test]
     fn examples_and_code_are_not() {
         for l in [
-            "sc clone sc://host.example/game game",
+            "sc clone sc://host.example/game game; sc clone sc://studio/game",
             "sc://host[:port]/repository, sc://<name>:7420/game, sc://localhost:{}/{repo}",
             "sc://192.0.2.7/game sc://[::1]:7420/game sc://[2001:db8::7]/game",
             "SC_HOST_LISTEN=127.0.0.1:7420 or 0.0.0.0:7420 or [::]:7420",

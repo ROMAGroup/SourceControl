@@ -6,7 +6,7 @@ use hosted::*;
 use rcgen::KeyPair;
 use sc::host::{Client, HostError};
 use sc::packet::{Frame, HEADER_LEN, Kind};
-use sc::sync::{Ask, Fault, FaultKind, Hello, Ready, Repositories};
+use sc::sync::{Ask, Fault, FaultKind, Hello, Ready, Repositories, Signed};
 use sc::transport::{self, Framed};
 use sc_host::DbError;
 use sc_host::accounts;
@@ -137,6 +137,61 @@ async fn t235_wrong_tokens_slow_down_only_themselves_and_all_sound_alike() {
     let failed: Vec<_> = lines.iter().filter(|l| l.what == "sign-in").collect();
     assert_eq!(failed.len(), 1, "a flood is one line");
     assert_eq!(failed[0].address.as_deref(), Some("127.0.0.1"));
+    h.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn t251_guessing_an_invite_costs_what_guessing_a_token_does() {
+    let h = start(|s| {
+        s.rates.failures = [Rate {
+            burst: 2.0,
+            each_second: 0.001,
+        }; 4];
+        s.greet = Duration::from_millis(200);
+    })
+    .await;
+    // A token is no invite either.
+    let ada = h.token("ada").1;
+    let mut said = Vec::new();
+    for code in [ada.as_str(), &format!("sct_{}", "0".repeat(64)), ""] {
+        let mut c = Client::connect(&h.at, None).await.unwrap();
+        let ask = Ask::Join {
+            code: code.into(),
+            token: format!("sct_{}", "1".repeat(64)),
+            label: None,
+        };
+        said.push(fault(c.ask::<Signed>(&ask).await));
+        // One guess for a connection.
+        assert!(c.ask::<Ready>(&Ask::Ready {}).await.is_err());
+    }
+    assert!(
+        said.iter()
+            .all(|f| f.message == said[0].message && f.kind == FaultKind::SignIn)
+    );
+    assert!(said[0].retry_ms.is_none() && said[2].retry_ms.is_some());
+    h.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn t251_an_agent_cannot_touch_its_persons_tokens() {
+    let h = start(|_| {}).await;
+    h.db.write("agent", LONG, |tx| {
+        accounts::add_account(tx, "builder", Some(("ada", "model-5")), false, 1 << 30)
+    })
+    .unwrap();
+    let (ada, _) = h.token("ada");
+    let mut c = h.sign_in(&h.token("builder").1).await.unwrap();
+    let token = format!("sct_{}", "1".repeat(64));
+    for ask in [
+        Ask::Tokens {},
+        Ask::Revoke { id: ada },
+        Ask::Renew { token },
+    ] {
+        let f = fault(c.ask::<serde_json::Value>(&ask).await);
+        assert_eq!(f.kind, FaultKind::NotAllowed, "{ask:?}");
+    }
+    let still = h.db.read("still", |v| accounts::still(v, ada)).unwrap();
+    assert!(still.is_some());
     h.end().await;
 }
 
