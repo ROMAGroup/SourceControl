@@ -424,8 +424,10 @@ pub(super) fn cannot(h: &Harness, program: &Path) -> Option<String> {
 
 /// What `--version` says. The program is the person's, and has no task yet.
 fn version(h: &Harness, program: &Path) -> Option<[u64; 3]> {
-    let mut p = started::harness(program, h.name(), environment(h, &[]))
-        .arg("--version")
+    let mut c = started::program(program);
+    c.arg("--version").env_clear().envs(environment(h, &[]));
+    started::tell(&mut c, Some(h.name()));
+    let mut p = c
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

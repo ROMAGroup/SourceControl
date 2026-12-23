@@ -314,6 +314,15 @@ fn t170_codexs_commands_are_kept_from_the_persons_files() {
 #[test]
 fn t222_commands_and_tools_are_told_that_an_agent_runs_them() {
     let k = Desk::new();
+    // The one list that this cannot open again.
+    let keep = |how: &str| {
+        let s = format!("[shell_environment_policy.filters]\nPATH = \"{how}\"\n");
+        put(&k.home, &[(".codex/config.toml", s.as_bytes())]);
+    };
+    keep("include");
+    assert!(k.refused("codex", &[]).contains("filters"));
+    keep("exclude");
+    k.run("codex", &[]);
     let line = |f: &str, l: &str| {
         let s = fs::read_to_string(k.out.with_extension(f)).unwrap();
         assert!(s.lines().any(|x| x == l), "{l}: {s}");
@@ -350,15 +359,6 @@ fn t222_commands_and_tools_are_told_that_an_agent_runs_them() {
         .find(|l| l.starts_with("shell_environment_policy="));
     let want = format!("],{who},include_only=['*']}}");
     assert!(policy.is_some_and(|l| l.ends_with(&want)), "{s}");
-    // The one list that this cannot open again.
-    let keep = |how: &str| {
-        let s = format!("[shell_environment_policy.filters]\nPATH = \"{how}\"\n");
-        put(&k.home, &[(".codex/config.toml", s.as_bytes())]);
-    };
-    keep("include");
-    assert!(k.refused("codex", &[]).contains("filters"));
-    keep("exclude");
-    k.run("codex", &[]);
 }
 
 /// A harness that would ignore what it is told, or has no sandbox for it, is

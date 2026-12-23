@@ -314,10 +314,12 @@ fn good_name(n: &str) -> bool {
         && !n.starts_with('-')
 }
 
-/// SourceControl's own variables hold keys and sign-ins: no agent gets one.
-/// Windows reads names in any case, so this does too.
+/// SourceControl's own variables hold keys and sign-ins, and say who is
+/// working: no agent gets one of yours. Windows reads names in any case, so
+/// this does too.
 fn own_variable(name: &str) -> bool {
-    name.to_ascii_uppercase().starts_with("SC_")
+    let n = name.to_ascii_uppercase();
+    n.starts_with("SC_") || n == started::STARTED_FOR
 }
 
 /// Reads a file of at most `max` bytes; anything but a plain file, which
@@ -1476,11 +1478,12 @@ pub fn run(
     // can tell that they still run (Windows would keep them from writing).
     #[cfg(unix)]
     let _ = errors.try_lock();
-    let mut env = environment(&ask.harness, &ask.env);
-    env.extend(l.env.into_iter().map(|(k, v)| (k.into(), v.into())));
-    let mut c = started::harness(&program, &r.harness, env);
+    let mut c = started::program(&program);
     c.args(&l.args)
         .current_dir(&r.workspace)
+        .env_clear()
+        .envs(environment(&ask.harness, &ask.env))
+        .envs(l.env)
         // Any `sc` it runs by itself is an agent's too.
         .env("SC_AGENT", &r.harness)
         .env("SC_PERSON", r.person.as_deref().unwrap_or(""))
@@ -1489,6 +1492,8 @@ pub fn run(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(errors);
+    // Also when `SC_AGENT` gets lost on the way (T222).
+    started::tell(&mut c, Some(&r.harness));
     let mut reader = Reader::new(ask.harness.output());
     let started = Running::start(&mut c, &r.id, Some(guard));
     // Our own hold on the error output, which is also a lock.

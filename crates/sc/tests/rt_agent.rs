@@ -1470,20 +1470,12 @@ fn rtb_10_no_key_and_no_second_run_for_an_agent() {
     let hub = Hub::start();
     let d = game(&hub);
     script(&hub, "robot", "env");
-    let mut c = hub.net.sc(&d);
-    let e = common::fails(
-        c.args([
-            "agent",
-            "run",
-            "x",
-            "--harness",
-            "robot",
-            "--env",
-            "sc_vault_key",
-        ]),
-        2,
-    );
-    assert!(e.contains("never one of"), "{e}");
+    for own in ["sc_vault_key", "sourcecontrol_started_for"] {
+        let mut c = hub.net.sc(&d);
+        c.args(["agent", "run", "x", "--harness", "robot", "--env", own]);
+        let e = common::fails(&mut c, 2);
+        assert!(e.contains("never one of"), "{e}");
+    }
     put(
         &hub.net.home(),
         &[(
@@ -1494,23 +1486,29 @@ fn rtb_10_no_key_and_no_second_run_for_an_agent() {
     let mut c = hub.net.sc(&d);
     let e = common::fails(c.args(["agent", "run", "x", "--harness", "robot"]), 2);
     assert!(e.contains("never passed on"), "{e}");
-    // Leaving out its name does not let an agent start another.
-    harness(
-        &hub,
-        "robot",
-        json!([{"sh": format!(
-            // Once: were it let, that run would start the next one, and so on.
-            "cd '{}' && mkdir ../once && env -u SC_AGENT SC_HOME='{}' \"$SC\" agent run y --harness robot",
-            d.display(),
-            hub.net.home().display()
-        )}]),
-    );
-    let r = run_as(&hub, &d, "x", &["--shell"]);
-    assert!(
-        r["summary"].as_str().unwrap().contains("already inside"),
-        "{r}"
-    );
-    assert_eq!(runs(&hub, &d).as_array().unwrap().len(), 1);
+    // Leaving out its name, in one place or both, does not let an agent start
+    // another.
+    for (n, (lost, why)) in [
+        ("-u SC_AGENT", "does not start other agents"),
+        ("-u SC_AGENT -u SOURCECONTROL_STARTED_FOR", "already inside"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        harness(
+            &hub,
+            "robot",
+            json!([{"sh": format!(
+                // Once: were it let, that run would start the next one, and so on.
+                "cd '{}' && mkdir ../once{n} && env {lost} SC_HOME='{}' \"$SC\" agent run y --harness robot",
+                d.display(),
+                hub.net.home().display()
+            )}]),
+        );
+        let r = run_as(&hub, &d, "x", &["--shell"]);
+        assert!(r["summary"].as_str().unwrap().contains(why), "{r}");
+        assert_eq!(runs(&hub, &d).as_array().unwrap().len(), n + 1);
+    }
 }
 
 /// Tools held by a program that is no part of the run (so nothing ends it)

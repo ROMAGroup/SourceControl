@@ -199,6 +199,11 @@ only when all of its work is confirmed on its branch in your repository.
   not private. The first line of your task is in it all the same.
 - Of your environment it gets what any program needs and its own harness's
   sign-in. `--env NAME` passes on more.
+- `sc` run by it, or by anything it starts, is an agent's and does nothing that
+  only a person may (T222). Codex is told to leave that in for its commands;
+  it is not started on settings of yours that list which variables to keep
+  (`include` in `shell_environment_policy.filters`), unless you say
+  `--whole-computer`.
 
 ### Harnesses
 | Harness | Started with | Commands |

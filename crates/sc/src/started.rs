@@ -11,7 +11,7 @@
 //! It is as good as `SC_AGENT` is: a program that takes the variable away is
 //! a person again (T56).
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::process::Command;
 use std::sync::OnceLock;
 
@@ -41,25 +41,20 @@ pub fn agent() -> Option<String> {
     })
 }
 
-/// A program to start. The only way to one in this crate, but for
-/// [`harness`].
+/// A program to start. The only way to one in this crate.
 pub fn program(name: impl AsRef<OsStr>) -> Command {
     let mut c = Command::new(name);
-    c.env(STARTED_FOR, AGENT.get().map_or(NOBODY, |a| a));
+    tell(&mut c, None);
     c
 }
 
-/// The program of a harness, for a run of `agent`. It gets `env` and nothing
-/// else of ours, but for whom it was started: that comes last, so nothing in
-/// `env` can take its place.
-pub(crate) fn harness(
-    name: impl AsRef<OsStr>,
-    agent: &str,
-    env: impl IntoIterator<Item = (OsString, OsString)>,
-) -> Command {
-    let mut c = Command::new(name);
-    c.env_clear().envs(env).env(STARTED_FOR, agent);
-    c
+/// Says to `c` whom it is started for: `agent`, or else who this `sc` acts
+/// for. Clearing its variables takes that away too, and others can be set in
+/// its place: whoever does either says it again, last.
+pub fn tell(c: &mut Command, agent: Option<&str>) {
+    let agent = agent.filter(|a| !a.trim().is_empty());
+    let who = agent.unwrap_or_else(|| AGENT.get().map_or(NOBODY, |a| a));
+    c.env(STARTED_FOR, who);
 }
 
 /// A check or an audit: a command line for the system's shell, with nothing
