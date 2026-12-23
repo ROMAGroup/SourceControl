@@ -2228,14 +2228,17 @@ impl Repo {
             )));
         }
         // What goes into the commit as its rules is what the files in it were
-        // judged by, also when the file changes while this runs.
-        let rules = pol.text().as_bytes();
+        // judged by, also when the file changes while this runs: as it was
+        // listed, and below as it was read to be stored.
+        let judged_by = |class: Class, key: &str| {
+            let rules = pol.text().as_bytes();
+            key == match class {
+                Class::Public => blob_id(rules),
+                _ => content_hash(rules),
+            }
+        };
         if let Some(e) = entries.iter().find(|e| e.rel == policy::POLICY_FILE)
-            && e.key
-                != match e.class {
-                    Class::Public => blob_id(rules),
-                    _ => content_hash(rules),
-                }
+            && !judged_by(e.class, &e.key)
         {
             return Err(RepoError::Changed(policy::POLICY_FILE.into()));
         }
@@ -2279,9 +2282,18 @@ impl Repo {
             .map(|c| c.path.as_str())
             .collect();
         let into = merge.as_ref().map_or("", |m| &m.branch);
+        #[cfg(test)]
+        stream::tests::keyed();
         let files = stream::judge_files(&changed, &conflicted, into)?;
         #[cfg(test)]
         stream::tests::judged();
+        // The rules are read again to be stored. Swapped in between, they
+        // would go in with nobody asked about them.
+        if let Some(f) = files.iter().find(|f| f.rel == policy::POLICY_FILE)
+            && !judged_by(f.class, f.key())
+        {
+            return Err(RepoError::Changed(policy::POLICY_FILE.into()));
+        }
         let file_at: HashMap<&str, &ChangedFile> =
             files.iter().map(|f| (f.rel.as_str(), f)).collect();
 
