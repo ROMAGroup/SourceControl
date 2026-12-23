@@ -1033,10 +1033,12 @@ pub(super) mod tests {
     type Hook = RefCell<Option<Box<dyn FnOnce()>>>;
 
     thread_local! {
-        /// Runs once between a commit's two passes, once after a checkout
+        /// Runs once between listing the files of a commit and reading them,
+        /// once between a commit's two passes, once after a checkout
         /// was decided on and before it stages, and once between its staging
         /// and its first rename: the moments another program could change a
         /// file, which no test could hit from outside.
+        static KEYED: Hook = const { RefCell::new(None) };
         static JUDGED: Hook = const { RefCell::new(None) };
         static LISTED: Hook = const { RefCell::new(None) };
         static STAGED: Hook = const { RefCell::new(None) };
@@ -1046,6 +1048,10 @@ pub(super) mod tests {
         if let Some(f) = h.with(|h| h.borrow_mut().take()) {
             f();
         }
+    }
+
+    pub fn keyed() {
+        run(&KEYED);
     }
 
     pub fn judged() {
@@ -1226,6 +1232,34 @@ pub(super) mod tests {
         let err = e.commit().unwrap_err();
         assert!(matches!(err, RepoError::Changed(_)), "{err}");
         assert_eq!(e.repo.head().unwrap().unwrap(), tip);
+    }
+
+    /// The rules in a commit are the ones its files were judged by: the first
+    /// time they are stored, when they changed, and when a half-saved file
+    /// was empty for a moment (nothing public, so nothing to ask about).
+    #[test]
+    fn rules_swapped_before_they_are_read_again_are_not_committed() {
+        let closed = "public **\nprivate secret/**\nprivate more/**\n";
+        for (first, judged) in [(true, closed), (false, closed), (false, "")] {
+            let e = env();
+            let p = e.put("secret/plan.txt", "the plan");
+            let tip = (!first).then(|| e.commit().unwrap());
+            let rules = e.put(policy::POLICY_FILE, judged);
+            let to = rules.clone();
+            KEYED.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move || fs::write(&to, "public **\n").unwrap()));
+            });
+            let err = e.commit().unwrap_err();
+            assert!(
+                matches!(&err, RepoError::Changed(p) if p == policy::POLICY_FILE),
+                "{judged:?}: {err}"
+            );
+            assert_eq!(e.repo.head().unwrap(), tip);
+            // Put back and run again, as told: it goes through.
+            fs::write(&rules, closed).unwrap();
+            assert!(p.exists());
+            e.commit().unwrap();
+        }
     }
 
     /// Files up to the budget are kept, the rest are read again; either way

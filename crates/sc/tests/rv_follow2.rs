@@ -843,3 +843,27 @@ fn g22_new_rules_from_github_do_not_land_in_the_shared_repository() {
     assert!(!rules.contains("theirs"), "{said}");
     assert!(said.contains(".sc-visibility changed"), "{said}");
 }
+
+/// Found in review (RV96-39): a branch with nothing of ours moves along with
+/// a rewrite, but not in the middle of a merge: what it is merged into would
+/// be another commit.
+#[test]
+fn g23_no_moving_along_with_a_rewrite_during_a_merge() {
+    let w = World::new(&[("a.rs", b"a\n")]);
+    let d = w.following("mine", false);
+    w.at(&d, &["switch", "-c", "x"]);
+    put(&d, &[("a.rs", b"x\n")]);
+    w.at(&d, &["commit", "-m", "x"]);
+    w.at(&d, &["switch", "main"]);
+    w.theirs(&[("a.rs", b"theirs\n")], "two");
+    w.at(&d, &["github", "pull"]);
+    assert_eq!(w.go(&d, &["merge", "x"]).0, Some(1));
+    // Settled on what main has, so no file here is changed.
+    w.at(&d, &["resolve", "a.rs", "--take", "ours"]);
+    let before = w.at(&d, &["log", "--json"]);
+    w.rewrite(&[("b.rs", b"b\n")], "again");
+    let (_, said) = w.go(&d, &["github", "pull"]);
+    assert_eq!(w.at(&d, &["log", "--json"]), before, "{said}");
+    assert!(!d.join("b.rs").exists(), "{said}");
+    w.at(&d, &["commit", "-m", "joined"]);
+}

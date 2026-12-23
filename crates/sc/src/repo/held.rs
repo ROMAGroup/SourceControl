@@ -53,7 +53,7 @@ struct HeldFile {
 struct Gone {
     #[serde(default, skip_serializing_if = "is_false")]
     never: bool,
-    /// The names they had, folded.
+    /// The names they had, folded. None for what was only shown.
     names: BTreeSet<String>,
 }
 
@@ -73,11 +73,11 @@ impl Closed {
         self.files.is_empty() && self.contents.is_empty()
     }
 
-    /// The contents `hash` were in `path`, closed.
-    fn note(&mut self, hash: String, never: bool, path: &str) {
+    /// The contents `hash` are closed; they were in `path`, if it is known.
+    fn note(&mut self, hash: String, never: bool, path: Option<&str>) {
         let g = self.contents.entry(hash).or_default();
         g.never |= never;
-        g.names.insert(fold_name(path));
+        g.names.extend(path.map(fold_name));
     }
 
     /// `path` is closed. What was `never` stays that.
@@ -137,7 +137,7 @@ impl Repo {
         match fs::read(self.held_path()) {
             Ok(b) => serde_json::from_slice(&b).map_err(|_| {
                 RepoError::Corrupt(format!(
-                    "{} is damaged. It says which files here were private or never stored before the rules changed. See that `sc status` shows none of those as public, then delete it",
+                    "{} is damaged. It says which files here were private or never stored before the rules changed. This is a person's to settle: see that `sc status` shows none of those as public, then delete it",
                     self.held_path().display()
                 ))
             }),
@@ -151,7 +151,7 @@ impl Repo {
             return Ok(());
         }
         let raw = serde_json::to_vec(held).map_err(|e| RepoError::Corrupt(e.to_string()))?;
-        Ok(vault::write_atomic(&self.held_path(), &raw)?)
+        Ok(vault::write_atomic_as(&self.held_path(), &raw, true)?)
     }
 
     /// The rules in `s`. `None` when they cannot be read here (private, and
@@ -205,7 +205,7 @@ impl Repo {
                 })
             };
             if !stay.contains(k) && !public() {
-                held.now.note(k.to_string(), false, p);
+                held.now.note(k.to_string(), false, Some(p));
             }
         }
         // Private files that come, which may lie here under the rules of
@@ -284,7 +284,7 @@ impl Repo {
             let Some(e) = next.get(p) else { continue };
             held.now.files.remove(p);
             if let Some(hash) = h.hash.clone().filter(|hash| *hash != e.key) {
-                held.now.note(hash, h.never, p);
+                held.now.note(hash, h.never, Some(p));
             }
         }
         self.write_held(&was, &held)
@@ -301,24 +301,67 @@ impl Repo {
         self.write_held(&was, &held)
     }
 
-    /// The contents of `path` in `commit` were written out for somebody: if
-    /// they are private they are known here from now on, also when that
-    /// commit was never the current one. Only a help: reading goes on in a
-    /// repository that cannot be written.
-    pub fn shown(&self, commit: &str, path: &str, v: Option<&Vault>) {
+    /// The contents of `path` in `commit` are about to be written out for
+    /// somebody: if they are private they are known here from now on, also
+    /// when that commit was never the current one.
+    pub fn shown(&self, commit: &str, path: &str, v: Option<&Vault>) -> Result<()> {
+        match self.snapshot(commit, v)?.get(path) {
+            Some(e) if e.class == Class::Private => self.note_private(&e.key, Some(path)),
+            _ => Ok(()),
+        }
+    }
+
+    /// [`Repo::shown`] for `data`, which comes straight from the vault and
+    /// goes to `out`, or to the screen: often on its way to a file.
+    pub fn shown_from_vault(&self, out: Option<&Path>, data: &[u8]) -> Result<()> {
+        // As it is called in a commit, when it lands in this repository.
+        let at = out.and_then(|o| {
+            let dir = fs::canonicalize(Path::new(".").join(o.parent()?)).ok()?;
+            let root = fs::canonicalize(&self.root).ok()?;
+            let path = dir.strip_prefix(root).ok()?.join(o.file_name()?);
+            Some(path.to_string_lossy().replace('\\', "/"))
+        });
+        if at.is_none() && (data.len() as u64) < MIN_CONTENTS {
+            // A commit knows such short contents only with their name, so a
+            // note is of no use, and its hash would confirm a guess.
+            return Ok(());
+        }
+        let hash = crypto::hex(blake3::hash(data).as_bytes());
+        self.note_private(&hash, at.as_deref())
+    }
+
+    /// Private contents get out: a commit asks before it stores them in the
+    /// open. An error when that cannot be noted, so that nothing is written
+    /// out unnoticed; but reading goes on in a repository that cannot be
+    /// written, because nothing can be committed there either.
+    fn note_private(&self, hash: &str, path: Option<&str>) -> Result<()> {
+        if self.bare {
+            return Ok(());
+        }
+        let known = |held: &Held| {
+            let g = held.now.contents.get(hash);
+            g.is_some_and(|g| path.is_none_or(|p| g.names.contains(&fold_name(p))))
+        };
+        if known(&self.read_held()?) {
+            return Ok(());
+        }
         let note = || -> Result<()> {
-            let s = self.snapshot(commit, v)?;
-            let Some(e) = s.get(path).filter(|e| e.class == Class::Private) else {
-                return Ok(());
-            };
             let _lock = self.lock()?;
             let was = self.read_held()?;
             let mut held = was.clone();
-            held.now.note(e.key.clone(), false, path);
+            held.now.note(hash.to_string(), false, path);
             self.write_held(&was, &held)
         };
-        if !self.bare {
-            let _ = note();
+        match note() {
+            Err(RepoError::Io(e))
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+                ) =>
+            {
+                Ok(())
+            }
+            r => r,
         }
     }
 
@@ -490,7 +533,7 @@ impl Repo {
         };
         for (p, k) in private_in(before.parent_snap).chain(private_in(&theirs)) {
             if !stay.contains(k) {
-                held.now.note(k.to_string(), false, p);
+                held.now.note(k.to_string(), false, Some(p));
             }
         }
         self.write_held(&was, &held)
@@ -529,7 +572,7 @@ impl Repo {
                 // It says itself what it is.
             } else if gone() {
                 if let Some(hash) = h.hash.clone() {
-                    held.now.note(hash, h.never, p);
+                    held.now.note(hash, h.never, Some(p));
                 }
             } else {
                 continue;
@@ -559,9 +602,9 @@ impl Repo {
                 held.now.hold(p, h.never, h.hash.clone());
             }
             for (k, g) in &said.contents {
-                for name in &g.names {
-                    held.now.note(k.clone(), g.never, name);
-                }
+                held.now.note(k.clone(), g.never, None);
+                let now = held.now.contents.entry(k.clone()).or_default();
+                now.names.extend(g.names.iter().cloned());
             }
         }
         self.write_held(&was, &held)

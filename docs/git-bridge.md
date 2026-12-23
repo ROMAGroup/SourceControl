@@ -23,6 +23,9 @@ inside a SourceControl repository.
   vault too. Without a vault the import is refused, or with
   `--skip-private` they are left out and listed. `never` files are never
   stored and are listed.
+- **Into a repository without rules** everything comes in as private. When
+  you then write rules that make those files public, the next commit asks
+  once for all of them (`--allow-exposure`).
 - **Refused, with nothing moved:**
   - a public file that looks like a secret in any commit, even one deleted
     later. A first pass reads and checks every new commit and writes

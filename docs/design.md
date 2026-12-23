@@ -296,6 +296,8 @@ machine. `sc clone`, `sc push`, `sc pull`.
   any merge, fast-forwards included. A landing writes no new file
   contents, only directories and a merge commit by the agent that asked,
   and is journaled as `land`. `t83_*` to `t89_*`.
+- **The landing queue (`sc queue`)** lands branches on a protected branch one
+  after another, each tested as `main` will be with it: [queue.md](queue.md).
 - **Both sides moved:** `sc pull` changes nothing and says so;
   `sc pull --take-remote` takes the remote's version and keeps yours on a
   `backup/...` branch.

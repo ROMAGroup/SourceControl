@@ -42,9 +42,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 /// How bad a finding is, lowest first.
@@ -318,6 +319,8 @@ pub struct AuditContext<'a> {
     /// Makes a new copy for a red team that runs the checks: the change
     /// with the target branch's held-out tests. The caller removes it.
     pub fresh_copy: &'a dyn Fn() -> std::io::Result<std::path::PathBuf>,
+    /// Set to end whatever runs. The result then means nothing.
+    pub stop: &'a AtomicBool,
 }
 
 /// Runs one audit.
@@ -1039,7 +1042,7 @@ fn checks_pass(
         let left = deadline.saturating_duration_since(Instant::now());
         // The project's own checks run in their usual environment; only an
         // audit's own command gets Python isolated.
-        match run_shell(cmd, dir, &envs, false, left, out) {
+        match run_shell(cmd, dir, &envs, false, left, ctx.stop, u64::MAX, out) {
             Ok(Some(s)) if s.success() => {}
             Ok(Some(_)) => return ChecksOutcome::Failed,
             Ok(None) => {
@@ -1261,7 +1264,7 @@ fn mutants(ctx: &AuditContext, timeout_secs: u64) -> (bool, Vec<AuditFinding>) {
     let mut broken_runs = Vec::new();
     for (path, site) in &chosen {
         let left = budget.saturating_sub(start.elapsed());
-        if left < per_mutant.min(budget) / 2 {
+        if ctx.stop.load(Relaxed) || left < per_mutant.min(budget) / 2 {
             out_of_time += 1;
             continue;
         }
@@ -1460,6 +1463,8 @@ fn command(cmd: &str, timeout_secs: u64, ctx: &AuditContext) -> CommandOutcome {
         &envs,
         true,
         Duration::from_secs(timeout_secs),
+        ctx.stop,
+        u64::MAX,
         &out_path,
     ) {
         Err(e) => {
@@ -1524,21 +1529,39 @@ fn command(cmd: &str, timeout_secs: u64, ctx: &AuditContext) -> CommandOutcome {
     (completed, exit, findings, output_hash, tail)
 }
 
+/// One of the rules' checks, in its usual environment, for at most
+/// `timeout` or until `stop` is set. What it prints goes to `out`.
+pub(crate) fn run_check(
+    cmd: &str,
+    cwd: &Path,
+    timeout: Duration,
+    stop: &AtomicBool,
+    out: &Path,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    run_shell(cmd, cwd, &[], false, timeout, stop, MOST_SAID, out)
+}
+
+/// Most that [`run_check`] lets a check print, so that one that never stops
+/// does not fill the disk others need.
+pub(crate) const MOST_SAID: u64 = 64 << 20;
+
 /// Runs a command through the shell in `cwd`, with no `SC_` settings but
 /// `envs` (and, for an audit command, Python isolated: `isolate_env`), no
 /// input, and everything it prints in `out`. `Ok(None)`: it did
-/// not finish in time and was stopped. On Unix, everything it started is
+/// not finish in time, printed more than `most` bytes, or `stop` was set, and it was stopped. On Unix, everything it started is
 /// stopped when it ends, before the caller reads what it wrote (RT AU-8).
+#[allow(clippy::too_many_arguments)]
 fn run_shell(
     cmd: &str,
     cwd: &Path,
     envs: &[(&str, &std::ffi::OsStr)],
     python_isolated: bool,
     timeout: Duration,
+    stop: &AtomicBool,
+    most: u64,
     out: &Path,
 ) -> std::io::Result<Option<std::process::ExitStatus>> {
-    let stdout = fs::File::create(out)?;
-    let stderr = stdout.try_clone()?;
+    let file = fs::File::create(out)?;
     let mut c = shell(cmd);
     // Its own process group, so everything it starts can be stopped with it.
     #[cfg(unix)]
@@ -1546,10 +1569,21 @@ fn run_shell(
         use std::os::unix::process::CommandExt;
         c.process_group(0);
     }
-    c.current_dir(cwd)
-        .stdin(std::process::Stdio::null())
-        .stdout(stdout)
-        .stderr(stderr);
+    c.current_dir(cwd).stdin(std::process::Stdio::null());
+    // With a limit it goes through a pipe that is closed at the end: what a
+    // check left running, which on Windows cannot always be found, then ends
+    // at its next line instead of filling the disk.
+    let kept = match most {
+        u64::MAX => {
+            c.stdout(file.try_clone()?).stderr(file);
+            None
+        }
+        _ => {
+            let (from, to) = std::io::pipe()?;
+            c.stdout(to.try_clone()?).stderr(to);
+            Some(Kept::new(from, file, most))
+        }
+    };
     if python_isolated {
         isolate_env(&mut c);
     } else {
@@ -1562,13 +1596,21 @@ fn run_shell(
     for (k, v) in envs {
         c.env(k, v);
     }
-    let mut child = c.spawn()?;
+    let child = c.spawn();
+    // Its ends of the pipe.
+    drop(c);
+    let mut child = child?;
     let group = child.id();
-    let deadline = Instant::now() + timeout;
+    // A limit too long to represent is none.
+    let deadline = Instant::now().checked_add(timeout);
+    let too_much = || kept.as_ref().is_some_and(Kept::is_full);
+    let out_of_time =
+        || deadline.is_some_and(|d| Instant::now() >= d) || stop.load(Relaxed) || too_much();
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break Some(s),
-            Ok(None) if Instant::now() >= deadline => {
+            Ok(None) if out_of_time() => {
+                stop_tree(group);
                 let _ = child.kill();
                 let _ = child.wait();
                 break None;
@@ -1582,7 +1624,80 @@ fn run_shell(
         }
     };
     stop_group(group);
-    Ok(status)
+    match kept {
+        Some(k) => k.end().map(|over| status.filter(|_| !over)),
+        None => Ok(status),
+    }
+}
+
+/// What a command prints, on its way from a pipe to a file.
+struct Kept {
+    /// Set to close the pipe at the next that comes.
+    close: std::sync::Arc<AtomicBool>,
+    /// More came than is kept, or it could not be written.
+    full: std::sync::Arc<AtomicBool>,
+    copy: std::thread::JoinHandle<std::io::Result<()>>,
+}
+
+impl Kept {
+    fn new(mut from: std::io::PipeReader, mut to: fs::File, most: u64) -> Kept {
+        let close = std::sync::Arc::new(AtomicBool::new(false));
+        let full = std::sync::Arc::new(AtomicBool::new(false));
+        let (closed, over) = (close.clone(), full.clone());
+        let copy = std::thread::spawn(move || {
+            let (mut buf, mut len) = (vec![0; 64 << 10], 0u64);
+            loop {
+                let n = match from.read(&mut buf) {
+                    Ok(0) => return Ok(()),
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                };
+                if closed.load(Relaxed) {
+                    return Ok(());
+                }
+                len += n as u64;
+                let wrote = to.write_all(&buf[..n]);
+                if wrote.is_err() || len > most {
+                    over.store(true, Relaxed);
+                    return wrote;
+                }
+            }
+        });
+        Kept { close, full, copy }
+    }
+
+    fn is_full(&self) -> bool {
+        self.full.load(Relaxed)
+    }
+
+    /// The command ended: takes what is still in the pipe, but does not wait
+    /// for ever for something it left running. Gives whether it was too much.
+    fn end(self) -> std::io::Result<bool> {
+        let until = Instant::now() + Duration::from_secs(1);
+        while !self.copy.is_finished() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        self.close.store(true, Relaxed);
+        if self.copy.is_finished() {
+            self.copy.join().expect("copying what it printed")?;
+        }
+        Ok(self.full.load(Relaxed))
+    }
+}
+
+/// Ends a running command and what it started, while it can still be found
+/// by its parent: Windows has no groups to ask afterwards.
+fn stop_tree(_leader: u32) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &_leader.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
 }
 
 /// Kills an audit's whole process group. Unix only: on Windows a process

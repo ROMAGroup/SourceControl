@@ -123,6 +123,10 @@ pub enum RepoCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Branches waiting to land on `main`: each is merged with what is there,
+    /// tested like that, and lands only when every check passes. `main`
+    /// always works, and nobody merges by hand.
+    Queue(crate::cli_queue::QueueArgs),
     /// Lock files (art, audio, levels: anything that cannot be merged) so
     /// nobody else commits a change to them until you unlock. Locks live in
     /// the remote, so every clone sees them. Public files only for now.
@@ -468,11 +472,11 @@ pub fn vault_opt() -> Result<Option<vault::Vault>, Box<dyn std::error::Error>> {
     Ok(Some(config::remember(vault::Vault::open(&dir, &key)?)?))
 }
 
-fn short(id: &str) -> &str {
+pub(crate) fn short(id: &str) -> &str {
     &id[..12.min(id.len())]
 }
 
-fn time(t: u64) -> String {
+pub(crate) fn time(t: u64) -> String {
     sc::repo::utc_time(t)
 }
 
@@ -771,6 +775,7 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 }
             }
         }
+        RepoCmd::Queue(args) => return crate::cli_queue::run(args, who),
         RepoCmd::Lock { paths, note, json } => {
             let r = here()?;
             let paths: Vec<String> = paths.iter().map(|p| repo_path(&r, p)).collect();
@@ -1201,7 +1206,7 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             let v = vault_opt()?;
             let id = r.resolve(&rev)?;
             let data = r.read_file(&id, &path, v.as_ref())?;
-            r.shown(&id, &path, v.as_ref());
+            r.shown(&id, &path, v.as_ref())?;
             use std::io::Write;
             std::io::stdout().lock().write_all(&data)?;
         }
@@ -2194,7 +2199,7 @@ fn print_findings(findings: &[sc::integrity::Finding]) {
 /// The vault that travels with a remote: `<remote>/vault`, opened with the
 /// same key as the local one. It holds only ciphertext. Created on the
 /// first push when the local vault is configured.
-fn remote_vault(
+pub(crate) fn remote_vault(
     remote: &Path,
     create: bool,
 ) -> Result<Option<vault::Vault>, Box<dyn std::error::Error>> {
