@@ -10,8 +10,8 @@ against: threats T220 on in [security/threat-model.md](security/threat-model.md)
 | Part | State |
 |------|-------|
 | Database, backups | built |
-| Accounts, tokens, limits, record | next |
-| Job queue | after that |
+| Accounts, tokens, limits, record | built; the server that applies them is not |
+| Job queue | next |
 | Server, push and pull over the network | after that |
 
 ## The data directory
@@ -78,6 +78,71 @@ sc-host db status --json
 - **Copy `backups/` to another disk.** On the same disk it helps against
   mistakes, not against losing the disk. The repositories' files need a backup
   of their own; there is no command for it yet.
+
+- **A restore never gives back a right that was taken away.** Tokens revoked,
+  people switched off and permissions removed since the backup stay so: they
+  are read from the database being replaced. If that one is gone or damaged,
+  all tokens end and new ones have to be made; `--keep-tokens` lets them live
+  if you know that none was revoked.
+
+## People, agents and tokens
+```sh
+sc-host account add ada --host-admin             # a person, by GitHub login
+sc-host account add builder --agent-of ada --model <exact model id>
+sc-host repository add game
+sc-host grant ada game push                      # read, push, admin or nothing
+sc-host token new ada --label laptop             # shown once
+sc-host token new builder --only game=read --days 1
+sc-host token rotate 3 --overlap-hours 24
+sc-host token revoke 3
+sc-host account off ada                          # and all her agents, at once
+```
+These work beside a running host, and only on the host itself: whoever can
+write its data directory is in charge of it anyway.
+- **Names** are About's
+  [org-model](https://github.com/ROMAGroup/About/blob/main/org-model.md)'s. The
+  permissions are `repositories.read`, `.push` and `.admin`, each containing
+  the ones before it, given for each repository. There are no roles yet.
+- **A token** is `sct_` and 256 random bits. Only its BLAKE3 hash is stored.
+  A person's works for 90 days and an agent's for 7 unless you say otherwise,
+  a year at most. `sc` refuses to commit one to a public file.
+- **The token decides the name** that a push, a lock or the record gets. What a
+  client says about itself counts for nothing.
+- **An agent never may more than its person**, whatever it was granted itself,
+  and stops with them. A token with `--only` never may more than that, nor
+  more than its account.
+- **Every request asks the database** (`accounts::allow`, the only place that
+  decides), so taking something away works at once. Someone who may not read a
+  repository gets the same answer as for one that does not exist.
+
+## Limits
+`limits.rs`: buckets that refill, for each token, person, address and
+repository, counting requests, bytes, heavy work, new connections and failed
+sign-ins. A request takes from all its buckets or from none, and a refusal
+says how long to wait.
+- IPv6 counts by /64, since one machine has all of it, and more loosely by /48.
+- Failed sign-ins count against the address, never against a name, so a
+  stranger cannot lock anyone out.
+- At most a set number of addresses is remembered; further ones share a
+  bucket. People, tokens and repositories have a space of their own.
+
+`quota.rs`: every repository and person has a largest size (`--max-gb`), and
+part of the disk always stays free so that the database can be saved. An
+upload gets a promise of room first, and promises count, so many at once
+cannot pass a limit together.
+
+## The record
+Who did what, when, and how it ended: `sc-host log show`, `sc-host log verify`.
+- A change to accounts, tokens or permissions is recorded in the same write,
+  so there is never one without the other. A longer act (a push) is written
+  down before it begins and again when it ends; after a crash the next start
+  adds "cut off".
+- Each line holds the hash of the one before, so a changed or missing line is
+  found. Someone who can write the file could still compute all of it anew: note the
+  tip that `verify` prints somewhere else and pass it with `--tip` later.
+- Floods of the same thing become one line a minute with a count.
+- No token, file name or text from a stranger goes in. It is never shortened;
+  a line takes about 300 bytes.
 
 ## Speed
 `cargo run --release -p sc-host --example bench`. Numbers are in the pull

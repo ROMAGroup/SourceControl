@@ -193,10 +193,13 @@ Closes threat T19 (server shows different history to different clients).
 - **Done when:** a test server that forks history for two clients is detected.
 
 ## 9b. The host
-**Started** ([docs/host.md](docs/host.md)): its database, with backups. Left:
-accounts and limits, the job queue, the server, push and pull over the network.
+**Started** ([docs/host.md](docs/host.md)): its database with
+backups, accounts, tokens, limits and the record. Left: the job queue, the
+server, push and pull over the network.
 
 ## 10. Permissions and roles
+**Started** in the host ([docs/host.md](docs/host.md)): read, push and admin
+for each repository, people and agents apart. Left: paths, roles.
 - **Need:** who can read, write, merge and administer each repository and
   path, for people and agents separately, with roles that can be added and
   configured.
