@@ -234,8 +234,18 @@ pub fn repository(data: &Path, what: RepositoryCommand) -> Result<Answer, Accoun
     let RepositoryCommand::Add { name, max_gb } = what;
     let (d, db) = open(data)?;
     let said = format!("added {name}");
+    let all = places::all(&d)?;
     let id = db.write("add repository", WAIT, move |tx| {
-        accounts::add_repository(tx, &name, max_gb.saturating_mul(1_000_000_000))
+        let id = accounts::add_repository(tx, &name, max_gb.saturating_mul(1_000_000_000))?;
+        // A new one never opens files that are there already.
+        let at = all.join(id.to_string());
+        if at.exists() {
+            return Err(AccountError::Bad(format!(
+                "{} is there already, and no repository of this host is known to use it: move it away first",
+                at.display()
+            )));
+        }
+        Ok(id)
     })?;
     // If this fails, the first use makes it.
     places::open(&d, id).map_err(|e| AccountError::Bad(e.to_string()))?;

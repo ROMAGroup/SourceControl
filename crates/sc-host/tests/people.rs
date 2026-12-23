@@ -479,6 +479,55 @@ fn t234_without_the_replaced_database_nobody_has_a_right_left() {
 }
 
 #[test]
+fn t234_a_restore_gives_no_number_out_again() {
+    let (h, d, db) = host();
+    let b = sc_host::backup::backup(&d, Default::default()).unwrap();
+    let known = act(&db, |tx| accounts::add_repository(tx, "secret", GB)).unwrap();
+    // One that only its directory still tells of.
+    let gone = known + 5;
+    for id in [known, gone] {
+        let r = sc_host::places::open(&d, id).unwrap();
+        std::fs::write(r.root().join("plan"), b"only for ada").unwrap();
+    }
+    let (token_id, _) = token(&db, "ada", &[]);
+    db.close().unwrap();
+    drop((db, d));
+    for old_database in [true, false] {
+        if !old_database {
+            std::fs::remove_file(h.root.join("host.db")).unwrap();
+        }
+        let (code, said) = sc_host(&h.root, &["db", "restore", b.to_str().unwrap()]);
+        assert_eq!(code, 0, "{said}");
+        let d = DataDir::open(&h.root, Use::Host).unwrap();
+        let db = Db::open(&d, Settings::default()).unwrap();
+        if old_database {
+            assert!(token(&db, "ada", &[]).0 > token_id);
+        }
+        let new = act(&db, |tx| accounts::add_repository(tx, "new", GB)).unwrap();
+        assert!(new > gone, "{new} was given before");
+        let r = sc_host::places::open(&d, new).unwrap();
+        assert!(!r.root().join("plan").exists());
+        std::fs::remove_dir_all(r.root()).unwrap();
+        db.close().unwrap();
+    }
+    // Files where a new repository would go are never opened as its own.
+    std::fs::create_dir(h.root.join(format!("repositories/{}", gone + 2))).unwrap();
+    let (code, said) = sc_host(&h.root, &["repository", "add", "other"]);
+    assert_eq!(code, 2, "{said}");
+    assert!(said.to_string().contains("is there already"), "{said}");
+    let d = DataDir::open(&h.root, Use::Host).unwrap();
+    let db = Db::open(&d, Settings::default()).unwrap();
+    let left = db.read("left", |v| {
+        v.one(
+            "SELECT 1 FROM repositories WHERE name = 'other'",
+            [],
+            |_| Ok(()),
+        )
+    });
+    assert_eq!(left.unwrap(), None);
+}
+
+#[test]
 fn t234_first_uses_at_once_make_one_whole_repository() {
     let (_h, d, _db) = host();
     for id in 1..40 {

@@ -684,6 +684,7 @@ fn make_current(
     let present = d.db();
     let known = dir::plain_file(&present)?.is_some() && tells_rights(&present);
     let was = known.then_some(&*present);
+    go_on_from(d, &new, was)?;
     let tokens = accounts::carry_over(&new, was, keep_tokens)?;
     let name = backup.file_name().unwrap_or_default().to_string_lossy();
     db::alone(&new, |tx| {
@@ -710,6 +711,49 @@ fn tells_rights(p: &Path) -> bool {
                 && problems(&c, true).is_ok_and(|p| p.is_empty())
                 && c.table_exists(None, "accounts").unwrap_or(false)
         })
+}
+
+/// Makes `new` give out no number again that was given since the backup, and
+/// not go back in time. A number names a repository's directory, which stays,
+/// and a token or job in the record. `was`: the database it replaces.
+fn go_on_from(d: &DataDir, new: &Connection, was: Option<&Path>) -> Result<()> {
+    let mut given: Vec<(String, i64)> = Vec::new();
+    if let Some(p) = was {
+        new.execute("ATTACH DATABASE ?1 AS was", [p.to_string_lossy()])?;
+        new.execute_batch(
+            "INSERT INTO main.clock (id, seen) SELECT id, seen FROM was.clock WHERE true
+             ON CONFLICT (id) DO UPDATE SET seen = max(seen, excluded.seen)",
+        )?;
+        given = new
+            .prepare("SELECT name, seq FROM was.sqlite_sequence")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        new.execute_batch("DETACH DATABASE was")?;
+    }
+    // Directories also tell of repositories that no database knows any more.
+    for table in ["repositories", "uploads"] {
+        let highest = match fs::read_dir(d.root().join(table)) {
+            Ok(l) => l
+                .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<i64>().ok())
+                .max(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        given.extend(highest.map(|n| (table.to_string(), n)));
+    }
+    for (table, n) in given {
+        let raised = new.execute(
+            "UPDATE sqlite_sequence SET seq = max(seq, ?2) WHERE name = ?1",
+            (&table, n),
+        )?;
+        if raised == 0 {
+            new.execute(
+                "INSERT INTO sqlite_sequence (name, seq) VALUES (?1, ?2)",
+                (&table, n),
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// Goes on with a database whose log no longer holds every saved change (see
