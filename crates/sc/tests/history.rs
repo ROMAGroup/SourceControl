@@ -1080,3 +1080,78 @@ fn review_56_why_and_rules_take_absolute_and_roundabout_paths() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// What is private on the branch being merged in is private to the merge
+/// too, whichever side's rules it keeps (RV96-17). No conflict is needed:
+/// here only our side changed the rules.
+#[test]
+fn rv96_17_a_merge_does_not_make_the_other_sides_private_files_public() {
+    let e = env("public a*\n");
+    let p = || person("p");
+    let v = || Some(&e.vault);
+    let exposed = |r: Result<String, RepoError>| match r {
+        Err(RepoError::Exposure(l)) => l,
+        r => panic!("{r:?}"),
+    };
+    let open = || {
+        all_files(&e.root.join(".sc")).iter().any(|f| {
+            let d = fs::read(f).unwrap();
+            d.windows(10)
+                .any(|w| w == b"the secret" || w == b"our secret")
+        })
+    };
+    put(&e, "a.txt", "one\n");
+    put(&e, "both.txt", "1\n2\n3\n4\n5\n");
+    commit(&e, "base", p()).unwrap();
+    e.repo.create_branch("side", None, &p()).unwrap();
+    e.repo.switch("side", v(), false, &p()).unwrap();
+    put(&e, "plan.txt", "the secret plan\n");
+    put(&e, "both.txt", "the secret\n2\n3\n4\n5\n");
+    commit(&e, "private work", p()).unwrap();
+    e.repo.switch("main", v(), false, &p()).unwrap();
+    // Everything here now is meant to be public, and a person says so.
+    put(&e, ".sc-visibility", "public **\n");
+    put(&e, "both.txt", "1\n2\n3\n4\nfive\n");
+    e.repo
+        .commit(
+            &CommitOpts {
+                message: "open".into(),
+                by: p(),
+                allow_exposure: true,
+                ..Default::default()
+            },
+            v(),
+        )
+        .unwrap();
+    // The other branch's file, and the text joined from both.
+    let l = exposed(e.repo.merge("side", &p(), v()).map(|m| m.outcome.into()));
+    assert_eq!(l, ["both.txt", "plan.txt"]);
+    // Trying again as a plain commit says the same, also after an edit or
+    // under another name.
+    put(&e, "plan.txt", "the secret plan, edited\n");
+    assert_eq!(exposed(commit(&e, "m", p())), ["both.txt", "plan.txt"]);
+    fs::write(e.root.join("plan.txt"), "the secret plan\n").unwrap();
+    fs::rename(e.root.join("plan.txt"), e.root.join("moved.txt")).unwrap();
+    assert_eq!(exposed(commit(&e, "m", p())), ["both.txt", "moved.txt"]);
+    assert!(!open());
+    // An agent cannot say yes.
+    let r = e.repo.commit(
+        &CommitOpts {
+            message: "m".into(),
+            by: agent("a", "p"),
+            allow_exposure: true,
+            ..Default::default()
+        },
+        v(),
+    );
+    assert!(matches!(r, Err(RepoError::Governance(_))), "{r:?}");
+    // Marked private, it goes through and nothing lies in the open.
+    fs::rename(e.root.join("moved.txt"), e.root.join("plan.txt")).unwrap();
+    put(
+        &e,
+        ".sc-visibility",
+        "public **\nprivate plan.txt\nprivate both.txt\n",
+    );
+    commit(&e, "m", p()).unwrap();
+    assert!(!open());
+}

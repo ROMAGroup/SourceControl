@@ -1,0 +1,568 @@
+//! A file never becomes more open without a question.
+//!
+//! A commit compares every file it is about to store with what the file was:
+//! by its parents' rules, as its parents stored it, and by what is written
+//! here. This is for what the parents cannot say. An undo, a switch, a pull
+//! or an import brings other rules, or another commit to compare with, and
+//! the files of one's own that lie beside the tracked ones stay where they
+//! are. So before any of them moves, [`Repo::hold`] writes down what was
+//! closed and will not be, in `.sc/local/held.json`. It never leaves this
+//! computer.
+
+use super::*;
+
+/// Files that are not tracked are not read for this when they are larger:
+/// their path is held, not their contents. A tree of them (build output,
+/// databases) is read each time that rules open it.
+const MAX_READ: u64 = 1 << 20;
+/// Contents shorter than this are too common to mean anything under another
+/// name than their own.
+const MIN_CONTENTS: u64 = 16;
+
+/// What was closed here.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Held {
+    #[serde(flatten)]
+    now: Closed,
+    /// What a person said may be opened, by the commit that did: an undo of
+    /// it takes that back.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    said: BTreeMap<String, Closed>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Closed {
+    /// Files that are here, by path.
+    #[serde(default)]
+    files: BTreeMap<String, HeldFile>,
+    /// Contents that are no longer where they were, by BLAKE3 hash.
+    #[serde(default)]
+    contents: BTreeMap<String, Gone>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct HeldFile {
+    /// It was never to be stored; otherwise it was private.
+    never: bool,
+    /// The hash of its contents, unless it is large or cannot be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hash: Option<String>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Gone {
+    #[serde(default, skip_serializing_if = "is_false")]
+    never: bool,
+    /// The names they had, folded.
+    names: BTreeSet<String>,
+}
+
+fn is_false(b: &bool) -> bool {
+    !b
+}
+
+fn class_of(never: bool) -> Class {
+    match never {
+        true => Class::Never,
+        false => Class::Private,
+    }
+}
+
+impl Closed {
+    fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.contents.is_empty()
+    }
+
+    /// The contents `hash` were in `path`, closed.
+    fn note(&mut self, hash: String, never: bool, path: &str) {
+        let g = self.contents.entry(hash).or_default();
+        g.never |= never;
+        g.names.insert(fold_name(path));
+    }
+
+    /// `path` is closed. What was `never` stays that.
+    fn hold(&mut self, path: &str, never: bool, hash: Option<String>) {
+        let never = never || self.files.get(path).is_some_and(|h| h.never);
+        self.files
+            .insert(path.to_string(), HeldFile { never, hash });
+    }
+}
+
+/// How many can read a file of this class, as an order.
+fn openness(c: Class) -> u8 {
+    match c {
+        Class::Never => 0,
+        Class::Private => 1,
+        Class::Public => 2,
+    }
+}
+
+/// What a commit would store more openly than it was.
+#[derive(Default)]
+pub(super) struct MoreOpen {
+    pub public: Vec<String>,
+    /// `never` stored, and now for the vault.
+    pub vault: Vec<String>,
+    /// The same, but without the vault, so left out of this commit; with
+    /// the hash of its contents.
+    left_out: Vec<(String, String)>,
+}
+
+impl MoreOpen {
+    pub fn is_empty(&self) -> bool {
+        self.public.is_empty() && self.vault.is_empty()
+    }
+}
+
+/// The other commits a new one is compared with.
+pub(super) struct Before<'a> {
+    pub parent: Option<&'a str>,
+    pub parent_snap: &'a Snapshot,
+    pub merge: Option<&'a LocalMerge>,
+}
+
+/// Every private file in `s`: its path and the hash of its contents.
+fn private_in(s: &Snapshot) -> impl Iterator<Item = (&str, &str)> {
+    s.iter()
+        .filter(|(_, e)| e.class == Class::Private)
+        .map(|(p, e)| (p.as_str(), e.key.as_str()))
+}
+
+impl Repo {
+    fn held_path(&self) -> PathBuf {
+        self.dir.join("local").join("held.json")
+    }
+
+    pub(super) fn read_held(&self) -> Result<Held> {
+        match fs::read(self.held_path()) {
+            Ok(b) => serde_json::from_slice(&b).map_err(|_| {
+                RepoError::Corrupt(format!(
+                    "{} is damaged. It says which files here were private or never stored before the rules changed. See that `sc status` shows none of those as public, then delete it",
+                    self.held_path().display()
+                ))
+            }),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Held::default()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn write_held(&self, was: &Held, held: &Held) -> Result<()> {
+        if was == held {
+            return Ok(());
+        }
+        let raw = serde_json::to_vec(held).map_err(|e| RepoError::Corrupt(e.to_string()))?;
+        Ok(vault::write_atomic(&self.held_path(), &raw)?)
+    }
+
+    /// The rules in `s`. `None` when they cannot be read here (private, and
+    /// no vault) or do not parse.
+    fn rules_in(&self, s: &Snapshot, v: Option<&Vault>) -> Option<Policy> {
+        let Some(e) = s.get(policy::POLICY_FILE) else {
+            return Policy::parse("").ok();
+        };
+        let text = self.read_entry(e, v).ok()?;
+        Policy::parse(&String::from_utf8_lossy(&text)).ok()
+    }
+
+    /// [`Repo::rules_in`] a commit to judge by: everything is private when
+    /// they cannot be read.
+    pub(super) fn rules_or_private(&self, s: &Snapshot, v: Option<&Vault>) -> Result<Policy> {
+        Ok(match self.rules_in(s, v) {
+            Some(p) => p,
+            None => Policy::parse("")?,
+        })
+    }
+
+    /// To be called before the rules here change to those in `next`, or the
+    /// commit that the next one is compared with to `next` (`None`: there
+    /// will be no commit). `also`: another commit whose rules or files are
+    /// here now, as of a merge that ends. `leaves`: files that the caller
+    /// itself replaces or takes away. `arrives`: the caller also writes the
+    /// files of `next` here, and says [`Repo::landed`] when that is done and
+    /// written down.
+    pub(super) fn hold(
+        &self,
+        next: Option<&Snapshot>,
+        also: Option<&Snapshot>,
+        leaves: &dyn Fn(&str) -> bool,
+        arrives: bool,
+        v: Option<&Vault>,
+    ) -> Result<()> {
+        let was_held = self.read_held()?;
+        let mut held = was_held.clone();
+        let head = match self.head()? {
+            Some(h) => Some(self.snapshot_visible(&h, v)?),
+            None => None,
+        };
+        // Private contents that go: put back or copied later, they still are.
+        let stay: HashSet<&str> = next.into_iter().flat_map(private_in).map(|f| f.1).collect();
+        for (p, k) in head.iter().chain(also).flat_map(private_in) {
+            // Unless anyone can read the same in `next`.
+            let public = || {
+                next.and_then(|s| s.get(p)).is_some_and(|e| {
+                    e.class == Class::Public
+                        && hash_file(&self.root.join(p), true).is_ok_and(|h| h == e.key)
+                })
+            };
+            if !stay.contains(k) && !public() {
+                held.now.note(k.to_string(), false, p);
+            }
+        }
+        // Private files that come, which may lie here under the rules of
+        // before when this is cut off halfway.
+        if arrives {
+            for (p, k) in next.into_iter().flat_map(private_in) {
+                let there = head.as_ref().and_then(|s| s.get(p));
+                if there.is_none_or(|e| e.class != Class::Private) {
+                    held.now.hold(p, false, Some(k.to_string()));
+                }
+            }
+        }
+        // Rules that say nothing readable open everything, for all we know.
+        let open = Policy::parse("public **")?;
+        let after = next.and_then(|s| self.rules_in(s, v)).unwrap_or(open);
+        // Working rules that do not parse (conflict marks) let nothing be
+        // stored; what the commits say still counts.
+        let mut now: Vec<(Option<&Snapshot>, Policy)> = Vec::new();
+        now.extend(Policy::load(&self.root).ok().map(|r| (None, r)));
+        for s in head.iter().chain(also) {
+            now.push((Some(s), self.rules_or_private(s, v)?));
+        }
+        if now.is_empty() {
+            now.push((None, Policy::parse("")?));
+        }
+        // The same rules keep the same files closed. (Not where a commit
+        // holds a file as private that its own rules open.)
+        let opens = |s: &Snapshot| private_in(s).any(|(p, _)| after.classify(p) == Class::Public);
+        if now.iter().all(|(_, r)| r.same_rules(&after)) && !head.iter().chain(also).any(opens) {
+            return self.write_held(&was_held, &held);
+        }
+        for f in self.walk()? {
+            let p = f.rel.as_str();
+            // A commit says it of the files it has; its rules of others.
+            let was = now
+                .iter()
+                .map(|(s, r)| match s.and_then(|s| s.get(p)) {
+                    Some(e) => e.class,
+                    None => r.classify(p),
+                })
+                .min_by_key(|c| openness(*c))
+                .unwrap_or(Class::Private);
+            if openness(after.classify(p)) <= openness(was) || leaves(p) {
+                continue;
+            }
+            // Anyone can read it where it was, or will be: nothing to hold.
+            let public = now
+                .iter()
+                .filter_map(|(s, _)| *s)
+                .chain(next)
+                .filter_map(|s| s.get(p))
+                .filter(|e| e.class == Class::Public)
+                .map(|e| e.key.as_str())
+                .collect::<Vec<_>>();
+            if !public.is_empty()
+                && hash_file(&f.abs, true).is_ok_and(|h| public.contains(&h.as_str()))
+            {
+                continue;
+            }
+            // (One that cannot be read is held by its path.)
+            let hash = match f.size <= MAX_READ {
+                true => hash_file(&f.abs, false).ok(),
+                false => None,
+            };
+            held.now.hold(p, was == Class::Never, hash);
+        }
+        self.write_held(&was_held, &held)
+    }
+
+    /// The files of `next` stand here now, not the held ones of that name.
+    pub(super) fn landed(&self, next: &Snapshot) -> Result<()> {
+        let was = self.read_held()?;
+        let mut held = was.clone();
+        for (p, h) in &was.now.files {
+            let Some(e) = next.get(p) else { continue };
+            held.now.files.remove(p);
+            if let Some(hash) = h.hash.clone().filter(|hash| *hash != e.key) {
+                held.now.note(hash, h.never, p);
+            }
+        }
+        self.write_held(&was, &held)
+    }
+
+    /// Private files, edited here, that a person is told to put away.
+    pub(super) fn hold_private(&self, paths: &[&str]) -> Result<()> {
+        let was = self.read_held()?;
+        let mut held = was.clone();
+        for p in paths {
+            let hash = hash_file(&self.root.join(p), false).ok();
+            held.now.hold(p, false, hash);
+        }
+        self.write_held(&was, &held)
+    }
+
+    /// The contents of `path` in `commit` were written out for somebody: if
+    /// they are private they are known here from now on, also when that
+    /// commit was never the current one. Only a help: reading goes on in a
+    /// repository that cannot be written.
+    pub fn shown(&self, commit: &str, path: &str, v: Option<&Vault>) {
+        let note = || -> Result<()> {
+            let s = self.snapshot(commit, v)?;
+            let Some(e) = s.get(path).filter(|e| e.class == Class::Private) else {
+                return Ok(());
+            };
+            let _lock = self.lock()?;
+            let was = self.read_held()?;
+            let mut held = was.clone();
+            held.now.note(e.key.clone(), false, path);
+            self.write_held(&was, &held)
+        };
+        if !self.bare {
+            let _ = note();
+        }
+    }
+
+    /// Which of `files`, judged by the rules `pol`, this commit would store
+    /// more openly than they were. Only files present now: naming deleted
+    /// private files in a public commit would leak their names (RT-H7).
+    pub(super) fn more_open(
+        &self,
+        before: &Before,
+        pol: &Policy,
+        files: &[ChangedFile],
+        v: Option<&Vault>,
+    ) -> Result<MoreOpen> {
+        let held = self.read_held()?.now;
+        // `None`: the same as here. A parent's rules file an older build
+        // accepted but this one refuses (a rule form that matched nothing)
+        // must not lock the repository: judge against "everything private",
+        // which flags every public file as newly exposed rather than none.
+        let rules = |s: &Snapshot| -> Result<Option<Policy>> {
+            let text = match s.get(policy::POLICY_FILE) {
+                Some(e) => self.read_entry(e, v)?,
+                None => vec![],
+            };
+            let same = text == pol.text().as_bytes();
+            Ok((!same).then_some(self.rules_or_private(s, v)?))
+        };
+        let old = match before.parent {
+            Some(_) => rules(before.parent_snap)?,
+            None => None,
+        };
+        // A keyless commit still knows the private files when this machine
+        // once held them (the cached manifest), which is exactly when it
+        // could copy one somewhere public (RT2-C09).
+        let cached = match (v, before.parent) {
+            (None, Some(p)) => self.snapshot(p, None).unwrap_or_default(),
+            _ => Snapshot::new(),
+        };
+        // The branch being merged in is a parent as well: what is private
+        // there stays so, whichever side's rules the merge keeps (RV96-17).
+        let theirs = match before.merge {
+            Some(m) => self.snapshot_visible(&m.theirs, v)?,
+            None => Snapshot::new(),
+        };
+        let their_rules = match before.merge {
+            Some(_) => Some(self.rules_or_private(&theirs, v)?),
+            None => None,
+        };
+        let from_private: HashSet<&String> =
+            before.merge.iter().flat_map(|m| &m.from_private).collect();
+        let sides = [before.parent_snap, &cached, &theirs];
+        let public: HashSet<&str> = sides
+            .iter()
+            .flat_map(|s| s.values())
+            .filter(|e| e.class == Class::Public)
+            .map(|e| e.key.as_str())
+            .collect();
+        let private: HashSet<&str> = sides
+            .iter()
+            .flat_map(|s| private_in(s))
+            .map(|f| f.1)
+            .collect();
+        // A private file and its copy can both be new.
+        let new_private: HashSet<&str> = files
+            .iter()
+            .filter(|f| f.class == Class::Private && f.len >= MIN_CONTENTS)
+            .map(|f| f.plain.as_str())
+            .collect();
+        let mut held_hashes: HashMap<&str, bool> = HashMap::new();
+        for h in held.files.values() {
+            if let Some(hash) = &h.hash {
+                *held_hashes.entry(hash).or_default() |= h.never;
+            }
+        }
+        // One name on every OS: some ignore case, some write accents their
+        // own way. (No commit holds two names that differ only so.)
+        let held_files: HashMap<String, &HeldFile> =
+            held.files.iter().map(|(p, h)| (fold_name(p), h)).collect();
+
+        let mut out = MoreOpen::default();
+        for f in files {
+            let p = &f.rel;
+            // The other side has this file with these contents, as open.
+            let there = |e: &Entry| match e.class {
+                Class::Public => e.key == f.blob,
+                _ => f.class == Class::Private && e.key == f.plain,
+            };
+            if theirs.get(p).is_some_and(there) {
+                continue;
+            }
+            // The rules file itself is what it was stored as: before there
+            // are rules, everything is private, and it has to be written.
+            let by_rules = |r: &Policy| (p != policy::POLICY_FILE).then(|| r.classify(p));
+            let ours = before.parent_snap.get(p).or_else(|| cached.get(p));
+            let name = fold_name(p);
+            let mut was = vec![
+                match ours {
+                    Some(e) => Some(e.class),
+                    None => old.as_ref().and_then(by_rules),
+                },
+                held_files.get(&name).map(|h| class_of(h.never)),
+            ];
+            // One that is not ours is theirs, or was made while the merge
+            // waits. (Of ours, their class counts when the merge took it
+            // from them.)
+            if ours.is_none() {
+                was.push(match theirs.get(p) {
+                    Some(e) => Some(e.class),
+                    None => their_rules.as_ref().and_then(by_rules),
+                });
+            }
+            if from_private.contains(p) {
+                was.push(Some(Class::Private));
+            }
+            // Moving or copying what is closed to a more open path counts
+            // too (RT-H11), unless it is as open somewhere already.
+            let plain = f.plain.as_str();
+            if f.len > 0 && !public.contains(f.blob.as_str()) {
+                let long = f.len >= MIN_CONTENTS;
+                was.push((private.contains(plain)).then_some(Class::Private));
+                was.push((new_private.contains(plain)).then_some(Class::Private));
+                was.push(
+                    held_hashes
+                        .get(plain)
+                        .filter(|_| long)
+                        .map(|never| class_of(*never)),
+                );
+                was.push(
+                    held.contents
+                        .get(plain)
+                        .filter(|g| long || g.names.contains(&name))
+                        .map(|g| class_of(g.never)),
+                );
+            }
+            if was
+                .into_iter()
+                .flatten()
+                .any(|w| openness(f.class) > openness(w))
+            {
+                match f.class {
+                    Class::Public => out.public.push(p.clone()),
+                    _ if v.is_none() => out.left_out.push((p.clone(), f.plain.clone())),
+                    _ => out.vault.push(p.clone()),
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Brings the list up to date with a commit that is about to be the
+    /// current one, `new`: what it leaves out is held, and what it drops.
+    pub(super) fn hold_for_commit(
+        &self,
+        before: &Before,
+        new: &Snapshot,
+        more: &MoreOpen,
+        v: Option<&Vault>,
+    ) -> Result<()> {
+        let was = self.read_held()?;
+        let mut held = was.clone();
+        // Left out for want of the vault, and the rules that kept them
+        // `never` stored are gone with this commit.
+        for (p, hash) in &more.left_out {
+            held.now.hold(p, true, Some(hash.clone()));
+        }
+        let stay: HashSet<&str> = private_in(new).map(|f| f.1).collect();
+        let theirs = match before.merge {
+            Some(m) => self.snapshot_visible(&m.theirs, v)?,
+            None => Snapshot::new(),
+        };
+        for (p, k) in private_in(before.parent_snap).chain(private_in(&theirs)) {
+            if !stay.contains(k) {
+                held.now.note(k.to_string(), false, p);
+            }
+        }
+        self.write_held(&was, &held)
+    }
+
+    /// After the commit `id`, which is `new`: what a person confirmed is
+    /// held no longer, what it stores says itself what it is, and a file
+    /// that is gone is only known by its contents.
+    pub(super) fn release(
+        &self,
+        id: &str,
+        new: &Snapshot,
+        more: &MoreOpen,
+        files: &[ChangedFile],
+    ) -> Result<()> {
+        let was = self.read_held()?;
+        let mut held = was.clone();
+        let confirmed: HashSet<&String> = more.public.iter().chain(&more.vault).collect();
+        let names: HashSet<String> = confirmed.iter().map(|p| fold_name(p)).collect();
+        let mut said = Closed::default();
+        for f in files.iter().filter(|f| confirmed.contains(&f.rel)) {
+            if let Some(g) = held.now.contents.remove(&f.plain) {
+                said.contents.insert(f.plain.clone(), g);
+            }
+        }
+        for (p, h) in &was.now.files {
+            // (A name that is not text counts as gone: its contents are known.)
+            let gone = || {
+                h.hash.is_some()
+                    && fs::symlink_metadata(self.root.join(p))
+                        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            };
+            if names.contains(&fold_name(p)) {
+                said.files.insert(p.clone(), h.clone());
+            } else if new.contains_key(p) {
+                // It says itself what it is.
+            } else if gone() {
+                if let Some(hash) = h.hash.clone() {
+                    held.now.note(hash, h.never, p);
+                }
+            } else {
+                continue;
+            }
+            held.now.files.remove(p);
+        }
+        if !said.is_empty() {
+            held.said.insert(id.to_string(), said);
+        }
+        self.write_held(&was, &held)
+    }
+
+    /// The current commit goes from `from` to `to` by an undo: what a person
+    /// confirmed with `from` is held again, and what they did with `to` is
+    /// not (an undo of that undo).
+    pub(super) fn unsay(&self, from: Option<&str>, to: Option<&str>) -> Result<()> {
+        let was = self.read_held()?;
+        let mut held = was.clone();
+        if let Some(said) = to.and_then(|c| was.said.get(c)) {
+            held.now.files.retain(|p, _| !said.files.contains_key(p));
+            held.now
+                .contents
+                .retain(|k, _| !said.contents.contains_key(k));
+        }
+        if let Some(said) = from.and_then(|c| was.said.get(c)) {
+            for (p, h) in &said.files {
+                held.now.hold(p, h.never, h.hash.clone());
+            }
+            for (k, g) in &said.contents {
+                for name in &g.names {
+                    held.now.note(k.clone(), g.never, name);
+                }
+            }
+        }
+        self.write_held(&was, &held)
+    }
+}
