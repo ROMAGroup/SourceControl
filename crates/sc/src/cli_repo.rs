@@ -1835,29 +1835,33 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
 fn only(r: &Repo, changes: &mut Vec<sc::repo::Change>, paths: &[String]) {
     if !paths.is_empty() {
         let changed = |p: &String| changes.iter().any(|c| c.path == *p);
-        // First as it is named: that file may be a link by now, and what the
-        // link leads to is another file.
         let want: Vec<String> = paths
             .iter()
-            .map(|p| {
-                as_named(r, p)
-                    .filter(changed)
-                    .unwrap_or_else(|| repo_path(r, p))
-            })
+            .filter_map(|p| meanings(r, p).into_iter().find(changed))
             .collect();
         changes.retain(|c| want.contains(&c.path));
     }
 }
 
-/// A path as typed, from the current directory, as a repository path, with
-/// no link followed. None outside the repository.
-fn as_named(r: &Repo, p: &str) -> Option<String> {
-    let cwd = std::env::current_dir()
-        .and_then(std::fs::canonicalize)
-        .ok()?;
-    let root = std::fs::canonicalize(r.root()).ok()?;
-    let full = lexical(&cwd.join(p.replace('\\', "/")));
-    full.strip_prefix(&root).ok().map(slash_join)
+/// The repository paths that `p`, typed in the current directory, can mean.
+/// First as it is named: that file may be a link by now, and what the link
+/// leads to is another file. Then with the folders' links followed but not
+/// its own, and last the file the system would open.
+fn meanings(r: &Repo, p: &str) -> Vec<String> {
+    let mut all = Vec::with_capacity(3);
+    if let (Ok(cwd), Ok(root)) = (
+        std::env::current_dir().and_then(std::fs::canonicalize),
+        std::fs::canonicalize(r.root()),
+    ) {
+        let named = lexical(&cwd.join(p.replace('\\', "/")));
+        let folder = named.parent().map(|f| physical(&cwd, f, &mut 0));
+        let own = folder.zip(named.file_name()).map(|(f, n)| f.join(n));
+        for full in [Some(named.clone()), own].into_iter().flatten() {
+            all.extend(full.strip_prefix(&root).ok().map(slash_join));
+        }
+    }
+    all.push(repo_path(r, p));
+    all
 }
 
 /// The changes as data, each with its lines when `patch` asks for them.

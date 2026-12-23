@@ -115,6 +115,7 @@ fn a_file_with_no_lines_says_why() {
     w.put("src/art.png", [0x89, b'P', 0, 1]);
     w.put("src/latin.txt", [b'a', 0xE9, b'\n']);
     w.put("src/long.txt", "a line\n".repeat(200_000));
+    w.put("src/fits.txt", "a line\n".repeat(120_000));
     let v = w.json(&["diff", "--json", "--patch"]);
     let why = |p: &str| {
         let all = v["changes"].as_array().unwrap();
@@ -125,6 +126,10 @@ fn a_file_with_no_lines_says_why() {
     assert_eq!(why("src/art.png"), "binary");
     assert_eq!(why("src/latin.txt"), "binary");
     assert_eq!(why("src/long.txt"), "too-long");
+    // 1 MiB of patch: 120,000 of these lines are under it.
+    let fits = w.json(&["diff", "--json", "--patch", "--path", "src/fits.txt"]);
+    let patch = fits["changes"][0]["patch"].as_str().unwrap();
+    assert_eq!(patch.lines().count(), 120_003);
     // As text there is no limit on lines.
     let text = w.ok(&["diff", "--path", "src/long.txt"]);
     assert_eq!(text.lines().count(), 200_003);
@@ -223,12 +228,41 @@ fn a_file_that_became_a_link_is_asked_for_by_its_name() {
     std::os::unix::fs::symlink("b.rs", w.root.join("src/a.rs")).unwrap();
     fs::remove_dir_all(w.root.join("src/dir")).unwrap();
     std::os::unix::fs::symlink("/", w.root.join("src/dir")).unwrap();
+    // Also from inside its folder, and through a link to the repository.
+    let inside = w.ok_in(&w.root.join("src"), &["diff", "--json", "--path", "a.rs"]);
+    let v: Value = serde_json::from_str(&inside).unwrap();
+    assert_eq!(paths(&v), ["src/a.rs"]);
+    let other = w._d.path().join("other");
+    std::os::unix::fs::symlink(&w.root, &other).unwrap();
+    let there = other.join("src/a.rs");
+    let one = w.json(&["diff", "--json", "--path", there.to_str().unwrap()]);
+    assert_eq!(paths(&one), ["src/a.rs"]);
     for name in ["src/a.rs", "src/b.rs", "src/dir/c.rs"] {
         let one = w.json(&["diff", "--json", "--path", name]);
         assert_eq!(paths(&one), [name]);
         // What stands here now does not change what a commit did.
         let one = w.json(&["show", "--json", "--path", name]);
         assert_eq!(paths(&one), [name]);
+    }
+}
+
+/// A name that is no changed file's is the file it leads to.
+#[cfg(unix)]
+#[test]
+fn a_path_through_links_is_the_file_it_leads_to() {
+    let w = W::new();
+    w.put("src/a.rs", "a\n");
+    w.ok(&["commit", "-m", "first"]);
+    w.put("src/a.rs", "a2\n");
+    std::os::unix::fs::symlink("src", w.root.join("by-folder")).unwrap();
+    std::os::unix::fs::symlink("src/a.rs", w.root.join("by-file")).unwrap();
+    let other = w._d.path().join("other");
+    std::os::unix::fs::symlink(&w.root, &other).unwrap();
+    let there = other.join("src/a.rs");
+    let names = ["by-folder/a.rs", "by-file", "src/../src/a.rs"];
+    for name in names.into_iter().chain(there.to_str()) {
+        let one = w.json(&["show", "--json", "--path", name]);
+        assert_eq!(paths(&one), ["src/a.rs"], "{name}");
     }
 }
 
@@ -289,6 +323,11 @@ fn private_lines_need_the_vault() {
     with(&["vault", "init", "--no-recovery"]);
     w.put("plan.md", "hidden one\n");
     with(&["commit", "-m", "first"]);
+    // It came with this commit: there is only a new side to read.
+    let args = ["show", "--json", "--patch", "--path", "plan.md"];
+    let v: Value = serde_json::from_str(&w.ok(&args)).unwrap();
+    assert_eq!(v["changes"][0]["change"], "added");
+    assert_eq!(v["changes"][0]["no_patch"], "unreadable");
     w.put("plan.md", "hidden two\n");
     with(&["commit", "-m", "second"]);
     w.put("plan.md", "hidden three\n");
