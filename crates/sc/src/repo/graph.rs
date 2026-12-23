@@ -311,6 +311,11 @@ impl Repo {
     /// when it is taken; stops once nothing reachable only from `theirs` is
     /// left to visit.
     pub(super) fn range_fast(&self, ours: &str, theirs: &str) -> Result<Vec<String>> {
+        self.range_from(&[ours], theirs)
+    }
+
+    /// [`Repo::range_fast`], but from none of `ours`.
+    pub(super) fn range_from(&self, ours: &[&str], theirs: &str) -> Result<Vec<String>> {
         match self.try_range(ours, theirs)? {
             Ok(r) => Ok(r),
             Err(Inconsistent) => {
@@ -333,7 +338,7 @@ impl Repo {
         theirs: &str,
         fast: &[String],
     ) -> Result<Option<Vec<String>>> {
-        let exact = self.range_slow(ours, theirs)?;
+        let exact = self.range_slow(&[ours], theirs)?;
         if exact == fast {
             return Ok(None);
         }
@@ -343,7 +348,7 @@ impl Repo {
 
     fn try_range(
         &self,
-        ours: &str,
+        ours: &[&str],
         theirs: &str,
     ) -> Result<std::result::Result<Vec<String>, Inconsistent>> {
         const OURS: u8 = 1;
@@ -353,7 +358,8 @@ impl Repo {
         let mut heap: BinaryHeap<(u64, String)> = BinaryHeap::new();
         // How many queued commits carry only THEIRS; the walk ends at zero.
         let mut only_theirs = 0usize;
-        for (id, m) in [(ours, OURS), (theirs, THEIRS)] {
+        let ours = ours.iter().map(|id| (*id, OURS));
+        for (id, m) in ours.chain([(theirs, THEIRS)]) {
             let e = marks.entry(id.to_string()).or_insert(0);
             let before = *e;
             *e |= m;
@@ -494,8 +500,11 @@ impl Repo {
         Ok(self.ancestors(desc)?.contains(anc))
     }
 
-    fn range_slow(&self, ours: &str, theirs: &str) -> Result<Vec<String>> {
-        let have = self.ancestors(ours)?;
+    fn range_slow(&self, ours: &[&str], theirs: &str) -> Result<Vec<String>> {
+        let mut have = HashSet::new();
+        for id in ours {
+            have.extend(self.ancestors(id)?);
+        }
         let mut r: Vec<String> = self
             .ancestors(theirs)?
             .into_iter()
@@ -602,7 +611,7 @@ mod tests {
                 );
                 assert_eq!(
                     r.range_fast(a, b).unwrap(),
-                    r.range_slow(a, b).unwrap(),
+                    r.range_slow(&[a], b).unwrap(),
                     "seed {seed}: range({a}, {b})"
                 );
                 assert_eq!(
@@ -634,7 +643,7 @@ mod tests {
                 let a = &ids[rng.below(ids.len())];
                 let b = &ids[rng.below(ids.len())];
                 let fresh = Repo::open(d.path()).unwrap();
-                let truth = r.range_slow(a, b).unwrap();
+                let truth = r.range_slow(&[a], b).unwrap();
                 let got = fresh.range_fast(a, b).unwrap();
                 for c in &truth {
                     assert!(got.contains(c), "seed {seed}: range({a}, {b}) lost {c}");
@@ -717,7 +726,7 @@ mod tests {
                     );
                     let fresh = Repo::open(d.path()).unwrap();
                     let got = fresh.range_fast(a, b).unwrap();
-                    for c in r.range_slow(a, b).unwrap() {
+                    for c in r.range_slow(&[a], b).unwrap() {
                         assert!(got.contains(&c), "seed {seed}: range({a}, {b}) lost {c}");
                     }
                     plant(d.path(), &text);

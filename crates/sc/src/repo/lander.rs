@@ -312,6 +312,8 @@ impl Lander {
         }
         // It may have begun to follow GitHub while this one works.
         self.hub.check_not_followed(&onto)?;
+        // Every merge asks this list; one that is damaged is nobody's in line.
+        self.hub.read_held()?;
         let tip = self.follow()?;
         self.can_judge(&tip)?;
         if let Some(step) = self.settle_landed(&table, &tip)? {
@@ -373,7 +375,9 @@ impl Lander {
     fn trouble(&mut self, e: &Queued, tip: &str, err: RepoError) -> Result<Step> {
         self.go_on()?;
         self.show(None);
-        let not_its = matches!(err, RepoError::Stopped) || self.shared_fault.get();
+        let not_its = matches!(err, RepoError::Stopped)
+            || self.shared_fault.get()
+            || self.hub.read_held().is_err();
         if not_its || err.computers().is_some() || self.sound(tip).is_err() {
             self.go_on()?;
             // It was not tried, then. (On a full disk that stays unsaid.)
@@ -1584,6 +1588,12 @@ fn own_bench(hub: &Repo, at: &Path) -> Result<crate::lockfile::Held> {
 /// `at/tree`. Anything half done in it (a lander was killed) is thrown away
 /// and cloned again, with `anew` in any case; nothing in it is anyone's work.
 fn open_bench(hub: &Repo, at: &Path, anew: bool) -> Result<Repo> {
+    let mut b = bench_of(hub, at, anew)?;
+    b.merges_for = Some(hub.root.clone());
+    Ok(b)
+}
+
+fn bench_of(hub: &Repo, at: &Path, anew: bool) -> Result<Repo> {
     let tree = at.join("tree");
     let usable = || -> Result<Repo> {
         let b = Repo::open(&tree)?;

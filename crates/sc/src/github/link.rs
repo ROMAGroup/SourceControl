@@ -573,6 +573,7 @@ pub fn pull(hub: &Hub, repo: &Repo, by: &By, v: Option<&Vault>, opts: &PullOpts)
                     if rewritten { " --take-remote" } else { "" }
                 ));
             }
+            Err(RepoError::Secrets(why)) => p.not_merged = Some(why),
             Err(e) => return Err(e.into()),
         }
     } else {

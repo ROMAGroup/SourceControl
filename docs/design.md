@@ -281,6 +281,21 @@ machine. `sc clone`, `sc push`, `sc pull`.
   plaintext.
 - **The receiver applies its own rules** (see governance.md): branches only
   move forward, and protected branches re-judge every change.
+- **No secret comes in with commits made elsewhere** (`repo/brought.rs`). The
+  sender scans every public file of the commits no branch there has yet,
+  before it copies any, and what differs from the branch as it was; the
+  receiver asks again. A secret that a later commit moved or took out counts:
+  the history goes along. What a branch has already is not asked about.
+  - A false alarm in an old commit would keep a project out of every new shared
+    repository. So a person, never an agent, can let one through:
+    `sc push --allow-secret COMMIT:PATH:LINE:COLUMN`, as the refusal names it.
+    Each is one place in one version of one file, so a yes says nothing of a
+    secret beside it. The journal there keeps it with who it was
+    (`secrets_allowed`), and `sc journal` shows it.
+    `sc land`, `sc queue` and a merge have no such flag: a file that is there
+    now can be changed.
+  - A first push of 2,000 files takes about 10% longer; a landing and a small
+    push no more than before, also from a clone that is behind.
 - **Landing (`sc land`).** Pushes a branch, then asks the remote to merge
   it into another branch (default `main`) under one hold of the remote's
   lock. Many agents can land on one branch at once without racing: the

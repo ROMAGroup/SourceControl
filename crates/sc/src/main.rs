@@ -169,6 +169,7 @@ fn main() -> ExitCode {
 
 fn run() -> ExitCode {
     let cli = Cli::parse();
+    sc::started::acts_for(cli.who.by().agent);
     let r = match cli.cmd {
         Cmd::Repo(cmd) => return cli_repo::run(cmd, &cli.who),
         Cmd::Web(cmd) => return cli_outside::finish(cli_outside::web(cmd, &cli.who), &cli.who),

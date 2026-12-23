@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod brought;
 mod chain;
 mod git;
 pub(crate) use git::{for_git, git as git_command};
@@ -121,6 +122,9 @@ pub enum RepoError {
     /// Public files contain secrets.
     #[error("commit refused: {} public file(s) contain what looks like a secret: {}. Move the secret to `sc vault put`, or make the file private in .sc-visibility", .0.len(), .0.join(", "))]
     Blocked(Vec<String>),
+    /// Commits made elsewhere bring public files with secrets.
+    #[error("{0}")]
+    Secrets(String),
     /// A policy change would make files public.
     #[error("commit refused: this makes {} file(s) public that were not, by name or by contents: {}. Mark them `private` or `never` in .sc-visibility, or a person must confirm with --allow-exposure{}", .0.len(), all_of(.0), .0.also)]
     Exposure(Asked),
@@ -216,6 +220,7 @@ impl RepoError {
     pub fn exit_code(&self) -> u8 {
         match self {
             RepoError::Blocked(_)
+            | RepoError::Secrets(_)
             | RepoError::Exposure(_)
             | RepoError::NoLongerNever(_)
             | RepoError::RulesOpen(_)
@@ -498,6 +503,10 @@ pub struct JournalEntry {
     /// journal tamper-evident (`sc audit`).
     #[serde(default)]
     pub prev: String,
+    /// Public files that look like they hold a secret, and that a person let
+    /// in with this move: where each is, its kind and its contents' id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secrets_allowed: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1112,6 +1121,17 @@ pub struct Repo {
     opened: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     /// Limits on the checks this process runs here (the landing queue's).
     limits: Option<std::sync::Arc<CheckLimits>>,
+    /// The repository this one merges for (the landing queue's bench): what
+    /// is held there is held here too.
+    merges_for: Option<PathBuf>,
+    /// Public blobs scanned in this process that hold no secret, and commits
+    /// that brought none.
+    clean: std::sync::Mutex<HashSet<String>>,
+    /// [`Repo::allow_secrets`].
+    secrets_ok: Vec<String>,
+    /// What of that came in here; the same for the repository that this one
+    /// sends to.
+    let_in: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 /// Limits on checks for a caller that cannot wait for ever on one that
@@ -1200,6 +1220,10 @@ impl Repo {
             limits: None,
             exposure_ok: false,
             opened: Default::default(),
+            merges_for: None,
+            clean: Default::default(),
+            secrets_ok: vec![],
+            let_in: Default::default(),
         };
         repo.write_refs(&Refs::new("main"))?;
         Ok(repo)
@@ -1259,6 +1283,10 @@ impl Repo {
             limits: None,
             exposure_ok: false,
             opened: Default::default(),
+            merges_for: None,
+            clean: Default::default(),
+            secrets_ok: vec![],
+            let_in: Default::default(),
         })
     }
 
@@ -2957,6 +2985,7 @@ impl Repo {
             action: action.to_string(),
             by: opts.by.clone(),
             prev: String::new(),
+            secrets_allowed: vec![],
         };
         let (wrote, journaled) = std::thread::scope(|s| {
             let w = s.spawn(|| self.write_in_order(&batch));
@@ -3201,19 +3230,9 @@ impl Repo {
                     if !seen_blobs.insert(blob.clone()) {
                         continue;
                     }
-                    // Read piece by piece; what it found counts only once
-                    // the whole blob matched its id.
-                    let mut scanner = crate::scan::Scanner::new(crate::scan::cores());
-                    self.stream_blob(&blob, |b| {
-                        scanner.feed(b);
-                        Ok(())
-                    })?;
-                    let scan = scanner.finish();
-                    let findings: Vec<_> = scan
-                        .findings
-                        .into_iter()
-                        .filter(|f| f.severity == crate::scan::Severity::Block)
-                        .collect();
+                    let scan = self.scan_blob(&blob)?;
+                    let findings: Vec<_> =
+                        scan.findings.into_iter().filter(brought::blocks).collect();
                     if !findings.is_empty() {
                         out.push(Leak {
                             commit: id.clone(),
@@ -3626,6 +3645,12 @@ impl Repo {
         let frozen_here = gov.frozen(&here, (now() / 86_400) as i64).is_some();
         if base.as_deref() == Some(ours.as_str()) && !protected_branch && !frozen_here {
             self.check_rules_parse(&here, &theirs, v)?;
+            let public = |s: &Snapshot| -> Vec<(String, String)> {
+                let public = s.iter().filter(|(_, e)| e.class == Class::Public);
+                public.map(|(p, e)| (p.clone(), e.key.clone())).collect()
+            };
+            let had = self.public_snapshot(&ours, &self.read_commit(&ours)?)?;
+            self.check_files_brought(&here, &had, public(&t).iter().map(|(p, b)| (p, b)))?;
             let _lock = self.lock()?;
             let mut refs = self.read_refs()?;
             self.still_at(&refs, &ours)?;
@@ -5125,6 +5150,7 @@ impl Repo {
             ),
             by: by.clone(),
             prev: String::new(),
+            secrets_allowed: vec![],
         })?;
         Ok(Verified {
             record: rec,
@@ -5928,6 +5954,7 @@ impl Repo {
                 model: None,
             },
             prev: String::new(),
+            secrets_allowed: vec![],
         })?;
         Ok(a)
     }
@@ -6655,31 +6682,13 @@ fn sweep<T>(all: &Path, drop: impl Fn(&Path) -> T) {
     }
 }
 
-/// Runs each check command in `dir` through the system shell. The child
-/// gets none of SourceControl's settings: every `SC_` variable (vault
-/// location, keys) is removed, so the code under test cannot read them.
+/// Runs each check command in `dir` through the system shell.
 fn run_checks(dir: &Path, checks: &[(String, String)]) -> Vec<CheckRun> {
     checks
         .iter()
         .map(|(name, command)| {
-            let mut c;
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                c = std::process::Command::new("cmd");
-                c.arg("/C").raw_arg(command);
-            }
-            #[cfg(not(windows))]
-            {
-                c = std::process::Command::new("sh");
-                c.arg("-c").arg(command);
-            }
-            c.current_dir(dir).stdin(std::process::Stdio::null());
-            for (k, _) in std::env::vars_os() {
-                if k.to_string_lossy().to_ascii_uppercase().starts_with("SC_") {
-                    c.env_remove(k);
-                }
-            }
+            let mut c = crate::started::shell(command);
+            c.current_dir(dir);
             let t = std::time::Instant::now();
             let out = c.output();
             let ms = t.elapsed().as_millis() as u64;
@@ -7442,6 +7451,7 @@ impl Repo {
         // has locked are refused on this side too, so a client that skips
         // its own check cannot get around a lock (docs/locks.md).
         self.check_received_locks(refs, old.as_deref(), tip)?;
+        self.check_brought(self, refs, branch, old.as_deref(), tip)?;
         let to = self.may_move(refs, branch, Some(tip), Way::Push, by, v)?;
         if !self.bare && refs.head == branch {
             // The first commit here comes from outside, beside files that
@@ -7624,8 +7634,8 @@ impl Repo {
     /// - a result that cannot be checked out on every OS.
     ///
     /// Agent rules and freezes are checked as for a local merge,
-    /// fast-forwards included. No new file contents are made, so nothing
-    /// new needs a secret scan.
+    /// fast-forwards included, and so is what the files it brings contain
+    /// (`repo/brought.rs`).
     ///
     /// `follows`: `from` follows GitHub. Its history never holds rules or
     /// private files of our own, so those standing on `onto` alone are no
@@ -7771,6 +7781,7 @@ impl Repo {
             return Err(local(format!("both sides changed {}", both.join(", "))));
         }
         check_tree_against("the landed tree", &files, &[&*so]).map_err(local)?;
+        self.check_files_brought(onto, &so, &files)?;
         let mut batch = Vec::new();
         let tree = self.write_tree(&files, &mut batch)?;
         let commit = Commit {
@@ -7822,11 +7833,25 @@ impl Repo {
         }
         to.exposure_ok = self.exposure_ok;
         to.opened = self.opened.clone();
+        self.let_in.lock().expect("let in").clear();
+        to.let_in = self.let_in.clone();
         let tip = self
             .branches()?
             .get(branch)
             .cloned()
             .ok_or_else(|| RepoError::Usage(format!("no branch named {branch:?} here")))?;
+        self.may_allow_secrets(by)?;
+        // Before any of it is there: what a refused push leaves behind can
+        // be read. The other side asks again when it takes the branch.
+        let refs = to.read_refs()?;
+        let old = refs.branches.get(branch).map(String::as_str);
+        let old = match old {
+            Some(o) if self.has_object(o) && self.is_ancestor(o, &tip)? => Some(o),
+            _ => None,
+        };
+        if old != Some(tip.as_str()) || !self.secrets_ok.is_empty() {
+            self.check_brought(&to, &refs, branch, old, &tip)?;
+        }
         let (commits, objects) = self.send_objects(&to, &tip)?;
         // Records for the tip too, even when the remote already has its
         // objects: an approval given after an earlier push (or after a
@@ -7924,6 +7949,10 @@ impl Repo {
                 "the remote has no branch named {branch:?}"
             )));
         };
+        if judge && (self.bare || self.remote().is_none()) {
+            // Before any of it is here; the same is asked again below.
+            from.check_brought(self, &self.read_refs()?, branch, None, &tip)?;
+        }
         let (commits, objects) = from.send_objects(self, &tip)?;
         from.send_records(self, &commits)?;
         let (private, private_skipped) = from.send_private(&commits, remote_vault, v)?;
@@ -8003,6 +8032,9 @@ impl Repo {
             self.check_received_locks(&refs, old.as_deref(), &tip)?;
             // And the names a push would be refused (RN2-12).
             self.check_received_names(&refs, old.as_deref(), &tip)?;
+            // (A history that is replaced has nothing to do with the new.)
+            let old = old.as_deref().filter(|_| backup.is_none());
+            self.check_brought(self, &refs, branch, old, &tip)?;
         }
         let mut work = Vec::new();
         if current {
