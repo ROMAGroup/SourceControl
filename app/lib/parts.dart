@@ -1,12 +1,11 @@
-// Pieces every screen shares: the rail, panels, the error bar.
-import 'dart:math' as math;
-
-import 'package:flutter/rendering.dart';
+// Pieces every screen shares: the rail, boxes, bars, buttons.
 import 'package:flutter/widgets.dart';
 
+import 'diff.dart';
+import 'model.dart';
 import 'theme.dart';
 
-/// The dark bar at the top: where you are, Refresh, and the screens.
+/// The dark bar at the top: which repository, where in it, and Refresh.
 class Rail extends StatelessWidget {
   const Rail({
     super.key,
@@ -16,96 +15,182 @@ class Rail extends StatelessWidget {
     required this.label,
     required this.loading,
     required this.onRefresh,
+    this.folder,
     this.tabs,
   });
   final Tokens tokens;
 
   /// Identifier, words and spoken label of where you are.
   final String id, where, label;
+
+  /// The repository's folder; its last part is shown.
+  final String? folder;
   final bool loading;
-  final VoidCallback onRefresh;
+  final VoidCallback? onRefresh;
   final Widget? tabs;
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      color: tokens.rail,
-      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
-      child: _under(
-        tabs,
-        Row(
-          children: [
-            if (MediaQuery.sizeOf(context).width >= 480) ...const [
-              Text(
-                'SourceControl',
-                style: TextStyle(
-                  color: Color(0xFFFFFFFF),
-                  fontSize: 20,
-                  fontWeight: FontWeight.w600,
+    const white = Color(0xFFFFFFFF);
+    final width = MediaQuery.sizeOf(context).width;
+    // One row when there is room, else the tabs go under it.
+    final inline =
+        tabs != null && width >= MediaQuery.textScalerOf(context).scale(1100);
+    final row = Row(
+      children: [
+        Expanded(
+          child: Row(
+            children: [
+              if (width >= 720) ...const [
+                Text(
+                  'SourceControl',
+                  style: TextStyle(
+                    color: white,
+                    fontSize: 20,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
-              ),
-              SizedBox(width: 16),
+                SizedBox(width: 18),
+              ],
+              Flexible(child: _where(white)),
+              if (inline) ...[const SizedBox(width: 24), tabs!],
             ],
-            Expanded(
-              child: Semantics(
-                identifier: id,
-                label: label,
-                excludeSemantics: true,
-                child: Text(
-                  where,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(color: tokens.railText, fontFamily: mono),
-                ),
-              ),
-            ),
-            const SizedBox(width: 16),
-            if (loading)
-              Padding(
-                padding: const EdgeInsets.only(right: 12),
-                child: Text(
-                  'Loading…',
-                  style: TextStyle(color: tokens.railText),
-                ),
-              ),
-            Semantics(
-              identifier: 'refresh',
-              button: true,
-              enabled: !loading,
-              child: Pressable(
-                onPressed: loading ? null : onRefresh,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 14,
-                    vertical: 6,
-                  ),
-                  decoration: BoxDecoration(
-                    border: Border.all(color: const Color(0xFF5A6B80)),
-                    borderRadius: BorderRadius.circular(6),
-                  ),
-                  child: Text(
-                    'Refresh',
-                    style: TextStyle(
-                      color: loading
-                          ? tokens.railText.withValues(alpha: 0.5)
-                          : const Color(0xFFFFFFFF),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ],
+          ),
         ),
+        const SizedBox(width: 16),
+        if (loading)
+          Padding(
+            padding: const EdgeInsets.only(right: 12),
+            child: Text('Loading…', style: TextStyle(color: tokens.railText)),
+          ),
+        Semantics(
+          identifier: 'refresh',
+          button: true,
+          enabled: onRefresh != null,
+          child: Pressable(
+            onRail: true,
+            onPressed: onRefresh,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+              decoration: BoxDecoration(
+                border: Border.all(color: const Color(0xFF5A6B80)),
+                borderRadius: BorderRadius.circular(6),
+              ),
+              child: Text(
+                'Refresh',
+                style: TextStyle(
+                  color: onRefresh == null
+                      ? tokens.railText.withValues(alpha: 0.5)
+                      : white,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+    return Semantics(
+      container: true,
+      explicitChildNodes: true,
+      child: Container(
+        color: tokens.rail,
+        padding: EdgeInsets.symmetric(
+          horizontal: width < 640 ? 16 : 24,
+          vertical: 12,
+        ),
+        child: tabs == null || inline
+            ? row
+            : Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [row, const SizedBox(height: 8), tabs!],
+              ),
       ),
     );
   }
 
-  static Widget _under(Widget? tabs, Widget row) => tabs == null
-      ? row
-      : Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [row, const SizedBox(height: 8), tabs],
-        );
+  /// The repository and the branch.
+  Widget _where(Color white) {
+    final name = folder == null ? null : plain(nameOf(folder!));
+    final repo = Semantics(
+      identifier: 'folder',
+      label: 'Repository $folder',
+      excludeSemantics: true,
+      child: Text(
+        name ?? '',
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(
+          color: white,
+          fontSize: 16,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+    );
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (name != null) Flexible(child: repo),
+        const SizedBox(width: 10),
+        Flexible(
+          child: Semantics(
+            identifier: id,
+            label: label,
+            excludeSemantics: true,
+            child: Text(
+              where,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(color: tokens.railText, fontFamily: mono),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// A strip under the rail that says one thing, with what can be done about
+/// it. [tint] is never the only sign: the words say it too.
+class Bar extends StatelessWidget {
+  const Bar(
+    this.text, {
+    super.key,
+    required this.id,
+    required this.tint,
+    this.spoken,
+    this.actions = const [],
+  });
+  final String id, text;
+  final String? spoken;
+  final Color tint;
+  final List<Widget> actions;
+
+  @override
+  Widget build(BuildContext context) => Container(
+    color: tint.withValues(alpha: 0.14),
+    padding: EdgeInsets.symmetric(
+      horizontal: MediaQuery.sizeOf(context).width < 640 ? 16 : 24,
+      vertical: 8,
+    ),
+    child: Wrap(
+      spacing: 16,
+      runSpacing: 8,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        Semantics(
+          identifier: id,
+          label: spoken ?? text,
+          liveRegion: true,
+          excludeSemantics: true,
+          // The start says what matters; the label and the state dump hold
+          // all of it.
+          child: Text(text, maxLines: 6, overflow: TextOverflow.ellipsis),
+        ),
+        if (actions.isNotEmpty)
+          Wrap(spacing: 4, runSpacing: 4, children: actions),
+      ],
+    ),
+  );
 }
 
 /// What went wrong, in words.
@@ -115,150 +200,125 @@ class ErrorBar extends StatelessWidget {
   final Tokens tokens;
 
   @override
+  Widget build(BuildContext context) =>
+      Bar('Error: $message', id: 'error', tint: tokens.error);
+}
+
+/// A bordered panel that takes the space it is given, or as much as it
+/// needs. What scrolls in it scrolls inside it, so its title stays.
+class Box extends StatelessWidget {
+  const Box({
+    super.key,
+    required this.tokens,
+    required this.children,
+    this.title,
+    this.about,
+    this.action,
+    this.fill = true,
+  });
+  final Tokens tokens;
+  final String? title;
+
+  /// Beside the title, quieter.
+  final String? about;
+  final Widget? action;
+  final List<Widget> children;
+  final bool fill;
+
+  @override
   Widget build(BuildContext context) => Semantics(
-    identifier: 'error',
-    label: 'Error: $message',
-    liveRegion: true,
-    excludeSemantics: true,
-    child: Container(
-      color: tokens.error.withValues(alpha: 0.14),
-      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 10),
-      // The start says what went wrong; the label and the state dump hold
-      // all of it.
-      child: Text(
-        'Error: $message',
-        maxLines: 6,
-        overflow: TextOverflow.ellipsis,
-        style: TextStyle(color: tokens.ink),
+    // One region, read from its title down before the next one starts.
+    container: true,
+    explicitChildNodes: true,
+    child: DecoratedBox(
+      position: DecorationPosition.foreground,
+      decoration: BoxDecoration(
+        border: Border.all(color: tokens.line),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(8),
+        child: ColoredBox(
+          color: tokens.panel,
+          child: Column(
+            mainAxisSize: fill ? MainAxisSize.max : MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (title case final title?)
+                ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: 48),
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 6, 10, 6),
+                    // Beside each other, or under when there is no room.
+                    child: Wrap(
+                      alignment: WrapAlignment.spaceBetween,
+                      runAlignment: WrapAlignment.center,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      spacing: 8,
+                      runSpacing: 4,
+                      children: [
+                        Wrap(
+                          spacing: 8,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            Semantics(
+                              header: true,
+                              child: Text(
+                                title,
+                                style: const TextStyle(
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                            if (about case final a?)
+                              Text(a, style: TextStyle(color: tokens.muted)),
+                          ],
+                        ),
+                        ?action,
+                      ],
+                    ),
+                  ),
+                ),
+              ...children,
+            ],
+          ),
+        ),
       ),
     ),
   );
 }
 
-/// Two columns of panels side by side, or one under the other when narrow.
-/// Both are slivers, so a long list builds only the rows near the screen.
-class TwoPanes extends StatelessWidget {
-  const TwoPanes({super.key, required this.first, required this.second});
-  final List<Widget> first, second;
+/// What a list says before anything was read.
+String readHint(ScreenModel m) => m.error == null
+    ? m.loading
+          ? 'Reading…'
+          : 'Press Refresh to read this repository.'
+    : 'Nothing could be read here. Mend it and press Refresh.';
+
+/// A text box with the button that uses it: beside it, or under it when
+/// large text leaves no room.
+class FieldAndButton extends StatelessWidget {
+  const FieldAndButton({super.key, required this.field, required this.button});
+  final Widget field, button;
 
   @override
   Widget build(BuildContext context) => LayoutBuilder(
-    builder: (context, box) => Padding(
-      padding: EdgeInsets.all(box.maxWidth < 640 ? 16 : 24),
-      child: box.maxWidth < 900
-          ? CustomScrollView(slivers: [...first, gap, ...second])
-          : Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Expanded(flex: 3, child: CustomScrollView(slivers: first)),
-                const SizedBox(width: 16),
-                Expanded(flex: 2, child: CustomScrollView(slivers: second)),
-              ],
-            ),
-    ),
-  );
-
-  /// Between two panels, one under the other.
-  static const gap = SliverToBoxAdapter(child: SizedBox(height: 16));
-}
-
-/// A titled box. A sliver itself: [children] are always there, [slivers]
-/// come after them and can build their rows as they are needed.
-class Panel extends StatelessWidget {
-  const Panel({
-    super.key,
-    required this.title,
-    required this.tokens,
-    this.children = const [],
-    this.slivers = const [],
-  });
-  final String title;
-  final Tokens tokens;
-  final List<Widget> children, slivers;
-
-  @override
-  Widget build(BuildContext context) => _Frame(
-    fill: tokens.panel,
-    line: tokens.line,
-    child: SliverPadding(
-      padding: const EdgeInsets.fromLTRB(1, 1, 1, 9), // inside the border
-      sliver: SliverMainAxisGroup(
-        slivers: [
-          SliverToBoxAdapter(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(16, 14, 16, 8),
-              child: Semantics(
-                header: true,
-                child: Text(
-                  title,
-                  style: const TextStyle(
-                    fontSize: 16,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ),
-            ),
+    builder: (context, box) =>
+        box.maxWidth > MediaQuery.textScalerOf(context).scale(290)
+        ? Row(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
+              Expanded(child: field),
+              const SizedBox(width: 6),
+              button,
+            ],
+          )
+        : Column(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [field, const SizedBox(height: 6), button],
           ),
-          for (final c in children) SliverToBoxAdapter(child: c),
-          ...slivers,
-        ],
-      ),
-    ),
   );
-}
-
-/// Draws a panel's rounded box behind a sliver, but never more of it than
-/// just past the screen: a box as tall as thousands of rows loses its
-/// corners and thickens its edges (seen with `DecoratedSliver`).
-class _Frame extends SingleChildRenderObjectWidget {
-  const _Frame({required this.fill, required this.line, super.child});
-  final Color fill, line;
-
-  @override
-  _RenderFrame createRenderObject(BuildContext context) =>
-      _RenderFrame(fill, line);
-
-  @override
-  void updateRenderObject(BuildContext context, _RenderFrame frame) => frame
-    ..fill = fill
-    ..line = line
-    ..markNeedsPaint();
-}
-
-class _RenderFrame extends RenderProxySliver {
-  _RenderFrame(this.fill, this.line);
-  Color fill, line;
-
-  /// Far enough past the screen to hide the corners.
-  static const _past = 16.0;
-
-  /// The box, measured from where this sliver starts painting.
-  Rect get _box {
-    final top = -constraints.scrollOffset;
-    return Rect.fromLTRB(
-      0,
-      math.max(top, -_past),
-      constraints.crossAxisExtent,
-      math.min(
-        top + geometry!.scrollExtent,
-        constraints.remainingPaintExtent + _past,
-      ),
-    );
-  }
-
-  @override
-  void paint(PaintingContext context, Offset offset) {
-    if (geometry!.visible) {
-      final r = RRect.fromRectAndRadius(
-        _box.shift(offset),
-        const Radius.circular(8),
-      );
-      context.canvas
-        ..drawRRect(r, Paint()..color = fill)
-        ..drawDRRect(r, r.deflate(1), Paint()..color = line);
-    }
-    super.paint(context, offset);
-  }
 }
 
 class Empty extends StatelessWidget {
@@ -279,7 +339,12 @@ class Badge extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Container(
     // Long words are cut, so they never push the rest off the row.
-    constraints: const BoxConstraints(maxWidth: 200),
+    constraints: BoxConstraints(
+      maxWidth: ((MediaQuery.maybeSizeOf(context)?.width ?? 600) * 0.35).clamp(
+        60,
+        200,
+      ),
+    ),
     padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
     decoration: BoxDecoration(
       border: Border.all(color: color),
@@ -292,4 +357,168 @@ class Badge extends StatelessWidget {
       style: TextStyle(color: color, fontSize: 12),
     ),
   );
+}
+
+/// Takes the keyboard when it comes up, as an answer that is asked for does.
+class Focused extends StatefulWidget {
+  const Focused({super.key, required this.builder});
+  final Widget Function(FocusNode focus) builder;
+
+  @override
+  State<Focused> createState() => _FocusedState();
+}
+
+class _FocusedState extends State<Focused> {
+  final _focus = FocusNode();
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _focus.requestFocus();
+    });
+  }
+
+  @override
+  void dispose() {
+    _focus.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.builder(_focus);
+}
+
+/// A button with a word on it. [main]: the one thing to do here.
+class Btn extends StatelessWidget {
+  const Btn(
+    this.text, {
+    super.key,
+    required this.id,
+    required this.onPressed,
+    this.label,
+    this.main = false,
+    this.focus,
+  });
+  final String text, id;
+  final FocusNode? focus;
+
+  /// Said instead of [text], where that alone would not tell.
+  final String? label;
+  final VoidCallback? onPressed;
+  final bool main;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = Tokens.of(context);
+    final can = onPressed != null;
+    return Semantics(
+      identifier: id,
+      label: label,
+      excludeSemantics: label != null,
+      button: true,
+      enabled: can,
+      onTap: label == null ? null : onPressed,
+      child: Pressable(
+        focus: focus,
+        onPressed: onPressed,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+          decoration: BoxDecoration(
+            color: main && can ? t.ink : t.panel,
+            border: Border.all(color: main && can ? t.ink : t.edge),
+            borderRadius: BorderRadius.circular(6),
+          ),
+          child: Text(
+            text,
+            style: TextStyle(
+              color: !can
+                  ? t.muted
+                  : main
+                  ? t.panel
+                  : t.ink,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// A path that keeps its end when it is too long: the file's name is what
+/// tells two of them apart.
+class PathText extends StatelessWidget {
+  const PathText(this.path, {super.key, this.style});
+  final String path;
+  final TextStyle? style;
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, box) {
+      final all = plain(path);
+      final style = DefaultTextStyle.of(context).style.merge(this.style);
+      final painter = TextPainter(
+        textDirection: TextDirection.ltr,
+        textScaler: MediaQuery.textScalerOf(context),
+        maxLines: 1,
+      );
+      double width(String s) =>
+          (painter
+                ..text = TextSpan(text: s, style: style)
+                ..layout())
+              .width;
+      var shown = all;
+      if (width(all) > box.maxWidth) {
+        final chars = all.characters;
+        // Most of what fits goes to the end.
+        String cut(int keep) {
+          final head = keep ~/ 4;
+          return '${chars.take(head)}…${chars.takeLast(keep - head)}';
+        }
+
+        var low = 0, high = chars.length - 1;
+        while (low < high) {
+          final mid = (low + high + 1) ~/ 2;
+          if (width(cut(mid)) <= box.maxWidth) {
+            low = mid;
+          } else {
+            high = mid - 1;
+          }
+        }
+        shown = cut(low);
+      }
+      painter.dispose();
+      return Text(
+        shown,
+        semanticsLabel: all,
+        maxLines: 1,
+        softWrap: false,
+        style: this.style,
+      );
+    },
+  );
+}
+
+/// "3 h ago", so a list of times can be read at a glance.
+String ago(int seconds, DateTime now) {
+  final then = DateTime.fromMillisecondsSinceEpoch(seconds * 1000);
+  final d = now.difference(then);
+  if (d.inMinutes < 1) return 'just now';
+  if (d.inHours < 1) return '${d.inMinutes} min ago';
+  if (d.inDays < 1) return '${d.inHours} h ago';
+  if (d.inDays < 7) return d.inDays == 1 ? '1 day ago' : '${d.inDays} days ago';
+  return day(seconds);
+}
+
+String _two(int n) => n.toString().padLeft(2, '0');
+
+String day(int seconds) {
+  final t = DateTime.fromMillisecondsSinceEpoch(seconds * 1000);
+  return '${t.year}-${_two(t.month)}-${_two(t.day)}';
+}
+
+/// The whole time, on this computer's clock.
+String when(int seconds) {
+  final t = DateTime.fromMillisecondsSinceEpoch(seconds * 1000);
+  return '${day(seconds)} ${_two(t.hour)}:${_two(t.minute)}';
 }

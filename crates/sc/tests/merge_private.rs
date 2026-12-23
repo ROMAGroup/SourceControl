@@ -194,6 +194,36 @@ fn m3b_abort_keeps_what_you_edited() {
     assert_eq!(has("a.txt"), "main\n");
 }
 
+/// What cannot be compared without the vault is never called settled.
+#[test]
+fn m3c_a_private_conflict_is_told_without_the_vault() {
+    let e = env("public a*\n");
+    let put = |s: &str| w(&e, "plan.bin", s);
+    put("\0the secret plan\n");
+    commit(&e, p()).unwrap();
+    e.repo.create_branch("side", None, &p()).unwrap();
+    sw(&e, "side");
+    put("\0the secret plan, theirs\n");
+    commit(&e, p()).unwrap();
+    sw(&e, "main");
+    put("\0the secret plan, ours\n");
+    commit(&e, p()).unwrap();
+    let r = e.repo.merge("side", &p(), Some(&e.vault)).unwrap();
+    assert_eq!(r.outcome, "conflicts", "precondition");
+    let edited = || {
+        let c = e.repo.conflicts_now().unwrap();
+        assert_eq!((c.len(), c[0].marks), (1, false));
+        c[0].edited
+    };
+    assert!(!edited());
+    put("\0the secret plan, mixed\n");
+    assert!(edited());
+    // Nothing here says what the two sides held.
+    fs::remove_dir_all(e.root.join(".sc/local/private")).unwrap();
+    let fresh = Repo::open(&e.root).unwrap();
+    assert!(!fresh.conflicts_now().unwrap()[0].edited);
+}
+
 /// The merge is worked out with the vault, and committed without it.
 #[test]
 fn m4_commit_without_the_vault() {

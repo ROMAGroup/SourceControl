@@ -274,6 +274,23 @@ impl Markers {
     }
 }
 
+/// The marks of a merge of `branch` are in the file at `path`. No file, no
+/// marks.
+pub(super) fn has_markers(path: &Path, branch: &str) -> io::Result<bool> {
+    let mut file = match policy::open_plain(path) {
+        Ok(f) => f,
+        Err(_) => return Ok(false),
+    };
+    let mut m = Markers::new(branch);
+    let mut buf = vec![0; PIECE];
+    loop {
+        match file.read(&mut buf)? {
+            0 => return Ok(m.finish()),
+            n => m.feed(&buf[..n]),
+        }
+    }
+}
+
 /// The first pass over the files a commit changes, several at a time.
 /// `conflicted` names files a merge of `branch` left conflicts in.
 pub(super) fn judge_files(
