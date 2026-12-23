@@ -817,6 +817,7 @@ fn the_commands_from_adding_to_landing() {
         (&"sc.queue/1".into(), &"works".into())
     );
     assert_eq!(s["recent"].as_array().unwrap().len(), 2);
+    assert_eq!(s["recent"][0]["title"], "b");
     let (_, out) = go(&["queue"]);
     assert!(out.contains("works") && out.contains("no lander"), "{out}");
     // Added and tried twice each, landed, failed once and sent back.

@@ -347,6 +347,14 @@ fn print_step(s: &Step) {
     }
 }
 
+/// What the change is, on a line of its own.
+fn titled(e: &QueueEntry) -> String {
+    match e.title.as_str() {
+        "" => String::new(),
+        t => format!("\n             {t}"),
+    }
+}
+
 /// How an entry stands, in a few words.
 fn stands(e: &QueueEntry) -> String {
     match (e.state, &e.blocked, &e.why) {
@@ -368,6 +376,9 @@ fn show(e: &QueueEntry, json: bool) -> Result<(), serde_json::Error> {
         return Ok(());
     }
     println!("{} for {}, commit {}", e.name(), e.onto, short(&e.commit));
+    if !e.title.is_empty() {
+        println!("  {}", e.title);
+    }
     println!("  added {} by {}", time(e.added), e.by.display());
     if !e.note.is_empty() {
         println!("  note: {}", e.note);
@@ -426,14 +437,15 @@ fn print_status(s: &QueueStatus) {
     }
     for e in &s.waiting {
         println!(
-            "  waiting  {}  by {}  {}",
+            "  waiting  {}  by {}  {}{}",
             e.name(),
             e.by.display(),
-            stands(e)
+            stands(e),
+            titled(e)
         );
     }
     for e in s.recent.iter().take(SHOWN_DONE) {
-        println!("  done     {}  {}", e.name(), stands(e));
+        println!("  done     {}  {}{}", e.name(), stands(e), titled(e));
     }
     if s.waiting.is_empty() && s.recent.is_empty() {
         println!("  empty. Put a branch in line with `sc queue add <branch>`");

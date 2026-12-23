@@ -29,6 +29,8 @@ const MAX_WAITING: usize = 1_000;
 const KEEP_DONE: usize = 200;
 /// Longest note, reason and explanation.
 const MAX_NOTE: usize = 500;
+/// Longest title.
+const MAX_TITLE: usize = 200;
 const MAX_WHY: usize = 2_000;
 /// Most of a failing check's output kept with an entry.
 const MAX_OUTPUT: usize = 2_000;
@@ -109,6 +111,9 @@ pub struct Entry {
     pub by: By,
     /// Seconds since the Unix epoch.
     pub added: u64,
+    /// The first line of that commit's message.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
     /// In the words of whoever added it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub note: String,
@@ -188,6 +193,7 @@ impl Entry {
             return Err(bad("bad commit id"));
         }
         self.by = clean_by(&self.by);
+        self.title = clean(&self.title, MAX_TITLE);
         self.note = clean(&self.note, MAX_NOTE);
         for l in [&mut self.needs, &mut self.flaky] {
             l.iter_mut().for_each(|s| *s = clean(s, MAX_NOTE));
@@ -607,6 +613,8 @@ impl Repo {
             .get(branch)
             .cloned()
             .ok_or_else(|| RepoError::Usage(format!("no branch named {branch:?} here")))?;
+        let title = self.read_commit(&commit)?.message;
+        let title = title.lines().next().unwrap_or_default().to_string();
         if let Some(s) = &store {
             self.push(&s.root, branch, by, v, shared_vault)?;
         }
@@ -622,6 +630,7 @@ impl Repo {
                 onto: onto.into(),
                 by: by.clone(),
                 added: now(),
+                title: clean(&title, MAX_TITLE),
                 note: clean(note, MAX_NOTE),
                 first: false,
                 turn: t.last_turn(),
