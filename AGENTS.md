@@ -29,12 +29,11 @@ foundation.
   1.3 transport, the public/private/never policy, the secret scanner, the
   `sc` CLI and the HTML report.
 
-There is no network server or review UI yet. The desktop UI has started in
+There is no network server yet ([where it will run](docs/design.md#where-it-runs-direction)) or review UI. The desktop UI has started in
 `app/` (one screen, no desktop build yet): Dart (AOT) + Flutter, usable by agents as fully as by people (studio lead, 2026-12-18;
 handbook standards/agent-operable-ui.md). scui, the earlier Rust UI engine
-prototype in `ui/`, gets no new work; its code stays for reference.
-Flutter's budgets, including about 280 MB idle memory (studio lead,
-2026-12-19), are in [docs/ui/engine.md](docs/ui/engine.md). What to build next: [BUILD.md](BUILD.md).
+prototype in `ui/`, gets no new work.
+Flutter's budgets are in [docs/ui/engine.md](docs/ui/engine.md). What to build next: [BUILD.md](BUILD.md).
 
 ## Build and test
 ```sh
@@ -52,9 +51,8 @@ The summary times each step; CI fails a job that breaks the handbook's
 [speed budgets](https://github.com/ROMAGroup/DevelopmentHandbook/blob/main/standards/speed.md)).
 After merge, `.github/workflows/platforms.yml` runs every test on Windows
 (tier 3); a red run there is fixed before anything else merges. macOS is
-paused there (studio lead, 2026-12-18) until a Mac tester is hooked up: no
-macOS run is needed, and a PR whose change differs on macOS says "macOS: not
-tested (paused)".
+paused there (studio lead, 2026-12-18): a PR whose change differs on macOS
+says "macOS: not tested (paused)".
 
 ## Layout
 | Path | What goes there |
@@ -64,7 +62,8 @@ tested (paused)".
 | `crates/sc/tests/transport.rs` | TLS tests over loopback with a throwaway CA. |
 | `crates/sc/tests/history.rs` | History and governance tests; attacks named `t4x_...`/`t5x_...` after threat ids. |
 | `crates/sc/src/{net,access,web}.rs` | Everything that goes outside: the one HTTPS client, agent limits, reading pages ([docs/outside.md](docs/outside.md)). |
-| `crates/sc/tests/outside.rs`, `tests/common/` | The real `sc` against a stand-in internet. |
+| `crates/sc/src/github*`, `origin.rs`, `cli_github.rs` | GitHub: signing in, looking around, importing files or history; where imports came from and their licences. |
+| `crates/sc/tests/{outside,github,rt*,rv_*}.rs`, `tests/common/` | The real `sc` against a stand-in internet and a stand-in GitHub; `rt*` from red teams. |
 | `crates/sc/tests/integrity.rs` | Test integrity, checks, the new merge and sync; attacks named `t6x_...`. |
 | `crates/sc/tests/growth/` | "Is it linear?" timing check for tests; use it instead of a limit in seconds. |
 | `crates/sc/examples/bench.rs` | The benchmark behind `cargo xtask bench`. |
@@ -76,7 +75,7 @@ tested (paused)".
 | `scripts/no-python.sh` | CI's Python ban; `no-python-test.sh` tests it. |
 | `docs/agents/` | Security workflow and role briefs for agents. |
 | `docs/security/` | Threat model, crypto choices, data placement, research, audits, red-team reports. |
-| `ui/` | scui, the frozen UI engine prototype: `scui/` core, `shell/` window and `listbench`, `bench/` (`measure`, the benchmark runner, and its results), `baseline/` GPUI comparison app. Own Cargo workspace. |
+| `ui/` | scui, the frozen UI engine prototype. Own Cargo workspace. |
 | `app/` | The Flutter desktop UI: shows what `sc` reports, agent-operable ([app/README.md](app/README.md)). |
 | `docs/ui/` | Product and design context for any human-facing UI; `engine.md` for scui. |
 | `BUILD.md` | Brief for the next build stage. No decisions in it. |
