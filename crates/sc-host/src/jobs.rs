@@ -497,8 +497,16 @@ pub fn recover(tx: &Tx<'_>, l: &Limits) -> Result<usize, DbError> {
             End::Again("the host stopped while it ran".into()),
         )?;
     }
-    // A clock set back since must not make a job wait for days.
-    let most = steady_ms().saturating_add(ms(l.longest));
+    // The clock may have been ahead while the last host ran. What it wrote
+    // then must not wait, or be kept, until that time comes.
+    let now = steady_ms();
+    tx.run(
+        "UPDATE jobs SET rank = rank - (created - ?1), deadline = deadline - (created - ?1), created = ?1
+         WHERE ended IS NULL AND created > ?1",
+        [now],
+    )?;
+    tx.run("UPDATE jobs SET ended = ?1 WHERE ended > ?1", [now])?;
+    let most = now.saturating_add(ms(l.longest));
     tx.run(
         "UPDATE jobs SET not_before = ?1 WHERE state = 'waiting' AND not_before > ?1",
         [most],

@@ -438,6 +438,46 @@ fn t240_late_and_old_jobs_go() {
     assert_eq!(live, Some((0, 0)));
 }
 
+/// The machine's clock was a year ahead for a while, then was put right.
+#[test]
+fn t240_a_clock_that_was_ahead_leaves_nothing_waiting_for_its_time() {
+    let (_h, _d, db) = host();
+    let l = quick();
+    let ended = add(&db, &l, NewJob::new("ended", "k", 1)).unwrap().0;
+    end(&db, &l, claim(&db, &l, b"w").unwrap().id, b"w", done());
+    let within = Some(Duration::from_secs(60));
+    let late = NewJob {
+        within,
+        ..NewJob::new("late", "k", 1)
+    };
+    let late = add(&db, &l, late).unwrap().0;
+    let l2 = l.clone();
+    let (rank, deadline) = act(&db, move |tx| {
+        const YEAR: i64 = 365 * 24 * 3_600_000;
+        tx.run(
+            "UPDATE jobs SET created = created + ?1, rank = rank + ?1, deadline = deadline + ?1,
+             not_before = ?1 * 60, ended = ended + ?1",
+            [YEAR],
+        )?;
+        jobs::recover(tx, &l2)?;
+        tx.one(
+            "SELECT rank - created, deadline - created FROM jobs WHERE id = ?1",
+            [late],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )
+    })
+    .unwrap();
+    assert_eq!((rank, deadline), (60_000, 60_000), "its place is the same");
+    let now = sc_host::clock::steady_ms();
+    let job = |id| db.read("job", |v| jobs::get(v, id)).unwrap().unwrap();
+    assert!(job(late).created <= now);
+    assert!(job(ended).ended.unwrap() <= now, "kept for a year too long");
+    // A newer one is not before it.
+    add(&db, &l, NewJob::new("new", "k", 1)).unwrap();
+    std::thread::sleep(l.longest);
+    assert_eq!(claim(&db, &l, b"w").unwrap().id, late);
+}
+
 #[test]
 fn t240_a_panic_or_a_silent_answer_never_stops_the_workers() {
     let (_h, _d, db) = host();
