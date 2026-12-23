@@ -823,6 +823,8 @@ fn the_commands_from_adding_to_landing() {
     assert_eq!(go(&["queue", "log"]).1.lines().count(), 8);
     assert_eq!(go(&["queue", "pause", "--reason", "demo"]).0, 0);
     assert!(go(&["queue"]).1.contains("STOPPED"));
-    assert_eq!(go(&["queue", "resume"]).0, 0);
+    let (_, out) = go(&["queue", "resume", "--json"]);
+    let s: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert!(s["paused"].is_null(), "{out}");
     assert_eq!(go(&["queue", "show", "9"]).0, 2);
 }

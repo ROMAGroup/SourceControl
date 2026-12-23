@@ -146,12 +146,22 @@ pub fn run(args: QueueArgs, who: &Who) -> Res {
         }
         Some(QueueCmd::First { id }) => say(&r()?.queue_first(id, &by)?, json, "goes first now")?,
         Some(QueueCmd::Pause { reason }) => {
-            r()?.queue_pause(&onto, Some(&reason), &by)?;
-            println!("nothing lands on {onto} until `sc queue resume`");
+            let r = r()?;
+            r.queue_pause(&onto, Some(&reason), &by)?;
+            if json {
+                println!("{}", serde_json::to_string(&r.queue_status(&onto)?)?);
+            } else {
+                println!("nothing lands on {onto} until `sc queue resume`");
+            }
         }
         Some(QueueCmd::Resume) => {
-            r()?.queue_pause(&onto, None, &by)?;
-            println!("the queue for {onto} goes on");
+            let r = r()?;
+            r.queue_pause(&onto, None, &by)?;
+            if json {
+                println!("{}", serde_json::to_string(&r.queue_status(&onto)?)?);
+            } else {
+                println!("the queue for {onto} goes on");
+            }
         }
         Some(QueueCmd::Log) => {
             let events = r()?.queue_events()?;
