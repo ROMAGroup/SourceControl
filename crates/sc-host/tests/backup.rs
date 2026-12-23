@@ -99,7 +99,7 @@ fn t229_a_backup_made_under_load_is_one_moment_and_restores_row_by_row() {
 
     let want = rows(&made[2]);
     let alone = DataDir::open(&p, Use::Alone).unwrap();
-    let aside = backup::restore(&alone, &made[2]).unwrap();
+    let aside = backup::restore(&alone, &made[2], false).unwrap().replaced;
     drop(alone);
     assert_eq!(rows(&p.join("host.db")), want);
     assert_eq!(
@@ -157,7 +157,7 @@ fn t229_a_changed_backup_is_never_restored() {
             None => fs::remove_file(&note).unwrap(),
         }
         let alone = DataDir::open(&p, Use::Alone).unwrap();
-        assert!(backup::restore(&alone, &b).is_err(), "{what}");
+        assert!(backup::restore(&alone, &b, false).is_err(), "{what}");
         drop(alone);
         assert_eq!(rows(&p.join("host.db")), before, "{what}");
     }
@@ -177,7 +177,7 @@ fn t229_a_restore_that_stopped_half_way_keeps_the_host_from_starting_empty() {
     let e = DataDir::open(&p, Use::Host).unwrap_err().to_string();
     assert!(e.contains("restore"), "{e}");
     let alone = DataDir::open(&p, Use::Alone).unwrap();
-    backup::restore(&alone, &b).unwrap();
+    backup::restore(&alone, &b, false).unwrap();
     drop(alone);
     drop(host(&p));
     assert_eq!(rows(&p.join("host.db")).len(), 2);
