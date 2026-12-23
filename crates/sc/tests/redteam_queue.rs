@@ -1257,3 +1257,17 @@ fn rv114_the_next_lander_clears_the_copies_of_one_that_was_killed() {
         0
     );
 }
+
+/// `m` fails and writes into the lander's own copy: `f`, next, is not blamed.
+#[test]
+fn rt_q25_what_a_failed_check_left_behind_is_not_the_next_ones_fault() {
+    let mut q = Q::new("check tests ! test -e ci.sh || sh ci.sh\n");
+    let tree = q.d.path().join("bench/tree/start");
+    let spoil = format!("echo x > '{}'; exit 1\n", tree.display());
+    let m = q.put("m", &[("ci.sh", &spoil)]);
+    let f = q.put("f", &[("f", "x")]);
+    drain(&mut q.lander());
+    assert_eq!(q.state(m.id), QueueState::SentBack);
+    let f = q.entry(f.id);
+    assert_eq!((f.state, f.failed), (QueueState::Landed, 0), "{:?}", f.why);
+}

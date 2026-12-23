@@ -290,6 +290,12 @@ impl Lander {
         if let Some(p) = table.pause(&onto) {
             return Ok(idle(format!("stopped by {}: {}", p.by.display(), p.why)));
         }
+        // What the last test left in the lander's own copy is not the fault
+        // of whoever is next.
+        let clean = |b: &Repo| Ok::<_, RepoError>(b.merging().is_none() && b.status()?.is_empty());
+        if !clean(&self.bench).unwrap_or(false) {
+            self.new_bench()?;
+        }
         // It may have begun to follow GitHub while this one works.
         self.hub.check_not_followed(&onto)?;
         let tip = self.follow()?;
@@ -385,11 +391,17 @@ impl Lander {
     /// Makes the bench anew and runs the branch's own checks on it; whether
     /// they pass does not matter here.
     fn sound(&mut self, tip: &str) -> Result<()> {
+        self.new_bench()?;
+        self.follow()?;
+        self.prove(tip)?;
+        Ok(())
+    }
+
+    /// Makes the bench anew, empty.
+    fn new_bench(&mut self) -> Result<()> {
         self.bench = open_bench(&self.hub, &self.bench_at, true)?;
         self.bench.limits = Some(self.limits.clone());
         self.seen.clear();
-        self.follow()?;
-        self.prove(tip)?;
         Ok(())
     }
 
