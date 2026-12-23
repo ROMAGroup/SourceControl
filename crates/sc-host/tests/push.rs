@@ -529,6 +529,49 @@ fn t247_objects_that_are_wrong_missing_or_too_many_never_reach_the_repository() 
 }
 
 #[test]
+fn t247_an_announcement_that_makes_no_sense_is_not_stored() {
+    let w = World::new(|_| {});
+    let bob = w.h.token("bob").1;
+    let long = "b".repeat(301);
+    let (id, tip) = ("a".repeat(32), "b".repeat(64));
+    let bad = [
+        ("", "main", tip.as_str()),
+        (&id[1..], "main", &tip),
+        ("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "main", &tip),
+        ("../../../../../../../../../../etc", "main", &tip),
+        (&id, "main", ""),
+        (&id, "main", &tip[1..]),
+        (&id, "main", &id),
+        (&id, "", &tip),
+        (&id, "../up", &tip),
+        (&id, "two words\n", &tip),
+        (&id, &long, &tip),
+    ];
+    w.rt.block_on(async {
+        let mut c = Client::connect(&w.h.at, Some(bob)).await.unwrap();
+        for (id, branch, tip) in bad {
+            let ask = Ask::Push {
+                repository: "game".into(),
+                id: id.into(),
+                branch: branch.into(),
+                tip: tip.into(),
+                objects: 1,
+                bytes: 1,
+            };
+            match c.ask::<Upload>(&ask).await {
+                Err(HostError::Fault(f)) => assert_eq!(f.kind, FaultKind::BadRequest, "{ask:?}"),
+                r => panic!("{ask:?}: {r:?}"),
+            }
+        }
+    });
+    let begun = w.h.db.read("begun", |v| {
+        v.one("SELECT count(*) FROM uploads", [], |r| r.get::<_, i64>(0))
+    });
+    assert_eq!(begun.unwrap(), Some(0));
+    w.end();
+}
+
+#[test]
 fn t233_a_repository_opens_only_for_who_may() {
     let w = World::new(|_| {});
     let (ada, bob) = (w.h.token("ada").1, w.h.token("bob").1);
