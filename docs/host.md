@@ -124,6 +124,13 @@ itself fills its last 16 places. The commands that need no network
   approve it themselves. Bringing in others' commits (an imported history)
   takes `admin` in that repository.
 
+- **No secrets that `sc`'s scanner knows** in a file the repository does not
+  have yet, in any of the new commits. `sc` does not commit such a file, but
+  another program can. The answer names the file, the line and the kind, never
+  the secret. The scanner has no way to let one through that only looks like
+  a secret, here or in `sc commit`: change that line. A history that already
+  has one cannot be pushed as it is, not by an admin either.
+
 **A clone or pull** asks for what is missing, puts it in a directory beside
 the working copy's objects, checks every id again and hands it to the
 ordinary pull. A host that sends wrong objects changes nothing here.

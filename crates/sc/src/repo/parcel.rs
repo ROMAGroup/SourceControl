@@ -450,6 +450,80 @@ impl Repo {
         Ok(())
     }
 
+    /// Refuses a parcel with what looks like a secret in a file that `to`
+    /// does not have yet, naming file, line and kind, never the secret. `sc`
+    /// refuses to commit such a file, but whoever pushes can use another
+    /// program, and what is here is public. Files are read one at a time, in
+    /// pieces. Asks `stop` before each; `false`: it was told to.
+    pub fn check_secrets(&self, to: &Repo, tip: &str, stop: impl Fn() -> bool) -> Result<bool> {
+        const NAMED: usize = 10;
+        let mut seen = HashSet::new();
+        let mut found = Vec::new();
+        let mut q = VecDeque::from([tip.to_string()]);
+        while let Some(id) = q.pop_front() {
+            if !seen.insert(id.clone()) || to.has_object(&id) {
+                continue;
+            }
+            let c = self.read_commit(&id)?;
+            let mut stack = vec![(c.tree, String::new(), 0usize)];
+            while let Some((t, at, depth)) = stack.pop() {
+                if !seen.insert(t.clone()) || to.has_object(&t) {
+                    continue;
+                }
+                if depth > MAX_DEPTH {
+                    return Err(RepoError::Corrupt(format!("tree {t}: nested too deeply")));
+                }
+                let node = self.read_tree_node(&t)?;
+                for (name, blob) in &node.files {
+                    if !seen.insert(blob.clone()) || to.has_object(blob) {
+                        continue;
+                    }
+                    if stop() {
+                        return Ok(false);
+                    }
+                    let mut s = crate::scan::Scanner::default();
+                    self.stream_blob(blob, |b| {
+                        s.feed(b);
+                        Ok(())
+                    })?;
+                    let bad = s.finish().findings.into_iter();
+                    if let Some(f) = bad
+                        .filter(|f| f.severity == crate::scan::Severity::Block)
+                        .min_by_key(|f| (f.line, f.column))
+                    {
+                        // The name is the pusher's text and goes to others.
+                        let path = format!("{at}{name}");
+                        found.push(format!(
+                            "{path:?} line {} in commit {} ({})",
+                            f.line,
+                            &id[..12],
+                            f.kind
+                        ));
+                    }
+                    if found.len() == NAMED {
+                        break;
+                    }
+                }
+                if found.len() == NAMED {
+                    q.clear();
+                    break;
+                }
+                let below = node.dirs.into_iter();
+                stack.extend(below.map(|(name, d)| (d, format!("{at}{name}/"), depth + 1)));
+            }
+            if found.len() < NAMED {
+                q.extend(c.parents);
+            }
+        }
+        if found.is_empty() {
+            return Ok(true);
+        }
+        Err(RepoError::Usage(format!(
+            "public files have what looks like a secret: {}. Nothing was pushed. Take it out of these commits, and replace the secret if others could see it",
+            found.join(", ")
+        )))
+    }
+
     /// Takes `branch` from a parcel sealed with the host's branches, as
     /// [`Repo::pull`] would from a directory.
     pub fn pull_parcel(

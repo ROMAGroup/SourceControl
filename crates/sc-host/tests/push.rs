@@ -382,6 +382,67 @@ fn t247_private_files_and_the_repositorys_rules_stop_a_push_whole() {
     w.end();
 }
 
+/// Stores `raw` as an object of `r`, as another program than `sc` could.
+fn forge(r: &Repo, raw: &[u8]) -> String {
+    let id = blake3::hash(raw).to_hex().to_string();
+    let at = r.root().join(".sc/objects").join(&id[..2]);
+    std::fs::create_dir_all(&at).unwrap();
+    std::fs::write(at.join(&id[2..]), raw).unwrap();
+    id
+}
+
+#[test]
+fn t8_the_host_refuses_a_secret_that_another_program_committed() {
+    let w = World::new(|_| {});
+    let bob = w.h.token("bob").1;
+    let a = fresh(&w.work.join("a"), "bob");
+    w.remote(&bob, "game").push(&a, "main").unwrap();
+    let before = w.hosted().branches().unwrap();
+    put(&a, "deploy/notes.txt", "nothing yet\n");
+    let honest = commit(&a, &by("bob"), "notes");
+    let secret = format!("ghp_{}", "aB3dE5fG7h".repeat(4));
+    // `sc` itself does not commit it.
+    put(&a, "deploy/notes.txt", format!("the token:\n\n{secret}\n"));
+    let o = CommitOpts {
+        message: "x".into(),
+        by: by("bob"),
+        allow_exposure: true,
+        skip_private: false,
+    };
+    assert!(matches!(a.commit(&o, None), Err(RepoError::Blocked(_))));
+    // So the honest commit is made anew by hand, with another file in it.
+    let read = |id: &str| a.object_piece(id, 0, MAX_PAYLOAD).unwrap().1;
+    let mut old = blake3::hash(b"sc-blob\nnothing yet\n").to_hex().to_string();
+    let mut new = forge(&a, format!("sc-blob\nthe token:\n\n{secret}\n").as_bytes());
+    let main = before["main"].clone();
+    let out = a.outgoing(&[honest], &[main]).unwrap();
+    // Its directory, the one above and the commit each name the one before.
+    for _ in 0..3 {
+        let named = |id: &&String| String::from_utf8(read(id)).unwrap().contains(&old);
+        let id = out.objects.iter().find(named).unwrap().clone();
+        let raw = String::from_utf8(read(&id)).unwrap();
+        (new, old) = (forge(&a, raw.replace(&old, &new).as_bytes()), id);
+    }
+    let p = a.root().join(".sc/refs.json");
+    let refs = std::fs::read_to_string(&p).unwrap();
+    std::fs::write(&p, refs.replace(&old, &new)).unwrap();
+    let a = Repo::open(a.root()).unwrap();
+    assert_eq!(a.head().unwrap(), Some(new.clone()));
+    let f = said(w.remote(&bob, "game").push(&a, "main"));
+    assert_eq!(f.kind, FaultKind::Refused);
+    for part in ["\"deploy/notes.txt\" line 3", "github-token", &new[..12]] {
+        assert!(f.message.contains(part), "{part}: {}", f.message);
+    }
+    assert_eq!(w.hosted().branches().unwrap(), before);
+    w.clean();
+    // Not in the answer, and nowhere on the host.
+    let jobs = w.h.db.read("jobs", |v| jobs::list(v, None, 99)).unwrap();
+    let said = format!("{f:?} {jobs:?} {:?}", w.last_push());
+    assert!(!said.contains(&secret[..12]), "{said}");
+    assert!(w.hosted().leaks().unwrap().is_empty());
+    w.end();
+}
+
 /// A connection by hand, signed in.
 async fn raw_hello(
     w: &World,
