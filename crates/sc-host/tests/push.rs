@@ -8,8 +8,8 @@ use sc::host::{Client, HostError};
 use sc::packet::{self, Frame, Kind, MAX_PAYLOAD, Piece};
 use sc::remote::{Remote, RemoteError};
 use sc::repo::{By, CommitOpts, Repo, RepoError};
-use sc::sync::{Ask, Fault, FaultKind, Pushed, Refs, Upload};
-use sc::transport::Framed;
+use sc::sync::{Ask, Fault, FaultKind, Fetched, Pushed, Refs, Upload};
+use sc::transport::{self, Framed};
 use sc_host::accounts::{self, Permission::*};
 use sc_host::db::{self, Db};
 use sc_host::dir::{DataDir, Use};
@@ -629,6 +629,173 @@ fn t247_an_announcement_that_makes_no_sense_is_not_stored() {
         v.one("SELECT count(*) FROM uploads", [], |r| r.get::<_, i64>(0))
     });
     assert_eq!(begun.unwrap(), Some(0));
+    w.end();
+}
+
+/// One answer to a pull of a host that means harm.
+struct Hostile {
+    objects: u64,
+    bytes: u64,
+    offers: Vec<Vec<String>>,
+    parts: Vec<Vec<u8>>,
+}
+
+/// Answers one client so, and returns the port it does that on.
+async fn hostile(dir: &Path, r: &Repo, h: Hostile) -> u16 {
+    let tls = transport::server_config(
+        transport::load_certs(&dir.join("cert.pem")).unwrap(),
+        transport::load_key(&dir.join("key.pem")).unwrap(),
+        None,
+    )
+    .unwrap();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let refs = Refs {
+        id: r.id().into(),
+        head: "main".into(),
+        branches: r.branches().unwrap(),
+    };
+    tokio::spawn(async move {
+        let mut c = transport::accept(l.accept().await.unwrap().0, tls)
+            .await
+            .unwrap();
+        let frame = |k, p| Frame::new(k, 1, p).unwrap();
+        c.recv().await.unwrap().unwrap();
+        let hello = sc::sync::Welcome {
+            protocol: 1,
+            who: None,
+        };
+        let hello = sc::sync::frame(Kind::Hello, 0, &hello).unwrap();
+        c.send(&hello).await.unwrap();
+        c.recv().await.unwrap().unwrap();
+        let first = Fetched {
+            refs,
+            objects: h.objects,
+            bytes: h.bytes,
+        };
+        let first = sc::sync::frame(Kind::Answer, 1, &first).unwrap();
+        c.send(&first).await.unwrap();
+        for o in &h.offers {
+            let list = packet::id_list(o).unwrap();
+            c.send(&frame(Kind::Offer, list)).await.unwrap();
+            if !matches!(c.recv().await, Ok(Some(_))) {
+                return; // It had enough.
+            }
+        }
+        let _ = c.send(&frame(Kind::End, vec![])).await;
+        for p in h.parts {
+            let _ = c.send(&frame(Kind::Part, p)).await;
+        }
+        let none = sc::sync::frame(Kind::Answer, 1, &Vec::<sc::repo::Records>::new()).unwrap();
+        let _ = c.send(&none).await;
+        let _ = c.recv().await;
+    });
+    port
+}
+
+#[test]
+fn t247_a_client_takes_only_what_it_asked_for_and_the_host_announced() {
+    let w = World::new(|_| {});
+    let a = fresh(&w.work.join("a"), "bob");
+    let object = |n: usize| {
+        let raw = format!("sc-blob\n{}", "x".repeat(n));
+        let id = blake3::hash(raw.as_bytes());
+        let mut p = Vec::new();
+        Piece {
+            id: *id.as_bytes(),
+            total: raw.len() as u64,
+            from: 0,
+            bytes: raw.as_bytes(),
+        }
+        .put(&mut p);
+        (id.to_hex().to_string(), p, raw.len() as u64)
+    };
+    let (x, y) = (object(100), object(200));
+    let all = x.2 + y.2;
+    let ids = |l: &[&(String, Vec<u8>, u64)]| l.iter().map(|o| o.0.clone()).collect::<Vec<_>>();
+    // What it does, what is said of it, and how much may be stored by then.
+    type Case<'a> = (&'a str, u64, u64, Vec<Vec<String>>, Vec<&'a Vec<u8>>, u64);
+    let cases: [Case; 7] = [
+        ("not asked for", 1, 9000, vec![ids(&[&x])], vec![&y.1], 0),
+        (
+            "not asked for",
+            1,
+            9000,
+            vec![ids(&[&x])],
+            vec![&x.1, &x.1],
+            x.2,
+        ),
+        (
+            "more bytes than",
+            2,
+            all - 1,
+            vec![ids(&[&x, &y])],
+            vec![&x.1, &y.1],
+            x.2,
+        ),
+        (
+            "had not announced",
+            1,
+            9000,
+            vec![ids(&[&x, &y])],
+            vec![],
+            0,
+        ),
+        (
+            "had not announced",
+            1,
+            9000,
+            vec![ids(&[&x]), vec![]],
+            vec![],
+            0,
+        ),
+        (
+            "offer twice",
+            9,
+            9000,
+            vec![ids(&[&x]), ids(&[&x])],
+            vec![],
+            0,
+        ),
+        ("less than", 2, 9000, vec![ids(&[&x, &y])], vec![&x.1], x.2),
+    ];
+    for (what, objects, bytes, offers, parts, most) in cases {
+        let h = Hostile {
+            objects,
+            bytes,
+            offers,
+            parts: parts.into_iter().cloned().collect(),
+        };
+        let port = w.rt.block_on(hostile(w.h.tmp.path(), &a, h));
+        let url = format!("sc://localhost:{port}/game");
+        let r = Remote::new(&url, w.h.at.ca.clone(), "sct_x")
+            .unwrap()
+            .with_pauses(vec![])
+            .pull(&a, "main", false, &by("bob"), None);
+        let e = r.map(|r| r.outcome).unwrap_err().to_string();
+        assert!(e.contains(what), "{what}: {e}");
+        let stored = uploads::size_of(&a.parcel_dir().join(".sc/objects")).unwrap();
+        let n = u64::from(most > 0);
+        assert_eq!(stored, most + n * uploads::EACH, "{what}");
+        std::fs::remove_dir_all(a.parcel_dir()).unwrap();
+    }
+    // The same without a lie gets to the end.
+    let h = Hostile {
+        objects: 2,
+        bytes: all,
+        offers: vec![ids(&[&x]), ids(&[&y])],
+        parts: vec![[x.1, y.1].concat()],
+    };
+    let port = w.rt.block_on(hostile(w.h.tmp.path(), &a, h));
+    let r = Remote::new(
+        &format!("sc://localhost:{port}/game"),
+        w.h.at.ca.clone(),
+        "sct_x",
+    )
+    .unwrap()
+    .pull(&a, "main", false, &by("bob"), None)
+    .unwrap();
+    assert_eq!(r.outcome, "up-to-date");
     w.end();
 }
 

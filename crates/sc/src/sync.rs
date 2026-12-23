@@ -71,8 +71,8 @@ pub enum Ask {
         /// Which repository.
         repository: String,
     },
-    /// What a repository holds that the client lacks. Answered with [`Refs`];
-    /// then the host offers objects, the client says which it wants after
+    /// What a repository holds that the client lacks. Answered with
+    /// [`Fetched`]; then the host offers objects, the client says which it wants after
     /// each offer, and after an `End` from the host come the wanted ones and
     /// a [`Vec<Records>`](Records) as an answer.
     Fetch {
@@ -133,6 +133,18 @@ pub struct Pushed {
 }
 
 /// The first answer to [`Ask::Fetch`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Fetched {
+    /// The repository as it is now.
+    #[serde(flatten)]
+    pub refs: Refs,
+    /// How many objects will be offered. The client takes no more than that.
+    pub objects: u64,
+    /// Bytes of all of them; likewise.
+    pub bytes: u64,
+}
+
+/// The answer to [`Ask::Refs`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Refs {
     /// The repository's id.

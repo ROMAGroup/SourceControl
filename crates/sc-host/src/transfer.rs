@@ -14,7 +14,7 @@ use crate::uploads::{self, Announced, HandOver, Upload};
 use sc::packet::{self, Frame, Kind, MAX_PAYLOAD, PIECE_HEADER, Piece};
 use sc::remote::take_in;
 use sc::repo::{Incoming, Outgoing, Records, Repo, RepoError};
-use sc::sync::{self, Ask, Fault, FaultKind, OFFER, PART, Refs};
+use sc::sync::{self, Ask, Fault, FaultKind, Fetched, OFFER, PART, Refs};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::OwnedSemaphorePermit;
@@ -187,7 +187,12 @@ impl Conn {
                 Ok((Arc::new(repo), refs, out, records))
             })
             .await?;
-        self.say(Kind::Answer, s, &refs).await?;
+        let first = Fetched {
+            refs,
+            objects: out.objects.len() as u64,
+            bytes: out.bytes,
+        };
+        self.say(Kind::Answer, s, &first).await?;
         let mut wanted = Vec::new();
         for part in out.objects.chunks(OFFER) {
             let list = packet::id_list(part).ok_or(Bye::Silent)?;

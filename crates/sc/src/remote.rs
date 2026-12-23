@@ -8,8 +8,9 @@
 use crate::host::{Address, Client, HostError, PORT};
 use crate::packet::{self, Kind, PIECE_HEADER, Piece};
 use crate::repo::{By, Incoming, Outgoing, Records, Repo, RepoError, SyncResult};
-use crate::sync::{Ask, FaultKind, OFFER, PART, Pushed, Refs, Upload};
+use crate::sync::{Ask, FaultKind, Fetched, OFFER, PART, Pushed, Refs, Upload};
 use crate::vault::Vault;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -269,7 +270,7 @@ impl Remote {
         let have: Vec<String> = into.branches()?.into_values().take(1000).collect();
         self.run(async |c: &mut Client| {
             let ask = Ask::Fetch { repository: self.repository.clone(), have: have.clone() };
-            let refs: Refs = c.ask(&ask).await?;
+            let Fetched { refs, objects, bytes } = c.ask(&ask).await?;
             if refs.id != into.id() {
                 return Err(RepoError::Usage(
                     "the host has a different repository under this name; only clones of one repository sync".into(),
@@ -277,12 +278,14 @@ impl Remote {
                 .into());
             }
             let parcel = Repo::parcel(&dir, &refs.id, into)?;
+            let mut due = Due { left: objects, ids: HashSet::new(), bytes };
             while let Some(offered) = c.offer().await? {
                 let lacking = parcel.lacking(&offered);
+                due.offered(offered.len(), &lacking)?;
                 let list = packet::id_list(&lacking).ok_or(HostError::Strange("a bad id"))?;
                 c.send(Kind::Want, list).await?;
             }
-            let records: Vec<Records> = receive_objects(c, &parcel).await?;
+            let records: Vec<Records> = receive_objects(c, &parcel, due).await?;
             parcel.seal_parcel(&refs.head, &refs.branches, &records)?;
             Ok(parcel)
         })
@@ -396,13 +399,67 @@ pub fn take_in(
     Ok(whole)
 }
 
+/// What a host still owes us. It sends that and nothing else, or a hostile one
+/// could fill this disk with whatever has a right id.
+struct Due {
+    /// Objects it may still offer, by its own count.
+    left: u64,
+    /// Those we asked for.
+    ids: HashSet<String>,
+    /// Bytes they may have, by its own count.
+    bytes: u64,
+}
+
+impl Due {
+    fn bad(what: impl std::fmt::Display) -> RepoError {
+        RepoError::Usage(format!("the host sent {what}: nothing here was changed"))
+    }
+
+    fn offered(&mut self, n: usize, lacking: &[String]) -> std::result::Result<(), RepoError> {
+        self.left = (self.left)
+            .checked_sub(n as u64)
+            .filter(|_| n > 0)
+            .ok_or_else(|| Self::bad("an offer it had not announced"))?;
+        for id in lacking {
+            if !self.ids.insert(id.clone()) {
+                return Err(Self::bad("the same offer twice"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Looks at objects before any of them is stored.
+    fn arrives(&mut self, payload: &[u8]) -> std::result::Result<(), RepoError> {
+        for p in packet::pieces(payload).unwrap_or_default() {
+            if p.from > 0 {
+                continue; // [`take_in`] knows what it belongs to.
+            }
+            let id = crate::crypto::hex(&p.id);
+            if !self.ids.remove(&id) {
+                return Err(Self::bad(format_args!(
+                    "object {}, which it was not asked for",
+                    &id[..12]
+                )));
+            }
+            self.bytes = (self.bytes)
+                .checked_sub(p.total)
+                .ok_or_else(|| Self::bad("more bytes than it announced"))?;
+        }
+        Ok(())
+    }
+}
+
 /// Receives objects until the host's last answer.
-async fn receive_objects(c: &mut Client, parcel: &Repo) -> Result<Vec<Records>> {
+async fn receive_objects(c: &mut Client, parcel: &Repo, mut due: Due) -> Result<Vec<Records>> {
     let mut now = None;
     loop {
         match c.part_or_answer().await? {
             Ok(payload) => {
+                due.arrives(&payload)?;
                 take_in(parcel, &mut now, &payload)?;
+            }
+            Err(_) if now.is_some() || !due.ids.is_empty() => {
+                return Err(Due::bad("less than it had offered").into());
             }
             Err(records) => return Ok(records),
         }

@@ -133,7 +133,10 @@ itself fills its last 16 places. The commands that need no network
 
 **A clone or pull** asks for what is missing, puts it in a directory beside
 the working copy's objects, checks every id again and hands it to the
-ordinary pull. A host that sends wrong objects changes nothing here.
+ordinary pull. A host that sends wrong objects changes nothing here. The host
+says first how many objects it has for you and their bytes; `sc` takes only
+objects it asked for, each once, and no more than that. It does not judge
+whether that is too much: a host can hold more than your disk.
 
 **When it breaks.** `sc` connects again, 5 times with growing pauses, and
 objects that arrived are not sent twice. One large file starts again from its
