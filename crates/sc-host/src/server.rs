@@ -285,7 +285,7 @@ impl Server {
         let given_back = tokio::task::spawn_blocking(move || h2.workers.stop(left)).await;
         h.act("host.stop", Outcome::Done, None).await?;
         (h.log)(&format!(
-            "stopped; {} jobs wait for the next start",
+            "stopped; {} jobs did not end in time",
             given_back.unwrap_or(0)
         ));
         let h2 = h.clone();
@@ -430,8 +430,15 @@ impl Host {
     /// Regular care: a changed certificate, and floods not yet written down.
     async fn care(self: Arc<Host>) {
         let mut have = stamps(&self.set);
+        let mut hung = 0;
         loop {
             tokio::time::sleep(self.set.reload).await;
+            let before = std::mem::replace(&mut hung, self.workers.hung());
+            if hung > before {
+                (self.log)(&format!(
+                    "{hung} jobs hang; their repositories take no changes until a restart"
+                ));
+            }
             let now = stamps(&self.set);
             if now != have {
                 match load_tls(&self.set) {
@@ -567,6 +574,7 @@ impl Host {
             "free_bytes": free_space(self.dir.root())?,
             "database": self.db.status(),
             "jobs": self.db.read("numbers", jobs::counts)?,
+            "jobs_that_hang": self.workers.hung(),
         }))
     }
 }
