@@ -20,7 +20,9 @@ TimeoutStopSec=90
 UMask=0077
 StateDirectory=sc-host
 StateDirectoryMode=0700
-LimitNOFILE=8192
+# Two for each of 1024 connections (its socket, and the file a push is
+# sending) and up to 1000 for the database, requests and jobs.
+LimitNOFILE=4096
 MemoryMax=4G
 
 # The host needs its own directory, the network and nothing else.
@@ -31,6 +33,7 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
+PrivateUsers=yes
 ProtectClock=yes
 ProtectControlGroups=yes
 ProtectHostname=yes
@@ -38,6 +41,7 @@ ProtectKernelLogs=yes
 ProtectKernelModules=yes
 ProtectKernelTunables=yes
 ProtectProc=invisible
+ProcSubset=pid
 RestrictAddressFamilies=AF_INET AF_INET6
 RestrictNamespaces=yes
 RestrictRealtime=yes

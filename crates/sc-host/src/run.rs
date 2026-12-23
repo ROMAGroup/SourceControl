@@ -37,6 +37,15 @@ fn number(name: &str, usual: u64) -> Result<u64, AccountError> {
     }
 }
 
+/// How many files `sc-host` may have open at once, if the system says so.
+fn open_files() -> Option<usize> {
+    let limits = std::fs::read_to_string("/proc/self/limits").ok()?;
+    let line = limits
+        .lines()
+        .find_map(|l| l.strip_prefix("Max open files"))?;
+    line.split_whitespace().next()?.parse().ok()
+}
+
 fn say(line: &str) {
     eprintln!("{} {line}", clock::stamp(clock::now_ms()));
 }
@@ -54,6 +63,14 @@ pub fn run(data: &Path) -> Result<Answer, AccountError> {
     set.client_ca = var("SC_HOST_CLIENT_CA").map(PathBuf::from);
     set.floor = number("SC_HOST_FREE_GB", 2)?.saturating_mul(1_000_000_000);
     set.drain = Duration::from_secs(number("SC_HOST_STOP_SECONDS", 30)?);
+    // Out of file handles, the host could not even look after its disk.
+    let files = 2 * set.places.all + 1000;
+    if let Some(n) = open_files().filter(|n| *n < files) {
+        say(&format!(
+            "only {n} files may be open at once, and {} connections need {files}: raise it (`ulimit -n 4096`)",
+            set.places.all
+        ));
+    }
     let dir = DataDir::open(data, Use::Host)?;
     let db = Arc::new(Db::open(&dir, db::Settings::default())?);
     let cut = db.write("cut off", Duration::from_secs(30), |tx| {

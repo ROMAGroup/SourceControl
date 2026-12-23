@@ -586,3 +586,43 @@ async fn the_program_runs_answers_and_stops_when_the_system_says_so() {
     assert!(child.wait().unwrap().success());
     assert!(!data(&tmp).join("host.db-wal").exists(), "closed cleanly");
 }
+
+/// Many shells allow 1024 open files, fewer than all connections need.
+#[cfg(target_os = "linux")]
+#[test]
+fn t241_too_few_open_files_are_said_at_the_start() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    let tmp = tempfile::tempdir().unwrap();
+    let ca = ca();
+    certificate(&ca, tmp.path());
+    let first_words = |limit: &str| {
+        let mut child = Command::new("sh")
+            .args(["-c", "ulimit -Sn $1 && exec $0 run"])
+            .args([env!("CARGO_BIN_EXE_sc-host"), limit])
+            .env("SC_HOST_DATA", data(&tmp))
+            .env("SC_HOST_LISTEN", "127.0.0.1:0")
+            .env("SC_HOST_CERT", tmp.path().join("cert.pem"))
+            .env("SC_HOST_KEY", tmp.path().join("key.pem"))
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut said = String::new();
+        for l in BufReader::new(child.stderr.take().unwrap()).lines() {
+            said += &(l.unwrap() + "\n");
+            if said.contains("listening") {
+                break;
+            }
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        said
+    };
+    let said = first_words("1024");
+    assert!(said.contains("only 1024 files"), "{said}");
+    let said = first_words("4096");
+    assert!(
+        said.contains("listening") && !said.contains("files"),
+        "{said}"
+    );
+}

@@ -58,7 +58,9 @@ It does not start with settings that would leave a door open or let nobody in.
   to the queue, the database is closed.
 - **Linux:** `crates/sc-host/deploy/sc-host.service` runs it under systemd with
   a user of its own and no access to anything but its directory and the
-  network.
+  network. Started another way, it may need `ulimit -n 4096` first: many
+  systems allow 1024 open files, and the host says at its start if that is
+  too few.
 - **Windows:** run it from Task Scheduler at start-up, as a user of its own
   that owns the data directory. There is no Windows service yet.
 - **The log** (standard error) has our own words, names and numbers. What
