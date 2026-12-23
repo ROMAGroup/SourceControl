@@ -31,16 +31,21 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod chain;
 mod git;
 pub(crate) use git::{for_git, git as git_command};
 mod graph;
 mod held;
+mod lander;
 mod locks;
+mod queue;
 mod stream;
 pub(crate) use git::Mirror;
 pub use git::{BridgedBranch, ExportResult, GitOrigin, ImportOpts, ImportResult, tidy};
 use held::Before;
+pub use lander::{Lander, LanderOpts, Step};
 pub use locks::{FileLock, LockEvent};
+pub use queue::{Blocked, Entry as QueueEntry, QueueEvent, QueueState, QueueStatus, Why};
 use stream::{ChangedFile, Target, To, Was};
 
 /// Directory holding repository data, at the repository root.
@@ -87,6 +92,9 @@ pub enum RepoError {
     /// Stored data failed its check.
     #[error("repository data is corrupt: {0}. Run `sc fsck` to see everything that is damaged")]
     Corrupt(String),
+    /// Something this computer could not do, whatever it was asked to test.
+    #[error("{0}")]
+    Computer(String),
     /// Not inside a repository, or one already exists.
     #[error("{0}")]
     Setup(String),
@@ -149,9 +157,22 @@ pub enum RepoError {
     /// A merge has conflicts to resolve.
     #[error("merge has {} conflict(s): {}. Fix the files, then `sc commit`; or `sc merge --abort`", .0.len(), .0.join(", "))]
     Conflicts(Vec<String>),
+    /// Told to end before it was done (`sc queue run`): it decided nothing.
+    #[error("stopped before it was done; nothing was decided")]
+    Stopped,
 }
 
 impl RepoError {
+    /// What is wrong with this computer, when that is what this says and
+    /// not something about what was asked. Names no place on it.
+    fn computers(&self) -> Option<String> {
+        match self {
+            RepoError::Io(e) | RepoError::Vault(VaultError::Io(e)) => out_of(e).map(String::from),
+            RepoError::Computer(why) => Some(why.clone()),
+            _ => None,
+        }
+    }
+
     /// CLI exit code: 1 for refusals the caller can fix, 2 otherwise.
     pub fn exit_code(&self) -> u8 {
         match self {
@@ -983,6 +1004,30 @@ pub struct Repo {
     graph: std::sync::Mutex<graph::Graph>,
     /// Rules files already parsed in this process, by content.
     rules: std::sync::Mutex<HashMap<String, Governance>>,
+    /// Limits on the checks this process runs here (the landing queue's).
+    limits: Option<std::sync::Arc<CheckLimits>>,
+}
+
+/// Limits on checks for a caller that cannot wait for ever on one that
+/// hangs (`sc queue run`). `sc verify` and `sc merge` have none.
+struct CheckLimits {
+    /// Longest one check may take.
+    each: std::time::Duration,
+    /// Set to end the running check and refuse the rest.
+    stop: AtomicBool,
+    /// Where copies to test and what checks print are put.
+    scratch: PathBuf,
+    /// Told the name of each check as it starts.
+    started: Box<dyn Fn(&str) + Send + Sync>,
+    /// The last run of checks here: the commands, and the name and output
+    /// of the one that failed.
+    last: std::sync::Mutex<Option<LastRun>>,
+}
+
+/// See [`CheckLimits::last`].
+struct LastRun {
+    checks: Vec<(String, String)>,
+    failed: Option<(String, String)>,
 }
 
 /// A file in the working tree.
@@ -1044,6 +1089,7 @@ impl Repo {
             nodes: Default::default(),
             graph: Default::default(),
             rules: Default::default(),
+            limits: None,
         };
         repo.write_refs(&Refs {
             head: "main".into(),
@@ -1103,6 +1149,7 @@ impl Repo {
             nodes: Default::default(),
             graph: Default::default(),
             rules: Default::default(),
+            limits: None,
         })
     }
 
@@ -1405,6 +1452,11 @@ impl Repo {
                 .get(&refs.head)
                 .cloned()
                 .ok_or_else(|| RepoError::Usage("no commits yet".into()));
+        }
+        // A whole commit id is that commit, also where another client made
+        // a branch of that name.
+        if is_id(rev) && self.read_commit(rev).is_ok() {
+            return Ok(rev.to_string());
         }
         if let Some(id) = refs.branches.get(rev) {
             return Ok(id.clone());
@@ -2426,7 +2478,7 @@ impl Repo {
         let gov = self.branch_rules(&refs.head, parent.as_deref(), v)?;
         let mut merged_checks: Option<Vec<CheckRun>> = None;
         if merge.as_ref().is_some_and(|m| m.needs_checks) {
-            let dir = scratch_dir("merged")?;
+            let dir = self.scratch("merged")?;
             let run = (|| {
                 for e in &entries {
                     let to = dir.join(&e.rel);
@@ -2435,7 +2487,7 @@ impl Repo {
                     }
                     copy_plain(&e.abs, &to)?;
                 }
-                Ok::<_, RepoError>(run_checks(&dir, &gov.checks))
+                self.run_checks(&dir, &gov.checks)
             })();
             let _ = fs::remove_dir_all(&dir);
             let run = run?;
@@ -3262,7 +3314,20 @@ impl Repo {
     /// conflicts are written into the files with markers and wait for a
     /// `sc commit`.
     pub fn merge(&self, branch: &str, by: &By, v: Option<&Vault>) -> Result<MergeResult> {
-        let theirs = self.resolve(branch)?;
+        self.merge_as(branch, branch, &format!("Merge {branch}"), by, v)
+    }
+
+    /// [`Repo::merge`] of any revision, under a name and a message of the
+    /// caller's: the landing queue merges the exact commit it was given.
+    fn merge_as(
+        &self,
+        rev: &str,
+        branch: &str,
+        message: &str,
+        by: &By,
+        v: Option<&Vault>,
+    ) -> Result<MergeResult> {
+        let theirs = self.resolve(rev)?;
         let ours = self
             .head()?
             .ok_or_else(|| RepoError::Usage("commit something first".into()))?;
@@ -3390,7 +3455,7 @@ impl Repo {
         }
         let c = self.commit(
             &CommitOpts {
-                message: format!("Merge {branch}"),
+                message: message.to_string(),
                 by: by.clone(),
                 allow_exposure: false,
                 skip_private: false,
@@ -4451,7 +4516,19 @@ impl Repo {
         branch: &str,
         start: Option<&str>,
     ) -> Result<CheckStatus> {
-        let r = match self.best_record(gov, commit, branch, start)? {
+        self.check_status_until(gov, commit, branch, start, results_count_until())
+    }
+
+    /// [`Repo::check_status`] by the results made until then.
+    fn check_status_until(
+        &self,
+        gov: &Governance,
+        commit: &str,
+        branch: &str,
+        start: Option<&str>,
+        until: u64,
+    ) -> Result<CheckStatus> {
+        let r = match self.best_record(gov, commit, branch, start, until)? {
             Ok(r) => r,
             Err(why) => return Ok(CheckStatus::Missing(why)),
         };
@@ -4487,6 +4564,7 @@ impl Repo {
         commit: &str,
         branch: &str,
         start: Option<&str>,
+        until: u64,
     ) -> Result<std::result::Result<CheckRecord, String>> {
         let mut why = "no check result is recorded for this commit".to_string();
         // The newest acceptable record by its own (signed) time decides, not
@@ -4496,6 +4574,9 @@ impl Repo {
         for r in self.check_records(commit)? {
             match r.verify(gov, &self.id, commit, branch) {
                 Err(e) => why = format!("a recorded result {e}"),
+                Ok(()) if r.time > until => {
+                    why = "a recorded result is dated in the future".into();
+                }
                 Ok(())
                     if !gov.audits.is_empty()
                         && !self.audits_cover(r.base.as_deref(), start)? =>
@@ -4540,6 +4621,22 @@ impl Repo {
         Ok(())
     }
 
+    /// [`run_checks`], within this process's limits when it has any.
+    fn run_checks(&self, dir: &Path, checks: &[(String, String)]) -> Result<Vec<CheckRun>> {
+        match &self.limits {
+            None => Ok(run_checks(dir, checks)),
+            Some(l) => run_checks_within(dir, checks, l),
+        }
+    }
+
+    /// A new folder for a copy to test.
+    fn scratch(&self, what: &str) -> Result<PathBuf> {
+        match &self.limits {
+            None => scratch_dir(what),
+            Some(l) => scratch_in(&l.scratch, what),
+        }
+    }
+
     /// Proves a commit: runs the checks that `into`'s rules name on a clean
     /// copy of exactly that commit, then **replays** them with every test
     /// file the change edited or deleted put back as it was. If the edited
@@ -4554,6 +4651,20 @@ impl Repo {
         runner: Option<(&str, &crypto::Key)>,
         by: &By,
         v: Option<&Vault>,
+    ) -> Result<Verified> {
+        self.verify_after(rev, into, runner, by, v, 0)
+    }
+
+    /// [`Repo::verify`], with a result that is newer than one dated `seen`:
+    /// for who tests again knowing of that one, from a clock that is ahead.
+    fn verify_after(
+        &self,
+        rev: &str,
+        into: &str,
+        runner: Option<(&str, &crypto::Key)>,
+        by: &By,
+        v: Option<&Vault>,
+        seen: u64,
     ) -> Result<Verified> {
         let commit = self.resolve(rev)?;
         let into_tip = self.branches()?.get(into).cloned().ok_or_else(|| {
@@ -4609,10 +4720,10 @@ impl Repo {
                 held_out += 1;
             }
         }
-        let dir = scratch_dir("verify")?;
+        let dir = self.scratch("verify")?;
         let result = (|| {
             self.export(&snap, &dir, v)?;
-            let checks = run_checks(&dir, &gov.checks);
+            let checks = self.run_checks(&dir, &gov.checks)?;
             let mut replay_checks = Vec::new();
             let mut replay = "not-needed".to_string();
             // Only worth replaying if the change passes as it is.
@@ -4631,7 +4742,7 @@ impl Repo {
                         }
                     }
                 }
-                replay_checks = run_checks(&dir, &gov.checks);
+                replay_checks = self.run_checks(&dir, &gov.checks)?;
                 replay = if replay_checks.iter().all(|c| c.ok) {
                     "passed".into()
                 } else {
@@ -4678,7 +4789,7 @@ impl Repo {
                 .iter()
                 .flat_map(|r| r.audits.iter().map(gov::AuditSummary::of))
                 .collect(),
-            time: now(),
+            time: now().max(seen.saturating_add(1)),
             runner: None,
             key: None,
             sig: None,
@@ -4736,6 +4847,18 @@ impl Repo {
         only: Option<&str>,
         v: Option<&Vault>,
     ) -> Result<AuditReport> {
+        self.run_audits_since(rev, into, None, only, v)
+    }
+
+    /// [`Repo::run_audits`] of what changed since the commit `from`.
+    fn run_audits_since(
+        &self,
+        rev: &str,
+        into: &str,
+        from: Option<&str>,
+        only: Option<&str>,
+        v: Option<&Vault>,
+    ) -> Result<AuditReport> {
         let commit = self.resolve(rev)?;
         let into_tip = self.branches()?.get(into).cloned().ok_or_else(|| {
             RepoError::Usage(format!("no branch named {into:?} to take the audits from"))
@@ -4760,7 +4883,10 @@ impl Repo {
             }
             None => gov.audits.iter().collect(),
         };
-        let mut base = self.merge_base(&into_tip, &commit)?;
+        let mut base = match from {
+            Some(from) => Some(from.to_string()),
+            None => self.merge_base(&into_tip, &commit)?,
+        };
         // A merge commit already on `into` is its own merge base, so the
         // usual diff is empty. Audit what its conflict resolution wrote
         // instead, against both parents, as `commit` does before such a
@@ -4832,7 +4958,9 @@ impl Repo {
             }
         }
         let fresh_copy = || -> std::io::Result<PathBuf> {
-            let d = scratch_dir("audit-run").map_err(|e| std::io::Error::other(e.to_string()))?;
+            let d = self
+                .scratch("audit-run")
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
             if let Err(e) = self.export(&checks_snap, &d, v) {
                 let _ = fs::remove_dir_all(&d);
                 return Err(std::io::Error::other(e.to_string()));
@@ -4922,7 +5050,9 @@ impl Repo {
             .map(|(p, e)| (p.clone(), e.clone()))
             .collect();
         let fresh_copy = || -> std::io::Result<PathBuf> {
-            let d = scratch_dir("audit-run").map_err(|e| std::io::Error::other(e.to_string()))?;
+            let d = self
+                .scratch("audit-run")
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
             let made = (|| {
                 write_copy(&d)?;
                 for e in entries {
@@ -4989,12 +5119,14 @@ impl Repo {
     /// next one reads (RT AU-3).
     fn run_audit_job(&self, job: &AuditJob, v: Option<&Vault>) -> Result<Vec<audit::AuditRun>> {
         let mut audits = Vec::with_capacity(job.rules.len());
+        let never = AtomicBool::new(false);
+        let stop = self.limits.as_ref().map_or(&never, |l| &l.stop);
         for r in &job.rules {
             let is_command = matches!(r.kind, audit::AuditKind::Command(_));
-            let dir = scratch_dir("audit")?;
-            let meta = scratch_dir("audit-meta")?;
+            let dir = self.scratch("audit")?;
+            let meta = self.scratch("audit-meta")?;
             let tools = if is_command {
-                Some(scratch_dir("audit-tools")?)
+                Some(self.scratch("audit-tools")?)
             } else {
                 None
             };
@@ -5015,6 +5147,7 @@ impl Repo {
                     checks: job.checks,
                     is_test_side: job.is_test_side,
                     fresh_copy: job.fresh_copy,
+                    stop,
                 };
                 Ok::<_, RepoError>(audit::run(r, &ctx))
             })();
@@ -5023,7 +5156,14 @@ impl Repo {
             if let Some(t) = &tools {
                 let _ = fs::remove_dir_all(t);
             }
-            audits.push(result?);
+            let run = result?;
+            if let Some(l) = self.limits.as_ref().filter(|_| !run.completed) {
+                room_left(&l.scratch)?;
+            }
+            audits.push(run);
+            if stop.load(Relaxed) {
+                return Err(RepoError::Stopped);
+            }
         }
         Ok(audits)
     }
@@ -5209,34 +5349,7 @@ impl Repo {
         protected_branch: bool,
         v: Option<&Vault>,
     ) -> Result<(Vec<String>, bool)> {
-        for id in range {
-            let c = self.read_commit(id)?;
-            if let Some(agent) = &c.by.agent {
-                // On a protected branch every file must be readable to be
-                // judged; elsewhere an agent without the vault can merge
-                // what it can see.
-                let snap = |id: &str| {
-                    if protected_branch {
-                        self.snapshot(id, v)
-                    } else {
-                        self.snapshot_visible(id, v)
-                    }
-                };
-                let before = match c.parents.first() {
-                    Some(p) => snap(p)?,
-                    None => Snapshot::new(),
-                };
-                for ch in diff_snapshots(&before, &snap(id)?) {
-                    if let Some(line) = gov.agent_denied(agent, &ch.path) {
-                        return Err(RepoError::Governance(format!(
-                            "commit {} by agent {agent} changes {}, which {branch}'s rules (line {line}) reserve for people",
-                            &id[..12],
-                            ch.path
-                        )));
-                    }
-                }
-            }
-        }
+        self.check_agents_may(gov, branch, range, protected_branch, v)?;
         let protected: Vec<String> = if protected_branch {
             // Read only here: off a protected branch the base is not
             // needed, and a remote without the vault cannot read it all.
@@ -5287,6 +5400,47 @@ impl Repo {
             (None, over) => Ok((protected, over)),
             (Some(p), _) => Err(RepoError::Governance(p)),
         }
+    }
+
+    /// Refuses when a commit in `range` by an agent changes a path that
+    /// `branch`'s rules reserve for people.
+    fn check_agents_may(
+        &self,
+        gov: &Governance,
+        branch: &str,
+        range: &[String],
+        protected_branch: bool,
+        v: Option<&Vault>,
+    ) -> Result<()> {
+        for id in range {
+            let c = self.read_commit(id)?;
+            if let Some(agent) = &c.by.agent {
+                // On a protected branch every file must be readable to be
+                // judged; elsewhere an agent without the vault can merge
+                // what it can see.
+                let snap = |id: &str| {
+                    if protected_branch {
+                        self.snapshot(id, v)
+                    } else {
+                        self.snapshot_visible(id, v)
+                    }
+                };
+                let before = match c.parents.first() {
+                    Some(p) => snap(p)?,
+                    None => Snapshot::new(),
+                };
+                for ch in diff_snapshots(&before, &snap(id)?) {
+                    if let Some(line) = gov.agent_denied(agent, &ch.path) {
+                        return Err(RepoError::Governance(format!(
+                            "commit {} by agent {agent} changes {}, which {branch}'s rules (line {line}) reserve for people",
+                            &id[..12],
+                            ch.path
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The rule a set of approvals fails, if any: enough distinct approvers
@@ -5546,6 +5700,12 @@ impl Repo {
         v: Option<&Vault>,
         today: Option<i64>,
     ) -> Result<EvidenceCommit> {
+        // A push is judged by what is there now (T212); `evidence` looks at
+        // every result.
+        let until = match today {
+            Some(_) => results_count_until(),
+            None => u64::MAX,
+        };
         let id = id.to_string();
         let p1 = c.parents.first().cloned();
         let mut item = EvidenceCommit {
@@ -5645,11 +5805,12 @@ impl Repo {
                         if gov.needs_record() {
                             // Edited tests whose originals fail still need approval.
                             if judged != theirs {
-                                match self.check_status(
+                                match self.check_status_until(
                                     gov,
                                     theirs,
                                     branch,
                                     theirs_start.as_deref(),
+                                    until,
                                 )? {
                                     CheckStatus::Passed {
                                         replay_failed,
@@ -5674,6 +5835,7 @@ impl Repo {
                                         theirs,
                                         branch,
                                         theirs_start.as_deref(),
+                                        until,
                                     )? {
                                         Ok(r) => {
                                             let blocked = r.blocking_audits(gov);
@@ -5692,7 +5854,13 @@ impl Repo {
                                     },
                                 }
                             }
-                            match self.check_status(gov, judged, branch, judged_start.as_deref())? {
+                            match self.check_status_until(
+                                gov,
+                                judged,
+                                branch,
+                                judged_start.as_deref(),
+                                until,
+                            )? {
                                 CheckStatus::Passed {
                                     replay_failed,
                                     audit_blocked,
@@ -6115,6 +6283,12 @@ fn both_sides(ours: Option<Vec<u8>>, theirs: Option<Vec<u8>>) -> Option<Vec<u8>>
     }
 }
 
+/// A result from the future would decide until that time comes, whatever is
+/// found in between (T212). A clock may be a minute ahead.
+fn results_count_until() -> u64 {
+    now().saturating_add(60)
+}
+
 /// How an audit with blocking findings is listed among the things a
 /// person must approve. A path with the same name would only need the
 /// same approval.
@@ -6142,7 +6316,11 @@ enum CheckStatus {
 /// A new directory in the system's temporary folder, readable only by its
 /// owner: with a vault it can hold private files in plaintext (RT AU-10).
 pub(crate) fn scratch_dir(what: &str) -> Result<PathBuf> {
-    let d = std::env::temp_dir().join(format!("sc-{what}-{}", random_hex(8)?));
+    scratch_in(&std::env::temp_dir(), what)
+}
+
+fn scratch_in(at: &Path, what: &str) -> Result<PathBuf> {
+    let d = at.join(format!("sc-{what}-{}", random_hex(8)?));
     stream::private_dir().create(&d)?;
     Ok(d)
 }
@@ -6219,6 +6397,154 @@ fn run_checks(dir: &Path, checks: &[(String, String)]) -> Vec<CheckRun> {
             }
         })
         .collect()
+}
+
+/// Said at the end of what a check printed that something else ended.
+const KILLED: &str = "it was killed, as the system does when memory runs out";
+
+/// What ran out on this computer, when that is what the error says: no fault
+/// of what was being done.
+fn out_of(e: &io::Error) -> Option<&'static str> {
+    use io::ErrorKind::*;
+    let windows = |codes: &[i32]| cfg!(windows) && codes.contains(&e.raw_os_error().unwrap_or(0));
+    #[cfg(unix)]
+    let files = matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE));
+    #[cfg(not(unix))]
+    let files = windows(&[4]);
+    Some(match e.kind() {
+        StorageFull | QuotaExceeded => "the disk is full",
+        // (Windows: not enough storage for this, and no page file left.)
+        OutOfMemory => "there is no memory left",
+        _ if windows(&[14, 1450, 1455]) => "there is no memory left",
+        // What starting a program says when there are too many.
+        WouldBlock => "no more programs can be started",
+        ReadOnlyFilesystem => "the disk can only be read",
+        _ if files => "too many files are open",
+        _ => return None,
+    })
+}
+
+/// An error when there is hardly any room left where checks work: in `dir`,
+/// or for temporary files.
+fn room_left(dir: &Path) -> Result<()> {
+    const ROOM: usize = 16;
+    for d in [dir, &std::env::temp_dir()] {
+        let at = d.join(format!("sc-room-{}", random_hex(8)?));
+        let some = vec![0; 1 << 20];
+        let r =
+            fs::File::create(&at).and_then(|mut f| (0..ROOM).try_for_each(|_| f.write_all(&some)));
+        let _ = fs::remove_file(&at);
+        match r {
+            Err(e) if out_of(&e).is_some() => return Err(e.into()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// [`run_checks`] with a time limit on each check, and an end to all of them
+/// when `limits.stop` is set (then an error: checks cut short say nothing
+/// about the commit). A check over its time limit has failed.
+fn run_checks_within(
+    dir: &Path,
+    checks: &[(String, String)],
+    limits: &CheckLimits,
+) -> Result<Vec<CheckRun>> {
+    let out_dir = scratch_in(&limits.scratch, "output")?;
+    let out = out_dir.join("output.txt");
+    let run = |(name, command): &(String, String)| -> Result<CheckRun> {
+        if limits.stop.load(Relaxed) {
+            return Err(RepoError::Stopped);
+        }
+        (limits.started)(name);
+        let t = std::time::Instant::now();
+        let ended = audit::run_check(command, dir, limits.each, &limits.stop, &out);
+        let ms = t.elapsed().as_millis() as u64;
+        if limits.stop.load(Relaxed) {
+            return Err(RepoError::Stopped);
+        }
+        let (status, said) = match ended {
+            Ok(Some(s)) => (Some(s), None),
+            Ok(None) => (
+                None,
+                Some(match fs::metadata(&out) {
+                    Ok(m) if m.len() > audit::MOST_SAID => {
+                        format!(
+                            "stopped: it printed more than {} MiB",
+                            audit::MOST_SAID >> 20
+                        )
+                    }
+                    _ => format!(
+                        "stopped: it was still running after {} minute(s)",
+                        limits.each.as_secs().div_ceil(60)
+                    ),
+                }),
+            ),
+            // The one before it removed the folder.
+            Err(e) if !dir.is_dir() => (None, Some(format!("could not start: {e}"))),
+            Err(e) if out_of(&e).is_some() => return Err(e.into()),
+            Err(e) => {
+                return Err(RepoError::Computer(format!(
+                    "the check {name} could not be started on this computer: {e}"
+                )));
+            }
+        };
+        let passed = status.is_some_and(|s| s.success());
+        // Then its failure says nothing about what it tested.
+        if !passed {
+            room_left(&out_dir)?;
+        }
+        let (output_hash, mut tail) = output_end(&out)?;
+        let killed = status.is_some_and(|s| match s.code() {
+            Some(c) => cfg!(unix) && c == 128 + 9,
+            None => true,
+        });
+        if let Some(said) = said.or(killed.then(|| KILLED.to_string())) {
+            tail = format!("{tail}\n{said}").trim_start().to_string();
+        }
+        Ok(CheckRun {
+            name: name.clone(),
+            command: command.clone(),
+            ok: passed,
+            exit: status.and_then(|s| s.code()),
+            ms,
+            output_hash,
+            tail,
+        })
+    };
+    let r: Result<Vec<CheckRun>> = checks.iter().map(run).collect();
+    let _ = fs::remove_dir_all(&out_dir);
+    if let Ok(runs) = &r {
+        let bad = runs.iter().find(|c| !c.ok);
+        *limits.last.lock().expect("last run") = Some(LastRun {
+            checks: checks.to_vec(),
+            failed: bad.map(|c| (c.name.clone(), c.tail.clone())),
+        });
+    }
+    r
+}
+
+/// The hash of what a check printed until now (something it left running
+/// may still be printing), and its last 64 KiB as they are.
+fn output_end(p: &Path) -> Result<(String, String)> {
+    use io::Seek;
+    let mut f = match fs::File::open(p) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Ok((content_hash(b""), String::new()));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let mut h = blake3::Hasher::new();
+    let len = f.metadata()?.len();
+    h.update_reader(io::Read::take(&mut f, len))?;
+    f.seek(io::SeekFrom::Start(len.saturating_sub(64 << 10)))?;
+    let mut end = Vec::new();
+    f.take(64 << 10).read_to_end(&mut end)?;
+    Ok((
+        crypto::hex(h.finalize().as_bytes()),
+        String::from_utf8_lossy(&end).into_owned(),
+    ))
 }
 
 /// One line for people about a conflict.
@@ -6662,6 +6988,11 @@ impl Repo {
     /// Copies approvals and check results for `commits` (and the tips they
     /// merged) that `to` does not have yet.
     fn send_records(&self, to: &Repo, commits: &[String]) -> Result<()> {
+        self.send_records_of(to, commits, true)
+    }
+
+    /// [`Repo::send_records`]; without `results`, approvals only.
+    fn send_records_of(&self, to: &Repo, commits: &[String], results: bool) -> Result<()> {
         // Read-check-append on the receiver's record files: under its lock,
         // so two senders cannot interleave or duplicate lines (RA-20).
         let _lock = to.lock()?;
@@ -6673,7 +7004,10 @@ impl Repo {
             for (from, dest) in [
                 (self.approvals_path(&id), to.approvals_path(&id)),
                 (self.checks_path(&id), to.checks_path(&id)),
-            ] {
+            ]
+            .into_iter()
+            .take(1 + usize::from(results))
+            {
                 if !from.exists() {
                     continue;
                 }
@@ -7376,6 +7710,21 @@ impl Repo {
         Ok(res)
     }
 
+    /// An empty repository at `dst` with the id of `from`.
+    fn init_copy_of(from: &Repo, dst: &Path) -> Result<Repo> {
+        fs::create_dir_all(dst)?;
+        let mut repo = Repo::init(dst)?;
+        repo.id = from.id.clone();
+        let cfg = serde_json::to_vec_pretty(&Config {
+            format: FORMAT,
+            id: repo.id.clone(),
+            bare: false,
+        })
+        .map_err(|e| RepoError::Corrupt(e.to_string()))?;
+        vault::write_atomic(&repo.dir.join("config.json"), &cfg)?;
+        Ok(repo)
+    }
+
     /// Makes a working copy of the repository at `src` in the new
     /// directory `dst`: every branch, the files of its current branch, and
     /// `src` remembered as the remote.
@@ -7393,16 +7742,7 @@ impl Repo {
                 dst.display()
             )));
         }
-        fs::create_dir_all(dst)?;
-        let mut repo = Repo::init(dst)?;
-        repo.id = from.id.clone();
-        let cfg = serde_json::to_vec_pretty(&Config {
-            format: FORMAT,
-            id: repo.id.clone(),
-            bare: false,
-        })
-        .map_err(|e| RepoError::Corrupt(e.to_string()))?;
-        vault::write_atomic(&repo.dir.join("config.json"), &cfg)?;
+        let repo = Repo::init_copy_of(&from, dst)?;
         let src_refs = from.read_refs()?;
         let mut refs = repo.read_refs()?;
         refs.head = src_refs.head.clone();

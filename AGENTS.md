@@ -57,7 +57,7 @@ says "macOS: not tested (paused)".
 ## Layout
 | Path | What goes there |
 |------|-----------------|
-| `crates/sc/src/` | Library and `sc` CLI. One module per concern (`crypto`, `vault`, `packet`, `transport`, `policy`, `scan`, `config`, `report`, `repo`, `merge`, `gov`, `integrity`, `audit`); history commands in `cli_repo.rs`. |
+| `crates/sc/src/` | Library and `sc` CLI. One module per concern; history commands in `cli_repo.rs`. |
 | `crates/sc/tests/redteam.rs` | One test per attack: `t<n>_...` for threat-model ids, `rt_...` for red-team findings. |
 | `crates/sc/tests/transport.rs` | TLS tests over loopback with a throwaway CA. |
 | `crates/sc/tests/history.rs` | History and governance tests; attacks named `t4x_...`/`t5x_...` after threat ids. |
@@ -70,6 +70,7 @@ says "macOS: not tested (paused)".
 | `docs/governance.md` | How business control works and its limits. |
 | `docs/integrity.md` | How test cheating is detected and prevented, and what it misses. |
 | `docs/merge.md` | How merging works and why. |
+| `docs/queue.md` | The landing queue (`sc queue`). |
 | `docs/audits.md` | Audits and red teams a project defines, and the example in `docs/audits/`. |
 | `xtask/` | Cross-platform repo tooling (`cargo xtask ...`). |
 | `scripts/no-python.sh` | CI's Python ban; `no-python-test.sh` tests it. |

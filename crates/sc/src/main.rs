@@ -3,6 +3,7 @@
 
 mod cli_github;
 mod cli_outside;
+mod cli_queue;
 mod cli_repo;
 
 use clap::{Parser, Subcommand};

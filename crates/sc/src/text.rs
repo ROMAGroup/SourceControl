@@ -21,9 +21,47 @@ pub fn is_invisible(c: char) -> bool {
             | 0x3164 | 0xFE00..=0xFE0F | 0xFFA0 | 0xFFF0..=0xFFF8 | 0xE0000..=0xE0FFF)
 }
 
+/// Text without the sequences that colour or move things on a terminal, each
+/// replaced by `with`.
+pub fn without_escapes(s: &str, with: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut c = s.chars().peekable();
+    while let Some(x) = c.next() {
+        if x != '\u{1b}' {
+            out.push(x);
+            continue;
+        }
+        out.push_str(with);
+        match c.next() {
+            // ESC [ parameters, then one letter.
+            Some('[') => {
+                while c.next_if(|x| (' '..='?').contains(x)).is_some() {}
+                c.next_if(|x| ('@'..='~').contains(x));
+            }
+            // ESC ] a title or link, up to BEL or ESC \.
+            Some(']') => {
+                while let Some(x) = c.next_if(|x| *x != '\n') {
+                    if x == '\u{7}' || x == '\u{1b}' && c.next_if_eq(&'\\').is_some() {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escapes_go() {
+        let s = "a\u{1b}[01;31m\u{1b}[Kb\u{1b}[m c\u{1b}]8;;x\u{1b}\\d\u{1b}(e\u{1b}[";
+        assert_eq!(without_escapes(s, ""), "ab cde");
+        assert_eq!(without_escapes("x\u{1b}[31mghp", " "), "x ghp");
+    }
 
     #[test]
     fn format_chars() {

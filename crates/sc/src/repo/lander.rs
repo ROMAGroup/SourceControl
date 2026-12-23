@@ -1,0 +1,1644 @@
+//! The lander: works through the landing queue ([`super::queue`]).
+//!
+//! It has no power of its own. In a private clone of the shared repository
+//! (the bench) it merges what waits, runs `sc verify` on the result, merges
+//! that and pushes: the same calls a person makes by hand, judged by the
+//! same rules, once on the bench and again by the shared repository. What it
+//! decides is only the order, and whom a failure belongs to.
+//!
+//! What it promises: every commit it moves the branch to was tested as
+//! exactly the files it holds, and holds everything the branch had before.
+//! Design and limits: `docs/queue.md`.
+
+use super::queue::{
+    Blocked, Broken, Entry as Queued, KILLED_KIND, Live, QueueState, Table, Trying, Why, all_shown,
+    clean_output, event, plain_event, some_names,
+};
+use super::*;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The bench's own branches: one is checked out while the other is set.
+const SCRATCH: [&str; 2] = ["sc-queue-a", "sc-queue-b"];
+/// Marks a directory as a bench, so that nothing else is ever cleared.
+const BENCH_MARK: &str = "sc-queue-bench";
+/// Times an entry is tested before it is sent back for never getting through.
+const MOST_TRIES: u32 = 20;
+/// How long a new lander waits for one that is just leaving, or for a
+/// status command that is just looking.
+const LOCK_WAIT: Duration = Duration::from_secs(2);
+
+/// How a lander works.
+#[derive(Debug, Clone)]
+pub struct LanderOpts {
+    /// The branch it lands on.
+    pub onto: String,
+    /// Longest one check may take.
+    pub check_limit: Duration,
+    /// How often a change that failed is tried again before it is sent
+    /// back: a check can fail by chance.
+    pub retries: u32,
+    /// How long after the branch was found to fail by itself it is tested
+    /// again: the cause may have been outside it.
+    pub recheck: Duration,
+}
+
+impl Default for LanderOpts {
+    fn default() -> Self {
+        LanderOpts {
+            onto: "main".into(),
+            check_limit: Duration::from_secs(60 * 60),
+            retries: 1,
+            recheck: Duration::from_secs(10 * 60),
+        }
+    }
+}
+
+/// What one [`Lander::step`] did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "step", rename_all = "kebab-case")]
+pub enum Step {
+    /// Nothing can be tried now.
+    Idle {
+        /// Why, when something waits.
+        why: Option<String>,
+    },
+    /// These are on the branch now, at this commit.
+    Landed {
+        /// The entries.
+        entries: Vec<u64>,
+        /// The branch's new commit.
+        commit: String,
+    },
+    /// This one was sent back.
+    SentBack {
+        /// The entry.
+        entry: u64,
+        /// Why.
+        why: Why,
+    },
+    /// Something changed; there may be more to do.
+    Again {
+        /// What, in words.
+        what: String,
+    },
+}
+
+/// Whether an entry can be tried now.
+enum Ready {
+    /// Yes; whether it needs (and has) a person's approval.
+    Yes { approved: bool },
+    /// No, and it stays in line.
+    Not(Blocked),
+    /// It can never land like this.
+    Never(Why),
+}
+
+/// What testing a commit said.
+enum Tested {
+    Passed,
+    /// A check failed: its name and the end of what it printed, not yet
+    /// looked at for what everyone may read ([`Lander::shareable`]).
+    Failed(String, String),
+    /// The checks pass, but these need a person's approval: tests edited to
+    /// fit, or an audit's findings.
+    NeedsPerson(Vec<String>),
+}
+
+/// Why a tested change is not on the branch after all.
+enum NotLanded {
+    /// A check fails on what the branch would hold.
+    Fails(String, String),
+    /// The rules refuse it.
+    Refused(RepoError),
+}
+
+/// Names of private files ([`Lander::hidden_names`]).
+struct Hidden {
+    names: Vec<String>,
+    /// There may be names nobody here can read: every text is replaced.
+    all: bool,
+}
+
+impl Hidden {
+    /// `text`, unless it says one of the names.
+    fn text(&self, text: String, onto: &str) -> String {
+        let low = text.to_lowercase();
+        // As it is, and as an error quotes it.
+        let quoted = |n: &str| low.contains(format!("{n:?}").trim_matches('"'));
+        let says = |n: &String| low.contains(n.as_str()) || quoted(n);
+        let named = self.all || self.names.iter().any(says);
+        if !named && crate::scan::scan_text(&text).is_empty() {
+            return text;
+        }
+        format!(
+            "the reason names a private file or looks like a secret, so it is not written here. Merge {onto} into the branch on your side, or run `sc verify <branch> --into {onto}`, to see it."
+        )
+    }
+
+    fn names(&self, names: Vec<String>) -> Vec<String> {
+        let hide = |n: String| {
+            let low = n.to_lowercase();
+            match self.all || self.names.iter().any(|h| low.contains(h.as_str())) {
+                true => "(a private file)".to_string(),
+                false => n,
+            }
+        };
+        names.into_iter().map(hide).collect()
+    }
+}
+
+/// A lander at work on one branch of a shared repository. While it exists,
+/// no other one can be made for the same repository.
+pub struct Lander {
+    hub: Repo,
+    bench: Repo,
+    opts: LanderOpts,
+    by: By,
+    runner: Option<(String, crypto::Key)>,
+    v: Option<Vault>,
+    hub_vault: Option<Vault>,
+    limits: Arc<CheckLimits>,
+    live: Arc<std::sync::Mutex<Live>>,
+    bench_at: PathBuf,
+    /// States ([`Lander::state_of`]) that passed their own checks here.
+    good: HashSet<String>,
+    /// Entries tried since the branch was found broken: number, commit, and
+    /// the branch's commit.
+    tried: HashSet<(u64, String, String)>,
+    /// When the branch, broken, was last tested by itself here.
+    looked: Option<std::time::Instant>,
+    /// What failed, by files and rules, to tell a flaky check from a broken
+    /// change.
+    failures: HashMap<String, String>,
+    /// The last answer for an entry, and what it was worked out from.
+    seen: HashMap<u64, (String, Option<Blocked>)>,
+    /// Commits whose result here is not enough: the shared repository has a
+    /// newer, worse one from elsewhere.
+    distrusted: HashSet<String>,
+    /// Something in the shared repository could not be read or written: no
+    /// entry's fault.
+    shared_fault: std::cell::Cell<bool>,
+    _held: [crate::lockfile::Held; 2],
+}
+
+impl Lander {
+    /// Starts a lander for the shared repository at `hub`, with its bench in
+    /// the directory `bench` (made when missing; only ever one's own). `v` is this person's own vault, needed
+    /// when the repository has private files, `hub_vault` the shared one.
+    /// `runner` signs results; an agent cannot.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start(
+        hub: &Path,
+        bench: &Path,
+        opts: LanderOpts,
+        by: &By,
+        runner: Option<(String, crypto::Key)>,
+        v: Option<Vault>,
+        hub_vault: Option<Vault>,
+    ) -> Result<Lander> {
+        let hub = Repo::open(hub)?;
+        check_branch_name(&opts.onto)?;
+        hub.queue_can_land(&opts.onto, hub_vault.as_ref())?;
+        if runner.is_some() && by.agent.is_some() {
+            return Err(RepoError::Governance(
+                "an agent cannot sign check results; the runner key belongs to CI or a person"
+                    .into(),
+            ));
+        }
+        fs::create_dir_all(hub.queue_path(""))?;
+        let held = crate::lockfile::lock(&hub.queue_path("lander.lock"), LOCK_WAIT)?
+            .ok_or_else(|| RepoError::Usage("a lander is already at work here".into()))?;
+        let live = Arc::new(std::sync::Mutex::new(Live {
+            onto: opts.onto.clone(),
+            ..Default::default()
+        }));
+        let bench_at = bench.to_path_buf();
+        let bench_held = own_bench(&hub, bench)?;
+        // A lander that was killed left the copies it was testing.
+        let scratch = bench_at.join("copies");
+        if scratch.exists() {
+            let _ = fs::remove_dir_all(&scratch);
+        }
+        if !scratch.exists() {
+            stream::private_dir().create(&scratch)?;
+        }
+        let (shown, at) = (live.clone(), hub.queue_path("live.json"));
+        let limits = Arc::new(CheckLimits {
+            each: opts.check_limit,
+            stop: AtomicBool::new(false),
+            scratch: scratch.clone(),
+            started: Box::new(move |check| {
+                let mut l = shown.lock().expect("live");
+                for t in &mut l.trying {
+                    (t.check, t.since) = (check.to_string(), now());
+                }
+                write_live(&at, &l);
+            }),
+            last: std::sync::Mutex::new(None),
+        });
+        let mut l = Lander {
+            bench: open_bench(&hub, bench, false)?,
+            bench_at,
+            hub,
+            opts,
+            by: by.clone(),
+            runner,
+            v,
+            hub_vault,
+            limits: limits.clone(),
+            live,
+            good: HashSet::new(),
+            tried: HashSet::new(),
+            looked: None,
+            failures: HashMap::new(),
+            seen: HashMap::new(),
+            distrusted: HashSet::new(),
+            shared_fault: Default::default(),
+            _held: [held, bench_held],
+        };
+        l.bench.limits = Some(limits);
+        l.show(None);
+        Ok(l)
+    }
+
+    /// Setting this ends what is being tested; the step under way returns an
+    /// error and nothing lands.
+    pub fn stop_flag(&self) -> impl Fn() + Send + Sync + use<> {
+        let l = self.limits.clone();
+        move || l.stop.store(true, Relaxed)
+    }
+
+    /// An error once this lander was told to stop.
+    fn go_on(&self) -> Result<()> {
+        match self.limits.stop.load(Relaxed) {
+            true => Err(RepoError::Stopped),
+            false => Ok(()),
+        }
+    }
+
+    /// Does the next thing: lands an entry, sends one back, or finds that
+    /// there is nothing to do now. An error is a fault of the set-up (a
+    /// missing key, a full disk) or the stop flag, never of an entry.
+    pub fn step(&mut self) -> Result<Step> {
+        let r = self.next_step();
+        if let Err(err) = &r
+            && let Some(why) = err.computers()
+        {
+            let mut l = self.live.lock().expect("live");
+            (l.trying, l.stopped) = (vec![], Some(why));
+            write_live(&self.hub.queue_path("live.json"), &l);
+        }
+        r
+    }
+
+    fn next_step(&mut self) -> Result<Step> {
+        self.go_on()?;
+        self.shared_fault.set(false);
+        let onto = self.opts.onto.clone();
+        // A lander that lived on under other files would test the past.
+        self.hub = Repo::open(&self.hub.root)?;
+        let table = self.hub.read_queue()?;
+        if let Some(p) = table.pause(&onto) {
+            return Ok(idle(format!("stopped by {}: {}", p.by.display(), p.why)));
+        }
+        // What the last test left in the lander's own copy is not the fault
+        // of whoever is next.
+        let clean = |b: &Repo| Ok::<_, RepoError>(b.merging().is_none() && b.status()?.is_empty());
+        if !clean(&self.bench).unwrap_or(false) {
+            self.new_bench()?;
+        }
+        // It may have begun to follow GitHub while this one works.
+        self.hub.check_not_followed(&onto)?;
+        let tip = self.follow()?;
+        self.can_judge(&tip)?;
+        if let Some(step) = self.settle_landed(&table, &tip)? {
+            return Ok(step);
+        }
+        let broken = table.broken(&onto).is_some_and(|b| b.commit == tip);
+        if broken && let Some(step) = self.look_again(&tip)? {
+            return Ok(step);
+        }
+        let mut waits = None;
+        for e in table.line(&onto) {
+            let this = (e.id, e.commit.clone(), tip.clone());
+            if broken && self.tried.contains(&this) {
+                waits = waits.or(Some(format!(
+                    "{onto} fails its own checks, and nothing in line mends that"
+                )));
+                continue;
+            }
+            match self.consider(&e, &tip, &mut waits) {
+                Ok(Some(step)) => return Ok(step),
+                Ok(None) => {}
+                Err(err) => return self.trouble(&e, &tip, err),
+            }
+        }
+        Ok(Step::Idle { why: waits })
+    }
+
+    /// Tries `e` if it can be tried now. `None`: it waits for something.
+    fn consider(
+        &mut self,
+        e: &Queued,
+        tip: &str,
+        waits: &mut Option<String>,
+    ) -> Result<Option<Step>> {
+        Ok(match self.ready(e, tip)? {
+            Ready::Yes { approved } => {
+                if e.blocked.is_some() {
+                    self.update(e, "unblocked", |e, _| e.blocked = None)?;
+                }
+                Some(self.attempt(e, tip, approved)?)
+            }
+            Ready::Not(b) => {
+                waits.get_or_insert(format!("{}: {}", e.name(), b.why));
+                if e.blocked.as_ref() != Some(&b) {
+                    self.update(e, "blocked", |e, _| e.blocked = Some(b))?;
+                }
+                None
+            }
+            Ready::Never(why) => Some(self.send_back(e, why)?),
+        })
+    }
+
+    /// Something other than a check or a rule went wrong with `e`: names
+    /// that cannot stand side by side, a check that wrecked its copy, but
+    /// also a full disk. What says itself that it is this computer's fault,
+    /// is: with little room left the branch by itself can still pass. When it
+    /// can on a new bench, it is `e`'s fault and the others go on. Otherwise
+    /// the error stands.
+    fn trouble(&mut self, e: &Queued, tip: &str, err: RepoError) -> Result<Step> {
+        self.go_on()?;
+        self.show(None);
+        let not_its = matches!(err, RepoError::Stopped) || self.shared_fault.get();
+        if not_its || err.computers().is_some() || self.sound(tip).is_err() {
+            self.go_on()?;
+            // It was not tried, then. (On a full disk that stays unsaid.)
+            let _ = self.update(e, "not-tested", |now, _| now.tries = e.tries);
+            return Err(err);
+        }
+        // The new bench does not have it: without it, every name would be
+        // taken for a private one.
+        let _ = self.fetch(&e.commit, &[]);
+        if !self.still_wanted(e)? {
+            return Ok(changed_meanwhile(e));
+        }
+        // (What the system says can name this computer's folders.)
+        let said = match err {
+            RepoError::Io(e) => e.kind().to_string(),
+            RepoError::Locked(_) => "something kept it locked".into(),
+            err => err.to_string(),
+        };
+        self.strike(
+            e,
+            refused(format!("it could not be merged or tested: {said}")),
+        )
+    }
+
+    /// Remembers that an error came from the shared repository.
+    fn shared<T>(&self, r: Result<T>) -> Result<T> {
+        if let Err(e) = &r
+            && e.exit_code() != 1
+        {
+            self.shared_fault.set(true);
+        }
+        r
+    }
+
+    /// Makes the bench anew and runs the branch's own checks on it; whether
+    /// they pass does not matter here.
+    fn sound(&mut self, tip: &str) -> Result<()> {
+        self.new_bench()?;
+        self.follow()?;
+        self.prove(tip)?;
+        Ok(())
+    }
+
+    /// Makes the bench anew, empty.
+    fn new_bench(&mut self) -> Result<()> {
+        self.bench = open_bench(&self.hub, &self.bench_at, true)?;
+        self.bench.limits = Some(self.limits.clone());
+        self.seen.clear();
+        Ok(())
+    }
+
+    /// Tests a branch known to be broken again, now and then: what broke it
+    /// may have been outside (a server that was away).
+    fn look_again(&mut self, tip: &str) -> Result<Option<Step>> {
+        if self.looked.is_some_and(|t| t.elapsed() < self.opts.recheck) {
+            return Ok(None);
+        }
+        self.show_entries(vec![]);
+        let tested = self.prove(tip);
+        self.show(None);
+        self.looked = Some(std::time::Instant::now());
+        if let Tested::Failed(..) = tested? {
+            return Ok(None);
+        }
+        self.good.insert(self.state_of(tip)?);
+        self.tried.clear();
+        let onto = &self.opts.onto;
+        self.hub.change_queue(&self.by, onto, |_, out| {
+            out.push(plain_event("works"));
+            Ok(())
+        })?;
+        Ok(Some(Step::Again {
+            what: format!("{onto} passes its checks again"),
+        }))
+    }
+
+    // ---- the branch and the bench ----
+
+    /// Brings the shared branch to the bench as it is now, replacing
+    /// whatever the bench had there. Returns its commit.
+    fn follow(&mut self) -> Result<String> {
+        let onto = self.opts.onto.clone();
+        let there = self.hub.branches()?;
+        let gone = || RepoError::Usage(format!("the shared repository has no {onto:?} any more"));
+        let tip = there.get(&onto).cloned().ok_or_else(gone)?;
+        self.fetch(&tip, &[])?;
+        // Rules for every branch come from `main` too.
+        if let Some(main) = there.get("main").filter(|_| onto != "main") {
+            self.fetch(main, &[])?;
+            if self.bench.current_branch()? == "main" {
+                self.work_at(&tip)?;
+            }
+            self.set_branch("main", main)?;
+        }
+        self.reset(&tip)?;
+        Ok(tip)
+    }
+
+    /// Puts the bench's copy of the branch at `tip`.
+    fn reset(&self, tip: &str) -> Result<()> {
+        let onto = &self.opts.onto;
+        let here = self.bench.branches()?.get(onto).cloned();
+        if here.as_deref() != Some(tip) || self.bench.current_branch()? == *onto {
+            // Never with the branch checked out: its files would stay behind.
+            self.work_at(tip)?;
+            self.set_branch(onto, tip)?;
+        }
+        Ok(())
+    }
+
+    /// Refuses to work when nothing it tests would count: that is a fault of
+    /// how it was started, not of anything in line.
+    fn can_judge(&self, tip: &str) -> Result<()> {
+        let onto = &self.opts.onto;
+        if self.v.is_none() && self.bench.read_commit(tip)?.private.is_some() {
+            return Err(RepoError::Usage(format!(
+                "{onto} has private files, so the lander needs a vault with their key: set SC_VAULT_DIR and SC_VAULT_KEY_FILE"
+            )));
+        }
+        let gov = self.bench.branch_rules(onto, Some(tip), self.v.as_ref())?;
+        if !gov.needs_record() {
+            return Err(RepoError::Usage(format!(
+                "{} on {onto} has no `check` line any more, so there is nothing to test",
+                gov::GOV_FILE
+            )));
+        }
+        if self.by.agent.is_some() && gov.limits_agents() {
+            return Err(RepoError::Usage(format!(
+                "{} keeps agents from some paths, and what this lander merges counts as its own: a person (or CI) starts it",
+                gov::GOV_FILE
+            )));
+        }
+        let runner = self.runner.as_ref().map(|(n, k)| (n.as_str(), k));
+        match gov.refuses_runner(runner) {
+            Some(why) => Err(RepoError::Usage(format!(
+                "cannot land on {onto}: {why} (`sc queue run --as <runner> --runner-key <file>`)"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// Copies a commit, its approvals and its private files to the bench;
+    /// `also` are older commits whose private files are needed.
+    fn fetch(&self, commit: &str, also: &[String]) -> Result<()> {
+        let (mut commits, _) = self.hub.send_objects(&self.bench, commit)?;
+        for c in [&[commit.to_string()], also].concat() {
+            if !commits.contains(&c) {
+                commits.push(c);
+            }
+        }
+        // Results are the lander's own: one that came with a push may be
+        // made up, and the rules cannot tell unless they list runners.
+        self.hub.send_records_of(&self.bench, &commits, false)?;
+        let (from, to) = (self.hub_vault.as_ref(), self.v.as_ref());
+        self.hub.send_private(&commits, from, to)?;
+        Ok(())
+    }
+
+    /// Points a branch of the bench at a commit. The bench holds nothing of
+    /// its own, so nothing is lost.
+    fn set_branch(&self, name: &str, commit: &str) -> Result<()> {
+        let _lock = self.bench.lock()?;
+        let mut refs = self.bench.read_refs()?;
+        if refs.branches.get(name).map(String::as_str) == Some(commit) {
+            return Ok(());
+        }
+        let new = Some(commit.to_string());
+        self.bench
+            .move_branch(&mut refs, name, new, "queue", &self.by)
+    }
+
+    /// Checks out `commit` on a scratch branch of the bench.
+    fn work_at(&self, commit: &str) -> Result<()> {
+        if self.bench.merging().is_some() {
+            self.bench.merge_abort(self.v.as_ref())?;
+        }
+        let here = self.bench.current_branch()?;
+        let name = SCRATCH[usize::from(here == SCRATCH[0])];
+        self.set_branch(name, commit)?;
+        self.bench.switch(name, self.v.as_ref(), false, &self.by)
+    }
+
+    // ---- entries ----
+
+    /// Changes an entry in the queue, if it still waits as `e` does. Gives
+    /// what it is now, or `None` when someone changed it meanwhile. `f` is
+    /// also told the turn that is last in line.
+    fn update(
+        &self,
+        e: &Queued,
+        action: &str,
+        f: impl FnOnce(&mut Queued, u64),
+    ) -> Result<Option<Queued>> {
+        let r = self.hub.change_queue(&self.by, &self.opts.onto, |t, out| {
+            Ok(match t.entry(e.id) {
+                Some(now) if now.state == QueueState::Waiting && now.commit == e.commit => {
+                    let mut e = now.clone();
+                    f(&mut e, t.last_turn());
+                    out.push(event(action, &e));
+                    Some(e)
+                }
+                _ => None,
+            })
+        });
+        self.shared(r)
+    }
+
+    /// Whether `e` still waits as it is, and the line is not stopped.
+    fn still_wanted(&self, e: &Queued) -> Result<bool> {
+        let t = self.shared(self.hub.read_queue())?;
+        let same = |x: &Queued| x.state == QueueState::Waiting && x.commit == e.commit;
+        Ok(t.pause(&self.opts.onto).is_none() && t.entry(e.id).is_some_and(same))
+    }
+
+    fn send_back(&mut self, e: &Queued, mut why: Why) -> Result<Step> {
+        let hidden = self.hidden_names(&e.commit);
+        why.summary = hidden.text(why.summary, &self.opts.onto);
+        why.files = hidden.names(why.files);
+        let done = self.update(e, "sent-back", |e, _| e.send_back(why.clone()))?;
+        Ok(match done {
+            Some(_) => Step::SentBack { entry: e.id, why },
+            None => changed_meanwhile(e),
+        })
+    }
+
+    /// `e` failed: to the back of the line, or sent back when that was its
+    /// last try.
+    fn strike(&mut self, e: &Queued, why: Why) -> Result<Step> {
+        let failed = e.failed + 1;
+        if failed > self.opts.retries {
+            return self.send_back(e, why);
+        }
+        let what = why.check.as_deref().map_or("to merge", |c| c).to_string();
+        self.update(e, "failed", |e, last| {
+            (e.failed, e.turn, e.first) = (failed, last, false);
+        })?;
+        Ok(Step::Again {
+            what: format!("{} failed {what}; it is tried once more", e.name()),
+        })
+    }
+
+    /// Entries whose commit is on the branch have landed, whoever brought
+    /// it there: this lander just before it was killed, or a person by hand.
+    fn settle_landed(&mut self, table: &Table, tip: &str) -> Result<Option<Step>> {
+        let mut entries = Vec::new();
+        for e in table.line(&self.opts.onto) {
+            if self.hub.is_ancestor(&e.commit, tip)? {
+                let as_ = self.brought_by(&e.commit, tip)?;
+                let landed = |e: &mut Queued, _| {
+                    e.finish(QueueState::Landed);
+                    e.landed_as = Some(as_);
+                };
+                if self.update(&e, "landed", landed)?.is_some() {
+                    entries.push(e.id);
+                }
+            }
+        }
+        let commit = tip.to_string();
+        Ok((!entries.is_empty()).then_some(Step::Landed { entries, commit }))
+    }
+
+    /// The commit on the branch's own line that brought `commit` there.
+    fn brought_by(&self, commit: &str, tip: &str) -> Result<String> {
+        let mut at = tip.to_string();
+        loop {
+            match self.hub.read_commit(&at)?.parents.into_iter().next() {
+                Some(p) if at != commit && self.hub.is_ancestor(commit, &p)? => at = p,
+                _ => return Ok(at),
+            }
+        }
+    }
+
+    /// What can be told about an entry before testing it.
+    fn ready(&mut self, e: &Queued, tip: &str) -> Result<Ready> {
+        self.fetch(&e.commit, &[])?;
+        let mut private = Vec::new();
+        for c in self.bench.range(tip, &e.commit)? {
+            if self.bench.read_commit(&c)?.private.is_some() {
+                private.push(c);
+            }
+        }
+        if !private.is_empty() {
+            if self.v.is_none() || self.hub_vault.is_none() {
+                return Ok(blocked(
+                    "needs-key",
+                    "it brings private files, and the lander was started without the vault that opens them (SC_VAULT_DIR, SC_VAULT_KEY_FILE)",
+                ));
+            }
+            self.fetch(&e.commit, &private)?;
+        }
+        let onto = self.opts.onto.clone();
+        let day = (now() / 86_400) as i64;
+        // The same question again and again while it waits: only what can
+        // change the answer is looked at.
+        let locks = self.shared(self.hub.file_locks())?;
+        let approvals = self.bench.approvals(&e.commit)?.len();
+        let rules = self.rules_of(tip)?;
+        let key = format!(
+            "{} {tip} {rules} {day} {approvals} {locks:?} {:?}",
+            e.commit, e.needs
+        );
+        if let Some((k, Some(b))) = self.seen.get(&e.id)
+            && *k == key
+        {
+            return Ok(Ready::Not(b.clone()));
+        }
+        let r = self.judge_entry(e, tip, &onto, day)?;
+        let blocked = match &r {
+            Ready::Not(b) => Some(b.clone()),
+            _ => None,
+        };
+        self.seen.insert(e.id, (key, blocked));
+        Ok(r)
+    }
+
+    fn judge_entry(&self, e: &Queued, tip: &str, onto: &str, day: i64) -> Result<Ready> {
+        let mut r = self.judge(e, tip, onto, day)?;
+        if let Ready::Not(b) = &mut r {
+            let why = std::mem::take(&mut b.why);
+            *b = Blocked::new(&b.kind, &self.hidden_names(&e.commit).text(why, onto));
+        }
+        Ok(r)
+    }
+
+    fn judge(&self, e: &Queued, tip: &str, onto: &str, day: i64) -> Result<Ready> {
+        let refs = self.hub.read_refs()?;
+        match self.hub.check_received_locks(&refs, Some(tip), &e.commit) {
+            Err(RepoError::FileLocked(why)) => return Ok(blocked("locked", &why)),
+            r => r?,
+        }
+        let (b, v) = (&self.bench, self.v.as_ref());
+        let gov = b.branch_rules(onto, Some(tip), v)?;
+        let on = gov.is_protected_branch(onto);
+        let range = b.range(tip, &e.commit)?;
+        match b.check_agents_may(&gov, onto, &range, on, v) {
+            Err(RepoError::Governance(why)) => return Ok(Ready::Never(refused(why))),
+            r => r?,
+        }
+        let start = b.merge_base(tip, &e.commit)?;
+        if self.by.agent.is_some()
+            && self.rules_of(start.as_deref().unwrap_or(tip))? != self.rules_of(&e.commit)?
+        {
+            return Ok(blocked(
+                "needs-person",
+                "it changes the rules, and an agent started this lander: a lander that a person (or CI) started takes it",
+            ));
+        }
+        let mut guarded: Vec<String> = Vec::new();
+        if on {
+            let from = match b.merge_base(tip, &e.commit)? {
+                Some(m) => b.snapshot(&m, v)?,
+                None => Snapshot::new(),
+            };
+            let changes = b.guarded(&gov, &from, &b.snapshot(&e.commit, v)?, v);
+            guarded.extend(changes.into_iter().map(|c| c.path));
+            guarded.extend(e.needs.iter().cloned());
+        }
+        // Approvals given before an audit found something do not cover it.
+        let mut after = None;
+        if let CheckStatus::Passed {
+            replay_failed,
+            audit_blocked,
+            audits_time,
+        } = b.check_status(&gov, &e.commit, onto, start.as_deref())?
+            && on
+        {
+            guarded.extend(replay_failed);
+            guarded.extend(audit_blocked.iter().map(|a| audit_item(a)));
+            after = audits_time;
+        }
+        let frozen = gov.frozen(onto, day).is_some();
+        if guarded.is_empty() && !frozen {
+            return Ok(Ready::Yes { approved: false });
+        }
+        let (problem, _) =
+            b.approval_problem(&gov, onto, &range, &e.commit, &guarded, day, after)?;
+        Ok(match problem {
+            Some(why) => blocked("needs-approval", &why),
+            None => Ready::Yes { approved: true },
+        })
+    }
+
+    // ---- trying one ----
+
+    /// Tests `e` as `tip` would be with it, and lands it when it passes.
+    fn attempt(&mut self, e: &Queued, tip: &str, approved: bool) -> Result<Step> {
+        let Some(e) = self.update(e, "trying", |e, _| e.tries += 1)? else {
+            return Ok(changed_meanwhile(e));
+        };
+        if e.tries > MOST_TRIES {
+            let onto = &self.opts.onto;
+            let why = format!(
+                "it was tried {MOST_TRIES} times and never got through: {onto}, its rules, its approvals or results from elsewhere kept changing meanwhile. Put it in line again when they stand still."
+            );
+            return self.send_back(&e, refused(why));
+        }
+        // An approval covers one commit exactly, so an approved change is
+        // tested and merged as itself. Any other is merged first, and what
+        // is tested is what the branch will hold.
+        let commit = if approved {
+            e.commit.clone()
+        } else {
+            match self.combine(&e, tip)? {
+                Ok(c) => c,
+                Err(why) => return self.send_back(&e, why),
+            }
+        };
+        // A new result would make an approval of what an audit found too
+        // old, so this lander's own earlier one is used. (What lands is
+        // tested in any case: `merge_tested`.)
+        if approved && !self.distrusted.remove(&commit) && self.has_result(&commit, tip)? {
+            return self.land(&e, &commit, tip);
+        }
+        self.show(Some(&e));
+        let tested = self.test(&commit);
+        self.show(None);
+        let tested = tested?;
+        let seen = format!("{} {}", self.files_of(&commit)?, self.rules_of(tip)?);
+        if let Tested::Failed(check, said) = tested {
+            self.failures.insert(seen, check.clone());
+            return self.blame(&e, tip, approved, check, &said);
+        }
+        if let Some(check) = self.failures.remove(&seen) {
+            self.update(&e, "flaky", |e, _| {
+                if !e.flaky.contains(&check) {
+                    e.flaky.push(check);
+                }
+            })?;
+        }
+        if self.tested_whole(&commit, tip)? {
+            self.good.insert(self.state_of(&commit)?);
+        }
+        // (An approved change goes on: the merge knows what was approved.)
+        if let Tested::NeedsPerson(what) = tested
+            && !approved
+        {
+            let onto = &self.opts.onto;
+            let gov = self.bench.branch_rules(onto, Some(tip), self.v.as_ref())?;
+            if !gov.is_protected_branch(onto) {
+                let why = Why {
+                    kind: "needs-person".into(),
+                    summary: format!(
+                        "a person would have to approve this: {}. {onto} is not protected, so nobody can: add `branch {onto}` to {}, or land it by hand.",
+                        what.join(", "),
+                        gov::GOV_FILE
+                    ),
+                    ..Default::default()
+                };
+                return self.send_back(&e, why);
+            }
+            // The approval will be of its own commit, and must come after
+            // that one's result.
+            self.show(Some(&e));
+            let own = self.test(&e.commit);
+            self.show(None);
+            own?;
+            let what = what.into_iter().map(|p| clean_output(&p)).collect();
+            let what = some_names(self.hidden_names(&e.commit).names(what));
+            self.update(&e, "blocked", |e, _| e.needs = what)?;
+            return Ok(Step::Again {
+                what: format!("{} needs a person's approval", e.name()),
+            });
+        }
+        self.land(&e, &commit, tip)
+    }
+
+    /// Whether a stored result already lets `commit` into the branch.
+    fn has_result(&self, commit: &str, tip: &str) -> Result<bool> {
+        let (b, onto) = (&self.bench, &self.opts.onto);
+        let gov = b.branch_rules(onto, Some(tip), self.v.as_ref())?;
+        let start = b.merge_base(tip, commit)?;
+        let status = b.check_status(&gov, commit, onto, start.as_deref())?;
+        Ok(matches!(status, CheckStatus::Passed { .. }))
+    }
+
+    /// Whether the shared repository has a newer result of `commit` than the
+    /// bench, and a worse one: someone else's test failed there, or they say
+    /// so. It decides there, until this lander tests again.
+    fn outdone(&self, commit: &str, tip: &str) -> Result<bool> {
+        let onto = &self.opts.onto;
+        let gov = (self.bench).branch_rules(onto, Some(tip), self.v.as_ref())?;
+        let start = self.bench.merge_base(tip, commit)?;
+        let best = |r: &Repo| {
+            let until = results_count_until();
+            r.best_record(&gov, commit, onto, start.as_deref(), until)
+        };
+        let theirs = match self.shared(best(&self.hub))? {
+            Ok(r) => r,
+            Err(_) => return Ok(false),
+        };
+        let bad = !theirs.passed()
+            || theirs.replay == "failed"
+            || !theirs.blocking_audits(&gov).is_empty();
+        Ok(bad
+            && best(&self.bench)?.map_or(true, |ours| ours.time <= theirs.time && ours != theirs))
+    }
+
+    /// Merges `e` onto `tip` on the bench. Gives the commit to test, or why
+    /// it cannot be merged.
+    fn combine(&mut self, e: &Queued, tip: &str) -> Result<std::result::Result<String, Why>> {
+        self.work_at(tip)?;
+        let message = format!("Merge {} for {}", e.name(), self.opts.onto);
+        let v = self.v.as_ref();
+        let merged = self
+            .bench
+            .merge_as(&e.commit, &e.branch, &message, &self.by, v);
+        let r = match merged {
+            Ok(m) if m.outcome == "conflicts" => Err(self.conflict(e, m.conflicts)),
+            Ok(_) => Ok(self.bench.head()?.expect("the bench is at a commit")),
+            Err(err) if err.exit_code() == 1 => Err(refused(err.to_string())),
+            Err(err) => return Err(err),
+        };
+        if self.bench.merging().is_some() {
+            self.bench.merge_abort(v)?;
+        }
+        Ok(r)
+    }
+
+    /// Runs the branch's checks on a commit, as `sc verify` does.
+    fn test(&self, commit: &str) -> Result<Tested> {
+        let runner = self.runner.as_ref().map(|(n, k)| (n.as_str(), k));
+        let (onto, v) = (&self.opts.onto, self.v.as_ref());
+        // Results are told apart by the second, and of two in the same one
+        // the failure counts: a second try is a new result only after it.
+        // One from elsewhere can be dated a little ahead and still count.
+        let seen = loop {
+            let mut all = self.bench.check_records(commit)?;
+            all.extend(self.shared(self.hub.check_records(commit))?);
+            let until = results_count_until();
+            let seen = all.iter().map(|r| r.time).filter(|t| *t <= until).max();
+            match seen {
+                Some(t) if t == now() || t == until => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                seen => break seen.unwrap_or(0),
+            }
+        };
+        let r = (self.bench).verify_after(commit, onto, runner, &self.by, v, seen)?;
+        let rec = &r.record;
+        if let Some(c) = rec.checks.iter().find(|c| !c.ok) {
+            let said = r.output.into_iter().find(|(n, _)| *n == c.name);
+            let said = said.map(|(_, o)| o).unwrap_or_default();
+            return Ok(Tested::Failed(c.name.clone(), said));
+        }
+        let mut needs = Vec::new();
+        if rec.replay == "failed" {
+            needs.extend(rec.restored.clone());
+        }
+        let tip = self.bench.branches()?.get(onto).cloned();
+        let gov = self.bench.branch_rules(onto, tip.as_deref(), v)?;
+        needs.extend(rec.blocking_audits(&gov).iter().map(|a| audit_item(a)));
+        Ok(if needs.is_empty() {
+            Tested::Passed
+        } else {
+            Tested::NeedsPerson(needs)
+        })
+    }
+
+    /// Runs the checks a commit's own rules name on exactly its files, as
+    /// they are when the branch is at it. Unlike [`Repo::verify`] it puts
+    /// nothing else in and stores no result.
+    fn prove(&self, commit: &str) -> Result<Tested> {
+        let v = self.v.as_ref();
+        let gov = self.bench.branch_rules(&self.opts.onto, Some(commit), v)?;
+        let snap = self.bench.snapshot(commit, v)?;
+        let dir = self.bench.scratch("queue")?;
+        let run = self
+            .bench
+            .export(&snap, &dir, v)
+            .and_then(|()| self.bench.run_checks(&dir, &gov.checks));
+        let _ = fs::remove_dir_all(&dir);
+        Ok(match run?.into_iter().find(|c| !c.ok) {
+            Some(c) => Tested::Failed(c.name, c.tail),
+            None => Tested::Passed,
+        })
+    }
+
+    /// The end of what a check printed, when everyone who reads the queue
+    /// may see it: not when private files were beside it, and not when it
+    /// holds what looks like a secret.
+    fn shareable(&self, commit: &str, said: &str) -> Result<Option<String>> {
+        let here = self.bench.branches()?;
+        let onto = [self.opts.onto.as_str(), "main"];
+        for c in onto.iter().filter_map(|b| here.get(*b)) {
+            if self.bench.read_commit(c)?.private.is_some() {
+                return Ok(None);
+            }
+        }
+        let end = clean_output(said);
+        if self.bench.read_commit(commit)?.private.is_some() || end.trim().is_empty() {
+            return Ok(None);
+        }
+        // All that is there of it: as printed, with colours taken for the
+        // gaps they are, and as shown.
+        let ways = [
+            said.to_string(),
+            crate::text::without_escapes(said, " "),
+            all_shown(said),
+        ];
+        let clean = ways.iter().all(|s| crate::scan::scan_text(s).is_empty());
+        Ok(clean.then_some(end))
+    }
+
+    /// Whether [`Lander::test`], which judges by the rules and held-out
+    /// tests of `tip`, tested `commit` as it will be on the branch: not when
+    /// it changes those itself.
+    fn tested_whole(&self, commit: &str, tip: &str) -> Result<bool> {
+        let (b, v) = (&self.bench, self.v.as_ref());
+        let gov = b.branch_rules(&self.opts.onto, Some(tip), v)?;
+        let held = |c: &str| -> Result<Vec<(String, String)>> {
+            let snap = b.snapshot(c, v)?;
+            let held = snap.iter().filter(|(p, _)| gov.is_holdout(p));
+            Ok(held.map(|(p, e)| (p.clone(), e.key.clone())).collect())
+        };
+        Ok(self.rules_of(commit)? == self.rules_of(tip)? && held(commit)? == held(tip)?)
+    }
+
+    /// Names the rules the branch has when it is at `commit`.
+    fn rules_of(&self, commit: &str) -> Result<String> {
+        let here = self.bench.branches()?;
+        let main = here.get("main").filter(|_| self.opts.onto != "main");
+        let mut out = String::new();
+        for c in [Some(commit), main.map(String::as_str)]
+            .into_iter()
+            .flatten()
+        {
+            let snap = self.bench.snapshot(c, self.v.as_ref())?;
+            out += snap.get(gov::GOV_FILE).map_or("-", |e| e.key.as_str());
+        }
+        Ok(out)
+    }
+
+    /// Names everything a run of the branch's checks at `commit` depends on:
+    /// its files and its rules.
+    fn state_of(&self, commit: &str) -> Result<String> {
+        Ok(format!(
+            "{} {}",
+            self.files_of(commit)?,
+            self.rules_of(commit)?
+        ))
+    }
+
+    /// The names nobody may read in the queue, which everyone can: those of
+    /// private files in any commit that `commit` brings or on the branch,
+    /// and of folders that hold nothing else.
+    fn hidden_names(&self, commit: &str) -> Hidden {
+        self.find_hidden(commit).unwrap_or(Hidden {
+            names: vec![],
+            all: true,
+        })
+    }
+
+    fn find_hidden(&self, commit: &str) -> Result<Hidden> {
+        /// More commits with private files than this are not looked through.
+        const MOST: usize = 50;
+        let b = &self.bench;
+        let mut look = vec![commit.to_string()];
+        if let Some(tip) = b.branches()?.get(&self.opts.onto) {
+            look.extend(b.range(tip, commit)?);
+            look.extend(b.merge_base(tip, commit)?);
+            look.push(tip.clone());
+        }
+        let mut manifests = HashSet::new();
+        let (mut hidden, mut open) = (BTreeSet::new(), BTreeSet::new());
+        for c in &look {
+            let Some(m) = b.read_commit(c)?.private else {
+                continue;
+            };
+            if !manifests.insert(m) {
+                continue;
+            }
+            if manifests.len() > MOST {
+                return Ok(Hidden {
+                    names: vec![],
+                    all: true,
+                });
+            }
+            for (p, e) in &b.snapshot(c, self.v.as_ref())? {
+                let to = match e.class {
+                    Class::Private => &mut hidden,
+                    _ => &mut open,
+                };
+                let mut p = p.as_str();
+                to.insert(p.to_lowercase());
+                while let Some((up, _)) = p.rsplit_once('/') {
+                    (p, _) = (up, to.insert(up.to_lowercase()));
+                }
+            }
+        }
+        // An error may name a file without its folder.
+        let last = |p: &String| p.rsplit('/').next().unwrap_or(p).to_string();
+        let shown: BTreeSet<String> = open.iter().map(last).collect();
+        let files: Vec<String> = hidden.iter().map(last).collect();
+        let files = files.into_iter().filter(|f| !shown.contains(f));
+        Ok(Hidden {
+            names: hidden.difference(&open).cloned().chain(files).collect(),
+            all: false,
+        })
+    }
+
+    /// Names the files of a commit, public and private: two commits with the
+    /// same answer hold the same files.
+    fn files_of(&self, commit: &str) -> Result<String> {
+        let c = self.bench.read_commit(commit)?;
+        if c.private.is_none() {
+            return Ok(c.tree);
+        }
+        // (Every merge gets a new private manifest, even for equal files.)
+        let mut h = blake3::Hasher::new();
+        for (p, e) in &self.bench.snapshot(commit, self.v.as_ref())? {
+            if e.class == Class::Private {
+                h.update(format!("{}\0{}\0", p, e.key).as_bytes());
+            }
+        }
+        Ok(format!("{} {}", c.tree, h.finalize().to_hex()))
+    }
+
+    /// `e` failed `check` on top of `tip` (or, `alone`, by itself). Whose
+    /// fault is that?
+    fn blame(
+        &mut self,
+        e: &Queued,
+        tip: &str,
+        alone: bool,
+        check: String,
+        said: &str,
+    ) -> Result<Step> {
+        self.go_on()?;
+        self.reset(tip)?;
+        // Nobody is blamed for a branch that fails by itself, and nobody is
+        // sent back on the word of a test from before.
+        let killed = said.ends_with(KILLED);
+        let last = killed || e.failed >= self.opts.retries;
+        if let Some(check) = self.fails_alone(tip, last)? {
+            self.tried.insert((e.id, e.commit.clone(), tip.to_string()));
+            return self.say_broken(tip, check);
+        }
+        let onto = &self.opts.onto;
+        let summary = if alone {
+            format!("it fails the check \"{check}\".")
+        } else {
+            format!("with it, {onto} fails the check \"{check}\"; without it, {onto} passes.")
+        };
+        if killed {
+            let why = Why {
+                kind: KILLED_KIND.into(),
+                summary: format!(
+                    "the check \"{check}\" was killed, as the system does when memory runs out; without it, {onto} passes. It may need too much memory, or something else on that computer took it. It can be put in line again as it is."
+                ),
+                check: Some(check),
+                output: self.shareable(&e.commit, said)?,
+                files: vec![],
+            };
+            return self.strike(e, why);
+        }
+        let why = Why {
+            kind: "check-failed".into(),
+            summary: format!(
+                "{summary} Merge {onto} into {} to see the same (`sc pull`, `sc merge {onto}`), fix it, and put it in line again.",
+                e.branch
+            ),
+            check: Some(check),
+            output: self.shareable(&e.commit, said)?,
+            files: vec![],
+        };
+        self.strike(e, why)
+    }
+
+    /// The check the branch fails by itself, at `tip`. Twice in a row: once
+    /// can be chance, and it would stop everyone. With `now`, an earlier
+    /// pass does not count.
+    fn fails_alone(&mut self, tip: &str, now: bool) -> Result<Option<String>> {
+        let table = self.shared(self.hub.read_queue())?;
+        if let Some(b) = table.broken(&self.opts.onto).filter(|b| b.commit == tip) {
+            return Ok(Some(b.check.clone()));
+        }
+        let state = self.state_of(tip)?;
+        if !now && self.good.contains(&state) {
+            return Ok(None);
+        }
+        let mut failed = None;
+        for _ in 0..2 {
+            self.show_entries(vec![]);
+            let tested = self.prove(tip);
+            self.show(None);
+            let Tested::Failed(check, said) = tested? else {
+                self.good.insert(state);
+                return Ok(None);
+            };
+            if said.ends_with(KILLED) {
+                return Err(RepoError::Computer(format!(
+                    "the check {check} was killed on {} by itself too, as the system does when memory runs out",
+                    self.opts.onto
+                )));
+            }
+            failed = Some(check);
+        }
+        self.good.remove(&state);
+        Ok(failed)
+    }
+
+    fn say_broken(&mut self, tip: &str, check: String) -> Result<Step> {
+        let onto = &self.opts.onto;
+        let r = self.hub.change_queue(&self.by, onto, |t, out| {
+            if t.broken(onto).is_none_or(|b| b.commit != tip) {
+                let mut e = plain_event("broken");
+                e.broken = Some(Broken {
+                    commit: tip.into(),
+                    check: check.clone(),
+                    since: now(),
+                });
+                out.push(e);
+                self.looked = Some(std::time::Instant::now());
+            }
+            Ok(())
+        });
+        self.shared(r)?;
+        Ok(Step::Again {
+            what: format!("{onto} fails {check} by itself; looking for a change that mends it"),
+        })
+    }
+
+    /// Moves the shared branch to `tip` plus the tested `commit`.
+    fn land(&mut self, e: &Queued, commit: &str, tip: &str) -> Result<Step> {
+        let onto = self.opts.onto.clone();
+        self.go_on()?;
+        if !self.still_wanted(e)? {
+            return Ok(changed_meanwhile(e));
+        }
+        let landed = match self.merge_tested(e, commit, tip)? {
+            Ok(c) => c,
+            Err(NotLanded::Fails(check, said)) => return self.blame(e, tip, false, check, &said),
+            Err(NotLanded::Refused(err)) => return self.refused_late(e, commit, tip, err),
+        };
+        // That may have taken a while. Taken out, replaced or stopped
+        // meanwhile: no.
+        self.go_on()?;
+        if !self.still_wanted(e)? || self.moved(tip)? {
+            return Ok(changed_meanwhile(e));
+        }
+        if self.bench.branches()?.get(&onto) != Some(&landed) {
+            return Err(RepoError::Corrupt(format!(
+                "something else changed the bench {}; nothing landed",
+                self.bench_at.display()
+            )));
+        }
+        let (v, to) = (self.v.as_ref(), self.hub_vault.as_ref());
+        match self.bench.push(&self.hub.root, &onto, &self.by, v, to) {
+            Ok(_) => {}
+            Err(RepoError::Behind(_)) => {
+                return Ok(Step::Again {
+                    what: format!("{onto} moved meanwhile; {} is tried again", e.name()),
+                });
+            }
+            Err(err) if err.exit_code() == 1 => {
+                return self.refused_late(e, commit, tip, err);
+            }
+            // The shared repository could not be written: not the entry's
+            // fault. Anything else may be.
+            Err(err @ (RepoError::Io(_) | RepoError::Locked(_) | RepoError::Vault(_))) => {
+                return self.shared(Err(err));
+            }
+            Err(err) => return Err(err),
+        }
+        self.tried.clear();
+        self.seen.clear();
+        // Someone may have replaced it in the instant of the push: then what
+        // they put in line still waits.
+        // (Should this fail, it is found on the branch at the next start.)
+        let this = self.hub.change_queue(&self.by, &onto, |t, out| {
+            if t.broken(&onto).is_some() {
+                out.push(plain_event("works"));
+            }
+            let mut e = match t.entry(e.id) {
+                Some(now) if now.commit != e.commit => return Ok(false),
+                now => now.unwrap_or(e).clone(),
+            };
+            e.finish(QueueState::Landed);
+            e.landed_as = Some(landed.clone());
+            e.tested = true;
+            out.push(event("landed", &e));
+            Ok(true)
+        });
+        let this = self.shared(this)?;
+        Ok(match this {
+            true => Step::Landed {
+                entries: vec![e.id],
+                commit: landed,
+            },
+            false => Step::Again {
+                what: format!(
+                    "{} landed as it was; a newer commit of it is in line",
+                    e.name()
+                ),
+            },
+        })
+    }
+
+    /// Merges the tested commit into the bench's copy of the branch and
+    /// makes sure of the promise: exactly these files passed the checks the
+    /// branch will have, on top of everything it had.
+    fn merge_tested(
+        &mut self,
+        e: &Queued,
+        commit: &str,
+        tip: &str,
+    ) -> Result<std::result::Result<String, NotLanded>> {
+        let (onto, b) = (self.opts.onto.clone(), &self.bench);
+        let v = self.v.as_ref();
+        b.switch(&onto, v, false, &self.by)?;
+        let message = format!("Land {} on {onto}", e.name());
+        // Where both sides changed, the merge runs the checks by itself.
+        let ran = || self.limits.last.lock().expect("last run").take();
+        ran();
+        self.show(Some(e));
+        let merged = b.merge_as(commit, &e.branch, &message, &self.by, v);
+        self.show(None);
+        let ran = ran();
+        let not = match merged {
+            Ok(m) if m.outcome == "conflicts" => {
+                Some(NotLanded::Refused(RepoError::Conflicts(m.conflicts)))
+            }
+            Ok(_) => None,
+            Err(RepoError::Checks(why)) => {
+                Some(match ran.as_ref().and_then(|r| r.failed.clone()) {
+                    Some((check, said)) => NotLanded::Fails(check, said),
+                    None => NotLanded::Refused(RepoError::Checks(why)),
+                })
+            }
+            Err(err) if err.exit_code() == 1 => Some(NotLanded::Refused(err)),
+            Err(err) => return Err(err),
+        };
+        if let Some(not) = not {
+            if b.merging().is_some() {
+                b.merge_abort(v)?;
+            }
+            return Ok(Err(not));
+        }
+        let new = b.head()?.expect("the branch has commits");
+        for had in [tip, e.commit.as_str()] {
+            if !b.is_ancestor(had, &new)? {
+                return Err(RepoError::Corrupt(format!(
+                    "the merge for {} left out {}; nothing landed",
+                    e.name(),
+                    &had[..12]
+                )));
+            }
+        }
+        let state = self.state_of(&new)?;
+        let rules = b.branch_rules(&onto, Some(&new), v)?;
+        let old = b.branch_rules(&onto, Some(tip), v)?;
+        if !rules.needs_record() {
+            return Ok(Err(NotLanded::Refused(RepoError::Governance(format!(
+                "with it, {} would have no `check` line left, and the queue nothing to test: land it by hand",
+                gov::GOV_FILE
+            )))));
+        }
+        let (ran, by_merge) = (
+            ran.is_some(),
+            ran.is_some_and(|r| r.failed.is_none() && r.checks == rules.checks),
+        );
+        if !by_merge && !self.good.contains(&state) {
+            self.show(Some(e));
+            let tested = self.prove(&new);
+            self.show(None);
+            if let Tested::Failed(check, said) = tested? {
+                return Ok(Err(NotLanded::Fails(check, said)));
+            }
+        }
+        self.good.insert(state);
+        // Audits it brings have not seen it: `sc verify` runs the old ones.
+        if rules.audits != old.audits && !rules.audits.is_empty() {
+            let r = b.run_audits_since(&new, &onto, Some(tip), None, v)?;
+            let bad = |a: &&audit::AuditRun| a.blocking > 0;
+            if let Some(a) = r.audits.iter().find(bad) {
+                return Ok(Err(NotLanded::Refused(RepoError::Governance(format!(
+                    "the audit {} that it brings finds something in it that blocks",
+                    a.name
+                )))));
+            }
+        }
+        // Where both sides changed, the merge is a new state that the shared
+        // repository wants a result of; the merge's own has no audits and
+        // no signature.
+        if ran && (self.runner.is_some() || !old.audits.is_empty()) {
+            self.show(Some(e));
+            let tested = self.test(&new);
+            self.show(None);
+            if let Tested::Failed(check, said) = tested? {
+                return Ok(Err(NotLanded::Fails(check, said)));
+            }
+        }
+        Ok(Ok(new))
+    }
+
+    /// The rules refuse what passed the tests: something changed while it
+    /// ran (a lock, a freeze), or only the merge itself shows it.
+    fn refused_late(
+        &mut self,
+        e: &Queued,
+        commit: &str,
+        tip: &str,
+        err: RepoError,
+    ) -> Result<Step> {
+        self.reset(tip)?;
+        self.seen.clear();
+        if self.moved(tip)? {
+            return Ok(changed_meanwhile(e));
+        }
+        if let RepoError::Conflicts(files) = err {
+            return self.send_back(e, self.conflict(e, files));
+        }
+        if self.outdone(commit, tip)? {
+            self.distrusted.insert(commit.to_string());
+            return Ok(Step::Again {
+                what: format!(
+                    "someone else's result says that {} fails; it is tested again",
+                    e.name()
+                ),
+            });
+        }
+        let day = (now() / 86_400) as i64;
+        match self.judge_entry(e, tip, &self.opts.onto, day)? {
+            Ready::Not(b) => {
+                self.update(e, "blocked", |e, _| e.blocked = Some(b))?;
+                Ok(changed_meanwhile(e))
+            }
+            _ => self.send_back(e, refused(err.to_string())),
+        }
+    }
+
+    /// Whether the branch, or `main` with its rules, is no longer what it was
+    /// tested with.
+    fn moved(&self, tip: &str) -> Result<bool> {
+        let there = self.shared(self.hub.branches())?;
+        let here = self.bench.branches()?;
+        let main = self.opts.onto != "main" && there.get("main") != here.get("main");
+        Ok(main || there.get(&self.opts.onto).map(String::as_str) != Some(tip))
+    }
+
+    /// Why an entry that conflicts with the branch is sent back.
+    fn conflict(&self, e: &Queued, files: Vec<String>) -> Why {
+        let onto = &self.opts.onto;
+        Why {
+            kind: "conflict".into(),
+            summary: format!(
+                "it changes the same places as {onto} does in {} file(s). Merge {onto} into {} on your side (`sc merge {onto}`), settle them, and put it in line again.",
+                files.len(),
+                e.branch,
+            ),
+            files: some_names(files),
+            ..Default::default()
+        }
+    }
+
+    // ---- telling ----
+
+    fn show(&self, e: Option<&Queued>) {
+        match e {
+            Some(e) => self.show_entries(vec![e.id]),
+            None => {
+                let mut l = self.live.lock().expect("live");
+                l.trying.clear();
+                l.stopped = None;
+                write_live(&self.hub.queue_path("live.json"), &l);
+            }
+        }
+    }
+
+    fn show_entries(&self, entries: Vec<u64>) {
+        let mut l = self.live.lock().expect("live");
+        l.trying = vec![Trying {
+            entries,
+            check: String::new(),
+            since: now(),
+        }];
+        write_live(&self.hub.queue_path("live.json"), &l);
+    }
+}
+
+impl Drop for Lander {
+    fn drop(&mut self) {
+        // Why it ended stays, for who wonders why nothing lands.
+        if self.live.lock().is_ok_and(|l| l.stopped.is_some()) {
+            return;
+        }
+        let _ = fs::remove_file(self.hub.queue_path("live.json"));
+    }
+}
+
+impl Repo {
+    /// A folder name for the bench of this repository's queue for `onto`:
+    /// two copies of one repository on this computer get two.
+    pub fn bench_name(&self, onto: &str) -> Result<String> {
+        check_branch_name(onto)?;
+        let at = fs::canonicalize(&self.root)?;
+        let which = content_hash(format!("{}\0{onto}", at.display()).as_bytes());
+        Ok(format!("{}-{}", &self.id[..12], &which[..12]))
+    }
+}
+
+/// Best effort: whoever watches sees it a little later.
+fn write_live(at: &Path, l: &Live) {
+    if let Ok(raw) = serde_json::to_vec(l) {
+        let _ = vault::write_atomic(at, &raw);
+    }
+}
+
+fn idle(why: String) -> Step {
+    Step::Idle { why: Some(why) }
+}
+
+fn changed_meanwhile(e: &Queued) -> Step {
+    Step::Again {
+        what: format!("{} changed while it was being tested", e.name()),
+    }
+}
+
+fn blocked(kind: &str, why: &str) -> Ready {
+    Ready::Not(Blocked::new(kind, why))
+}
+
+fn refused(why: String) -> Why {
+    Why {
+        kind: "refused".into(),
+        summary: why,
+        ..Default::default()
+    }
+}
+
+/// Takes the directory `at` as this lander's bench, or says why it is not
+/// one: a mark says that it is ours to clear, and a lock that nobody else
+/// works in it.
+fn own_bench(hub: &Repo, at: &Path) -> Result<crate::lockfile::Held> {
+    let mark = at.join(BENCH_MARK);
+    match fs::read_to_string(&mark) {
+        Ok(id) if id.trim() == hub.id => {}
+        Ok(_) => {
+            return Err(RepoError::Usage(format!(
+                "{} is the bench of another repository",
+                at.display()
+            )));
+        }
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+        Err(_) => {
+            if fs::read_dir(at).is_ok_and(|mut d| d.next().is_some()) {
+                return Err(RepoError::Usage(format!(
+                    "{} is not empty and not a bench of a queue; give another directory",
+                    at.display()
+                )));
+            }
+            if let Some(up) = at.parent() {
+                fs::create_dir_all(up)?;
+            }
+            if !at.exists() {
+                stream::private_dir().create(at)?;
+            }
+            vault::write_atomic(&mark, hub.id.as_bytes())?;
+        }
+    }
+    // Owner only: with a vault it holds private files as they are.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(at, fs::Permissions::from_mode(0o700))?;
+    }
+    crate::lockfile::lock(&at.join("bench.lock"), LOCK_WAIT)?.ok_or_else(|| {
+        RepoError::Usage(format!(
+            "another lander works in {}; give this one another --bench",
+            at.display()
+        ))
+    })
+}
+
+/// Opens the bench in a directory [`own_bench`] took, or makes it: a clone in
+/// `at/tree`. Anything half done in it (a lander was killed) is thrown away
+/// and cloned again, with `anew` in any case; nothing in it is anyone's work.
+fn open_bench(hub: &Repo, at: &Path, anew: bool) -> Result<Repo> {
+    let tree = at.join("tree");
+    let usable = || -> Result<Repo> {
+        let b = Repo::open(&tree)?;
+        b.set_remote(&hub.root)?;
+        match b.merging().is_none() && b.status()?.is_empty() {
+            true => Ok(b),
+            false => Err(RepoError::Dirty(vec![])),
+        }
+    };
+    if !anew && let Ok(b) = usable() {
+        return Ok(b);
+    }
+    // Only what the lander needs comes in, as it needs it: a branch that is
+    // damaged, or whose private files are missing, is nobody else's trouble.
+    // Its own results stay: an approval may be of what they say.
+    let (results, kept) = (tree.join(DIR).join("checks"), at.join("results"));
+    if results.is_dir() && !kept.exists() {
+        fs::rename(&results, &kept)?;
+    }
+    if tree.exists() {
+        fs::remove_dir_all(&tree)?;
+    }
+    let b = Repo::init_copy_of(hub, &tree)?;
+    if kept.exists() {
+        fs::rename(&kept, &results)?;
+    }
+    b.set_remote(&hub.root)?;
+    Ok(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What this computer has run out of is no change's fault, also when the
+    /// branch by itself would still pass: with little room left it does.
+    #[test]
+    fn rv114_what_runs_out_here_is_nobodys_fault() {
+        let d = tempfile::tempdir().unwrap();
+        let by = By {
+            person: Some("ann".into()),
+            ..Default::default()
+        };
+        let (root, hub) = (d.path().join("w"), d.path().join("hub"));
+        fs::create_dir(&root).unwrap();
+        let w = Repo::init(&root).unwrap();
+        fs::write(root.join(".sc-visibility"), "public **\n").unwrap();
+        fs::write(root.join(".sc-governance"), "branch main\ncheck a cd .\n").unwrap();
+        let opts = CommitOpts {
+            message: "start".into(),
+            by: by.clone(),
+            ..Default::default()
+        };
+        w.commit(&opts, None).unwrap();
+        Repo::init_bare(&hub, None).unwrap();
+        w.push(&hub, "main", &by, None, None).unwrap();
+        w.set_remote(&hub).unwrap();
+        w.switch("a", None, true, &by).unwrap();
+        fs::write(root.join("f"), "x").unwrap();
+        w.commit(&opts, None).unwrap();
+        let id = w.queue_add("a", "main", "", &by, None, None).unwrap().id;
+        let opts = LanderOpts {
+            retries: 0,
+            ..Default::default()
+        };
+        let mut l = Lander::start(&hub, &d.path().join("b"), opts, &by, None, None, None).unwrap();
+        let tip = l.follow().unwrap();
+        let entry = || w.queue_entry(id).unwrap();
+        let full = || io::Error::from(io::ErrorKind::StorageFull);
+        let faults: [&dyn Fn() -> RepoError; 5] = [
+            &|| full().into(),
+            &|| VaultError::Io(full()).into(),
+            &|| io::Error::from(io::ErrorKind::OutOfMemory).into(),
+            &|| io::Error::from(io::ErrorKind::ReadOnlyFilesystem).into(),
+            &|| RepoError::Computer("the shell is gone".into()),
+        ];
+        for f in faults {
+            let e = l.update(&entry(), "trying", |e, _| e.tries += 1);
+            assert_eq!(e.unwrap().unwrap().tries, 1);
+            let before = Queued {
+                tries: 0,
+                ..entry()
+            };
+            assert!(l.trouble(&before, &tip, f()).is_err());
+            assert_eq!((entry().state, entry().tries), (QueueState::Waiting, 0));
+        }
+        // Anything else is, as the branch by itself passes.
+        let odd = io::Error::from(io::ErrorKind::NotADirectory);
+        l.trouble(&entry(), &tip, odd.into()).unwrap();
+        assert_eq!(entry().state, QueueState::SentBack);
+    }
+}
