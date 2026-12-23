@@ -49,7 +49,9 @@ files.
   nothing.
 - `sc overlap` does that for **every other branch** at once: which would
   merge cleanly, which would conflict and in which files. An agent can run
-  it before starting work on a file, or a person before a release.
+  it before starting work on a file, or a person before a release. `--json`
+  also has each branch's `base`, where it left this one: `sc diff <base>
+  <tip>` is what it brings.
 
 ## 5. Nothing lands that the rules refuse
 A merge into a protected branch needs approvals for protected paths and

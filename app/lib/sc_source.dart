@@ -101,6 +101,10 @@ class ScError implements Exception {
 }
 
 /// Runs the `sc` binary in [repo].
+const _whereToPutIt =
+    'Put it beside this program, or say where it is with --sc or SC_BIN, '
+    'then start this program again.';
+
 class CliScSource implements ScSource {
   /// A path to [sc] counts from where the app was started. Left as typed it
   /// would count from [repo], and a repository could plant a program there.
@@ -129,7 +133,11 @@ class CliScSource implements ScSource {
       if (!Directory(repo).existsSync()) {
         throw ScError(args.first, e.errorCode, 'There is no folder $repo.');
       }
-      throw ScError(args.first, e.errorCode, 'Could not run $sc: ${e.message}');
+      throw ScError(
+        args.first,
+        e.errorCode,
+        'Could not run $sc: ${e.message}. $_whereToPutIt',
+      );
     } on FormatException {
       throw ScError(args.first, 0, _unreadable(args.first));
     }
@@ -187,4 +195,23 @@ class FakeScSource implements ScSource {
     if (error case final e?) throw e;
     return commits.take(limit).toList();
   }
+}
+
+/// Windows without an `sc` to run: plain `sc` there is Windows' own Service
+/// Control. Says so on the screen, because a program started from a folder
+/// has nowhere else to say it.
+class NoScSource implements ScSource {
+  const NoScSource();
+  static const _why = ScError(
+    'sc',
+    0,
+    'There is no sc to run. $_whereToPutIt '
+        '(On Windows, plain "sc" is Service Control.)',
+  );
+
+  @override
+  Future<Status> status() async => throw _why;
+
+  @override
+  Future<List<Commit>> log({int limit = 20}) async => throw _why;
 }

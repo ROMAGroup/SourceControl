@@ -1,11 +1,12 @@
 // Entry point. Flags:
 //   --repo <dir>   repository to show (default: current directory)
-//   --sc <path>    the sc binary (default: $SC_BIN, then `sc` on PATH; on
-//                  Windows one of the two is required, because `sc` there
-//                  is Windows' own Service Control)
+//   --sc <path>    the sc binary (default: $SC_BIN, then the one beside this
+//                  program, then `sc` on PATH; never the last on Windows,
+//                  where `sc` is Windows' own Service Control)
 //   --agent        log events as JSON lines to stderr and register the
 //                  read-only `ext.roma.state` service extension
 //   --dump-state   read the repository once, print the state dump, exit
+import 'dart:async';
 import 'dart:convert';
 import 'dart:developer' as developer;
 import 'dart:io';
@@ -30,6 +31,7 @@ class Options {
     List<String> args,
     Map<String, String> env, {
     required bool windows,
+    String? beside,
   }) {
     final values = <String, String>{};
     final flags = <String>{};
@@ -47,37 +49,66 @@ class Options {
       }
     }
     final fromEnv = env['SC_BIN'] ?? '';
-    final sc = values['--sc'] ?? (fromEnv.isEmpty ? null : fromEnv);
-    if (sc == null && windows) {
-      throw const FormatException(
-        'Say where SourceControl is with --sc or SC_BIN: on Windows, plain '
-        '"sc" is Service Control.',
-      );
-    }
+    final sc = values['--sc'] ?? (fromEnv.isEmpty ? beside : fromEnv);
     return Options(
       repo: values['--repo'] ?? Directory.current.path,
-      sc: sc ?? 'sc',
+      sc: sc ?? (windows ? null : 'sc'),
       agent: flags.contains('--agent'),
       dumpState: flags.contains('--dump-state'),
     );
   }
 
   final String repo;
-  final String sc;
+
+  /// `null`: there is none to run, which the screen then says.
+  final String? sc;
   final bool agent;
   final bool dumpState;
+}
+
+/// The `sc` in the same folder as [program], if there is one.
+String? scBeside(String program, {required bool windows}) {
+  final f = File(
+    '${File(program).parent.path}${Platform.pathSeparator}'
+    '${windows ? 'sc.exe' : 'sc'}',
+  );
+  return f.existsSync() ? f.path : null;
+}
+
+/// What the screens read from.
+ScSource sourceFor(Options o) => switch (o.sc) {
+  final sc? => CliScSource(sc: sc, repo: o.repo),
+  null => const NoScSource(),
+};
+
+/// An agent hears of an exception while a screen is built, which otherwise is
+/// only words on stderr (and a grey box).
+void listenForBreaks(ChangesModel model) {
+  final before = FlutterError.onError;
+  FlutterError.onError = (d) {
+    before?.call(d);
+    model.broke(d.exceptionAsString());
+  };
 }
 
 Future<void> main(List<String> args) async {
   final Options o;
   try {
-    o = Options.parse(args, Platform.environment, windows: Platform.isWindows);
+    o = Options.parse(
+      args,
+      Platform.environment,
+      windows: Platform.isWindows,
+      beside: scBeside(
+        Platform.resolvedExecutable,
+        windows: Platform.isWindows,
+      ),
+    );
   } on FormatException catch (e) {
     stderr.writeln(e.message);
     exit(2);
   }
   final model = ChangesModel(
-    CliScSource(sc: o.sc, repo: o.repo),
+    sourceFor(o),
     onEvent: o.agent ? stderr.writeln : null,
   );
 
@@ -97,7 +128,14 @@ Future<void> main(List<String> args) async {
     );
   }
 
+  listenForBreaks(model);
   runApp(ScApp(model: model));
+  // Only a frame that is on the screen says so: platforms.yml waits for this.
+  unawaited(
+    WidgetsBinding.instance.waitUntilFirstFrameRasterized.then(
+      (_) => model.shown(),
+    ),
+  );
   await model.refresh();
 }
 

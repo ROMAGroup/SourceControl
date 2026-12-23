@@ -603,6 +603,9 @@ pub struct Forecast {
     pub tip: String,
     /// Who made its last commit.
     pub by: String,
+    /// Where it left this branch: `sc diff <base> <tip>` is what it brings.
+    /// None when they share no history.
+    pub base: Option<String>,
     /// `up-to-date`, `would-fast-forward`, `would-merge` or `would-conflict`.
     pub outcome: &'static str,
     /// Files both branches changed since they split.
@@ -3771,12 +3774,14 @@ impl Repo {
                 branch: name.clone(),
                 tip: tip.clone(),
                 by,
+                base: Some(tip.clone()),
                 outcome: "up-to-date",
                 shared_files: vec![],
                 conflicts: vec![],
             };
             if !mine.contains(tip) {
                 let base = self.merge_base(&ours, tip)?;
+                f.base.clone_from(&base);
                 if base.as_deref() == Some(ours.as_str()) {
                     f.outcome = "would-fast-forward";
                 } else {
