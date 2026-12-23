@@ -87,8 +87,8 @@ impl DataDir {
             })?;
             locks.push(host);
             // Those two files can be deleted, and the next program would make
-            // and lock new ones. The directory stays the same. (On Windows an
-            // open file keeps its name, and a directory cannot be locked.)
+            // and lock new ones. The directory stays the same. (Windows
+            // cannot lock one.)
             #[cfg(unix)]
             {
                 let itself = File::open(&root)?;

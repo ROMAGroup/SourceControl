@@ -128,12 +128,15 @@ host.db            the database (with host.db-wal and host.db-shm while it runs)
 repositories/<n>   the shared repositories, changed only by `sc`'s own code
 uploads/<n>        pushes that are coming in; empty when none is
 backups/           copies of it, each with a .json note beside it
-host.lock use.lock who is using it; the system frees them when a program ends
+host.lock use.lock who is using it; the system frees them when a program ends.
+                   On Linux and macOS the directory itself is locked too, so
+                   deleting them lets no second host in
 replaced-<time>-*  what a restore put aside; delete it when you no longer need it
 ```
 It is refused when that is safer than going on: other users can open it or a
 file in it, a file is a link or has a second name, it is inside a repository
-or on a network drive, someone could swap it from a parent directory, the
+or on a network drive, a directory above it belongs to anyone but root and the
+host's user or can be changed by others (its group too; `chmod go-w`), the
 database is missing but its log is there, or another host runs on it. On
 Windows a new directory takes its access list from the parent, which is not
 checked: make it where only the host's own user has access.
@@ -156,13 +159,33 @@ host itself must remember.
   a used id is refused.
 - **Reads** have their own connections, which cannot write, see one moment in
   time and are stopped after 5 seconds.
-- **The write-ahead log stays small** (64 MB). Overlapping reads would keep
-  SQLite from ever emptying it, so at that size new reads wait a moment.
-- **After a failed flush nothing more is written** until a restart: nobody
-  knows then what reached the disk, and a restart reads back what did.
+- **The write-ahead log has an end.** Overlapping reads would keep SQLite from
+  ever emptying it, so at 64 MB new reads wait a moment. Another program that
+  reads one moment for long (a backup, or one that hangs) keeps it growing all
+  the same; at 1 GB writes are refused as busy until that program is done.
+- **After a save whose flush failed nothing more is written** until a restart,
+  also not what already waited. Nobody knows then what reached the disk, so
+  its callers are told just that; a restart reads back what did.
+- **A log that lost changes stops the start.** SQLite would take what is before
+  the damage and drop the rest in silence. Before it opens the database the
+  host looks whether a later save followed the damage, whether the index
+  beside the log names more than is there, and whether the log of a database
+  that was in use is gone. A torn last save that nobody was told about is
+  fine. Restore a backup, or go on without the lost changes with
+  `sc-host db accept-loss`, which puts the files as they were aside. Not
+  noticed: damage to the very last save after a power cut (the index is then
+  not reliable), a log emptied to nothing, and a database file that was
+  replaced together with its log.
+- **Time does not go back.** The latest time is kept every minute and at a
+  stop, and a start goes on from it, so a clock set back makes no expired
+  token work again (after a kill: except one that expired in the last minute).
+  If the clock is more than an hour behind, the start is refused: set it
+  right, or run `sc-host db accept-clock` if it was wrong before and is right
+  now.
 - **Slow operations** are remembered by name and time, never with their values.
 - **Tables change in numbered steps** (`src/migrations/`), each in one
-  transaction, after a copy of the database was made. A step that shipped is
+  transaction, after a copy of the database was made (one, however often a
+  failing update is tried). A step that shipped is
   never edited: its checksum is stored, and a database made by other steps or
   by a newer version is refused.
 
@@ -172,6 +195,8 @@ sc-host db backup                     # also while the host runs
 sc-host db restore --check <backup>   # rehearse: checks it and opens a scratch copy
 sc-host db restore <backup>           # the host must be stopped
 sc-host db check                      # looks for damage in all of it
+sc-host db accept-loss                # only after a start was refused: see
+sc-host db accept-clock               # "The database"
 sc-host db status --json
 ```
 - A backup is one moment in time. It gets its name only after it was read back
@@ -180,9 +205,11 @@ sc-host db status --json
   the last 3 copies made before an update. Mistakes are often seen late, so
   old ones thin out instead of ending; made hourly that is at most 30 files.
   Other files in `backups/` are never touched.
-- A restore checks the backup first, puts the present database aside and only
-  then moves the new one in. If it is cut off, the host refuses to start until
-  it is run again.
+- A restore checks the backup, makes the new database beside the present one
+  and checks that too. Only then does it put the present one aside and move
+  the new one in. If it fails before that, nothing has changed. If it is cut
+  off while it moves files, the host refuses to start until it is run again,
+  with any backup: it first puts back what was there.
 - **Copy `backups/` to another disk.** On the same disk it helps against
   mistakes, not against losing the disk. The repositories' files need a backup
   of their own; there is no command for it yet.
