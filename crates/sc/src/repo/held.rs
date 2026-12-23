@@ -137,7 +137,7 @@ impl Repo {
         match fs::read(self.held_path()) {
             Ok(b) => serde_json::from_slice(&b).map_err(|_| {
                 RepoError::Corrupt(format!(
-                    "{} is damaged. It says which files here were private or never stored before the rules changed. See that `sc status` shows none of those as public, then delete it",
+                    "{} is damaged. It says which files here were private or never stored before the rules changed. This is a person's to settle: see that `sc status` shows none of those as public, then delete it",
                     self.held_path().display()
                 ))
             }),
@@ -314,6 +314,33 @@ impl Repo {
             let was = self.read_held()?;
             let mut held = was.clone();
             held.now.note(e.key.clone(), false, path);
+            self.write_held(&was, &held)
+        };
+        if !self.bare {
+            let _ = note();
+        }
+    }
+
+    /// [`Repo::shown`] for `data`, which came straight from the vault and
+    /// was written to `out`, or to the screen: often on its way to a file.
+    pub fn shown_from_vault(&self, name: &str, out: Option<&Path>, data: &[u8]) {
+        let note = || -> Result<()> {
+            // As it is called in a commit, where that can be told.
+            let at = out.and_then(|o| {
+                let dir = fs::canonicalize(Path::new(".").join(o.parent()?)).ok()?;
+                let root = fs::canonicalize(&self.root).ok()?;
+                let path = dir.strip_prefix(root).ok()?.join(o.file_name()?);
+                Some(path.to_string_lossy().replace('\\', "/"))
+            });
+            let name = at.unwrap_or_else(|| {
+                let short = out.and_then(|o| Some(o.file_name()?.to_string_lossy().into_owned()));
+                short.unwrap_or_else(|| name.to_string())
+            });
+            let hash = crypto::hex(blake3::hash(data).as_bytes());
+            let _lock = self.lock()?;
+            let was = self.read_held()?;
+            let mut held = was.clone();
+            held.now.note(hash, false, &name);
             self.write_held(&was, &held)
         };
         if !self.bare {

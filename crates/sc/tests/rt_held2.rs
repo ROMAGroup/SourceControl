@@ -659,3 +659,51 @@ fn alarm_a_file_that_a_merge_brought_holds_its_name() {
         w.ok(&d, true, &BOT);
     }
 }
+
+/// What comes straight out of the vault is private: a commit asks before it
+/// stores it in the open, wherever it was written from.
+#[test]
+fn hole_an_entry_of_the_vault_written_out_and_committed() {
+    for way in 0..4 {
+        let w = W::new();
+        let d = w.repo(OPEN);
+        let top = w.top.path();
+        let secret = format!("{SECRET} from the vault\n");
+        put(top, "plan", &secret);
+        w.ok(top, false, &["vault", "put", "notes/plan", "plan"]);
+        let get = ["vault", "get", "notes/plan"];
+        match way {
+            0 => w.ok(&d, false, &[&get[..], &["--out", "p.txt"]].concat()),
+            1 => w.ok(top, false, &[&get[..], &["--out", "r/p.txt"]].concat()),
+            2 => {
+                // Written out next to the repository, then moved in.
+                w.ok(&d, false, &[&get[..], &["--out", "../p.txt"]].concat());
+                fs::rename(top.join("p.txt"), d.join("p.txt")).unwrap();
+            }
+            _ => {
+                // `sc vault get notes/plan > p.txt`
+                w.ok(&d, false, &get);
+                put(&d, "p.txt", &secret);
+            }
+        }
+        assert!(!w.sc(&d, false, &["commit", "-m", "x"]), "way {way}");
+        assert!(!w.sc(&d, false, &BOT), "way {way}");
+        w.shut(&d, SECRET);
+        w.ok(&d, false, &["commit", "-m", "x", "--allow-exposure"]);
+        assert!(open(&d, SECRET), "a person may");
+    }
+}
+
+/// The same for a name and contents too short to know by the contents alone.
+#[test]
+fn hole_a_short_entry_of_the_vault_under_the_name_it_got() {
+    let w = W::new();
+    let d = w.repo(OPEN);
+    put(w.top.path(), "pin", "4711");
+    w.ok(w.top.path(), false, &["vault", "put", "pin", "pin"]);
+    fs::create_dir_all(d.join("sub")).unwrap();
+    let get = ["vault", "get", "pin", "--out", "door.txt"];
+    w.ok(&d.join("sub"), false, &get);
+    assert!(!w.sc(&d, false, &["commit", "-m", "x"]));
+    w.shut(&d, "4711");
+}

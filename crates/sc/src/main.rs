@@ -383,18 +383,31 @@ new key is stored. Copies already made elsewhere (server, backups) stay readable
         }
         VaultCmd::Get { name, out } => {
             let v = open_vault(false)?;
+            // Decrypt into memory first so a failure never leaves a partial file.
+            let mut buf = Vec::new();
+            v.get(&name, &mut buf)?;
+            // Known to the repository it lands in before it is there, so that
+            // a commit asks before it makes these contents public.
+            let beside = out.as_deref().and_then(Path::parent);
+            let beside = beside.map(|d| {
+                if d == Path::new("") {
+                    Path::new(".")
+                } else {
+                    d
+                }
+            });
+            let mut noted = None;
+            for dir in [Some(Path::new(".")), beside].into_iter().flatten() {
+                if let Ok(r) = sc::repo::Repo::discover(dir)
+                    && noted.as_deref() != Some(r.root())
+                {
+                    r.shown_from_vault(&name, out.as_deref(), &buf);
+                    noted = Some(r.root().to_path_buf());
+                }
+            }
             match out {
-                Some(p) => {
-                    // Decrypt into memory first so a failure never leaves a partial file.
-                    let mut buf = Vec::new();
-                    v.get(&name, &mut buf)?;
-                    write_private_file(&p, &buf)?;
-                }
-                None => {
-                    let mut buf = Vec::new();
-                    v.get(&name, &mut buf)?;
-                    io::stdout().lock().write_all(&buf)?;
-                }
+                Some(p) => write_private_file(&p, &buf)?,
+                None => io::stdout().lock().write_all(&buf)?,
             }
         }
         VaultCmd::Rm { name } => {
