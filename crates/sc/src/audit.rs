@@ -42,7 +42,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -1561,8 +1561,7 @@ fn run_shell(
     most: u64,
     out: &Path,
 ) -> std::io::Result<Option<std::process::ExitStatus>> {
-    let stdout = fs::File::create(out)?;
-    let stderr = stdout.try_clone()?;
+    let file = fs::File::create(out)?;
     let mut c = shell(cmd);
     // Its own process group, so everything it starts can be stopped with it.
     #[cfg(unix)]
@@ -1570,10 +1569,21 @@ fn run_shell(
         use std::os::unix::process::CommandExt;
         c.process_group(0);
     }
-    c.current_dir(cwd)
-        .stdin(std::process::Stdio::null())
-        .stdout(stdout)
-        .stderr(stderr);
+    c.current_dir(cwd).stdin(std::process::Stdio::null());
+    // With a limit it goes through a pipe that is closed at the end: what a
+    // check left running, which on Windows cannot always be found, then ends
+    // at its next line instead of filling the disk.
+    let kept = match most {
+        u64::MAX => {
+            c.stdout(file.try_clone()?).stderr(file);
+            None
+        }
+        _ => {
+            let (from, to) = std::io::pipe()?;
+            c.stdout(to.try_clone()?).stderr(to);
+            Some(Kept::new(from, file, most))
+        }
+    };
     if python_isolated {
         isolate_env(&mut c);
     } else {
@@ -1586,11 +1596,14 @@ fn run_shell(
     for (k, v) in envs {
         c.env(k, v);
     }
-    let mut child = c.spawn()?;
+    let child = c.spawn();
+    // Its ends of the pipe.
+    drop(c);
+    let mut child = child?;
     let group = child.id();
     // A limit too long to represent is none.
     let deadline = Instant::now().checked_add(timeout);
-    let too_much = || most < u64::MAX && fs::metadata(out).is_ok_and(|m| m.len() > most);
+    let too_much = || kept.as_ref().is_some_and(Kept::is_full);
     let out_of_time =
         || deadline.is_some_and(|d| Instant::now() >= d) || stop.load(Relaxed) || too_much();
     let status = loop {
@@ -1611,7 +1624,66 @@ fn run_shell(
         }
     };
     stop_group(group);
-    Ok(status)
+    match kept {
+        Some(k) => k.end().map(|over| status.filter(|_| !over)),
+        None => Ok(status),
+    }
+}
+
+/// What a command prints, on its way from a pipe to a file.
+struct Kept {
+    /// Set to close the pipe at the next that comes.
+    close: std::sync::Arc<AtomicBool>,
+    /// More came than is kept, or it could not be written.
+    full: std::sync::Arc<AtomicBool>,
+    copy: std::thread::JoinHandle<std::io::Result<()>>,
+}
+
+impl Kept {
+    fn new(mut from: std::io::PipeReader, mut to: fs::File, most: u64) -> Kept {
+        let close = std::sync::Arc::new(AtomicBool::new(false));
+        let full = std::sync::Arc::new(AtomicBool::new(false));
+        let (closed, over) = (close.clone(), full.clone());
+        let copy = std::thread::spawn(move || {
+            let (mut buf, mut len) = (vec![0; 64 << 10], 0u64);
+            loop {
+                let n = match from.read(&mut buf) {
+                    Ok(0) => return Ok(()),
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                };
+                if closed.load(Relaxed) {
+                    return Ok(());
+                }
+                len += n as u64;
+                let wrote = to.write_all(&buf[..n]);
+                if wrote.is_err() || len > most {
+                    over.store(true, Relaxed);
+                    return wrote;
+                }
+            }
+        });
+        Kept { close, full, copy }
+    }
+
+    fn is_full(&self) -> bool {
+        self.full.load(Relaxed)
+    }
+
+    /// The command ended: takes what is still in the pipe, but does not wait
+    /// for ever for something it left running. Gives whether it was too much.
+    fn end(self) -> std::io::Result<bool> {
+        let until = Instant::now() + Duration::from_secs(1);
+        while !self.copy.is_finished() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        self.close.store(true, Relaxed);
+        if self.copy.is_finished() {
+            self.copy.join().expect("copying what it printed")?;
+        }
+        Ok(self.full.load(Relaxed))
+    }
 }
 
 /// Ends a running command and what it started, while it can still be found

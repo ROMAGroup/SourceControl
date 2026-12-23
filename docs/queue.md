@@ -134,7 +134,8 @@ The queue is as public as the shared repository, so:
   that account must be able to write to. A runner's key file is within their
   reach too. Until checks run in a sandbox: only branches of people and agents
   you trust, and the rules list runners.
-- A check that prints more than 64 MiB is stopped and has failed.
+- A check that prints more than 64 MiB is stopped and has failed. What it left
+  running can print nothing more once it ended.
 - One lander per shared repository, testing one change at a time: with slow
   checks the line is as slow as they are. Testing several together comes
   next.

@@ -1240,6 +1240,26 @@ fn rv114_a_check_that_prints_for_ever_is_stopped() {
     assert!(why.output.unwrap().contains("printed more than 64 MiB"));
 }
 
+/// Nor does one that leaves something printing behind.
+#[test]
+fn rv114_what_a_check_left_printing_ends_with_it() {
+    let notes = tempfile::tempdir().unwrap();
+    let beat = notes.path().join("beat");
+    let left = format!(
+        "while echo x; do echo x > '{}'; sleep 0.1; done 2>&1",
+        beat.display()
+    );
+    let mut q = Q::new("check tests if test -e left; then sh left & sleep 0.5; fi\n");
+    let e = q.put("a", &[("left", &left)]);
+    drain(&mut q.lander());
+    assert_eq!(q.state(e.id), QueueState::Landed);
+    assert!(beat.exists());
+    std::thread::sleep(Duration::from_millis(1500));
+    fs::remove_file(&beat).unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(!beat.exists(), "it still runs");
+}
+
 /// A lander that was killed leaves the copy it tested, with what is private
 /// in it: the next one clears it.
 #[test]

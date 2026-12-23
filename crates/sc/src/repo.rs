@@ -6408,6 +6408,8 @@ fn run_checks_within(
                     ),
                 }),
             ),
+            // Not the check's fault, but this computer's.
+            Err(e) if e.kind() == io::ErrorKind::StorageFull => return Err(e.into()),
             Err(e) => (None, Some(format!("could not start: {e}"))),
         };
         let (output_hash, mut tail) = output_end(&out)?;
