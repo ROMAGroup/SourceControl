@@ -53,7 +53,11 @@ never     notes/personal/**
   file that was `private` or `never` here, or store one that was `never`, is
   refused until a person confirms with `--allow-exposure`. To know that, `sc`
   keeps the names of such files and the hashes of their contents in
-  `.sc/local/held.json`, which stays on this machine.
+  `.sc/local/held.json`, which stays on this machine and only its owner can
+  read (a hash confirms a guess of something short, like a PIN). The same for
+  what `sc cat` and `sc vault get` give out: of a vault entry its hash, and
+  its path only when it is written into the repository; nothing of one under
+  16 bytes that is not.
 - No matching rule: `private`. Forgetting a rule never publishes a file,
   but a broad `public **` line makes every later private rule matter: check
   with `sc check` that private files show as private.

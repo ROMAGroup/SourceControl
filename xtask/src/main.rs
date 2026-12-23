@@ -183,23 +183,16 @@ fn all_tests(outside: Option<bool>) -> Step {
             secs: None,
         };
     }
-    let bins: Vec<_> = bins
-        .into_iter()
-        .filter(|b| outside.is_none_or(|o| o == uses_the_outside(&b.target)))
-        .collect();
-    let (built, wanted) = (
-        test_files(&bins),
-        half.iter().filter(|a| *a == "--test").count(),
-    );
-    if bins.is_empty() || (outside.is_some() && built != wanted) {
-        return Step {
-            name,
-            outcome: Outcome::NotRun(format!(
-                "this half has {wanted} test files, and cargo built {built}"
-            )),
-            secs: None,
-        };
-    }
+    let bins = match those_to_run(bins, outside, &half) {
+        Ok(b) => b,
+        Err(why) => {
+            return Step {
+                name,
+                outcome: Outcome::NotRun(why),
+                secs: None,
+            };
+        }
+    };
     let jobs = std::thread::available_parallelism().map_or(2, |n| n.get());
     let (failed, emptied) = run_binaries(bins, jobs);
     let (mut outcome, note) = tests_outcome(failed, emptied);
@@ -256,10 +249,32 @@ fn half_of_the_tests(root: &Path, outside: bool) -> std::io::Result<Vec<String>>
     Ok(args)
 }
 
-/// How many of `bins` are test files, not unit tests.
-fn test_files(bins: &[TestBinary]) -> usize {
-    let in_tests = |b: &&TestBinary| b.target.split(['/', '\\']).any(|p| p == "tests");
-    bins.iter().filter(in_tests).count()
+/// The binaries of this half, as long as they are all there: a test file
+/// that cargo did not build would be missed by nobody. `half` is what
+/// [`half_of_the_tests`] asked for.
+fn those_to_run(
+    bins: Vec<TestBinary>,
+    outside: Option<bool>,
+    half: &[String],
+) -> Result<Vec<TestBinary>, String> {
+    let bins: Vec<_> = bins
+        .into_iter()
+        .filter(|b| outside.is_none_or(|o| o == uses_the_outside(&b.target)))
+        .collect();
+    let built = bins.iter().filter(|b| is_test_file(b)).count();
+    let wanted = half.iter().filter(|a| *a == "--test").count();
+    if bins.is_empty() || (outside.is_some() && built != wanted) {
+        return Err(format!(
+            "this half has {wanted} test files, and cargo built {built}"
+        ));
+    }
+    Ok(bins)
+}
+
+/// Whether it is a file of its package's `tests` folder, not unit tests.
+fn is_test_file(b: &TestBinary) -> bool {
+    let inside = b.target.strip_prefix(&*b.dir.to_string_lossy());
+    inside.is_some_and(|p| p.split(['/', '\\']).nth(1) == Some("tests"))
 }
 
 /// Whether a test file runs against the stand-in internet: it then says
@@ -764,17 +779,37 @@ mod tests {
             assert_eq!(outcome.fails(false), here, "{outcome:?}");
             assert_eq!(outcome.fails(true), ci, "{outcome:?} in CI");
         }
-        let bin = |target: &str| TestBinary {
-            target: target.into(),
-            exe: "x".into(),
-            dir: ".".into(),
+    }
+
+    /// Also from review (FA-4, FA-5): too few test files built is no pass,
+    /// and a checkout in a folder called `tests` changes nothing.
+    #[test]
+    fn a_half_runs_only_when_all_its_test_files_were_built() {
+        let bin = |dir: &str, file: &str| TestBinary {
+            target: format!("{dir}{file}"),
+            exe: file.into(),
+            dir: dir.into(),
         };
-        let bins = [
-            bin("/w/crates/sc/tests/a.rs"),
-            bin(r"C:\w\crates\sc\tests\b.rs"),
-            bin("/w/crates/sc/src/lib.rs"),
-        ];
-        assert_eq!(super::test_files(&bins), 2);
+        let bins = || {
+            vec![
+                bin("/tests/w/crates/sc", "/tests/a.rs"),
+                bin(r"C:\tests\w\crates\sc", r"\tests\b.rs"),
+                bin("/tests/w/crates/sc", "/src/lib.rs"),
+            ]
+        };
+        let half = |names: &[&str]| -> Vec<String> {
+            let tests = names.iter().flat_map(|n| ["--test", n]);
+            ["--lib"].into_iter().chain(tests).map(Into::into).collect()
+        };
+        let run = |half: Vec<String>| super::those_to_run(bins(), Some(false), &half);
+        assert_eq!(run(half(&["a", "b"])).unwrap().len(), 3);
+        for wrong in [&["a"][..], &["a", "b", "c"]] {
+            assert!(run(half(wrong)).unwrap_err().contains("cargo built 2"));
+        }
+        // All of them: nothing was asked for by name.
+        assert_eq!(super::those_to_run(bins(), None, &[]).unwrap().len(), 3);
+        assert!(super::those_to_run(vec![], None, &[]).is_err());
+        assert!(super::those_to_run(vec![], Some(true), &[]).is_err());
     }
 
     #[test]

@@ -401,7 +401,7 @@ new key is stored. Copies already made elsewhere (server, backups) stay readable
                 if let Ok(r) = sc::repo::Repo::discover(dir)
                     && noted.as_deref() != Some(r.root())
                 {
-                    r.shown_from_vault(&name, out.as_deref(), &buf);
+                    r.shown_from_vault(out.as_deref(), &buf)?;
                     noted = Some(r.root().to_path_buf());
                 }
             }
