@@ -3,7 +3,7 @@
 use sc_host::DbError;
 use sc_host::accounts::{self, AccountError, Permission::*, Token, Verdict, Who};
 use sc_host::db::{Db, Settings, Tx};
-use sc_host::dir::{DataDir, Use};
+use sc_host::dir::{DataDir, RESTORING, Use};
 use sc_host::limits::{Cost, Key, Limiter, Rate, Rates, place_name, places};
 use sc_host::quota::{self, NoRoom};
 use sc_host::record::{self, Floods, Line, Outcome};
@@ -366,6 +366,116 @@ fn t234_a_restore_never_gives_back_what_was_taken_away() {
         &["db", "restore", "--keep-tokens", b.to_str().unwrap()],
     );
     assert_eq!(said["tokens"], 3);
+}
+
+/// Backs up, then takes from ada and bob what the backup still gives them.
+fn taken_since_a_backup(d: &DataDir, db: &Db) -> PathBuf {
+    act(db, |tx| accounts::set_grant(tx, "bob", "game", Some(Admin))).unwrap();
+    let b = sc_host::backup::backup(d, Default::default()).unwrap();
+    act(db, |tx| {
+        accounts::set_grant(tx, "bob", "game", None)?;
+        accounts::set_grant(tx, "ada", "tools", None)?;
+        accounts::set_active(tx, "bob", false)
+    })
+    .unwrap();
+    db.close().unwrap();
+    b
+}
+
+/// Accounts that are on, and what they may do.
+fn rights(root: &Path) -> (Vec<String>, Vec<(String, String)>) {
+    let d = DataDir::open(root, Use::Host).unwrap();
+    let db = Db::open(&d, Settings::default()).unwrap();
+    db.read("rights", |v| {
+        Ok::<_, DbError>((
+            v.all(
+                "SELECT name FROM accounts WHERE active = 1 ORDER BY name",
+                [],
+                |r| r.get(0),
+            )?,
+            v.all(
+                "SELECT a.name, r.name FROM grants AS g JOIN accounts AS a ON a.id = g.account
+                 JOIN repositories AS r ON r.id = g.repository ORDER BY a.name, r.name",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?,
+        ))
+    })
+    .unwrap()
+}
+
+#[test]
+fn t234_a_restore_run_again_after_a_kill_gives_no_right_back() {
+    for step in [
+        "nothing moved",
+        "log moved",
+        "all moved",
+        "the new one is in",
+    ] {
+        let (h, d, db) = host();
+        let b = taken_since_a_backup(&d, &db);
+        drop((db, d));
+        // The last right is taken away in the log only.
+        let c = rusqlite::Connection::open(h.root.join("host.db")).unwrap();
+        c.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        )
+        .unwrap();
+        c.execute(
+            "DELETE FROM grants WHERE account = (SELECT id FROM accounts WHERE name = 'builder')",
+            [],
+        )
+        .unwrap();
+        drop(c);
+        // As a kill leaves it.
+        std::fs::write(
+            h.root.join(RESTORING),
+            "A restore moves files here.\nput aside in: replaced-x\n\n",
+        )
+        .unwrap();
+        let aside = h.root.join("replaced-x");
+        std::fs::create_dir(&aside).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&aside, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let files: &[&str] = match step {
+            "nothing moved" => &[],
+            "log moved" => &["host.db-shm", "host.db-wal"],
+            _ => &["host.db-shm", "host.db-wal", "host.db"],
+        };
+        for f in files {
+            std::fs::rename(h.root.join(f), aside.join(f)).unwrap();
+        }
+        if step == "the new one is in" {
+            std::fs::copy(&b, h.root.join("host.db")).unwrap();
+        }
+        let (code, said) = sc_host(&h.root, &["db", "restore", b.to_str().unwrap()]);
+        assert_eq!((code, &said["rights_known"]), (0, &true.into()), "{said}");
+        let (on, may) = rights(&h.root);
+        assert_eq!(on, ["ada", "builder"], "{step}");
+        assert_eq!(may, [("ada".into(), "game".into())], "{step}");
+    }
+}
+
+#[test]
+fn t234_without_the_replaced_database_nobody_has_a_right_left() {
+    let (h, d, db) = host();
+    let b = taken_since_a_backup(&d, &db);
+    drop((db, d));
+    // A marker that does not say where the old files are.
+    std::fs::write(h.root.join(RESTORING), b"").unwrap();
+    std::fs::rename(h.root.join("host.db"), h.root.join("moved.db")).unwrap();
+    let (code, said) = sc_host(&h.root, &["db", "restore", b.to_str().unwrap()]);
+    assert_eq!((code, &said["rights_known"]), (0, &false.into()), "{said}");
+    assert_eq!(rights(&h.root), (vec![], vec![]));
+    std::fs::remove_file(h.root.join("host.db")).unwrap();
+    let args = ["db", "restore", "--keep-tokens", b.to_str().unwrap()];
+    assert_eq!(sc_host(&h.root, &args).0, 0);
+    let (on, may) = rights(&h.root);
+    assert_eq!((on.len(), may.len()), (3, 5), "asked for: as in the backup");
 }
 
 #[test]

@@ -513,12 +513,14 @@ pub struct Restored {
     pub replaced: PathBuf,
     /// Tokens that still work.
     pub tokens: u64,
+    /// Whether the replaced database could tell which rights were taken away.
+    pub known: bool,
 }
 
 /// Puts `backup` in place of the database in `d` (opened [`Use::Alone`]).
 /// Rights taken away since the backup stay taken away; without the present
-/// database nobody can tell which those are, so all tokens end unless
-/// `keep_tokens`.
+/// database nobody can tell which those are, so nobody has any right left
+/// unless `keep_tokens`.
 pub fn restore(d: &DataDir, backup: &Path, keep_tokens: bool) -> Result<Restored> {
     // Sure that it can be used before anything is moved.
     let note = check(backup)?;
@@ -527,7 +529,7 @@ pub fn restore(d: &DataDir, backup: &Path, keep_tokens: bool) -> Result<Restored
     put_back(d)?;
     room_for(d.root(), note.bytes)?;
     let incoming = d.root().join(INCOMING);
-    let made = prepare(d, &incoming, backup, &note, keep_tokens).and_then(|tokens| {
+    let made = prepare(d, &incoming, backup, &note, keep_tokens).and_then(|(tokens, known)| {
         let aside = new_aside(d)?;
         let replaced = replace(d, &incoming, &aside);
         if replaced.is_err() {
@@ -537,6 +539,7 @@ pub fn restore(d: &DataDir, backup: &Path, keep_tokens: bool) -> Result<Restored
         replaced.map(|()| Restored {
             replaced: aside,
             tokens,
+            known,
         })
     });
     if made.is_err() {
@@ -571,21 +574,21 @@ fn prepare(
     backup: &Path,
     note: &Note,
     keep_tokens: bool,
-) -> Result<u64> {
+) -> Result<(u64, bool)> {
     remove_database(incoming)?;
     copy_file(backup, incoming)?;
     step("copied", incoming);
     if hash_file(incoming)? != (note.bytes, note.blake3.clone()) {
         return Err(DbError::NotSaved("the copy differs from the backup".into()));
     }
-    let tokens = make_current(d, incoming, backup, keep_tokens)?;
+    let rights = make_current(d, incoming, backup, keep_tokens)?;
     step("made current", incoming);
     let c = connect(incoming, false)?;
     schema::version(&c, STEPS)?;
     if let Some(p) = problems(&c, false)?.into_iter().next() {
         return Err(DbError::Damaged(format!("the restored copy: {p}")));
     }
-    Ok(tokens)
+    Ok(rights)
 }
 
 /// Puts the present database into `aside` and `incoming` in its place. The
@@ -669,17 +672,19 @@ use tests::step;
 
 /// Updates the incoming database to today's tables and rights, before it
 /// takes its place, and writes the restore into its record.
-fn make_current(d: &DataDir, incoming: &Path, backup: &Path, keep_tokens: bool) -> Result<u64> {
+fn make_current(
+    d: &DataDir,
+    incoming: &Path,
+    backup: &Path,
+    keep_tokens: bool,
+) -> Result<(u64, bool)> {
     let mut new = connect(incoming, true)?;
     let from = schema::version(&new, STEPS)?;
     schema::migrate(&mut new, from, STEPS)?;
     let present = d.db();
-    let readable = dir::plain_file(&present)?.is_some()
-        && connect(&present, true).is_ok_and(|c| {
-            schema::version(&c, STEPS).is_ok_and(|v| v as usize == STEPS.len())
-                && problems(&c, true).is_ok_and(|p| p.is_empty())
-        });
-    let tokens = accounts::carry_over(&new, readable.then_some(&*present), keep_tokens)?;
+    let known = dir::plain_file(&present)?.is_some() && tells_rights(&present);
+    let was = known.then_some(&*present);
+    let tokens = accounts::carry_over(&new, was, keep_tokens)?;
     let name = backup.file_name().unwrap_or_default().to_string_lossy();
     db::alone(&new, |tx| {
         let l = record::Line {
@@ -693,7 +698,18 @@ fn make_current(d: &DataDir, incoming: &Path, backup: &Path, keep_tokens: bool) 
     new.query_row("PRAGMA journal_mode = DELETE", [], |_| Ok(()))?;
     new.close().map_err(|(_, e)| DbError::from(e))?;
     File::options().write(true).open(incoming)?.sync_all()?;
-    Ok(tokens)
+    Ok((tokens, known))
+}
+
+/// Whether the database `p` can be asked which rights were taken away: it is
+/// sound, holds all that was saved, and is not of a newer version.
+fn tells_rights(p: &Path) -> bool {
+    matches!(log::lost(p), Ok(None))
+        && connect(p, true).is_ok_and(|c| {
+            schema::version(&c, STEPS).is_ok()
+                && problems(&c, true).is_ok_and(|p| p.is_empty())
+                && c.table_exists(None, "accounts").unwrap_or(false)
+        })
 }
 
 /// Goes on with a database whose log no longer holds every saved change (see

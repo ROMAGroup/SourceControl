@@ -103,8 +103,9 @@ enum DbCommand {
         /// Only rehearse it: check the backup and open a scratch copy
         #[arg(long)]
         check: bool,
-        /// If the present database is gone or unreadable: let every token of
-        /// the backup work again, also ones revoked since it was made
+        /// If the present database is gone or unreadable: let every token,
+        /// account and permission of the backup count again, also ones taken
+        /// away since it was made
         #[arg(long)]
         keep_tokens: bool,
     },
@@ -268,13 +269,22 @@ fn db(data: &std::path::Path, what: DbCommand) -> Result<Answer, DbError> {
             file, keep_tokens, ..
         } => {
             let r = backup::restore(&d, &file, keep_tokens)?;
+            let more = match (r.known, keep_tokens) {
+                (true, _) => "",
+                (false, true) => {
+                    "\nThe database that was there could not tell which rights were taken away since the backup: they are back. Check them (`sc-host token list`)."
+                }
+                (false, false) => {
+                    "\nThe database that was there could not tell which rights were taken away since the backup, so every token has ended, every account is off and nobody may do anything: `sc-host account on`, `sc-host grant`, `sc-host token new`."
+                }
+            };
             Ok(good(
                 format!(
-                    "restored; {} tokens still work; the database that was there is in {}",
+                    "restored; {} tokens still work; what was there is in {}{more}",
                     r.tokens,
                     r.replaced.display()
                 ),
-                json!({ "ok": true, "replaced": r.replaced, "tokens": r.tokens }),
+                json!({ "ok": true, "replaced": r.replaced, "tokens": r.tokens, "rights_known": r.known }),
             ))
         }
         DbCommand::Status => {

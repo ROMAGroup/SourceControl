@@ -548,7 +548,8 @@ pub fn rotate(tx: &Tx<'_>, old: i64, new: &Token, overlap: Duration) -> Result<i
 /// Takes from `new`, a database just restored, every right that `now`, the
 /// one it replaces, no longer gives: a restore must not bring back a revoked
 /// token or a person who left. Without `now` nobody can tell what was taken
-/// back since, so every token ends. Returns how many tokens still work.
+/// back since, so every token ends, every account is off and no permission is
+/// left, unless `keep_all`. Returns how many tokens still work.
 pub(crate) fn carry_over(
     new: &Connection,
     now: Option<&std::path::Path>,
@@ -580,6 +581,7 @@ pub(crate) fn carry_over(
             "UPDATE tokens SET revoked = ?1 WHERE revoked IS NULL",
             [now_ms()],
         )?;
+        new.execute_batch("UPDATE accounts SET active = 0; DELETE FROM grants;")?;
     }
     Ok(new.query_row(
         "SELECT count(*) FROM tokens WHERE revoked IS NULL AND expires > ?1",
