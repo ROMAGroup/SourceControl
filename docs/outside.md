@@ -345,6 +345,16 @@ github-repo ROMAGroup/*  # with `account`: the only repositories it is used for
   tools, but no model has run in it here. Codex and Gemini CLI follow their
   published options and are tested against stand-ins only. A whole task was
   done by a real agent through a harness defined in `harnesses.json`.
+- **Not proven yet: do not rely on it.** That a command of an agent cannot
+  read your keys or send them out rests on settings `sc` writes for Claude
+  Code and Codex, and neither has run with them here. `cargo xtask limits
+  claude` (or `codex`), on a computer where it is signed in, tries it with
+  made-up secrets and says `PASS`, `FAIL` or `NOT RUN` for each limit.
+- On Windows itself Claude Code has no sandbox, so it gets no commands there
+  without `--whole-computer`: use WSL. Codex brings a sandbox for Windows,
+  not tried either.
+- `sc agent connect` limits SourceControl's tools only. What a harness you
+  use yourself may do on its own stays as you set it.
 - What keeps an agent's commands from your files is the harness's sandbox,
   set up by its published settings. `sc` checks the version and refuses
   settings of yours that it knows would undo it; it cannot see whether the

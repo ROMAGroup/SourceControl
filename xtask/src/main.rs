@@ -12,6 +12,9 @@
 //!   cargo xtask fuzz      only the parsers under random inputs (CI runs this after `check`,
 //!                         which already ran the suites, so they don't run twice)
 //!   cargo xtask bench     speed benchmark with numbers (release build)
+//!   cargo xtask limits claude|codex
+//!                         whether an agent's commands are held back by the real program,
+//!                         signed in on this computer (one short task on your plan)
 //!   cargo xtask all       check, audit and redteam
 //!
 //! The summary shows how long each step took, so a step that gets slow is
@@ -647,6 +650,33 @@ fn redteam() -> Vec<Step> {
     vec![suites(), fuzz()]
 }
 
+/// Whether the limits on an agent's commands hold in the real harness, which
+/// must be signed in here. Never part of `all`: it uses the person's plan.
+fn limits(harness: &str) -> Step {
+    if !["claude", "codex"].contains(&harness) {
+        eprintln!("limits takes claude or codex");
+        std::process::exit(2);
+    }
+    run(
+        "limits in the real harness",
+        "cargo",
+        &[
+            "test",
+            "-q",
+            "-p",
+            "sc",
+            "--test",
+            "limits",
+            "--",
+            "--ignored",
+            "--exact",
+            "real",
+            "--nocapture",
+        ],
+        &[("SC_LIMITS_OF", harness)],
+    )
+}
+
 fn main() -> ExitCode {
     let task = std::env::args().nth(1).unwrap_or_default();
     let steps = match task.as_str() {
@@ -669,12 +699,15 @@ fn main() -> ExitCode {
             &["run", "--release", "-q", "-p", "sc", "--example", "bench"],
             &[],
         )],
+        "limits" => vec![limits(&std::env::args().nth(2).unwrap_or_default())],
         "all" => [check(None), audit(), redteam()]
             .into_iter()
             .flatten()
             .collect(),
         _ => {
-            eprintln!("usage: cargo xtask <check|audit|redteam|fuzz|bench|all>");
+            eprintln!(
+                "usage: cargo xtask <check|audit|redteam|fuzz|bench|all>, or limits <claude|codex>"
+            );
             return ExitCode::from(2);
         }
     };
