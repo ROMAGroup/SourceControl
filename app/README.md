@@ -5,8 +5,26 @@ It shows what `sc` reports and asks `sc` to do every action; no version
 control logic lives here. Agents can read, parse, drive and watch every
 screen (handbook standards/agent-operable-ui.md).
 
-So far: one screen, **Changes**, with the branch, changed files with their
-visibility, and recent history, from `sc status --json` and `sc log --json`.
+So far: one screen, **Changes**: what changed here and who may see it, the
+lines of each file, commit, history, undo and redo, and settling a merge that
+clashes (`sc status`, `diff`, `commit`, `log`, `show`, `undo`, `conflicts`,
+`resolve`, `journal`, `merge --abort`). A merge that clashes in `.sc-visibility`
+itself is settled with `sc`: until then nothing can be listed, and the screen
+says which commands do it.
+
+What is chosen in a list opens beside it; in a window under 900 px it covers
+the list, and Back or Escape returns. F5 or Ctrl+R reads again; so does
+coming back to the window. Ctrl+Enter commits from the message box.
+
+Before it commits, undoes, takes a side or leaves a merge, the screen looks
+again. A commit stops when the branch, its last commit or the merge is another
+one, when a file is new or changed in another way, or when the lines that are
+open are others now. New lines in a file that is listed but not open go along.
+Undo and leaving a merge stop when the branch, its last commit or the merge is another
+one; taking a side also when the file was edited since. It then does nothing
+and says so.
+A second press within 0.7 seconds of a change to what is under it is ignored
+(event `ignored`).
 
 ## Build and test
 ```sh
@@ -39,10 +57,10 @@ or with `--repo DIR`.
 ## For agents
 | Need | How |
 |---|---|
-| Read a control | `Semantics.identifier`: `refresh`, `branch`, `error`, `change:<path>`, `commit:<first 12 of id>`. |
-| Parse the screen | `ChangesModel.dumpState()`, schema `roma.ui-state/1`; in a running app the `ext.roma.state` service extension (with `--agent`), or `--dump-state` to print it once and exit. |
-| Find a row far down | Only rows near the screen exist as controls; the state dump lists all of them. Scroll to one before acting: `tester.scrollUntilVisible(row, 400, scrollable: find.byType(Scrollable).first, maxScrolls: 10000)`; for a row above, make 400 negative. |
-| Act | Tap by identifier (`find.bySemanticsIdentifier`), or Tab and Enter. The same reads work without the app: `sc status --json`, `sc log --json`. |
+| Read a control | `Semantics.identifier`. Everywhere: `folder`, `branch`, `refresh`, `error`, `notice`, `dismiss`, `back`, `file:<path>`, `diff`. Changes: `change:<path>`, `message`, `commit`, `commit-public`, `filter`, `undo`, `commit:<first 12 of id>`, `older`, `take-ours`, `take-theirs`, `take-both`, `take-asks`, `take-yes`, `take-no`, `merge`, `abort-merge`, `abort-merge-yes`, `keep-merging`. |
+| Parse the screen | `ChangesModel.dumpState()`, schema `roma.ui-state/1`; in a running app the `ext.roma.state` service extension (with `--agent`), or `--dump-state` to print it once and exit. Each open file has `read`: the `sc` command that prints its lines. |
+| Find a row far down | Only rows near the screen exist as controls; the state dump lists all of them. Scroll to one before acting: `tester.scrollUntilVisible(row, 400, scrollable: find.descendant(of: find.byType(CustomScrollView).first, matching: find.byType(Scrollable)).first, maxScrolls: 10000)`; for a row above, make 400 negative. |
+| Act | Tap by identifier (`find.bySemanticsIdentifier`), or Tab and Enter. The same reads work without the app: `sc status --json`, `sc diff --json --patch --path=FILE`, `sc log --json`. |
 | Watch | `--agent` writes one JSON line per action, state change and error to stderr, `shown` once the first frame is on the screen, and `broken` when the app itself fails. |
 | Simulate | `FakeScSource` and an injected clock (see `test/`). |
 

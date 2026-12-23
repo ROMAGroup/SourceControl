@@ -1,6 +1,8 @@
 // Tokens from docs/ui/DESIGN.md: ink rail, flat panels, borders not shadows,
 // class colours always beside a word. Plain widgets, no Material: the app
 // draws its own few controls and stays small.
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 class Tokens {
@@ -55,9 +57,26 @@ class Tokens {
     'private' => isDark ? const Color(0xFFC3A6F2) : const Color(0xFF6A3FB0),
     _ => muted,
   };
+
+  /// The edge of a control: 3:1 against what is around it (WCAG 1.4.11),
+  /// which [line] is not.
+  Color get edge => isDark ? const Color(0xFF6B7A8C) : const Color(0xFF858B91);
+
+  /// It went well, or a line that came. Always beside a word or a mark.
+  Color get good => isDark ? const Color(0xFF9CCB9A) : const Color(0xFF2B6A3A);
+
+  /// Someone has to decide. Always beside a word.
+  Color get review =>
+      isDark ? const Color(0xFFE3B778) : const Color(0xFF8A5210);
 }
 
-const mono = 'monospace';
+/// The font for paths and code. Only Linux knows the word "monospace";
+/// elsewhere it would quietly become a font whose columns do not line up.
+String get mono => switch (defaultTargetPlatform) {
+  TargetPlatform.windows => 'Consolas',
+  TargetPlatform.macOS || TargetPlatform.iOS => 'Menlo',
+  _ => 'monospace',
+};
 
 /// A focusable, keyboard-operable control with a visible focus ring.
 class Pressable extends StatefulWidget {
@@ -66,7 +85,13 @@ class Pressable extends StatefulWidget {
     required this.onPressed,
     required this.child,
     this.radius = 6,
+    this.focus,
+    this.onRail = false,
   });
+  final FocusNode? focus;
+
+  /// It stands on the dark rail: its focus ring is light in both themes.
+  final bool onRail;
   final VoidCallback? onPressed;
   final Widget child;
   final double radius;
@@ -89,8 +114,9 @@ class _PressableState extends State<Pressable>
     super.build(context);
     final t = Tokens.of(context);
     final on = widget.onPressed;
-    return FocusableActionDetector(
+    final detector = FocusableActionDetector(
       enabled: on != null,
+      focusNode: widget.focus,
       mouseCursor: on == null
           ? SystemMouseCursors.basic
           : SystemMouseCursors.click,
@@ -113,16 +139,39 @@ class _PressableState extends State<Pressable>
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(widget.radius),
             border: Border.all(
-              color: _focused ? t.focus : const Color(0x00000000),
+              color: !_focused
+                  ? const Color(0x00000000)
+                  : widget.onRail
+                  ? Tokens.dark.focus
+                  : t.focus,
               width: 2,
             ),
             color: _hovered && on != null
-                ? t.line.withValues(alpha: 0.35)
+                ? (widget.onRail ? t.railText : t.line).withValues(
+                    alpha: widget.onRail ? 0.12 : 0.35,
+                  )
                 : null,
           ),
           child: widget.child,
         ),
       ),
+    );
+    // A key held down is one press, however long: what it did may have put
+    // another button here.
+    return Focus(
+      canRequestFocus: false,
+      skipTraversal: true,
+      includeSemantics: false,
+      onKeyEvent: (_, e) =>
+          e is KeyRepeatEvent &&
+              const [
+                LogicalKeyboardKey.enter,
+                LogicalKeyboardKey.numpadEnter,
+                LogicalKeyboardKey.space,
+              ].contains(e.logicalKey)
+          ? KeyEventResult.handled
+          : KeyEventResult.ignored,
+      child: detector,
     );
   }
 }

@@ -43,14 +43,39 @@ Flat. Borders, not shadows.
 Filter buttons are a toggle group with `aria-pressed`; pressed is ink-filled.
 Hover changes the border in 150ms. Visible focus ring on every control.
 ### Badges (app)
-Longer than 200px is cut with an ellipsis, so the path beside it stays.
+Longer than 200px, or a third of a narrow window, is cut with an ellipsis, so
+the path beside it stays.
 ### Rail (app)
-Under 480px the name goes, so that where you are and Refresh fit.
+Which repository, which branch, Refresh.
+In a narrow window the program's own name goes first.
+### Lists and what is open (app)
+Lists at the left, what is chosen beside them. Under 900 px it covers them,
+with Back in the top right corner where Close was. Each box scrolls inside
+itself, so its title and its buttons stay. The row that is open is tinted and
+bold.
+### Buttons (app)
+A word that says what happens, never an icon. One ink-filled button per box:
+the thing to do there. Edges of buttons and text boxes have 3:1 contrast
+(`edge`), which `line` has not. What cannot be done now is grey, not gone.
+What would lose edits asks once more, right there. The harmless answer stands
+where the question was pressed, so that a second click or a held key loses
+nothing.
+### Bars (app)
+Under the rail, one line each: what went wrong (red), what was just done
+(green), what waits for you (amber). In words, never by colour alone.
+### Changed lines (app)
+Numbered on both sides, a bold `+` or `-` besides the tint, the part that
+differs on a stronger tint. Characters nobody can see are named.
+### Paths (app)
+Too long: cut in the middle. The end is what tells two files apart.
 ### Tables
 Columns: path, visibility badge, status word, reason
 plus findings ("github-token at line 3, column 9").
 ### Empty states
 Say what to do: "No files match this filter." / "No files found under this path."
+
+### Words (app)
+Say what a person sees happen: "Kept what main had", "clashes". An error says what to do next.
 
 ## Do and don't
 - Do open filtered to "Needs attention" when anything needs attention.
