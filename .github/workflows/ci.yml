@@ -40,9 +40,6 @@ jobs:
           # Its own key leaves out the profiles, so a changed one was never saved.
           key: ${{ hashFiles('Cargo.toml') }}
       - run: cargo xtask check core
-      # `check` already ran the red-team suites with every other test; `fuzz`
-      # adds the part it lacks, so the suites don't run twice (handbook: speed.md).
-      - run: cargo xtask fuzz
   outside:
     # The other half of `cargo xtask check`: the tests against a stand-in
     # internet and GitHub, side by side with it so that both keep to the
@@ -72,6 +69,12 @@ jobs:
         with:
           tool: cargo-audit,cargo-deny
       - run: cargo xtask audit
+      # `check` already ran the red-team suites with every other test; `fuzz`
+      # adds the part it lacks, so the suites don't run twice. It is here
+      # because `check` has no room for a release build when the cache is
+      # empty (handbook: speed.md).
+      - run: cargo xtask fuzz
+        if: ${{ !cancelled() }}
   ui:
     # The UI engine (docs/ui/engine.md) is its own workspace in ui/, so
     # `cargo xtask check` does not build winit and wgpu.
