@@ -301,9 +301,17 @@ sc-host jobs cancel 12
 - **A job runs at least once and counts exactly once.** Only who holds it can
   end it, and what it changes in the database belongs into the write that ends
   it. So a job's code must be safe to run again from the start.
-- **Holding** is a lease of 60 seconds that a running worker keeps renewing.
-  If it goes silent, the job goes to another and the late answer is refused.
-  When the host starts, everything the last one held is taken back.
+- **Holding** is a lease of 60 seconds, renewed for as long as the job's code
+  runs, also after it was cancelled. A lease that ends gives the job to
+  another, and a late answer is refused. When the host starts, everything the
+  last one held is taken back.
+- **A try has a longest time,** 10 minutes unless its kind has another. Past it
+  the job is told to stop and taken away, the try counts, and a new thread
+  does the other work. Nothing can end a thread that hangs, and it may still
+  change its repository: until its code returns or the host restarts, neither
+  that job nor another that changes that repository runs. At most 16 threads
+  are replaced so. If more hang, fewer work, and when none does the queue
+  stands still, which `ready` says after 15 minutes.
 - **The same key is the same job,** as long as it is remembered (7 days after it
   is done, 30 after it was given up).
 - **Failures** are tried again after 2 seconds, doubling up to 10 minutes, with

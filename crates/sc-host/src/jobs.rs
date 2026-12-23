@@ -16,7 +16,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -156,6 +156,12 @@ pub struct Limits {
     pub busy_lane: u32,
     /// How long a worker may be silent before its job is given to another.
     pub lease: Duration,
+    /// How long one try may run. Past it the try counts as failed.
+    pub longest_run: Duration,
+    /// The same for the kinds of job that get another time.
+    pub longest_runs: Vec<(&'static str, Duration)>,
+    /// How many workers that hang are replaced by new ones.
+    pub spare: usize,
     /// First pause after a failure; it doubles with each try, up to `longest`.
     pub pause: Duration,
     /// Longest pause.
@@ -175,11 +181,21 @@ impl Default for Limits {
             each_person: 500,
             busy_lane: 2,
             lease: Duration::from_secs(60),
+            longest_run: Duration::from_secs(600),
+            longest_runs: Vec::new(),
+            spare: 16,
             pause: Duration::from_secs(2),
             longest: Duration::from_secs(600),
             keep_done: Duration::from_secs(7 * DAY),
             keep_dead: Duration::from_secs(30 * DAY),
         }
+    }
+}
+
+impl Limits {
+    fn longest_run_of(&self, kind: &str) -> Duration {
+        let own = self.longest_runs.iter().find(|(k, _)| *k == kind);
+        own.map_or(self.longest_run, |(_, d)| *d)
     }
 }
 
@@ -265,6 +281,27 @@ pub fn submit(tx: &Tx<'_>, l: &Limits, n: &NewJob) -> Result<(i64, bool), JobErr
 /// Takes the next job for `holder`. Repositories take turns; within one, the
 /// longest waiting goes first, urgent ones a little earlier.
 pub fn claim(tx: &Tx<'_>, l: &Limits, holder: &[u8]) -> Result<Option<Job>, DbError> {
+    claim_beside(tx, l, holder, &[])
+}
+
+/// A job that was taken from a worker whose code has not returned yet.
+struct Hung {
+    holder: Vec<u8>,
+    job: i64,
+    /// The repository it may still change.
+    writes: Option<i64>,
+}
+
+/// [`claim`], beside code that hangs: neither its job nor another one that
+/// changes its repository.
+fn claim_beside(
+    tx: &Tx<'_>,
+    l: &Limits,
+    holder: &[u8],
+    hung: &[Hung],
+) -> Result<Option<Job>, DbError> {
+    let ids: Vec<i64> = hung.iter().map(|h| h.job).collect();
+    let ids = serde_json::to_string(&ids).map_err(|_| DbError::Crashed("claiming a job"))?;
     let now = steady_ms();
     let lanes = tx.all(
         "SELECT lane FROM lanes WHERE live > busy AND busy < ?1 ORDER BY turn, lane",
@@ -275,10 +312,11 @@ pub fn claim(tx: &Tx<'_>, l: &Limits, holder: &[u8]) -> Result<Option<Job>, DbEr
         let next = tx.one(
             "SELECT id FROM jobs AS j WHERE lane = ?1 AND state = 'waiting' AND not_before <= ?2
                AND (deadline IS NULL OR deadline > ?2)
-               AND NOT (writes = 1 AND lane > 0 AND EXISTS
-                   (SELECT 1 FROM jobs WHERE lane = ?1 AND state = 'running' AND writes = 1))
+               AND NOT (writes = 1 AND lane > 0 AND (?3 OR EXISTS
+                   (SELECT 1 FROM jobs WHERE lane = ?1 AND state = 'running' AND writes = 1)))
+               AND id NOT IN (SELECT value FROM json_each(?4))
              ORDER BY rank, id LIMIT 1",
-            (lane, now),
+            (lane, now, hung.iter().any(|h| h.writes == Some(lane)), &ids),
             |r| r.get::<_, i64>(0),
         )?;
         let Some(id) = next else { continue };
@@ -543,7 +581,8 @@ pub struct Handle(Arc<AtomicBool>);
 
 impl Handle {
     /// Whether to stop at the next good moment and return [`End::NotNow`]:
-    /// the job was cancelled or taken away, or the host is stopping.
+    /// the job was cancelled or taken away, it ran for too long, or the host
+    /// is stopping.
     pub fn stop(&self) -> bool {
         self.0.load(SeqCst)
     }
@@ -575,16 +614,55 @@ struct Desk {
     db: Arc<Db>,
     limits: Limits,
     work: Box<Work>,
-    /// Jobs held here now.
-    held: Mutex<HashMap<i64, (Vec<u8>, Handle)>>,
+    /// How many threads should be free to work.
+    n: usize,
+    here: Mutex<Here>,
     changed: Condvar,
     closing: AtomicBool,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+}
+
+/// What the threads are doing.
+#[derive(Default)]
+struct Here {
+    /// Jobs held here now.
+    held: HashMap<i64, Held>,
+    /// Jobs taken from threads that still work on them.
+    hung: Vec<Hung>,
+    /// Threads that do jobs, those that hang included.
+    threads: usize,
+}
+
+struct Held {
+    holder: Vec<u8>,
+    handle: Handle,
+    writes: Option<i64>,
+    /// When it has run for too long; `None` once its code returned.
+    until: Option<Instant>,
+}
+
+impl Here {
+    /// Takes the jobs `which` from their threads. Until their code returns,
+    /// nothing else may change what they change.
+    fn take(&mut self, which: impl Fn(&Held) -> bool) -> Vec<(i64, Vec<u8>)> {
+        let taken: Vec<_> = self.held.extract_if(|_, h| which(h)).collect();
+        let mut out = Vec::new();
+        for (job, h) in taken {
+            h.handle.0.store(true, SeqCst);
+            out.push((job, h.holder.clone()));
+            self.hung.push(Hung {
+                holder: h.holder,
+                job,
+                writes: h.writes,
+            });
+        }
+        out
+    }
 }
 
 /// The threads that do jobs.
 pub struct Workers {
     desk: Arc<Desk>,
-    threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -606,27 +684,22 @@ impl Workers {
             db,
             limits,
             work,
-            held: Mutex::default(),
+            n: n.max(1),
+            here: Mutex::default(),
             changed: Condvar::new(),
             closing: AtomicBool::new(false),
+            threads: Mutex::default(),
         });
-        let mut threads = Vec::new();
-        for i in 0..=n.max(1) {
-            let d = desk.clone();
-            threads.push(
-                std::thread::Builder::new()
-                    .name(if i == 0 {
-                        "jobs-tend".into()
-                    } else {
-                        format!("jobs-{i}")
-                    })
-                    .spawn(move || if i == 0 { d.tend() } else { d.serve() })?,
-            );
-        }
-        Ok(Workers {
-            desk,
-            threads: Mutex::new(threads),
-        })
+        let w = Workers { desk };
+        w.desk.fill()?;
+        w.desk.spawn("jobs-tend", |d| d.tend())?;
+        Ok(w)
+    }
+
+    /// How many threads hang: they ran for longer than their job may, and
+    /// their code has not returned.
+    pub fn hung(&self) -> usize {
+        self.desk.here().hung.len()
     }
 
     /// Wakes a worker: a job was just added.
@@ -636,23 +709,24 @@ impl Workers {
 
     /// Takes no more jobs and waits for the running ones, for at most
     /// `within`. Those that do not end in time go back to the queue without
-    /// losing a try; the next host does them. Returns how many those were.
+    /// losing a try; the next host does them. Returns how many threads still
+    /// work: they end with the program.
     pub fn stop(&self, within: Duration) -> usize {
         let d = &self.desk;
         d.closing.store(true, SeqCst);
-        let mut held = d.held();
-        for (_, h) in held.values() {
-            h.0.store(true, SeqCst);
+        let mut here = d.here();
+        for h in here.held.values() {
+            h.handle.0.store(true, SeqCst);
         }
         d.changed.notify_all();
-        held = d
+        here = d
             .changed
-            .wait_timeout_while(held, within, |h| !h.is_empty())
+            .wait_timeout_while(here, within, |h| !(h.held.is_empty() && h.hung.is_empty()))
             .unwrap_or_else(PoisonError::into_inner)
             .0;
-        let left: Vec<(i64, Vec<u8>)> = held.drain().map(|(id, (h, _))| (id, h)).collect();
-        drop(held);
-        let n = left.len();
+        let left = here.take(|_| true);
+        let n = here.hung.len();
+        drop(here);
         let l = d.limits.clone();
         let _ = d.db.write("release jobs", WAIT, move |tx| {
             for (id, h) in left {
@@ -662,8 +736,7 @@ impl Workers {
             Ok::<_, DbError>(())
         });
         if n == 0 {
-            let ts =
-                std::mem::take(&mut *self.threads.lock().unwrap_or_else(PoisonError::into_inner));
+            let ts = std::mem::take(&mut *d.threads());
             for t in ts {
                 let _ = t.join();
             }
@@ -679,38 +752,89 @@ impl Drop for Workers {
 }
 
 impl Desk {
-    fn held(&self) -> std::sync::MutexGuard<'_, HashMap<i64, (Vec<u8>, Handle)>> {
-        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    fn here(&self) -> MutexGuard<'_, Here> {
+        self.here.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn threads(&self) -> MutexGuard<'_, Vec<JoinHandle<()>>> {
+        self.threads.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn spawn(
+        self: &Arc<Desk>,
+        name: &str,
+        f: impl FnOnce(&Arc<Desk>) + Send + 'static,
+    ) -> std::io::Result<()> {
+        let d = self.clone();
+        let t = std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || f(&d))?;
+        let mut all = self.threads();
+        all.retain(|t| !t.is_finished());
+        all.push(t);
+        Ok(())
+    }
+
+    /// Starts threads until enough of them are free to work, as far as there
+    /// are spare ones. When more than those hang, the queue slows down and at
+    /// last stands still, which `ready` notices; only a restart ends threads.
+    fn fill(self: &Arc<Desk>) -> std::io::Result<()> {
+        while !self.closing.load(SeqCst) {
+            let mut here = self.here();
+            if here.threads >= self.n + here.hung.len().min(self.limits.spare) {
+                break;
+            }
+            here.threads += 1;
+            drop(here);
+            self.spawn("jobs", |d| d.serve())
+                .inspect_err(|_| self.here().threads -= 1)?;
+        }
+        Ok(())
     }
 
     fn rest(&self, d: Duration) {
-        let g = self.held();
+        let g = self.here();
         if !self.closing.load(SeqCst) {
             drop(self.changed.wait_timeout(g, d));
         }
     }
 
-    fn serve(&self) {
+    fn serve(self: &Arc<Desk>) {
         while !self.closing.load(SeqCst) {
             let mut holder = vec![0u8; 16];
             if getrandom::fill(&mut holder).is_err() {
                 self.rest(LOOK);
                 continue;
             }
-            let (l, h) = (self.limits.clone(), holder.clone());
-            let handle = Handle(Arc::new(AtomicBool::new(false)));
-            match self
-                .db
-                .write("claim job", WAIT, move |tx| claim(tx, &l, &h))
-            {
+            let (d, h) = (self.clone(), holder.clone());
+            // The list of what hangs is read inside the write. Read before it,
+            // a job taken from its thread meanwhile would be in neither: not
+            // on the list, and no longer running by the database.
+            match self.db.write("claim job", WAIT, move |tx| {
+                claim_beside(tx, &d.limits, &h, &d.here().hung)
+            }) {
                 Ok(Some(job)) => {
-                    let mut held = self.held();
+                    let handle = Handle(Arc::new(AtomicBool::new(false)));
+                    let mut here = self.here();
                     if self.closing.load(SeqCst) {
                         handle.0.store(true, SeqCst);
                     }
-                    held.insert(job.id, (holder.clone(), handle.clone()));
-                    drop(held);
+                    let longest = self.limits.longest_run_of(&job.kind);
+                    let held = Held {
+                        holder: holder.clone(),
+                        handle: handle.clone(),
+                        writes: job.writes.then_some(job.lane),
+                        until: Instant::now().checked_add(longest),
+                    };
+                    here.held.insert(job.id, held);
+                    drop(here);
                     self.one(&job, holder, &handle);
+                    let mut here = self.here();
+                    // It hung, came back, and another took its place.
+                    if here.threads > self.n + here.hung.len() {
+                        here.threads -= 1;
+                        return;
+                    }
                 }
                 Ok(None) => self.rest(LOOK),
                 Err(DbError::Closed) => return,
@@ -727,6 +851,9 @@ impl Desk {
                 .unwrap_or_else(|_| End::Again("its code failed inside the host".into()).into())
         };
         // While it is held here the lease is renewed, so this has time.
+        if let Some(h) = self.here().held.get_mut(&job.id) {
+            h.until = None;
+        }
         for _ in 0..20 {
             let (l, h, how, id) = (self.limits.clone(), holder.clone(), how.clone(), job.id);
             match self.db.write("end job", WAIT, move |tx| {
@@ -749,27 +876,31 @@ impl Desk {
                 Err(_) => std::thread::sleep(LOOK),
             }
         }
-        let mut held = self.held();
-        if held.get(&job.id).is_some_and(|(h, _)| *h == holder) {
-            held.remove(&job.id);
-        }
-        drop(held);
+        let mut here = self.here();
+        here.held.retain(|_, h| h.holder != holder);
+        here.hung.retain(|h| h.holder != holder);
+        drop(here);
         self.changed.notify_all();
     }
 
-    /// Keeps leases alive and does [`tend`], a few times in every lease.
-    fn tend(&self) {
+    /// Keeps leases alive, takes jobs from threads that hang and does
+    /// [`tend`], a few times in every lease.
+    fn tend(self: &Arc<Desk>) {
         let every =
             (self.limits.lease / 4).clamp(Duration::from_millis(20), Duration::from_secs(10));
         let mut next = Instant::now();
-        while !(self.closing.load(SeqCst) && self.held().is_empty()) {
+        while !(self.closing.load(SeqCst) && self.here().held.is_empty()) {
             if Instant::now() >= next {
                 next = Instant::now() + every;
-                let held: Vec<(i64, Vec<u8>)> = self
-                    .held()
+                let now = Instant::now();
+                let mut here = self.here();
+                let late = here.take(|h| h.until.is_some_and(|t| t <= now));
+                let held: Vec<(i64, Vec<u8>)> = here
+                    .held
                     .iter()
-                    .map(|(id, (h, _))| (*id, h.clone()))
+                    .map(|(id, h)| (*id, h.holder.clone()))
                     .collect();
+                drop(here);
                 let l = self.limits.clone();
                 let lost = self.db.write("tend jobs", WAIT, move |tx| {
                     let mut lost = Vec::new();
@@ -778,18 +909,22 @@ impl Desk {
                             lost.push((id, h));
                         }
                     }
+                    // If this write fails, their leases end instead.
+                    for (id, h) in late {
+                        end(tx, &l, id, &h, End::Again("it ran for too long".into()))?;
+                    }
                     tend(tx, &l)?;
                     Ok::<_, DbError>(lost)
                 });
                 if matches!(lost, Err(DbError::Closed)) {
                     return;
                 }
-                let held = self.held();
+                // Tried again next time when there is no thread to be had.
+                let _ = self.fill();
+                let here = self.here();
                 for (id, h) in lost.unwrap_or_default() {
-                    if let Some((mine, handle)) = held.get(&id)
-                        && *mine == h
-                    {
-                        handle.0.store(true, SeqCst);
+                    if let Some(mine) = here.held.get(&id).filter(|m| m.holder == h) {
+                        mine.handle.0.store(true, SeqCst);
                     }
                 }
             }

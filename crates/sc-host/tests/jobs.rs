@@ -349,8 +349,8 @@ fn t240_a_job_that_keeps_failing_is_given_up_with_its_reason() {
     .unwrap()
     .0;
     let mut pauses = Vec::new();
+    let mut t = Instant::now();
     for try_ in 1..=3 {
-        let t = Instant::now();
         let mut j = None;
         wait_for("its turn", || {
             claim(&db, &l, b"w").is_some_and(|x| x.id == id)
@@ -371,6 +371,7 @@ fn t240_a_job_that_keeps_failing_is_given_up_with_its_reason() {
             assert_eq!(j.as_ref().map(|j| j.tries), Some(2));
         }
         drop(j);
+        t = Instant::now();
         assert!(end(&db, &l, id, b"w", End::Again("no such object".into())));
     }
     assert!(pauses[1] >= Duration::from_millis(20), "{pauses:?}");
@@ -508,6 +509,107 @@ fn t240_a_long_job_keeps_its_lease_and_a_cancelled_one_hears_of_it() {
     assert!(act(&db, move |tx| jobs::cancel(tx, b)));
     wait_for("it stops", || state(&db, b).0 == State::Cancelled);
     drop(ws);
+}
+
+/// Jobs whose code hangs until `free` is dropped, and how many of those that
+/// write in repository 1 worked at once at most.
+fn hanging(db: &Arc<Db>, l: &Limits, n: usize) -> (Workers, Arc<AtomicUsize>, impl Drop) {
+    struct Free(Arc<(Mutex<bool>, std::sync::Condvar)>);
+    impl Drop for Free {
+        fn drop(&mut self) {
+            *self.0.0.lock().unwrap() = true;
+            self.0.1.notify_all();
+        }
+    }
+    let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let (now, most) = (AtomicUsize::new(0), Arc::new(AtomicUsize::new(0)));
+    let (g, m) = (gate.clone(), most.clone());
+    let work = move |j: &Job, _: &jobs::Handle| {
+        let writes = usize::from(j.writes && j.lane == 1);
+        m.fetch_max(now.fetch_add(writes, SeqCst) + writes, SeqCst);
+        if j.kind == "hangs" {
+            let open = g.0.lock().unwrap();
+            drop(g.1.wait_while(open, |open| !*open).unwrap());
+        }
+        now.fetch_sub(writes, SeqCst);
+        End::Done(String::new()).into()
+    };
+    let ws = Workers::start(db.clone(), l.clone(), n, Box::new(work)).unwrap();
+    (ws, most, Free(gate))
+}
+
+#[test]
+fn t240_jobs_that_hang_are_taken_away_and_others_go_on() {
+    let (_h, _d, db) = host();
+    let l = Limits {
+        lease: Duration::from_millis(80),
+        longest_run: LONG,
+        longest_runs: vec![("hangs", Duration::from_millis(40))],
+        ..quick()
+    };
+    let (ws, most, free) = hanging(&db, &l, 2);
+    let new = |k: String, kind, lane| NewJob {
+        writes: true,
+        ..NewJob::new(k, kind, lane)
+    };
+    // As many as there are workers: without new ones nothing would go on.
+    let hung = [1, 2].map(|r| {
+        let n = new(format!("hung{r}"), "hangs", r);
+        add(&db, &l, n).unwrap().0
+    });
+    wait_for("both are taken away", || ws.hung() == 2);
+    let next = add(&db, &l, new("next".into(), "fine", 1)).unwrap().0;
+    for i in 0..20 {
+        let other = add(&db, &l, new(format!("other{i}"), "fine", 3)).unwrap().0;
+        ws.wake();
+        wait_for("other work goes on", || state(&db, other).0 == State::Done);
+    }
+    for id in hung {
+        let (s, tries, why) = state(&db, id);
+        assert_eq!((s, tries), (State::Waiting, 1), "not again beside itself");
+        assert!(why.contains("too long"), "{why}");
+    }
+    assert_eq!(
+        state(&db, next).0,
+        State::Waiting,
+        "its code may still change repository 1"
+    );
+    drop(free);
+    wait_for("repository 1 goes on", || {
+        [hung[0], hung[1], next]
+            .iter()
+            .all(|i| state(&db, *i).0 == State::Done)
+    });
+    assert_eq!(most.load(SeqCst), 1, "two writers in one repository");
+    assert!(state(&db, hung[0]).1 >= 2, "it was tried again");
+    assert_eq!((ws.hung(), ws.stop(LONG)), (0, 0));
+}
+
+#[test]
+fn t240_only_so_many_threads_are_started_for_those_that_hang() {
+    let (_h, _d, db) = host();
+    let l = Limits {
+        lease: Duration::from_millis(80),
+        longest_run: Duration::from_millis(40),
+        spare: 1,
+        ..quick()
+    };
+    let (ws, _, free) = hanging(&db, &l, 1);
+    let ids: Vec<i64> = (0..6)
+        .map(|i| {
+            let n = NewJob::new(format!("h{i}"), "hangs", 1 + i % 3);
+            add(&db, &l, n).unwrap().0
+        })
+        .collect();
+    wait_for("the spare one hangs too", || ws.hung() == 2);
+    let begun = || ids.iter().filter(|i| state(&db, **i).1 > 0).count();
+    std::thread::sleep(l.lease * 3);
+    assert_eq!((ws.hung(), begun()), (2, 2), "no more threads than that");
+    // A stop does not wait for them for ever.
+    assert_eq!(ws.stop(Duration::from_millis(20)), 2);
+    drop(ws);
+    assert!(ids.iter().all(|i| state(&db, *i).0 == State::Waiting));
+    drop(free);
 }
 
 #[test]
