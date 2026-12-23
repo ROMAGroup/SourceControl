@@ -666,6 +666,37 @@ void main() {
     expect(source.did, isEmpty);
   });
 
+  test('nor for the same work merged into something else', () async {
+    Status of(String branch, String head) => Status(
+      branch: branch,
+      head: head,
+      merging: 'topic',
+      mergingCommit: 't1',
+      changes: work().statusValue.changes,
+    );
+    for (final next in [of('dev', id2), of('main', id1)]) {
+      final source = work(merging: 'topic', unsettled: [edited()])
+        ..statusValue = of('main', id2);
+      final m = ChangesModel(source, clock: slowly());
+      await m.refresh();
+      m.select('src/a.rs');
+      await settle();
+      await m.resolve('theirs');
+      m.abortMerge();
+      // The same merge, read again: the questions stand.
+      await m.refreshQuietly();
+      expect((m.confirmingTake, m.confirmingAbort), ('theirs', true));
+      source
+        ..statusValue = next
+        ..unsettled = const [clash];
+      await m.refreshQuietly();
+      expect((m.confirmingTake, m.confirmingAbort), (null, false));
+      await m.takeYes();
+      await m.abortMergeYes();
+      expect(source.did, isEmpty);
+    }
+  });
+
   test('leaving is not pressed through when this branch moved', () async {
     var at = DateTime.utc(2026, 12, 23);
     Status of(String head) => Status(

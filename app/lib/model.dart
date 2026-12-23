@@ -383,8 +383,7 @@ class ChangesModel extends ScreenModel {
       message = '';
     }
     if (_waiting.isEmpty && message.isEmpty) message = _offered(newStatus);
-    if (newStatus.merging == null ||
-        newStatus.mergingCommit != was?.mergingCommit) {
+    if (newStatus.merging == null || was == null || !_same(newStatus, was)) {
       // What was asked was about the merge before.
       confirmingAbort = false;
       confirmingTake = null;
@@ -813,16 +812,17 @@ class ChangesModel extends ScreenModel {
   bool canTake(Conflict c) =>
       !held && confirmingTake == null && (!c.edited || _open.text != null);
 
-  /// The merge on screen is still the one here: one that was left and begun
-  /// anew holds other sides and other edits.
+  /// Whether both are in the same merge: one that was left and begun anew
+  /// holds other sides and other edits.
+  static bool _same(Status a, Status b) =>
+      a.branch == b.branch &&
+      a.head == b.head &&
+      a.merging == b.merging &&
+      a.mergingCommit == b.mergingCommit;
+
+  /// The merge on screen is still the one here, or nothing is done.
   Future<void> _sameMerge(Status seen, String not) async {
-    final now = await source.status();
-    if (now.branch == seen.branch &&
-        now.merging == seen.merging &&
-        now.mergingCommit == seen.mergingCommit &&
-        now.head == seen.head) {
-      return;
-    }
+    if (_same(await source.status(), seen)) return;
     moved();
     throw ScError(
       'merge',
