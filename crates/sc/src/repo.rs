@@ -36,11 +36,13 @@ pub(crate) use git::{for_git, git as git_command};
 mod graph;
 mod held;
 mod locks;
+mod parcel;
 mod stream;
 pub(crate) use git::Mirror;
 pub use git::{BridgedBranch, ExportResult, GitOrigin, ImportOpts, ImportResult, tidy};
 use held::Before;
 pub use locks::{FileLock, LockEvent};
+pub use parcel::{Incoming, Outgoing, Records};
 use stream::{ChangedFile, Target, To, Was};
 
 /// Directory holding repository data, at the repository root.
@@ -656,6 +658,13 @@ fn random_hex(n: usize) -> Result<String> {
     Ok(crypto::hex(&b))
 }
 
+/// A new temporary name in `dir`, never used twice.
+fn temp_name(dir: &Path) -> io::Result<PathBuf> {
+    let mut rnd = [0u8; 8];
+    getrandom::fill(&mut rnd).map_err(|_| io::Error::other("random failed"))?;
+    Ok(dir.join(format!(".tmp-{}", crypto::hex(&rnd))))
+}
+
 fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>> {
     let f = vault::retry_io(|| fs::File::open(path))?;
     // Sized from the file, so a large object is read in one allocation
@@ -983,6 +992,9 @@ pub struct Repo {
     graph: std::sync::Mutex<graph::Graph>,
     /// Rules files already parsed in this process, by content.
     rules: std::sync::Mutex<HashMap<String, Governance>>,
+    /// Another repository's `objects/`, read when one is missing here. Only
+    /// for a parcel (`repo/parcel.rs`), and never stored.
+    also: Option<PathBuf>,
 }
 
 /// A file in the working tree.
@@ -1044,6 +1056,7 @@ impl Repo {
             nodes: Default::default(),
             graph: Default::default(),
             rules: Default::default(),
+            also: None,
         };
         repo.write_refs(&Refs {
             head: "main".into(),
@@ -1103,6 +1116,7 @@ impl Repo {
             nodes: Default::default(),
             graph: Default::default(),
             rules: Default::default(),
+            also: None,
         })
     }
 
@@ -1442,6 +1456,15 @@ impl Repo {
         self.dir.join("objects").join(&id[..2]).join(&id[2..])
     }
 
+    /// Where to read an object: here or, for a parcel, where it is going.
+    fn found_object_path(&self, id: &str) -> PathBuf {
+        let own = self.object_path(id);
+        match &self.also {
+            Some(o) if !own.is_file() => o.join(&id[..2]).join(&id[2..]),
+            _ => own,
+        }
+    }
+
     /// Writes a batch of prepared objects in parallel. Each is still
     /// written atomically and flushed before this returns, so the caller
     /// may then move a branch to them; doing them together costs about one
@@ -1506,9 +1529,7 @@ impl Repo {
         fill: impl FnOnce(&mut fs::File) -> Result<()>,
     ) -> Result<()> {
         let dir = self.dir.join("objects").join(&id[..2]);
-        let mut rnd = [0u8; 8];
-        getrandom::fill(&mut rnd).map_err(|_| io::Error::other("random failed"))?;
-        let tmp = dir.join(format!(".tmp-{}", crypto::hex(&rnd)));
+        let tmp = temp_name(&dir)?;
         let result = (|| {
             let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
             fill(&mut f)?;
@@ -1541,7 +1562,7 @@ impl Repo {
         if !is_id(id) {
             return Err(RepoError::Corrupt(format!("bad object id {id:?}")));
         }
-        let path = self.object_path(id);
+        let path = self.found_object_path(id);
         if fs::symlink_metadata(&path).is_ok_and(|m| !m.file_type().is_file()) {
             return Err(RepoError::Corrupt(format!(
                 "object {id} is not a plain file"
@@ -6540,7 +6561,7 @@ impl Repo {
     }
 
     fn has_object(&self, id: &str) -> bool {
-        is_id(id) && self.object_path(id).is_file()
+        is_id(id) && self.found_object_path(id).is_file()
     }
 
     /// Copies into `to` every object `tip` needs that `to` lacks. A commit
@@ -6625,16 +6646,11 @@ impl Repo {
             fs::create_dir_all(self.dir.join("objects").join(&id[..2]))?;
         }
         let tmps: Vec<PathBuf> = par_map_min(&missing, 2, |(id, full)| -> io::Result<PathBuf> {
-            let tmp = self.dir.join("objects").join(&id[..2]).join(format!(
-                ".tmp-{}-{}",
-                &id[2..18],
-                std::process::id()
-            ));
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&tmp)?;
+            // A name of its own: two threads of one host can write the same
+            // commit at once, and one must not rename what the other is
+            // still writing.
+            let tmp = temp_name(&self.dir.join("objects").join(&id[..2]))?;
+            let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
             f.write_all(full.as_ref())?;
             f.sync_all()?;
             Ok(tmp)
@@ -7241,6 +7257,21 @@ impl Repo {
         judge: bool,
     ) -> Result<SyncResult> {
         let from = Repo::open(remote)?;
+        self.pull_opened(&from, branch, take_remote, by, v, remote_vault, judge)
+    }
+
+    /// [`Repo::pull_inner`] from a repository that is already open.
+    #[allow(clippy::too_many_arguments)]
+    fn pull_opened(
+        &self,
+        from: &Repo,
+        branch: &str,
+        take_remote: bool,
+        by: &By,
+        v: Option<&Vault>,
+        remote_vault: Option<&Vault>,
+        judge: bool,
+    ) -> Result<SyncResult> {
         if from.id != self.id {
             return Err(RepoError::Usage(
                 "the remote is a different repository; only clones of one repository sync".into(),
@@ -7364,6 +7395,24 @@ impl Repo {
         Ok(res)
     }
 
+    /// An empty working copy of repository `id`, on branch `head`.
+    fn init_clone(dst: &Path, id: &str, head: &str) -> Result<Repo> {
+        fs::create_dir_all(dst)?;
+        let mut repo = Repo::init(dst)?;
+        repo.id = id.to_string();
+        let cfg = serde_json::to_vec_pretty(&Config {
+            format: FORMAT,
+            id: repo.id.clone(),
+            bare: false,
+        })
+        .map_err(|e| RepoError::Corrupt(e.to_string()))?;
+        vault::write_atomic(&repo.dir.join("config.json"), &cfg)?;
+        let mut refs = repo.read_refs()?;
+        refs.head = head.to_string();
+        repo.write_refs(&refs)?;
+        Ok(repo)
+    }
+
     /// Makes a working copy of the repository at `src` in the new
     /// directory `dst`: every branch, the files of its current branch, and
     /// `src` remembered as the remote.
@@ -7381,20 +7430,8 @@ impl Repo {
                 dst.display()
             )));
         }
-        fs::create_dir_all(dst)?;
-        let mut repo = Repo::init(dst)?;
-        repo.id = from.id.clone();
-        let cfg = serde_json::to_vec_pretty(&Config {
-            format: FORMAT,
-            id: repo.id.clone(),
-            bare: false,
-        })
-        .map_err(|e| RepoError::Corrupt(e.to_string()))?;
-        vault::write_atomic(&repo.dir.join("config.json"), &cfg)?;
         let src_refs = from.read_refs()?;
-        let mut refs = repo.read_refs()?;
-        refs.head = src_refs.head.clone();
-        repo.write_refs(&refs)?;
+        let repo = Repo::init_clone(dst, &from.id, &src_refs.head)?;
         let mut out = Vec::new();
         for b in src_refs.branches.keys() {
             out.push(repo.pull_inner(src, b, false, by, v, remote_vault, false)?);
@@ -7513,6 +7550,42 @@ pub(super) mod stream_tests {
     #[cfg(unix)]
     pub(super) fn flushed() -> Vec<PathBuf> {
         FLUSHED.with(|f| std::mem::take(&mut *f.borrow_mut()))
+    }
+
+    /// Many threads of one process (a host) write the same commits at once.
+    /// With the process id in the temporary name they shared one file: a
+    /// rename put a half-written object in place, or found nothing to rename.
+    #[test]
+    fn threads_that_write_the_same_objects_do_not_share_a_file() {
+        let (_d, a, _b) = two_repos();
+        for round in 0..30u8 {
+            let batch: Vec<(String, Vec<u8>)> = (0..4u8)
+                .map(|i| {
+                    let full = framed("commit", &[round, i].repeat(40_000));
+                    (crypto::hex(&crypto::public_id(&full)), full)
+                })
+                .collect();
+            let gate = std::sync::Barrier::new(6);
+            std::thread::scope(|s| {
+                let ts: Vec<_> = (0..6)
+                    .map(|_| {
+                        s.spawn(|| {
+                            gate.wait();
+                            let r = a.write_in_order(&batch);
+                            // Whoever is told "written" can read it.
+                            r.and_then(|()| {
+                                batch
+                                    .iter()
+                                    .try_for_each(|(id, _)| a.get_framed("commit", id).map(|_| ()))
+                            })
+                        })
+                    })
+                    .collect();
+                for t in ts {
+                    t.join().unwrap().unwrap();
+                }
+            });
+        }
     }
 
     /// When one blob of a push is refused, the others are already in the

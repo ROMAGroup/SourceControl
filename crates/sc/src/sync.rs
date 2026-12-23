@@ -6,8 +6,18 @@
 //! [`Ask`] at a time and gets an answer or a [`Fault`], on the same stream id.
 
 use crate::packet::{Frame, Kind, PacketError};
+use crate::repo::Records;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::collections::BTreeMap;
 use std::fmt;
+
+/// Ids in one offer at most: half a frame, so that the reply fits as well.
+pub const OFFER: usize = 16 << 10;
+
+/// Payload of a message with objects at most. Far below what a frame could
+/// hold: a message counts only when all of it arrived, so on a bad connection
+/// small ones get further, and they take less memory.
+pub const PART: usize = 256 << 10;
 
 /// The version of this conversation. A host refuses one it does not know.
 pub const PROTOCOL: u32 = 1;
@@ -56,6 +66,81 @@ pub enum Ask {
     Numbers {},
     /// The repositories this token can see. Answered with [`Repositories`].
     Repositories {},
+    /// A repository's branches. Answered with [`Refs`].
+    Refs {
+        /// Which repository.
+        repository: String,
+    },
+    /// What a repository holds that the client lacks. Answered with [`Refs`];
+    /// then the host offers objects, the client says which it wants after
+    /// each offer, and after an `End` from the host come the wanted ones and
+    /// a [`Vec<Records>`](Records) as an answer.
+    Fetch {
+        /// Which repository.
+        repository: String,
+        /// Commits the client has: its branches' tips.
+        have: Vec<String>,
+    },
+    /// Announces a push. Answered with [`Upload`]. Then the client offers
+    /// objects, gets back which are wanted, sends those, and ends with
+    /// [`Ask::Finish`] on the same stream.
+    Push {
+        /// Which repository.
+        repository: String,
+        /// The id its clones share. An empty repository takes it on.
+        id: String,
+        /// The branch to move.
+        branch: String,
+        /// To which commit.
+        tip: String,
+        /// How many objects will be offered, and their bytes: room is kept
+        /// for them.
+        objects: u64,
+        /// See `objects`.
+        bytes: u64,
+    },
+    /// Everything was sent: judge it and move the branch. Answered with
+    /// [`Pushed`].
+    Finish {
+        /// From [`Upload`].
+        upload: i64,
+        /// Chosen by the client for this one `sc push`. The same one again,
+        /// after a lost answer, is done once and gets the same answer.
+        attempt: String,
+        /// Approvals and check results that go with the commits.
+        records: Vec<Records>,
+    },
+}
+
+/// The answer to [`Ask::Push`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Upload {
+    /// Its number. An upload that was cut off goes on under the same one.
+    pub upload: i64,
+}
+
+/// The answer to [`Ask::Finish`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Pushed {
+    /// `pushed`, `created` or `up-to-date`.
+    pub outcome: String,
+    /// The branch's tip there now.
+    pub tip: String,
+    /// New commits there.
+    pub commits: usize,
+    /// New objects there.
+    pub objects: usize,
+}
+
+/// The first answer to [`Ask::Fetch`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Refs {
+    /// The repository's id.
+    pub id: String,
+    /// Its main branch.
+    pub head: String,
+    /// Every branch and its tip.
+    pub branches: BTreeMap<String, String>,
 }
 
 /// Whether the host can work, and if not, which parts cannot. Only words,

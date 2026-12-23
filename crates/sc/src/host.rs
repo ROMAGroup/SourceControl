@@ -45,7 +45,8 @@ pub struct Address {
 /// A signed-in connection.
 pub struct Client {
     io: Framed<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
-    next: u32,
+    /// The request under way.
+    stream: u32,
     /// The account the token belongs to.
     pub who: Option<String>,
 }
@@ -65,7 +66,7 @@ impl Client {
             .map_err(|_| HostError::Silent)??;
         let mut c = Client {
             io,
-            next: 1,
+            stream: 0,
             who: None,
         };
         let hello = Hello {
@@ -79,9 +80,70 @@ impl Client {
 
     /// Asks and waits for the answer.
     pub async fn ask<T: DeserializeOwned>(&mut self, ask: &Ask) -> Result<T, HostError> {
-        let s = self.next;
-        self.next = self.next.wrapping_add(1).max(1);
-        self.exchange(Kind::Ask, Kind::Answer, s, ask).await
+        self.stream = self.stream.wrapping_add(1).max(1);
+        self.same(ask).await
+    }
+
+    /// Asks as part of the request under way.
+    pub(crate) async fn same<T: DeserializeOwned>(&mut self, ask: &Ask) -> Result<T, HostError> {
+        self.exchange(Kind::Ask, Kind::Answer, self.stream, ask)
+            .await
+    }
+
+    /// Sends a message of the request under way.
+    pub(crate) async fn send(&mut self, kind: Kind, payload: Vec<u8>) -> Result<(), HostError> {
+        let f = Frame::new(kind, self.stream, payload).map_err(TransportError::from)?;
+        let sent = self.io.send(&f).await;
+        if sent.is_err() {
+            // It may have said why before it closed.
+            if let Err(e @ HostError::Fault(_)) = self.receive().await {
+                return Err(e);
+            }
+        }
+        Ok(sent?)
+    }
+
+    async fn of_this(&mut self) -> Result<Frame, HostError> {
+        let f = self.receive().await?;
+        if f.stream != self.stream {
+            return Err(HostError::Strange("an answer to something else"));
+        }
+        Ok(f)
+    }
+
+    /// The list of ids that comes next, in a message of kind `want`.
+    pub(crate) async fn ids(&mut self, want: Kind) -> Result<Vec<String>, HostError> {
+        let f = self.of_this().await?;
+        (f.kind == want)
+            .then(|| crate::packet::ids(&f.payload))
+            .flatten()
+            .ok_or(HostError::Strange("not the list that belongs here"))
+    }
+
+    /// The host's next offer, or `None` when it has no more.
+    pub(crate) async fn offer(&mut self) -> Result<Option<Vec<String>>, HostError> {
+        let f = self.of_this().await?;
+        match f.kind {
+            Kind::End => Ok(None),
+            Kind::Offer => crate::packet::ids(&f.payload)
+                .map(Some)
+                .ok_or(HostError::Strange("an offer that does not read")),
+            _ => Err(HostError::Strange("not an offer")),
+        }
+    }
+
+    /// Objects (`Ok`), or the answer that ends them (`Err`).
+    pub(crate) async fn part_or_answer<T: DeserializeOwned>(
+        &mut self,
+    ) -> Result<Result<Vec<u8>, T>, HostError> {
+        let f = self.of_this().await?;
+        match f.kind {
+            Kind::Part => Ok(Ok(f.payload)),
+            Kind::Answer => sync::read(&f)
+                .map(Err)
+                .ok_or(HostError::Strange("an answer that does not read")),
+            _ => Err(HostError::Strange("neither objects nor an answer")),
+        }
     }
 
     async fn exchange<A: serde::Serialize, T: DeserializeOwned>(

@@ -176,6 +176,11 @@ impl Repo {
             let Some(next) = next else {
                 return Ok(cur);
             };
+            if next.to_string_lossy().starts_with(crate::remote::SCHEME) {
+                // A host: it checks locks when the push arrives. Nobody can
+                // ask it for them before that yet.
+                return Ok(cur);
+            }
             let store = Repo::open(&next)?;
             if store.id != self.id {
                 return Err(RepoError::Usage(
@@ -323,6 +328,7 @@ impl Repo {
         &self,
         f: impl FnOnce(&mut LockTable, &mut Vec<LockEvent>) -> Result<R>,
     ) -> Result<R> {
+        self.locks_in_reach()?;
         let store = self.lock_store()?;
         let s = store.as_ref().unwrap_or(self);
         let _lock = s.lock()?;
@@ -542,12 +548,14 @@ impl Repo {
 
     /// Every held lock, by path.
     pub fn file_locks(&self) -> Result<Vec<FileLock>> {
+        self.locks_in_reach()?;
         Ok(self.shared_lock_table()?.locks.into_values().collect())
     }
 
     /// The locks log, oldest first, with its chain checked and names and
     /// notes cleaned for display.
     pub fn lock_events(&self) -> Result<Vec<LockEvent>> {
+        self.locks_in_reach()?;
         let store = self.lock_store()?;
         let s = store.as_ref().unwrap_or(self);
         let events = parse_log(&s.read_log_raw()?)?;
@@ -564,6 +572,17 @@ impl Repo {
                 e
             })
             .collect())
+    }
+
+    /// Refuses to lock or list files in a working copy whose shared
+    /// repository is on a host: a lock kept only here would stop nobody.
+    fn locks_in_reach(&self) -> Result<()> {
+        match self.host_remote() {
+            Some(url) => Err(RepoError::Usage(format!(
+                "file locks do not work over the network yet ({url}): lock files in the shared repository on the host"
+            ))),
+            None => Ok(()),
+        }
     }
 
     /// The locks that bind a commit or a push here: the shared table.

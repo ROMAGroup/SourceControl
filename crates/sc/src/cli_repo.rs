@@ -3,6 +3,7 @@
 //! (secret, exposure, conflict, dirty tree, nothing to commit), 2 usage or setup.
 
 use clap::Subcommand;
+use sc::remote::{Remote, RemoteError};
 use sc::repo::{By, CommitOpts, MAX_IN_MEMORY, Repo, RepoError};
 use sc::{config, merge, policy, vault};
 use serde_json::json;
@@ -89,9 +90,10 @@ pub enum RepoCmd {
         #[arg(long)]
         bare: bool,
     },
-    /// Make a working copy of the repository in directory SRC at DST.
+    /// Make a working copy of the repository at SRC (a directory, or
+    /// sc://host/name with SC_HOST_CA and SC_TOKEN set) at DST.
     Clone { src: PathBuf, dst: PathBuf },
-    /// Show the remote directory, or set it.
+    /// Show the remote (a directory or sc://host/name), or set it.
     Remote { path: Option<PathBuf> },
     /// Send a branch to the remote. The remote applies its own rules.
     Push {
@@ -501,7 +503,9 @@ pub fn run(cmd: RepoCmd, who: &Who) -> ExitCode {
             eprintln!("sc: {e}");
             let code = e
                 .downcast_ref::<RepoError>()
-                .map_or(2, RepoError::exit_code);
+                .map(RepoError::exit_code)
+                .or_else(|| e.downcast_ref::<RemoteError>().map(RemoteError::exit_code))
+                .unwrap_or(2);
             ExitCode::from(code)
         }
     }
@@ -650,6 +654,12 @@ fn slash_join(p: &Path) -> String {
         .join("/")
 }
 
+/// `p` as the address of a repository on a host, if it is one.
+fn host_url(p: &Path) -> Option<String> {
+    let s = p.to_string_lossy();
+    s.starts_with(sc::remote::SCHEME).then(|| s.into_owned())
+}
+
 fn here() -> Result<Repo, RepoError> {
     Repo::discover(Path::new("."))
 }
@@ -657,6 +667,17 @@ fn here() -> Result<Repo, RepoError> {
 fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
     let by = who.by();
     match cmd {
+        RepoCmd::Clone { src, dst } if host_url(&src).is_some() => {
+            let url = src.to_string_lossy();
+            let (r, res) = Remote::from_env(&url)?.clone_to(&url, &dst, &by)?;
+            let objects: usize = res.iter().map(|x| x.objects).sum();
+            println!(
+                "cloned into {}: {} branch(es), {objects} object(s); on {}",
+                dst.display(),
+                res.len(),
+                r.current_branch()?
+            );
+        }
         RepoCmd::Clone { src, dst } => {
             let v = vault_opt()?;
             let rv = remote_vault(&src, false)?;
@@ -673,7 +694,14 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             let r = here()?;
             match path {
                 Some(p) => {
-                    r.set_remote(&p)?;
+                    match host_url(&p) {
+                        // Read once, so a wrong address is seen now.
+                        Some(url) => {
+                            Remote::new(&url, PathBuf::new(), "")?;
+                            r.set_host_remote(&url)?;
+                        }
+                        None => r.set_remote(&p)?,
+                    }
                     println!("remote set to {}", p.display());
                 }
                 None => match r.remote() {
@@ -691,6 +719,11 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 Some(b) => b,
                 None => r.current_branch()?,
             };
+            if let Some(url) = host_url(&remote) {
+                let res = Remote::from_env(&url)?.push(&r, &branch)?;
+                sync_report(&res, json, "to")?;
+                return Ok(ExitCode::SUCCESS);
+            }
             let v = vault_opt()?;
             let rv = remote_vault(&remote, true)?;
             let res = r.push(&remote, &branch, &by, v.as_ref(), rv.as_ref())?;
@@ -710,6 +743,9 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 Some(b) => b,
                 None => r.current_branch()?,
             };
+            if host_url(&remote).is_some() {
+                return Err("sc land does not work over the network yet: push your branch, and have it landed on the host".into());
+            }
             let v = vault_opt()?;
             let rv = remote_vault(&remote, true)?;
             let res = r.land(&remote, &branch, &onto, &by, v.as_ref(), rv.as_ref())?;
@@ -893,8 +929,15 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 None => r.current_branch()?,
             };
             let v = vault_opt()?;
-            let rv = remote_vault(&remote, false)?;
-            let res = r.pull(&remote, &branch, take_remote, &by, v.as_ref(), rv.as_ref())?;
+            let res = match host_url(&remote) {
+                Some(url) => {
+                    Remote::from_env(&url)?.pull(&r, &branch, take_remote, &by, v.as_ref())?
+                }
+                None => {
+                    let rv = remote_vault(&remote, false)?;
+                    r.pull(&remote, &branch, take_remote, &by, v.as_ref(), rv.as_ref())?
+                }
+            };
             sync_report(&res, json, "from")?;
             if res.outcome == "diverged" {
                 return Ok(ExitCode::from(1));

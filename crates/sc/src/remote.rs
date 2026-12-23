@@ -1,0 +1,442 @@
+//! `sc://host[:port]/repository` as a remote: push, pull and clone over the
+//! network. What is sent and in which order: docs/host.md, "Push and pull".
+//!
+//! A connection that breaks is made again and goes on where it was: objects
+//! that arrived are not sent twice, and a push whose answer was lost is asked
+//! about, not repeated.
+
+use crate::host::{Address, Client, HostError, PORT};
+use crate::packet::{self, Kind, PIECE_HEADER, Piece};
+use crate::repo::{By, Incoming, Outgoing, Records, Repo, RepoError, SyncResult};
+use crate::sync::{Ask, FaultKind, OFFER, PART, Pushed, Refs, Upload};
+use crate::vault::Vault;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// How such a remote begins.
+pub const SCHEME: &str = "sc://";
+/// The CA that signed the host's certificate.
+pub const HOST_CA: &str = "SC_HOST_CA";
+/// The token to sign in with.
+pub const TOKEN: &str = "SC_TOKEN";
+
+/// Tries after a connection that broke, with these pauses.
+const PAUSES: [Duration; 5] = [
+    Duration::from_millis(200),
+    Duration::from_secs(1),
+    Duration::from_secs(3),
+    Duration::from_secs(10),
+    Duration::from_secs(20),
+];
+
+/// Why something with a host did not work.
+#[derive(Debug, thiserror::Error)]
+pub enum RemoteError {
+    /// On this side.
+    #[error(transparent)]
+    Repo(#[from] RepoError),
+    /// On the way or on the host.
+    #[error(transparent)]
+    Host(#[from] HostError),
+    /// A setting or address.
+    #[error("{0}")]
+    Setup(String),
+}
+
+impl RemoteError {
+    /// Exit code: 1 when the host's rules say no or the caller can fix it, 3
+    /// when trying again later may work, 2 otherwise.
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            RemoteError::Repo(e) => e.exit_code(),
+            RemoteError::Setup(_) => 2,
+            RemoteError::Host(HostError::Fault(f)) => match f.kind {
+                FaultKind::Refused => 1,
+                FaultKind::Busy | FaultKind::TooMuch | FaultKind::Stopping => 3,
+                _ => 2,
+            },
+            RemoteError::Host(HostError::Unreachable(_) | HostError::Silent) => 3,
+            RemoteError::Host(HostError::Strange(_)) => 2,
+        }
+    }
+
+    /// Whether the same request may work on a new connection, and after
+    /// which pause at least.
+    fn again(&self) -> Option<Duration> {
+        match self {
+            RemoteError::Host(HostError::Fault(f)) => {
+                let soon = matches!(
+                    f.kind,
+                    FaultKind::Busy | FaultKind::TooMuch | FaultKind::Stopping
+                );
+                soon.then(|| Duration::from_millis(f.retry_ms.unwrap_or(500).min(60_000)))
+            }
+            RemoteError::Host(
+                HostError::Unreachable(_)
+                | HostError::Silent
+                | HostError::Strange("it closed the connection"),
+            ) => Some(Duration::ZERO),
+            _ => None,
+        }
+    }
+}
+
+type Result<T> = std::result::Result<T, RemoteError>;
+
+/// A repository on a host.
+#[derive(Clone)]
+pub struct Remote {
+    at: Address,
+    repository: String,
+    token: String,
+    pauses: Vec<Duration>,
+}
+
+/// Splits `sc://host[:port]/repository`.
+fn split(url: &str) -> Option<(String, u16, String)> {
+    let (place, repository) = url.strip_prefix(SCHEME)?.split_once('/')?;
+    // No user name or password in an address: it ends up in files and logs.
+    if place.contains('@') || repository.is_empty() || repository.contains(['/', '?', '#', '\\']) {
+        return None;
+    }
+    let (name, port) = match place.strip_prefix('[') {
+        Some(v6) => {
+            let (name, rest) = v6.split_once(']')?;
+            (
+                name,
+                rest.strip_prefix(':')
+                    .map_or(Some(PORT), |p| p.parse().ok())?,
+            )
+        }
+        None => match place.split_once(':') {
+            Some((n, p)) => (n, p.parse().ok()?),
+            None => (place, PORT),
+        },
+    };
+    (!name.is_empty() && port != 0).then(|| (name.to_string(), port, repository.to_string()))
+}
+
+impl Remote {
+    /// The repository `url` names, with the CA and the token from the
+    /// environment. They are never part of the address, which is stored.
+    pub fn from_env(url: &str) -> Result<Remote> {
+        let var = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .ok_or_else(|| {
+                    RemoteError::Setup(format!(
+                        "{name} is not set: a host needs it (docs/host.md, \"Using a host\")"
+                    ))
+                })
+        };
+        Remote::new(url, PathBuf::from(var(HOST_CA)?), var(TOKEN)?.trim())
+    }
+
+    /// The repository `url` names, on a host whose certificate `ca` signed.
+    pub fn new(url: &str, ca: PathBuf, token: &str) -> Result<Remote> {
+        let (name, port, repository) = split(url).ok_or_else(|| {
+            RemoteError::Setup("a host's repository is written sc://host[:port]/name".into())
+        })?;
+        Ok(Remote {
+            at: Address { name, port, ca },
+            repository,
+            token: token.to_string(),
+            pauses: PAUSES.to_vec(),
+        })
+    }
+
+    /// Other pauses between tries after a break, one for each try.
+    pub fn with_pauses(mut self, pauses: Vec<Duration>) -> Remote {
+        self.pauses = pauses;
+        self
+    }
+
+    fn run<T>(&self, f: impl AsyncFnMut(&mut Client) -> Result<T>) -> Result<T> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(RepoError::from)?
+            .block_on(self.persist(f))
+    }
+
+    /// Does `f` on a connection, and again on a new one when that may help.
+    async fn persist<T>(&self, mut f: impl AsyncFnMut(&mut Client) -> Result<T>) -> Result<T> {
+        let mut pauses = self.pauses.iter().copied();
+        loop {
+            let done = async {
+                let mut c = Client::connect(&self.at, Some(self.token.clone())).await?;
+                f(&mut c).await
+            }
+            .await;
+            let e = match done {
+                Ok(t) => return Ok(t),
+                Err(e) => e,
+            };
+            let (Some(least), Some(pause)) = (e.again(), pauses.next()) else {
+                return Err(e);
+            };
+            tokio::time::sleep(pause.max(least)).await;
+        }
+    }
+
+    /// [`Repo::push`] to the host. The host's name for the pusher is the
+    /// token's, whatever `sc` was told here.
+    pub fn push(&self, repo: &Repo, branch: &str) -> Result<SyncResult> {
+        let tip = repo
+            .branches()?
+            .get(branch)
+            .cloned()
+            .ok_or_else(|| RepoError::Usage(format!("no branch named {branch:?} here")))?;
+        let mut rnd = [0u8; 16];
+        getrandom::fill(&mut rnd)
+            .map_err(|_| RepoError::Io(std::io::Error::other("random failed")))?;
+        let attempt = crate::crypto::hex(&rnd);
+        let done = self.run(async |c: &mut Client| {
+            let refs: Refs = c.ask(&Ask::Refs { repository: self.repository.clone() }).await?;
+            let have: Vec<String> = refs.branches.into_values().collect();
+            let mut out = repo.outgoing(std::slice::from_ref(&tip), &have)?;
+            // An approval given after an earlier push must still get there.
+            let mut with_tip = out.commits.clone();
+            if !with_tip.contains(&tip) {
+                with_tip.push(tip.clone());
+            }
+            for id in &out.commits {
+                if repo.read_commit(id)?.private.is_some() {
+                    return Err(RepoError::Usage(format!(
+                        "commit {} has private files, and a host cannot take those over the network yet. Nothing was pushed",
+                        &id[..12]
+                    ))
+                    .into());
+                }
+            }
+            let records = repo.records_of(&with_tip)?;
+            self.send(c, repo, branch, &tip, &mut out, &attempt, records).await
+        })?;
+        Ok(SyncResult {
+            branch: branch.to_string(),
+            outcome: match done.outcome.as_str() {
+                "up-to-date" => "up-to-date",
+                "created" => "created",
+                _ => "pushed",
+            },
+            tip: Some(done.tip),
+            commits: done.commits,
+            objects: done.objects,
+            private: 0,
+            private_skipped: 0,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send(
+        &self,
+        c: &mut Client,
+        repo: &Repo,
+        branch: &str,
+        tip: &str,
+        out: &mut Outgoing,
+        attempt: &str,
+        records: Vec<Records>,
+    ) -> Result<Pushed> {
+        let ask = Ask::Push {
+            repository: self.repository.clone(),
+            id: repo.id().to_string(),
+            branch: branch.to_string(),
+            tip: tip.to_string(),
+            objects: out.objects.len() as u64,
+            bytes: out.bytes,
+        };
+        let up: Upload = c.ask(&ask).await?;
+        let mut wanted = Vec::new();
+        for part in out.objects.chunks(OFFER) {
+            let list = packet::id_list(part).ok_or(HostError::Strange("a bad id here"))?;
+            c.send(Kind::Offer, list).await?;
+            wanted.extend(c.ids(Kind::Want).await?);
+        }
+        send_objects(c, repo, &wanted).await?;
+        let finish = Ask::Finish {
+            upload: up.upload,
+            attempt: attempt.to_string(),
+            records,
+        };
+        Ok(c.same(&finish).await?)
+    }
+
+    /// Fetches what the host has and `into` lacks into a parcel.
+    fn fetch(&self, into: &Repo) -> Result<Repo> {
+        let dir = into.parcel_dir();
+        let have: Vec<String> = into.branches()?.into_values().take(1000).collect();
+        self.run(async |c: &mut Client| {
+            let ask = Ask::Fetch { repository: self.repository.clone(), have: have.clone() };
+            let refs: Refs = c.ask(&ask).await?;
+            if refs.id != into.id() {
+                return Err(RepoError::Usage(
+                    "the host has a different repository under this name; only clones of one repository sync".into(),
+                )
+                .into());
+            }
+            let parcel = Repo::parcel(&dir, &refs.id, into)?;
+            while let Some(offered) = c.offer().await? {
+                let lacking = parcel.lacking(&offered);
+                let list = packet::id_list(&lacking).ok_or(HostError::Strange("a bad id"))?;
+                c.send(Kind::Want, list).await?;
+            }
+            let records: Vec<Records> = receive_objects(c, &parcel).await?;
+            parcel.seal_parcel(&refs.head, &refs.branches, &records)?;
+            Ok(parcel)
+        })
+    }
+
+    /// [`Repo::pull`] from the host.
+    pub fn pull(
+        &self,
+        repo: &Repo,
+        branch: &str,
+        take_remote: bool,
+        by: &By,
+        v: Option<&Vault>,
+    ) -> Result<SyncResult> {
+        let parcel = self.fetch(repo)?;
+        if !parcel.branches()?.contains_key(branch) {
+            return Err(
+                RepoError::Usage(format!("the host has no branch named {branch:?}")).into(),
+            );
+        }
+        let done = repo.pull_parcel(&parcel, branch, take_remote, by, v)?;
+        // Everything in it is in the repository now, or not wanted.
+        let _ = std::fs::remove_dir_all(repo.parcel_dir());
+        Ok(done)
+    }
+
+    /// [`Repo::clone_from`] a host. If it is cut off, run it again: what
+    /// arrived is still there.
+    pub fn clone_to(&self, url: &str, dst: &Path, by: &By) -> Result<(Repo, Vec<SyncResult>)> {
+        let unfinished = Repo::open(dst).ok().filter(|r| {
+            r.host_remote().as_deref() == Some(url) && r.branches().is_ok_and(|b| b.is_empty())
+        });
+        let repo = match unfinished {
+            Some(r) => r,
+            None => {
+                let ask = Ask::Refs {
+                    repository: self.repository.clone(),
+                };
+                let refs: Refs = self.run(async |c: &mut Client| Ok(c.ask(&ask).await?))?;
+                Repo::new_clone(dst, &refs.id, &refs.head, url)?
+            }
+        };
+        let parcel = self.fetch(&repo)?;
+        let done = repo.clone_parcel(&parcel, by)?;
+        let _ = std::fs::remove_dir_all(repo.parcel_dir());
+        Ok((repo, done))
+    }
+}
+
+/// Sends `ids`, many small ones to a message.
+async fn send_objects(c: &mut Client, repo: &Repo, ids: &[String]) -> Result<()> {
+    let mut frame = Vec::new();
+    for hex in ids {
+        let id = crate::crypto::unhex(hex)
+            .and_then(|b| <[u8; 32]>::try_from(b).ok())
+            .ok_or(HostError::Strange("it wants something that is no object"))?;
+        let mut from = 0;
+        loop {
+            if frame.len() + PIECE_HEADER + 1024 > PART {
+                c.send(Kind::Part, std::mem::take(&mut frame)).await?;
+            }
+            let room = PART - frame.len() - PIECE_HEADER;
+            let (total, bytes) = repo.object_piece(hex, from, room)?;
+            if bytes.is_empty() {
+                return Err(RepoError::Corrupt(format!("object {hex} is cut short")).into());
+            }
+            Piece {
+                id,
+                total,
+                from,
+                bytes: &bytes,
+            }
+            .put(&mut frame);
+            from += bytes.len() as u64;
+            if from >= total {
+                break;
+            }
+        }
+    }
+    if !frame.is_empty() {
+        c.send(Kind::Part, frame).await?;
+    }
+    Ok(())
+}
+
+/// Puts the pieces of one [`Kind::Part`] frame where they belong. Objects come
+/// one after the other, each from its beginning; `now` is the one under way.
+/// Both sides receive with this. Returns the ids that are whole now.
+pub fn take_in(
+    parcel: &Repo,
+    now: &mut Option<Incoming>,
+    payload: &[u8],
+) -> std::result::Result<usize, RepoError> {
+    let bad = |what: &str| RepoError::Usage(format!("the other side sent {what}"));
+    let mut whole = 0;
+    for p in packet::pieces(payload).ok_or_else(|| bad("a message that does not read"))? {
+        let id = crate::crypto::hex(&p.id);
+        let mut o = match now.take() {
+            Some(o) if o.id() == id && o.got() == p.from => o,
+            None if p.from == 0 => parcel.incoming(&id, p.total)?,
+            _ => return Err(bad("pieces out of order")),
+        };
+        o.add(p.bytes)?;
+        if o.whole() {
+            o.finish()?;
+            whole += 1;
+        } else {
+            *now = Some(o);
+        }
+    }
+    Ok(whole)
+}
+
+/// Receives objects until the host's last answer.
+async fn receive_objects(c: &mut Client, parcel: &Repo) -> Result<Vec<Records>> {
+    let mut now = None;
+    loop {
+        match c.part_or_answer().await? {
+            Ok(payload) => {
+                take_in(parcel, &mut now, &payload)?;
+            }
+            Err(records) => return Ok(records),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addresses_are_read_strictly() {
+        let ok = |s: &str| split(s).unwrap_or_else(|| panic!("{s}"));
+        assert_eq!(ok("sc://host/game"), ("host".into(), PORT, "game".into()));
+        assert_eq!(ok("sc://host:99/game"), ("host".into(), 99, "game".into()));
+        assert_eq!(
+            ok("sc://[2001:db8::1]:99/game"),
+            ("2001:db8::1".into(), 99, "game".into())
+        );
+        assert_eq!(ok("sc://[2001:db8::1]/game").1, PORT);
+        for bad in [
+            "sc://host",
+            "sc://host/",
+            "sc:///game",
+            "sc://host:x/game",
+            "sc://host:0/game",
+            "https://host/game",
+            concat!("sc://ada:", "secret@host/game"),
+            "sc://token@host/game",
+            "sc://host/a/b",
+            "sc://host/game?x",
+            "sc://[2001:db8::1/game",
+        ] {
+            assert!(split(bad).is_none(), "{bad}");
+        }
+    }
+}

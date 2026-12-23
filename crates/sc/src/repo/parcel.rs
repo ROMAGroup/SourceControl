@@ -1,0 +1,566 @@
+//! Objects on their way between two computers (docs/host.md, "Push and
+//! pull"). They arrive in a *parcel*: a bare repository of its own that
+//! nobody sees, whose missing objects are looked up where they are going. Once
+//! everything is there, the ordinary push or pull takes them from it, with
+//! every rule it always applies. So nothing here decides what is accepted.
+
+use super::*;
+
+/// Commits and directories are read whole into memory by whoever checks
+/// them, so a stranger may not send large ones.
+const MAX_NODE: u64 = if cfg!(test) { 1 << 20 } else { 64 << 20 };
+/// `sc-tree\n` and an empty object.
+const MIN_OBJECT: u64 = 8;
+/// Bytes that tell what kind of object it is.
+const HEAD: usize = 10;
+/// Lines of approvals and check results one push may bring, in bytes.
+const MAX_RECORDS: usize = 512 << 10;
+
+/// What one side has and the other lacks.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Outgoing {
+    /// New commits, oldest first.
+    pub commits: Vec<String>,
+    /// Their objects, commits included, in the order to send them.
+    pub objects: Vec<String>,
+    /// Bytes of all of them.
+    pub bytes: u64,
+}
+
+/// Approvals and check results that belong to one commit, as stored lines.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Records {
+    /// The commit.
+    pub commit: String,
+    /// Lines of its approvals.
+    pub approvals: Vec<String>,
+    /// Lines of its check results.
+    pub checks: Vec<String>,
+}
+
+/// An object that comes in piece by piece. It gets its name only when all of
+/// it is there and right; dropped before that, it leaves nothing.
+pub struct Incoming {
+    file: Option<fs::File>,
+    tmp: PathBuf,
+    at: PathBuf,
+    id: String,
+    total: u64,
+    got: u64,
+    head: Vec<u8>,
+    hash: blake3::Hasher,
+}
+
+impl Drop for Incoming {
+    fn drop(&mut self) {
+        if self.file.take().is_some() {
+            let _ = fs::remove_file(&self.tmp);
+        }
+    }
+}
+
+impl Incoming {
+    /// The object's id.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Bytes received so far: where the next piece must begin.
+    pub fn got(&self) -> u64 {
+        self.got
+    }
+
+    /// Whether all of it is here.
+    pub fn whole(&self) -> bool {
+        self.got == self.total
+    }
+
+    /// Adds the next piece.
+    pub fn add(&mut self, bytes: &[u8]) -> Result<()> {
+        if bytes.len() as u64 > self.total - self.got {
+            return Err(self.wrong("more bytes than announced"));
+        }
+        if self.head.len() < HEAD {
+            let n = bytes.len().min(HEAD - self.head.len());
+            self.head.extend_from_slice(&bytes[..n]);
+            // As soon as it can be told, not when all of it was stored.
+            if self.head.len() == HEAD || bytes.len() as u64 == self.total - self.got {
+                self.judge_kind()?;
+            }
+        }
+        self.hash.update(bytes);
+        self.got += bytes.len() as u64;
+        if let Some(f) = &mut self.file {
+            f.write_all(bytes)?;
+        }
+        Ok(())
+    }
+
+    fn judge_kind(&self) -> Result<()> {
+        let node = self.head.starts_with(b"sc-tree\n") || self.head.starts_with(b"sc-commit\n");
+        if !node && !self.head.starts_with(BLOB_HEAD) {
+            return Err(self.wrong("it is no kind of object"));
+        }
+        if node && self.total > MAX_NODE {
+            return Err(self.wrong("a commit or directory this large is not taken"));
+        }
+        Ok(())
+    }
+
+    fn wrong(&self, why: &str) -> RepoError {
+        RepoError::Corrupt(format!("object {} arrived wrong: {why}", self.id))
+    }
+
+    /// Checks the whole object against its id and gives it its name.
+    pub fn finish(mut self) -> Result<()> {
+        if !self.whole() {
+            return Err(self.wrong("bytes are missing"));
+        }
+        if crypto::hex(self.hash.finalize().as_bytes()) != self.id {
+            return Err(self.wrong("it does not match its id"));
+        }
+        // Not flushed: a parcel is thrown away after a power cut anyway, and
+        // the push or pull that empties it checks and flushes every object.
+        drop(self.file.take());
+        let done = vault::retry_io(|| fs::rename(&self.tmp, &self.at));
+        if done.is_err() {
+            let _ = fs::remove_file(&self.tmp);
+        }
+        Ok(done?)
+    }
+}
+
+impl Repo {
+    /// Opens the parcel at `at` for objects of repository `id` on their way
+    /// into `into`, making it if it is not there.
+    pub fn parcel(at: &Path, id: &str, into: &Repo) -> Result<Repo> {
+        if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(RepoError::Usage("that is not a repository's id".into()));
+        }
+        let half = at.join(DIR);
+        let made = match half.join("config.json").is_file() {
+            true => Some(Repo::open(at)?).filter(|p| p.id == id),
+            false => None,
+        };
+        let mut p = match made {
+            Some(p) => p,
+            // Not there, or left by a crash while it was made: until the last
+            // step it has no config, or one with an id of its own.
+            None => {
+                if half.exists() {
+                    fs::remove_dir_all(&half)?;
+                }
+                Repo::init_bare(at, Some(id))?
+            }
+        };
+        p.also = Some(into.dir.join("objects"));
+        Ok(p)
+    }
+
+    /// Removes objects a crash cut off while they came in. They would take
+    /// room for ever: each is sent again under another temporary name.
+    pub fn drop_halves(&self) -> Result<()> {
+        for shard in fs::read_dir(self.dir.join("objects"))? {
+            let shard = shard?.path();
+            if !shard.is_dir() {
+                continue;
+            }
+            for f in fs::read_dir(shard)? {
+                let f = f?;
+                if f.file_name().to_string_lossy().starts_with(".tmp-") {
+                    fs::remove_file(f.path())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Those of `ids` that are neither here nor where the parcel is going.
+    pub fn lacking(&self, ids: &[String]) -> Vec<String> {
+        ids.iter()
+            .filter(|id| !self.has_object(id))
+            .cloned()
+            .collect()
+    }
+
+    /// Gets ready to receive object `id` of `total` bytes.
+    pub fn incoming(&self, id: &str, total: u64) -> Result<Incoming> {
+        if !is_id(id) || !(MIN_OBJECT..=MAX_BLOB).contains(&total) {
+            return Err(RepoError::Usage("no object has such an id or size".into()));
+        }
+        let at = self.object_path(id);
+        let dir = self.dir.join("objects").join(&id[..2]);
+        fs::create_dir_all(&dir)?;
+        let tmp = temp_name(&dir)?;
+        let file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        Ok(Incoming {
+            file: Some(file),
+            tmp,
+            at,
+            id: id.to_string(),
+            total,
+            got: 0,
+            head: Vec::new(),
+            hash: blake3::Hasher::new(),
+        })
+    }
+
+    /// Size of a stored object and up to `most` of its bytes from `from` on,
+    /// as they are on disk. The receiver checks them against the id.
+    pub fn object_piece(&self, id: &str, from: u64, most: usize) -> Result<(u64, Vec<u8>)> {
+        use std::io::{Seek, SeekFrom};
+        let path = self.open_object_path(id)?;
+        let mut f = fs::File::open(&path).map_err(|e| missing(id, e))?;
+        let total = f.metadata()?.len();
+        f.seek(SeekFrom::Start(from))?;
+        let mut out = Vec::with_capacity(
+            most.min(usize::try_from(total.saturating_sub(from)).unwrap_or(most)),
+        );
+        f.take(most as u64).read_to_end(&mut out)?;
+        Ok((total, out))
+    }
+
+    /// Everything `tips` hold that a side with the commits `have` lacks.
+    /// Commits it does not know here are ignored. It can name a few objects
+    /// too many (a file put back as it once was); the other side is asked
+    /// which it really lacks.
+    pub fn outgoing(&self, tips: &[String], have: &[String]) -> Result<Outgoing> {
+        let mut theirs: HashSet<String> = HashSet::new();
+        for h in have {
+            if self.has_object(h) && !theirs.contains(h) && self.read_commit(h).is_ok() {
+                theirs.extend(self.ancestors(h)?);
+            }
+        }
+        let mut commits = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut q: VecDeque<String> = tips.iter().cloned().collect();
+        let mut edge = BTreeSet::new();
+        while let Some(id) = q.pop_front() {
+            if theirs.contains(&id) {
+                edge.insert(id);
+            } else if seen.insert(id.clone()) {
+                q.extend(self.read_commit(&id)?.parents);
+                commits.push(id);
+            }
+        }
+        let commits = self.oldest_first(commits)?;
+        // What the last commits both sides have hold does not travel.
+        let mut nodes: HashSet<String> = HashSet::new();
+        let mut skip = Vec::new();
+        for e in &edge {
+            self.objects_below(&self.read_commit(e)?.tree, &mut nodes, &mut skip)?;
+        }
+        let mut objects = Vec::new();
+        for c in &commits {
+            self.objects_below(&self.read_commit(c)?.tree, &mut nodes, &mut objects)?;
+        }
+        objects.extend(commits.iter().cloned());
+        let mut bytes = 0;
+        for id in &objects {
+            bytes += fs::metadata(self.open_object_path(id)?)
+                .map_err(|e| missing(id, e))?
+                .len();
+        }
+        Ok(Outgoing {
+            commits,
+            objects,
+            bytes,
+        })
+    }
+
+    /// Orders commits so that each comes after its parents.
+    fn oldest_first(&self, commits: Vec<String>) -> Result<Vec<String>> {
+        let all: HashSet<&String> = commits.iter().collect();
+        let mut done: HashSet<String> = HashSet::new();
+        let mut out = Vec::with_capacity(commits.len());
+        for c in commits.iter().rev() {
+            let mut stack = vec![c.clone()];
+            while let Some(top) = stack.last().cloned() {
+                if done.contains(&top) {
+                    stack.pop();
+                    continue;
+                }
+                let before = self.read_commit(&top)?.parents;
+                let open: Vec<_> = before
+                    .into_iter()
+                    .filter(|p| all.contains(p) && !done.contains(p))
+                    .collect();
+                if open.is_empty() {
+                    stack.pop();
+                    done.insert(top.clone());
+                    out.push(top);
+                } else {
+                    stack.extend(open);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Adds files and directories below `tree` that are not in `seen`.
+    fn objects_below(
+        &self,
+        tree: &str,
+        seen: &mut HashSet<String>,
+        out: &mut Vec<String>,
+    ) -> Result<()> {
+        let mut stack = vec![(tree.to_string(), 0usize)];
+        while let Some((t, depth)) = stack.pop() {
+            if !seen.insert(t.clone()) {
+                continue;
+            }
+            if depth > MAX_DEPTH {
+                return Err(RepoError::Corrupt(format!("tree {t}: nested too deeply")));
+            }
+            let node = self.read_tree_node(&t)?;
+            out.extend(
+                node.files
+                    .values()
+                    .filter(|b| seen.insert((*b).clone()))
+                    .cloned(),
+            );
+            stack.extend(node.dirs.into_values().map(|d| (d, depth + 1)));
+            out.push(t);
+        }
+        Ok(())
+    }
+
+    /// Approvals and check results of `commits` and of what they merged.
+    pub fn records_of(&self, commits: &[String]) -> Result<Vec<Records>> {
+        let mut ids: BTreeSet<String> = commits.iter().cloned().collect();
+        for c in commits {
+            ids.extend(self.read_commit(c)?.parents);
+        }
+        let mut out = Vec::new();
+        let mut size = 0;
+        for commit in ids {
+            let lines = |p: &Path| -> Result<Vec<String>> {
+                if !p.exists() {
+                    return Ok(Vec::new());
+                }
+                let raw = read_capped(p, MAX_META)?;
+                Ok(String::from_utf8_lossy(&raw)
+                    .lines()
+                    .filter(|l| l.len() <= MAX_RECORD)
+                    .map(str::to_string)
+                    .collect())
+            };
+            let approvals = lines(&self.approvals_path(&commit))?;
+            let checks = lines(&self.checks_path(&commit))?;
+            if !approvals.is_empty() || !checks.is_empty() {
+                size += approvals
+                    .iter()
+                    .chain(&checks)
+                    .map(String::len)
+                    .sum::<usize>();
+                out.push(Records {
+                    commit,
+                    approvals,
+                    checks,
+                });
+            }
+        }
+        if size > MAX_RECORDS {
+            return Err(RepoError::Usage(format!(
+                "{size} bytes of approvals and check results are too many for one push: push fewer commits at a time"
+            )));
+        }
+        Ok(out)
+    }
+
+    /// Puts what came with a push or pull into the parcel: its records, and
+    /// its branches at their tips. Records are only kept if they read as
+    /// such; what they are worth is judged where they are used.
+    pub fn seal_parcel(
+        &self,
+        head: &str,
+        branches: &BTreeMap<String, String>,
+        records: &[Records],
+    ) -> Result<()> {
+        let bad = |what: &str| RepoError::Usage(format!("the other side sent a bad {what}"));
+        check_branch_name(head)?;
+        for (b, tip) in branches {
+            check_branch_name(b)?;
+            if !is_id(tip) {
+                return Err(bad("commit id"));
+            }
+            self.read_commit(tip)?;
+        }
+        for r in records {
+            if !is_id(&r.commit) {
+                return Err(bad("record"));
+            }
+            for (at, lines) in [
+                (self.approvals_path(&r.commit), &r.approvals),
+                (self.checks_path(&r.commit), &r.checks),
+            ] {
+                if lines
+                    .iter()
+                    .any(|l| l.contains('\n') || l.len() > MAX_RECORD)
+                {
+                    return Err(bad("record"));
+                }
+                if !lines.is_empty() {
+                    fs::create_dir_all(at.parent().expect("has parent"))?;
+                    let mut text = lines.join("\n");
+                    text.push('\n');
+                    vault::write_atomic(&at, text.as_bytes())?;
+                }
+            }
+        }
+        self.write_refs(&Refs {
+            head: head.into(),
+            branches: branches.clone(),
+        })
+    }
+
+    /// What a host checks in a parcel before the ordinary push judges it,
+    /// because only a host knows who is at the other end:
+    /// - no private files: their contents travel vault to vault, which does
+    ///   not work over the network yet;
+    /// - every new commit says it is by `by`, unless `others` (an admin
+    ///   bringing in someone's work or an imported history). Otherwise a
+    ///   person could write a change in someone else's name and approve it
+    ///   themselves (T248).
+    pub fn check_parcel(&self, to: &Repo, tip: &str, by: &By, others: bool) -> Result<()> {
+        let mut seen = HashSet::new();
+        let mut q = VecDeque::from([tip.to_string()]);
+        while let Some(id) = q.pop_front() {
+            if !seen.insert(id.clone()) || to.has_object(&id) {
+                continue;
+            }
+            let c = self.read_commit(&id)?;
+            let short = &id[..12];
+            if c.private.is_some() {
+                return Err(RepoError::Usage(format!(
+                    "commit {short} has private files, and the host cannot take those over the network yet: nothing was pushed"
+                )));
+            }
+            let own = c.by.person == by.person && (by.agent.is_none() || c.by.agent == by.agent);
+            if !own && !others {
+                return Err(RepoError::Governance(format!(
+                    "commit {short} is by {}, and you are signed in as {}: push only your own commits, or let someone with admin rights here push it",
+                    c.by.display(),
+                    by.display()
+                )));
+            }
+            q.extend(c.parents);
+        }
+        Ok(())
+    }
+
+    /// Takes `branch` from a parcel sealed with the host's branches, as
+    /// [`Repo::pull`] would from a directory.
+    pub fn pull_parcel(
+        &self,
+        parcel: &Repo,
+        branch: &str,
+        take_remote: bool,
+        by: &By,
+        v: Option<&Vault>,
+    ) -> Result<SyncResult> {
+        self.pull_opened(parcel, branch, take_remote, by, v, None, true)
+    }
+
+    /// Fills a working copy just made by [`Repo::new_clone`].
+    pub fn clone_parcel(&self, parcel: &Repo, by: &By) -> Result<Vec<SyncResult>> {
+        let refs = parcel.read_refs()?;
+        refs.branches
+            .keys()
+            .map(|b| self.pull_opened(parcel, b, false, by, None, None, false))
+            .collect()
+    }
+
+    /// An empty working copy of repository `id` in the new directory `dst`,
+    /// on branch `head`, with `remote` remembered.
+    pub fn new_clone(dst: &Path, id: &str, head: &str, remote: &str) -> Result<Repo> {
+        if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(RepoError::Corrupt(
+                "the host sent a bad repository id".into(),
+            ));
+        }
+        check_branch_name(head)?;
+        if dst.join(DIR).exists() {
+            return Err(RepoError::Setup(format!(
+                "{} is already a repository",
+                dst.display()
+            )));
+        }
+        let r = Repo::init_clone(dst, id, head)?;
+        r.set_host_remote(remote)?;
+        Ok(r)
+    }
+
+    /// Remembers a host's repository (`sc://...`) as the remote.
+    pub fn set_host_remote(&self, url: &str) -> Result<()> {
+        Ok(fs::write(self.dir.join("local").join("remote"), url)?)
+    }
+
+    /// The remembered remote, if it is a host's repository.
+    pub fn host_remote(&self) -> Option<String> {
+        self.remote()
+            .map(|p| p.to_string_lossy().into_owned())
+            .filter(|s| s.starts_with(crate::remote::SCHEME))
+    }
+
+    /// Where this working copy keeps a parcel while a pull runs.
+    pub fn parcel_dir(&self) -> PathBuf {
+        self.dir.join("local").join("incoming")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// T247: each check by itself, since the push after it has its own.
+    #[test]
+    fn t247_an_object_that_comes_in_wrong_is_not_kept() {
+        let d = tempfile::tempdir().unwrap();
+        let r = Repo::init(d.path()).unwrap();
+        let id_of = |b: &[u8]| blake3::hash(b).to_hex().to_string();
+        let take = |id: &str, total: u64, parts: &[&[u8]]| -> Result<()> {
+            let mut o = r.incoming(id, total)?;
+            parts.iter().try_for_each(|p| o.add(p))?;
+            o.finish()
+        };
+        let good = b"sc-blob\nhello";
+        let says = |e: Result<()>, what: &str| {
+            let e = e.unwrap_err().to_string();
+            assert!(e.contains(what), "{e}");
+        };
+        says(take(&id_of(b"other"), 13, &[good]), "does not match its id");
+        says(take(&id_of(good), 14, &[good]), "bytes are missing");
+        says(take(&id_of(good), 12, &[good]), "more bytes than announced");
+        says(
+            take(&id_of(good), 13, &[good, b"x"]),
+            "more bytes than announced",
+        );
+        let junk = b"not an object";
+        says(take(&id_of(junk), 13, &[junk]), "no kind of object");
+        // Refused at its first bytes, not after 64 MB were stored.
+        says(
+            take(&id_of(good), MAX_NODE + 1, &[b"sc-tree\n12"]),
+            "this large",
+        );
+        says(
+            take(&id_of(good), MAX_NODE + 1, &[b"sc-commit\n", b"1"]),
+            "this large",
+        );
+        says(take(&id_of(good), MAX_BLOB + 1, &[]), "no object has");
+        says(take("../../../up", 13, &[good]), "no object has");
+        assert!(!r.has_object(&id_of(good)) && !r.has_object(&id_of(b"other")));
+        let files = |r: &Repo| {
+            fs::read_dir(r.dir.join("objects"))
+                .unwrap()
+                .flat_map(|s| fs::read_dir(s.unwrap().path()).unwrap())
+                .count()
+        };
+        assert_eq!(files(&r), 0, "nothing is left of them");
+        // Byte by byte it is the same object.
+        let bytes: Vec<&[u8]> = good.chunks(1).collect();
+        take(&id_of(good), 13, &bytes).unwrap();
+        assert!(r.has_object(&id_of(good)));
+    }
+}

@@ -23,6 +23,9 @@ Threats T117 to T122 in [security/threat-model.md](security/threat-model.md).
   remotes (a clone of a clone uses the hub's), otherwise this repository. Every clone reads and writes the same table,
   under that repository's own lock, so two people cannot take one file at
   the same moment. Locks survive restarts.
+- **Not over the network yet.** When that shared repository is on a host
+  (`sc://...`), its locks bind every push there, but `sc lock`, `unlock` and
+  `locks` in a working copy refuse to run ([host.md](host.md)).
 - **A commit that changes a file someone else has locked is refused**
   (exit 1), and so is **a push, a landing (`sc land`) or a Git import**
   carrying such a commit: the shared repository checks every new commit

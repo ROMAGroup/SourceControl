@@ -25,6 +25,7 @@ pub mod origin;
 pub mod packet;
 pub mod policy;
 mod python_stdlib;
+pub mod remote;
 pub mod repo;
 pub mod report;
 pub mod scan;
