@@ -1,0 +1,108 @@
+# The landing queue
+
+`sc queue` puts branches in line for `main`. One process, the lander, merges
+each with `main` as it is at that moment, runs `main`'s checks on exactly
+the merged files, and lands it when they pass. What breaks `main` is sent
+back with the reason. Nobody rebases, waits or watches.
+
+Code: `crates/sc/src/repo/queue.rs` (the line), `repo/lander.rs` (what works
+through it), `cli_queue.rs`. Tests: `crates/sc/tests/queue.rs`. Threats T200
+to T211 in [security/threat-model.md](security/threat-model.md). Why this
+and not something else:
+[security/research/landing-queue.md](security/research/landing-queue.md).
+
+## The promise
+**Every commit the queue moves `main` to was tested as exactly the files it
+holds, and holds everything `main` had before.** Two changes that each work
+and only break together do not both land, though no line of theirs collides.
+
+## Use it
+On the computer that holds the shared repository (or one that can reach its
+folder), once:
+```sh
+sc queue run                 # keeps working; Ctrl-C ends it, nothing is lost
+```
+Anyone, person or agent, from their own clone:
+```sh
+sc queue add my-branch       # its commit as it is now; again after a fix
+sc queue add --wait          # and wait: exit 0 landed, 1 sent back
+sc queue                     # the line, what is tested now, does main work?
+sc queue show 12             # one entry, with what the failing check printed
+sc queue remove 12           # take your own out
+sc queue log                 # everything that ever happened to it
+```
+People only: `sc queue first 12`, `sc queue pause --reason "..."`,
+`sc queue resume`. `--json` works everywhere (`sc.queue/1`), `--onto` names
+another branch than `main`.
+
+The queue needs a shared repository (`sc init --bare`) whose rules have at
+least one `check` or `audit` line: without one nothing would be proven.
+Where the rules list runners, start it as one of them:
+`sc queue run --as ci --runner-key <file>`. An agent cannot.
+
+## What happens to an entry
+1. **Can it land at all?** Locks, freezes, `agent-deny` and approvals are
+   looked at first, before any time is spent on tests. One that waits for a
+   person or a lock stays in line and holds nobody up.
+2. **Merge.** On the bench, a private clone only the lander uses. A conflict
+   sends it back with the files.
+3. **Test** with `sc verify`: `main`'s checks, the original tests against new
+   code, audits.
+4. **Land.** The tested commit is merged into `main` and pushed. If `main`
+   moved meanwhile (someone pushed by hand), it is merged and tested again.
+
+When a check fails, `main` is tested by itself first:
+- **`main` fails too:** nobody is blamed. The queue says `main` is broken and
+  tries what is in line for a change that mends it.
+- **Only with the change:** it goes to the back of the line and is tried once
+  more (`--retries`), then sent back. A check that failed and then passed on
+  the very same files is named as unreliable.
+
+An approval covers one exact commit, so an approved change is tested as
+itself, merged into `main`, and tested again when others landed since.
+
+## No power of its own
+The lander only calls what a person can: merge, `sc verify`, push. The rules
+judge each change twice, on the bench and again in the shared repository. It
+cannot approve, does not skip a check, and never moves `main` back. If the
+lander had a bug, the shared repository would still refuse what the rules
+refuse.
+
+## Files, and what survives a crash
+In the shared repository's `.sc/queue/`:
+- `log.jsonl` is the record: append-only, each line naming the BLAKE3 hash of
+  the one before (as for [file locks](locks.md)).
+- `state.json` is a copy that names the last log line it includes. Missing or
+  behind, it is rebuilt from the log. Naming a line the log lacks is
+  corruption, and the queue stops.
+- `live.json` is what is being tested now. It decides nothing.
+
+A lander killed at any moment loses nothing: what it was testing is still in
+line, a change that reached `main` before that was written down is found
+there, and a half-written bench is made again. The bench is by default in
+`~/.sc/queue/`; a directory the lander did not make is never cleared.
+
+## What everyone can read
+The queue is as public as the shared repository, so:
+- What a check printed is kept (its last 2,000 characters) only when the
+  tested commit has no private files and the secret scanner finds nothing in
+  it.
+- A reason that names a private file, or a folder of only private ones, is
+  replaced by where to see it.
+
+## Limits
+- **It runs the repository's checks with the rights of whoever started it**,
+  on code nobody may have read yet. Start it as an account that may do no
+  more than that (T131, T210).
+- One lander per shared repository, testing one change at a time: with slow
+  checks the line is as slow as they are. Testing several together comes
+  next.
+- Checks run in a fresh copy each time, so a build starts cold.
+- Killed with no warning (`kill -9`, power), a lander leaves the check it ran
+  running until that ends by itself. Ctrl-C and a plain `kill` end both.
+- **Names are what people say they are** (T56): an agent that calls itself
+  someone else, or uses another branch name, gets around the limits meant for
+  agents. They keep honest agents from wasting the machine. What lands is
+  decided by the rules, not by these.
+- Two merge commits per landing when `main` had moved: one that was tested,
+  one that lands it.

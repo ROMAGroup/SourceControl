@@ -1,0 +1,1003 @@
+//! The landing queue (docs/queue.md): what lands, what is sent back, and
+//! that the branch works at every step. Attacks (`t2xx_...`) match
+//! docs/security/threat-model.md.
+
+use sc::crypto::Key;
+use sc::gov;
+use sc::repo::{By, CommitOpts, Lander, LanderOpts, QueueEntry, QueueState, Repo, RepoError, Step};
+use sc::vault::Vault;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+fn person(n: &str) -> By {
+    By {
+        person: Some(n.into()),
+        agent: None,
+        model: None,
+    }
+}
+
+fn agent(a: &str) -> By {
+    By {
+        person: Some("p".into()),
+        agent: Some(a.into()),
+        model: Some("m".into()),
+    }
+}
+
+/// Passes unless there is a file `bad`, or both `left` and `right`.
+fn check() -> &'static str {
+    if cfg!(windows) {
+        "check tests if exist bad (echo bad is here&exit /b 1) else if exist left if exist right (echo both sides&exit /b 1)"
+    } else {
+        "check tests if test -e bad; then echo bad is here; exit 1; elif test -e left && test -e right; then echo both sides; exit 1; fi"
+    }
+}
+
+/// A command that takes `secs` seconds.
+fn sleep(secs: u32) -> String {
+    if cfg!(windows) {
+        format!("ping -n {} 127.0.0.1 >NUL", secs + 1)
+    } else {
+        format!("sleep {secs}")
+    }
+}
+
+struct Q {
+    d: tempfile::TempDir,
+    w: Repo,
+    hub: PathBuf,
+}
+
+impl Q {
+    fn new(rules: &str) -> Q {
+        Q::with("public **\n", rules, None)
+    }
+
+    fn with(policy: &str, rules: &str, v: Option<(&Vault, &Vault)>) -> Q {
+        let d = tempfile::tempdir().unwrap();
+        let (root, hub) = (d.path().join("w"), d.path().join("hub"));
+        fs::create_dir_all(&root).unwrap();
+        let w = Repo::init(&root).unwrap();
+        fs::write(root.join(".sc-visibility"), policy).unwrap();
+        fs::write(root.join(".sc-governance"), rules).unwrap();
+        fs::write(root.join("start"), "start\n").unwrap();
+        let mut q = Q { d, w, hub };
+        q.commit("start", &person("ann"), v.map(|v| v.0)).unwrap();
+        Repo::init_bare(&q.hub, None).unwrap();
+        q.w.push(
+            &q.hub,
+            "main",
+            &person("ann"),
+            v.map(|v| v.0),
+            v.map(|v| v.1),
+        )
+        .unwrap();
+        q.w.set_remote(&q.hub).unwrap();
+        q
+    }
+
+    fn commit(&mut self, m: &str, by: &By, v: Option<&Vault>) -> Result<String, RepoError> {
+        let opts = CommitOpts {
+            message: m.into(),
+            by: by.clone(),
+            ..Default::default()
+        };
+        self.w.commit(&opts, v).map(|c| c.id)
+    }
+
+    /// A branch off `main` as it was at the start, with these files.
+    fn branch(&mut self, name: &str, files: &[(&str, &str)], by: &By) -> String {
+        self.w.switch("main", None, false, by).unwrap();
+        self.w.switch(name, None, true, by).unwrap();
+        self.more(name, files, by)
+    }
+
+    fn more(&mut self, name: &str, files: &[(&str, &str)], by: &By) -> String {
+        self.w.switch(name, None, false, by).unwrap();
+        for (p, s) in files {
+            let f = self.w.root().join(p);
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            fs::write(f, s).unwrap();
+        }
+        self.commit(name, by, None).unwrap()
+    }
+
+    fn add(&self, name: &str, by: &By) -> QueueEntry {
+        self.w.queue_add(name, "main", "", by, None, None).unwrap()
+    }
+
+    fn put(&mut self, name: &str, files: &[(&str, &str)]) -> QueueEntry {
+        self.branch(name, files, &agent("claude"));
+        self.add(name, &agent("claude"))
+    }
+
+    fn lander(&self) -> Lander {
+        self.lander_with(LanderOpts::default(), None).unwrap()
+    }
+
+    fn lander_with(
+        &self,
+        opts: LanderOpts,
+        runner: Option<(String, Key)>,
+    ) -> Result<Lander, RepoError> {
+        let bench = self.d.path().join("bench");
+        Lander::start(&self.hub, &bench, opts, &person("ops"), runner, None, None)
+    }
+
+    fn entry(&self, id: u64) -> QueueEntry {
+        self.w.queue_entry(id).unwrap()
+    }
+
+    fn state(&self, id: u64) -> QueueState {
+        self.entry(id).state
+    }
+
+    fn hub(&self) -> Repo {
+        Repo::open(&self.hub).unwrap()
+    }
+
+    fn tip(&self) -> String {
+        self.hub().branches().unwrap()["main"].clone()
+    }
+
+    fn has(&self, path: &str) -> bool {
+        self.hub().read_file(&self.tip(), path, None).is_ok()
+    }
+
+    /// The promise, read from the shared repository alone: at every commit
+    /// `main` was moved to, the check passes, and nothing it had before is
+    /// missing from the history after.
+    fn main_always_worked(&self) {
+        let hub = self.hub();
+        let moves: Vec<_> = hub
+            .journal_entries()
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.branch == "main")
+            .collect();
+        for m in &moves {
+            let new = m.new.as_deref().unwrap();
+            let at = |p: &str| hub.read_file(new, p, None).is_ok();
+            assert!(
+                !at("bad") && !(at("left") && at("right")),
+                "broken at {new}"
+            );
+            if let Some(old) = &m.old {
+                let all = hub.log(new, usize::MAX).unwrap();
+                assert!(
+                    all.iter().any(|(id, _)| id == old),
+                    "{old} is lost in {new}"
+                );
+            }
+        }
+        let e = hub.evidence("main", 0, None).unwrap();
+        assert!(e.ok, "{:?}", serde_json::to_string(&e).unwrap());
+    }
+}
+
+/// Works until nothing is left to try. Gives the last word.
+fn drain(l: &mut Lander) -> Option<String> {
+    for _ in 0..200 {
+        if let Step::Idle { why } = l.step().unwrap() {
+            return why;
+        }
+    }
+    panic!("the lander never came to rest");
+}
+
+fn rules() -> String {
+    format!("branch main\n{}\n", check())
+}
+
+#[test]
+fn good_changes_land_in_order_and_everyones_work_is_there() {
+    let mut q = Q::new(&rules());
+    let ids: Vec<u64> = (0..4)
+        .map(|i| q.put(&format!("b{i}"), &[(&format!("f{i}"), "x\n")]).id)
+        .collect();
+    assert_eq!(ids, [1, 2, 3, 4]);
+    let mut l = q.lander();
+    let mut landed = Vec::new();
+    while let Step::Landed { entries, commit } = l.step().unwrap() {
+        assert_eq!(commit, q.tip());
+        landed.extend(entries);
+    }
+    assert_eq!(landed, ids);
+    for i in 0..4 {
+        assert!(q.has(&format!("f{i}")));
+    }
+    let s = q.w.queue_status("main").unwrap();
+    assert_eq!((s.health, s.waiting.len(), s.recent.len()), ("works", 0, 4));
+    assert!(s.running);
+    // Who wrote what stays in the history; the landing is the lander's.
+    let log = q.hub().log(&q.tip(), usize::MAX).unwrap();
+    assert!(
+        log.iter()
+            .any(|(_, c)| c.message == "b2" && c.by == agent("claude"))
+    );
+    assert_eq!(log[0].1.message, "Land #4 b3 on main");
+    drop(l);
+    assert!(!q.w.queue_status("main").unwrap().running);
+    q.main_always_worked();
+}
+
+/// The case merging by hand gets wrong: both work, and no line of text
+/// collides, but not together.
+#[test]
+fn two_changes_that_only_break_together_do_not_both_land() {
+    let mut q = Q::new(&rules());
+    let (a, b) = (q.put("a", &[("left", "x")]), q.put("b", &[("right", "x")]));
+    let c = q.put("c", &[("other", "x")]);
+    assert_eq!(drain(&mut q.lander()), None);
+    assert_eq!(q.state(a.id), QueueState::Landed);
+    assert_eq!(q.state(c.id), QueueState::Landed);
+    let b = q.entry(b.id);
+    assert_eq!((b.state, b.failed), (QueueState::SentBack, 1));
+    let why = b.why.unwrap();
+    assert_eq!(
+        (why.kind.as_str(), why.check.as_deref()),
+        ("check-failed", Some("tests"))
+    );
+    assert_eq!(why.output.unwrap().trim(), "both sides");
+    q.main_always_worked();
+}
+
+#[test]
+fn a_conflict_is_sent_back_with_its_files_and_the_next_one_lands() {
+    let mut q = Q::new(&rules());
+    let a = q.put("a", &[("start", "one\n")]);
+    let b = q.put("b", &[("start", "two\n")]);
+    let c = q.put("c", &[("other", "x")]);
+    drain(&mut q.lander());
+    assert_eq!(q.state(a.id), QueueState::Landed);
+    assert_eq!(q.state(c.id), QueueState::Landed);
+    let why = q.entry(b.id).why.unwrap();
+    assert_eq!(
+        (why.kind.as_str(), why.files),
+        ("conflict", vec!["start".to_string()])
+    );
+    q.main_always_worked();
+}
+
+#[test]
+fn a_check_that_fails_by_chance_sends_nobody_back() {
+    let d = tempfile::tempdir().unwrap();
+    let seen = d.path().join("seen");
+    let seen = seen.display();
+    let flaky = if cfg!(windows) {
+        format!("check flaky if not exist \"{seen}\" (echo 1 > \"{seen}\" & exit /b 1)")
+    } else {
+        format!("check flaky test -e '{seen}' || {{ : > '{seen}'; exit 1; }}")
+    };
+    let mut q = Q::new(&format!("branch main\n{flaky}\n"));
+    let a = q.put("a", &[("f", "x")]);
+    // The first run is the change's; `main` by itself passes after it.
+    drain(&mut q.lander());
+    let a = q.entry(a.id);
+    assert_eq!(
+        (a.state, a.flaky, a.why),
+        (QueueState::Landed, vec!["flaky".to_string()], None)
+    );
+}
+
+#[test]
+fn nobody_is_blamed_while_main_itself_fails_and_what_mends_it_lands() {
+    // (Not protected, so that someone could break it by hand.)
+    let mut q = Q::new(&format!("{}\n", check()));
+
+    q.w.switch("main", None, false, &person("x")).unwrap();
+    fs::write(q.w.root().join("bad"), "x").unwrap();
+    q.commit("break it", &person("x"), None).unwrap();
+    q.w.push(&q.hub, "main", &person("x"), None, None).unwrap();
+    let a = q.put("a", &[("f", "x")]);
+    let why = drain(&mut q.lander()).unwrap();
+    assert!(why.contains("fails its own checks"), "{why}");
+    assert_eq!(
+        (q.state(a.id), q.entry(a.id).failed),
+        (QueueState::Waiting, 0)
+    );
+    let s = q.w.queue_status("main").unwrap();
+    assert_eq!(
+        (s.health, s.broken.unwrap().check.as_str()),
+        ("broken", "tests")
+    );
+    // The change that takes it out lands, and then the other one.
+    q.w.switch("main", None, false, &person("x")).unwrap();
+    q.w.switch("mend", None, true, &person("x")).unwrap();
+    fs::remove_file(q.w.root().join("bad")).unwrap();
+    q.commit("mend", &person("x"), None).unwrap();
+    let m = q.add("mend", &person("x"));
+    assert_eq!(drain(&mut q.lander()), None);
+    assert_eq!(q.state(m.id), QueueState::Landed);
+    assert_eq!(q.state(a.id), QueueState::Landed);
+    assert_eq!(q.w.queue_status("main").unwrap().health, "works");
+}
+
+fn with_approver() -> (Q, Key) {
+    let bob = Key::generate().unwrap();
+    let q = Q::new(&format!(
+        "{}protect core/\napprover bob {}\n",
+        rules(),
+        gov::public_key_hex(&bob).unwrap()
+    ));
+    (q, bob)
+}
+
+/// T201: the queue does not stand in for a person.
+#[test]
+fn t201_a_protected_change_waits_for_its_approval_and_holds_nobody_up() {
+    let (mut q, bob) = with_approver();
+    let a = q.put("a", &[("core/x", "x")]);
+    let b = q.put("b", &[("f", "x")]);
+    let mut l = q.lander();
+    let why = drain(&mut l).unwrap();
+    assert!(why.contains("sc approve"), "{why}");
+    assert_eq!(q.state(b.id), QueueState::Landed);
+    let a = q.entry(a.id);
+    assert_eq!(a.state, QueueState::Waiting);
+    assert_eq!(a.blocked.unwrap().kind, "needs-approval");
+    assert!(!q.has("core/x"));
+    // Approved on a person's own copy and pushed: it lands by itself.
+    q.w.approve("a", "main", &bob, "bob", false, "read", &person("bob"))
+        .unwrap();
+    q.w.push(&q.hub, "a", &person("bob"), None, None).unwrap();
+    assert_eq!(drain(&mut l), None);
+    assert_eq!(q.state(a.id), QueueState::Landed);
+    assert!(q.has("core/x") && q.has("f"));
+    q.main_always_worked();
+}
+
+/// T201: an approval is for one commit; a newer one waits again.
+#[test]
+fn t201_an_approval_does_not_cover_a_newer_commit() {
+    let (mut q, bob) = with_approver();
+    q.put("a", &[("core/x", "x")]);
+    q.w.approve("a", "main", &bob, "bob", false, "read", &person("bob"))
+        .unwrap();
+    q.more("a", &[("core/x", "something else")], &agent("claude"));
+    let a = q.add("a", &agent("claude"));
+    assert_eq!(a.id, 1, "it keeps its place");
+    assert!(drain(&mut q.lander()).is_some());
+    assert_eq!(q.state(1), QueueState::Waiting);
+    assert!(!q.has("core/x"));
+}
+
+/// T202: tests changed to fit the code pass, and still need a person.
+#[test]
+fn t202_edited_tests_whose_originals_fail_need_a_person() {
+    let same = if cfg!(windows) {
+        "check tests if exist tests\\expected.txt fc src\\value.txt tests\\expected.txt >NUL"
+    } else {
+        "check tests ! test -e tests/expected.txt || cmp src/value.txt tests/expected.txt"
+    };
+    let bob = Key::generate().unwrap();
+    let key = gov::public_key_hex(&bob).unwrap();
+    let mut q = Q::new(&format!("branch main\n{same}\napprover bob {key}\n"));
+    q.w.switch("base", None, true, &person("x")).unwrap();
+    q.more(
+        "base",
+        &[("src/value.txt", "3\n"), ("tests/expected.txt", "3\n")],
+        &person("x"),
+    );
+    q.add("base", &person("x"));
+    let mut l = q.lander();
+    drain(&mut l);
+
+    assert_eq!(q.state(1), QueueState::Landed);
+    q.w.pull(&q.hub, "main", false, &person("x"), None, None)
+        .unwrap();
+    let e = q.put(
+        "cheat",
+        &[("src/value.txt", "4\n"), ("tests/expected.txt", "4\n")],
+    );
+    assert!(drain(&mut l).unwrap().contains("needs"));
+    let e = q.entry(e.id);
+    assert_eq!(e.needs, ["tests/expected.txt"]);
+    assert_eq!(
+        q.hub().read_file(&q.tip(), "src/value.txt", None).unwrap(),
+        b"3\n"
+    );
+    q.w.approve("cheat", "main", &bob, "bob", false, "meant", &person("bob"))
+        .unwrap();
+    q.w.push(&q.hub, "cheat", &person("bob"), None, None)
+        .unwrap();
+    assert_eq!(drain(&mut l), None);
+    assert_eq!(q.state(e.id), QueueState::Landed);
+}
+
+/// T203: what was tested is what lands. A commit replaced, taken out or
+/// stopped while its test runs does not.
+#[test]
+fn t203_what_changes_during_its_test_does_not_land() {
+    let rules = format!("branch main\ncheck slow {}\n", sleep(1));
+    for how in ["replace", "remove", "pause"] {
+        let mut q = Q::new(&rules);
+        let e = q.put("a", &[("f", "one")]);
+        let mut l = q.lander();
+        let t = std::thread::spawn(move || (l.step().unwrap(), l));
+        let started = Instant::now();
+        while q.w.queue_status("main").unwrap().trying.is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(20), "never started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        match how {
+            "replace" => {
+                q.more("a", &[("f", "two")], &agent("claude"));
+                q.add("a", &agent("claude"));
+            }
+            "remove" => drop(q.w.queue_remove(e.id, &agent("claude")).unwrap()),
+            _ => q.w.queue_pause("main", Some("demo"), &person("x")).unwrap(),
+        }
+        let (step, mut l) = t.join().unwrap();
+        assert!(matches!(step, Step::Again { .. }), "{how}: {step:?}");
+        assert!(!q.has("f"), "{how}");
+        match how {
+            "replace" => {
+                assert_eq!(drain(&mut l), None);
+                let now = q.hub().read_file(&q.tip(), "f", None).unwrap();
+                assert_eq!(now, b"two");
+            }
+            "remove" => assert_eq!(drain(&mut l), None),
+            _ => {
+                assert!(drain(&mut l).unwrap().contains("demo"));
+                q.w.queue_pause("main", None, &person("x")).unwrap();
+                assert_eq!(drain(&mut l), None);
+                assert!(q.has("f"));
+            }
+        }
+    }
+}
+
+/// `main` moved by hand while a change was tested: that change is tested
+/// again with what is there now.
+#[test]
+fn t203_a_push_to_main_during_a_test_is_never_undone() {
+    let mut q = Q::new(&format!("check slow {}\n", sleep(1)));
+    let e = q.put("a", &[("f", "x")]);
+    let mut l = q.lander();
+    let t = std::thread::spawn(move || (l.step().unwrap(), l));
+    while q.w.queue_status("main").unwrap().trying.is_empty() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    q.w.switch("main", None, false, &person("x")).unwrap();
+    q.more("main", &[("by-hand", "x")], &person("x"));
+    q.w.push(&q.hub, "main", &person("x"), None, None).unwrap();
+    let (step, mut l) = t.join().unwrap();
+    assert!(matches!(step, Step::Again { .. }), "{step:?}");
+    assert_eq!(drain(&mut l), None);
+    assert_eq!(q.state(e.id), QueueState::Landed);
+    assert!(q.has("by-hand") && q.has("f"));
+}
+
+/// Killed after the push and before it was written down: found landed.
+#[test]
+fn what_is_on_main_already_counts_as_landed() {
+    let mut q = Q::new(&format!("{}\n", check()));
+    let e = q.put("a", &[("f", "x")]);
+    q.w.switch("main", None, false, &person("x")).unwrap();
+    let c = q.w.merge("a", &person("x"), None).unwrap().commit.unwrap();
+    q.w.push(&q.hub, "main", &person("x"), None, None).unwrap();
+    let step = q.lander().step().unwrap();
+    assert_eq!(
+        step,
+        Step::Landed {
+            entries: vec![e.id],
+            commit: c.clone()
+        }
+    );
+    assert_eq!(q.entry(e.id).landed_as, Some(c));
+    // The queue did not test those files, so it does not say they work.
+    assert_eq!(q.w.queue_status("main").unwrap().health, "not-tested");
+}
+
+/// A lander killed at a bad moment leaves a bench nobody can use: it is
+/// made again. Anything else in that place is never touched.
+#[test]
+fn a_damaged_bench_is_made_again_and_nothing_else_is_cleared() {
+    let mut q = Q::new(&rules());
+    q.put("a", &[("f", "x")]);
+    drain(&mut q.lander());
+    let tree = q.d.path().join("bench").join("tree");
+    fs::write(tree.join("start"), "half written").unwrap();
+    fs::write(tree.join(".sc").join("refs.json"), "{").unwrap();
+    q.put("b", &[("g", "x")]);
+    assert_eq!(drain(&mut q.lander()), None);
+    assert!(q.has("g"));
+    let mine = q.d.path().join("mine");
+    fs::create_dir(&mine).unwrap();
+    fs::write(mine.join("thesis"), "years of work").unwrap();
+    let r = Lander::start(
+        &q.hub,
+        &mine,
+        LanderOpts::default(),
+        &person("x"),
+        None,
+        None,
+        None,
+    );
+    assert!(r.is_err());
+    assert!(mine.join("thesis").exists());
+}
+
+#[test]
+fn only_one_lander_works_at_a_time() {
+    let q = Q::new(&rules());
+    let l = q.lander();
+    let e = q.lander_with(LanderOpts::default(), None).err().unwrap();
+    assert!(e.to_string().contains("already at work"), "{e}");
+    drop(l);
+    q.lander();
+}
+
+/// T204: with runners listed, results are signed, and a lander that could
+/// not sign says so instead of sending everybody back.
+#[test]
+fn t204_results_are_signed_where_the_rules_ask() {
+    let ci = Key::generate().unwrap();
+    let hex = gov::public_key_hex(&ci).unwrap();
+    let mut q = Q::new(&format!("{}runner ci {hex}\n", rules()));
+    let e = q.put("a", &[("f", "x")]);
+    let wrong = Key::generate().unwrap();
+    for runner in [None, Some(("ci".to_string(), wrong))] {
+        let r = q.lander_with(LanderOpts::default(), runner).unwrap().step();
+        assert!(matches!(r, Err(RepoError::Usage(_))), "{r:?}");
+        assert_eq!(q.state(e.id), QueueState::Waiting);
+    }
+    let bench = q.d.path().join("bench");
+    let as_agent = Lander::start(
+        &q.hub,
+        &bench,
+        LanderOpts::default(),
+        &agent("claude"),
+        Some(("ci".into(), Key::generate().unwrap())),
+        None,
+        None,
+    );
+    assert!(as_agent.is_err(), "an agent never signs");
+    let mut l = q
+        .lander_with(LanderOpts::default(), Some(("ci".into(), ci)))
+        .unwrap();
+    q.put("b", &[("g", "x")]);
+    assert_eq!(drain(&mut l), None);
+    assert!(q.has("f") && q.has("g"));
+    q.main_always_worked();
+}
+
+/// T205: private files take part in the test, and what a check printed
+/// beside them is not put where everyone reads it. Without the key the
+/// lander says so and blames nobody.
+#[test]
+fn t205_private_files_are_tested_and_their_output_stays_away() {
+    let d = tempfile::tempdir().unwrap();
+    let key = Key::generate().unwrap();
+    let vault = |n: &str| Vault::init(&d.path().join(n), &key).unwrap();
+    let (v, hv, bv) = (vault("v"), vault("hv"), vault("bv"));
+    let print = if cfg!(windows) {
+        "check tests type plans\\secret.txt & if exist bad exit /b 1"
+    } else {
+        "check tests cat plans/secret.txt; ! test -e bad"
+    };
+    let policy = "public **\nprivate plans/**\n";
+    let mut q = Q::with(policy, &format!("branch main\n{print}\n"), Some((&v, &hv)));
+    for (name, file) in [("a", "plans/secret.txt"), ("b", "bad"), ("c", "f")] {
+        q.w.switch("main", Some(&v), false, &person("x")).unwrap();
+        q.w.switch(name, Some(&v), true, &person("x")).unwrap();
+        let f = q.w.root().join(file);
+        fs::create_dir_all(f.parent().unwrap()).unwrap();
+        let text = if name == "a" {
+            "the boss is a duck\n"
+        } else {
+            "x\n"
+        };
+        fs::write(f, text).unwrap();
+        q.commit(name, &person("x"), Some(&v)).unwrap();
+        q.w.queue_add(name, "main", "", &person("x"), Some(&v), Some(&hv))
+            .unwrap();
+    }
+    let e = q.lander().step();
+    // `a` alone needs the key; nothing was decided about it.
+    assert!(e.is_err(), "{e:?}");
+    assert_eq!(q.state(1), QueueState::Waiting);
+    let reopen = |n: &str| Vault::open(&d.path().join(n), &key).unwrap();
+    let mut l = Lander::start(
+        &q.hub,
+        &q.d.path().join("bench2"),
+        LanderOpts::default(),
+        &person("ops"),
+        None,
+        Some(bv),
+        Some(reopen("hv")),
+    )
+    .unwrap();
+    assert_eq!(drain(&mut l), None);
+    assert_eq!(q.state(1), QueueState::Landed);
+    assert_eq!(q.state(3), QueueState::Landed);
+    let b = q.entry(2);
+    assert_eq!(b.state, QueueState::SentBack);
+    assert_eq!(b.why.unwrap().output, None);
+    for f in ["log.jsonl", "state.json"] {
+        let raw = fs::read_to_string(q.hub.join(".sc/queue").join(f)).unwrap();
+        assert!(!raw.contains("duck") && !raw.contains("plans"), "{f}");
+    }
+    let tip = q.tip();
+    let got = q
+        .hub()
+        .read_file(&tip, "plans/secret.txt", Some(&hv))
+        .unwrap();
+    assert_eq!(got, b"the boss is a duck\n");
+}
+
+/// T205: a rule or a conflict about a private file does not put its name in
+/// the queue.
+#[test]
+fn t205_names_of_private_files_stay_away() {
+    let d = tempfile::tempdir().unwrap();
+    let (key, bob) = (Key::generate().unwrap(), Key::generate().unwrap());
+    let vault = |n: &str| Vault::init(&d.path().join(n), &key).unwrap();
+    let open = |n: &str| Vault::open(&d.path().join(n), &key).unwrap();
+    let (v, hv, bv) = (vault("v"), vault("hv"), vault("bv"));
+    let rules = format!(
+        "{}protect plans/guarded/**\napprover bob {}\n",
+        rules(),
+        gov::public_key_hex(&bob).unwrap()
+    );
+    let policy = "public **\nprivate plans/**\n";
+    let mut q = Q::with(policy, &rules, Some((&v, &hv)));
+    for (name, file) in [
+        ("a", "plans/hero.txt"),
+        ("b", "plans/hero.txt"),
+        ("c", "plans/guarded/end.txt"),
+    ] {
+        q.w.switch("main", Some(&v), false, &person("x")).unwrap();
+        q.w.switch(name, Some(&v), true, &person("x")).unwrap();
+        let f = q.w.root().join(file);
+        fs::create_dir_all(f.parent().unwrap()).unwrap();
+        fs::write(f, format!("{name}\n")).unwrap();
+        q.commit(name, &person("x"), Some(&v)).unwrap();
+        q.w.queue_add(name, "main", "", &person("x"), Some(&v), Some(&hv))
+            .unwrap();
+    }
+    let mut l = Lander::start(
+        &q.hub,
+        &q.d.path().join("bench"),
+        LanderOpts::default(),
+        &person("ops"),
+        None,
+        Some(bv),
+        Some(open("hv")),
+    )
+    .unwrap();
+    assert!(drain(&mut l).is_some());
+    assert_eq!(q.state(1), QueueState::Landed);
+    let why = q.entry(2).why.unwrap();
+    assert_eq!((why.kind.as_str(), why.files.len()), ("conflict", 1));
+    assert_eq!(q.entry(3).blocked.unwrap().kind, "needs-approval");
+    for f in ["log.jsonl", "state.json"] {
+        let raw = fs::read_to_string(q.hub.join(".sc/queue").join(f)).unwrap();
+        for name in ["plans", "hero", "guarded", "end.txt"] {
+            assert!(!raw.contains(name), "{f} names {name}");
+        }
+    }
+}
+
+/// T206: a check that prints a secret does not put it in the queue.
+#[test]
+fn t206_output_that_looks_like_a_secret_is_not_shared() {
+    let d = tempfile::tempdir().unwrap();
+    let token = format!("ghp_{}", &"a1B2c3D4e5F6g7H8i9J0".repeat(2)[..36]);
+    assert!(!sc::scan::scan_text(&token).is_empty());
+    let file = d.path().join("token");
+    fs::write(&file, &token).unwrap();
+    let file = file.display();
+    let print = if cfg!(windows) {
+        format!("check tests if exist f (type \"{file}\" & exit /b 1)")
+    } else {
+        format!("check tests if test -e f; then cat '{file}'; exit 1; fi")
+    };
+    let mut q = Q::new(&format!("branch main\n{print}\n"));
+    let e = q.put("a", &[("f", "x")]);
+    drain(&mut q.lander());
+    let why = q.entry(e.id).why.unwrap();
+    assert_eq!((why.kind.as_str(), why.output), ("check-failed", None));
+    let log = fs::read_to_string(q.hub.join(".sc/queue/log.jsonl")).unwrap();
+    assert!(!log.contains("ghp_"));
+}
+
+/// T207: an agent cannot take others out, jump the line, stop it, or keep
+/// the machine busy with what was sent back.
+#[test]
+fn t207_what_an_agent_may_not_do_to_the_queue() {
+    let mut q = Q::new(&rules());
+    let a = q.put("a", &[("bad", "x")]);
+    let (claude, codex) = (agent("claude"), agent("codex"));
+    let refused = |r: Result<QueueEntry, RepoError>| {
+        assert!(matches!(r, Err(RepoError::Governance(_))), "{r:?}");
+    };
+    refused(q.w.queue_remove(a.id, &codex));
+    refused(q.w.queue_first(a.id, &claude));
+    let r = q.w.queue_pause("main", Some("no"), &claude);
+    assert!(matches!(r, Err(RepoError::Governance(_))));
+    let mut l = q.lander();
+    drain(&mut l);
+    assert_eq!(q.state(a.id), QueueState::SentBack);
+    // The very same commit again: no. Taking it in and out does not help.
+    refused(q.w.queue_add("a", "main", "", &claude, None, None));
+    for i in 0..2 {
+        q.more("a", &[("try", &i.to_string())], &claude);
+        let e = q.add("a", &claude);
+        q.w.queue_remove(e.id, &claude).unwrap();
+        q.more("a", &[("try", &format!("{i}b"))], &claude);
+        q.add("a", &claude);
+        drain(&mut l);
+    }
+    q.more("a", &[("try", "last")], &claude);
+    refused(q.w.queue_add("a", "main", "", &claude, None, None));
+    // A person can, and can do all of the above.
+    let e = q.add("a", &person("ann"));
+    q.w.queue_first(e.id, &person("ann")).unwrap();
+    q.w.queue_remove(e.id, &person("bob")).unwrap();
+}
+
+#[test]
+fn a_person_can_put_one_first() {
+    let mut q = Q::new(&rules());
+    let a = q.put("a", &[("f", "x")]);
+    let b = q.put("b", &[("g", "x")]);
+    q.w.queue_first(b.id, &person("ann")).unwrap();
+    let mut l = q.lander();
+    for id in [b.id, a.id] {
+        assert!(matches!(l.step().unwrap(), Step::Landed { entries, .. } if entries == [id]));
+    }
+}
+
+/// T208: a check that hangs is a failed check, and stopping the lander ends
+/// what it runs.
+#[test]
+fn t208_a_check_that_hangs_does_not_hold_the_line() {
+    let hang = if cfg!(windows) {
+        "check tests if exist hang ping -n 60 127.0.0.1 >NUL"
+    } else {
+        "check tests if test -e hang; then sleep 60; fi"
+    };
+    let mut q = Q::new(&format!("branch main\n{hang}\n"));
+    let a = q.put("a", &[("hang", "x")]);
+    let b = q.put("b", &[("f", "x")]);
+    let opts = LanderOpts {
+        check_limit: Duration::from_secs(1),
+        retries: 0,
+        ..Default::default()
+    };
+    let t = Instant::now();
+    drain(&mut q.lander_with(opts, None).unwrap());
+    assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
+    assert!(
+        q.entry(a.id)
+            .why
+            .unwrap()
+            .output
+            .unwrap()
+            .contains("still running")
+    );
+    assert_eq!(q.state(b.id), QueueState::Landed);
+
+    let c = q.put("c", &[("hang", "y")]);
+    let mut l = q.lander();
+    let stop = l.stop_flag();
+    let t = Instant::now();
+    let h = std::thread::spawn(move || l.step());
+    while q.w.queue_status("main").unwrap().trying.is_empty() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    stop();
+    assert!(h.join().unwrap().is_err());
+    assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
+    let c = q.entry(c.id);
+    assert_eq!((c.state, c.failed), (QueueState::Waiting, 0));
+}
+
+/// T209: locks, freezes and paths kept for people bind the queue too.
+#[test]
+fn t209_locks_freezes_and_agent_rules_hold() {
+    let mut q = Q::new(&format!("{}agent-deny * ci/**\n", rules()));
+    let a = q.put("a", &[("start", "mine")]);
+    q.w.switch("main", None, false, &person("x")).unwrap();
+    q.w.lock_files(&["start".into()], "drawing", &person("zoe"))
+        .unwrap();
+    let mut l = q.lander();
+    assert!(drain(&mut l).unwrap().contains("zoe"));
+    assert_eq!(q.entry(a.id).blocked.unwrap().kind, "locked");
+    q.w.unlock_files(&["start".into()], &person("zoe"), None)
+        .unwrap();
+    assert_eq!(drain(&mut l), None);
+    assert_eq!(q.state(a.id), QueueState::Landed);
+    drop(l);
+
+    // Frozen for good: it waits, and is not sent back.
+    let mut q = Q::new(&format!("{}freeze main 2020-01-01 2099-01-01\n", rules()));
+    let a = q.put("a", &[("f", "x")]);
+    assert!(drain(&mut q.lander()).unwrap().contains("frozen"));
+    assert_eq!(q.state(a.id), QueueState::Waiting);
+    assert!(!q.has("f"));
+}
+
+/// T200: the record of the queue shows edits, and a crash between its two
+/// files loses nothing.
+#[test]
+fn t200_the_log_is_the_record() {
+    let mut q = Q::new(&rules());
+    q.put("a", &[("f", "x")]);
+    q.put("b", &[("bad", "x")]);
+    drain(&mut q.lander());
+    let at = |f: &str| q.hub.join(".sc/queue").join(f);
+    let (log, table) = (at("log.jsonl"), at("state.json"));
+    let before = q.w.queue_status("main").unwrap();
+    // The table lost, or older than the log, or the log torn at its end.
+    fs::remove_file(&table).unwrap();
+    assert_eq!(q.w.queue_status("main").unwrap().recent, before.recent);
+    let whole = fs::read(&log).unwrap();
+    let torn = [&whole[..], b"{\"time\":1,\"act"].concat();
+    fs::write(&log, torn).unwrap();
+    assert_eq!(q.w.queue_status("main").unwrap().recent, before.recent);
+    let c = q.put("c", &[("g", "x")]);
+    assert_eq!(c.id, 3);
+    assert_eq!(q.w.queue_events().unwrap().last().unwrap().action, "added");
+    // Edited, or cut short.
+    let whole = fs::read_to_string(&log).unwrap();
+    let edited = whole.replacen("sent-back", "landed", 1);
+    fs::write(&log, &edited).unwrap();
+    assert!(matches!(q.w.queue_events(), Err(RepoError::Corrupt(_))));
+    let short: String = whole.lines().take(2).map(|l| format!("{l}\n")).collect();
+    fs::write(&log, short).unwrap();
+    assert!(matches!(
+        q.w.queue_status("main"),
+        Err(RepoError::Corrupt(_))
+    ));
+}
+
+#[test]
+fn what_cannot_land_is_refused_at_the_door() {
+    let mut q = Q::new(&rules());
+    let by = agent("claude");
+    let add = |q: &Q, b: &str, onto: &str| {
+        q.w.queue_add(b, onto, "", &by, None, None)
+            .unwrap_err()
+            .to_string()
+    };
+    assert!(add(&q, "main", "main").contains("itself"));
+    q.branch("a", &[("f", "x")], &by);
+    assert!(add(&q, "a", "release").contains("release"));
+    assert!(add(&q, "nope", "main").contains("nope"));
+    q.add("a", &by);
+    assert_eq!(q.add("a", &by).id, 1, "twice is once");
+    drain(&mut q.lander());
+    assert!(add(&q, "a", "main").contains("already has"));
+    // No checks: nothing would be proven.
+    let mut q = Q::new("branch main\n");
+    q.branch("a", &[("f", "x")], &by);
+    assert!(add(&q, "a", "main").contains("check"));
+    // No shared repository.
+    let d = tempfile::tempdir().unwrap();
+    let alone = Repo::init(d.path()).unwrap();
+    fs::write(d.path().join(".sc-visibility"), "public **\n").unwrap();
+    fs::write(d.path().join(".sc-governance"), rules()).unwrap();
+    let opts = CommitOpts {
+        message: "x".into(),
+        by: person("x"),
+        ..Default::default()
+    };
+    alone.commit(&opts, None).unwrap();
+    alone.switch("b", None, true, &person("x")).unwrap();
+    alone.switch("main", None, false, &person("x")).unwrap();
+    let e = alone.queue_add("b", "main", "", &by, None, None);
+    assert!(e.unwrap_err().to_string().contains("sc init --bare"));
+}
+
+/// Many at once from many clones, some broken, some colliding: each either
+/// lands or comes back with a reason, and `main` works at every step.
+#[test]
+fn many_agents_at_once() {
+    let q = Q::new(&rules());
+    let n = 12;
+    std::thread::scope(|s| {
+        for i in 0..n {
+            let (hub, dir) = (&q.hub, q.d.path().join(format!("c{i}")));
+            s.spawn(move || {
+                let by = agent(&format!("a{i}"));
+                let (r, _) = Repo::clone_from(hub, &dir, &by, None, None).unwrap();
+                let name = format!("b{i}");
+                r.switch(&name, None, true, &by).unwrap();
+                let (file, text) = match i % 6 {
+                    0 => ("bad".to_string(), "x".to_string()),
+                    1 => ("start".to_string(), format!("{i}\n")),
+                    2 => (["left", "right"][i / 6].to_string(), "x".to_string()),
+                    _ => (format!("f{i}"), "x".to_string()),
+                };
+                fs::write(dir.join(file), text).unwrap();
+                let opts = CommitOpts {
+                    message: name.clone(),
+                    by: by.clone(),
+                    ..Default::default()
+                };
+                r.commit(&opts, None).unwrap();
+                r.queue_add(&name, "main", "", &by, None, None).unwrap();
+            });
+        }
+    });
+    let opts = LanderOpts {
+        retries: 0,
+        ..Default::default()
+    };
+    assert_eq!(drain(&mut q.lander_with(opts, None).unwrap()), None);
+    let done = q.w.queue_status("main").unwrap().recent;
+    assert_eq!(done.len(), n);
+    let count = |k: &str| {
+        let is = |e: &&QueueEntry| e.why.as_ref().is_some_and(|w| w.kind == k);
+        done.iter().filter(is).count()
+    };
+    // Two broken, one of the two that clash, one of the two that collide.
+    assert_eq!((count("check-failed"), count("conflict")), (3, 1));
+    let landed = done.iter().filter(|e| e.state == QueueState::Landed);
+    assert_eq!(landed.count(), n - 4);
+    q.main_always_worked();
+}
+
+fn sc(dir: &Path, home: &Path, args: &[&str]) -> (i32, String) {
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_sc"))
+        .args(args)
+        .current_dir(dir)
+        .env("SC_HOME", home)
+        .env_remove("SC_AGENT")
+        .env_remove("SC_VAULT_DIR")
+        .output()
+        .unwrap();
+    let text = [o.stdout, o.stderr].concat();
+    (o.status.code().unwrap(), String::from_utf8(text).unwrap())
+}
+
+/// The whole way with the real program, as an agent would use it.
+#[test]
+fn the_commands_from_adding_to_landing() {
+    let mut q = Q::new(&rules());
+    q.branch("a", &[("f", "x")], &agent("claude"));
+    q.branch("b", &[("bad", "x")], &agent("claude"));
+    let (w, home) = (q.w.root().to_path_buf(), q.d.path().join("home"));
+    let go = |args: &[&str]| sc(&w, &home, args);
+    let (code, out) = go(&["queue", "add", "a", "--note", "the first", "--json"]);
+    let e: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        (code, &e["id"], &e["state"]),
+        (0, &1.into(), &"waiting".into())
+    );
+    let (code, out) = go(&["queue", "add", "b"]);
+    assert_eq!(code, 0);
+    assert!(
+        out.contains("1 ahead of it") && out.contains("sc queue run"),
+        "{out}"
+    );
+    let (code, out) = go(&["queue", "run", "--once"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("landed #1") && out.contains("sent back #2"),
+        "{out}"
+    );
+    assert_eq!(go(&["queue", "wait", "1"]).0, 0);
+    let (code, out) = go(&["queue", "wait", "2"]);
+    assert_eq!(code, 1);
+    assert!(out.contains("bad is here"), "{out}");
+    let (_, out) = go(&["queue", "--json"]);
+    let s: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        (&s["schema"], &s["health"]),
+        (&"sc.queue/1".into(), &"works".into())
+    );
+    assert_eq!(s["recent"].as_array().unwrap().len(), 2);
+    let (_, out) = go(&["queue"]);
+    assert!(out.contains("works") && out.contains("no lander"), "{out}");
+    assert_eq!(go(&["queue", "log"]).1.lines().count(), 5);
+    assert_eq!(go(&["queue", "pause", "--reason", "demo"]).0, 0);
+    assert!(go(&["queue"]).1.contains("STOPPED"));
+    assert_eq!(go(&["queue", "resume"]).0, 0);
+    assert_eq!(go(&["queue", "show", "9"]).0, 2);
+}

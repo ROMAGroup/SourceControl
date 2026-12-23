@@ -7,9 +7,9 @@
 //! hash-chained log, which is the record; the table is a copy of it that
 //! names the log line it was built from. Design and limits: `docs/locks.md`.
 
+use super::chain::{self, Chained};
 use super::*;
 use std::collections::HashMap;
-use std::io::Seek;
 
 /// File holding the current locks, in the shared repository's `.sc/`.
 const LOCKS_FILE: &str = "locks.json";
@@ -77,11 +77,11 @@ pub struct LockEvent {
 /// The same person and the same agent (or both no agent). A person's lock
 /// is not an agent's lock, even an agent working for that person: the
 /// person may be editing the file by hand.
-fn same_holder(a: &By, b: &By) -> bool {
+pub(super) fn same_holder(a: &By, b: &By) -> bool {
     a.person == b.person && a.agent == b.agent
 }
 
-fn clean(s: &str, max: usize) -> String {
+pub(super) fn clean(s: &str, max: usize) -> String {
     s.chars()
         .filter(|c| !c.is_control() && !crate::text::is_format_char(*c))
         .take(max)
@@ -94,7 +94,7 @@ fn clean_note(note: &str) -> String {
 
 /// Names read back from the shared repository are shown to every reader,
 /// so they are cleaned like notes (RL-13).
-fn clean_by(b: &By) -> By {
+pub(super) fn clean_by(b: &By) -> By {
     let f = |o: &Option<String>| o.as_ref().map(|s| clean(s, MAX_NAME));
     By {
         person: f(&b.person),
@@ -103,37 +103,10 @@ fn clean_by(b: &By) -> By {
     }
 }
 
-fn line_hash(line: &[u8]) -> String {
-    crypto::hex(blake3::hash(line).as_bytes())
-}
-
-/// The complete lines of a log (a torn last line, left by a crash before
-/// its table was written, is not part of the record: RL-11), with the
-/// chain checked.
-fn parse_log(raw: &[u8]) -> Result<Vec<(LockEvent, String)>> {
-    let whole = match raw.iter().rposition(|&b| b == b'\n') {
-        Some(i) => &raw[..=i],
-        None => &[][..],
-    };
-    let mut prev = String::new();
-    let mut out = Vec::new();
-    for (n, line) in whole
-        .split(|&b| b == b'\n')
-        .filter(|l| !l.is_empty())
-        .enumerate()
-    {
-        let e: LockEvent = serde_json::from_slice(line)
-            .map_err(|e| RepoError::Corrupt(format!("{LOCKS_LOG} line {}: {e}", n + 1)))?;
-        if e.prev != prev {
-            return Err(RepoError::Corrupt(format!(
-                "{LOCKS_LOG} line {}: the chain is broken (a line was edited or removed)",
-                n + 1
-            )));
-        }
-        prev = line_hash(line);
-        out.push((e, prev.clone()));
+impl Chained for LockEvent {
+    fn prev(&mut self) -> &mut String {
+        &mut self.prev
     }
-    Ok(out)
 }
 
 /// Builds the table from the log.
@@ -165,7 +138,7 @@ impl Repo {
     /// The repository that holds the locks: the end of the chain of
     /// remotes (a clone of a clone shares its locks with the hub, RL-8),
     /// otherwise this one. Every hop must be the same repository.
-    fn lock_store(&self) -> Result<Option<Repo>> {
+    pub(super) fn lock_store(&self) -> Result<Option<Repo>> {
         let mut cur: Option<Repo> = None;
         let mut dirs = vec![self.dir.clone()];
         for _ in 0..MAX_HOPS {
@@ -197,54 +170,9 @@ impl Repo {
         )))
     }
 
-    fn read_log_raw(&self) -> Result<Vec<u8>> {
-        match read_capped(&self.dir.join(LOCKS_LOG), MAX_OBJECT) {
-            Ok(r) => Ok(r),
-            Err(RepoError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(vec![]),
-            Err(e) => Err(e),
-        }
-    }
-
-    /// The hash of the log's last complete line and the length of the
-    /// complete lines, read from its end only (RL-16).
-    fn log_tail(&self) -> Result<(String, u64)> {
+    fn parsed_lock_log(&self) -> Result<Vec<(LockEvent, String)>> {
         let p = self.dir.join(LOCKS_LOG);
-        let mut f = match fs::File::open(&p) {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((String::new(), 0)),
-            Err(e) => return Err(e.into()),
-        };
-        if fs::symlink_metadata(&p)?.file_type().is_symlink() {
-            return Err(RepoError::Corrupt(format!(
-                "{LOCKS_LOG} is a link; it must be a plain file"
-            )));
-        }
-        let len = f.metadata()?.len();
-        // A line holds at most a path, a note and names: well under this.
-        let take = len.min(1 << 20);
-        f.seek(io::SeekFrom::Start(len - take))?;
-        let mut buf = Vec::with_capacity(take as usize);
-        f.read_to_end(&mut buf)?;
-        let Some(end) = buf.iter().rposition(|&b| b == b'\n') else {
-            if take < len {
-                return Err(RepoError::Corrupt(format!(
-                    "{LOCKS_LOG}: its last 1 MiB holds no complete line"
-                )));
-            }
-            return Ok((String::new(), 0));
-        };
-        let complete = len - take + end as u64 + 1;
-        let body = &buf[..end];
-        let start = body.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-        if start == 0 && take < len {
-            // The last line is longer than the window: read it all.
-            let h = parse_log(&self.read_log_raw()?)?
-                .last()
-                .map(|(_, h)| h.clone())
-                .unwrap_or_default();
-            return Ok((h, complete));
-        }
-        Ok((line_hash(&body[start..]), complete))
+        chain::parse(&chain::read_raw(&p)?, &p)
     }
 
     /// The current locks. The table is trusted only when it names the
@@ -262,11 +190,11 @@ impl Repo {
             Err(RepoError::Io(e)) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
-        let (last, _) = self.log_tail()?;
+        let (last, _) = chain::tail::<LockEvent>(&self.dir.join(LOCKS_LOG))?;
         let mut t = match table {
             Some(t) if t.last == last => t,
             table => {
-                let events = parse_log(&self.read_log_raw()?)?;
+                let events = self.parsed_lock_log()?;
                 if let Some(t) = &table
                     && !t.last.is_empty()
                     && !events.iter().any(|(_, h)| *h == t.last)
@@ -287,34 +215,6 @@ impl Repo {
             l.note = clean_note(&l.note);
         }
         Ok(t)
-    }
-
-    /// Appends events to the log, chained to its last complete line, and
-    /// flushes. A torn last line (a crash mid-write) is cut off first.
-    /// Returns the hash of the new last line.
-    fn log_lock_events(&self, events: &mut [LockEvent]) -> Result<String> {
-        let p = self.dir.join(LOCKS_LOG);
-        let (mut prev, keep) = self.log_tail()?;
-        let mut out = Vec::new();
-        for e in events.iter_mut() {
-            e.prev = prev.clone();
-            let line = serde_json::to_vec(&e).map_err(|e| RepoError::Corrupt(e.to_string()))?;
-            prev = line_hash(&line);
-            out.extend_from_slice(&line);
-            out.push(b'\n');
-        }
-        let mut f = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&p)?;
-        if keep < f.metadata()?.len() {
-            f.set_len(keep)?;
-        }
-        f.seek(io::SeekFrom::End(0))?;
-        f.write_all(&out)?;
-        f.sync_all()?;
-        Ok(prev)
     }
 
     /// Runs `f` on the lock table under the store's lock, then writes the
@@ -339,7 +239,7 @@ impl Repo {
                     "too many locks: the table would be {size} bytes (limit {MAX_TABLE}); unlock some first"
                 )));
             }
-            t.last = s.log_lock_events(&mut events)?;
+            t.last = chain::append(&s.dir.join(LOCKS_LOG), &mut events)?;
             let raw =
                 serde_json::to_vec_pretty(&t).map_err(|e| RepoError::Corrupt(e.to_string()))?;
             vault::write_atomic(&s.dir.join(LOCKS_FILE), &raw)?;
@@ -550,7 +450,7 @@ impl Repo {
     pub fn lock_events(&self) -> Result<Vec<LockEvent>> {
         let store = self.lock_store()?;
         let s = store.as_ref().unwrap_or(self);
-        let events = parse_log(&s.read_log_raw()?)?;
+        let events = s.parsed_lock_log()?;
         // A log cut short at its end still chains: the table says where it
         // ended (RL-12).
         s.read_lock_table()?;

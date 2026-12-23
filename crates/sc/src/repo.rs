@@ -31,14 +31,19 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod chain;
 mod git;
 mod graph;
 mod held;
+mod lander;
 mod locks;
+mod queue;
 mod stream;
 pub use git::{BridgedBranch, ExportResult, GitOrigin, ImportOpts, ImportResult};
 use held::Before;
+pub use lander::{Lander, LanderOpts, Step};
 pub use locks::{FileLock, LockEvent};
+pub use queue::{Blocked, Entry as QueueEntry, QueueEvent, QueueState, QueueStatus, Why};
 use stream::{ChangedFile, Target, To, Was};
 
 /// Directory holding repository data, at the repository root.
@@ -978,6 +983,19 @@ pub struct Repo {
     graph: std::sync::Mutex<graph::Graph>,
     /// Rules files already parsed in this process, by content.
     rules: std::sync::Mutex<HashMap<String, Governance>>,
+    /// Limits on the checks this process runs here (the landing queue's).
+    limits: Option<std::sync::Arc<CheckLimits>>,
+}
+
+/// Limits on checks for a caller that cannot wait for ever on one that
+/// hangs (`sc queue run`). `sc verify` and `sc merge` have none.
+struct CheckLimits {
+    /// Longest one check may take.
+    each: std::time::Duration,
+    /// Set to end the running check and refuse the rest.
+    stop: AtomicBool,
+    /// Told the name of each check as it starts.
+    started: Box<dyn Fn(&str) + Send + Sync>,
 }
 
 /// A file in the working tree.
@@ -1039,6 +1057,7 @@ impl Repo {
             nodes: Default::default(),
             graph: Default::default(),
             rules: Default::default(),
+            limits: None,
         };
         repo.write_refs(&Refs {
             head: "main".into(),
@@ -1098,6 +1117,7 @@ impl Repo {
             nodes: Default::default(),
             graph: Default::default(),
             rules: Default::default(),
+            limits: None,
         })
     }
 
@@ -2343,7 +2363,7 @@ impl Repo {
                     }
                     copy_plain(&e.abs, &to)?;
                 }
-                Ok::<_, RepoError>(run_checks(&dir, &gov.checks))
+                self.run_checks(&dir, &gov.checks)
             })();
             let _ = fs::remove_dir_all(&dir);
             let run = run?;
@@ -3128,7 +3148,20 @@ impl Repo {
     /// conflicts are written into the files with markers and wait for a
     /// `sc commit`.
     pub fn merge(&self, branch: &str, by: &By, v: Option<&Vault>) -> Result<MergeResult> {
-        let theirs = self.resolve(branch)?;
+        self.merge_as(branch, branch, &format!("Merge {branch}"), by, v)
+    }
+
+    /// [`Repo::merge`] of any revision, under a name and a message of the
+    /// caller's: the landing queue merges the exact commit it was given.
+    fn merge_as(
+        &self,
+        rev: &str,
+        branch: &str,
+        message: &str,
+        by: &By,
+        v: Option<&Vault>,
+    ) -> Result<MergeResult> {
+        let theirs = self.resolve(rev)?;
         let ours = self
             .head()?
             .ok_or_else(|| RepoError::Usage("commit something first".into()))?;
@@ -3250,7 +3283,7 @@ impl Repo {
         }
         let c = self.commit(
             &CommitOpts {
-                message: format!("Merge {branch}"),
+                message: message.to_string(),
                 by: by.clone(),
                 allow_exposure: false,
                 skip_private: false,
@@ -4398,6 +4431,14 @@ impl Repo {
         Ok(())
     }
 
+    /// [`run_checks`], within this process's limits when it has any.
+    fn run_checks(&self, dir: &Path, checks: &[(String, String)]) -> Result<Vec<CheckRun>> {
+        match &self.limits {
+            None => Ok(run_checks(dir, checks)),
+            Some(l) => run_checks_within(dir, checks, l),
+        }
+    }
+
     /// Proves a commit: runs the checks that `into`'s rules name on a clean
     /// copy of exactly that commit, then **replays** them with every test
     /// file the change edited or deleted put back as it was. If the edited
@@ -4470,7 +4511,7 @@ impl Repo {
         let dir = scratch_dir("verify")?;
         let result = (|| {
             self.export(&snap, &dir, v)?;
-            let checks = run_checks(&dir, &gov.checks);
+            let checks = self.run_checks(&dir, &gov.checks)?;
             let mut replay_checks = Vec::new();
             let mut replay = "not-needed".to_string();
             // Only worth replaying if the change passes as it is.
@@ -4489,7 +4530,7 @@ impl Repo {
                         }
                     }
                 }
-                replay_checks = run_checks(&dir, &gov.checks);
+                replay_checks = self.run_checks(&dir, &gov.checks)?;
                 replay = if replay_checks.iter().all(|c| c.ok) {
                     "passed".into()
                 } else {
@@ -5067,34 +5108,7 @@ impl Repo {
         protected_branch: bool,
         v: Option<&Vault>,
     ) -> Result<(Vec<String>, bool)> {
-        for id in range {
-            let c = self.read_commit(id)?;
-            if let Some(agent) = &c.by.agent {
-                // On a protected branch every file must be readable to be
-                // judged; elsewhere an agent without the vault can merge
-                // what it can see.
-                let snap = |id: &str| {
-                    if protected_branch {
-                        self.snapshot(id, v)
-                    } else {
-                        self.snapshot_visible(id, v)
-                    }
-                };
-                let before = match c.parents.first() {
-                    Some(p) => snap(p)?,
-                    None => Snapshot::new(),
-                };
-                for ch in diff_snapshots(&before, &snap(id)?) {
-                    if let Some(line) = gov.agent_denied(agent, &ch.path) {
-                        return Err(RepoError::Governance(format!(
-                            "commit {} by agent {agent} changes {}, which {branch}'s rules (line {line}) reserve for people",
-                            &id[..12],
-                            ch.path
-                        )));
-                    }
-                }
-            }
-        }
+        self.check_agents_may(gov, branch, range, protected_branch, v)?;
         let protected: Vec<String> = if protected_branch {
             // Read only here: off a protected branch the base is not
             // needed, and a remote without the vault cannot read it all.
@@ -5145,6 +5159,47 @@ impl Repo {
             (None, over) => Ok((protected, over)),
             (Some(p), _) => Err(RepoError::Governance(p)),
         }
+    }
+
+    /// Refuses when a commit in `range` by an agent changes a path that
+    /// `branch`'s rules reserve for people.
+    fn check_agents_may(
+        &self,
+        gov: &Governance,
+        branch: &str,
+        range: &[String],
+        protected_branch: bool,
+        v: Option<&Vault>,
+    ) -> Result<()> {
+        for id in range {
+            let c = self.read_commit(id)?;
+            if let Some(agent) = &c.by.agent {
+                // On a protected branch every file must be readable to be
+                // judged; elsewhere an agent without the vault can merge
+                // what it can see.
+                let snap = |id: &str| {
+                    if protected_branch {
+                        self.snapshot(id, v)
+                    } else {
+                        self.snapshot_visible(id, v)
+                    }
+                };
+                let before = match c.parents.first() {
+                    Some(p) => snap(p)?,
+                    None => Snapshot::new(),
+                };
+                for ch in diff_snapshots(&before, &snap(id)?) {
+                    if let Some(line) = gov.agent_denied(agent, &ch.path) {
+                        return Err(RepoError::Governance(format!(
+                            "commit {} by agent {agent} changes {}, which {branch}'s rules (line {line}) reserve for people",
+                            &id[..12],
+                            ch.path
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The rule a set of approvals fails, if any: enough distinct approvers
@@ -6077,6 +6132,84 @@ fn run_checks(dir: &Path, checks: &[(String, String)]) -> Vec<CheckRun> {
             }
         })
         .collect()
+}
+
+/// [`run_checks`] with a time limit on each check, and an end to all of them
+/// when `limits.stop` is set (then an error: checks cut short say nothing
+/// about the commit). A check over its time limit has failed.
+fn run_checks_within(
+    dir: &Path,
+    checks: &[(String, String)],
+    limits: &CheckLimits,
+) -> Result<Vec<CheckRun>> {
+    let out_dir = scratch_dir("output")?;
+    let out = out_dir.join("output.txt");
+    let run = |(name, command): &(String, String)| -> Result<CheckRun> {
+        let stopped = || RepoError::Checks("the checks were stopped before they ended".into());
+        if limits.stop.load(Relaxed) {
+            return Err(stopped());
+        }
+        (limits.started)(name);
+        let t = std::time::Instant::now();
+        let ended = audit::run_check(command, dir, limits.each, &limits.stop, &out);
+        let ms = t.elapsed().as_millis() as u64;
+        if limits.stop.load(Relaxed) {
+            return Err(stopped());
+        }
+        let (status, said) = match ended {
+            Ok(Some(s)) => (Some(s), None),
+            Ok(None) => (
+                None,
+                Some(format!(
+                    "stopped: it was still running after {} minute(s)",
+                    limits.each.as_secs().div_ceil(60)
+                )),
+            ),
+            Err(e) => (None, Some(format!("could not start: {e}"))),
+        };
+        let (output_hash, mut tail) = output_end(&out)?;
+        if let Some(said) = said {
+            tail = format!("{tail}\n{said}").trim_start().to_string();
+        }
+        Ok(CheckRun {
+            name: name.clone(),
+            command: command.clone(),
+            ok: status.is_some_and(|s| s.success()),
+            exit: status.and_then(|s| s.code()),
+            ms,
+            output_hash,
+            tail,
+        })
+    };
+    let r = checks.iter().map(run).collect();
+    let _ = fs::remove_dir_all(&out_dir);
+    r
+}
+
+/// The hash of what a check printed, and its last 2,000 characters.
+fn output_end(p: &Path) -> Result<(String, String)> {
+    use io::Seek;
+    let mut f = match fs::File::open(p) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Ok((content_hash(b""), String::new()));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let mut h = blake3::Hasher::new();
+    h.update_reader(&mut f)?;
+    let len = f.metadata()?.len();
+    f.seek(io::SeekFrom::Start(len.saturating_sub(8_000)))?;
+    let mut end = Vec::new();
+    f.take(8_000).read_to_end(&mut end)?;
+    let text = String::from_utf8_lossy(&end);
+    let skip = text.chars().count().saturating_sub(2_000);
+    let tail = text
+        .chars()
+        .skip(skip)
+        .filter(|c| !c.is_control() || *c == '\n')
+        .collect();
+    Ok((crypto::hex(h.finalize().as_bytes()), tail))
 }
 
 /// One line for people about a conflict.

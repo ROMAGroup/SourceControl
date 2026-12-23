@@ -45,6 +45,7 @@ use std::fs;
 use std::io::Read;
 use std::path::Path;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 /// How bad a finding is, lowest first.
@@ -1537,6 +1538,32 @@ fn run_shell(
     timeout: Duration,
     out: &Path,
 ) -> std::io::Result<Option<std::process::ExitStatus>> {
+    let stop = AtomicBool::new(false);
+    run_shell_until(cmd, cwd, envs, python_isolated, timeout, &stop, out)
+}
+
+/// One of the rules' checks, in its usual environment, for at most
+/// `timeout` or until `stop` is set. What it prints goes to `out`.
+pub(crate) fn run_check(
+    cmd: &str,
+    cwd: &Path,
+    timeout: Duration,
+    stop: &AtomicBool,
+    out: &Path,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    run_shell_until(cmd, cwd, &[], false, timeout, stop, out)
+}
+
+/// [`run_shell`] that also ends when `stop` is set.
+fn run_shell_until(
+    cmd: &str,
+    cwd: &Path,
+    envs: &[(&str, &std::ffi::OsStr)],
+    python_isolated: bool,
+    timeout: Duration,
+    stop: &AtomicBool,
+    out: &Path,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
     let stdout = fs::File::create(out)?;
     let stderr = stdout.try_clone()?;
     let mut c = shell(cmd);
@@ -1564,11 +1591,14 @@ fn run_shell(
     }
     let mut child = c.spawn()?;
     let group = child.id();
-    let deadline = Instant::now() + timeout;
+    // A limit too long to represent is none.
+    let deadline = Instant::now().checked_add(timeout);
+    let out_of_time = || deadline.is_some_and(|d| Instant::now() >= d) || stop.load(Relaxed);
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break Some(s),
-            Ok(None) if Instant::now() >= deadline => {
+            Ok(None) if out_of_time() => {
+                stop_tree(group);
                 let _ = child.kill();
                 let _ = child.wait();
                 break None;
@@ -1583,6 +1613,20 @@ fn run_shell(
     };
     stop_group(group);
     Ok(status)
+}
+
+/// Ends a running command and what it started, while it can still be found
+/// by its parent: Windows has no groups to ask afterwards.
+fn stop_tree(_leader: u32) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &_leader.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
 }
 
 /// Kills an audit's whole process group. Unix only: on Windows a process

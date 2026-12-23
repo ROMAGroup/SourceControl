@@ -2,6 +2,7 @@
 //! for agents. Exit codes: 0 ok, 1 check failed, 2 usage or setup error.
 
 mod cli_outside;
+mod cli_queue;
 mod cli_repo;
 
 use clap::{Parser, Subcommand};
