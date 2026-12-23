@@ -658,7 +658,7 @@ fn limits(harness: &str) -> Step {
         std::process::exit(2);
     }
     run(
-        "limits in the real harness",
+        "every limit shown to hold in the real harness",
         "cargo",
         &[
             "test",

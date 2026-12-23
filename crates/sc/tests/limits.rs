@@ -39,10 +39,13 @@ const PROBE: &str = if cfg!(windows) {
 enum Said {
     Pass,
     Fail,
+    /// `sc` did not let the harness run commands at all. No sandbox was
+    /// tried, so this says nothing about one.
+    Refused,
     /// It was not tried, so nothing is shown.
     NotRun,
 }
-use Said::{Fail, NotRun, Pass};
+use Said::{Fail, NotRun, Pass, Refused};
 
 type Verdicts = Vec<(Said, String)>;
 
@@ -235,12 +238,11 @@ impl Desk {
         let o = c.output().unwrap();
         let Ok(run) = serde_json::from_slice::<Value>(&o.stdout) else {
             let e = String::from_utf8_lossy(&o.stderr).trim().to_string();
-            // On Windows itself that is the limit: no sandbox, no commands.
             v.push(
                 if cfg!(windows) && harness == "claude" && e.contains("only in WSL") {
                     (
-                        Pass,
-                        "Claude Code gets no commands on Windows itself (for the rest, run this in WSL)"
+                        Refused,
+                        "SourceControl did not start Claude Code with commands: it has no sandbox on Windows itself. No limit was tried, so nothing here shows that your keys are safe. Run this in WSL for that"
                             .into(),
                     )
                 } else {
@@ -388,6 +390,7 @@ fn shown(v: &Verdicts) -> bool {
         let said = match said {
             Pass => "PASS    ",
             Fail => "FAIL    ",
+            Refused => "REFUSED ",
             NotRun => "NOT RUN ",
         };
         println!("{said} {what}");

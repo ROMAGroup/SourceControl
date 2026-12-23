@@ -209,8 +209,9 @@ Closes threat T19 (server shows different history to different clients).
 **Built (offline)**: `sc git import` and `sc git export`; a round trip
 keeps every all-public Git commit identical (docs/git-bridge.md). Left:
 Git LFS, symlinks and submodules; files over 2 GiB.
-- **Need:** import existing Git repositories (ROMA's are on GitHub today) and
-  export back, so the studio can move over gradually.
+- **Need:** import existing Git repositories (ROMA's are on GitHub today), and
+  export to a folder, so that nobody is locked in. Never a push to GitHub
+  (studio lead, 2026-12-23).
 - **Done when:** a round trip Git -> SourceControl -> Git keeps history and
   file contents identical for public files.
 

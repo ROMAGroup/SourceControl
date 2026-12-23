@@ -5,8 +5,8 @@ the web, bring in GitHub repositories (all of one or a part), and use
 whichever agent program you prefer. This page is the feature plan and the
 security design. Asked for by the studio lead, 2026-12-22.
 
-SourceControl's home will be a machine ROMA runs itself, with GitHub as a
-source: [design.md](design.md#where-it-runs-direction) says what that asks of
+SourceControl's home will be a machine ROMA runs itself, and GitHub is
+only read from: [design.md](design.md#where-it-runs-direction) says what that asks of
 this feature. A shared repository can follow GitHub for everyone today.
 
 Threats: T150 to T189 in [security/threat-model.md](security/threat-model.md).
@@ -32,8 +32,8 @@ Extras beyond what was asked, and why each earns its place:
   acceptable if you can see where they went and say where they may go.
 
 Left out, with the reason: a web search of our own (it needs a paid or
-scraped service, and every harness brings its own search); posting to GitHub
-from an agent (a person's step; see "Open decisions").
+scraped service, and every harness brings its own search); sending
+anything to GitHub (decided: it is only read from).
 
 ## Reading the web
 `sc web fetch <url> [--from n] [--chars n] [--raw] [--json]`
@@ -349,7 +349,9 @@ github-repo ROMAGroup/*  # with `account`: the only repositories it is used for
   read your keys or send them out rests on settings `sc` writes for Claude
   Code and Codex, and neither has run with them here. `cargo xtask limits
   claude` (or `codex`), on a computer where it is signed in, tries it with
-  made-up secrets and says `PASS`, `FAIL` or `NOT RUN` for each limit.
+  made-up secrets and says `PASS`, `FAIL` or `NOT RUN` for each limit. On
+  Windows itself it says `REFUSED`: `sc` started nothing, and no limit was
+  tried.
 - On Windows itself Claude Code has no sandbox, so it gets no commands there
   without `--whole-computer`: use WSL. Codex brings a sandbox for Windows,
   not tried either.
@@ -403,5 +405,7 @@ github-repo ROMAGroup/*  # with `account`: the only repositories it is used for
 - Secrets in addresses are found by pattern; an encoded one passes.
 
 ## Open decisions
-- May agents post to GitHub (push a branch, open a pull request) from
-  SourceControl? Default: no; a person exports with `sc git export`.
+None. Decided by the studio lead, 2026-12-23: GitHub is only read from. No
+project has its home there, and neither `sc` nor an agent's tools send
+anything to it (a test watches every request). To hand work to somebody who
+uses Git, `sc git export` writes a Git repository into a folder.
