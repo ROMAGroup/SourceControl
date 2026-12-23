@@ -81,6 +81,8 @@ fn rules() -> &'static [Rule] {
                 ASSIGNED_ENTROPY,
             ),
             r("sc-vault-key", Block, r"sc-(?:vault|recovery|approver|runner)-key-v1:[0-9a-fA-F]{64}", None, 0.0),
+            // A sign-in to the host (crates/sc-host, docs/host.md).
+            r("sc-host-token", Block, r"\bsct_[0-9a-f]{64}\b", None, 0.0),
             r(
                 "aws-secret-key",
                 Block,
@@ -98,7 +100,7 @@ fn rules() -> &'static [Rule] {
 /// rule, in the order of [`rules`]. A line without any of these is not read
 /// further, so a trigger may be too broad but never too narrow
 /// (`triggers_miss_nothing`).
-const TRIGGERS: [(&str, &str); 15] = [
+const TRIGGERS: [(&str, &str); 16] = [
     ("private-key", "-----BEGIN "),
     ("aws-access-key", "AKIA|ASIA"),
     ("github-token", "gh[pousr]_|github_pat_"),
@@ -116,6 +118,7 @@ const TRIGGERS: [(&str, &str); 15] = [
         r"(?i:passw|pwd|secret|api[_-]?key|access[_-]?key|auth[_-]?token|access[_-]?token|private[_-]?key)|\xC5\xBF|\xE2\x84\xAA",
     ),
     ("sc-vault-key", "-key-v1:"),
+    ("sc-host-token", "sct_"),
     ("aws-secret-key", r"(?i:aws)|\xC5\xBF"),
     // What `is_server_ipv6` wants: three groups with a `::` before, between
     // or after them, or eight (here: five). A time of day, which most lines
@@ -1751,6 +1754,15 @@ mod tests {
         assert_eq!(kinds(&fake("AKIA", 16)), ["aws-access-key"]);
         assert_eq!(kinds(&fake("ghp_", 36)), ["github-token"]);
         assert_eq!(kinds(&fake("sk-ant-", 30)), ["anthropic-key"]);
+        let host = format!("{}_{}", "sct", "0a1b2c3d".repeat(8));
+        for line in [
+            host.clone(),
+            format!("SC_TOKEN={host}"),
+            format!("  \"{host}\","),
+        ] {
+            assert_eq!(kinds(&line), ["sc-host-token"], "{line}");
+        }
+        assert!(kinds(&host[..60]).is_empty() && kinds(&format!("{host}ff")).is_empty());
         assert_eq!(
             kinds(&format!("x = {}", fake("AIza", 35))),
             ["google-api-key"]
