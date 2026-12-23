@@ -18,6 +18,10 @@ RestartSec=5
 # Longer than SC_HOST_STOP_SECONDS, or a clean stop is cut off.
 TimeoutStopSec=90
 UMask=0077
+# SC_HOST_BACKUP_TO (docs/host.md, "Backup of everything") must be named here
+# too: the host can write nowhere else.
+#ReadWritePaths=/mnt/backup/sc-host
+#RequiresMountsFor=/mnt/backup
 StateDirectory=sc-host
 StateDirectoryMode=0700
 # Two for each of 1024 connections (its socket, and the file a push is

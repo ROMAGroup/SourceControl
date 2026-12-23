@@ -45,6 +45,9 @@ pub enum DbError {
         "the database is damaged ({0}): stop the host, and restore a backup if it does not start again"
     )]
     Damaged(String),
+    /// A repository, or a file of a backup, is damaged or missing.
+    #[error("{0}")]
+    Broken(String),
     /// Written by a newer version.
     #[error(
         "the database has schema {found}, newer than this sc-host knows ({known}): update sc-host"

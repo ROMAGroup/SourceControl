@@ -10,9 +10,9 @@ use clap::{Parser, Subcommand};
 use sc_host::accounts::AccountError;
 use sc_host::backup::{self, Keep};
 use sc_host::dir::{DataDir, Use, free_space};
-use sc_host::{DbError, clock};
+use sc_host::{DbError, clock, whole};
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 #[derive(Parser)]
@@ -102,7 +102,36 @@ enum Command {
         #[command(subcommand)]
         what: people::LogCommand,
     },
-    /// The database: check it, back it up, put a backup back
+    /// Copy everything (repositories, database, certificate authority) to
+    /// another disk, also while the host runs
+    Backup {
+        /// The directory there (or set SC_HOST_BACKUP_TO)
+        #[arg(long, value_name = "DIR")]
+        to: Option<PathBuf>,
+        /// Begin there although the backup made last should be there and is not
+        #[arg(long)]
+        anew: bool,
+    },
+    /// Put such a backup into an empty data directory, on any machine
+    Restore {
+        /// The directory of the backup
+        #[arg(long, value_name = "DIR")]
+        from: PathBuf,
+        /// Not the newest: one that `--list` names
+        #[arg(long, value_name = "TIME")]
+        at: Option<String>,
+        /// Only say which backups are there
+        #[arg(long, conflicts_with_all = ["check", "at", "keep_tokens"])]
+        list: bool,
+        /// Only rehearse it: read all of it and look for damage
+        #[arg(long, conflicts_with = "keep_tokens")]
+        check: bool,
+        /// Let every token, account and permission of the backup count again,
+        /// also ones taken away since it was made
+        #[arg(long)]
+        keep_tokens: bool,
+    },
+    /// The database alone: check it, back it up, put a backup back
     Db {
         #[command(subcommand)]
         what: DbCommand,
@@ -170,6 +199,21 @@ fn main() -> ExitCode {
                 )),
             }
         }
+        (
+            _,
+            Command::Restore {
+                from, list: true, ..
+            },
+        ) => moments(&from).map_err(AccountError::from),
+        (
+            _,
+            Command::Restore {
+                from,
+                at,
+                check: true,
+                ..
+            },
+        ) => rehearse(&from, at.as_deref()).map_err(AccountError::from),
         (None, _) => Err(DbError::Unsafe(
             "say where the host's data is: --data DIR or SC_HOST_DATA".into(),
         )
@@ -185,6 +229,16 @@ fn main() -> ExitCode {
                 only,
             },
         ) => people::invite(&d, account, label, days, &only),
+        (Some(d), Command::Backup { to, anew }) => run::back_up(&d, to, anew),
+        (
+            Some(d),
+            Command::Restore {
+                from,
+                at,
+                keep_tokens,
+                ..
+            },
+        ) => restore(&d, &from, at.as_deref(), keep_tokens),
         (Some(d), Command::Db { what }) => db(&d, what).map_err(AccountError::from),
         (Some(d), Command::Account { what }) => people::account(&d, what),
         (Some(d), Command::Repository { what }) => people::repository(&d, what),
@@ -222,6 +276,81 @@ fn main() -> ExitCode {
             })
         }
     }
+}
+
+/// "1 repository", "2 repositories".
+fn repositories(n: usize) -> String {
+    format!("{n} repositor{}", if n == 1 { "y" } else { "ies" })
+}
+
+fn moments(from: &Path) -> Result<Answer, DbError> {
+    let all = whole::moments(from)?;
+    Ok(good(all.join("\n"), json!({ "backups": all })))
+}
+
+/// What is wrong, one a line, and not without end.
+fn problems(all: &[String]) -> String {
+    const SHOWN: usize = 20;
+    let mut out: String = all.iter().take(SHOWN).map(|p| format!("\n  {p}")).collect();
+    if all.len() > SHOWN {
+        out += &format!("\n  and {} more (--json has all)", all.len() - SHOWN);
+    }
+    out
+}
+
+fn rehearse(from: &Path, at: Option<&str>) -> Result<Answer, DbError> {
+    let b = whole::check(from, at)?;
+    let is_good = b.problems.is_empty();
+    Ok(Answer {
+        text: if is_good {
+            format!(
+                "this backup can be restored: {} and the database, from {}",
+                repositories(b.repositories),
+                clock::stamp(b.at)
+            )
+        } else {
+            format!(
+                "this backup is DAMAGED ({}):{}\nA file in it that is not what it was: delete that file, and the next backup copies it again.",
+                b.moment,
+                problems(&b.problems)
+            )
+        },
+        json: json!(b),
+        good: is_good,
+    })
+}
+
+fn restore(
+    data: &Path,
+    from: &Path,
+    at: Option<&str>,
+    keep_tokens: bool,
+) -> Result<Answer, AccountError> {
+    let b = whole::restore(data, from, at, keep_tokens)?;
+    let rights = if keep_tokens {
+        "Tokens, accounts and permissions are as they were then, also ones taken away since. Look at them: `sc-host token list`, `sc-host account list`."
+    } else {
+        "Which rights were taken away since then, nobody can tell. So every token has ended, every account is off and nobody may do anything: `sc-host account on`, `sc-host grant`, `sc-host invite`."
+    };
+    let is_good = b.problems.is_empty();
+    let damage = if is_good {
+        String::new()
+    } else {
+        format!(
+            "\nNOT all of it is there. Whoever has a clone can push what is missing:{}",
+            problems(&b.problems)
+        )
+    };
+    Ok(Answer {
+        text: format!(
+            "restored: {} and the database, as of {}; {} tokens work\n{rights}{damage}",
+            repositories(b.repositories),
+            clock::stamp(b.at),
+            b.tokens
+        ),
+        json: json!(b),
+        good: is_good,
+    })
 }
 
 fn mb(bytes: u64) -> String {
@@ -336,23 +465,27 @@ fn db(data: &std::path::Path, what: DbCommand) -> Result<Answer, DbError> {
             let (bytes, wal, free) = (size(""), size("-wal"), free_space(d.root())?);
             let all = backup::list(&d)?;
             let newest = all.first().map(|p| backup::read_note(p)).transpose()?;
-            let age = newest
-                .as_ref()
-                .map(|n| (clock::now_ms() - n.at) / 3_600_000);
+            let hours = |at: i64| (clock::now_ms() - at) / 3_600_000;
+            let age = newest.as_ref().map(|n| hours(n.at));
+            let whole = whole::own(&d)?.and_then(|o| o.at);
             Ok(good(
                 format!(
-                    "database {}, log {}, free disk {}\nbackups: {}{}",
+                    "database {}, log {}, free disk {}\nbackups of it here: {}{}\nbackup of everything elsewhere: {}",
                     mb(bytes),
                     mb(wal),
                     mb(free),
                     all.len(),
                     age.map_or(" (make one: sc-host db backup)".into(), |h| format!(
                         ", the newest {h} h old"
-                    ))
+                    )),
+                    whole.map_or("NONE (make one: sc-host backup --to DIR)".into(), |at| {
+                        format!("{} h old", hours(at))
+                    })
                 ),
                 json!({
                     "bytes": bytes, "wal_bytes": wal, "free_bytes": free,
                     "backups": all.len(), "newest_backup_at": newest.map(|n| n.at),
+                    "whole_backup_at": whole,
                 }),
             ))
         }

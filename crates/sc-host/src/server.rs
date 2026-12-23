@@ -573,6 +573,7 @@ impl Host {
             "database": self.db.status(),
             "jobs": self.db.read("numbers", jobs::counts)?,
             "jobs_that_hang": self.workers.hung(),
+            "whole_backup_at": crate::whole::own(&self.dir)?.and_then(|o| o.at),
         }))
     }
 }

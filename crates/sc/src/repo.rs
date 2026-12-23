@@ -39,6 +39,7 @@ mod locks;
 mod parcel;
 mod sealed;
 mod stream;
+mod whole;
 pub(crate) use git::Mirror;
 pub use git::{BridgedBranch, ExportResult, GitOrigin, ImportOpts, ImportResult, tidy};
 use held::Before;
@@ -46,6 +47,7 @@ pub use locks::{FileLock, LockEvent};
 pub use parcel::{Incoming, Outgoing, Records};
 pub use sealed::{Absorbed, SEALED};
 use stream::{ChangedFile, Target, To, Was};
+pub use whole::ids_in;
 
 /// Directory holding repository data, at the repository root.
 pub const DIR: &str = ".sc";
@@ -3001,9 +3003,12 @@ impl Repo {
         if let Err(e) = self.read_held() {
             bad.push(e.to_string());
         }
-        let objects = self.dir.join("objects");
         let mut found: Vec<(String, PathBuf)> = Vec::new();
-        for shard in fs::read_dir(&objects)? {
+        let mut shards = Vec::from_iter(fs::read_dir(self.dir.join("objects"))?);
+        if let Some(also) = &self.also {
+            shards.extend(fs::read_dir(also)?);
+        }
+        for shard in shards {
             let shard = shard?;
             if !shard.file_type()?.is_dir() {
                 bad.push(format!(

@@ -68,7 +68,7 @@ fn odd(e: rcgen::Error) -> AccountError {
 }
 
 /// Puts `text` in place of `path` in one step, for its owner only.
-fn put(path: &Path, text: &[u8]) -> std::result::Result<(), DbError> {
+pub(crate) fn put(path: &Path, text: &[u8]) -> std::result::Result<(), DbError> {
     let tmp = path.with_extension("new");
     match fs::remove_file(&tmp) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),

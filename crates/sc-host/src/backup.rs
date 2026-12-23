@@ -11,6 +11,7 @@ use crate::dir::{self, DataDir, RESTORING, Use, beside, free_space, sync_dir};
 use crate::error::DbError;
 use crate::log;
 use crate::schema::{self, STEPS, Step};
+use crate::whole::FILLING;
 use crate::{accounts, record};
 use rusqlite::Connection;
 use rusqlite::backup::{Backup, StepResult};
@@ -154,7 +155,7 @@ fn write_new(p: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn note_of(backup: &Path) -> PathBuf {
+pub(crate) fn note_of(backup: &Path) -> PathBuf {
     beside(backup, ".json")
 }
 
@@ -165,10 +166,13 @@ fn room_for(dir: &Path, bytes: u64) -> Result<()> {
     Ok(())
 }
 
+/// Held while a backup is written to the directory it is in.
+pub(crate) const LOCK: &str = "backup.lock";
+
 /// Backups run one at a time, also from two programs; holding this means any
 /// partial file is left over from a run that was killed.
-fn only_one(dir: &Path) -> Result<sc::lockfile::Held> {
-    let p = dir.join("backup.lock");
+pub(crate) fn only_one(dir: &Path) -> Result<sc::lockfile::Held> {
+    let p = dir.join(LOCK);
     match dir::new_private_file(&p) {
         Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e.into()),
         _ => {}
@@ -216,6 +220,11 @@ fn taken_at(name: &str) -> Option<(&str, &str)> {
         && rnd.len() == 8
         && rnd.bytes().all(|b| b.is_ascii_hexdigit());
     ok.then_some((kind, at))
+}
+
+/// Whether a backup of ours could have this name.
+pub(crate) fn is_ours(name: &str) -> bool {
+    taken_at(name).is_some()
 }
 
 /// Copies what `from` sees at one moment to a new file in `dir`, checks the
@@ -433,7 +442,7 @@ pub fn list(d: &DataDir) -> Result<Vec<PathBuf>> {
 }
 
 /// Which of `names` (newest first) stay. Weeks are counted in days since 1970.
-fn staying<'a>(names: &[(&'a str, &str)], keep: Keep) -> BTreeSet<&'a str> {
+pub(crate) fn staying<'a>(names: &[(&'a str, &str)], keep: Keep) -> BTreeSet<&'a str> {
     let mut stay: BTreeSet<&str> = names.iter().take(keep.last.max(1)).map(|n| n.0).collect();
     let mut newest_of = |group: &dyn Fn(&str) -> String, many: usize| {
         let mut seen = BTreeSet::new();
@@ -548,6 +557,23 @@ pub fn restore(d: &DataDir, backup: &Path, keep_tokens: bool) -> Result<Restored
     made
 }
 
+/// Puts `backup` into a data directory that has no database yet and is
+/// marked as being filled; then takes the mark away. Returns how many tokens
+/// work.
+pub(crate) fn first_database(d: &DataDir, backup: &Path, keep_tokens: bool) -> Result<u64> {
+    let note = check(backup)?;
+    // From a try that was stopped just before the mark went.
+    remove_database(&d.db())?;
+    let incoming = d.root().join(INCOMING);
+    let (tokens, _) = prepare(d, &incoming, backup, &note, keep_tokens)?;
+    fs::rename(&incoming, d.db())?;
+    sync_dir(d.root())?;
+    step("in place", &d.db());
+    fs::remove_file(d.root().join(RESTORING))?;
+    sync_dir(d.root())?;
+    Ok(tokens)
+}
+
 /// The restored database until it takes its place.
 const INCOMING: &str = ".restore.db";
 /// In front of the name of the directory in the marker of a restore.
@@ -636,6 +662,11 @@ fn put_back(d: &DataDir) -> Result<()> {
         return Ok(());
     }
     let said = fs::read_to_string(&marker)?;
+    if said.starts_with(FILLING) {
+        return Err(DbError::Unsafe(
+            "a whole backup was not put back to its end: run `sc-host restore` again".into(),
+        ));
+    }
     // Written before anything was moved; one that was cut short says nothing.
     let aside = said
         .lines()

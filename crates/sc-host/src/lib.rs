@@ -23,5 +23,6 @@ pub mod server;
 pub mod setup;
 mod transfer;
 pub mod uploads;
+pub mod whole;
 
 pub use error::DbError;

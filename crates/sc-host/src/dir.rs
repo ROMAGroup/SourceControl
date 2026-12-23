@@ -100,7 +100,7 @@ impl DataDir {
         }
         if how != Use::Alone && root.join(RESTORING).exists() {
             return Err(bad(
-                "a restore did not finish: run `sc-host db restore` again".into(),
+                "a restore did not finish: run it again (`sc-host db restore`, or `sc-host restore` if it was a whole backup)".into(),
             ));
         }
         Ok(DataDir {
@@ -175,6 +175,32 @@ impl DataDir {
     }
 }
 
+/// A directory outside the data directory, made for this host's user only if
+/// `make`. It may be on a network drive: no database is opened there.
+pub(crate) fn elsewhere(path: &Path, make: bool) -> Result<PathBuf> {
+    if path.is_relative() {
+        return Err(bad(format!(
+            "name the backup's directory from the root, not {}",
+            path.display()
+        )));
+    }
+    match fs::metadata(path) {
+        Ok(m) if !m.is_dir() => {
+            return Err(bad(format!("{} is not a directory", path.display())));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound && make => private_dir(path)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(bad(format!("{} is not there", path.display())));
+        }
+        Err(e) => return Err(e.into()),
+    }
+    let root = fs::canonicalize(path)?;
+    refuse_repository(&root)?;
+    check_owner(&root)?;
+    Ok(root)
+}
+
 /// `path` with `suffix` added to its file name.
 pub(crate) fn beside(path: &Path, suffix: &str) -> PathBuf {
     let mut s = path.as_os_str().to_os_string();
@@ -212,7 +238,7 @@ pub(crate) fn new_private_file(p: &Path) -> io::Result<File> {
     o.open(p)
 }
 
-fn private_dir(p: &Path) -> io::Result<()> {
+pub(crate) fn private_dir(p: &Path) -> io::Result<()> {
     let mut b = fs::DirBuilder::new();
     b.recursive(true);
     #[cfg(unix)]

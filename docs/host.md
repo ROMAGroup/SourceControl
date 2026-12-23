@@ -9,7 +9,8 @@ against: threats T220 on in [security/threat-model.md](security/threat-model.md)
 ## What there is
 | Part | State |
 |------|-------|
-| Database, backups | built |
+| Database and its backups | built |
+| Backup of everything to another disk | built |
 | Accounts, tokens, limits, record | built |
 | Job queue | built |
 | Server: sign-in, health, numbers | built |
@@ -81,7 +82,8 @@ it. They stay outside every public repository, this one too: `cargo xtask
 details` looks for ones that got in here. What a clone, pull or push writes
 down about the host is its address in the working copy's `.sc/local/remote`,
 which is never sent anywhere. To move the host, stop it, copy its data directory
-with the permissions (`cp -a`), and start it there. The certificate authority is
+with the permissions (`cp -a`), and start it there; or put its backup there
+("Backup of everything"). The certificate authority is
 in it, so everyone who joined goes on trusting it; if its address changed, they
 say so with `sc host at`. Tokens and permissions go on working.
 
@@ -95,6 +97,8 @@ say so with `sc host at`. Tokens and permissions go on working.
 | `SC_HOST_CLIENT_CA` | none | with it, a client also needs a certificate signed by this CA |
 | `SC_HOST_FREE_GB` | 2 | disk space that always stays free |
 | `SC_HOST_STOP_SECONDS` | 30 | how long running work gets at a stop |
+| `SC_HOST_BACKUP_TO` | none | directory on another disk to which the running host copies everything |
+| `SC_HOST_BACKUP_HOURS` | 6 | how often |
 
 It does not start with settings that would leave a door open or let nobody in.
 - **A new certificate** is used within 30 seconds of the files changing. If it
@@ -235,6 +239,7 @@ repositories/<n>   the shared repositories, changed only by `sc`'s own code
 uploads/<n>        pushes that are coming in; empty when none is
 backups/           copies of it, each with a .json note beside it
 host.json tls/     what `setup` made: name, addresses, certificate authority
+backup.json        which host this is to its backup, and when that was made last
 host.lock use.lock who is using it; the system frees them when a program ends.
                    On Linux and macOS the directory itself is locked too, so
                    deleting them lets no second host in
@@ -296,7 +301,52 @@ host itself must remember.
   never edited: its checksum is stored, and a database made by other steps or
   by a newer version is refused.
 
-## Backup and restore
+## Backup of everything
+The host is the only home of what is in it: no copy is on GitHub or anywhere
+else but in people's clones. So give it a second disk.
+```sh
+sc-host backup --to /mnt/backup/sc-host      # also while the host runs
+sc-host restore --from /mnt/backup/sc-host --check   # rehearse: reads all of it
+sc-host restore --from /mnt/backup/sc-host   # into an empty data directory
+```
+With `SC_HOST_BACKUP_TO` set, the running host does it by itself every 6 hours
+and says in its log how it went. `sc-host db status` and `ask numbers` say when
+the last good one was made.
+- **What is in it:** repositories with their history, approvals and locks,
+  private files as the host has them (encrypted), the database, and what
+  `setup` made. Not in it: pushes that are still coming in, settings from the
+  environment, and a certificate of your own (`SC_HOST_CERT`).
+- **Each backup copies only what is new,** since an object never changes. Every
+  object is checked against its id on the way. Kept are the same number of
+  moments as below, each complete, however few files it added.
+- **Stopped at any point,** it leaves the earlier ones as they were. A file gets
+  its name when it is whole and on the disk, and a moment is written last.
+- **A damaged repository** does not end the backups of the others. It is named,
+  the command fails, and the last good copy of it stays until there is a
+  better one.
+- **On any machine:** `restore` fills an empty data directory, before `setup`.
+  The certificate authority comes along, so people's computers go on trusting
+  this host; if the address changed, `sc host at` tells them. It ends with a
+  check of every repository. Until it is done no host starts there; run it
+  again if it was stopped.
+- **Rights:** the machine that is gone was the only one to know which were
+  taken away since the backup. So nobody has any after a restore, and each
+  person gets a new invite. `--keep-tokens` lets those of the backup count.
+- **What was pushed since** comes back with the next push of whoever has it.
+- **An older moment:** `--list`, then `--at`. One damaged or spoiled repository:
+  restore into another directory and take it from there.
+- **Where to put it:** another disk of this machine, or a network drive. The
+  best is one that is somewhere else, since a fire or thief takes both. The
+  host never writes to a place that was its backup and is suddenly empty:
+  then the disk is not attached. Two hosts cannot share one.
+- **Whoever has it has the studio:** all code that is not private, and the
+  authority's key. It must be for the host's user only, like the data
+  directory; it is not encrypted, so encrypt a disk that leaves the house.
+- Repositories are copied one after the other, each at one moment of its own,
+  after the database. Objects of old backups stay for good, as they do on the
+  host.
+
+## Backup and restore of the database alone
 ```sh
 sc-host db backup                     # also while the host runs
 sc-host db restore --check <backup>   # rehearse: checks it and opens a scratch copy
@@ -317,10 +367,8 @@ sc-host db status --json
   the new one in. If it fails before that, nothing has changed. If it is cut
   off while it moves files, the host refuses to start until it is run again,
   with any backup: it first puts back what was there.
-- **Copy `backups/` to another disk.** On the same disk it helps against
-  mistakes, not against losing the disk. The repositories' files need a backup
-  of their own; there is no command for it yet.
-
+- **On the same disk** it helps against mistakes, not against losing the disk:
+  that is what a backup of everything is for.
 - **A restore gives back no right that was taken away.** Tokens revoked,
   people switched off and permissions removed since the backup stay so: they
   are read from the database being replaced, also when a restore that was cut
@@ -458,8 +506,7 @@ requests that changed them.
 - **`sc land` and the landing queue.** Needed: requests to put a pushed branch
   in the queue, follow it and take it out, with the token's name; and a job
   that lets the queue go on. The queue keeps its own files and rules.
-- A backup of the repositories themselves, and forgetting objects no branch
-  needs.
+- Forgetting objects no branch needs, on the host and in its backup.
 - **Windows** was compiled for, never run.
 - Power cuts are not tested, only `kill -9` (which leaves the system's own
   buffers intact), a full disk and damaged files.

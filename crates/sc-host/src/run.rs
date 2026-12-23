@@ -5,11 +5,12 @@ use clap::ValueEnum;
 use sc::host::{Address, Client, Way};
 use sc::sync::{Ask, Ready, Repositories};
 use sc_host::accounts::AccountError;
+use sc_host::backup::Keep;
 use sc_host::db::{self, Db};
 use sc_host::dir::{DataDir, Use};
 use sc_host::jobs::Limits;
 use sc_host::server::{Server, Settings, asked_to_stop};
-use sc_host::{DbError, clock, record, setup, uploads};
+use sc_host::{DbError, clock, record, setup, uploads, whole};
 use serde_json::json;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -103,6 +104,84 @@ async fn keep_certificate(dir: Arc<DataDir>) {
     }
 }
 
+fn backup_to() -> Option<PathBuf> {
+    var("SC_HOST_BACKUP_TO").map(PathBuf::from)
+}
+
+/// Copies everything to another disk.
+pub fn back_up(data: &Path, to: Option<PathBuf>, anew: bool) -> Result<Answer, AccountError> {
+    let to = to.or_else(backup_to).ok_or_else(|| {
+        AccountError::Bad("say where: --to DIR on another disk, or SC_HOST_BACKUP_TO".into())
+    })?;
+    if !data.exists() {
+        return Err(AccountError::Bad(format!(
+            "there is no data directory at {}",
+            data.display()
+        )));
+    }
+    let d = DataDir::open(data, Use::Beside)?;
+    let m = whole::backup(&d, &to, Keep::default(), anew)?;
+    let is_good = m.problems.is_empty();
+    let mut text = told(&m);
+    if m.same_disk {
+        text += "\nThis is the disk that has the data: if it breaks, both are gone. Name a directory on another one.";
+    }
+    if !is_good {
+        text += &format!(
+            "\nNOT everything was copied:{}",
+            crate::problems(&m.problems)
+        );
+    }
+    Ok(Answer {
+        text,
+        json: json!(m),
+        good: is_good,
+    })
+}
+
+fn told(m: &whole::Made) -> String {
+    format!(
+        "backed up: the database and {}, {} objects new, {} written",
+        crate::repositories(m.repositories),
+        m.new_objects,
+        crate::mb(m.bytes)
+    )
+}
+
+/// Backs up everything now and then while the host runs. A thread of its own:
+/// one that waits for a slow disk holds up nobody, and it ends with the
+/// program. What that leaves behind, the next backup removes.
+fn keep_backups(dir: Arc<DataDir>, to: PathBuf, every: Duration) {
+    let every = i64::try_from(every.as_millis()).unwrap_or(i64::MAX);
+    std::thread::spawn(move || {
+        let mut failed = false;
+        loop {
+            let last = whole::own(&dir).ok().flatten().and_then(|o| o.at);
+            let now = clock::now_ms();
+            // A clock that was wrong and ahead must not end the backups.
+            let due = last.is_none_or(|at| !(at..at.saturating_add(every)).contains(&now));
+            if due {
+                let made = whole::backup(&dir, &to, Keep::default(), false);
+                failed = match &made {
+                    Ok(m) => !m.problems.is_empty(),
+                    Err(_) => true,
+                };
+                match made {
+                    Ok(m) => {
+                        say(&told(&m));
+                        for p in m.problems.iter().take(20) {
+                            say(&format!("NOT in the backup: {p}"));
+                        }
+                    }
+                    Err(e) => say(&format!("NO backup was made: {e}")),
+                }
+            }
+            // After a failure not at once again: it would fill the log.
+            std::thread::sleep(Duration::from_secs(if failed { 3600 } else { 60 }));
+        }
+    });
+}
+
 /// Runs the host until it is asked to stop.
 pub fn run(data: &Path) -> Result<Answer, AccountError> {
     let bad = |e: String| AccountError::Bad(e);
@@ -130,6 +209,10 @@ pub fn run(data: &Path) -> Result<Answer, AccountError> {
     set.client_ca = var("SC_HOST_CLIENT_CA").map(PathBuf::from);
     set.floor = number("SC_HOST_FREE_GB", 2)?.saturating_mul(1_000_000_000);
     set.drain = Duration::from_secs(number("SC_HOST_STOP_SECONDS", 30)?);
+    let every = number("SC_HOST_BACKUP_HOURS", 6)?;
+    if every == 0 {
+        return Err(bad("SC_HOST_BACKUP_HOURS must be 1 or more".into()));
+    }
     // Out of file handles, the host could not even look after its disk.
     let files = 2 * set.places.all + 1000;
     if let Some(n) = open_files().filter(|n| *n < files) {
@@ -154,6 +237,16 @@ pub fn run(data: &Path) -> Result<Answer, AccountError> {
         .enable_all()
         .build()
         .map_err(DbError::from)?;
+    match backup_to() {
+        Some(to) => keep_backups(
+            dir.clone(),
+            to,
+            Duration::from_secs(every.saturating_mul(3600)),
+        ),
+        None => say(
+            "nothing copies this host to another disk: set SC_HOST_BACKUP_TO (docs/host.md, \"Backup of everything\")",
+        ),
+    }
     rt.block_on(async {
         if own {
             tokio::spawn(keep_certificate(dir.clone()));
