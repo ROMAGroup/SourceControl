@@ -323,15 +323,19 @@ sc-host jobs cancel 12
   runs, also after it was cancelled. A lease that ends gives the job to
   another, and a late answer is refused. When the host starts, everything the
   last one held is taken back.
-- **A try has a longest time,** 10 minutes unless its kind has another. Past it
-  the job is told to stop and taken away, the try counts, and a new thread
-  does the other work. Nothing can end a thread that hangs, and it may still
-  change its repository: until its code returns or the host restarts, neither
-  that job nor another that changes that repository runs. At most 16 threads
-  are replaced so. If more hang, fewer work, and when none does the queue
-  stands still, which `ready` says after 15 minutes.
+- **A try has a longest time,** an hour for a push and 10 minutes for the
+  rest. Past it the job is told to stop and taken away, the try counts, and a
+  new thread does the other work. Nothing can end a thread that hangs, and it
+  may still change its repository: until its code returns or the host
+  restarts, neither that job nor another that changes that repository runs. At
+  most 16 threads are replaced so. If more hang, fewer work, and when none does
+  the queue stands still, which `ready` says after 15 minutes. The log and
+  `sc-host ask numbers` say how many hang.
 - **The same key is the same job,** as long as it is remembered (7 days after it
   is done, 30 after it was given up).
+- **Cancelling** ends a waiting job at once and asks a running one to stop. A
+  push looks for that before it lands, not while it does. Its promised room and
+  its upload go, and the record says how it ended, also when it was given up.
 - **Failures** are tried again after 2 seconds, doubling up to 10 minutes, with
   a random part so that they do not all come back together. After 5 tries a
   job is given up, with its last reason. A try that could not run for a reason

@@ -25,6 +25,9 @@ const LIFE: Duration = Duration::from_secs(24 * 3600);
 /// What an object takes besides its bytes: a file is never smaller on disk,
 /// and without this a flood of tiny ones would cost its sender nothing.
 pub const EACH: u64 = 4096;
+/// How long one try may take to judge and land a push. The next goes on with
+/// what this one stored.
+const LONGEST_PUSH: Duration = Duration::from_secs(3600);
 /// Kinds of job.
 pub const PUSH: &str = "push";
 /// Removes an ended upload's directory.
@@ -288,12 +291,48 @@ pub fn going(v: &View<'_>) -> Result<Vec<i64>, DbError> {
         .collect())
 }
 
+/// Ends what a push held: its promise, its upload, the act in the record.
+fn over(
+    tx: &Tx<'_>,
+    p: &Payload,
+    used: u64,
+    outcome: Outcome,
+    note: String,
+) -> Result<(), DbError> {
+    quota::settle(tx, p.hold, (p.repository, p.person), used)?;
+    // Asked for again while this ran, it was promised room anew.
+    tx.run(
+        "DELETE FROM holds WHERE id = (SELECT hold FROM uploads WHERE id = ?1)",
+        [p.upload],
+    )?;
+    tx.run("DELETE FROM uploads WHERE id = ?1", [p.upload])?;
+    record::end_again(tx, p.line, outcome, Some(note))?;
+    Ok(())
+}
+
+/// Ends what a push held whose job was cancelled or given up without its
+/// code. Its files go with the next [`sweep`].
+pub fn let_go(tx: &Tx<'_>, job: &Job) -> Result<(), DbError> {
+    let Ok(p) = serde_json::from_str::<Payload>(&job.payload) else {
+        return Ok(());
+    };
+    let note = match job.state {
+        State::Cancelled => "cancelled",
+        _ => "given up",
+    };
+    over(tx, &p, 0, Outcome::Failed, note.into())
+}
+
 /// Does one push job.
-pub fn push(d: &DataDir, l: &Limits, job: &Job) -> Did {
+pub fn push(d: &DataDir, l: &Limits, job: &Job, handle: &Handle) -> Did {
     let Ok(p) = serde_json::from_str::<Payload>(&job.payload) else {
         return End::Never("its payload does not read".into()).into();
     };
-    let done = land(d, &p);
+    let done = match land(d, &p, handle) {
+        Ok(Some(done)) => Ok(done),
+        Ok(None) => return End::NotNow("told to stop".into(), Duration::ZERO).into(),
+        Err(e) => Err(e),
+    };
     // What goes to the client must not say where things lie here.
     let root = d.root().to_string_lossy().into_owned();
     let say = |e: &RepoError| e.to_string().replace(&root, "(host)");
@@ -324,14 +363,7 @@ pub fn push(d: &DataDir, l: &Limits, job: &Job) -> Did {
     };
     let l = l.clone();
     let also: Also = Arc::new(move |tx| {
-        quota::settle(tx, p.hold, (p.repository, p.person), used)?;
-        // Asked for again while this ran, it was promised room anew.
-        tx.run(
-            "DELETE FROM holds WHERE id = (SELECT hold FROM uploads WHERE id = ?1)",
-            [p.upload],
-        )?;
-        tx.run("DELETE FROM uploads WHERE id = ?1", [p.upload])?;
-        record::end_again(tx, p.line, outcome, Some(note.clone()))?;
+        over(tx, &p, used, outcome, note.clone())?;
         clean_later(tx, &l, p.upload)
     });
     Did {
@@ -374,8 +406,9 @@ fn judge(e: &RepoError) -> Judged {
 }
 
 /// The push itself. Safe to do again from the start: objects that are there
-/// stay, and a branch that is at the commit already stays.
-fn land(d: &DataDir, p: &Payload) -> Result<(Pushed, u64), RepoError> {
+/// stay, and a branch that is at the commit already stays. `None`: it was
+/// told to stop before it changed anything.
+fn land(d: &DataDir, p: &Payload, handle: &Handle) -> Result<Option<(Pushed, u64)>, RepoError> {
     let into = places::open(d, p.repository)?;
     if into.id() == p.of && into.branches()?.get(&p.branch) == Some(&p.tip) {
         let r = Pushed {
@@ -384,7 +417,7 @@ fn land(d: &DataDir, p: &Payload) -> Result<(Pushed, u64), RepoError> {
             commits: 0,
             objects: 0,
         };
-        return Ok((r, 0));
+        return Ok(Some((r, 0)));
     }
     let at = dir(d, p.upload).map_err(|e| RepoError::Setup(e.to_string()))?;
     if !at.exists() {
@@ -398,8 +431,12 @@ fn land(d: &DataDir, p: &Payload) -> Result<(Pushed, u64), RepoError> {
     }
     let bytes = size_of(&at.join(".sc").join("objects"))?;
     parcel.check_parcel(&into, &p.tip, &p.by, p.others)?;
+    // Judging can take long, and the job may be somebody else's by now.
+    if handle.stop() {
+        return Ok(None);
+    }
     let r = parcel.push(into.root(), &p.branch, &p.by, None, None)?;
-    Ok((
+    Ok(Some((
         Pushed {
             outcome: r.outcome.to_string(),
             tip: r.tip.unwrap_or_else(|| p.tip.clone()),
@@ -407,7 +444,7 @@ fn land(d: &DataDir, p: &Payload) -> Result<(Pushed, u64), RepoError> {
             objects: r.objects,
         },
         bytes,
-    ))
+    )))
 }
 
 /// Room the objects in an `objects/` directory take.
@@ -486,10 +523,11 @@ pub fn answer(j: &Job) -> Option<Result<Pushed, String>> {
 }
 
 /// Starts the threads that do this module's jobs.
-pub fn workers(d: Arc<DataDir>, db: Arc<Db>, l: Limits, n: usize) -> Result<Workers, DbError> {
+pub fn workers(d: Arc<DataDir>, db: Arc<Db>, mut l: Limits, n: usize) -> Result<Workers, DbError> {
+    l.longest_runs.push((PUSH, LONGEST_PUSH));
     let limits = l.clone();
-    let work = move |j: &Job, _: &Handle| match j.kind.as_str() {
-        PUSH => push(&d, &limits, j),
+    let work = move |j: &Job, h: &Handle| match j.kind.as_str() {
+        PUSH => push(&d, &limits, j, h),
         CLEAN => clean(&d, j).into(),
         _ => End::Never("this version has no such work".into()).into(),
     };

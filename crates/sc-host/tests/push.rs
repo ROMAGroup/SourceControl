@@ -13,7 +13,7 @@ use sc::transport::Framed;
 use sc_host::accounts::{self, Permission::*};
 use sc_host::db::{self, Db};
 use sc_host::dir::{DataDir, Use};
-use sc_host::jobs::{self, State};
+use sc_host::jobs::{self, Handle, State};
 use sc_host::limits::Rate;
 use sc_host::places;
 use sc_host::record::{self, Outcome};
@@ -990,7 +990,7 @@ fn t249_a_push_asked_for_again_while_it_runs_leaves_no_promise() {
         o.finish().unwrap();
     }
     uploads::seal(&d, &up, &[]).unwrap();
-    let did = uploads::push(&d, &limits, &job);
+    let did = uploads::push(&d, &limits, &job, &Handle::new(false));
     assert!(matches!(did.end, jobs::End::Done(_)), "{:?}", did.end);
     let l = limits.clone();
     let left = db
@@ -1002,6 +1002,135 @@ fn t249_a_push_asked_for_again_while_it_runs_leaves_no_promise() {
         .unwrap();
     assert_eq!(left, Some(0));
     assert_eq!(into.branches().unwrap().len(), 1);
+}
+
+/// A push that was handed over and waits in the queue: its job.
+struct Queued {
+    _tmp: tempfile::TempDir,
+    d: DataDir,
+    db: Db,
+    job: i64,
+}
+
+impl Queued {
+    fn new() -> Queued {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let d = DataDir::open(&root.join("data"), Use::Host).unwrap();
+        let db = Db::open(&d, db::Settings::default()).unwrap();
+        let a = fresh(&root.join("a"), "bob");
+        let tip = a.head().unwrap().unwrap();
+        let what = Announced {
+            of: a.id().into(),
+            branch: "main".into(),
+            tip: tip.clone(),
+            objects: 9,
+            bytes: 9000,
+        };
+        let l = jobs::Limits::default();
+        let (up, job) = db
+            .write("hand over", LONG, move |tx| {
+                accounts::add_account(tx, "bob", None, false, 1 << 30)?;
+                let id = accounts::add_repository(tx, "game", 1 << 30)?;
+                accounts::set_grant(tx, "bob", "game", Some(Push))?;
+                let t = accounts::Token::random()?;
+                accounts::make_token(tx, &t, "bob", "", None, &[])?;
+                let who = accounts::sign_in(tx, &t)?.unwrap();
+                let place = accounts::Place {
+                    id,
+                    name: "game".into(),
+                };
+                let up = uploads::begin(tx, &who, &place, &what, (1 << 40, 0)).unwrap();
+                let job = uploads::hand_over(tx, &l, &who, &place, false, "::1".into(), up.id, "x")
+                    .unwrap();
+                Ok::<_, accounts::AccountError>((up, job))
+            })
+            .unwrap();
+        places::open(&d, up.repository).unwrap();
+        let p = uploads::parcel(&d, &up).unwrap();
+        for id in &a.outgoing(&[tip], &[]).unwrap().objects {
+            let (total, bytes) = a.object_piece(id, 0, MAX_PAYLOAD).unwrap();
+            let mut o = p.incoming(id, total).unwrap();
+            o.add(&bytes).unwrap();
+            o.finish().unwrap();
+        }
+        uploads::seal(&d, &up, &[]).unwrap();
+        Queued {
+            _tmp: tmp,
+            d,
+            db,
+            job,
+        }
+    }
+
+    /// Promises, uploads and acts in the record that are still open, and how
+    /// the push ended there.
+    fn left(&self) -> (i64, Option<(Outcome, Option<String>)>) {
+        let open = self.db.read("left", |v| {
+            v.one(
+                "SELECT (SELECT count(*) FROM holds) + (SELECT count(*) FROM uploads)
+                     + (SELECT count(*) FROM record AS s WHERE result = 'started'
+                        AND NOT EXISTS (SELECT 1 FROM record WHERE ends = s.seq))",
+                [],
+                |r| r.get(0),
+            )
+        });
+        let l = self.db.read("record", |v| record::latest(v, 9)).unwrap();
+        let end = l.into_iter().find(|l| l.ends.is_some());
+        (open.unwrap().unwrap(), end.map(|l| (l.result, l.note)))
+    }
+}
+
+#[test]
+fn t236_a_push_that_is_cancelled_or_given_up_leaves_nothing_open() {
+    let failed = |why: &str| (0, Some((Outcome::Failed, Some(why.to_string()))));
+    // Cancelled while it waits.
+    let q = Queued::new();
+    assert_eq!(q.left(), (3, None));
+    let id = q.job;
+    q.db.write("cancel", LONG, move |tx| jobs::cancel(tx, id))
+        .unwrap();
+    assert_eq!(q.left(), failed("cancelled"));
+
+    // Given up because the host died in every try.
+    let q = Queued::new();
+    let l = jobs::Limits {
+        longest: Duration::ZERO,
+        ..jobs::Limits::default()
+    };
+    for left in (0..5).rev() {
+        let l = l.clone();
+        let taken = q.db.write("die", LONG, move |tx| {
+            let taken = jobs::claim(tx, &l, b"me")?.is_some();
+            jobs::recover(tx, &l)?;
+            Ok::<_, sc_host::DbError>(taken)
+        });
+        assert!(taken.unwrap());
+        std::thread::sleep(Duration::from_millis(5));
+        if left > 0 {
+            assert_eq!(q.left(), (3, None), "it can still be done");
+        }
+    }
+    assert_eq!(q.left(), failed("given up"));
+
+    // Cancelled while it runs: its code hears of it before it lands.
+    let q = Queued::new();
+    let l = jobs::Limits::default();
+    let id = q.job;
+    let job =
+        q.db.write("take", LONG, move |tx| {
+            let j = jobs::claim(tx, &l, b"me")?.unwrap();
+            jobs::cancel(tx, id)?;
+            Ok::<_, sc_host::DbError>(j)
+        })
+        .unwrap();
+    let did = uploads::push(&q.d, &jobs::Limits::default(), &job, &Handle::new(true));
+    assert!(matches!(did.end, jobs::End::NotNow(..)), "{:?}", did.end);
+    let into = places::open(&q.d, 1).unwrap();
+    assert!(
+        into.branches().unwrap().is_empty(),
+        "it landed all the same"
+    );
 }
 
 #[test]

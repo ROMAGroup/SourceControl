@@ -11,6 +11,7 @@ use crate::clock::steady_ms;
 use crate::db::{Db, Tx, View};
 use crate::error::DbError;
 use crate::record::words;
+use crate::uploads;
 use rusqlite::Row;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -428,6 +429,23 @@ pub fn end(tx: &Tx<'_>, l: &Limits, id: i64, holder: &[u8], how: End) -> Result<
     Ok(true)
 }
 
+/// [`end`] by others than the job's own code. What was kept for a job that
+/// is over goes with it.
+fn end_for(tx: &Tx<'_>, l: &Limits, id: i64, holder: &[u8], how: End) -> Result<bool, DbError> {
+    let mine = end(tx, l, id, holder, how)?;
+    if mine {
+        let_go(tx, id)?;
+    }
+    Ok(mine)
+}
+
+fn let_go(tx: &Tx<'_>, id: i64) -> Result<(), DbError> {
+    match get(tx, id)? {
+        Some(j) if j.ended.is_some() && j.kind == uploads::PUSH => uploads::let_go(tx, &j),
+        _ => Ok(()),
+    }
+}
+
 /// The pause after try number `tries`: doubling, up to the longest, and then
 /// anywhere between half and all of it, so that many failures of one cause
 /// do not all come back in the same moment.
@@ -453,7 +471,7 @@ pub fn tend(tx: &Tx<'_>, l: &Limits) -> Result<usize, DbError> {
     )?;
     let mut n = silent.len();
     for (id, holder) in silent {
-        end(
+        end_for(
             tx,
             l,
             id,
@@ -489,7 +507,7 @@ pub fn recover(tx: &Tx<'_>, l: &Limits) -> Result<usize, DbError> {
         |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)),
     )?;
     for (id, holder) in &cut {
-        end(
+        end_for(
             tx,
             l,
             *id,
@@ -532,7 +550,15 @@ pub fn cancel(tx: &Tx<'_>, id: i64) -> Result<bool, DbError> {
     let n = tx.run(
         "UPDATE jobs SET state = 'cancelled', ended = ?2, reason = 'cancelled' WHERE id = ?1 AND state IN ('waiting', 'dead')",
         (id, now),
-    )? + tx.run("UPDATE jobs SET stop = 1 WHERE id = ?1 AND state = 'running'", [id])?;
+    )?;
+    if n == 1 {
+        let_go(tx, id)?;
+        return Ok(true);
+    }
+    let n = tx.run(
+        "UPDATE jobs SET stop = 1 WHERE id = ?1 AND state = 'running'",
+        [id],
+    )?;
     Ok(n == 1)
 }
 
@@ -588,6 +614,11 @@ pub fn list(v: &View<'_>, state: Option<State>, n: u32) -> Result<Vec<Job>, DbEr
 pub struct Handle(Arc<AtomicBool>);
 
 impl Handle {
+    /// One that says from the start whether to stop.
+    pub fn new(stop: bool) -> Handle {
+        Handle(Arc::new(AtomicBool::new(stop)))
+    }
+
     /// Whether to stop at the next good moment and return [`End::NotNow`]:
     /// the job was cancelled or taken away, it ran for too long, or the host
     /// is stopping.
@@ -739,7 +770,7 @@ impl Workers {
         let _ = d.db.write("release jobs", WAIT, move |tx| {
             for (id, h) in left {
                 let why = "the host stopped before it ended".to_string();
-                end(tx, &l, id, &h, End::NotNow(why, Duration::ZERO))?;
+                end_for(tx, &l, id, &h, End::NotNow(why, Duration::ZERO))?;
             }
             Ok::<_, DbError>(())
         });
@@ -822,7 +853,7 @@ impl Desk {
                 claim_beside(tx, &d.limits, &h, &d.here().hung)
             }) {
                 Ok(Some(job)) => {
-                    let handle = Handle(Arc::new(AtomicBool::new(false)));
+                    let handle = Handle::new(false);
                     let mut here = self.here();
                     if self.closing.load(SeqCst) {
                         handle.0.store(true, SeqCst);
@@ -864,12 +895,10 @@ impl Desk {
         }
         for _ in 0..20 {
             let (l, h, how, id) = (self.limits.clone(), holder.clone(), how.clone(), job.id);
-            match self.db.write("end job", WAIT, move |tx| {
-                let mine = end(tx, &l, id, &h, how.end)?;
-                match how.also {
-                    Some(also) if mine => also(tx),
-                    _ => Ok(()),
-                }
+            match self.db.write("end job", WAIT, move |tx| match how.also {
+                Some(also) if end(tx, &l, id, &h, how.end.clone())? => also(tx),
+                Some(_) => Ok(()),
+                None => end_for(tx, &l, id, &h, how.end).map(|_| ()),
             }) {
                 Err(DbError::Closed | DbError::Damaged(_)) | Ok(_) => break,
                 // An answer too large to keep, or another broken rule.
@@ -878,7 +907,7 @@ impl Desk {
                     let why = End::Never("its answer could not be stored".into());
                     let _ = self
                         .db
-                        .write("end job", WAIT, move |tx| end(tx, &l, id, &h, why));
+                        .write("end job", WAIT, move |tx| end_for(tx, &l, id, &h, why));
                     break;
                 }
                 Err(_) => std::thread::sleep(LOOK),
@@ -919,7 +948,7 @@ impl Desk {
                     }
                     // If this write fails, their leases end instead.
                     for (id, h) in late {
-                        end(tx, &l, id, &h, End::Again("it ran for too long".into()))?;
+                        end_for(tx, &l, id, &h, End::Again("it ran for too long".into()))?;
                     }
                     tend(tx, &l)?;
                     Ok::<_, DbError>(lost)
