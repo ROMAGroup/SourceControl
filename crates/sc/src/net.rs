@@ -383,6 +383,9 @@ pub struct Req<'a> {
     /// Longest the whole request may take, redirects included (default:
     /// five minutes, and more for a large `limit`).
     pub time: Option<Duration>,
+    /// The address is one a site gave for this request, and may be signed
+    /// with a key of its own: not a secret of ours leaving.
+    pub given: bool,
 }
 
 /// Where a fetch is, for whoever limits and records it.
@@ -615,6 +618,9 @@ fn check_address(
 
 fn failed(at: &str, e: ureq::Error) -> NetError {
     match e {
+        ureq::Error::ConnectProxyFailed(m) => NetError::Failed(format!(
+            "{at}: the proxy this network goes through did not let it pass ({m})"
+        )),
         ureq::Error::Io(e) if inside(&e).is_some() => {
             NetError::Refused(inside(&e).expect("just seen").to_string())
         }
@@ -732,6 +738,16 @@ mod tests {
         for ip in ["127.0.0.1", "10.0.0.8", "169.254.169.254"] {
             assert!(matches!(to(ip), Err(NetError::Refused(_))), "{ip}");
         }
+    }
+
+    #[test]
+    fn t154_limits_are_asked_before_a_name_is_looked_up() {
+        // A refused name never reaches a name server. This one would be
+        // refused for where it leads, if that were asked first.
+        let c = Client::new().unwrap();
+        let u = Url::parse("https://10.0.0.1/").unwrap();
+        let r = c.fetch(&u, &Req::default(), &mut |_| Err("not listed".into()));
+        assert!(matches!(r, Err(NetError::NotAllowed(_))), "{r:?}");
     }
 
     #[test]

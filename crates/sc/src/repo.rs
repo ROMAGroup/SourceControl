@@ -32,11 +32,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod git;
+pub(crate) use git::{for_git, git as git_command};
 mod graph;
 mod held;
 mod locks;
 mod stream;
-pub use git::{BridgedBranch, ExportResult, GitOrigin, ImportOpts, ImportResult};
+pub(crate) use git::Mirror;
+pub use git::{BridgedBranch, ExportResult, GitOrigin, ImportOpts, ImportResult, tidy};
 use held::Before;
 pub use locks::{FileLock, LockEvent};
 use stream::{ChangedFile, Target, To, Was};
@@ -734,7 +736,7 @@ pub fn check_branch_name(name: &str) -> Result<()> {
 /// no control or invisible format characters, not inside `.sc`. Paths come
 /// from trees another client wrote, so a hostile tree must not be able to
 /// write outside the working tree.
-fn check_stored_path(p: &str) -> Result<()> {
+pub(crate) fn check_stored_path(p: &str) -> Result<()> {
     let bad = p.is_empty()
         || p.len() > 4096
         || p.starts_with('/')
@@ -1151,7 +1153,7 @@ impl Repo {
 
     /// Takes the repository lock, waiting up to `SC_LOCK_WAIT` seconds for
     /// another command to finish, and clears what a crashed one staged.
-    fn lock(&self) -> Result<RepoLock> {
+    pub(crate) fn lock(&self) -> Result<RepoLock> {
         let p = self.dir.join("lock");
         let held =
             crate::lockfile::lock(&p, crate::lockfile::wait()?)?.ok_or(RepoError::Locked(p))?;
@@ -1314,6 +1316,67 @@ impl Repo {
         // Every caller holds the lock: remember the generations worked out.
         self.save_graph();
         self.write_refs(refs)
+    }
+
+    /// True for the shared side: no working tree.
+    pub fn is_bare(&self) -> bool {
+        self.bare
+    }
+
+    /// In a repository that follows one on GitHub, `github/...` moves with
+    /// GitHub alone: one commit or push of ours on it and it could never
+    /// follow again (RV96-29).
+    fn check_not_followed(&self, branch: &str) -> Result<()> {
+        if branch.starts_with(crate::github::link::PREFIX)
+            && crate::github::link::follows(&self.root)
+        {
+            return Err(RepoError::Usage(format!(
+                "{branch} only follows GitHub: `sc github pull` moves it and nothing else does. Work on a branch of your own (`sc switch -c NAME` takes your changes along)"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether `branch` holds commit `id`.
+    pub(crate) fn holds(&self, branch: &str, id: &str) -> Result<bool> {
+        match self.read_refs()?.branches.get(branch) {
+            Some(tip) => self.is_ancestor(id, tip),
+            None => Ok(false),
+        }
+    }
+
+    /// Whether `branch` holds a commit that `old` had and `new` has not: one
+    /// that was dropped when a history was rewritten. Not for ids that are no
+    /// commits here.
+    pub(crate) fn has_dropped(&self, branch: &str, old: &str, new: &str) -> bool {
+        let look = || -> Result<bool> {
+            let Some(mine) = self.read_refs()?.branches.get(branch).cloned() else {
+                return Ok(false);
+            };
+            let (had, has) = (self.ancestors(old)?, self.ancestors(new)?);
+            let mine = self.ancestors(&mine)?;
+            Ok(had.iter().any(|c| !has.contains(c) && mine.contains(c)))
+        };
+        look().unwrap_or(false)
+    }
+
+    /// Keeps `old`, about to leave `branch`, on a backup branch and names it.
+    /// A name already taken is never reused or skipped: a branch pushed under
+    /// the expected name would otherwise leave the old commits on no branch
+    /// (RH-13).
+    fn back_up(&self, refs: &mut Refs, branch: &str, old: &str, by: &By) -> Result<String> {
+        let base = format!("backup/{branch}-{}", &old[..8]);
+        let mut name = base.clone();
+        let mut n = 1;
+        while let Some(t) = refs.branches.get(&name) {
+            if t == old {
+                return Ok(name);
+            }
+            n += 1;
+            name = format!("{base}-{n}");
+        }
+        self.move_branch(refs, &name, Some(old.to_string()), "backup", by)?;
+        Ok(name)
     }
 
     /// Current branch name.
@@ -1794,6 +1857,19 @@ impl Repo {
         }
     }
 
+    /// Contents of `path` on branch `branch`, if both are there and can be
+    /// read.
+    pub(crate) fn read_file_at(
+        &self,
+        branch: &str,
+        path: &str,
+        v: Option<&Vault>,
+    ) -> Option<Vec<u8>> {
+        let commit = self.resolve(branch).ok()?;
+        let s = self.snapshot_visible(&commit, v).ok()?;
+        self.read_entry(s.get(path)?, v).ok()
+    }
+
     /// Contents of one file in a commit.
     pub fn read_file(&self, commit: &str, path: &str, v: Option<&Vault>) -> Result<Vec<u8>> {
         let s = self.snapshot(commit, v)?;
@@ -2122,6 +2198,7 @@ impl Repo {
     pub fn commit(&self, opts: &CommitOpts, v: Option<&Vault>) -> Result<CommitResult> {
         let _lock = self.lock()?;
         let mut refs = self.read_refs()?;
+        self.check_not_followed(&refs.head)?;
         let parent = refs.branches.get(&refs.head).cloned();
         let merge = self.read_merge_state();
         let pol = Policy::load(&self.root)?;
@@ -2692,7 +2769,7 @@ impl Repo {
     /// Whether `anc` is `desc` or one of its ancestors. Stops as soon as it
     /// meets `anc`, so checking a push that only adds commits reads just
     /// those commits, not the whole history.
-    fn is_ancestor(&self, anc: &str, desc: &str) -> Result<bool> {
+    pub(crate) fn is_ancestor(&self, anc: &str, desc: &str) -> Result<bool> {
         self.is_ancestor_fast(anc, desc)
     }
 
@@ -2969,6 +3046,7 @@ impl Repo {
         if refs.branches.contains_key(name) {
             return Err(RepoError::Usage(format!("branch {name:?} already exists")));
         }
+        self.check_not_followed(name)?;
         let id = match at {
             Some(r) => self.resolve(r)?,
             None => refs.branches.get(&refs.head).cloned().ok_or_else(|| {
@@ -3021,6 +3099,47 @@ impl Repo {
         refs.head = name.to_string();
         self.write_refs(&refs)?;
         self.landed(&next)
+    }
+
+    /// Whether the changed files `dirty` are already as `next` has them: what
+    /// a move to `next` leaves when it is stopped before the branch moves.
+    /// Going on then loses nothing.
+    fn already_there(&self, dirty: &[String], next: &Snapshot) -> Result<bool> {
+        for p in dirty {
+            check_stored_path(p)?;
+            let abs = self.root.join(p);
+            let there = match (next.get(p), fs::symlink_metadata(&abs)) {
+                (Some(e), Ok(m)) => {
+                    m.is_file() && hash_file(&abs, e.class == Class::Public)? == e.key
+                }
+                (None, Err(e)) => e.kind() == io::ErrorKind::NotFound,
+                _ => false,
+            };
+            if !there {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// [`Repo::refuse_dirty`], unless a move to `next` was stopped on its way
+    /// and everything changed is already as it will be. `cur` becomes what
+    /// was found, for [`Repo::checkout`].
+    fn clean_or_going_on(&self, cur: &mut Snapshot, next: &Snapshot) -> Result<Vec<WorkEntry>> {
+        let dirty = match self.refuse_dirty() {
+            Err(RepoError::Dirty(d)) => d,
+            r => return r,
+        };
+        if !self.already_there(&dirty, next)? {
+            return Err(RepoError::Dirty(dirty));
+        }
+        for p in dirty {
+            match next.get(&p) {
+                Some(e) => cur.insert(p, e.clone()),
+                None => cur.remove(&p),
+            };
+        }
+        Ok(self.head_and_working()?.1)
     }
 
     /// Makes the working tree go from `cur`, which it was found to be, to
@@ -3135,12 +3254,18 @@ impl Repo {
         let ours = self
             .head()?
             .ok_or_else(|| RepoError::Usage("commit something first".into()))?;
+        self.check_not_followed(&self.current_branch()?)?;
         if self.read_merge_state().is_some() {
             return Err(RepoError::Usage(
                 "a merge is already in progress: commit or `sc merge --abort`".into(),
             ));
         }
-        let work = self.refuse_dirty()?;
+        let mut found = self.snapshot_visible(&ours, v)?;
+        let work = if self.is_ancestor(&ours, &theirs)? {
+            self.clean_or_going_on(&mut found, &self.snapshot_visible(&theirs, v)?)?
+        } else {
+            self.refuse_dirty()?
+        };
         if self.ancestors(&ours)?.contains(&theirs) {
             return Ok(MergeResult {
                 outcome: "up-to-date",
@@ -3151,7 +3276,6 @@ impl Repo {
             });
         }
         let base = self.merge_base(&ours, &theirs)?;
-        let o = self.snapshot_visible(&ours, v)?;
         let t = self.snapshot_visible(&theirs, v)?;
         let here = self.current_branch()?;
         let gov = self.branch_rules(&here, Some(&ours), v)?;
@@ -3190,7 +3314,7 @@ impl Repo {
             let _lock = self.lock()?;
             let mut refs = self.read_refs()?;
             self.still_at(&refs, &ours)?;
-            self.checkout(&o, &t, &BTreeMap::new(), &work, v)?;
+            self.checkout(&found, &t, &BTreeMap::new(), &work, v)?;
             let head = refs.head.clone();
             self.move_branch(&mut refs, &head, Some(theirs.clone()), "fast-forward", by)?;
             self.landed(&t)?;
@@ -3206,6 +3330,7 @@ impl Repo {
         let lines: Vec<String> = plan.conflicts.iter().map(conflict_line).collect();
         let _lock = self.lock()?;
         self.still_at(&self.read_refs()?, &ours)?;
+        let o = self.snapshot_visible(&ours, v)?;
         let mut wrote = Snapshot::new();
         for (p, e) in &plan.result {
             if o.contains_key(p) {
@@ -3223,7 +3348,7 @@ impl Repo {
             }
         }
         // Write the merged tree.
-        self.checkout(&o, &plan.result, &plan.contents, &work, v)?;
+        self.checkout(&found, &plan.result, &plan.contents, &work, v)?;
         let state = serde_json::to_vec(&LocalMerge {
             theirs: theirs.clone(),
             branch: branch.to_string(),
@@ -6004,7 +6129,7 @@ enum CheckStatus {
 
 /// A new directory in the system's temporary folder, readable only by its
 /// owner: with a vault it can hold private files in plaintext (RT AU-10).
-fn scratch_dir(what: &str) -> Result<PathBuf> {
+pub(crate) fn scratch_dir(what: &str) -> Result<PathBuf> {
     let d = std::env::temp_dir().join(format!("sc-{what}-{}", random_hex(8)?));
     stream::private_dir().create(&d)?;
     Ok(d)
@@ -6125,13 +6250,12 @@ fn moves(
 
 /// Checks that a set of file paths can all be checked out together (each
 /// path on its own is [`check_stored_path`]'s job): no two differ only in case, and no path is inside another
-/// that is a file (RT2-X01). Every directory above each path is looked up,
-/// not just the neighbouring path in sorted order: `x.txt` sorts between
-/// `x` and `x/y`. With `fold_dirs`, a file and a directory that differ only
+/// that is a file (RT2-X01; `x.txt` sorts between `x` and `x/y`, so `/` is
+/// sorted first). With `fold_dirs`, a file and a directory that differ only
 /// in case (`X` and `x/y`) are refused too: that is for new commits, which
 /// must work on Windows and macOS. Reading history leaves it off, so a tree
 /// an older build accepted stays readable.
-fn check_checkout_paths<'a>(
+pub(crate) fn check_checkout_paths<'a>(
     what: &str,
     paths: impl IntoIterator<Item = &'a String>,
     fold_dirs: bool,
@@ -6168,20 +6292,35 @@ fn check_checkout_paths<'a>(
             ));
         }
     }
-    let exact: HashSet<&str> = paths.iter().map(|p| p.as_str()).collect();
-    for p in &paths {
-        // Each directory above `p` is folded on its own: folding can change
-        // a string's length, so an index into the folded whole path would
-        // cut in the wrong place or inside a character (RA-3, RA-4).
-        let clash = p
-            .match_indices('/')
-            .map(|(i, _)| i)
-            .find(|&i| exact.contains(&p[..i]) || (fold_dirs && folded.contains(&fold(&p[..i]))));
-        if let Some(i) = clash {
-            return Err(format!(
-                "{what}: {p:?} is inside {:?}, which is also a file",
-                &p[..i]
-            ));
+    // Sorted with `/` before every other character, what is inside a name
+    // comes right after it. So neighbours tell, in one pass: looking up every
+    // folder above every path takes time that grows with the square of the
+    // depth (RV96-15).
+    let mut spellings: Vec<Vec<(String, &String)>> =
+        vec![paths.iter().map(|p| ((*p).clone(), *p)).collect()];
+    if fold_dirs {
+        spellings.push(paths.iter().map(|p| (fold(p), *p)).collect());
+    }
+    for mut list in spellings {
+        let key = |c: u8| if c == b'/' { 0 } else { c };
+        list.sort_unstable_by(|a, b| a.0.bytes().map(key).cmp(b.0.bytes().map(key)));
+        for w in list.windows(2) {
+            let ((file, _), (inside, p)) = (&w[0], &w[1]);
+            if inside
+                .strip_prefix(file.as_str())
+                .is_some_and(|r| r.starts_with('/'))
+            {
+                // Counted in folders, not characters: folding can change a
+                // string's length (RA-3, RA-4).
+                let i = p
+                    .match_indices('/')
+                    .nth(file.matches('/').count())
+                    .map_or(p.len(), |(i, _)| i);
+                return Err(format!(
+                    "{what}: {p:?} is inside {:?}, which is also a file",
+                    &p[..i]
+                ));
+            }
         }
     }
     Ok(())
@@ -6272,7 +6411,7 @@ fn superscript_device(c: &str) -> bool {
 /// `ß` on the first pass, while `ß` goes to `ss` (RV-8). NFC runs again at
 /// the end, because a case change can leave a string NFC would compose
 /// (`Ϊ́` lower-cases to `ϊ` plus an accent, which is `ΐ`, RV-9).
-fn fold_name(s: &str) -> String {
+pub(crate) fn fold_name(s: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
     s.nfc()
         .flat_map(char::to_uppercase)
@@ -6624,6 +6763,7 @@ impl Repo {
         if old.as_deref() == Some(tip) {
             return Ok("up-to-date");
         }
+        self.check_not_followed(branch)?;
         self.check_received_rules(refs, branch, old.as_deref(), tip, v)?;
         self.check_received_names(refs, old.as_deref(), tip)?;
         if !self.bare && refs.head == branch && old.is_some() {
@@ -6819,15 +6959,23 @@ impl Repo {
     /// Agent rules and freezes are checked as for a local merge,
     /// fast-forwards included. No new file contents are made, so nothing
     /// new needs a secret scan.
-    fn land_here(
+    ///
+    /// `follows`: `from` follows GitHub. Its history never holds rules or
+    /// private files of our own, so those standing on `onto` alone are no
+    /// reason to stop, or one of them would stop every pull (they are the
+    /// ones that hold). What comes in must then be public by them, and no
+    /// new path, which could be that of a private file, comes in beside them.
+    pub(crate) fn land_here(
         &self,
         from: &str,
         tip: &str,
         onto: &str,
+        follows: bool,
         by: &By,
         v: Option<&Vault>,
     ) -> Result<(&'static str, String)> {
         check_branch_name(onto)?;
+        self.check_not_followed(onto)?;
         let _lock = self.lock()?;
         let mut refs = self.read_refs()?;
         let Some(cur) = refs.branches.get(onto).cloned() else {
@@ -6887,7 +7035,13 @@ impl Repo {
             self.read_commit(&cur)?,
             self.read_commit(tip)?,
         );
-        if co.private != cb.private || ct.private != cb.private {
+        // Nothing of ours stands here, so nothing of ours can be hit.
+        if follows && ff && self.same_rules(&cur, tip, v)? {
+            self.receive_locked(&mut refs, onto, tip, by, v)?;
+            return Ok(("fast-forward", tip.to_string()));
+        }
+        let ours_private = co.private != cb.private;
+        if ours_private && !follows || ct.private != cb.private {
             return Err(local(format!(
                 "private files changed since {from} left {onto}"
             )));
@@ -6904,7 +7058,7 @@ impl Repo {
             .filter(|p| p.starts_with(".sc-"))
             .collect();
         for p in rules {
-            if !(sb.get(p) == so.get(p) && sb.get(p) == st.get(p)) {
+            if !((follows || sb.get(p) == so.get(p)) && sb.get(p) == st.get(p)) {
                 return Err(local(format!(
                     "{p} changed: what is public and the rules are merged by a person or an agent on its own side"
                 )));
@@ -6914,6 +7068,10 @@ impl Repo {
             self.receive_locked(&mut refs, onto, tip, by, v)?;
             return Ok(("fast-forward", tip.to_string()));
         }
+        let ours = match so.get(policy::POLICY_FILE) {
+            Some(e) => Policy::parse(&String::from_utf8_lossy(&self.get_object("blob", &e.key)?))?,
+            None => Policy::parse("")?,
+        };
         let mut files: BTreeMap<String, String> =
             so.iter().map(|(p, e)| (p.clone(), e.key.clone())).collect();
         let mut both = Vec::new();
@@ -6924,6 +7082,16 @@ impl Repo {
                 continue; // the same on both sides, or only ours changed
             }
             if eb == eo {
+                if follows && et.is_some() {
+                    if ours_private && eo.is_none() {
+                        return Err(local(format!(
+                            "{p} is new, and {onto} holds private files, whose names cannot be read here"
+                        )));
+                    }
+                    if ours.classify(p) != Class::Public {
+                        return Err(local(format!("{p} is not public by the rules on {onto}")));
+                    }
+                }
                 match et {
                     Some(e) => files.insert(p.clone(), e.key.clone()),
                     None => files.remove(p),
@@ -7033,7 +7201,7 @@ impl Repo {
         let mut res = self.push(remote, branch, by, v, remote_vault)?;
         let tip = res.tip.clone().expect("push reports its tip");
         let to = Repo::open(remote)?;
-        let (outcome, new_tip) = to.land_here(branch, &tip, onto, by, remote_vault)?;
+        let (outcome, new_tip) = to.land_here(branch, &tip, onto, false, by, remote_vault)?;
         res.branch = onto.to_string();
         res.outcome = outcome;
         res.tip = Some(new_tip);
@@ -7102,6 +7270,7 @@ impl Repo {
         if old.as_deref() == Some(tip.as_str()) {
             return Ok(res);
         }
+        self.check_not_followed(branch)?;
         let current = refs.head == branch && !self.bare;
         // A repository that holds the locks and rules itself (the hub)
         // checks what a pull brings like a push, before anything moves:
@@ -7173,24 +7342,9 @@ impl Repo {
             work = self.refuse_dirty()?;
         }
         // The replaced history is kept on a backup branch, made only now
-        // that nothing else can refuse the pull (RH-18). A name already
-        // taken is never reused or skipped: a branch pushed under the
-        // expected name would otherwise leave the old commits on no branch
-        // (RH-13).
+        // that nothing else can refuse the pull (RH-18).
         if let Some(old) = &backup {
-            let base = format!("backup/{branch}-{}", &old[..8]);
-            let mut name = base.clone();
-            let mut n = 1;
-            while let Some(t) = refs.branches.get(&name) {
-                if t == old {
-                    break;
-                }
-                n += 1;
-                name = format!("{base}-{n}");
-            }
-            if !refs.branches.contains_key(&name) {
-                self.move_branch(&mut refs, &name, Some(old.clone()), "backup", by)?;
-            }
+            self.back_up(&mut refs, branch, old, by)?;
         }
         let mut here = None;
         if current {
@@ -7454,5 +7608,49 @@ pub(super) mod stream_tests {
             let e = b.copy_object_from(&a, "blob", &tid).unwrap_err();
             assert!(e.to_string().contains("not a plain file"), "{e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod checkout_paths_tests {
+    use super::check_checkout_paths;
+
+    fn check(list: &[&str], fold: bool) -> Result<(), String> {
+        let l: Vec<String> = list.iter().map(|s| s.to_string()).collect();
+        check_checkout_paths("t", &l, fold)
+    }
+
+    #[test]
+    fn a_file_that_is_also_a_folder_is_found_wherever_it_sorts() {
+        for (list, dir) in [
+            (vec!["x", "x.txt", "x/y"], "x"),
+            (vec!["x/y/z", "x/y", "x-y", "x y/a"], "x/y"),
+            (vec!["a/b/c/d", "a/b/c.d", "a/b/c-d", "a/b"], "a/b"),
+        ] {
+            for fold in [false, true] {
+                let e = check(&list, fold).unwrap_err();
+                assert!(e.contains(&format!("is inside {dir:?}")), "{e}");
+            }
+        }
+        check(&["x", "xy/z", "x.txt", "x-/a", "X.d/x"], true).unwrap();
+        // Another spelling of the folder, longer or shorter once folded.
+        for (file, inside, dir) in [
+            ("X", "x/y", "x"),
+            ("stra\u{df}e/a", "STRASSE/A/b", "STRASSE/A"),
+            ("caf\u{e9}", "cafe\u{301}/b", "cafe\u{301}"),
+        ] {
+            let e = check(&[file, inside], true).unwrap_err();
+            assert!(e.contains(&format!("is inside {dir:?}")), "{e}");
+            check(&[file, inside], false).unwrap();
+        }
+    }
+
+    #[test]
+    fn t164_deep_folders_take_no_time() {
+        let deep = "a/".repeat(2000);
+        let l: Vec<String> = (0..500).map(|i| format!("{i}/{deep}f")).collect();
+        let t = std::time::Instant::now();
+        check_checkout_paths("t", &l, true).unwrap();
+        assert!(t.elapsed().as_secs() < 20, "{:?}", t.elapsed());
     }
 }

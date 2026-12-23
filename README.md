@@ -53,6 +53,10 @@ Working offline version control with business controls; no server yet.
 - **Reads the web, with limits on agents.** `sc web fetch` gives a page as
   text. `sc reach` shows what your agents may open and what they did open.
   See [docs/outside.md](docs/outside.md).
+- **Brings in GitHub repositories.** All of one or just a folder or file,
+  with where it came from and its licence on record, updates that keep your
+  edits, and a credits file (`sc github get`, `sc origins`); or with its
+  history, kept up to date (`sc github clone`, `pull`).
 
 Not built yet: sync over the network, and the rest of [BUILD.md](BUILD.md).
 
@@ -100,6 +104,12 @@ sc hook install                                  # every git commit runs `sc gua
 # Read the web; see and limit what agents reach: docs/outside.md
 sc web fetch https://docs.rs/serde
 sc reach && sc reach log
+
+# GitHub: docs/outside.md
+sc github search "2d engine" && sc github view ROMAGroup/Driftlight
+sc github get ROMAGroup/Driftlight/engine vendor/engine   # a part, as files
+sc origins && sc origins update                           # licences; newer versions
+sc github clone ROMAGroup/Driftlight ../driftlight        # all of it, with history
 
 # The vault
 export SC_VAULT_DIR=/tmp/sc-vault SC_VAULT_KEY_FILE=/tmp/sc-vault.key
