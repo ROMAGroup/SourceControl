@@ -131,8 +131,9 @@ The queue is as public as the shared repository, so:
   tested commit and the branch have no private files and the secret scanner
   finds nothing in the last 64 KiB of it.
 - A reason that names a private file, or a folder of only private ones, or
-  looks like a secret is replaced by where to see it. So is every reason
-  where `.sc-visibility` is itself private: a refusal may quote its rules.
+  looks like a secret is replaced by where to see it.
+- Where `.sc-visibility` is itself private in a commit that comes in or on the
+  branch, a refusal over its rules is replaced in the same way: it quotes them.
 - A check sees the lander's environment, except `SC_...`. One that prints a
   variable puts it in the queue, unless the scanner knows it for a secret: keep
   keys out of the environment you start the lander in.

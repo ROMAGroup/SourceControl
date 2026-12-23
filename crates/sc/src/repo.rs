@@ -189,6 +189,19 @@ impl RepoError {
         }
     }
 
+    /// Whether its text can quote lines of `.sc-visibility`, which may be
+    /// private. A new error that does belongs here.
+    fn quotes_rules(&self) -> bool {
+        matches!(
+            self,
+            RepoError::Exposure(_)
+                | RepoError::NoLongerNever(_)
+                | RepoError::RulesOpen(_)
+                | RepoError::RulesArrive { .. }
+                | RepoError::Policy(_)
+        )
+    }
+
     /// CLI exit code: 1 for refusals the caller can fix, 2 otherwise.
     pub fn exit_code(&self) -> u8 {
         match self {
