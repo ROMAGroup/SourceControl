@@ -182,7 +182,10 @@ own** rules to what arrives:
   into a frozen branch always makes a merge commit.
 - Approvals and check results travel with every push, including for a tip
   the remote already has (approved after it was first pushed).
-- Unsafe file names in a tree are refused before anything is written.
+- Unsafe file names in a tree are refused before anything is written, and so
+  is a public file with a secret, in any commit the remote does not have yet.
+  Only a person can let one in, by name (`sc push --allow-secret`); the
+  remote's journal says who and what.
 - `sc land` (the remote merges a branch by itself) refuses protected and
   held branches, and runs agent rules and freezes like any merge,
   fast-forwards included. For those, `sc queue` tests and lands branches in
@@ -197,6 +200,11 @@ So the remote is where the rules cannot be skipped by one client. See
   have no approver key, and `sc evidence` and `sc audit` show what they did.
 - **Agent names are self-reported** (`--agent`, `SC_AGENT`). The server
   stage ties them to TLS client certificates.
+- **Nobody sits at a check.** What `sc` starts (checks, audits, the queue's
+  runs) counts as the agent's that started it, or as nobody's: `sc` in it does
+  nothing that only a person may, also when a person or CI started the check.
+  It is told by the variable `SOURCECONTROL_STARTED_FOR`. A check that tries
+  what a person does, on a repository of its own, has to take that away.
 - **The journal chain detects edits, but not a rewrite of the whole file
   from scratch.** That is why the tip should be recorded outside the
   machine.

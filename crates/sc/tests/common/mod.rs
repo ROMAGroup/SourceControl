@@ -199,6 +199,7 @@ pub fn clean(c: &mut Command) {
             || n.starts_with("GIT_")
             || n.contains("GITHUB")
             || n == "GH_TOKEN"
+            || n == sc::started::STARTED_FOR
         {
             c.env_remove(&k);
         }

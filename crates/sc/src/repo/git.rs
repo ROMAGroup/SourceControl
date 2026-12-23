@@ -173,7 +173,7 @@ fn without_verbatim(d: &str) -> String {
 /// `GIT_*` variables. Git does not look above `dir` for a repository
 /// (RG-5, RG-6).
 pub(crate) fn git(dir: &Path) -> Command {
-    let mut c = Command::new("git");
+    let mut c = crate::started::program("git");
     for (k, _) in std::env::vars_os() {
         if k.to_string_lossy().starts_with("GIT_") {
             c.env_remove(k);

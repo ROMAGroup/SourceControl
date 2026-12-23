@@ -52,7 +52,8 @@ Where the rules list runners, start it as one of them:
    looked at first, before any time is spent on tests. One that waits for a
    person, a lock or a key stays in line and holds nobody up.
 2. **Merge.** On the bench, a private copy only the lander uses. A conflict
-   sends it back with the files.
+   sends it back with the files. So does text that was private or given out in
+   the shared repository and would become public: a person merges that by hand.
 3. **Test** with `sc verify`: `main`'s checks, the original tests against new
    code, audits. What a person has to approve waits for that. On a branch that
    is not protected nobody can approve, so it is sent back.
@@ -142,7 +143,9 @@ The queue is as public as the shared repository, so:
 - **It runs the repository's checks with the rights of whoever started it**,
   on code nobody may have read yet (T131, T210). An account of its own keeps
   them from the rest of the computer, not from the shared repository, which
-  that account must be able to write to. A runner's key file is within their
+  that account must be able to write to. Where that one has files of its own
+  (`sc init` without `--bare`), its `.sc/local/held.json` must be readable for
+  the lander too: it says what was private there. A runner's key file is within their
   reach too. Until checks run in a sandbox: only branches of people and agents
   you trust, and the rules list runners.
 - A check that prints more than 64 MiB is stopped and has failed. What it left

@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// A token for this command only, from the environment.
@@ -380,7 +380,7 @@ fn now() -> u64 {
 
 /// Asks the `gh` program for its token.
 fn from_gh() -> Result<Token> {
-    let out = Command::new("gh")
+    let out = crate::started::program("gh")
         .args(["auth", "token", "--hostname", "github.com"])
         .stdin(Stdio::null())
         .output()

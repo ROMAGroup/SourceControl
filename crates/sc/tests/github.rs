@@ -370,10 +370,11 @@ fn t165_t166_hostile_files_stay_out() {
         1,
     );
     assert!(err.contains("by a person"), "{err}");
-    ok(hub
-        .net
-        .sc(&d)
-        .args(["github", "get", "ann/trap", "u", "--with-agent-files"]));
+    let get = ["github", "get", "ann/trap", "u", "--with-agent-files"];
+    let mut c = hub.net.sc(&d);
+    c.env("SOURCECONTROL_STARTED_FOR", "bot").args(get);
+    assert!(fails(&mut c, 1).contains("by a person"));
+    ok(hub.net.sc(&d).args(get));
     assert!(d.join("u/CLAUDE.md").is_file());
     let err = fails(
         hub.net
@@ -1822,6 +1823,13 @@ fn rules_opened_on_github_wait_for_a_person() {
             }
         }
         let how: &[&str] = if rewritten { &["--take-github"] } else { &[] };
+        // Nor with the yes, by what an agent or a check started (T222).
+        let mut c = hub.net.sc(&d);
+        c.env("SOURCECONTROL_STARTED_FOR", "")
+            .args(["github", "pull", "--allow-exposure"])
+            .args(how);
+        fails(&mut c, 1);
+        assert_eq!(read(&d, ".sc-visibility"), shut);
         ok(hub
             .net
             .sc(&d)

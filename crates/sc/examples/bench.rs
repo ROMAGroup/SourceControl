@@ -132,6 +132,25 @@ fn history_bench(dir: &Path, n: usize) {
     times.sort();
     let label = format!("land 1 change, {n} commits of history (median of 9)");
     println!("{label:<55}{:>10.2} ms", times[4].as_secs_f64() * 1e3);
+    // From a clone in which someone else has landed since, as every agent's is.
+    let (c, _) = Repo::clone_from(&hub, &base.join("behind"), &by(), None, None).unwrap();
+    let mut times = Vec::new();
+    for i in 0..9 {
+        fs::write(seed.join(format!("m{i}.txt")), "more\n").unwrap();
+        commit(&r, "more");
+        r.push(&hub, "main", &by(), None, None).unwrap();
+        let b = format!("behind/{i}");
+        c.switch(&b, None, true, &by()).unwrap();
+        fs::write(c.root().join(format!("c{i}.txt")), "mine\n").unwrap();
+        commit(&c, "mine");
+        let t0 = Instant::now();
+        c.push(&hub, &b, &by(), None, None).unwrap();
+        times.push(t0.elapsed());
+        c.switch("main", None, false, &by()).unwrap();
+    }
+    times.sort();
+    let label = format!("push from a clone that is behind, {n} commits");
+    println!("{label:<55}{:>10.2} ms", times[4].as_secs_f64() * 1e3);
 }
 
 /// Issue #30: landing one small change on a remote that already holds `n`
