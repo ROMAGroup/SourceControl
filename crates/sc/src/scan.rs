@@ -1204,11 +1204,11 @@ const WORD: &str = r"0-9A-Za-z_\x{80}-\x{10FFFF}";
 
 /// The type of a variable, up to what assigns: `: &'static str`,
 /// `: [u8; 32]`, `: Map<K, V>`. A comma or a semicolon outside of brackets
-/// ends it. Brackets can be nested three deep.
+/// ends it. Brackets can be nested seven deep.
 fn type_pattern() -> String {
     let inside = r#"[^\[\]<>=(){}"'`]|'[a-z_]+(?-u:\b)"#;
     let mut brackets = format!(r"[\[<](?:{inside})*[\]>]");
-    for _ in 0..2 {
+    for _ in 0..6 {
         brackets = format!(r"[\[<](?:{inside}|{brackets})*[\]>]");
     }
     let bare = r#"[^=(){}"'`,;]|'[a-z_]+(?-u:\b)"#;
@@ -2125,6 +2125,7 @@ mod tests {
             format!("let {name}: Map<&str, [u8; 32]> =\n    of(\"{v}\");"),
             format!("{name}: Tuple[str, List[int], int] = (\n    \"{v}\", [1], 2)"),
             format!("let {name}: Map<&'static str, [[u8; 32]; 2]> =\n    of(\"{v}\");"),
+            format!("let {name}: Map<Id, Arc<Lock<Vec<Option<u8>>>>> =\n    of(\"{v}\");"),
             format!("{name} = gr\u{fc}n::of(\n    \"{v}\")"),
             format!("{name} =\n    one()\n    or \"{v}\""),
             format!("\"{name}\":\n    \"{v}\""),
@@ -2226,6 +2227,9 @@ mod tests {
             format!("let {name}: Map<Vec<u8>, &'a str> = of(\"{v}\");"),
             format!("let {name}: [[u8; 32]; 2] = of(\"{v}\");"),
             format!("let {name}: Map<Id, Map<Id, Vec<u8>>> = of(\"{v}\");"),
+            format!("let {name}: Map<Id, Arc<Lock<Vec<Option<u8>>>>> = of(\"{v}\");"),
+            format!("let {name}: Map<Id, A<B<C<D<E<Vec<&'a str>>>>>>> = of(\"{v}\");"),
+            format!("let {name}: [Arc<Lock<Vec<u8>>>; 32] = of(\"{v}\");"),
             format!("{name}: Dict[str, Dict[str, List[int]], int] = of(\"{v}\")"),
             format!("char \u{e9}{name}[] = \"{v}\";"),
             format!("{name} = gr\u{fc}n::of(\"{v}\")"),
