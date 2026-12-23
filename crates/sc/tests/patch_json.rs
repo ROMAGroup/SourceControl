@@ -268,6 +268,24 @@ fn a_folder_that_became_a_link_does_not_change_whose_file_is_named() {
     }
 }
 
+/// A folder that became a link to the repository itself: what was in it is
+/// still asked for by its name, not taken for the file at the top.
+#[cfg(unix)]
+#[test]
+fn a_folder_that_became_a_link_to_the_top_keeps_its_files_names() {
+    let w = W::new();
+    w.put("src/x.rs", "top\n");
+    w.put("src/pkg/src/x.rs", "in pkg\n");
+    w.ok(&["commit", "-m", "first"]);
+    w.put("src/x.rs", "top 2\n");
+    fs::remove_dir_all(w.root.join("src/pkg")).unwrap();
+    std::os::unix::fs::symlink("..", w.root.join("src/pkg")).unwrap();
+    for name in ["src/pkg/src/x.rs", "src/x.rs"] {
+        let one = w.json(&["diff", "--json", "--path", name]);
+        assert_eq!(paths(&one), [name]);
+    }
+}
+
 /// Over 2 GiB: said, not read. The file is all hole, so it takes no room.
 #[cfg(target_os = "linux")]
 #[test]

@@ -1857,9 +1857,11 @@ fn as_named(r: &Repo, p: &str) -> Option<String> {
     let cwd = std::env::current_dir().ok()?;
     let root = std::fs::canonicalize(r.root()).ok()?;
     let named = lexical(&cwd.join(p.replace('\\', "/")));
+    // The outermost: further in, a link may lead back to the repository.
     let top = named
         .ancestors()
-        .find(|a| std::fs::canonicalize(a).is_ok_and(|a| a == root))?;
+        .filter(|a| std::fs::canonicalize(a).is_ok_and(|a| a == root))
+        .last()?;
     named.strip_prefix(top).ok().map(slash_join)
 }
 
