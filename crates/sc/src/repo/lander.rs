@@ -1048,7 +1048,19 @@ impl Lander {
                     all: true,
                 });
             }
-            for (p, e) in &b.snapshot(c, self.v.as_ref())? {
+            let files = b.snapshot(c, self.v.as_ref())?;
+            // A refusal quotes the rules. Where those are private, no reason
+            // is written here.
+            if files
+                .get(policy::POLICY_FILE)
+                .is_some_and(|e| e.class == Class::Private)
+            {
+                return Ok(Hidden {
+                    names: vec![],
+                    all: true,
+                });
+            }
+            for (p, e) in &files {
                 let to = match e.class {
                     Class::Private => &mut hidden,
                     _ => &mut open,
