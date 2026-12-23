@@ -12,7 +12,60 @@ against: threats T220 on in [security/threat-model.md](security/threat-model.md)
 | Database, backups | built |
 | Accounts, tokens, limits, record | built; the server that applies them is not |
 | Job queue | built; nothing uses it yet |
-| Server, push and pull over the network | next |
+| Server: sign-in, health, numbers | built |
+| Push and pull over the network | next |
+
+## Running it
+```sh
+export SC_HOST_DATA=/var/lib/sc-host/data SC_HOST_CERT=... SC_HOST_KEY=...
+sc-host run
+sc-host ask ready --host <name>:7420 --ca ca.pem     # exit code 0: it can work
+SC_TOKEN=... sc-host ask numbers --host <name>:7420 --ca ca.pem
+```
+**Settings** come from the environment only:
+
+| Name | Usual | Meaning |
+|------|-------|---------|
+| `SC_HOST_DATA` | none | the data directory |
+| `SC_HOST_LISTEN` | `127.0.0.1:7420` | address and port; the usual one is reached from this machine only |
+| `SC_HOST_CERT`, `SC_HOST_KEY` | none | certificate chain and private key (PEM); the key for its owner only and outside any repository |
+| `SC_HOST_CLIENT_CA` | none | with it, a client also needs a certificate signed by this CA |
+| `SC_HOST_FREE_GB` | 2 | disk space that always stays free |
+| `SC_HOST_STOP_SECONDS` | 30 | how long running work gets at a stop |
+
+It does not start with settings that would leave a door open or let nobody in.
+- **A new certificate** is used within 30 seconds of the files changing. If it
+  cannot be read, the old one goes on and the log says so.
+- **Stopping** (Ctrl-C, SIGTERM, a Windows shutdown): no new connections, idle
+  ones are told, running requests and jobs get their time, jobs not done go back
+  to the queue, the database is closed.
+- **Linux:** `crates/sc-host/deploy/sc-host.service` runs it under systemd with
+  a user of its own and no access to anything but its directory and the
+  network.
+- **Windows:** run it from Task Scheduler at start-up, as a user of its own
+  that owns the data directory. There is no Windows service yet.
+- **The log** (standard error) has our own words, names and numbers. What
+  failed inside is only there; a client is told that something did.
+
+## The conversation
+`sc/1` frames (`crates/sc/src/packet.rs`) over TLS 1.3. No HTTP and nothing
+for a browser, so what browsers can be tricked into does not apply.
+1. The client says hello with a version and a token. The host answers with the
+   account's name.
+2. The client asks, one request at a time (`crates/sc/src/sync.rs`), and gets an
+   answer or a fault with a kind and, if waiting helps, for how long. A fault
+   ends the connection only when the token stopped working or what follows
+   could not be understood.
+3. Without a token it can ask for `health` (something answers) and `ready`
+   (the host can work: a row was written and read back, the disk has room, no
+   job has waited for 15 minutes). Both answer in words only.
+
+**What each connection gets:** 10 seconds for TLS and again for its hello, 2
+minutes of silence, a minute for one message in either direction, an hour for a
+request. 1024 connections in all, of which strangers can hold 256, 16 for one
+address; addresses someone signed in from lately, and the host's own machine,
+have 256 each. Messages of all connections share 256 MB: room is taken
+before a message is read, and one too large for its step is refused unread.
 
 ## The data directory
 One directory holds everything: `--data DIR` or `SC_HOST_DATA`, an absolute
