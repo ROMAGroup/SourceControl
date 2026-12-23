@@ -648,6 +648,24 @@ pub struct Conflict {
     pub hint: String,
 }
 
+/// A conflict of the merge in progress, and how its file stands now.
+#[derive(Debug, Clone, Serialize)]
+pub struct ConflictNow {
+    /// What the merge recorded.
+    #[serde(flatten)]
+    pub conflict: Conflict,
+    /// The merge's marks are still in the file: `sc commit` refuses it.
+    pub marks: bool,
+    /// The file is no longer what the merge left (where that was no text with
+    /// marks: nor either side's copy): someone worked on it, and `sc resolve`
+    /// would replace that.
+    pub edited: bool,
+    /// Of a `delete-vs-change`, the side that deleted it: taking that one
+    /// deletes the file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deleted_by: Option<&'static str>,
+}
+
 /// Something a merge settled by itself that a plain line merge would not.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AutoNote {
@@ -2031,6 +2049,11 @@ impl Repo {
     /// The branch being merged, if a merge with conflicts is in progress.
     pub fn merging(&self) -> Option<String> {
         self.read_merge_state().map(|m| m.branch)
+    }
+
+    /// Its commit: the branch itself may have moved on since.
+    pub fn merging_commit(&self) -> Option<String> {
+        self.read_merge_state().map(|m| m.theirs)
     }
 
     // ---- snapshots ----
@@ -4023,14 +4046,24 @@ impl Repo {
     /// right now. With many agents at work, this shows collisions while
     /// they are still cheap to avoid.
     pub fn overlap(&self, v: Option<&Vault>) -> Result<Vec<Forecast>> {
+        self.overlap_of(None, v)
+    }
+
+    /// The same for the branch named `only`, without working out the others.
+    pub fn overlap_of(&self, only: Option<&str>, v: Option<&Vault>) -> Result<Vec<Forecast>> {
         let refs = self.read_refs()?;
+        if let Some(name) = only
+            && (name == refs.head || !refs.branches.contains_key(name))
+        {
+            return Err(RepoError::Usage(format!("no other branch named {name:?}")));
+        }
         let Some(ours) = refs.branches.get(&refs.head).cloned() else {
             return Ok(vec![]);
         };
         let mine = self.ancestors(&ours)?;
         let mut out = Vec::new();
         for (name, tip) in &refs.branches {
-            if *name == refs.head {
+            if *name == refs.head || only.is_some_and(|o| o != name) {
                 continue;
             }
             let by = self.read_commit(tip)?.by.display();
@@ -4067,6 +4100,61 @@ impl Repo {
     /// Conflicts of the merge in progress, as data.
     pub fn conflicts(&self) -> Vec<Conflict> {
         self.read_merge_state().map_or(vec![], |m| m.conflicts)
+    }
+
+    /// The same, with how each file stands in the working tree now. Needs no
+    /// vault: a file that cannot be compared without it counts as not edited.
+    pub fn conflicts_now(&self) -> Result<Vec<ConflictNow>> {
+        let Some(state) = self.read_merge_state() else {
+            return Ok(vec![]);
+        };
+        let ours = self.head()?;
+        let mut sides = Vec::new();
+        if state.conflicts.iter().any(|c| c.kind != "text") {
+            for (name, id) in [("ours", ours.as_ref()), ("theirs", Some(&state.theirs))] {
+                let Some(id) = id else { continue };
+                sides.push((name, self.snapshot_visible(id, None)?));
+            }
+        }
+        let mut out = Vec::new();
+        for c in state.conflicts {
+            check_stored_path(&c.path)?;
+            let abs = self.root.join(&c.path);
+            let (marks, edited) = match c.kind.as_str() {
+                "text" => {
+                    let left =
+                        crate::merge::render(&c.pieces, &state.branch, crate::merge::Take::Markers);
+                    // Not there, or no plain file: not what the merge left.
+                    let edited =
+                        hash_file(&abs, false).map_or(true, |h| h != content_hash(left.as_bytes()));
+                    let marks = !edited || stream::has_markers(&abs, &state.branch)?;
+                    (marks, edited)
+                }
+                // Nothing is at the old path, whatever was decided.
+                "both-moved" => (false, false),
+                _ => {
+                    let mut known = sides.iter().filter_map(|s| s.1.get(&c.path)).peekable();
+                    let edited = known.peek().is_some()
+                        && !known.any(|e| {
+                            hash_file(&abs, e.class == Class::Public).is_ok_and(|h| h == e.key)
+                        });
+                    (false, edited)
+                }
+            };
+            // (Private on both sides, and no vault: that cannot be told.)
+            let mut without = sides.iter().filter(|s| !s.1.contains_key(&c.path));
+            let deleted_by = match (without.next(), without.next()) {
+                (Some(s), None) if c.kind == "delete-vs-change" => Some(s.0),
+                _ => None,
+            };
+            out.push(ConflictNow {
+                conflict: c,
+                marks,
+                edited,
+                deleted_by,
+            });
+        }
+        Ok(out)
     }
 
     /// Settles one conflicting file of the merge in progress by taking

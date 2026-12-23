@@ -13,9 +13,9 @@ import 'dart:io';
 
 import 'package:flutter/widgets.dart';
 
-import 'changes_screen.dart';
 import 'model.dart';
 import 'sc_source.dart';
+import 'screens.dart';
 import 'theme.dart';
 
 class Options {
@@ -75,15 +75,13 @@ String? scBeside(String program, {required bool windows}) {
   return f.existsSync() ? f.path : null;
 }
 
-/// What the screens read from.
-ScSource sourceFor(Options o) => switch (o.sc) {
-  final sc? => CliScSource(sc: sc, repo: o.repo),
-  null => const NoScSource(),
-};
+/// What the screens read from, for the repository in [repo].
+CliScSource sourceFor(String? sc, String repo) =>
+    sc == null ? NoScSource(repo: repo) : CliScSource(sc: sc, repo: repo);
 
 /// An agent hears of an exception while a screen is built, which otherwise is
 /// only words on stderr (and a grey box).
-void listenForBreaks(ChangesModel model) {
+void listenForBreaks(ScreenModel model) {
   final before = FlutterError.onError;
   FlutterError.onError = (d) {
     before?.call(d);
@@ -107,10 +105,8 @@ Future<void> main(List<String> args) async {
     stderr.writeln(e.message);
     exit(2);
   }
-  final model = ChangesModel(
-    sourceFor(o),
-    onEvent: o.agent ? stderr.writeln : null,
-  );
+  final onEvent = o.agent ? stderr.writeln : null;
+  final model = ChangesModel(sourceFor(o.sc, o.repo), onEvent: onEvent);
 
   if (o.dumpState) {
     await model.refresh();
@@ -136,11 +132,14 @@ Future<void> main(List<String> args) async {
       (_) => model.shown(),
     ),
   );
+  // Files change in other programs: read again when the person comes back.
+  AppLifecycleListener(onResume: model.refreshQuietly);
   await model.refresh();
 }
 
 class ScApp extends StatelessWidget {
   const ScApp({super.key, required this.model});
+
   final ChangesModel model;
 
   @override
@@ -152,6 +151,6 @@ class ScApp extends StatelessWidget {
       settings: settings,
       pageBuilder: (c, _, _) => builder(c),
     ),
-    home: ChangesScreen(model: model),
+    home: ChangesAlone(model: model),
   );
 }
