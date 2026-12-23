@@ -20,7 +20,7 @@ How SourceControl works today and why. Security detail lives in
 | `gov` | Governance rules, signed approvals | See [governance.md](governance.md). Ed25519 from `ring`. |
 | `repo::git` | Git bridge: import and export | Drives Git's own plumbing (`cat-file --batch`, `fast-import`) instead of a Git library: no new crate, and Git checks its own formats. See [git-bridge.md](git-bridge.md). |
 | `repo::locks` | File locks | A table plus a hash-chained log in the shared repository, written under its repository lock; checked at commit and again when a push arrives. See [locks.md](locks.md). |
-| `sc-host` (own crate) | The program on ROMA's machine: database, backups; later accounts, jobs and the server | SQLite with one writing thread; repositories stay files changed only through `repo`. See [host.md](host.md). |
+| `sc-host` (own crate) | The program on ROMA's machine: database, backups, accounts, jobs, the server, push and pull | SQLite with one writing thread; repositories stay files changed only through `repo`. See [host.md](host.md). |
 | `report` | HTML report | Self-contained, CSP-locked, escapes everything. Design rules in [ui/DESIGN.md](ui/DESIGN.md). |
 
 ## History
@@ -298,8 +298,12 @@ machine. `sc clone`, `sc push`, `sc pull`.
 - **Both sides moved:** `sc pull` changes nothing and says so;
   `sc pull --take-remote` takes the remote's version and keeps yours on a
   `backup/...` branch.
-- **Not built yet:** sync over the network (the TLS transport and wire
-  framing exist but are not connected to this), and partial clones.
+- **Over the network** (`sc://host/name`): the sender finds out what is
+  missing, the objects wait apart until all are there and right, and then the
+  same push or pull as from a directory takes them. So there is one set of
+  rules, not two. How: [host.md](host.md), "Push and pull".
+- **Not built yet:** private files, locks and landing over the network, and
+  partial clones.
 
 ## Where it runs (direction)
 Decided by the studio lead, 2026-12-22: SourceControl's home is **a machine
@@ -324,7 +328,7 @@ Rules for new work:
 How today's parts fit, and what is missing:
 | Part | Today | Missing for the host |
 |------|-------|----------------------|
-| Shared repository | `sc init --bare`; everyone clones, pushes, pulls and lands through a directory | the same over the network, with an identity for each person and agent (BUILD.md sections 2 and 10) |
+| Shared repository | `sc init --bare`; everyone clones, pushes, pulls and lands through a directory | landing, locks and private files over the network; clone, push and pull work, under the name of a token ([host.md](host.md)) |
 | GitHub | The shared repository can follow GitHub itself (`sc github connect`, `pull` in it); people then need no GitHub access (`github::a_shared_repository_follows_github_for_everyone`) | pulling on a schedule or when GitHub calls; new files from GitHub landing by themselves once `main` holds private files (their names cannot be read there); sending work back to GitHub is still `sc git export` by a person |
 | Imported files | Their record is a file in the repository, so it goes wherever the repository goes | nothing |
 | Limits and record of what agents reach | In the folder of the person who runs `sc` (`~/.sc`) | one set per person and agent on the host, set by an owner |

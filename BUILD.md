@@ -195,7 +195,9 @@ Closes threat T19 (server shows different history to different clients).
 ## 9b. The host
 **Started** ([docs/host.md](docs/host.md)): its database with
 backups, accounts, tokens, limits, the record, the job queue and the server.
-Left: push and pull over the network; the landing queue and locks over it.
+It takes clones, pushes and pulls of public
+files over the network. Left: private files, file locks and the landing queue
+over it, a backup of the repositories themselves.
 
 ## 10. Permissions and roles
 **Started** in the host ([docs/host.md](docs/host.md)): read, push and admin

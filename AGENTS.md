@@ -92,13 +92,13 @@ says "macOS: not tested (paused)".
   [docs/security/threat-model.md](docs/security/threat-model.md) in the same PR.
 - **Private by default.** A path no `.sc-visibility` rule matches is private.
   Never add code that publishes a file the policy did not mark `public`.
-- **`#![forbid(unsafe_code)]`** in `crates/sc` and `crates/sc-host`. Why: nothing here needs it.
+- **`#![forbid(unsafe_code)]`** in `crates/sc` and `crates/sc-host`: neither needs it.
 - **No Python files** (studio lead, 2026-12-18): CI's `no-python` job fails
   on them. Tests may still call `python3` to check other people's repos.
 - **Never lose data** (handbook, tools area): storage changes need crash and
   corruption tests and must keep old data readable.
 - **One way out**: every network request goes through `access::Outside` and
-  `net::Client`. Never open a connection another way.
+  `net::Client`, or `host::Client` to our own host. No other way.
 - **New crates**: name them in the PR with why; `cargo xtask audit` must pass.
 - **Agents never approve.** Never create, hold or use an approver key
   (`sc-approver-key-v1:`), and never run `sc approve`. Approvals are a

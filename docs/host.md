@@ -10,10 +10,27 @@ against: threats T220 on in [security/threat-model.md](security/threat-model.md)
 | Part | State |
 |------|-------|
 | Database, backups | built |
-| Accounts, tokens, limits, record | built; the server that applies them is not |
-| Job queue | built; nothing uses it yet |
+| Accounts, tokens, limits, record | built |
+| Job queue | built |
 | Server: sign-in, health, numbers | built |
-| Push and pull over the network | next |
+| Clone, push and pull over the network | built, for public files |
+| Private files, file locks and `sc land` over the network | not yet: "Not done yet" below |
+
+## Using a host
+```sh
+export SC_HOST_CA=/path/to/ca.pem    # the CA that signed the host's certificate
+export SC_TOKEN=...                  # from `sc-host token new`
+sc clone sc://host.example/game game
+cd game && sc pull && sc push        # as with a directory
+sc remote sc://host.example/game     # for a repository you have already
+```
+- The address is `sc://host[:port]/repository`, port 7420 unless said. It is
+  kept in the working copy; the token never is, and an address with a name or
+  password in it is refused.
+- `sc` talks only to a host whose certificate that CA signed. The CAs of web
+  browsers do not count, so a hostile address gets no token.
+- Exit codes as always: 1 the host's rules say no, 3 trying again later may
+  work, 2 anything else.
 
 ## Running it
 ```sh
@@ -67,11 +84,49 @@ address; addresses someone signed in from lately, and the host's own machine,
 have 256 each. Messages of all connections share 256 MB: room is taken
 before a message is read, and one too large for its step is refused unread.
 
+## Push and pull
+**A push**
+1. The client asks for the branches and works out which objects they lack. It
+   announces the branch, the commit and how much is coming. The host checks
+   the permission and promises room, or says no before anything is sent.
+2. The client offers ids, the host answers which it lacks, and those are sent
+   in messages of up to 256 KB. Each object is checked against its id as it
+   arrives and gets its name only when all of it is there.
+3. The objects wait in a directory of their own (`uploads/<n>`), where no
+   other request looks. When the client says it is done, a job gives them to
+   the same push that a directory gets, under the repository's lock and its
+   own rules (docs/governance.md). A refused push leaves nothing behind.
+
+**What the host checks on top,** because only it knows who is there:
+- **No private files.** Their contents are refused, by name of the commit.
+- **Every new commit is by the token's person,** and by the same agent if the
+  token is an agent's. Else someone could write a change in another's name and
+  approve it themselves. Bringing in others' commits (an imported history)
+  takes `admin` in that repository.
+
+**A clone or pull** asks for what is missing, puts it in a directory beside
+the working copy's objects, checks every id again and hands it to the
+ordinary pull. A host that sends wrong objects changes nothing here.
+
+**When it breaks.** `sc` connects again, 5 times with growing pauses, and
+objects that arrived are not sent twice. One large file starts again from its
+beginning. A push whose answer was lost asks for the answer: it is done once,
+and that is remembered for 7 days. An upload nobody goes on with ends after a
+day and gives its room back.
+
+**What it counts as.** Bytes on the wire count against the limits of the token,
+person, address and repository: 4 GB at once for a person, then 64 MB a
+second; a transfer that is over is slowed, not refused. Stored bytes count
+against both sizes, and each object 4096 bytes more, since the smallest file
+takes that on disk.
+
 ## The data directory
 One directory holds everything: `--data DIR` or `SC_HOST_DATA`, an absolute
 path outside any repository, on a disk of the machine itself.
 ```text
 host.db            the database (with host.db-wal and host.db-shm while it runs)
+repositories/<n>   the shared repositories, changed only by `sc`'s own code
+uploads/<n>        pushes that are coming in; empty when none is
 backups/           copies of it, each with a .json note beside it
 host.lock use.lock who is using it; the system frees them when a program ends
 replaced-<time>-*  what a restore put aside; delete it when you no longer need it
@@ -233,6 +288,20 @@ sc-host jobs cancel 12
 requests that changed them.
 
 ## Not done yet
-- Everything marked "next" above.
+- **Private files over the network.** They travel vault to vault, and the host
+  has no vault to receive them. It needs a message for vault chunks (the host
+  stores them unread) and a way to share keys between people, which is open
+  (design.md, "Where it runs"). Until then a push with one is refused whole.
+- **File locks.** The host judges a push by its locks, but nobody can take or
+  see one from elsewhere, so `sc lock` in such a working copy says so instead
+  of keeping a lock that guards nothing. Needed: three requests (take,
+  release, list) that call `sc`'s own functions with the token's name.
+- **`sc land` and the landing queue.** Needed: requests to put a pushed branch
+  in the queue, follow it and take it out, with the token's name; and a job
+  that lets the queue go on. The queue keeps its own files and rules.
+- Going on inside one large file after a break.
+- A backup of the repositories themselves, and forgetting objects no branch
+  needs.
+- **Windows** was compiled for, never run.
 - Power cuts are not tested, only `kill -9` (which leaves the system's own
   buffers intact), a full disk and damaged files.
