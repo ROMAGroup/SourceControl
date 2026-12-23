@@ -260,8 +260,11 @@ fn refuse_repository(root: &Path) -> Result<()> {
 /// network drive two computers can each believe they are alone.
 fn refuse_network_drive(root: &Path) -> Result<()> {
     #[cfg(target_os = "linux")]
-    let remote = fs::read_to_string("/proc/self/mountinfo")
-        .ok()
+    let mounts = fs::read_to_string("/proc/self/mountinfo").ok();
+    #[cfg(all(test, target_os = "linux"))]
+    let mounts = tests::MOUNTS.take().or(mounts);
+    #[cfg(target_os = "linux")]
+    let remote = mounts
         .and_then(|t| filesystem_of(&t, root))
         .filter(|kind| is_network(kind));
     #[cfg(not(target_os = "linux"))]
@@ -341,16 +344,32 @@ fn check_owner(dir: &Path) -> Result<()> {
         )));
     }
     for up in dir.ancestors().skip(1) {
-        let mode = fs::metadata(up)?.permissions().mode();
-        // Sticky (like /tmp): others can add files there, not move ours.
-        if mode & 0o002 != 0 && mode & 0o1000 == 0 {
+        let m = fs::metadata(up)?;
+        if let Some(who) = who_else_can_replace(m.uid(), m.permissions().mode(), me) {
             return Err(bad(format!(
-                "anyone can replace what is in {}: take away write access for others there",
+                "{who} can replace what is in {}: it must belong to root or the host's user, and nobody else may write there (`chmod go-w`)",
                 up.display()
             )));
         }
     }
     Ok(())
+}
+
+/// Who but root and `me` can rename what is in a directory of `owner`.
+#[cfg(unix)]
+fn who_else_can_replace(owner: u32, mode: u32, me: u32) -> Option<&'static str> {
+    // Sticky (like /tmp): others can add files there, not move ours. That
+    // does not hold for its owner.
+    let open = mode & 0o1000 == 0;
+    if owner != 0 && owner != me {
+        Some("its owner")
+    } else if open && mode & 0o002 != 0 {
+        Some("anyone")
+    } else if open && mode & 0o020 != 0 {
+        Some("its group")
+    } else {
+        None
+    }
 }
 
 /// Windows: a new directory inherits its parent's access list; see
@@ -365,6 +384,10 @@ fn check_owner(_dir: &Path) -> Result<()> {
 #[cfg(unix)]
 fn my_uid(dir: &Path) -> Result<u32> {
     use std::os::unix::fs::MetadataExt;
+    #[cfg(test)]
+    if let Some(me) = tests::ME.get() {
+        return Ok(me);
+    }
     let mut rnd = [0u8; 8];
     getrandom::fill(&mut rnd).map_err(|_| io::Error::other("random failed"))?;
     let p = dir.join(format!(".probe-{}", sc::crypto::hex(&rnd)));
@@ -415,6 +438,10 @@ pub(crate) mod tests {
     thread_local! {
         /// The free space every disk has for this thread, instead of its own.
         pub(crate) static FREE: Cell<Option<u64>> = const { Cell::new(None) };
+        /// Another user this program runs as.
+        pub(super) static ME: Cell<Option<u32>> = const { Cell::new(None) };
+        /// Another list of mounts, for one look.
+        pub(super) static MOUNTS: Cell<Option<String>> = const { Cell::new(None) };
     }
 
     /// [`DataDir::open`], patient: a program that another test starts holds this
@@ -427,6 +454,46 @@ pub(crate) mod tests {
             }
         }
         DataDir::open(p, how)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn t227_only_the_hosts_user_and_root_may_own_or_change_the_way_to_it() {
+        let t = tempfile::tempdir().unwrap();
+        let p = fs::canonicalize(t.path()).unwrap().join("data");
+        drop(data(&p, Use::Host));
+        ME.set(Some(4_000_000_000));
+        let e = DataDir::open(&p, Use::Host).unwrap_err().to_string();
+        ME.set(None);
+        assert!(e.contains("belongs to another user"), "{e}");
+
+        let me = 1000;
+        for (owner, mode, safe) in [
+            (0, 0o755, true),
+            (me, 0o700, true),
+            (0, 0o1777, true),
+            (me, 0o1770, true),
+            (7, 0o755, false),
+            (7, 0o1777, false),
+            (0, 0o777, false),
+            (me, 0o775, false),
+            (0, 0o757, false),
+        ] {
+            let who = who_else_can_replace(owner, mode, me);
+            assert_eq!(who.is_none(), safe, "{owner} {mode:o}: {who:?}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn t227_a_directory_on_a_network_drive_is_refused() {
+        let t = tempfile::tempdir().unwrap();
+        let p = fs::canonicalize(t.path()).unwrap().join("data");
+        let nfs = format!("30 22 0:40 / {} rw - nfs4 host:/x rw\n", p.display());
+        MOUNTS.set(Some(nfs));
+        let e = DataDir::open(&p, Use::Host).unwrap_err().to_string();
+        assert!(e.contains("network drive"), "{e}");
+        drop(data(&p, Use::Host));
     }
 
     pub(crate) fn data(p: &Path, how: Use) -> DataDir {

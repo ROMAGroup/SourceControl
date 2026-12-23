@@ -168,6 +168,17 @@ mod unix {
     }
 
     #[test]
+    fn t227_a_parent_that_its_group_can_change_is_refused() {
+        let (_t, p) = place();
+        let data = p.join("data");
+        drop(start(&data).unwrap());
+        mode(&p, 0o770);
+        assert!(why(&data).contains("its group can replace"));
+        mode(&p, 0o750);
+        start(&data).unwrap();
+    }
+
+    #[test]
     fn t227_links_are_refused() {
         let (_t, p) = place();
         let data = p.join("data");
