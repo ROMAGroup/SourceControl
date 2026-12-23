@@ -1,6 +1,6 @@
 //! What many connections cost: `cargo run --release -p sc-host --example
 //! crowd <host's process id> <port> <ca.pem> <token> <connections>`, against a
-//! host started by hand (its limits must allow that many from one address).
+//! host started by hand (its limits must allow that many for one address and person).
 
 use sc::host::{Address, Client};
 use sc::sync::{Ask, Repositories};

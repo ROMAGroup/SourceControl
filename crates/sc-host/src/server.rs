@@ -172,8 +172,11 @@ fn check(s: &Settings) -> Result<(), StartError> {
         p.ancestors()
             .any(|a| a.join(".sc").exists() || a.join(".git").exists())
     };
-    let bad = if s.places.all == 0 || s.places.reserved >= s.places.all {
+    let p = &s.places;
+    let bad = if p.reserved >= p.all || p.each_stranger == 0 {
         Some("at least one connection must be open to strangers, or nobody new can sign in")
+    } else if [p.people(), p.door, p.each_known, p.each_person].contains(&0) {
+        Some("no connection is left for people who sign in")
     } else if s.memory < 2 * sc::packet::MAX_PAYLOAD {
         Some("the memory for messages must hold at least two of the largest")
     } else if [s.greet, s.idle, s.message, s.request]
@@ -730,7 +733,16 @@ impl Conn {
             None => None,
         };
         if let Some(w) = found {
-            self.pass.welcome();
+            if !self.pass.welcome(w.person) {
+                let f = Fault {
+                    retry_ms: Some(5000),
+                    ..Fault::new(
+                        FaultKind::TooMuch,
+                        "you or everyone together have too many connections open here: close some or wait",
+                    )
+                };
+                return Err(Bye::Last(0, f));
+            }
             self.who = Some(w);
             return Ok(());
         }

@@ -3,22 +3,33 @@
 
 use crate::limits::{Key, places};
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::hash::Hash;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-/// How many connections, and for whom.
+/// How many connections, and for whom. Each group has places of its own, so a
+/// flood of one never takes those of another.
 #[derive(Debug, Clone)]
 pub struct Places {
     /// All together.
     pub all: usize,
-    /// Of these, how many only addresses can have from which someone signed
-    /// in lately. A flood of strangers never takes them.
+    /// Of these, how many strangers never get: connections from addresses
+    /// nobody signed in from lately.
     pub reserved: usize,
-    /// For one address nobody signed in from lately.
+    /// Of the reserved ones, for connections from known addresses until
+    /// someone signs in on them.
+    pub door: usize,
+    /// Of the reserved ones, for this machine itself when it would get no
+    /// other place: whoever looks after the host asks it from here.
+    pub own: usize,
+    /// Before a sign-in, for one address nobody signed in from lately.
     pub each_stranger: usize,
-    /// For one address someone did sign in from (an office, a build machine).
+    /// Before a sign-in, for one address someone did sign in from (an
+    /// office, a build machine).
     pub each_known: usize,
+    /// After it, for one person with all their agents, from anywhere.
+    pub each_person: usize,
 }
 
 impl Default for Places {
@@ -26,9 +37,19 @@ impl Default for Places {
         Places {
             all: 1024,
             reserved: 768,
+            door: 256,
+            own: 16,
             each_stranger: 16,
-            each_known: 256,
+            each_known: 32,
+            each_person: 64,
         }
+    }
+}
+
+impl Places {
+    /// For those who signed in: what the other groups leave.
+    pub fn people(&self) -> usize {
+        self.reserved.saturating_sub(self.door + self.own)
     }
 }
 
@@ -36,11 +57,24 @@ impl Default for Places {
 const KNOWN_FOR: Duration = Duration::from_secs(7 * 24 * 3600);
 const KNOWN: usize = 10_000;
 
+/// Whose place a connection has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Group {
+    Stranger,
+    Door,
+    Own,
+    Person(i64),
+}
+
 #[derive(Default)]
 struct Inside {
-    all: usize,
     strangers: usize,
+    door: usize,
+    own: usize,
+    people: usize,
+    /// Of strangers and at the door.
     from: HashMap<Key, usize>,
+    persons: HashMap<i64, usize>,
     known: HashMap<Key, Instant>,
 }
 
@@ -53,13 +87,80 @@ pub struct Gate {
 /// One connection's place; given back when dropped.
 pub struct Pass {
     gate: Arc<Gate>,
-    key: Key,
-    stranger: Mutex<bool>,
+    from: Origin,
+    group: Mutex<Group>,
 }
 
-fn key(ip: IpAddr) -> Key {
-    // Every address has one; the rest is never used.
-    places(ip)[0].unwrap_or(Key::Address(0))
+/// Where a connection comes from: its address, and for IPv6 the /48 as well,
+/// since one site has all of that.
+#[derive(Clone, Copy)]
+struct Origin {
+    address: Key,
+    network: Option<Key>,
+    /// This machine. It has millions of addresses, which count as one.
+    own: bool,
+}
+
+impl Origin {
+    fn of(ip: IpAddr) -> Origin {
+        let own = ip.to_canonical().is_loopback();
+        let [address, network] = places(if own { Ipv4Addr::LOCALHOST.into() } else { ip });
+        Origin {
+            // Every address has one; the rest is never used.
+            address: address.unwrap_or(Key::Address(0)),
+            network,
+            own,
+        }
+    }
+
+    fn keys(self) -> impl Iterator<Item = Key> {
+        [Some(self.address), self.network].into_iter().flatten()
+    }
+}
+
+fn add<K: Hash + Eq>(m: &mut HashMap<K, usize>, k: K) {
+    *m.entry(k).or_default() += 1;
+}
+
+fn sub<K: Hash + Eq>(m: &mut HashMap<K, usize>, k: K) {
+    if let Some(n) = m.get_mut(&k) {
+        *n -= 1;
+        if *n == 0 {
+            m.remove(&k);
+        }
+    }
+}
+
+impl Inside {
+    fn enter(&mut self, g: Group, from: Origin) {
+        match g {
+            Group::Stranger => self.strangers += 1,
+            Group::Door => self.door += 1,
+            Group::Own => self.own += 1,
+            Group::Person(p) => {
+                self.people += 1;
+                add(&mut self.persons, p);
+            }
+        }
+        if matches!(g, Group::Stranger | Group::Door) {
+            from.keys().for_each(|k| add(&mut self.from, k));
+        }
+    }
+
+    fn leave(&mut self, g: Group, from: Origin) {
+        match g {
+            Group::Stranger => self.strangers -= 1,
+            Group::Door => self.door -= 1,
+            Group::Own => self.own -= 1,
+            Group::Person(p) => {
+                self.people -= 1;
+                sub(&mut self.persons, p);
+            }
+        }
+        if matches!(g, Group::Stranger | Group::Door) {
+            from.keys().for_each(|k| sub(&mut self.from, k));
+        }
+    }
 }
 
 impl Gate {
@@ -77,48 +178,53 @@ impl Gate {
 
     /// A place for a connection from `ip`, if there is one.
     pub fn enter(self: &Arc<Gate>, ip: IpAddr) -> Option<Pass> {
-        let key = key(ip);
+        let (from, p) = (Origin::of(ip), &self.places);
         let mut i = self.inside();
-        // Whoever looks after the host asks it from the host.
-        let known = ip.is_loopback() || i.known.get(&key).is_some_and(|t| t.elapsed() < KNOWN_FOR);
-        let each = if known {
-            self.places.each_known
+        let known = from.own
+            || i.known
+                .get(&from.address)
+                .is_some_and(|t| t.elapsed() < KNOWN_FOR);
+        let (group, each, left) = if known {
+            (Group::Door, p.each_known, i.door < p.door)
         } else {
-            self.places.each_stranger
+            let strangers = p.all.saturating_sub(p.reserved);
+            (Group::Stranger, p.each_stranger, i.strangers < strangers)
         };
-        let for_strangers = self.places.all.saturating_sub(self.places.reserved);
-        if i.all >= self.places.all
-            || i.from.get(&key).is_some_and(|n| *n >= each)
-            || (!known && i.strangers >= for_strangers)
-        {
+        let of = |k: &Key| i.from.get(k).copied().unwrap_or(0);
+        let may = left
+            && of(&from.address) < each
+            // Looser: some providers give one /48 to many customers.
+            && from.network.is_none_or(|n| of(&n) < 2 * each);
+        let group = if may {
+            group
+        } else if from.own && i.own < p.own {
+            Group::Own
+        } else {
             return None;
-        }
-        i.all += 1;
-        i.strangers += usize::from(!known);
-        *i.from.entry(key).or_default() += 1;
+        };
+        i.enter(group, from);
         drop(i);
         Some(Pass {
             gate: self.clone(),
-            key,
-            stranger: Mutex::new(!known),
+            from,
+            group: Mutex::new(group),
         })
     }
 
     /// Connections now: all, and those of strangers.
     pub fn count(&self) -> (usize, usize) {
         let i = self.inside();
-        (i.all, i.strangers)
+        (i.strangers + i.door + i.own + i.people, i.strangers)
     }
 }
 
 impl Pass {
-    /// Someone signed in on this connection.
-    pub fn welcome(&self) {
+    /// `person`, or an agent of theirs, signed in on this connection. It
+    /// moves to a place for people. `false`: there is none left, or this
+    /// person has as many as one may.
+    pub fn welcome(&self, person: i64) -> bool {
+        let p = &self.gate.places;
         let mut i = self.gate.inside();
-        let mut stranger = self.stranger.lock().unwrap_or_else(PoisonError::into_inner);
-        if std::mem::take(&mut *stranger) {
-            i.strangers -= 1;
-        }
         if i.known.len() >= KNOWN {
             i.known.retain(|_, t| t.elapsed() < KNOWN_FOR);
             let oldest = i.known.iter().min_by_key(|(_, t)| **t).map(|(k, _)| *k);
@@ -128,23 +234,27 @@ impl Pass {
                 i.known.remove(&k);
             }
         }
-        i.known.insert(self.key, Instant::now());
+        i.known.insert(self.from.address, Instant::now());
+        let mut group = self.group.lock().unwrap_or_else(PoisonError::into_inner);
+        let has = i.persons.get(&person).copied().unwrap_or(0);
+        let next = if i.people < p.people() && has < p.each_person {
+            Group::Person(person)
+        } else if *group == Group::Own || self.from.own && i.own < p.own {
+            Group::Own
+        } else {
+            return false;
+        };
+        i.leave(*group, self.from);
+        i.enter(next, self.from);
+        *group = next;
+        true
     }
 }
 
 impl Drop for Pass {
     fn drop(&mut self) {
-        let mut i = self.gate.inside();
-        i.all -= 1;
-        if *self.stranger.lock().unwrap_or_else(PoisonError::into_inner) {
-            i.strangers -= 1;
-        }
-        if let Some(n) = i.from.get_mut(&self.key) {
-            *n -= 1;
-            if *n == 0 {
-                i.from.remove(&self.key);
-            }
-        }
+        let group = *self.group.lock().unwrap_or_else(PoisonError::into_inner);
+        self.gate.inside().leave(group, self.from);
     }
 }
 
@@ -156,30 +266,110 @@ mod tests {
         IpAddr::from([192, 0, 2, n])
     }
 
+    fn small() -> Arc<Gate> {
+        Gate::new(places_of(4))
+    }
+
+    fn places_of(each_known: usize) -> Places {
+        Places {
+            all: 24,
+            reserved: 20,
+            door: 8,
+            own: 2,
+            each_stranger: 2,
+            each_known,
+            each_person: 5,
+        }
+    }
+
+    /// As many as get in from `ip` before someone signs in.
+    fn many(g: &Arc<Gate>, ip: IpAddr) -> Vec<Pass> {
+        (0..99).filter_map(|_| g.enter(ip)).collect()
+    }
+
     #[test]
     fn t241_strangers_never_take_the_reserved_places() {
-        let g = Gate::new(Places {
-            all: 10,
-            reserved: 6,
-            each_stranger: 2,
-            each_known: 5,
-        });
+        let g = small();
         let me = g.enter(ip(1)).unwrap();
-        me.welcome();
+        assert!(me.welcome(1));
         let flood: Vec<_> = (10..200).filter_map(|n| g.enter(ip(n))).collect();
         assert_eq!(flood.len(), 4);
-        let mine: Vec<_> = (0..9).filter_map(|_| g.enter(ip(1))).collect();
-        assert_eq!(mine.len(), 4, "five in all for a known address");
+        let mine = many(&g, ip(1));
+        assert_eq!(mine.len(), 4, "a known address");
         assert_eq!(g.count(), (9, 4));
         drop(flood);
-        let one: Vec<_> = (0..9).filter_map(|_| g.enter(ip(9))).collect();
+        let one = many(&g, ip(9));
         assert_eq!(one.len(), 2, "one stranger");
         drop((one, mine, me));
         assert_eq!(g.count(), (0, 0));
-        assert!(g.inside().from.is_empty(), "nothing is remembered");
-        let own: Vec<_> = (0..99)
-            .filter_map(|_| g.enter(IpAddr::from([127, 0, 0, 1])))
+        let i = g.inside();
+        assert!(
+            i.from.is_empty() && i.persons.is_empty(),
+            "nothing is remembered"
+        );
+    }
+
+    #[test]
+    fn t241_known_addresses_never_take_the_places_of_people() {
+        let g = small();
+        // Nobody stays signed in, so all of these are at the door.
+        for n in 1..=9 {
+            assert!(g.enter(ip(n)).unwrap().welcome(i64::from(n)));
+        }
+        let inside = g.enter(ip(9)).unwrap();
+        assert!(inside.welcome(9), "someone was here before the flood");
+        let late = g.enter(ip(8)).unwrap();
+        let flood: Vec<_> = (1..=9).flat_map(|n| many(&g, ip(n))).collect();
+        assert_eq!(flood.len(), 7, "the door is full");
+        // This machine has its own, and is one address however it writes it.
+        let own: Vec<_> = ["127.0.0.1", "127.9.9.9", "::1", "::ffff:127.0.0.1"]
+            .iter()
+            .flat_map(|a| many(&g, a.parse().unwrap()))
             .collect();
-        assert_eq!(own.len(), 5, "this machine itself is no stranger");
+        assert_eq!(own.len(), 2);
+        assert!(late.welcome(8), "and people still have places");
+        drop(flood);
+        let own2: Vec<_> = (1..=9)
+            .flat_map(|n| many(&g, IpAddr::from([127, 0, 0, n])))
+            .collect();
+        assert_eq!(own2.len(), 4, "like one known address");
+    }
+
+    #[test]
+    fn t241_one_person_never_takes_the_places_of_others() {
+        let g = small();
+        let mut kept = Vec::new();
+        // Origin many addresses, and by whatever agents.
+        for n in 1..=20 {
+            let p = g.enter(ip(n)).unwrap();
+            if p.welcome(1) {
+                kept.push(p);
+            }
+        }
+        assert_eq!(kept.len(), 5);
+        for n in 21..=60 {
+            let p = g.enter(ip(n)).unwrap();
+            if p.welcome(i64::from(n)) {
+                kept.push(p);
+            }
+        }
+        assert_eq!(kept.len(), 10, "all places for people");
+        let own = g.enter("127.0.0.1".parse().unwrap()).unwrap();
+        assert!(own.welcome(1), "and on this machine one still gets in");
+        drop(kept.pop());
+        assert!(g.enter(ip(99)).unwrap().welcome(99));
+        drop((kept, own));
+        assert_eq!(g.count(), (0, 0));
+    }
+
+    #[test]
+    fn t241_one_site_with_many_ipv6_networks_is_a_few_addresses() {
+        let g = Gate::new(places_of(2));
+        let site = |n: u16| IpAddr::from([0x2001, 0xdb8, 7, n, 0, 0, 0, 1]);
+        for n in 0..9 {
+            assert!(g.enter(site(n)).unwrap().welcome(1));
+        }
+        let all: Vec<_> = (0..9).filter_map(|n| g.enter(site(n))).collect();
+        assert_eq!(all.len(), 4, "twice what one address gets");
     }
 }

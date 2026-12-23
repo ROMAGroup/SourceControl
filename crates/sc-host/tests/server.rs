@@ -15,7 +15,7 @@ use sc_host::dir::{DataDir, Use};
 use sc_host::gate::Places;
 use sc_host::limits::{Rate, Rates};
 use sc_host::record;
-use sc_host::server::StartError;
+use sc_host::server::{Settings, StartError};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
@@ -173,9 +173,12 @@ async fn t241_a_flood_of_connections_leaves_room_for_people() {
     let h = start(|s| {
         s.places = Places {
             all: 40,
-            reserved: 20,
+            reserved: 36,
+            door: 20,
+            own: 0,
             each_stranger: 4,
             each_known: 12,
+            each_person: 3,
         };
         s.greet = Duration::from_secs(20);
     })
@@ -199,6 +202,27 @@ async fn t241_a_flood_of_connections_leaves_room_for_people() {
     let until = Instant::now() + LONG;
     while h.sign_in(&h.token("bob").1).await.is_err() {
         assert!(Instant::now() < until, "nobody gets in after the flood");
+    }
+    h.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn t241_a_person_with_too_many_connections_is_told_and_others_get_in() {
+    let h = start(|s| (s.places.own, s.places.each_person) = (0, 3)).await;
+    let bob = h.token("bob").1;
+    let mut open = Vec::new();
+    for _ in 0..3 {
+        open.push(h.sign_in(&bob).await.unwrap());
+    }
+    // Another token is the same person.
+    let f = fault(h.sign_in(&h.token("bob").1).await);
+    assert_eq!(f.kind, FaultKind::TooMuch);
+    assert!(f.retry_ms.is_some() && f.message.contains("connections"));
+    h.sign_in(&h.token("ada").1).await.unwrap();
+    drop(open.pop());
+    let until = Instant::now() + LONG;
+    while h.sign_in(&bob).await.is_err() {
+        assert!(Instant::now() < until, "a place that was given back");
     }
     h.end().await;
 }
@@ -398,13 +422,32 @@ async fn t246_unsafe_settings_keep_the_host_from_starting() {
         Ok(_) => panic!("it started"),
     };
     assert!(why(try_start(|s| s.places.reserved = s.places.all).await).contains("strangers"));
+    for (what, set) in [
+        ("strangers", (|p| p.each_stranger = 0) as fn(&mut Places)),
+        ("who sign in", |p| p.door = p.reserved - p.own),
+        ("who sign in", |p| p.door = 0),
+        ("who sign in", |p| p.each_known = 0),
+        ("who sign in", |p| p.each_person = 0),
+    ] {
+        let e = why(try_start(|s| set(&mut s.places)).await);
+        assert!(e.contains(what), "{what}: {e}");
+    }
     assert!(why(try_start(|s| s.memory = 1000).await).contains("memory"));
-    assert!(why(try_start(|s| s.greet = Duration::ZERO).await).contains("time limit"));
-    let e = try_start(|s| {
-        std::fs::create_dir(s.key.with_file_name(".git")).unwrap();
-    })
-    .await;
-    assert!(why(e).contains("inside a repository"));
+    for zero in [
+        (|s| s.greet = Duration::ZERO) as fn(&mut Settings),
+        |s| s.idle = Duration::ZERO,
+        |s| s.message = Duration::ZERO,
+        |s| s.request = Duration::ZERO,
+    ] {
+        assert!(why(try_start(zero).await).contains("time limit"));
+    }
+    for repository in [".git", ".sc"] {
+        let e = try_start(|s| {
+            std::fs::create_dir(s.key.with_file_name(repository)).unwrap();
+        })
+        .await;
+        assert!(why(e).contains("inside a repository"), "{repository}");
+    }
     // A key of another certificate.
     let e = try_start(|s| private(&s.key, &KeyPair::generate().unwrap().serialize_pem())).await;
     assert!(why(e).contains("certificate"));

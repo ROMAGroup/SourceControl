@@ -79,10 +79,26 @@ for a browser, so what browsers can be tricked into does not apply.
 
 **What each connection gets:** 10 seconds for TLS and again for its hello, 2
 minutes of silence, a minute for one message in either direction, an hour for a
-request. 1024 connections in all, of which strangers can hold 256, 16 for one
-address; addresses someone signed in from lately, and the host's own machine,
-have 256 each. Messages of all connections share 256 MB: room is taken
-before a message is read, and one too large for its step is refused unread.
+request. Messages of all connections share 256 MB: room is taken before a
+message is read, and one too large for its step is refused unread.
+
+**Who gets one of the 1024 connections.** Each group has places of its own, so
+none can take those of another:
+
+| Group | Places | For each |
+|-------|--------|----------|
+| Before a sign-in, from an address nobody signed in from for 7 days | 256 | 16 for an address |
+| Before a sign-in, from another address or this machine | 256 | 32 for an address |
+| Signed in | 496 | 64 for a person with all their agents |
+| This machine, when it gets no other | 16 | |
+
+An IPv6 address is a /64 here, and its /48 has twice as many places as one of
+those. All addresses of the machine itself count as one. Who has too many is
+told so and when to try again. A flood from one group can still keep new
+connections of that group out for as long as it lasts: eight known addresses
+that never sign in fill the door for the others, and a program on the machine
+itself fills its last 16 places. The commands that need no network
+(`sc-host account`, `token`, `jobs`) work then too.
 
 ## Push and pull
 **A push**
