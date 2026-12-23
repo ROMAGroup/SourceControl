@@ -204,9 +204,15 @@ pub enum RepoCmd {
     Show {
         #[arg(default_value = "HEAD")]
         rev: String,
-        /// Include line diffs of text files.
+        /// Include line diffs of text files. With --json they are each
+        /// change's `patch`; `no_patch` says why a file has none: binary,
+        /// unreadable, too-large, or too-long (over 1 MiB of patch: read it
+        /// without --json).
         #[arg(short, long)]
         patch: bool,
+        /// Only this file. Repeat for more.
+        #[arg(long = "path", value_name = "FILE")]
+        paths: Vec<String>,
         #[arg(long)]
         json: bool,
     },
@@ -214,6 +220,12 @@ pub enum RepoCmd {
     Diff {
         from: Option<String>,
         to: Option<String>,
+        /// With --json: the line diffs too, as in `sc show`.
+        #[arg(short, long)]
+        patch: bool,
+        /// Only this file. Repeat for more.
+        #[arg(long = "path", value_name = "FILE")]
+        paths: Vec<String>,
         #[arg(long)]
         json: bool,
     },
@@ -917,7 +929,7 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             if json {
                 println!(
                     "{}",
-                    json!({ "branch": branch, "head": r.head()?, "merging": merging, "changes": changes })
+                    json!({ "root": r.root().to_string_lossy(), "branch": branch, "head": r.head()?, "merging": merging, "changes": changes })
                 );
             } else {
                 println!("on branch {branch}");
@@ -1039,13 +1051,21 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 }
             }
         }
-        RepoCmd::Show { rev, patch, json } => {
+        RepoCmd::Show {
+            rev,
+            patch,
+            paths,
+            json,
+        } => {
             let r = here()?;
             let v = vault_opt()?;
             let id = r.resolve(&rev)?;
             let c = r.read_commit(&id)?;
-            let changes = r.diff(c.parents.first().map(String::as_str), &id, v.as_ref())?;
+            let mut changes = r.diff(c.parents.first().map(String::as_str), &id, v.as_ref())?;
+            only(&r, &mut changes, &paths);
             if json {
+                let from = c.parents.first().map(String::as_str);
+                let changes = changes_json(&r, from, Some(&id), &changes, patch, v.as_ref())?;
                 println!("{}", json!({ "id": id, "commit": c, "changes": changes }));
             } else {
                 println!("commit {id}");
@@ -1074,10 +1094,16 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 }
             }
         }
-        RepoCmd::Diff { from, to, json } => {
+        RepoCmd::Diff {
+            from,
+            to,
+            patch,
+            paths,
+            json,
+        } => {
             let r = here()?;
             let v = vault_opt()?;
-            let (a, b, changes) = match (from, to) {
+            let (a, b, mut changes) = match (from, to) {
                 (None, _) => (r.head()?, None, r.status()?),
                 (Some(f), None) => {
                     let f = r.resolve(&f)?;
@@ -1096,7 +1122,10 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                     (Some(f), Some(t), ch)
                 }
             };
+            only(&r, &mut changes, &paths);
             if json {
+                let changes =
+                    changes_json(&r, a.as_deref(), b.as_deref(), &changes, patch, v.as_ref())?;
                 println!("{}", json!({ "from": a, "to": b, "changes": changes }));
             } else {
                 print_patches(&r, a.as_deref(), b.as_deref(), &changes, v.as_ref())?;
@@ -1802,6 +1831,64 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Keeps the changes to `paths`; no paths keeps them all.
+fn only(r: &Repo, changes: &mut Vec<sc::repo::Change>, paths: &[String]) {
+    if !paths.is_empty() {
+        let changed = |p: &String| changes.iter().any(|c| c.path == *p);
+        // First as it is named: that file may be a link by now, and what the
+        // link leads to is another file.
+        let want: Vec<String> = paths
+            .iter()
+            .map(|p| {
+                as_named(r, p)
+                    .filter(changed)
+                    .unwrap_or_else(|| repo_path(r, p))
+            })
+            .collect();
+        changes.retain(|c| want.contains(&c.path));
+    }
+}
+
+/// A path as typed, from the current directory, as a repository path with no
+/// link inside the repository followed. The way to the repository may lead
+/// through links, and need not be written as the system writes it. None
+/// outside the repository.
+fn as_named(r: &Repo, p: &str) -> Option<String> {
+    let cwd = std::env::current_dir().ok()?;
+    let root = std::fs::canonicalize(r.root()).ok()?;
+    let named = lexical(&cwd.join(p.replace('\\', "/")));
+    // The outermost: further in, a link may lead back to the repository.
+    let top = named
+        .ancestors()
+        .filter(|a| std::fs::canonicalize(a).is_ok_and(|a| a == root))
+        .last()?;
+    named.strip_prefix(top).ok().map(slash_join)
+}
+
+/// The changes as data, each with its lines when `patch` asks for them.
+fn changes_json(
+    r: &Repo,
+    from: Option<&str>,
+    to: Option<&str>,
+    changes: &[sc::repo::Change],
+    patch: bool,
+    v: Option<&vault::Vault>,
+) -> Result<serde_json::Value, serde_json::Error> {
+    let mut all = Vec::with_capacity(changes.len());
+    for c in changes {
+        let mut j = serde_json::to_value(c)?;
+        if patch {
+            match patch_of(r, from, to, c, v) {
+                Ok(text) if text.len() > MAX_JSON_PATCH => j["no_patch"] = "too-long".into(),
+                Ok(text) => j["patch"] = text.into(),
+                Err(why) => j["no_patch"] = why.into(),
+            }
+        }
+        all.push(j);
+    }
+    Ok(all.into())
+}
+
 fn print_patches(
     r: &Repo,
     from: Option<&str>,
@@ -1810,52 +1897,62 @@ fn print_patches(
     v: Option<&vault::Vault>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     for c in changes {
-        // A side too large to hold is no text to compare, not an empty file.
-        let mut large = false;
-        let mut stored = |rev: &str| match r.read_file(rev, &c.path, v) {
-            Err(RepoError::TooLarge(..)) => {
-                large = true;
-                None
-            }
-            data => data.ok(),
-        };
-        let old = match from {
-            Some(f) if c.change != "added" => stored(f),
-            _ => None,
-        };
-        let new = match to {
-            Some(t) if c.change != "deleted" => stored(t),
-            None if c.change != "deleted" => {
-                let file = r.root().join(&c.path);
-                large |= std::fs::metadata(&file).is_ok_and(|m| m.len() > MAX_IN_MEMORY);
-                if large {
-                    None
-                } else {
-                    std::fs::read(file).ok()
-                }
-            }
-            _ => None,
-        };
-        if large {
-            println!("file too large to compare {} {}", c.path, c.change);
-            continue;
-        }
-        let text = |d: &Option<Vec<u8>>| -> Option<String> {
-            match d {
-                None => Some(String::new()),
-                Some(b) if !b.contains(&0) => String::from_utf8(b.clone()).ok(),
-                _ => None,
-            }
-        };
-        match (text(&old), text(&new)) {
-            (Some(a), Some(b)) => print!(
-                "{}",
-                merge::unified(&a, &b, &format!("a/{}", c.path), &format!("b/{}", c.path))
-            ),
-            _ => println!("binary file {} {}", c.path, c.change),
+        match patch_of(r, from, to, c, v) {
+            Ok(text) => print!("{text}"),
+            Err(TOO_LARGE) => println!("file too large to compare {} {}", c.path, c.change),
+            Err(UNREADABLE) => println!("could not read {} {}", c.path, c.change),
+            Err(_) => println!("binary file {} {}", c.path, c.change),
         }
     }
     Ok(())
+}
+
+/// A longer patch would only stall whoever parses the whole answer.
+const MAX_JSON_PATCH: usize = 1 << 20;
+const TOO_LARGE: &str = "too-large";
+const UNREADABLE: &str = "unreadable";
+const BINARY: &str = "binary";
+
+/// One changed file's line diff, or why it has none.
+fn patch_of(
+    r: &Repo,
+    from: Option<&str>,
+    to: Option<&str>,
+    c: &sc::repo::Change,
+    v: Option<&vault::Vault>,
+) -> Result<String, &'static str> {
+    // A side too large to hold is no text to compare, not an empty file; nor
+    // is one that cannot be read.
+    let stored = |rev: &str| {
+        r.read_file(rev, &c.path, v).map_err(|e| match e {
+            RepoError::TooLarge(..) => TOO_LARGE,
+            _ => UNREADABLE,
+        })
+    };
+    let old = match from {
+        Some(f) if c.change != "added" => stored(f)?,
+        _ => Vec::new(),
+    };
+    let new = match to {
+        _ if c.change == "deleted" => Vec::new(),
+        Some(t) => stored(t)?,
+        None => {
+            let file = r.root().join(&c.path);
+            if std::fs::metadata(&file).is_ok_and(|m| m.len() > MAX_IN_MEMORY) {
+                return Err(TOO_LARGE);
+            }
+            std::fs::read(file).map_err(|_| UNREADABLE)?
+        }
+    };
+    let text = |b: Vec<u8>| {
+        if b.contains(&0) {
+            return Err(BINARY);
+        }
+        String::from_utf8(b).map_err(|_| BINARY)
+    };
+    let (old, new) = (text(old)?, text(new)?);
+    let (a, b) = (format!("a/{}", c.path), format!("b/{}", c.path));
+    Ok(merge::unified(&old, &new, &a, &b))
 }
 
 fn git(args: &[&str]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
