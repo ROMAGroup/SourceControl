@@ -421,6 +421,23 @@ impl Governance {
         }
     }
 
+    /// Why results signed as `runner` (or not signed) do not count here, if
+    /// they do not: the rules list runners, and this is not one of them.
+    pub fn refuses_runner(&self, runner: Option<(&str, &crypto::Key)>) -> Option<String> {
+        self.files()
+            .iter()
+            .filter(|g| !g.runners.is_empty())
+            .find_map(|g| match runner {
+                None => Some("its rules list runners, so results must be signed".to_string()),
+                Some((name, key)) => {
+                    let listed = g.runners.get(name).map(|k| crypto::hex(k));
+                    let is_it = listed.is_some() && listed == public_key_hex(key).ok();
+                    (!is_it)
+                        .then(|| format!("its rules do not list the runner {name} with this key"))
+                }
+            })
+    }
+
     /// Whether `branch` is protected.
     pub fn is_protected_branch(&self, branch: &str) -> bool {
         self.branches.iter().any(|b| b == branch)
@@ -479,6 +496,11 @@ impl Governance {
             .flat_map(|g| &g.agent_deny)
             .find(|d| d.agent.is_match(agent) && d.path.is_match(path))
             .map(|d| d.line)
+    }
+
+    /// Whether any rule keeps agents from some paths.
+    pub fn limits_agents(&self) -> bool {
+        self.files().iter().any(|g| !g.agent_deny.is_empty())
     }
 
     /// The freeze covering `branch` on `day`, if any.

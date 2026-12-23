@@ -3,9 +3,10 @@
 //! line per step, so an agent can paste the result into a PR honestly.
 //!
 //!   cargo xtask check     fmt, clippy, all tests (run before every PR)
-//!   cargo xtask check core|outside
-//!                         half of it, for CI's two jobs: `outside` runs the tests against
-//!                         a stand-in internet and GitHub, `core` all the rest
+//!   cargo xtask check core|outside|queue
+//!                         a part of it, for CI's three jobs: `outside` runs the tests against
+//!                         a stand-in internet and GitHub, `queue` those of the landing queue,
+//!                         `core` all the rest
 //!   cargo xtask audit     dependency advisories and licences, secret scan of this repo, unsafe check
 //!   cargo xtask redteam   red-team, transport and history suites, then parsers under 20,000 random inputs each
 //!   cargo xtask fuzz      only the parsers under random inputs (CI runs this after `check`,
@@ -132,18 +133,18 @@ fn filtered_to_nothing(line: &str) -> bool {
 /// The same tests run, each binary's output is printed whole when it ends, and the
 /// "every test filtered out" check still applies. Doc tests run after.
 ///
-/// `outside`: only the tests that use the stand-in internet (`true`) or only
-/// the others (`false`). They wait for processes most of the time and take
-/// about as long as all the others, so CI gives each half a job of its own.
-fn all_tests(outside: Option<bool>) -> Step {
+/// `part`: only those tests. Those outside [`Part::Core`] wait for processes
+/// most of the time and take about as long as all the others, so CI gives
+/// each part a job of its own.
+fn all_tests(part: Option<Part>) -> Step {
     let name = "tests";
     println!("\n==> {name}: cargo test --workspace (test binaries in parallel), then --doc");
     let started = Instant::now();
     let mut build = vec!["test", "--workspace", "--no-run", "--message-format=json"];
-    let half = outside
-        .map(|o| half_of_the_tests(Path::new("."), o))
+    let some = part
+        .map(|p| part_of_the_tests(Path::new("."), p))
         .transpose();
-    let half = match half {
+    let some = match some {
         Ok(h) => h.unwrap_or_default(),
         Err(e) => {
             return Step {
@@ -153,7 +154,7 @@ fn all_tests(outside: Option<bool>) -> Step {
             };
         }
     };
-    build.extend(half.iter().map(String::as_str));
+    build.extend(some.iter().map(String::as_str));
     let built = Command::new("cargo")
         .args(build)
         .stderr(Stdio::inherit())
@@ -183,7 +184,7 @@ fn all_tests(outside: Option<bool>) -> Step {
             secs: None,
         };
     }
-    let bins = match those_to_run(bins, outside, &half) {
+    let bins = match those_to_run(bins, part, &some) {
         Ok(b) => b,
         Err(why) => {
             return Step {
@@ -199,7 +200,7 @@ fn all_tests(outside: Option<bool>) -> Step {
     if let Some(note) = note {
         println!("\n{note}");
     }
-    if outside != Some(true) {
+    if part.is_none_or(|p| p == Part::Core) {
         let mut doc = Command::new("cargo");
         doc.args(["test", "--workspace", "--doc"]);
         let doc = run_tests(doc, "cargo");
@@ -214,12 +215,12 @@ fn all_tests(outside: Option<bool>) -> Step {
     }
 }
 
-/// What cargo has to build for one half: linking a hundred test binaries
-/// takes a minute, and each half needs only its own. `root` is the
+/// What cargo has to build for one part: linking a hundred test binaries
+/// takes a minute, and each part needs only its own. `root` is the
 /// workspace. Unit tests are in `core`.
-fn half_of_the_tests(root: &Path, outside: bool) -> std::io::Result<Vec<String>> {
+fn part_of_the_tests(root: &Path, part: Part) -> std::io::Result<Vec<String>> {
     let mut args: Vec<String> = vec![];
-    if !outside {
+    if part == Part::Core {
         args.extend(["--lib".into(), "--bins".into()]);
     }
     let mut dirs = vec![root.join("xtask")];
@@ -241,7 +242,7 @@ fn half_of_the_tests(root: &Path, outside: bool) -> std::io::Result<Vec<String>>
             f.clone()
         };
         let known = file.extension().is_some_and(|e| e == "rs") && file.is_file();
-        if known && uses_the_outside(&file.to_string_lossy()) == outside {
+        if known && Part::of(&file.to_string_lossy()) == part {
             let name = f.file_stem().unwrap_or_default().to_string_lossy();
             args.extend(["--test".into(), name.into_owned()]);
         }
@@ -249,23 +250,48 @@ fn half_of_the_tests(root: &Path, outside: bool) -> std::io::Result<Vec<String>>
     Ok(args)
 }
 
-/// The binaries of this half, as long as they are all there: a test file
-/// that cargo did not build would be missed by nobody. `half` is what
-/// [`half_of_the_tests`] asked for.
+/// The parts of the tests, one for each of CI's jobs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    /// Everything in no other part.
+    Core,
+    /// Runs against the stand-in internet: the file says `mod common;`.
+    Outside,
+    /// Runs a landing queue: the file says `mod queue_common;`.
+    Queue,
+}
+
+impl Part {
+    /// The part a test file is in. One that cannot be read is in `Core`, so
+    /// it still runs.
+    fn of(file: &str) -> Part {
+        let text = std::fs::read_to_string(file).unwrap_or_default();
+        let says = |what: &str| text.lines().any(|l| l.trim() == what);
+        match (says("mod common;"), says("mod queue_common;")) {
+            (true, _) => Part::Outside,
+            (_, true) => Part::Queue,
+            _ => Part::Core,
+        }
+    }
+}
+
+/// The binaries of this part, as long as they are all there: a test file
+/// that cargo did not build would be missed by nobody. `asked` is what
+/// [`part_of_the_tests`] asked for.
 fn those_to_run(
     bins: Vec<TestBinary>,
-    outside: Option<bool>,
-    half: &[String],
+    part: Option<Part>,
+    asked: &[String],
 ) -> Result<Vec<TestBinary>, String> {
     let bins: Vec<_> = bins
         .into_iter()
-        .filter(|b| outside.is_none_or(|o| o == uses_the_outside(&b.target)))
+        .filter(|b| part.is_none_or(|p| p == Part::of(&b.target)))
         .collect();
     let built = bins.iter().filter(|b| is_test_file(b)).count();
-    let wanted = half.iter().filter(|a| *a == "--test").count();
-    if bins.is_empty() || (outside.is_some() && built != wanted) {
+    let wanted = asked.iter().filter(|a| *a == "--test").count();
+    if bins.is_empty() || (part.is_some() && built != wanted) {
         return Err(format!(
-            "this half has {wanted} test files, and cargo built {built}"
+            "this part has {wanted} test files, and cargo built {built}"
         ));
     }
     Ok(bins)
@@ -275,13 +301,6 @@ fn those_to_run(
 fn is_test_file(b: &TestBinary) -> bool {
     let inside = b.target.strip_prefix(&*b.dir.to_string_lossy());
     inside.is_some_and(|p| p.split(['/', '\\']).nth(1) == Some("tests"))
-}
-
-/// Whether a test file runs against the stand-in internet: it then says
-/// `mod common;`. A file that cannot be read counts as one that does not, so
-/// it still runs, in the other half.
-fn uses_the_outside(file: &str) -> bool {
-    std::fs::read_to_string(file).is_ok_and(|t| t.lines().any(|l| l.trim() == "mod common;"))
 }
 
 /// How one test binary is run. `--test-threads=1` because `jobs` binaries
@@ -393,10 +412,12 @@ fn test_binaries(json_lines: &str) -> Vec<TestBinary> {
 /// The test files that take longest, longest first. They start first: one
 /// that starts last keeps every other core waiting for it. A file missing
 /// here still runs, after these.
-const LONGEST: [&str; 11] = [
+const LONGEST: [&str; 13] = [
     "rv_follow2.rs",
     "rv_follow.rs",
     "github.rs",
+    "redteam_queue.rs",
+    "queue.rs",
     "large_files.rs",
     "rules_add_to_main.rs",
     "rt_github.rs",
@@ -470,9 +491,9 @@ fn optional(name: &'static str, sub: &'static str, args: &[&str]) -> Step {
     run(name, "cargo", &a, &[])
 }
 
-fn check(half: Option<&str>) -> Vec<Step> {
-    if half == Some("outside") {
-        return vec![all_tests(Some(true))];
+fn check(part: Option<Part>) -> Vec<Step> {
+    if let Some(Part::Outside | Part::Queue) = part {
+        return vec![all_tests(part)];
     }
     vec![
         run("format", "cargo", &["fmt", "--all", "--check"], &[]),
@@ -489,7 +510,7 @@ fn check(half: Option<&str>) -> Vec<Step> {
             ],
             &[],
         ),
-        all_tests(half.map(|_| false)),
+        all_tests(part),
     ]
 }
 
@@ -623,9 +644,12 @@ fn main() -> ExitCode {
     let task = std::env::args().nth(1).unwrap_or_default();
     let steps = match task.as_str() {
         "check" => match std::env::args().nth(2).as_deref() {
-            half @ (None | Some("core" | "outside")) => check(half),
+            None => check(None),
+            Some("core") => check(Some(Part::Core)),
+            Some("outside") => check(Some(Part::Outside)),
+            Some("queue") => check(Some(Part::Queue)),
             Some(other) => {
-                eprintln!("check takes core, outside or nothing, not {other:?}");
+                eprintln!("check takes core, outside, queue or nothing, not {other:?}");
                 return ExitCode::from(2);
             }
         },
@@ -714,7 +738,7 @@ mod tests {
     use super::{Outcome, TestBinary, binary_command, run_binaries, tests_outcome};
 
     #[test]
-    fn a_test_file_is_in_one_half_of_the_check() {
+    fn a_test_file_is_in_one_part_of_the_check() {
         let d = std::env::temp_dir().join(format!("xtask-half-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         let file = |name: &str, text: Option<&str>| {
@@ -724,28 +748,27 @@ mod tests {
             }
             p.display().to_string()
         };
-        assert!(super::uses_the_outside(&file(
-            "a.rs",
-            Some("#![cfg(unix)]\nmod common;\n")
-        )));
-        assert!(!super::uses_the_outside(&file(
-            "b.rs",
-            Some("mod growth;\n// mod common;\n")
-        )));
-        assert!(!super::uses_the_outside(&file("gone.rs", None)));
+        let part = |name, text| super::Part::of(&file(name, text));
+        use super::Part::{Core, Outside, Queue};
+        assert_eq!(part("a.rs", Some("#![cfg(unix)]\nmod common;\n")), Outside);
+        assert_eq!(part("b.rs", Some("mod growth;\n// mod common;\n")), Core);
+        assert_eq!(part("c.rs", Some("mod queue_common;\n")), Queue);
+        assert_eq!(part("gone.rs", None), Core);
         std::fs::remove_dir_all(&d).unwrap();
     }
 
-    /// A test file left out of both halves would never run in CI.
+    /// A test file left out of every part would never run in CI.
     #[test]
-    fn the_two_halves_build_every_test_file() {
+    fn the_parts_build_every_test_file() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        let half = |o| super::half_of_the_tests(&root, o).unwrap();
-        let (core, outside) = (half(false), half(true));
+        let part = |p| super::part_of_the_tests(&root, p).unwrap();
+        let core = part(super::Part::Core);
         assert_eq!(core[..2], ["--lib", "--bins"]);
-        let mut both: Vec<String> = core[2..].iter().chain(&outside).cloned().collect();
-        both.retain(|a| a != "--test");
-        both.sort();
+        let mut every = core[2..].to_vec();
+        every.extend(part(super::Part::Outside));
+        every.extend(part(super::Part::Queue));
+        every.retain(|a| a != "--test");
+        every.sort();
         // What cargo itself finds.
         let out = std::process::Command::new(env!("CARGO"))
             .current_dir(&root)
@@ -763,7 +786,7 @@ mod tests {
             .collect();
         all.sort();
         assert!(all.len() > 50, "{text}");
-        assert_eq!(both, all);
+        assert_eq!(every, all);
     }
 
     /// Found in review (RV96-40): a step that could not run ended in success.
@@ -784,7 +807,7 @@ mod tests {
     /// Also from review (FA-4, FA-5): too few test files built is no pass,
     /// and a checkout in a folder called `tests` changes nothing.
     #[test]
-    fn a_half_runs_only_when_all_its_test_files_were_built() {
+    fn a_part_runs_only_when_all_its_test_files_were_built() {
         let bin = |dir: &str, file: &str| TestBinary {
             target: format!("{dir}{file}"),
             exe: file.into(),
@@ -801,7 +824,7 @@ mod tests {
             let tests = names.iter().flat_map(|n| ["--test", n]);
             ["--lib"].into_iter().chain(tests).map(Into::into).collect()
         };
-        let run = |half: Vec<String>| super::those_to_run(bins(), Some(false), &half);
+        let run = |half: Vec<String>| super::those_to_run(bins(), Some(super::Part::Core), &half);
         assert_eq!(run(half(&["a", "b"])).unwrap().len(), 3);
         for wrong in [&["a"][..], &["a", "b", "c"]] {
             assert!(run(half(wrong)).unwrap_err().contains("cargo built 2"));
@@ -809,7 +832,7 @@ mod tests {
         // All of them: nothing was asked for by name.
         assert_eq!(super::those_to_run(bins(), None, &[]).unwrap().len(), 3);
         assert!(super::those_to_run(vec![], None, &[]).is_err());
-        assert!(super::those_to_run(vec![], Some(true), &[]).is_err());
+        assert!(super::those_to_run(vec![], Some(super::Part::Outside), &[]).is_err());
     }
 
     #[test]
