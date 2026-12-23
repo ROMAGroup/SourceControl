@@ -13,7 +13,7 @@ dependencies.
 | Where is a token in the clear? | In the memory of the command that makes it and on its output, once. It is not wiped from memory afterwards. |
 | One place that decides? | `accounts::allow` and `sign_in`, sharing one condition for "works now". |
 | What if the database cannot answer? | An error, never a yes. |
-| Clock set back? | Expired stays expired within one run (`clock::now_ms`); after a restart the machine's clock counts. |
+| Clock set back? | Expired stays expired (`clock::now_ms`), also over a restart: the database keeps the latest time. |
 | Who can add people? | Whoever can write the data directory. There is no way over the network. |
 
 **Not covered:** someone with root on the host; roles (BUILD.md section 10);

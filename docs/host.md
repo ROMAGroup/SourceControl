@@ -214,11 +214,18 @@ sc-host db status --json
   mistakes, not against losing the disk. The repositories' files need a backup
   of their own; there is no command for it yet.
 
-- **A restore never gives back a right that was taken away.** Tokens revoked,
+- **A restore gives back no right that was taken away.** Tokens revoked,
   people switched off and permissions removed since the backup stay so: they
-  are read from the database being replaced. If that one is gone or damaged,
-  all tokens end and new ones have to be made; `--keep-tokens` lets them live
-  if you know that none was revoked.
+  are read from the database being replaced, also when a restore that was cut
+  off is run again. If that database is gone, damaged, of a newer version or
+  lost changes from its log, nobody can tell. Then every token ends, every
+  account is off and no permission is left, and the command says so; the
+  backup shows what there was. `--keep-tokens` takes all three from the backup
+  instead, if you know that nothing was taken away.
+- **What came after the backup** is no longer known: repositories, accounts,
+  lines of the record. The files of such a repository stay in
+  `repositories/<n>`, and its number is never given out again, so no new
+  repository opens them. The replaced database keeps the rest.
 
 ## People, agents and tokens
 ```sh
@@ -272,9 +279,11 @@ Who did what, when, and how it ended: `sc-host log show`, `sc-host log verify`.
   so there is never one without the other. A longer act (a push) is written
   down before it begins and again when it ends; after a crash the next start
   adds "cut off".
-- Each line holds the hash of the one before, so a changed or missing line is
-  found. Someone who can write the file could still compute all of it anew: note the
-  tip that `verify` prints somewhere else and pass it with `--tip` later.
+- Each line holds the hash of the one before, and the database keeps the
+  number and hash of the last one, so a line that was changed or is missing,
+  also at the end, is found. Someone who can write the file could still compute
+  all of it anew, or put an older copy of the whole file there: note the tip
+  that `verify` prints somewhere else and pass it with `--tip` later.
 - Floods of the same thing become one line a minute with a count.
 - No token, file name or text from a stranger goes in. It is never shortened;
   a line takes about 300 bytes.
