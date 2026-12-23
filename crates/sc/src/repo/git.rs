@@ -7,6 +7,7 @@
 //! variable removed from its environment, so neither the caller's
 //! environment nor the repository's hooks or file-system monitor run code.
 
+use super::known::Known;
 use super::*;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, BufWriter};
@@ -482,12 +483,12 @@ enum List {
 }
 
 /// One file of a Git commit, classified.
-struct PlannedFile {
-    path: String,
-    class: Class,
+pub(super) struct PlannedFile {
+    pub(super) path: String,
+    pub(super) class: Class,
     /// Git blob id, or [`IMPORT_POLICY`].
-    blob: String,
-    exec: bool,
+    pub(super) blob: String,
+    pub(super) exec: bool,
 }
 
 /// One Git commit, read, classified and its paths checked.
@@ -841,7 +842,13 @@ impl Repo {
 
         // Pass 1: check everything, write nothing.
         let in_run: HashSet<&str> = fresh.iter().map(|s| s.as_str()).collect();
-        let mut scanned: HashSet<String> = HashSet::new();
+        // Public files, by what they held when they were judged.
+        let mut scanned: HashMap<String, String> = HashMap::new();
+        let mut known = match fresh.is_empty() {
+            true => Known::default(),
+            false => self.known_private(&pl.import_pol, v)?,
+        };
+        let mut looked: HashSet<String> = HashSet::new();
         let mut path_sets: HashMap<String, [u8; 32]> = HashMap::new();
         let mut boundary: BTreeSet<String> = BTreeSet::new();
         for t in &tips {
@@ -863,11 +870,21 @@ impl Repo {
             }
             let mut blocked = Vec::new();
             for f in &plan.files {
-                if f.class != Class::Public || f.blob == IMPORT_POLICY || scanned.contains(&f.blob)
-                {
+                known.comes(f, short_sha);
+                if f.class != Class::Public {
+                    if known.any_never() && looked.insert(f.blob.clone()) {
+                        let data = pl.blob(&f.blob)?;
+                        let hash = content_hash(&data);
+                        known.holds(self, f, short_sha, &data, &hash)?;
+                    }
+                    continue;
+                }
+                if f.blob == IMPORT_POLICY || scanned.contains_key(&f.blob) {
                     continue;
                 }
                 let data = pl.cat.get(&f.blob, "blob")?;
+                let hash = content_hash(&data);
+                known.holds(self, f, short_sha, &data, &hash)?;
                 match policy::check_file(&pl.import_pol, &f.path, Some(&data)).verdict {
                     Verdict::Block => {
                         blocked.push(format!("{} (Git commit {short_sha})", f.path));
@@ -879,7 +896,7 @@ impl Repo {
                     }
                     _ => {}
                 }
-                scanned.insert(f.blob.clone());
+                scanned.insert(f.blob.clone(), hash);
             }
             if !blocked.is_empty() {
                 return Err(RepoError::Blocked(blocked));
@@ -901,11 +918,24 @@ impl Repo {
                 pl.res.signatures_dropped += 1;
             }
         }
+        // As a commit does, before anything is written (T45).
+        let opens = known.opens();
+        if !opens.is_empty() {
+            if !self.exposure_ok || by.agent.is_some() {
+                return Err(RepoError::ImportOpens {
+                    files: opens.into_iter().map(|o| o.0).collect(),
+                    agent: by.agent.is_some(),
+                });
+            }
+            self.say_opened(opens.into_iter().filter(|o| o.1).map(|o| o.0));
+        }
         pl.report = false;
         for sha in &boundary {
             self.verify_origin(&mut pl, sha, &map[sha], &map, v)?;
         }
 
+        #[cfg(test)]
+        stream::tests::judged();
         // Pass 2: store. Objects go to disk in batches; each commit object
         // only after everything beneath it, and after its private manifest.
         let mut keys: HashMap<(String, bool), String> = HashMap::new();
@@ -946,6 +976,18 @@ impl Repo {
                     Some(k) => k.clone(),
                     None => {
                         let data = pl.blob(&f.blob)?;
+                        // Git does not check an object it reads against its
+                        // id, and the source may be anyone's.
+                        if public
+                            && f.blob != IMPORT_POLICY
+                            && scanned.get(&f.blob) != Some(&content_hash(&data))
+                        {
+                            return Err(RepoError::Usage(format!(
+                                "{} in {} changed while it was being imported; run it again",
+                                f.path,
+                                src.display()
+                            )));
+                        }
                         let key = if public {
                             let full = framed("blob", &data);
                             let id = crypto::hex(&crypto::public_id(&full));
@@ -1737,5 +1779,47 @@ mod tests {
         assert!(!repo.same_rules(&a, &b, None).unwrap());
         assert!(repo.same_rules(&b, &c, None).unwrap());
         assert!(repo.same_rules(&a, &b, Some(&v)).unwrap());
+    }
+
+    /// Git gives out what an object file holds without checking its id, so
+    /// the source could swap one after it was judged (T45).
+    #[test]
+    fn t45_what_an_import_stores_is_what_it_judged() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("g");
+        fs::create_dir_all(&src).unwrap();
+        let g = |args: &[&str]| {
+            let o = git(&src)
+                .args(["-c", "user.name=t", "-c", "user.email=t@studio.example"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{o:?}");
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        g(&["init", "-q"]);
+        for (f, text) in [
+            ("a.txt", "something else\n"),
+            ("b.txt", "what was judged\n"),
+        ] {
+            fs::write(src.join(f), text).unwrap();
+        }
+        g(&["add", "."]);
+        g(&["commit", "-q", "-m", "x"]);
+        let at = |f: &str| {
+            let id = g(&["rev-parse", &format!("HEAD:{f}")]);
+            src.join(".git/objects").join(&id[..2]).join(&id[2..])
+        };
+        let (a, b) = (at("a.txt"), at("b.txt"));
+        let repo = Repo::init(&d.path().join("r")).unwrap();
+        fs::write(repo.root().join(policy::POLICY_FILE), "public **\n").unwrap();
+        stream::tests::when_judged(move || {
+            fs::remove_file(&b).unwrap();
+            fs::copy(a, b).unwrap();
+        });
+        let import = || repo.import_git(&src, &ImportOpts::default(), &By::default(), None);
+        let e = import().unwrap_err().to_string();
+        assert!(e.contains("b.txt") && e.contains("changed while"), "{e}");
+        assert!(repo.branches().unwrap().is_empty());
     }
 }

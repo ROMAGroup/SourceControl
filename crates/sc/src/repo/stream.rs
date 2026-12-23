@@ -1055,7 +1055,7 @@ pub(super) mod tests {
 
     thread_local! {
         /// Runs once between listing the files of a commit and reading them,
-        /// once between a commit's two passes, once after a checkout
+        /// once between the two passes of a commit or an import, once after a checkout
         /// was decided on and before it stages, and once between its staging
         /// and its first rename: the moments another program could change a
         /// file, which no test could hit from outside.
@@ -1077,6 +1077,11 @@ pub(super) mod tests {
 
     pub fn judged() {
         run(&JUDGED);
+    }
+
+    /// `f` runs the next time that [`judged`] is reached.
+    pub fn when_judged(f: impl FnOnce() + 'static) {
+        JUDGED.with(|h| *h.borrow_mut() = Some(Box::new(f)));
     }
 
     pub fn listed() {

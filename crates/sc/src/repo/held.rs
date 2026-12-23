@@ -88,6 +88,19 @@ fn class_of(never: bool) -> Class {
     }
 }
 
+impl Held {
+    /// The contents that are closed here: their hash, whether they were never
+    /// to be stored, and the names they have or had, folded.
+    pub fn contents(self) -> impl Iterator<Item = (String, bool, BTreeSet<String>)> {
+        let files = self.now.files.into_iter().filter_map(|(p, h)| {
+            let names = BTreeSet::from([fold_name(&p)]);
+            h.hash.map(|hash| (hash, h.never, names))
+        });
+        let gone = self.now.contents.into_iter();
+        files.chain(gone.map(|(hash, g)| (hash, g.never, g.names)))
+    }
+}
+
 impl Closed {
     fn is_empty(&self) -> bool {
         self.files.is_empty() && self.contents.is_empty()

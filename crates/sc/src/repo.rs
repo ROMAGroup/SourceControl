@@ -37,6 +37,7 @@ mod git;
 pub(crate) use git::{for_git, git as git_command};
 mod graph;
 mod held;
+mod known;
 mod lander;
 mod locks;
 mod moves;
@@ -140,6 +141,14 @@ pub enum RepoError {
     /// The commit would store files that were never to be stored.
     #[error("commit refused: {} file(s) that were never stored would go into the vault: {}. Mark them `never` in .sc-visibility, or a person must confirm with --allow-exposure{}", .0.len(), all_of(.0), .0.also)]
     NoLongerNever(Asked),
+    /// What an import brings in is closed here, by name or by contents.
+    #[error("import refused: it opens {} file(s) that are private here or never stored, by name or by contents: {}. Nothing was brought in. Mark them `private` or `never` in .sc-visibility, or {}", .files.len(), all_of(.files), if *.agent { "leave this import to a person: an agent cannot agree to it" } else { "a person must confirm with --allow-exposure" })]
+    ImportOpens {
+        /// Each with the Git commit that has it.
+        files: Vec<String>,
+        /// An agent asked.
+        agent: bool,
+    },
     /// Private files exist but no vault is configured.
     #[error(
         "{0} private file(s) need the vault: set SC_VAULT_DIR and SC_VAULT_KEY_FILE (see README), or pass --skip-private to leave them out of this commit"
@@ -211,6 +220,7 @@ impl RepoError {
             | RepoError::NoLongerNever(_)
             | RepoError::RulesOpen(_)
             | RepoError::RulesArrive { .. }
+            | RepoError::ImportOpens { .. }
             | RepoError::NothingToCommit(_)
             | RepoError::Dirty(_)
             | RepoError::Changed(_)
