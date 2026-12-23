@@ -605,6 +605,7 @@ impl Repo {
             )));
         }
         check_branch_name(onto)?;
+        self.check_not_followed(onto)?;
         let store = self.queue_store()?;
         let s = store.as_ref().unwrap_or(self);
         s.queue_can_land(onto, shared_vault)?;
@@ -702,6 +703,7 @@ impl Repo {
 
     /// Whether changes can land on `onto` here by a queue, or why not.
     pub(super) fn queue_can_land(&self, onto: &str, v: Option<&Vault>) -> Result<()> {
+        self.check_not_followed(onto)?;
         let refs = self.read_refs()?;
         let Some(tip) = refs.branches.get(onto) else {
             return Err(RepoError::Usage(format!(

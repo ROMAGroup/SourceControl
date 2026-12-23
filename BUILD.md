@@ -99,8 +99,8 @@ this size that runs by itself.
 
 ## 3b. Repository size
 - **Need:** one repository can hold at least **1 TB** of content and history
-  (studio lead, 2026-12-01). Where the server runs is not decided, so storage
-  must not assume one provider.
+  (studio lead, 2026-12-01). The server is a machine ROMA runs itself, so
+  storage must not need a cloud provider.
 - **Must:** clone, fetch and status stay usable at that size (people and
   agents don't download the whole terabyte to work on a part of it).
 - **Done when:** a test or benchmark fills a repository past 1 TB (generated
@@ -122,8 +122,9 @@ this size that runs by itself.
   asked what. Include a red-team pass on its API.
 
 ## 5. Built-in development environment
-**Started**: agents and people can read the web within limits
-([docs/outside.md](docs/outside.md), which plans GitHub and agent runs).
+**Started**: agents and people can read the web within limits and bring in
+GitHub repositories ([docs/outside.md](docs/outside.md), which plans agent
+runs).
 - **Need:** a development environment that is part of SourceControl, not an
   add-on: people can write and test code in it, and agents can run massive
   parallel operations (builds, tests, edits across many workspaces) quickly.
@@ -221,6 +222,7 @@ Git LFS, symlinks and submodules; files over 2 GiB.
 
 ## Open decisions
 - TODO(lead): which sections to build first.
-- TODO(lead): where the server runs (self-hosted or cloud) and who operates
-  it. Known so far: it must hold at least 1 TB per repository.
+- TODO(lead): which machine the server is and who operates it. Decided: it is
+  one ROMA runs itself, not a cloud provider's service (docs/design.md, "Where
+  it runs"), and it must hold at least 1 TB per repository.
 - TODO(lead): whether the code safety monitor may ever see private contents.

@@ -449,7 +449,7 @@ pub enum ApproverCmd {
     },
 }
 
-pub(crate) fn vault_opt() -> Result<Option<vault::Vault>, Box<dyn std::error::Error>> {
+pub fn vault_opt() -> Result<Option<vault::Vault>, Box<dyn std::error::Error>> {
     if std::env::var_os(config::VAULT_DIR).is_none() {
         return Ok(None);
     }

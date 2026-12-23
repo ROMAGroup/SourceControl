@@ -829,3 +829,38 @@ fn the_commands_from_adding_to_landing() {
     assert!(s["paused"].is_null(), "{out}");
     assert_eq!(go(&["queue", "show", "9"]).0, 2);
 }
+
+/// `github/...` moves with GitHub alone, wherever the link is kept: in the
+/// shared repository or in the clone somebody works in.
+#[test]
+fn t209_nothing_lands_on_a_branch_that_follows_github() {
+    for shared in [true, false] {
+        let mut q = Q::new(&format!("branch main\nbranch github/main\n{}\n", check()));
+        q.w.create_branch("github/main", None, &person("ann"))
+            .unwrap();
+        q.w.push(&q.hub, "github/main", &person("ann"), None, None)
+            .unwrap();
+        q.branch("a", &[("a", "a")], &agent("x"));
+        q.branch("b", &[("b", "b")], &agent("x"));
+        let add = |b: &str| q.w.queue_add(b, "github/main", "", &agent("x"), None, None);
+        let before = q.hub().branches().unwrap()["github/main"].clone();
+        // In line before it follows, and after.
+        let early = add("a").unwrap();
+        let root = if shared { &q.hub } else { q.w.root() };
+        let link = root.join(".sc/local/github.json");
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        fs::write(link, r#"{"repo":"o/n","branches":["main"]}"#).unwrap();
+        let e = add("b").unwrap_err();
+        assert!(e.to_string().contains("only follows GitHub"), "{e}");
+        if shared {
+            let opts = LanderOpts {
+                onto: "github/main".into(),
+                ..Default::default()
+            };
+            let e = q.lander_with(opts, None).err().unwrap();
+            assert!(e.to_string().contains("only follows GitHub"), "{e}");
+            assert_eq!(q.state(early.id), QueueState::Waiting);
+            assert_eq!(q.hub().branches().unwrap()["github/main"], before);
+        }
+    }
+}
