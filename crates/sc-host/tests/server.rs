@@ -1,0 +1,685 @@
+//! The host on the network, with honest clients and hostile ones.
+
+use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
+use sc::host::{Address, Client, HostError};
+use sc::packet::{Frame, HEADER_LEN, Kind};
+use sc::sync::{Ask, Fault, FaultKind, Hello, Ready, Repositories};
+use sc::transport::{self, Framed};
+use sc_host::DbError;
+use sc_host::accounts::{self, Permission::*, Token};
+use sc_host::db::{self, Db};
+use sc_host::dir::{DataDir, Use};
+use sc_host::gate::Places;
+use sc_host::jobs::{End, Limits, Workers};
+use sc_host::limits::{Rate, Rates};
+use sc_host::record;
+use sc_host::server::{Server, Settings, StartError};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
+use tokio::sync::oneshot;
+
+const LONG: Duration = Duration::from_secs(30);
+
+type Ca = CertifiedIssuer<'static, KeyPair>;
+
+fn ca() -> Ca {
+    let mut p = CertificateParams::new(vec![]).unwrap();
+    p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    CertifiedIssuer::self_signed(p, KeyPair::generate().unwrap()).unwrap()
+}
+
+fn private(p: &Path, text: &str) {
+    std::fs::write(p, text).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+/// Writes a certificate for localhost and its key into `dir`.
+fn certificate(ca: &Ca, dir: &Path) {
+    let kp = KeyPair::generate().unwrap();
+    let cert = CertificateParams::new(vec!["localhost".to_string()])
+        .unwrap()
+        .signed_by(&kp, ca)
+        .unwrap();
+    private(&dir.join("key.pem"), &kp.serialize_pem());
+    private(&dir.join("cert.pem"), &cert.pem());
+}
+
+struct Host {
+    tmp: tempfile::TempDir,
+    at: Address,
+    db: Arc<Db>,
+    log: Arc<Mutex<Vec<String>>>,
+    stop: Option<oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<Result<(), DbError>>,
+}
+
+fn data(tmp: &tempfile::TempDir) -> PathBuf {
+    std::fs::canonicalize(tmp.path()).unwrap().join("data")
+}
+
+async fn try_start(change: impl FnOnce(&mut Settings)) -> Result<Host, StartError> {
+    let tmp = tempfile::tempdir().unwrap();
+    let ca = ca();
+    private(&tmp.path().join("ca.pem"), &ca.as_ref().pem());
+    certificate(&ca, tmp.path());
+    let dir = DataDir::open(&data(&tmp), Use::Host).unwrap();
+    let db = Arc::new(Db::open(&dir, db::Settings::default()).unwrap());
+    db.write("people", LONG, |tx| {
+        accounts::add_account(tx, "ada", None, true, 1 << 30)?;
+        accounts::add_account(tx, "bob", None, false, 1 << 30)?;
+        accounts::add_repository(tx, "game", 1 << 30)?;
+        accounts::add_repository(tx, "hidden", 1 << 30)?;
+        accounts::set_grant(tx, "ada", "game", Some(Admin))?;
+        accounts::set_grant(tx, "bob", "game", Some(Read))
+    })
+    .unwrap();
+    let ws = Workers::start(
+        db.clone(),
+        Limits::default(),
+        1,
+        Box::new(|_, _| End::Done(String::new())),
+    )
+    .unwrap();
+    let mut set = Settings::new(tmp.path().join("cert.pem"), tmp.path().join("key.pem"));
+    set.floor = 0;
+    set.drain = Duration::from_secs(5);
+    change(&mut set);
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let l = log.clone();
+    let say = Box::new(move |s: &str| l.lock().unwrap().push(s.to_string()));
+    let s = Server::bind(
+        dir,
+        db.clone(),
+        ws,
+        "127.0.0.1:0".parse().unwrap(),
+        set,
+        say,
+    )
+    .await?;
+    let at = Address {
+        name: "localhost".into(),
+        port: s.address().unwrap().port(),
+        ca: tmp.path().join("ca.pem"),
+    };
+    let (stop, stopped) = oneshot::channel();
+    let task = tokio::spawn(s.run(async { drop(stopped.await) }));
+    Ok(Host {
+        tmp,
+        at,
+        db,
+        log,
+        stop: Some(stop),
+        task,
+    })
+}
+
+async fn start(change: impl FnOnce(&mut Settings)) -> Host {
+    try_start(change).await.unwrap()
+}
+
+impl Host {
+    fn token(&self, who: &'static str) -> (i64, String) {
+        self.db
+            .write("token", LONG, move |tx| {
+                let t = Token::random()?;
+                let id = accounts::make_token(tx, &t, who, "", None, &[])?;
+                Ok::<_, accounts::AccountError>((id, t.reveal().to_string()))
+            })
+            .unwrap()
+    }
+
+    async fn sign_in(&self, token: &str) -> Result<Client, HostError> {
+        Client::connect(&self.at, Some(token.into())).await
+    }
+
+    async fn stranger(&self) -> Client {
+        Client::connect(&self.at, None).await.unwrap()
+    }
+
+    /// TLS done, nothing said yet.
+    async fn raw(&self) -> Framed<tokio_rustls::client::TlsStream<TcpStream>> {
+        let roots = transport::roots(&transport::load_certs(&self.at.ca).unwrap()).unwrap();
+        let cfg = transport::client_config(roots, None).unwrap();
+        transport::connect(&format!("127.0.0.1:{}", self.at.port), "localhost", cfg)
+            .await
+            .unwrap()
+    }
+
+    async fn end(mut self) -> (tempfile::TempDir, Vec<String>) {
+        drop(self.stop.take());
+        self.task.await.unwrap().unwrap();
+        let log = self.log.lock().unwrap().clone();
+        (self.tmp, log)
+    }
+}
+
+fn fault<T>(r: Result<T, HostError>) -> Fault {
+    match r {
+        Err(HostError::Fault(f)) => f,
+        Err(e) => panic!("{e:?}"),
+        Ok(_) => panic!("it was answered"),
+    }
+}
+
+fn hello(token: Option<&str>) -> Frame {
+    let h = Hello {
+        protocol: 1,
+        token: token.map(str::to_string),
+    };
+    sc::sync::frame(Kind::Hello, 0, &h).unwrap()
+}
+
+async fn gone(f: &mut Framed<impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>) {
+    f.set_idle_timeout(LONG);
+    loop {
+        match f.recv().await {
+            Ok(Some(_)) => {}
+            Ok(None) => return,
+            Err(transport::TransportError::Timeout) => panic!("still open"),
+            Err(_) => return,
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn answers_whoever_may_ask() {
+    let h = start(|_| {}).await;
+    let mut s = h.stranger().await;
+    let r: Ready = s.ask(&Ask::Ready {}).await.unwrap();
+    assert_eq!(
+        r,
+        Ready {
+            ready: true,
+            not: vec![]
+        }
+    );
+    let _: serde_json::Value = s.ask(&Ask::Health {}).await.unwrap();
+    assert_eq!(
+        fault(s.ask::<Ready>(&Ask::Numbers {}).await).kind,
+        FaultKind::SignIn
+    );
+    let mut ada = h.sign_in(&h.token("ada").1).await.unwrap();
+    assert_eq!(ada.who.as_deref(), Some("ada"));
+    let n: serde_json::Value = ada.ask(&Ask::Numbers {}).await.unwrap();
+    assert!(n["connections"].as_u64().unwrap() >= 1, "{n}");
+    let mut bob = h.sign_in(&h.token("bob").1).await.unwrap();
+    assert_eq!(
+        fault(bob.ask::<Ready>(&Ask::Numbers {}).await).kind,
+        FaultKind::NotAllowed
+    );
+    // A refusal is an answer: the connection goes on.
+    let r: Repositories = bob.ask(&Ask::Repositories {}).await.unwrap();
+    assert_eq!(
+        r.repositories,
+        [("game".to_string(), "repositories.read".to_string())],
+        "nothing of `hidden`"
+    );
+    h.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn t244_a_token_revoked_in_the_middle_ends_there() {
+    let h = start(|_| {}).await;
+    let (id, t) = h.token("ada");
+    let mut c = h.sign_in(&t).await.unwrap();
+    let _: serde_json::Value = c.ask(&Ask::Numbers {}).await.unwrap();
+    h.db.write("revoke", LONG, move |tx| accounts::revoke(tx, id))
+        .unwrap();
+    assert_eq!(
+        fault(c.ask::<serde_json::Value>(&Ask::Numbers {}).await).kind,
+        FaultKind::SignIn
+    );
+    assert_eq!(fault(h.sign_in(&t).await).kind, FaultKind::SignIn);
+    h.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn t235_wrong_tokens_slow_down_only_themselves_and_all_sound_alike() {
+    let h = start(|s| {
+        s.rates.failures = [Rate {
+            burst: 3.0,
+            each_second: 0.001,
+        }; 4];
+        s.greet = Duration::from_millis(200);
+    })
+    .await;
+    let (id, revoked) = h.token("bob");
+    h.db.write("revoke", LONG, move |tx| accounts::revoke(tx, id))
+        .unwrap();
+    let mut said = Vec::new();
+    for t in [
+        revoked.as_str(),
+        &format!("sct_{}", "0".repeat(64)),
+        "password",
+        "",
+    ] {
+        said.push(fault(h.sign_in(t).await));
+    }
+    assert!(
+        said.iter()
+            .all(|f| f.message == said[0].message && f.kind == FaultKind::SignIn)
+    );
+    assert!(
+        said[0].retry_ms.is_none() && said[3].retry_ms.is_some(),
+        "{said:?}"
+    );
+    // From the same address, a good one works at once.
+    let good = h.token("ada").1;
+    assert_eq!(h.sign_in(&good).await.unwrap().who.as_deref(), Some("ada"));
+    let lines = h.db.read("record", |v| record::latest(v, 50)).unwrap();
+    let failed: Vec<_> = lines.iter().filter(|l| l.what == "sign-in").collect();
+    assert_eq!(failed.len(), 1, "a flood is one line");
+    assert_eq!(failed[0].address.as_deref(), Some("127.0.0.1"));
+    h.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn t235_too_many_requests_are_told_how_long_to_wait() {
+    let r = Rate {
+        burst: 5.0,
+        each_second: 10.0,
+    };
+    let h = start(|s| {
+        s.rates = Rates {
+            requests: [r; 4],
+            ..Rates::default()
+        }
+    })
+    .await;
+    let mut c = h.sign_in(&h.token("bob").1).await.unwrap();
+    let mut wait = None;
+    for _ in 0..50 {
+        if let Err(e) = c.ask::<Repositories>(&Ask::Repositories {}).await {
+            let f = fault::<()>(Err(e));
+            assert_eq!(f.kind, FaultKind::TooMuch);
+            wait = f.retry_ms;
+            break;
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(wait.unwrap() + 5)).await;
+    let _: Repositories = c.ask(&Ask::Repositories {}).await.unwrap();
+    h.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn t241_a_flood_of_connections_leaves_room_for_people() {
+    let h = start(|s| {
+        s.places = Places {
+            all: 40,
+            reserved: 20,
+            each_stranger: 4,
+            each_known: 12,
+        };
+        s.greet = Duration::from_secs(20);
+    })
+    .await;
+    // All from this machine, so the limit for a known address is what counts.
+    let mut open = Vec::new();
+    for _ in 0..12 {
+        open.push(TcpStream::connect(("127.0.0.1", h.at.port)).await.unwrap());
+    }
+    let mut refused = 0;
+    for _ in 0..5 {
+        let mut one = TcpStream::connect(("127.0.0.1", h.at.port)).await.unwrap();
+        let mut b = [0u8; 1];
+        let got = tokio::time::timeout(LONG, tokio::io::AsyncReadExt::read(&mut one, &mut b))
+            .await
+            .unwrap();
+        refused += usize::from(!matches!(got, Ok(n) if n > 0));
+    }
+    assert_eq!(refused, 5, "closed at once");
+    drop(open);
+    let until = Instant::now() + LONG;
+    while h.sign_in(&h.token("bob").1).await.is_err() {
+        assert!(Instant::now() < until, "nobody gets in after the flood");
+    }
+    h.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn t242_slow_and_silent_clients_are_let_go() {
+    let short = Duration::from_millis(150);
+    let h = start(|s| {
+        (s.greet, s.idle, s.message) = (short, short, short);
+    })
+    .await;
+    let t0 = Instant::now();
+    // Says nothing at all, not even TLS.
+    let mut mute = TcpStream::connect(("127.0.0.1", h.at.port)).await.unwrap();
+    // A byte of TLS now and then.
+    let mut drip = TcpStream::connect(("127.0.0.1", h.at.port)).await.unwrap();
+    let dripping = tokio::spawn(async move {
+        for b in [22u8, 3, 1, 2, 0, 1, 0, 1, 252, 3, 3]
+            .iter()
+            .cycle()
+            .take(500)
+        {
+            if drip.write_all(&[*b]).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("it may go on for ever");
+    });
+    let mut b = [0u8; 1];
+    let end = tokio::time::timeout(LONG, tokio::io::AsyncReadExt::read(&mut mute, &mut b))
+        .await
+        .unwrap();
+    assert!(!matches!(end, Ok(n) if n > 0));
+    dripping.await.unwrap();
+    // TLS, then no hello.
+    gone(&mut h.raw().await).await;
+    // Signed in, then silent.
+    let token = h.token("bob").1;
+    let mut c = h.raw().await;
+    c.send(&hello(Some(&token))).await.unwrap();
+    gone(&mut c).await;
+    // Half a message, then nothing.
+    let mut c = h.raw().await;
+    c.send(&hello(Some(&token))).await.unwrap();
+    c.recv().await.unwrap().unwrap();
+    let whole = Frame::new(Kind::Ask, 1, vec![b' '; 5000]).unwrap().encode();
+    c.send_raw_for_tests(&whole[..HEADER_LEN + 10]).await;
+    gone(&mut c).await;
+    assert!(t0.elapsed() < LONG);
+    h.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn t243_lying_lengths_and_nonsense_end_the_connection_and_only_that() {
+    let h = start(|_| {}).await;
+    let token = h.token("bob").1;
+    let header = |kind: u8, len: u32| {
+        let mut b = vec![b'S', b'C', 1, kind, 0, 0, 0, 1];
+        b.extend(len.to_be_bytes());
+        b
+    };
+    let cases: [(&str, bool, Vec<u8>); 8] = [
+        ("4 GB before the hello", false, header(1, u32::MAX)),
+        ("1 MB before the hello", false, header(1, 1 << 20)),
+        (
+            "an ask before the hello",
+            false,
+            sc::sync::frame(Kind::Ask, 1, &Ask::Health {})
+                .unwrap()
+                .encode(),
+        ),
+        ("4 GB", true, header(9, u32::MAX)),
+        ("more than a request", true, header(9, 1 << 20)),
+        (
+            "another protocol",
+            false,
+            b"GET / HTTP/1.1\r\nHost: x\r\n\r\n".to_vec(),
+        ),
+        ("an unknown kind", true, header(200, 0)),
+        (
+            "a hello of the future",
+            false,
+            sc::sync::frame(Kind::Hello, 0, &serde_json::json!({"protocol": 99}))
+                .unwrap()
+                .encode(),
+        ),
+    ];
+    for (what, signed_in, bytes) in cases {
+        let mut c = h.raw().await;
+        if signed_in {
+            c.send(&hello(Some(&token))).await.unwrap();
+            c.recv().await.unwrap().unwrap();
+        }
+        c.send_raw_for_tests(&bytes).await;
+        c.set_idle_timeout(LONG);
+        let f = c
+            .recv()
+            .await
+            .unwrap_or_else(|e| panic!("{what}: {e}"))
+            .unwrap();
+        assert_eq!(f.kind, Kind::Error, "{what}");
+        let f: Fault = sc::sync::read(&f).unwrap();
+        assert_eq!(f.kind, FaultKind::BadRequest, "{what}: {f:?}");
+        gone(&mut c).await;
+    }
+    // A request that reads and means nothing is refused; the next one is fine.
+    let mut c = h.raw().await;
+    c.send(&hello(Some(&token))).await.unwrap();
+    c.recv().await.unwrap().unwrap();
+    c.send(&Frame::new(Kind::Ask, 5, b"{\"ask\":\"format-disk\"}".to_vec()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(c.recv().await.unwrap().unwrap().kind, Kind::Error);
+    c.send(&Frame::new(Kind::Ping, 6, b"still there?".to_vec()).unwrap())
+        .await
+        .unwrap();
+    let pong = c.recv().await.unwrap().unwrap();
+    assert_eq!(
+        (pong.kind, pong.payload.as_slice()),
+        (Kind::Pong, &b"still there?"[..])
+    );
+    h.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn t243_messages_of_all_connections_share_one_memory() {
+    let h = start(|s| {
+        s.memory = 2 << 20;
+        s.message = Duration::from_secs(2);
+        s.places.each_known = 100;
+    })
+    .await;
+    let token = h.token("bob").1;
+    let mut ada = h.sign_in(&h.token("ada").1).await.unwrap();
+    // Each says that 60 KB come and sends none: 40 of them want 2.4 MB.
+    let mut waiting = Vec::new();
+    for _ in 0..40 {
+        let mut c = h.raw().await;
+        c.send(&hello(Some(&token))).await.unwrap();
+        c.recv().await.unwrap().unwrap();
+        let whole = Frame::new(Kind::Ask, 1, vec![b' '; 60_000])
+            .unwrap()
+            .encode();
+        c.send_raw_for_tests(&whole[..HEADER_LEN]).await;
+        waiting.push(c);
+    }
+    let free = |n: serde_json::Value| n["message_memory_free"].as_u64().unwrap();
+    let n = free(ada.ask(&Ask::Numbers {}).await.unwrap());
+    assert!(n < 1 << 20, "{n} left: what they announced is not counted");
+    for c in &mut waiting {
+        gone(c).await;
+    }
+    // All of it came back.
+    let n = free(ada.ask(&Ask::Numbers {}).await.unwrap());
+    assert!(n > (2 << 20) - 1000, "{n}");
+    h.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn t245_neither_answers_nor_the_log_say_what_they_should_not() {
+    let h = start(|s| s.floor = u64::MAX).await;
+    let token = h.token("ada").1;
+    let mut c = h.sign_in(&token).await.unwrap();
+    let r: Ready = c.ask(&Ask::Ready {}).await.unwrap();
+    assert_eq!((r.ready, r.not), (false, vec!["disk".to_string()]));
+    // Something that goes wrong inside.
+    h.db.write("break", LONG, |tx| {
+        tx.run("ALTER TABLE repositories RENAME COLUMN name TO nom", [])
+    })
+    .unwrap();
+    let f = fault(c.ask::<Repositories>(&Ask::Repositories {}).await);
+    assert_eq!(f.kind, FaultKind::Internal);
+    let mut said = format!("{f:?}");
+    h.db.write("mend", LONG, |tx| {
+        tx.run("ALTER TABLE repositories RENAME COLUMN nom TO name", [])
+    })
+    .unwrap();
+    let _ = h.sign_in(&format!("{token}0")).await;
+    let root = h.tmp.path().to_string_lossy().into_owned();
+    let (_tmp, log) = h.end().await;
+    for word in ["repositories.name", "no such column", "SELECT", &root] {
+        assert!(!said.contains(word), "a client was told {word}");
+    }
+    assert!(
+        log.iter().any(|l| l.contains("no such column")),
+        "who runs it can see why: {log:?}"
+    );
+    said += &log.join("\n");
+    assert!(!said.contains(&token[4..20]), "the token");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn t246_unsafe_settings_keep_the_host_from_starting() {
+    let why = |r: Result<Host, StartError>| match r {
+        Err(e) => e.to_string(),
+        Ok(_) => panic!("it started"),
+    };
+    assert!(why(try_start(|s| s.places.reserved = s.places.all).await).contains("strangers"));
+    assert!(why(try_start(|s| s.memory = 1000).await).contains("memory"));
+    assert!(why(try_start(|s| s.greet = Duration::ZERO).await).contains("time limit"));
+    let e = try_start(|s| {
+        std::fs::create_dir(s.key.with_file_name(".git")).unwrap();
+    })
+    .await;
+    assert!(why(e).contains("inside a repository"));
+    // A key of another certificate.
+    let e = try_start(|s| private(&s.key, &KeyPair::generate().unwrap().serialize_pem())).await;
+    assert!(why(e).contains("certificate"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let e = try_start(|s| {
+            std::fs::set_permissions(&s.key, std::fs::Permissions::from_mode(0o640)).unwrap()
+        })
+        .await;
+        assert!(why(e).contains("chmod 600"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn t246_a_new_certificate_is_used_without_a_restart_and_a_broken_one_is_not() {
+    let h = start(|s| s.reload = Duration::from_millis(30)).await;
+    let mut before = h.stranger().await;
+    let logged = |what: &'static str| {
+        let log = h.log.clone();
+        async move {
+            let until = Instant::now() + LONG;
+            while !log.lock().unwrap().iter().any(|l| l.contains(what)) {
+                assert!(Instant::now() < until, "never said: {what}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    };
+    let cert = h.tmp.path().join("cert.pem");
+    let good = std::fs::read_to_string(&cert).unwrap();
+    private(&cert, "-----BEGIN CERTIFICATE-----\nhalf");
+    logged("the old one stays").await;
+    h.stranger().await;
+    private(&cert, &good);
+    let other = ca();
+    certificate(&other, h.tmp.path());
+    logged("new certificate").await;
+    assert!(
+        Client::connect(&h.at, None).await.is_err(),
+        "still the old certificate"
+    );
+    private(&h.at.ca, &other.as_ref().pem());
+    h.stranger().await;
+    // What was open goes on.
+    let _: serde_json::Value = before.ask(&Ask::Health {}).await.unwrap();
+    h.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn t12_with_a_client_ca_nobody_connects_without_a_certificate() {
+    let h = start(|s| s.client_ca = Some(s.cert.with_file_name("ca.pem"))).await;
+    assert!(
+        Client::connect(&h.at, Some(h.token("ada").1))
+            .await
+            .is_err()
+    );
+    h.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_says_so_and_closes_everything() {
+    let h = start(|_| {}).await;
+    let mut idle = h.raw().await;
+    idle.send(&hello(None)).await.unwrap();
+    idle.recv().await.unwrap().unwrap();
+    let t0 = Instant::now();
+    let port = h.at.port;
+    let db = h.db.clone();
+    let (tmp, log) = h.end().await;
+    assert!(
+        t0.elapsed() < Duration::from_secs(4),
+        "an idle connection held it up"
+    );
+    let f = idle.recv().await.unwrap().unwrap();
+    let f: Fault = sc::sync::read(&f).unwrap();
+    assert_eq!(f.kind, FaultKind::Stopping);
+    assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
+    assert!(matches!(
+        db.read("x", |_| Ok::<_, DbError>(())),
+        Err(DbError::Closed)
+    ));
+    assert!(log.last().unwrap().starts_with("stopped"), "{log:?}");
+    drop(db);
+    let d = DataDir::open(&data(&tmp), Use::Host).unwrap();
+    let db = Db::open(&d, db::Settings::default()).unwrap();
+    let l = db.read("last", |v| record::latest(v, 1)).unwrap();
+    assert_eq!(l[0].what, "host.stop");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_program_runs_answers_and_stops_when_the_system_says_so() {
+    use std::process::{Command, Stdio};
+    let tmp = tempfile::tempdir().unwrap();
+    let ca = ca();
+    private(&tmp.path().join("ca.pem"), &ca.as_ref().pem());
+    certificate(&ca, tmp.path());
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let exe = env!("CARGO_BIN_EXE_sc-host");
+    let mut child = Command::new(exe)
+        .arg("run")
+        .env("SC_HOST_DATA", data(&tmp))
+        .env("SC_HOST_LISTEN", format!("127.0.0.1:{port}"))
+        .env("SC_HOST_CERT", tmp.path().join("cert.pem"))
+        .env("SC_HOST_KEY", tmp.path().join("key.pem"))
+        .env("SC_HOST_FREE_GB", "0")
+        .stderr(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let ask = |what: &str| {
+        Command::new(exe)
+            .args(["ask", what, "--host", &format!("localhost:{port}"), "--ca"])
+            .arg(tmp.path().join("ca.pem"))
+            .stderr(Stdio::null())
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    let until = Instant::now() + LONG;
+    while !ask("ready") {
+        assert!(Instant::now() < until, "it never got ready");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!ask("numbers"), "not without signing in");
+    let kill = Command::new("kill")
+        .arg("-TERM")
+        .arg(child.id().to_string())
+        .status()
+        .unwrap();
+    assert!(kill.success());
+    assert!(child.wait().unwrap().success());
+    assert!(!data(&tmp).join("host.db-wal").exists(), "closed cleanly");
+}
