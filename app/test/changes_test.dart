@@ -9,8 +9,10 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:sc_app/changes_screen.dart';
 import 'package:sc_app/main.dart';
 import 'package:sc_app/model.dart';
+import 'package:sc_app/parts.dart';
 import 'package:sc_app/sc_source.dart';
 import 'package:sc_app/theme.dart';
 
@@ -525,7 +527,10 @@ void main() {
 
   group('sc that cannot be read becomes words, not a crash', () {
     test('no such program', () async {
-      expect(await errorFrom('/no/such/sc'), startsWith('Could not run /no'));
+      expect(
+        await errorFrom('/no/such/sc'),
+        allOf(startsWith('Could not run /no'), contains('Put it beside')),
+      );
     });
     test('a program that is not SourceControl', () async {
       expect(await errorFrom(fakeSc('hello')), contains('Is '));
@@ -590,10 +595,143 @@ void main() {
       expect(() => parse(['--agnet']), refused);
     });
     test('Windows never falls back to its own sc', () {
-      expect(() => parse([], windows: true), refused);
-      expect(() => parse([], env: {'SC_BIN': ''}, windows: true), refused);
+      expect(parse([], windows: true).sc, isNull);
+      expect(parse([], env: {'SC_BIN': ''}, windows: true).sc, isNull);
       expect(parse([], env: {'SC_BIN': 'e'}, windows: true).sc, 'e');
     });
+    test('sc beside the program is found; --sc and SC_BIN still win', () {
+      final dir = Directory.systemTemp.createTempSync('sc-app-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final program = '${dir.path}/sourcecontrol';
+      expect(scBeside(program, windows: false), isNull);
+      File('${dir.path}/sc.exe').createSync();
+      expect(scBeside(program, windows: false), isNull);
+      final sc = scBeside(program, windows: true);
+      expect(sc, endsWith('sc.exe'));
+      Options o(List<String> a, [Map<String, String> env = const {}]) =>
+          Options.parse(a, env, windows: true, beside: sc);
+      expect(o([]).sc, sc);
+      expect(o([], {'SC_BIN': 'e'}).sc, 'e');
+      expect(o(['--sc', 's'], {'SC_BIN': 'e'}).sc, 's');
+    });
+  });
+
+  test('the program reads from the sc it was given, or from none', () {
+    Options o({required bool windows, List<String> args = const []}) =>
+        Options.parse(args, const {}, windows: windows);
+    expect(sourceFor(o(windows: true)), isA<NoScSource>());
+    final given = sourceFor(
+      o(windows: true, args: ['--sc', 'x', '--repo', 'r']),
+    );
+    expect(given, isA<CliScSource>());
+    given as CliScSource;
+    expect((given.sc, given.repo), ('x', 'r'));
+    expect(sourceFor(o(windows: false)), isA<CliScSource>());
+  });
+
+  testWidgets('without an sc to run, the screen says what to do', (t) async {
+    final m = ChangesModel(
+      sourceFor(
+        const Options(repo: '.', sc: null, agent: false, dumpState: false),
+      ),
+      clock: fixedClock,
+    );
+    await t.pumpWidget(ScApp(model: m));
+    await m.refresh();
+    await t.pumpAndSettle();
+    expect(find.textContaining('Put it beside this program'), findsOne);
+    expect(find.textContaining('the message above says why'), findsOne);
+    expect(find.textContaining('Press Refresh to read'), findsNothing);
+    expect(m.dumpState()['error'], contains('Put it beside'));
+  });
+
+  testWidgets('the top bar fits a small screen: the name goes', (t) async {
+    addTearDown(t.view.reset);
+    t.view.devicePixelRatio = 1;
+    final m = ChangesModel(fake(), clock: fixedClock);
+    await t.pumpWidget(ScApp(model: m));
+    await m.refresh();
+    for (final (width, name) in [(320.0, findsNothing), (480.0, findsOne)]) {
+      t.view.physicalSize = Size(width, 700);
+      await t.pumpAndSettle();
+      expect(t.takeException(), isNull);
+      expect(find.text('SourceControl'), name);
+      expect(find.bySemanticsIdentifier('refresh'), findsOne);
+      expect(find.bySemanticsIdentifier('branch'), findsOne);
+    }
+  });
+
+  testWidgets('a long badge is cut, a short one is not', (t) async {
+    Future<Size> size(String text) async {
+      await t.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: Row(children: [Badge(text, const Color(0xFF000000))]),
+        ),
+      );
+      expect(t.takeException(), isNull);
+      return t.getSize(find.byType(Badge));
+    }
+
+    final short = await size('public');
+    final long = await size('public ' * 40);
+    expect(short.width, lessThan(200));
+    expect(long, Size(200, short.height));
+    expect(t.widget<Text>(find.byType(Text)).overflow, TextOverflow.ellipsis);
+  });
+
+  testWidgets('tabs show under the bar; fixed children come before a list', (
+    t,
+  ) async {
+    final m = ChangesModel(fake(), clock: fixedClock);
+    const tabs = Text('tabs here', textDirection: TextDirection.ltr);
+    await t.pumpWidget(
+      WidgetsApp(
+        color: const Color(0xFF000000),
+        builder: (_, _) => ChangesScreen(model: m, tabs: tabs),
+      ),
+    );
+    final bar = t.getRect(find.bySemanticsIdentifier('refresh'));
+    expect(t.getRect(find.text('tabs here')).top, greaterThan(bar.bottom));
+
+    await t.pumpWidget(
+      WidgetsApp(
+        color: const Color(0xFF000000),
+        builder: (context, _) => CustomScrollView(
+          slivers: [
+            Panel(
+              title: 'Title',
+              tokens: Tokens.of(context),
+              slivers: const [SliverToBoxAdapter(child: Text('listed'))],
+              children: const [Text('fixed')],
+            ),
+          ],
+        ),
+      ),
+    );
+    double top(String s) => t.getRect(find.text(s)).top;
+    expect(top('Title'), lessThan(top('fixed')));
+    expect(top('fixed'), lessThan(top('listed')));
+  });
+
+  test('an agent hears when the first frame is there', () {
+    final lines = <String>[];
+    ChangesModel(fake(), clock: fixedClock, onEvent: lines.add).shown();
+    expect(lines.single, contains('"event":"shown"'));
+  });
+
+  test('an agent hears when the app itself fails, and so does stderr', () {
+    final lines = <String>[], before = FlutterError.onError;
+    addTearDown(() => FlutterError.onError = before);
+    var also = 0;
+    FlutterError.onError = (_) => also++;
+    listenForBreaks(
+      ChangesModel(fake(), clock: fixedClock, onEvent: lines.add),
+    );
+    FlutterError.reportError(FlutterErrorDetails(exception: StateError('x')));
+    expect(lines.single, contains('"event":"broken"'));
+    expect(lines.single, contains('Bad state: x'));
+    expect(also, 1);
   });
 
   testWidgets('an agent reads loading, selection and visibility by id', (
