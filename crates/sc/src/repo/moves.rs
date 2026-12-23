@@ -425,8 +425,7 @@ impl Repo {
     pub(super) fn write_refs(&self, refs: &Refs) -> Result<()> {
         let data =
             serde_json::to_vec_pretty(refs).map_err(|e| RepoError::Corrupt(e.to_string()))?;
-        vault::write_atomic(&self.dir.join("refs.json"), &data)?;
-        Ok(())
+        self.put("refs.json", &data)
     }
 
     /// A person says that this run may let everyone read what was closed

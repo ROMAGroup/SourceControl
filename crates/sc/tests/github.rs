@@ -737,7 +737,7 @@ fn t161_a_private_repository_needs_the_sign_in_and_it_stays_put() {
     with(&mut c);
     ok(c.args(["github", "clone", "ann/engine", "copy"]));
     assert!(read(&top.join("copy"), "src/lib.rs").starts_with("one"));
-    assert!(!top.join("copy/.sc/local/github.git").exists());
+    assert!(hub.kept().is_none());
     // The token is in its file and nowhere else.
     assert_eq!(holding(top, TOKEN), [file.display().to_string()]);
     // Refused by GitHub: a wrong token is not kept.

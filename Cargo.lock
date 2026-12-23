@@ -1040,6 +1040,7 @@ dependencies = [
  "regex",
  "regex-automata",
  "ring",
+ "rustix",
  "rustls",
  "rustls-native-certs",
  "serde",

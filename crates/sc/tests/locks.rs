@@ -1,6 +1,8 @@
 //! File locks (docs/locks.md): functional tests plus attacks named after
 //! their threat ids in docs/security/threat-model.md.
 
+mod forged;
+
 use sc::repo::{By, CommitOpts, Repo, RepoError};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -444,11 +446,7 @@ fn t121_a_crafted_merge_through_a_fresh_side_commit_is_refused() {
     let x = commit(&b, "x", person("bea")).unwrap();
     b.switch("main", None, false, &person("bea")).unwrap();
     // A hand-made merge of it that takes the old version of the file.
-    fs::write(
-        b_root.join(".sc").join("local").join("merge.json"),
-        format!(r#"{{"theirs":"{x}","branch":"old"}}"#),
-    )
-    .unwrap();
+    forged::merge(&b_root, &format!(r#"{{"theirs":"{x}","branch":"old"}}"#));
     put(&b_root, "art/hero.png", "v1");
     put(&b_root, "src/c.rs", "fn c() {}\n");
     if commit(&b, "sneaky", person("bea")).is_ok() {

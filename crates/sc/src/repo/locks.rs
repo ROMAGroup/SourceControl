@@ -239,10 +239,10 @@ impl Repo {
                     "too many locks: the table would be {size} bytes (limit {MAX_TABLE}); unlock some first"
                 )));
             }
-            t.last = chain::append(&s.dir.join(LOCKS_LOG), &mut events)?;
+            t.last = chain::append(s, &s.dir.join(LOCKS_LOG), &mut events)?;
             let raw =
                 serde_json::to_vec_pretty(&t).map_err(|e| RepoError::Corrupt(e.to_string()))?;
-            vault::write_atomic(&s.dir.join(LOCKS_FILE), &raw)?;
+            s.put(LOCKS_FILE, &raw)?;
         }
         Ok(r)
     }

@@ -20,7 +20,7 @@
 use super::{Repo, Result};
 use crate::crypto;
 use std::collections::{BinaryHeap, HashMap, HashSet};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write;
 
 /// Generations known in this process, and those not yet saved.
@@ -150,13 +150,15 @@ impl Repo {
         if dir.is_file() {
             let _ = fs::remove_file(&dir);
         }
-        let _ = fs::create_dir_all(&dir);
+        let Ok(dir) = self.inner().and_then(|d| Ok(d.make("local/commit-graph")?)) else {
+            return;
+        };
         for (shard, mut text) in shards {
             let path = self.shard_path(&shard);
             match fs::metadata(&path) {
                 // Too big to be read: start again rather than grow forever.
                 Ok(m) if m.len() > MAX_SHARD => {
-                    let _ = crate::vault::write_atomic(&path, b"");
+                    let _ = dir.put(&shard, b"");
                 }
                 // A torn last line: start on a fresh line, so the new
                 // entries are not glued onto it (RG2-8).
@@ -176,7 +178,7 @@ impl Repo {
                 }
                 _ => {}
             }
-            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+            if let Ok(mut f) = dir.append(&shard) {
                 let _ = f.write_all(text.as_bytes());
             }
         }

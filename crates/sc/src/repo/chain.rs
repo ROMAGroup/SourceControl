@@ -103,8 +103,9 @@ pub(super) fn tail<E: Chained>(p: &Path) -> Result<(String, u64)> {
 
 /// Appends lines to the log, chained to its last complete line, and
 /// flushes. A torn last line (a crash mid-write) is cut off first.
-/// Returns the hash of the new last line.
-pub(super) fn append<E: Chained>(p: &Path, events: &mut [E]) -> Result<String> {
+/// Returns the hash of the new last line. It is written the way every file in
+/// `.sc` is, through a folder that is held open.
+pub(super) fn append<E: Chained>(r: &Repo, p: &Path, events: &mut [E]) -> Result<String> {
     let (mut prev, keep) = tail::<E>(p)?;
     let mut out = Vec::new();
     for e in events.iter_mut() {
@@ -114,15 +115,11 @@ pub(super) fn append<E: Chained>(p: &Path, events: &mut [E]) -> Result<String> {
         out.extend_from_slice(&line);
         out.push(b'\n');
     }
-    let mut f = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(p)?;
+    let (dir, at) = (r.inner()?, r.below(p));
+    let mut f = dir.append(at)?;
     if keep < f.metadata()?.len() {
-        f.set_len(keep)?;
+        dir.cut(at, keep)?;
     }
-    f.seek(io::SeekFrom::End(0))?;
     f.write_all(&out)?;
     f.sync_all()?;
     Ok(prev)

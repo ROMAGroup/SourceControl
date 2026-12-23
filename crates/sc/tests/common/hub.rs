@@ -138,6 +138,13 @@ fn smart_http(root: &Path, a: &Asked) -> Answer {
 }
 
 impl Hub {
+    /// Git's copy of a public repository that `sc` keeps for later pulls.
+    pub fn kept(&self) -> Option<PathBuf> {
+        let all = std::fs::read_dir(self.net.home().join("kept")).ok()?;
+        let mut all = all.flatten().map(|e| e.path());
+        all.find(|p| p.extension().is_some_and(|x| x == "git"))
+    }
+
     pub fn start() -> Hub {
         let extra: Arc<Mutex<Extra>> = Arc::default();
         let base = tempfile::tempdir().unwrap();

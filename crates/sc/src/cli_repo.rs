@@ -1672,11 +1672,12 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
         RepoCmd::Hook {
             cmd: HookCmd::Install { force },
         } => {
+            use std::io::Write as _;
             let dir = git(&["rev-parse", "--git-path", "hooks"])?;
             let dir = PathBuf::from(String::from_utf8_lossy(&dir).trim());
             std::fs::create_dir_all(&dir)?;
             let hook = dir.join("pre-commit");
-            if hook.exists() && !force {
+            if std::fs::symlink_metadata(&hook).is_ok() && !force {
                 return Err(format!(
                     "{} already exists; add `sc guard` to it yourself, or pass --force to replace it",
                     hook.display()
@@ -1690,7 +1691,16 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 "#!/bin/sh\n# Installed by `sc hook install`: blocks secrets and key files before they reach Git.\nexec \"{}\" guard\n",
                 exe.replace('"', "\\\"")
             );
-            std::fs::write(&hook, body)?;
+            if std::fs::symlink_metadata(&hook).is_ok_and(|m| m.is_symlink()) {
+                // The link goes, not what it leads to.
+                std::fs::remove_file(&hook)?;
+            }
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&hook)?
+                .write_all(body.as_bytes())?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;

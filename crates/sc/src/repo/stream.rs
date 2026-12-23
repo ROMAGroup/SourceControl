@@ -414,21 +414,34 @@ pub(super) fn private_dir() -> fs::DirBuilder {
 struct Stage {
     mark: PathBuf,
     id: String,
+    /// The working folder, held: what is written goes in from there.
+    top: Folder,
+    root: PathBuf,
     /// What was made and is not placed yet.
     made: Vec<PathBuf>,
 }
 
 impl Stage {
-    fn new(local: &Path) -> Result<Stage> {
-        fs::create_dir_all(local)?;
+    fn new(repo: &Repo) -> Result<Stage> {
         let id = random_hex(8)?;
-        let mark = local.join(format!("{STAGE}{id}"));
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&mark)?;
-        let made = Vec::new();
-        Ok(Stage { mark, id, made })
+        let mark = format!("{STAGE}{id}");
+        repo.inner()?.make("local")?.create_new(&mark, false)?;
+        Ok(Stage {
+            mark: repo.dir.join("local").join(mark),
+            id,
+            top: repo.top()?,
+            root: repo.root.clone(),
+            made: Vec::new(),
+        })
+    }
+
+    /// The folder that `path`, in the working folder, is in, and its name.
+    fn of<'a>(&self, path: &'a Path) -> io::Result<(Folder, &'a str)> {
+        self.top.of(self.below(path))
+    }
+
+    fn below<'a>(&self, path: &'a Path) -> &'a Path {
+        path.strip_prefix(&self.root).unwrap_or(path)
     }
 
     /// A new hidden name in the folder `dir`, for a file or a folder.
@@ -582,21 +595,33 @@ impl<'a> Target<'a> {
         Target { path, abs, to, was }
     }
 
+    pub fn path(&self) -> &str {
+        self.path
+    }
+
     fn dir(&self) -> &Path {
         self.abs.parent().expect("a stored path is under the root")
     }
 }
 
-/// Moves a staged file to its place, over what is there.
-fn install(from: &Path, to: &Path) -> io::Result<()> {
-    if let Ok(m) = fs::symlink_metadata(to) {
-        if m.file_type().is_symlink() {
-            fs::remove_file(to)?;
-        } else {
-            writable(to, m.permissions())?;
-        }
+impl Stage {
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        let ((from, name), (to, new)) = (self.of(from)?, self.of(to)?);
+        from.rename(name, &to, new)
     }
-    vault::retry_io(|| fs::rename(from, to))
+
+    /// Moves a staged file to its place, over what is there.
+    fn install(&self, from: &Path, to: &Path) -> io::Result<()> {
+        // The folder it goes to stays held while the way is cleared.
+        let (_dir, _) = self.of(to)?;
+        #[cfg(windows)]
+        match fs::symlink_metadata(to) {
+            Ok(m) if m.file_type().is_symlink() => fs::remove_file(to)?,
+            Ok(m) => writable(to, m.permissions())?,
+            Err(_) => {}
+        }
+        self.rename(from, to)
+    }
 }
 
 /// Windows refuses to replace a read-only file. Elsewhere only the
@@ -608,11 +633,6 @@ fn writable(file: &Path, mut now: fs::Permissions) -> io::Result<()> {
         now.set_readonly(false);
         fs::set_permissions(file, now)?;
     }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn writable(_file: &Path, _now: fs::Permissions) -> io::Result<()> {
     Ok(())
 }
 
@@ -926,7 +946,7 @@ impl Repo {
                 p.display()
             )));
         }
-        let mut stage = Stage::new(&self.dir.join("local"))?;
+        let mut stage = Stage::new(self)?;
         // Staged and final path of each new folder.
         let mut new_dirs: BTreeMap<&Path, PathBuf> = BTreeMap::new();
         for new in dirs.values().flatten() {
@@ -938,7 +958,7 @@ impl Repo {
         for (dir, new) in &dirs {
             if let Some(new) = new {
                 let rest = dir.strip_prefix(new).expect("an ancestor");
-                fs::create_dir_all(new_dirs[new].join(rest))?;
+                stage.top.make(stage.below(&new_dirs[new].join(rest)))?;
             }
         }
         // Each file to write, where it is staged and whether that is in a
@@ -955,10 +975,8 @@ impl Repo {
             })
             .collect();
         try_par_map(&writes, 2, |(t, staged, _)| {
-            let mut out = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(staged)?;
+            let (dir, name) = stage.of(staged)?;
+            let mut out = dir.create_new(name, false)?;
             match t.to {
                 To::Stored(e) => self.write_entry(e, v, &mut out)?,
                 To::Text(text) => {
@@ -988,7 +1006,7 @@ impl Repo {
         for (new, staged) in &new_dirs {
             // If someone made that folder meanwhile, or this fails, its files
             // go in one by one.
-            if look(new)?.is_none() && vault::retry_io(|| fs::rename(staged, new)).is_ok() {
+            if look(new)?.is_none() && stage.rename(staged, new).is_ok() {
                 whole.insert(new);
             }
         }
@@ -997,9 +1015,9 @@ impl Repo {
                 if whole.contains(dirs[t.dir()].expect("a new folder")) {
                     return Ok(());
                 }
-                fs::create_dir_all(t.dir())?;
+                stage.top.make(stage.below(t.dir()))?;
             }
-            Ok(install(staged, &t.abs)?)
+            Ok(stage.install(staged, &t.abs)?)
         })?;
         if whole.len() == new_dirs.len() {
             // Nothing is left to remove.
@@ -1009,7 +1027,10 @@ impl Repo {
             if !matches!(t.to, To::Gone) {
                 return Ok(());
             }
-            match fs::remove_file(&t.abs) {
+            match stage
+                .of(&t.abs)
+                .and_then(|(dir, name)| dir.remove_file(name))
+            {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
                 done => Ok(done?),
             }
@@ -1177,11 +1198,11 @@ pub(super) mod tests {
                 fs::write(p, d).unwrap();
             }),
             ("grown", |p| {
-                let mut f = OpenOptions::new().append(true).open(p).unwrap();
+                let mut f = fs::OpenOptions::new().append(true).open(p).unwrap();
                 f.write_all(b"more").unwrap();
             }),
             ("shrunk", |p| {
-                let f = OpenOptions::new().write(true).open(p).unwrap();
+                let f = fs::OpenOptions::new().write(true).open(p).unwrap();
                 f.set_len(KEEP_FILE + 1).unwrap();
             }),
             ("emptied", |p| fs::write(p, b"").unwrap()),
@@ -1655,7 +1676,7 @@ pub(super) mod tests {
         let e = env();
         e.put("src/deep/a.txt", "one");
         e.commit().unwrap();
-        let mut left = Stage::new(&e.root.join(".sc/local")).unwrap();
+        let mut left = Stage::new(&e.repo).unwrap();
         let secret = format!("k = {}{}", "AKIA", "QZ7WX2PLM4TR8VNB");
         fs::write(left.name_in(&e.root.join("src/deep")), &secret).unwrap();
         let folder = left.name_in(&e.root);
@@ -1695,14 +1716,14 @@ pub(super) mod tests {
         // What cannot be removed is left to the next command, so its mark is.
         #[cfg(target_os = "linux")]
         {
-            let mut left = Stage::new(&e.root.join(".sc/local")).unwrap();
+            let mut left = Stage::new(&e.repo).unwrap();
             left.made.push("/proc/version".into());
             drop(left);
             assert_eq!(e.stages(), 1);
         }
         #[cfg(unix)]
         {
-            let mut left = Stage::new(&e.root.join(".sc/local")).unwrap();
+            let mut left = Stage::new(&e.repo).unwrap();
             let outside = e._d.path().join("outside");
             fs::create_dir(&outside).unwrap();
             let kept = left.name_in(&outside);

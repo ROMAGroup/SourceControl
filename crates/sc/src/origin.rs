@@ -15,6 +15,7 @@ pub use crate::licence::recognise;
 use crate::net::Req;
 use crate::pattern::Pattern;
 use crate::repo::{check_checkout_paths, check_stored_path, fold_name};
+use crate::within::Folder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -980,31 +981,40 @@ fn inside(root: &Path, path: &str) -> Result<PathBuf> {
     Ok(p)
 }
 
+/// Writes a file below `root`, wherever a link that turns up on the way
+/// would lead ([`crate::within`]).
 fn write(root: &Path, path: &str, data: &[u8]) -> Result<()> {
-    let p = inside(root, path)?;
-    let dir = p.parent().expect("inside the root");
-    fs::create_dir_all(dir)?;
-    inside(root, path)?; // again, now that every folder exists
-    let tmp = dir.join(format!(
+    inside(root, path)?; // refused before a folder is made
+    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let dir = Folder::open(root)?.make(dir)?;
+    let tmp = format!(
         ".sc-tmp-{}-{}",
         std::process::id(),
         &hash(path.as_bytes())[..8]
-    ));
-    let r = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .and_then(|mut f| f.write_all(data))
+    );
+    let r = (|| {
         // The person's own choice, such as a script they made runnable.
-        .and_then(|()| match fs::metadata(&p) {
-            Ok(m) => fs::set_permissions(&tmp, m.permissions()),
-            Err(_) => Ok(()),
-        })
-        .and_then(|()| fs::rename(&tmp, &p));
+        let as_was = dir.permissions(name)?;
+        let mut f = dir.create_new(&tmp, false)?;
+        f.write_all(data)?;
+        if let Some(p) = as_was {
+            f.set_permissions(p)?;
+        }
+        drop(f);
+        dir.rename(&tmp, &dir, name)
+    })();
     if r.is_err() {
-        let _ = fs::remove_file(&tmp);
+        let _ = dir.remove_file(&tmp);
     }
     Ok(r?)
+}
+
+fn remove(root: &Path, path: &str) -> Result<()> {
+    inside(root, path)?;
+    let (dir, name) = Folder::open(root)?
+        .of(path)
+        .map(|(d, n)| (d, n.to_string()))?;
+    Ok(dir.remove_file(&name)?)
 }
 
 fn read_here(root: &Path, path: &str) -> Result<Option<Vec<u8>>> {
@@ -1060,15 +1070,10 @@ fn apply(root: &Path, gone: &[String], writes: &[(String, Vec<u8>)]) -> Result<(
     let mut go = || -> Result<()> {
         for p in gone {
             before.push((p, read_here(root, p)?));
-            let at = inside(root, p)?;
-            fs::remove_file(&at)?;
+            remove(root, p)?;
             // Folders it leaves empty go too: a file may take the name.
-            let mut d = at.parent();
-            while let Some(x) = d.filter(|x| *x != root) {
-                if fs::remove_dir(x).is_err() {
-                    break;
-                }
-                d = x.parent();
+            if let Some((dir, _)) = p.rsplit_once('/') {
+                Folder::open(root)?.prune(dir);
             }
         }
         for (p, data) in writes {
@@ -1088,15 +1093,15 @@ fn apply(root: &Path, gone: &[String], writes: &[(String, Vec<u8>)]) -> Result<(
         // Back, newest first. What was written goes before what was there
         // returns, so a folder and a file can take turns under one name.
         for (p, old) in before.iter().rev() {
-            if old.is_none()
-                && let Ok(at) = inside(root, p)
-            {
-                let _ = fs::remove_file(at);
+            if old.is_none() {
+                let _ = remove(root, p);
             }
         }
         made.sort_by_key(|d| std::cmp::Reverse(d.as_os_str().len()));
         for d in &made {
-            let _ = fs::remove_dir(d);
+            if let (Ok(top), Ok(rel)) = (Folder::open(root), d.strip_prefix(root)) {
+                let _ = top.of(rel).and_then(|(dir, name)| dir.remove_folder(name));
+            }
         }
         for (p, old) in before.iter().rev() {
             if let Some(old) = old

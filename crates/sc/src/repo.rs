@@ -23,9 +23,10 @@ use crate::gov::{self, Approval, CheckRecord, CheckRun, Governance, IntegrityMod
 use crate::integrity::{self, Finding, LazyChange, Level};
 use crate::policy::{self, Class, Policy, Verdict};
 use crate::vault::{self, Vault, VaultError};
+use crate::within::Folder;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
@@ -1047,8 +1048,7 @@ impl RulesIndex {
             };
             text.push_str(&format!("{c} {v}\n"));
         }
-        let _ = fs::create_dir_all(repo.dir.join("local"));
-        let _ = vault::write_atomic(&repo.dir.join("local").join("rules-index"), text.as_bytes());
+        let _ = repo.put("local/rules-index", text.as_bytes());
     }
 }
 
@@ -1147,8 +1147,10 @@ impl Repo {
                 dir.display()
             )));
         }
-        fs::create_dir_all(dir.join("objects"))?;
-        fs::create_dir_all(dir.join("local"))?;
+        fs::create_dir_all(root)?;
+        let inner = Folder::open(root)?.make(DIR)?;
+        inner.make("objects")?;
+        inner.make("local")?;
         let id = random_hex(16)?;
         let cfg = serde_json::to_vec_pretty(&Config {
             format: FORMAT,
@@ -1156,7 +1158,7 @@ impl Repo {
             bare: false,
         })
         .map_err(|e| RepoError::Corrupt(e.to_string()))?;
-        vault::write_atomic(&dir.join("config.json"), &cfg)?;
+        inner.put("config.json", &cfg)?;
         let repo = Repo {
             root: root.to_path_buf(),
             dir,
@@ -1214,7 +1216,7 @@ impl Repo {
                 bare: cfg.bare,
             })
             .map_err(|e| RepoError::Corrupt(e.to_string()))?;
-            vault::write_atomic(&dir.join("config.json"), &up)?;
+            Folder::open(root)?.at(DIR)?.put("config.json", &up)?;
         }
         Ok(Repo {
             root: root.to_path_buf(),
@@ -1230,6 +1232,54 @@ impl Repo {
             exposure_ok: false,
             opened: Default::default(),
         })
+    }
+
+    /// The working folder, held: see [`crate::within`].
+    pub(crate) fn top(&self) -> Result<Folder> {
+        Ok(Folder::open(&self.root)?)
+    }
+
+    /// The `.sc` folder, held.
+    pub(crate) fn inner(&self) -> Result<Folder> {
+        Repo::inner_of(&self.dir)
+    }
+
+    fn inner_of(dir: &Path) -> Result<Folder> {
+        let in_ = dir.parent().unwrap_or(Path::new("."));
+        Ok(Folder::open(in_)?.at(DIR)?)
+    }
+
+    /// A path in `.sc`, from there.
+    fn below<'a>(&self, p: &'a Path) -> &'a Path {
+        p.strip_prefix(&self.dir).unwrap_or(p)
+    }
+
+    /// Writes a file in `.sc`, whole or not at all.
+    pub(crate) fn put(&self, p: impl AsRef<Path>, data: &[u8]) -> Result<()> {
+        Ok(self.inner()?.put(self.below(p.as_ref()), data)?)
+    }
+
+    /// Writes a file in `.sc` that costs only time when it is lost.
+    fn cache(&self, p: impl AsRef<Path>, data: &[u8]) {
+        let _ = self
+            .inner()
+            .map(|d| d.put_as(self.below(p.as_ref()), data, false, false));
+    }
+
+    /// Adds to the end of a file in `.sc`, and flushes it.
+    fn append(&self, p: impl AsRef<Path>, data: &[u8]) -> Result<()> {
+        let mut f = self.inner()?.append(self.below(p.as_ref()))?;
+        f.write_all(data)?;
+        Ok(f.sync_all()?)
+    }
+
+    /// Makes folders in `.sc`.
+    fn make_folders(&self, dirs: &[PathBuf]) -> Result<()> {
+        let inner = self.inner()?;
+        for d in dirs {
+            inner.make(self.below(d))?;
+        }
+        Ok(())
     }
 
     /// Repository root (the working tree).
@@ -1316,13 +1366,11 @@ impl Repo {
         if !ends_clean {
             line.insert(0, b'\n');
         }
-        let mut f = OpenOptions::new().create(true).append(true).open(&path)?;
-        f.write_all(&line)?;
-        f.sync_all()?;
+        self.append("journal.jsonl", &line)?;
         // Remember the tip so the next append need not read the journal.
-        let _ = fs::write(
-            self.dir.join("local").join("journal-tip"),
-            format!("{} {tip}", len + line.len() as u64),
+        self.cache(
+            "local/journal-tip",
+            format!("{} {tip}", len + line.len() as u64).as_bytes(),
         );
         Ok(())
     }
@@ -1556,9 +1604,7 @@ impl Repo {
             .collect();
         shards.sort();
         shards.dedup();
-        for d in &shards {
-            fs::create_dir_all(d)?;
-        }
+        self.make_folders(&shards)?;
         let written = par_map_min(&missing, 2, |(id, full)| {
             self.put_object_file(id, |f| Ok(f.write_all(full.as_ref())?))
         })
@@ -1582,9 +1628,7 @@ impl Repo {
             .collect();
         shards.sort();
         shards.dedup();
-        for d in &shards {
-            fs::create_dir_all(d)?;
-        }
+        self.make_folders(&shards)?;
         let copied = par_map(blobs, |b| self.copy_object_from(from, "blob", b))
             .into_iter()
             .collect::<Result<Vec<()>>>();
@@ -1602,20 +1646,20 @@ impl Repo {
         id: &str,
         fill: impl FnOnce(&mut fs::File) -> Result<()>,
     ) -> Result<()> {
-        let dir = self.dir.join("objects").join(&id[..2]);
+        let dir = self.inner()?.at(Path::new("objects").join(&id[..2]))?;
         let mut rnd = [0u8; 8];
         getrandom::fill(&mut rnd).map_err(|_| io::Error::other("random failed"))?;
-        let tmp = dir.join(format!(".tmp-{}", crypto::hex(&rnd)));
+        let tmp = format!(".tmp-{}", crypto::hex(&rnd));
         let result = (|| {
-            let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+            let mut f = dir.create_new(&tmp, false)?;
             fill(&mut f)?;
             f.sync_all()?;
             drop(f);
-            vault::retry_io(|| fs::rename(&tmp, self.object_path(id)))?;
+            dir.rename(&tmp, &dir, &id[2..])?;
             Ok(())
         })();
         if result.is_err() {
-            let _ = fs::remove_file(&tmp);
+            let _ = dir.remove_file(&tmp);
         }
         result
     }
@@ -1839,14 +1883,10 @@ impl Repo {
             return Ok(());
         }
         let p = self.local_private_path(commit);
-        fs::create_dir_all(p.parent().expect("has parent"))?;
         let data = serde_json::to_vec(m).map_err(|e| RepoError::Corrupt(e.to_string()))?;
         // A cache of what the vault holds: written whole then renamed, but
         // not flushed (after a crash it is read from the vault again).
-        let tmp = p.with_extension(format!("tmp{}", std::process::id()));
-        fs::write(&tmp, &data)?;
-        vault::retry_io(|| fs::rename(&tmp, &p))?;
-        Ok(())
+        Ok(self.inner()?.put_as(self.below(&p), &data, false, false)?)
     }
 
     fn read_private(
@@ -1876,6 +1916,73 @@ impl Repo {
         }
         self.save_local_private(commit_id, &m)?;
         Ok(m)
+    }
+
+    fn save_merge_state(&self, m: &LocalMerge) -> Result<()> {
+        let raw = serde_json::to_vec(m).map_err(|e| RepoError::Corrupt(e.to_string()))?;
+        self.seal_merge(&raw);
+        self.put("local/merge.json", &raw)
+    }
+
+    fn drop_merge_state(&self) -> Result<()> {
+        self.inner()?.at("local")?.remove_file("merge.json")?;
+        if let Some((seal, _)) = self.merge_seal() {
+            let _ = fs::remove_file(seal);
+        }
+        Ok(())
+    }
+
+    /// Where the person's own folder says which merge is in progress here,
+    /// and the path that it is named after.
+    fn merge_seal(&self) -> Option<(PathBuf, PathBuf)> {
+        let at = fs::canonicalize(&self.dir).ok()?;
+        let name = blake3::hash(at.as_os_str().as_encoded_bytes()).to_hex();
+        let home = crate::access::home().ok()?;
+        Some((home.join("merges").join(&name[..32]), at))
+    }
+
+    /// Notes in the person's own folder what the merge state is. Whoever can
+    /// write in the project can write the state itself, and it decides
+    /// whether a commit runs the branch's checks and what was approved.
+    fn seal_merge(&self, raw: &[u8]) {
+        if let Some((seal, at)) = self.merge_seal() {
+            // The state before this one too: a crash may leave either.
+            let was = fs::read_to_string(&seal).unwrap_or_default();
+            let was = was.lines().skip(1).last().unwrap_or_default();
+            if let Some(all) = seal.parent() {
+                let _ = fs::create_dir_all(all);
+                // Of folders that are gone. The path is for this alone.
+                let gone = |p: &Path| {
+                    let s = fs::read_to_string(p).unwrap_or_default();
+                    !Path::new(s.lines().next().unwrap_or_default()).exists()
+                };
+                sweep(all, |p| gone(p).then(|| fs::remove_file(p)));
+            }
+            let text = format!("{}\n{was}\n{}\n", at.display(), content_hash(raw));
+            let _ = vault::write_atomic(&seal, text.as_bytes());
+        }
+    }
+
+    /// The merge in progress, for a commit that ends it: only one that `sc`
+    /// started here, for this account, and whose state nobody changed since.
+    fn sealed_merge_state(&self) -> Result<Option<LocalMerge>> {
+        let raw = match read_capped(&self.dir.join("local").join("merge.json"), MAX_META) {
+            Ok(raw) => raw,
+            Err(RepoError::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let sealed = self
+            .merge_seal()
+            .and_then(|(p, _)| fs::read_to_string(p).ok())
+            .is_some_and(|s| s.lines().skip(1).any(|l| l == content_hash(&raw)));
+        if !sealed {
+            return Err(RepoError::Usage(
+                "refused: .sc/local/merge.json says that a merge is in progress, and it is not as `sc merge` left it for you here. Something else wrote it, or the folder was moved, or another account or an older sc started the merge. If you started none, delete that file. If you did, copy what you settled elsewhere, run `sc merge --abort`, and merge again".into(),
+            ));
+        }
+        serde_json::from_slice(&raw)
+            .map(Some)
+            .map_err(|e| RepoError::Corrupt(format!("merge.json: {e}")))
     }
 
     fn read_merge_state(&self) -> Option<LocalMerge> {
@@ -2190,7 +2297,7 @@ impl Repo {
         if (dirty || aging)
             && let Ok(raw) = serde_json::to_vec(&fresh)
         {
-            let _ = fs::write(self.index_path(), raw);
+            self.cache(self.index_path(), &raw);
         }
         Ok(out)
     }
@@ -2297,7 +2404,7 @@ impl Repo {
         let mut refs = self.read_refs()?;
         self.check_not_followed(&refs.head)?;
         let parent = refs.branches.get(&refs.head).cloned();
-        let merge = self.read_merge_state();
+        let merge = self.sealed_merge_state()?;
         let pol = Policy::load(&self.root)?;
         let entries = self.entries_to_commit(&pol)?;
         let mut folded = HashSet::new();
@@ -2853,13 +2960,10 @@ impl Repo {
                 sig: None,
             };
             let path = self.checks_path(&id);
-            fs::create_dir_all(path.parent().expect("has parent"))?;
             let mut line =
                 serde_json::to_vec(&rec).map_err(|e| RepoError::Corrupt(e.to_string()))?;
             line.push(b'\n');
-            let mut f = OpenOptions::new().create(true).append(true).open(&path)?;
-            f.write_all(&line)?;
-            f.sync_all()?;
+            self.append(&path, &line)?;
         }
         if !manifest.files.is_empty() {
             self.save_local_private(&id, &manifest)?;
@@ -2876,7 +2980,7 @@ impl Repo {
         self.set_tip(&mut refs, to)?;
         self.release(&id, &pol, &new_snap, &more, &files)?;
         if merge.is_some() {
-            let _ = fs::remove_file(self.dir.join("local").join("merge.json"));
+            let _ = self.drop_merge_state();
         }
         Ok(CommitResult {
             id,
@@ -3388,14 +3492,9 @@ impl Repo {
             v,
         )?;
         self.place(&targets, v)?;
+        let top = self.top()?;
         for t in &targets[writes..] {
-            let mut d = t.abs.parent();
-            while let Some(dir) = d {
-                if dir == self.root || fs::remove_dir(dir).is_err() {
-                    break;
-                }
-                d = dir.parent();
-            }
+            top.prune(Path::new(t.path()).parent().unwrap_or(Path::new("")));
         }
         Ok(())
     }
@@ -3532,7 +3631,7 @@ impl Repo {
         }
         // Write the merged tree.
         self.checkout(&found, &plan.result, &plan.contents, &work, v)?;
-        let state = serde_json::to_vec(&LocalMerge {
+        let state = LocalMerge {
             theirs: theirs.clone(),
             branch: branch.to_string(),
             approved,
@@ -3545,9 +3644,8 @@ impl Repo {
             needs_checks: protected_branch
                 && gov.needs_record()
                 && base.as_deref() != Some(ours.as_str()),
-        })
-        .map_err(|e| RepoError::Corrupt(e.to_string()))?;
-        vault::write_atomic(&self.dir.join("local").join("merge.json"), &state)?;
+        };
+        self.save_merge_state(&state)?;
         self.landed(&plan.result)?;
         drop(_lock);
         if !plan.conflicts.is_empty() {
@@ -3947,7 +4045,7 @@ impl Repo {
     ) -> Result<usize> {
         let _lock = self.lock()?;
         let mut state = self
-            .read_merge_state()
+            .sealed_merge_state()?
             .ok_or_else(|| RepoError::Usage("no merge in progress".into()))?;
         let i = state
             .conflicts
@@ -3967,7 +4065,7 @@ impl Repo {
                     return Err(RepoError::Usage("take ours, theirs or both".into()));
                 }
                 let text = crate::merge::render(&c.pieces, &state.branch, take);
-                vault::write_atomic(&abs, text.as_bytes())?;
+                self.top()?.put(&c.path, text.as_bytes())?;
             }
             "both-moved" => {}
             _ => {
@@ -3986,7 +4084,7 @@ impl Repo {
                         let t = Target::new(&self.root, &c.path, To::Stored(e), was);
                         self.place(&[t], v)?;
                     }
-                    None => match fs::remove_file(&abs) {
+                    None => match self.top()?.of(&c.path).and_then(|(d, n)| d.remove_file(n)) {
                         Ok(()) => {}
                         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                         Err(e) => return Err(e.into()),
@@ -3995,8 +4093,7 @@ impl Repo {
             }
         }
         let left = state.conflicts.len();
-        let raw = serde_json::to_vec(&state).map_err(|e| RepoError::Corrupt(e.to_string()))?;
-        vault::write_atomic(&self.dir.join("local").join("merge.json"), &raw)?;
+        self.save_merge_state(&state)?;
         Ok(left)
     }
 
@@ -4071,8 +4168,7 @@ impl Repo {
         let leaves = |p: &str| moved.contains(self.root.join(p).as_path());
         self.hold(Some(&head), Some(&theirs), &leaves, false, v)?;
         self.place(&targets, v)?;
-        fs::remove_file(self.dir.join("local").join("merge.json"))?;
-        Ok(())
+        self.drop_merge_state()
     }
 
     // ---- undo ----
@@ -4912,12 +5008,9 @@ impl Repo {
         }
         let _lock = self.lock()?;
         let p = self.checks_path(&commit);
-        fs::create_dir_all(p.parent().expect("has parent"))?;
         let mut line = serde_json::to_vec(&rec).map_err(|e| RepoError::Corrupt(e.to_string()))?;
         line.push(b'\n');
-        let mut f = OpenOptions::new().create(true).append(true).open(&p)?;
-        f.write_all(&line)?;
-        f.sync_all()?;
+        self.append(&p, &line)?;
         self.journal(&JournalEntry {
             time: rec.time,
             branch: String::new(),
@@ -5718,12 +5811,9 @@ impl Repo {
         .map_err(RepoError::Usage)?;
         let _lock = self.lock()?;
         let p = self.approvals_path(&commit);
-        fs::create_dir_all(p.parent().expect("has parent"))?;
         let mut line = serde_json::to_vec(&a).map_err(|e| RepoError::Corrupt(e.to_string()))?;
         line.push(b'\n');
-        let mut f = OpenOptions::new().create(true).append(true).open(&p)?;
-        f.write_all(&line)?;
-        f.sync_all()?;
+        self.append(&p, &line)?;
         self.journal(&JournalEntry {
             time: a.time,
             branch: String::new(),
@@ -6422,7 +6512,19 @@ enum CheckStatus {
 
 /// A new directory in the system's temporary folder, readable only by its
 /// owner: with a vault it can hold private files in plaintext (RT AU-10).
+///
+/// It is in the person's own folder: an agent's sandbox often lets it write
+/// in the system's temporary one, where it could change what is in here (the
+/// settings git acts on) while a command works with it.
 pub(crate) fn scratch_dir(what: &str) -> Result<PathBuf> {
+    if let Ok(home) = crate::access::home() {
+        let d = home.join("tmp");
+        let _ = fs::create_dir_all(&d);
+        sweep(&d, |p| fs::remove_dir_all(p));
+        if let Ok(d) = scratch_in(&d, what) {
+            return Ok(d);
+        }
+    }
     scratch_in(&std::env::temp_dir(), what)
 }
 
@@ -6438,6 +6540,21 @@ fn last_line(s: &str) -> &str {
         .find(|l| !l.trim().is_empty())
         .unwrap_or("")
         .trim()
+}
+
+/// Shows `drop` what is in the person's folder `all` for over a week. What
+/// killed commands left there, nobody else empties, unlike the system's own
+/// temporary folder.
+fn sweep<T>(all: &Path, drop: impl Fn(&Path) -> T) {
+    let old = |m: fs::Metadata| {
+        let age = m.modified().ok().and_then(|t| t.elapsed().ok());
+        age.is_some_and(|a| a.as_secs() > 7 * 86_400)
+    };
+    for e in fs::read_dir(all).into_iter().flatten().flatten() {
+        if e.metadata().is_ok_and(old) {
+            drop(&e.path());
+        }
+    }
 }
 
 /// Runs each check command in `dir` through the system shell. The child
@@ -7066,28 +7183,29 @@ impl Repo {
             .iter()
             .filter(|(id, _)| once.insert(id.as_str()) && !self.object_path(id).is_file())
             .collect();
+        let objects = self.inner()?.make("objects")?;
+        // Each of them once: there are at most 256, and more files than that.
+        let mut shards = HashMap::new();
         for (id, _) in &missing {
-            fs::create_dir_all(self.dir.join("objects").join(&id[..2]))?;
+            if !shards.contains_key(&id[..2]) {
+                shards.insert(&id[..2], objects.make(&id[..2])?);
+            }
         }
-        let tmps: Vec<PathBuf> = par_map_min(&missing, 2, |(id, full)| -> io::Result<PathBuf> {
-            let tmp = self.dir.join("objects").join(&id[..2]).join(format!(
-                ".tmp-{}-{}",
-                &id[2..18],
-                std::process::id()
-            ));
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&tmp)?;
+        let staged = par_map_min(&missing, 2, |(id, full)| -> io::Result<String> {
+            let shard = &shards[&id[..2]];
+            let tmp = format!(".tmp-{}-{}", &id[2..18], std::process::id());
+            // Left by a crash, if it is there.
+            let _ = shard.remove_file(&tmp);
+            let mut f = shard.create_new(&tmp, false)?;
             f.write_all(full.as_ref())?;
             f.sync_all()?;
             Ok(tmp)
         })
         .into_iter()
-        .collect::<io::Result<_>>()?;
-        for ((id, _), tmp) in missing.iter().zip(tmps) {
-            vault::retry_io(|| fs::rename(&tmp, self.object_path(id)))?;
+        .collect::<io::Result<Vec<_>>>()?;
+        for ((id, _), tmp) in missing.iter().zip(staged) {
+            let shard = &shards[&id[..2]];
+            shard.rename(&tmp, shard, &id[2..])?;
         }
         Ok(())
     }
@@ -7140,10 +7258,7 @@ impl Repo {
                     }
                 }
                 if !add.is_empty() {
-                    fs::create_dir_all(dest.parent().expect("has parent"))?;
-                    let mut f = OpenOptions::new().create(true).append(true).open(&dest)?;
-                    f.write_all(add.as_bytes())?;
-                    f.sync_all()?;
+                    to.append(&dest, add.as_bytes())?;
                 }
             }
         }
@@ -7835,7 +7950,7 @@ impl Repo {
             bare: false,
         })
         .map_err(|e| RepoError::Corrupt(e.to_string()))?;
-        vault::write_atomic(&repo.dir.join("config.json"), &cfg)?;
+        repo.put("config.json", &cfg)?;
         Ok(repo)
     }
 

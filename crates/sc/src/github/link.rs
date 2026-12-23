@@ -18,7 +18,6 @@ pub const PREFIX: &str = "github/";
 /// Default limit on one fetch.
 pub const DEFAULT_MAX: u64 = 4 << 30;
 const FILE: &str = "github.json";
-const COPY: &str = "github.git";
 
 /// Which repository this one follows.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -136,8 +135,7 @@ pub fn read(repo: &Repo) -> Result<Option<Link>> {
 
 fn save(repo: &Repo, l: &Link) -> Result<()> {
     let raw = serde_json::to_vec_pretty(l).map_err(io::Error::other)?;
-    crate::vault::write_atomic(&local(repo).join(FILE), &raw).map_err(io::Error::other)?;
-    Ok(())
+    Ok(repo.put(Path::new("local").join(FILE), &raw)?)
 }
 
 /// Saves what a pull noted, unless a person chose something else to follow
@@ -290,11 +288,12 @@ fn bring(
     let mut refs = hub.refs(scratch.path(), &name)?;
     // As when it was first asked: files that came in private stay so.
     let private = !l.public && !l.as_marked;
-    let copy = if refs.public && !private {
-        Copy::Kept(fetch::Kept::open(&local(repo).join(COPY))?)
+    let kept = if refs.public && !private {
+        fetch::Kept::open(repo.root(), &name)?
     } else {
-        Copy::Passing(scratch)
+        None
     };
+    let copy = kept.map_or(Copy::Passing(scratch), Copy::Kept);
     if l.public && !refs.public && !l.as_marked {
         return Err(GithubError::Refused(format!(
             "{name} was public on GitHub when it came in here and is private now. What is here stays; what is new there would lie here in the open. Clone it again, with a vault, to go on"

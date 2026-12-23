@@ -3,6 +3,8 @@
 //! safe behaviour. RL-1 to RL-14 were confirmed findings, now fixed; the
 //! others show a defence that held.
 
+mod forged;
+
 use sc::repo::{By, CommitOpts, Repo, RepoError};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -133,11 +135,7 @@ fn rl_2_crafted_merge_with_an_old_parent_reverts_a_locked_file() {
 
     b.pull(&h, "main", false, &person("bea"), None, None)
         .unwrap();
-    fs::write(
-        b_root.join(".sc").join("local").join("merge.json"),
-        format!(r#"{{"theirs":"{c1}","branch":"old"}}"#),
-    )
-    .unwrap();
+    forged::merge(&b_root, &format!(r#"{{"theirs":"{c1}","branch":"old"}}"#));
     put(&b_root, "art/hero.png", "v1");
     let local = commit(&b, "back to v1", person("bea"));
     if local.is_ok() {
