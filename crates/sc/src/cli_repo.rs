@@ -62,6 +62,10 @@ pub enum GitCmd {
         /// Leave private files out when no vault is configured.
         #[arg(long)]
         skip_private: bool,
+        /// A person agrees that this lets everyone read what the rules here
+        /// kept closed.
+        #[arg(long)]
+        allow_exposure: bool,
         #[arg(long)]
         json: bool,
     },
@@ -100,6 +104,10 @@ pub enum RepoCmd {
         /// Remote directory (default: the one set with `sc remote`).
         #[arg(long)]
         to: Option<PathBuf>,
+        /// A person agrees that this lets everyone read what the rules here
+        /// kept closed.
+        #[arg(long)]
+        allow_exposure: bool,
         #[arg(long)]
         json: bool,
     },
@@ -173,6 +181,10 @@ pub enum RepoCmd {
         /// local commits on a `backup/...` branch.
         #[arg(long)]
         take_remote: bool,
+        /// A person agrees that this lets everyone read what the rules here
+        /// kept closed.
+        #[arg(long)]
+        allow_exposure: bool,
         #[arg(long)]
         json: bool,
     },
@@ -258,6 +270,10 @@ pub enum RepoCmd {
         /// Show what the merge would do without changing anything.
         #[arg(long, conflicts_with = "abort")]
         preview: bool,
+        /// A person agrees that this lets everyone read what the rules here
+        /// kept closed.
+        #[arg(long)]
+        allow_exposure: bool,
         #[arg(long)]
         json: bool,
     },
@@ -283,6 +299,10 @@ pub enum RepoCmd {
     /// Undo the last move of the current branch. Files are not touched;
     /// running it again redoes.
     Undo {
+        /// A person agrees that this lets everyone read what the rules here
+        /// kept closed.
+        #[arg(long)]
+        allow_exposure: bool,
         #[arg(long)]
         json: bool,
     },
@@ -658,6 +678,23 @@ fn here() -> Result<Repo, RepoError> {
     Repo::discover(Path::new("."))
 }
 
+/// What a person agreed to with `--allow-exposure`: they may not have been
+/// asked first. On stderr, beside the JSON too.
+pub(crate) fn say_opened(r: &Repo) {
+    for o in r.opened() {
+        eprintln!("sc: now public (confirmed): {o}");
+    }
+}
+
+/// [`here`], and whether a person agrees to what this lets everyone read.
+fn here_with(allow_exposure: bool) -> Result<Repo, RepoError> {
+    let mut r = here()?;
+    if allow_exposure {
+        r.confirm_exposure();
+    }
+    Ok(r)
+}
+
 fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
     let by = who.by();
     match cmd {
@@ -686,8 +723,13 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 },
             }
         }
-        RepoCmd::Push { branch, to, json } => {
-            let r = here()?;
+        RepoCmd::Push {
+            branch,
+            to,
+            allow_exposure,
+            json,
+        } => {
+            let r = here_with(allow_exposure)?;
             let remote = to
                 .or_else(|| r.remote())
                 .ok_or("no remote: pass --to <directory> or set one with `sc remote`")?;
@@ -699,6 +741,7 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             let rv = remote_vault(&remote, true)?;
             let res = r.push(&remote, &branch, &by, v.as_ref(), rv.as_ref())?;
             sync_report(&res, json, "to")?;
+            say_opened(&r);
         }
         RepoCmd::Land {
             branch,
@@ -811,15 +854,17 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             src,
             branches,
             skip_private,
+            allow_exposure,
             json,
         }) => {
-            let r = here()?;
+            let r = here_with(allow_exposure)?;
             let v = vault_opt()?;
             let opts = sc::repo::ImportOpts {
                 branches,
                 skip_private,
             };
             let res = r.import_git(&src, &opts, &by, v.as_ref())?;
+            say_opened(&r);
             if json {
                 println!("{}", serde_json::to_string(&res)?);
             } else {
@@ -848,6 +893,12 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                         res.signatures_dropped
                     );
                 }
+                for a in &res.asks {
+                    eprintln!("sc: {a}");
+                }
+            }
+            if !res.asks.is_empty() {
+                return Ok(ExitCode::from(1));
             }
         }
         RepoCmd::Git(GitCmd::Export {
@@ -887,9 +938,10 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             branch,
             from,
             take_remote,
+            allow_exposure,
             json,
         } => {
-            let r = here()?;
+            let r = here_with(allow_exposure)?;
             let remote = from
                 .or_else(|| r.remote())
                 .ok_or("no remote: pass --from <directory> or set one with `sc remote`")?;
@@ -901,6 +953,7 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             let rv = remote_vault(&remote, false)?;
             let res = r.pull(&remote, &branch, take_remote, &by, v.as_ref(), rv.as_ref())?;
             sync_report(&res, json, "from")?;
+            say_opened(&r);
             if res.outcome == "diverged" {
                 return Ok(ExitCode::from(1));
             }
@@ -1011,6 +1064,12 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 for p in &res.exposed {
                     println!("  now public (confirmed): {p}");
                 }
+                for o in &res.opened {
+                    println!("  now public for files to come (confirmed): {o}");
+                }
+                for p in &res.no_longer_never {
+                    println!("  now stored, encrypted (confirmed): {p}");
+                }
                 if !res.integrity.is_empty() {
                     println!("  test integrity (see `sc integrity HEAD`):");
                     print_findings(&res.integrity);
@@ -1051,7 +1110,10 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                     );
                     println!("    {}", c.message.lines().next().unwrap_or(""));
                     if !c.exposed.is_empty() {
-                        println!("    made public: {}", c.exposed.join(", "));
+                        match c.exposed == [crate::policy::POLICY_FILE] {
+                            true => println!("    opened the rules for files to come"),
+                            false => println!("    made public: {}", c.exposed.join(", ")),
+                        }
                     }
                 }
             }
@@ -1181,9 +1243,10 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             branch,
             abort,
             preview,
+            allow_exposure,
             json,
         } => {
-            let r = here()?;
+            let r = here_with(allow_exposure)?;
             let v = vault_opt()?;
             if abort {
                 r.merge_abort(v.as_ref())?;
@@ -1196,6 +1259,7 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             } else {
                 r.merge(&branch, &by, v.as_ref())?
             };
+            say_opened(&r);
             if json {
                 println!("{}", serde_json::to_string(&res)?);
             } else {
@@ -1318,10 +1382,14 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 println!("settled; {left} file(s) still in conflict (`sc conflicts`)");
             }
         }
-        RepoCmd::Undo { json } => {
-            let r = here()?;
+        RepoCmd::Undo {
+            allow_exposure,
+            json,
+        } => {
+            let r = here_with(allow_exposure)?;
             let v = vault_opt()?;
             let e = r.undo(&by, v.as_ref())?;
+            say_opened(&r);
             if json {
                 println!(
                     "{}",

@@ -94,6 +94,10 @@ pub struct Why {
     /// The files that conflict.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
+    /// The summary can quote `.sc-visibility`: not for everyone where that
+    /// is private. Never written.
+    #[serde(skip)]
+    pub(super) quotes_rules: bool,
 }
 
 /// One branch in line, or done.

@@ -28,6 +28,26 @@ pub(super) struct Held {
     /// it takes that back.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     said: BTreeMap<String, Closed>,
+    /// Rules that the current commit was made by and does not hold: a link
+    /// lies in their place, or they are private and there was no vault.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rules: Option<Unstored>,
+}
+
+/// The commit, and the hash of the rules it was made by.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Unstored {
+    commit: String,
+    rules: String,
+}
+
+impl Unstored {
+    fn new(commit: &str, rules: &Policy) -> Unstored {
+        Unstored {
+            commit: commit.to_string(),
+            rules: blake3::hash(rules.text().as_bytes()).to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,11 +126,14 @@ pub(super) struct MoreOpen {
     /// The same, but without the vault, so left out of this commit; with
     /// the hash of its contents.
     left_out: Vec<(String, String)>,
+    /// What its rules open that the ones before kept closed, for people:
+    /// the next file there would be public, whether or not one is there now.
+    pub rules: Vec<String>,
 }
 
 impl MoreOpen {
     pub fn is_empty(&self) -> bool {
-        self.public.is_empty() && self.vault.is_empty()
+        self.public.is_empty() && self.vault.is_empty() && self.rules.is_empty()
     }
 }
 
@@ -374,7 +397,11 @@ impl Repo {
         files: &[ChangedFile],
         v: Option<&Vault>,
     ) -> Result<MoreOpen> {
-        let held = self.read_held()?.now;
+        let Held {
+            now: held,
+            rules: asked,
+            ..
+        } = self.read_held()?;
         // `None`: the same as here. A parent's rules file an older build
         // accepted but this one refuses (a rule form that matched nothing)
         // must not lock the repository: judge against "everything private",
@@ -440,6 +467,46 @@ impl Repo {
             held.files.iter().map(|(p, h)| (fold_name(p), h)).collect();
 
         let mut out = MoreOpen::default();
+        // Not again about rules that the last commit went by and could not
+        // store, nor about private ones that are as they were: without the
+        // vault only their hash is known.
+        let known = before
+            .parent
+            .is_some_and(|p| asked == Some(Unstored::new(p, pol)))
+            || files.iter().any(|f| {
+                f.rel == policy::POLICY_FILE
+                    && f.class == Class::Private
+                    && cached.get(&f.rel).is_some_and(|e| e.key == f.plain)
+            });
+        // In a merge also when these are the rules of this side: the other
+        // one may have closed something since.
+        // And a branch that was undone down to nothing starts from the rules it
+        // ended with.
+        let mine = match (&old, before.merge, before.parent) {
+            (None, Some(_), _) => Some(self.rules_or_private(before.parent_snap, v)?),
+            (None, None, None) => match self.read_refs()?.ended() {
+                Some(tip) => Some(self.rules_or_private(&self.snapshot_visible(tip, v)?, v)?),
+                None => None,
+            },
+            _ => None,
+        };
+        if let Some(old) = old.as_ref().or(mine.as_ref()).filter(|_| !known) {
+            let (mut merged, mut agreed) = (None, vec![]);
+            if let (Some(p), Some(m)) = (before.parent, before.merge) {
+                let base = match self.merge_base(p, &m.theirs)? {
+                    Some(b) => Some(self.rules_or_private(&self.snapshot_visible(&b, v)?, v)?),
+                    None => None,
+                };
+                merged = Some(policy::Merged {
+                    theirs: self.rules_or_private(&theirs, v)?,
+                    base,
+                });
+                if !pol.opens(old, merged.as_ref(), &[]).is_empty() {
+                    agreed = self.agreed(Some(p), &m.theirs, v)?;
+                }
+            }
+            out.rules = pol.opens(old, merged.as_ref(), &agreed);
+        }
         for f in files {
             let p = &f.rel;
             // The other side has this file with these contents, as open.
@@ -544,12 +611,15 @@ impl Repo {
     pub(super) fn release(
         &self,
         id: &str,
+        pol: &Policy,
         new: &Snapshot,
         more: &MoreOpen,
         files: &[ChangedFile],
     ) -> Result<()> {
         let was = self.read_held()?;
         let mut held = was.clone();
+        let stored = pol.text().is_empty() || new.contains_key(policy::POLICY_FILE);
+        held.rules = (!stored).then(|| Unstored::new(id, pol));
         let confirmed: HashSet<&String> = more.public.iter().chain(&more.vault).collect();
         let names: HashSet<String> = confirmed.iter().map(|p| fold_name(p)).collect();
         let mut said = Closed::default();

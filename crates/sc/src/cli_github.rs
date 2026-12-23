@@ -195,6 +195,10 @@ pub enum GithubCmd {
         skip_private: bool,
         #[arg(long, default_value_t = link::DEFAULT_MAX >> 20)]
         max_mb: u64,
+        /// A person agrees that this lets everyone read what the rules here
+        /// kept closed.
+        #[arg(long)]
+        allow_exposure: bool,
         #[arg(long)]
         json: bool,
     },
@@ -873,12 +877,17 @@ pub fn github(cmd: GithubCmd, who: &Who) -> Res {
             take_github,
             skip_private,
             max_mb,
+            allow_exposure,
             json,
         } => {
             let v = crate::cli_repo::vault_opt()?;
+            let mut repo = here()?;
+            if allow_exposure {
+                repo.confirm_exposure();
+            }
             let p = link::pull(
                 &hub,
-                &here()?,
+                &repo,
                 &who.by(),
                 v.as_ref(),
                 &link::PullOpts {
@@ -889,6 +898,7 @@ pub fn github(cmd: GithubCmd, who: &Who) -> Res {
                     take_github,
                 },
             )?;
+            crate::cli_repo::say_opened(&repo);
             return pulled(&p, json, hub.outside().access.is_some(), None);
         }
     }

@@ -240,3 +240,42 @@ fn contradictory_and_senseless_lines_are_errors() {
         assert_eq!(e.map(|e| e.line), Some(5), "{bad}");
     }
 }
+
+/// A choice in braces can be empty, `?` is a letter with an accent too, and
+/// neither leaves a path without its rule.
+#[test]
+fn braces_and_letters_leave_no_path_out() {
+    let g = rules(
+        "branch main\nprotect {,old-}secret/**\nprotect draft?\nowner {,x/}net/** bob\nagent-deny claude{,-*} {.github,ci{,/}}/**\ntests spec{,s}/**\n",
+    );
+    for p in [
+        "secret/k",
+        "old-secret/k",
+        "Secret/k",
+        "draft\u{e9}",
+        "net/a",
+        "x/net/a",
+    ] {
+        assert!(g.protection(p).is_some() || g.owners_of(p).is_some(), "{p}");
+    }
+    assert!(g.protection("new-secret/k").is_none());
+    assert!(g.agent_denied("claude", ".github/x").is_some());
+    assert!(g.agent_denied("claude-2", "ci/x").is_some());
+    assert!(g.is_listed_test("spec/a") && g.is_listed_test("specs/a"));
+}
+
+/// A pattern that an older `sc` took and this one cannot read is in some
+/// branch already. It does not lock that, and it covers everything rather
+/// than nothing.
+#[test]
+fn a_pattern_that_is_too_much_covers_everything() {
+    let many = "{a,b}".repeat(12);
+    let g = rules(&format!(
+        "branch main\nprotect {many}\nagent-deny {many} ci/**\n"
+    ));
+    assert!(g.protection("anything").is_some());
+    assert!(g.agent_denied("claude", "ci/x").is_some());
+    // New ones are refused.
+    let e = Governance::check_new(&format!("branch main\nprotect {many}\n"));
+    assert!(e.unwrap_err().to_string().contains("line 2"));
+}

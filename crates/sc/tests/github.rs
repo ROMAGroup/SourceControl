@@ -1770,6 +1770,73 @@ fn a_rewritten_history_on_github_does_not_stop_following() {
     assert_eq!(read(&kept, "README.md"), "# Engine\n");
 }
 
+/// Rules that a commit on GitHub opened, or a history rewritten there, reach
+/// `github/main` and no further: `main` keeps its own until a person agrees.
+#[test]
+fn rules_opened_on_github_wait_for_a_person() {
+    let hub = Hub::start();
+    let w = engine(&hub);
+    let top = hub.net.dir.path().to_path_buf();
+    let (open, shut) = ("public **\n", "public **\nprivate plans/**\n");
+    put(&w, &[(".sc-visibility", shut.as_bytes())]);
+    hub.commit("ann/engine", "shut");
+    for rewritten in [false, true] {
+        let name = format!("rewritten-{rewritten}");
+        at_top(&hub, &["github", "clone", "ann/engine", &name]);
+        let d = top.join(name);
+        put(&w, &[(".sc-visibility", open.as_bytes())]);
+        if rewritten {
+            git(&w, &["add", "-A"]);
+            git(
+                &w,
+                &["commit", "-q", "--amend", "--allow-empty", "-m", "again"],
+            );
+            hub.publish("ann/engine");
+        } else {
+            hub.commit("ann/engine", "open");
+        }
+        for who in [&["--agent", "bot"][..], &[]] {
+            let mut c = hub.net.sc(&d);
+            let o = c.args(who).args(["github", "pull"]).output().unwrap();
+            let (out, err) = text(&o);
+            assert_eq!(o.status.code(), Some(1), "{out}{err}");
+            assert!(!out.contains("main: moved along"), "{out}{err}");
+            // Said in the report of the pull, which went well.
+            assert!(out.contains("main stays as it was"), "{out}{err}");
+            assert_eq!(
+                ok(hub.net.sc(&d).args(["cat", "main", ".sc-visibility"])),
+                shut
+            );
+            assert_eq!(read(&d, ".sc-visibility"), shut);
+            let theirs = ok(hub
+                .net
+                .sc(&d)
+                .args(["cat", "github/main", ".sc-visibility"]));
+            assert_eq!(theirs, open);
+            // Not by hand either.
+            let mut c = hub.net.sc(&d);
+            c.args(who).args(["merge", "github/main"]);
+            if !rewritten {
+                let err = fails(&mut c, 1);
+                assert!(err.contains("private plans/**"), "{err}");
+            }
+        }
+        let how: &[&str] = if rewritten { &["--take-github"] } else { &[] };
+        ok(hub
+            .net
+            .sc(&d)
+            .args(["github", "pull", "--allow-exposure"])
+            .args(how));
+        assert_eq!(read(&d, ".sc-visibility"), open);
+        put(&w, &[(".sc-visibility", shut.as_bytes())]);
+        hub.commit("ann/engine", "shut again");
+    }
+}
+
+fn at_top(hub: &Hub, a: &[&str]) {
+    ok(hub.net.sc(hub.net.dir.path()).args(a));
+}
+
 /// Guards that no test noticed when they were taken out (second review).
 #[test]
 fn rv96_an_agents_pull_looks_at_every_branch_it_follows() {

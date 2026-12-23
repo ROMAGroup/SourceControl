@@ -118,6 +118,8 @@ struct Hidden {
     names: Vec<String>,
     /// There may be names nobody here can read: every text is replaced.
     all: bool,
+    /// `.sc-visibility` is private in one of the commits.
+    rules: bool,
 }
 
 impl Hidden {
@@ -384,15 +386,20 @@ impl Lander {
         if !self.still_wanted(e)? {
             return Ok(changed_meanwhile(e));
         }
+        let quotes_rules = err.quotes_rules();
         // (What the system says can name this computer's folders.)
         let said = match err {
             RepoError::Io(e) => e.kind().to_string(),
             RepoError::Locked(_) => "something kept it locked".into(),
             err => err.to_string(),
         };
+        let why = refused(format!("it could not be merged or tested: {said}"));
         self.strike(
             e,
-            refused(format!("it could not be merged or tested: {said}")),
+            Why {
+                quotes_rules,
+                ..why
+            },
         )
     }
 
@@ -538,9 +545,8 @@ impl Lander {
         if refs.branches.get(name).map(String::as_str) == Some(commit) {
             return Ok(());
         }
-        let new = Some(commit.to_string());
-        self.bench
-            .move_branch(&mut refs, name, new, "queue", &self.by)
+        let to = moves::Cleared::bench(&refs, name, commit);
+        self.bench.move_branch(&mut refs, to, &self.by)
     }
 
     /// Checks out `commit` on a scratch branch of the bench.
@@ -588,7 +594,14 @@ impl Lander {
 
     fn send_back(&mut self, e: &Queued, mut why: Why) -> Result<Step> {
         let hidden = self.hidden_names(&e.commit);
-        why.summary = hidden.text(why.summary, &self.opts.onto);
+        why.summary = if hidden.rules && why.quotes_rules {
+            let (onto, branch) = (&self.opts.onto, &e.branch);
+            format!(
+                "refused over the rules in `.sc-visibility`. They are private, so the reason is not written where everyone can read it. On your side, `sc switch {onto}`, `sc pull` and then `sc merge {branch}` shows it (and `sc merge --abort` ends a merge that this leaves open)."
+            )
+        } else {
+            hidden.text(why.summary, &self.opts.onto)
+        };
         why.files = hidden.names(why.files);
         let done = self.update(e, "sent-back", |e, _| e.send_back(why.clone()))?;
         Ok(match done {
@@ -881,7 +894,7 @@ impl Lander {
         let r = match merged {
             Ok(m) if m.outcome == "conflicts" => Err(self.conflict(e, m.conflicts)),
             Ok(_) => Ok(self.bench.head()?.expect("the bench is at a commit")),
-            Err(err) if err.exit_code() == 1 => Err(refused(err.to_string())),
+            Err(err) if err.exit_code() == 1 => Err(refused_by(&err)),
             Err(err) => return Err(err),
         };
         if self.bench.merging().is_some() {
@@ -1021,6 +1034,7 @@ impl Lander {
         self.find_hidden(commit).unwrap_or(Hidden {
             names: vec![],
             all: true,
+            rules: false,
         })
     }
 
@@ -1035,6 +1049,7 @@ impl Lander {
             look.push(tip.clone());
         }
         let mut manifests = HashSet::new();
+        let mut rules = false;
         let (mut hidden, mut open) = (BTreeSet::new(), BTreeSet::new());
         for c in &look {
             let Some(m) = b.read_commit(c)?.private else {
@@ -1047,9 +1062,14 @@ impl Lander {
                 return Ok(Hidden {
                     names: vec![],
                     all: true,
+                    rules: false,
                 });
             }
-            for (p, e) in &b.snapshot(c, self.v.as_ref())? {
+            let files = b.snapshot(c, self.v.as_ref())?;
+            rules |= files
+                .get(policy::POLICY_FILE)
+                .is_some_and(|e| e.class == Class::Private);
+            for (p, e) in &files {
                 let to = match e.class {
                     Class::Private => &mut hidden,
                     _ => &mut open,
@@ -1069,6 +1089,7 @@ impl Lander {
         Ok(Hidden {
             names: hidden.difference(&open).cloned().chain(files).collect(),
             all: false,
+            rules,
         })
     }
 
@@ -1124,6 +1145,7 @@ impl Lander {
                 check: Some(check),
                 output: self.shareable(&e.commit, said)?,
                 files: vec![],
+                quotes_rules: false,
             };
             return self.strike(e, why);
         }
@@ -1136,6 +1158,7 @@ impl Lander {
             check: Some(check),
             output: self.shareable(&e.commit, said)?,
             files: vec![],
+            quotes_rules: false,
         };
         self.strike(e, why)
     }
@@ -1399,7 +1422,7 @@ impl Lander {
                 self.update(e, "blocked", |e, _| e.blocked = Some(b))?;
                 Ok(changed_meanwhile(e))
             }
-            _ => self.send_back(e, refused(err.to_string())),
+            _ => self.send_back(e, refused_by(&err)),
         }
     }
 
@@ -1499,6 +1522,13 @@ fn refused(why: String) -> Why {
         kind: "refused".into(),
         summary: why,
         ..Default::default()
+    }
+}
+
+fn refused_by(err: &RepoError) -> Why {
+    Why {
+        quotes_rules: err.quotes_rules(),
+        ..refused(err.to_string())
     }
 }
 

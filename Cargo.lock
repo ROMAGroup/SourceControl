@@ -1038,6 +1038,7 @@ dependencies = [
  "proptest",
  "rcgen",
  "regex",
+ "regex-automata",
  "ring",
  "rustls",
  "rustls-native-certs",

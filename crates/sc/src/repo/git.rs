@@ -62,7 +62,8 @@ pub struct BridgedBranch {
     /// Tip after the import: a SourceControl id (import) or a Git id (export).
     pub tip: String,
     /// `created`, `updated`, `rewritten` (a mirror whose source rewrote its
-    /// history) or `up-to-date`.
+    /// history), `up-to-date` or `waits` (for a person's yes, and is where
+    /// it was: [`ImportResult::asks`]).
     pub outcome: &'static str,
 }
 
@@ -72,6 +73,9 @@ pub struct ImportResult {
     /// Backup branches made for work that stood on a branch of the source's.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub kept: Vec<String>,
+    /// What a person has to agree to before the branches that wait move.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub asks: Vec<String>,
     /// Branches and where they are now.
     pub branches: Vec<BridgedBranch>,
     /// Git commits imported now.
@@ -1078,12 +1082,12 @@ impl Repo {
         // judged by that branch alone (review of #28).
         moves.sort_by_key(|(b, _, _)| *b != refs.head);
         let empty = refs.branches.is_empty();
-        let mut seen = refs.clone();
+        let mut seen = Pretend::new(&refs);
         for (b, old, new) in &moves {
             if old.as_deref() == Some(new.as_str()) {
                 continue;
             }
-            let refs = &seen;
+            let refs: &Refs = &seen;
             match old {
                 Some(o) if mirror.is_some() && !self.is_ancestor(o, new)? => {
                     self.check_rewrite(b, o, v)?;
@@ -1132,7 +1136,7 @@ impl Repo {
             }
             self.check_received_locks(refs, old.as_deref(), new)?;
             if empty && seen.branches.is_empty() {
-                seen.branches.insert(b.clone(), new.clone());
+                seen.at(b, new);
             }
         }
         for (b, old, new) in moves {
@@ -1144,6 +1148,20 @@ impl Repo {
                 });
                 continue;
             }
+            // One whose rules would let everyone read more waits for a person,
+            // and the others go on. Nothing that came in is lost.
+            let to = match self.may_move(&refs, &b, Some(&new), Way::Import, by, v) {
+                Err(e @ RepoError::RulesArrive { .. }) => {
+                    res.asks.push(e.to_string());
+                    res.branches.push(BridgedBranch {
+                        name: b,
+                        tip: old.unwrap_or(new),
+                        outcome: "waits",
+                    });
+                    continue;
+                }
+                to => to?,
+            };
             let mut here = None;
             if refs.head == b && !self.bare {
                 if self.read_merge_state().is_some() {
@@ -1178,7 +1196,7 @@ impl Repo {
                 res.kept.push(self.back_up(&mut refs, &b, o, by)?);
                 outcome = "replaced";
             }
-            self.move_branch(&mut refs, &b, Some(new.clone()), "import", by)?;
+            self.move_branch(&mut refs, to, by)?;
             if let Some(next) = here {
                 self.landed(&next)?;
             }
@@ -1242,6 +1260,10 @@ impl Repo {
         }
         self.check_received_locks(&refs, Some(&at), new)?;
         self.check_received_names(&refs, Some(&at), new)?;
+        let to = match self.may_move(&refs, branch, Some(new), Way::Rewritten, by, v) {
+            Err(RepoError::RulesArrive { .. }) if !over => return Ok(false),
+            to => to?,
+        };
         let mut here = None;
         if refs.head == branch && !self.bare {
             let next = self.snapshot_visible(new, v)?;
@@ -1253,7 +1275,7 @@ impl Repo {
         if over {
             self.back_up(&mut refs, branch, &at, by)?;
         }
-        self.move_branch(&mut refs, branch, Some(new.to_string()), "rewritten", by)?;
+        self.move_branch(&mut refs, to, by)?;
         if let Some(next) = here {
             self.landed(&next)?;
         }
@@ -1324,7 +1346,8 @@ impl Repo {
         // Not judged as a new branch: like a first push it only says where
         // the work here starts, at a commit that GitHub has.
         refs.head = name.clone();
-        self.move_branch(&mut refs, &name, Some(tip), "branch", by)?;
+        let to = self.may_move(&refs, &name, Some(&tip), Way::Branch, by, None)?;
+        self.move_branch(&mut refs, to, by)?;
         Ok(true)
     }
 

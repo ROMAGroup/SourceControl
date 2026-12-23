@@ -58,15 +58,27 @@ never     notes/personal/**
   what `sc cat` and `sc vault get` give out: of a vault entry its hash, and
   its path only when it is written into the repository; nothing of one under
   16 bytes that is not.
+- Nor does a path: rules that open what the rules before kept closed are
+  refused in the same way, also when no such file is there. The next one
+  would be public, and nobody would have been asked.
+- The same goes for every other way a branch gets rules: a merge, push, pull,
+  landing, import from Git, a history rewritten on GitHub, an undo. What
+  comes with a commit for which a person said `--allow-exposure` is no
+  question again, until that commit is undone. Otherwise the branch stays
+  where it is, and a person runs the same command with `--allow-exposure`
+  (`sc land` takes no change of rules at all).
+- That yes is for the rules it was said about. A rule added since, which keeps
+  a part of the same folder closed, is asked about when a merge drops it.
+- An undo is unasked when every commit it takes off is by whoever undoes it.
+  Someone who only brought a commit here, by a merge, a pull or a push, is
+  asked like anyone else, a person too.
+- The question names everything one yes covers: the files, and what the rules
+  open for files to come. The same is told afterwards.
+- Git commits carry no such yes, so each repository that imports them asks
+  once. Private rules can only be compared where the vault is.
 - No matching rule: `private`. Forgetting a rule never publishes a file,
   but a broad `public **` line makes every later private rule matter: check
   with `sc check` that private files show as private.
-- Globs work like `.gitignore`: `*` stays inside one directory and `**`
-  crosses them; a pattern with no `/` matches at any depth; a leading `/`
-  anchors to the root; a trailing `/` or a directory name covers everything
-  inside. `private` and `never` rules ignore case (Windows and macOS do);
-  `public` rules do not, so a case mismatch errs towards private. Rules and
-  paths are compared in Unicode NFC.
 - Always `never`, whatever the rules say: `.env`, `.env.*` and `*.env`
   (except `.env.example`), `.envrc`, `.netrc`, `_netrc`, `.git-credentials`,
   `.aws/credentials`, `.docker/config.json`, `.npmrc`, `.pypirc`, `.pgpass`,
@@ -76,6 +88,25 @@ never     notes/personal/**
 
 Check a tree with `sc check [root]` (`--json` for agents, `--html report.html`
 for people, `--strict` to fail on review items too).
+
+### What a pattern means
+Like `.gitignore`, and the same for every rule in `.sc-visibility` and
+`.sc-governance`:
+- `*` and `?` stay inside one folder; `**` crosses them. `?` is one
+  character, also `é` or `日`. `[abc]`, `[a-z]` and `[!abc]` are one of a few.
+- With no `/` a pattern matches at any depth; a leading `/` holds it to the
+  root, and so does one inside it. It covers everything in a folder it names.
+- `{a,b}` is a choice, as if the rule were written once with each, and it can
+  be empty: `{,old-}secret/**` is `secret/**` and `old-secret/**`.
+- Rules that close or guard something ignore case, as Windows and macOS do,
+  in every alphabet. `public` rules do not, and any `/` in one holds all its
+  choices to the root: in doubt, less is open.
+- Rules and paths are compared in Unicode NFC.
+- A pattern that could match no file (`./x`, `a//b`, `..`), that uses `\`, or
+  that cannot be read is refused with its line, never skipped.
+
+`tests` in `crates/sc/src/pattern.rs` compare this with a second, simpler
+reader on thousands of made-up patterns.
 
 ## What the server still learns about private data
 Encryption hides contents, not everything. Be honest about this when a file is

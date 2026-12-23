@@ -29,8 +29,14 @@ audit      secrets builtin:secrets # an audit or red team: see audits.md
   or without the vault key.
 - `check`, `runner`, `integrity`, `tests` and `holdout` are explained in
   [integrity.md](integrity.md). `audit` is explained in [audits.md](audits.md).
-- Globs work as in `.sc-visibility`. They ignore case, so `Build/` cannot
-  dodge a `build/` rule. `**` alone names every file.
+- Globs work as in `.sc-visibility` ([what they
+  mean](security/data-placement.md#what-a-pattern-means)). They ignore case,
+  so `Build/` cannot dodge a `build/` rule. `**` alone names every file. A
+  commit that writes one which could match nothing is refused; one that is in
+  a commit already binds as well as it can be read.
+- A space ends a glob, so write `?` for a space in a name:
+  `protect My?Game/**`. Two words there are two globs, and `sc` cannot know
+  that one was meant. A comment needs a space in front of its `#`.
 - Of several `owner` lines in one file that match a path, the last decides
   alone. Put `owner **` first and narrower ones after it: written last, it
   takes over every path the others named, and their owners are no longer
