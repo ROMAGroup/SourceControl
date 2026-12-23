@@ -16,6 +16,7 @@ use sc_host::dir::{DataDir, Use};
 use sc_host::jobs::{self, Handle, State};
 use sc_host::limits::Rate;
 use sc_host::places;
+use sc_host::quota::NoRoom;
 use sc_host::record::{self, Outcome};
 use sc_host::server::Settings;
 use sc_host::uploads::{self, Announced};
@@ -617,6 +618,257 @@ fn t236_a_push_that_does_not_fit_is_refused_before_it_is_sent() {
     let (repo, person) = used.unwrap().unwrap();
     assert_eq!(repo, person);
     assert!((4 * 4096..60_000).contains(&repo), "{repo}");
+    w.end();
+}
+
+/// Two people who may push to one repository of `cap` bytes, on a large disk.
+struct Shared {
+    _tmp: tempfile::TempDir,
+    db: Db,
+    who: Vec<accounts::Who>,
+}
+
+impl Shared {
+    const DISK: (u64, u64) = (1 << 50, 0);
+
+    fn new(cap: u64) -> Shared {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let d = DataDir::open(&root.join("data"), Use::Host).unwrap();
+        let db = Db::open(&d, db::Settings::default()).unwrap();
+        let who = db.write("people", LONG, move |tx| {
+            accounts::add_repository(tx, "game", cap)?;
+            ["mal", "vic"]
+                .into_iter()
+                .map(|p| {
+                    accounts::add_account(tx, p, None, false, 1 << 40)?;
+                    accounts::set_grant(tx, p, "game", Some(Push))?;
+                    let t = accounts::Token::random()?;
+                    accounts::make_token(tx, &t, p, "", None, &[])?;
+                    Ok::<_, accounts::AccountError>(accounts::sign_in(tx, &t)?.unwrap())
+                })
+                .collect()
+        });
+        Shared {
+            _tmp: tmp,
+            db,
+            who: who.unwrap(),
+        }
+    }
+
+    /// `who` announces one object of `bytes` with its overhead.
+    fn announce(&self, who: usize, branch: &str, bytes: u64) -> Result<uploads::Upload, NoRoom> {
+        let (who, place) = (
+            self.who[who].clone(),
+            accounts::Place {
+                id: 1,
+                name: "game".into(),
+            },
+        );
+        let a = Announced {
+            of: "a".repeat(32),
+            branch: branch.into(),
+            tip: "b".repeat(64),
+            objects: 1,
+            bytes: bytes - uploads::EACH,
+        };
+        self.db.write("announce", LONG, move |tx| {
+            uploads::begin(tx, &who, &place, &a, Self::DISK)
+        })
+    }
+
+    fn grow(&self, u: &uploads::Upload, came: u64, all: u64) -> Result<u64, NoRoom> {
+        let u = u.clone();
+        self.db.write("grow", LONG, move |tx| {
+            uploads::grow(tx, &u, came, all, Self::DISK)
+        })
+    }
+
+    /// Bytes promised, and for how many more ms the last upload lives.
+    fn held(&self) -> (u64, i64) {
+        let r = self.db.read("held", |v| {
+            v.one(
+                "SELECT (SELECT coalesce(sum(bytes), 0) FROM holds), (SELECT max(until) FROM uploads)",
+                [],
+                |r| Ok((r.get(0)?, r.get::<_, i64>(1)?)),
+            )
+        });
+        let (bytes, until) = r.unwrap().unwrap();
+        (bytes, until - sc_host::clock::now_ms())
+    }
+}
+
+#[test]
+fn t236_announcing_without_sending_takes_little_room_and_not_for_long() {
+    let cap = 1_000_000_000;
+    let w = Shared::new(cap);
+    // As much as there is: honest or not, that may be announced.
+    w.announce(0, "main", cap).unwrap();
+    let (held, life) = w.held();
+    assert!(held <= cap / 16, "{held} for one that sent nothing");
+    assert!((0..=600_000).contains(&life), "{life} ms");
+    // Again and again, the same and others.
+    for _ in 0..3 {
+        w.announce(0, "main", cap).unwrap();
+    }
+    assert_eq!(w.held().0, held);
+    let more = (0..99)
+        .map(|i| w.announce(0, &format!("b{i}"), cap / 2))
+        .take_while(|r| match r {
+            Err(NoRoom::Many) => false,
+            r => r.is_ok(),
+        })
+        .count();
+    assert!(more >= 2 && w.held().0 <= cap / 4, "{:?}", w.held());
+    // Whoever comes after that finds room for a large one and a small one.
+    let u = w.announce(1, "main", cap / 2).unwrap();
+    w.announce(1, "small", 5000).unwrap();
+    assert_eq!(w.grow(&u, cap / 2, cap / 2).unwrap(), cap / 2);
+}
+
+#[test]
+fn t236_one_person_has_only_so_many_uploads_under_way() {
+    let w = Shared::new(1 << 40);
+    let open = (0..99)
+        .take_while(|i| w.announce(0, &format!("b{i}"), 5000).is_ok())
+        .count();
+    assert_eq!(open, 32);
+    assert!(matches!(w.announce(0, "x", 5000), Err(NoRoom::Many)));
+    w.announce(0, "b1", 5000).unwrap();
+    w.announce(1, "x", 5000).unwrap();
+    // Those that broke off half way do not keep their person out.
+    w.db.write("hours later", LONG, |tx| {
+        tx.run(
+            "UPDATE uploads SET until = until + 36000000, bytes = 10",
+            [],
+        )
+    })
+    .unwrap();
+    w.announce(0, "x", 5000).unwrap();
+}
+
+#[test]
+fn t236_room_is_promised_before_it_is_taken_and_only_while_there_is_some() {
+    let cap = 1_000_000_000;
+    let w = Shared::new(cap);
+    let all = 900_000_000;
+    let u = w.announce(0, "main", all).unwrap();
+    let v = w.announce(1, "main", 600_000_000).unwrap();
+    // What arrived is promised, with some for what follows, and for a day.
+    let to = w.grow(&u, 500_000_000, all).unwrap();
+    assert!((500_000_001..=520_000_000).contains(&to));
+    assert!(w.held().0 > 500_000_000 && w.held().1 > 86_000_000);
+    assert!(matches!(
+        w.grow(&v, 550_000_000, 600_000_000),
+        Err(NoRoom::Repository { .. })
+    ));
+    assert!(matches!(
+        w.announce(1, "other", 550_000_000),
+        Err(NoRoom::Repository { .. })
+    ));
+    // Announced again by another connection: the first one is over.
+    let again = w.announce(0, "main", all).unwrap();
+    assert_eq!((again.id, again.came), (u.id, 500_000_000));
+    assert!(matches!(w.grow(&u, 510_000_000, all), Err(NoRoom::Over)));
+    w.grow(&again, 510_000_000, all).unwrap();
+}
+
+/// The disk's free space shrinks as an upload arrives. That must not count
+/// twice, or a push of more than half of it would stop half way.
+#[test]
+fn t236_what_has_arrived_does_not_count_twice_against_the_disk() {
+    const ALL: u64 = 900_000_000;
+    let w = Shared::new(1 << 40);
+    let u = w.announce(0, "main", ALL).unwrap();
+    let mut free = 1_000_000_000;
+    let mut came = 0;
+    while came < ALL {
+        let (n, u) = ((ALL - came).min(10_000_000), u.clone());
+        came += n;
+        w.db.write("grow", LONG, move |tx| {
+            uploads::grow(tx, &u, came, ALL, (free, 50_000_000))
+        })
+        .unwrap_or_else(|e| panic!("after {came}: {e}"));
+        free -= n;
+    }
+}
+
+#[test]
+fn t236_a_large_push_fills_an_empty_repository_and_gets_its_room() {
+    let w = World::new(|_| {});
+    let bob = w.h.token("bob").1;
+    let a = fresh(&w.work.join("a"), "bob");
+    let noise: Vec<u8> = (0..10_000_000u32)
+        .flat_map(|n| n.wrapping_mul(2_654_435_761).to_le_bytes())
+        .collect();
+    put(&a, "f", &noise);
+    commit(&a, &by("bob"), "40 MB");
+    w.h.db
+        .write("max", LONG, |tx| {
+            tx.run("UPDATE repositories SET max_bytes = 40050000", [])
+        })
+        .unwrap();
+    w.remote(&bob, "game").push(&a, "main").unwrap();
+    w.clean();
+    let used = w.h.db.read("used", |v| {
+        v.one(
+            "SELECT used_bytes FROM repositories WHERE id = 1",
+            [],
+            |r| r.get::<_, u64>(0),
+        )
+    });
+    assert!((40_000_000..40_050_000).contains(&used.unwrap().unwrap()));
+    w.end();
+}
+
+/// Else each of a hundred connections could store all that one promise is for.
+#[test]
+fn t236_only_the_last_connection_of_an_upload_can_store_objects() {
+    let w = World::new(|_| {});
+    let bob = w.h.token("bob").1;
+    let a = fresh(&w.work.join("a"), "bob");
+    let bytes = b"sc-blob\nhello";
+    let part = |n: u8| {
+        let mut all = bytes.to_vec();
+        all.push(n);
+        let mut p = Vec::new();
+        Piece {
+            id: *blake3::hash(&all).as_bytes(),
+            total: all.len() as u64,
+            from: 0,
+            bytes: &all,
+        }
+        .put(&mut p);
+        Frame::new(Kind::Part, 1, p).unwrap()
+    };
+    let ask = Ask::Push {
+        repository: "game".into(),
+        id: a.id().into(),
+        branch: "main".into(),
+        tip: a.head().unwrap().unwrap(),
+        objects: 9,
+        bytes: 9000,
+    };
+    let ask = sc::sync::frame(Kind::Ask, 1, &ask).unwrap();
+    w.rt.block_on(async {
+        let mut old = raw_hello(&w, &bob).await;
+        old.send(&ask).await.unwrap();
+        old.recv().await.unwrap().unwrap();
+        old.send(&part(1)).await.unwrap();
+        // An offer is answered after the part before it was stored.
+        old.send(&Frame::new(Kind::Offer, 1, vec![7; 32]).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(old.recv().await.unwrap().unwrap().kind, Kind::Want);
+        let mut new = raw_hello(&w, &bob).await;
+        new.send(&ask).await.unwrap();
+        assert_eq!(new.recv().await.unwrap().unwrap().kind, Kind::Answer);
+        old.send(&part(2)).await.unwrap();
+        let f: Fault = sc::sync::read(&old.recv().await.unwrap().unwrap()).unwrap();
+        assert!(f.message.contains("over"), "{}", f.message);
+    });
+    let stored = uploads::size_of(&data(&w.h.tmp).join("uploads/1/.sc/objects")).unwrap();
+    assert_eq!(stored, 14 + uploads::EACH, "only what came before");
     w.end();
 }
 

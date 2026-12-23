@@ -21,7 +21,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// How long an upload that stopped can go on, and keeps its room.
-const LIFE: Duration = Duration::from_secs(24 * 3600);
+const LIFE: Duration = quota::LONGEST;
+/// The same while nothing of it has arrived.
+const FIRST: Duration = Duration::from_secs(600);
+/// Room is promised as an upload grows, this far ahead, so that announcing
+/// something large takes little from the others.
+const AHEAD: u64 = 16 << 20;
+/// Uploads one person can have under way.
+const OPEN: u32 = 32;
 /// What an object takes besides its bytes: a file is never smaller on disk,
 /// and without this a flood of tiny ones would cost its sender nothing.
 pub const EACH: u64 = 4096;
@@ -52,8 +59,8 @@ pub struct Upload {
     pub tip: String,
     /// The room promised.
     pub hold: i64,
-    /// The room it may take.
-    pub room: u64,
+    /// Bytes that have arrived, when they were last counted.
+    pub came: u64,
 }
 
 const COLUMNS: &str = "id, repository, account, person, of, branch, tip, hold, bytes";
@@ -68,7 +75,7 @@ fn upload(r: &rusqlite::Row<'_>) -> rusqlite::Result<Upload> {
         branch: r.get(5)?,
         tip: r.get(6)?,
         hold: r.get(7)?,
-        room: r.get(8)?,
+        came: r.get(8)?,
     })
 }
 
@@ -98,12 +105,38 @@ pub struct Announced {
 
 impl Announced {
     /// Room for all of it.
-    fn room(&self) -> u64 {
+    pub fn room(&self) -> u64 {
         self.objects.saturating_mul(EACH).saturating_add(self.bytes)
     }
 }
 
-/// Starts an upload, or finds the one that was cut off, and promises it room.
+fn from_now(d: Duration) -> i64 {
+    now_ms() + i64::try_from(d.as_millis()).unwrap_or(i64::MAX / 2)
+}
+
+/// How far ahead of an upload room is promised in this repository.
+fn ahead(tx: &Tx<'_>, repository: i64) -> Result<(u64, u64), DbError> {
+    let most: Option<u64> = tx.one(
+        "SELECT max_bytes FROM repositories WHERE id = ?1",
+        [repository],
+        |r| r.get(0),
+    )?;
+    let most = most.unwrap_or(0);
+    Ok(((most / 16).clamp(1 << 20, AHEAD), most))
+}
+
+/// What the disk would have free if nothing of any upload had arrived. All of
+/// what is promised counts against it, also what is there already.
+fn disk_before(tx: &Tx<'_>, (free, floor): (u64, u64)) -> Result<(u64, u64), DbError> {
+    let came: Option<u64> = tx.one("SELECT coalesce(sum(bytes), 0) FROM uploads", [], |r| {
+        r.get(0)
+    })?;
+    Ok((free.saturating_add(came.unwrap_or(0)), floor))
+}
+
+/// Starts an upload, or goes on with the one that was cut off. All of it must
+/// fit now, but only room for its beginning is promised: see [`grow`]. The
+/// connection that had it before can store no more.
 pub fn begin(
     tx: &Tx<'_>,
     who: &Who,
@@ -120,21 +153,49 @@ pub fn begin(
     if let Some(u) = &there {
         tx.run("DELETE FROM holds WHERE id = ?1", [u.hold])?;
     }
-    let hold = quota::hold(tx, (place.id, who.person), a.room(), disk, LIFE)?;
-    let until = now_ms() + i64::try_from(LIFE.as_millis()).unwrap_or(i64::MAX / 2);
+    let ids = (place.id, who.person);
+    let disk = disk_before(tx, disk)?;
+    quota::fits(tx, ids, a.room(), disk)?;
+    let (step, most) = ahead(tx, place.id)?;
+    let first = a.room().min(step);
+    // Under way: nothing arrived yet, or something did in the last minutes.
+    // One that broke off half way waits for its client and is not in the way.
+    let (open, promised) = tx
+        .one(
+            "SELECT (SELECT count(*) FROM uploads WHERE person = ?2 AND id <> ?3 AND (until <= ?4 OR until > ?5)),
+                    (SELECT coalesce(sum(max(h.bytes - u.bytes, 0)), 0) FROM uploads AS u
+                     JOIN holds AS h ON h.id = u.hold WHERE u.person = ?2 AND u.repository = ?1)",
+            (
+                place.id,
+                who.person,
+                there.as_ref().map_or(0, |u| u.id),
+                from_now(FIRST),
+                from_now(LIFE - FIRST),
+            ),
+            |r| Ok((r.get::<_, u32>(0)?, r.get::<_, u64>(1)?)),
+        )?
+        .unwrap_or_default();
+    // However often someone announces something and sends nothing, others
+    // find three quarters of the repository's room.
+    if open >= OPEN || promised > 0 && promised + first > most / 4 {
+        return Err(NoRoom::Many);
+    }
+    let came = there.as_ref().map_or(0, |u| u.came);
+    let life = if came == 0 { FIRST } else { LIFE };
+    let hold = quota::hold(tx, ids, first, disk, life)?;
     let id = match &there {
         Some(u) => {
             tx.run(
-                "UPDATE uploads SET hold = ?2, bytes = ?3, until = ?4, of = ?5 WHERE id = ?1",
-                rusqlite::params![u.id, hold, a.room(), until, a.of],
+                "UPDATE uploads SET hold = ?2, until = ?3, of = ?4 WHERE id = ?1",
+                rusqlite::params![u.id, hold, from_now(life), a.of],
             )?;
             u.id
         }
         None => {
             tx.run(
                 "INSERT INTO uploads (repository, account, person, of, branch, tip, hold, bytes, until)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                rusqlite::params![place.id, who.account, who.person, a.of, a.branch, a.tip, hold, a.room(), until],
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8)",
+                rusqlite::params![place.id, who.account, who.person, a.of, a.branch, a.tip, hold, from_now(life)],
             )?;
             tx.last_id()
         }
@@ -148,8 +209,30 @@ pub fn begin(
         branch: a.branch.clone(),
         tip: a.tip.clone(),
         hold,
-        room: a.room(),
+        came,
     })
+}
+
+/// Counts what has arrived of an upload, `came` bytes of `all`, and promises
+/// room for what comes next. Returns how large it may get before this has to
+/// be asked for again.
+pub fn grow(tx: &Tx<'_>, u: &Upload, came: u64, all: u64, disk: (u64, u64)) -> Result<u64, NoRoom> {
+    let disk = disk_before(tx, disk)?;
+    let (step, _) = ahead(tx, u.repository)?;
+    let bytes = came.saturating_add(step).min(all.max(came));
+    quota::grow(tx, u.hold, (u.repository, u.person), bytes, disk, LIFE)?;
+    tx.run(
+        "UPDATE uploads SET bytes = ?2, until = ?3 WHERE id = ?1",
+        (u.id, came, from_now(LIFE)),
+    )?;
+    Ok(bytes)
+}
+
+/// Whether an upload is still the one `u` was, and not over or taken on by
+/// another connection.
+pub fn goes_on(v: &View<'_>, u: &Upload) -> Result<bool, DbError> {
+    let sql = "SELECT 1 FROM uploads WHERE id = ?1 AND hold = ?2";
+    Ok(v.one(sql, (u.id, u.hold), |_| Ok(()))?.is_some())
 }
 
 /// Where an upload's objects wait.
@@ -248,6 +331,13 @@ pub fn hand_over(
         payload,
         ..NewJob::new(key, PUSH, place.id)
     };
+    // It waits for its turn now, also if nothing had to be sent.
+    for sql in [
+        "UPDATE uploads SET until = ?2 WHERE id = ?1",
+        "UPDATE holds SET until = ?2 WHERE id = (SELECT hold FROM uploads WHERE id = ?1)",
+    ] {
+        tx.run(sql, (upload, from_now(LIFE)))?;
+    }
     Ok(submit(tx, l, &new)?.0)
 }
 
@@ -480,6 +570,11 @@ pub fn clean(d: &DataDir, job: &Job) -> End {
 
 /// Ends uploads nobody went on with, and removes directories no upload has.
 pub fn sweep(tx: &Tx<'_>, l: &Limits, there: &[i64]) -> Result<(), DbError> {
+    // From when the machine's clock was ahead.
+    tx.run(
+        "UPDATE uploads SET until = ?1 WHERE until > ?1",
+        [from_now(LIFE)],
+    )?;
     let old = tx.all(
         "SELECT id, hold FROM uploads WHERE until <= ?1 LIMIT 500",
         [now_ms()],

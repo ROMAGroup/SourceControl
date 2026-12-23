@@ -106,7 +106,9 @@ itself fills its last 16 places. The commands that need no network
 **A push**
 1. The client asks for the branches and works out which objects they lack. It
    announces the branch, the commit and how much is coming. The host checks
-   the permission and promises room, or says no before anything is sent.
+   the permission and that all of it fits now, or says no before anything is
+   sent. It promises room only a little ahead of what has arrived, so if others
+   fill the repository meanwhile, a large push can still be refused half way.
 2. The client offers ids, the host answers which it lacks, and those are sent
    in messages of up to 256 KB. Each object is checked against its id as it
    arrives and gets its name only when all of it is there.
@@ -129,8 +131,10 @@ ordinary pull. A host that sends wrong objects changes nothing here.
 **When it breaks.** `sc` connects again, 5 times with growing pauses, and
 objects that arrived are not sent twice. One large file starts again from its
 beginning. A push whose answer was lost asks for the answer: it is done once,
-and that is remembered for 7 days. An upload nobody goes on with ends after a
-day and gives its room back.
+and that is remembered for 7 days. An upload nobody goes on with ends a day
+after its last bytes, or after 10 minutes if none came, and gives its room
+back. The same push from two connections at once: the later one goes on, the
+other is told that it is over.
 
 **What it counts as.** Bytes on the wire count against the limits of the token,
 person, address and repository: 4 GB at once for a person, then 64 MB a
@@ -288,8 +292,16 @@ says how long to wait.
 
 `quota.rs`: every repository and person has a largest size (`--max-gb`), and
 part of the disk always stays free so that the database can be saved. An
-upload gets a promise of room first, and promises count, so many at once
-cannot pass a limit together.
+upload gets a promise of room before its bytes are stored, and promises count,
+so many at once cannot pass a limit together.
+- **A promise is for what has arrived and at most 16 MB more** (a sixteenth of
+  the repository's largest size if that is less, but not under 1 MB). So
+  announcing a huge push takes little from the others, and one honest push can
+  still fill an empty repository.
+- **One person** can have 32 uploads under way, and promises for what has not
+  arrived in at most a quarter of a repository, however often they announce.
+  Then the host says to try again later. Several people together can still take
+  more, and whoever may push can fill a repository with real pushes.
 
 ## The record
 Who did what, when, and how it ended: `sc-host log show`, `sc-host log verify`.

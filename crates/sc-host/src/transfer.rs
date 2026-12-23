@@ -41,6 +41,15 @@ impl From<RepoError> for Trouble {
     }
 }
 
+impl From<NoRoom> for Trouble {
+    fn from(e: NoRoom) -> Trouble {
+        match e {
+            NoRoom::Db(e) => Trouble::Db(e),
+            e => Trouble::Repo(RepoError::Usage(e.to_string())),
+        }
+    }
+}
+
 impl Conn {
     fn no<T>(stream: u32, kind: FaultKind, text: impl Into<String>) -> Result<T, Bye> {
         Err(Bye::No(stream, Fault::new(kind, text)))
@@ -238,7 +247,7 @@ impl Conn {
                 "this is no branch, commit or repository id",
             );
         }
-        let (who, place) = (w.clone(), p.clone());
+        let (who, place, all) = (w.clone(), p.clone(), a.room());
         let begun = self
             .h
             .blocking(move |h| {
@@ -251,15 +260,18 @@ impl Conn {
         let up = match begun {
             Ok(Ok(u)) => u,
             Ok(Err(NoRoom::Db(e))) | Err(e) => return Err(self.failed(s, &e)),
+            Ok(Err(e @ NoRoom::Many)) => {
+                let f = Fault {
+                    retry_ms: Some(5000),
+                    ..Fault::new(FaultKind::Busy, e.to_string())
+                };
+                return Err(Bye::No(s, f));
+            }
             Ok(Err(e)) => return Self::no(s, FaultKind::Refused, e.to_string()),
         };
         let u = up.clone();
-        let (parcel, room) = self.work(s, move |h| Ok(prepare(h, &u)?)).await?;
-        let store = Arc::new(Mutex::new(Store {
-            parcel,
-            now: None,
-            room,
-        }));
+        let store = self.work(s, move |h| Store::open(h, u, all)).await?;
+        let store = Arc::new(Mutex::new(store));
         self.say(Kind::Answer, s, &sync::Upload { upload: up.id })
             .await?;
         loop {
@@ -286,11 +298,10 @@ impl Conn {
                     self.bytes(&w, &p, f.payload.len()).await;
                     let st = store.clone();
                     let took = self
-                        .work(s, move |_| {
-                            Ok(st
-                                .lock()
+                        .work(s, move |h| {
+                            st.lock()
                                 .unwrap_or_else(PoisonError::into_inner)
-                                .take(&f.payload)?)
+                                .take(h, &f.payload)
                         })
                         .await;
                     // More of it may be on the way already, so what follows
@@ -405,37 +416,82 @@ fn refs_of(r: &Repo) -> Result<Refs, RepoError> {
 struct Store {
     parcel: Repo,
     now: Option<Incoming>,
-    /// Bytes it may still take.
-    room: u64,
+    upload: Upload,
+    /// Room for all that was announced.
+    all: u64,
+    /// Room taken so far.
+    came: u64,
+    /// How large `came` may get before room is asked for again.
+    promised: u64,
+    asked: Option<Instant>,
 }
 
+/// An upload that grows says so at least this often, or it would seem to have
+/// stopped.
+const COUNT: Duration = Duration::from_secs(60);
+
 impl Store {
-    fn take(&mut self, payload: &[u8]) -> Result<(), RepoError> {
+    /// Opens an upload's parcel, with what an earlier connection left in it.
+    fn open(h: &Host, upload: Upload, all: u64) -> Result<Store, Trouble> {
+        let mut parcel = uploads::parcel(&h.dir, &upload)?;
+        parcel.drop_halves()?;
+        let objects = parcel.root().join(".sc").join("objects");
+        let mut came = uploads::size_of(&objects).map_err(RepoError::from)?;
+        if came > all {
+            // More than this push needs: objects of an earlier plan.
+            std::fs::remove_dir_all(parcel.root()).map_err(RepoError::from)?;
+            (parcel, came) = (uploads::parcel(&h.dir, &upload)?, 0);
+        }
+        let mut st = Store {
+            parcel,
+            now: None,
+            upload,
+            all,
+            came,
+            promised: 0,
+            asked: None,
+        };
+        if came > 0 {
+            st.ask(h, 0)?;
+        }
+        Ok(st)
+    }
+
+    /// Asks for room for `new` bytes more and for some of what follows.
+    fn ask(&mut self, h: &Host, new: u64) -> Result<(), Trouble> {
+        let free = free_space(h.dir.root()).map_err(RepoError::from)?;
+        let disk = (free, h.set.floor);
+        let (u, came, all) = (self.upload.clone(), self.came + new, self.all);
+        self.promised = h.db.write("grow upload", WAIT, move |tx| {
+            uploads::grow(tx, &u, came, all, disk)
+        })?;
+        self.asked = Some(Instant::now());
+        Ok(())
+    }
+
+    fn take(&mut self, h: &Host, payload: &[u8]) -> Result<(), Trouble> {
         let new = packet::pieces(payload).unwrap_or_default();
         let new: u64 = new
             .iter()
             .map(|p| p.bytes.len() as u64 + if p.from == 0 { uploads::EACH } else { 0 })
             .sum();
-        self.room = self
-            .room
-            .checked_sub(new)
-            .ok_or_else(|| RepoError::Usage("this is more than was announced".into()))?;
-        take_in(&self.parcel, &mut self.now, payload).map(|_| ())
+        if new > self.all - self.came {
+            return Err(RepoError::Usage("this is more than was announced".into()).into());
+        }
+        if self.came + new > self.promised || self.asked.is_none_or(|t| t.elapsed() >= COUNT) {
+            self.ask(h, new)?;
+        } else {
+            let u = self.upload.clone();
+            let on =
+                h.db.read("upload", |v: &View<'_>| uploads::goes_on(v, &u))?;
+            if !on {
+                return Err(NoRoom::Over.into());
+            }
+        }
+        self.came += new;
+        take_in(&self.parcel, &mut self.now, payload)?;
+        Ok(())
     }
-}
-
-/// Opens an upload's parcel, with what an earlier connection left in it.
-fn prepare(h: &Host, u: &Upload) -> Result<(Repo, u64), RepoError> {
-    let parcel = uploads::parcel(&h.dir, u)?;
-    let objects = parcel.root().join(".sc").join("objects");
-    parcel.drop_halves()?;
-    let there = uploads::size_of(&objects)?;
-    if there <= u.room {
-        return Ok((parcel, u.room - there));
-    }
-    // It holds more than this push needs: objects of an earlier plan.
-    std::fs::remove_dir_all(parcel.root())?;
-    Ok((uploads::parcel(&h.dir, u)?, u.room))
 }
 
 /// Fills one message with pieces of `ids`, from object `at.0`, byte `at.1` on.
