@@ -538,9 +538,8 @@ impl Lander {
         if refs.branches.get(name).map(String::as_str) == Some(commit) {
             return Ok(());
         }
-        let new = Some(commit.to_string());
-        self.bench
-            .move_branch(&mut refs, name, new, "queue", &self.by)
+        let to = moves::Cleared::bench(&refs, name, commit);
+        self.bench.move_branch(&mut refs, to, &self.by)
     }
 
     /// Checks out `commit` on a scratch branch of the bench.

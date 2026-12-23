@@ -13,8 +13,8 @@ use crate::github::fetch::{self, Scratch, TreeFile};
 use crate::github::{GithubError, Hub, RepoName, Spec};
 pub use crate::licence::recognise;
 use crate::net::Req;
+use crate::pattern::Pattern;
 use crate::repo::{check_checkout_paths, check_stored_path, fold_name};
-use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -290,34 +290,21 @@ fn check_place(place: &Place, files: &[&String], control_files: bool) -> Result<
     Ok(())
 }
 
-fn globs(list: &[String]) -> Result<Option<GlobSet>> {
-    if list.is_empty() {
-        return Ok(None);
+/// Matches what any of `list` names, read as in .sc-visibility.
+struct Globs(Vec<Pattern>);
+
+impl Globs {
+    fn is_match(&self, path: &str) -> bool {
+        self.0.iter().any(|p| p.is_match(path))
     }
-    let mut b = GlobSetBuilder::new();
-    for g in list {
-        let bad = |e: globset::Error| GithubError::Usage(format!("pattern {g:?}: {e}"));
-        // As in .sc-visibility: no `/` means any depth, one in front means
-        // the top, and a folder stands for everything in it.
-        let top = g.starts_with('/');
-        let g = g.trim_start_matches('/').trim_end_matches('/');
-        let base = if top || g.contains('/') {
-            g.to_string()
-        } else {
-            format!("**/{g}")
-        };
-        for p in [base.clone(), format!("{base}/**")] {
-            b.add(
-                GlobBuilder::new(&p)
-                    .literal_separator(true)
-                    .build()
-                    .map_err(bad)?,
-            );
-        }
-    }
-    b.build()
-        .map(Some)
-        .map_err(|e| GithubError::Usage(e.to_string()))
+}
+
+fn globs(list: &[String]) -> Result<Option<Globs>> {
+    let read = |g: &String| {
+        Pattern::path(g, false).map_err(|e| GithubError::Usage(format!("pattern {g:?}: {e}")))
+    };
+    let all = list.iter().map(read).collect::<Result<Vec<_>>>()?;
+    Ok((!all.is_empty()).then_some(Globs(all)))
 }
 
 fn hash(data: &[u8]) -> String {

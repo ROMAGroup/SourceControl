@@ -22,6 +22,7 @@ pub mod merge;
 pub mod net;
 pub mod origin;
 pub mod packet;
+mod pattern;
 pub mod policy;
 mod python_stdlib;
 pub mod repo;

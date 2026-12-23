@@ -66,10 +66,17 @@ impl W {
         self.rules(&d, rules, "first");
         d
     }
-    /// Commits everything here under `rules`.
+    /// Commits everything here under `rules`. A person who opens some says
+    /// so, but never that a file becomes public: no test may count on that.
     fn rules(&self, d: &Path, rules: &str, m: &str) {
         put(d, ".sc-visibility", rules);
-        self.ok(d, true, &["commit", "-m", m]);
+        let from = self.log.borrow().len();
+        if self.sc(d, true, &["commit", "-m", m]) {
+            return;
+        }
+        let said = self.log.borrow()[from..].to_string();
+        assert!(said.contains(".sc-visibility now makes public"), "{said}");
+        self.ok(d, true, &["commit", "-m", m, "--allow-exposure"]);
     }
     fn shut(&self, d: &Path, needle: &str) {
         assert!(!open(d, needle), "in the open\n{}", self.log.borrow());
@@ -626,7 +633,11 @@ fn a_private_file_carried_under_open_rules_stays_closed() {
             let away = w.top.path().join("away");
             fs::rename(d.join("local"), &away).unwrap();
             put(&d, ".sc-visibility", OPEN);
-            w.ok(&d, false, &["commit", "-m", "open", "--skip-private"]);
+            w.ok(
+                &d,
+                false,
+                &["commit", "-m", "open", "--skip-private", "--allow-exposure"],
+            );
             fs::rename(&away, d.join("local")).unwrap();
             if edit {
                 put(&d, "local/plan.txt", &format!("{SECRET}, and edited\n"));
@@ -707,7 +718,11 @@ fn a_carried_private_file_stays_closed_without_the_vault() {
     let away = w.top.path().join("away");
     fs::rename(d.join("local"), &away).unwrap();
     put(&d, ".sc-visibility", OPEN);
-    w.ok(&d, false, &["commit", "-m", "open", "--skip-private"]);
+    w.ok(
+        &d,
+        false,
+        &["commit", "-m", "open", "--skip-private", "--allow-exposure"],
+    );
     fs::rename(&away, d.join("local")).unwrap();
     put(&d, "local/plan.txt", SECRET);
     let blind = ["--agent", "bot", "commit", "-m", "x", "--skip-private"];

@@ -577,8 +577,12 @@ pub fn pull(hub: &Hub, repo: &Repo, by: &By, v: Option<&Vault>, opts: &PullOpts)
             Err(e) => return Err(e.into()),
         }
     } else {
-        let m = repo.merge(&from, by, v)?;
-        p.merged = Some(m.outcome.to_string());
+        match repo.merge(&from, by, v) {
+            Ok(m) => p.merged = Some(m.outcome.to_string()),
+            // What came in is on `github/...` and stays there.
+            Err(e @ RepoError::RulesArrive { .. }) => p.not_merged = Some(e.to_string()),
+            Err(e) => return Err(e.into()),
+        }
     }
     if opts.join && p.not_merged.is_none() && undecided(repo, &l, theirs, &tip) {
         // Nothing of GitHub's was left to join: the choice itself is all.

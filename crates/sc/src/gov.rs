@@ -22,7 +22,8 @@
 //! A branch's own file adds to `main`'s: [`Governance::merge`] (issue #44).
 
 use crate::crypto;
-use globset::{Glob, GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
+use crate::pattern::Pattern;
+use globset::Glob;
 use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -42,49 +43,36 @@ pub struct GovError {
     pub msg: String,
 }
 
-/// Matches the paths a rule names. Two patterns, never one `{x,x/**}`: in
-/// braces globset reads `**` as `*` with no folder in front (so `protect **`
-/// covered nothing at all), and a comma in a name splits it.
-fn path_glob(raw: &str) -> Result<GlobSet, globset::Error> {
-    let anchored = raw.starts_with('/');
-    let pat = raw.trim_start_matches('/').trim_end_matches('/');
-    let pat = match pat {
-        "" => "**".to_string(),
-        p if anchored || p.contains('/') => p.to_string(),
-        p => format!("**/{p}"),
-    };
-    let mut b = GlobSetBuilder::new();
-    // A rule naming a directory covers everything inside it.
-    for p in [format!("{pat}/**"), pat] {
-        // Case-insensitive: Windows and macOS treat Build/ and build/ as one
-        // folder, so a rule must not be dodged by changing case.
-        b.add(
-            GlobBuilder::new(&p)
-                .literal_separator(true)
-                .case_insensitive(true)
-                .build()?,
-        );
-    }
-    b.build()
+/// Matches the paths a rule names, and what is under them. Case-insensitive:
+/// Windows and macOS treat Build/ and build/ as one folder, so a rule must
+/// not be dodged by changing case.
+fn path_glob(raw: &str) -> Result<Pattern, String> {
+    Pattern::path(raw, true).or_else(|e| match Glob::new(raw) {
+        // An `sc` before this one took it, so it can be in a commit already,
+        // where an error would lock the branch. What it names is not known:
+        // everything.
+        Ok(_) => Ok(Pattern::all()),
+        Err(_) => Err(format!("{raw:?}: {e}")),
+    })
 }
 
 #[derive(Clone)]
 struct PathRule {
-    glob: GlobSet,
+    glob: Pattern,
     line: usize,
 }
 
 #[derive(Clone)]
 struct OwnerRule {
-    glob: GlobSet,
+    glob: Pattern,
     owners: Vec<String>,
     line: usize,
 }
 
 #[derive(Clone)]
 struct AgentDeny {
-    agent: GlobMatcher,
-    path: GlobSet,
+    agent: Pattern,
+    path: Pattern,
     line: usize,
 }
 
@@ -123,8 +111,8 @@ pub struct Governance {
     /// Audits and red teams (`audit` lines), in file order. See `docs/audits.md`.
     pub audits: Vec<crate::audit::AuditRule>,
     runners: BTreeMap<String, [u8; 32]>,
-    tests: Vec<GlobSet>,
-    holdout: Vec<GlobSet>,
+    tests: Vec<Pattern>,
+    holdout: Vec<Pattern>,
     /// Two files merged ([`Governance::merge`]): `main`'s, then the
     /// branch's own. Empty for a single file.
     files: Vec<Governance>,
@@ -168,9 +156,12 @@ pub fn parse_day(s: &str) -> Option<i64> {
     Some(era * 146_097 + doe - 719_468)
 }
 
-/// True if `name` matches a glob (used for agent names).
-fn name_glob(raw: &str) -> Result<GlobMatcher, globset::Error> {
-    Ok(Glob::new(raw)?.compile_matcher())
+/// Matches agent names.
+fn name_glob(raw: &str) -> Result<Pattern, String> {
+    Pattern::name(raw).or_else(|e| match Glob::new(raw) {
+        Ok(_) => Ok(Pattern::all()),
+        Err(_) => Err(format!("{raw:?}: {e}")),
+    })
 }
 
 /// A person's name as used in governance and approvals.
@@ -182,6 +173,35 @@ pub fn check_person_name(n: &str) -> bool {
 }
 
 impl Governance {
+    /// Refuses path patterns in new rules that would quietly protect less
+    /// than they seem to. Not part of [`Governance::parse`]: a file from
+    /// before this was checked still binds, where an error would lock its
+    /// branch for good.
+    pub fn check_new(text: &str) -> Result<(), GovError> {
+        for (i, raw) in text.lines().enumerate() {
+            let err = |msg: String| GovError { line: i + 1, msg };
+            let mut words = raw.split_whitespace();
+            let (skip, most) = match words.next() {
+                Some("protect" | "tests" | "holdout") => (0, usize::MAX),
+                Some("owner") => (0, 1),
+                Some("agent-deny") => (1, usize::MAX),
+                _ => continue,
+            };
+            let paths = words.skip(skip).take(most);
+            for p in paths.take_while(|p| !p.starts_with('#')) {
+                if p.contains('#') {
+                    return Err(err(format!(
+                        "{p:?}: everything from a # on is a comment. Put a space in front of a comment, and write ? for a # in a name"
+                    )));
+                }
+                let norm: String = unicode_normalization::UnicodeNormalization::nfc(p).collect();
+                crate::policy::check_rule_form(&norm, crate::policy::Class::Never).map_err(err)?;
+                Pattern::path(p, true).map_err(|e| err(format!("{p:?}: {e}")))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Changes need a check record to land on a protected branch: the
     /// rules name checks or audits.
     pub fn needs_record(&self) -> bool {
@@ -202,7 +222,6 @@ impl Governance {
             }
             let err = |msg: String| GovError { line: i + 1, msg };
             let parts: Vec<&str> = line.split_whitespace().collect();
-            let globerr = |e: globset::Error| err(e.to_string());
             match parts.as_slice() {
                 ["branch", names @ ..] if !names.is_empty() => {
                     for n in names {
@@ -213,7 +232,7 @@ impl Governance {
                 ["protect", globs @ ..] if !globs.is_empty() => {
                     for p in globs {
                         g.protect.push(PathRule {
-                            glob: path_glob(p).map_err(globerr)?,
+                            glob: path_glob(p).map_err(err)?,
                             line: i + 1,
                         });
                     }
@@ -225,7 +244,7 @@ impl Governance {
                         }
                     }
                     g.owners.push(OwnerRule {
-                        glob: path_glob(glob).map_err(globerr)?,
+                        glob: path_glob(glob).map_err(err)?,
                         owners: owners.iter().map(|s| (*s).to_string()).collect(),
                         line: i + 1,
                     });
@@ -251,8 +270,8 @@ impl Governance {
                 ["agent-deny", agent, paths @ ..] if !paths.is_empty() => {
                     for p in paths {
                         g.agent_deny.push(AgentDeny {
-                            agent: name_glob(agent).map_err(globerr)?,
-                            path: path_glob(p).map_err(globerr)?,
+                            agent: name_glob(agent).map_err(err)?,
+                            path: path_glob(p).map_err(err)?,
                             line: i + 1,
                         });
                     }
@@ -318,12 +337,12 @@ impl Governance {
                 }
                 ["holdout", globs @ ..] if !globs.is_empty() => {
                     for p in globs {
-                        g.holdout.push(path_glob(p).map_err(globerr)?);
+                        g.holdout.push(path_glob(p).map_err(err)?);
                     }
                 }
                 ["tests", globs @ ..] if !globs.is_empty() => {
                     for p in globs {
-                        g.tests.push(path_glob(p).map_err(globerr)?);
+                        g.tests.push(path_glob(p).map_err(err)?);
                     }
                 }
                 _ => {

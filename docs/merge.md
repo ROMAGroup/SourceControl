@@ -59,6 +59,11 @@ for weakened tests, a passing signed check result, and no freeze; a shared
 remote checks the same things again when the merge is pushed
 ([governance.md](governance.md), [integrity.md](integrity.md)).
 
+Rules that would let everyone read what this branch keeps closed wait for a
+person (`--allow-exposure`), unless one agreed when they were committed. In a
+merge the side that closed something since the two parted is heard, whichever
+side's rules are kept.
+
 ## Commands
 | Command | Does |
 |---------|------|

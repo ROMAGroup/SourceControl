@@ -68,10 +68,17 @@ impl W {
         self.rules(&d, rules, "first");
         d
     }
-    /// Commits everything here under `rules`.
+    /// Commits everything here under `rules`. A person who opens some says
+    /// so, but never that a file becomes public: no test may count on that.
     fn rules(&self, d: &Path, rules: &str, m: &str) {
         put(d, ".sc-visibility", rules);
-        self.ok(d, true, &["commit", "-m", m]);
+        let from = self.log.borrow().len();
+        if self.sc(d, true, &["commit", "-m", m]) {
+            return;
+        }
+        let said = self.log.borrow()[from..].to_string();
+        assert!(said.contains(".sc-visibility now makes public"), "{said}");
+        self.ok(d, true, &["commit", "-m", m, "--allow-exposure"]);
     }
     fn shut(&self, d: &Path, needle: &str) {
         assert!(!open(d, needle), "in the open\n{}", self.log.borrow());

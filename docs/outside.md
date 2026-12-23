@@ -84,6 +84,8 @@ back to Git unchanged.
   `sc github pull --join` keeps them, `--take-github` goes on from GitHub's
   and keeps yours on a `backup/...` branch. A branch that the rules here
   protect, hold or freeze is not taken back.
+- Rules that a commit on GitHub opens reach `github/main` and wait there: your
+  branch keeps its own until a person pulls with `--allow-exposure`.
 - **In a shared repository** (`sc init --bare`) a pull lands GitHub's changes
   on `main` where that needs no judgment, as `sc land` does: not when both
   sides changed a file, GitHub changed a `.sc-` file, a file is not public by

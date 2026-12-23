@@ -52,6 +52,10 @@ inside a SourceControl repository.
   with where its history meets a branch already here, under that commit's
   rules; history that shares nothing with this repository counts every
   file as added, under the rules of every branch here.
+- **Rules that Git commits open wait for a person.** Where they would let
+  everyone read what a branch here kept closed, that branch stays where it
+  is (`waits`) and the import exits 1. The commits and the other branches
+  are in. A person runs it again with `--allow-exposure`.
 - A repository with no commits takes Git's current branch and checks it
   out. An untracked file in the way is only fine if identical.
 - The source must be the repository itself: Git never looks in the folders
