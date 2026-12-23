@@ -37,7 +37,15 @@ pub enum NoRoom {
     Disk,
 }
 
-/// Promises `bytes` of room for `life`. `free` is what the disk has now and
+/// The longest a promise stands. One that ends later than that was made while
+/// the machine's clock was ahead, and is over.
+pub const LONGEST: Duration = Duration::from_secs(24 * 3600);
+
+fn ms(d: Duration) -> i64 {
+    i64::try_from(d.as_millis()).unwrap_or(i64::MAX / 2)
+}
+
+/// Promises `bytes` of room for `life` ([`LONGEST`] at most). `free` is what the disk has now and
 /// `floor` what must stay free. All promises that still stand count, so many
 /// uploads at once cannot together take what each alone could.
 pub fn hold(
@@ -48,7 +56,10 @@ pub fn hold(
     life: Duration,
 ) -> Result<i64, NoRoom> {
     let now = now_ms();
-    tx.run("DELETE FROM holds WHERE until <= ?1", [now])?;
+    tx.run(
+        "DELETE FROM holds WHERE until <= ?1 OR until > ?2",
+        [now, now + ms(LONGEST)],
+    )?;
     let sum = |sql: &str, id: i64| -> Result<(u64, u64), DbError> {
         tx.one(sql, [id], |r| Ok((r.get(0)?, r.get(1)?)))?
             .ok_or(DbError::Crashed("a limit of something that is gone"))
@@ -81,12 +92,7 @@ pub fn hold(
     }
     tx.run(
         "INSERT INTO holds (repository, person, bytes, until) VALUES (?1, ?2, ?3, ?4)",
-        (
-            repository,
-            person,
-            bytes,
-            now + i64::try_from(life.as_millis()).unwrap_or(i64::MAX / 2),
-        ),
+        (repository, person, bytes, now + ms(life.min(LONGEST))),
     )?;
     Ok(tx.last_id())
 }

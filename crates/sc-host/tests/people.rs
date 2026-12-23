@@ -806,6 +806,18 @@ fn t236_a_promise_nobody_ends_runs_out() {
     hold(Duration::from_millis(50)).unwrap();
     assert!(hold(LONG).is_err());
     std::thread::sleep(Duration::from_millis(80));
+    let h = hold(Duration::MAX).unwrap();
+    assert!(hold(LONG).is_err(), "it stands, for a day at most");
+    // Made while the machine's clock was a year ahead.
+    act(&db, move |tx| {
+        let year = 365 * 24 * 3_600_000i64;
+        tx.run(
+            "UPDATE holds SET until = until + ?2 WHERE id = ?1",
+            [h, year],
+        )?;
+        Ok(())
+    })
+    .unwrap();
     hold(LONG).unwrap();
 }
 
