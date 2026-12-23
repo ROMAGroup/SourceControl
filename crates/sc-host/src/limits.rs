@@ -22,6 +22,8 @@ pub enum Key {
     Address(u64),
     /// An IPv6 /48: a looser limit for whoever owns many /64s.
     Network(u64),
+    /// All addresses nobody signed in from lately, together.
+    Strangers,
 }
 
 /// What is counted.
@@ -33,8 +35,10 @@ pub enum Cost {
     Bytes,
     /// Pushes and other work that takes the host a while.
     Heavy,
-    /// New connections.
+    /// New connections from this machine or where someone signed in lately.
     Connections,
+    /// New connections from anywhere else.
+    Arrivals,
     /// Sign-ins that failed.
     Failures,
 }
@@ -54,6 +58,20 @@ pub fn places(ip: IpAddr) -> [Option<Key>; 2] {
             ]
         }
     }
+}
+
+/// What a new connection from `ip` takes. A stranger's also counts for all
+/// strangers together: each costs a handshake before anyone knows who it is,
+/// and a flood can come from any number of addresses.
+pub fn arrival(ip: IpAddr, known: bool) -> Vec<(Key, Cost, f64)> {
+    let cost = if known {
+        Cost::Connections
+    } else {
+        Cost::Arrivals
+    };
+    let all = (!known).then_some(Key::Strangers);
+    let keys = places(ip).into_iter().chain([all]).flatten();
+    keys.map(|k| (k, cost, 1.0)).collect()
 }
 
 /// An address for the record: only as exact as its bucket.
@@ -87,6 +105,10 @@ pub struct Rates {
     pub heavy: [Rate; 4],
     /// New connections (only counted for addresses).
     pub connections: [Rate; 4],
+    /// The same from an address nobody signed in from lately.
+    pub arrivals: Rate,
+    /// The same from all of those together.
+    pub strangers: Rate,
     /// Failed sign-ins (only counted for addresses).
     pub failures: [Rate; 4],
     /// How much looser a /48 is than one address.
@@ -112,6 +134,8 @@ impl Default for Rates {
             ],
             heavy: [r(200.0, 5.0), r(60.0, 1.0), r(200.0, 5.0), r(400.0, 10.0)],
             connections: [r(200.0, 20.0); 4],
+            arrivals: r(20.0, 1.0),
+            strangers: r(200.0, 50.0),
             failures: [r(10.0, 0.1); 4],
             network: 8.0,
         }
@@ -125,6 +149,7 @@ impl Rates {
             Cost::Bytes => &self.bytes,
             Cost::Heavy => &self.heavy,
             Cost::Connections => &self.connections,
+            Cost::Arrivals => &[self.arrivals; 4],
             Cost::Failures => &self.failures,
         };
         let times = |r: Rate, n: f64| Rate {
@@ -137,6 +162,7 @@ impl Rates {
             Key::Address(_) => row[2],
             Key::Network(_) => times(row[2], self.network),
             Key::Repository(_) => row[3],
+            Key::Strangers => self.strangers,
         }
     }
 }
@@ -194,7 +220,8 @@ impl Buckets<Slot> {
 struct Inner {
     /// Addresses: anyone can make up any number of them.
     strangers: Buckets<Slot>,
-    /// People, tokens and repositories: only as many as the host has.
+    /// People, tokens and repositories, only as many as the host has, and
+    /// what all strangers share.
     known: Buckets<Slot>,
 }
 

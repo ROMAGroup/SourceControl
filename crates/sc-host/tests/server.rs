@@ -207,6 +207,24 @@ async fn t241_a_flood_of_connections_leaves_room_for_people() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn t241_connections_that_are_opened_and_closed_run_out_too() {
+    let h = start(|s| {
+        s.rates.connections = [sc_host::limits::Rate {
+            burst: 5.0,
+            each_second: 0.001,
+        }; 4];
+    })
+    .await;
+    let bob = h.token("bob").1;
+    // Never more than one at a time, so no place is ever short.
+    for _ in 0..5 {
+        h.sign_in(&bob).await.unwrap();
+    }
+    assert!(h.sign_in(&bob).await.is_err(), "the sixth");
+    h.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn t241_a_person_with_too_many_connections_is_told_and_others_get_in() {
     let h = start(|s| (s.places.own, s.places.each_person) = (0, 3)).await;
     let bob = h.token("bob").1;

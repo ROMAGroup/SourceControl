@@ -89,18 +89,41 @@ none can take those of another:
 
 | Group | Places | For each |
 |-------|--------|----------|
-| Before a sign-in, from an address nobody signed in from for 7 days | 256 | 16 for an address |
+| Before a sign-in, from an address nobody signed in from for a day | 256 | 16 for an address |
 | Before a sign-in, from another address or this machine | 256 | 32 for an address |
 | Signed in | 496 | 64 for a person with all their agents |
 | This machine, when it gets no other | 16 | |
 
 An IPv6 address is a /64 here, and its /48 has twice as many places as one of
 those. All addresses of the machine itself count as one. Who has too many is
-told so and when to try again. A flood from one group can still keep new
-connections of that group out for as long as it lasts: eight known addresses
-that never sign in fill the door for the others, and a program on the machine
-itself fills its last 16 places. The commands that need no network
-(`sc-host account`, `token`, `jobs`) work then too.
+told so and when to try again. A sign-in makes its address known, for one
+person at most the last 16: a token used from everywhere does not open the
+door to everywhere.
+
+**How fast new connections may come,** since each costs a handshake before
+anyone knows who it is:
+
+| From | At once | Then each second |
+|------|---------|------------------|
+| An address nobody signed in from for a day | 20 | 1 |
+| All of those together | 200 | 50 |
+| Another address, or this machine | 200 | 20 |
+
+A /48 may have eight times what one address may. One that comes too fast is
+closed at once, before TLS.
+
+A flood from one group can still keep new connections of that group out for
+as long as it lasts: many strange addresses use up what strangers share, eight
+known addresses that never sign in fill the door for the others, and a program
+on the machine itself fills its last 16 places. The commands that need no
+network (`sc-host account`, `token`, `jobs`) work then too.
+
+**A firewall or VPN still belongs in front.** All of this starts only once a
+connection has reached the program. It does nothing against a flood that fills
+the line or the system's own tables, and strangers can still try the door.
+So before the host can be reached from outside the studio's own network, let
+through only the addresses that need it, or put it behind a VPN, and set
+`SC_HOST_CLIENT_CA` so that a client also needs a certificate.
 
 ## Push and pull
 **A push**

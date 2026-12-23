@@ -473,13 +473,7 @@ impl Host {
         tcp: TcpStream,
         ip: IpAddr,
     ) -> Option<impl Future<Output = ()> + Send + 'static> {
-        let pass = self.gate.enter(ip)?;
-        let wants: Vec<_> = places(ip)
-            .into_iter()
-            .flatten()
-            .map(|k| (k, Cost::Connections, 1.0))
-            .collect();
-        self.limiter.take(Instant::now(), &wants).ok()?;
+        let pass = self.gate.enter(ip, &self.limiter, Instant::now())?;
         self.seen.connections.fetch_add(1, Relaxed);
         Some(async move {
             let tls = self
@@ -741,7 +735,7 @@ impl Conn {
             None => None,
         };
         if let Some(w) = found {
-            if !self.pass.welcome(w.person) {
+            if !self.pass.welcome(w.person, Instant::now()) {
                 let f = Fault {
                     retry_ms: Some(5000),
                     ..Fault::new(

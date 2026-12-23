@@ -619,6 +619,8 @@ fn small_rates() -> Rates {
         bytes: [r; 4],
         heavy: [r; 4],
         connections: [r; 4],
+        arrivals: r,
+        strangers: r,
         failures: [r; 4],
         network: 3.0,
     }
