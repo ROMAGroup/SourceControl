@@ -274,6 +274,35 @@ fn t239_repositories_take_turns_and_one_writes_at_a_time() {
     assert!(claim(&db, &l, b"w").unwrap().writes);
 }
 
+/// A cancelled job's code may still be in the middle of a change.
+#[test]
+fn t239_a_cancelled_job_keeps_its_repository_until_its_code_returns() {
+    let (_h, _d, db) = host();
+    let l = quick();
+    let writer = |k: &str| NewJob {
+        writes: true,
+        ..NewJob::new(k, "k", 1)
+    };
+    let a = add(&db, &l, writer("a")).unwrap().0;
+    let b = add(&db, &l, writer("b")).unwrap().0;
+    assert_eq!(claim(&db, &l, b"w").unwrap().id, a);
+    assert!(act(&db, move |tx| jobs::cancel(tx, a)));
+    let l2 = l.clone();
+    let goes_on = act(&db, move |tx| {
+        // Its lease is nearly over; the worker says that it still works.
+        tx.run("UPDATE jobs SET lease = 1 WHERE id = ?1", [a])?;
+        let goes_on = jobs::beat(tx, &l2, a, b"w")?;
+        jobs::tend(tx, &l2)?;
+        Ok(goes_on)
+    });
+    assert!(!goes_on, "it hears that it should stop");
+    assert_eq!(state(&db, a).0, State::Running);
+    assert!(claim(&db, &l, b"v").is_none(), "two writers at once");
+    end(&db, &l, a, b"w", End::NotNow("told".into(), Duration::ZERO));
+    assert_eq!(state(&db, a).0, State::Cancelled);
+    assert_eq!(claim(&db, &l, b"v").unwrap().id, b);
+}
+
 #[test]
 fn t239_urgent_work_goes_first_but_never_starves_the_rest() {
     let (_h, _d, db) = host();

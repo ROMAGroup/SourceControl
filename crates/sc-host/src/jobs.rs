@@ -314,13 +314,20 @@ pub fn by_key(v: &View<'_>, key: &str) -> Result<Option<Job>, DbError> {
 }
 
 /// Says that `holder` still works on job `id`. `false`: stop. It was
-/// cancelled, or given to another because this came too late.
+/// cancelled, or given to another because this came too late. A cancelled one
+/// is held on to until its code returns, or a second job would change the
+/// repository beside it.
 pub fn beat(tx: &Tx<'_>, l: &Limits, id: i64, holder: &[u8]) -> Result<bool, DbError> {
-    let n = tx.run(
-        "UPDATE jobs SET lease = ?3 WHERE id = ?1 AND holder = ?2 AND stop = 0",
+    tx.run(
+        "UPDATE jobs SET lease = ?3 WHERE id = ?1 AND holder = ?2",
         (id, holder, steady_ms() + ms(l.lease)),
     )?;
-    Ok(n == 1)
+    let stop = tx.one(
+        "SELECT stop FROM jobs WHERE id = ?1 AND holder = ?2",
+        (id, holder),
+        |r| r.get::<_, bool>(0),
+    )?;
+    Ok(stop == Some(false))
 }
 
 /// How a try ended.
@@ -472,7 +479,8 @@ pub fn requeue(tx: &Tx<'_>, id: i64) -> Result<bool, DbError> {
 }
 
 /// Cancels a job: at once if it waits or was given up; a running one is asked
-/// to stop, and ends as cancelled unless it was done before it noticed.
+/// to stop, keeps its place until its code returns, and ends as cancelled
+/// unless it was done before it noticed.
 pub fn cancel(tx: &Tx<'_>, id: i64) -> Result<bool, DbError> {
     let now = steady_ms();
     let n = tx.run(
