@@ -294,6 +294,36 @@ fn t223_the_log_stays_small_while_reads_overlap() {
 }
 
 #[test]
+fn t223_the_log_has_an_end_beside_a_reader_that_never_stops() {
+    let h = Host::new();
+    let end = 2 << 20;
+    let (_d, db) = h.open(Settings {
+        wal_max: 1 << 20,
+        wal_end: end,
+        read_limit: Duration::from_millis(200),
+        ..Settings::default()
+    });
+    let large = |x: i64| {
+        db.write("large", LONG, move |tx| {
+            tx.run("INSERT INTO t VALUES (?1, zeroblob(262144))", [x])
+        })
+    };
+    // Another program (a backup that hangs) reads one moment and stays there.
+    let other = rusqlite::Connection::open(db.path()).unwrap();
+    other
+        .execute_batch("BEGIN; SELECT count(*) FROM t;")
+        .unwrap();
+    let told = (0..40).find_map(|x| large(x).err());
+    assert!(matches!(told, Some(DbError::Busy { .. })), "{told:?}");
+    let grown = db.status().wal_bytes;
+    assert!(grown < 2 * end, "the log grew to {grown}");
+    // It ends: the log is emptied and writing goes on by itself.
+    other.execute_batch("COMMIT").unwrap();
+    wait_for("room in the log", || large(1000).is_ok());
+    assert!(db.status().wal_bytes < end);
+}
+
+#[test]
 fn t221_a_save_waits_for_the_disk_and_sql_cannot_edit_the_file_itself() {
     let h = Host::new();
     let (_d, db) = h.open(Settings::default());

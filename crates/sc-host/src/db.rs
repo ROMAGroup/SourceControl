@@ -45,6 +45,9 @@ pub struct Settings {
     /// Size of the write-ahead log at which new reads wait a moment so that
     /// it can be emptied. Overlapping reads would let it grow for ever.
     pub wal_max: u64,
+    /// Size of the write-ahead log at which writes are refused until it was
+    /// emptied: something reads for so long that it only grows.
+    pub wal_end: u64,
     /// Largest size of the database, so it can never fill the disk.
     pub max_bytes: u64,
     /// Longer operations are remembered in [`Status::slow`].
@@ -64,6 +67,7 @@ impl Default for Settings {
             gather: Duration::from_millis(20),
             read_limit: Duration::from_secs(5),
             wal_max: 64 << 20,
+            wal_end: 1 << 30,
             max_bytes: 16 << 30,
             slow: Duration::from_millis(250),
             answers_for: Duration::from_secs(24 * 3600),
@@ -849,6 +853,15 @@ impl Writer {
         self.conn.close().map_err(|(_, e)| e.into())
     }
 
+    /// Whether the log has reached its end and cannot be emptied now.
+    fn log_full(&mut self) -> bool {
+        let full = |w: &Writer| w.s.wal_bytes() >= w.s.set.wal_end;
+        if full(self) {
+            self.empty_log(false);
+        }
+        full(self)
+    }
+
     fn commit(&self) -> rusqlite::Result<()> {
         self.conn.execute_batch("COMMIT")?;
         #[cfg(test)]
@@ -861,6 +874,7 @@ impl Writer {
 
     /// Runs `first` and what waits behind it, saves them together, answers.
     fn save(&mut self, first: Item, rx: &Receiver<Item>) {
+        let log_full = self.log_full();
         let began = Instant::now();
         let mut ran: Vec<Box<dyn Work>> = Vec::new();
         let mut kept = 0u64;
@@ -877,6 +891,11 @@ impl Writer {
             } else if claimed && let Err(e) = self.s.broken.check() {
                 // It waited here when an earlier save failed.
                 item.work.answer(Some(e));
+            } else if claimed && log_full {
+                self.s.busy.fetch_add(1, SeqCst);
+                item.work.answer(Some(DbError::Busy {
+                    retry_after: Duration::from_secs(5),
+                }));
             } else if claimed {
                 let (work, keep, end) = self.one(item, ran.is_empty());
                 ran.push(work);
@@ -984,7 +1003,7 @@ impl Writer {
             });
         let _ = self.conn.busy_timeout(BUSY_TIMEOUT);
         let ok = matches!(done, Ok(0));
-        self.again = (!ok).then(|| Instant::now() + Duration::from_secs(5));
+        self.again = (!ok).then(|| Instant::now() + self.s.set.read_limit);
         if let Err(e) = done {
             self.s.broken.note(e);
         }
