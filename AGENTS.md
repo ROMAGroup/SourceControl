@@ -59,7 +59,6 @@ says "macOS: not tested (paused)".
 |------|-----------------|
 | `crates/sc/src/` | Library and `sc` CLI. One module per concern (`crypto`, `vault`, `packet`, `transport`, `policy`, `scan`, `config`, `report`, `repo`, `merge`, `gov`, `integrity`, `audit`); history commands in `cli_repo.rs`. |
 | `crates/sc/tests/redteam.rs` | One test per attack: `t<n>_...` for threat-model ids, `rt_...` for red-team findings. |
-| `crates/sc/tests/transport.rs` | TLS tests over loopback with a throwaway CA. |
 | `crates/sc/tests/history.rs` | History and governance tests; attacks named `t4x_...`/`t5x_...` after threat ids. |
 | `crates/sc/src/{net,access,web}.rs` | Everything that goes outside: the one HTTPS client, agent limits, reading pages ([docs/outside.md](docs/outside.md)). |
 | `crates/sc/src/github*`, `origin.rs`, `cli_github.rs` | GitHub: signing in, looking around, importing files or history; where imports came from and their licences. |
@@ -67,6 +66,7 @@ says "macOS: not tested (paused)".
 | `crates/sc/tests/integrity.rs` | Test integrity, checks, the new merge and sync; attacks named `t6x_...`. |
 | `crates/sc/tests/growth/` | "Is it linear?" timing check for tests; use it instead of a limit in seconds. |
 | `crates/sc/examples/bench.rs` | The benchmark behind `cargo xtask bench`. |
+| `crates/sc-host/` | The host ([docs/host.md](docs/host.md)). Never edit its shipped `migrations/`. |
 | `docs/governance.md` | How business control works and its limits. |
 | `docs/integrity.md` | How test cheating is detected and prevented, and what it misses. |
 | `docs/merge.md` | How merging works and why. |
@@ -74,7 +74,7 @@ says "macOS: not tested (paused)".
 | `xtask/` | Cross-platform repo tooling (`cargo xtask ...`). |
 | `scripts/no-python.sh` | CI's Python ban; `no-python-test.sh` tests it. |
 | `docs/agents/` | Security workflow and role briefs for agents. |
-| `docs/security/` | Threat model, crypto choices, data placement, research, audits, red-team reports. |
+| `docs/security/` | Threat model, crypto, data placement, research, audits, red teams. |
 | `ui/` | scui, the frozen UI engine prototype. Own Cargo workspace. |
 | `app/` | The Flutter desktop UI: shows what `sc` reports, agent-operable ([app/README.md](app/README.md)). |
 | `docs/ui/` | Product and design context for any human-facing UI; `engine.md` for scui. |
@@ -92,7 +92,7 @@ says "macOS: not tested (paused)".
   [docs/security/threat-model.md](docs/security/threat-model.md) in the same PR.
 - **Private by default.** A path no `.sc-visibility` rule matches is private.
   Never add code that publishes a file the policy did not mark `public`.
-- **`#![forbid(unsafe_code)]`** in `crates/sc`. Why: nothing here needs it.
+- **`#![forbid(unsafe_code)]`** in `crates/sc` and `crates/sc-host`. Why: nothing here needs it.
 - **No Python files** (studio lead, 2026-12-18): CI's `no-python` job fails
   on them. Tests may still call `python3` to check other people's repos.
 - **Never lose data** (handbook, tools area): storage changes need crash and

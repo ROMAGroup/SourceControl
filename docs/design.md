@@ -20,6 +20,7 @@ How SourceControl works today and why. Security detail lives in
 | `gov` | Governance rules, signed approvals | See [governance.md](governance.md). Ed25519 from `ring`. |
 | `repo::git` | Git bridge: import and export | Drives Git's own plumbing (`cat-file --batch`, `fast-import`) instead of a Git library: no new crate, and Git checks its own formats. See [git-bridge.md](git-bridge.md). |
 | `repo::locks` | File locks | A table plus a hash-chained log in the shared repository, written under its repository lock; checked at commit and again when a push arrives. See [locks.md](locks.md). |
+| `sc-host` (own crate) | The program on ROMA's machine: database, backups; later accounts, jobs and the server | SQLite with one writing thread; repositories stay files changed only through `repo`. See [host.md](host.md). |
 | `report` | HTML report | Self-contained, CSP-locked, escapes everything. Design rules in [ui/DESIGN.md](ui/DESIGN.md). |
 
 ## History
@@ -305,7 +306,8 @@ Decided by the studio lead, 2026-12-22: SourceControl's home is **a machine
 ROMA runs itself**, the studio's own "cloud". GitHub is a place it reads from
 and keeps in step with, never the main home. The agent program (harness) may
 run on another computer, and the host passes results back to it. The host is
-not built yet; what is built must not stand in its way.
+being built (`crates/sc-host`, [host.md](host.md)); what is built must not
+stand in its way.
 
 Rules for new work:
 - **Do not assume one computer.** The repository, the person, the GitHub

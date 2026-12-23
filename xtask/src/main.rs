@@ -458,10 +458,12 @@ fn audit() -> Vec<Step> {
         ),
     ];
     println!("\n==> unsafe code");
-    let lib = std::fs::read_to_string("crates/sc/src/lib.rs").unwrap_or_default();
+    let forbids =
+        |f: &str| std::fs::read_to_string(f).is_ok_and(|t| t.contains("#![forbid(unsafe_code)]"));
+    let all = ["sc/src/lib.rs", "sc-host/src/lib.rs", "sc-host/src/main.rs"];
     steps.push(Step {
         name: "unsafe code forbidden",
-        outcome: if lib.contains("#![forbid(unsafe_code)]") {
+        outcome: if all.iter().all(|f| forbids(&format!("crates/{f}"))) {
             Outcome::Pass
         } else {
             Outcome::Fail
