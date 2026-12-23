@@ -613,6 +613,7 @@ fn rq2_the_queue_does_not_forget_what_was_sent_back() {
 
 /// What a check leaves running in a session of its own.
 #[test]
+#[cfg(unix)]
 #[ignore = "open: needs the sandbox of T131"]
 fn rq2_stopping_ends_what_the_check_started() {
     let d = tempfile::tempdir().unwrap();

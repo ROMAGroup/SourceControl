@@ -1,7 +1,6 @@
 //! Red team of the landing queue (docs/security/redteam/2026-12-23-queue.md):
-//! each test says what should hold. Unix only: the attacks are shell
-//! scripts; `queue.rs` runs everywhere.
-#![cfg(unix)]
+//! each test says what should hold. The attacks are shell scripts; on Windows
+//! they run in the `sh` that comes with Git.
 
 mod queue_common;
 #[path = "queue_common/round2.rs"]
@@ -468,7 +467,9 @@ fn rt_q14_a_lander_started_by_an_agent_does_not_blame_a_persons_change() {
     );
 }
 
-/// A check whose left-behind process goes on printing.
+/// A check whose left-behind process goes on printing. (Unix: it finds its own
+/// output by `/proc`; on Windows a left-behind process is T131's.)
+#[cfg(unix)]
 #[test]
 fn rt_q16_a_left_behind_writer_does_not_hold_the_lander() {
     // Its file grows faster than anyone can read it, for 12 seconds. Sparse:
@@ -872,7 +873,9 @@ fn rt_q21_stopping_the_lander_blames_nobody() {
     let e = q.entry(a.id);
     assert_eq!((e.state, e.failed), (QueueState::Waiting, 0), "{:?}", e.why);
 }
-/// A bench in a directory that was there already, with a vault.
+/// A bench in a directory that was there already, with a vault. (Unix: about
+/// file modes. A person's own folder on Windows is closed to others.)
+#[cfg(unix)]
 #[test]
 fn rt_q22_a_bench_in_an_empty_directory_is_closed_to_others() {
     use std::os::unix::fs::PermissionsExt;
@@ -992,10 +995,21 @@ fn rt_h1_relative_paths_work() {
         .unwrap();
     assert_eq!(q.state(c.id), QueueState::Landed);
 }
-/// Held: a bench that is a link, one inside the hub, someone's own folder.
+/// Held: a bench inside the hub.
+#[test]
+fn rt_h2_a_bench_inside_the_shared_repository() {
+    let mut q = Q::new(&rules());
+    let c = q.put("c", &[("f", "x")]);
+    let mut l = start(&q, &person("ops"), "hub/.sc/queue/bench", None, None);
+    drain(&mut l);
+    assert_eq!(q.state(c.id), QueueState::Landed);
+}
+/// Held: a bench that is a link, someone's own folder. (Unix: on Windows only
+/// an administrator makes links.)
+#[cfg(unix)]
 #[test]
 fn rt_h2_odd_benches() {
-    let mut q = Q::new(&rules());
+    let q = Q::new(&rules());
     let mine = q.d.path().join("mine");
     fs::create_dir(&mine).unwrap();
     fs::write(mine.join("tree"), "my own").unwrap();
@@ -1010,10 +1024,6 @@ fn rt_h2_odd_benches() {
     std::os::unix::fs::symlink(&mine, &tree).unwrap();
     drop(q.lander());
     assert_eq!(fs::read_to_string(mine.join("tree")).unwrap(), "my own");
-    let c = q.put("c", &[("f", "x")]);
-    let mut l = start(&q, &person("ops"), "hub/.sc/queue/bench", None, None);
-    drain(&mut l);
-    assert_eq!(q.state(c.id), QueueState::Landed);
 }
 /// Held: checks that wreck where they run, print binary, print a lot, or
 /// ignore signals.
@@ -1069,8 +1079,11 @@ fn rt_h4_hostile_files() {
     q.put("a", &[("f", "x")]);
     fs::write(q.hub.join(".sc/queue/live.json"), "nonsense").unwrap();
     assert!(q.w.queue_status("main").is_ok());
-    std::os::unix::fs::symlink("/etc/hostname", q.hub.join(".sc/queue/lander.lock")).unwrap();
-    assert!(q.lander_with(LanderOpts::default(), None).is_err());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("/etc/hostname", q.hub.join(".sc/queue/lander.lock")).unwrap();
+        assert!(q.lander_with(LanderOpts::default(), None).is_err());
+    }
 }
 /// Held: the entry's branch is gone from the shared repository, or `onto` is.
 #[test]

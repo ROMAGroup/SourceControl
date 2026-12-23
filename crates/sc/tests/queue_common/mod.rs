@@ -5,7 +5,7 @@ use sc::crypto::Key;
 use sc::repo::{By, CommitOpts, Lander, LanderOpts, QueueEntry, QueueState, Repo, RepoError, Step};
 use sc::vault::Vault;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub fn person(n: &str) -> By {
     By {
@@ -32,13 +32,59 @@ pub fn check() -> &'static str {
     }
 }
 
+/// Whether the commands of this file are for `sh` everywhere.
+fn for_sh() -> bool {
+    env!("CARGO_CRATE_NAME").starts_with("redteam")
+}
+
 /// A command that takes `secs` seconds.
 pub fn sleep(secs: u32) -> String {
-    if cfg!(windows) {
+    if cfg!(windows) && !for_sh() {
         format!("ping -n {} 127.0.0.1 >NUL", secs + 1)
     } else {
         format!("sleep {secs}")
     }
+}
+
+/// Rules whose commands are written for `sh`, for this computer: on Windows,
+/// where checks run in `cmd`, each one starts the `sh` that comes with Git.
+/// Those of `queue.rs` are written for both and need no Git.
+pub fn rules_here(rules: &str, at: &Path) -> String {
+    if !cfg!(windows) || !for_sh() {
+        return rules.to_string();
+    }
+    static SH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    let sh = SH.get_or_init(|| {
+        let git = std::process::Command::new("git")
+            .arg("--exec-path")
+            .output();
+        let git = String::from_utf8(git.expect("needs Git for Windows").stdout).unwrap();
+        let up = |n| Path::new(git.trim()).ancestors().nth(n);
+        let sh = |p: &Path| Some(p.join("usr/bin/sh.exe")).filter(|p| p.is_file());
+        (0..5).filter_map(up).find_map(sh).expect("sh beside git")
+    });
+    let line = |l: &str| {
+        let mut w = l.splitn(3, ' ');
+        let (Some(kind @ ("check" | "audit")), Some(name), Some(cmd)) =
+            (w.next(), w.next(), w.next())
+        else {
+            return l.to_string();
+        };
+        if cmd.starts_with("if exist") || cmd.starts_with("ping ") {
+            return l.to_string();
+        }
+        // Outside the repository. Named by what it holds, so that the same
+        // command stays the same line.
+        let n = cmd.bytes().fold(7u64, |h, b| {
+            h.wrapping_mul(1_099_511_628_211) ^ u64::from(b)
+        });
+        let (script, start) = (at.join(format!("{n}.sh")), at.join(format!("{n}.cmd")));
+        fs::write(&script, format!("PATH=/usr/bin:$PATH\n{cmd}\n")).unwrap();
+        let run = format!("@\"{}\" \"{}\"\r\n", sh.display(), script.display());
+        fs::write(&start, run).unwrap();
+        format!("{kind} {name} {}", start.display())
+    };
+    rules.lines().map(|l| line(l) + "\n").collect()
 }
 
 pub struct Q {
@@ -58,7 +104,7 @@ impl Q {
         fs::create_dir_all(&root).unwrap();
         let w = Repo::init(&root).unwrap();
         fs::write(root.join(".sc-visibility"), policy).unwrap();
-        fs::write(root.join(".sc-governance"), rules).unwrap();
+        fs::write(root.join(".sc-governance"), rules_here(rules, d.path())).unwrap();
         fs::write(root.join("start"), "start\n").unwrap();
         let mut q = Q { d, w, hub };
         q.commit("start", &person("ann"), v.map(|v| v.0)).unwrap();
@@ -96,6 +142,10 @@ impl Q {
         for (p, s) in files {
             let f = self.w.root().join(p);
             fs::create_dir_all(f.parent().unwrap()).unwrap();
+            let s = match *p {
+                ".sc-governance" => &rules_here(s, self.d.path()),
+                _ => *s,
+            };
             fs::write(f, s).unwrap();
         }
         self.commit(name, by, None).unwrap()
