@@ -636,6 +636,88 @@ fn t237_the_record_shows_every_change_to_it() {
     );
 }
 
+/// Someone with the file, without our program.
+fn by_hand(root: &Path, sql: &str) {
+    let c = rusqlite::Connection::open(root.join("host.db")).unwrap();
+    let guards: Vec<String> = c
+        .prepare(
+            "SELECT sql FROM sqlite_schema WHERE name IN ('record_no_update', 'record_no_delete')",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    c.execute_batch("DROP TRIGGER record_no_update; DROP TRIGGER record_no_delete;")
+        .unwrap();
+    c.execute_batch(sql).unwrap();
+    c.execute_batch(&guards.join(";")).unwrap();
+}
+
+#[test]
+fn t237_lines_cut_off_the_end_are_missed_without_a_noted_tip() {
+    for (sql, line) in [
+        ("DELETE FROM record WHERE seq > 6", "after 6"),
+        ("DELETE FROM record", "after 0"),
+    ] {
+        let (h, d, db) = host();
+        db.close().unwrap();
+        drop((db, d));
+        assert_eq!(sc_host(&h.root, &["log", "verify"]).0, 0);
+        by_hand(&h.root, sql);
+        let (code, said) = sc_host(&h.root, &["log", "verify"]);
+        assert_eq!(code, 1, "{said}");
+        assert!(said["problem"].as_str().unwrap().contains(line), "{said}");
+    }
+}
+
+#[test]
+fn t237_every_field_of_a_line_is_in_its_hash() {
+    let (_h, _d, db) = host();
+    let line = Line {
+        what: "push",
+        who: "ada".into(),
+        token: Some(3),
+        repository: Some("game".into()),
+        address: Some("192.0.2.7".into()),
+        note: Some("a note".into()),
+    };
+    let last = db
+        .write("line", LONG, move |tx| {
+            let began = record::add(tx, &line, Outcome::Started, None, 1)?;
+            record::add(tx, &line, Outcome::Done, Some(began), 4)
+        })
+        .unwrap();
+    for change in [
+        "at = at + 1",
+        "what = 'pull'",
+        "who = 'bob'",
+        "token = 4",
+        "repository = 'tools'",
+        "address = '192.0.2.8'",
+        "result = 'failed'",
+        "ends = 1",
+        "times = 5",
+        "note = NULL",
+        "prev = zeroblob(32)",
+    ] {
+        let found = db.write("change and look", LONG, move |tx| {
+            tx.run("DROP TRIGGER record_no_update", [])?;
+            let sql = format!("UPDATE record SET {change} WHERE seq = {last}");
+            assert_eq!(tx.run(&sql, [])?, 1);
+            Err::<(), _>(DbError::Unsafe(format!(
+                "{:?}",
+                record::check_in(tx, None)?.problem
+            )))
+        });
+        let found = found.unwrap_err().to_string();
+        assert!(
+            found.contains(&format!("line {last} was changed")),
+            "{change}: {found}"
+        );
+    }
+}
+
 #[test]
 fn t237_what_a_crash_cut_off_is_said() {
     let (_h, _d, db) = host();

@@ -88,6 +88,16 @@ CREATE TABLE record (
 ) STRICT;
 CREATE UNIQUE INDEX record_ends ON record (ends) WHERE ends IS NOT NULL;
 CREATE INDEX record_started ON record (seq) WHERE result = 'started';
+-- The last line written, so that lines missing at the end are noticed too.
+CREATE TABLE record_tip (
+    id   INTEGER PRIMARY KEY CHECK (id = 1),
+    seq  INTEGER NOT NULL,
+    hash BLOB    NOT NULL
+) STRICT;
+CREATE TRIGGER record_grows AFTER INSERT ON record BEGIN
+    INSERT INTO record_tip (id, seq, hash) VALUES (1, new.seq, new.hash)
+        ON CONFLICT (id) DO UPDATE SET seq = excluded.seq, hash = excluded.hash;
+END;
 CREATE TRIGGER record_no_update BEFORE UPDATE ON record BEGIN
     SELECT raise(ABORT, 'the record only grows');
 END;

@@ -1,5 +1,6 @@
 //! The record: who did what on this host, when, and how it ended. It only
-//! grows, and each line holds the hash of the one before it.
+//! grows, each line holds the hash of the one before it, and the number and
+//! hash of the last one are kept beside it.
 //!
 //! An act is written down before it begins and again when it ends, so a crash
 //! half way leaves "started" without an end; the next start adds "cut off".
@@ -315,6 +316,18 @@ fn check_part(
         (from.0, many),
         stored,
     )?;
+    if lines.is_empty() {
+        let last = v.one("SELECT seq, hash FROM record_tip", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
+        let whole = last.unwrap_or((0, vec![0; 32])) == *from;
+        return Ok((!whole).then(|| {
+            format!(
+                "lines after {} were cut off: the last one written is not in it",
+                from.0
+            )
+        }));
+    }
     for l in lines {
         if l.seq != from.0 + 1 {
             return Ok(Some(format!("line {} is missing", from.0 + 1)));
