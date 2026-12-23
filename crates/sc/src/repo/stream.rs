@@ -90,7 +90,7 @@ impl ChangedFile {
     /// Reads the file again, checked against the first pass.
     fn again(&self) -> io::Result<Recheck> {
         Ok(Recheck {
-            file: policy::open_plain(&self.abs).map_err(|e| match e.kind() {
+            file: crate::within::read_below(&self.abs, &self.rel).map_err(|e| match e.kind() {
                 io::ErrorKind::NotFound => moved(&self.rel),
                 _ => e,
             })?,
@@ -169,7 +169,7 @@ pub(super) fn working_side<'a>(
             hash: Box::new(|| hash_file(&e.abs, false).ok()),
         },
         nul: false,
-        read: Box::new(move || match read_plain(&e.abs) {
+        read: Box::new(move || match read_plain(e) {
             Ok(d) => Some(Cow::Owned(d)),
             Err(x) => {
                 failed.borrow_mut().get_or_insert(x.into());
@@ -179,9 +179,9 @@ pub(super) fn working_side<'a>(
     }
 }
 
-fn read_plain(path: &Path) -> io::Result<Vec<u8>> {
+fn read_plain(e: &WorkEntry) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
-    policy::open_plain(path)?.read_to_end(&mut out)?;
+    crate::within::read_below(&e.abs, &e.rel)?.read_to_end(&mut out)?;
     Ok(out)
 }
 
@@ -309,7 +309,7 @@ fn judge_file(
     mut markers: Option<Markers>,
     threads: usize,
 ) -> io::Result<ChangedFile> {
-    let file = policy::open_plain(&e.abs).map_err(|err| match err.kind() {
+    let file = crate::within::read_below(&e.abs, &e.rel).map_err(|err| match err.kind() {
         io::ErrorKind::NotFound => moved(&e.rel),
         _ => err,
     })?;

@@ -29,6 +29,14 @@ pub struct Pick {
     reference: Option<String>,
 }
 
+impl Pick {
+    pub fn at(r: Option<&str>) -> Pick {
+        Pick {
+            reference: r.map(String::from),
+        }
+    }
+}
+
 #[derive(Subcommand)]
 pub enum GithubCmd {
     /// Sign in, for private repositories, code search and higher limits.

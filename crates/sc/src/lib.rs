@@ -10,6 +10,7 @@
 #![warn(missing_docs)]
 
 pub mod access;
+pub mod agent;
 pub mod audit;
 pub mod config;
 pub mod crypto;
@@ -27,6 +28,7 @@ pub mod policy;
 mod python_stdlib;
 pub mod repo;
 pub mod report;
+pub mod running;
 pub mod scan;
 pub mod started;
 pub mod text;

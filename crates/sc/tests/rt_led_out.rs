@@ -393,3 +393,61 @@ fn t221_git_works_where_only_the_person_writes() {
     let all = fs::read_dir(hub.net.home().join("kept")).unwrap().count();
     assert_eq!(all, 2, "one copy and its list");
 }
+
+/// The same for reading: a folder that becomes a link once its files were
+/// listed has files from elsewhere committed, or shown to the agent.
+#[cfg(target_os = "linux")]
+#[test]
+fn t223_a_folder_swapped_for_a_link_is_not_read_through() {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    let hub = Hub::start();
+    let first = game(&hub);
+    let top = hub.net.dir.path();
+    let out = top.join("theirs");
+    fs::create_dir(&out).unwrap();
+    for i in 0..300 {
+        put(&first, &[(&format!("in/{i}.txt"), b"mine\n")]);
+        fs::write(out.join(format!("{i}.txt")), "SECRET\n").unwrap();
+    }
+    let holds = |d: &Path| {
+        let all = listing(&d.join(".sc/objects"));
+        all.iter()
+            .any(|(_, t)| t.windows(6).any(|w| w == b"SECRET"))
+    };
+    // How long it takes undisturbed, to swap all through it.
+    let mut took = std::time::Duration::ZERO;
+    for i in 0..24u32 {
+        let d = top.join(format!("c{i}"));
+        let c = Command::new("cp").arg("-r").args([&first, &d]).status();
+        assert!(c.unwrap().success());
+        symlink(&out, d.join("link")).unwrap();
+        let how: &[&str] = match i % 2 {
+            0 => &["diff"],
+            _ => &["commit", "-m", "x"],
+        };
+        let start = std::time::Instant::now();
+        let mut c = hub.net.sc(&d);
+        c.args(how).stdout(std::process::Stdio::piped());
+        let child = c.stderr(std::process::Stdio::piped()).spawn().unwrap();
+        if i > 1 {
+            std::thread::sleep(took * i / 24);
+            let _ = renameat_with(
+                CWD,
+                d.join("in"),
+                CWD,
+                d.join("link"),
+                RenameFlags::EXCHANGE,
+            );
+        }
+        let o = child.wait_with_output().unwrap();
+        if i <= 1 {
+            assert!(o.status.success(), "{:?}", text(&o));
+            took = took.max(start.elapsed());
+        }
+        assert!(
+            !text(&o).0.contains("SECRET") && !holds(&d),
+            "try {i} {how:?}"
+        );
+        fs::remove_dir_all(&d).unwrap();
+    }
+}

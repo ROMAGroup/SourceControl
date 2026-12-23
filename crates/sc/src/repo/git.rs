@@ -812,14 +812,17 @@ impl Repo {
             .collect();
         let fresh: Vec<&String> = order.iter().filter(|s| !map.contains_key(*s)).collect();
 
-        let import_text: Option<Vec<u8>> = match fs::read(self.root.join(policy::POLICY_FILE)) {
-            _ if mirror.as_ref().is_some_and(|m| m.private) => None,
-            Ok(t) => Some(t),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                mirror.as_ref().and_then(|m| m.rules.clone())
-            }
-            Err(e) => return Err(e.into()),
-        };
+        let import_text: Option<Vec<u8>> =
+            match crate::within::read_rules(&self.root, policy::POLICY_FILE, |t| {
+                Policy::parse(t).is_ok()
+            }) {
+                _ if mirror.as_ref().is_some_and(|m| m.private) => None,
+                Ok(t) => Some(t),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    mirror.as_ref().and_then(|m| m.rules.clone())
+                }
+                Err(e) => return Err(e.into()),
+            };
         let mut pl = Planner {
             cat: CatFile::new(src)?,
             hash_len,
@@ -1214,14 +1217,11 @@ impl Repo {
                 if old.is_none() {
                     self.check_uncommitted_stay_private(&new, v)?;
                 }
-                let (cur, work) = match &old {
-                    Some(o) => {
-                        let work = self.refuse_dirty()?;
-                        (self.snapshot_visible(o, v)?, work)
-                    }
-                    None => Default::default(),
+                let work = match &old {
+                    Some(_) => self.refuse_dirty()?,
+                    None => vec![],
                 };
-                let next = self.snapshot_visible(&new, v)?;
+                let (cur, next) = self.side_by_side(old.as_deref(), &new, v)?;
                 self.checkout(&cur, &next, &BTreeMap::new(), &work, v)?;
                 here = Some(next);
             }
@@ -1308,8 +1308,7 @@ impl Repo {
         };
         let mut here = None;
         if refs.head == branch && !self.bare {
-            let next = self.snapshot_visible(new, v)?;
-            let mut cur = self.snapshot_visible(&at, v)?;
+            let (mut cur, next) = self.side_by_side(Some(&at), new, v)?;
             let work = self.clean_or_going_on(&mut cur, &next)?;
             self.checkout(&cur, &next, &BTreeMap::new(), &work, v)?;
             here = Some(next);

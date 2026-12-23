@@ -1169,13 +1169,16 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 println!("\n    {}\n", c.message.replace('\n', "\n    "));
                 changes_text(&changes);
                 if patch {
-                    print_patches(
-                        &r,
-                        c.parents.first().map(String::as_str),
-                        Some(&id),
-                        &changes,
-                        v.as_ref(),
-                    )?;
+                    print!(
+                        "{}",
+                        patches(
+                            &r,
+                            c.parents.first().map(String::as_str),
+                            Some(&id),
+                            &changes,
+                            v.as_ref(),
+                        )
+                    );
                 }
             }
         }
@@ -1213,7 +1216,10 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                     changes_json(&r, a.as_deref(), b.as_deref(), &changes, patch, v.as_ref())?;
                 println!("{}", json!({ "from": a, "to": b, "changes": changes }));
             } else {
-                print_patches(&r, a.as_deref(), b.as_deref(), &changes, v.as_ref())?;
+                print!(
+                    "{}",
+                    patches(&r, a.as_deref(), b.as_deref(), &changes, v.as_ref())
+                );
             }
         }
         RepoCmd::Cat { rev, path } => {
@@ -1993,22 +1999,24 @@ fn changes_json(
     Ok(all.into())
 }
 
-fn print_patches(
+/// The changes as one patch.
+pub fn patches(
     r: &Repo,
     from: Option<&str>,
     to: Option<&str>,
     changes: &[sc::repo::Change],
     v: Option<&vault::Vault>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> String {
+    let mut out = String::new();
     for c in changes {
-        match patch_of(r, from, to, c, v) {
-            Ok(text) => print!("{text}"),
-            Err(TOO_LARGE) => println!("file too large to compare {} {}", c.path, c.change),
-            Err(UNREADABLE) => println!("could not read {} {}", c.path, c.change),
-            Err(_) => println!("binary file {} {}", c.path, c.change),
-        }
+        out.push_str(&match patch_of(r, from, to, c, v) {
+            Ok(text) => text,
+            Err(TOO_LARGE) => format!("file too large to compare {} {}\n", c.path, c.change),
+            Err(UNREADABLE) => format!("could not read {} {}\n", c.path, c.change),
+            Err(_) => format!("binary file {} {}\n", c.path, c.change),
+        });
     }
-    Ok(())
+    out
 }
 
 /// A longer patch would only stall whoever parses the whole answer.
@@ -2040,13 +2048,10 @@ fn patch_of(
     let new = match to {
         _ if c.change == "deleted" => Vec::new(),
         Some(t) => stored(t)?,
-        None => {
-            let file = r.root().join(&c.path);
-            if std::fs::metadata(&file).is_ok_and(|m| m.len() > MAX_IN_MEMORY) {
-                return Err(TOO_LARGE);
-            }
-            std::fs::read(file).map_err(|_| UNREADABLE)?
-        }
+        None => r
+            .read_working(&c.path, MAX_IN_MEMORY)
+            .map_err(|_| UNREADABLE)?
+            .ok_or(TOO_LARGE)?,
     };
     let text = |b: Vec<u8>| {
         if b.contains(&0) {

@@ -422,12 +422,13 @@ fn case(way: &str, class: &str, stored: bool) -> Vec<String> {
         return bad; // The command itself refused; its rules are not here.
     }
     // Naming it closed again is a way out, and so is a person's word.
-    // (`more/**` was closed in one of the ways above, and opening that would
-    // be asked for itself.)
+    // (`never` for a file that is stored would drop it, and asks as well. And
+    // `more/**` was closed in one of the ways above: its own question.)
+    let back = class; // as it was
     put(
         &d,
         ".sc-visibility",
-        "public **\nnever local/**\nprivate more/**\n",
+        &format!("public **\n{back} local/**\nprivate more/**\n"),
     );
     // (Git's files came in private, by the rules of this new repository;
     // opening those is asked too, and not what this is about.)
@@ -436,7 +437,7 @@ fn case(way: &str, class: &str, stored: bool) -> Vec<String> {
     if !went && (!way.starts_with("git") || w.log.borrow()[from..].contains("plan.txt"))
         || open(&d, SECRET)
     {
-        say("`never` is no way out");
+        say("closing it again is no way out");
     }
     put(&d, ".sc-visibility", OPEN);
     if w.sc(&d, true, &["commit", "-m", "x"]) {
