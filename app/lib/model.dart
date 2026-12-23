@@ -515,6 +515,9 @@ class ChangesModel extends ScreenModel {
 
   void _close() {
     _ask++;
+    // In a narrow window the lists and what is open are in one place: the
+    // second press of a double click is not for what came there.
+    moved();
     over(Went.opening);
     selected = openCommit = openFile = null;
     detail = null;

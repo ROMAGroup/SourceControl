@@ -24,7 +24,8 @@ Undo and leaving a merge stop when the branch, its last commit or the merge is a
 one; taking a side also when the file was edited since. It then does nothing
 and says so.
 A second press within 0.7 seconds of a change to what is under it is ignored
-(event `ignored`).
+(event `ignored`). Opening or closing something is such a change: wait, or
+look for the event.
 
 ## Build and test
 ```sh

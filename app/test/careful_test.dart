@@ -5,6 +5,7 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:sc_app/main.dart';
 import 'package:sc_app/model.dart';
 import 'package:sc_app/sc_source.dart';
 
@@ -146,6 +147,74 @@ void main() {
     expect(source.did, isEmpty);
   });
 
+  testWidgets('a double click on a file only opens it', (tester) async {
+    tester.view.physicalSize = const Size(420, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final files = [for (var i = 0; i < 12; i++) 'src/$i.rs'];
+    final source =
+        work(
+            merging: 'topic',
+            unsettled: [
+              for (final path in files)
+                Conflict(
+                  path: path,
+                  kind: 'text',
+                  regions: clash.regions,
+                  oursBy: const [],
+                  theirsBy: const [],
+                ),
+            ],
+          )
+          ..statusValue = Status(
+            branch: 'main',
+            head: id2,
+            merging: 'topic',
+            changes: [
+              for (final path in files)
+                Change(path: path, change: 'modified', visibility: 'public'),
+            ],
+          );
+    var now = DateTime.utc(2026);
+    final m = ChangesModel(source, clock: () => now);
+    await tester.pumpWidget(ScApp(model: m));
+    await m.refresh();
+    await tester.pumpAndSettle();
+    final rows = {
+      for (final path in files)
+        if (at('change:$path').evaluate().isNotEmpty)
+          path: tester.getRect(at('change:$path')),
+    };
+    m.select(files.first);
+    await tester.pumpAndSettle();
+    final take = tester.getRect(at('take-ours'));
+    m.back();
+    await tester.pumpAndSettle();
+    // The row that lies where the button comes.
+    final row = rows.entries.firstWhere((r) => r.value.contains(take.center));
+    now = now.add(const Duration(seconds: 1));
+    await tester.tapAt(take.center);
+    await tester.pumpAndSettle();
+    expect(m.selected, row.key);
+    await tester.tapAt(take.center);
+    await tester.pumpAndSettle();
+    expect(source.did, isEmpty);
+  });
+
+  test('what is opened is not pressed at once', () async {
+    var at = DateTime.utc(2026, 12, 23);
+    final source = work(merging: 'topic', unsettled: const [clash]);
+    final m = ChangesModel(source, clock: () => at);
+    await m.refresh();
+    m.select('src/a.rs');
+    await settle();
+    await m.resolve('ours');
+    expect(source.did, isEmpty);
+    at = at.add(const Duration(seconds: 1));
+    await m.resolve('ours');
+    expect(source.did, ['resolve src/a.rs ours']);
+  });
+
   test('what is pressed twice is done once', () async {
     var at = DateTime.utc(2026, 12, 23);
     final source = work();
@@ -272,7 +341,7 @@ void main() {
   test('nothing is taken before what it replaces is on screen', () async {
     final source = _Slow(work(merging: 'topic', unsettled: [edited()]))
       ..asked = [];
-    final m = ChangesModel(source);
+    final m = ChangesModel(source, clock: slowly());
     await m.refresh();
     m.select('src/a.rs');
     await m.resolve('ours');
@@ -326,7 +395,7 @@ void main() {
 
   test('nothing is done twice, or while something else is', () async {
     final source = _Slow(work(merging: 'topic', unsettled: const [clash]));
-    final m = ChangesModel(source);
+    final m = ChangesModel(source, clock: slowly());
     await m.refresh();
     m
       ..typeMessage('done')
@@ -400,7 +469,7 @@ void main() {
 
   test('why something was refused stays until the next thing', () async {
     final source = _Slow(work());
-    final m = ChangesModel(source);
+    final m = ChangesModel(source, clock: slowly());
     await m.refresh();
     // A commit that cannot be opened, while the window is read again.
     source.gate = Completer();
@@ -627,6 +696,7 @@ void main() {
       m.select('src/a.rs');
       await settle();
       if (leave) m.abortMerge();
+      at = at.add(const Duration(seconds: 1));
       Future<void> press() => leave ? m.abortMergeYes() : m.resolve('ours');
       source.statusValue = of('t2');
       await press();
