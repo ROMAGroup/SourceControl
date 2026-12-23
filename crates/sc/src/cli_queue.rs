@@ -29,7 +29,9 @@ pub struct QueueArgs {
 #[derive(Subcommand)]
 enum QueueCmd {
     /// Put a branch in line. Its commit as it is now is what lands; run it
-    /// again after more commits to land those instead.
+    /// again after more commits to land those instead. Its tests run with
+    /// all rights of whoever started the lander, so put in only what you
+    /// trust.
     Add {
         /// Branch (default: current).
         branch: Option<String>,
@@ -425,7 +427,9 @@ fn print_status(s: &QueueStatus) {
     if let Some(p) = &s.paused {
         println!("STOPPED by {}: {}", p.by.display(), p.why);
     }
-    if !s.running {
+    if let Some(why) = &s.stopped {
+        println!("the lander ended: {why}. Mend that, then start it again with `sc queue run`");
+    } else if !s.running {
         println!("no lander is at work: start one with `sc queue run`");
     }
     for t in &s.trying {

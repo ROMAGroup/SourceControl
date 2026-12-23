@@ -1291,3 +1291,110 @@ fn rt_q25_what_a_failed_check_left_behind_is_not_the_next_ones_fault() {
     let f = q.entry(f.id);
     assert_eq!((f.state, f.failed), (QueueState::Landed, 0), "{:?}", f.why);
 }
+
+/// A check that was killed, as the system does when memory runs out: when
+/// the branch by itself is killed too, it is the computer, and nobody is
+/// blamed. When it is not, the change can be put in line again as it is.
+#[test]
+#[cfg(unix)] // Windows ends no program for its memory.
+fn rv114_a_killed_check_is_not_a_failed_one() {
+    let d = tempfile::tempdir().unwrap();
+    let all = d.path().join("all");
+    let mut q = Q::new(&format!(
+        "check tests if test -e big || test -e '{}'; then kill -9 $$; fi\n",
+        all.display()
+    ));
+    let big = q.put("big", &[("big", "x")]);
+    let mut l = q.lander();
+    drain(&mut l);
+    let why = q.entry(big.id).why.unwrap();
+    assert_eq!(why.kind, "check-killed", "{}", why.summary);
+    let again = q.add("big", &agent("claude"));
+    q.w.queue_remove(again.id, &agent("claude")).unwrap();
+    // Now everything is.
+    let e = q.put("a", &[("f", "x")]);
+    fs::write(&all, "").unwrap();
+    for _ in 0..3 {
+        let err = l.step().err().unwrap();
+        assert!(err.to_string().contains("by itself too"), "{err}");
+    }
+    drop(l);
+    assert_eq!(
+        (q.state(e.id), q.entry(e.id).failed),
+        (QueueState::Waiting, 0)
+    );
+    let s = q.w.queue_status("main").unwrap();
+    assert!(s.stopped.unwrap().contains("killed"));
+    fs::remove_file(&all).unwrap();
+    drain(&mut q.lander());
+    assert_eq!(q.state(e.id), QueueState::Landed);
+    assert_eq!(q.w.queue_status("main").unwrap().stopped, None);
+}
+
+/// A program the checks need is gone from this computer after `main` passed.
+#[test]
+fn rv114_a_missing_tool_is_nobodys_fault() {
+    let d = tempfile::tempdir().unwrap();
+    let tool = d.path().join("tool");
+    fs::write(&tool, "exit 0\n").unwrap();
+    let mut q = Q::new(&format!("check tests sh '{}'\n", tool.display()));
+    let a = q.put("a", &[("f", "x")]);
+    let mut l = q.lander();
+    drain(&mut l);
+    assert_eq!(q.state(a.id), QueueState::Landed);
+    fs::remove_file(&tool).unwrap();
+    let b = q.put("b", &[("g", "x")]);
+    let c = q.put("c", &[("h", "x")]);
+    drain(&mut l);
+    assert_eq!(q.w.queue_status("main").unwrap().health, "broken");
+    for e in [b.id, c.id] {
+        assert_eq!(q.state(e), QueueState::Waiting);
+    }
+    drop(l);
+    fs::write(&tool, "exit 0\n").unwrap();
+    drain(&mut q.lander());
+    for e in [b.id, c.id] {
+        assert_eq!(q.state(e), QueueState::Landed);
+    }
+}
+
+/// Nor is a shell that cannot be started, and `sc queue` says why nothing
+/// lands.
+#[test]
+#[cfg(unix)] // Windows finds its shell without a path.
+fn rv114_a_check_that_cannot_start_is_nobodys_fault() {
+    let mut q = Q::new(&rules());
+    let e = q.put("a", &[("f", "x")]);
+    let run = |path: &str| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_sc"))
+            .args(["queue", "run", "--once", "--retries", "0"])
+            .current_dir(q.w.root())
+            .env("SC_HOME", q.d.path().join("home"))
+            .env("PATH", path)
+            .env_remove("SC_AGENT")
+            .output()
+            .unwrap()
+    };
+    let o = run("/nonexistent");
+    let said = String::from_utf8_lossy(&o.stderr).to_string();
+    assert!(
+        !o.status.success() && said.contains("could not be started"),
+        "{said}"
+    );
+    assert_eq!(q.state(e.id), QueueState::Waiting);
+    let s = q.w.queue_status("main").unwrap();
+    assert!(s.stopped.unwrap().contains("could not be started"));
+    assert!(run(&std::env::var("PATH").unwrap()).status.success());
+    assert_eq!(q.state(e.id), QueueState::Landed);
+}
+
+/// Why a change could not be merged is said, where nothing is private.
+#[test]
+fn rv114_the_reason_is_said_when_nothing_is_private() {
+    let mut q = Q::new(&rules());
+    q.put("a", &[("x", "a")]);
+    let b = q.put("b", &[("x/y", "b")]);
+    drain(&mut q.lander());
+    let why = q.entry(b.id).why.unwrap().summary;
+    assert!(!why.contains("names a private file"), "{why}");
+}

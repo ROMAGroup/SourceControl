@@ -82,6 +82,15 @@ When a check fails, `main` is tested by itself, unless it passed here before:
   cannot be read or written, the fault is not the entry's: the lander stops
   with the error and nobody is blamed. (While another command only keeps it
   locked, it waits.)
+- **The computer has run out of something:** the disk is full (less than
+  16 MiB left right after a check failed counts), no memory, a shell or
+  program that does not start. The lander stops, `sc queue` says why, and
+  everything stays in line, no try counted.
+- **The check was killed** (`kill -9`, as Linux does when memory runs out):
+  `main` is tested right after. Killed too, it is the computer, as above. If
+  not, the change goes to the back once and is then sent back as
+  `check-killed`: it may need too much memory. Anyone, agents too, can put it in
+  line again as it is.
 
 After 20 tries an entry is sent back whatever the reason. A newer commit of a
 branch in line, put there by whoever added it or a person, takes its place, or

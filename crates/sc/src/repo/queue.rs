@@ -80,7 +80,7 @@ impl Blocked {
 /// Why an entry was sent back.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Why {
-    /// `check-failed`, `conflict`, `needs-person` or `refused`.
+    /// `check-failed`, `check-killed`, `conflict`, `needs-person` or `refused`.
     pub kind: String,
     /// In words, with what to do.
     pub summary: String,
@@ -453,6 +453,9 @@ pub struct Live {
     pub onto: String,
     /// What is being tested.
     pub trying: Vec<Trying>,
+    /// Why it ended, when that was a fault of the computer it runs on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped: Option<String>,
 }
 
 /// One test under way.
@@ -485,6 +488,9 @@ pub struct QueueStatus {
     pub paused: Option<Pause>,
     /// Whether a lander is at work.
     pub running: bool,
+    /// Why the last one ended, when its computer was at fault.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stopped: Option<String>,
     /// What it tests now.
     pub trying: Vec<Trying>,
     /// In line, next one first.
@@ -831,9 +837,10 @@ impl Repo {
         let live: Option<Live> = read_capped(&s.queue_path("live.json"), MAX_META)
             .ok()
             .and_then(|raw| serde_json::from_slice(&raw).ok());
-        let mut trying = live
-            .filter(|l| running && l.onto == onto)
-            .map_or(vec![], |l| l.trying);
+        let live = live.filter(|l| l.onto == onto).unwrap_or_default();
+        let stopped = live.stopped.filter(|_| !running);
+        let mut trying = live.trying;
+        trying.retain(|_| running);
         for x in &mut trying {
             x.check = clean(&x.check, MAX_NOTE);
         }
@@ -855,6 +862,7 @@ impl Repo {
             broken: broken.cloned(),
             paused: t.pause(onto).cloned(),
             running,
+            stopped: stopped.map(|w| clean(&w, MAX_NOTE)),
             trying,
             waiting: t.line(onto),
             recent: t.done.iter().filter(|e| e.onto == onto).cloned().collect(),
@@ -866,6 +874,9 @@ impl Repo {
         Ok(p.exists() && crate::lockfile::lock(&p, std::time::Duration::ZERO)?.is_none())
     }
 }
+
+/// [`Why::kind`] of a change whose check was killed.
+pub(super) const KILLED_KIND: &str = "check-killed";
 
 /// Keeps one agent from filling the line.
 fn agent_may_add(t: &Table, e: &Entry) -> Result<()> {
@@ -889,6 +900,10 @@ fn agent_may_retry(t: &Table, e: &Entry) -> Result<()> {
         && *commit == e.commit
     {
         let why = t.entry(*id).and_then(|d| d.why.as_ref());
+        // That may have been the computer: it can be tried again as it is.
+        if why.is_some_and(|w| w.kind == KILLED_KIND) {
+            return Ok(());
+        }
         return Err(RepoError::Governance(format!(
             "exactly this commit was sent back as #{id}. {} Commit a fix first",
             why.map_or("", |w| w.summary.as_str())

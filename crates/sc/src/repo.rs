@@ -92,6 +92,9 @@ pub enum RepoError {
     /// Stored data failed its check.
     #[error("repository data is corrupt: {0}. Run `sc fsck` to see everything that is damaged")]
     Corrupt(String),
+    /// Something this computer could not do, whatever it was asked to test.
+    #[error("{0}")]
+    Computer(String),
     /// Not inside a repository, or one already exists.
     #[error("{0}")]
     Setup(String),
@@ -160,6 +163,16 @@ pub enum RepoError {
 }
 
 impl RepoError {
+    /// What is wrong with this computer, when that is what this says and
+    /// not something about what was asked. Names no place on it.
+    fn computers(&self) -> Option<String> {
+        match self {
+            RepoError::Io(e) | RepoError::Vault(VaultError::Io(e)) => out_of(e).map(String::from),
+            RepoError::Computer(why) => Some(why.clone()),
+            _ => None,
+        }
+    }
+
     /// CLI exit code: 1 for refusals the caller can fix, 2 otherwise.
     pub fn exit_code(&self) -> u8 {
         match self {
@@ -5131,7 +5144,11 @@ impl Repo {
             if let Some(t) = &tools {
                 let _ = fs::remove_dir_all(t);
             }
-            audits.push(result?);
+            let run = result?;
+            if let Some(l) = self.limits.as_ref().filter(|_| !run.completed) {
+                room_left(&l.scratch)?;
+            }
+            audits.push(run);
             if stop.load(Relaxed) {
                 return Err(RepoError::Stopped);
             }
@@ -6370,6 +6387,49 @@ fn run_checks(dir: &Path, checks: &[(String, String)]) -> Vec<CheckRun> {
         .collect()
 }
 
+/// Said at the end of what a check printed that something else ended.
+const KILLED: &str = "it was killed, as the system does when memory runs out";
+
+/// What ran out on this computer, when that is what the error says: no fault
+/// of what was being done.
+fn out_of(e: &io::Error) -> Option<&'static str> {
+    use io::ErrorKind::*;
+    let windows = |codes: &[i32]| cfg!(windows) && codes.contains(&e.raw_os_error().unwrap_or(0));
+    #[cfg(unix)]
+    let files = matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE));
+    #[cfg(not(unix))]
+    let files = windows(&[4]);
+    Some(match e.kind() {
+        StorageFull | QuotaExceeded => "the disk is full",
+        // (Windows: not enough storage for this, and no page file left.)
+        OutOfMemory => "there is no memory left",
+        _ if windows(&[14, 1450, 1455]) => "there is no memory left",
+        // What starting a program says when there are too many.
+        WouldBlock => "no more programs can be started",
+        ReadOnlyFilesystem => "the disk can only be read",
+        _ if files => "too many files are open",
+        _ => return None,
+    })
+}
+
+/// An error when there is hardly any room left where checks work: in `dir`,
+/// or for temporary files.
+fn room_left(dir: &Path) -> Result<()> {
+    const ROOM: usize = 16;
+    for d in [dir, &std::env::temp_dir()] {
+        let at = d.join(format!("sc-room-{}", random_hex(8)?));
+        let some = vec![0; 1 << 20];
+        let r =
+            fs::File::create(&at).and_then(|mut f| (0..ROOM).try_for_each(|_| f.write_all(&some)));
+        let _ = fs::remove_file(&at);
+        match r {
+            Err(e) if out_of(&e).is_some() => return Err(e.into()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// [`run_checks`] with a time limit on each check, and an end to all of them
 /// when `limits.stop` is set (then an error: checks cut short say nothing
 /// about the commit). A check over its time limit has failed.
@@ -6408,18 +6468,32 @@ fn run_checks_within(
                     ),
                 }),
             ),
-            // Not the check's fault, but this computer's.
-            Err(e) if e.kind() == io::ErrorKind::StorageFull => return Err(e.into()),
-            Err(e) => (None, Some(format!("could not start: {e}"))),
+            // The one before it removed the folder.
+            Err(e) if !dir.is_dir() => (None, Some(format!("could not start: {e}"))),
+            Err(e) if out_of(&e).is_some() => return Err(e.into()),
+            Err(e) => {
+                return Err(RepoError::Computer(format!(
+                    "the check {name} could not be started on this computer: {e}"
+                )));
+            }
         };
+        let passed = status.is_some_and(|s| s.success());
+        // Then its failure says nothing about what it tested.
+        if !passed {
+            room_left(&out_dir)?;
+        }
         let (output_hash, mut tail) = output_end(&out)?;
-        if let Some(said) = said {
+        let killed = status.is_some_and(|s| match s.code() {
+            Some(c) => cfg!(unix) && c == 128 + 9,
+            None => true,
+        });
+        if let Some(said) = said.or(killed.then(|| KILLED.to_string())) {
             tail = format!("{tail}\n{said}").trim_start().to_string();
         }
         Ok(CheckRun {
             name: name.clone(),
             command: command.clone(),
-            ok: status.is_some_and(|s| s.success()),
+            ok: passed,
             exit: status.and_then(|s| s.code()),
             ms,
             output_hash,

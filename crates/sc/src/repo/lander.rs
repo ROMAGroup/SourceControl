@@ -11,7 +11,7 @@
 //! Design and limits: `docs/queue.md`.
 
 use super::queue::{
-    Blocked, Broken, Entry as Queued, Live, QueueState, Table, Trying, Why, all_shown,
+    Blocked, Broken, Entry as Queued, KILLED_KIND, Live, QueueState, Table, Trying, Why, all_shown,
     clean_output, event, plain_event, some_names,
 };
 use super::*;
@@ -211,7 +211,7 @@ impl Lander {
             .ok_or_else(|| RepoError::Usage("a lander is already at work here".into()))?;
         let live = Arc::new(std::sync::Mutex::new(Live {
             onto: opts.onto.clone(),
-            trying: vec![],
+            ..Default::default()
         }));
         let bench_at = bench.to_path_buf();
         let bench_held = own_bench(&hub, bench)?;
@@ -281,6 +281,18 @@ impl Lander {
     /// there is nothing to do now. An error is a fault of the set-up (a
     /// missing key, a full disk) or the stop flag, never of an entry.
     pub fn step(&mut self) -> Result<Step> {
+        let r = self.next_step();
+        if let Err(err) = &r
+            && let Some(why) = err.computers()
+        {
+            let mut l = self.live.lock().expect("live");
+            (l.trying, l.stopped) = (vec![], Some(why));
+            write_live(&self.hub.queue_path("live.json"), &l);
+        }
+        r
+    }
+
+    fn next_step(&mut self) -> Result<Step> {
         self.go_on()?;
         self.shared_fault.set(false);
         let onto = self.opts.onto.clone();
@@ -352,17 +364,23 @@ impl Lander {
 
     /// Something other than a check or a rule went wrong with `e`: names
     /// that cannot stand side by side, a check that wrecked its copy, but
-    /// also a full disk. When the branch by itself can still be tested on a
-    /// new bench, it is `e`'s fault and the others go on; otherwise it is
-    /// this computer's, and the error stands.
+    /// also a full disk. What says itself that it is this computer's fault,
+    /// is: with little room left the branch by itself can still pass. When it
+    /// can on a new bench, it is `e`'s fault and the others go on. Otherwise
+    /// the error stands.
     fn trouble(&mut self, e: &Queued, tip: &str, err: RepoError) -> Result<Step> {
         self.go_on()?;
         self.show(None);
         let not_its = matches!(err, RepoError::Stopped) || self.shared_fault.get();
-        if not_its || self.sound(tip).is_err() {
+        if not_its || err.computers().is_some() || self.sound(tip).is_err() {
             self.go_on()?;
+            // It was not tried, then. (On a full disk that stays unsaid.)
+            let _ = self.update(e, "not-tested", |now, _| now.tries = e.tries);
             return Err(err);
         }
+        // The new bench does not have it: without it, every name would be
+        // taken for a private one.
+        let _ = self.fetch(&e.commit, &[]);
         if !self.still_wanted(e)? {
             return Ok(changed_meanwhile(e));
         }
@@ -1085,7 +1103,8 @@ impl Lander {
         self.reset(tip)?;
         // Nobody is blamed for a branch that fails by itself, and nobody is
         // sent back on the word of a test from before.
-        let last = e.failed >= self.opts.retries;
+        let killed = said.ends_with(KILLED);
+        let last = killed || e.failed >= self.opts.retries;
         if let Some(check) = self.fails_alone(tip, last)? {
             self.tried.insert((e.id, e.commit.clone(), tip.to_string()));
             return self.say_broken(tip, check);
@@ -1096,6 +1115,18 @@ impl Lander {
         } else {
             format!("with it, {onto} fails the check \"{check}\"; without it, {onto} passes.")
         };
+        if killed {
+            let why = Why {
+                kind: KILLED_KIND.into(),
+                summary: format!(
+                    "the check \"{check}\" was killed, as the system does when memory runs out; without it, {onto} passes. It may need too much memory, or something else on that computer took it. It can be put in line again as it is."
+                ),
+                check: Some(check),
+                output: self.shareable(&e.commit, said)?,
+                files: vec![],
+            };
+            return self.strike(e, why);
+        }
         let why = Why {
             kind: "check-failed".into(),
             summary: format!(
@@ -1126,10 +1157,16 @@ impl Lander {
             self.show_entries(vec![]);
             let tested = self.prove(tip);
             self.show(None);
-            let Tested::Failed(check, _) = tested? else {
+            let Tested::Failed(check, said) = tested? else {
                 self.good.insert(state);
                 return Ok(None);
             };
+            if said.ends_with(KILLED) {
+                return Err(RepoError::Computer(format!(
+                    "the check {check} was killed on {} by itself too, as the system does when memory runs out",
+                    self.opts.onto
+                )));
+            }
             failed = Some(check);
         }
         self.good.remove(&state);
@@ -1398,6 +1435,7 @@ impl Lander {
             None => {
                 let mut l = self.live.lock().expect("live");
                 l.trying.clear();
+                l.stopped = None;
                 write_live(&self.hub.queue_path("live.json"), &l);
             }
         }
@@ -1416,6 +1454,10 @@ impl Lander {
 
 impl Drop for Lander {
     fn drop(&mut self) {
+        // Why it ended stays, for who wonders why nothing lands.
+        if self.live.lock().is_ok_and(|l| l.stopped.is_some()) {
+            return;
+        }
         let _ = fs::remove_file(self.hub.queue_path("live.json"));
     }
 }
@@ -1536,4 +1578,67 @@ fn open_bench(hub: &Repo, at: &Path, anew: bool) -> Result<Repo> {
     }
     b.set_remote(&hub.root)?;
     Ok(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What this computer has run out of is no change's fault, also when the
+    /// branch by itself would still pass: with little room left it does.
+    #[test]
+    fn rv114_what_runs_out_here_is_nobodys_fault() {
+        let d = tempfile::tempdir().unwrap();
+        let by = By {
+            person: Some("ann".into()),
+            ..Default::default()
+        };
+        let (root, hub) = (d.path().join("w"), d.path().join("hub"));
+        fs::create_dir(&root).unwrap();
+        let w = Repo::init(&root).unwrap();
+        fs::write(root.join(".sc-visibility"), "public **\n").unwrap();
+        fs::write(root.join(".sc-governance"), "branch main\ncheck a cd .\n").unwrap();
+        let opts = CommitOpts {
+            message: "start".into(),
+            by: by.clone(),
+            ..Default::default()
+        };
+        w.commit(&opts, None).unwrap();
+        Repo::init_bare(&hub, None).unwrap();
+        w.push(&hub, "main", &by, None, None).unwrap();
+        w.set_remote(&hub).unwrap();
+        w.switch("a", None, true, &by).unwrap();
+        fs::write(root.join("f"), "x").unwrap();
+        w.commit(&opts, None).unwrap();
+        let id = w.queue_add("a", "main", "", &by, None, None).unwrap().id;
+        let opts = LanderOpts {
+            retries: 0,
+            ..Default::default()
+        };
+        let mut l = Lander::start(&hub, &d.path().join("b"), opts, &by, None, None, None).unwrap();
+        let tip = l.follow().unwrap();
+        let entry = || w.queue_entry(id).unwrap();
+        let full = || io::Error::from(io::ErrorKind::StorageFull);
+        let faults: [&dyn Fn() -> RepoError; 5] = [
+            &|| full().into(),
+            &|| VaultError::Io(full()).into(),
+            &|| io::Error::from(io::ErrorKind::OutOfMemory).into(),
+            &|| io::Error::from(io::ErrorKind::ReadOnlyFilesystem).into(),
+            &|| RepoError::Computer("the shell is gone".into()),
+        ];
+        for f in faults {
+            let e = l.update(&entry(), "trying", |e, _| e.tries += 1);
+            assert_eq!(e.unwrap().unwrap().tries, 1);
+            let before = Queued {
+                tries: 0,
+                ..entry()
+            };
+            assert!(l.trouble(&before, &tip, f()).is_err());
+            assert_eq!((entry().state, entry().tries), (QueueState::Waiting, 0));
+        }
+        // Anything else is, as the branch by itself passes.
+        let odd = io::Error::from(io::ErrorKind::NotADirectory);
+        l.trouble(&entry(), &tip, odd.into()).unwrap();
+        assert_eq!(entry().state, QueueState::SentBack);
+    }
 }
