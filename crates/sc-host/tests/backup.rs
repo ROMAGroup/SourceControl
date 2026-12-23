@@ -17,8 +17,20 @@ fn place() -> (tempfile::TempDir, PathBuf) {
     (t, p)
 }
 
+/// [`DataDir::open`], patient: a program that another test starts holds this
+/// one's locks for a moment, until it runs.
+fn data(root: &Path, how: Use) -> DataDir {
+    for _ in 0..10_000 {
+        match DataDir::open(root, how) {
+            Err(DbError::InUse(_)) => std::thread::sleep(Duration::from_millis(1)),
+            other => return other.unwrap(),
+        }
+    }
+    panic!("{} is in use", root.display());
+}
+
 fn host(p: &Path) -> (DataDir, Db) {
-    let d = DataDir::open(p, Use::Host).unwrap();
+    let d = data(p, Use::Host);
     let db = Db::open(&d, Settings::default()).unwrap();
     db.write("tables", LONG, |tx| {
         tx.run(
@@ -77,7 +89,7 @@ fn t229_a_backup_made_under_load_is_one_moment_and_restores_row_by_row() {
         let made: Vec<PathBuf> = (0..4)
             .map(|_| {
                 std::thread::sleep(Duration::from_millis(30));
-                let beside = DataDir::open(&p, Use::Beside).unwrap();
+                let beside = data(&p, Use::Beside);
                 backup::backup(&beside, Keep::default()).unwrap()
             })
             .collect();
@@ -98,7 +110,7 @@ fn t229_a_backup_made_under_load_is_one_moment_and_restores_row_by_row() {
     drop((db, d));
 
     let want = rows(&made[2]);
-    let alone = DataDir::open(&p, Use::Alone).unwrap();
+    let alone = data(&p, Use::Alone);
     let aside = backup::restore(&alone, &made[2], false).unwrap().replaced;
     drop(alone);
     assert_eq!(rows(&p.join("host.db")), want);
@@ -156,7 +168,7 @@ fn t229_a_changed_backup_is_never_restored() {
             Some(n) => fs::write(&note, n).unwrap(),
             None => fs::remove_file(&note).unwrap(),
         }
-        let alone = DataDir::open(&p, Use::Alone).unwrap();
+        let alone = data(&p, Use::Alone);
         assert!(backup::restore(&alone, &b, false).is_err(), "{what}");
         drop(alone);
         assert_eq!(rows(&p.join("host.db")), before, "{what}");
@@ -176,7 +188,7 @@ fn t229_a_restore_that_stopped_half_way_keeps_the_host_from_starting_empty() {
     fs::rename(p.join("host.db"), p.join("moved.db")).unwrap();
     let e = DataDir::open(&p, Use::Host).unwrap_err().to_string();
     assert!(e.contains("restore"), "{e}");
-    let alone = DataDir::open(&p, Use::Alone).unwrap();
+    let alone = data(&p, Use::Alone);
     backup::restore(&alone, &b, false).unwrap();
     drop(alone);
     drop(host(&p));
@@ -290,7 +302,7 @@ fn damage_is_found_and_said() {
     assert!(said.to_lowercase().contains("damaged"), "{said}");
     // Such a database is not backed up as if it were good.
     assert_eq!(sc_host(&p, &["db", "backup"]).status.code(), Some(1));
-    let d = DataDir::open(&p, Use::Beside).unwrap();
+    let d = data(&p, Use::Beside);
     assert!(backup::list(&d).unwrap().is_empty());
 }
 
