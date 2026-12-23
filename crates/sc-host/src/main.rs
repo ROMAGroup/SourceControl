@@ -1,0 +1,198 @@
+//! The `sc-host` command. Exit codes: 0 done, 1 refused or a check failed,
+//! 2 wrong usage or an unsafe setup, 3 busy (try again).
+
+#![forbid(unsafe_code)]
+
+use clap::{Parser, Subcommand};
+use sc_host::backup::{self, Keep};
+use sc_host::dir::{DataDir, Use, free_space};
+use sc_host::{DbError, clock};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+#[derive(Parser)]
+#[command(
+    name = "sc-host",
+    version,
+    about = "Keeps SourceControl's shared repositories on ROMA's own machine"
+)]
+struct Cli {
+    /// The host's data directory (absolute; or set SC_HOST_DATA)
+    #[arg(long, global = true, value_name = "DIR")]
+    data: Option<PathBuf>,
+    /// Answer as JSON
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// The database: check it, back it up, put a backup back
+    Db {
+        #[command(subcommand)]
+        what: DbCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum DbCommand {
+    /// Look for damage in the whole database (also while the host runs)
+    Check,
+    /// Make a checked copy, then drop old ones (also while the host runs)
+    Backup,
+    /// Put a backup in place of the database (the host must be stopped)
+    Restore {
+        /// The backup (`backups/host-....db`)
+        file: PathBuf,
+        /// Only rehearse it: check the backup and open a scratch copy
+        #[arg(long)]
+        check: bool,
+    },
+    /// Size, free space and backups
+    Status,
+}
+
+/// What a command found: for a person, for a program, and whether it is good.
+struct Answer {
+    text: String,
+    json: Value,
+    good: bool,
+}
+
+fn good(text: String, json: Value) -> Answer {
+    Answer {
+        text,
+        json,
+        good: true,
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let data = cli
+        .data
+        .or_else(|| std::env::var_os("SC_HOST_DATA").map(PathBuf::from))
+        .filter(|p| !p.as_os_str().is_empty());
+    let answer = match (data, cli.command) {
+        (None, _) => Err(DbError::Unsafe(
+            "say where the host's data is: --data DIR or SC_HOST_DATA".into(),
+        )),
+        (Some(d), Command::Db { what }) => db(&d, what),
+    };
+    match answer {
+        Ok(a) => {
+            let out = if cli.json { a.json.to_string() } else { a.text };
+            println!("{out}");
+            ExitCode::from(u8::from(!a.good))
+        }
+        Err(e) => {
+            if cli.json {
+                println!("{}", json!({ "error": e.to_string() }));
+            } else {
+                eprintln!("error: {e}");
+            }
+            ExitCode::from(match e {
+                DbError::Unsafe(_) | DbError::InUse(_) | DbError::Newer { .. } => 2,
+                e if e.passing() => 3,
+                _ => 1,
+            })
+        }
+    }
+}
+
+fn mb(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / 1e6)
+}
+
+fn db(data: &std::path::Path, what: DbCommand) -> Result<Answer, DbError> {
+    let how = match what {
+        DbCommand::Restore { check: false, .. } => Use::Alone,
+        _ => Use::Beside,
+    };
+    if !data.exists() {
+        return Err(DbError::Unsafe(format!(
+            "there is no data directory at {}",
+            data.display()
+        )));
+    }
+    let d = DataDir::open(data, how)?;
+    match what {
+        DbCommand::Check => {
+            let found = backup::check_database(&d)?;
+            Ok(Answer {
+                text: if found.is_empty() {
+                    "the database is sound".into()
+                } else {
+                    format!(
+                        "the database is DAMAGED:\n  {}\nStop the host and restore a backup.",
+                        found.join("\n  ")
+                    )
+                },
+                json: json!({ "ok": found.is_empty(), "problems": found }),
+                good: found.is_empty(),
+            })
+        }
+        DbCommand::Backup => {
+            let p = backup::backup(&d, Keep::default())?;
+            let n = backup::read_note(&p)?;
+            Ok(good(
+                format!("backed up to {} ({}, checked)", p.display(), mb(n.bytes)),
+                json!({ "backup": p, "bytes": n.bytes, "schema": n.schema, "at": n.at }),
+            ))
+        }
+        DbCommand::Restore { file, check: true } => {
+            let n = backup::check(&file)?;
+            let rows: u64 = n.tables.values().map(|t| t.rows).sum();
+            Ok(good(
+                format!(
+                    "this backup can be restored: {rows} rows in {} tables, made {}",
+                    n.tables.len(),
+                    clock::stamp(n.at)
+                ),
+                json!({ "ok": true, "rows": rows, "at": n.at, "schema": n.schema }),
+            ))
+        }
+        DbCommand::Restore { file, check: false } => {
+            let aside = backup::restore(&d, &file)?;
+            Ok(good(
+                format!(
+                    "restored; the database that was there is in {}",
+                    aside.display()
+                ),
+                json!({ "ok": true, "replaced": aside }),
+            ))
+        }
+        DbCommand::Status => {
+            let size = |s: &str| {
+                let mut p = d.db().into_os_string();
+                p.push(s);
+                std::fs::metadata(p).map_or(0, |m| m.len())
+            };
+            let (bytes, wal, free) = (size(""), size("-wal"), free_space(d.root())?);
+            let all = backup::list(&d)?;
+            let newest = all.first().map(|p| backup::read_note(p)).transpose()?;
+            let age = newest
+                .as_ref()
+                .map(|n| (clock::now_ms() - n.at) / 3_600_000);
+            Ok(good(
+                format!(
+                    "database {}, log {}, free disk {}\nbackups: {}{}",
+                    mb(bytes),
+                    mb(wal),
+                    mb(free),
+                    all.len(),
+                    age.map_or(" (make one: sc-host db backup)".into(), |h| format!(
+                        ", the newest {h} h old"
+                    ))
+                ),
+                json!({
+                    "bytes": bytes, "wal_bytes": wal, "free_bytes": free,
+                    "backups": all.len(), "newest_backup_at": newest.map(|n| n.at),
+                }),
+            ))
+        }
+    }
+}

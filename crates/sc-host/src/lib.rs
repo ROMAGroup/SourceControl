@@ -1,0 +1,15 @@
+//! SourceControl's host: the program on ROMA's own machine that keeps the
+//! shared repositories and lets people and agents reach them. How it works,
+//! how to run it and what is not done yet: `docs/host.md`.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+pub mod backup;
+pub mod clock;
+pub mod db;
+pub mod dir;
+pub mod error;
+mod schema;
+
+pub use error::DbError;
