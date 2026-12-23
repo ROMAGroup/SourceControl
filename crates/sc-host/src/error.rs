@@ -17,10 +17,9 @@ pub enum DbError {
     /// The time limit passed while it still waited its turn. Nothing was done.
     #[error("no answer within the time limit; nothing was changed")]
     TooLate,
-    /// It had started when the caller stopped waiting, so it may be saved.
-    #[error(
-        "no answer within the time limit, and the change may have been saved: ask again with the same request id"
-    )]
+    /// It had started when the caller stopped waiting, or the disk failed
+    /// while it was saved: a restart shows whether it is there.
+    #[error("nobody knows yet whether the change was saved: ask again with the same request id")]
     Unsure,
     /// One statement ran longer than allowed and was stopped.
     #[error("{0} took too long and was stopped; nothing was changed")]
@@ -40,8 +39,11 @@ pub enum DbError {
     /// A request id came back with a different request.
     #[error("this request id was already used for a different request")]
     Reused,
-    /// The database file is damaged. Nothing more is written to it.
-    #[error("the database is damaged ({0}): stop the host and restore a backup")]
+    /// The database is damaged, or a save failed half way. Nothing more is
+    /// written to it.
+    #[error(
+        "the database is damaged ({0}): stop the host, and restore a backup if it does not start again"
+    )]
     Damaged(String),
     /// Written by a newer version.
     #[error(
@@ -91,6 +93,7 @@ impl DbError {
         match self {
             DbError::Full => DbError::Full,
             DbError::Closed => DbError::Closed,
+            DbError::Unsure => DbError::Unsure,
             DbError::Damaged(w) => DbError::Damaged(w.clone()),
             DbError::Busy { retry_after } => DbError::Busy {
                 retry_after: *retry_after,

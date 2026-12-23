@@ -294,6 +294,21 @@ fn t223_the_log_stays_small_while_reads_overlap() {
 }
 
 #[test]
+fn t221_a_save_waits_for_the_disk_and_sql_cannot_edit_the_file_itself() {
+    let h = Host::new();
+    let (_d, db) = h.open(Settings::default());
+    let sync = db.write("sync", LONG, |tx| {
+        tx.one("PRAGMA synchronous", [], |r| r.get::<_, i64>(0))
+    });
+    assert_eq!(sync.unwrap(), Some(2), "FULL: a flush at every save");
+    let edit = db.write("edit the schema", LONG, |tx| {
+        tx.one("PRAGMA writable_schema = 1", [], |_| Ok(()))?;
+        tx.run("UPDATE sqlite_schema SET sql = 'nonsense'", [])
+    });
+    assert!(edit.is_err(), "the schema can be edited: {edit:?}");
+}
+
+#[test]
 fn t224_a_full_disk_loses_only_the_write_that_did_not_fit() {
     let h = Host::new();
     let (_d, db) = h.open(Settings {

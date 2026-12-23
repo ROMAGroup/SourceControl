@@ -15,7 +15,7 @@ use crate::dir::{self, DataDir};
 use crate::error::DbError;
 use crate::schema::{self, STEPS, Step};
 use rusqlite::config::DbConfig;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Params, Row};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Params, Row, ffi};
 use serde::{Serialize, de::DeserializeOwned};
 use std::collections::VecDeque;
 use std::ops::Deref;
@@ -80,6 +80,8 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// back at any moment.
 const ANSWER_SAFE: Duration = Duration::from_secs(3600);
 const SLOW_KEPT: usize = 50;
+/// Why nothing is written after a save that failed on its way to the disk.
+const DISK_FAILED: &str = "the disk failed while saving";
 
 /// A panic in one operation is caught before it can leave shared state half
 /// changed, so a poisoned lock holds good data.
@@ -97,7 +99,7 @@ pub struct View<'a> {
 
 impl View<'_> {
     fn check<T>(&self, r: rusqlite::Result<T>) -> Result<T> {
-        r.map_err(|e| self.broken.note(e.into()))
+        r.map_err(|e| self.broken.note(e))
     }
 
     /// The first row, if there is one.
@@ -153,11 +155,32 @@ impl Tx<'_> {
 struct Broken(OnceLock<&'static str>);
 
 impl Broken {
-    fn note(&self, e: DbError) -> DbError {
-        if matches!(e, DbError::Damaged(_)) {
+    fn note(&self, e: rusqlite::Error) -> DbError {
+        // A flush inside a statement (a large write reaches the log early)
+        // counts like one at the end.
+        let flush = e.sqlite_error().is_some_and(|e| {
+            [ffi::SQLITE_IOERR_FSYNC, ffi::SQLITE_IOERR_DIR_FSYNC].contains(&e.extended_code.get())
+        });
+        let e = DbError::from(e);
+        if flush {
+            let _ = self.0.set(DISK_FAILED);
+        } else if matches!(e, DbError::Damaged(_)) {
             let _ = self.0.set("SQLite reports corruption");
         }
         e
+    }
+
+    /// [`Broken::note`] for the end of a save. After a failed flush nobody
+    /// knows what reached the disk, and going on could put saved changes
+    /// behind a gap.
+    fn note_save(&self, e: rusqlite::Error) -> DbError {
+        match self.note(e) {
+            DbError::NotSaved(_) => {
+                let _ = self.0.set(DISK_FAILED);
+                DbError::Unsure
+            }
+            e => e,
+        }
     }
 
     fn check(&self) -> Result<()> {
@@ -316,6 +339,10 @@ struct Shared {
     busy: AtomicU64,
     slow: Mutex<VecDeque<Slow>>,
     broken: Broken,
+    /// The tests' failing disk: the next save reaches the log and is then
+    /// answered like a flush that failed.
+    #[cfg(test)]
+    fail_flush: std::sync::atomic::AtomicBool,
 }
 
 /// An open database. Dropping it finishes the writes that wait and closes it.
@@ -346,6 +373,9 @@ pub(crate) fn connect(path: &Path, write: bool) -> Result<Connection> {
     c.busy_timeout(BUSY_TIMEOUT)?;
     c.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
     c.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
+    // A start that is refused leaves the log as it was; only [`Writer::work`]
+    // empties and removes it, when all went well.
+    c.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     c.pragma_update(None, "cell_size_check", true)?;
     c.pragma_update(None, "foreign_keys", true)?;
     c.set_prepared_statement_cache_capacity(128);
@@ -454,6 +484,8 @@ impl Db {
             busy: AtomicU64::new(0),
             slow: Mutex::default(),
             broken: Broken::default(),
+            #[cfg(test)]
+            fail_flush: Default::default(),
             set,
         });
         for _ in 0..shared.set.readers.max(1) {
@@ -802,6 +834,11 @@ impl Writer {
             self.empty_log(false);
         }
         self.empty_log(true);
+        // What came of the last flush is for the next start to find out.
+        if self.s.broken.check().is_ok() {
+            self.conn
+                .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
+        }
         // Readers first: the last connection to close removes the log.
         {
             let mut pool = hold(&self.s.pool);
@@ -810,6 +847,16 @@ impl Writer {
         }
         self.s.pool_changed.notify_all();
         self.conn.close().map_err(|(_, e)| e.into())
+    }
+
+    fn commit(&self) -> rusqlite::Result<()> {
+        self.conn.execute_batch("COMMIT")?;
+        #[cfg(test)]
+        if self.s.fail_flush.swap(false, SeqCst) {
+            let e = ffi::Error::new(ffi::SQLITE_IOERR_FSYNC);
+            return Err(rusqlite::Error::SqliteFailure(e, None));
+        }
+        Ok(())
     }
 
     /// Runs `first` and what waits behind it, saves them together, answers.
@@ -827,6 +874,9 @@ impl Writer {
                 .is_ok();
             if claimed && item.until <= Instant::now() {
                 item.work.answer(Some(DbError::TooLate));
+            } else if claimed && let Err(e) = self.s.broken.check() {
+                // It waited here when an earlier save failed.
+                item.work.answer(Some(e));
             } else if claimed {
                 let (work, keep, end) = self.one(item, ran.is_empty());
                 ran.push(work);
@@ -843,16 +893,14 @@ impl Writer {
         if ran.is_empty() {
             return;
         }
+        if lost.is_none() {
+            // One of them may have met damage: then none is saved.
+            lost = self.s.broken.check().err();
+        }
         if lost.is_none()
-            && let Err(e) = self.conn.execute_batch("COMMIT")
+            && let Err(e) = self.commit()
         {
-            let e = self.s.broken.note(e.into());
-            if matches!(&e, DbError::NotSaved(_)) {
-                // After a failed flush nobody knows what reached the disk.
-                // Going on could put saved changes behind a gap.
-                let _ = self.s.broken.0.set("the disk failed while saving");
-            }
-            lost = Some(e);
+            lost = Some(self.s.broken.note_save(e));
         }
         self.stop.off();
         if lost.is_some() {
@@ -909,6 +957,9 @@ impl Writer {
     /// that overlap that moment never comes. So new reads wait until the
     /// running ones, which have a time limit, are done.
     fn empty_log(&mut self, now: bool) {
+        if self.s.broken.check().is_err() {
+            return;
+        }
         if !now {
             let small = self.s.wal_bytes() < self.s.set.wal_max;
             if small || self.again.is_some_and(|t| Instant::now() < t) {
@@ -935,9 +986,121 @@ impl Writer {
         let ok = matches!(done, Ok(0));
         self.again = (!ok).then(|| Instant::now() + Duration::from_secs(5));
         if let Err(e) = done {
-            self.s.broken.note(e.into());
+            self.s.broken.note(e);
         }
         hold(&self.s.pool).paused = false;
         self.s.pool_changed.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dir::Use;
+    use std::sync::mpsc::channel;
+
+    const LONG: Duration = Duration::from_secs(30);
+
+    fn place() -> (tempfile::TempDir, PathBuf) {
+        let t = tempfile::tempdir().unwrap();
+        let p = std::fs::canonicalize(t.path()).unwrap().join("data");
+        (t, p)
+    }
+
+    fn open(p: &Path, set: Settings) -> (DataDir, Arc<Db>) {
+        let d = DataDir::open(p, Use::Host).unwrap();
+        let db = Db::open(&d, set).unwrap();
+        db.write("table", LONG, |tx| {
+            tx.run("CREATE TABLE IF NOT EXISTS t (x INTEGER) STRICT", [])
+        })
+        .unwrap();
+        (d, Arc::new(db))
+    }
+
+    fn put(db: &Db, x: i64) -> Result<usize> {
+        db.write("put", LONG, move |tx| {
+            tx.run("INSERT INTO t VALUES (?1)", [x])
+        })
+    }
+
+    fn all(db: &Db) -> Vec<i64> {
+        db.read("all", |v| {
+            v.all("SELECT x FROM t ORDER BY x", [], |r| r.get(0))
+        })
+        .unwrap_or_else(|e: DbError| panic!("{e}"))
+    }
+
+    #[test]
+    fn t221_a_failed_flush_is_never_answered_nothing_changed_and_is_the_last_write() {
+        let (_t, p) = place();
+        // No gathering: each write is a save of its own.
+        let (d, db) = open(
+            &p,
+            Settings {
+                gather: Duration::ZERO,
+                ..Settings::default()
+            },
+        );
+        put(&db, 1).unwrap();
+        let (go, wait) = channel::<()>();
+        let (began, running) = channel();
+        let first = {
+            let db = db.clone();
+            std::thread::spawn(move || {
+                db.write("fails to flush", LONG, move |tx| {
+                    began.send(()).unwrap();
+                    let _ = wait.recv();
+                    tx.run("INSERT INTO t VALUES (2)", [])
+                })
+            })
+        };
+        running.recv().unwrap();
+        let waiting = {
+            let db = db.clone();
+            std::thread::spawn(move || put(&db, 3))
+        };
+        while db.status().waiting == 0 {
+            std::thread::yield_now();
+        }
+        db.shared.fail_flush.store(true, SeqCst);
+        go.send(()).unwrap();
+        let told = first.join().unwrap().unwrap_err();
+        assert!(matches!(told, DbError::Unsure), "{told}");
+        // The one that already waited, and any later one.
+        for told in [waiting.join().unwrap(), put(&db, 4)] {
+            assert!(matches!(told, Err(DbError::Damaged(_))), "{told:?}");
+        }
+        let file = || std::fs::read(p.join(dir::DB_FILE)).unwrap();
+        let before = file();
+        db.close().unwrap();
+        assert!(file() == before, "closing wrote to the database");
+        drop((db, d));
+        let (_d, db) = open(&p, Settings::default());
+        assert_eq!(all(&db), [1, 2], "2 was in the log, 3 and 4 never written");
+        put(&db, 5).unwrap();
+    }
+
+    #[test]
+    fn t222_a_write_whose_time_ran_out_in_the_queue_is_not_started() {
+        let (_t, p) = place();
+        let (_d, db) = open(&p, Settings::default());
+        // Its caller has not noticed yet: only the time tells.
+        let (to, answer) = sync_channel(1);
+        let item = Item {
+            name: "late",
+            state: Arc::new(AtomicU8::new(WAITING)),
+            until: Instant::now(),
+            work: Box::new(Typed {
+                name: "late",
+                f: Some(|tx: &Tx<'_>| tx.run("INSERT INTO t VALUES (1)", [])),
+                out: None,
+                to,
+            }),
+        };
+        db.shared.waiting.fetch_add(1, SeqCst);
+        hold(&db.queue).as_ref().unwrap().try_send(item).unwrap();
+        let told: Result<usize> = answer.recv_timeout(LONG).unwrap();
+        assert!(matches!(told, Err(DbError::TooLate)), "{told:?}");
+        assert_eq!(all(&db), [0i64; 0]);
     }
 }
