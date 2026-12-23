@@ -1161,7 +1161,7 @@ fn rv114_the_approvers_own_failed_try_does_not_send_it_back() {
     let tool = tempfile::NamedTempFile::new().unwrap();
     let t = tool.path().display().to_string();
     let mut q = Q::new(&format!(
-        "branch main\ncheck tests test -e {t} && {{ ! test -e tests/expected.txt || cmp src/value.txt tests/expected.txt; }}\napprover bob {}\n",
+        "branch main\ncheck tests test -e '{t}' && {{ ! test -e tests/expected.txt || cmp src/value.txt tests/expected.txt; }}\napprover bob {}\n",
         gov::public_key_hex(&bob).unwrap()
     ));
     let files = |v| [("src/value.txt", v), ("tests/expected.txt", v)];
