@@ -171,9 +171,10 @@ says first how many objects it has for you and their bytes; `sc` takes only
 objects it asked for, each once, and no more than that. It does not judge
 whether that is too much: a host can hold more than your disk.
 
-**When it breaks.** `sc` connects again, 5 times with growing pauses, and
-objects that arrived are not sent twice. One large file starts again from its
-beginning. A push whose answer was lost asks for the answer: it is done once,
+**When it breaks.** `sc` connects again, 7 times with growing pauses (two
+minutes in all), and the tries count anew whenever something arrived for good.
+Objects that arrived are not sent twice, and a file goes on where it was once a
+megabyte of it came, also after `sc` itself was stopped. A push whose answer was lost asks for the answer: it is done once,
 and that is remembered for 7 days. An upload nobody goes on with ends a day
 after its last bytes, or after 10 minutes if none came, and gives its room
 back. The same push from two connections at once: the later one goes on, the
@@ -420,7 +421,6 @@ requests that changed them.
 - **`sc land` and the landing queue.** Needed: requests to put a pushed branch
   in the queue, follow it and take it out, with the token's name; and a job
   that lets the queue go on. The queue keeps its own files and rules.
-- Going on inside one large file after a break.
 - A backup of the repositories themselves, and forgetting objects no branch
   needs.
 - **Windows** was compiled for, never run.

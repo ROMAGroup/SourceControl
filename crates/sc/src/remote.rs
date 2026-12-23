@@ -10,7 +10,8 @@ use crate::packet::{self, Kind, PIECE_HEADER, Piece};
 use crate::repo::{By, Incoming, Outgoing, Records, Repo, RepoError, SyncResult};
 use crate::sync::{Ask, FaultKind, Fetched, OFFER, PART, Pushed, Refs, Upload};
 use crate::vault::Vault;
-use std::collections::HashSet;
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -22,12 +23,14 @@ pub const HOST_CA: &str = "SC_HOST_CA";
 pub const TOKEN: &str = "SC_TOKEN";
 
 /// Tries after a connection that broke, with these pauses.
-const PAUSES: [Duration; 5] = [
+const PAUSES: [Duration; 7] = [
     Duration::from_millis(200),
     Duration::from_secs(1),
     Duration::from_secs(3),
     Duration::from_secs(10),
     Duration::from_secs(20),
+    Duration::from_secs(30),
+    Duration::from_secs(60),
 ];
 
 /// Why something with a host did not work.
@@ -91,6 +94,12 @@ pub struct Remote {
     repository: String,
     token: String,
     pauses: Vec<Duration>,
+    /// Whether the connection before the one under way brought the work
+    /// forward.
+    moved: Cell<bool>,
+    /// How many objects were missing when this was asked last, and how many
+    /// bytes of them were there.
+    last: Cell<Option<(usize, u64)>>,
 }
 
 /// Splits `sc://host[:port]/repository`.
@@ -144,6 +153,8 @@ impl Remote {
             repository,
             token: token.to_string(),
             pauses: PAUSES.to_vec(),
+            moved: Cell::new(false),
+            last: Cell::new(None),
         })
     }
 
@@ -162,9 +173,13 @@ impl Remote {
     }
 
     /// Does `f` on a connection, and again on a new one when that may help.
+    /// The tries count anew whenever something arrived for good: over a line
+    /// that breaks every few minutes a large transfer needs many.
     async fn persist<T>(&self, mut f: impl AsyncFnMut(&mut Client) -> Result<T>) -> Result<T> {
         let mut pauses = self.pauses.iter().copied();
+        self.last.set(None);
         loop {
+            self.moved.set(false);
             let done = async {
                 let mut c = Client::connect(&self.at, Some(self.token.clone())).await?;
                 f(&mut c).await
@@ -174,11 +189,24 @@ impl Remote {
                 Ok(t) => return Ok(t),
                 Err(e) => e,
             };
+            if self.moved.get() {
+                pauses = self.pauses.iter().copied();
+            }
             let (Some(least), Some(pause)) = (e.again(), pauses.next()) else {
                 return Err(e);
             };
             tokio::time::sleep(pause.max(least)).await;
         }
+    }
+
+    /// Compares what is still missing with what was missing on the last
+    /// connection. Bytes that went out or came in do not count: they may be
+    /// lost again with it, every time.
+    fn note(&self, missing: &[(String, u64)]) {
+        let now = (missing.len(), missing.iter().map(|m| m.1).sum::<u64>());
+        let before = self.last.replace(Some(now));
+        let nearer = |b: (usize, u64)| now.0 < b.0 || now.0 == b.0 && now.1 > b.1;
+        self.moved.set(before.is_some_and(nearer));
     }
 
     /// [`Repo::push`] to the host. The host's name for the pusher is the
@@ -253,8 +281,9 @@ impl Remote {
         for part in out.objects.chunks(OFFER) {
             let list = packet::id_list(part).ok_or(HostError::Strange("a bad id here"))?;
             c.send(Kind::Offer, list).await?;
-            wanted.extend(c.ids(Kind::Want).await?);
+            wanted.extend(c.wants().await?);
         }
+        self.note(&wanted);
         send_objects(c, repo, &wanted).await?;
         let finish = Ask::Finish {
             upload: up.upload,
@@ -278,14 +307,21 @@ impl Remote {
                 .into());
             }
             let parcel = Repo::parcel(&dir, &refs.id, into)?;
+            let mut halves = parcel.halves()?;
+            let mut missing = Vec::new();
             let mut due = Due { left: objects, ids: HashSet::new(), bytes };
             while let Some(offered) = c.offer().await? {
                 let lacking = parcel.lacking(&offered);
                 due.offered(offered.len(), &lacking)?;
-                let list = packet::id_list(&lacking).ok_or(HostError::Strange("a bad id"))?;
+                let from = |id: &String| halves.get(id).map_or(0, Incoming::got);
+                let wants: Vec<_> = lacking.iter().map(|i| (i.clone(), from(i))).collect();
+                let list = packet::want_list(&wants).ok_or(HostError::Strange("a bad id"))?;
                 c.send(Kind::Want, list).await?;
+                missing.extend(wants);
             }
-            let records: Vec<Records> = receive_objects(c, &parcel, due).await?;
+            self.note(&missing);
+            let records: Vec<Records> =
+                receive_objects(c, &parcel, &mut halves, due).await?;
             parcel.seal_parcel(&refs.head, &refs.branches, &records)?;
             Ok(parcel)
         })
@@ -335,14 +371,14 @@ impl Remote {
     }
 }
 
-/// Sends `ids`, many small ones to a message.
-async fn send_objects(c: &mut Client, repo: &Repo, ids: &[String]) -> Result<()> {
+/// Sends `wants`, many small ones to a message.
+async fn send_objects(c: &mut Client, repo: &Repo, wants: &[(String, u64)]) -> Result<()> {
     let mut frame = Vec::new();
-    for hex in ids {
+    for (hex, from) in wants {
         let id = crate::crypto::unhex(hex)
             .and_then(|b| <[u8; 32]>::try_from(b).ok())
             .ok_or(HostError::Strange("it wants something that is no object"))?;
-        let mut from = 0;
+        let mut from = *from;
         loop {
             if frame.len() + PIECE_HEADER + 1024 > PART {
                 c.send(Kind::Part, std::mem::take(&mut frame)).await?;
@@ -372,10 +408,12 @@ async fn send_objects(c: &mut Client, repo: &Repo, ids: &[String]) -> Result<()>
 }
 
 /// Puts the pieces of one [`Kind::Part`] frame where they belong. Objects come
-/// one after the other, each from its beginning; `now` is the one under way.
-/// Both sides receive with this. Returns the ids that are whole now.
+/// one after the other, each from its beginning or, if that is among `halves`,
+/// from its end; `now` is the one under way. Both sides receive with this.
+/// Returns how many are whole now.
 pub fn take_in(
     parcel: &Repo,
+    halves: &mut HashMap<String, Incoming>,
     now: &mut Option<Incoming>,
     payload: &[u8],
 ) -> std::result::Result<usize, RepoError> {
@@ -386,6 +424,10 @@ pub fn take_in(
         let mut o = match now.take() {
             Some(o) if o.id() == id && o.got() == p.from => o,
             None if p.from == 0 => parcel.incoming(&id, p.total)?,
+            None => halves
+                .remove(&id)
+                .and_then(|o| o.goes_on(p.from, p.total))
+                .ok_or_else(|| bad("the end of something it was not asked for"))?,
             _ => return Err(bad("pieces out of order")),
         };
         o.add(p.bytes)?;
@@ -431,11 +473,11 @@ impl Due {
     /// Looks at objects before any of them is stored.
     fn arrives(&mut self, payload: &[u8]) -> std::result::Result<(), RepoError> {
         for p in packet::pieces(payload).unwrap_or_default() {
-            if p.from > 0 {
-                continue; // [`take_in`] knows what it belongs to.
-            }
             let id = crate::crypto::hex(&p.id);
             if !self.ids.remove(&id) {
+                if p.from > 0 {
+                    continue; // [`take_in`] knows what it belongs to.
+                }
                 return Err(Self::bad(format_args!(
                     "object {}, which it was not asked for",
                     &id[..12]
@@ -450,13 +492,18 @@ impl Due {
 }
 
 /// Receives objects until the host's last answer.
-async fn receive_objects(c: &mut Client, parcel: &Repo, mut due: Due) -> Result<Vec<Records>> {
+async fn receive_objects(
+    c: &mut Client,
+    parcel: &Repo,
+    halves: &mut HashMap<String, Incoming>,
+    mut due: Due,
+) -> Result<Vec<Records>> {
     let mut now = None;
     loop {
         match c.part_or_answer().await? {
             Ok(payload) => {
                 due.arrives(&payload)?;
-                take_in(parcel, &mut now, &payload)?;
+                take_in(parcel, halves, &mut now, &payload)?;
             }
             Err(_) if now.is_some() || !due.ids.is_empty() => {
                 return Err(Due::bad("less than it had offered").into());

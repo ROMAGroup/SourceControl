@@ -239,6 +239,33 @@ pub fn id_list(ids: &[String]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// A payload that says which objects are wanted, and from which byte on: more
+/// than 0 for one of which the receiver has the beginning. `None` if an id is
+/// none.
+pub fn want_list(wants: &[(String, u64)]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(wants.len() * 40);
+    for (id, from) in wants {
+        out.extend(crate::crypto::unhex(id).filter(|b| b.len() == 32)?);
+        out.extend(from.to_be_bytes());
+    }
+    Some(out)
+}
+
+/// Reads a [`want_list`].
+pub fn wants(p: &[u8]) -> Option<Vec<(String, u64)>> {
+    let (all, []) = p.as_chunks::<40>() else {
+        return None;
+    };
+    let one = |b: &[u8; 40]| {
+        let (id, from) = b.split_first_chunk::<32>()?;
+        Some((
+            crate::crypto::hex(id),
+            u64::from_be_bytes(from.try_into().ok()?),
+        ))
+    };
+    all.iter().map(one).collect()
+}
+
 /// Parsed header. Validated before any payload byte is buffered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Header {

@@ -111,11 +111,11 @@ impl Client {
         Ok(f)
     }
 
-    /// The list of ids that comes next, in a message of kind `want`.
-    pub(crate) async fn ids(&mut self, want: Kind) -> Result<Vec<String>, HostError> {
+    /// What the host wants of an offer, and from which byte on.
+    pub(crate) async fn wants(&mut self) -> Result<Vec<(String, u64)>, HostError> {
         let f = self.of_this().await?;
-        (f.kind == want)
-            .then(|| crate::packet::ids(&f.payload))
+        (f.kind == Kind::Want)
+            .then(|| crate::packet::wants(&f.payload))
             .flatten()
             .ok_or(HostError::Strange("not the list that belongs here"))
     }

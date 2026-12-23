@@ -820,10 +820,22 @@ fn t247_a_client_takes_only_what_it_asked_for_and_the_host_announced() {
     };
     let (x, y) = (object(100), object(200));
     let all = x.2 + y.2;
+    // Of one that was wanted from its beginning, only the end.
+    let mut tail = Vec::new();
+    Piece {
+        id: packet::id_list(std::slice::from_ref(&x.0))
+            .unwrap()
+            .try_into()
+            .unwrap(),
+        total: x.2,
+        from: 50,
+        bytes: &[b'x'; 10],
+    }
+    .put(&mut tail);
     let ids = |l: &[&(String, Vec<u8>, u64)]| l.iter().map(|o| o.0.clone()).collect::<Vec<_>>();
     // What it does, what is said of it, and how much may be stored by then.
     type Case<'a> = (&'a str, u64, u64, Vec<Vec<String>>, Vec<&'a Vec<u8>>, u64);
-    let cases: [Case; 7] = [
+    let cases: [Case; 8] = [
         ("not asked for", 1, 9000, vec![ids(&[&x])], vec![&y.1], 0),
         (
             "not asked for",
@@ -832,6 +844,14 @@ fn t247_a_client_takes_only_what_it_asked_for_and_the_host_announced() {
             vec![ids(&[&x])],
             vec![&x.1, &x.1],
             x.2,
+        ),
+        (
+            "end of something it was not asked for",
+            1,
+            9000,
+            vec![ids(&[&x])],
+            vec![&tail],
+            0,
         ),
         (
             "more bytes than",
@@ -962,11 +982,44 @@ fn t233_a_repository_opens_only_for_who_may() {
         let refs: Refs = sc::sync::read(&c.recv().await.unwrap().unwrap()).unwrap();
         assert_eq!(refs.branches.len(), 1);
         assert_eq!(c.recv().await.unwrap().unwrap().kind, Kind::Offer);
-        c.send(&Frame::new(Kind::Want, 1, vec![7; 32]).unwrap())
+        c.send(&Frame::new(Kind::Want, 1, vec![7; 40]).unwrap())
             .await
             .unwrap();
         assert_eq!(c.recv().await.unwrap().unwrap().kind, Kind::Error);
     });
+    w.end();
+}
+
+/// Wants all that `offer` offers, from byte `from` on.
+fn want_all(offer: &Frame, from: u64) -> Frame {
+    let ids = packet::ids(&offer.payload).unwrap().into_iter();
+    let wants: Vec<_> = ids.map(|i| (i, from)).collect();
+    Frame::new(Kind::Want, 1, packet::want_list(&wants).unwrap()).unwrap()
+}
+
+#[test]
+fn t247_a_place_no_object_has_is_refused() {
+    let w = World::new(|_| {});
+    let ada = w.h.token("ada").1;
+    let a = fresh(&w.work.join("a"), "ada");
+    w.remote(&ada, "game").push(&a, "main").unwrap();
+    for from in [1 << 20, 1 << 62, u64::MAX] {
+        w.rt.block_on(async {
+            let mut c = raw_hello(&w, &ada).await;
+            let ask = Ask::Fetch {
+                repository: "game".into(),
+                have: vec![],
+            };
+            let ask = sc::sync::frame(Kind::Ask, 1, &ask).unwrap();
+            c.send(&ask).await.unwrap();
+            c.recv().await.unwrap().unwrap();
+            let offer = c.recv().await.unwrap().unwrap();
+            c.send(&want_all(&offer, from)).await.unwrap();
+            assert_eq!(c.recv().await.unwrap().unwrap().kind, Kind::End);
+            let f = c.recv().await.unwrap().unwrap();
+            assert_eq!(f.kind, Kind::Error, "{from}");
+        });
+    }
     w.end();
 }
 
@@ -1421,10 +1474,7 @@ fn t244_a_token_revoked_during_a_transfer_ends_it_there() {
         let end = loop {
             let f = c.recv().await.unwrap().unwrap();
             match f.kind {
-                Kind::Offer => c
-                    .send(&Frame::new(Kind::Want, 1, f.payload).unwrap())
-                    .await
-                    .unwrap(),
+                Kind::Offer => c.send(&want_all(&f, 0)).await.unwrap(),
                 Kind::Part => {
                     parts += 1;
                     if parts == 1 {
@@ -1797,13 +1847,109 @@ fn t249_a_parcel_cut_off_while_it_was_made_is_made_again() {
     std::fs::remove_file(at.join(".sc/config.json")).unwrap();
     let p = Repo::parcel(&at, &id, &into).unwrap();
     assert_eq!(p.id(), id);
-    // A file that was cut off half way takes no room from the next try.
-    let half = p.incoming(&"ab".repeat(32), 1000).unwrap();
-    std::mem::forget(half);
-    let objects = at.join(".sc/objects");
-    assert!(uploads::size_of(&objects).unwrap() > 0);
-    p.drop_halves().unwrap();
-    assert_eq!(uploads::size_of(&objects).unwrap(), 0);
+    // The beginning of a small file is not kept.
+    let mut half = p.incoming(&"ab".repeat(32), 1000).unwrap();
+    half.add(b"sc-blob\nx").unwrap();
+    let halves = || std::fs::read_dir(at.join(".sc/halves")).unwrap().count();
+    assert_eq!(halves(), 1);
+    drop(half);
+    assert_eq!(halves(), 0);
+}
+
+/// Passes bytes on to a host, both ways, and breaks each connection after
+/// `each` of them. Counts what went through.
+fn breaks_every(port: u16, each: u64, through: Arc<AtomicU64>) -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for c in l.incoming() {
+            let c = c.unwrap();
+            let h = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let left = Arc::new(AtomicU64::new(each));
+            for (from, to) in [(&c, &h), (&h, &c)] {
+                let (mut from, mut to) = (from.try_clone().unwrap(), to.try_clone().unwrap());
+                let (left, through) = (left.clone(), through.clone());
+                std::thread::spawn(move || {
+                    let mut b = [0u8; 4096];
+                    while let Ok(n @ 1..) = from.read(&mut b) {
+                        through.fetch_add(n as u64, SeqCst);
+                        let on = left.fetch_update(SeqCst, SeqCst, |l| l.checked_sub(n as u64));
+                        if on.is_err() || to.write_all(&b[..n]).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = from.shutdown(std::net::Shutdown::Both);
+                    let _ = to.shutdown(std::net::Shutdown::Both);
+                });
+            }
+        }
+    });
+    at
+}
+
+/// A line that never holds long enough for the whole file, as on a train or
+/// from another country: more breaks than tries, and one file.
+#[test]
+fn t249_a_large_file_gets_through_a_line_that_keeps_breaking() {
+    let w = World::new(|_| {});
+    let bob = w.h.token("bob").1;
+    let a = fresh(&w.work.join("a"), "bob");
+    let noise: Vec<u8> = (0..5_000_000u32)
+        .flat_map(|n| n.wrapping_mul(2_654_435_761).to_le_bytes())
+        .collect();
+    let size = noise.len() as u64;
+    put(&a, "big", &noise);
+    commit(&a, &by("bob"), "twenty megabytes");
+    let through = Arc::new(AtomicU64::new(0));
+    let port = breaks_every(w.h.at.port, 3_000_000, through.clone());
+    let url = format!("sc://localhost:{port}/game");
+    let shaky = || {
+        let r = Remote::new(&url, w.h.at.ca.clone(), &bob).unwrap();
+        r.with_pauses(vec![Duration::from_millis(50); 2])
+    };
+    let r = shaky().push(&a, "main").unwrap();
+    assert!(matches!(r.outcome, "created" | "up-to-date"));
+    let sent = through.swap(0, SeqCst);
+    assert!(sent < size * 3 / 2, "{sent} bytes for a file of {size}");
+    assert!(w.hosted().fsck().unwrap().is_empty());
+    w.clean();
+
+    let (b, _) = shaky()
+        .clone_to(&url, &w.work.join("b"), &by("bob"))
+        .unwrap();
+    let came = through.load(SeqCst);
+    assert!(came < size * 3 / 2, "{came} bytes for a file of {size}");
+    assert!(std::fs::read(b.root().join("big")).unwrap() == noise);
+    assert!(b.fsck().unwrap().is_empty());
+    assert!(!b.parcel_dir().exists());
+    w.end();
+}
+
+/// Nothing arrives for good, so the tries do end.
+#[test]
+fn t249_a_line_that_brings_nothing_forward_is_given_up() {
+    let w = World::new(|_| {});
+    let bob = w.h.token("bob").1;
+    let a = fresh(&w.work.join("a"), "bob");
+    put(&a, "big", vec![7u8; 3_000_000]);
+    commit(&a, &by("bob"), "three megabytes");
+    w.remote(&bob, "game").push(&a, "main").unwrap();
+    let through = Arc::new(AtomicU64::new(0));
+    let port = breaks_every(w.h.at.port, 700_000, through.clone());
+    let url = format!("sc://localhost:{port}/game");
+    let (ca, to) = (w.h.at.ca.clone(), w.work.join("b"));
+    let (tell, told) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let r = Remote::new(&url, ca, &bob)
+            .unwrap()
+            .with_pauses(vec![Duration::from_millis(20); 3])
+            .clone_to(&url, &to, &by("bob"));
+        tell.send(r.err().map(|e| e.exit_code()))
+    });
+    let end = told.recv_timeout(LONG).expect("it goes on for ever");
+    assert_eq!(end, Some(3), "later it may work");
+    assert!(through.load(SeqCst) < 10_000_000);
+    w.end();
 }
 
 #[test]

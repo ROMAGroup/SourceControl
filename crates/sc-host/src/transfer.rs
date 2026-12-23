@@ -15,6 +15,7 @@ use sc::packet::{self, Frame, Kind, MAX_PAYLOAD, PIECE_HEADER, Piece};
 use sc::remote::take_in;
 use sc::repo::{Incoming, Outgoing, Records, Repo, RepoError};
 use sc::sync::{self, Ask, Fault, FaultKind, Fetched, OFFER, PART, Refs};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::OwnedSemaphorePermit;
@@ -200,11 +201,13 @@ impl Conn {
             let (f, _room) = self.next(s).await?;
             let ids = Some(&f)
                 .filter(|f| f.kind == Kind::Want)
-                .and_then(|f| packet::ids(&f.payload));
+                .and_then(|f| packet::wants(&f.payload));
             // Only what was offered: an id alone opens nothing else here.
             let offered: std::collections::HashSet<&String> = part.iter().collect();
             match ids {
-                Some(ids) if ids.len() <= part.len() && ids.iter().all(|i| offered.contains(i)) => {
+                Some(ids)
+                    if ids.len() <= part.len() && ids.iter().all(|(i, _)| offered.contains(i)) =>
+                {
                     wanted.extend(ids)
                 }
                 _ => {
@@ -287,16 +290,15 @@ impl Conn {
                         return Self::no(s, FaultKind::BadRequest, "this offer does not read");
                     };
                     let st = store.clone();
-                    let lacking = self
+                    let wants = self
                         .work(s, move |_| {
                             Ok(st
                                 .lock()
                                 .unwrap_or_else(PoisonError::into_inner)
-                                .parcel
-                                .lacking(&ids))
+                                .wants(&ids))
                         })
                         .await?;
-                    let list = packet::id_list(&lacking).ok_or(Bye::Silent)?;
+                    let list = packet::want_list(&wants).ok_or(Bye::Silent)?;
                     self.frame(Kind::Want, s, list).await?;
                 }
                 Kind::Part => {
@@ -420,6 +422,8 @@ fn refs_of(r: &Repo) -> Result<Refs, RepoError> {
 /// An upload's parcel while its objects come in.
 struct Store {
     parcel: Repo,
+    /// Objects an earlier connection left unfinished.
+    halves: HashMap<String, Incoming>,
     now: Option<Incoming>,
     upload: Upload,
     /// Room for all that was announced.
@@ -439,16 +443,22 @@ impl Store {
     /// Opens an upload's parcel, with what an earlier connection left in it.
     fn open(h: &Host, upload: Upload, all: u64) -> Result<Store, Trouble> {
         let mut parcel = uploads::parcel(&h.dir, &upload)?;
-        parcel.drop_halves()?;
+        let mut halves = parcel.halves()?;
         let objects = parcel.root().join(".sc").join("objects");
-        let mut came = uploads::size_of(&objects).map_err(RepoError::from)?;
+        let mut came = uploads::size_of(&objects).map_err(RepoError::from)?
+            + halves
+                .values()
+                .map(|o| o.got() + uploads::EACH)
+                .sum::<u64>();
         if came > all {
             // More than this push needs: objects of an earlier plan.
+            halves.clear();
             std::fs::remove_dir_all(parcel.root()).map_err(RepoError::from)?;
             (parcel, came) = (uploads::parcel(&h.dir, &upload)?, 0);
         }
         let mut st = Store {
             parcel,
+            halves,
             now: None,
             upload,
             all,
@@ -474,6 +484,13 @@ impl Store {
         Ok(())
     }
 
+    /// Those of `ids` that did not come yet, and from which byte on.
+    fn wants(&self, ids: &[String]) -> Vec<(String, u64)> {
+        let from = |id: &String| self.halves.get(id).map_or(0, Incoming::got);
+        let lacking = self.parcel.lacking(ids).into_iter();
+        lacking.map(|id| (id.clone(), from(&id))).collect()
+    }
+
     fn take(&mut self, h: &Host, payload: &[u8]) -> Result<(), Trouble> {
         let new = packet::pieces(payload).unwrap_or_default();
         let new: u64 = new
@@ -494,39 +511,44 @@ impl Store {
             }
         }
         self.came += new;
-        take_in(&self.parcel, &mut self.now, payload)?;
+        take_in(&self.parcel, &mut self.halves, &mut self.now, payload)?;
         Ok(())
     }
 }
 
-/// Fills one message with pieces of `ids`, from object `at.0`, byte `at.1` on.
+/// Fills one message with pieces of `wants`, from object `at.0` on, where
+/// `at.1` bytes more than wanted of it were sent.
 /// Returns where the next message begins.
 fn pack(
     repo: &Repo,
-    ids: &[String],
+    wants: &[(String, u64)],
     mut at: (usize, u64),
 ) -> Result<(Vec<u8>, (usize, u64)), RepoError> {
     let mut out = Vec::new();
-    while let Some(hex) = ids.get(at.0) {
+    while let Some((hex, first)) = wants.get(at.0) {
         if out.len() + PIECE_HEADER + 1024 > PART {
             break;
         }
         let id = packet::id_list(std::slice::from_ref(hex))
             .and_then(|b| <[u8; 32]>::try_from(b).ok())
             .ok_or_else(|| RepoError::Corrupt("a bad id".into()))?;
-        let (total, bytes) = repo.object_piece(hex, at.1, PART - out.len() - PIECE_HEADER)?;
+        let (total, bytes) = {
+            let from = first.checked_add(at.1);
+            let from = from.ok_or_else(|| RepoError::Usage("no object is so long".into()))?;
+            repo.object_piece(hex, from, PART - out.len() - PIECE_HEADER)?
+        };
         if bytes.is_empty() {
             return Err(RepoError::Corrupt(format!("object {hex} is cut short")));
         }
         Piece {
             id,
             total,
-            from: at.1,
+            from: first + at.1,
             bytes: &bytes,
         }
         .put(&mut out);
         at.1 += bytes.len() as u64;
-        if at.1 >= total {
+        if first + at.1 >= total {
             at = (at.0 + 1, 0);
         }
     }

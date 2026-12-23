@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;
 use std::fmt;
 
-/// Ids in one offer at most: half a frame, so that the reply fits as well.
+/// Ids in one offer at most: half a frame, so that the reply fits as well,
+/// with 8 bytes more for each.
 pub const OFFER: usize = 16 << 10;
 
 /// Payload of a message with objects at most. Far below what a frame could
@@ -82,7 +83,8 @@ pub enum Ask {
         have: Vec<String>,
     },
     /// Announces a push. Answered with [`Upload`]. Then the client offers
-    /// objects, gets back which are wanted, sends those, and ends with
+    /// objects, gets back which are wanted and from which byte on
+    /// ([`crate::packet::want_list`]), sends those, and ends with
     /// [`Ask::Finish`] on the same stream.
     Push {
         /// Which repository.

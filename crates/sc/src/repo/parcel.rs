@@ -40,25 +40,45 @@ pub struct Records {
 }
 
 /// An object that comes in piece by piece. It gets its name only when all of
-/// it is there and right; dropped before that, it leaves nothing.
+/// it is there and right. Cut off before that, what came stays in the parcel,
+/// and [`Repo::halves`] goes on with it; what came wrong is removed.
 pub struct Incoming {
+    /// Locked while it is written to: a connection that is over may not have
+    /// noticed yet, and two that write one file would spoil it.
     file: Option<fs::File>,
     tmp: PathBuf,
     at: PathBuf,
     id: String,
-    total: u64,
+    /// Not known yet for one whose beginning was found here.
+    total: Option<u64>,
     got: u64,
     head: Vec<u8>,
     hash: blake3::Hasher,
+    /// Bytes from an earlier connection that are not in `hash` yet, read
+    /// through this. They go in bit by bit while others come: all at once,
+    /// a large file would take longer than the other side waits.
+    behind: Option<(fs::File, u64)>,
+    wrong: bool,
 }
 
 impl Drop for Incoming {
     fn drop(&mut self) {
-        if self.file.take().is_some() {
+        if self.file.take().is_some() && (self.wrong || self.got < WORTH_KEEPING) {
             let _ = fs::remove_file(&self.tmp);
         }
     }
 }
+
+/// A beginning shorter than this is sent again: most files are, and looking
+/// after what is left of them costs more.
+const WORTH_KEEPING: u64 = 1 << 20;
+/// Bytes of a beginning that are read back with each piece that comes.
+const CATCH_UP: u64 = if cfg!(test) { 300_000 } else { 32 << 20 };
+/// This part of a beginning is sent again. So however little is missing,
+/// enough pieces come to read all of it back meanwhile.
+const AGAIN: u64 = 100;
+/// Where objects are that have not all come.
+const HALVES: &str = "halves";
 
 impl Incoming {
     /// The object's id.
@@ -73,42 +93,69 @@ impl Incoming {
 
     /// Whether all of it is here.
     pub fn whole(&self) -> bool {
-        self.got == self.total
+        self.total == Some(self.got)
+    }
+
+    /// Goes on with one whose beginning was here, unless this piece is not
+    /// what follows or cannot be of the same object.
+    pub(crate) fn goes_on(mut self, from: u64, total: u64) -> Option<Incoming> {
+        self.total = Some(total);
+        (self.got == from && from < total && total <= MAX_BLOB).then_some(self)
     }
 
     /// Adds the next piece.
     pub fn add(&mut self, bytes: &[u8]) -> Result<()> {
-        if bytes.len() as u64 > self.total - self.got {
+        let left = self.total.map_or(0, |t| t.saturating_sub(self.got));
+        if bytes.len() as u64 > left {
             return Err(self.wrong("more bytes than announced"));
         }
         if self.head.len() < HEAD {
             let n = bytes.len().min(HEAD - self.head.len());
             self.head.extend_from_slice(&bytes[..n]);
             // As soon as it can be told, not when all of it was stored.
-            if self.head.len() == HEAD || bytes.len() as u64 == self.total - self.got {
+            if self.head.len() == HEAD || bytes.len() as u64 == left {
                 self.judge_kind()?;
             }
         }
-        self.hash.update(bytes);
-        self.got += bytes.len() as u64;
         if let Some(f) = &mut self.file {
             f.write_all(bytes)?;
+        }
+        self.got += bytes.len() as u64;
+        if self.behind.is_some() {
+            self.catch_up(CATCH_UP)?;
+        } else {
+            self.hash.update(bytes);
         }
         Ok(())
     }
 
-    fn judge_kind(&self) -> Result<()> {
+    /// Reads up to `most` bytes back that are not in the hash yet.
+    fn catch_up(&mut self, most: u64) -> Result<()> {
+        let Some((f, done)) = &mut self.behind else {
+            return Ok(());
+        };
+        let n = most.min(self.got - *done);
+        self.hash.update_reader(f.take(n))?;
+        *done += n;
+        if *done == self.got {
+            self.behind = None;
+        }
+        Ok(())
+    }
+
+    fn judge_kind(&mut self) -> Result<()> {
         let node = self.head.starts_with(b"sc-tree\n") || self.head.starts_with(b"sc-commit\n");
         if !node && !self.head.starts_with(BLOB_HEAD) {
             return Err(self.wrong("it is no kind of object"));
         }
-        if node && self.total > MAX_NODE {
+        if node && self.total.is_some_and(|t| t > MAX_NODE) {
             return Err(self.wrong("a commit or directory this large is not taken"));
         }
         Ok(())
     }
 
-    fn wrong(&self, why: &str) -> RepoError {
+    fn wrong(&mut self, why: &str) -> RepoError {
+        self.wrong = true;
         RepoError::Corrupt(format!("object {} arrived wrong: {why}", self.id))
     }
 
@@ -117,12 +164,14 @@ impl Incoming {
         if !self.whole() {
             return Err(self.wrong("bytes are missing"));
         }
+        self.catch_up(u64::MAX)?;
         if crypto::hex(self.hash.finalize().as_bytes()) != self.id {
             return Err(self.wrong("it does not match its id"));
         }
         // Not flushed: a parcel is thrown away after a power cut anyway, and
         // the push or pull that empties it checks and flushes every object.
         drop(self.file.take());
+        self.behind = None;
         let done = vault::retry_io(|| fs::rename(&self.tmp, &self.at));
         if done.is_err() {
             let _ = fs::remove_file(&self.tmp);
@@ -158,22 +207,57 @@ impl Repo {
         Ok(p)
     }
 
-    /// Removes objects a crash cut off while they came in. They would take
-    /// room for ever: each is sent again under another temporary name.
-    pub fn drop_halves(&self) -> Result<()> {
-        for shard in fs::read_dir(self.dir.join("objects"))? {
-            let shard = shard?.path();
-            if !shard.is_dir() {
+    /// The objects of which only the beginning came, before a connection broke
+    /// or a program ended, ready to go on. What no connection can go on with
+    /// is removed. One that another connection still writes to is left alone;
+    /// if that one is over, its object comes again from the beginning.
+    pub fn halves(&self) -> Result<HashMap<String, Incoming>> {
+        let mut out: HashMap<String, Incoming> = HashMap::new();
+        let dir = self.dir.join(HALVES);
+        if !dir.is_dir() {
+            return Ok(out);
+        }
+        for f in fs::read_dir(&dir)? {
+            let tmp = f?.path();
+            let name = tmp.file_name().unwrap_or_default().to_string_lossy();
+            let id = name.split('-').next().unwrap_or_default().to_string();
+            let mut file = match OpenOptions::new().read(true).append(true).open(&tmp) {
+                Ok(f) => f,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if file.try_lock().is_err() {
                 continue;
             }
-            for f in fs::read_dir(shard)? {
-                let f = f?;
-                if f.file_name().to_string_lossy().starts_with(".tmp-") {
-                    fs::remove_file(f.path())?;
-                }
+            let got = file.metadata()?.len();
+            let got = got - got.div_ceil(AGAIN);
+            let better = out.get(&id).is_some_and(|o| o.got >= got);
+            if !is_id(&id) || got < WORTH_KEEPING || better || self.has_object(&id) {
+                drop(file);
+                fs::remove_file(&tmp)?;
+                continue;
+            }
+            let mut head = vec![0; HEAD];
+            file.read_exact(&mut head)?;
+            file.set_len(got)?;
+            let behind = Some((fs::File::open(&tmp)?, 0));
+            let one = Incoming {
+                file: Some(file),
+                at: self.object_path(&id),
+                tmp,
+                id: id.clone(),
+                total: None,
+                got,
+                head,
+                hash: blake3::Hasher::new(),
+                behind,
+                wrong: false,
+            };
+            if let Some(mut shorter) = out.insert(id, one) {
+                shorter.wrong = true;
             }
         }
-        Ok(())
+        Ok(out)
     }
 
     /// Those of `ids` that are neither here nor where the parcel is going.
@@ -190,19 +274,27 @@ impl Repo {
             return Err(RepoError::Usage("no object has such an id or size".into()));
         }
         let at = self.object_path(id);
-        let dir = self.dir.join("objects").join(&id[..2]);
+        fs::create_dir_all(self.dir.join("objects").join(&id[..2]))?;
+        let dir = self.dir.join(HALVES);
         fs::create_dir_all(&dir)?;
-        let tmp = temp_name(&dir)?;
+        let mut rnd = [0u8; 8];
+        getrandom::fill(&mut rnd).map_err(|_| io::Error::other("random failed"))?;
+        let tmp = dir.join(format!("{id}-{}", crypto::hex(&rnd)));
         let file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        // Where a disk has no locks, a beginning just is not gone on with
+        // while its connection lives.
+        let _ = file.try_lock();
         Ok(Incoming {
             file: Some(file),
             tmp,
             at,
             id: id.to_string(),
-            total,
+            total: Some(total),
             got: 0,
             head: Vec::new(),
             hash: blake3::Hasher::new(),
+            behind: None,
+            wrong: false,
         })
     }
 
@@ -636,5 +728,67 @@ mod tests {
         let bytes: Vec<&[u8]> = good.chunks(1).collect();
         take(&id_of(good), 13, &bytes).unwrap();
         assert!(r.has_object(&id_of(good)));
+    }
+
+    /// T249: a large object goes on where it was, and nothing wrong gets in.
+    #[test]
+    fn t249_the_beginning_of_a_large_object_is_kept_and_gone_on_with() {
+        let d = tempfile::tempdir().unwrap();
+        let into = Repo::init(&d.path().join("into")).unwrap();
+        let p = Repo::parcel(&d.path().join("p"), into.id(), &into).unwrap();
+        let mut all = BLOB_HEAD.to_vec();
+        all.extend((0..1_000_000u32).flat_map(|n| n.wrapping_mul(2_654_435_761).to_le_bytes()));
+        let (id, total) = (crypto::hex(blake3::hash(&all).as_bytes()), all.len() as u64);
+        let halves = || fs::read_dir(d.path().join("p/.sc/halves")).unwrap().count();
+        let begin = |bytes: &[u8]| {
+            let mut o = p.incoming(&id, total).unwrap();
+            bytes.chunks(200_000).for_each(|c| o.add(c).unwrap());
+            o
+        };
+        let go_on = |o: Incoming| {
+            let from = o.got();
+            let mut o = o.goes_on(from, total).unwrap();
+            let rest = &all[from as usize..];
+            rest.chunks(200_000).try_for_each(|c| o.add(c))?;
+            o.finish()
+        };
+
+        // Another connection still writes: two in one file would spoil it.
+        let busy = begin(&all[..2_000_000]);
+        assert!(p.halves().unwrap().is_empty());
+        drop(busy);
+        // A shorter one beside it goes, the longer one is taken.
+        let (a, b) = (begin(&all[..3_000_000]), begin(&all[..1_500_000]));
+        drop((a, b));
+        assert_eq!(halves(), 3);
+        let mut found = p.halves().unwrap();
+        assert_eq!((found.len(), halves()), (1, 1));
+        let o = found.remove(&id).unwrap();
+        assert_eq!(o.got(), 2_970_000, "a hundredth comes again");
+        // Broken again before anything came.
+        drop(o);
+        let o = p.halves().unwrap().remove(&id).unwrap();
+        assert!(p.halves().unwrap().is_empty(), "it is in use");
+        go_on(o).unwrap();
+        assert!(p.has_object(&id) && halves() == 0);
+        assert_eq!(p.object_piece(&id, 0, all.len()).unwrap().1, all);
+
+        // What does not fit is not gone on with, and what was spoiled on the
+        // disk meanwhile is found at the end and does not stay.
+        fs::remove_file(p.object_path(&id)).unwrap();
+        for (more, of) in [(1, total), (0, 1000), (0, MAX_BLOB + 1)] {
+            drop(begin(&all[..2_000_000]));
+            let o = p.halves().unwrap().remove(&id).unwrap();
+            let from = o.got() + more;
+            assert!(o.goes_on(from, of).is_none(), "{more} {of}");
+        }
+        let at = p.halves().unwrap().remove(&id).unwrap().tmp.clone();
+        let mut bytes = fs::read(&at).unwrap();
+        bytes[1_000_000] ^= 1;
+        fs::write(&at, bytes).unwrap();
+        let e = go_on(p.halves().unwrap().remove(&id).unwrap());
+        assert!(e.unwrap_err().to_string().contains("does not match its id"));
+        assert_eq!(halves(), 0);
+        assert!(!p.has_object(&id));
     }
 }
