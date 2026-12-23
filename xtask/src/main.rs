@@ -17,6 +17,7 @@
 //! seen the day it happens.
 
 use std::io::{BufRead, BufReader};
+use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
 
@@ -124,8 +125,23 @@ fn all_tests(outside: Option<bool>) -> Step {
     let name = "tests";
     println!("\n==> {name}: cargo test --workspace (test binaries in parallel), then --doc");
     let started = Instant::now();
+    let mut build = vec!["test", "--workspace", "--no-run", "--message-format=json"];
+    let half = outside
+        .map(|o| half_of_the_tests(Path::new("."), o))
+        .transpose();
+    let half = match half {
+        Ok(h) => h.unwrap_or_default(),
+        Err(e) => {
+            return Step {
+                name,
+                outcome: Outcome::NotRun(format!("could not list the test files: {e}")),
+                secs: None,
+            };
+        }
+    };
+    build.extend(half.iter().map(String::as_str));
     let built = Command::new("cargo")
-        .args(["test", "--workspace", "--no-run", "--message-format=json"])
+        .args(build)
         .stderr(Stdio::inherit())
         .output();
     let built = match built {
@@ -155,7 +171,7 @@ fn all_tests(outside: Option<bool>) -> Step {
     }
     let bins: Vec<_> = bins
         .into_iter()
-        .filter(|b| outside.is_none_or(|o| o == uses_the_outside(b)))
+        .filter(|b| outside.is_none_or(|o| o == uses_the_outside(&b.target)))
         .collect();
     let jobs = std::thread::available_parallelism().map_or(2, |n| n.get());
     let (failed, emptied) = run_binaries(bins, jobs);
@@ -178,13 +194,46 @@ fn all_tests(outside: Option<bool>) -> Step {
     }
 }
 
-/// A test binary cargo built: what it tests, where it is, where to run it
-/// (its package's directory, as `cargo test` does).
+/// What cargo has to build for one half: linking a hundred test binaries
+/// takes a minute, and each half needs only its own. `root` is the
+/// workspace. Unit tests are in `core`.
+fn half_of_the_tests(root: &Path, outside: bool) -> std::io::Result<Vec<String>> {
+    let mut args: Vec<String> = vec![];
+    if !outside {
+        args.extend(["--lib".into(), "--bins".into()]);
+    }
+    let mut dirs = vec![root.join("xtask")];
+    for krate in std::fs::read_dir(root.join("crates"))? {
+        dirs.push(krate?.path());
+    }
+    let mut files = vec![];
+    for tests in dirs.iter().map(|d| d.join("tests")).filter(|t| t.is_dir()) {
+        for f in std::fs::read_dir(tests)? {
+            files.push(f?.path());
+        }
+    }
+    files.sort();
+    for f in files {
+        // Cargo's own rule: `name.rs`, or a folder with a `main.rs`.
+        let file = if f.is_dir() {
+            f.join("main.rs")
+        } else {
+            f.clone()
+        };
+        let known = file.extension().is_some_and(|e| e == "rs") && file.is_file();
+        if known && uses_the_outside(&file.to_string_lossy()) == outside {
+            let name = f.file_stem().unwrap_or_default().to_string_lossy();
+            args.extend(["--test".into(), name.into_owned()]);
+        }
+    }
+    Ok(args)
+}
+
 /// Whether a test file runs against the stand-in internet: it then says
 /// `mod common;`. A file that cannot be read counts as one that does not, so
 /// it still runs, in the other half.
-fn uses_the_outside(b: &TestBinary) -> bool {
-    std::fs::read_to_string(&b.target).is_ok_and(|t| t.lines().any(|l| l.trim() == "mod common;"))
+fn uses_the_outside(file: &str) -> bool {
+    std::fs::read_to_string(file).is_ok_and(|t| t.lines().any(|l| l.trim() == "mod common;"))
 }
 
 /// How one test binary is run. `--test-threads=1` because `jobs` binaries
@@ -621,27 +670,53 @@ mod tests {
     fn a_test_file_is_in_one_half_of_the_check() {
         let d = std::env::temp_dir().join(format!("xtask-half-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
-        let bin = |name: &str, text: Option<&str>| {
+        let file = |name: &str, text: Option<&str>| {
             let p = d.join(name);
             if let Some(t) = text {
                 std::fs::write(&p, t).unwrap();
             }
-            TestBinary {
-                target: p.display().to_string(),
-                exe: "x".into(),
-                dir: ".".into(),
-            }
+            p.display().to_string()
         };
-        assert!(super::uses_the_outside(&bin(
+        assert!(super::uses_the_outside(&file(
             "a.rs",
             Some("#![cfg(unix)]\nmod common;\n")
         )));
-        assert!(!super::uses_the_outside(&bin(
+        assert!(!super::uses_the_outside(&file(
             "b.rs",
             Some("mod growth;\n// mod common;\n")
         )));
-        assert!(!super::uses_the_outside(&bin("gone.rs", None)));
+        assert!(!super::uses_the_outside(&file("gone.rs", None)));
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A test file left out of both halves would never run in CI.
+    #[test]
+    fn the_two_halves_build_every_test_file() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let half = |o| super::half_of_the_tests(&root, o).unwrap();
+        let (core, outside) = (half(false), half(true));
+        assert_eq!(core[..2], ["--lib", "--bins"]);
+        let mut both: Vec<String> = core[2..].iter().chain(&outside).cloned().collect();
+        both.retain(|a| a != "--test");
+        both.sort();
+        // What cargo itself finds.
+        let out = std::process::Command::new(env!("CARGO"))
+            .current_dir(&root)
+            .args(["metadata", "--no-deps", "--format-version=1", "--offline"])
+            .output()
+            .unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        let mut all: Vec<String> = text
+            .split(r#"{"kind":["test"]"#)
+            .skip(1)
+            .map(|t| {
+                let name = t.split_once(r#""name":""#).unwrap().1;
+                name.split('"').next().unwrap().to_string()
+            })
+            .collect();
+        all.sort();
+        assert!(all.len() > 50, "{text}");
+        assert_eq!(both, all);
     }
 
     #[test]

@@ -26,6 +26,10 @@ jobs:
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      # Nobody reads debug information here, and writing it into a hundred
+      # test binaries took a third of the build. A panic still says where.
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -45,6 +49,8 @@ jobs:
     # five minutes of one job (handbook: speed.md).
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
