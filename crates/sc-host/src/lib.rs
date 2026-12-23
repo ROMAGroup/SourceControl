@@ -19,5 +19,7 @@ pub mod quota;
 pub mod record;
 mod schema;
 pub mod server;
+mod transfer;
+pub mod uploads;
 
 pub use error::DbError;

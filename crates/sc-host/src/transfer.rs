@@ -1,0 +1,473 @@
+//! Push and pull on a connection: the messages. What happens to a push is in
+//! [`crate::uploads`].
+
+use crate::accounts::{Permission, Place, Who};
+use crate::db::View;
+use crate::dir::free_space;
+use crate::error::DbError;
+use crate::jobs;
+use crate::limits::{Cost, Key, place_name, places as address_places};
+use crate::places;
+use crate::quota::NoRoom;
+use crate::server::{Bye, Conn, Host, WAIT};
+use crate::uploads::{self, Announced, HandOver, Upload};
+use sc::packet::{self, Frame, Kind, MAX_PAYLOAD, PIECE_HEADER, Piece};
+use sc::remote::take_in;
+use sc::repo::{Incoming, Outgoing, Records, Repo, RepoError};
+use sc::sync::{self, Ask, Fault, FaultKind, OFFER, PART, Refs};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+use tokio::sync::OwnedSemaphorePermit;
+use tokio::time::timeout;
+
+/// Room for the last request of a push: its approvals and check results.
+const FINISH: usize = MAX_PAYLOAD;
+
+/// Why a step with a repository did not work.
+enum Trouble {
+    Db(DbError),
+    Repo(RepoError),
+}
+
+impl From<DbError> for Trouble {
+    fn from(e: DbError) -> Trouble {
+        Trouble::Db(e)
+    }
+}
+
+impl From<RepoError> for Trouble {
+    fn from(e: RepoError) -> Trouble {
+        Trouble::Repo(e)
+    }
+}
+
+impl Conn {
+    fn no<T>(stream: u32, kind: FaultKind, text: impl Into<String>) -> Result<T, Bye> {
+        Err(Bye::No(stream, Fault::new(kind, text)))
+    }
+
+    /// Blocking work with a repository. A client hears what is wrong with
+    /// what it sent; what is wrong here goes to the log.
+    async fn work<T: Send + 'static>(
+        &self,
+        stream: u32,
+        f: impl FnOnce(&Host) -> Result<T, Trouble> + Send + 'static,
+    ) -> Result<T, Bye> {
+        let done = self.h.blocking(move |h| Ok(f(h))).await;
+        match done.map_err(Trouble::Db).and_then(|r| r) {
+            Ok(t) => Ok(t),
+            Err(Trouble::Db(e)) => Err(self.failed(stream, &e)),
+            Err(Trouble::Repo(e @ (RepoError::Io(_) | RepoError::Setup(_)))) => {
+                (self.h.log)(&format!("work in a repository failed: {e}"));
+                Self::no(
+                    stream,
+                    FaultKind::Internal,
+                    "something failed inside the host; who runs it can see what",
+                )
+            }
+            Err(Trouble::Repo(e)) => {
+                let root = self.h.dir.root().to_string_lossy().into_owned();
+                Self::no(
+                    stream,
+                    FaultKind::Refused,
+                    e.to_string().replace(&root, "(host)"),
+                )
+            }
+        }
+    }
+
+    fn payers(&self, w: &Who, p: &Place) -> Vec<Key> {
+        let mut k: Vec<Key> = address_places(self.ip).into_iter().flatten().collect();
+        k.extend([
+            Key::Token(w.token),
+            Key::Person(w.person),
+            Key::Repository(p.id),
+        ]);
+        k
+    }
+
+    /// Counts a request that makes the host work.
+    fn heavy(&self, stream: u32, w: &Who, p: &Place) -> Result<(), Bye> {
+        let wants: Vec<_> = self
+            .payers(w, p)
+            .into_iter()
+            .map(|k| (k, Cost::Heavy, 1.0))
+            .collect();
+        self.h.limiter.take(Instant::now(), &wants).map_err(|wait| {
+            Bye::No(
+                stream,
+                Fault {
+                    retry_ms: u64::try_from(wait.as_millis().max(1)).ok(),
+                    ..Fault::new(
+                        FaultKind::TooMuch,
+                        "too many pushes and pulls at once: wait a moment",
+                    )
+                },
+            )
+        })
+    }
+
+    /// Counts bytes, and slows the transfer down when it is over its rate.
+    /// Nothing is refused: the other side just waits.
+    async fn bytes(&self, w: &Who, p: &Place, n: usize) {
+        let wants: Vec<_> = self
+            .payers(w, p)
+            .into_iter()
+            .map(|k| (k, Cost::Bytes, n as f64))
+            .collect();
+        while let Err(wait) = self.h.limiter.take(Instant::now(), &wants) {
+            tokio::time::sleep(wait.min(Duration::from_secs(1))).await;
+        }
+    }
+
+    /// The next message of the request under way.
+    async fn next(&mut self, stream: u32) -> Result<(Frame, OwnedSemaphorePermit), Bye> {
+        self.io.set_idle_timeout(self.h.set.message);
+        let mut stopping = self.h.stopping.clone();
+        let head = tokio::select! {
+            // A push that was not finished goes on after the restart.
+            _ = stopping.wait_for(|s| *s) => {
+                let f = Fault::new(FaultKind::Stopping, "the host is stopping; try again in a minute");
+                return Err(Bye::Last(stream, f));
+            }
+            h = self.io.recv_header() => h?.ok_or(Bye::Silent)?,
+        };
+        let got = self.message(head, FINISH).await?;
+        if got.0.stream != stream {
+            return Err(Bye::Last(
+                stream,
+                Fault::new(FaultKind::BadRequest, "one request at a time"),
+            ));
+        }
+        Ok(got)
+    }
+
+    async fn frame(&mut self, kind: Kind, stream: u32, payload: Vec<u8>) -> Result<(), Bye> {
+        let f = Frame::new(kind, stream, payload).map_err(|_| Bye::Silent)?;
+        match timeout(self.h.set.message, self.io.send(&f)).await {
+            Ok(Ok(())) => Ok(()),
+            _ => Err(Bye::Silent),
+        }
+    }
+
+    pub(crate) async fn refs(&mut self, s: u32, repository: &str) -> Result<(), Bye> {
+        let (_, p) = self.may(s, repository, Permission::Read).await?;
+        let refs = self
+            .work(s, move |h| Ok(refs_of(&places::open(&h.dir, p.id)?)?))
+            .await?;
+        self.say(Kind::Answer, s, &refs).await
+    }
+
+    pub(crate) async fn fetch(
+        &mut self,
+        s: u32,
+        repository: &str,
+        have: Vec<String>,
+    ) -> Result<(), Bye> {
+        let (w, p) = self.may(s, repository, Permission::Read).await?;
+        self.heavy(s, &w, &p)?;
+        let id = p.id;
+        // One moment of the repository: what is offered belongs to these refs.
+        let (repo, refs, out, records) = self
+            .work(s, move |h| {
+                let repo = places::open(&h.dir, id)?;
+                let refs = refs_of(&repo)?;
+                let tips: Vec<String> = refs.branches.values().cloned().collect();
+                let out: Outgoing = repo.outgoing(&tips, &have)?;
+                let records: Vec<Records> = repo.records_of(&out.commits)?;
+                Ok((Arc::new(repo), refs, out, records))
+            })
+            .await?;
+        self.say(Kind::Answer, s, &refs).await?;
+        let mut wanted = Vec::new();
+        for part in out.objects.chunks(OFFER) {
+            let list = packet::id_list(part).ok_or(Bye::Silent)?;
+            self.frame(Kind::Offer, s, list).await?;
+            let (f, _room) = self.next(s).await?;
+            let ids = Some(&f)
+                .filter(|f| f.kind == Kind::Want)
+                .and_then(|f| packet::ids(&f.payload));
+            // Only what was offered: an id alone opens nothing else here.
+            let offered: std::collections::HashSet<&String> = part.iter().collect();
+            match ids {
+                Some(ids) if ids.len() <= part.len() && ids.iter().all(|i| offered.contains(i)) => {
+                    wanted.extend(ids)
+                }
+                _ => {
+                    return Self::no(
+                        s,
+                        FaultKind::BadRequest,
+                        "say which of the offered objects you want",
+                    );
+                }
+            }
+        }
+        self.frame(Kind::End, s, Vec::new()).await?;
+        let mut at = (0usize, 0u64);
+        let wanted = Arc::new(wanted);
+        while at.0 < wanted.len() {
+            let room = self.h.memory.clone().acquire_many_owned(PART as u32);
+            let Ok(Ok(_room)) = timeout(self.h.set.message, room).await else {
+                return Self::no(s, FaultKind::Busy, "the host is busy; try again soon");
+            };
+            let (r, ids) = (repo.clone(), wanted.clone());
+            let (payload, next) = self.work(s, move |_| Ok(pack(&r, &ids, at)?)).await?;
+            at = next;
+            self.bytes(&w, &p, payload.len()).await;
+            // The token may be gone since; a long pull must not outlive it.
+            self.may(s, repository, Permission::Read).await?;
+            self.frame(Kind::Part, s, payload).await?;
+        }
+        self.say(Kind::Answer, s, &records).await
+    }
+
+    pub(crate) async fn push(&mut self, s: u32, repository: &str, a: Announced) -> Result<(), Bye> {
+        let (w, p) = self.may(s, repository, Permission::Push).await?;
+        self.heavy(s, &w, &p)?;
+        let hex = |t: &str, n: usize| {
+            t.len() == n && t.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        };
+        if !hex(&a.of, 32)
+            || !hex(&a.tip, 64)
+            || sc::repo::check_branch_name(&a.branch).is_err()
+            || a.branch.len() > 300
+        {
+            return Self::no(
+                s,
+                FaultKind::BadRequest,
+                "this is no branch, commit or repository id",
+            );
+        }
+        let (who, place) = (w.clone(), p.clone());
+        let begun = self
+            .h
+            .blocking(move |h| {
+                let disk = (free_space(h.dir.root())?, h.set.floor);
+                Ok(h.db.write("begin upload", WAIT, move |tx| {
+                    uploads::begin(tx, &who, &place, &a, disk)
+                }))
+            })
+            .await;
+        let up = match begun {
+            Ok(Ok(u)) => u,
+            Ok(Err(NoRoom::Db(e))) | Err(e) => return Err(self.failed(s, &e)),
+            Ok(Err(e)) => return Self::no(s, FaultKind::Refused, e.to_string()),
+        };
+        let u = up.clone();
+        let (parcel, room) = self.work(s, move |h| Ok(prepare(h, &u)?)).await?;
+        let store = Arc::new(Mutex::new(Store {
+            parcel,
+            now: None,
+            room,
+        }));
+        self.say(Kind::Answer, s, &sync::Upload { upload: up.id })
+            .await?;
+        loop {
+            let (f, _room) = self.next(s).await?;
+            match f.kind {
+                Kind::Offer => {
+                    let Some(ids) = packet::ids(&f.payload).filter(|i| i.len() <= OFFER) else {
+                        return Self::no(s, FaultKind::BadRequest, "this offer does not read");
+                    };
+                    let st = store.clone();
+                    let lacking = self
+                        .work(s, move |_| {
+                            Ok(st
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .parcel
+                                .lacking(&ids))
+                        })
+                        .await?;
+                    let list = packet::id_list(&lacking).ok_or(Bye::Silent)?;
+                    self.frame(Kind::Want, s, list).await?;
+                }
+                Kind::Part => {
+                    self.bytes(&w, &p, f.payload.len()).await;
+                    let st = store.clone();
+                    let took = self
+                        .work(s, move |_| {
+                            Ok(st
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .take(&f.payload)?)
+                        })
+                        .await;
+                    // More of it may be on the way already, so what follows
+                    // could not be told apart: say why, and end.
+                    if let Err(Bye::No(s, f)) = took {
+                        return Err(Bye::Last(s, f));
+                    }
+                    took?;
+                    self.may(s, repository, Permission::Push).await?;
+                }
+                Kind::Ask => {
+                    let Some(Ask::Finish {
+                        upload,
+                        attempt,
+                        records,
+                    }) = sync::read(&f)
+                    else {
+                        return Self::no(s, FaultKind::BadRequest, "finish the push first");
+                    };
+                    if upload != up.id || !hex(&attempt, 32) {
+                        return Self::no(s, FaultKind::BadRequest, "this is another upload");
+                    }
+                    drop(store);
+                    return self.finish(s, repository, up, attempt, records).await;
+                }
+                Kind::End => {
+                    return self
+                        .say(Kind::Answer, s, &serde_json::json!({ "ok": true }))
+                        .await;
+                }
+                _ => return Self::no(s, FaultKind::BadRequest, "this does not belong into a push"),
+            }
+        }
+    }
+
+    async fn finish(
+        &mut self,
+        s: u32,
+        repository: &str,
+        up: Upload,
+        attempt: String,
+        records: Vec<Records>,
+    ) -> Result<(), Bye> {
+        // Asked anew: hours may have passed since the push began.
+        let (w, p) = self.may(s, repository, Permission::Push).await?;
+        let others = self.may(s, repository, Permission::Admin).await.is_ok();
+        let from = place_name(self.ip);
+        let key = format!("push:{}:{attempt}", w.account);
+        let job = self
+            .work(s, move |h| {
+                let known =
+                    h.db.read("push job", |v: &View<'_>| jobs::by_key(v, &key))?;
+                if known.is_none() {
+                    uploads::seal(&h.dir, &up, &records)?;
+                }
+                let l = h.jobs.clone();
+                Ok(h.db.write("hand over push", WAIT, move |tx| {
+                    uploads::hand_over(tx, &l, &w, &p, others, from, up.id, &attempt)
+                }))
+            })
+            .await?;
+        let job = match job {
+            Ok(id) => id,
+            Err(HandOver::Job(jobs::JobError::Db(e))) => return Err(self.failed(s, &e)),
+            Err(e @ HandOver::NoUpload) => return Self::no(s, FaultKind::Refused, e.to_string()),
+            Err(e) => {
+                let f = Fault {
+                    retry_ms: Some(5000),
+                    ..Fault::new(FaultKind::Busy, e.to_string())
+                };
+                return Err(Bye::No(s, f));
+            }
+        };
+        self.h.workers.wake();
+        let mut stopping = self.h.stopping.clone();
+        let mut pause = Duration::from_millis(2);
+        loop {
+            let j = self
+                .work(s, move |h| {
+                    Ok(h.db.read("push job", |v: &View<'_>| jobs::get(v, job))?)
+                })
+                .await?;
+            match j.as_ref().and_then(uploads::answer) {
+                Some(Ok(done)) => return self.say(Kind::Answer, s, &done).await,
+                Some(Err(why)) => return Self::no(s, FaultKind::Refused, why),
+                None if j.is_none() => {
+                    return Self::no(s, FaultKind::Refused, "this push was forgotten: push again");
+                }
+                None => {}
+            }
+            tokio::select! {
+                _ = stopping.wait_for(|s| *s) => {
+                    let f = Fault::new(FaultKind::Stopping, "the host is stopping; the push goes on after it: ask again in a minute");
+                    return Err(Bye::Last(s, f));
+                }
+                () = tokio::time::sleep(pause) => {}
+            }
+            pause = (pause * 2).min(Duration::from_millis(200));
+        }
+    }
+}
+
+fn refs_of(r: &Repo) -> Result<Refs, RepoError> {
+    Ok(Refs {
+        id: r.id().to_string(),
+        head: r.current_branch()?,
+        branches: r.branches()?,
+    })
+}
+
+/// An upload's parcel while its objects come in.
+struct Store {
+    parcel: Repo,
+    now: Option<Incoming>,
+    /// Bytes it may still take.
+    room: u64,
+}
+
+impl Store {
+    fn take(&mut self, payload: &[u8]) -> Result<(), RepoError> {
+        let new = packet::pieces(payload).unwrap_or_default();
+        let new: u64 = new
+            .iter()
+            .map(|p| p.bytes.len() as u64 + if p.from == 0 { uploads::EACH } else { 0 })
+            .sum();
+        self.room = self
+            .room
+            .checked_sub(new)
+            .ok_or_else(|| RepoError::Usage("this is more than was announced".into()))?;
+        take_in(&self.parcel, &mut self.now, payload).map(|_| ())
+    }
+}
+
+/// Opens an upload's parcel, with what an earlier connection left in it.
+fn prepare(h: &Host, u: &Upload) -> Result<(Repo, u64), RepoError> {
+    let parcel = uploads::parcel(&h.dir, u)?;
+    let objects = parcel.root().join(".sc").join("objects");
+    parcel.drop_halves()?;
+    let there = uploads::size_of(&objects)?;
+    if there <= u.room {
+        return Ok((parcel, u.room - there));
+    }
+    // It holds more than this push needs: objects of an earlier plan.
+    std::fs::remove_dir_all(parcel.root())?;
+    Ok((uploads::parcel(&h.dir, u)?, u.room))
+}
+
+/// Fills one message with pieces of `ids`, from object `at.0`, byte `at.1` on.
+/// Returns where the next message begins.
+fn pack(
+    repo: &Repo,
+    ids: &[String],
+    mut at: (usize, u64),
+) -> Result<(Vec<u8>, (usize, u64)), RepoError> {
+    let mut out = Vec::new();
+    while let Some(hex) = ids.get(at.0) {
+        if out.len() + PIECE_HEADER + 1024 > PART {
+            break;
+        }
+        let id = packet::id_list(std::slice::from_ref(hex))
+            .and_then(|b| <[u8; 32]>::try_from(b).ok())
+            .ok_or_else(|| RepoError::Corrupt("a bad id".into()))?;
+        let (total, bytes) = repo.object_piece(hex, at.1, PART - out.len() - PIECE_HEADER)?;
+        if bytes.is_empty() {
+            return Err(RepoError::Corrupt(format!("object {hex} is cut short")));
+        }
+        Piece {
+            id,
+            total,
+            from: at.1,
+            bytes: &bytes,
+        }
+        .put(&mut out);
+        at.1 += bytes.len() as u64;
+        if at.1 >= total {
+            at = (at.0 + 1, 0);
+        }
+    }
+    Ok((out, at))
+}

@@ -199,22 +199,29 @@ pub fn add(tx: &Tx<'_>, l: &Line, result: Outcome, ends: Option<i64>, times: i64
 
 /// Ends the act that line `began` started.
 pub fn end(tx: &Tx<'_>, began: i64, result: Outcome, note: Option<String>) -> Result<i64> {
-    let l = tx
-        .one(
-            &format!("SELECT {COLUMNS} FROM record WHERE seq = ?1 AND result = 'started'"),
-            [began],
-            stored,
-        )?
-        .ok_or(DbError::Crashed("ending an act that never began"))?;
-    let line = Line {
+    let l = begun(tx, began)?;
+    add_as(tx, &l.what.clone(), &again(l, note), result, Some(began))
+}
+
+fn begun(tx: &Tx<'_>, seq: i64) -> Result<Stored> {
+    tx.one(
+        &format!("SELECT {COLUMNS} FROM record WHERE seq = ?1 AND result = 'started'"),
+        [seq],
+        stored,
+    )?
+    .ok_or(DbError::Crashed("ending an act that never began"))
+}
+
+/// The same act by the same token, with another note.
+fn again(l: Stored, note: Option<String>) -> Line {
+    Line {
         what: "",
         who: l.who,
         token: l.token,
         repository: l.repository,
         address: l.address,
         note,
-    };
-    add_as(tx, &l.what, &line, result, Some(began))
+    }
 }
 
 /// [`add`] with a name read back from the record itself.
@@ -244,14 +251,31 @@ pub const ACTS: &[&str] = &[
     "pull",
 ];
 
-/// Ends every act a crash cut off. Only for the one host, before it takes work.
-pub fn end_cut_off(tx: &Tx<'_>) -> Result<usize> {
-    let open: Vec<i64> = tx.all(
+/// [`end`] for work that may be put back after it was given up: if the act
+/// was ended before, this end gets a line of its own.
+pub fn end_again(tx: &Tx<'_>, began: i64, result: Outcome, note: Option<String>) -> Result<i64> {
+    if !ended(tx, began)? {
+        return end(tx, began, result, note);
+    }
+    let l = begun(tx, began)?;
+    add_as(tx, &l.what.clone(), &again(l, note), result, None)
+}
+
+fn ended(v: &View<'_>, began: i64) -> Result<bool> {
+    let sql = "SELECT 1 FROM record WHERE ends = ?1";
+    Ok(v.one(sql, [began], |_| Ok(()))?.is_some())
+}
+
+/// Ends every act a crash cut off, except those in `going`, which jobs in the
+/// queue go on with. Only for the one host, before it takes work.
+pub fn end_cut_off(tx: &Tx<'_>, going: &[i64]) -> Result<usize> {
+    let mut open: Vec<i64> = tx.all(
         "SELECT seq FROM record AS s WHERE result = 'started'
          AND NOT EXISTS (SELECT 1 FROM record WHERE ends = s.seq) ORDER BY seq",
         [],
         |r| r.get(0),
     )?;
+    open.retain(|seq| !going.contains(seq));
     for seq in &open {
         end(tx, *seq, Outcome::CutOff, None)?;
     }

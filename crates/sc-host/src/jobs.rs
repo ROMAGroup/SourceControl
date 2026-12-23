@@ -5,7 +5,7 @@
 //! once: only who holds it can end it. So a job must be safe to run again
 //! from the start, and whatever it changes in the database belongs into the
 //! write that ends it ([`End::Done`]). Nothing here decides what reaches a
-//! repository's `main`; that is the landing queue's work (docs/queue.md).
+//! repository's `main`; that is the landing queue's work (`sc land`).
 
 use crate::clock::steady_ms;
 use crate::db::{Db, Tx, View};
@@ -304,6 +304,15 @@ pub fn get(v: &View<'_>, id: i64) -> Result<Option<Job>, DbError> {
     )
 }
 
+/// A job by its key.
+pub fn by_key(v: &View<'_>, key: &str) -> Result<Option<Job>, DbError> {
+    v.one(
+        &format!("SELECT {COLUMNS} FROM jobs WHERE key = ?1"),
+        [key],
+        job,
+    )
+}
+
 /// Says that `holder` still works on job `id`. `false`: stop. It was
 /// cancelled, or given to another because this came too late.
 pub fn beat(tx: &Tx<'_>, l: &Limits, id: i64, holder: &[u8]) -> Result<bool, DbError> {
@@ -532,8 +541,27 @@ impl Handle {
     }
 }
 
+/// What a job also changes in the database, in the write that ends it: then
+/// it counts exactly once, however often the job ran.
+pub type Also = Arc<dyn Fn(&Tx<'_>) -> Result<(), DbError> + Send + Sync>;
+
+/// What a job's code returns.
+#[derive(Clone)]
+pub struct Did {
+    /// How this try ended.
+    pub end: End,
+    /// What belongs to that end.
+    pub also: Option<Also>,
+}
+
+impl From<End> for Did {
+    fn from(end: End) -> Did {
+        Did { end, also: None }
+    }
+}
+
 /// Runs one job. It may be called again for the same job.
-pub type Work = dyn Fn(&Job, &Handle) -> End + Send + Sync;
+pub type Work = dyn Fn(&Job, &Handle) -> Did + Send + Sync;
 
 struct Desk {
     db: Arc<Db>,
@@ -685,18 +713,21 @@ impl Desk {
 
     fn one(&self, job: &Job, holder: Vec<u8>, handle: &Handle) {
         let how = if handle.stop() {
-            End::NotNow("the host is stopping".into(), Duration::ZERO)
+            End::NotNow("the host is stopping".into(), Duration::ZERO).into()
         } else {
             catch_unwind(AssertUnwindSafe(|| (self.work)(job, handle)))
-                .unwrap_or_else(|_| End::Again("its code failed inside the host".into()))
+                .unwrap_or_else(|_| End::Again("its code failed inside the host".into()).into())
         };
         // While it is held here the lease is renewed, so this has time.
         for _ in 0..20 {
             let (l, h, how, id) = (self.limits.clone(), holder.clone(), how.clone(), job.id);
-            match self
-                .db
-                .write("end job", WAIT, move |tx| end(tx, &l, id, &h, how))
-            {
+            match self.db.write("end job", WAIT, move |tx| {
+                let mine = end(tx, &l, id, &h, how.end)?;
+                match how.also {
+                    Some(also) if mine => also(tx),
+                    _ => Ok(()),
+                }
+            }) {
                 Err(DbError::Closed | DbError::Damaged(_)) | Ok(_) => break,
                 // An answer too large to keep, or another broken rule.
                 Err(DbError::Sql(_)) => {

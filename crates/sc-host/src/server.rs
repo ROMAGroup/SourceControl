@@ -8,9 +8,10 @@ use crate::db::Db;
 use crate::dir::{DataDir, free_space};
 use crate::error::DbError;
 use crate::gate::{Gate, Pass, Places};
-use crate::jobs::{self, Workers};
+use crate::jobs::{self, Limits, Workers};
 use crate::limits::{Cost, Key, Limiter, Rates, place_name, places};
 use crate::record::{self, Floods, Line, Outcome};
+use crate::uploads::{self, Announced};
 use sc::packet::{Frame, Header, Kind};
 use sc::sync::{self, Ask, Fault, FaultKind, Hello, PROTOCOL, Ready, Repositories, Welcome};
 use sc::transport::{self, Framed, TransportError};
@@ -86,26 +87,27 @@ pub type Log = dyn Fn(&str) + Send + Sync;
 const ADDRESSES: usize = 100_000;
 /// Largest message before a sign-in, and largest request after it.
 const GREETING: usize = 4 << 10;
-const REQUEST: usize = 64 << 10;
+const REQUEST: usize = 256 << 10;
 /// Blocking work (database, disk) at once.
 const HANDS: usize = 64;
 /// A backlog older than this means the workers do not get on.
 const STUCK: i64 = 15 * 60_000;
 
-struct Host {
-    dir: DataDir,
-    db: Arc<Db>,
-    workers: Workers,
-    set: Settings,
-    log: Box<Log>,
+pub(crate) struct Host {
+    pub(crate) dir: Arc<DataDir>,
+    pub(crate) db: Arc<Db>,
+    pub(crate) workers: Workers,
+    pub(crate) jobs: Limits,
+    pub(crate) set: Settings,
+    pub(crate) log: Box<Log>,
     gate: Arc<Gate>,
-    limiter: Limiter,
+    pub(crate) limiter: Limiter,
     floods: Floods,
-    memory: Arc<Semaphore>,
+    pub(crate) memory: Arc<Semaphore>,
     hands: Arc<Semaphore>,
     tls: RwLock<Arc<rustls::ServerConfig>>,
     ready: Mutex<Option<(Instant, Ready)>>,
-    stopping: watch::Receiver<bool>,
+    pub(crate) stopping: watch::Receiver<bool>,
     began: Instant,
     seen: Seen,
 }
@@ -193,9 +195,9 @@ impl Server {
     /// Checks the settings, opens the certificate, and listens on `at`. The
     /// database must be open and `workers` running.
     pub async fn bind(
-        dir: DataDir,
+        dir: Arc<DataDir>,
         db: Arc<Db>,
-        workers: Workers,
+        (workers, jobs): (Workers, Limits),
         at: SocketAddr,
         set: Settings,
         log: Box<Log>,
@@ -218,6 +220,7 @@ impl Server {
             dir,
             db,
             workers,
+            jobs,
             set,
             log,
         };
@@ -290,10 +293,10 @@ impl Server {
 }
 
 /// A connection after its handshake.
-type Tls = Framed<tokio_rustls::server::TlsStream<TcpStream>>;
+pub(crate) type Tls = Framed<tokio_rustls::server::TlsStream<TcpStream>>;
 
 /// Why a request or the whole connection does not go on.
-enum Bye {
+pub(crate) enum Bye {
     /// This request is refused; the next one may be fine.
     No(u32, Fault),
     /// Said before the connection ends: what follows could not be understood.
@@ -347,7 +350,7 @@ fn fault_of(e: &DbError) -> Fault {
 impl Host {
     /// Runs blocking work off the threads that serve the network, only so
     /// much at once.
-    async fn blocking<T: Send + 'static>(
+    pub(crate) async fn blocking<T: Send + 'static>(
         self: &Arc<Host>,
         f: impl FnOnce(&Host) -> Result<T, DbError> + Send + 'static,
     ) -> Result<T, DbError> {
@@ -441,6 +444,16 @@ impl Host {
                 }
             }
             self.write_floods(false).await;
+            let swept = self.blocking(|h| {
+                let there = uploads::directories(&h.dir)?;
+                let l = h.jobs.clone();
+                h.db.write("sweep uploads", WAIT, move |tx| {
+                    uploads::sweep(tx, &l, &there)
+                })
+            });
+            if let Err(e) = swept.await {
+                (self.log)(&format!("cleaning up uploads failed: {e}"));
+            }
         }
     }
 
@@ -555,12 +568,12 @@ impl Host {
     }
 }
 
-const WAIT: Duration = Duration::from_secs(10);
+pub(crate) const WAIT: Duration = Duration::from_secs(10);
 
-struct Conn {
-    h: Arc<Host>,
-    io: Tls,
-    ip: IpAddr,
+pub(crate) struct Conn {
+    pub(crate) h: Arc<Host>,
+    pub(crate) io: Tls,
+    pub(crate) ip: IpAddr,
     pass: Pass,
     who: Option<Who>,
 }
@@ -614,7 +627,7 @@ impl Conn {
 
     /// Takes in one message, once there is memory for one of its size. Keep
     /// the permit as long as the message.
-    async fn message(
+    pub(crate) async fn message(
         &mut self,
         head: Header,
         most: usize,
@@ -639,7 +652,12 @@ impl Conn {
 
     /// Sends one message. A client that does not read it in time is let go:
     /// what waits for it takes memory.
-    async fn say<T: Serialize>(&mut self, kind: Kind, stream: u32, v: &T) -> Result<(), Bye> {
+    pub(crate) async fn say<T: Serialize>(
+        &mut self,
+        kind: Kind,
+        stream: u32,
+        v: &T,
+    ) -> Result<(), Bye> {
         let f = sync::frame(kind, stream, v).map_err(|_| Bye::Silent)?;
         match timeout(self.h.set.message, self.io.send(&f)).await {
             Ok(Ok(())) => Ok(()),
@@ -740,7 +758,7 @@ impl Conn {
     }
 
     /// Tells the log what failed inside, and the client only that it did.
-    fn failed(&self, stream: u32, e: &DbError) -> Bye {
+    pub(crate) fn failed(&self, stream: u32, e: &DbError) -> Bye {
         let f = fault_of(e);
         if f.kind == FaultKind::Internal {
             (self.h.log)(&format!("a request failed: {e}"));
@@ -749,8 +767,7 @@ impl Conn {
     }
 
     /// The one gate every request about a repository goes through.
-    #[allow(dead_code)] // Used by push and pull, which come next.
-    async fn may(
+    pub(crate) async fn may(
         &self,
         stream: u32,
         repository: &str,
@@ -827,6 +844,32 @@ impl Conn {
                     .await
                     .map_err(|e| self.failed(s, &e))?;
                 self.say(Kind::Answer, s, &n).await
+            }
+            Ask::Refs { repository } => self.refs(s, &repository).await,
+            Ask::Fetch { repository, have } => self.fetch(s, &repository, have).await,
+            Ask::Push {
+                repository,
+                id,
+                branch,
+                tip,
+                objects,
+                bytes,
+            } => {
+                let a = Announced {
+                    of: id,
+                    branch,
+                    tip,
+                    objects,
+                    bytes,
+                };
+                self.push(s, &repository, a).await
+            }
+            Ask::Finish { .. } => {
+                let f = Fault::new(
+                    FaultKind::BadRequest,
+                    "no push is under way on this connection",
+                );
+                Err(Bye::No(s, f))
             }
             Ask::Repositories {} => {
                 let w = self.still(s, |_| true).await?;

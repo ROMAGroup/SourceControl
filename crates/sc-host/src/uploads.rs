@@ -1,0 +1,497 @@
+//! Taking in a push. Objects wait in a directory of their own, seen by
+//! nobody, until all are there; then a job hands them to `sc`'s own push into
+//! the hosted repository, which judges them by that repository's rules. How
+//! the messages go: docs/host.md, "Push and pull".
+
+use crate::accounts::{Place, Who};
+use crate::clock::now_ms;
+use crate::db::{Db, Tx, View};
+use crate::dir::DataDir;
+use crate::error::DbError;
+use crate::jobs::{Also, Did, End, Handle, Job, Limits, NewJob, State, Urgency, Workers, submit};
+use crate::places;
+use crate::quota::{self, NoRoom};
+use crate::record::{self, Line, Outcome};
+use sc::repo::{By, Records, Repo, RepoError};
+use sc::sync::Pushed;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// How long an upload that stopped can go on, and keeps its room.
+const LIFE: Duration = Duration::from_secs(24 * 3600);
+/// What an object takes besides its bytes: a file is never smaller on disk,
+/// and without this a flood of tiny ones would cost its sender nothing.
+pub const EACH: u64 = 4096;
+/// Kinds of job.
+pub const PUSH: &str = "push";
+/// Removes an ended upload's directory.
+pub const CLEAN: &str = "clean";
+
+/// A push that is coming in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Upload {
+    /// Its number.
+    pub id: i64,
+    /// The repository.
+    pub repository: i64,
+    /// Whose account sends it.
+    pub account: i64,
+    /// Whose room it takes.
+    pub person: i64,
+    /// The id of the client's repository.
+    pub of: String,
+    /// The branch.
+    pub branch: String,
+    /// The commit it will be at.
+    pub tip: String,
+    /// The room promised.
+    pub hold: i64,
+    /// The room it may take.
+    pub room: u64,
+}
+
+const COLUMNS: &str = "id, repository, account, person, of, branch, tip, hold, bytes";
+
+fn upload(r: &rusqlite::Row<'_>) -> rusqlite::Result<Upload> {
+    Ok(Upload {
+        id: r.get(0)?,
+        repository: r.get(1)?,
+        account: r.get(2)?,
+        person: r.get(3)?,
+        of: r.get(4)?,
+        branch: r.get(5)?,
+        tip: r.get(6)?,
+        hold: r.get(7)?,
+        room: r.get(8)?,
+    })
+}
+
+/// An upload by its number, if `account` sends it.
+pub fn find(v: &View<'_>, id: i64, account: i64) -> Result<Option<Upload>, DbError> {
+    v.one(
+        &format!("SELECT {COLUMNS} FROM uploads WHERE id = ?1 AND account = ?2"),
+        (id, account),
+        upload,
+    )
+}
+
+/// What a client announces.
+#[derive(Debug, Clone)]
+pub struct Announced {
+    /// The id of its repository.
+    pub of: String,
+    /// The branch.
+    pub branch: String,
+    /// The commit.
+    pub tip: String,
+    /// Objects it may send.
+    pub objects: u64,
+    /// Bytes of all of them.
+    pub bytes: u64,
+}
+
+impl Announced {
+    /// Room for all of it.
+    fn room(&self) -> u64 {
+        self.objects.saturating_mul(EACH).saturating_add(self.bytes)
+    }
+}
+
+/// Starts an upload, or finds the one that was cut off, and promises it room.
+pub fn begin(
+    tx: &Tx<'_>,
+    who: &Who,
+    place: &Place,
+    a: &Announced,
+    disk: (u64, u64),
+) -> Result<Upload, NoRoom> {
+    let there = tx.one(
+        &format!("SELECT {COLUMNS} FROM uploads WHERE account = ?1 AND repository = ?2 AND branch = ?3 AND tip = ?4"),
+        (who.account, place.id, &a.branch, &a.tip),
+        upload,
+    )?;
+    // Its old promise ends; what it needs now is asked for anew.
+    if let Some(u) = &there {
+        tx.run("DELETE FROM holds WHERE id = ?1", [u.hold])?;
+    }
+    let hold = quota::hold(tx, (place.id, who.person), a.room(), disk, LIFE)?;
+    let until = now_ms() + i64::try_from(LIFE.as_millis()).unwrap_or(i64::MAX / 2);
+    let id = match &there {
+        Some(u) => {
+            tx.run(
+                "UPDATE uploads SET hold = ?2, bytes = ?3, until = ?4, of = ?5 WHERE id = ?1",
+                rusqlite::params![u.id, hold, a.room(), until, a.of],
+            )?;
+            u.id
+        }
+        None => {
+            tx.run(
+                "INSERT INTO uploads (repository, account, person, of, branch, tip, hold, bytes, until)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                rusqlite::params![place.id, who.account, who.person, a.of, a.branch, a.tip, hold, a.room(), until],
+            )?;
+            tx.last_id()
+        }
+    };
+    Ok(Upload {
+        id,
+        repository: place.id,
+        account: who.account,
+        person: who.person,
+        of: a.of.clone(),
+        branch: a.branch.clone(),
+        tip: a.tip.clone(),
+        hold,
+        room: a.room(),
+    })
+}
+
+/// Where an upload's objects wait.
+pub fn dir(d: &DataDir, id: i64) -> Result<PathBuf, DbError> {
+    Ok(d.sub("uploads")?.join(id.to_string()))
+}
+
+/// Opens an upload's parcel.
+pub fn parcel(d: &DataDir, u: &Upload) -> Result<Repo, RepoError> {
+    let setup = |e: DbError| RepoError::Setup(e.to_string());
+    let into = places::open(d, u.repository)?;
+    let at = dir(d, u.id).map_err(setup)?;
+    d.sub(&format!("uploads/{}", u.id)).map_err(setup)?;
+    Repo::parcel(&at, &u.of, &into)
+}
+
+/// What the job needs to know. Who it is for was decided by the token when
+/// the push was asked for.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Payload {
+    upload: i64,
+    repository: i64,
+    person: i64,
+    hold: i64,
+    of: String,
+    branch: String,
+    tip: String,
+    by: By,
+    others: bool,
+    line: i64,
+}
+
+/// Hands a finished upload to the workers. `attempt` is the client's own word
+/// for this one push: the same again finds the same job. Written into the
+/// record in the same write, so before anything is done.
+#[allow(clippy::too_many_arguments)]
+pub fn hand_over(
+    tx: &Tx<'_>,
+    l: &Limits,
+    who: &Who,
+    place: &Place,
+    others: bool,
+    address: String,
+    upload: i64,
+    attempt: &str,
+) -> Result<i64, HandOver> {
+    // The key names the account, so nobody can ask about another's push.
+    let key = format!("push:{}:{attempt}", who.account);
+    let same = tx.one("SELECT id, payload FROM jobs WHERE key = ?1", [&key], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+    })?;
+    if let Some((id, payload)) = same {
+        // Sent again after a lost answer, with a new, empty upload.
+        let first = serde_json::from_str::<Payload>(&payload).map_or(0, |p| p.upload);
+        if let Some(u) = find(tx, upload, who.account)?.filter(|u| u.id != first) {
+            tx.run("DELETE FROM holds WHERE id = ?1", [u.hold])?;
+            tx.run("DELETE FROM uploads WHERE id = ?1", [u.id])?;
+            clean_later(tx, l, u.id)?;
+        }
+        return Ok(id);
+    }
+    let u = find(tx, upload, who.account)?
+        .filter(|u| u.repository == place.id)
+        .ok_or(HandOver::NoUpload)?;
+    let line = Line {
+        what: "push",
+        who: who.by().display(),
+        token: Some(who.token),
+        repository: Some(place.name.clone()),
+        address: Some(address),
+        note: Some(format!(
+            "{} to {}",
+            u.branch.chars().take(60).collect::<String>(),
+            &u.tip[..12]
+        )),
+    };
+    let line = record::add(tx, &line, Outcome::Started, None, 1)?;
+    let payload = Payload {
+        upload: u.id,
+        repository: u.repository,
+        person: u.person,
+        hold: u.hold,
+        of: u.of,
+        branch: u.branch,
+        tip: u.tip,
+        by: who.by(),
+        others,
+        line,
+    };
+    let payload =
+        serde_json::to_string(&payload).map_err(|_| DbError::Crashed("handing over a push"))?;
+    let new = NewJob {
+        person: Some(who.person),
+        writes: true,
+        urgency: Urgency::Now,
+        payload,
+        ..NewJob::new(key, PUSH, place.id)
+    };
+    Ok(submit(tx, l, &new)?.0)
+}
+
+/// Why a push was not handed over.
+#[derive(Debug, thiserror::Error)]
+pub enum HandOver {
+    /// The queue.
+    #[error(transparent)]
+    Job(#[from] crate::jobs::JobError),
+    /// There is no such upload (any more).
+    #[error("this upload is over: push again")]
+    NoUpload,
+}
+
+impl From<DbError> for HandOver {
+    fn from(e: DbError) -> HandOver {
+        HandOver::Job(e.into())
+    }
+}
+
+/// Puts the approvals and check results that came with a push into its
+/// parcel, with the branch it is for.
+pub fn seal(d: &DataDir, u: &Upload, records: &[Records]) -> Result<(), RepoError> {
+    let p = parcel(d, u)?;
+    // Sent again after it landed: there is nothing left to seal.
+    let branches = BTreeMap::from([(u.branch.clone(), u.tip.clone())]);
+    p.seal_parcel(&u.branch, &branches, records)
+}
+
+/// Lines of the record that pushes still in the queue will end.
+pub fn going(v: &View<'_>) -> Result<Vec<i64>, DbError> {
+    let jobs = v.all(
+        "SELECT payload FROM jobs WHERE kind = ?1 AND ended IS NULL",
+        [PUSH],
+        |r| r.get::<_, String>(0),
+    )?;
+    Ok(jobs
+        .iter()
+        .filter_map(|p| serde_json::from_str::<Payload>(p).ok())
+        .map(|p| p.line)
+        .collect())
+}
+
+/// Does one push job.
+pub fn push(d: &DataDir, l: &Limits, job: &Job) -> Did {
+    let Ok(p) = serde_json::from_str::<Payload>(&job.payload) else {
+        return End::Never("its payload does not read".into()).into();
+    };
+    let done = land(d, &p);
+    // What goes to the client must not say where things lie here.
+    let root = d.root().to_string_lossy().into_owned();
+    let say = |e: &RepoError| e.to_string().replace(&root, "(host)");
+    let last = job.tries >= job.max_tries;
+    let (end, used, outcome, note) = match done {
+        Ok((r, bytes)) => {
+            let note = format!("{}, {} commits", r.outcome, r.commits);
+            let used = if r.objects == 0 { 0 } else { bytes };
+            let answer = serde_json::to_string(&r).unwrap_or_default();
+            (End::Done(answer), used, Outcome::Done, note)
+        }
+        Err(e) => match judge(&e) {
+            Judged::No => (
+                End::Never(say(&e)),
+                0,
+                Outcome::Refused,
+                "refused by the repository".into(),
+            ),
+            Judged::Later if !last => return End::NotNow(say(&e), Duration::from_secs(2)).into(),
+            Judged::Broken if !last => return End::Again(say(&e)).into(),
+            _ => (
+                End::Never("it could not be stored; who runs the host can see why".into()),
+                0,
+                Outcome::Failed,
+                "not stored".into(),
+            ),
+        },
+    };
+    let l = l.clone();
+    let also: Also = Arc::new(move |tx| {
+        quota::settle(tx, p.hold, (p.repository, p.person), used)?;
+        // Asked for again while this ran, it was promised room anew.
+        tx.run(
+            "DELETE FROM holds WHERE id = (SELECT hold FROM uploads WHERE id = ?1)",
+            [p.upload],
+        )?;
+        tx.run("DELETE FROM uploads WHERE id = ?1", [p.upload])?;
+        record::end_again(tx, p.line, outcome, Some(note.clone()))?;
+        clean_later(tx, &l, p.upload)
+    });
+    Did {
+        end,
+        also: Some(also),
+    }
+}
+
+/// Removing files is a job as well: it must happen after the write that ends
+/// the push, and also when the host stops in between.
+fn clean_later(tx: &Tx<'_>, l: &Limits, upload: i64) -> Result<(), DbError> {
+    let new = NewJob {
+        payload: upload.to_string(),
+        urgency: Urgency::Sometime,
+        ..NewJob::new(format!("clean:{upload}"), CLEAN, 0)
+    };
+    match submit(tx, l, &new) {
+        // A full queue: `sweep` finds the directory later.
+        Ok(_) | Err(crate::jobs::JobError::TooMany(_)) => Ok(()),
+        Err(crate::jobs::JobError::Db(e)) => Err(e),
+    }
+}
+
+enum Judged {
+    /// The rules, or the push itself: the client must change something.
+    No,
+    /// Something passing.
+    Later,
+    /// Something is wrong here.
+    Broken,
+}
+
+fn judge(e: &RepoError) -> Judged {
+    match e {
+        RepoError::Locked(_) => Judged::Later,
+        RepoError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => Judged::No,
+        RepoError::Io(_) | RepoError::Setup(_) | RepoError::Vault(_) => Judged::Broken,
+        _ => Judged::No,
+    }
+}
+
+/// The push itself. Safe to do again from the start: objects that are there
+/// stay, and a branch that is at the commit already stays.
+fn land(d: &DataDir, p: &Payload) -> Result<(Pushed, u64), RepoError> {
+    let into = places::open(d, p.repository)?;
+    if into.id() == p.of && into.branches()?.get(&p.branch) == Some(&p.tip) {
+        let r = Pushed {
+            outcome: "up-to-date".into(),
+            tip: p.tip.clone(),
+            commits: 0,
+            objects: 0,
+        };
+        return Ok((r, 0));
+    }
+    let at = dir(d, p.upload).map_err(|e| RepoError::Setup(e.to_string()))?;
+    if !at.exists() {
+        return Err(RepoError::Usage("this upload is over: push again".into()));
+    }
+    let parcel = Repo::parcel(&at, &p.of, &into)?;
+    if parcel.branches()?.get(&p.branch) != Some(&p.tip) {
+        return Err(RepoError::Usage(
+            "this upload was not finished: push again".into(),
+        ));
+    }
+    let bytes = size_of(&at.join(".sc").join("objects"))?;
+    parcel.check_parcel(&into, &p.tip, &p.by, p.others)?;
+    let r = parcel.push(into.root(), &p.branch, &p.by, None, None)?;
+    Ok((
+        Pushed {
+            outcome: r.outcome.to_string(),
+            tip: r.tip.unwrap_or_else(|| p.tip.clone()),
+            commits: r.commits,
+            objects: r.objects,
+        },
+        bytes,
+    ))
+}
+
+/// Room the objects in an `objects/` directory take.
+pub fn size_of(dir: &Path) -> std::io::Result<u64> {
+    let mut n = 0;
+    for shard in std::fs::read_dir(dir)? {
+        let shard = shard?.path();
+        if shard.is_dir() {
+            for f in std::fs::read_dir(shard)? {
+                n += f?.metadata()?.len() + EACH;
+            }
+        }
+    }
+    Ok(n)
+}
+
+/// Does one clean-up job.
+pub fn clean(d: &DataDir, job: &Job) -> End {
+    let Ok(id) = job.payload.parse::<i64>() else {
+        return End::Never("its payload does not read".into());
+    };
+    let gone = dir(d, id).map_err(|e| e.to_string()).and_then(|p| {
+        if p.exists() {
+            std::fs::remove_dir_all(p).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    });
+    match gone {
+        Ok(()) => End::Done(String::new()),
+        Err(e) => End::Again(e),
+    }
+}
+
+/// Ends uploads nobody went on with, and removes directories no upload has.
+pub fn sweep(tx: &Tx<'_>, l: &Limits, there: &[i64]) -> Result<(), DbError> {
+    let old = tx.all(
+        "SELECT id, hold FROM uploads WHERE until <= ?1 LIMIT 500",
+        [now_ms()],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+    )?;
+    for (id, hold) in old {
+        tx.run("DELETE FROM holds WHERE id = ?1", [hold])?;
+        tx.run("DELETE FROM uploads WHERE id = ?1", [id])?;
+        clean_later(tx, l, id)?;
+    }
+    for id in there {
+        if tx
+            .one("SELECT 1 FROM uploads WHERE id = ?1", [id], |_| Ok(()))?
+            .is_none()
+        {
+            clean_later(tx, l, *id)?;
+        }
+    }
+    Ok(())
+}
+
+/// The numbers of the directories that are there.
+pub fn directories(d: &DataDir) -> Result<Vec<i64>, DbError> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(d.sub("uploads")?)? {
+        out.extend(e?.file_name().to_str().and_then(|n| n.parse::<i64>().ok()));
+    }
+    Ok(out)
+}
+
+/// How a push job stands, for whoever waits for it.
+pub fn answer(j: &Job) -> Option<Result<Pushed, String>> {
+    match j.state {
+        State::Waiting | State::Running => None,
+        State::Done => Some(
+            serde_json::from_str(j.answer.as_deref().unwrap_or_default())
+                .map_err(|_| "its answer was lost; push again to see".to_string()),
+        ),
+        State::Dead | State::Cancelled => Some(Err(j.reason.clone().unwrap_or_default())),
+    }
+}
+
+/// Starts the threads that do this module's jobs.
+pub fn workers(d: Arc<DataDir>, db: Arc<Db>, l: Limits, n: usize) -> Result<Workers, DbError> {
+    let limits = l.clone();
+    let work = move |j: &Job, _: &Handle| match j.kind.as_str() {
+        PUSH => push(&d, &limits, j),
+        CLEAN => clean(&d, j).into(),
+        _ => End::Never("this version has no such work".into()).into(),
+    };
+    Workers::start(db, l, n, Box::new(work))
+}

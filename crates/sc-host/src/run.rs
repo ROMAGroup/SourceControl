@@ -7,9 +7,9 @@ use sc::sync::{Ask, Ready, Repositories};
 use sc_host::accounts::AccountError;
 use sc_host::db::{self, Db};
 use sc_host::dir::{DataDir, Use};
-use sc_host::jobs::{End, Limits, Workers};
+use sc_host::jobs::Limits;
 use sc_host::server::{Server, Settings, asked_to_stop};
-use sc_host::{DbError, clock, record};
+use sc_host::{DbError, clock, record, uploads};
 use serde_json::json;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -56,20 +56,23 @@ pub fn run(data: &Path) -> Result<Answer, AccountError> {
     set.drain = Duration::from_secs(number("SC_HOST_STOP_SECONDS", 30)?);
     let dir = DataDir::open(data, Use::Host)?;
     let db = Arc::new(Db::open(&dir, db::Settings::default())?);
-    let cut = db.write("cut off", Duration::from_secs(30), record::end_cut_off)?;
+    let cut = db.write("cut off", Duration::from_secs(30), |tx| {
+        record::end_cut_off(tx, &uploads::going(tx)?)
+    })?;
     if cut > 0 {
         say(&format!(
             "{cut} acts were cut off when the host stopped last"
         ));
     }
-    let work = |_: &_, _: &_| End::Never("this version has no such work".into());
-    let workers = Workers::start(db.clone(), Limits::default(), WORKERS, Box::new(work))?;
+    let dir = Arc::new(dir);
+    let limits = Limits::default();
+    let workers = uploads::workers(dir.clone(), db.clone(), limits.clone(), WORKERS)?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(DbError::from)?;
     rt.block_on(async {
-        let s = Server::bind(dir, db, workers, at, set, Box::new(say))
+        let s = Server::bind(dir, db, (workers, limits), at, set, Box::new(say))
             .await
             .map_err(|e| bad(e.to_string()))?;
         let at = s.address().map_err(DbError::from)?;
