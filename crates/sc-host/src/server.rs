@@ -961,6 +961,29 @@ impl Conn {
                 self.say(Kind::Answer, s, &json!({ "ok": true })).await
             }
             Ask::Refs { repository } => self.refs(s, &repository).await,
+            Ask::Locks { repository, after } => self.locks(s, &repository, after).await,
+            Ask::LockLog { repository, from } => self.lock_log(s, &repository, from).await,
+            Ask::Lock {
+                repository,
+                paths,
+                note,
+            } => {
+                self.change_locks(s, &repository, move |r, by| {
+                    let l = r.take_locks(&paths, &note, by)?;
+                    Ok(l.into_iter().map(|l| l.path).collect())
+                })
+                .await
+            }
+            Ask::Unlock {
+                repository,
+                paths,
+                reason,
+            } => {
+                self.change_locks(s, &repository, move |r, by| {
+                    r.unlock_files(&paths, by, reason.as_deref())
+                })
+                .await
+            }
             Ask::Fetch {
                 repository,
                 have,

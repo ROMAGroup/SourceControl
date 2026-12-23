@@ -6,7 +6,7 @@
 //! [`Ask`] at a time and gets an answer or a [`Fault`], on the same stream id.
 
 use crate::packet::{Frame, Kind, PacketError};
-use crate::repo::Records;
+use crate::repo::{FileLock, LockEvent, Records};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -101,6 +101,42 @@ pub enum Ask {
     Refs {
         /// Which repository.
         repository: String,
+    },
+    /// Which files are locked. Answered with [`Locks`], a part at a time.
+    Locks {
+        /// Which repository.
+        repository: String,
+        /// Those after this path; all from "" on.
+        after: String,
+    },
+    /// Every lock, unlock and break. Answered with [`LockLog`], likewise.
+    LockLog {
+        /// Which repository.
+        repository: String,
+        /// From this line on, 0 being the oldest.
+        from: usize,
+    },
+    /// Locks files for the one who signed in, all or none. Answered with
+    /// [`Changed`]. The host cannot tell which names are private: the client
+    /// never sends one.
+    Lock {
+        /// Which repository.
+        repository: String,
+        /// The files.
+        paths: Vec<String>,
+        /// Why.
+        note: String,
+    },
+    /// Lets go of own locks; with a reason also of others'. Answered with
+    /// [`Changed`].
+    Unlock {
+        /// Which repository.
+        repository: String,
+        /// The files.
+        paths: Vec<String>,
+        /// Why someone else's lock is broken.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     /// What a repository holds that the client lacks. Answered with
     /// [`Fetched`]; then the host offers objects, the client says which it wants after
@@ -225,6 +261,39 @@ pub struct Refs {
     pub head: String,
     /// Every branch and its tip.
     pub branches: BTreeMap<String, String>,
+    /// Names the state of its file locks: who knows this one need not ask.
+    #[serde(default)]
+    pub locks: String,
+}
+
+/// Payload of an answer with a part of a list, about.
+pub const PAGE: usize = 256 << 10;
+
+/// The answer to [`Ask::Locks`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Locks {
+    /// As [`Refs::locks`]. Another one than in the part before: begin again.
+    pub tip: String,
+    /// By path.
+    pub locks: Vec<FileLock>,
+    /// Whether to ask for those after the last of these.
+    pub more: bool,
+}
+
+/// The answer to [`Ask::LockLog`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LockLog {
+    /// Oldest first.
+    pub events: Vec<LockEvent>,
+    /// Whether there are later ones.
+    pub more: bool,
+}
+
+/// The answer to [`Ask::Lock`] and [`Ask::Unlock`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Changed {
+    /// The files, as they are spelled in the lock.
+    pub paths: Vec<String>,
 }
 
 /// Whether the host can work, and if not, which parts cannot. Only words,

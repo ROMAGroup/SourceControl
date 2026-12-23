@@ -8,9 +8,14 @@
 use crate::host::{Address, Client, HostError, PORT};
 use crate::hosts::Known;
 use crate::packet::{self, Kind, PIECE_HEADER, Piece};
-use crate::repo::{Absorbed, By, Incoming, Outgoing, Records, Repo, RepoError, SEALED, SyncResult};
+use crate::repo::{
+    Absorbed, By, FileLock, Incoming, LockEvent, Outgoing, Records, Repo, RepoError, SEALED,
+    SyncResult,
+};
 use crate::ring::{self, Me, Person, Ring};
-use crate::sync::{Ask, FaultKind, Fetched, OFFER, PART, Pushed, Refs, Upload};
+use crate::sync::{
+    Ask, Changed, FaultKind, Fetched, LockLog, Locks, OFFER, PART, Pushed, Refs, Upload,
+};
 use crate::vault::Vault;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -27,6 +32,9 @@ pub const TOKEN: &str = "SC_TOKEN";
 pub const CLIENT_CERT: &str = "SC_HOST_CLIENT_CERT";
 /// See [`CLIENT_CERT`].
 pub const CLIENT_KEY: &str = "SC_HOST_CLIENT_KEY";
+
+/// Bytes of a request that a host reads at most, less a little.
+const ASK: usize = 250 << 10;
 
 /// Tries after a connection that broke, with these pauses.
 const PAUSES: [Duration; 7] = [
@@ -294,6 +302,117 @@ impl Remote {
         }
     }
 
+    /// Asks for all the host's locks, a part at a time, and keeps them in
+    /// `repo`.
+    async fn learn_locks(&self, c: &mut Client, repo: &Repo) -> Result<Vec<FileLock>> {
+        let mut all: Vec<FileLock> = Vec::new();
+        let mut tip: Option<String> = None;
+        // Each round begins anew only because someone changed a lock.
+        for _ in 0..100_000 {
+            let ask = Ask::Locks {
+                repository: self.repository.clone(),
+                after: all.last().map(|l| l.path.clone()).unwrap_or_default(),
+            };
+            let part: Locks = c.ask(&ask).await?;
+            if tip.as_ref().is_some_and(|t| *t != part.tip) {
+                all.clear();
+                tip = None;
+                continue;
+            }
+            let on = part.locks.first().map(|l| &l.path) > all.last().map(|l| &l.path);
+            if part.more && !on || all.len() > 1_000_000 {
+                return Err(HostError::Strange("a list of locks without an end").into());
+            }
+            all.extend(part.locks);
+            if !part.more {
+                repo.know_locks(&part.tip, all.clone())?;
+                return Ok(all);
+            }
+            tip = Some(part.tip);
+        }
+        Err(RepoError::Usage("the locks change too fast to be read".into()).into())
+    }
+
+    /// The same if they are others than `repo` knows. What it was part of is
+    /// done: a failure here only leaves the old ones, and the host judges by
+    /// its own.
+    async fn refresh_locks(&self, c: &mut Client, repo: &Repo, tip: &str) {
+        if repo.known_locks_tip().as_deref() != Some(tip) {
+            let _ = self.learn_locks(c, repo).await;
+        }
+    }
+
+    /// Which files are locked on the host now.
+    pub fn locks(&self, repo: &Repo) -> Result<Vec<FileLock>> {
+        self.run(async |c: &mut Client| self.learn_locks(c, repo).await)
+    }
+
+    /// Every lock, unlock and break there, oldest first.
+    pub fn lock_log(&self) -> Result<Vec<LockEvent>> {
+        self.run(async |c: &mut Client| {
+            let mut all: Vec<LockEvent> = Vec::new();
+            loop {
+                let ask = Ask::LockLog {
+                    repository: self.repository.clone(),
+                    from: all.len(),
+                };
+                let part: LockLog = c.ask(&ask).await?;
+                if part.more && part.events.is_empty() {
+                    return Err(HostError::Strange("a log without an end").into());
+                }
+                all.extend(part.events.into_iter().map(LockEvent::cleaned));
+                if !part.more {
+                    return Ok(all);
+                }
+            }
+        })
+    }
+
+    /// [`Repo::lock_files`] on the host, for the account of the token. Private
+    /// names never leave this computer.
+    pub fn lock(&self, repo: &Repo, paths: &[String], note: &str) -> Result<Vec<FileLock>> {
+        repo.check_public(paths)?;
+        let ask = Ask::Lock {
+            repository: self.repository.clone(),
+            paths: paths.to_vec(),
+            note: note.into(),
+        };
+        let (changed, all) = self.change_locks(repo, &ask)?;
+        let mine: HashSet<String> = changed.into_iter().collect();
+        Ok(all.into_iter().filter(|l| mine.contains(&l.path)).collect())
+    }
+
+    /// [`Repo::unlock_files`] on the host.
+    pub fn unlock(
+        &self,
+        repo: &Repo,
+        paths: &[String],
+        reason: Option<&str>,
+    ) -> Result<Vec<String>> {
+        let paths = repo.may_name(paths)?;
+        if paths.is_empty() {
+            return Ok(paths);
+        }
+        let ask = Ask::Unlock {
+            repository: self.repository.clone(),
+            paths,
+            reason: reason.map(String::from),
+        };
+        Ok(self.change_locks(repo, &ask)?.0)
+    }
+
+    /// Asked again after a lost answer, both do nothing more.
+    fn change_locks(&self, repo: &Repo, ask: &Ask) -> Result<(Vec<String>, Vec<FileLock>)> {
+        // What a host reads of one request.
+        if serde_json::to_vec(ask).map_or(0, |v| v.len()) > ASK {
+            return Err(RepoError::Usage("too many files at once: name fewer".into()).into());
+        }
+        self.run(async |c: &mut Client| {
+            let done: Changed = c.ask(ask).await?;
+            Ok((done.paths, self.learn_locks(c, repo).await?))
+        })
+    }
+
     fn refs(&self) -> Result<Refs> {
         let ask = Ask::Refs {
             repository: self.repository.clone(),
@@ -431,6 +550,7 @@ impl Remote {
                     repository: self.repository.clone(),
                 })
                 .await?;
+            self.refresh_locks(c, repo, &refs.locks).await;
             let have: Vec<String> = refs.branches.into_values().collect();
             let mut out = repo.outgoing(std::slice::from_ref(&tip), &have)?;
             // An approval given after an earlier push must still get there.
@@ -535,6 +655,7 @@ impl Remote {
             let records: Vec<Records> =
                 receive_objects(c, &parcel, &mut halves, due).await?;
             parcel.seal_parcel(&refs.head, &refs.branches, &records)?;
+            self.refresh_locks(c, into, &refs.locks).await;
             Ok(parcel)
         })
     }

@@ -13,8 +13,8 @@ use crate::server::{Bye, Conn, Host, WAIT};
 use crate::uploads::{self, Announced, HandOver, Upload};
 use sc::packet::{self, Frame, Kind, MAX_PAYLOAD, PIECE_HEADER, Piece};
 use sc::remote::take_in;
-use sc::repo::{Incoming, Outgoing, Records, Repo, RepoError};
-use sc::sync::{self, Ask, Fault, FaultKind, Fetched, OFFER, PART, Refs};
+use sc::repo::{By, Incoming, Outgoing, Records, Repo, RepoError};
+use sc::sync::{self, Ask, Fault, FaultKind, Fetched, OFFER, PAGE, PART, Refs};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -166,6 +166,57 @@ impl Conn {
             .work(s, move |h| Ok(refs_of(&places::open(&h.dir, p.id)?)?))
             .await?;
         self.say(Kind::Answer, s, &refs).await
+    }
+
+    pub(crate) async fn locks(
+        &mut self,
+        s: u32,
+        repository: &str,
+        after: String,
+    ) -> Result<(), Bye> {
+        let (_, p) = self.may(s, repository, Permission::Read).await?;
+        let (tip, locks, more) = self
+            .work(s, move |h| {
+                Ok(places::open(&h.dir, p.id)?.locks_after(&after, PAGE)?)
+            })
+            .await?;
+        self.say(Kind::Answer, s, &sync::Locks { tip, locks, more })
+            .await
+    }
+
+    pub(crate) async fn lock_log(
+        &mut self,
+        s: u32,
+        repository: &str,
+        from: usize,
+    ) -> Result<(), Bye> {
+        let (w, p) = self.may(s, repository, Permission::Read).await?;
+        // It reads all of the log each time.
+        self.heavy(s, &w, &p)?;
+        let (events, more) = self
+            .work(s, move |h| {
+                Ok(places::open(&h.dir, p.id)?.lock_events_from(from, PAGE)?)
+            })
+            .await?;
+        self.say(Kind::Answer, s, &sync::LockLog { events, more })
+            .await
+    }
+
+    /// Locks files, or lets go of them, for the account of the token: what the
+    /// client says of who it is counts for nothing.
+    pub(crate) async fn change_locks(
+        &mut self,
+        s: u32,
+        repository: &str,
+        f: impl FnOnce(&Repo, &By) -> Result<Vec<String>, RepoError> + Send + 'static,
+    ) -> Result<(), Bye> {
+        let (w, p) = self.may(s, repository, Permission::Push).await?;
+        self.heavy(s, &w, &p)?;
+        let by = w.by();
+        let paths = self
+            .work(s, move |h| Ok(f(&places::open(&h.dir, p.id)?, &by)?))
+            .await?;
+        self.say(Kind::Answer, s, &sync::Changed { paths }).await
     }
 
     pub(crate) async fn fetch(
@@ -420,6 +471,7 @@ fn refs_of(r: &Repo) -> Result<Refs, RepoError> {
         id: r.id().to_string(),
         head: r.current_branch()?,
         branches: r.branches()?,
+        locks: r.locks_tip()?,
     })
 }
 

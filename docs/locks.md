@@ -23,9 +23,13 @@ Threats T117 to T122 in [security/threat-model.md](security/threat-model.md).
   remotes (a clone of a clone uses the hub's), otherwise this repository. Every clone reads and writes the same table,
   under that repository's own lock, so two people cannot take one file at
   the same moment. Locks survive restarts.
-- **Not over the network yet.** When that shared repository is on a host
-  (`sc://...`), its locks bind every push there, but `sc lock`, `unlock` and
-  `locks` in a working copy refuse to run ([host.md](host.md)).
+- **On a host** (`sc://...`), `sc lock`, `unlock` and `locks` ask it over the
+  network. Taking a lock needs the right to push, seeing them the right to
+  read. A lock is the token holder's, whatever `sc` was told here. A clone,
+  pull and push bring the host's locks along if they changed, and commits and
+  `sc status` go by that copy (`.sc/local/host-locks.json`), so they work
+  without a network. It can be old: the host judges every push by its own, and
+  `sc locks` asks again.
 - **A commit that changes a file someone else has locked is refused**
   (exit 1), and so is **a push, a landing (`sc land`) or a Git import**
   carrying such a commit: the shared repository checks every new commit
@@ -48,7 +52,8 @@ Threats T117 to T122 in [security/threat-model.md](security/threat-model.md).
   does not cover an agent working for them: the person may be editing the
   file by hand.
 - **Agents never break a lock.** Only a person does, with a reason.
-- **Public files only, for now.** A lock names its file in the shared
+- **Public files only, for now.** `sc` checks this before a name leaves the
+  computer. A lock names its file in the shared
   repository in plaintext; a private file's name, or a private
   directory's, must never be there. Locks
   for private files wait for name keys shared between clones (vault
@@ -67,8 +72,8 @@ Threats T117 to T122 in [security/threat-model.md](security/threat-model.md).
 - **Limits:** 1,000 paths per command; a table over 8 MiB is refused.
 
 ## Limits
-- **Who you are is what you say**, as everywhere in `sc` until the network
-  server identifies people and agents (BUILD.md): anyone who can write the
+- **In a shared directory, who you are is what you say** (on a host it is what
+  your token says): anyone who can write the
   shared repository can claim another person's name and commit through
   their lock, or edit `.sc/locks.json` directly. Locks prevent accidents
   between honest collaborators; they are not access control (T122).
@@ -80,7 +85,7 @@ Threats T117 to T122 in [security/threat-model.md](security/threat-model.md).
   locked file private, only clients check later changes to it (RL-17).
 - While a file is locked, a push walks every new commit and builds its
   file lists; the cost on very large pushes is not measured yet (RL-19).
-- If the shared repository cannot be reached, commits are refused rather
+- If a shared directory cannot be reached, commits are refused rather
   than ignoring locks.
 - Large binary storage and transfer (the other half of section 8) is not
   built yet.

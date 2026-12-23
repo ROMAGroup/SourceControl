@@ -660,6 +660,13 @@ fn host_url(p: &Path) -> Option<String> {
     s.starts_with(sc::remote::SCHEME).then(|| s.into_owned())
 }
 
+/// The host that keeps this working copy's shared repository, if one does.
+fn host_of(r: &Repo) -> Result<Option<sc::remote::Remote>, sc::remote::RemoteError> {
+    r.host_remote()
+        .map(|u| sc::remote::Remote::open(&u))
+        .transpose()
+}
+
 fn here() -> Result<Repo, RepoError> {
     Repo::discover(Path::new("."))
 }
@@ -767,7 +774,10 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
         RepoCmd::Lock { paths, note, json } => {
             let r = here()?;
             let paths: Vec<String> = paths.iter().map(|p| repo_path(&r, p)).collect();
-            let locks = r.lock_files(&paths, &note, &by)?;
+            let locks = match host_of(&r)? {
+                Some(h) => h.lock(&r, &paths, &note)?,
+                None => r.lock_files(&paths, &note, &by)?,
+            };
             if json {
                 println!("{}", serde_json::to_string(&locks)?);
             } else {
@@ -788,7 +798,10 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 return Err("--break needs --reason \"why\"".into());
             }
             let reason = if break_lock { reason } else { None };
-            let done = r.unlock_files(&paths, &by, reason.as_deref())?;
+            let done = match host_of(&r)? {
+                Some(h) => h.unlock(&r, &paths, reason.as_deref())?,
+                None => r.unlock_files(&paths, &by, reason.as_deref())?,
+            };
             if json {
                 println!("{}", json!({ "unlocked": done }));
             } else if done.is_empty() {
@@ -802,7 +815,10 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
         RepoCmd::Locks { log, json } => {
             let r = here()?;
             if log {
-                let ev = r.lock_events()?;
+                let ev = match host_of(&r)? {
+                    Some(h) => h.lock_log()?,
+                    None => r.lock_events()?,
+                };
                 if json {
                     println!("{}", serde_json::to_string(&ev)?);
                 } else {
@@ -821,7 +837,10 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                     }
                 }
             } else {
-                let locks = r.file_locks()?;
+                let locks = match host_of(&r)? {
+                    Some(h) => h.locks(&r)?,
+                    None => r.file_locks()?,
+                };
                 if json {
                     println!("{}", serde_json::to_string(&locks)?);
                 } else if locks.is_empty() {

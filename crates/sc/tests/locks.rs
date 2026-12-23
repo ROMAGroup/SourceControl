@@ -644,3 +644,46 @@ fn rv_6b_a_branch_at_an_undone_commit_in_the_hub_is_checked_against_locks() {
     );
     assert!(!hub_repo.branches().unwrap().contains_key("again"));
 }
+
+/// What a host says of its locks names files and is shown to people.
+#[test]
+fn t262_a_hosts_list_of_locks_is_checked_before_it_is_kept() {
+    let t = tempfile::tempdir().unwrap();
+    let r = Repo::init(t.path()).unwrap();
+    std::fs::write(t.path().join(".sc/local/remote"), "sc://studio/game").unwrap();
+    let lock = |path: &str, note: &str| sc::repo::FileLock {
+        path: path.into(),
+        by: By {
+            person: Some("eve\u{1b}[2J".into()),
+            ..By::default()
+        },
+        since: 1,
+        note: note.into(),
+    };
+    assert!(r.file_locks().unwrap().is_empty());
+    for bad in ["../x", "/etc/passwd", ".sc/refs.json", "a\u{1b}[31m", ""] {
+        assert!(r.know_locks("t", vec![lock(bad, "")]).is_err(), "{bad:?}");
+    }
+    assert!(r.file_locks().unwrap().is_empty());
+    r.know_locks("t", vec![lock("a.txt", "x\u{1b}[31m\u{202e}y")])
+        .unwrap();
+    let all = r.file_locks().unwrap();
+    assert_eq!(
+        (&*all[0].note, all[0].by.person.as_deref()),
+        ("x[31my", Some("eve[2J"))
+    );
+    assert_eq!(r.known_locks_tip().as_deref(), Some("t"));
+    // The library locks nothing in this copy alone.
+    let by = By::default();
+    std::fs::write(t.path().join(".sc-visibility"), "public **\n").unwrap();
+    let names = ["b.txt", "A.txt", "design/x"].map(String::from);
+    let rules = "public **\nprivate design/**\nprivate a.txt\nprivate A.txt\n";
+    std::fs::write(t.path().join(".sc-visibility"), rules).unwrap();
+    // Private now, but its lock has named it already.
+    assert_eq!(r.may_name(&names).unwrap(), names[..2]);
+    let e = r
+        .lock_files(&["b.txt".into()], "", &by)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("sc://studio/game"), "{e}");
+}

@@ -768,6 +768,7 @@ async fn hostile(dir: &Path, r: &Repo, h: Hostile) -> u16 {
         id: r.id().into(),
         head: "main".into(),
         branches: r.branches().unwrap(),
+        locks: String::new(),
     };
     tokio::spawn(async move {
         let mut c = transport::accept(l.accept().await.unwrap().0, tls)

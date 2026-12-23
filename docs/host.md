@@ -16,7 +16,8 @@ against: threats T220 on in [security/threat-model.md](security/threat-model.md)
 | Server: sign-in, health, numbers | built |
 | Clone, push and pull over the network | built, for public files |
 | Private files, which the host cannot read | [private-files.md](private-files.md) |
-| File locks and `sc land` over the network | not yet: "Not done yet" below |
+| File locks | built: [locks.md](locks.md) |
+| `sc land` over the network | not yet: "Not done yet" below |
 
 ## Using a host
 Whoever runs the host makes an invite (`sc-host invite ada`) and sends it to
@@ -499,10 +500,6 @@ sc-host jobs cancel 12
 requests that changed them.
 
 ## Not done yet
-- **File locks.** The host judges a push by its locks, but nobody can take or
-  see one from elsewhere, so `sc lock` in such a working copy says so instead
-  of keeping a lock that guards nothing. Needed: three requests (take,
-  release, list) that call `sc`'s own functions with the token's name.
 - **`sc land` and the landing queue.** Needed: requests to put a pushed branch
   in the queue, follow it and take it out, with the token's name; and a job
   that lets the queue go on. The queue keeps its own files and rules.
