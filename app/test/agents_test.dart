@@ -1611,6 +1611,11 @@ void main() {
             'no_commands': 'no sandbox',
             'files': <Object?>[],
           }),
+          runLike({
+            'id': 'said',
+            'notes': ['it was not built (no sandbox): look'],
+            'no_commands': 'no sandbox',
+          }),
         ],
     );
     await tester.pumpWidget(ScApp.all(app: m));
@@ -1624,7 +1629,7 @@ void main() {
     expect(find.textContaining('sent back 2 times'), findsOneWidget);
     expect(find.text('Look at this first'), findsOneWidget);
     expect(find.textContaining('the agent changed how'), findsOneWidget);
-    expect(find.text('Done, look first'), findsNWidgets(2));
+    expect(find.text('Done, look first'), findsNWidgets(3));
     expect((m.dumpState()['runs']! as List).first, {
       ...(m.dumpState()['runs']! as List).first as Map,
       'needs_you': true,
@@ -1639,10 +1644,14 @@ void main() {
     }
     expect(find.textContaining('sent back'), findsNothing);
     expect(find.textContaining(' · merged'), findsOneWidget);
+    expect(find.text('no sandbox'), findsOneWidget);
     expect((m.dumpState()['runs']! as List).last, {
       ...(m.dumpState()['runs']! as List).last as Map,
       'no_commands': 'no sandbox',
     });
+    await m.agents.select('said');
+    await tester.pumpAndSettle();
+    expect(find.textContaining('no sandbox'), findsOneWidget);
   });
 
   group('stopping a run', () {
@@ -1656,7 +1665,11 @@ void main() {
       const none = {'files': <Object?>[], 'more_files': 0};
       for (final (then, says) in [
         ({'outcome': 'stopped'}, 'What it did so far is on its branch.'),
-        ({...none, 'outcome': 'stopped'}, 'It had changed nothing.'),
+        (
+          {...none, 'outcome': 'stopped', 'why': 'someone stopped it'},
+          'It had changed nothing.',
+        ),
+        ({...none, 'outcome': 'stopped', 'why': null}, 'could not say'),
         (
           {
             'outcome': 'stopped',
@@ -1673,6 +1686,13 @@ void main() {
         await m.agents.select(a);
         await m.agents.stop();
         expect(m.agents.notice, contains(says), reason: '$then');
+        expect(
+          m.agents.look,
+          !says.contains('nothing') &&
+              !says.contains('so far') &&
+              !says.contains('being'),
+          reason: '$then',
+        );
         final branch = m.agents.notice!.contains('did so far is on its branch');
         expect(branch, then.length == 1 && then['outcome'] == 'stopped');
         m.dispose();
@@ -1725,6 +1745,7 @@ void main() {
       expect(m.canMerge, isTrue);
       await m.merge();
       expect(repo.did, isEmpty);
+      expect(m.tooSoon('switch'), isFalse, reason: 'nothing else moved');
       now = now.add(const Duration(seconds: 1));
       await m.merge();
       expect(repo.did, ['merge agent/robot-1222-aaaaaa']);
@@ -1867,6 +1888,17 @@ void main() {
       repo.others = [to('bbbb', 'up-to-date')];
       await m.refresh();
       expect(from(m), '8def2f8eb675247ac1c640ef', reason: 'its own start');
+      // Nor is the start of one that of the next.
+      final source = fake();
+      source.runsValue = [
+        ...source.runsValue,
+        runLike({'id': 'next', 'base': 'itsown'}),
+      ];
+      final two = modelsOf(repo, agents: source).agents;
+      await two.refresh();
+      await two.select(a);
+      await two.select('next');
+      expect(from(two), 'itsown');
     },
   );
 

@@ -78,8 +78,8 @@ update when it would bring something else than was shown. It then does nothing
 and says so.
 A second press within 0.7 seconds of a change to what is under it is ignored
 (event `ignored`). Opening or closing something is such a change, and so is
-anything done or refused on Branches, and an update: wait, or look for the
-event.
+anything done or refused on Branches, and an update. Merge also waits that long
+after it comes on the screen. Wait, or look for the event.
 
 ## Build and test
 ```sh

@@ -319,6 +319,12 @@ class _Run extends StatelessWidget {
                     head('Look at this first'),
                     for (final n in run.notes) Text(paragraphs(n)),
                   ],
+                  // A note says it too once the work was looked at.
+                  if (run.noCommands case final w?
+                      when !run.notes.any((n) => n.contains(w))) ...[
+                    head('SourceControl builds and tests nothing for it'),
+                    Text(paragraphs(w)),
+                  ],
                   if (run.checks.isNotEmpty) ...[
                     head('Checked'),
                     for (final c in run.checks)

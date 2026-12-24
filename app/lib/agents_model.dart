@@ -264,8 +264,17 @@ class AgentsModel extends ScreenModel with BranchWork {
           'Stopped. Not all it did is on its branch: the run says what is not.',
         _ when now.changed > 0 =>
           'Stopped. What it did so far is on its branch.',
+        // It did not get to say what it left.
+        _ when now.why == null => 'Stopped, and it could not say what it did.',
         _ => 'Stopped. It had changed nothing.',
       };
+      // Amber: someone has to look.
+      look =
+          now != null &&
+          !now.works &&
+          (now.outcome != 'stopped' ||
+              now.leftOut.isNotEmpty ||
+              now.changed == 0 && now.why == null);
       changed();
     }
   }

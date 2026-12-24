@@ -226,11 +226,10 @@ abstract class ScreenModel extends ChangeNotifier {
 
   /// That was a moment ago: a second click, or a key held down, is not a
   /// second wish.
-  bool tooSoon(String id) {
-    final at = _movedAt;
-    if (at == null || now().difference(at).inMilliseconds.abs() > 700) {
-      return false;
-    }
+  bool tooSoon(String id, {DateTime? since}) {
+    bool soon(DateTime? at) =>
+        at != null && now().difference(at).inMilliseconds.abs() <= 700;
+    if (!soon(_movedAt) && !soon(since)) return false;
     emit('ignored', {'id': id});
     return true;
   }

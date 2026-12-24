@@ -38,6 +38,9 @@ mixin BranchWork on ScreenModel {
   final _open = OpenLines();
   int _ask = 0;
 
+  /// When Merge came on the screen. Something else could be there before.
+  DateTime? _mergeCame;
+
   String? get openFile => _open.path;
   List<DiffLine>? get lines => _open.lines;
   String? get without => _open.without;
@@ -99,8 +102,7 @@ mixin BranchWork on ScreenModel {
     files = f;
     forecast = would;
     cannot = why;
-    // Something else could be where Merge comes.
-    if (canMerge && !could) moved();
+    if (canMerge && !could) _mergeCame = now();
     if (shownChange == null) closeFile();
     changed();
     if (_open.path != null) await _readFile();
@@ -165,7 +167,8 @@ mixin BranchWork on ScreenModel {
   /// another by now, nothing is merged and it is read again.
   Future<void> merge() async {
     final branch = _branch, into = current, at = head, seen = forecast;
-    if (!canMerge || held || branch == null || tooSoon('merge')) return;
+    if (!canMerge || held || branch == null) return;
+    if (tooSoon('merge', since: _mergeCame)) return;
     var clean = true;
     final ok = await perform('merge', () async {
       final now = await _stillOn(into, 'merged');
