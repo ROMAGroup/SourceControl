@@ -35,6 +35,9 @@ pub enum Cost {
     Bytes,
     /// Pushes and other work that takes the host a while.
     Heavy,
+    /// Seconds of the host's work with the disk and the database, whatever
+    /// the request was.
+    Time,
     /// New connections from this machine or where someone signed in lately.
     Connections,
     /// New connections from anywhere else.
@@ -103,6 +106,9 @@ pub struct Rates {
     pub bytes: [Rate; 4],
     /// Heavy work.
     pub heavy: [Rate; 4],
+    /// The host's time, in seconds (only counted for people and tokens). One
+    /// connection does one thing at a time, so by itself it never gets there.
+    pub time: [Rate; 4],
     /// New connections (only counted for addresses).
     pub connections: [Rate; 4],
     /// The same from an address nobody signed in from lately.
@@ -133,6 +139,7 @@ impl Default for Rates {
                 r(8192.0 * MB, 128.0 * MB),
             ],
             heavy: [r(200.0, 5.0), r(60.0, 1.0), r(200.0, 5.0), r(400.0, 10.0)],
+            time: [r(120.0, 2.0), r(60.0, 1.0), r(240.0, 4.0), r(480.0, 8.0)],
             connections: [r(200.0, 20.0); 4],
             arrivals: r(20.0, 1.0),
             strangers: r(200.0, 50.0),
@@ -148,6 +155,7 @@ impl Rates {
             Cost::Requests => &self.requests,
             Cost::Bytes => &self.bytes,
             Cost::Heavy => &self.heavy,
+            Cost::Time => &self.time,
             Cost::Connections => &self.connections,
             Cost::Arrivals => &[self.arrivals; 4],
             Cost::Failures => &self.failures,
