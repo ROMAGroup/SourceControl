@@ -7,9 +7,7 @@ decisions. Make them, write each big one down in `docs/design.md` with the
 reason, and mark anything only the studio lead can decide as `TODO(lead)`.
 
 ## Before you start
-1. Read About's [AGENTS.md](https://github.com/ROMAGroup/About/blob/main/AGENTS.md),
-   the [DevelopmentHandbook](https://github.com/ROMAGroup/DevelopmentHandbook/blob/main/AGENTS.md)
-   and this repo's [AGENTS.md](AGENTS.md).
+1. Read this repo's [AGENTS.md](AGENTS.md) and the handbook page it starts with.
 2. Read what exists: `crates/sc` already has encryption, the vault, wire
    framing, TLS transport, the public/private policy and the secret scanner.
    Build on them; replace one only with a written reason.

@@ -7,8 +7,8 @@ pinning a newer commit.
 ## impeccable: used
 - Source: https://github.com/pbakaus/impeccable, vetted at commit
   `e2da0608df42e8072da289886c361542ddd70790` (skill version 4.13.0).
-- Licence: Apache-2.0. Not vendored into this repo; agents load it from their
-  own skill install.
+- Licence: Apache-2.0. Not vendored into this repo; agents read it
+  upstream at that commit.
 - What it is: one skill with 24 commands for designing, reviewing and
   hardening interfaces. It has an explicit **Operate** mode for app UI and
   tools, which is what SourceControl is.
