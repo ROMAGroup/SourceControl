@@ -2,6 +2,8 @@
 // read the screen as an agent does.
 import 'package:flutter/semantics.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:sc_app/agents_model.dart';
+import 'package:sc_app/agents_source.dart';
 import 'package:sc_app/app_model.dart';
 import 'package:sc_app/branches_model.dart';
 import 'package:sc_app/model.dart';
@@ -60,16 +62,32 @@ FakeScSource repoOf() =>
 AppModel appOf(
   ScSource repo, {
   Screen screen = Screen.changes,
+  AgentsSource? agents,
   void Function(String)? onEvent,
-}) => AppModel(modelsOf(repo, onEvent: onEvent), screen: screen);
+}) => AppModel(
+  modelsOf(repo, agents: agents, onEvent: onEvent),
+  screen: screen,
+);
 
 Models modelsOf(
   ScSource repo, {
+  AgentsSource? agents,
   void Function(String)? onEvent,
   DateTime Function()? clock,
 }) => (
   changes: ChangesModel(repo, clock: clock ?? slowly(), onEvent: onEvent),
   branches: BranchesModel(repo, clock: clock ?? slowly(), onEvent: onEvent),
+  agents: AgentsModel(
+    agents ?? FakeAgentsSource(),
+    repo,
+    clock: clock ?? slowly(),
+    onEvent: onEvent,
+  ),
+  imports: ImportsModel(
+    agents ?? FakeAgentsSource(),
+    clock: clock ?? slowly(),
+    onEvent: onEvent,
+  ),
 );
 
 /// Every identifier on screen, and those of what can be tapped.

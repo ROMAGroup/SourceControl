@@ -154,7 +154,13 @@ bool _hidden(int c) =>
     (c >= 0x7F && c < 0xA0) ||
     c == 0xAD ||
     c == 0x034F ||
+    (c >= 0x0600 && c <= 0x0605) ||
     c == 0x061C ||
+    c == 0x06DD ||
+    c == 0x070F ||
+    c == 0x0890 ||
+    c == 0x0891 ||
+    c == 0x08E2 ||
     c == 0x115F ||
     c == 0x1160 ||
     c == 0x17B4 ||
@@ -168,6 +174,11 @@ bool _hidden(int c) =>
     c == 0xFEFF ||
     c == 0xFFA0 ||
     (c >= 0xFFF0 && c <= 0xFFFB) ||
+    c == 0x110BD ||
+    c == 0x110CD ||
+    (c >= 0x13430 && c <= 0x1343F) ||
+    (c >= 0x1BCA0 && c <= 0x1BCA3) ||
+    (c >= 0x1D173 && c <= 0x1D17A) ||
     // Copies of the ordinary letters that nothing draws.
     (c >= 0xE0000 && c <= 0xE0FFF);
 
@@ -190,6 +201,17 @@ String plain(String text) {
   }
   return out.toString();
 }
+
+/// [text], which may have lines and tabs of its own, on one line.
+String oneLine(String text) => plain(text.replaceAll(_spaces, ' '));
+final _spaces = RegExp(r'[\t\r\n]+');
+
+/// [text] with its line ends, as [plain].
+String paragraphs(String text) => text
+    .replaceAll('\r\n', '\n')
+    .split('\n')
+    .map((l) => plain(l.replaceAll('\t', '  ')))
+    .join('\n');
 
 /// A line of a file: tabs as spaces, what is hidden named, and cut when too
 /// long. A Windows line end shows only on lines that changed ([ends]).

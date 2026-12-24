@@ -53,6 +53,9 @@ mixin BranchWork on ScreenModel {
   /// Called when a merge was done: `true`, or stopped to ask: `false`.
   void Function({required bool clean})? onMerged;
 
+  /// Called with every read, when [current] and [merging] are known.
+  void Function()? onRead;
+
   /// Opens [branch], or nothing. [from]: where it started. [known]: what
   /// merging it would do, when that was already asked.
   @protected
@@ -276,9 +279,6 @@ class BranchesModel extends ScreenModel with BranchWork {
 
   /// What a new branch is to be called.
   String name = '';
-
-  /// Called with every read, when [current] and [merging] are known.
-  void Function()? onRead;
 
   static String branchId(String name) => 'on:$name';
   static const nameLabel = 'Name of a new branch';

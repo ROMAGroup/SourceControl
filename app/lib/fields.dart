@@ -185,6 +185,8 @@ class _FieldState extends State<Field> {
         Semantics(
           identifier: widget.id,
           label: widget.label,
+          // A screen reader presses it to start writing.
+          onTap: _focus.requestFocus,
           child: CallbackShortcuts(
             bindings: {
               if (widget.lines > 1)

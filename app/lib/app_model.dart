@@ -2,14 +2,18 @@
 // agent reads. Kept apart from widgets.
 import 'package:flutter/foundation.dart';
 
+import 'agents_model.dart';
 import 'branches_model.dart';
 import 'folders_model.dart';
 import 'model.dart';
+import 'sc_source.dart';
 
 /// Which screen is showing.
 enum Screen {
   changes('Changes'),
-  branches('Branches');
+  branches('Branches'),
+  agents('Agents'),
+  imports('Imports');
 
   const Screen(this.title);
   final String title;
@@ -17,7 +21,12 @@ enum Screen {
 }
 
 /// What the screens show of one repository.
-typedef Models = ({ChangesModel changes, BranchesModel branches});
+typedef Models = ({
+  ChangesModel changes,
+  BranchesModel branches,
+  AgentsModel agents,
+  ImportsModel imports,
+});
 
 /// All the screens: what the running app shows, and what an agent reads.
 class AppModel extends ChangeNotifier {
@@ -51,35 +60,45 @@ class AppModel extends ChangeNotifier {
 
   ChangesModel get changes => _models.changes;
   BranchesModel get branches => _models.branches;
+  AgentsModel get agents => _models.agents;
+  ImportsModel get imports => _models.imports;
 
-  List<ScreenModel> get _all => [changes, branches];
+  List<ScreenModel> get _all => [changes, branches, agents, imports];
 
   /// Everything that can change what is on screen.
   Listenable get parts => Listenable.merge([..._all, ?folders]);
 
   void _wire() {
-    branches.onMerged = ({required clean}) {
-      // What is left to decide is decided there.
-      if (!clean) {
-        changes.moved();
-        show(Screen.changes);
-      }
-      changes.readAgain();
-    };
-    // The rail is about the same branch, however it came to be another.
-    branches.onRead = () {
-      final s = changes.status;
-      if (s?.branch != branches.current || s?.merging != branches.merging) {
+    for (final m in <BranchWork>[branches, agents]) {
+      m.onMerged = ({required clean}) {
+        // What is left to decide is decided there.
+        if (!clean) {
+          changes.moved();
+          show(Screen.changes);
+        }
         changes.readAgain();
-      }
-    };
+      };
+      // The rail is about the same branch, however it came to be another.
+      m.onRead = () {
+        final s = changes.status;
+        if (s?.branch != m.current || s?.merging != m.merging) {
+          changes.readAgain();
+        }
+      };
+    }
+    imports.onChanged = changes.readAgain;
+    _seen();
   }
+
+  void _seen() => agents.showing = !choosing && screen == Screen.agents;
 
   ScreenModel get now => choosing
       ? folders!
       : switch (screen) {
           Screen.changes => changes,
           Screen.branches => branches,
+          Screen.agents => agents,
+          Screen.imports => imports,
         };
 
   /// Reads what is showing. The rail says which repository and branch on
@@ -92,7 +111,8 @@ class AppModel extends ChangeNotifier {
     if (_starting) return;
     final repo = _models;
     await read(now);
-    if (!choosing && screen != Screen.changes) await changes.refreshQuietly();
+    // After a read of it that [now] may have asked for: that is waited for.
+    if (!choosing && screen != Screen.changes) await changes.readAgain();
     if (repo != _models) return;
     if (changes.status?.root case final r?) folders?.recent.add(r);
   }
@@ -105,6 +125,7 @@ class AppModel extends ChangeNotifier {
     if (choosing) folders?.wish();
     choosing = false;
     screen = s;
+    _seen();
     notifyListeners();
     await refresh();
   }
@@ -113,11 +134,27 @@ class AppModel extends ChangeNotifier {
   /// this one: how that went would never be told. Nor before it is known
   /// which one to start with.
   bool get canChoose =>
-      folders != null && !_starting && !_all.any((m) => m.busy);
+      folders != null &&
+      !_starting &&
+      !agents.starting &&
+      !_all.any((m) => m.busy);
 
-  /// What was being typed about the changes of each, for when it is opened
-  /// again.
-  final _drafts = <String, String>{};
+  /// What was being typed in each, for when it is opened again.
+  final _drafts = <String, ({String message, TaskDraft task})>{};
+
+  /// A task of the repository in [folder] could not start after another one
+  /// was opened: it waits there, or is given back at once when that one is
+  /// showing again.
+  void _lost(String folder, String task, ScError why) {
+    if (this.folder == folder) {
+      agents.giveBack(task, why);
+    } else if (_drafts[folder] case final d?) {
+      _drafts[folder] = (
+        message: d.message,
+        task: givenBack(d.task, task, why),
+      );
+    }
+  }
 
   /// Which one to start with is not known yet: nothing is read.
   bool _starting = false;
@@ -147,6 +184,7 @@ class AppModel extends ChangeNotifier {
   Future<void> chooseFolder() async {
     if (!canChoose) return;
     choosing = true;
+    _seen();
     // Start beside this one: the next is often there.
     final f = folders!, r = folder;
     f.begin(r == null ? f.at : f.disk.above(r) ?? r);
@@ -163,6 +201,7 @@ class AppModel extends ChangeNotifier {
     if (folders?.tooSoon('keep-folder') ?? false) return;
     folders?.wish();
     choosing = false;
+    _seen();
     notifyListeners();
   }
 
@@ -174,11 +213,21 @@ class AppModel extends ChangeNotifier {
     if (still != null && !still()) return;
     final old = _all;
     if (old.any((m) => m.busy)) return;
-    if (this.folder case final f?) _drafts[f] = changes.draft;
-    branches.onMerged = null;
-    branches.onRead = null;
+    if (this.folder case final f?) {
+      _drafts[f] = (message: changes.draft, task: agents.draft);
+      agents.onLost = (task, why) => _lost(f, task, why);
+    }
+    for (final m in <BranchWork>[branches, agents]) {
+      m
+        ..onMerged = null
+        ..onRead = null;
+    }
+    imports.onChanged = null;
     _models = open!(folder);
-    changes.message = _drafts[folder] ?? '';
+    if (_drafts[folder] case final d?) {
+      changes.message = d.message;
+      agents.draft = d.task;
+    }
     // A double click opens it, and is not also for what is under it there.
     for (final m in _all) {
       m.moved();

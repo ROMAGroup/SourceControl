@@ -2,6 +2,7 @@
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
+import 'agents_screen.dart';
 import 'app_model.dart';
 import 'branches_screen.dart';
 import 'changes_screen.dart';
@@ -52,13 +53,20 @@ class AppScreens extends StatelessWidget {
               : switch (model.screen) {
                   Screen.changes => ChangesScreen(model: model.changes),
                   Screen.branches => BranchesScreen(model: model.branches),
+                  Screen.agents => AgentsScreen(model: model.agents),
+                  Screen.imports => ImportsScreen(model: model.imports),
                 },
         ),
       ),
     ),
   );
 
-  static const _digits = [LogicalKeyboardKey.digit1, LogicalKeyboardKey.digit2];
+  static const _digits = [
+    LogicalKeyboardKey.digit1,
+    LogicalKeyboardKey.digit2,
+    LogicalKeyboardKey.digit3,
+    LogicalKeyboardKey.digit4,
+  ];
 }
 
 /// The Changes screen alone.

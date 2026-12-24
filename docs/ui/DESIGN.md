@@ -44,7 +44,9 @@ Filter buttons are a toggle group with `aria-pressed`; pressed is ink-filled.
 Hover changes the border in 150ms. Visible focus ring on every control.
 ### Badges (app)
 Longer than 200px, or a third of a narrow window, is cut with an ellipsis, so
-the path beside it stays.
+the path beside it stays. What it said is then whole in the text below it.
+A run is red when it went wrong, amber when it left files out, green when it
+is done, blue while it works, each with its word.
 ### Rail (app)
 Which repository, which branch, the tabs, Refresh: the same on every screen.
 In a narrow window the program's own name goes first.
@@ -62,6 +64,17 @@ the thing to do there. Edges of buttons and text boxes have 3:1 contrast
 What would lose edits asks once more, right there. The harmless answer stands
 where the question was pressed, so that a second click or a held key loses
 nothing.
+### Choices (app)
+One of a few: a row of boxes. The chosen one has a tick, bold words and the
+focus colour on its edge.
+### Reading (app)
+What is only to be read and is taller than its box is a stop for the keyboard,
+with a focus ring around the box: arrows, Page Up and Down, Home and End
+scroll it. A task can be pages long, so it stands in the part that scrolls,
+under a title that says how the run ended.
+### Someone else's words (app)
+What an agent says has a line at its left, so that nobody takes it for the
+app's own words.
 ### Bars (app)
 Under the rail, one line each: what went wrong (red), what was just done
 (green), what waits for you (amber). In words, never by colour alone.

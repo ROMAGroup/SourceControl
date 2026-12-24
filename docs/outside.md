@@ -18,7 +18,7 @@ Research: [security/research/outside.md](security/research/outside.md).
 | 1. Reach | `sc web fetch`: a page as text. `sc reach`: what agents may reach, and a record of what they did. The guarded HTTPS client under every other part. | Built |
 | 2. GitHub | `sc github get`: a whole repository or a part, as files, with where they came from and under which licence. `sc github clone`, `connect`, `pull`: a repository with its history, kept up to date. Look around (`view`, `ls`, `cat`, `search`, `issues`, `prs`). Sign in for private repositories. | Built |
 | 3. Agents | `sc agent run`: a task in an isolated workspace, in Claude Code, Codex, Gemini CLI or a program you name, with SourceControl's own tools for the repository, the web and GitHub. `sc agent mcp`: the same tools for any harness that speaks MCP. | Built |
-| 4. Screens | The Flutter app shows agent runs, what they reached and where imported files came from. | Next |
+| 4. Screens | The Flutter app shows agent runs, what they reached and where imported files came from. It starts runs, merges their work and updates imports ([app/README.md](../app/README.md)). | Built |
 
 Extras beyond what was asked, and why each earns its place:
 - **Origins** (part 2). A game that ships someone's code or art owes them

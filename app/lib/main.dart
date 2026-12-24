@@ -6,7 +6,7 @@
 //                  where `sc` is Windows' own Service Control)
 //   --agent        log events as JSON lines to stderr and register the
 //                  read-only `ext.roma.state` service extension
-//   --screen <s>   changes (default) or branches
+//   --screen <s>   changes (default), branches, agents or imports
 //   --dump-state   read the repository once, print the state dump, exit
 import 'dart:async';
 import 'dart:convert';
@@ -15,6 +15,8 @@ import 'dart:io';
 
 import 'package:flutter/widgets.dart';
 
+import 'agents_model.dart';
+import 'agents_source.dart';
 import 'app_model.dart';
 import 'branches_model.dart';
 import 'folders_model.dart';
@@ -138,9 +140,12 @@ Future<void> main(List<String> args) async {
   final onEvent = o.agent ? stderr.writeln : null;
   Models open(String repo) {
     final sc = sourceFor(o.sc, repo);
+    final more = CliAgentsSource(sc);
     return (
       changes: ChangesModel(sc, onEvent: onEvent),
       branches: BranchesModel(sc, onEvent: onEvent),
+      agents: AgentsModel(more, sc, onEvent: onEvent),
+      imports: ImportsModel(more, onEvent: onEvent),
     );
   }
 

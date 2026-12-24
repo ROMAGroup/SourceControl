@@ -53,8 +53,8 @@ built-in Radeon 890M (Windows chose it over the RTX 5070). Not measured
 yet: the RTX, a low-memory machine, macOS, and first frame and idle CPU on
 a quiet PC.
 
-The two tables here are of a build with two more screens, for agents and
-imports, that are not in this repository yet. First, that app against the
+The two tables here are of an earlier build, which had the agents and
+imports screens too. First, that app against the
 read-only one it replaced, both drawn with Impeller (cloud Linux, Mesa software GL, release builds, median of 3 runs
 each, one after the other, 2026-12-23):
 | Measure | Before | After |
@@ -79,8 +79,9 @@ Same machine and builds, median of 3 runs, 2026-12-23:
 | First frame, 7 / 5,000 changes | 535 / 448 ms | 406 / 331 ms |
 | CPU for 60 wheel steps, 5,000 changes | 4.39 s | 2.35 s |
 
-The app as it is here, with Skia, three runs each, same day: idle memory
-224 MB with 7 changes and 233 MB with 5,000, first frame 271 and 227 ms.
+The app with only its Changes and Branches screens, with Skia, three runs
+each, same day: idle memory 224 MB with 7 changes and 233 MB with 5,000, first
+frame 271 and 227 ms.
 
 **This choice ends when Flutter takes the switch away**, which it plans to.
 The app, 224 MB now, is then back at about 296 MB here, over the 280 MB
