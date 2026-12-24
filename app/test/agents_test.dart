@@ -1664,7 +1664,19 @@ void main() {
     test('says what became of its work, and no more', () async {
       const none = {'files': <Object?>[], 'more_files': 0};
       for (final (then, says) in [
-        ({'outcome': 'stopped'}, 'What it did so far is on its branch.'),
+        (
+          {'outcome': 'stopped', 'why': 'someone stopped it'},
+          'What it did so far is on its branch.',
+        ),
+        ({'outcome': 'stopped', 'why': null}, 'may not be all it did'),
+        (
+          {
+            'outcome': 'stopped',
+            'why': 'someone stopped it',
+            'notes': ['the agent changed how this project is tested'],
+          },
+          'The run says what to look at first.',
+        ),
         (
           {...none, 'outcome': 'stopped', 'why': 'someone stopped it'},
           'It had changed nothing.',
@@ -1693,8 +1705,6 @@ void main() {
               !says.contains('being'),
           reason: '$then',
         );
-        final branch = m.agents.notice!.contains('did so far is on its branch');
-        expect(branch, then.length == 1 && then['outcome'] == 'stopped');
         m.dispose();
       }
     });
@@ -1866,6 +1876,29 @@ void main() {
     final work = m.dumpState()['work']! as Map;
     expect(work['from'], '8def2f8eb675247ac1c640ef', reason: 'its start');
     expect(at('merge'), findsNothing);
+  });
+
+  test('Merge waits a moment when another merge just ended', () async {
+    var now = fixedClock();
+    Status on(String? merging) => Status(
+      branch: 'main',
+      head: 'aaaa',
+      merging: merging,
+      changes: const [],
+    );
+    final repo = repoOf()..statusValue = on('jump');
+    final m = modelsOf(repo, agents: fake(), clock: () => now).agents;
+    await m.refresh();
+    await m.select(a);
+    now = now.add(const Duration(seconds: 9));
+    repo.statusValue = on(null);
+    await m.refresh();
+    expect(m.canMerge, isTrue);
+    await m.merge();
+    expect(repo.did, isEmpty);
+    now = now.add(const Duration(seconds: 1));
+    await m.merge();
+    expect(repo.did, ['merge agent/robot-1222-aaaaaa']);
   });
 
   test(

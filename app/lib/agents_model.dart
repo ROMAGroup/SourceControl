@@ -262,10 +262,14 @@ class AgentsModel extends ScreenModel with BranchWork {
           'It ended: ${now.ending}. Look at the run before you go on.',
         _ when now.leftOut.isNotEmpty =>
           'Stopped. Not all it did is on its branch: the run says what is not.',
+        // It did not get to say what it left.
+        _ when now.why == null && now.changed > 0 =>
+          'Stopped. What is on its branch may not be all it did.',
+        _ when now.why == null => 'Stopped, and it could not say what it did.',
+        _ when now.notes.isNotEmpty =>
+          'Stopped. The run says what to look at first.',
         _ when now.changed > 0 =>
           'Stopped. What it did so far is on its branch.',
-        // It did not get to say what it left.
-        _ when now.why == null => 'Stopped, and it could not say what it did.',
         _ => 'Stopped. It had changed nothing.',
       };
       // Amber: someone has to look.
@@ -274,7 +278,8 @@ class AgentsModel extends ScreenModel with BranchWork {
           !now.works &&
           (now.outcome != 'stopped' ||
               now.leftOut.isNotEmpty ||
-              now.changed == 0 && now.why == null);
+              now.notes.isNotEmpty ||
+              now.why == null);
       changed();
     }
   }

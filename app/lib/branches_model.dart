@@ -14,7 +14,13 @@ mixin BranchWork on ScreenModel {
   String? current;
 
   /// The branch that is being merged here, until that is settled.
-  String? merging;
+  String? get merging => _merging;
+  String? _merging;
+  set merging(String? branch) {
+    // Merge comes back then.
+    if (_merging != null && branch == null) _mergeCame = now();
+    _merging = branch;
+  }
 
   /// Its last commit, when that was read.
   String? head;
