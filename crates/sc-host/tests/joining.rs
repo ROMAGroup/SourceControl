@@ -202,6 +202,55 @@ fn t353_a_token_that_is_used_does_not_end_while_someone_travels() {
     assert_eq!(token_of(&pc), new);
 }
 
+/// T367: until the new sign-in was used, whoever has a copy of the old one
+/// could put another in its place. So `sc` uses it at once, not only at the
+/// next command, which may come weeks later.
+#[test]
+fn t367_a_new_sign_in_is_used_as_soon_as_it_is_there() {
+    let w = studio();
+    let pc = began(&w, "ada-pc");
+    let old = token_of(&pc);
+    let who = older(&w, &old, 50.0);
+    // One connection, and the renewal is the last it does.
+    pc.sc(&["pull"]);
+    let new = token_of(&pc);
+    assert_ne!(new, old);
+    assert!(
+        (days(&w, &old) - 1.0).abs() < 0.1,
+        "a day from its first use"
+    );
+    let e = w.db(move |tx| {
+        let who = accounts::still(tx, who.token)?.unwrap();
+        Ok(accounts::renew(tx, &who, &Token::random()?, "there").unwrap_err())
+    });
+    assert!(e.to_string().contains("in use elsewhere"), "{e}");
+}
+
+/// T367: two programs that change the list of hosts at once would each write
+/// back what they read, and one lose the other's new token.
+#[test]
+fn t367_programs_change_the_list_of_hosts_one_after_the_other() {
+    let w = studio();
+    let pc = w.computer("ada-pc");
+    pc.joined(&w.invite("ada"));
+    // This test is the other program: it has the lock and has read the list.
+    let lock = std::fs::File::open(pc.home.join("settings/hosts.lock")).unwrap();
+    lock.lock().unwrap();
+    let mut known = pc.known();
+    let mut second = pc.start(&["host", "at", "studio", "host.example"], "at.txt");
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(second.try_wait().unwrap().is_none(), "it waits");
+    assert_eq!(pc.known(), known, "and wrote nothing");
+    let mine = Token::random().unwrap().reveal().to_string();
+    known["studio"]["next"] = mine.clone().into();
+    private(&pc.home.join("settings/hosts.json"), &known.to_string());
+    lock.unlock().unwrap();
+    assert!(second.wait().unwrap().success());
+    let known = pc.known();
+    assert_eq!(known["studio"]["next"], *mine);
+    assert_eq!(known["studio"]["at"], serde_json::json!(["host.example"]));
+}
+
 /// The first commit of the host's empty repository, from a new computer.
 fn began(w: &World, name: &str) -> Computer {
     let pc = w.computer(name);
