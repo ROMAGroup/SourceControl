@@ -135,7 +135,13 @@ fn t355_who_is_taken_out_reads_nothing_new() {
     ada.write("design/plan.txt", "not for bob");
     ada.work("b.txt");
     let said = bob.sc(&["pull"]);
-    assert!(said.contains("locked"), "{said}");
+    assert!(
+        said.contains("locked") && said.contains("ada took you out"),
+        "{said}"
+    );
+    // He puts nothing older in the place of what he cannot read.
+    let said = refused(&bob, &["private", "restore"]);
+    assert!(said.contains("ask ada"), "{said}");
     assert_ne!(
         std::fs::read_to_string(bob.home.join("game/design/plan.txt")).unwrap_or_default(),
         "not for bob"
@@ -535,6 +541,7 @@ fn t374_an_agents_token_changes_nothing_about_who_can_read() {
     assert_eq!(ada.read("design/bot.txt"), "from the agent");
     // Where the list is not there, it does not send it either.
     w.host(&["repository", "add", "again"]);
+    w.host(&["grant", "ada", "again", "admin"]);
     w.host(&["grant", "bot", "again", "push"]);
     for args in [&["remote", "sc://studio/again"][..], &["push"]] {
         let o = run(&as_bot, args);

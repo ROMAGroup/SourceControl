@@ -1137,6 +1137,24 @@ mod tests {
         assert!(!of(&k, &eve, &bob) && !of(&one("ada", &ada), &ada, &bob));
     }
 
+    /// What is too long is not read as a list, whoever made it.
+    #[test]
+    fn t380_a_ring_with_padding_is_none() {
+        let ada = me();
+        let r = one("ada", &ada).ring;
+        let of = |n: usize| {
+            let key = Key::generate().unwrap();
+            let mut raw = r.raw().unwrap().to_vec();
+            raw.resize(n, b' ');
+            let text = crypto::seal(&body_key(&key), &Ring::about("repo", 1), &raw).unwrap();
+            let all = [MAGIC, &tag_of(&key), &text].concat();
+            let id = blob_id(&all);
+            let head = header(&ada, ada.public, "repo", 1, &key, &id).unwrap();
+            open(&ada, "repo", &head, &all).is_ok()
+        };
+        assert!(of(MAX_TEXT) && !of(MAX_TEXT + 1));
+    }
+
     /// Nobody but a member's word makes a person read what is long.
     #[test]
     fn t380_a_ring_is_read_only_once_its_header_is_by_whom_it_says() {
@@ -1227,7 +1245,10 @@ mod tests {
         assert_ne!(four.newest().unwrap().0, id);
         assert!(four.has(again.public) && !four.has(bob.public));
         // From that computer itself, ada would be out of her own ring.
-        assert!(two.with(&ada, "ada", again.public, &none).is_err());
+        for choice in [none.clone(), keep(&["bob"]), ALL] {
+            let e = two.with(&ada, "ada", again.public, &choice).err().unwrap();
+            assert!(e.to_string().contains("ada is you"), "{e}");
+        }
         // The same once more changes nothing but the number.
         let same = two.with(&ada, "bob", bob.public, &none).unwrap();
         assert!(same.same(&two.ring) && same.number == two.ring.number + 1);
@@ -1272,7 +1293,8 @@ mod tests {
         assert!(s.all.len() <= MAX_BODY && s.each.len() == MAX_MEMBERS);
         let mine = &s.each.iter().find(|e| e.0 == ada.public).unwrap().1;
         assert!(open(&ada, &id, mine, &s.all).unwrap().1 == r);
-        let changes: [(&str, &dyn Fn(&mut Ring)); 9] = [
+        type Change<'a> = (&'a str, &'a dyn Fn(&mut Ring));
+        let changes: [Change; 9] = [
             ("a key", &|r| r.new_key(ada.public).unwrap()),
             ("a member", &|r| {
                 let m = Member::of(me().public, [ada.public]);
@@ -1334,7 +1356,7 @@ mod tests {
         k = after(&k, full, &mal);
         let mut used: HashSet<String> = honest.iter().cloned().collect();
         // Some of his seal something.
-        used.extend(his.iter().take(50).cloned());
+        used.extend(his.iter().rev().take(50).cloned());
         let mut r = k.without(&ada, "mal", &none).unwrap();
         assert!(r.too_many() && r.check("repo").is_err());
         let newest = r.newest().unwrap().0;
@@ -1353,6 +1375,15 @@ mod tests {
             .filter(|n| !left.contains_key(&his[*n]))
             .collect();
         assert_eq!(lost, [his.len() - 1]);
+        // Also when ada brought one after him that seals something, and he had
+        // said that all of his are hers.
+        let mut later = k.without(&ada, "bob", &none).unwrap();
+        later.thin(&used).unwrap();
+        let hers = later.newest().unwrap().0;
+        used.insert(hers.clone());
+        let mut r = after(&k, later, &ada).without(&ada, "mal", &none).unwrap();
+        r.thin(&used).unwrap();
+        assert!(r.keyring().unwrap().contains_key(&hers));
         // While he is a member, those of whoever brought most go.
         let mut r = k.with(&ada, "cy", cy.public, &none).unwrap();
         r.new_key(ada.public).unwrap();
@@ -1368,6 +1399,25 @@ mod tests {
         let k = after(&k, short, &mal);
         assert!(!k.ring.keyring().unwrap().contains_key(&honest[0]));
         assert!(k.keyring().unwrap().contains_key(&honest[0]));
+    }
+
+    /// Those of who is gone go before those of a member, who has more of them.
+    #[test]
+    fn t380_who_is_gone_leaves_no_keys_where_a_members_would_have_to_go() {
+        let (ada, mal) = (me(), me());
+        let mut r = one("ada", &ada).again().unwrap();
+        for (n, by) in [(MAX_KEYS - 11, &ada), (10, &mal), (1, &ada)] {
+            for _ in 0..n {
+                r.new_key(by.public).unwrap();
+            }
+        }
+        let ids: Vec<String> = r.keys().map(|k| k.unwrap().0).collect();
+        r.thin(&ids.iter().cloned().collect()).unwrap();
+        let left = r.keyring().unwrap();
+        let lost: Vec<usize> = (0..ids.len())
+            .filter(|n| !left.contains_key(&ids[*n]))
+            .collect();
+        assert_eq!(lost, [ids.len() - 2]);
     }
 
     /// One key, one person, one name that nobody can take for another's.

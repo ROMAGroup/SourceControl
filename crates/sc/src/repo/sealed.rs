@@ -802,10 +802,29 @@ impl Repo {
         Ok(out.into_iter().collect())
     }
 
-    /// The last place on the shared side where a ring stands.
-    pub fn last_place(&self) -> Result<u64> {
+    /// Who seems to have taken this person out: a member made a newer ring than
+    /// theirs, and there is nothing in it for them. A hint: anybody can make
+    /// such bytes.
+    pub fn left_out_by(&self, v: &Vault) -> Result<Option<String>> {
+        let Some(kept) = Kept::find(v, &self.id)? else {
+            return Ok(None);
+        };
+        let me = Me::in_vault(v)?.public;
         let tree = self.sealed_tree(self.sealed_tip()?.as_deref())?;
-        Ok(places(&tree).pop_last().unwrap_or(0))
+        for (p, blob) in under(&tree, "r/") {
+            if let Some((place, who)) = ring_at(p)
+                && place > kept.at
+                && who != "all"
+                && !tree.contains_key(&part_of(place, me))
+                && let Some(raw) = self.sealed_bytes(blob, ring::HEADER)?
+                && let Some((maker, number)) = Ring::peek(&raw)
+                && number > kept.ring.number
+                && let Some(name) = kept.ring.name_of(maker)
+            {
+                return Ok(Some(name.into()));
+            }
+        }
+        Ok(None)
     }
 
     /// Whether somebody seems to have private files here already: there is a
@@ -1930,7 +1949,8 @@ mod tests {
             &p("0/0/x"),
             &p("1/0"),
             &p("0/1"),
-            "p/AB/AbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAb/0/0",
+            "p/Ab/AbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAb/0/0",
+            "p/zz/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz/0/0",
             "r/3/short",
             "r/3/0123456789ABCDEF",
         ] {
@@ -2252,7 +2272,7 @@ mod tests {
     /// another one. Bob takes nothing of ada's any more, and she cannot know.
     #[test]
     fn t382_a_list_that_others_cannot_read_is_said_and_leads_out() {
-        for way in 0..3 {
+        for way in 0..4 {
             let [ada, bob, mal, host] = three();
             // For bob alone.
             let k = mal.kept().unwrap();
@@ -2260,14 +2280,14 @@ mod tests {
                 0 => k.without(&mal.me, "ada", &keep(&["bob"])).unwrap(),
                 _ => k.again().unwrap(),
             };
-            if way == 2 {
+            if way >= 2 {
                 // Ada is in it, and what she makes has a lower number.
-                hidden.number += 1000;
+                hidden.number += 999;
             }
             // And then one for all others, with a higher number.
             let mut open = k.again().unwrap();
             open.number += 1;
-            for (ring, not_for) in [(&hidden, &[&ada, &mal][..]), (&open, &[&bob])] {
+            for (ring, not_for) in [(&hidden, &[&ada][..]), (&open, &[&bob])] {
                 let sent = mal.send(&host, Some(ring), &[]).unwrap();
                 let mut tree = host.tree();
                 for p in not_for {
@@ -2284,6 +2304,20 @@ mod tests {
             if way == 0 {
                 assert_eq!(bob.who(), "4 bob eve");
             }
+            let doubts = ada.r.doubts(&ada.me, &ada.kept().unwrap()).unwrap();
+            assert_eq!(doubts, [("bob".to_string(), "eve".to_string())], "{way}");
+            if way == 2 {
+                // Told by ada while mal is still in, bob goes on from hers, and
+                // the one before it does not take him back.
+                ada.change(&host, |k, _| k.again());
+                bob.take(&host, None);
+                assert_eq!(bob.who(), "1003 ada bob eve");
+                for also in [accept(&ada), None] {
+                    bob.take(&host, also);
+                    assert_eq!(bob.who(), "6 ada bob eve");
+                }
+                continue;
+            }
             ada.takes_out(&host, &mal);
             let kept = ada.kept().unwrap();
             let doubts = ada.r.doubts(&ada.me, &kept).unwrap();
@@ -2298,7 +2332,7 @@ mod tests {
                 0 => assert_eq!(found.stranger, Some(ada.me.public)),
                 1 => assert_eq!((bob.who().as_str(), found.other), ("6 ada bob", None)),
                 _ => {
-                    assert_eq!(bob.who(), "1004 ada bob eve");
+                    assert_eq!(bob.who(), "1003 ada bob eve");
                     assert_eq!(found.other, Some(ada.me.public));
                 }
             }
@@ -2343,7 +2377,10 @@ mod tests {
         for p in [&ada, &bob, &cy] {
             p.take(&host, None);
             assert_eq!(p.who(), "5 ada bob cy");
-            let k = p.kept().unwrap();
+            let mut k = p.kept().unwrap();
+            assert!(p.r.doubts(&p.me, &k).unwrap().is_empty(), "{}", p.name());
+            // Nor of what was there before they came, on another host too.
+            k.told = 0;
             assert!(p.r.doubts(&p.me, &k).unwrap().is_empty(), "{}", p.name());
         }
     }
@@ -2622,7 +2659,12 @@ mod tests {
         ada.change(&there, |k, _| k.again());
         let found = bob.take(&there, None);
         assert_eq!((found.opened, found.broken), (0, 1));
-        assert_eq!(ada.send(&there, None, &[c.clone()]).unwrap().again, 1);
+        assert_eq!(
+            ada.send(&there, None, std::slice::from_ref(&c))
+                .unwrap()
+                .again,
+            1
+        );
         assert_eq!(bob.take(&there, None).opened, 1);
         assert_eq!(
             bob.r.manifest_of(&bob.v, &t).unwrap().unwrap().files,
@@ -2670,6 +2712,13 @@ mod tests {
         ada.r.send_objects(&bob.r, &c).unwrap();
         let there = bob.r.snapshot(&c, Some(&bob.v)).unwrap();
         assert_eq!(there["p/a"].key, files["p/a"]);
+        // Whoever sends it knows the list, and does not take another for it.
+        let ring = ada.kept().unwrap().ring;
+        let old = files["p/a"].as_str();
+        let raw = pack(&ring, ada.r.id(), t, &[("p/b", old)], &[(old, b"old")]);
+        let there = someone("host", Some(ada.r.id()));
+        there.put(&[(format!("{}0/0", pack_dir(t)), raw)]);
+        assert_eq!(ada.send(&there, None, &[c]).unwrap().again, 1);
     }
 
     /// Commits whose private files nobody here can open still get to a new
@@ -2883,10 +2932,13 @@ mod tests {
         assert!(!ada.at_path("p/a").exists());
         ada.goes_to("main", false);
         // Another branch like that is in nobody's way.
+        // An import asks what is private on any branch.
+        let rules = Policy::load(ada.r.root()).unwrap();
+        ada.r.known_private(&rules, Some(&ada.v)).unwrap();
         let c = ada.commit(&[("p/b", b"b")]);
         ada.send(&host, None, &[c]).unwrap();
         let said = |r: Result<MergeResult>| {
-            let e = r.err().expect("refused");
+            let Err(e) = r else { panic!("not refused") };
             assert!(e.to_string().contains("sc private restore"), "{e}");
             match e {
                 RepoError::MergesLocked(id, branch) => (id, branch),

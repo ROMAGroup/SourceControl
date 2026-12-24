@@ -933,10 +933,15 @@ impl Remote {
                 ". They may be by someone whose word does not count here: if that is a person who should be among those who can read, and this is the key they told you themselves, `sc private accept {p}`"
             )
         });
+            let why = match repo.left_out_by(v)? {
+                Some(by) => format!(
+                    "it seems that {by} took you out of those who can read them. Ask for `sc private share` if that is wrong"
+                ),
+                None => crate::repo::CANNOT_OPEN.into(),
+            };
             format!(
-                "the private files of {} commit(s) are locked for you: {}{}",
+                "the private files of {} commit(s) are locked for you: {why}{}",
                 found.locked,
-                crate::repo::CANNOT_OPEN,
                 other.unwrap_or_default()
             )
         } else {

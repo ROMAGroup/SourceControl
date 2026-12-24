@@ -27,10 +27,11 @@ impl Repo {
     /// Makes a commit on the current branch with the public files of its tip
     /// and the private files of `rev`, or of the newest commit before the tip
     /// whose private files this person can read. The other commits stay in the
-    /// history. In the folder, private files that differ from the tip's stop
+    /// history. Whoever was taken out of those who can read has to name `rev`:
+    /// what they cannot open can be good. In the folder, private files that differ from the tip's stop
     /// this, and so does any file that stands where one is to go.
-    pub fn restore_private(&self, rev: Option<&str>, by: &By, v: &Vault) -> Result<Restored> {
-        let v = Some(v);
+    pub fn restore_private(&self, rev: Option<&str>, by: &By, vault: &Vault) -> Result<Restored> {
+        let v = Some(vault);
         let _lock = self.lock()?;
         let mut refs = self.read_refs()?;
         self.check_not_followed(&refs.head)?;
@@ -63,6 +64,13 @@ impl Repo {
                         found = Some(id.clone());
                         break;
                     }
+                }
+                if let (Some(id), Some(by)) = (&found, self.left_out_by(vault)?) {
+                    return usage(format!(
+                        "it seems that {by} took you out of those who can read the private files. Then those of {} are good, and this would put older ones in their place for everybody: ask {by}. If they are not, name the commit to go on from: `sc private restore {}`",
+                        &tip[..12],
+                        &id[..12]
+                    ));
                 }
                 let Some(id) = found else {
                     return usage(
