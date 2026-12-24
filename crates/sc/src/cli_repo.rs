@@ -6,6 +6,7 @@ use clap::Subcommand;
 use sc::repo::{By, CommitOpts, Listed, LooksSecret, MAX_IN_MEMORY, Repo, RepoError};
 use sc::{config, merge, policy, vault};
 use serde_json::json;
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -710,7 +711,7 @@ pub struct SecretArgs {
     #[arg(long, value_name = "COMMIT:PATH:LINE:COLUMN")]
     pub allow_secret: Vec<String>,
     /// The same for every place in FILE, a list that --list-secrets wrote and
-    /// a person read through.
+    /// a person read through. It names them all and asks for a yes first.
     #[arg(long, value_name = "FILE")]
     pub allow_secrets_in: Option<PathBuf>,
     /// If this is refused for what looks like secrets, write where each is to
@@ -728,10 +729,12 @@ pub enum Hint {
 }
 
 impl SecretArgs {
-    /// The list the person gave. `page` gives the address of a place in a
-    /// commit (and file, and line), if it has one: the list may name no other.
+    /// The list the person gave, once they said yes to what it names. `page`
+    /// gives the address of a place in a commit (and file, and line), if it has
+    /// one: the list may name no other.
     pub fn listed(
         &self,
+        by: &By,
         page: impl Fn(&str, &str, usize) -> Option<String>,
     ) -> Result<Vec<Listed>, RepoError> {
         let Some(p) = &self.allow_secrets_in else {
@@ -757,12 +760,21 @@ impl SecretArgs {
                 )));
             }
         }
+        // An agent is refused for using a list at all.
+        if by.agent.is_none() && !all.is_empty() {
+            let (out, answer) = (&mut std::io::stderr(), &mut std::io::stdin().lock());
+            if !agrees(&all, out, answer)? {
+                return Err(RepoError::Usage(
+                    "nothing was let in, as nobody typed yes. Run it yourself and answer the question".into(),
+                ));
+            }
+        }
         Ok(all)
     }
 
-    fn give(&self, r: &mut Repo) -> Result<(), RepoError> {
+    fn give(&self, r: &mut Repo, by: &By) -> Result<(), RepoError> {
         r.allow_secrets(self.allow_secret.clone());
-        r.allow_listed(self.listed(|_, _, _| None)?);
+        r.allow_listed(self.listed(by, |_, _, _| None)?);
         Ok(())
     }
 
@@ -830,6 +842,43 @@ impl SecretArgs {
     }
 }
 
+/// Names every place in the list that is about to be used, and asks for a yes.
+/// Somebody can have put another list, as true, where the person's was: what
+/// they did not see there they see here, before anything comes in.
+fn agrees(
+    all: &[Listed],
+    out: &mut impl Write,
+    answer: &mut impl BufRead,
+) -> std::io::Result<bool> {
+    use sc::access::clean_line;
+    writeln!(
+        out,
+        "sc: this lets in what looks like a secret, at {} place(s):",
+        all.len()
+    )?;
+    for l in all {
+        write!(out, "sc:   {}", clean_line(&l.name))?;
+        if let Some(w) = &l.what {
+            write!(out, " ({})", clean_line(w))?;
+        }
+        if let Some(o) = &l.same_as {
+            write!(out, ", the same as {}", clean_line(o))?;
+        } else if let Some(p) = &l.page {
+            write!(out, "\nsc:     {}", clean_line(p))?;
+        }
+        writeln!(out)?;
+    }
+    write!(
+        out,
+        "sc: are these the ones you looked at, and none is a real secret? Type yes to let them in: "
+    )?;
+    out.flush()?;
+    let mut said = String::new();
+    answer.take(64).read_line(&mut said)?;
+    writeln!(out)?;
+    Ok(said.trim() == "yes")
+}
+
 /// Says what a person's yes was used for: a list can be long.
 pub fn say_let_in(all: &[String], journal: &str) {
     const SHOWN: usize = 20;
@@ -892,7 +941,7 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             json,
         } => {
             let mut r = here_with(allow_exposure)?;
-            secrets.give(&mut r)?;
+            secrets.give(&mut r, &by)?;
             let remote = to
                 .or_else(|| r.remote())
                 .ok_or("no remote: pass --to <directory> or set one with `sc remote`")?;
@@ -1025,7 +1074,7 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             json,
         }) => {
             let mut r = here_with(allow_exposure)?;
-            secrets.give(&mut r)?;
+            secrets.give(&mut r, &by)?;
             let v = vault_opt()?;
             let opts = sc::repo::ImportOpts {
                 branches,
@@ -1202,7 +1251,7 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 return Err("give a message with -m: say why, not just what".into());
             }
             let mut r = here()?;
-            secrets.give(&mut r)?;
+            secrets.give(&mut r, &by)?;
             let v = vault_opt()?;
             crate::cli_env::no_leaks(&r, &message)?;
             let res = r.commit(

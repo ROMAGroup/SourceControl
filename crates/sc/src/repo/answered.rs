@@ -548,7 +548,9 @@ pub fn write_list(found: &[LooksSecret], link: impl Fn(&LooksSecret) -> Option<S
          # Look at each. If one is a real secret, stop: take it out of the history and\n\
          # replace it where it is used. If none is, run the same command again with\n\
          # --allow-secrets-in and this file. A place whose line you take out is refused.\n\
-         # What a line says is checked again then. A note like this one is not.\n",
+         # What a line says is checked again then. A note like this one is not.\n\
+         # Use it right away: who can write this file can put another place in it.\n\
+         # So all of them are shown again, and you are asked, before they come in.\n",
         found.len()
     );
     let mut part = |title: String, all: Vec<&LooksSecret>| {

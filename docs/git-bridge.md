@@ -87,8 +87,9 @@ import, a commit and a push refuse them, and a person can answer once:
    `git show COMMIT:PATH` shows an old version.
 2. The person looks at each. A real one is taken out of the history, and
    replaced wherever it is used.
-3. The same command with `--allow-secrets-in FILE` lets in what is in the
-   list. `--allow-secret NAME` does it for one. A name holds the whole id of the
+3. The same command with `--allow-secrets-in FILE` names every place in the
+   list, asks, and lets them in when you type `yes`. `--allow-secret NAME` does
+   it for one, and does not ask. A name holds the whole id of the
    commit: another that starts the same can be made in seconds.
 
 It works for `sc github clone`, `sc github pull`, `sc git import`, `sc commit`
@@ -100,8 +101,12 @@ and `sc push`.
   that did not change.
 - **What a line says is checked when it is used**: the kind, the contents, the
   page, and that it is the same as the one it names, which may be no copy
-  itself. So a list that somebody changed, or whose files changed since, is
+  itself. So a list that says what is not so, or whose files changed since, is
   refused. A line that starts with `#` is not checked.
+- **A list that is true but not yours is not noticed by `sc`.** Who can write
+  the file, such as an agent on your computer, can add the place of a real key
+  or put a new list there. So make the list yourself, use it right away, and
+  read what is named before you type `yes`.
 - **Only a person can**, by name, and not what an agent or a check started.
 - **The journal keeps who and what** (`sc journal`), and is where a yes is
   looked up again: the same version on another branch is not asked about.

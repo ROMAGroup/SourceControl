@@ -861,7 +861,7 @@ pub fn github(cmd: GithubCmd, who: &Who) -> Res {
                     skip_private,
                     max_bytes: mb(max_mb),
                     allow_secrets: answer.allow_secret.clone(),
-                    allow_listed: answer.listed(|c, p, l| Some(page_of(&r, c, p, l)))?,
+                    allow_listed: answer.listed(&who.by(), |c, p, l| Some(page_of(&r, c, p, l)))?,
                     asked: asked.clone(),
                     ..Default::default()
                 },
@@ -908,7 +908,9 @@ pub fn github(cmd: GithubCmd, who: &Who) -> Res {
             repo.allow_secrets(answer.allow_secret.clone());
             let of = link::read(&repo).ok().flatten();
             let of = of.and_then(|l| plain_repo(&l.repo).ok());
-            repo.allow_listed(answer.listed(|c, p, l| Some(page_of(of.as_ref()?, c, p, l)))?);
+            repo.allow_listed(
+                answer.listed(&who.by(), |c, p, l| Some(page_of(of.as_ref()?, c, p, l)))?,
+            );
             let p = link::pull(
                 &hub,
                 &repo,

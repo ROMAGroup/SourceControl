@@ -7,7 +7,9 @@ use common::hub::{Hub, git, put};
 use common::{fails, ok, text};
 use sc::repo::{By, CommitOpts, ImportOpts, Listed, Repo, RepoError, read_list, write_list};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 /// One made-up key for each `n`, never whole in this file.
 fn key(n: usize) -> String {
@@ -565,9 +567,11 @@ fn t111_a_list_that_says_what_is_not_so() {
         kind[real].what = Some("jwt".into());
         let mut other = good.to_vec();
         other[real].contents = good[made].contents.clone();
-        // One that is named nowhere is the same as nothing.
+        // One that is nowhere is the same as nothing. Said of the last, which
+        // no other line names, so that this alone is why it is refused.
         let mut gone = good.to_vec();
-        gone[real].same_as = Some(good[made].name.replace("a.py", "z.py"));
+        let last = gone.iter_mut().find(|l| l.name.contains(":d.py:")).unwrap();
+        last.same_as = Some(good[made].name.replace("a.py", "z.py"));
         [
             (same, "not the same"),
             (gone, "not the same"),
@@ -710,6 +714,48 @@ fn a_name_from_a_stranger_writes_no_lines() {
     }
 }
 
+/// Runs it, and types this.
+fn said(c: &mut Command, answer: &str) -> std::process::Output {
+    let c = c.stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut c = c.stderr(Stdio::piped()).spawn().unwrap();
+    // It may be refused before it asks.
+    let _ = c.stdin.take().unwrap().write_all(answer.as_bytes());
+    c.wait_with_output().unwrap()
+}
+
+/// Who can write the list can put a true one with a real key in its place.
+/// The person sees that before it comes in.
+#[test]
+fn t111_another_true_list_in_place_of_the_one_that_was_read() {
+    let l = Lab::new();
+    l.commit(&[
+        ("made.py", Some(&key(1))),
+        ("real.py", Some(&key(2))),
+        ("same.py", Some(&format!("y\n{}", key(2)))),
+    ]);
+    let import = |more: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_sc"));
+        c.current_dir(&l.root)
+            .env("SC_HOME", l.d.path().join("home"));
+        c.env("SC_PERSON", "ann").env_remove("SC_AGENT");
+        c.args(["git", "import", "../git"]).args(more);
+        c
+    };
+    fails(&mut import(&["--list-secrets", "../all"]), 1);
+    let all = fs::read_to_string(l.d.path().join("all")).unwrap();
+    assert!(all.contains("Use it right away"), "{all}");
+    let o = said(&mut import(&["--allow-secrets-in", "../all"]), "no\n");
+    let err = text(&o).1;
+    assert!(err.contains("at 3 place(s)"), "{err}");
+    for l in read_list(&all).unwrap() {
+        assert!(err.contains(&l.name), "{} in {err}", l.name);
+    }
+    assert!(err.contains(", the same as "), "{err}");
+    assert!(!err.contains("ghp_") && !holds_key(&l.root));
+    let o = said(&mut import(&["--allow-secrets-in", "../all"]), "yes\n");
+    assert!(o.status.success(), "{}", text(&o).1);
+}
+
 /// From GitHub: a clone, and what comes later.
 #[test]
 fn t111_a_clone_from_github_with_made_up_keys() {
@@ -753,7 +799,22 @@ fn t111_a_clone_from_github_with_made_up_keys() {
         .unwrap();
     assert!(!o.status.success() && text(&o).1.contains("agent"));
     assert!(!top.join("copy").exists());
-    ok(&mut clone(&["--allow-secrets-in", "l"]));
+    // It names what it would let in and asks. Only `yes` is one.
+    let name = read_list(&list).unwrap().remove(0).name;
+    for no in ["", "\n", "y\n", "no\n", "yes and no\n"] {
+        let o = said(&mut clone(&["--allow-secrets-in", "l"]), no);
+        let err = text(&o).1;
+        assert_eq!(o.status.code(), Some(2), "{err}");
+        assert!(err.contains("nobody typed yes"), "{err}");
+        assert!(err.contains(&format!("{name} (github-token)")), "{err}");
+        assert!(err.contains("/a%20b.py#L1"), "{err}");
+        assert!(!top.join("copy").exists());
+    }
+    assert!(
+        said(&mut clone(&["--allow-secrets-in", "l"]), "yes\n")
+            .status
+            .success()
+    );
     let c = top.join("copy");
     let sc = |a: &[&str]| {
         let mut s = hub.net.sc(&c);
@@ -771,10 +832,12 @@ fn t111_a_clone_from_github_with_made_up_keys() {
     ok(&mut sc(&["commit", "-m", "mine"]));
     put(&w, &[("new.py", key(2).as_bytes())]);
     hub.commit("ann/engine", "new");
-    let err = fails(
+    let o = said(
         &mut sc(&["github", "pull", "--allow-secrets-in", "../l"]),
-        1,
+        "yes\n",
     );
+    let err = text(&o).1;
+    assert_eq!(o.status.code(), Some(1), "{err}");
     assert!(err.contains("new.py:1:10"), "{err}");
     assert!(!c.join("new.py").exists());
     fails(&mut sc(&["github", "pull", "--list-secrets", "../l2"]), 1);
@@ -811,13 +874,9 @@ fn t111_a_clone_from_github_with_made_up_keys() {
         &mut sc(&["commit", "-m", "both", "--list-secrets", "../l3"]),
         1,
     );
-    ok(&mut sc(&[
-        "commit",
-        "-m",
-        "both",
-        "--allow-secrets-in",
-        "../l3",
-    ]));
+    let both = ["commit", "-m", "both", "--allow-secrets-in", "../l3"];
+    assert_eq!(said(&mut sc(&both), "").status.code(), Some(2));
+    assert!(said(&mut sc(&both), "yes\r\n").status.success());
     assert_eq!(
         fs::read_to_string(c.join("new.py")).unwrap(),
         format!("# theirs\n{lines}ours\n")
