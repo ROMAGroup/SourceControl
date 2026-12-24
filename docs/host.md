@@ -228,7 +228,8 @@ other is told that it is over.
 
 **What it counts as.** Bytes on the wire count against the limits of the token,
 person, address and repository: 4 GB at once for a person, then 64 MB a
-second; a transfer that is over is slowed, not refused. Stored bytes count
+second; a transfer that is over is slowed, not refused. Asking which of 16,384
+objects are there counts like a push, and fewer in proportion. Stored bytes count
 against both sizes, and each object 4096 bytes more, since the smallest file
 takes that on disk.
 

@@ -120,10 +120,27 @@ impl Conn {
     /// Counts bytes, and slows the transfer down when it is over its rate.
     /// Nothing is refused: the other side just waits.
     async fn bytes(&self, w: &Who, p: &Place, n: usize) {
-        let wants: Vec<_> = self
-            .payers(w, p)
-            .into_iter()
-            .map(|k| (k, Cost::Bytes, n as f64))
+        self.pay(w, p, &[(Cost::Bytes, n as f64)]).await;
+    }
+
+    /// Counts an offer of `ids` objects in `n` bytes, and waits like
+    /// [`Conn::bytes`]. The host looks for each on the disk, so a whole list
+    /// is as much work as a push, and a few are next to none.
+    async fn offered(&self, w: &Who, p: &Place, ids: usize, n: usize) {
+        let work = ids as f64 / OFFER as f64;
+        let costs = [
+            (Cost::Requests, 1.0),
+            (Cost::Bytes, n as f64),
+            (Cost::Heavy, work),
+        ];
+        self.pay(w, p, &costs).await;
+    }
+
+    async fn pay(&self, w: &Who, p: &Place, costs: &[(Cost, f64)]) {
+        let payers = self.payers(w, p);
+        let wants: Vec<_> = costs
+            .iter()
+            .flat_map(|(c, n)| payers.iter().map(|k| (*k, *c, *n)))
             .collect();
         while let Err(wait) = self.h.limiter.take(Instant::now(), &wants) {
             tokio::time::sleep(wait.min(Duration::from_secs(1))).await;
@@ -354,6 +371,8 @@ impl Conn {
                     let Some(ids) = packet::ids(&f.payload).filter(|i| i.len() <= OFFER) else {
                         return Self::no(s, FaultKind::BadRequest, "this offer does not read");
                     };
+                    self.offered(&w, &p, ids.len(), f.payload.len()).await;
+                    self.may(s, repository, Permission::Push).await?;
                     let st = store.clone();
                     let wants = self
                         .work(s, move |_| {

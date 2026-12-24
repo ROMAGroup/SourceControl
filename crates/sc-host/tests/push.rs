@@ -1563,6 +1563,64 @@ fn t244_a_token_revoked_during_a_transfer_ends_it_there() {
     w.end();
 }
 
+/// A list of objects makes the host look for each on its disk.
+#[test]
+fn t269_offers_without_end_are_slowed_and_end_with_the_token() {
+    let w = World::new(|s| {
+        s.rates.heavy = [Rate {
+            burst: 3.0,
+            each_second: 1.0,
+        }; 4]
+    });
+    let (id, bob) = w.h.token("bob");
+    let a = fresh(&w.work.join("a"), "bob");
+    w.remote(&bob, "game").push(&a, "main").unwrap();
+    w.rt.block_on(async {
+        let mut c = raw_hello(&w, &bob).await;
+        let ask = Ask::Push {
+            repository: "game".into(),
+            id: a.id().into(),
+            branch: "more".into(),
+            tip: "a".repeat(64),
+            objects: 1,
+            bytes: 100,
+        };
+        c.send(&sc::sync::frame(Kind::Ask, 1, &ask).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(c.recv().await.unwrap().unwrap().kind, Kind::Answer);
+        let mut offer = async |objects: usize| {
+            let ids: Vec<u8> = (0..objects as u32)
+                .flat_map(|n| *blake3::hash(&n.to_le_bytes()).as_bytes())
+                .collect();
+            c.send(&Frame::new(Kind::Offer, 1, ids).unwrap())
+                .await
+                .unwrap();
+            c.recv().await.unwrap().unwrap()
+        };
+        // Small ones are next to nothing.
+        let t = Instant::now();
+        for _ in 0..100 {
+            assert_eq!(offer(3).await.kind, Kind::Want);
+        }
+        let small = t.elapsed();
+        let t = Instant::now();
+        for _ in 0..6 {
+            assert_eq!(offer(sc::sync::OFFER).await.kind, Kind::Want);
+        }
+        let large = t.elapsed();
+        assert!(large >= Duration::from_millis(2500), "{large:?}");
+        assert!(small < large, "{small:?}, {large:?}");
+        w.h.db
+            .write("revoke", LONG, move |tx| accounts::revoke(tx, id))
+            .unwrap();
+        let f = offer(3).await;
+        assert_eq!(f.kind, Kind::Error);
+        assert_eq!(sc::sync::read::<Fault>(&f).unwrap().kind, FaultKind::SignIn);
+    });
+    w.end();
+}
+
 #[test]
 fn t235_transfers_are_slowed_to_their_rate_and_not_refused() {
     let w = World::new(|s| {
