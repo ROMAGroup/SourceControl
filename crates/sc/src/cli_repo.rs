@@ -901,14 +901,22 @@ fn agrees(
     Ok(said.trim() == "yes")
 }
 
+/// What the journal keeps of a yes, its name as in the question.
+fn note_shown(note: &str) -> String {
+    let note = sc::repo::note_text(note);
+    // The kinds and the contents come after the name, each in brackets.
+    let ends: Vec<usize> = note.rmatch_indices(" (").map(|(i, _)| i).take(2).collect();
+    match ends[..] {
+        [_, name] => shown(&note[..name]) + &sc::access::clean_line(&note[name..]),
+        _ => sc::access::clean_line(&note),
+    }
+}
+
 /// Says what a person's yes was used for: a list can be long.
 pub fn say_let_in(all: &[String], journal: &str) {
     const SHOWN: usize = 20;
     for f in all.iter().take(SHOWN) {
-        eprintln!(
-            "sc: let through, and noted in {journal}: {}",
-            sc::repo::note_text(f)
-        );
+        eprintln!("sc: let through, and noted in {journal}: {}", note_shown(f));
     }
     if all.len() > SHOWN {
         eprintln!(
@@ -1697,7 +1705,7 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                     for f in &e.secrets_allowed {
                         println!(
                             "      let through though it looks like a secret: {}",
-                            sc::repo::note_text(f)
+                            note_shown(f)
                         );
                     }
                 }
@@ -2576,6 +2584,22 @@ mod tests {
         }
         let long = format!("{}yes\n", " ".repeat(64));
         assert!(!asked(&all, &long).0);
+    }
+
+    /// The lines after the yes show a name as the question did.
+    #[test]
+    fn t44_a_note_shows_the_same_name() {
+        let blob = "ab".repeat(32);
+        for (name, is) in [
+            ("c:a.py:1:1", "c:a.py:1:1"),
+            ("c:a\u{fe0f} (jwt).py:1:1", r#""c:a\u{fe0f} (jwt).py:1:1""#),
+        ] {
+            assert_eq!(
+                note_shown(&format!("{name} (jwt, pem) (contents {blob})")),
+                format!("{is} (jwt, pem) (contents abababababab)")
+            );
+        }
+        assert_eq!(note_shown("a\u{1b}[2Kb"), "a [2Kb");
     }
 
     /// T44: no name wipes another from the screen, passes for what stands
