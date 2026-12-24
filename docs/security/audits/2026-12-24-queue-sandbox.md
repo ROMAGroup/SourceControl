@@ -1,9 +1,9 @@
 # Audit: the landing queue's tests in the sandbox (T131, T136, T210, T214)
 
 Date: 2026-12-24. Scope: how `repo/lander.rs`, `repo.rs` (`Scratch`,
-`CheckLimits`, `put_back`) and `audit.rs` (`run_shell`) start what a branch
+`CheckLimits`) and `audit.rs` (`run_shell`) start what a branch
 brings in the sandbox of [the audit before](2026-12-23-boxed-commands.md), and
-the changes to `boxed.rs`, `agent/confine.rs`, `within.rs`, `jobs.rs` and
+the changes to `boxed.rs`, `agent/confine.rs`, `jobs.rs` and
 `cli_queue.rs` for it. Auditor: the agent that built it. Its red team is a
 separate session, before it merges.
 
@@ -24,10 +24,19 @@ separate session, before it merges.
 |----------|---------|
 | high | A cache kept from one branch to the next would have let one put a package into the next one's build. Not built: each test has caches of its own, at the price of downloading again |
 | medium | What an audit printed was written beside its findings, where the change's code could have put a link in its place, to have the lander read another file. It is written where the sandbox does not reach |
-| medium | Putting the original tests back followed links that the change's tests left. Fixed (T214), for `sc verify` as well |
+| medium | Putting the original tests back followed links that the change's tests left. Now nothing is put back: the original tests have [a copy of their own](2026-12-24-replay-copy.md) (T214) |
 | medium | An agent could have opened folders, or the whole computer, by starting the lander itself. Refused: a person's to say |
 | low | A copy with a folder that nobody may enter (a test's, or one of Go's cache) stayed on the disk, private files too. Fixed: it is opened and removed |
 | low | A command that does not start in the sandbox looked like a failed check. The program in the box now says so over the socket it gets its order from, which the command does not have: a branch cannot claim it and so stop the lander for all |
+
+## Findings from the review
+| Severity | Finding |
+|----------|---------|
+| medium | A check could shut its copy, and the next one then did not start, which stopped the lander for everybody. Fixed on `main` first: [the copy the original tests run in](2026-12-24-replay-copy.md) |
+| medium | The test of that claim could not fail: it wrote to the socket by a path that never opens one. It now takes the socket itself from the processes around it |
+| low | With `--at`, the clone the lander is started in was not closed. Fixed |
+| low | `--see` opened the shared repository, the bench or the key when it named them. Refused, as `--write` does |
+| low | An audit that cannot be started, for a cause on this computer, counts against the branch, where a check in its place stops the lander and blames nobody. Left for later |
 
 ## What is left
 - Linux only. On Windows and macOS a lander needs `--whole-computer`.
@@ -38,6 +47,6 @@ separate session, before it merges.
   branch was tested beside.
 - The lists of closed places and the access file are read when the lander
   starts, not again.
-- That the lander stops when `bwrap` breaks while it runs is not tested: the
-  tests cannot take it away. The tests were not run with each guard taken out
+- No test here takes `bwrap` away while a lander runs. The review did, by hand:
+  the lander stops and nothing runs outside. The tests were not run with each guard taken out
   either: without the sandbox, the attacks would run on the computer itself.

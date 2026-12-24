@@ -682,6 +682,60 @@ fn c05_new_test_support_file_survives_the_replay() {
     );
 }
 
+/// T64: the original tests run in a copy of their own. Nothing that the edited
+/// ones did in theirs helps them: no code mended, nothing left or built.
+#[test]
+fn rv138_what_the_edited_tests_leave_does_not_help_the_original_ones() {
+    let t = "import os\nseen = os.path.exists('src/built.txt')\nassert seen or open('src/value.txt').read().strip() == '3'\n";
+    for left in ["value", "built"] {
+        let (e, _bob) = governed("python tests/test_value.py", &[("tests/test_value.py", t)]);
+        let edited = format!("open('src/{left}.txt', 'w').write('3')\n{t}");
+        let tip = on_branch(
+            &e,
+            "feat",
+            &[("src/value.txt", "4\n"), ("tests/test_value.py", &edited)],
+            agent("claude", "carol"),
+        );
+        let ci = person("ci");
+        let v = e.repo.verify(&tip, "main", None, &ci, None).unwrap();
+        assert!(v.record.passed(), "{left}");
+        assert_eq!(v.record.replay, "failed", "{left}");
+        assert!(e.repo.merge("feat", &person("x"), None).is_err(), "{left}");
+    }
+}
+
+/// T64: a test's file that is a folder now, and a folder that is a file, are
+/// put back as they were.
+#[test]
+fn rv138_a_test_goes_back_where_the_change_has_something_else() {
+    let t = "a = open('tests/a').read()\nb = open('tests/b/c').read()\nassert open('src/value.txt').read() == a + b\n";
+    for (value, replay) in [("12", "passed"), ("4", "failed")] {
+        let was = [
+            ("tests/test_value.py", t),
+            ("src/value.txt", "12"),
+            ("tests/a", "1"),
+            ("tests/b/c", "2"),
+        ];
+        let (e, _bob) = governed("python tests/test_value.py", &was);
+        let r = &e.repo;
+        r.switch("feat", None, true, &person("x")).unwrap();
+        for gone in ["tests/a", "tests/b/c", "tests/b"] {
+            let at = e.root.join(gone);
+            fs::remove_file(&at)
+                .or_else(|_| fs::remove_dir(&at))
+                .unwrap();
+        }
+        put(&e.root, "tests/a/x", "x");
+        put(&e.root, "tests/b", "b");
+        put(&e.root, "src/value.txt", value);
+        put(&e.root, "tests/test_value.py", "pass\n");
+        let tip = commit(&e, "moved", person("bob")).unwrap();
+        let v = r.verify(&tip, "main", None, &person("ci"), None).unwrap();
+        assert!(v.record.passed());
+        assert_eq!(v.record.replay, replay, "{:?}", v.output);
+    }
+}
+
 /// T48/T67: the remote accepts a merge commit whose protected contents
 /// nobody approved, on the strength of an approval given to an earlier,
 /// already merged commit.

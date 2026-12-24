@@ -529,6 +529,18 @@ impl Reach {
     /// For the checks of a queue, which have no harness: [`Reach::at`] says
     /// where each one works.
     pub fn of_checks(closed: &[PathBuf], see: &[PathBuf], write: &[PathBuf]) -> Result<Reach> {
+        // What is around it may be opened: then it stays shut in there.
+        let real = |p: &PathBuf| p.canonicalize().unwrap_or_else(|_| p.clone());
+        let shut: Vec<_> = closed.iter().map(real).collect();
+        if let Some(p) = see
+            .iter()
+            .find(|p| shut.iter().any(|c| real(p).starts_with(c)))
+        {
+            return Err(AgentError::Usage(format!(
+                "{} is, or is part of, what no test in the queue may see: the shared repository, the clone the lander is started in, its own folder and its key",
+                p.display()
+            )));
+        }
         let access = Access::load()?;
         let of = Of {
             work: Path::new(""),

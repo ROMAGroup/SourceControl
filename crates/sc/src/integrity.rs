@@ -686,9 +686,9 @@ fn rust_code(lines: &[&str]) -> Vec<(char, usize)> {
                 }
             }
             // Raw strings: r"..", r#".."#, br#".."#, cr#".."#.
-            'r' if !ident(i.checked_sub(1).and_then(&at))
+            'r' if !ident(i.checked_sub(1).and_then(at))
                 || (matches!(at(i - 1), Some('b' | 'c'))
-                    && !ident(i.checked_sub(2).and_then(&at))) =>
+                    && !ident(i.checked_sub(2).and_then(at))) =>
             {
                 let mut j = i + 1;
                 while at(j) == Some('#') {

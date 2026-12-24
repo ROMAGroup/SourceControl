@@ -216,7 +216,10 @@ pub fn run(args: QueueArgs, who: &Who) -> Res {
             // The clone it is started in is no business of the tests either.
             let mut closed = vec![];
             let hub = match at {
-                Some(p) => Repo::open(&p)?,
+                Some(p) => {
+                    closed.extend(r().ok().map(|r| r.root().to_path_buf()));
+                    Repo::open(&p)?
+                }
                 None => {
                     let r = r()?;
                     closed.push(r.root().to_path_buf());

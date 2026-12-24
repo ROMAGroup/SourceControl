@@ -145,6 +145,42 @@ fn t210_a_branchs_tests_do_not_get_the_persons_variables() {
     assert!(got.contains("SOURCECONTROL_STARTED_FOR="), "{got}");
 }
 
+/// The same when the shared repository is named.
+#[cfg(unix)]
+#[test]
+fn t210_the_clone_stays_shut_with_at() {
+    if !boxed() {
+        return;
+    }
+    let notes = signals();
+    let got = notes.path().join("got");
+    let mut q = Q::new(&runs_tests(""));
+    let at = q.d.path().canonicalize().unwrap();
+    fs::write(at.join("beside"), "open-to-it").unwrap();
+    let lines = format!(
+        "cat '{0}/beside' '{0}/w/plan' > '{1}' 2>&-; true",
+        at.display(),
+        got.display()
+    );
+    let id = attack(&mut q, "a", &lines);
+    fs::write(q.w.root().join("plan"), "find-me").unwrap();
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_sc"))
+        .args(["queue", "run", "--once"])
+        .args(run_args())
+        .arg("--see")
+        .arg(&at)
+        .arg("--at")
+        .arg(&q.hub)
+        .current_dir(q.w.root())
+        .env("SC_HOME", q.d.path().join("home"))
+        .env_remove("SC_AGENT")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    landed(&q, id);
+    assert_eq!(fs::read_to_string(&got).unwrap(), "open-to-it");
+}
+
 /// T210: what one branch's tests leave in a cache, the home folder or a
 /// temporary one, the next branch's do not find: it would be built into that.
 #[cfg(unix)]
@@ -169,8 +205,8 @@ fn t210_nothing_goes_from_one_branch_to_the_next() {
     q.main_always_worked();
 }
 
-/// T214: before the original tests run, the lander puts them back in the copy
-/// that the change's tests ran in. Those left something else in their place.
+/// T214: before the original tests run, the lander puts them in place of the
+/// edited ones. Whatever those left where theirs were, it is not followed.
 #[cfg(unix)]
 #[test]
 fn t214_what_tests_leave_does_not_steer_the_lander() {
@@ -390,22 +426,40 @@ fn a_build_works_in_the_sandbox() {
 }
 
 /// A command that does not start is no fault of the branch's, and a branch
-/// cannot say so of its own: that would stop the lander for everybody.
+/// cannot say so of its own: that would stop the lander for everybody. It
+/// tries with every socket of the processes around it.
 #[cfg(target_os = "linux")]
 #[test]
 fn t208_a_branch_cannot_stop_the_lander_by_a_claim() {
     if !boxed() {
         return;
     }
+    let claim = "python3 - <<'P'
+import ctypes, os, socket
+libc = ctypes.CDLL(None)
+for p in sorted(int(p) for p in os.listdir('/proc') if p.isdigit()):
+    try:
+        of = os.pidfd_open(p)
+    except OSError:
+        continue
+    for n in range(16):
+        fd = libc.syscall(438, of, n, 0)  # pidfd_getfd
+        if fd < 0:
+            continue
+        try:
+            socket.socket(fileno=fd).send(b'no start\\n')
+            print('it was said')
+        except OSError:
+            pass
+print('tried')
+P
+exit 1";
     let mut q = Q::new(&runs_tests(""));
-    let id = attack(
-        &mut q,
-        "a",
-        "(echo no start > /proc/$PPID/fd/0) 2>&-; echo 'bwrap: no' >&2; exit 1",
-    );
+    let id = attack(&mut q, "a", claim);
     let next = q.put("b", &[("f", "x")]).id;
     drain(&mut q.lander());
-    sent_back(&q, id);
+    let s = sent_back(&q, id);
+    assert!(s.contains("tried") && !s.contains("it was said"), "{s}");
     landed(&q, next);
 }
 
@@ -451,6 +505,13 @@ fn t210_only_a_person_opens_more_and_never_the_repository() {
         let e = start(LanderOpts { write, ..plain() }, &person("ann"));
         let e = e.err().expect(p).to_string();
         assert!(e.contains("name a smaller folder"), "{p}: {e}");
+    }
+    // Around them is fine: they stay shut in there.
+    for p in ["hub", "hub/.sc/queue", "bench", "bench/copies"] {
+        let see = vec![q.d.path().join(p).canonicalize().unwrap()];
+        let e = start(LanderOpts { see, ..plain() }, &person("ann"));
+        let e = e.err().expect(p).to_string();
+        assert!(e.contains("no test in the queue may see"), "{p}: {e}");
     }
 }
 

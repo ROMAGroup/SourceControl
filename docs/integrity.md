@@ -88,12 +88,16 @@ test bent to fit broken code. Running can.
 `sc verify <branch> --into main`:
 1. Makes a clean copy of exactly that commit, outside your working tree.
 2. Runs each `check <name> <command>` from `main`'s `.sc-governance`.
-3. If the change touched the test side, runs the checks again with the
-   test side **as it was before the change**:
+3. If the change touched the test side, runs the checks again, in a second
+   clean copy, with the test side **as it was before the change**:
    - existing tests, test data, runner and CI settings, and any script a
      check command runs, go back to their old contents;
    - files the change added among the tests are taken out, because a new
      helper there can switch the old tests off.
+
+   Nothing that the edited tests wrote or built in the first copy is in the
+   second one, so a build there starts cold. What they leave elsewhere on the
+   computer, such as in a shared build cache, the second run can find.
 
 | Checks on the commit | Replay with the original tests | Meaning |
 |---|---|---|

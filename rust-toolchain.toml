@@ -1,0 +1,6 @@
+# The one place that says which Rust builds this repo: rustup reads it, here
+# and in CI. Dependabot proposes each new release as its own pull request.
+[toolchain]
+channel = "1.101.0"
+components = ["rustfmt", "clippy"]
+profile = "minimal"
