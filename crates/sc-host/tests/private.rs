@@ -250,3 +250,60 @@ fn t255_a_file_in_the_way_of_a_private_one_is_kept() {
     assert_eq!(bob.read("design/plan.txt"), PLAN);
     assert_eq!(bob.sc(&["status", "--json"]).matches("path").count(), 0);
 }
+
+/// P5: what a private test is called, and what a check printed of it.
+#[test]
+fn t273_check_results_tell_the_host_no_name_and_no_hash() {
+    let mut w = studio();
+    let ada = started(&w);
+    const NAME: &str = "ghost-boss";
+    ada.write(".sc-visibility", "public **\nprivate design/**\n");
+    ada.write(
+        ".sc-governance",
+        "check tests cat design/tests/*.txt && test ! -f fails\n",
+    );
+    let file = format!("design/tests/{NAME}.txt");
+    ada.write(&file, "the boss is a ghost");
+    ada.write("tests/open.txt", "open");
+    ada.work("rules.txt");
+    ada.sc(&["switch", "-c", "feat"]);
+    ada.write(&file, "the boss is no ghost");
+    ada.write("tests/open.txt", "opened");
+    ada.sc(&["commit", "-m", "x"]);
+    // Whoever runs it sees the name.
+    let said = ada.sc(&["verify", "feat", "--into", "main", "--json"]);
+    assert!(said.contains(&file), "{said}");
+    let checks = ada.home.join("game/.sc/checks");
+    let record = std::fs::read_dir(&checks).unwrap().next().unwrap().unwrap();
+    let line = std::fs::read_to_string(record.path()).unwrap();
+    let hash = blake3::hash(b"the boss is no ghost").to_hex().to_string();
+    let mut v: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(
+        v["restored"],
+        serde_json::json!(["tests/open.txt", "(private file)"])
+    );
+    assert!(!line.contains(NAME) && !line.contains(&hash), "{line}");
+    // `sc` of before wrote both. Signed or not, that does not leave.
+    v["restored"] = serde_json::json!([file, "tests/open.txt"]);
+    v["checks"][0]["output_hash"] = hash.clone().into();
+    v["time"] = 7.into();
+    let unsigned = v.to_string();
+    v["sig"] = "00".into();
+    v["runner"] = "ci".into();
+    std::fs::write(record.path(), format!("{line}{unsigned}\n{v}\n")).unwrap();
+    ada.sc(&["push"]);
+    // Or it tidies up while this looks.
+    w.stop();
+    let data = w.root.join("data");
+    assert!(!holds(&data, hash.as_bytes()));
+    let there = std::fs::read_to_string(
+        data.join("repositories/1/.sc/checks")
+            .join(record.file_name()),
+    )
+    .unwrap();
+    assert!(
+        !there.contains(NAME) && !there.contains("\"ci\""),
+        "{there}"
+    );
+    assert_eq!(there.lines().count(), 2, "{there}");
+}

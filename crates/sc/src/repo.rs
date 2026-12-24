@@ -2809,6 +2809,7 @@ impl Repo {
             // where the rules list runners, a runner still has to verify it.
             for c in &mut runs {
                 c.tail.clear();
+                c.output_hash.clear();
             }
             let rec = CheckRecord {
                 format: 1,
@@ -4849,13 +4850,20 @@ impl Repo {
             Some(self.run_audits(&commit, into, None, v)?)
         };
         // What the checks printed stays on this machine: it can quote
-        // private files, and the record is public. The record keeps a hash.
+        // private files, and the record is public. A hash of it would let
+        // others confirm what they guess of one.
         let mut output = Vec::new();
         for (label, list) in [("", &mut checks), ("replay: ", &mut replay_checks)] {
             for c in list.iter_mut() {
                 output.push((format!("{label}{}", c.name), std::mem::take(&mut c.tail)));
+                c.output_hash.clear();
             }
         }
+        let public = |p: &String| {
+            let is = |s: &Snapshot| s.get(p).is_some_and(|e| e.class == Class::Public);
+            is(&snap) || is(&base_snap)
+        };
+        let restored: Vec<String> = restore.into_iter().map(|r| r.0).collect();
         let mut rec = CheckRecord {
             format: if audits.is_some() { 2 } else { 1 },
             repository: self.id.clone(),
@@ -4869,7 +4877,7 @@ impl Repo {
             },
             checks,
             replay,
-            restored: restore.into_iter().map(|r| r.0).collect(),
+            restored: public_names(&restored, public),
             held_out,
             replay_checks,
             audits: audits
@@ -4917,6 +4925,7 @@ impl Repo {
         })?;
         Ok(Verified {
             record: rec,
+            restored,
             output,
             audits,
         })
@@ -6287,6 +6296,9 @@ pub struct SyncResult {
 pub struct Verified {
     /// The stored (and, with a runner key, signed) record.
     pub record: CheckRecord,
+    /// The files [`CheckRecord::restored`] counts, by name, private ones too.
+    /// Not stored: they stay here.
+    pub restored: Vec<String>,
     /// The end of what each check printed. Not stored: it stays here.
     pub output: Vec<(String, String)>,
     /// The audits in full, findings included. Not stored: the record
@@ -6377,6 +6389,16 @@ fn both_sides(ours: Option<Vec<u8>>, theirs: Option<Vec<u8>>) -> Option<Vec<u8>>
 /// found in between (T212). A clock may be a minute ahead.
 fn results_count_until() -> u64 {
     now().saturating_add(60)
+}
+
+/// `names` as others may read them: those of private files as one
+/// [`gov::PRIVATE_FILE`] together.
+fn public_names(names: &[String], public: impl Fn(&String) -> bool) -> Vec<String> {
+    let mut out: Vec<String> = names.iter().filter(|p| public(p)).cloned().collect();
+    if out.len() < names.len() {
+        out.push(gov::PRIVATE_FILE.into());
+    }
+    out
 }
 
 /// How an audit with blocking findings is listed among the things a

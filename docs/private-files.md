@@ -40,7 +40,9 @@ overwritten: `sc` names it, and goes on once you moved it away.
 
 ## What the host sees
 That there are private files, how many commits changed them and when, about how
-much was added each time, and how many people can read them. `.sc-visibility`
+much was added each time, and how many people can read them. A check result
+(`sc verify`) says that a private test was put back, not which, and has no hash
+of what the checks printed. `.sc-visibility`
 is public and may name folders. It sees no contents, no file names, no hashes
 and nobody's key but in public form.
 
@@ -77,6 +79,9 @@ else.
   need two repositories.
 - The host can hold back the newest ring or files, as it can any push. What it
   shows is never wrong, only old.
+- `sc` of before wrote names of private tests, and a hash of what was printed,
+  into check results. It takes both out before it sends such a result. It cannot
+  change a signed one, so that one is not sent: run `sc verify` again.
 - Someone who may push, without a key, can make a commit that goes back to
   private files of an earlier one. It shows in the history as theirs.
 - Private files take their room twice on a person's computer, in the vault and

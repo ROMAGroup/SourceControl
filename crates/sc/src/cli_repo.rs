@@ -1595,12 +1595,12 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                     }
                     "passed" => println!(
                         "  replay: PASS. The original versions of {} edited test file(s) still pass on the new code.",
-                        rec.restored.len()
+                        res.restored.len()
                     ),
                     _ => {
                         println!(
                             "  replay: FAIL. With these test files put back as they were, the checks fail: {}",
-                            rec.restored.join(", ")
+                            res.restored.join(", ")
                         );
                         println!(
                             "  So the tests were changed to fit the code. If the behaviour was meant to change, a person approves it (`sc approve`)."

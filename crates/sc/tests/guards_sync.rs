@@ -219,7 +219,10 @@ fn t70_the_record_of_a_merged_result_leaves_the_output_out() {
         e.repo.merge(b, &person("p"), None).unwrap();
     }
     let merged = e.repo.head().unwrap().unwrap();
-    assert_eq!(e.repo.check_records(&merged).unwrap().len(), 1);
+    let rec = e.repo.check_records(&merged).unwrap();
+    assert_eq!(rec.len(), 1);
+    // Nor does it keep a hash of what they printed (T273).
+    assert!(rec[0].checks.iter().all(|c| c.output_hash.is_empty()));
     for f in fs::read_dir(e.root.join(".sc/checks")).unwrap() {
         for l in fs::read_to_string(f.unwrap().path()).unwrap().lines() {
             let r: Value = serde_json::from_str(l).unwrap();
