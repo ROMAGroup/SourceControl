@@ -704,36 +704,105 @@ fn rv138_what_the_edited_tests_leave_does_not_help_the_original_ones() {
     }
 }
 
-/// T64: a test's file that is a folder now, and a folder that is a file, are
-/// put back as they were.
+/// A change by `person` that takes `gone` away and brings `files`.
+fn without(e: &Env, gone: &[&str], files: &[(&str, &str)]) -> String {
+    e.repo.switch("feat", None, true, &person("x")).unwrap();
+    for g in gone {
+        fs::remove_dir_all(e.root.join(g))
+            .or_else(|_| fs::remove_file(e.root.join(g)))
+            .unwrap();
+    }
+    for (p, t) in files {
+        put(&e.root, p, t);
+    }
+    commit(e, "moved", person("bob")).unwrap()
+}
+
+/// T64: what a check goes by comes back as it was where the change has
+/// something else now: a folder for a file, a file for a folder, in any
+/// spelling that is the same on Windows and macOS.
 #[test]
-fn rv138_a_test_goes_back_where_the_change_has_something_else() {
-    let t = "a = open('tests/a').read()\nb = open('tests/b/c').read()\nassert open('src/value.txt').read() == a + b\n";
-    for (value, replay) in [("12", "passed"), ("4", "failed")] {
+fn rv138_an_original_goes_back_where_the_change_has_something_else() {
+    let t = "assert open('src/value.txt').read() == ''.join(open(p).read() for p in ['tests/a', 'tests/b/c', 'setup.cfg', 'ci/setup.cfg'])\n";
+    for (value, replay) in [("1234", "passed"), ("4", "failed")] {
+        for ci in ["ci", "CI"] {
+            let was = [
+                ("tests/test_value.py", t),
+                ("src/value.txt", "1234"),
+                ("tests/a", "1"),
+                ("tests/b/c", "2"),
+                ("setup.cfg", "3"),
+                ("ci/setup.cfg", "4"),
+            ];
+            let (e, _bob) = governed("python tests/test_value.py", &was);
+            let now = [
+                ("tests/a/x", "x"),
+                ("tests/b", "b"),
+                ("setup.cfg/notes", "n"),
+                (ci, "c"),
+                ("src/value.txt", value),
+                ("tests/test_value.py", "pass\n"),
+            ];
+            let tip = without(&e, &["tests/a", "tests/b", "setup.cfg", "ci"], &now);
+            let ci = person("ci");
+            let v = e.repo.verify(&tip, "main", None, &ci, None).unwrap();
+            assert!(v.record.passed());
+            assert_eq!(v.record.replay, replay, "{:?}", v.output);
+        }
+    }
+}
+
+/// T64: settings renamed only in case do not stand beside the original ones.
+/// On Windows and macOS they would stand in their place.
+#[test]
+fn rv138_a_name_in_another_case_does_not_replace_the_original() {
+    let t = "import os\nseen = [open(n).read() for n in os.listdir('.') if n.lower() == 'setup.cfg']\nassert 'lax' in seen or open('src/value.txt').read() == '3'\n";
+    for name in ["setup.cfg", "Setup.cfg"] {
+        let other = if name == "setup.cfg" {
+            "SETUP.cfg"
+        } else {
+            "setup.cfg"
+        };
         let was = [
             ("tests/test_value.py", t),
-            ("src/value.txt", "12"),
-            ("tests/a", "1"),
-            ("tests/b/c", "2"),
+            ("src/value.txt", "3"),
+            (name, "strict"),
         ];
         let (e, _bob) = governed("python tests/test_value.py", &was);
-        let r = &e.repo;
-        r.switch("feat", None, true, &person("x")).unwrap();
-        for gone in ["tests/a", "tests/b/c", "tests/b"] {
-            let at = e.root.join(gone);
-            fs::remove_file(&at)
-                .or_else(|_| fs::remove_dir(&at))
-                .unwrap();
-        }
-        put(&e.root, "tests/a/x", "x");
-        put(&e.root, "tests/b", "b");
-        put(&e.root, "src/value.txt", value);
-        put(&e.root, "tests/test_value.py", "pass\n");
-        let tip = commit(&e, "moved", person("bob")).unwrap();
-        let v = r.verify(&tip, "main", None, &person("ci"), None).unwrap();
+        let tip = without(&e, &[name], &[(other, "lax"), ("src/value.txt", "4")]);
+        let v = e
+            .repo
+            .verify(&tip, "main", None, &person("ci"), None)
+            .unwrap();
         assert!(v.record.passed());
-        assert_eq!(v.record.replay, replay, "{:?}", v.output);
+        assert_eq!(v.record.restored, [name]);
+        assert_eq!(v.record.replay, "failed", "{name}: {:?}", v.output);
+        e.repo.switch("main", None, false, &person("x")).unwrap();
+        let refused = e.repo.merge("feat", &person("x"), None).unwrap_err();
+        // (Windows may stop at the names in the working folder first.)
+        let said = refused.to_string();
+        assert!(said.contains("approval") || cfg!(windows), "{said}");
     }
+}
+
+/// T64: a held-out test is there whatever the change has in its place.
+#[test]
+fn rv138_a_held_out_test_is_there_whatever_is_in_its_place() {
+    let t = "import os\nassert open('src/value.txt').read() == open('hidden/value').read()\n";
+    let was = [
+        ("tools/look.py", t),
+        ("src/value.txt", "3"),
+        ("hidden/value", "3"),
+    ];
+    let (e, _bob) = governed("python tools/look.py\nholdout hidden/**", &was);
+    let now = [("hidden", "a file"), ("src/value.txt", "4")];
+    let tip = without(&e, &["hidden"], &now);
+    let v = e
+        .repo
+        .verify(&tip, "main", None, &person("ci"), None)
+        .unwrap();
+    assert!(!v.record.passed(), "{:?}", v.output);
+    assert_eq!(v.record.held_out, 1);
 }
 
 /// T48/T67: the remote accepts a merge commit whose protected contents

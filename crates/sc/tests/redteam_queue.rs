@@ -1249,6 +1249,9 @@ fn rv138_a_check_that_shuts_its_copy_does_not_stop_the_line() {
     let mut q = Q::new("check tests if test -e shut; then chmod 0 .; fi\ncheck second true\n");
     let a = q.put("a", &[("shut", "x")]);
     let b = q.put("b", &[("f", "x")]);
+    // Nor does it fail the next one when a person tests the branch.
+    let v = q.w.verify("a", "main", None, &person("x"), None).unwrap();
+    assert!(v.record.passed(), "{:?}", v.output);
     assert_eq!(drain(&mut q.lander()), None);
     assert_eq!(q.state(a.id), QueueState::Landed);
     assert_eq!(q.state(b.id), QueueState::Landed);
