@@ -390,7 +390,7 @@ pub fn backup(d: &DataDir, keep: Keep) -> Result<PathBuf> {
     let from = connect(&d.db(), false)?;
     let made = copy(&from, &dir, "host", STEPS)?;
     // Only after the new one is known to be good.
-    thin_out(&dir, &[("host", keep), UPDATES])?;
+    thin_out(&dir, &made, &[("host", keep), UPDATES])?;
     Ok(made)
 }
 
@@ -410,8 +410,8 @@ pub(crate) fn before_update(d: &DataDir, c: &Connection, from: u32, steps: &[Ste
             return Ok(());
         }
     }
-    copy(c, &dir, UPDATES.0, steps)?;
-    thin_out(&dir, &[UPDATES])
+    let made = copy(c, &dir, UPDATES.0, steps)?;
+    thin_out(&dir, &made, &[UPDATES])
 }
 
 /// Copies made before an update are few; the last three stay.
@@ -470,7 +470,10 @@ fn week(at: &str) -> i64 {
     (days + 2).div_euclid(7)
 }
 
-fn thin_out(dir: &Path, kinds: &[(&str, Keep)]) -> Result<()> {
+/// Removes what `kinds` do not keep. `made`, the one from just now, stays,
+/// whatever its name says: the clock may have been ahead when others were
+/// made, or it is the same second.
+fn thin_out(dir: &Path, made: &Path, kinds: &[(&str, Keep)]) -> Result<()> {
     let _one = only_one(dir)?;
     let mut names: Vec<String> = Vec::new();
     for e in fs::read_dir(dir)? {
@@ -486,7 +489,8 @@ fn thin_out(dir: &Path, kinds: &[(&str, Keep)]) -> Result<()> {
             .collect();
         ours.sort_by(|a, b| (b.1, b.0).cmp(&(a.1, a.0)));
         let stay = staying(&ours, keep);
-        for (name, _) in ours.iter().filter(|(n, _)| !stay.contains(n)) {
+        let goes = |n: &str| !stay.contains(n) && dir.join(n) != made;
+        for (name, _) in ours.iter().filter(|(n, _)| goes(n)) {
             // The file before its note: a note alone is swept, a backup
             // without its note could not be checked any more.
             fs::remove_file(dir.join(name))?;
@@ -1127,6 +1131,32 @@ mod tests {
             "host-20261222-042647.db",
         ] {
             assert!(taken_at(other).is_none(), "{other}");
+        }
+    }
+
+    /// The clock was ahead, or two are made in one second: the names of
+    /// others say that they are newer.
+    #[test]
+    fn t230_the_backup_just_made_stays_whatever_its_name_says() {
+        let (_t, p) = place();
+        two_rows(&p);
+        let keep = Keep {
+            last: 1,
+            days: 0,
+            weeks: 0,
+        };
+        let d = data(&p, Use::Host);
+        let ahead = d
+            .sub(BACKUPS)
+            .unwrap()
+            .join("host-20991231T235959Z-0123abcd.db");
+        let first = backup(&d, keep).unwrap();
+        fs::copy(&first, &ahead).unwrap();
+        fs::copy(note_of(&first), note_of(&ahead)).unwrap();
+        for _ in 0..3 {
+            let made = backup(&d, keep).unwrap();
+            assert!(made.is_file() && note_of(&made).is_file());
+            assert_eq!(list(&d).unwrap(), [ahead.clone(), made], "and no other");
         }
     }
 
