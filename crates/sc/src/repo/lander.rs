@@ -1541,8 +1541,6 @@ impl Repo {
     }
 }
 
-/// Best effort: whoever watches sees it a little later. `dir` is the shared
-/// repository's own folder.
 /// What the tests may reach: not the shared repository, not the bench but
 /// for the copy each one is in, and nothing that is closed to agents.
 fn walls(hub: &Repo, bench: &Path, opts: &LanderOpts, by: &By) -> Result<crate::boxed::Walls> {
@@ -1560,6 +1558,8 @@ fn walls(hub: &Repo, bench: &Path, opts: &LanderOpts, by: &By) -> Result<crate::
     Ok(crate::boxed::Walls::new(to, by.clone(), me))
 }
 
+/// Best effort: whoever watches sees it a little later. `dir` is the shared
+/// repository's own folder.
 fn write_live(dir: &Path, l: &Live) {
     if let Ok(raw) = serde_json::to_vec(l) {
         let _ = Repo::inner_of(dir).map(|d| d.put("queue/live.json", &raw));
@@ -1712,6 +1712,8 @@ mod tests {
         let id = w.queue_add("a", "main", "", &by, None, None).unwrap().id;
         let opts = LanderOpts {
             retries: 0,
+            // It runs no test.
+            whole_computer: crate::boxed::cannot().is_some(),
             ..Default::default()
         };
         let mut l = Lander::start(&hub, &d.path().join("b"), opts, &by, None, None, None).unwrap();

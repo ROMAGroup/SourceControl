@@ -977,7 +977,6 @@ fn rt_q9h_the_program_does_not_end_on_one_bad_entry() {
         std::process::Command::new(env!("CARGO_BIN_EXE_sc"))
             .args(["queue", "run", "--once"])
             .args(run_args())
-            .args(run_args())
             .current_dir(&w)
             .env("SC_HOME", &home)
             .env_remove("SC_AGENT")

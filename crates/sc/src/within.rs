@@ -665,7 +665,8 @@ mod tests {
         assert!(
             std::process::Command::new("cmd")
                 .args(["/c", "mklink", "/J"])
-                .args([at, to])
+                // It takes a `/` for the start of an option.
+                .args([at, to].map(|p| p.display().to_string().replace('/', "\\")))
                 .output()
                 .unwrap()
                 .status
