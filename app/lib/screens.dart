@@ -2,9 +2,12 @@
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
+import 'agents_screen.dart';
 import 'app_model.dart';
 import 'branches_screen.dart';
 import 'changes_screen.dart';
+import 'code_screen.dart';
+import 'env_screen.dart';
 import 'folders_screen.dart';
 import 'frame.dart';
 import 'model.dart';
@@ -31,6 +34,13 @@ class AppScreens extends StatelessWidget {
           for (final mac in [false, true])
             SingleActivator(LogicalKeyboardKey.keyO, control: !mac, meta: mac):
                 model.chooseFolder,
+          if (model.screen == Screen.code && !model.choosing)
+            for (final mac in [false, true])
+              SingleActivator(
+                LogicalKeyboardKey.keyS,
+                control: !mac,
+                meta: mac,
+              ): model.code.save,
         },
         child: _framed(
           model.now,
@@ -50,15 +60,26 @@ class AppScreens extends StatelessWidget {
           child: model.choosing
               ? FoldersScreen(model: model.folders!)
               : switch (model.screen) {
+                  Screen.code => CodeScreen(model: model.code),
                   Screen.changes => ChangesScreen(model: model.changes),
                   Screen.branches => BranchesScreen(model: model.branches),
+                  Screen.agents => AgentsScreen(model: model.agents),
+                  Screen.environment => EnvScreen(model: model.environment),
+                  Screen.imports => ImportsScreen(model: model.imports),
                 },
         ),
       ),
     ),
   );
 
-  static const _digits = [LogicalKeyboardKey.digit1, LogicalKeyboardKey.digit2];
+  static const _digits = [
+    LogicalKeyboardKey.digit1,
+    LogicalKeyboardKey.digit2,
+    LogicalKeyboardKey.digit3,
+    LogicalKeyboardKey.digit4,
+    LogicalKeyboardKey.digit5,
+    LogicalKeyboardKey.digit6,
+  ];
 }
 
 /// The Changes screen alone.

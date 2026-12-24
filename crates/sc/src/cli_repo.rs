@@ -1051,6 +1051,7 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             }
             let r = here()?;
             let v = vault_opt()?;
+            crate::cli_env::no_leaks(&r, &message)?;
             let res = r.commit(
                 &CommitOpts {
                     message,

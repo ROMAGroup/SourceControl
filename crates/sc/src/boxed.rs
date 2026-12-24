@@ -1,0 +1,901 @@
+//! A sandbox for the commands SourceControl itself starts for an agent: its
+//! `run` and `task` tools, setting up, and the builds and tests that judge
+//! its work (docs/environment.md, T233 to T237). They run what the agent
+//! wrote, as the person, so they get the same limits as the commands the
+//! harness starts (`agent::Reach`), also when no harness is there to hold
+//! them.
+//!
+//! On Linux it is bubblewrap, as Claude Code uses it there. The command sees
+//! the whole computer read only, but not the folders that are closed to it;
+//! it writes in its copy, the run's own cache and what the person named; it
+//! has processes and a network of its own. What it asks of the network goes
+//! through one socket to this program ([`Net`]), which opens https to named
+//! hosts and nothing else.
+//!
+//! Elsewhere there is none yet ([`cannot`]). `jobs` then starts no command
+//! that has limits: it is never run without them instead.
+
+use crate::access::clean_line;
+#[cfg(unix)]
+use crate::access::{Access, Outside, host_matches};
+use crate::agent::Reach;
+use crate::repo::By;
+use crate::started;
+use serde::{Deserialize, Serialize};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+
+/// What a boxed command is started with, handed to [`inside`] over its
+/// input: not in the arguments, which every program on the computer can
+/// read, and not in the environment of the sandbox's own program, which
+/// would load what a variable like `LD_PRELOAD` names before anything holds
+/// it.
+#[derive(Serialize, Deserialize)]
+struct Order {
+    command: String,
+    folder: PathBuf,
+    env: Vec<(String, String)>,
+    /// There is a socket to the network.
+    net: bool,
+}
+
+/// Where the socket is, in the box.
+const SOCKET: &str = "/run/sc/net";
+/// Where programs put passing files that may be large: on the disk, unlike
+/// the box's `/tmp`.
+const TMP: &str = "/var/tmp";
+/// Sockets of services that act for whoever reaches them, as root or as the
+/// person: hidden, because a file system that is read only does not stop
+/// anyone from talking to one. The network's own are in another namespace.
+const SERVICES: &[&str] = &[
+    "/run",
+    "/tmp",
+    TMP,
+    "/var/lib/incus",
+    "/var/lib/lxd",
+    "/var/snap/lxd",
+];
+/// Of those: programs on NixOS.
+const NOT_SERVICES: &[&str] = &["/run/current-system"];
+
+/// Variables of the person's that would lead a command around the network it
+/// was given, or to a service that is closed to it.
+const GONE: &[&str] = &[
+    "dbus_session_bus_address",
+    "docker_host",
+    "gpg_agent_info",
+    "ssh_agent_pid",
+    "ssh_auth_sock",
+    "wsl_interop",
+    "xdg_runtime_dir",
+];
+
+/// Whether a command does without this variable: one of [`GONE`], or a proxy
+/// by any program's name for it (`npm_config_noproxy`, `YARN_HTTPS_PROXY`).
+fn gone(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    GONE.contains(&n.as_str()) || n.ends_with("_proxy") || n.ends_with("_noproxy")
+}
+
+/// What Java is started with: it reads no `HTTPS_PROXY`, and Maven goes by
+/// Java's proxy only when told to (the name differs between Maven 3 and 4).
+/// `was` is what was set, of which a proxy does not count here.
+#[cfg(any(unix, test))]
+fn java(was: &str, port: u16) -> String {
+    let proxy =
+        |w: &&str| !(w.starts_with("-Dhttp") && (w.contains(".proxy") || w.contains(".nonProxy")));
+    let mut v: Vec<String> = was
+        .split_whitespace()
+        .filter(proxy)
+        .map(Into::into)
+        .collect();
+    for k in ["http", "https"] {
+        v.push(format!("-D{k}.proxyHost=127.0.0.1"));
+        v.push(format!("-D{k}.proxyPort={port}"));
+    }
+    for k in ["connector", "transport"] {
+        v.push(format!("-Daether.{k}.http.useSystemProperties=true"));
+    }
+    v.join(" ")
+}
+
+/// The program that makes the box.
+fn program() -> Option<PathBuf> {
+    let own = crate::access::home().ok();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    ["/usr/bin", "/bin", "/usr/local/bin"]
+        .iter()
+        .map(PathBuf::from)
+        .chain(std::env::split_paths(&path))
+        .filter(|d| d.is_absolute() && own.as_ref().is_none_or(|o| !d.starts_with(o)))
+        .map(|d| d.join("bwrap"))
+        .find(|p| p.is_file())
+}
+
+/// Arguments that every box has, before those about files.
+const APART: &[&str] = &[
+    "--unshare-user",
+    "--unshare-pid",
+    "--unshare-net",
+    "--unshare-ipc",
+    "--unshare-uts",
+    "--unshare-cgroup-try",
+    "--cap-drop",
+    "ALL",
+    "--die-with-parent",
+    // Or it could type into the person's terminal.
+    "--new-session",
+    "--ro-bind",
+    "/",
+    "/",
+    "--dev",
+    "/dev",
+    "--proc",
+    "/proc",
+];
+/// Settings of the whole kernel. bubblewrap closes these itself, but not for
+/// root: root without any rights left still owns the files, and one of them
+/// names a program that the kernel starts, outside every sandbox.
+const KERNEL: &[&str] = &[
+    "/proc/acpi",
+    "/proc/bus",
+    "/proc/driver",
+    "/proc/fs",
+    "/proc/irq",
+    "/proc/mtrr",
+    "/proc/scsi",
+    "/proc/sys",
+    "/proc/sysrq-trigger",
+];
+
+/// No sandbox inside this one: whoever makes one is nearly root in it, and
+/// reaches parts of the kernel that others do not. Since bubblewrap 0.8; an
+/// older one goes without, as no such sandbox can undo what this one hides.
+const NOT_AGAIN: &str = "--disable-userns";
+
+/// Why commands cannot be boxed on this computer, if they cannot.
+pub fn cannot() -> Option<String> {
+    maker().err()
+}
+
+/// The program that makes boxes here, as it is started; or why there is none.
+fn maker() -> Result<Vec<PathBuf>, String> {
+    static SEEN: std::sync::OnceLock<Result<Vec<PathBuf>, String>> = std::sync::OnceLock::new();
+    SEEN.get_or_init(look).clone()
+}
+
+fn look() -> Result<Vec<PathBuf>, String> {
+    if !cfg!(target_os = "linux") {
+        return Err(format!(
+            "SourceControl has no sandbox of its own on {} yet",
+            match std::env::consts::OS {
+                "macos" => "macOS",
+                "windows" => "Windows",
+                o => o,
+            }
+        ));
+    }
+    let Some(p) = program() else {
+        return Err("its sandbox needs bubblewrap (`bwrap`), which is not installed here".into());
+    };
+    let mut why = String::new();
+    for way in [vec![p.clone(), NOT_AGAIN.into()], vec![p]] {
+        let out = started::program(&way[0])
+            .args(&way[1..])
+            .args(APART)
+            .args(["--", "/bin/sh", "-c", ":"])
+            .env_clear()
+            .stdin(Stdio::null())
+            .output();
+        match out {
+            Ok(o) if o.status.success() => return Ok(way),
+            Ok(o) => {
+                why = format!(
+                    "bubblewrap does not work here: {}",
+                    clean_line(String::from_utf8_lossy(&o.stderr).trim())
+                );
+            }
+            Err(e) => return Err(format!("bubblewrap does not start here: {e}")),
+        }
+    }
+    Err(why)
+}
+
+/// A command ready to start in its box.
+pub struct Boxed {
+    /// Start this; it needs its input.
+    pub command: Command,
+    order: Vec<u8>,
+    net: Option<Net>,
+    /// What is closed, and what is open in that.
+    closed: Vec<PathBuf>,
+    kept: Vec<PathBuf>,
+    open: Vec<PathBuf>,
+}
+
+/// Who a boxed command is for, for the record of what it reached.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub struct For<'a> {
+    /// The agent and its person.
+    pub by: By,
+    /// The run.
+    pub run: Option<String>,
+    /// The job's own folder, which the command cannot see.
+    pub dir: &'a Path,
+}
+
+/// The limits that `f` holds. Whoever starts a command that has some must
+/// not go on without them.
+pub fn limits(f: &Path) -> io::Result<Limits> {
+    let why = |e: io::Error| {
+        io::Error::other(format!(
+            "the limits of this agent's commands cannot be read, so none is started: {e}"
+        ))
+    };
+    let raw = std::fs::read(f).map_err(why)?;
+    let to = serde_json::from_slice(&raw).map_err(|e| why(io::Error::other(e)))?;
+    let dir = f.parent().unwrap_or(Path::new("/")).to_path_buf();
+    Ok(Limits { to, dir })
+}
+
+/// [`Reach`] and the folder it is kept in, which holds the run's copies.
+pub struct Limits {
+    to: Reach,
+    dir: PathBuf,
+}
+
+/// One place in the box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Is {
+    Closed,
+    Read,
+    Write,
+}
+
+impl Limits {
+    /// `command` in `folder` of the copy `work`, with `env`.
+    pub fn command(
+        &self,
+        command: &str,
+        work: &Path,
+        folder: &Path,
+        env: Vec<(String, String)>,
+        whose: For,
+    ) -> io::Result<Boxed> {
+        let way = maker().map_err(|why| io::Error::other(no_box(&why)))?;
+        let me = std::env::current_exe()?;
+        let mut c = started::program(&way[0]);
+        c.args(&way[1..]).args(APART);
+        for p in KERNEL {
+            c.args(["--ro-bind-try", p, p]);
+        }
+        for a in self.places(work, &me)? {
+            c.arg(a);
+        }
+        let agent = whose.by.agent.clone();
+        let net = if self.to.hosts.is_empty() {
+            None
+        } else {
+            let n = Net::open(&self.to, whose)?;
+            c.arg("--ro-bind").arg(&n.path).arg(SOCKET);
+            Some(n)
+        };
+        c.args(["--chdir", "/", "--"]).arg(&me);
+        c.args(["jobs", "inside"]);
+        // Nothing of the command's own: see [`Order`].
+        c.env_clear().current_dir("/").stdin(Stdio::piped());
+        let mut env: Vec<_> = env
+            .into_iter()
+            .filter(|(k, _)| !gone(k))
+            .filter(|(k, _)| !crate::env::own_variable(k))
+            .filter(|(k, _)| !["TMPDIR", "TMP", "TEMP"].contains(&k.as_str()))
+            .filter(|(k, _)| !self.to.env.iter().any(|(n, _)| n == k))
+            .collect();
+        env.extend(self.to.env.iter().cloned());
+        env.push(("TMPDIR".into(), TMP.into()));
+        // The `sc` in the box is started with nothing: it could not tell.
+        let agent = started::name(agent.as_deref()).to_string();
+        env.push((started::STARTED_FOR.into(), agent));
+        let order = Order {
+            command: command.into(),
+            folder: folder.into(),
+            env,
+            net: net.is_some(),
+        };
+        Ok(Boxed {
+            command: c,
+            order: serde_json::to_vec(&order).map_err(io::Error::other)?,
+            net,
+            closed: self.to.deny.clone(),
+            kept: self.to.kept.clone(),
+            open: [
+                &self.to.read[..],
+                &self.to.write,
+                std::slice::from_ref(&self.to.work),
+            ]
+            .concat(),
+        })
+    }
+
+    /// The box's files as arguments: what is closed, and what is open again
+    /// in that. The outer places come first, so the nearest one counts.
+    fn places(&self, work: &Path, me: &Path) -> io::Result<Vec<std::ffi::OsString>> {
+        let work = if work.starts_with(&self.to.work) {
+            &self.to.work
+        } else if work.starts_with(&self.dir) {
+            // Where its work and what the branch gained are tried together.
+            work
+        } else {
+            return Err(io::Error::other(format!(
+                "{} is no copy of this agent's",
+                work.display()
+            )));
+        };
+        let own = crate::repo::for_git(&self.dir.canonicalize()?);
+        let mut at: Vec<(PathBuf, Is)> = vec![];
+        let mut links: Vec<(PathBuf, PathBuf)> = vec![];
+        let closed = self.to.closed().map(PathBuf::as_path);
+        for p in closed.chain(SERVICES.iter().map(Path::new)) {
+            if let Ok(p) = really(p, &mut links) {
+                at.push((p, Is::Closed));
+            }
+        }
+        let read = self.to.read.iter().map(PathBuf::as_path);
+        for p in read.chain(NOT_SERVICES.iter().map(Path::new)).chain([me]) {
+            if let Ok(p) = really(p, &mut links) {
+                at.push((p, Is::Read));
+            }
+        }
+        for p in &self.to.write {
+            if p.starts_with(&self.dir) && !p.exists() {
+                std::fs::create_dir_all(p)?;
+            }
+            at.push((really(p, &mut links)?, Is::Write));
+        }
+        at.push((really(work, &mut links)?, Is::Write));
+        at.sort_by_key(|(p, is)| (p.components().count(), p.clone(), *is));
+        at.dedup();
+
+        let mut v: Vec<std::ffi::OsString> = vec![];
+        let hidden = |p: &Path, at: &[(PathBuf, Is)]| {
+            // The nearest place around it decides.
+            at.iter()
+                .rev()
+                .find(|(a, _)| p.starts_with(a) && p != a)
+                .is_some_and(|(_, is)| *is == Is::Closed)
+        };
+        for (i, (p, is)) in at.iter().enumerate() {
+            let same = at.get(i + 1).is_some_and(|(n, _)| n == p);
+            match is {
+                // It is opened again as a whole.
+                Is::Closed if same => {}
+                Is::Closed if Path::new(TMP) == p => {
+                    // A folder nobody but this program can swap for a link.
+                    let on_disk = own.join("tmp");
+                    std::fs::create_dir_all(&on_disk)?;
+                    v.extend(["--bind".into(), on_disk.into(), p.into()]);
+                }
+                Is::Closed if p.is_dir() => v.extend(["--tmpfs".into(), p.into()]),
+                Is::Closed => v.extend(["--ro-bind".into(), "/dev/null".into(), p.into()]),
+                Is::Read if same => {}
+                Is::Read => v.extend(["--ro-bind".into(), p.into(), p.into()]),
+                Is::Write => v.extend(["--bind".into(), p.into(), p.into()]),
+            }
+        }
+        links.sort();
+        links.dedup();
+        for (l, to) in links {
+            // One on the read-only disk is there still.
+            if hidden(&l, &at) && !at.iter().any(|(p, _)| *p == l) {
+                v.extend(["--symlink".into(), to.into(), l.into()]);
+            }
+        }
+        // Its own repository's data, where the copy is the person's folder:
+        // the tools that write it run outside.
+        for n in [".sc", ".git"] {
+            let p = work.join(n);
+            if !self.to.work.starts_with(&self.dir) && p.exists() {
+                v.extend(["--ro-bind".into(), p.clone().into(), p.into()]);
+            }
+        }
+        Ok(v)
+    }
+}
+
+/// `p` without links, and every link on the way with where it leads.
+fn really(p: &Path, links: &mut Vec<(PathBuf, PathBuf)>) -> io::Result<PathBuf> {
+    let end = p.canonicalize()?;
+    let mut at = PathBuf::new();
+    for part in p.components() {
+        at.push(part);
+        if at.is_symlink() {
+            let to = at.canonicalize()?;
+            links.push((std::mem::replace(&mut at, to.clone()), to));
+        }
+    }
+    Ok(end)
+}
+
+/// What to say when there is no box: why, and what a person can do.
+pub fn no_box(why: &str) -> String {
+    format!(
+        "no command is started for this agent, because it could reach all that your account can: {why}. A person can start the run with --whole-computer to allow that"
+    )
+}
+
+impl Boxed {
+    /// Tells the started box what to run. On a thread: a pipe holds little,
+    /// and a box that does not start reads nothing.
+    pub fn tell(&mut self, mut to: std::process::ChildStdin) {
+        let order = std::mem::take(&mut self.order);
+        std::thread::spawn(move || {
+            let _ = to.write_all(&order);
+        });
+    }
+
+    /// What the command, which failed, asked for in vain, each with what a
+    /// person can do about it. `said`: the end of what it printed.
+    pub fn missing(&self, said: &str) -> Vec<String> {
+        let refused = self.net.as_ref().map(Net::refused).unwrap_or_default();
+        let mut v = missing(&refused, self.net.is_some(), said);
+        v.extend(self.unwritten(said));
+        v.extend(self.unseen(said));
+        v
+    }
+
+    /// What it could not change. A tool that keeps its own files next to
+    /// itself, as Flutter does, is named with the folder; of any other place
+    /// only that it asked, because the agent may have written those words.
+    fn unwritten(&self, said: &str) -> Option<String> {
+        let l = said.lines().rev().find(|l| {
+            let l = l.to_ascii_lowercase();
+            ["read-only file system", "erofs", "os error 30"]
+                .iter()
+                .any(|w| l.contains(w))
+        })?;
+        let l: String = clean_line(l.trim()).chars().take(300).collect();
+        let tool = |p: &Path| {
+            let open = self.open.iter().any(|o| p.starts_with(o) && p != o);
+            let system = ["/opt", "/usr/lib", "/usr/local", "/usr/share"];
+            !self.is_closed(p) && (open || system.iter().any(|s| p.starts_with(s)))
+        };
+        let folder = words(&l)
+            .map(Path::new)
+            .filter(|p| p.is_absolute() && tool(p))
+            // The first may be the program that says so.
+            .last()
+            .and_then(|p| if p.is_dir() { Some(p) } else { p.parent() })
+            // Not the whole tool, nor programs that the person starts.
+            .filter(|p| tool(p) && !p.ends_with("bin") && !p.ends_with("sbin"));
+        let how = match folder {
+            Some(p) => format!(
+                "It wrote in a tool's own folder. To let it: `--write {}` when the run is started, better in a copy of the tool for agents",
+                p.display()
+            ),
+            None => {
+                "It wrote outside its copy. To let it: `--write FOLDER` when the run is started"
+                    .into()
+            }
+        };
+        Some(format!("{how}. How: {RECIPE}. It said: {l}"))
+    }
+
+    fn is_closed(&self, p: &Path) -> bool {
+        self.closed.iter().any(|c| p.starts_with(c)) && !self.open.iter().any(|o| p.starts_with(o))
+    }
+
+    /// Programs and files that are there, or may be, where it cannot look.
+    fn unseen(&self, said: &str) -> Option<String> {
+        for l in said.lines().rev().take(200) {
+            let l = clean_line(l);
+            let before = [": command not found", ": not found"]
+                .iter()
+                .find_map(|w| l.trim_end().strip_suffix(w));
+            if let Some(name) = before.and_then(|b| b.rsplit([' ', ':']).next())
+                && !name.is_empty()
+                && !name.contains('/')
+                && let Some(p) = std::env::split_paths(&std::env::var_os("PATH")?)
+                    .filter(|d| d.is_absolute())
+                    .find_map(|d| d.join(name).canonicalize().ok())
+                && self.is_closed(&p)
+            {
+                let top = p.parent()?;
+                let top = if top.ends_with("bin") {
+                    top.parent()?
+                } else {
+                    top
+                };
+                return Some(format!(
+                    "Its program {name} is in {}, which is closed to it. To open it: `--see {0}` when the run is started, and `--write` for a folder in it that the program changes",
+                    top.display()
+                ));
+            }
+            if l.contains("No such file or directory")
+                && let Some(p) = words(&l)
+                    .map(Path::new)
+                    .find(|p| self.kept.iter().any(|s| p.starts_with(s)))
+            {
+                return Some(format!(
+                    "It looked for {}, where this computer keeps secrets of its own. That is closed on purpose",
+                    p.display()
+                ));
+            }
+            // Without a look whether it is there: that would tell.
+            if l.contains("No such file or directory")
+                && let Some(p) = words(&l)
+                    .map(Path::new)
+                    .find(|p| p.is_absolute() && self.is_closed(p))
+            {
+                return Some(format!(
+                    "It looked for {}, which is in a folder that is closed to it, whether there is one or not. To open a folder: `--see FOLDER` when the run is started",
+                    p.display()
+                ));
+            }
+        }
+        None
+    }
+}
+
+/// What to read when a tool writes in its own folder.
+const RECIPE: &str = "https://github.com/ROMAGroup/SourceControl/blob/main/docs/environment.md#a-tool-that-writes-in-its-own-folder";
+
+/// The words of a message, without what stands around a path in one.
+fn words(l: &str) -> impl Iterator<Item = &str> {
+    l.split(|c: char| c.is_whitespace() || "'\"`:(),‘’".contains(c))
+}
+
+fn missing(refused: &[(String, String)], net: bool, said: &str) -> Vec<String> {
+    let mut v: Vec<String> = refused
+        .iter()
+        .take(8)
+        .map(|(host, why)| {
+            format!(
+                "It asked for {host}, which is closed to it ({why}). To open it: `host {host}` in your access file (`sc reach` names it)"
+            )
+        })
+        .collect();
+    let line = |words: &[&str]| {
+        said.lines()
+            .rev()
+            .find(|l| words.iter().any(|w| l.contains(w)))
+            .map(|l| clean_line(l.trim()).chars().take(200).collect::<String>())
+    };
+    let mut add = |words: &[&str], what: &str| {
+        if let Some(l) = line(words) {
+            v.push(format!("{what} It said: {l}"));
+        }
+    };
+    add(
+        &[
+            "docker daemon",
+            "docker.sock",
+            "podman.sock",
+            "containerd.sock",
+        ],
+        "It asked for containers, which act for your whole account. To let it: `--whole-computer` when the run is started.",
+    );
+    add(
+        &[
+            "No usable sandbox",
+            "user namespaces",
+            "unshare failed",
+            "Failed to move to new namespace",
+        ],
+        "It makes a sandbox of its own, which this one does not allow. To let it: `--whole-computer` when the run is started, or its own switch to go without.",
+    );
+    add(
+        &["Author identity unknown", "dubious ownership in"],
+        "It needs your Git settings, which it cannot read. To open them, if they hold no key: `--see ~/.gitconfig` when the run is started.",
+    );
+    if refused.is_empty() {
+        add(
+            &[
+                "Could not resolve host",
+                "Temporary failure in name resolution",
+                "Network is unreachable",
+                "getaddrinfo ENOTFOUND",
+                "getaddrinfo EAI_AGAIN",
+                "no such host",
+            ],
+            if net {
+                "It went to the network by itself. Only https to the package registries and the hosts you listed is open, and only through the proxy that HTTPS_PROXY names; a program that ignores it needs `--whole-computer`."
+            } else {
+                "The network is closed to this run (`web off`). To open the package registries: `web listed` in your access file (`sc reach` names it)."
+            },
+        );
+    }
+    v
+}
+
+/// The network of one boxed command: https to named hosts.
+struct Net {
+    path: PathBuf,
+    #[cfg(unix)]
+    shared: std::sync::Arc<Shared>,
+}
+
+/// Longest list of hosts that were asked for and refused.
+#[cfg(unix)]
+const REFUSED_MAX: usize = 100;
+/// Most connections at once.
+#[cfg(unix)]
+const AT_ONCE: usize = 256;
+
+#[cfg(unix)]
+struct Shared {
+    out: Outside,
+    hosts: Vec<String>,
+    no_hosts: Vec<String>,
+    refused: std::sync::Mutex<Vec<(String, String)>>,
+    open: std::sync::atomic::AtomicUsize,
+    over: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(unix)]
+impl Shared {
+    /// Whether the run may reach `host`.
+    fn allows(&self, host: &str) -> Result<(), String> {
+        let on = |l: &[String]| l.iter().any(|p| host_matches(p, host));
+        if on(&self.no_hosts) {
+            return Err("it is on your deny-host list".into());
+        }
+        if on(&self.hosts) {
+            return Ok(());
+        }
+        Err("it is no package registry and you did not list it".into())
+    }
+
+    fn serve(&self, mut from: std::os::unix::net::UnixStream) -> io::Result<()> {
+        use std::time::Duration;
+        from.set_read_timeout(Some(Duration::from_secs(30)))?;
+        let head = crate::net::head(&mut from)?;
+        let mut w = head.split(' ');
+        let (how, to) = (w.next().unwrap_or(""), w.next().unwrap_or(""));
+        let mut no = |status: &str, why: &str| {
+            let why = clean_line(why);
+            let n = why.len() + 1;
+            write!(
+                from,
+                "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: {n}\r\n\r\n{why}\n"
+            )
+        };
+        if how != "CONNECT" {
+            return no(
+                "403 Forbidden",
+                "SourceControl's sandbox opens https only, not http",
+            );
+        }
+        let Some(host) = to.strip_suffix(":443") else {
+            return no(
+                "403 Forbidden",
+                "SourceControl's sandbox opens port 443 only",
+            );
+        };
+        // Its connection is on record before it is made.
+        let (there, sent) = match self.out.tunnel("command", host, &|h| self.allows(h)) {
+            Ok(x) => x,
+            Err(e) => {
+                let host = clean_line(host);
+                let why = match self.allows(&host) {
+                    Err(w) => w,
+                    Ok(()) => e.to_string(),
+                };
+                let refused = matches!(
+                    e,
+                    crate::access::AccessError::Net(
+                        crate::net::NetError::NotAllowed(_) | crate::net::NetError::Refused(_)
+                    )
+                );
+                let text = format!("SourceControl's sandbox: {host}: {why}");
+                if !refused {
+                    return no("502 Bad Gateway", &text);
+                }
+                let mut r = self.refused.lock().expect("no panic holds it");
+                if r.len() < REFUSED_MAX && !r.iter().any(|(h, _)| *h == host) {
+                    r.push((host, why));
+                }
+                drop(r);
+                return no("403 Forbidden", &text);
+            }
+        };
+        from.set_read_timeout(None)?;
+        from.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")?;
+        let (mut a, mut b) = (from.try_clone()?, there.try_clone()?);
+        let up = std::thread::spawn(move || {
+            let _ = io::copy(&mut a, &mut b);
+            let _ = b.shutdown(std::net::Shutdown::Write);
+        });
+        let (mut a, mut b) = (there, from);
+        let got = io::copy(&mut a, &mut b).unwrap_or(0);
+        let _ = b.shutdown(std::net::Shutdown::Both);
+        let _ = a.shutdown(std::net::Shutdown::Both);
+        let _ = up.join();
+        let _ = self.out.ended(sent, "ok", None, got, None);
+        Ok(())
+    }
+}
+
+impl Net {
+    #[cfg(unix)]
+    fn open(to: &Reach, whose: For) -> io::Result<Net> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::Ordering::SeqCst;
+        // The rule here is the run's own list; this makes the requests count
+        // as an agent's, which are all on record.
+        let out = Outside::new(&whose.by, Some(Access::default()), whose.run, true)
+            .map_err(io::Error::other)?;
+        let path = whose.dir.join("net");
+        // A socket's address holds about a hundred letters, and a home
+        // folder may be longer.
+        let dir = std::fs::File::open(whose.dir)?;
+        let l = UnixListener::bind(format!("/proc/self/fd/{}/net", dir.as_raw_fd()))?;
+        let shared = std::sync::Arc::new(Shared {
+            out,
+            hosts: to.hosts.clone(),
+            no_hosts: to.no_hosts.clone(),
+            refused: Default::default(),
+            open: Default::default(),
+            over: Default::default(),
+        });
+        let s = shared.clone();
+        std::thread::spawn(move || {
+            for c in l.incoming() {
+                if s.over.load(SeqCst) {
+                    break;
+                }
+                let Ok(c) = c else {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    continue;
+                };
+                if s.open.fetch_add(1, SeqCst) >= AT_ONCE {
+                    s.open.fetch_sub(1, SeqCst);
+                    continue;
+                }
+                let s = s.clone();
+                std::thread::spawn(move || {
+                    let _ = s.serve(c);
+                    s.open.fetch_sub(1, SeqCst);
+                });
+            }
+        });
+        Ok(Net { path, shared })
+    }
+
+    #[cfg(not(unix))]
+    fn open(_to: &Reach, _whose: For) -> io::Result<Net> {
+        Err(io::Error::other("there is no sandbox here"))
+    }
+
+    fn refused(&self) -> Vec<(String, String)> {
+        #[cfg(unix)]
+        return self
+            .shared
+            .refused
+            .lock()
+            .expect("no panic holds it")
+            .clone();
+        #[cfg(not(unix))]
+        vec![]
+    }
+}
+
+impl Drop for Net {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            self.shared
+                .over
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            // Its thread waits for one more.
+            if let Some(d) = self.path.parent()
+                && let Ok(d) = std::fs::File::open(d)
+            {
+                use std::os::fd::AsRawFd;
+                let at = format!("/proc/self/fd/{}/net", d.as_raw_fd());
+                let _ = std::os::unix::net::UnixStream::connect(at);
+            }
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// What the `sc` in the box does: starts the command that comes over its
+/// input, passes its connections on to the socket, and ends as it ends.
+/// What is left running then ends with the box.
+pub fn inside() -> io::Result<ExitCode> {
+    let mut raw = vec![];
+    io::stdin().read_to_end(&mut raw)?;
+    let o: Order = serde_json::from_slice(&raw).map_err(io::Error::other)?;
+    let mut c = started::shell(&o.command);
+    #[cfg(unix)]
+    let options = {
+        let was = o.env.iter().find(|(k, _)| k == "JAVA_TOOL_OPTIONS");
+        was.map(|(_, v)| v.clone()).unwrap_or_default()
+    };
+    c.current_dir(&o.folder)
+        .env_clear()
+        .envs(o.env)
+        .stdin(Stdio::null());
+    #[cfg(unix)]
+    if o.net {
+        let l = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let port = l.local_addr()?.port();
+        let at = format!("http://127.0.0.1:{port}");
+        c.env("JAVA_TOOL_OPTIONS", java(&options, port));
+        for k in ["https_proxy", "http_proxy", "all_proxy"] {
+            c.env(k, &at).env(k.to_ascii_uppercase(), &at);
+        }
+        // The box's own: a test's server, not the computer's.
+        for k in ["no_proxy", "NO_PROXY"] {
+            c.env(k, "localhost,127.0.0.1,::1");
+        }
+        std::thread::spawn(move || {
+            for a in l.incoming().flatten() {
+                std::thread::spawn(move || pass(a));
+            }
+        });
+    }
+    let s = match c.status() {
+        Ok(s) => s,
+        Err(e) => {
+            return Err(io::Error::new(
+                e.kind(),
+                format!("the command does not start in {}: {e}", o.folder.display()),
+            ));
+        }
+    };
+    #[cfg(unix)]
+    if let Some(n) = std::os::unix::process::ExitStatusExt::signal(&s) {
+        return Ok(ExitCode::from(128u8.saturating_add(n as u8)));
+    }
+    Ok(ExitCode::from(s.code().map_or(1, |c| c as u8)))
+}
+
+/// Joins a connection in the box with one of the socket's.
+#[cfg(unix)]
+fn pass(a: std::net::TcpStream) -> io::Result<()> {
+    use std::net::Shutdown;
+    let b = std::os::unix::net::UnixStream::connect(SOCKET)?;
+    let (mut a2, mut b2) = (a.try_clone()?, b.try_clone()?);
+    let up = std::thread::spawn(move || {
+        let _ = io::copy(&mut a2, &mut b2);
+        let _ = b2.shutdown(Shutdown::Write);
+    });
+    let (mut a, mut b) = (a, b);
+    let _ = io::copy(&mut b, &mut a);
+    let _ = a.shutdown(Shutdown::Write);
+    let _ = up.join();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t235_another_proxy_does_not_count_in_the_box() {
+        for n in [
+            "NO_PROXY",
+            "npm_config_noproxy",
+            "YARN_HTTPS_PROXY",
+            "Docker_Host",
+        ] {
+            assert!(gone(n), "{n}");
+        }
+        for n in ["PROXY_PORT", "NPM_CONFIG_CACHE", "PATH"] {
+            assert!(!gone(n), "{n}");
+        }
+        let was = "-Xmx1g -Dhttps.proxyHost=corp -Dhttps.proxyPort=1 -Dhttp.nonProxyHosts=x -Da=b";
+        let s = java(was, 7);
+        assert!(
+            s.starts_with("-Xmx1g -Da=b -Dhttp.proxyHost=127.0.0.1"),
+            "{s}"
+        );
+        assert!(
+            s.contains(" -Dhttps.proxyPort=7 ") && !s.contains("corp"),
+            "{s}"
+        );
+    }
+}

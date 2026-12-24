@@ -13,9 +13,10 @@
 //! folder (not their keys), and a cache of the run's own. With `--shell`
 //! also the package registries and the hosts the person listed.
 
-use super::{AgentError, Harness, Result, Run, environment};
-use crate::access::{Github, Web};
+use super::{AgentError, Harness, Result};
+use crate::access::{Access, Github, Web};
 use crate::started;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -32,6 +33,165 @@ const PEOPLE: &[&str] = &[
     "/run/media",
     "/srv",
 ];
+
+/// Where a computer keeps what its own services and accounts sign in with, and
+/// what it was set up with. Most of it is closed to everyone but root, whom a
+/// host may well run this as. A build has no use for any of it.
+const KEPT: &[&str] = &[
+    "/Library/Keychains",
+    "/boot",
+    "/etc/NetworkManager/system-connections",
+    "/etc/cloud",
+    "/etc/credstore",
+    "/etc/credstore.encrypted",
+    "/etc/crypttab",
+    "/etc/cryptsetup-keys.d",
+    "/etc/doas.conf",
+    "/etc/docker",
+    "/etc/gitlab-runner",
+    "/etc/ipsec.d",
+    "/etc/ipsec.secrets",
+    "/etc/krb5.keytab",
+    "/etc/kubernetes",
+    "/etc/letsencrypt",
+    "/etc/master.passwd",
+    "/etc/mysql/debian.cnf",
+    "/etc/netplan",
+    "/etc/openvpn",
+    "/etc/pki/tls/private",
+    "/etc/postfix/sasl_passwd",
+    "/etc/postfix/sasl_passwd.db",
+    "/etc/ppp",
+    "/etc/rancher",
+    "/etc/redis",
+    "/etc/samba",
+    "/etc/security/opasswd",
+    "/etc/ssh",
+    "/etc/ssl/private",
+    "/etc/sudoers",
+    "/etc/sudoers.d",
+    "/etc/wireguard",
+    "/etc/wpa_supplicant",
+    "/sys/firmware/dmi",
+    "/sys/firmware/qemu_fw_cfg",
+    "/var/backups",
+    "/var/cache/debconf",
+    "/var/lib/NetworkManager",
+    "/var/lib/acme",
+    "/var/lib/amazon",
+    "/var/lib/bluetooth",
+    "/var/lib/caddy",
+    "/var/lib/cloud",
+    "/var/lib/containerd",
+    "/var/lib/containers",
+    "/var/lib/docker",
+    "/var/lib/gitlab-runner",
+    "/var/lib/google",
+    "/var/lib/iwd",
+    "/var/lib/jenkins",
+    "/var/lib/kubelet",
+    "/var/lib/mongodb",
+    "/var/lib/mysql",
+    "/var/lib/postgresql",
+    "/var/lib/private",
+    "/var/lib/rancher",
+    "/var/lib/redis",
+    "/var/lib/samba",
+    "/var/lib/sss",
+    "/var/lib/systemd",
+    "/var/lib/tailscale",
+    "/var/lib/waagent",
+    "/var/log",
+    "/var/mail",
+    "/var/spool",
+];
+
+/// What the owner of this computer closes to every agent on it, whoever
+/// starts one, one path a line; and what a person closes to theirs.
+const OWNERS: &str = "/etc/sourcecontrol/closed";
+const PERSONS: &str = "closed";
+
+/// The secrets of this computer: the usual places, and every file with the
+/// accounts' passwords in it (`/etc/shadow`, its copies, `gshadow`).
+fn kept() -> Vec<PathBuf> {
+    let more = std::fs::read_dir("/etc").into_iter().flatten().flatten();
+    let more = more.filter(|e| {
+        let n = e.file_name();
+        let n = n.to_string_lossy();
+        n.starts_with("shadow") || n.starts_with("gshadow")
+    });
+    let all = KEPT.iter().map(PathBuf::from);
+    all.chain(more.map(|e| e.path())).collect()
+}
+
+/// Every place that the owner of this computer or the person named. A file
+/// that cannot be read or understood stops the run: it would leave open what
+/// someone meant to close.
+pub(super) fn named() -> Result<Vec<PathBuf>> {
+    let mut all = vec![];
+    let person = crate::access::home()?.join(PERSONS);
+    // Windows has no such place that only its owner can write.
+    let owner = (!cfg!(windows)).then(|| PathBuf::from(OWNERS));
+    for f in owner.into_iter().chain([person]) {
+        let bad = |why: String| {
+            AgentError::Usage(format!(
+                "{} says what is closed to agents, and {why}. None is started until that is mended",
+                f.display()
+            ))
+        };
+        match std::fs::read_to_string(&f) {
+            Ok(s) => all.extend(paths(&s).map_err(bad)?),
+            // A link that leads nowhere is not "no file".
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && std::fs::symlink_metadata(&f)
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {}
+            Err(e) => return Err(bad(format!("cannot be read: {e}"))),
+        }
+    }
+    Ok(all)
+}
+
+fn paths(s: &str) -> std::result::Result<Vec<PathBuf>, String> {
+    let lines = s.lines().enumerate().map(|(i, l)| (i + 1, l.trim()));
+    lines
+        .filter(|(_, l)| !l.is_empty() && !l.starts_with('#'))
+        .map(|(i, l)| {
+            let p = PathBuf::from(l);
+            let up = p.components().any(|c| c.as_os_str() == "..");
+            if !p.is_absolute() || up || p.parent().is_none() {
+                return Err(format!(
+                    "line {i} is not the whole path of a file or folder: {l:?}"
+                ));
+            }
+            Ok(p)
+        })
+        .collect()
+}
+
+/// Home folders outside the usual places, from the list of accounts: of
+/// other people, and of services that keep their data in one. Not `own`.
+fn homes(accounts: &str, own: Option<&Path>) -> Vec<PathBuf> {
+    const SYSTEM: &[&str] = &[
+        "bin", "dev", "lib", "lib32", "lib64", "libx32", "nix", "proc", "sbin", "sys", "usr",
+    ];
+    let homes = accounts.lines().filter_map(|l| {
+        let p = PathBuf::from(l.split(':').nth(5)?);
+        let mut parts = p.components().skip(1);
+        let top = parts.next()?.as_os_str().to_str()?.to_string();
+        let deep = parts.next().is_some();
+        let person = l.split(':').nth(2)?.parse::<u32>().ok()? >= 1000;
+        let shared = ["boot", "etc", "opt", "run", "snap", "tmp", "var"].contains(&&*top);
+        let ok = p.is_absolute()
+            && !SYSTEM.contains(&&*top)
+            // `/opt` is no home, whatever the list says.
+            && (deep || !shared)
+            && (person || top == "var")
+            && own.is_none_or(|o| !o.starts_with(&p));
+        ok.then_some(p)
+    });
+    homes.collect()
+}
 
 /// Compilers, package managers and what they downloaded, in the home folder.
 /// Folders that also hold a sign-in or keys (`.cargo`, `.m2`, `.dotnet`,
@@ -141,15 +301,43 @@ const CACHES: &[(&str, &str)] = &[
     ("npm_config_cache", "npm"),
 ];
 
+/// Variables that name the certificates a program trusts. A network that
+/// looks into connections has its own, often in the home folder, and no
+/// download works without.
+const CERTIFICATES: &[&str] = &[
+    "CARGO_HTTP_CAINFO",
+    "CURL_CA_BUNDLE",
+    "GIT_SSL_CAINFO",
+    "NODE_EXTRA_CA_CERTS",
+    "PIP_CERT",
+    "REQUESTS_CA_BUNDLE",
+    "SSL_CERT_FILE",
+];
+
+/// The file that `var` names, if it holds certificates and no key.
+fn certificates(var: &str) -> Option<PathBuf> {
+    let p = PathBuf::from(std::env::var_os(var)?);
+    let small = std::fs::metadata(&p).ok()?;
+    if !p.is_absolute() || !small.is_file() || small.len() > 8 << 20 {
+        return None;
+    }
+    let s = std::fs::read_to_string(&p).ok()?;
+    (s.contains("BEGIN CERTIFICATE") && !s.contains("PRIVATE KEY")).then_some(p)
+}
+
 /// The oldest version whose sandbox knows every setting used here.
 const CLAUDE_SINCE: [u64; 3] = [2, 1, 341];
 const CODEX_SINCE: [u64; 3] = [0, 138, 0];
 
 /// What the commands of one run may reach.
-#[derive(Debug, Default)]
-pub(super) struct Reach {
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct Reach {
     /// Neither read nor written, but for what is named below in them.
     pub deny: Vec<PathBuf>,
+    /// The computer's own secrets, and what its owner or the person closed:
+    /// as `deny`.
+    #[serde(default)]
+    pub kept: Vec<PathBuf>,
     pub read: Vec<PathBuf>,
     /// The copy itself, which is in one of the denied.
     pub work: PathBuf,
@@ -166,16 +354,34 @@ fn plain(s: &str) -> bool {
     !s.chars().any(char::is_control)
 }
 
+/// Whose commands they are.
+pub(crate) struct Of<'a> {
+    /// The folder they work in.
+    pub work: &'a Path,
+    /// The person's project, where that is another folder.
+    pub repo: Option<&'a Path>,
+    /// Every permission: package registries and listed hosts, and a cache.
+    pub full: bool,
+    pub access: &'a Access,
+}
+
 impl Reach {
-    /// `dir` is the run's folder; `see` what the person opens besides.
-    pub fn new(h: &Harness, r: &Run, dir: &Path, see: &[PathBuf]) -> Result<Reach> {
+    /// `dir` is the run's folder; `see` what the person opens besides, and
+    /// `write` what may be changed too.
+    pub fn new(
+        h: &Harness,
+        r: Of,
+        dir: &Path,
+        see: &[PathBuf],
+        write: &[PathBuf],
+    ) -> Result<Reach> {
         let mut to = Reach {
-            work: r.workspace.clone(),
+            work: r.work.to_path_buf(),
             ..Reach::default()
         };
         let home = std::env::home_dir().filter(|h| h.is_absolute());
         to.deny.push(crate::access::home()?);
-        to.deny.push(r.repo.clone());
+        to.deny.extend(r.repo.map(Path::to_path_buf));
         for (k, v) in std::env::vars_os() {
             let k = k.to_string_lossy().to_ascii_uppercase();
             // The vault, its key, and where the harness keeps its sign-in.
@@ -191,12 +397,22 @@ impl Reach {
             .filter_map(|p| Some(crate::repo::for_git(&p.canonicalize().ok()?)))
             .collect();
         to.deny.extend(more);
+        let real = |v: &[PathBuf]| -> Vec<PathBuf> {
+            let real = v.iter().filter_map(|p| p.canonicalize().ok());
+            let real = real.map(|p| crate::repo::for_git(&p));
+            v.iter().cloned().chain(real).collect()
+        };
+        let named = real(&named()?);
+        to.kept = [real(&kept()), named.clone()].concat();
+        to.kept.retain(|p| p.is_absolute() && p.exists());
         // Not even a tool in one of these.
-        let closed = to.deny.clone();
+        let closed = [&to.deny[..], &named].concat();
         to.deny.extend(home.clone());
         to.deny
             .extend(home.as_ref().and_then(|h| h.canonicalize().ok()));
         to.deny.extend(PEOPLE.iter().map(PathBuf::from));
+        let accounts = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+        to.deny.extend(real(&homes(&accounts, home.as_deref())));
         to.deny.retain(|p| p.is_absolute() && p.exists());
 
         if let Some(home) = &home {
@@ -221,10 +437,36 @@ impl Reach {
                 .retain(|p| !closed.iter().any(|c| p.starts_with(c) || c.starts_with(p)));
         }
         to.read.push(std::env::current_exe()?);
+        to.read
+            .extend(CERTIFICATES.iter().filter_map(|k| certificates(k)));
         to.read.retain(|p| p.exists());
         to.read.extend(see.iter().map(|p| crate::repo::for_git(p)));
+        // A person opens much by name, but not what was closed by name.
+        let asked = see.iter().chain(write).map(|p| crate::repo::for_git(p));
+        for p in asked {
+            if let Some(n) = named.iter().find(|n| p.starts_with(n)) {
+                return Err(AgentError::Usage(format!(
+                    "{} is closed to agents here: {} is on the list in {OWNERS} or your own (`sc reach` shows them)",
+                    p.display(),
+                    n.display()
+                )));
+            }
+        }
 
-        if r.shell {
+        for w in write {
+            let w = crate::repo::for_git(w);
+            let bad = |c: &Path| c.starts_with(&w) || w.starts_with(c);
+            if home.as_ref().is_some_and(|h| h.starts_with(&w))
+                || closed.iter().chain(&to.kept).any(|c| bad(c))
+            {
+                return Err(AgentError::Usage(format!(
+                    "{} holds, or is part of, what no agent's command may change: name a smaller folder",
+                    w.display()
+                )));
+            }
+            to.write.push(w);
+        }
+        if r.full {
             let cache = dir.join("cache");
             std::fs::create_dir_all(&cache)?;
             for (k, name) in CACHES {
@@ -255,17 +497,24 @@ impl Reach {
                         .any(|s| up.contains(s))
             })
             .collect();
-        for v in [&mut to.deny, &mut to.read] {
+        for v in [&mut to.deny, &mut to.kept, &mut to.read] {
             v.sort();
             v.dedup();
         }
-        let all = to.deny.iter().chain(&to.read).chain(&to.write);
-        if let Some(p) = all.clone().find(|p| p.to_str().is_none_or(|s| !plain(s))) {
+        let mut all = to.closed().chain(&to.read).chain(&to.write);
+        let odd = all.find(|p| p.to_str().is_none_or(|s| !plain(s))).cloned();
+        drop(all);
+        if let Some(p) = odd {
             return Err(AgentError::Usage(format!(
                 "the path {p:?} cannot be told to the harness, so its commands could not be kept out of it"
             )));
         }
         Ok(to)
+    }
+
+    /// All that is closed.
+    pub fn closed(&self) -> impl Iterator<Item = &PathBuf> + Clone {
+        self.deny.iter().chain(&self.kept)
     }
 
     /// Claude Code's settings: <https://code.claude.com/docs/en/settings-reference>.
@@ -285,7 +534,7 @@ impl Reach {
                 "allowNestedUserNamespaces": false,
                 "filesystem": {
                     "disabled": false,
-                    "denyRead": self.deny,
+                    "denyRead": self.closed().collect::<Vec<_>>(),
                     "allowRead": read,
                     "allowWrite": self.write,
                 },
@@ -305,7 +554,8 @@ impl Reach {
 
     /// Codex's settings: <https://developers.openai.com/codex/permissions>.
     /// `--sandbox` must not be given beside them: they would then not count.
-    pub fn codex(&self) -> Vec<(String, String)> {
+    /// `set`: variables for the commands alone.
+    pub fn codex(&self, set: &[(String, String)]) -> Vec<(String, String)> {
         let q = |s: &str| super::toml(s);
         let table = |v: Vec<(String, String)>| {
             let v: Vec<_> = v.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
@@ -313,11 +563,11 @@ impl Reach {
         };
         let say = |p: &PathBuf, how: &str| (q(&p.display().to_string()), q(how));
         let mut files = vec![(q(":root"), q("read"))];
-        files.extend(self.deny.iter().map(|p| say(p, "deny")));
+        files.extend(self.closed().map(|p| say(p, "deny")));
         files.extend(
             self.read
                 .iter()
-                .filter(|p| !self.deny.contains(p))
+                .filter(|p| !self.closed().any(|c| c == *p))
                 .map(|p| say(p, "read")),
         );
         files.extend(self.write.iter().map(|p| say(p, "write")));
@@ -346,7 +596,9 @@ impl Reach {
                     "{{inherit={},exclude=[{}],{}}}",
                     q("all"),
                     keys.join(","),
-                    codex_says_who().map(|(k, v)| format!("{k}={v}")).join(",")
+                    codex_says_who(set)
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .join(",")
                 ),
             ),
         ]
@@ -355,12 +607,15 @@ impl Reach {
 
 /// What has Codex tell its commands that an agent runs them, whatever the
 /// person's settings leave of the environment: `set` comes after what those
-/// exclude, and the last list, of names to keep, keeps all.
-pub(super) fn codex_says_who() -> [(&'static str, String); 2] {
+/// exclude, and the last list, of names to keep, keeps all. `own`: more
+/// variables for the commands, which have neither of those names.
+pub(super) fn codex_says_who(own: &[(String, String)]) -> [(&'static str, String); 2] {
     let name = super::toml(Harness::Codex.name());
     let who = [started::STARTED_FOR, "SC_AGENT"].map(|k| format!("{k}={name}"));
+    let own = own.iter().map(|(k, v)| format!("{k}={}", super::toml(v)));
+    let all: Vec<_> = who.into_iter().chain(own).collect();
     [
-        ("set", format!("{{{}}}", who.join(","))),
+        ("set", format!("{{{}}}", all.join(","))),
         ("include_only", format!("[{}]", super::toml("*"))),
     ]
 }
@@ -425,7 +680,9 @@ pub(super) fn cannot(h: &Harness, program: &Path) -> Option<String> {
 /// What `--version` says. The program is the person's, and has no task yet.
 fn version(h: &Harness, program: &Path) -> Option<[u64; 3]> {
     let mut c = started::program(program);
-    c.arg("--version").env_clear().envs(environment(h, &[]));
+    c.arg("--version")
+        .env_clear()
+        .envs(super::plain_environment(h));
     started::tell(&mut c, Some(h.name()));
     let mut p = c
         .stdin(Stdio::null())
@@ -461,4 +718,38 @@ fn first_version(s: &str) -> Option<[u64; 3]> {
             let mut n = w.split('.').map(|n| n.parse().ok());
             Some([n.next()??, n.next()??, n.next()??])
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t237_a_list_of_closed_places_is_read_strictly() {
+        let top = if cfg!(windows) { "C:/" } else { "/" };
+        let ok = paths(&format!(
+            "# the studio's\n\n  {top}data/keys  \n{top}srv/a b#c\r\n"
+        ));
+        let want = ["data/keys", "srv/a b#c"].map(|p| PathBuf::from(format!("{top}{p}")));
+        assert_eq!(ok.unwrap(), want);
+        for bad in ["data/keys", "~/keys", "../x", top] {
+            assert!(paths(bad).is_err(), "{bad}");
+        }
+        let up = paths(&format!("{top}data/../etc"));
+        assert!(up.unwrap_err().contains("line 1"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn t237_homes_of_others_are_closed_and_the_system_is_not() {
+        let list = "root:x:0:0::/root:/bin/sh\ndaemon:x:1:1::/usr/sbin:/x\nsys:x:3:3::/dev:/x\n\
+            net:x:998:998::/:/x\npostgres:x:102:1::/var/lib/postgresql:/x\n\
+            bea:x:1001:1::/data/people/bea:/bin/sh\ncal:x:1002:1::/cal:/bin/sh\n\
+            tool:x:1003:1::/opt:/x\nodd:x:1004:1::/usr/local/odd:/x\n\
+            me:x:1005:1::/work/me:/bin/sh\nlow:x:200:1::/opt/low:/x\nbroken\nx:y:z:1::/q/r:/x\n";
+        let own = Path::new("/work/me");
+        let v: Vec<_> = homes(list, Some(own));
+        let want = ["/var/lib/postgresql", "/data/people/bea", "/cal"];
+        assert_eq!(v, want.map(PathBuf::from));
+    }
 }

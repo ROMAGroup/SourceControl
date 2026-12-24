@@ -751,7 +751,7 @@ fn rv_17_two_guards_nothing_else_tests() {
         "robot",
         json!([{"sh": "ls .sc .sc/local; cat .sc/local/remote"}]),
     );
-    let r = run_as(&hub, &d, "x", &["--shell"]);
+    let r = run_as(&hub, &d, "x", &[]);
     let said = r["summary"].as_str().unwrap();
     assert!(
         said.contains("refs") && said.contains("No such file"),

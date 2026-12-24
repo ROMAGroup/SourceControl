@@ -12,11 +12,16 @@
 pub mod access;
 pub mod agent;
 pub mod audit;
+mod boxed;
 pub mod config;
 pub mod crypto;
+pub mod env;
+pub mod files;
 pub mod github;
 pub mod gov;
+pub mod hide;
 pub mod integrity;
+pub mod jobs;
 pub(crate) mod licence;
 pub mod lockfile;
 pub mod merge;

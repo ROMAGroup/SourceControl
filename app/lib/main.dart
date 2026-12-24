@@ -6,7 +6,8 @@
 //                  where `sc` is Windows' own Service Control)
 //   --agent        log events as JSON lines to stderr and register the
 //                  read-only `ext.roma.state` service extension
-//   --screen <s>   changes (default) or branches
+//   --screen <s>   code (default), changes, branches, agents, environment
+//                  or imports
 //   --dump-state   read the repository once, print the state dump, exit
 import 'dart:async';
 import 'dart:convert';
@@ -15,8 +16,13 @@ import 'dart:io';
 
 import 'package:flutter/widgets.dart';
 
+import 'agents_model.dart';
+import 'agents_source.dart';
 import 'app_model.dart';
 import 'branches_model.dart';
+import 'code_model.dart';
+import 'code_source.dart';
+import 'env_model.dart';
 import 'folders_model.dart';
 import 'model.dart';
 import 'sc_source.dart';
@@ -29,7 +35,7 @@ class Options {
     required this.sc,
     required this.agent,
     required this.dumpState,
-    this.screen = Screen.changes,
+    this.screen = Screen.code,
   });
 
   /// Throws a [FormatException] with words for the person who typed it.
@@ -58,7 +64,7 @@ class Options {
     final sc = values['--sc'] ?? (fromEnv.isEmpty ? beside : fromEnv);
     final name = values['--screen'];
     final screen = name == null
-        ? Screen.changes
+        ? Screen.code
         : Screen.values.where((s) => s.name == name).firstOrNull;
     if (screen == null) {
       throw FormatException(
@@ -138,9 +144,14 @@ Future<void> main(List<String> args) async {
   final onEvent = o.agent ? stderr.writeln : null;
   Models open(String repo) {
     final sc = sourceFor(o.sc, repo);
+    final runs = CliAgentsSource(sc), code = CliCodeSource(sc);
     return (
+      code: CodeModel(code, sc, onEvent: onEvent),
       changes: ChangesModel(sc, onEvent: onEvent),
       branches: BranchesModel(sc, onEvent: onEvent),
+      agents: AgentsModel(runs, onEvent: onEvent),
+      environment: EnvModel(code, onEvent: onEvent),
+      imports: ImportsModel(runs, onEvent: onEvent),
     );
   }
 

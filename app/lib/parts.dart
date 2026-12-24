@@ -44,7 +44,7 @@ class Rail extends StatelessWidget {
     final width = MediaQuery.sizeOf(context).width;
     // One row when there is room, else the tabs go under it.
     final inline =
-        tabs != null && width >= MediaQuery.textScalerOf(context).scale(1100);
+        tabs != null && width >= MediaQuery.textScalerOf(context).scale(1500);
     final row = Row(
       children: [
         Expanded(
@@ -462,6 +462,8 @@ class Btn extends StatelessWidget {
     required this.onPressed,
     this.label,
     this.main = false,
+    this.on = false,
+    this.radio = false,
     this.focus,
   });
   final String text, id;
@@ -471,6 +473,9 @@ class Btn extends StatelessWidget {
   final String? label;
   final VoidCallback? onPressed;
   final bool main;
+
+  /// One of several that go together, and [on]: the chosen one.
+  final bool on, radio;
 
   @override
   Widget build(BuildContext context) {
@@ -483,6 +488,8 @@ class Btn extends StatelessWidget {
       button: true,
       enabled: can,
       onTap: label == null ? null : onPressed,
+      inMutuallyExclusiveGroup: radio ? true : null,
+      checked: radio ? on : null,
       child: Pressable(
         focus: focus,
         onPressed: onPressed,
@@ -490,12 +497,20 @@ class Btn extends StatelessWidget {
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
           decoration: BoxDecoration(
             color: main && can ? t.ink : t.panel,
-            border: Border.all(color: main && can ? t.ink : t.edge),
+            border: Border.all(
+              color: main && can
+                  ? t.ink
+                  : on
+                  ? t.focus
+                  : t.edge,
+            ),
             borderRadius: BorderRadius.circular(6),
           ),
           child: Text(
-            text,
+            // Never colour alone.
+            radio && on ? '✓ $text' : text,
             style: TextStyle(
+              fontWeight: on ? FontWeight.w600 : null,
               color: !can
                   ? t.muted
                   : main

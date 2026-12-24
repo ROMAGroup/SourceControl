@@ -20,6 +20,10 @@ Tokens are CSS custom properties in `report.rs`, with light and dark sets.
 - **Class colours** mean visibility: public blue, private violet, not-stored grey.
 - **State colours** mean status: review amber, blocked red, ok green. Rows
   needing attention get a tinted background plus a text label. Never colour alone.
+- **Code colours** (editor only) say what a part is: words of the language
+  violet, texts green, numbers brown, remarks grey. They are a help; nothing
+  depends on them.
+- In a diff, lines that came and went are tinted and keep their + and -.
 - Accent only on state, selection and focus. No decorative colour.
 
 ## Typography
@@ -42,6 +46,17 @@ Flat. Borders, not shadows.
 ### Buttons
 Filter buttons are a toggle group with `aria-pressed`; pressed is ink-filled.
 Hover changes the border in 150ms. Visible focus ring on every control.
+### Tabs (app)
+In the rail, under the title. The one showing is white, bold and underlined.
+### Buttons and boxes (app)
+One ink-filled button for the main act of a panel, the rest bordered. A
+choice of a few values is a row of buttons with a check mark on the one that
+holds. A text box has its name above it, or inside while it is empty where
+the panel has only one. A secret is typed unseen and never shown again.
+Deleting takes a second press on the same button, never a dialog.
+### Editor (app)
+Numbered lines that do not wrap, 13px monospace on 20px lines. Tab writes;
+Shift+Tab leaves, so the keyboard is never stuck. "(not saved)" in words.
 ### Badges (app)
 Longer than 200px, or a third of a narrow window, is cut with an ellipsis, so
 the path beside it stays.

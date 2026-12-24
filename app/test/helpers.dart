@@ -2,8 +2,13 @@
 // read the screen as an agent does.
 import 'package:flutter/semantics.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:sc_app/agents_model.dart';
+import 'package:sc_app/agents_source.dart';
 import 'package:sc_app/app_model.dart';
 import 'package:sc_app/branches_model.dart';
+import 'package:sc_app/code_model.dart';
+import 'package:sc_app/code_source.dart';
+import 'package:sc_app/env_model.dart';
 import 'package:sc_app/model.dart';
 import 'package:sc_app/sc_source.dart';
 
@@ -67,10 +72,20 @@ Models modelsOf(
   ScSource repo, {
   void Function(String)? onEvent,
   DateTime Function()? clock,
-}) => (
-  changes: ChangesModel(repo, clock: clock ?? slowly(), onEvent: onEvent),
-  branches: BranchesModel(repo, clock: clock ?? slowly(), onEvent: onEvent),
-);
+  AgentsSource? agents,
+  CodeSource? code,
+}) {
+  final a = agents ?? FakeAgentsSource(), c = code ?? FakeCodeSource();
+  final time = clock ?? slowly();
+  return (
+    code: CodeModel(c, repo, clock: time, onEvent: onEvent),
+    changes: ChangesModel(repo, clock: clock ?? slowly(), onEvent: onEvent),
+    branches: BranchesModel(repo, clock: clock ?? slowly(), onEvent: onEvent),
+    agents: AgentsModel(a, clock: time, onEvent: onEvent),
+    environment: EnvModel(c, clock: time, onEvent: onEvent),
+    imports: ImportsModel(a, clock: time, onEvent: onEvent),
+  );
+}
 
 /// Every identifier on screen, and those of what can be tapped.
 ({Set<String> all, Set<String> tappable}) onScreen(WidgetTester tester) {

@@ -17,8 +17,8 @@ Research: [security/research/outside.md](security/research/outside.md).
 |------|-----------|-------|
 | 1. Reach | `sc web fetch`: a page as text. `sc reach`: what agents may reach, and a record of what they did. The guarded HTTPS client under every other part. | Built |
 | 2. GitHub | `sc github get`: a whole repository or a part, as files, with where they came from and under which licence. `sc github clone`, `connect`, `pull`: a repository with its history, kept up to date. Look around (`view`, `ls`, `cat`, `search`, `issues`, `prs`). Sign in for private repositories. | Built |
-| 3. Agents | `sc agent run`: a task in an isolated workspace, in Claude Code, Codex, Gemini CLI or a program you name, with SourceControl's own tools for the repository, the web and GitHub. `sc agent mcp`: the same tools for any harness that speaks MCP. | Built |
-| 4. Screens | The Flutter app shows agent runs, what they reached and where imported files came from. | Next |
+| 3. Agents | `sc agent run`: a task in an isolated workspace, in Claude Code, Codex, Gemini CLI or a program you name, with every permission ([environment.md](environment.md)) and SourceControl's own tools for the repository, the web and GitHub. `sc agent mcp`: the same tools for any harness that speaks MCP. | Built |
+| 4. Screens | The Flutter app shows agent runs, what they reached and where imported files came from. | Built |
 
 Extras beyond what was asked, and why each earns its place:
 - **Origins** (part 2). A game that ships someone's code or art owes them
@@ -163,15 +163,17 @@ should reach.
    SourceControl's tools for the web and GitHub, held to your limits.
    `--web`, `--host` and `--github` give one run less; `--host` means only
    the hosts you name.
-3. When it stops, what it changed is committed under its own name on
+3. It builds and tests by itself; `sc` does so again when it stops, and
+   sends it back when that fails ([environment.md](environment.md)).
+4. When it is done, what it changed is committed under its own name on
    `agent/<run>`. The checks every agent's commit gets apply: no secrets, no
    weakened tests, this repository's rules. So does one more: it may not
    change `.sc-visibility` so that anything becomes less private.
-4. You look (`sc diff`) and take it (`sc merge`), or not.
+5. You look (`sc diff`) and take it (`sc merge`), or not.
 
 `sc agent list` and `sc agent show RUN` tell what was asked, what it did,
 what it reached and what it used. Work that is refused, or cut off at
-`--minutes` (60; `0.5` works too), is never lost: `show` says where it is,
+`--minutes` (240; `0.5` works too) or by `sc agent stop`, is never lost: `show` says where it is,
 and `sc status`, `sc diff` and `sc commit` work there. The copy is deleted
 only when all of its work is confirmed on its branch in your repository.
 
@@ -186,19 +188,23 @@ only when all of its work is confirmed on its branch in your repository.
 - A task with a secret in it does not start: a task goes into the history.
   Pass secrets with `--env`.
 
-- `--shell` lets it run commands, to build and test. They write in its copy
+- It has every permission: it runs commands, builds, tests and changes the
+  project's settings. Its commands write in its copy
   and in a cache of the run's own, and see the system and the tools installed
   in your home folder, not your other files, keys or sign-ins. They reach the
   common package registries, GitHub's file hosts (unless `github off`) and the
   hosts you listed; nothing with `--web off`. A compiler in an unusual place:
-  `--see FOLDER`.
+  `--see FOLDER`; one that writes in its own folder: `--write FOLDER`.
 - `--whole-computer` lets its commands reach **all that your account can**:
   every file, your keys, any address. It is on record with the run.
+- `--confined` lets it edit the files of its copy and nothing else.
 - `--with-private` gives it the private files; then only hosts you listed are
   open to it, and its closing words stay out of the commit message, which is
   not private. The first line of your task is in it all the same.
-- Of your environment it gets what any program needs and its own harness's
-  sign-in. `--env NAME` passes on more.
+- Of your environment its commands get most, without what looks like a
+  credential (`sc settings`, `inherit`), and the project's variables and
+  secrets. `--env NAME` passes on more. Confined, it gets what any program
+  needs and its own harness's sign-in.
 - `sc` run by it, or by anything it starts, is an agent's and does nothing that
   only a person may (T222). Codex is told to leave that in for its commands;
   it is not started on settings of yours that list which variables to keep
@@ -206,15 +212,21 @@ only when all of its work is confirmed on its branch in your repository.
   `--whole-computer`.
 
 ### Harnesses
-| Harness | Started with | Commands |
+| Harness | With every permission | `--confined` |
 |---|---|---|
-| `claude` (Claude Code) | Only the named tools; the repository's settings are ignored | With `--shell`, in its sandbox: 2.1.341 or newer; Linux (needs `bubblewrap` and `socat`), macOS, WSL |
-| `codex` (Codex CLI) | A permission profile made for the run | Always, in its sandbox: 0.138.0 or newer. No network without `--shell` |
-| `gemini` (Gemini CLI) | Hooks and other tool servers off; refuses a repository with a `.gemini` folder unless you say `--project-settings` | Only with `--whole-computer` |
-| Your own | As you define it | As you define it: what they can reach is up to it |
+| `claude` (Claude Code) | Its commands in its own sandbox: 2.1.341 or newer; Linux (needs `bubblewrap` and `socat`), macOS, WSL. They may take as long as the run | Only the tools for files; no commands |
+| `codex` (Codex CLI) | Its commands in its own sandbox, by a permission profile made for the run: 0.138.0 or newer | The same sandbox, without network |
+| `gemini` (Gemini CLI) | Only with `--whole-computer` | No commands |
+| Your own | As you define it: what the commands it starts itself can reach is up to it | As you define it |
 
-The harness's own sandbox holds the commands, set up by `sc` for each run
-(`agent/confine.rs`). Where that cannot be done (an older version, native
+Either way the repository's own harness settings and tool servers are off,
+and Gemini CLI refuses a repository with a `.gemini` folder unless you say
+`--project-settings`: a repository from elsewhere must not start programs.
+
+The harness's own sandbox holds the commands it starts, set up by `sc` for each run
+(`agent/confine.rs`). Those that `sc` starts for it, builds and tests above
+all, run in a sandbox of `sc`'s with the same limits
+([environment.md](environment.md#the-sandbox)). Where that cannot be done (an older version, native
 Windows for Claude Code, a setting of yours that would switch it off) the run
 does not start and says why, unless you say `--whole-computer`. An agent that
 runs commands may only open hosts you listed in your access file, so that what
@@ -243,6 +255,13 @@ reach is up to its own settings. The tools run no program for it: a commit
 that ends a merge, which runs the project's checks, is yours to make. In Codex,
 whose commands have no network, they open only hosts you listed.
 
+It has a shell already, with its own rules and questions, where `sc test` and
+`sc exec` work too. The tools that run commands and change settings
+([environment.md](environment.md)) would go around those, so they come only
+with `sc agent connect claude --commands`. What they run is in the same
+sandbox, in your own folder and without its `.sc` and `.git`, unless you add
+`--whole-computer`.
+
 ## What agents may reach
 A person is not limited. An agent (`--agent`, `SC_AGENT`, or one started by
 `sc agent run`) is held to `~/.sc/access` (`$SC_HOME/access`):
@@ -254,7 +273,8 @@ github public            # off, public, or account (also what your sign-in sees)
 github-repo ROMAGroup/*  # with `account`: the only repositories it is used for
 ```
 - **Defaults**, with no file: `web open`, `github public`.
-- `sc reach` shows the limits in words; `sc reach log` shows what agents
+- `sc reach` shows the limits in words, and what is closed to agents'
+  commands by name ([environment.md](environment.md#on-a-shared-computer)); `sc reach log` shows what agents
   reached and what was refused, newest first (`--run`, `--refused`, `--json`).
   Every address is there, redirects included, and is written down before the
   request goes out: `sent` with nothing after it means no answer came.
@@ -322,7 +342,7 @@ github-repo ROMAGroup/*  # with `account`: the only repositories it is used for
 - **Nothing the agent writes is read as repository data.** The clone its
   work is committed from sits beside its folder (`~/.sc/agents/<run>/repo`
   and `/work`), and only plain working files are taken from the folder.
-  Where it can run commands it also gets a `.sc` to look things up with;
+  With every permission it also gets a `.sc` to look things up with;
   that one is a copy and is deleted unread. Before, `sc` trusted that `.sc`,
   so a file an agent wrote there could pick the branch, skip the rules or
   make `sc` run a program outside the harness's sandbox.
@@ -356,7 +376,8 @@ github-repo ROMAGroup/*  # with `account`: the only repositories it is used for
   claude` (or `codex`), on a computer where it is signed in, tries it with
   made-up secrets and says `PASS`, `FAIL` or `NOT RUN` for each limit. On
   Windows itself it says `REFUSED`: `sc` started nothing, and no limit was
-  tried.
+  tried. The sandbox of `sc`'s own commands is tried by every test run on
+  Linux (`tests/boxed.rs`).
 - On Windows itself Claude Code has no sandbox, so it gets no commands there
   without `--whole-computer`: use WSL. Codex brings a sandbox for Windows,
   not tried either.
@@ -367,19 +388,19 @@ github-repo ROMAGroup/*  # with `account`: the only repositories it is used for
   settings of yours that it knows would undo it; it cannot see whether the
   sandbox holds. The makers themselves do not call it a wall against a hostile
   program: for one, use another account, a container or another computer.
-  Without `--shell`, Claude Code runs no commands at all.
+  With `--confined`, Claude Code runs no commands at all.
 - In reach of a command all the same: what the system lets everybody read,
   other drives on Windows, the temporary folder, and package registries as a way out for the public
   files of the copy.
 - A copy costs disk: the whole history of its branch, twice where the agent
-  can run commands. `sc agent forget` removes what is left of a run. Files
+  has every permission. `sc agent forget` removes what is left of a run. Files
   it writes and what it prints as errors have no limit.
 - With `--whole-computer`, or in a harness of your own, an agent can do what
   your account can: change your repository directly, edit its own run's
   records, or forge what `sc` keeps in `~/.sc`. With commands it can leave its process group
   and clear its environment so that it outlives the run. On macOS leaving
-  the group is enough, and on Windows a program whose parent has ended is
-  missed. Only a sandbox changes that.
+  the group is enough, and on Windows asking to be started outside the run's
+  job. Only a sandbox changes that.
 - A run whose `sc` and guard were both killed may go on working. It then
   reads as stopped, `forget` refuses it (not on Windows), and its copy still
   holds the `.sc` the agent made: delete that before you use `sc` in there.
@@ -393,8 +414,9 @@ github-repo ROMAGroup/*  # with `account`: the only repositories it is used for
   folder, also of a private repository. Ctrl-C deletes that copy.
 - GitHub only: not GitLab, not GitHub Enterprise on your own server.
 - Pull request heads and wikis are not imported.
-- The limits bind the tools SourceControl gives an agent. An agent that can
-  run commands can do what your account can do: only a sandbox changes that.
+- The limits bind the tools SourceControl gives an agent. What its commands
+  can do is up to the sandbox they run in, and with `--whole-computer` that
+  is what your account can do.
 - Agent names are self-reported (T56), so an agent that leaves out its name
   is treated as a person when it types commands. `sc agent run` sets it.
 - Through a proxy (`HTTPS_PROXY`), the proxy resolves names, so the address

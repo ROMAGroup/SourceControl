@@ -66,7 +66,17 @@ jobs:
             echo '140.82.112.6 api.github.com' | sudo tee -a /etc/hosts
             getent ahosts api.github.com
           fi
+      # What `sc` starts for an agent runs in bubblewrap (docs/environment.md).
+      # Ubuntu allows its namespaces only to programs with a profile; this
+      # machine is thrown away afterwards. The tests must not go without.
+      - name: bubblewrap works
+        run: |
+          command -v bwrap || (sudo apt-get update && sudo apt-get install -y bubblewrap)
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          bwrap --unshare-user --unshare-net --ro-bind / / true
       - run: cargo xtask check outside
+        env:
+          SC_TEST_BOX: must
   queue:
     # The landing queue's tests, which run real landers and wait for them.
     runs-on: ubuntu-latest
