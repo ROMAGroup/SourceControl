@@ -10,7 +10,7 @@ use programs::studio;
 use sc::host::{Client, HostError};
 use sc::hosts::Known;
 use sc::packet::{Frame, Kind};
-use sc::sync::{Ask, Fault, FaultKind, Hello, Refs, Repositories, Upload};
+use sc::sync::{Ask, Fault, FaultKind, Fetched, Hello, Refs, Repositories, Upload};
 use sc_host::accounts::{self, Token};
 use sc_host::dir::{DataDir, Use};
 use sc_host::limits::{Rate, Rates};
@@ -448,4 +448,61 @@ async fn t398_who_ends_their_own_sign_in_hears_that_it_worked() {
         let _: Value = c.ask(&Ask::Revoke { id }).await.unwrap();
     }
     h.end().await;
+}
+
+/// T399: all branches go to everybody in one message, so whoever may push
+/// could have made so many that nobody clones, pulls or pushes again.
+#[test]
+fn t399_branches_have_an_end_before_nobody_can_be_told_of_them() {
+    let w = studio();
+    let pc = w.computer("ada-pc");
+    pc.joined(&w.invite("ada"));
+    std::fs::create_dir(pc.home.join("game")).unwrap();
+    pc.sc(&["init", "game"]);
+    pc.write(".sc-visibility", "public **\n");
+    pc.sc(&["remote", "sc://studio/game"]);
+    pc.work("first.txt");
+    // As if somebody had pushed them one by one.
+    let at = w.root.join("data/repositories/1/.sc/refs.json");
+    let mut refs: Value = serde_json::from_slice(&std::fs::read(&at).unwrap()).unwrap();
+    let tip = refs["branches"]["main"].clone();
+    let name = |n: usize| format!("{}-{n:05}", "b".repeat(94));
+    let fits = ((1 << 20) / 4 * 3 - 74) / 170;
+    for n in 1..fits {
+        refs["branches"][name(n)] = tip.clone();
+    }
+    private(&at, &refs.to_string());
+    // One more has its place, and the next one does not.
+    pc.sc(&["branch", &name(0)]);
+    pc.sc(&["switch", &name(0)]);
+    pc.work("second.txt");
+    pc.sc(&["branch", &name(fits)]);
+    pc.sc(&["switch", &name(fits)]);
+    pc.write("third.txt", "third");
+    pc.sc(&["commit", "-m", "third"]);
+    let o = pc.attempt(&["push"]);
+    let said = programs::text(&o);
+    assert!(!o.status.success() && said.contains("no room"), "{said}");
+    // The others go on, and what is there can be cloned.
+    pc.sc(&["switch", &name(0)]);
+    pc.work("fourth.txt");
+    // What a clone asks, with the names of all of them.
+    let known: Known = serde_json::from_value(pc.known()["studio"].clone()).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let there: Fetched = rt.block_on(async {
+        let way = known.way().unwrap();
+        let mut c = Client::through(&way, Some(known.token)).await.unwrap();
+        let repository = GAME.to_string();
+        let refs: Refs = c.ask(&Ask::Refs { repository }).await.unwrap();
+        assert_eq!(refs.branches.len(), fits + 1);
+        let repository = GAME.to_string();
+        let ask = Ask::Fetch {
+            repository,
+            have: vec![tip.as_str().unwrap().into(); 1000],
+            branches: refs.branches.into_keys().collect(),
+            also: vec!["0".repeat(64); 1000],
+        };
+        c.ask(&ask).await.unwrap()
+    });
+    assert_eq!(there.refs.branches.len(), fits + 1);
 }

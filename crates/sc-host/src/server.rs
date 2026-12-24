@@ -88,9 +88,11 @@ pub type Log = dyn Fn(&str) + Send + Sync;
 
 /// Addresses the limiter remembers.
 const ADDRESSES: usize = 100_000;
-/// Largest message before a sign-in, and largest request after it.
+/// Largest message before a sign-in, and largest request after it: a clone
+/// names every branch, as many as there may be ([`uploads::BRANCHES`]), and
+/// what waits in the queue.
 const GREETING: usize = 4 << 10;
-const REQUEST: usize = 256 << 10;
+const REQUEST: usize = uploads::BRANCHES;
 const NO_INVITE: &str =
     "this invite does not work: it was used, is too old or was taken back. Ask for a new one";
 /// Blocking work (database, disk) at once.
