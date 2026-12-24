@@ -20,6 +20,10 @@ Tokens are CSS custom properties in `report.rs`, with light and dark sets.
 - **Class colours** mean visibility: public blue, private violet, not-stored grey.
 - **State colours** mean status: review amber, blocked red, ok green. Rows
   needing attention get a tinted background plus a text label. Never colour alone.
+- **Code colours** (editor only) say what a part is: words of the language
+  violet, texts green, numbers brown, remarks grey. They are a help; nothing
+  depends on them.
+- In a diff, lines that came and went are tinted and keep their + and -.
 - Accent only on state, selection and focus. No decorative colour.
 
 ## Typography
@@ -42,15 +46,67 @@ Flat. Borders, not shadows.
 ### Buttons
 Filter buttons are a toggle group with `aria-pressed`; pressed is ink-filled.
 Hover changes the border in 150ms. Visible focus ring on every control.
+### Tabs (app)
+In the rail, under the title. The one showing is white, bold and underlined.
+### Buttons and boxes (app)
+One ink-filled button for the main act of a panel, the rest bordered. A
+choice of a few values is a row of buttons with a check mark on the one that
+holds. A text box has its name above it, or inside while it is empty where
+the panel has only one. A secret is typed unseen and never shown again.
+Deleting takes a second press on the same button, never a dialog.
+### Editor (app)
+Numbered lines that do not wrap, 13px monospace on 20px lines. Tab writes;
+Shift+Tab leaves, so the keyboard is never stuck. "(not saved)" in words.
 ### Badges (app)
-Longer than 200px is cut with an ellipsis, so the path beside it stays.
+Longer than 200px, or a third of a narrow window, is cut with an ellipsis, so
+the path beside it stays. What it said is then whole in the text below it.
+A run is red when it went wrong, amber when it left files out or says to look
+first, green when it is done, blue while it works, each with its word.
 ### Rail (app)
-Under 480px the name goes, so that where you are and Refresh fit.
+Which repository, which branch, the tabs, Refresh: the same on every screen.
+In a narrow window the program's own name goes first.
+Tabs stand beside the branch, or under it when there is no room. The one
+showing is white, bold and underlined.
+### Lists and what is open (app)
+Lists at the left, what is chosen beside them. Under 900 px it covers them,
+with Back in the top right corner where Close was. Each box scrolls inside
+itself, so its title and its buttons stay. The row that is open is tinted and
+bold.
+### Buttons (app)
+A word that says what happens, never an icon. One ink-filled button per box:
+the thing to do there. Edges of buttons and text boxes have 3:1 contrast
+(`edge`), which `line` has not. What cannot be done now is grey, not gone.
+What would lose edits asks once more, right there. The harmless answer stands
+where the question was pressed, so that a second click or a held key loses
+nothing.
+### Choices (app)
+One of a few: a row of boxes. The chosen one has a tick, bold words and the
+focus colour on its edge.
+### Reading (app)
+What is only to be read and is taller than its box is a stop for the keyboard,
+with a focus ring around the box: arrows, Page Up and Down, Home and End
+scroll it. A task can be pages long, so it stands in the part that scrolls,
+under a title that says how the run ended.
+### Someone else's words (app)
+What an agent says has a line at its left, so that nobody takes it for the
+app's own words.
+### Bars (app)
+Under the rail, one line each: what went wrong (red), what was just done
+(green), what waits for you (amber). In words, never by colour alone.
+### Changed lines (app)
+Numbered on both sides, a bold `+` or `-` besides the tint, the part that
+differs on a stronger tint. Characters nobody can see are named.
+### Paths (app)
+Too long: cut in the middle. The end is what tells two files apart.
 ### Tables
 Columns: path, visibility badge, status word, reason
 plus findings ("github-token at line 3, column 9").
 ### Empty states
 Say what to do: "No files match this filter." / "No files found under this path."
+
+### Words (app)
+Say what a person sees happen: "Merges into main without a clash", "clashes",
+"you are here". An error says what to do next.
 
 ## Do and don't
 - Do open filtered to "Needs attention" when anything needs attention.

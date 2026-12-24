@@ -4,6 +4,8 @@
 //! before its fix (except the three marked refuted or baseline there). Kept
 //! as regression tests.
 
+mod forged;
+
 use sc::integrity::{FileChange, Level, analyze};
 
 mod growth;
@@ -730,7 +732,7 @@ fn c07_remote_accepts_merge_commit_reusing_an_old_approval() {
         "branch": "feat",
         "approved": { "src/a.rs": sc::repo::blob_id(b"not approved by anyone\n") },
     });
-    fs::write(e.root.join(".sc/local/merge.json"), state.to_string()).unwrap();
+    forged::merge(&e.root, &state.to_string());
     commit(&e, "Merge feat", agent("claude", "carol")).unwrap();
     let before = Repo::open(&h).unwrap().branches().unwrap()["main"].clone();
     let r = e.repo.push(&h, "main", &person("carol"), None, None);
@@ -771,7 +773,7 @@ fn c08_remote_accepts_unchecked_contents_in_a_merge_commit() {
         .unwrap();
     put(&e.root, "src/value.txt", "999\n"); // fails the check
     let state = serde_json::json!({ "theirs": feat, "branch": "feat" });
-    fs::write(e.root.join(".sc/local/merge.json"), state.to_string()).unwrap();
+    forged::merge(&e.root, &state.to_string());
     commit(&e, "Merge feat", agent("claude", "carol")).unwrap();
     let r = e.repo.push(&h, "main", &person("carol"), None, None);
     assert!(

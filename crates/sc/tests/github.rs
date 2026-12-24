@@ -370,10 +370,11 @@ fn t165_t166_hostile_files_stay_out() {
         1,
     );
     assert!(err.contains("by a person"), "{err}");
-    ok(hub
-        .net
-        .sc(&d)
-        .args(["github", "get", "ann/trap", "u", "--with-agent-files"]));
+    let get = ["github", "get", "ann/trap", "u", "--with-agent-files"];
+    let mut c = hub.net.sc(&d);
+    c.env("SOURCECONTROL_STARTED_FOR", "bot").args(get);
+    assert!(fails(&mut c, 1).contains("by a person"));
+    ok(hub.net.sc(&d).args(get));
     assert!(d.join("u/CLAUDE.md").is_file());
     let err = fails(
         hub.net
@@ -737,7 +738,7 @@ fn t161_a_private_repository_needs_the_sign_in_and_it_stays_put() {
     with(&mut c);
     ok(c.args(["github", "clone", "ann/engine", "copy"]));
     assert!(read(&top.join("copy"), "src/lib.rs").starts_with("one"));
-    assert!(!top.join("copy/.sc/local/github.git").exists());
+    assert!(hub.kept().is_none());
     // The token is in its file and nowhere else.
     assert_eq!(holding(top, TOKEN), [file.display().to_string()]);
     // Refused by GitHub: a wrong token is not kept.
@@ -1768,6 +1769,86 @@ fn a_rewritten_history_on_github_does_not_stop_following() {
     let err = fails(hub.net.sc(&kept).args(["github", "pull"]), 1);
     assert!(err.contains("rewrote the history of github/main"), "{err}");
     assert_eq!(read(&kept, "README.md"), "# Engine\n");
+}
+
+/// Rules that a commit on GitHub opened, or a history rewritten there, reach
+/// `github/main` and no further: `main` keeps its own until a person agrees.
+#[test]
+fn rules_opened_on_github_wait_for_a_person() {
+    let hub = Hub::start();
+    let w = engine(&hub);
+    let top = hub.net.dir.path().to_path_buf();
+    let (open, shut) = ("public **\n", "public **\nprivate plans/**\n");
+    put(&w, &[(".sc-visibility", shut.as_bytes())]);
+    hub.commit("ann/engine", "shut");
+    for rewritten in [false, true] {
+        let name = format!("rewritten-{rewritten}");
+        at_top(&hub, &["github", "clone", "ann/engine", &name]);
+        let d = top.join(name);
+        put(&w, &[(".sc-visibility", open.as_bytes())]);
+        if rewritten {
+            git(&w, &["add", "-A"]);
+            git(
+                &w,
+                &["commit", "-q", "--amend", "--allow-empty", "-m", "again"],
+            );
+            hub.publish("ann/engine");
+        } else {
+            hub.commit("ann/engine", "open");
+        }
+        for who in [&["--agent", "bot"][..], &[]] {
+            let mut c = hub.net.sc(&d);
+            let o = c.args(who).args(["github", "pull"]).output().unwrap();
+            let (out, err) = text(&o);
+            assert_eq!(o.status.code(), Some(1), "{out}{err}");
+            assert!(!out.contains("main: moved along"), "{out}{err}");
+            // Said in the report of the pull, which went well.
+            assert!(out.contains("main stays as it was"), "{out}{err}");
+            assert_eq!(
+                ok(hub.net.sc(&d).args(["cat", "main", ".sc-visibility"])),
+                shut
+            );
+            assert_eq!(read(&d, ".sc-visibility"), shut);
+            let theirs = ok(hub
+                .net
+                .sc(&d)
+                .args(["cat", "github/main", ".sc-visibility"]));
+            assert_eq!(theirs, open);
+            // Not by hand either.
+            let mut c = hub.net.sc(&d);
+            c.args(who).args(["merge", "github/main"]);
+            if !rewritten {
+                let err = fails(&mut c, 1);
+                assert!(err.contains("private plans/**"), "{err}");
+                // Nor by a branch of one's own that starts there.
+                ok(hub.net.sc(&d).args(["switch", "github/main"]));
+                let mut c = hub.net.sc(&d);
+                let err = fails(c.args(who).args(["switch", "-c", "mine"]), 1);
+                assert!(err.contains("There is no mine yet"), "{err}");
+                ok(hub.net.sc(&d).args(["switch", "main"]));
+            }
+        }
+        let how: &[&str] = if rewritten { &["--take-github"] } else { &[] };
+        // Nor with the yes, by what an agent or a check started (T222).
+        let mut c = hub.net.sc(&d);
+        c.env("SOURCECONTROL_STARTED_FOR", "")
+            .args(["github", "pull", "--allow-exposure"])
+            .args(how);
+        fails(&mut c, 1);
+        assert_eq!(read(&d, ".sc-visibility"), shut);
+        ok(hub
+            .net
+            .sc(&d)
+            .args(["github", "pull", "--allow-exposure"])
+            .args(how));
+        assert_eq!(read(&d, ".sc-visibility"), open);
+        put(&w, &[(".sc-visibility", shut.as_bytes())]);
+        hub.commit("ann/engine", "shut again");
+    }
+}
+
+fn at_top(hub: &Hub, a: &[&str]) {
+    ok(hub.net.sc(hub.net.dir.path()).args(a));
 }
 
 /// Guards that no test noticed when they were taken out (second review).

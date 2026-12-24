@@ -28,6 +28,26 @@ pub(super) struct Held {
     /// it takes that back.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     said: BTreeMap<String, Closed>,
+    /// Rules that the current commit was made by and does not hold: a link
+    /// lies in their place, or they are private and there was no vault.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rules: Option<Unstored>,
+}
+
+/// The commit, and the hash of the rules it was made by.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Unstored {
+    commit: String,
+    rules: String,
+}
+
+impl Unstored {
+    fn new(commit: &str, rules: &Policy) -> Unstored {
+        Unstored {
+            commit: commit.to_string(),
+            rules: blake3::hash(rules.text().as_bytes()).to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +58,13 @@ struct Closed {
     /// Contents that are no longer where they were, by BLAKE3 hash.
     #[serde(default)]
     contents: BTreeMap<String, Gone>,
+}
+
+fn is_denied(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,6 +95,19 @@ fn class_of(never: bool) -> Class {
     }
 }
 
+impl Held {
+    /// The contents that are closed here: their hash, whether they were never
+    /// to be stored, and the names they have or had, folded.
+    pub fn contents(self) -> impl Iterator<Item = (String, bool, BTreeSet<String>)> {
+        let files = self.now.files.into_iter().filter_map(|(p, h)| {
+            let names = BTreeSet::from([fold_name(&p)]);
+            h.hash.map(|hash| (hash, h.never, names))
+        });
+        let gone = self.now.contents.into_iter();
+        files.chain(gone.map(|(hash, g)| (hash, g.never, g.names)))
+    }
+}
+
 impl Closed {
     fn is_empty(&self) -> bool {
         self.files.is_empty() && self.contents.is_empty()
@@ -85,6 +125,23 @@ impl Closed {
         let never = never || self.files.get(path).is_some_and(|h| h.never);
         self.files
             .insert(path.to_string(), HeldFile { never, hash });
+    }
+
+    /// What is closed here or there. A name both have may stand for two
+    /// different files.
+    fn add(&mut self, there: Closed) {
+        for (p, h) in there.files {
+            let was = self.files.get(&p).and_then(|h| h.hash.clone());
+            if let Some(hash) = was.filter(|w| h.hash.as_ref() != Some(w)) {
+                self.note(hash, self.files[&p].never, Some(&p));
+            }
+            self.hold(&p, h.never, h.hash);
+        }
+        for (hash, g) in there.contents {
+            let now = self.contents.entry(hash).or_default();
+            now.never |= g.never;
+            now.names.extend(g.names);
+        }
     }
 }
 
@@ -106,11 +163,14 @@ pub(super) struct MoreOpen {
     /// The same, but without the vault, so left out of this commit; with
     /// the hash of its contents.
     left_out: Vec<(String, String)>,
+    /// What its rules open that the ones before kept closed, for people:
+    /// the next file there would be public, whether or not one is there now.
+    pub rules: Vec<String>,
 }
 
 impl MoreOpen {
     pub fn is_empty(&self) -> bool {
-        self.public.is_empty() && self.vault.is_empty()
+        self.public.is_empty() && self.vault.is_empty() && self.rules.is_empty()
     }
 }
 
@@ -142,8 +202,15 @@ impl Repo {
                 ))
             }),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Held::default()),
-            Err(e) => Err(e.into()),
+            Err(e) => Err(self.about_the_list(e)),
         }
+    }
+
+    /// `e` with the name of the list: it is its owner's alone, so one that
+    /// another account made (`sudo sc ...`) stops every commit.
+    fn about_the_list(&self, e: io::Error) -> RepoError {
+        let at = self.held_path();
+        io::Error::new(e.kind(), format!("{}: {e}", at.display())).into()
     }
 
     fn write_held(&self, was: &Held, held: &Held) -> Result<()> {
@@ -151,7 +218,9 @@ impl Repo {
             return Ok(());
         }
         let raw = serde_json::to_vec(held).map_err(|e| RepoError::Corrupt(e.to_string()))?;
-        Ok(vault::write_atomic_as(&self.held_path(), &raw, true)?)
+        self.inner()?
+            .put_as("local/held.json", &raw, true, true)
+            .map_err(|e| self.about_the_list(e))
     }
 
     /// The rules in `s`. `None` when they cannot be read here (private, and
@@ -342,7 +411,7 @@ impl Repo {
             let g = held.now.contents.get(hash);
             g.is_some_and(|g| path.is_none_or(|p| g.names.contains(&fold_name(p))))
         };
-        if known(&self.read_held()?) {
+        if self.read_held().is_ok_and(|held| known(&held)) {
             return Ok(());
         }
         let note = || -> Result<()> {
@@ -353,16 +422,23 @@ impl Repo {
             self.write_held(&was, &held)
         };
         match note() {
-            Err(RepoError::Io(e))
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
-                ) =>
-            {
-                Ok(())
-            }
+            Err(RepoError::Io(e)) if is_denied(&e) && self.takes_no_commit() => Ok(()),
             r => r,
         }
+    }
+
+    /// Whether this account cannot write where a commit puts its branch.
+    /// Asked of the system by trying: a mode alone does not tell.
+    fn takes_no_commit(&self) -> bool {
+        let probe = self.dir.join(format!("probe-{}", std::process::id()));
+        let made = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe);
+        if made.is_ok() {
+            let _ = fs::remove_file(&probe);
+        }
+        made.is_err_and(|e| is_denied(&e))
     }
 
     /// Which of `files`, judged by the rules `pol`, this commit would store
@@ -375,7 +451,14 @@ impl Repo {
         files: &[ChangedFile],
         v: Option<&Vault>,
     ) -> Result<MoreOpen> {
-        let held = self.read_held()?.now;
+        let Held {
+            now: mut held,
+            rules: asked,
+            ..
+        } = self.read_held()?;
+        if let Some(for_) = &self.merges_for {
+            held.add(Repo::open(for_)?.read_held()?.now);
+        }
         // `None`: the same as here. A parent's rules file an older build
         // accepted but this one refuses (a rule form that matched nothing)
         // must not lock the repository: judge against "everything private",
@@ -441,6 +524,46 @@ impl Repo {
             held.files.iter().map(|(p, h)| (fold_name(p), h)).collect();
 
         let mut out = MoreOpen::default();
+        // Not again about rules that the last commit went by and could not
+        // store, nor about private ones that are as they were: without the
+        // vault only their hash is known.
+        let known = before
+            .parent
+            .is_some_and(|p| asked == Some(Unstored::new(p, pol)))
+            || files.iter().any(|f| {
+                f.rel == policy::POLICY_FILE
+                    && f.class == Class::Private
+                    && cached.get(&f.rel).is_some_and(|e| e.key == f.plain)
+            });
+        // In a merge also when these are the rules of this side: the other
+        // one may have closed something since.
+        // And a branch that was undone down to nothing starts from the rules it
+        // ended with.
+        let mine = match (&old, before.merge, before.parent) {
+            (None, Some(_), _) => Some(self.rules_or_private(before.parent_snap, v)?),
+            (None, None, None) => match self.read_refs()?.ended() {
+                Some(tip) => Some(self.rules_or_private(&self.snapshot_visible(tip, v)?, v)?),
+                None => None,
+            },
+            _ => None,
+        };
+        if let Some(old) = old.as_ref().or(mine.as_ref()).filter(|_| !known) {
+            let (mut merged, mut agreed) = (None, vec![]);
+            if let (Some(p), Some(m)) = (before.parent, before.merge) {
+                let base = match self.merge_base(p, &m.theirs)? {
+                    Some(b) => Some(self.rules_or_private(&self.snapshot_visible(&b, v)?, v)?),
+                    None => None,
+                };
+                merged = Some(policy::Merged {
+                    theirs: self.rules_or_private(&theirs, v)?,
+                    base,
+                });
+                if !pol.opens(old, merged.as_ref(), &[]).is_empty() {
+                    agreed = self.agreed(self, Some(p), &m.theirs, v)?;
+                }
+            }
+            out.rules = pol.opens(old, merged.as_ref(), &agreed);
+        }
         for f in files {
             let p = &f.rel;
             // The other side has this file with these contents, as open.
@@ -545,12 +668,15 @@ impl Repo {
     pub(super) fn release(
         &self,
         id: &str,
+        pol: &Policy,
         new: &Snapshot,
         more: &MoreOpen,
         files: &[ChangedFile],
     ) -> Result<()> {
         let was = self.read_held()?;
         let mut held = was.clone();
+        let stored = pol.text().is_empty() || new.contains_key(policy::POLICY_FILE);
+        held.rules = (!stored).then(|| Unstored::new(id, pol));
         let confirmed: HashSet<&String> = more.public.iter().chain(&more.vault).collect();
         let names: HashSet<String> = confirmed.iter().map(|p| fold_name(p)).collect();
         let mut said = Closed::default();

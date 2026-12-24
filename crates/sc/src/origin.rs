@@ -13,13 +13,14 @@ use crate::github::fetch::{self, Scratch, TreeFile};
 use crate::github::{GithubError, Hub, RepoName, Spec};
 pub use crate::licence::recognise;
 use crate::net::Req;
+use crate::pattern::Pattern;
 use crate::repo::{check_checkout_paths, check_stored_path, fold_name};
-use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use crate::within::Folder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 type Result<T> = std::result::Result<T, GithubError>;
@@ -290,34 +291,21 @@ fn check_place(place: &Place, files: &[&String], control_files: bool) -> Result<
     Ok(())
 }
 
-fn globs(list: &[String]) -> Result<Option<GlobSet>> {
-    if list.is_empty() {
-        return Ok(None);
+/// Matches what any of `list` names, read as in .sc-visibility.
+struct Globs(Vec<Pattern>);
+
+impl Globs {
+    fn is_match(&self, path: &str) -> bool {
+        self.0.iter().any(|p| p.is_match(path))
     }
-    let mut b = GlobSetBuilder::new();
-    for g in list {
-        let bad = |e: globset::Error| GithubError::Usage(format!("pattern {g:?}: {e}"));
-        // As in .sc-visibility: no `/` means any depth, one in front means
-        // the top, and a folder stands for everything in it.
-        let top = g.starts_with('/');
-        let g = g.trim_start_matches('/').trim_end_matches('/');
-        let base = if top || g.contains('/') {
-            g.to_string()
-        } else {
-            format!("**/{g}")
-        };
-        for p in [base.clone(), format!("{base}/**")] {
-            b.add(
-                GlobBuilder::new(&p)
-                    .literal_separator(true)
-                    .build()
-                    .map_err(bad)?,
-            );
-        }
-    }
-    b.build()
-        .map(Some)
-        .map_err(|e| GithubError::Usage(e.to_string()))
+}
+
+fn globs(list: &[String]) -> Result<Option<Globs>> {
+    let read = |g: &String| {
+        Pattern::path(g, false).map_err(|e| GithubError::Usage(format!("pattern {g:?}: {e}")))
+    };
+    let all = list.iter().map(read).collect::<Result<Vec<_>>>()?;
+    Ok((!all.is_empty()).then_some(Globs(all)))
 }
 
 fn hash(data: &[u8]) -> String {
@@ -993,37 +981,52 @@ fn inside(root: &Path, path: &str) -> Result<PathBuf> {
     Ok(p)
 }
 
+/// Writes a file below `root`, wherever a link that turns up on the way
+/// would lead ([`crate::within`]).
 fn write(root: &Path, path: &str, data: &[u8]) -> Result<()> {
-    let p = inside(root, path)?;
-    let dir = p.parent().expect("inside the root");
-    fs::create_dir_all(dir)?;
-    inside(root, path)?; // again, now that every folder exists
-    let tmp = dir.join(format!(
+    inside(root, path)?; // refused before a folder is made
+    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let dir = Folder::open(root)?.make(dir)?;
+    let tmp = format!(
         ".sc-tmp-{}-{}",
         std::process::id(),
         &hash(path.as_bytes())[..8]
-    ));
-    let r = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .and_then(|mut f| f.write_all(data))
+    );
+    let r = (|| {
         // The person's own choice, such as a script they made runnable.
-        .and_then(|()| match fs::metadata(&p) {
-            Ok(m) => fs::set_permissions(&tmp, m.permissions()),
-            Err(_) => Ok(()),
-        })
-        .and_then(|()| fs::rename(&tmp, &p));
+        let as_was = dir.permissions(name)?;
+        let mut f = dir.create_new(&tmp, false)?;
+        f.write_all(data)?;
+        if let Some(p) = as_was {
+            f.set_permissions(p)?;
+        }
+        drop(f);
+        dir.rename(&tmp, &dir, name)
+    })();
     if r.is_err() {
-        let _ = fs::remove_file(&tmp);
+        let _ = dir.remove_file(&tmp);
     }
     Ok(r?)
 }
 
+fn remove(root: &Path, path: &str) -> Result<()> {
+    inside(root, path)?;
+    let (dir, name) = Folder::open(root)?
+        .of(path)
+        .map(|(d, n)| (d, n.to_string()))?;
+    Ok(dir.remove_file(&name)?)
+}
+
 fn read_here(root: &Path, path: &str) -> Result<Option<Vec<u8>>> {
     let p = inside(root, path)?;
-    match fs::read(&p) {
+    let read = || -> io::Result<Vec<u8>> {
+        let mut d = Vec::new();
+        crate::within::read_below(&p, path)?.read_to_end(&mut d)?;
+        Ok(d)
+    };
+    match read() {
         Ok(d) => Ok(Some(d)),
+        Err(_) if p.is_dir() => Err(refused(format!("{path} is a folder here"))),
         // A file where a folder should be: nothing is there either.
         Err(e)
             if matches!(
@@ -1033,7 +1036,6 @@ fn read_here(root: &Path, path: &str) -> Result<Option<Vec<u8>>> {
         {
             Ok(None)
         }
-        Err(e) if p.is_dir() => Err(refused(format!("{path} is a folder here: {e}"))),
         Err(e) => Err(e.into()),
     }
 }
@@ -1073,15 +1075,10 @@ fn apply(root: &Path, gone: &[String], writes: &[(String, Vec<u8>)]) -> Result<(
     let mut go = || -> Result<()> {
         for p in gone {
             before.push((p, read_here(root, p)?));
-            let at = inside(root, p)?;
-            fs::remove_file(&at)?;
+            remove(root, p)?;
             // Folders it leaves empty go too: a file may take the name.
-            let mut d = at.parent();
-            while let Some(x) = d.filter(|x| *x != root) {
-                if fs::remove_dir(x).is_err() {
-                    break;
-                }
-                d = x.parent();
+            if let Some((dir, _)) = p.rsplit_once('/') {
+                Folder::open(root)?.prune(dir);
             }
         }
         for (p, data) in writes {
@@ -1101,15 +1098,15 @@ fn apply(root: &Path, gone: &[String], writes: &[(String, Vec<u8>)]) -> Result<(
         // Back, newest first. What was written goes before what was there
         // returns, so a folder and a file can take turns under one name.
         for (p, old) in before.iter().rev() {
-            if old.is_none()
-                && let Ok(at) = inside(root, p)
-            {
-                let _ = fs::remove_file(at);
+            if old.is_none() {
+                let _ = remove(root, p);
             }
         }
         made.sort_by_key(|d| std::cmp::Reverse(d.as_os_str().len()));
         for d in &made {
-            let _ = fs::remove_dir(d);
+            if let (Ok(top), Ok(rel)) = (Folder::open(root), d.strip_prefix(root)) {
+                let _ = top.of(rel).and_then(|(dir, name)| dir.remove_folder(name));
+            }
         }
         for (p, old) in before.iter().rev() {
             if let Some(old) = old
@@ -1554,10 +1551,14 @@ pub struct Found {
 fn load_record(root: &Path, record: &str) -> Result<Origin> {
     let p = inside(root, record)?;
     let bad = |why: &str| GithubError::Usage(format!("{record}: {why}"));
-    if fs::metadata(&p)?.len() > MAX_RECORD {
+    let mut raw = Vec::new();
+    crate::within::read_below(&p, record)?
+        .take(MAX_RECORD + 1)
+        .read_to_end(&mut raw)?;
+    if raw.len() as u64 > MAX_RECORD {
         return Err(bad("too large to be a record"));
     }
-    let o: Origin = serde_json::from_slice(&fs::read(&p)?)
+    let o: Origin = serde_json::from_slice(&raw)
         .map_err(|e| bad(&format!("not a record of an import ({e})")))?;
     if o.schema != SCHEMA {
         return Err(bad("written by a newer version of sc"));

@@ -873,3 +873,112 @@ fn t209_nothing_lands_on_a_branch_that_follows_github() {
         }
     }
 }
+
+/// A shared repository with files of its own, as `sc init` makes it: private
+/// text was given out there (`sc vault get`), and a merge makes that text of
+/// two halves nobody was asked about. Gives the entry for the second half.
+fn given_out() -> (Q, u64) {
+    let mut q = Q::new(&format!("{}\n", check()));
+    let by = person("ann");
+    let half = |a: &str, b: &str| format!("{a}\na\nb\nc\nd\n{b}\n");
+    q.branch("b0", &[("open", &half("x", "y"))], &by);
+    q.w.switch("main", None, false, &by).unwrap();
+    q.w.merge("b0", &by, None).unwrap();
+    for (name, text) in [
+        ("b1", half("the first half", "y")),
+        ("b2", half("x", "the second half")),
+    ] {
+        q.branch(name, &[("open", &text)], &by);
+    }
+    q.w.switch("work", None, true, &by).unwrap();
+    fs::remove_file(q.w.root().join(".sc/local/remote")).unwrap();
+    q.hub = q.w.root().to_path_buf();
+    let add = |b: &str| q.w.queue_add(b, "main", "", &by, None, None).unwrap().id;
+    let (first, second) = (add("b1"), add("b2"));
+    let mut l = q.lander();
+    assert!(matches!(l.step().unwrap(), Step::Landed { .. }));
+    assert_eq!(q.state(first), QueueState::Landed);
+    drop(l);
+    let private = half("the first half", "the second half");
+    q.w.shown_from_vault(None, private.as_bytes()).unwrap();
+    (q, second)
+}
+
+/// T45: `sc merge` there asks a person; so the queue does not land it.
+#[test]
+fn t45_the_queue_knows_what_was_given_out_in_the_shared_repository() {
+    let (q, id) = given_out();
+    let tip = q.tip();
+    drain(&mut q.lander());
+    assert_eq!(q.state(id), QueueState::SentBack);
+    let why = q.entry(id).why.unwrap().summary;
+    assert!(why.contains("open") && why.contains("public"), "{why}");
+    assert_eq!(q.tip(), tip);
+}
+
+/// When that list is damaged, nobody can say, for one that only moves `main`
+/// neither. That is no fault of what is in line: it waits.
+#[test]
+fn t45_a_damaged_list_of_what_was_given_out_stops_the_queue() {
+    let (mut q, id) = given_out();
+    let tip = q.tip();
+    fs::write(q.hub.join(".sc/local/held.json"), "{broken").unwrap();
+    let stopped = |q: &Q, id: u64| {
+        let err = q.lander().step().unwrap_err().to_string();
+        assert!(err.contains("held.json is damaged"), "{err}");
+        assert_eq!(q.state(id), QueueState::Waiting);
+        assert_eq!(q.tip(), tip);
+    };
+    stopped(&q, id);
+    let by = person("ann");
+    fs::remove_file(q.hub.join(".sc/local/held.json")).unwrap();
+    q.w.queue_remove(id, &by).unwrap();
+    q.branch("b3", &[("new", "new")], &by);
+    let next = q.w.queue_add("b3", "main", "", &by, None, None).unwrap();
+    fs::write(q.hub.join(".sc/local/held.json"), "{broken").unwrap();
+    stopped(&q, next.id);
+}
+
+/// The same when it is damaged while a test runs.
+#[test]
+#[cfg(unix)]
+fn t45_the_list_is_damaged_while_a_test_runs() {
+    let d = tempfile::tempdir().unwrap();
+    let list = d.path().join("list");
+    let rules = format!(
+        "branch main\ncheck tests echo broken > \"$(cat {})\"\n",
+        list.display()
+    );
+    let mut q = Q::new(&rules);
+    let by = person("ann");
+    q.branch("b1", &[("x", "x")], &by);
+    q.w.switch("work", None, true, &by).unwrap();
+    fs::remove_file(q.w.root().join(".sc/local/remote")).unwrap();
+    q.hub = q.w.root().to_path_buf();
+    let held = q.hub.join(".sc/local/held.json");
+    fs::write(&list, held.display().to_string()).unwrap();
+    let id = q.w.queue_add("b1", "main", "", &by, None, None).unwrap().id;
+    let err = match q.lander().step() {
+        Err(e) => e.to_string(),
+        Ok(s) => panic!("{s:?}"),
+    };
+    assert!(err.contains("held.json is damaged"), "{err}");
+    assert_eq!(q.state(id), QueueState::Waiting);
+}
+
+/// Only its owner may read it, and the lander can run as somebody else.
+#[test]
+#[cfg(unix)]
+fn t45_a_list_the_lander_may_not_read_is_named() {
+    use std::os::unix::fs::PermissionsExt;
+    let (q, id) = given_out();
+    let list = q.hub.join(".sc/local/held.json");
+    let mut l = q.lander();
+    fs::set_permissions(&list, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&list).is_ok() {
+        return; // root reads everything
+    }
+    let err = l.step().unwrap_err().to_string();
+    assert!(err.contains("held.json") && err.contains("denied"), "{err}");
+    assert_eq!(q.state(id), QueueState::Waiting);
+}

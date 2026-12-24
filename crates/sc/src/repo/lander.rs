@@ -109,6 +109,7 @@ const BEAT: Duration = Duration::from_secs(15);
 /// Tells whoever watches what the lander does.
 #[derive(Clone)]
 enum Teller {
+    /// The shared repository's own folder.
     File(PathBuf),
     /// `None`: it is leaving.
     Host(std::sync::mpsc::Sender<Option<Live>>),
@@ -118,11 +119,7 @@ impl Teller {
     /// Best effort: whoever watches sees it a little later.
     fn tell(&self, l: &Live) {
         match self {
-            Teller::File(at) => {
-                if let Ok(raw) = serde_json::to_vec(l) {
-                    let _ = vault::write_atomic(at, &raw);
-                }
-            }
+            Teller::File(hub) => write_live(hub, l),
             Teller::Host(to) => {
                 let _ = to.send(Some(l.clone()));
             }
@@ -197,6 +194,8 @@ struct Hidden {
     names: Vec<String>,
     /// There may be names nobody here can read: every text is replaced.
     all: bool,
+    /// `.sc-visibility` is private in one of the commits.
+    rules: bool,
 }
 
 impl Hidden {
@@ -354,7 +353,7 @@ impl Lander {
         let (to_host, said) = std::sync::mpsc::channel();
         let teller = match far {
             Some(_) => Teller::Host(to_host),
-            None => Teller::File(hub.queue_path("live.json")),
+            None => Teller::File(hub.dir.clone()),
         };
         let (shown, tell) = (live.clone(), teller.clone());
         let limits = Arc::new(CheckLimits {
@@ -448,6 +447,8 @@ impl Lander {
         }
         // It may have begun to follow GitHub while this one works.
         self.hub.check_not_followed(&onto)?;
+        // Every merge asks this list; one that is damaged is nobody's in line.
+        self.hub.read_held()?;
         let tip = self.follow()?;
         self.can_judge(&tip)?;
         if let Some(step) = self.settle_landed(&table, &tip)? {
@@ -509,7 +510,9 @@ impl Lander {
     fn trouble(&mut self, e: &Queued, tip: &str, err: RepoError) -> Result<Step> {
         self.go_on()?;
         self.show(None);
-        let not_its = matches!(err, RepoError::Stopped) || self.shared_fault.get();
+        let not_its = matches!(err, RepoError::Stopped)
+            || self.shared_fault.get()
+            || self.hub.read_held().is_err();
         if not_its || err.computers().is_some() || self.sound(tip).is_err() {
             self.go_on()?;
             // It was not tried, then. (On a full disk that stays unsaid.)
@@ -522,15 +525,20 @@ impl Lander {
         if !self.still_wanted(e)? {
             return Ok(changed_meanwhile(e));
         }
+        let quotes_rules = err.quotes_rules();
         // (What the system says can name this computer's folders.)
         let said = match err {
             RepoError::Io(e) => e.kind().to_string(),
             RepoError::Locked(_) => "something kept it locked".into(),
             err => err.to_string(),
         };
+        let why = refused(format!("it could not be merged or tested: {said}"));
         self.strike(
             e,
-            refused(format!("it could not be merged or tested: {said}")),
+            Why {
+                quotes_rules,
+                ..why
+            },
         )
     }
 
@@ -702,9 +710,8 @@ impl Lander {
         if refs.branches.get(name).map(String::as_str) == Some(commit) {
             return Ok(());
         }
-        let new = Some(commit.to_string());
-        self.bench
-            .move_branch(&mut refs, name, new, "queue", &self.by)
+        let to = moves::Cleared::bench(&refs, name, commit);
+        self.bench.move_branch(&mut refs, to, &self.by)
     }
 
     /// Checks out `commit` on a scratch branch of the bench.
@@ -752,7 +759,14 @@ impl Lander {
 
     fn send_back(&mut self, e: &Queued, mut why: Why) -> Result<Step> {
         let hidden = self.hidden_names(&e.commit);
-        why.summary = hidden.text(why.summary, &self.opts.onto);
+        why.summary = if hidden.rules && why.quotes_rules {
+            let (onto, branch) = (&self.opts.onto, &e.branch);
+            format!(
+                "refused over the rules in `.sc-visibility`. They are private, so the reason is not written where everyone can read it. On your side, `sc switch {onto}`, `sc pull` and then `sc merge {branch}` shows it (and `sc merge --abort` ends a merge that this leaves open)."
+            )
+        } else {
+            hidden.text(why.summary, &self.opts.onto)
+        };
         why.files = hidden.names(why.files);
         let done = self.update(e, "sent-back", |e, _| e.send_back(why.clone()))?;
         Ok(match done {
@@ -1045,7 +1059,7 @@ impl Lander {
         let r = match merged {
             Ok(m) if m.outcome == "conflicts" => Err(self.conflict(e, m.conflicts)),
             Ok(_) => Ok(self.bench.head()?.expect("the bench is at a commit")),
-            Err(err) if err.exit_code() == 1 => Err(refused(err.to_string())),
+            Err(err) if err.exit_code() == 1 => Err(refused_by(&err)),
             Err(err) => return Err(err),
         };
         if self.bench.merging().is_some() {
@@ -1185,6 +1199,7 @@ impl Lander {
         self.find_hidden(commit).unwrap_or(Hidden {
             names: vec![],
             all: true,
+            rules: false,
         })
     }
 
@@ -1199,6 +1214,7 @@ impl Lander {
             look.push(tip.clone());
         }
         let mut manifests = HashSet::new();
+        let mut rules = false;
         let (mut hidden, mut open) = (BTreeSet::new(), BTreeSet::new());
         for c in &look {
             let Some(m) = b.read_commit(c)?.private else {
@@ -1211,9 +1227,14 @@ impl Lander {
                 return Ok(Hidden {
                     names: vec![],
                     all: true,
+                    rules: false,
                 });
             }
-            for (p, e) in &b.snapshot(c, self.v.as_ref())? {
+            let files = b.snapshot(c, self.v.as_ref())?;
+            rules |= files
+                .get(policy::POLICY_FILE)
+                .is_some_and(|e| e.class == Class::Private);
+            for (p, e) in &files {
                 let to = match e.class {
                     Class::Private => &mut hidden,
                     _ => &mut open,
@@ -1233,6 +1254,7 @@ impl Lander {
         Ok(Hidden {
             names: hidden.difference(&open).cloned().chain(files).collect(),
             all: false,
+            rules,
         })
     }
 
@@ -1288,6 +1310,7 @@ impl Lander {
                 check: Some(check),
                 output: self.shareable(&e.commit, said)?,
                 files: vec![],
+                quotes_rules: false,
             };
             return self.strike(e, why);
         }
@@ -1300,6 +1323,7 @@ impl Lander {
             check: Some(check),
             output: self.shareable(&e.commit, said)?,
             files: vec![],
+            quotes_rules: false,
         };
         self.strike(e, why)
     }
@@ -1576,7 +1600,7 @@ impl Lander {
                 self.update(e, "blocked", |e, _| e.blocked = Some(b.clone()))?;
                 Ok(changed_meanwhile(e))
             }
-            _ => self.send_back(e, refused(err.to_string())),
+            _ => self.send_back(e, refused_by(&err)),
         }
     }
 
@@ -1641,7 +1665,10 @@ impl Drop for Lander {
         if self.live.lock().is_ok_and(|l| l.stopped.is_some()) {
             return;
         }
-        let _ = fs::remove_file(self.hub.queue_path("live.json"));
+        let _ = self
+            .hub
+            .inner()
+            .and_then(|d| Ok(d.at("queue")?.remove_file("live.json")?));
     }
 }
 
@@ -1712,8 +1739,7 @@ impl Repo {
         let mut rnd = [0u8; 16];
         getrandom::fill(&mut rnd).map_err(|_| RepoError::Io(io::Error::other("random failed")))?;
         let name = crypto::hex(&rnd);
-        fs::create_dir_all(self.dir.join("local"))?;
-        vault::write_atomic(&at, name.as_bytes())?;
+        self.put(&at, name.as_bytes())?;
         Ok(name)
     }
 
@@ -1724,7 +1750,7 @@ impl Repo {
     }
 
     fn lander_lock(&self, wait: Duration) -> Result<Option<crate::lockfile::Held>> {
-        fs::create_dir_all(self.queue_path(""))?;
+        self.inner()?.make("queue")?;
         Ok(crate::lockfile::lock(
             &self.queue_path("lander.lock"),
             wait,
@@ -1744,18 +1770,28 @@ impl Repo {
             Some(l) => {
                 let raw = serde_json::to_vec(&l.clone().cleaned())
                     .map_err(|e| RepoError::Corrupt(e.to_string()))?;
-                vault::write_atomic(&at, &raw)?;
+                self.put(&at, &raw)?;
             }
             None => {
                 let l: Option<Live> = read_capped(&at, MAX_META)
                     .ok()
                     .and_then(|raw| serde_json::from_slice(&raw).ok());
                 if l.is_none_or(|l| l.stopped.is_none()) {
-                    let _ = fs::remove_file(at);
+                    let _ = self
+                        .inner()
+                        .and_then(|d| Ok(d.at("queue")?.remove_file("live.json")?));
                 }
             }
         }
         Ok(())
+    }
+}
+
+/// Best effort: whoever watches sees it a little later. `dir` is the shared
+/// repository's own folder.
+fn write_live(dir: &Path, l: &Live) {
+    if let Ok(raw) = serde_json::to_vec(l) {
+        let _ = Repo::inner_of(dir).map(|d| d.put("queue/live.json", &raw));
     }
 }
 
@@ -1778,6 +1814,13 @@ fn refused(why: String) -> Why {
         kind: "refused".into(),
         summary: why,
         ..Default::default()
+    }
+}
+
+fn refused_by(err: &RepoError) -> Why {
+    Why {
+        quotes_rules: err.quotes_rules(),
+        ..refused(err.to_string())
     }
 }
 
@@ -1829,6 +1872,12 @@ fn own_bench(hub: &Repo, at: &Path) -> Result<crate::lockfile::Held> {
 /// `at/tree`. Anything half done in it (a lander was killed) is thrown away
 /// and cloned again, with `anew` in any case; nothing in it is anyone's work.
 fn open_bench(hub: &Repo, at: &Path, anew: bool) -> Result<Repo> {
+    let mut b = bench_of(hub, at, anew)?;
+    b.merges_for = Some(hub.root.clone());
+    Ok(b)
+}
+
+fn bench_of(hub: &Repo, at: &Path, anew: bool) -> Result<Repo> {
     let tree = at.join("tree");
     let usable = || -> Result<Repo> {
         let b = Repo::open(&tree)?;

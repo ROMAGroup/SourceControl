@@ -206,41 +206,57 @@ pub fn init_bare(dir: &Path) -> Result<()> {
     run(&mut c, "init", None).map(|_| ())
 }
 
-/// Git's copy of a repository, kept in the project so that a pull brings only
-/// what is new. Whoever can write in the project can write in it, so nothing
-/// in it is believed: its settings could name a program to run, other files
-/// send git elsewhere, and git does not check the objects it finds against
-/// their ids (RV96-13). The packs it had after the last pull are listed with
-/// their hashes in the person's own folder; if they are not exactly those,
-/// the copy is made anew. Everything else git acts on is written afresh, its
-/// refs too, from that same list.
+/// Git's copy of a repository, kept so that a pull brings only what is new.
+/// In the person's own folder: whoever can write in the project, such as an
+/// agent, could change its settings while git reads them, and those can name
+/// a program to run. Nothing in it is believed all the same (RV96-13): git
+/// does not check the objects it finds against their ids. The packs it had
+/// after the last pull are listed with their hashes; if they are not exactly
+/// those, the copy is made anew. Everything else git acts on is written
+/// afresh, its refs too, from that same list.
 #[derive(Debug)]
 pub struct Kept {
     dir: PathBuf,
-    /// Where the hashes are; `None` when the person's folder is unknown, and
-    /// then the copy is made anew each time.
-    seal: Option<PathBuf>,
+    /// Where the hashes are.
+    seal: PathBuf,
+    /// The project it is for.
+    of: PathBuf,
 }
 
 /// More packs than this and git gets slow: time to start again with one.
 const MAX_PACKS: usize = 60;
 
 impl Kept {
-    /// Opens the copy at `dir`, or makes it.
-    pub fn open(dir: &Path) -> Result<Kept> {
-        let full = std::path::absolute(dir)?;
-        let name = blake3::hash(full.to_string_lossy().as_bytes()).to_hex();
-        let k = Kept {
-            dir: full,
-            seal: crate::access::home()
-                .ok()
-                .map(|h| h.join("kept").join(format!("{}.json", &name[..32]))),
+    /// Opens the copy of GitHub's `name` for the project at `project`, or
+    /// makes it. `None` when the person's own folder is not known.
+    pub fn open(project: &Path, name: &RepoName) -> Result<Option<Kept>> {
+        let Ok(home) = crate::access::home() else {
+            return Ok(None);
         };
-        let was: Option<Seal> = k
-            .seal
-            .as_ref()
-            .and_then(|p| std::fs::read(p).ok())
-            .and_then(|d| serde_json::from_slice(&d).ok());
+        let of = std::fs::canonicalize(project)?;
+        let all = home.join("kept");
+        let id = blake3::hash(format!("{}\0{name}", of.display()).as_bytes()).to_hex();
+        std::fs::create_dir_all(&all)?;
+        sweep_kept(&all);
+        // Where it was before.
+        let old = of.join(".sc").join("local").join("github.git");
+        match std::fs::symlink_metadata(&old) {
+            Ok(m) if m.is_dir() => remove_dir(&old)?,
+            Ok(_) => std::fs::remove_file(&old)?,
+            Err(_) => {}
+        }
+        let k = Kept {
+            dir: all.join(format!("{}.git", &id[..32])),
+            seal: all.join(format!("{}.json", &id[..32])),
+            of,
+        };
+        k.open_sound()?;
+        Ok(Some(k))
+    }
+
+    fn open_sound(&self) -> Result<()> {
+        let k = self;
+        let was = Seal::read(&k.seal);
         let sound = was.is_some_and(|w| {
             w.packs.len() <= MAX_PACKS * 3
                 && k.tidy().is_ok()
@@ -255,7 +271,7 @@ impl Kept {
             }
             k.make()?;
         }
-        Ok(k)
+        Ok(())
     }
 
     /// Makes what is missing of it and writes afresh what git acts on.
@@ -338,14 +354,14 @@ impl Kept {
     /// Notes what it holds now, after git filled it. If that fails, the next
     /// pull only takes longer.
     pub fn seal(&self) {
-        let Some(at) = &self.seal else { return };
+        let at = &self.seal;
         let done = (|| {
             let raw = serde_json::to_vec(&Seal {
+                of: self.of.clone(),
                 packs: self.packs()?,
                 refs: refs_in(&self.dir).map_err(std::io::Error::other)?,
             })
             .map_err(std::io::Error::other)?;
-            std::fs::create_dir_all(at.parent().expect("in a folder"))?;
             crate::vault::write_atomic(at, &raw).map_err(std::io::Error::other)
         })();
         if done.is_err() {
@@ -357,10 +373,33 @@ impl Kept {
 /// What the kept copy held after the last pull.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Seal {
+    /// The project it is for.
+    #[serde(default)]
+    of: PathBuf,
     /// Its packs and their hashes.
     packs: BTreeMap<String, String>,
     /// Its refs and the commits they name.
     refs: BTreeMap<String, String>,
+}
+
+impl Seal {
+    fn read(at: &Path) -> Option<Seal> {
+        serde_json::from_slice(&std::fs::read(at).ok()?).ok()
+    }
+}
+
+/// Removes the copies whose project is gone, and lists of before the copies
+/// were kept here.
+fn sweep_kept(all: &Path) {
+    for e in std::fs::read_dir(all).into_iter().flatten().flatten() {
+        let at = e.path();
+        if at.extension().is_some_and(|x| x == "json")
+            && Seal::read(&at).is_none_or(|s| !s.of.join(".sc").is_dir())
+        {
+            let _ = remove_dir(&at.with_extension("git"));
+            let _ = std::fs::remove_file(at);
+        }
+    }
 }
 
 /// The refs in `dir` and the commits they name.
@@ -441,7 +480,7 @@ fn run(c: &mut Command, what: &str, input: Option<&[u8]>) -> Result<Vec<u8>> {
 }
 
 fn setting(dir: &Path, key: &str) -> Option<String> {
-    let out = Command::new("git")
+    let out = crate::started::program("git")
         .current_dir(dir)
         .args(["config", "--get", key])
         .env("GIT_DIR", dir)
@@ -968,7 +1007,7 @@ fn stop(child: &mut Child) {
     // Elsewhere what git started ends when its pipes close; on Windows it
     // goes on writing and keeps the folder from being deleted.
     #[cfg(windows)]
-    let _ = Command::new("taskkill")
+    let _ = crate::started::program("taskkill")
         .args(["/T", "/F", "/PID", &child.id().to_string()])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1200,7 +1239,8 @@ mod tests {
         let g = d.path().join("github.git");
         let k = Kept {
             dir: g.clone(),
-            seal: Some(d.path().join("seal")),
+            seal: d.path().join("seal"),
+            of: d.path().to_path_buf(),
         };
         let fill = || {
             init_bare(&g).unwrap();
@@ -1220,7 +1260,7 @@ mod tests {
         }
         std::fs::write(g.join("refs/heads/a.lock"), "").unwrap();
         let sound = || {
-            let raw = std::fs::read(k.seal.as_ref().unwrap()).unwrap();
+            let raw = std::fs::read(&k.seal).unwrap();
             let was: Seal = serde_json::from_slice(&raw).unwrap();
             k.tidy().is_ok() && k.packs().unwrap() == was.packs
         };

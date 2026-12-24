@@ -351,7 +351,7 @@ fn a2_an_agent_imports_the_refused_branch_from_the_kept_copy() {
         &[
             "git",
             "import",
-            ".sc/local/github.git",
+            hub.kept().unwrap().to_str().unwrap(),
             "--branch",
             "github/main",
         ],
@@ -373,7 +373,7 @@ fn f2_a_planted_object_in_the_kept_copy_is_imported_as_githubs() {
     put(&work(&hub, "ann/lib"), &[("a.rs", b"good\n")]);
     hub.commit("ann/lib", "two");
     // What someone who can write in the project leaves there.
-    let g = top.join("copy/.sc/local/github.git");
+    let g = hub.kept().unwrap();
     git(
         &g,
         &[
@@ -415,8 +415,7 @@ fn slow(hub: &Hub, d: &Path, tmp: &Path, pre: &str, args: &[&str]) -> std::proce
         };
     }
     fs::create_dir_all(tmp).unwrap();
-    s.env("TMPDIR", tmp)
-        .stderr(std::process::Stdio::piped())
+    s.stderr(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped());
     s.spawn().unwrap()
 }
@@ -451,7 +450,7 @@ fn s1_nohup_no_longer_works() {
     let hub = Hub::start();
     hub.repo("ann/lib", &[("a.bin", &big())]);
     let d = hub.sc_repo("game");
-    let tmp = hub.net.dir.path().join("tmp");
+    let tmp = hub.net.home().join("tmp");
     let p = slow(
         &hub,
         &d,
@@ -472,7 +471,7 @@ fn s1_control_without_the_hangup() {
     let hub = Hub::start();
     hub.repo("ann/lib", &[("a.bin", &big())]);
     let d = hub.sc_repo("game");
-    let tmp = hub.net.dir.path().join("tmp");
+    let tmp = hub.net.home().join("tmp");
     let p = slow(
         &hub,
         &d,
@@ -502,7 +501,7 @@ fn s2_stopped_at_any_moment() {
     }
     let mut seen: std::collections::BTreeMap<String, u32> = Default::default();
     for n in 0..16u64 {
-        let tmp = hub.net.dir.path().join(format!("tmp{n}"));
+        let tmp = hub.net.home().join("tmp");
         let p = slow(&hub, &d, &tmp, "", &["origins", "update", "--dry-run"]);
         std::thread::sleep(std::time::Duration::from_millis(20 + n * 40));
         signal(&p, "-INT");
@@ -544,7 +543,7 @@ fn s3_clone_stopped() {
     let top = hub.net.dir.path().to_path_buf();
     let mut seen: Vec<String> = Vec::new();
     for n in 0..8u64 {
-        let tmp = top.join(format!("tmp{n}"));
+        let tmp = hub.net.home().join("tmp");
         let _ = fs::remove_dir_all(top.join("copy"));
         let p = slow(
             &hub,
@@ -589,7 +588,7 @@ fn s4_ctrl_c_makes_an_update_go_on_without_a_base() {
             ],
         );
         hub.commit("ann/lib", "two");
-        let tmp = hub.net.dir.path().join("tmp");
+        let tmp = hub.net.home().join("tmp");
         let p = slow(&hub, &d, &tmp, "", &["origins", "update"]);
         // Until the big old version arrives.
         fn size(p: &Path) -> u64 {
@@ -635,11 +634,7 @@ fn f3_a_lock_left_by_a_stopped_git_ends_every_pull() {
         .net
         .sc(&top)
         .args(["github", "clone", "ann/lib", "copy"]));
-    fs::write(
-        top.join("copy/.sc/local/github.git/refs/heads/github/main.lock"),
-        "",
-    )
-    .unwrap();
+    fs::write(hub.kept().unwrap().join("refs/heads/github/main.lock"), "").unwrap();
     put(&work(&hub, "ann/lib"), &[("b.rs", b"b")]);
     hub.commit("ann/lib", "two");
     let r = run(hub.net.sc(&top.join("copy")).args(["github", "pull"]));
@@ -654,7 +649,7 @@ fn f4_a_damaged_head_ends_every_pull() {
         .net
         .sc(&top)
         .args(["github", "clone", "ann/lib", "copy"]));
-    fs::write(top.join("copy/.sc/local/github.git/HEAD"), "x").unwrap();
+    fs::write(hub.kept().unwrap().join("HEAD"), "x").unwrap();
     let r = run(hub.net.sc(&top.join("copy")).args(["github", "pull"]));
     assert_eq!(r.0, Some(0), "{r:?}");
 }

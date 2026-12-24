@@ -3,6 +3,8 @@
 //! behaviour the docs promise, so a failing test is a confirmed finding;
 //! a passing one is a refuted attack.
 
+mod forged;
+
 mod addrules;
 
 use sc::crypto::Key;
@@ -138,7 +140,7 @@ fn approve_dev(w: &W, id: &str) {
 /// A merge commit made the way T55 allows: merge state written by hand.
 fn hand_merge(w: &W, theirs: &str, by: By) -> String {
     let state = serde_json::json!({ "theirs": theirs, "branch": "work" });
-    fs::write(w.root.join(".sc/local/merge.json"), state.to_string()).unwrap();
+    forged::merge(&w.root, &state.to_string());
     commit(w, "Merge work", by)
 }
 fn pk(w: &W) -> String {

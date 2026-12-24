@@ -265,7 +265,7 @@ fn rv96_26_a_bad_ref_in_the_kept_copy_ends_every_pull() {
                 .sc(&top)
                 .args(["github", "clone", "ann/lib", "copy"]));
             let d = top.join("copy");
-            let g = d.join(".sc/local/github.git");
+            let g = hub.kept().unwrap();
             if packed {
                 let _ = fs::remove_file(g.join("refs/heads/github/main"));
                 fs::write(g.join("packed-refs"), format!("# pack-refs with: peeled fully-peeled sorted \n{} refs/heads/github/main\n", body.trim())).unwrap();
@@ -385,7 +385,7 @@ fn rv96_31_a_pack_put_into_the_kept_copy_is_thrown_away() {
         .sc(&top)
         .args(["github", "clone", "ann/engine", "cl"]));
     let d = top.join("cl");
-    let packs = d.join(".sc/local/github.git/objects/pack");
+    let packs = hub.kept().unwrap().join("objects/pack");
     put(&w, &[("evil.txt", b"evil\n")]);
     git(&w, &["add", "-A"]);
     let id = git(&w, &["hash-object", "-w", "evil.txt"]);

@@ -16,7 +16,8 @@ pub struct Who {
     /// Person responsible (default: SC_PERSON, then the OS user name).
     #[arg(long, global = true)]
     person: Option<String>,
-    /// Agent making the change (default: SC_AGENT).
+    /// Agent making the change (default: SC_AGENT; in what `sc` starts, such as
+    /// a check, the agent it was started for).
     #[arg(long, global = true)]
     agent: Option<String>,
     /// The agent's model (default: SC_MODEL).
@@ -26,7 +27,11 @@ pub struct Who {
 
 impl Who {
     pub fn by(&self) -> By {
-        let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+        // Also one that is no text: an agent is not a person for that.
+        let env = |k: &str| {
+            let v = std::env::var_os(k)?.to_string_lossy().into_owned();
+            (!v.trim().is_empty()).then_some(v)
+        };
         let clean = |s: String| -> String {
             s.chars()
                 .filter(|c| !c.is_control() && !sc::text::is_format_char(*c))
@@ -41,7 +46,10 @@ impl Who {
                 .or_else(|| env("USERNAME"))
                 .or_else(|| env("USER"))
                 .map(clean),
-            agent: self.agent.clone().or_else(|| env("SC_AGENT")).map(clean),
+            agent: (self.agent.clone())
+                .or_else(|| env("SC_AGENT"))
+                .or_else(sc::started::agent)
+                .map(clean),
             model: self.model.clone().or_else(|| env("SC_MODEL")).map(clean),
         }
     }
@@ -63,6 +71,10 @@ pub enum GitCmd {
         /// Leave private files out when no vault is configured.
         #[arg(long)]
         skip_private: bool,
+        /// A person agrees that this lets everyone read what the rules here
+        /// kept closed.
+        #[arg(long)]
+        allow_exposure: bool,
         #[arg(long)]
         json: bool,
     },
@@ -102,6 +114,15 @@ pub enum RepoCmd {
         /// Remote directory (default: the one set with `sc remote`).
         #[arg(long)]
         to: Option<PathBuf>,
+        /// A person agrees that this lets everyone read what the rules here
+        /// kept closed.
+        #[arg(long)]
+        allow_exposure: bool,
+        /// A person lets one place through that looks like a secret and is
+        /// none, named as the refusal does. Written in the remote's journal.
+        /// Once for each.
+        #[arg(long, value_name = "COMMIT:PATH:LINE:COLUMN")]
+        allow_secret: Vec<String>,
         #[arg(long)]
         json: bool,
     },
@@ -175,6 +196,10 @@ pub enum RepoCmd {
         /// local commits on a `backup/...` branch.
         #[arg(long)]
         take_remote: bool,
+        /// A person agrees that this lets everyone read what the rules here
+        /// kept closed.
+        #[arg(long)]
+        allow_exposure: bool,
         #[arg(long)]
         json: bool,
     },
@@ -260,12 +285,18 @@ pub enum RepoCmd {
         /// Show what the merge would do without changing anything.
         #[arg(long, conflicts_with = "abort")]
         preview: bool,
+        /// A person agrees that this lets everyone read what the rules here
+        /// kept closed.
+        #[arg(long)]
+        allow_exposure: bool,
         #[arg(long)]
         json: bool,
     },
     /// Forecast: how each other branch would merge into this one right now,
     /// so collisions show up while they are still cheap to avoid.
     Overlap {
+        /// Only this branch.
+        branch: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -285,6 +316,10 @@ pub enum RepoCmd {
     /// Undo the last move of the current branch. Files are not touched;
     /// running it again redoes.
     Undo {
+        /// A person agrees that this lets everyone read what the rules here
+        /// kept closed.
+        #[arg(long)]
+        allow_exposure: bool,
         #[arg(long)]
         json: bool,
     },
@@ -658,6 +693,9 @@ fn slash_join(p: &Path) -> String {
         .join("/")
 }
 
+/// A host cannot know that a person typed a flag. What it reads is a commit.
+const NOT_TO_A_HOST: &str = "nothing was sent: a host takes neither --allow-exposure nor --allow-secret. A person agrees to a change of .sc-visibility when they commit it (`sc commit --allow-exposure`), and the host reads that from the commit. What looks like a secret does not go to a host at all";
+
 /// `p` as the address of a repository on a host, if it is one.
 fn host_url(p: &Path) -> Option<String> {
     let s = p.to_string_lossy();
@@ -673,6 +711,23 @@ pub(crate) fn host_of(r: &Repo) -> Result<Option<sc::remote::Remote>, sc::remote
 
 fn here() -> Result<Repo, RepoError> {
     Repo::discover(Path::new("."))
+}
+
+/// What a person agreed to with `--allow-exposure`: they may not have been
+/// asked first. On stderr, beside the JSON too.
+pub(crate) fn say_opened(r: &Repo) {
+    for o in r.opened() {
+        eprintln!("sc: now public (confirmed): {o}");
+    }
+}
+
+/// [`here`], and whether a person agrees to what this lets everyone read.
+fn here_with(allow_exposure: bool) -> Result<Repo, RepoError> {
+    let mut r = here()?;
+    if allow_exposure {
+        r.confirm_exposure();
+    }
+    Ok(r)
 }
 
 fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
@@ -725,8 +780,16 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 },
             }
         }
-        RepoCmd::Push { branch, to, json } => {
-            let r = here()?;
+        RepoCmd::Push {
+            branch,
+            to,
+            allow_exposure,
+            allow_secret,
+            json,
+        } => {
+            let mut r = here_with(allow_exposure)?;
+            let flags = allow_exposure || !allow_secret.is_empty();
+            r.allow_secrets(allow_secret);
             let remote = to
                 .or_else(|| r.remote())
                 .ok_or("no remote: pass --to <directory> or set one with `sc remote`")?;
@@ -735,6 +798,9 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 None => r.current_branch()?,
             };
             if let Some(url) = host_url(&remote) {
+                if flags {
+                    return Err(NOT_TO_A_HOST.into());
+                }
                 let v = vault_opt()?;
                 let res = Remote::open(&url)?.push_with(&r, &branch, &by, v.as_ref())?;
                 sync_report(&res, json, "to")?;
@@ -744,6 +810,10 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             let rv = remote_vault(&remote, true)?;
             let res = r.push(&remote, &branch, &by, v.as_ref(), rv.as_ref())?;
             sync_report(&res, json, "to")?;
+            say_opened(&r);
+            for f in r.secrets_let_in() {
+                eprintln!("sc: let through, and noted in the remote's journal: {f}");
+            }
         }
         RepoCmd::Land {
             branch,
@@ -878,15 +948,17 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             src,
             branches,
             skip_private,
+            allow_exposure,
             json,
         }) => {
-            let r = here()?;
+            let r = here_with(allow_exposure)?;
             let v = vault_opt()?;
             let opts = sc::repo::ImportOpts {
                 branches,
                 skip_private,
             };
             let res = r.import_git(&src, &opts, &by, v.as_ref())?;
+            say_opened(&r);
             if json {
                 println!("{}", serde_json::to_string(&res)?);
             } else {
@@ -915,6 +987,12 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                         res.signatures_dropped
                     );
                 }
+                for a in &res.asks {
+                    eprintln!("sc: {a}");
+                }
+            }
+            if !res.asks.is_empty() {
+                return Ok(ExitCode::from(1));
             }
         }
         RepoCmd::Git(GitCmd::Export {
@@ -954,9 +1032,10 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             branch,
             from,
             take_remote,
+            allow_exposure,
             json,
         } => {
-            let r = here()?;
+            let r = here_with(allow_exposure)?;
             let remote = from
                 .or_else(|| r.remote())
                 .ok_or("no remote: pass --from <directory> or set one with `sc remote`")?;
@@ -973,6 +1052,7 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 }
             };
             sync_report(&res, json, "from")?;
+            say_opened(&r);
             if res.outcome == "diverged" {
                 return Ok(ExitCode::from(1));
             }
@@ -1006,7 +1086,7 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             if json {
                 println!(
                     "{}",
-                    json!({ "root": r.root().to_string_lossy(), "branch": branch, "head": r.head()?, "merging": merging, "changes": changes })
+                    json!({ "root": r.root().to_string_lossy(), "branch": branch, "head": r.head()?, "merging": merging, "merging_commit": r.merging_commit(), "changes": changes })
                 );
             } else {
                 println!("on branch {branch}");
@@ -1050,6 +1130,7 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             }
             let r = here()?;
             let v = vault_opt()?;
+            crate::cli_env::no_leaks(&r, &message)?;
             let res = r.commit(
                 &CommitOpts {
                     message,
@@ -1082,6 +1163,12 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 }
                 for p in &res.exposed {
                     println!("  now public (confirmed): {p}");
+                }
+                for o in &res.opened {
+                    println!("  now public for files to come (confirmed): {o}");
+                }
+                for p in &res.no_longer_never {
+                    println!("  now stored, encrypted (confirmed): {p}");
                 }
                 if !res.integrity.is_empty() {
                     println!("  test integrity (see `sc integrity HEAD`):");
@@ -1123,7 +1210,10 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                     );
                     println!("    {}", c.message.lines().next().unwrap_or(""));
                     if !c.exposed.is_empty() {
-                        println!("    made public: {}", c.exposed.join(", "));
+                        match c.exposed == [crate::policy::POLICY_FILE] {
+                            true => println!("    opened the rules for files to come"),
+                            false => println!("    made public: {}", c.exposed.join(", ")),
+                        }
                     }
                 }
             }
@@ -1161,13 +1251,16 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 println!("\n    {}\n", c.message.replace('\n', "\n    "));
                 changes_text(&changes);
                 if patch {
-                    print_patches(
-                        &r,
-                        c.parents.first().map(String::as_str),
-                        Some(&id),
-                        &changes,
-                        v.as_ref(),
-                    )?;
+                    print!(
+                        "{}",
+                        patches(
+                            &r,
+                            c.parents.first().map(String::as_str),
+                            Some(&id),
+                            &changes,
+                            v.as_ref(),
+                        )
+                    );
                 }
             }
         }
@@ -1205,7 +1298,10 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                     changes_json(&r, a.as_deref(), b.as_deref(), &changes, patch, v.as_ref())?;
                 println!("{}", json!({ "from": a, "to": b, "changes": changes }));
             } else {
-                print_patches(&r, a.as_deref(), b.as_deref(), &changes, v.as_ref())?;
+                print!(
+                    "{}",
+                    patches(&r, a.as_deref(), b.as_deref(), &changes, v.as_ref())
+                );
             }
         }
         RepoCmd::Cat { rev, path } => {
@@ -1254,9 +1350,10 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             branch,
             abort,
             preview,
+            allow_exposure,
             json,
         } => {
-            let r = here()?;
+            let r = here_with(allow_exposure)?;
             let v = vault_opt()?;
             if abort {
                 r.merge_abort(v.as_ref())?;
@@ -1269,6 +1366,7 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             } else {
                 r.merge(&branch, &by, v.as_ref())?
             };
+            say_opened(&r);
             if json {
                 println!("{}", serde_json::to_string(&res)?);
             } else {
@@ -1311,10 +1409,10 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 return Ok(ExitCode::from(1));
             }
         }
-        RepoCmd::Overlap { json } => {
+        RepoCmd::Overlap { branch, json } => {
             let r = here()?;
             let v = vault_opt()?;
-            let f = r.overlap(v.as_ref())?;
+            let f = r.overlap_of(branch.as_deref(), v.as_ref())?;
             if json {
                 println!("{}", serde_json::to_string(&f)?);
             } else if f.is_empty() {
@@ -1339,14 +1437,20 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
         }
         RepoCmd::Conflicts { json } => {
             let r = here()?;
-            let c = r.conflicts();
+            let c = r.conflicts_now()?;
             if json {
                 println!("{}", serde_json::to_string(&c)?);
             } else if c.is_empty() {
                 println!("no recorded conflicts");
             } else {
-                for c in &c {
-                    println!("{} ({})", c.path, c.kind);
+                for now in &c {
+                    let c = &now.conflict;
+                    let by_hand = if now.edited && !now.marks {
+                        ", edited: `sc commit` takes it as it is"
+                    } else {
+                        ""
+                    };
+                    println!("{} ({}{by_hand})", c.path, c.kind);
                     println!("  {}", c.hint);
                     for (side, list) in [("ours", &c.ours_by), ("theirs", &c.theirs_by)] {
                         for i in list.iter() {
@@ -1391,10 +1495,14 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 println!("settled; {left} file(s) still in conflict (`sc conflicts`)");
             }
         }
-        RepoCmd::Undo { json } => {
-            let r = here()?;
+        RepoCmd::Undo {
+            allow_exposure,
+            json,
+        } => {
+            let r = here_with(allow_exposure)?;
             let v = vault_opt()?;
             let e = r.undo(&by, v.as_ref())?;
+            say_opened(&r);
             if json {
                 println!(
                     "{}",
@@ -1428,6 +1536,9 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                         e.new.as_deref().map_or("-", short),
                         e.by.display()
                     );
+                    for f in &e.secrets_allowed {
+                        println!("      let through though it looks like a secret: {f}");
+                    }
                 }
             }
         }
@@ -1677,11 +1788,12 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
         RepoCmd::Hook {
             cmd: HookCmd::Install { force },
         } => {
+            use std::io::Write as _;
             let dir = git(&["rev-parse", "--git-path", "hooks"])?;
             let dir = PathBuf::from(String::from_utf8_lossy(&dir).trim());
             std::fs::create_dir_all(&dir)?;
             let hook = dir.join("pre-commit");
-            if hook.exists() && !force {
+            if std::fs::symlink_metadata(&hook).is_ok() && !force {
                 return Err(format!(
                     "{} already exists; add `sc guard` to it yourself, or pass --force to replace it",
                     hook.display()
@@ -1695,7 +1807,16 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 "#!/bin/sh\n# Installed by `sc hook install`: blocks secrets and key files before they reach Git.\nexec \"{}\" guard\n",
                 exe.replace('"', "\\\"")
             );
-            std::fs::write(&hook, body)?;
+            if std::fs::symlink_metadata(&hook).is_ok_and(|m| m.is_symlink()) {
+                // The link goes, not what it leads to.
+                std::fs::remove_file(&hook)?;
+            }
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&hook)?
+                .write_all(body.as_bytes())?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -1967,22 +2088,24 @@ fn changes_json(
     Ok(all.into())
 }
 
-fn print_patches(
+/// The changes as one patch.
+pub fn patches(
     r: &Repo,
     from: Option<&str>,
     to: Option<&str>,
     changes: &[sc::repo::Change],
     v: Option<&vault::Vault>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> String {
+    let mut out = String::new();
     for c in changes {
-        match patch_of(r, from, to, c, v) {
-            Ok(text) => print!("{text}"),
-            Err(TOO_LARGE) => println!("file too large to compare {} {}", c.path, c.change),
-            Err(UNREADABLE) => println!("could not read {} {}", c.path, c.change),
-            Err(_) => println!("binary file {} {}", c.path, c.change),
-        }
+        out.push_str(&match patch_of(r, from, to, c, v) {
+            Ok(text) => text,
+            Err(TOO_LARGE) => format!("file too large to compare {} {}\n", c.path, c.change),
+            Err(UNREADABLE) => format!("could not read {} {}\n", c.path, c.change),
+            Err(_) => format!("binary file {} {}\n", c.path, c.change),
+        });
     }
-    Ok(())
+    out
 }
 
 /// A longer patch would only stall whoever parses the whole answer.
@@ -2014,13 +2137,10 @@ fn patch_of(
     let new = match to {
         _ if c.change == "deleted" => Vec::new(),
         Some(t) => stored(t)?,
-        None => {
-            let file = r.root().join(&c.path);
-            if std::fs::metadata(&file).is_ok_and(|m| m.len() > MAX_IN_MEMORY) {
-                return Err(TOO_LARGE);
-            }
-            std::fs::read(file).map_err(|_| UNREADABLE)?
-        }
+        None => r
+            .read_working(&c.path, MAX_IN_MEMORY)
+            .map_err(|_| UNREADABLE)?
+            .ok_or(TOO_LARGE)?,
     };
     let text = |b: Vec<u8>| {
         if b.contains(&0) {
@@ -2034,7 +2154,7 @@ fn patch_of(
 }
 
 fn git(args: &[&str]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let out = std::process::Command::new("git")
+    let out = sc::started::program("git")
         .args(args)
         .output()
         .map_err(|e| format!("could not run git: {e}"))?;

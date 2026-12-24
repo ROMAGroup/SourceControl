@@ -338,7 +338,7 @@ fn rv96_13_the_kept_copys_settings_run_a_program() {
         .net
         .sc(&top)
         .args(["github", "clone", "ann/lib", "copy"]));
-    let g = top.join("copy/.sc/local/github.git");
+    let g = hub.kept().unwrap();
     let mark = top.join("ran");
     git(
         &g,
@@ -369,12 +369,11 @@ fn rv96_14_ctrl_c_leaves_gits_copy() {
         .collect();
     hub.repo("ann/lib", &[("a.bin", &big)]);
     let d = hub.sc_repo("game");
-    let tmp = hub.net.dir.path().join("tmp");
+    let tmp = hub.net.home().join("tmp");
     fs::create_dir_all(&tmp).unwrap();
     let mut p = hub
         .net
         .sc(&d)
-        .env("TMPDIR", &tmp)
         .args(["github", "get", "ann/lib", "lib"])
         .spawn()
         .unwrap();

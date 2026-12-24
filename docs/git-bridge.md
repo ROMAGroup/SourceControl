@@ -31,6 +31,15 @@ inside a SourceControl repository.
     later. A first pass reads and checks every new commit and writes
     nothing; only then does a second pass store them. Fix the history in
     Git (or make the path private) and import again;
+  - a file that comes in as public in any commit and is private here (T45):
+    by its contents, whatever its name, on any branch here or in a private
+    file not committed yet; or by its path, when the current commit has it as
+    private or its rules do and the `.sc-visibility` that lies here opens
+    them. The same as for a commit: mark it private, or a person agrees with
+    `--allow-exposure`, on `sc github pull` too; an agent cannot. Nothing is
+    asked about contents that a branch here has in the open already, that are
+    private only in the history that comes in, or that many files hold by
+    chance (under 16 bytes with fewer than 4 letters or digits);
   - a path that is unsafe on any OS (`.sc`, device names, trailing dots,
     names that clash by case or Unicode form);
   - a shallow clone (a parent is missing);
@@ -52,6 +61,12 @@ inside a SourceControl repository.
   with where its history meets a branch already here, under that commit's
   rules; history that shares nothing with this repository counts every
   file as added, under the rules of every branch here.
+- **Rules that Git commits open wait for a person.** Where they would let
+  everyone read what a branch here kept closed, that branch stays where it
+  is (`waits`) and the import exits 1. A branch new here waits too, and is
+  not made, when it opens what was closed where it left the others. The
+  commits and the other branches are in. A person runs it again with
+  `--allow-exposure`.
 - A repository with no commits takes Git's current branch and checks it
   out. An untracked file in the way is only fine if identical.
 - The source must be the repository itself: Git never looks in the folders

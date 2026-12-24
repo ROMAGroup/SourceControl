@@ -439,7 +439,10 @@ impl Conn {
     ) -> Result<(), Bye> {
         // Asked anew: hours may have passed since the push began.
         let (w, p) = self.may(s, repository, Permission::Push).await?;
-        let others = self.may(s, repository, Permission::Admin).await.is_ok();
+        // An agent never brings in what says it is a person's: such a commit
+        // can say that a person agreed to what its rules open.
+        let others = w.kind == crate::accounts::Kind::Person
+            && self.may(s, repository, Permission::Admin).await.is_ok();
         let from = place_name(self.ip);
         let key = format!("push:{}:{attempt}", w.account);
         let job = self

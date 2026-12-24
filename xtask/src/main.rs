@@ -15,6 +15,9 @@
 //!   cargo xtask fuzz      only the parsers under random inputs (CI runs this after `check`,
 //!                         which already ran the suites, so they don't run twice)
 //!   cargo xtask bench     speed benchmark with numbers (release build)
+//!   cargo xtask limits claude|codex
+//!                         whether an agent's commands are held back by the real program,
+//!                         signed in on this computer (one short task on your plan)
 //!   cargo xtask all       check, audit and redteam
 //!
 //! The summary shows how long each step took, so a step that gets slow is
@@ -47,6 +50,11 @@ impl Outcome {
         }
     }
 }
+
+/// What tells `sc` that nobody is there (`started.rs` in crates/sc). Taken
+/// away for our tests, which try what a person does: `sc verify` runs them
+/// too.
+const STARTED_FOR: &str = "SOURCECONTROL_STARTED_FOR";
 
 struct Step {
     name: &'static str,
@@ -88,6 +96,7 @@ fn run(name: &'static str, prog: &str, args: &[&str], env: &[(&str, &str)]) -> S
 /// without `--test` in front is a filter, so every suite ran 0 tests and
 /// the step still passed (found 2026-12-12 after a merge).
 fn run_tests(mut c: Command, prog: &str) -> Outcome {
+    c.env_remove(STARTED_FOR);
     c.stdout(Stdio::piped());
     let mut child = match c.spawn() {
         Ok(child) => child,
@@ -319,6 +328,7 @@ fn is_test_file(b: &TestBinary) -> bool {
 /// the core count, as plain `cargo test` does.
 fn binary_command(bin: &TestBinary) -> Command {
     let mut c = Command::new(&bin.exe);
+    c.env_remove(STARTED_FOR);
     c.arg("--test-threads=1").current_dir(&bin.dir);
     c
 }
@@ -665,6 +675,33 @@ fn redteam() -> Vec<Step> {
     vec![suites(), fuzz()]
 }
 
+/// Whether the limits on an agent's commands hold in the real harness, which
+/// must be signed in here. Never part of `all`: it uses the person's plan.
+fn limits(harness: &str) -> Step {
+    if !["claude", "codex"].contains(&harness) {
+        eprintln!("limits takes claude or codex");
+        std::process::exit(2);
+    }
+    run(
+        "every limit shown to hold in the real harness",
+        "cargo",
+        &[
+            "test",
+            "-q",
+            "-p",
+            "sc",
+            "--test",
+            "limits",
+            "--",
+            "--ignored",
+            "--exact",
+            "real",
+            "--nocapture",
+        ],
+        &[("SC_LIMITS_OF", harness)],
+    )
+}
+
 fn main() -> ExitCode {
     let task = std::env::args().nth(1).unwrap_or_default();
     let steps = match task.as_str() {
@@ -690,12 +727,15 @@ fn main() -> ExitCode {
             &["run", "--release", "-q", "-p", "sc", "--example", "bench"],
             &[],
         )],
+        "limits" => vec![limits(&std::env::args().nth(2).unwrap_or_default())],
         "all" => [check(None), audit(), redteam()]
             .into_iter()
             .flatten()
             .collect(),
         _ => {
-            eprintln!("usage: cargo xtask <check|audit|details|redteam|fuzz|bench|all>");
+            eprintln!(
+                "usage: cargo xtask <check|audit|details|redteam|fuzz|bench|all>, or limits <claude|codex>"
+            );
             return ExitCode::from(2);
         }
     };

@@ -5,6 +5,7 @@
 use crate::cli_repo::Who;
 use clap::Subcommand;
 use sc::access::{self, Access, AccessError, Outside};
+use sc::agent::AgentError;
 use sc::github::GithubError;
 use sc::net::NetError;
 use sc::repo::{Repo, RepoError};
@@ -90,7 +91,9 @@ pub fn finish(r: Res, who: &Who) -> ExitCode {
                     )
                 );
             } else {
-                eprintln!("sc: {e}");
+                // Nobody may be reading any more; the exit code still counts.
+                let _ =
+                    std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("sc: {e}\n"));
             }
             let net = |e: &AccessError| {
                 matches!(
@@ -98,16 +101,24 @@ pub fn finish(r: Res, who: &Who) -> ExitCode {
                     AccessError::Net(NetError::Refused(_) | NetError::NotAllowed(_))
                 )
             };
-            let code = match (
-                e.downcast_ref::<AccessError>(),
-                e.downcast_ref::<GithubError>(),
-                e.downcast_ref::<RepoError>(),
-            ) {
-                (Some(a), _, _) | (_, Some(GithubError::Access(a)), _) if net(a) => 1,
-                (_, Some(GithubError::Refused(_)), _) => 1,
-                (_, Some(GithubError::Repo(r)), _) | (_, _, Some(r)) => r.exit_code(),
-                _ => 2,
+            let code = match e.downcast_ref::<AgentError>() {
+                Some(AgentError::Refused(_)) => Some(1),
+                Some(AgentError::Repo(r)) => Some(r.exit_code()),
+                Some(AgentError::Access(a)) if net(a) => Some(1),
+                _ => None,
             };
+            let code = code.unwrap_or(
+                match (
+                    e.downcast_ref::<AccessError>(),
+                    e.downcast_ref::<GithubError>(),
+                    e.downcast_ref::<RepoError>(),
+                ) {
+                    (Some(a), _, _) | (_, Some(GithubError::Access(a)), _) if net(a) => 1,
+                    (_, Some(GithubError::Refused(_)), _) => 1,
+                    (_, Some(GithubError::Repo(r)), _) | (_, _, Some(r)) => r.exit_code(),
+                    _ => 2,
+                },
+            );
             ExitCode::from(code)
         }
     }
@@ -204,14 +215,25 @@ pub fn reach(cmd: Option<ReachCmd>) -> Res {
         ReachCmd::Show { json } => {
             let a = Access::load()?;
             let path = access::home()?.join(access::ACCESS_FILE);
+            let closed = sc::agent::closed_places()?;
             if json {
+                let closed: Vec<_> = closed
+                    .iter()
+                    .map(|(p, there)| serde_json::json!({ "path": p, "there": there }))
+                    .collect();
                 println!(
                     "{}",
-                    serde_json::json!({ "file": path, "exists": path.is_file(), "access": a })
+                    serde_json::json!({
+                        "file": path, "exists": path.is_file(), "access": a, "closed": closed,
+                    })
                 );
                 return Ok(ExitCode::SUCCESS);
             }
             print!("{}", describe(&a));
+            for (p, there) in &closed {
+                let there = if *there { "" } else { "   (there is none)" };
+                println!("  closed  {}{there}", p.display());
+            }
             if path.is_file() {
                 println!("Set in {}", path.display());
             } else {

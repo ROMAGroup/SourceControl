@@ -584,12 +584,10 @@ fn take_in(
     }
     parcel.check_parcel(into, &p.tip, &p.by, p.others)?;
     // Judging can take long, and the job may be somebody else's by now.
-    // What is encrypted has nothing to find in it, and is checked to be that.
-    let open = p.branch != sc::repo::SEALED;
-    if open && !parcel.check_secrets(into, &p.tip, || handle.stop())? || handle.stop() {
-        return Ok(None);
-    }
-    let r = parcel.land_parcel(into.root(), &p.branch, &p.by)?;
+    let r = match parcel.land_parcel(into.root(), &p.branch, &p.by, handle.flag()) {
+        Err(RepoError::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted => return Ok(None),
+        r => r?,
+    };
     Ok(Some(Pushed {
         outcome: r.outcome.to_string(),
         tip: r.tip.unwrap_or_else(|| p.tip.clone()),

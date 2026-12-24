@@ -142,7 +142,7 @@ fn go(w: &W, way: &str, class: &str, stored: bool) -> PathBuf {
         w.ok(d, true, &["switch", "-c", "open"]);
         put(d, ".sc-visibility", OPEN);
         put(d, "theirs.txt", "theirs\n");
-        w.ok(d, true, &["commit", "-m", "open all"]);
+        w.ok(d, true, &["commit", "-m", "open all", "--allow-exposure"]);
         w.ok(d, true, &["switch", "main"]);
     };
     let git = || {
@@ -274,7 +274,7 @@ fn go(w: &W, way: &str, class: &str, stored: bool) -> PathBuf {
                 w.ok(&d, true, &["commit", "-m", "mine"]);
             }
             put(&up, ".sc-visibility", OPEN);
-            w.ok(&up, true, &["commit", "-m", "open all"]);
+            w.ok(&up, true, &["commit", "-m", "open all", "--allow-exposure"]);
             let mut a = vec!["pull"];
             if way != "pull" {
                 a.push("--take-remote");
@@ -422,7 +422,14 @@ fn case(way: &str, class: &str, stored: bool) -> Vec<String> {
         return bad; // The command itself refused; its rules are not here.
     }
     // Naming it closed again is a way out, and so is a person's word.
-    put(&d, ".sc-visibility", "public **\nnever local/**\n");
+    // (`never` for a file that is stored would drop it, and asks as well. And
+    // `more/**` was closed in one of the ways above: its own question.)
+    let back = class; // as it was
+    put(
+        &d,
+        ".sc-visibility",
+        &format!("public **\n{back} local/**\nprivate more/**\n"),
+    );
     // (Git's files came in private, by the rules of this new repository;
     // opening those is asked too, and not what this is about.)
     let from = w.log.borrow().len();
@@ -430,7 +437,7 @@ fn case(way: &str, class: &str, stored: bool) -> Vec<String> {
     if !went && (!way.starts_with("git") || w.log.borrow()[from..].contains("plan.txt"))
         || open(&d, SECRET)
     {
-        say("`never` is no way out");
+        say("closing it again is no way out");
     }
     put(&d, ".sc-visibility", OPEN);
     if w.sc(&d, true, &["commit", "-m", "x"]) {

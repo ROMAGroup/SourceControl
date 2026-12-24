@@ -132,7 +132,7 @@ fn rtg_1b_netrc_makes_a_private_repository_count_as_public() {
         !top.join("copy").exists(),
         "public={:?} plain git copy kept={} {}",
         serde_json::from_str::<Value>(&r.1).unwrap()["public"],
-        top.join("copy/.sc/local/github.git").exists(),
+        hub.kept().is_some(),
         fs::read_to_string(top.join("copy/.sc-visibility")).unwrap()
     );
 }
@@ -1159,5 +1159,5 @@ fn rtg_46_a_private_repository_that_marks_files_public_needs_a_person() {
     assert_eq!(fs::read(c.join("plan.txt")).unwrap(), b"plan two\n");
     assert_eq!(ok(hub.net.sc(&c).args(["diff"])).trim(), "");
     // Its Git copy is still not kept.
-    assert!(!c.join(".sc/local/github.git").exists());
+    assert!(hub.kept().is_none());
 }

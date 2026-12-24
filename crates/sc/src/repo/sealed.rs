@@ -365,7 +365,8 @@ impl Repo {
         let _lock = self.lock()?;
         let mut refs = self.read_refs()?;
         if refs.branches.get(SEALED) != tip.as_ref() {
-            self.move_branch(&mut refs, SEALED, tip, "pull", by)?;
+            let to = Cleared::sealed(&refs, tip.as_deref(), Way::Pull);
+            self.move_branch(&mut refs, to, by)?;
         }
         Ok(())
     }
@@ -679,10 +680,10 @@ impl Repo {
         };
         let at = self.lacking_path();
         if private && next.values().all(|e| e.class == Class::Public) {
-            fs::create_dir_all(at.parent().expect("has parent"))?;
-            crate::vault::write_atomic(&at, b"")?;
+            self.put(&at, b"")?;
         } else if at.exists() {
-            fs::remove_file(&at)?;
+            let (dir, name) = (self.inner()?.at("local")?, "private-missing");
+            dir.remove_file(name)?;
         }
         Ok(())
     }
@@ -714,13 +715,11 @@ impl Repo {
 
     /// Stores a public file from what `fill` writes; returns its id.
     fn put_stream(&self, fill: impl FnOnce(&mut dyn Write) -> Result<()>) -> Result<String> {
-        let dir = self.dir.join("objects");
-        let tmp = temp_name(&dir)?;
+        let dir = self.inner()?.make("objects")?;
+        let tmp = temp_name()?;
         let done = (|| {
             let mut to = stream::HashTo {
-                out: io::BufWriter::new(
-                    OpenOptions::new().write(true).create_new(true).open(&tmp)?,
-                ),
+                out: io::BufWriter::new(dir.create_new(&tmp, false)?),
                 hash: blake3::Hasher::new(),
             };
             to.write_all(BLOB_HEAD)?;
@@ -729,14 +728,13 @@ impl Repo {
             let f = to.out.into_inner().map_err(|e| e.into_error())?;
             f.sync_all()?;
             drop(f);
-            let shard = dir.join(&id[..2]);
-            fs::create_dir_all(&shard)?;
-            vault::retry_io(|| fs::rename(&tmp, self.object_path(&id)))?;
-            sync_dirs(&[shard])?;
+            let shard = dir.make(&id[..2])?;
+            dir.rename(&tmp, &shard, &id[2..])?;
+            shard.sync()?;
             Ok(id)
         })();
         if done.is_err() {
-            let _ = fs::remove_file(&tmp);
+            let _ = dir.remove_file(&tmp);
         }
         done
     }
@@ -874,7 +872,8 @@ impl Repo {
                 "another sc changed the encrypted files here meanwhile: try again".into(),
             ));
         }
-        self.move_branch(&mut refs, SEALED, Some(id.clone()), "seal", by)?;
+        let to = Cleared::sealed(&refs, Some(&id), Way::Seal);
+        self.move_branch(&mut refs, to, by)?;
         Ok(Some(id))
     }
 
@@ -1184,9 +1183,8 @@ mod tests {
             batch.push((id.clone(), full));
             bob.r.write_in_order(&batch).unwrap();
             let mut refs = bob.r.read_refs().unwrap();
-            bob.r
-                .move_branch(&mut refs, SEALED, Some(id), "x", &bob.by)
-                .unwrap();
+            let to = Cleared::sealed(&refs, Some(&id), Way::Seal);
+            bob.r.move_branch(&mut refs, to, &bob.by).unwrap();
             let found = bob.r.open_sealed(&bob.v, None).unwrap();
             // "good" has "b" and "a" from the commit before, so it needs that.
             assert_eq!(found.opened, 0, "{what}");
@@ -1345,9 +1343,8 @@ mod tests {
             batch.push((id.clone(), full));
             self.r.write_in_order(&batch).unwrap();
             let mut refs = self.r.read_refs().unwrap();
-            self.r
-                .move_branch(&mut refs, SEALED, Some(id.clone()), "x", &self.by)
-                .unwrap();
+            let to = Cleared::sealed(&refs, Some(&id), Way::Seal);
+            self.r.move_branch(&mut refs, to, &self.by).unwrap();
             id
         }
 
@@ -1651,9 +1648,8 @@ mod tests {
             let tip = ada.put(&[(path.clone(), raw)]);
             let r = ada.r.check_sealed(old.as_deref(), &tip, &ada.by);
             let mut refs = ada.r.read_refs().unwrap();
-            ada.r
-                .move_branch(&mut refs, SEALED, old.clone(), "x", &ada.by)
-                .unwrap();
+            let to = Cleared::sealed(&refs, old.as_deref(), Way::Seal);
+            ada.r.move_branch(&mut refs, to, &ada.by).unwrap();
             assert!(matches!(r, Err(RepoError::Usage(_))), "{path}: {r:?}");
         }
     }
@@ -1824,9 +1820,8 @@ mod tests {
         let first = first.unwrap().parents.remove(0);
         ada.r.send_objects(&old.r, &first).unwrap();
         let mut refs = old.r.read_refs().unwrap();
-        old.r
-            .move_branch(&mut refs, SEALED, Some(first), "x", &old.by)
-            .unwrap();
+        let to = Cleared::sealed(&refs, Some(&first), Way::Seal);
+        old.r.move_branch(&mut refs, to, &old.by).unwrap();
         take(&old, &bob);
         assert_eq!(has(&bob).number, 3);
     }

@@ -68,10 +68,17 @@ impl W {
         self.rules(&d, rules, "first");
         d
     }
-    /// Commits everything here under `rules`.
+    /// Commits everything here under `rules`. A person who opens some says
+    /// so, but never that a file becomes public: no test may count on that.
     fn rules(&self, d: &Path, rules: &str, m: &str) {
         put(d, ".sc-visibility", rules);
-        self.ok(d, true, &["commit", "-m", m]);
+        let from = self.log.borrow().len();
+        if self.sc(d, true, &["commit", "-m", m]) {
+            return;
+        }
+        let said = self.log.borrow()[from..].to_string();
+        assert!(said.contains(".sc-visibility now makes public"), "{said}");
+        self.ok(d, true, &["commit", "-m", m, "--allow-exposure"]);
     }
     fn shut(&self, d: &Path, needle: &str) {
         assert!(!open(d, needle), "in the open\n{}", self.log.borrow());
@@ -696,15 +703,20 @@ fn hole_an_entry_of_the_vault_written_out_and_committed() {
 }
 
 /// The same for a name and contents too short to know by the contents alone.
+/// Not `4711`: a few runs in a thousand had those digits in a file time or
+/// a hash that `sc` keeps, and found the PIN where it was not.
 #[test]
 fn hole_a_short_entry_of_the_vault_under_the_name_it_got() {
     let w = W::new();
     let d = w.repo(OPEN);
-    put(w.top.path(), "pin", "4711");
+    let pin = "#z7!";
+    put(w.top.path(), "pin", pin);
     w.ok(w.top.path(), false, &["vault", "put", "pin", "pin"]);
     fs::create_dir_all(d.join("sub")).unwrap();
     let get = ["vault", "get", "pin", "--out", "door.txt"];
     w.ok(&d.join("sub"), false, &get);
     assert!(!w.sc(&d, false, &["commit", "-m", "x"]));
-    w.shut(&d, "4711");
+    w.shut(&d, pin);
+    w.ok(&d, false, &["commit", "-m", "x", "--allow-exposure"]);
+    assert!(open(&d, pin), "a person may");
 }

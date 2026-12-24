@@ -49,26 +49,57 @@ pub struct Incoming {
     /// Locked while it is written to: a connection that is over may not have
     /// noticed yet, and two that write one file would spoil it.
     file: Option<fs::File>,
-    tmp: PathBuf,
-    at: PathBuf,
+    /// The `.sc` of the parcel, held; and its name in [`HALVES`] there.
+    inner: Folder,
+    tmp: String,
     id: String,
     /// Not known yet for one whose beginning was found here.
     total: Option<u64>,
     got: u64,
     head: Vec<u8>,
     hash: blake3::Hasher,
-    /// Bytes from an earlier connection that are not in `hash` yet, read
-    /// through this. They go in bit by bit while others come: all at once,
+    /// How many bytes from an earlier connection are in `hash`, while not all
+    /// of them are. They go in bit by bit while others come: all at once,
     /// a large file would take longer than the other side waits.
-    behind: Option<(fs::File, u64)>,
+    behind: Option<u64>,
     wrong: bool,
 }
 
 impl Drop for Incoming {
     fn drop(&mut self) {
         if self.file.take().is_some() && (self.wrong || self.got < WORTH_KEEPING) {
-            let _ = fs::remove_file(&self.tmp);
+            self.forget();
         }
+    }
+}
+
+/// Reads and writes at a place of its own, whatever was read or written last:
+/// Windows lets nobody read a locked file but through what locked it.
+struct Place<'a>(&'a fs::File, u64);
+
+impl Read for Place<'_> {
+    fn read(&mut self, to: &mut [u8]) -> io::Result<usize> {
+        #[cfg(unix)]
+        let n = std::os::unix::fs::FileExt::read_at(self.0, to, self.1)?;
+        #[cfg(windows)]
+        let n = std::os::windows::fs::FileExt::seek_read(self.0, to, self.1)?;
+        self.1 += n as u64;
+        Ok(n)
+    }
+}
+
+impl Write for Place<'_> {
+    fn write(&mut self, from: &[u8]) -> io::Result<usize> {
+        #[cfg(unix)]
+        let n = std::os::unix::fs::FileExt::write_at(self.0, from, self.1)?;
+        #[cfg(windows)]
+        let n = std::os::windows::fs::FileExt::seek_write(self.0, from, self.1)?;
+        self.1 += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -80,6 +111,8 @@ const CATCH_UP: u64 = if cfg!(test) { 300_000 } else { 32 << 20 };
 /// This part of a beginning is sent again. So however little is missing,
 /// enough pieces come to read all of it back meanwhile.
 const AGAIN: u64 = 100;
+/// In a working copy's `.sc`: the parcel of a pull.
+pub(super) const INCOMING: &str = "local/incoming";
 /// Where objects are that have not all come.
 const HALVES: &str = "halves";
 
@@ -120,8 +153,8 @@ impl Incoming {
                 self.judge_kind()?;
             }
         }
-        if let Some(f) = &mut self.file {
-            f.write_all(bytes)?;
+        if let Some(f) = &self.file {
+            Place(f, self.got).write_all(bytes)?;
         }
         self.got += bytes.len() as u64;
         if self.behind.is_some() {
@@ -134,11 +167,11 @@ impl Incoming {
 
     /// Reads up to `most` bytes back that are not in the hash yet.
     fn catch_up(&mut self, most: u64) -> Result<()> {
-        let Some((f, done)) = &mut self.behind else {
+        let (Some(done), Some(f)) = (&mut self.behind, &self.file) else {
             return Ok(());
         };
         let n = most.min(self.got - *done);
-        self.hash.update_reader(f.take(n))?;
+        self.hash.update_reader(Place(f, *done).take(n))?;
         *done += n;
         if *done == self.got {
             self.behind = None;
@@ -174,12 +207,19 @@ impl Incoming {
         // Not flushed: a parcel is thrown away after a power cut anyway, and
         // the push or pull that empties it checks and flushes every object.
         drop(self.file.take());
-        self.behind = None;
-        let done = vault::retry_io(|| fs::rename(&self.tmp, &self.at));
+        let done = (|| {
+            let halves = self.inner.at(HALVES)?;
+            let shard = self.inner.make(Path::new("objects").join(&self.id[..2]))?;
+            halves.rename(&self.tmp, &shard, &self.id[2..])
+        })();
         if done.is_err() {
-            let _ = fs::remove_file(&self.tmp);
+            self.forget();
         }
         Ok(done?)
+    }
+
+    fn forget(&self) {
+        let _ = self.inner.at(HALVES).map(|d| d.remove_file(&self.tmp));
     }
 }
 
@@ -220,11 +260,11 @@ impl Repo {
         if !dir.is_dir() {
             return Ok(out);
         }
+        let held = self.inner()?.at(HALVES)?;
         for f in fs::read_dir(&dir)? {
-            let tmp = f?.path();
-            let name = tmp.file_name().unwrap_or_default().to_string_lossy();
-            let id = name.split('-').next().unwrap_or_default().to_string();
-            let mut file = match OpenOptions::new().read(true).append(true).open(&tmp) {
+            let tmp = f?.file_name().to_string_lossy().into_owned();
+            let id = tmp.split('-').next().unwrap_or_default().to_string();
+            let file = match held.open_both(&tmp) {
                 Ok(f) => f,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e.into()),
@@ -237,23 +277,22 @@ impl Repo {
             let better = out.get(&id).is_some_and(|o| o.got >= got);
             if !is_id(&id) || got < WORTH_KEEPING || better || self.has_object(&id) {
                 drop(file);
-                fs::remove_file(&tmp)?;
+                held.remove_file(&tmp)?;
                 continue;
             }
             let mut head = vec![0; HEAD];
-            file.read_exact(&mut head)?;
+            Place(&file, 0).read_exact(&mut head)?;
             file.set_len(got)?;
-            let behind = Some((fs::File::open(&tmp)?, 0));
             let one = Incoming {
                 file: Some(file),
-                at: self.object_path(&id),
+                inner: self.inner()?,
                 tmp,
                 id: id.clone(),
                 total: None,
                 got,
                 head,
                 hash: blake3::Hasher::new(),
-                behind,
+                behind: Some(0),
                 wrong: false,
             };
             if let Some(mut shorter) = out.insert(id, one) {
@@ -279,7 +318,8 @@ impl Repo {
         };
         for id in self.object_ids()? {
             if there.join(&id[..2]).join(&id[2..]).is_file() {
-                match fs::remove_file(self.object_path(&id)) {
+                let shard = self.inner()?.at(Path::new("objects").join(&id[..2]));
+                match shard.and_then(|d| d.remove_file(&id[2..])) {
                     Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
                     _ => {}
                 }
@@ -293,21 +333,18 @@ impl Repo {
         if !is_id(id) || !(MIN_OBJECT..=MAX_BLOB).contains(&total) {
             return Err(RepoError::Usage("no object has such an id or size".into()));
         }
-        let at = self.object_path(id);
-        fs::create_dir_all(self.dir.join("objects").join(&id[..2]))?;
-        let dir = self.dir.join(HALVES);
-        fs::create_dir_all(&dir)?;
+        let inner = self.inner()?;
         let mut rnd = [0u8; 8];
         getrandom::fill(&mut rnd).map_err(|_| io::Error::other("random failed"))?;
-        let tmp = dir.join(format!("{id}-{}", crypto::hex(&rnd)));
-        let file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        let tmp = format!("{id}-{}", crypto::hex(&rnd));
+        let file = inner.make(HALVES)?.create_new(&tmp, false)?;
         // Where a disk has no locks, a beginning just is not gone on with
         // while its connection lives.
         let _ = file.try_lock();
         Ok(Incoming {
             file: Some(file),
+            inner,
             tmp,
-            at,
             id: id.to_string(),
             total: Some(total),
             got: 0,
@@ -553,17 +590,13 @@ impl Repo {
                     return Err(bad("record"));
                 }
                 if !lines.is_empty() {
-                    fs::create_dir_all(at.parent().expect("has parent"))?;
                     let mut text = lines.join("\n");
                     text.push('\n');
-                    vault::write_atomic(&at, text.as_bytes())?;
+                    self.put(&at, text.as_bytes())?;
                 }
             }
         }
-        self.write_refs(&Refs {
-            head: head.into(),
-            branches: branches.clone(),
-        })
+        self.write_refs(&Refs::carried(head, branches))
     }
 
     /// Sends `branch` of this parcel to the repository at `into`, which the
@@ -572,14 +605,23 @@ impl Repo {
     /// every rule has said yes, under the same lock, each object gets a name
     /// there and the branch moves. So a refused push leaves nothing, and one
     /// that lands takes its room once. Stopped halfway, the same call again
-    /// goes on; [`Repo::brought_into`] says what is there by then.
-    pub fn land_parcel(&self, into: &Path, branch: &str, by: &By) -> Result<SyncResult> {
+    /// goes on; [`Repo::brought_into`] says what is there by then. An error
+    /// when `stop` was set before anything of it is there.
+    pub fn land_parcel(
+        &self,
+        into: &Path,
+        branch: &str,
+        by: &By,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<SyncResult> {
         check_branch_name(branch)?;
         // `there` sees what the repository has, `judge` also what came.
         let there = Repo::open(into)?;
         let mut judge = Repo::open(into)?;
         judge.also = Some(self.dir.join("objects"));
         judge.brought = Some(self.dir.clone());
+        judge.served = true;
+        judge.stop = Some(stop);
         // As in `push`: one nothing was pushed to yet takes this one's id.
         judge.id = self.id.clone();
         let tip = self
@@ -599,6 +641,14 @@ impl Repo {
         if !commits.contains(&tip) {
             commits.push(tip.clone());
         }
+        // Reading every new file takes long, and nobody else should wait for
+        // it. What was looked at is not read again under the lock.
+        let refs = judge.read_refs()?;
+        let old = refs.branches.get(branch).map(String::as_str);
+        if branch != SEALED && old != Some(tip.as_str()) {
+            judge.check_brought(&judge, &refs, branch, old, &tip)?;
+        }
+        judge.go_on()?;
         let _lock = judge.lock()?;
         let mut refs = judge.read_refs()?;
         // Asked under the lock: another push may have been the first.
@@ -648,7 +698,8 @@ impl Repo {
                 self.stream_object("blob", id, MAX_BLOB, |_| Ok(()))?;
             }
             // Windows flushes only what may be written to.
-            match OpenOptions::new().write(true).open(self.object_path(id)) {
+            let f = fs::File::options().write(true).open(self.object_path(id));
+            match f {
                 Ok(f) => Ok(f.sync_all()?),
                 // The repository got it another way since.
                 Err(e) if e.kind() == io::ErrorKind::NotFound && self.has_object(id) => Ok(()),
@@ -677,21 +728,22 @@ impl Repo {
             .collect();
         self.note_landing(under.iter().chain(&commits).map(|o| o.0))?;
         for part in [&under, &commits] {
-            let objects = to.dir.join("objects");
-            let mut shards: Vec<PathBuf> =
-                part.iter().map(|(id, _)| objects.join(&id[..2])).collect();
-            shards.sort();
-            shards.dedup();
-            for d in &shards {
-                fs::create_dir_all(d)?;
+            let objects = to.inner()?.make("objects")?;
+            let mut shards = BTreeMap::new();
+            for (id, _) in part {
+                if !shards.contains_key(&id[..2]) {
+                    shards.insert(&id[..2], objects.make(&id[..2])?);
+                }
             }
             for (id, kind) in part {
                 self.name_one(to, kind, id)?;
             }
-            if !shards.is_empty() {
-                shards.push(objects);
+            for d in shards.values() {
+                d.sync()?;
             }
-            sync_dirs(&shards)?;
+            if !shards.is_empty() {
+                objects.sync()?;
+            }
         }
         Ok(under.len() + commits.len())
     }
@@ -719,10 +771,7 @@ impl Repo {
             all.insert(id.to_string(), m.len());
         }
         let text: String = all.iter().map(|(id, n)| format!("{id} {n}\n")).collect();
-        Ok(vault::write_atomic(
-            &self.dir.join(LANDED),
-            text.as_bytes(),
-        )?)
+        self.put(LANDED, text.as_bytes())
     }
 
     fn landing(&self) -> Result<BTreeMap<String, u64>> {
@@ -749,8 +798,8 @@ impl Repo {
     /// What a host checks in a parcel before the ordinary push judges it,
     /// because only a host knows who is at the other end:
     /// - private files came before the commit they belong to, encrypted;
-    /// - every new commit says it is by `by`, unless `others` (an admin
-    ///   bringing in someone's work or an imported history). Otherwise a
+    /// - every new commit says it is by `by`, unless `others` (a person
+    ///   with admin rights bringing in someone's work or an imported history). Otherwise a
     ///   person could write a change in someone else's name and approve it
     ///   themselves (T348).
     pub fn check_parcel(&self, to: &Repo, tip: &str, by: &By, others: bool) -> Result<()> {
@@ -766,7 +815,7 @@ impl Repo {
             let own = c.by.person == by.person && (by.agent.is_none() || c.by.agent == by.agent);
             if !own && !others {
                 return Err(RepoError::Governance(format!(
-                    "commit {short} is by {}, and you are signed in as {}: push only your own commits, or let someone with admin rights here push it",
+                    "commit {short} is by {}, and you are signed in as {}: push only your own commits, or let a person with admin rights here push it",
                     c.by.display(),
                     by.display()
                 )));
@@ -774,80 +823,6 @@ impl Repo {
             q.extend(c.parents);
         }
         Ok(())
-    }
-
-    /// Refuses a parcel with what looks like a secret in a file that `to`
-    /// does not have yet, naming file, line and kind, never the secret. `sc`
-    /// refuses to commit such a file, but whoever pushes can use another
-    /// program, and what is here is public. Files are read one at a time, in
-    /// pieces. Asks `stop` before each; `false`: it was told to.
-    pub fn check_secrets(&self, to: &Repo, tip: &str, stop: impl Fn() -> bool) -> Result<bool> {
-        const NAMED: usize = 10;
-        let mut seen = HashSet::new();
-        let mut found = Vec::new();
-        let mut q = VecDeque::from([tip.to_string()]);
-        while let Some(id) = q.pop_front() {
-            if !seen.insert(id.clone()) || to.has_object(&id) {
-                continue;
-            }
-            let c = self.read_commit(&id)?;
-            let mut stack = vec![(c.tree, String::new(), 0usize)];
-            while let Some((t, at, depth)) = stack.pop() {
-                if !seen.insert(t.clone()) || to.has_object(&t) {
-                    continue;
-                }
-                if depth > MAX_DEPTH {
-                    return Err(RepoError::Corrupt(format!("tree {t}: nested too deeply")));
-                }
-                let node = self.read_tree_node(&t)?;
-                for (name, blob) in &node.files {
-                    if !seen.insert(blob.clone()) || to.has_object(blob) {
-                        continue;
-                    }
-                    if stop() {
-                        return Ok(false);
-                    }
-                    let mut s = crate::scan::Scanner::default();
-                    self.stream_blob(blob, |b| {
-                        s.feed(b);
-                        Ok(())
-                    })?;
-                    let bad = s.finish().findings.into_iter();
-                    if let Some(f) = bad
-                        .filter(|f| f.severity == crate::scan::Severity::Block)
-                        .min_by_key(|f| (f.line, f.column))
-                    {
-                        // The name is the pusher's text and goes to others.
-                        let path = format!("{at}{name}");
-                        found.push(format!(
-                            "{path:?} line {} in commit {} ({})",
-                            f.line,
-                            &id[..12],
-                            f.kind
-                        ));
-                    }
-                    if found.len() == NAMED {
-                        break;
-                    }
-                }
-                if found.len() == NAMED {
-                    q.clear();
-                    break;
-                }
-                let below = node.dirs.into_iter();
-                stack.extend(below.map(|(name, d)| (d, format!("{at}{name}/"), depth + 1)));
-            }
-            if found.len() < NAMED {
-                q.extend(c.parents);
-            }
-        }
-        if found.is_empty() {
-            return Ok(true);
-        }
-        Err(RepoError::Usage(format!(
-            "public files have what looks like a secret: {}. Nothing was pushed. Take it out of these commits, and replace the secret if others could see it",
-            found.join(", ")
-        )))
     }
 
     /// Takes `branch` from a parcel sealed with the host's branches, as
@@ -900,7 +875,7 @@ impl Repo {
 
     /// Remembers a host's repository (`sc://...`) as the remote.
     pub fn set_host_remote(&self, url: &str) -> Result<()> {
-        Ok(fs::write(self.dir.join("local").join("remote"), url)?)
+        self.put("local/remote", url.as_bytes())
     }
 
     /// The remembered remote, if it is a host's repository.
@@ -912,7 +887,7 @@ impl Repo {
 
     /// Where this working copy keeps a parcel while a pull runs.
     pub fn parcel_dir(&self) -> PathBuf {
-        self.dir.join("local").join("incoming")
+        self.dir.join(INCOMING)
     }
 }
 
@@ -1080,7 +1055,7 @@ mod tests {
                 let at = BTreeMap::from([("main".to_string(), tip.clone())]);
                 parcel.seal_parcel("main", &at, &[]).unwrap();
                 let go = || match net {
-                    true => parcel.land_parcel(to.root(), "main", &by),
+                    true => parcel.land_parcel(to.root(), "main", &by, Default::default()),
                     false => from.push(to.root(), "main", &by, None, None),
                 };
                 fs::create_dir_all(to.object_path(stop).join("x")).unwrap();

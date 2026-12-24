@@ -101,6 +101,10 @@ pub struct Why {
     /// The files that conflict.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
+    /// The summary can quote `.sc-visibility`: not for everyone where that
+    /// is private. Never written.
+    #[serde(skip)]
+    pub(super) quotes_rules: bool,
 }
 
 /// One branch in line, or done.
@@ -662,12 +666,8 @@ impl Repo {
         let t: Table = serde_json::from_slice(raw)
             .map_err(|_| RepoError::Corrupt("the host sent a queue that cannot be read".into()))?;
         let t = t.cleaned("the host's queue")?;
-        fs::create_dir_all(self.dir.join("local"))?;
         let raw = serde_json::to_vec(&t).map_err(|e| RepoError::Corrupt(e.to_string()))?;
-        Ok(vault::write_atomic(
-            &self.dir.join("local").join(HOST_QUEUE),
-            &raw,
-        )?)
+        self.put(Path::new("local").join(HOST_QUEUE), &raw)
     }
 
     /// Names the state of the line this repository knows.
@@ -824,11 +824,11 @@ impl Repo {
             e.entry = e.entry.take().map(Entry::cleaned).transpose()?;
             t.apply(e);
         }
-        fs::create_dir_all(self.dir.join(QUEUE_DIR))?;
+        self.inner()?.make(QUEUE_DIR)?;
         t.format = 1;
-        t.last = chain::append(&self.queue_path("log.jsonl"), &mut events)?;
+        t.last = chain::append(self, &self.queue_path("log.jsonl"), &mut events)?;
         let raw = serde_json::to_vec(&t).map_err(|e| RepoError::Corrupt(e.to_string()))?;
-        vault::write_atomic(&self.queue_path("state.json"), &raw)?;
+        self.put(self.queue_path("state.json"), &raw)?;
         Ok(r)
     }
 

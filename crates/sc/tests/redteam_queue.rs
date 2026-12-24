@@ -1359,23 +1359,30 @@ fn rv114_a_missing_tool_is_nobodys_fault() {
 }
 
 /// Nor is a shell that cannot be started, and `sc queue` says why nothing
-/// lands.
+/// lands. The shell is started by its full path, so an empty PATH does not
+/// stop it; too full an environment does: Linux gives a program's words and
+/// variables a quarter of the stack's size, here 512 KiB.
 #[test]
-#[cfg(unix)] // Windows finds its shell without a path.
+#[cfg(target_os = "linux")]
 fn rv114_a_check_that_cannot_start_is_nobodys_fault() {
-    let mut q = Q::new(&rules());
+    let long = "x".repeat(60_000);
+    let mut q = Q::new(&format!("branch main\ncheck t : {long}\n"));
     let e = q.put("a", &[("f", "x")]);
-    let run = |path: &str| {
-        std::process::Command::new(env!("CARGO_BIN_EXE_sc"))
+    let run = |full: bool| {
+        let mut c = std::process::Command::new("sh");
+        c.args(["-c", "ulimit -s 2048 && exec \"$0\" \"$@\""])
+            .arg(env!("CARGO_BIN_EXE_sc"))
             .args(["queue", "run", "--once", "--retries", "0"])
             .current_dir(q.w.root())
+            .env_clear()
             .env("SC_HOME", q.d.path().join("home"))
-            .env("PATH", path)
-            .env_remove("SC_AGENT")
-            .output()
-            .unwrap()
+            .env("PATH", std::env::var_os("PATH").unwrap());
+        for n in 0..if full { 4 } else { 0 } {
+            c.env(format!("FULL_{n}"), "x".repeat(120_000));
+        }
+        c.output().unwrap()
     };
-    let o = run("/nonexistent");
+    let o = run(true);
     let said = String::from_utf8_lossy(&o.stderr).to_string();
     assert!(
         !o.status.success() && said.contains("could not be started"),
@@ -1384,8 +1391,40 @@ fn rv114_a_check_that_cannot_start_is_nobodys_fault() {
     assert_eq!(q.state(e.id), QueueState::Waiting);
     let s = q.w.queue_status("main").unwrap();
     assert!(s.stopped.unwrap().contains("could not be started"));
-    assert!(run(&std::env::var("PATH").unwrap()).status.success());
+    assert!(run(false).status.success());
     assert_eq!(q.state(e.id), QueueState::Landed);
+}
+
+/// T220: what the queue keeps in the shared repository is written there, also
+/// when its folder was swapped for a link that leads out.
+#[test]
+#[cfg(unix)]
+fn t220_the_queues_folder_does_not_lead_out() {
+    let mut q = Q::new(&rules());
+    let e = q.put("a", &[("f", "x")]);
+    let (own, out) = (q.hub.join(".sc/queue"), q.d.path().join("out"));
+    fs::rename(&own, &out).unwrap();
+    let all = || {
+        let files = fs::read_dir(&out).unwrap().flatten();
+        let mut v: Vec<_> = files
+            .map(|f| (f.file_name(), fs::read(f.path()).unwrap()))
+            .collect();
+        v.sort();
+        v
+    };
+    let before = all();
+    std::os::unix::fs::symlink(&out, &own).unwrap();
+    assert!(q.w.queue_remove(e.id, &person("ann")).is_err());
+    let home = q.d.path().join("home");
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_sc"))
+        .args(["queue", "run", "--once"])
+        .current_dir(q.w.root())
+        .env("SC_HOME", home)
+        .env_remove("SC_AGENT")
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    assert!(before == all(), "it wrote outside");
 }
 
 /// Why a change could not be merged is said, where nothing is private.

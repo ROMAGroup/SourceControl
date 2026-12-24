@@ -20,7 +20,7 @@
 use super::{Repo, Result};
 use crate::crypto;
 use std::collections::{BinaryHeap, HashMap, HashSet};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write;
 
 /// Generations known in this process, and those not yet saved.
@@ -150,13 +150,15 @@ impl Repo {
         if dir.is_file() {
             let _ = fs::remove_file(&dir);
         }
-        let _ = fs::create_dir_all(&dir);
+        let Ok(dir) = self.inner().and_then(|d| Ok(d.make("local/commit-graph")?)) else {
+            return;
+        };
         for (shard, mut text) in shards {
             let path = self.shard_path(&shard);
             match fs::metadata(&path) {
                 // Too big to be read: start again rather than grow forever.
                 Ok(m) if m.len() > MAX_SHARD => {
-                    let _ = crate::vault::write_atomic(&path, b"");
+                    let _ = dir.put(&shard, b"");
                 }
                 // A torn last line: start on a fresh line, so the new
                 // entries are not glued onto it (RG2-8).
@@ -176,7 +178,7 @@ impl Repo {
                 }
                 _ => {}
             }
-            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+            if let Ok(mut f) = dir.append(&shard) {
                 let _ = f.write_all(text.as_bytes());
             }
         }
@@ -309,6 +311,11 @@ impl Repo {
     /// when it is taken; stops once nothing reachable only from `theirs` is
     /// left to visit.
     pub(super) fn range_fast(&self, ours: &str, theirs: &str) -> Result<Vec<String>> {
+        self.range_from(&[ours], theirs)
+    }
+
+    /// [`Repo::range_fast`], but from none of `ours`.
+    pub(super) fn range_from(&self, ours: &[&str], theirs: &str) -> Result<Vec<String>> {
         match self.try_range(ours, theirs)? {
             Ok(r) => Ok(r),
             Err(Inconsistent) => {
@@ -331,7 +338,7 @@ impl Repo {
         theirs: &str,
         fast: &[String],
     ) -> Result<Option<Vec<String>>> {
-        let exact = self.range_slow(ours, theirs)?;
+        let exact = self.range_slow(&[ours], theirs)?;
         if exact == fast {
             return Ok(None);
         }
@@ -341,7 +348,7 @@ impl Repo {
 
     fn try_range(
         &self,
-        ours: &str,
+        ours: &[&str],
         theirs: &str,
     ) -> Result<std::result::Result<Vec<String>, Inconsistent>> {
         const OURS: u8 = 1;
@@ -351,7 +358,8 @@ impl Repo {
         let mut heap: BinaryHeap<(u64, String)> = BinaryHeap::new();
         // How many queued commits carry only THEIRS; the walk ends at zero.
         let mut only_theirs = 0usize;
-        for (id, m) in [(ours, OURS), (theirs, THEIRS)] {
+        let ours = ours.iter().map(|id| (*id, OURS));
+        for (id, m) in ours.chain([(theirs, THEIRS)]) {
             let e = marks.entry(id.to_string()).or_insert(0);
             let before = *e;
             *e |= m;
@@ -492,8 +500,11 @@ impl Repo {
         Ok(self.ancestors(desc)?.contains(anc))
     }
 
-    fn range_slow(&self, ours: &str, theirs: &str) -> Result<Vec<String>> {
-        let have = self.ancestors(ours)?;
+    fn range_slow(&self, ours: &[&str], theirs: &str) -> Result<Vec<String>> {
+        let mut have = HashSet::new();
+        for id in ours {
+            have.extend(self.ancestors(id)?);
+        }
         let mut r: Vec<String> = self
             .ancestors(theirs)?
             .into_iter()
@@ -600,7 +611,7 @@ mod tests {
                 );
                 assert_eq!(
                     r.range_fast(a, b).unwrap(),
-                    r.range_slow(a, b).unwrap(),
+                    r.range_slow(&[a], b).unwrap(),
                     "seed {seed}: range({a}, {b})"
                 );
                 assert_eq!(
@@ -632,7 +643,7 @@ mod tests {
                 let a = &ids[rng.below(ids.len())];
                 let b = &ids[rng.below(ids.len())];
                 let fresh = Repo::open(d.path()).unwrap();
-                let truth = r.range_slow(a, b).unwrap();
+                let truth = r.range_slow(&[a], b).unwrap();
                 let got = fresh.range_fast(a, b).unwrap();
                 for c in &truth {
                     assert!(got.contains(c), "seed {seed}: range({a}, {b}) lost {c}");
@@ -715,7 +726,7 @@ mod tests {
                     );
                     let fresh = Repo::open(d.path()).unwrap();
                     let got = fresh.range_fast(a, b).unwrap();
-                    for c in r.range_slow(a, b).unwrap() {
+                    for c in r.range_slow(&[a], b).unwrap() {
                         assert!(got.contains(&c), "seed {seed}: range({a}, {b}) lost {c}");
                     }
                     plant(d.path(), &text);

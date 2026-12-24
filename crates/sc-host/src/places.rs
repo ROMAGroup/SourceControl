@@ -38,7 +38,7 @@ pub fn open(d: &DataDir, id: i64) -> Result<Repo, RepoError> {
     let setup = |e: DbError| RepoError::Setup(e.to_string());
     let at = path(d, id).map_err(setup)?;
     if at.exists() {
-        return Repo::open(&at);
+        return Ok(Repo::open(&at)?.served());
     }
     let all = all(d).map_err(setup)?;
     let _one = only_one(&all)?;
@@ -52,5 +52,5 @@ pub fn open(d: &DataDir, id: i64) -> Result<Repo, RepoError> {
         std::fs::rename(&new, &at)?;
         sync_dir(&all)?;
     }
-    Repo::open(&at)
+    Ok(Repo::open(&at)?.served())
 }

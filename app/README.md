@@ -5,8 +5,81 @@ It shows what `sc` reports and asks `sc` to do every action; no version
 control logic lives here. Agents can read, parse, drive and watch every
 screen (handbook standards/agent-operable-ui.md).
 
-So far: one screen, **Changes**, with the branch, changed files with their
-visibility, and recent history, from `sc status --json` and `sc log --json`.
+Six screens, with tabs between them (Ctrl+1 to Ctrl+6):
+- **Code**: the files, an editor, and the project's build, tests and other
+  commands with what they print; places in files that the output names open
+  with a press (`sc files`, `sc build`, `sc test`, `sc exec`, `sc jobs`).
+  Running a command saves what is open first, and Ctrl+S saves. A file that
+  someone else changed is never run over without asking.
+- **Changes**: what changed here and who may see it, the lines of each file,
+  commit, history, undo and redo, and settling a merge that clashes
+  (`sc status`, `diff`, `commit`, `log`, `show`, `undo`, `conflicts`,
+  `resolve`, `journal`, `merge --abort`). A merge that clashes in
+  `.sc-visibility` itself is settled with `sc`: until then nothing can be
+  listed, and the screen says which commands do it.
+- **Branches**: what each branch brings and whether it would merge or clash;
+  merge it, go to it, or make one (`sc overlap`, `merge`, `switch`).
+- **Agents**: give an agent a task in one of the agent programs installed
+  here, and see every run: how it ended and why, what to look at first, how
+  the build and tests went, what the agent says, the files it changed and
+  their lines, what is not on its branch, and what it reached outside. Merge
+  its work from here too, or stop it (`sc agent harnesses`, `agent run`,
+  `agent stop`, `agent list`, `agent show`, `overlap`, `merge`).
+- **Environment**: how the project is set up, built and tested, variables,
+  secrets (which are set, never what they are), settings, and what was
+  changed, by whom, with undo (`sc env`, `sc settings`).
+- **Imports**: what was brought in from elsewhere, its licence, what you
+  edited since, and what a person should look at before it ships. Look for
+  newer files, and update one import at a time (`sc origins list`,
+  `origins update`).
+
+A run started here has the settings of the Environment screen: every
+permission, in the sandbox, in its own copy of your last commit without
+private files. What a command lacked there is said with it. For anything
+else, such as a model or fewer sites, start it with `sc`; it shows here all
+the same. While a run works, or one started here is not listed yet, and
+Agents is showing, the app looks every 5 seconds whether one came or ended. A task that
+could not start comes back into the box of its repository, with the reason
+above it; when another is being written there, it comes after that one is
+started (`waiting` in the dump). When another repository was opened meanwhile,
+it waits there. What agents may reach is
+[docs/outside.md](../docs/outside.md#what-agents-may-reach).
+
+Looking for newer files changes nothing here, and works only for imports from
+GitHub. Beside Update stands what to know first: files where your edits and the
+newer ones meet, and a licence that changed. When only the licence changed,
+Update brings the record up to date. What was found goes away when the import
+is gone or came to another commit. An update keeps your edits and
+commits nothing: where they meet the newer ones the app says how many files
+need you, and Changes shows all that came.
+
+The repository's name in the rail (Ctrl+O) leads to the ones opened before and
+to the folders of this computer, to open another or to start one. The last
+eight are kept in `app-recent.json` in the person's own SourceControl folder
+(`$SC_HOME`, else `~/.sc`). What was typed about the changes, a
+task for an agent and files that are not saved wait in their repository until
+the app closes. A repository is not started
+inside another one, nor in the home folder, where `sc` keeps its settings.
+
+What is chosen in a list opens beside it; in a window under 900 px it covers
+the list, and Back or Escape returns. F5 or Ctrl+R reads again; so does coming
+back to the window. Tab stops at a run or a list of imports that is taller than
+its box, and the arrows, Page Up and Down, Home and End scroll it. Ctrl+Enter
+commits from the message box and starts the agent from the task box.
+
+Before it changes anything, a screen looks again. A commit stops when the
+branch, its last commit or the merge is another one, when a file is new or
+changed in another way, or when the lines that are open are others now. New
+lines in a file that is listed but not open go along. Undo and leaving a merge
+stop when the branch, its last commit or the merge is another one; taking a
+side also when the file was edited since. A merge stops when either branch
+has another last commit; making a branch when you are on another one; an
+update when it would bring something else than was shown. It then does nothing
+and says so.
+A second press within 0.7 seconds of a change to what is under it is ignored
+(event `ignored`). Opening or closing something is such a change, and so is
+anything done or refused on Branches, and an update. Merge also waits that long
+after it comes on the screen. Wait, or look for the event.
 
 ## Build and test
 ```sh
@@ -21,6 +94,9 @@ Without `SC_BIN` the test against a real `sc` is skipped; CI sets it.
 
 Not there yet:
 - An installer, and a macOS folder (macOS is paused).
+- In the editor: finding in one file, several cursors, language servers, a
+  debugger. Files over 60,000 letters have no colours; over 4 MB they do not
+  open.
 - The scrolling budget in [docs/ui/engine.md](../docs/ui/engine.md) is not
   measured yet.
 
@@ -31,21 +107,24 @@ flutter build windows --release    # or linux; needs that system's C++ tools
 ```
 The program is in `build/windows/x64/runner/Release/` (`sourcecontrol.exe`)
 or `build/linux/x64/release/bundle/` (`sourcecontrol`). Put `sc` in the same
-folder, or say where it is with `--sc` or `SC_BIN`. Start it in a repository,
-or with `--repo DIR`.
+folder, or say where it is with `--sc` or `SC_BIN`. Start it in a repository
+or with `--repo DIR`; started anywhere else, as from a menu, it opens the last
+one. `--screen branches` opens on another screen (it starts on Code).
 `linux/` and `windows/` are what `flutter create` makes; only names changed.
 `platforms.yml` builds and starts both.
 
 ## For agents
 | Need | How |
 |---|---|
-| Read a control | `Semantics.identifier`: `refresh`, `branch`, `error`, `change:<path>`, `commit:<first 12 of id>`. |
-| Parse the screen | `ChangesModel.dumpState()`, schema `roma.ui-state/1`; in a running app the `ext.roma.state` service extension (with `--agent`), or `--dump-state` to print it once and exit. |
-| Find a row far down | Only rows near the screen exist as controls; the state dump lists all of them. Scroll to one before acting: `tester.scrollUntilVisible(row, 400, scrollable: find.byType(Scrollable).first, maxScrolls: 10000)`; for a row above, make 400 negative. |
-| Act | Tap by identifier (`find.bySemanticsIdentifier`), or Tab and Enter. The same reads work without the app: `sc status --json`, `sc log --json`. |
+| Read a control | `Semantics.identifier`. Everywhere: `open-folder`, `branch`, `screen:<name>`, `refresh`, `error`, `notice`, `dismiss`, `back`, `file:<path>`, `diff`. Code: `find`, `search`, `clear-find`, `create`, `folder:<path>`, `hit:<path>:<line>`, `open:<path>`, `editor`, `save`, `revert`, `overwrite`, `close`, `delete`, `task:<name>`, `command`, `run`, `stop`, `job:<id>`, `place:<path>:<line>`. Changes: `change:<path>`, `message`, `commit`, `commit-public`, `filter`, `undo`, `commit:<first 12 of id>`, `older`, `take-ours`, `take-theirs`, `take-both`, `take-asks`, `take-yes`, `take-no`, `merge`, `abort-merge`, `abort-merge-yes`, `keep-merging`. Branches: `on:<branch>`, `new-branch`, `create-branch`, `switch`, `merge`. Agents: `task`, `harness:<name>`, `start`, `run:<id>`, `stop-run`, `merge`. Environment: `line:<line>`, `line`, `put-line`, `drop-line`, `var-name`, `var-value`, `set-var`, `use-var:<name>`, `remove-var:<name>`, `secret:<name>`, `secret-name`, `secret-value`, `set-secret`, `remove-secret:<name>`, `setting:<name>[:<value>]`, `save-setting:<name>`, `reset-setting:<name>`, `undo:<id>`. Imports: `look`, `import:<record>`, `update:<record>`. Folders: `recent:<path>`, `typed`, `go`, `up`, `folder:<path>`, `open-here`, `make-here`, `keep-folder`. |
+| Parse the screen | `AppModel.dumpState()` (the screen showing; `--screen NAME` for another), schema `roma.ui-state/1`; in a running app the `ext.roma.state` service extension (with `--agent`), or `--dump-state` to print it once and exit. Each open file has `read`: the `sc` command that prints its lines. |
+| Find a row far down | Only rows near the screen exist as controls; the state dump lists all of them. Scroll to one before acting: `tester.scrollUntilVisible(row, 400, scrollable: find.descendant(of: find.byType(CustomScrollView).first, matching: find.byType(Scrollable)).first, maxScrolls: 10000)`; for a row above, make 400 negative. |
+| Act | Tap by identifier (`find.bySemanticsIdentifier`), or Tab and Enter. The same reads work without the app: `sc status --json`, `sc diff --json --patch --path=FILE`, `sc log --json`, `sc overlap --json`, `sc agent list --json`, `sc agent show RUN --json`, `sc origins list --json`, `sc files list --json`, `sc env show --json`, `sc jobs list --json`. |
 | Watch | `--agent` writes one JSON line per action, state change and error to stderr, `shown` once the first frame is on the screen, and `broken` when the app itself fails. |
-| Simulate | `FakeScSource` and an injected clock (see `test/`). |
+| Start an agent | Write in `task`, tap `harness:<name>` unless `harness` in the dump is the one you want, tap `start`. The new run is the first of `runs`; its `outcome` is `running` until it ends. Tap `run:<id>` to fill `reached` (or `unreached`, when that could not be read) and `work`, then `merge` takes it; `stop-run` ends one that is still working. |
+| Update an import | Tap `look`, read `newer`, `newer_conflicts` and `newer_warnings` of the import, then tap `update:<record>`. |
+| Simulate | `FakeScSource`, `FakeAgentsSource`, `FakeCodeSource`, a `Disk` of made-up folders and an injected clock (see `test/`). |
 
 Rules: every tappable widget has an identifier that is also in the state
-dump (a test fails otherwise); the dump holds paths and messages, never file
-contents; only SDK packages, so a new package is named in the PR with why.
+dump (a test fails otherwise); the dump holds paths, messages, tasks,
+settings and what agents said, never file contents, output or secrets; only SDK packages, so a new package is named in the PR with why.

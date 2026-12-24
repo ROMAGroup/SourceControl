@@ -625,6 +625,11 @@ impl Handle {
     pub fn stop(&self) -> bool {
         self.0.load(SeqCst)
     }
+
+    /// The same, for work that looks by itself.
+    pub fn flag(&self) -> Arc<AtomicBool> {
+        self.0.clone()
+    }
 }
 
 /// What a job also changes in the database, in the write that ends it: then

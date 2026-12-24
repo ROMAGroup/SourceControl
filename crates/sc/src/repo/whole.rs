@@ -63,7 +63,7 @@ impl Repo {
     /// that wait to land. Asked for before [`Repo::object_ids`], which then
     /// has what they need.
     pub fn roots(&self) -> Result<Vec<String>> {
-        let mut all: Vec<String> = self.read_refs()?.branches.into_values().collect();
+        let mut all: Vec<String> = self.read_refs()?.branches.values().cloned().collect();
         all.extend(self.queue_waits()?.0);
         Ok(all)
     }

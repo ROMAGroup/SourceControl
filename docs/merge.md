@@ -27,7 +27,11 @@ each conflicting file:
 - every conflicting region with its **base, ours and theirs** text;
 - the **commits on each side that changed the file**: who (agent, model,
   person) and their message, so a resolver knows what each side wanted;
-- what is in the working tree now and how to settle it.
+- what the merge left in the working tree and how to settle it;
+- how the file stands **now**: `marks` (the merge's lines are still in it, so
+  `sc commit` refuses it) and `edited` (someone worked on it since, and
+  `sc resolve` would replace that). When one side deleted the file,
+  `deleted_by` says which: taking that side deletes it.
 
 `sc resolve <path> --take ours|theirs|both` settles a file from that data
 without editing markers. Editing the file by hand still works. `sc commit`
@@ -59,17 +63,28 @@ for weakened tests, a passing signed check result, and no freeze; a shared
 remote checks the same things again when the merge is pushed
 ([governance.md](governance.md), [integrity.md](integrity.md)).
 
+Rules that would let everyone read what this branch keeps closed wait for a
+person (`--allow-exposure`), unless one agreed when they were committed. In a
+merge the side that closed something since the two parted is heard, whichever
+side's rules are kept. The same goes for a push, a pull and an import, and for
+a new branch, which is compared with where it left the others.
+
 ## Commands
 | Command | Does |
 |---------|------|
 | `sc merge <branch>` | Merges; commits at once if clean and checks pass |
 | `sc merge <branch> --preview` | Says what would happen |
-| `sc overlap` | Forecast for every other branch |
+| `sc overlap [branch]` | Forecast for every other branch, or one |
 | `sc conflicts [--json]` | The conflicts of the merge in progress, as data |
 | `sc resolve <path> --take ours\|theirs\|both` | Settles one file |
 | `sc merge --abort` | Restores the files |
 
 Exit code 1 means conflicts (or a would-be conflict); 0 means clean.
+
+A merge in progress is yours, on this computer and in this folder: `sc commit`
+and `sc resolve` refuse one that something else wrote or changed, because the
+commit that ends it runs the project's checks (T221). After moving the folder
+in the middle of a merge, abort it and merge again.
 
 ## Limits
 - Word-level merging can produce a line neither side wrote and that does

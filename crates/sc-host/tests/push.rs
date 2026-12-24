@@ -2670,10 +2670,9 @@ fn t364_a_lander_that_lies_is_not_believed() {
     assert!(say(vec![as_(Some(&of(1).commit))]).unwrap());
     assert_eq!(of(1).state, sc::repo::QueueState::Landed);
     let mut e = of(2);
-    e.why = Some(sc::repo::Why {
-        kind: "\x1b[2Jbad".into(),
-        ..Default::default()
-    });
+    let mut why = sc::repo::Why::default();
+    why.kind = "\x1b[2Jbad".into();
+    e.why = Some(why);
     assert!(say(vec![event("sent-back", Some(e))]).unwrap());
     assert_eq!(of(2).state, sc::repo::QueueState::SentBack);
     let kind = |r: Repo| r.queue_entry(2).unwrap().why.unwrap().kind;

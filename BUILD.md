@@ -122,9 +122,12 @@ this size that runs by itself.
   asked what. Include a red-team pass on its API.
 
 ## 5. Built-in development environment
-**Started**: agents and people can read the web within limits and bring in
-GitHub repositories ([docs/outside.md](docs/outside.md), which plans agent
-runs).
+**Started**: a project's build, tests, variables, secrets and settings;
+agents with every permission that work until everything passes, in the
+harness you choose or from another computer; an editor, output and
+environment in the app ([docs/environment.md](docs/environment.md)).
+Missing: the sandbox for its commands on Windows and macOS, many machines at once, a debugger and
+language servers in the editor.
 - **Need:** a development environment that is part of SourceControl, not an
   add-on: people can write and test code in it, and agents can run massive
   parallel operations (builds, tests, edits across many workspaces) quickly.
@@ -217,8 +220,9 @@ for each repository, people and agents apart. Left: paths, roles.
 **Built (offline)**: `sc git import` and `sc git export`; a round trip
 keeps every all-public Git commit identical (docs/git-bridge.md). Left:
 Git LFS, symlinks and submodules; files over 2 GiB.
-- **Need:** import existing Git repositories (ROMA's are on GitHub today) and
-  export back, so the studio can move over gradually.
+- **Need:** import existing Git repositories (ROMA's are on GitHub today), and
+  export to a folder, so that nobody is locked in. Never a push to GitHub
+  (studio lead, 2026-12-23).
 - **Done when:** a round trip Git -> SourceControl -> Git keeps history and
   file contents identical for public files.
 
