@@ -100,6 +100,10 @@ and stops nothing else.
   whoever was taken out since is in it. They get nothing sealed under a newer
   key, but anyone who only knows the old ring still seals for them, until the
   newer one is there.
+- Packs that came after such a backup are sent again by whoever still has them.
+  Someone who may push and knows the commit's token can be first and put rubbish
+  in that place. Then those files of that commit don't get there again, and
+  whoever never pulled them has to ask the one who has them.
 - `sc` of before wrote names of private tests, and a hash of what was printed,
   into check results. It takes both out before it sends such a result. It cannot
   change a signed one, so that one is not sent: run `sc verify` again.

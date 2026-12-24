@@ -1778,6 +1778,39 @@ fn t269_offers_without_end_are_slowed_and_end_with_the_token() {
     w.end();
 }
 
+/// Nor does a pull go on: not even with what else there is to have.
+#[test]
+fn t269_a_pull_ends_with_its_token_while_it_is_asked_what_it_wants() {
+    let w = World::new(|_| {});
+    let (id, bob) = w.h.token("bob");
+    let a = fresh(&w.work.join("a"), "bob");
+    w.remote(&bob, "game").push(&a, "main").unwrap();
+    w.rt.block_on(async {
+        let mut c = raw_hello(&w, &bob).await;
+        let ask = Ask::Fetch {
+            branches: Vec::new(),
+            repository: "game".into(),
+            have: Vec::new(),
+            also: Vec::new(),
+        };
+        c.send(&sc::sync::frame(Kind::Ask, 1, &ask).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(c.recv().await.unwrap().unwrap().kind, Kind::Answer);
+        assert_eq!(c.recv().await.unwrap().unwrap().kind, Kind::Offer);
+        w.h.db
+            .write("revoke", LONG, move |tx| accounts::revoke(tx, id))
+            .unwrap();
+        c.send(&Frame::new(Kind::Want, 1, Vec::new()).unwrap())
+            .await
+            .unwrap();
+        let f = c.recv().await.unwrap().unwrap();
+        assert_eq!(f.kind, Kind::Error);
+        assert_eq!(sc::sync::read::<Fault>(&f).unwrap().kind, FaultKind::SignIn);
+    });
+    w.end();
+}
+
 #[test]
 fn t235_transfers_are_slowed_to_their_rate_and_not_refused() {
     let w = World::new(|s| {

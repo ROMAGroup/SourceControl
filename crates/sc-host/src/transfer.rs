@@ -281,6 +281,7 @@ impl Conn {
             let list = packet::id_list(part).ok_or(Bye::Silent)?;
             self.frame(Kind::Offer, s, list).await?;
             let (f, _room) = self.next(s).await?;
+            self.may(s, repository, Permission::Read).await?;
             let ids = Some(&f)
                 .filter(|f| f.kind == Kind::Want)
                 .and_then(|f| packet::wants(&f.payload));
