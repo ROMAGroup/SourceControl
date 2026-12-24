@@ -16,6 +16,7 @@ import 'package:sc_app/folders_model.dart';
 import 'package:sc_app/main.dart';
 import 'package:sc_app/parts.dart';
 import 'package:sc_app/sc_source.dart';
+import 'package:sc_app/code_source.dart';
 import 'package:sc_app/theme.dart';
 
 import 'helpers.dart' as h;
@@ -97,6 +98,35 @@ class SlowSource extends FakeAgentsSource {
   Future<void> start(String task, String harness) async {
     started.add((task, harness));
     await run?.future;
+  }
+}
+
+/// Stopping a run leaves [then] of it.
+class StopSource extends FakeAgentsSource {
+  StopSource(FakeAgentsSource f, this.then)
+    : super(runsValue: f.runsValue, harnessesValue: f.harnessesValue);
+  final AgentRun then;
+
+  @override
+  Future<void> stop(String run) async {
+    stopped.add(run);
+    runsValue = [
+      for (final r in runsValue)
+        if (r.id == run) then else r,
+    ];
+  }
+}
+
+/// What a merge would do takes until the test says so.
+class SlowForecast extends FakeScSource {
+  SlowForecast(FakeScSource f)
+    : super(statusValue: f.statusValue, others: f.others, patches: f.patches);
+  Completer<void>? gate;
+
+  @override
+  Future<Forecast> forecast(String branch) async {
+    await gate?.future;
+    return super.forecast(branch);
   }
 }
 
@@ -215,16 +245,16 @@ void main() {
   }
 
   testWidgets('without an sc to run, every screen says what to do', (t) async {
-    final m = appOf(
-      CliAgentsSource(NoScSource(repo: '.')),
-      repo: NoScSource(repo: '.'),
+    final none = NoScSource(repo: '.');
+    final m = AppModel(
+      modelsOf(none, agents: CliAgentsSource(none), code: CliCodeSource(none)),
     );
     await t.pumpWidget(ScApp.all(app: m));
-    for (final s in [Screen.agents, Screen.imports]) {
+    for (final s in Screen.values) {
       await m.show(s);
       await t.pumpAndSettle();
       expect(m.dumpState()['error'], contains('Put it beside'), reason: s.name);
-      expect(find.textContaining('Nothing could be read here'), findsOneWidget);
+      expect(find.textContaining('Nothing could be read here'), findsWidgets);
       expect(find.textContaining('Press Refresh to read'), findsNothing);
     }
   });
@@ -1564,33 +1594,41 @@ void main() {
         ..runsValue = [
           runLike({
             'sent_back': 2,
-            'notes': ['the agent changed how this project is tested'],
+            'notes': ['the agent changed how this project\u202e is tested'],
             'checks': [
-              {'name': 'build', 'passed': true, 'seconds': 1.25, 'job': 'x'},
+              {
+                'name': 'bu\u202eild',
+                'passed': true,
+                'seconds': 1.25,
+                'job': 'x',
+              },
               {'name': 'test', 'passed': false, 'seconds': 3, 'job': 'y'},
             ],
           }),
-          runLike({'id': 'plain', 'merged': true, 'no_commands': 'no sandbox'}),
+          runLike({
+            'id': 'plain',
+            'merged': true,
+            'no_commands': 'no sandbox',
+            'files': <Object?>[],
+          }),
         ],
     );
     await tester.pumpWidget(ScApp.all(app: m));
     await m.refresh();
     await m.agents.select(a);
     await tester.pumpAndSettle();
-    expect(find.text('build passed in 1.3 s'), findsOneWidget);
+    expect(find.textContaining('ild passed in 1.3 s'), findsOneWidget);
+    expect(find.textContaining('\u202e'), findsNothing);
     final failed = tester.widget<Text>(find.text('test failed in 3.0 s'));
     expect(failed.style!.color, Tokens.light.error);
     expect(find.textContaining('sent back 2 times'), findsOneWidget);
     expect(find.text('Look at this first'), findsOneWidget);
-    expect(
-      find.text('the agent changed how this project is tested'),
-      findsOneWidget,
-    );
+    expect(find.textContaining('the agent changed how'), findsOneWidget);
     expect(find.text('Done, look first'), findsNWidgets(2));
     expect((m.dumpState()['runs']! as List).first, {
       ...(m.dumpState()['runs']! as List).first as Map,
       'needs_you': true,
-      'checks': {'build': true, 'test': false},
+      'checks': {'bu\u202eild': true, 'test': false},
       'sent_back': 2,
       'merged': false,
     });
@@ -1601,7 +1639,10 @@ void main() {
     }
     expect(find.textContaining('sent back'), findsNothing);
     expect(find.textContaining(' · merged'), findsOneWidget);
-    expect(find.text('no sandbox'), findsOneWidget);
+    expect((m.dumpState()['runs']! as List).last, {
+      ...(m.dumpState()['runs']! as List).last as Map,
+      'no_commands': 'no sandbox',
+    });
   });
 
   group('stopping a run', () {
@@ -1611,13 +1652,94 @@ void main() {
       'more_files': 0,
     });
 
+    test('says what became of its work, and no more', () async {
+      const none = {'files': <Object?>[], 'more_files': 0};
+      for (final (then, says) in [
+        ({'outcome': 'stopped'}, 'What it did so far is on its branch.'),
+        ({...none, 'outcome': 'stopped'}, 'It had changed nothing.'),
+        (
+          {
+            'outcome': 'stopped',
+            'left_out': ['key.pem'],
+          },
+          'Not all it did is on its branch',
+        ),
+        ({...none, 'outcome': 'refused'}, 'It ended: Refused.'),
+        ({'outcome': 'done'}, 'It ended: Done.'),
+        ({...none, 'outcome': 'running'}, 'It is being stopped.'),
+      ]) {
+        final m = appOf(StopSource(fake()..runsValue = [works], runLike(then)));
+        await m.agents.refresh();
+        await m.agents.select(a);
+        await m.agents.stop();
+        expect(m.agents.notice, contains(says), reason: '$then');
+        final branch = m.agents.notice!.contains('did so far is on its branch');
+        expect(branch, then.length == 1 && then['outcome'] == 'stopped');
+        m.dispose();
+      }
+    });
+
+    testWidgets('its button waits while something else is done', (t) async {
+      big(t);
+      final handle = t.ensureSemantics();
+      final source = SlowSource(fake()..runsValue = [works]);
+      final m = appOf(source);
+      await t.pumpWidget(ScApp.all(app: m));
+      await m.refresh();
+      await m.agents.select(a);
+      await t.pumpAndSettle();
+      expect(onScreen(t).tappable, contains('stop-run'));
+      expect(dumped(m), containsAll(onScreen(t).tappable));
+      source.list = Completer();
+      final reading = m.agents.refresh();
+      await t.pump();
+      expect(m.agents.held, isTrue);
+      expect(t.widget<Btn>(find.widgetWithText(Btn, 'Stop')).onPressed, isNull);
+      final stop = m.agents.controls().firstWhere((c) => c.id == 'stop-run');
+      expect(stop.enabled, isFalse);
+      await m.agents.stop();
+      source.list!.complete();
+      await reading;
+      expect(source.stopped, isEmpty);
+      handle.dispose();
+      m.dispose();
+      await t.pumpWidget(const SizedBox());
+    });
+
+    test('Merge that comes late takes no click meant for it', () async {
+      var now = fixedClock();
+      final source = fake()..runsValue = [works];
+      final repo = SlowForecast(repoOf());
+      final m = modelsOf(repo, agents: source, clock: () => now).agents;
+      await m.refresh();
+      await m.select(a);
+      now = now.add(const Duration(seconds: 9));
+      source.runsValue = [runLike(const {})];
+      repo.gate = Completer();
+      final reading = m.refresh();
+      await Future<void>.delayed(Duration.zero);
+      now = now.add(const Duration(seconds: 2));
+      expect(m.canMerge, isFalse);
+      repo.gate!.complete();
+      await reading;
+      expect(m.canMerge, isTrue);
+      await m.merge();
+      expect(repo.did, isEmpty);
+      now = now.add(const Duration(seconds: 1));
+      await m.merge();
+      expect(repo.did, ['merge agent/robot-1222-aaaaaa']);
+    });
+
     testWidgets('ends it, once and only from its own view', (tester) async {
       big(tester);
-      final source = fake()
-        ..runsValue = [
-          works,
-          runLike({'id': 'ended'}),
-        ];
+      final source = StopSource(
+        fake()
+          ..runsValue = [
+            works,
+            runLike({'id': 'ended'}),
+          ],
+        runLike({'outcome': 'stopped'}),
+      );
       final m = appOf(source);
       await tester.pumpWidget(ScApp.all(app: m));
       await m.refresh();
@@ -1724,6 +1846,29 @@ void main() {
     expect(work['from'], '8def2f8eb675247ac1c640ef', reason: 'its start');
     expect(at('merge'), findsNothing);
   });
+
+  test(
+    'files that another branch lacks are not those of a merged run',
+    () async {
+      final repo = repoOf();
+      Forecast to(String base, String outcome) => Forecast(
+        branch: 'agent/robot-1222-aaaaaa',
+        tip: 'bbbb',
+        base: base,
+        outcome: outcome,
+      );
+      String from(AgentsModel m) =>
+          (m.dumpState()['work']! as Map)['from'] as String;
+      repo.others = [to('older', 'would-merge')];
+      final m = modelsOf(repo, agents: fake()).agents;
+      await m.refresh();
+      await m.select(a);
+      expect(from(m), 'older', reason: 'what a merge into this one brings');
+      repo.others = [to('bbbb', 'up-to-date')];
+      await m.refresh();
+      expect(from(m), '8def2f8eb675247ac1c640ef', reason: 'its own start');
+    },
+  );
 
   testWidgets('a merge that clashes leads from Agents to Changes', (
     tester,
@@ -2170,6 +2315,24 @@ void main() {
       await sc.start('x', 'robot');
       final args = File('${sc.sc.repo}/args').readAsLinesSync();
       expect(args, ['agent', 'run', '-', '--harness', 'robot', '--json']);
+    });
+
+    test('a run is stopped by its id', () async {
+      final sc = saying('printf "%s\\n" "\$@" > args\necho "{}"\n');
+      await sc.stop('robot-1');
+      final args = File('${sc.sc.repo}/args').readAsLinesSync();
+      expect(args, ['agent', 'stop', 'robot-1', '--json']);
+      final bad = saying('echo "sc: it is over" >&2\necho "{}"\nexit 1\n');
+      await expectLater(bad.stop('robot-1'), throwsA(isA<ScError>()));
+    });
+
+    test('which agent program is the usual one is read', () {
+      Harness of(Object? usual) =>
+          Harness.fromJson({'name': 'x', 'program': '/x', 'default': usual});
+      expect(
+        [of(true).usual, of(false).usual, of(null).usual],
+        [true, false, false],
+      );
     });
 
     test('one record that cannot be read does not hide the others', () async {

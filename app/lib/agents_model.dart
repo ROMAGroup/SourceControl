@@ -249,12 +249,23 @@ class AgentsModel extends ScreenModel with BranchWork {
     await readWork();
   }
 
-  /// Ends the chosen run. What it did so far is on its branch then.
+  /// Ends the chosen run. What became of its work, the run says then.
   Future<void> stop() async {
     final r = run;
     if (r == null || !r.canStop || held || tooSoon('stop-run')) return;
     if (await perform('stop-run', () => source.stop(r.id), {'run': r.id})) {
-      notice = 'Stopped. What it did so far, if anything, is on its branch.';
+      final now = runs.where((x) => x.id == r.id).firstOrNull;
+      notice = switch (now) {
+        null => 'It was stopped.',
+        _ when now.works => 'It is being stopped.',
+        _ when now.outcome != 'stopped' =>
+          'It ended: ${now.ending}. Look at the run before you go on.',
+        _ when now.leftOut.isNotEmpty =>
+          'Stopped. Not all it did is on its branch: the run says what is not.',
+        _ when now.changed > 0 =>
+          'Stopped. What it did so far is on its branch.',
+        _ => 'Stopped. It had changed nothing.',
+      };
       changed();
     }
   }

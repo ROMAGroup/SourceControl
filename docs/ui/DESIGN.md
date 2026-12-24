@@ -60,8 +60,8 @@ Shift+Tab leaves, so the keyboard is never stuck. "(not saved)" in words.
 ### Badges (app)
 Longer than 200px, or a third of a narrow window, is cut with an ellipsis, so
 the path beside it stays. What it said is then whole in the text below it.
-A run is red when it went wrong, amber when it left files out, green when it
-is done, blue while it works, each with its word.
+A run is red when it went wrong, amber when it left files out or says to look
+first, green when it is done, blue while it works, each with its word.
 ### Rail (app)
 Which repository, which branch, the tabs, Refresh: the same on every screen.
 In a narrow window the program's own name goes first.

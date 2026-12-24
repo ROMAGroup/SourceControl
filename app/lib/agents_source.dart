@@ -297,7 +297,8 @@ abstract interface class AgentsSource {
   /// Ends when the run does.
   Future<void> start(String task, String harness);
 
-  /// Ends it now. What it did so far goes on its branch.
+  /// Ends it now. What it did so far goes on its branch, unless it is
+  /// refused.
   Future<void> stop(String run);
   Future<List<Import>> imports();
 
@@ -342,7 +343,7 @@ class CliAgentsSource implements AgentsSource {
 
   @override
   Future<void> stop(String run) =>
-      sc.run(['agent', 'stop', run], (_) {}, okCodes: const {0, 1});
+      sc.run(['agent', 'stop', run], (_) {}, okCodes: const {0});
 
   /// Exit 1 says that a record could not be read; the others are there.
   @override

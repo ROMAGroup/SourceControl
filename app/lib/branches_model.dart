@@ -21,6 +21,9 @@ mixin BranchWork on ScreenModel {
 
   String? _branch, _from;
 
+  /// Where it started, when who opened it knew.
+  String? _start;
+
   /// The commit of the branch that is shown: its name may be another one's
   /// by now.
   String? _tip;
@@ -62,7 +65,7 @@ mixin BranchWork on ScreenModel {
   void openWork(String? branch, {String? from, Forecast? known}) {
     _ask++;
     _branch = branch;
-    _from = from;
+    _from = _start = from;
     _tip = known?.tip;
     files = null;
     cannot = null;
@@ -82,7 +85,7 @@ mixin BranchWork on ScreenModel {
       // What is merged is this commit, so its files are the ones to show.
       would = await repo.forecast(branch);
       // Of one that is merged already: what it brought, when that is known.
-      from = would.outcome == 'up-to-date' ? _from ?? would.base : would.base;
+      from = would.outcome == 'up-to-date' ? _start ?? would.base : would.base;
       f = from == null ? const [] : await repo.between(from, would.tip);
     } on ScError catch (e) {
       why = e.message;
@@ -92,9 +95,12 @@ mixin BranchWork on ScreenModel {
       _from = from;
       _tip = would.tip;
     }
+    final could = canMerge;
     files = f;
     forecast = would;
     cannot = why;
+    // Something else could be where Merge comes.
+    if (canMerge && !could) moved();
     if (shownChange == null) closeFile();
     changed();
     if (_open.path != null) await _readFile();

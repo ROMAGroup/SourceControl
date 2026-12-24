@@ -327,10 +327,6 @@ class _Run extends StatelessWidget {
                         style: TextStyle(color: c.passed ? null : t.error),
                       ),
                   ],
-                  if (run.noCommands case final w?) ...[
-                    head('It could run no commands'),
-                    Text(paragraphs(w)),
-                  ],
                   if (run.why?.trim() case final w?
                       when w.isNotEmpty && w != run.summary.trim()) ...[
                     head('Why'),
