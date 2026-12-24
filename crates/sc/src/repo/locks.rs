@@ -137,6 +137,12 @@ pub(super) fn clean_by(b: &By) -> By {
     }
 }
 
+fn private_lock(p: &str, how: &str) -> RepoError {
+    RepoError::Usage(format!(
+        "{p} is {how}: a lock names its file in the shared repository, so only public files can be locked for now (docs/locks.md)"
+    ))
+}
+
 fn not_a_directory(p: &str) -> RepoError {
     RepoError::Usage(format!("{p} is a directory: lock the files in it"))
 }
@@ -300,22 +306,37 @@ impl Repo {
     /// a lock does that in plaintext, so only public files, and no private
     /// directory, can have one. Asked before anything leaves this copy.
     pub fn check_public(&self, paths: &[String]) -> Result<()> {
+        self.check_public_but(paths, &self.private_names()?)
+    }
+
+    /// The files of the current commit that are private, as far as this side
+    /// can see. The rules may have been opened since, by whoever may push.
+    fn private_names(&self) -> Result<HashSet<String>> {
+        let head = self.head_here_visible(None)?;
+        let private = head.iter().filter(|(_, e)| e.class != Class::Public);
+        Ok(private.map(|(p, _)| fold_name(p)).collect())
+    }
+
+    fn check_public_but(&self, paths: &[String], private: &HashSet<String>) -> Result<()> {
         let pol = Policy::load(&self.root)?;
         for p in paths {
             check_stored_path(p)
                 .map_err(|_| RepoError::Usage(format!("{p:?} is not a path in this repository")))?;
             for q in [p.clone(), format!("{p}/_")] {
                 match pol.classify(&q) {
+                    Class::Public if private.contains(&fold_name(p)) => {
+                        return Err(private_lock(p, "private in the current commit"));
+                    }
                     Class::Public => {}
                     c => {
-                        return Err(RepoError::Usage(format!(
-                            "{p} is {}: a lock names its file in the shared repository, so only public files can be locked for now (docs/locks.md)",
+                        return Err(private_lock(
+                            p,
                             if c == Class::Never {
                                 "never stored"
                             } else {
                                 "private"
-                            }
-                        )));
+                            },
+                        ));
                     }
                 }
             }
@@ -332,8 +353,12 @@ impl Repo {
         let known: HashSet<String> = (self.file_locks()?.iter())
             .map(|l| fold_name(&l.path))
             .collect();
+        let private = self.private_names()?;
         let may = |p: &String| {
-            known.contains(&fold_name(p)) || self.check_public(std::slice::from_ref(p)).is_ok()
+            known.contains(&fold_name(p))
+                || self
+                    .check_public_but(std::slice::from_ref(p), &private)
+                    .is_ok()
         };
         Ok(paths.iter().filter(|p| may(p)).cloned().collect())
     }
@@ -350,9 +375,28 @@ impl Repo {
             Some(h) => Some(self.public_snapshot(&h, &self.read_commit(&h)?)?),
             None => None,
         };
+        // Its own rules, where a client did not ask its own.
+        let rules = match head.as_ref().map(|s| s.get(policy::POLICY_FILE)) {
+            None => None,
+            Some(None) => Some(Policy::parse("")?),
+            Some(Some(e)) => {
+                let raw = self.get_object("blob", &e.key)?;
+                Policy::parse(&String::from_utf8_lossy(&raw)).ok()
+            }
+        };
         for p in paths {
             check_stored_path(p)
                 .map_err(|_| RepoError::Usage(format!("{p:?} is not a path in this repository")))?;
+            let closed = |r: &Policy| {
+                [p.clone(), format!("{p}/_")]
+                    .iter()
+                    .any(|q| r.classify(q) != Class::Public)
+            };
+            if rules.as_ref().is_some_and(closed)
+                && !head.as_ref().is_some_and(|s| s.contains_key(p))
+            {
+                return Err(private_lock(p, "not public by the rules on the main line"));
+            }
             let dir_prefix = format!("{}/", fold_name(p));
             let is_dir = head
                 .as_ref()
@@ -380,8 +424,9 @@ impl Repo {
     }
 
     /// [`Repo::lock_files`] in the shared repository itself, for someone who
-    /// asks from elsewhere. What is private is known only there: whoever asks
-    /// has checked it ([`Repo::check_public`]).
+    /// asks from elsewhere. Which files are private is known only there:
+    /// whoever asks has checked it ([`Repo::check_public`]). Here the rules
+    /// can be asked, and are.
     pub fn take_locks(&self, paths: &[String], note: &str, by: &By) -> Result<Vec<FileLock>> {
         self.lockable(paths, by)?;
         let note = clean_note(note);

@@ -208,6 +208,56 @@ fn t117_an_agent_cannot_break_or_commit_through_anothers_lock() {
         .unwrap();
 }
 
+/// The shared repository is asked by a client that did not look at the rules.
+#[test]
+fn t118_the_shared_repository_takes_no_lock_on_what_its_rules_say_is_private() {
+    let e = started();
+    let take = |p: &str| {
+        e.repo
+            .take_locks(&paths(&["src/a.rs", p]), "", &person("bea"))
+    };
+    for p in ["secret/boss.txt", "secret", "Secret/deep/boss.txt"] {
+        assert!(matches!(take(p), Err(RepoError::Usage(_))), "{p}");
+    }
+    assert!(e.repo.file_locks().unwrap().is_empty());
+    take("art/new.png").unwrap();
+    // What it was once told it can let go of.
+    let free = e
+        .repo
+        .unlock_files(&paths(&["art/new.png"]), &person("bea"), None);
+    assert_eq!(free.unwrap(), ["art/new.png"]);
+}
+
+/// Somebody who may push opens the rules: the file is private until a commit
+/// changes that, and so is its name.
+#[test]
+fn t118_open_rules_do_not_open_the_name_of_a_private_file() {
+    let e = env("public **
+private secret/**
+");
+    put(&e.root, "secret/boss.txt", "x");
+    let v = sc::vault::Vault::init(&e.d.path().join("v"), &sc::crypto::Key::generate().unwrap())
+        .unwrap();
+    let o = CommitOpts {
+        message: "1".into(),
+        by: person("ann"),
+        ..Default::default()
+    };
+    e.repo.commit(&o, Some(&v)).unwrap();
+    put(
+        &e.root,
+        ".sc-visibility",
+        "public **
+",
+    );
+    for p in ["secret/boss.txt", "SECRET/boss.txt"] {
+        let r = e.repo.lock_files(&paths(&[p]), "", &person("ann"));
+        assert!(matches!(r, Err(RepoError::Usage(_))), "{p}: {r:?}");
+        assert!(e.repo.may_name(&paths(&[p])).unwrap().is_empty(), "{p}");
+    }
+    assert!(e.repo.file_locks().unwrap().is_empty());
+}
+
 #[test]
 fn t118_private_and_never_paths_cannot_be_locked() {
     let e = env("public **\nprivate secret/**\nnever **/*.key\n");

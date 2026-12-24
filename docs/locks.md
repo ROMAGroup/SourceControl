@@ -53,7 +53,10 @@ Threats T117 to T122 in [security/threat-model.md](security/threat-model.md).
   file by hand.
 - **Agents never break a lock.** Only a person does, with a reason.
 - **Public files only, for now.** `sc` checks this before a name leaves the
-  computer. A lock names its file in the shared
+  computer: by the rules, and by what the current commit holds, in case the
+  rules were opened since. The shared repository asks the rules of its main
+  line as well, for a client that did not, so a path they do not call public
+  yet can be locked once they do. A lock names its file in the shared
   repository in plaintext; a private file's name, or a private
   directory's, must never be there. Locks
   for private files wait for name keys shared between clones (vault
