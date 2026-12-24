@@ -22,7 +22,6 @@ use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 
 /// What is at a name. Links are not followed.
-#[cfg_attr(not(unix), allow(dead_code))] // only the tests ask there
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     Folder,
@@ -237,6 +236,21 @@ impl Folder {
             ));
         }
         Ok(f)
+    }
+
+    /// Opens the plain file `rel` to read it. A link or a pipe there is an
+    /// error, and never waited for.
+    pub fn open_file(&self, rel: impl AsRef<Path>) -> io::Result<File> {
+        let (dir, name) = split(rel.as_ref())?;
+        let dir = self.at(dir)?;
+        dir.open_read(name.as_ref()).map_err(|e| {
+            let what = match dir.kind(name) {
+                Ok(Some(Kind::Link)) => "is a symlink",
+                Ok(Some(Kind::Folder | Kind::Other)) => "is not a plain file",
+                _ => return e,
+            };
+            refused(&dir.path.join(name), what)
+        })
     }
 
     /// Removes the empty folders `rel`, the one above it and so on, up to
@@ -482,18 +496,7 @@ mod sys {
             fs::create_dir(self.path.join(name))
         }
 
-        pub(super) fn open_read(&self, name: &std::ffi::OsStr) -> io::Result<File> {
-            let path = self.path.join(name);
-            // (A link to a file: opened, it is the file that it leads to.)
-            if fs::symlink_metadata(&path)?.file_type().is_symlink() {
-                let what = format!("{} is no longer a plain file", path.display());
-                return Err(io::Error::new(io::ErrorKind::NotFound, what));
-            }
-            crate::policy::open_plain(&path)
-        }
-
         /// What is at `name`, if anything.
-        #[cfg_attr(not(test), allow(dead_code))]
         pub fn kind(&self, name: impl AsRef<Path>) -> io::Result<Option<Kind>> {
             match fs::symlink_metadata(self.path.join(name)) {
                 Ok(m) if m.is_symlink() => Ok(Some(Kind::Link)),
@@ -509,6 +512,21 @@ mod sys {
         pub fn create_new(&self, name: &str, _owner_only: bool) -> io::Result<File> {
             let at = self.path.join(name);
             retry_io(|| OpenOptions::new().write(true).create_new(true).open(&at))
+        }
+
+        pub(super) fn open_read(&self, name: &std::ffi::OsStr) -> io::Result<File> {
+            let at = self.path.join(name);
+            let mut how = OpenOptions::new();
+            how.read(true);
+            // The link itself, not what it leads to; a folder opens too.
+            #[cfg(windows)]
+            std::os::windows::fs::OpenOptionsExt::custom_flags(&mut how, 0x0220_0000);
+            let f = retry_io(|| how.open(&at))?;
+            if !f.metadata()?.is_file() {
+                let what = format!("{} is no longer a plain file", at.display());
+                return Err(io::Error::new(io::ErrorKind::NotFound, what));
+            }
+            Ok(f)
         }
 
         pub(super) fn open_to_cut(&self, name: &str) -> io::Result<File> {
@@ -610,6 +628,10 @@ mod tests {
         let (dir, name) = f.of("n/e/w.txt").unwrap();
         assert_eq!(dir.kind(name).unwrap(), Some(Kind::File));
         assert_eq!(dir.kind("none").unwrap(), None);
+        let read = |rel: &str| io::read_to_string(f.open_file(rel)?);
+        assert_eq!(read("n/e/w.txt").unwrap(), "two");
+        assert_eq!(read("n/none").unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(read("n/e").is_err(), "a folder is no file");
         assert!(dir.create_new(name, false).is_err());
         dir.rename(name, &f.at("a").unwrap(), "w").unwrap();
         assert_eq!(fs::read(top.join("a/w")).unwrap(), b"two");
@@ -642,6 +664,9 @@ mod tests {
             assert!(e.to_string().contains("l is a symlink"), "{e}");
             assert!(f.append(rel).is_err() && f.cut(rel, 0).is_err());
         }
+        fs::write(out.join("x"), b"theirs").unwrap();
+        assert!(f.open_file("l/x").is_err());
+        fs::remove_file(out.join("x")).unwrap();
         assert!(f.at("l").is_err());
         assert_eq!(f.kind("l").unwrap(), Some(Kind::Link));
         assert_eq!(fs::read_dir(&out).unwrap().count(), 0);
@@ -671,6 +696,10 @@ mod tests {
         a.put("new", b"mine").unwrap();
         a.make("deep/er").unwrap();
         a.append("log").unwrap().write_all(b"x").unwrap();
+        assert_eq!(
+            io::read_to_string(a.open_file("old").unwrap()).unwrap(),
+            "old"
+        );
         a.rename("old", &a, "older").unwrap();
         a.remove_file("older").unwrap();
         assert_eq!(fs::read_dir(&out).unwrap().count(), 1);
@@ -732,6 +761,8 @@ mod tests {
         let e = f.append("log").unwrap_err();
         assert!(e.to_string().contains("is a symlink"), "{e}");
         assert!(f.cut("log", 0).is_err());
+        let e = f.open_file("log").unwrap_err();
+        assert!(e.to_string().contains("is a symlink"), "{e}");
         assert!(f.create_new("log", false).is_err());
         assert!(f.permissions("log").unwrap().is_none());
         f.put("file", b"new").unwrap();
@@ -749,6 +780,7 @@ mod tests {
             .status();
         assert!(fifo.unwrap().success());
         assert!(f.append("p").is_err());
+        assert!(f.open_file("p").is_err());
         use std::os::unix::fs::PermissionsExt;
         f.put_as("secret", b"x", true, true).unwrap();
         let mode = fs::metadata(top.join("secret"))

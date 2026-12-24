@@ -12,6 +12,7 @@
 //! a person again (T56).
 
 use std::ffi::OsStr;
+use std::path::Path;
 use std::process::Command;
 use std::sync::OnceLock;
 
@@ -52,9 +53,13 @@ pub fn program(name: impl AsRef<OsStr>) -> Command {
 /// for. Clearing its variables takes that away too, and others can be set in
 /// its place: whoever does either says it again, last.
 pub fn tell(c: &mut Command, agent: Option<&str>) {
+    c.env(STARTED_FOR, name(agent));
+}
+
+/// What [`tell`] says.
+pub fn name(agent: Option<&str>) -> &str {
     let agent = agent.filter(|a| !a.trim().is_empty());
-    let who = agent.unwrap_or_else(|| AGENT.get().map_or(NOBODY, |a| a));
-    c.env(STARTED_FOR, who);
+    agent.unwrap_or_else(|| AGENT.get().map_or(NOBODY, |a| a))
 }
 
 /// A check or an audit: a command line for the system's shell, with nothing
@@ -65,12 +70,22 @@ pub(crate) fn shell(command: &str) -> Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        c = program("cmd");
-        c.arg("/C").raw_arg(command);
+        // By its full path: a folder that a project puts first on PATH may
+        // hold a `cmd` of its own.
+        let own = std::env::var_os("SystemRoot")
+            .map(|d| Path::new(&d).join("System32").join("cmd.exe"))
+            .filter(|p| p.is_file());
+        c = program(own.unwrap_or_else(|| "cmd".into()));
+        // `/S` takes off the first and the last quote and nothing else;
+        // without it a command with two quoted parts loses quotes it needs.
+        c.raw_arg(format!("/S /C \"{command}\""));
     }
     #[cfg(not(windows))]
     {
-        c = program("sh");
+        // By its full path: a folder that a project puts first on PATH may
+        // hold an `sh` of its own.
+        let own = Path::new("/bin/sh");
+        c = program(if own.exists() { own } else { "sh".as_ref() });
         c.arg("-c").arg(command);
     }
     for (k, _) in std::env::vars_os() {

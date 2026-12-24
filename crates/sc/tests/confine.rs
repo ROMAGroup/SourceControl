@@ -263,7 +263,7 @@ fn t170_a_runs_limits_hold_for_its_commands_too() {
     assert!(has(&hosts(&["--see", sdk.to_str().unwrap()]).1, &sdk));
     // Without commands there is nothing to hold, and it takes any version.
     k.install("claude", "1.0.0");
-    let s = k.run("claude", &[]).0;
+    let s = k.run("claude", &["--confined"]).0;
     assert!(
         !s.contains("--settings=") && s.contains("--restricted"),
         "{s}"
@@ -279,7 +279,7 @@ fn t170_codexs_commands_are_kept_from_the_persons_files() {
         let v = s.lines().find_map(|l| l.strip_prefix(&p));
         v.unwrap_or_else(|| panic!("{name}: {s}")).to_string()
     };
-    let (s, _) = k.run("codex", &[]);
+    let (s, _) = k.run("codex", &["--confined"]);
     assert!(!s.contains("--sandbox"), "it would not count: {s}");
     assert_eq!(set(&s, "default_permissions"), "'sourcecontrol'");
     let p = set(&s, "permissions.sourcecontrol");
@@ -307,6 +307,31 @@ fn t170_codexs_commands_are_kept_from_the_persons_files() {
         p.contains("enabled=true,domains={'crates.io'='allow'") && p.contains("/cache'='write'"),
         "{p}"
     );
+}
+
+/// T237: the harness is told of the computer's own secrets, and of what was
+/// closed by name, too.
+#[test]
+fn t237_a_harness_is_told_what_this_computer_keeps_closed() {
+    let k = Desk::new();
+    let keys = k.home.parent().unwrap().join("studio-keys");
+    fs::create_dir_all(&keys).unwrap();
+    fs::create_dir_all(k.hub.net.home()).unwrap();
+    let list = k.hub.net.home().join("closed");
+    fs::write(&list, format!("{}\n", keys.display())).unwrap();
+    let mut all = vec![keys];
+    let usual = ["/etc/shadow", "/etc/ssh", "/var/log"].map(PathBuf::from);
+    all.extend(usual.into_iter().filter(|p| p.is_absolute() && p.exists()));
+    let mut c = k.sc(&["agent", "run", "x", "--harness", "claude", "--shell"]);
+    ok(c.arg("--keep"));
+    let v = k.sandbox(&fs::read_to_string(&k.out).unwrap());
+    let deny = v.pointer("/sandbox/filesystem/denyRead").unwrap();
+    let (codex, _) = k.run("codex", &["--shell"]);
+    for p in all {
+        assert!(has(deny, &p), "{p:?} {deny}");
+        let want = format!("'{}'='deny'", p.display());
+        assert!(codex.contains(&want), "{want} {codex}");
+    }
 }
 
 /// A harness clears or picks what its commands and tools get of the
@@ -340,12 +365,20 @@ fn t222_commands_and_tools_are_told_that_an_agent_runs_them() {
         let env = &mcp["mcpServers"]["sourcecontrol"]["env"];
         assert_eq!(env["SOURCECONTROL_STARTED_FOR"], h, "{env}");
     }
-    let who = "set={SOURCECONTROL_STARTED_FOR='codex',SC_AGENT='codex'}";
+    // The project's variables may follow, in the same table: a second one
+    // could replace it.
+    let who = "set={SOURCECONTROL_STARTED_FOR='codex',SC_AGENT='codex'";
+    let once = |s: &str| {
+        let l = s.lines().filter(|l| l.contains("shell_environment_policy"));
+        let l = l.filter(|l| l.contains("set={")).collect::<Vec<_>>();
+        assert!(l.len() == 1 && l[0].contains(who), "{l:?}");
+        assert_eq!(l[0].matches("SC_AGENT").count(), 1, "{l:?}");
+        assert_eq!(l[0].matches("SOURCECONTROL_STARTED_FOR").count(), 1);
+    };
     let (s, _) = k.run("codex", &["--whole-computer"]);
-    for want in [who, "include_only=['*']"] {
-        let want = format!("shell_environment_policy.{want}");
-        assert!(s.lines().any(|l| l == want), "{want}: {s}");
-    }
+    once(&s);
+    let all = "shell_environment_policy.include_only=['*']";
+    assert!(s.lines().any(|l| l == all), "{s}");
     let tools = s
         .lines()
         .find(|l| l.starts_with("mcp_servers.sourcecontrol.env="));
@@ -353,12 +386,20 @@ fn t222_commands_and_tools_are_told_that_an_agent_runs_them() {
         tools.is_some_and(|l| l.ends_with(",SOURCECONTROL_STARTED_FOR='codex'}")),
         "{s}"
     );
-    let (s, _) = k.run("codex", &[]);
-    let policy = s
-        .lines()
-        .find(|l| l.starts_with("shell_environment_policy="));
-    let want = format!("],{who},include_only=['*']}}");
-    assert!(policy.is_some_and(|l| l.ends_with(&want)), "{s}");
+    for (args, end) in [
+        (
+            &["--confined"][..],
+            format!("],{who}}},include_only=['*']}}"),
+        ),
+        (&[], "},include_only=['*']}".into()),
+    ] {
+        let (s, _) = k.run("codex", args);
+        once(&s);
+        let policy = s
+            .lines()
+            .find(|l| l.starts_with("shell_environment_policy="));
+        assert!(policy.is_some_and(|l| l.ends_with(&end)), "{s}");
+    }
 }
 
 /// A harness that would ignore what it is told, or has no sandbox for it, is
@@ -412,7 +453,7 @@ fn t170_a_harness_that_cannot_hold_its_commands_is_not_started() {
     );
     let env = fs::read_to_string(k.out.with_extension("env")).unwrap();
     assert!(
-        !env.contains("CARGO_HOME=") && !env.contains("SC_HOME="),
+        !env.contains("/cache/cargo") && !env.contains("SC_HOME="),
         "{env}"
     );
     let show = ok(&mut k.sc(&["agent", "show", r["id"].as_str().unwrap()]));

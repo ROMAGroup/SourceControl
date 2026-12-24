@@ -703,15 +703,20 @@ fn hole_an_entry_of_the_vault_written_out_and_committed() {
 }
 
 /// The same for a name and contents too short to know by the contents alone.
+/// Not `4711`: a few runs in a thousand had those digits in a file time or
+/// a hash that `sc` keeps, and found the PIN where it was not.
 #[test]
 fn hole_a_short_entry_of_the_vault_under_the_name_it_got() {
     let w = W::new();
     let d = w.repo(OPEN);
-    put(w.top.path(), "pin", "4711");
+    let pin = "#z7!";
+    put(w.top.path(), "pin", pin);
     w.ok(w.top.path(), false, &["vault", "put", "pin", "pin"]);
     fs::create_dir_all(d.join("sub")).unwrap();
     let get = ["vault", "get", "pin", "--out", "door.txt"];
     w.ok(&d.join("sub"), false, &get);
     assert!(!w.sc(&d, false, &["commit", "-m", "x"]));
-    w.shut(&d, "4711");
+    w.shut(&d, pin);
+    w.ok(&d, false, &["commit", "-m", "x", "--allow-exposure"]);
+    assert!(open(&d, pin), "a person may");
 }

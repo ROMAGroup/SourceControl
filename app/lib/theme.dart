@@ -68,6 +68,13 @@ class Tokens {
   /// Someone has to decide. Always beside a word.
   Color get review =>
       isDark ? const Color(0xFFE3B778) : const Color(0xFF8A5210);
+
+  /// Code in the editor: words of the language, texts, numbers. Remarks are
+  /// [muted].
+  Color get codeWord =>
+      isDark ? const Color(0xFFC3A6F2) : const Color(0xFF6A3FB0);
+  Color get codeText => good;
+  Color get codeNumber => review;
 }
 
 /// The font for paths and code. Only Linux knows the word "monospace";

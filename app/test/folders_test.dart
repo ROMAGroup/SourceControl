@@ -321,6 +321,34 @@ void main() {
     expect(m.changes.message, isEmpty);
   });
 
+  testWidgets('files and tasks not saved yet wait there too', (tester) async {
+    final m = await open(tester);
+    void type(String name, String text) {
+      m.code.setFind(name);
+      m.code.create();
+      m.code.type(text);
+    }
+
+    type('a.txt', 'one');
+    type('b.txt', 'two');
+    m.code.show('a.txt');
+    m.agents.setTask('mend it');
+    await m.goTo('/games/two');
+    expect(m.code.docs, isEmpty);
+    expect(m.agents.task, isEmpty);
+    await m.goTo('/games/one');
+    expect(m.code.docs.values.map((d) => d.text), ['one', 'two']);
+    expect((m.code.current, m.agents.task), ('a.txt', 'mend it'));
+
+    // How a save went would never be told.
+    m.code.docs['a.txt']!.writes++;
+    expect(m.canChoose, isFalse);
+    await m.goTo('/games/two');
+    expect(m.folder, '/games/one');
+    m.code.docs['a.txt']!.writes--;
+    expect(m.canChoose, isTrue);
+  });
+
   testWidgets('it waits however the folder is written', (tester) async {
     final m = await open(tester);
     await m.goTo('/link/two');
