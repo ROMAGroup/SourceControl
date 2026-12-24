@@ -5195,6 +5195,8 @@ impl Repo {
         })
     }
 
+    /// Writes the files of `snap` in `dir`. Two names that are one file on
+    /// this disk are an error: the second would take the place of the first.
     fn export(&self, snap: &Snapshot, dir: &Path, v: Option<&Vault>) -> Result<()> {
         for (p, e) in snap {
             check_stored_path(p)?;
@@ -5202,7 +5204,7 @@ impl Repo {
             if let Some(d) = to.parent() {
                 fs::create_dir_all(d)?;
             }
-            self.write_entry(e, v, &mut fs::File::create(&to)?)?;
+            self.write_entry(e, v, &mut fs::File::create_new(&to)?)?;
         }
         Ok(())
     }
@@ -5320,13 +5322,11 @@ impl Repo {
         let into_snap = self.snapshot(&into_tip, v)?;
         snap.retain(|p, _| !gov.is_holdout(p));
         restore.retain(|(p, _)| !gov.is_holdout(p));
-        let mut held_out = 0;
-        for (p, e) in &into_snap {
-            if gov.is_holdout(p) {
-                snap.insert(p.clone(), e.clone());
-                held_out += 1;
-            }
-        }
+        let held: Vec<_> = (into_snap.into_iter())
+            .filter(|(p, _)| gov.is_holdout(p))
+            .collect();
+        let held_out = held.len();
+        put_over(&mut snap, held.clone());
         // Each run has a copy of its own. What the edited tests leave in
         // theirs, or build there, is nothing the original ones may find.
         let run = |snap: &Snapshot| {
@@ -5337,14 +5337,18 @@ impl Repo {
         let mut checks = run(&snap)?;
         let mut replay_checks = Vec::new();
         let mut replay = "not-needed".to_string();
+        let (mut originals, mut added) = (Vec::new(), HashSet::new());
+        for (p, old) in &restore {
+            match old {
+                Some(old) => originals.push((p.clone(), old.clone())),
+                None => drop(added.insert(p.clone())),
+            }
+        }
         // Only worth replaying if the change passes as it is.
         if !restore.is_empty() && !checks.is_empty() && checks.iter().all(|c| c.ok) {
-            for (p, old) in &restore {
-                match old {
-                    Some(old) => put_in(&mut snap, p, old),
-                    None => drop(snap.remove(p)),
-                }
-            }
+            snap.retain(|p, _| !added.contains(p));
+            put_over(&mut snap, originals);
+            put_over(&mut snap, held);
             replay_checks = run(&snap)?;
             replay = if replay_checks.iter().all(|c| c.ok) {
                 "passed".into()
@@ -5549,11 +5553,11 @@ impl Repo {
         // the target branch, as `verify` does, not the change's version.
         let mut checks_snap = snap.clone();
         checks_snap.retain(|p, _| !gov.is_holdout(p));
-        for (p, e) in &tools_snap {
-            if gov.is_holdout(p) {
-                checks_snap.insert(p.clone(), e.clone());
-            }
-        }
+        let held = tools_snap.iter().filter(|(p, _)| gov.is_holdout(p));
+        put_over(
+            &mut checks_snap,
+            held.map(|(p, e)| (p.clone(), e.clone())).collect(),
+        );
         let fresh_copy = || -> std::io::Result<Scratch> {
             let made = (|| {
                 let copy = self.scratch("audit-run")?;
@@ -6948,15 +6952,21 @@ fn sweep<T>(all: &Path, drop: impl Fn(&Path) -> T) {
     }
 }
 
-/// Puts a file in a snapshot, in place of a file that is now where one of its
-/// folders was, or of a folder that is now where it was itself.
-fn put_in(snap: &mut Snapshot, path: &str, e: &Entry) {
-    let below = |a: &str, b: &str| {
-        b.strip_prefix(a)
-            .is_some_and(|rest| rest.starts_with('/') || rest.is_empty())
-    };
-    snap.retain(|p, _| !below(p, path) && !below(path, p));
-    snap.insert(path.into(), e.clone());
+/// Puts `files` in a snapshot, in place of all that is in their way: a file
+/// where one of their folders was, what is in a folder where one of them was,
+/// and the same name in another case, which on Windows and macOS is the same
+/// file: whichever was written last would stand.
+fn put_over(snap: &mut Snapshot, files: Vec<(String, Entry)>) {
+    fn above(p: &str) -> impl Iterator<Item = &str> {
+        p.match_indices('/').map(|(i, _)| &p[..i])
+    }
+    let names: HashSet<String> = files.iter().map(|(p, _)| fold_name(p)).collect();
+    let folders: HashSet<&str> = names.iter().flat_map(|p| above(p)).collect();
+    snap.retain(|p, _| {
+        let p = fold_name(p);
+        !names.contains(&p) && !folders.contains(&*p) && !above(&p).any(|d| names.contains(d))
+    });
+    snap.extend(files);
 }
 
 /// Opens the folder of a copy again: the check before may have shut it.
