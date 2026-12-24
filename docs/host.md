@@ -234,7 +234,8 @@ one and say so.
   it does not look like one. For a history with made-up keys that its tests
   need, whoever runs the host does it once on its machine: as the host's user,
   in a working copy there, `sc push --to` the hosted repository's folder
-  (`repositories/<number>` in the data directory) with a list a person read
+  (`repositories/<number>` in the data directory, counted from 1 in the order
+  they were added) with a list a person read
   ([git-bridge.md](git-bridge.md#keys-that-are-made-up)). Its journal keeps who
   said so, and from then on those files are like any others there.
 

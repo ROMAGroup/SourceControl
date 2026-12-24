@@ -45,6 +45,8 @@ const KNOWN: &[&str] = &[
     // The scanner's own examples of a server address.
     "10.40.3.7",
     "10.40.3.10",
+    // In a file of the app's tests.
+    "8.8.4.17",
 ];
 
 /// The same for IPv6: public name servers, and a block set aside.
@@ -53,15 +55,25 @@ const V6_KNOWN: &[&str] = &["2001:0:1::1", "2606:4700::1111", "2001:4860:4860::8
 /// Names of users in examples, also before a host in an address that `sc`
 /// refuses.
 const USERS: &[&str] = &[
-    "example", "user", "you", "me", "x", "ada", "runner", "name", "someone", "token",
+    "example", "user", "you", "me", "x", "ada", "sam", "runner", "name", "someone", "token",
 ];
 
 /// Endings of names that only a network of one's own knows.
 const OWN_NETWORK: &[&str] = &[".local", ".lan", ".internal", ".home.arpa", ".ts.net"];
 
 /// What stands before such an ending without being a machine: files in the
-/// tests, and an example of a database's address.
-const NAMES: &[&str] = &["env", "setup", "runner", "db", "metadata.google"];
+/// tests, an example of a database's address, a setting of Maven's, and what
+/// has a field of that name in the code.
+const NAMES: &[&str] = &[
+    "env",
+    "setup",
+    "runner",
+    "db",
+    "metadata.google",
+    "maven.repo",
+    "self",
+    "b",
+];
 
 /// One detail: its line, and what it is. Never the detail itself.
 type Found = (usize, &'static str);
