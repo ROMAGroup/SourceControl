@@ -431,7 +431,11 @@ fn rules_of_a_branch_from_nowhere_are_asked_about() {
     t.put("g/.sc-visibility", OPEN);
     t.git_commit("open");
     t.git(&["checkout", "-q", "main"]);
-    t.ok(&["git", "import", "../g"]);
+    let (ok, said) = t.sc(&["git", "import", "../g"]);
+    assert!(!ok && said.contains("waits       other"), "{said}");
+    assert!(said.contains("There is no other yet"), "{said}");
+    // A yes for that branch is none for `main`.
+    t.ok(&["git", "import", "../g", "--allow-exposure"]);
     let (_, said) = t.sc(&["merge", "other"]);
     let (ok, took) = t.sc(&["resolve", ".sc-visibility", "--take", "theirs"]);
     assert!(ok, "{said}{took}");

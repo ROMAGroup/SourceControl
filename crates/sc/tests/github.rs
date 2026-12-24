@@ -1820,6 +1820,12 @@ fn rules_opened_on_github_wait_for_a_person() {
             if !rewritten {
                 let err = fails(&mut c, 1);
                 assert!(err.contains("private plans/**"), "{err}");
+                // Nor by a branch of one's own that starts there.
+                ok(hub.net.sc(&d).args(["switch", "github/main"]));
+                let mut c = hub.net.sc(&d);
+                let err = fails(c.args(who).args(["switch", "-c", "mine"]), 1);
+                assert!(err.contains("There is no mine yet"), "{err}");
+                ok(hub.net.sc(&d).args(["switch", "main"]));
             }
         }
         let how: &[&str] = if rewritten { &["--take-github"] } else { &[] };

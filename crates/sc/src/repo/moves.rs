@@ -2,7 +2,8 @@
 //!
 //! However the new tip came about (a commit, a merge, a push, a pull, an
 //! import, an undo), its rules must not let everyone read what those at the
-//! old tip kept closed, unless a person said yes to that. So [`Refs`] lets
+//! old tip kept closed, unless a person said yes to that. For a branch that
+//! was never here, that is where it left the others. So [`Refs`] lets
 //! nobody else change a tip, [`Repo::move_branch`] takes only a [`Cleared`]
 //! move, and that comes from [`Repo::may_move`] or from a commit that asked
 //! by itself. A new way to move a branch is a new [`Way`], and the test
@@ -121,6 +122,27 @@ impl Way {
     }
 }
 
+/// Whose rules a move is compared with.
+struct Before {
+    at: String,
+    /// What is merged into that on the way: what it closed since the two
+    /// parted counts too, as in a merge here.
+    side: Option<String>,
+}
+
+impl Before {
+    fn at(id: &str) -> Before {
+        Before {
+            at: id.into(),
+            side: None,
+        }
+    }
+
+    fn ids(&self) -> impl Iterator<Item = &String> {
+        [&self.at].into_iter().chain(&self.side)
+    }
+}
+
 /// A move that may happen: nobody can read more after it than before, or a
 /// person said yes to that.
 #[derive(Debug)]
@@ -152,6 +174,17 @@ impl Cleared {
             old: refs.branches.get(branch).cloned(),
             new: Some(new.into()),
             way: Way::Bench,
+        }
+    }
+
+    /// What fills a new clone: all of it is on that branch where it comes
+    /// from, and was asked about there.
+    pub fn clone(branch: &str, new: &str) -> Cleared {
+        Cleared {
+            branch: branch.into(),
+            old: None,
+            new: Some(new.into()),
+            way: Way::Pull,
         }
     }
 
@@ -188,8 +221,7 @@ impl Repo {
             new: new.map(String::from),
             way,
         };
-        let before = old.or_else(|| refs.gone.get(branch).cloned());
-        let (Some(before), Some(new)) = (before, new) else {
+        let Some(new) = new else {
             return Ok(cleared);
         };
         // It only follows GitHub: nobody can commit there, and what goes
@@ -197,7 +229,8 @@ impl Repo {
         if way == Way::Import && self.check_not_followed(branch).is_err() {
             return Ok(cleared);
         }
-        let opens = self.opens_between(&before, new, way != Way::Undo, v)?;
+        let before = self.compared_with(self, refs, branch, new)?;
+        let opens = self.opens_here(self, &before, new, way != Way::Undo, v)?;
         if opens.is_empty() {
             return Ok(cleared);
         }
@@ -205,11 +238,134 @@ impl Repo {
             self.say_opened(opens.into_iter().map(|o| format!("{o}, on {branch}")));
             return Ok(cleared);
         }
-        Err(RepoError::RulesArrive {
+        Err(self.rules_arrive(refs, branch, opens, by))
+    }
+
+    /// The same for a push of `new` from here to `to`, before any of it is
+    /// there: what a refused push left behind could be read. `to` asks again.
+    pub(super) fn may_send(
+        &self,
+        to: &Repo,
+        refs: &Refs,
+        branch: &str,
+        new: &str,
+        by: &By,
+        v: Option<&Vault>,
+    ) -> Result<()> {
+        if self.exposure_ok && by.agent.is_none() {
+            return Ok(());
+        }
+        let mut before = self.compared_with(to, refs, branch, new)?;
+        // One that is not here is for `to` to compare with.
+        before.retain(|b| b.ids().all(|id| self.has_object(id)));
+        let opens = self.opens_here(to, &before, new, true, v)?;
+        if opens.is_empty() {
+            return Ok(());
+        }
+        Err(self.rules_arrive(refs, branch, opens, by))
+    }
+
+    fn rules_arrive(&self, refs: &Refs, branch: &str, opens: Vec<String>, by: &By) -> RepoError {
+        RepoError::RulesArrive {
             branch: branch.into(),
+            is_new: !refs.branches.contains_key(branch),
             opens,
             agent: by.agent.is_some(),
-        })
+        }
+    }
+
+    /// What the rules at `new` are compared with when `branch` moves there. A
+    /// branch that is there: where it is, and what it takes in from others on
+    /// the way. A branch that was never there: where it left the others, all
+    /// of them, so that nobody picks one that was open; one that is gone, also
+    /// where it ended. `self` has `new`: `to` itself, or who sends it.
+    fn compared_with(
+        &self,
+        to: &Repo,
+        refs: &Refs,
+        branch: &str,
+        new: &str,
+    ) -> Result<Vec<Before>> {
+        let here = refs.branches.get(branch);
+        if let Some(own) = here
+            && !(self.has_object(own) && self.is_ancestor(own, new)? && self.merges(own, new)?)
+        {
+            // Nothing comes in from the side, or this replaces its history.
+            return Ok(vec![Before::at(own)]);
+        }
+        // Not those that follow GitHub: nobody was asked what they open.
+        let mut there: Vec<&String> = (refs.branches.iter())
+            .filter(|(b, _)| to.check_not_followed(b).is_ok())
+            .map(|(_, tip)| tip)
+            .collect();
+        there.sort_unstable();
+        there.dedup();
+        let brought: HashSet<String> = self.new_to(to, &there, new)?.into_iter().collect();
+        let mut left = Vec::new();
+        for id in &brought {
+            for p in self.read_commit(id)?.parents {
+                if !brought.contains(&p) {
+                    left.push((self.generation(&p)?, p));
+                }
+            }
+        }
+        // The newest of them. One before another says nothing: what it kept
+        // open may be closed since.
+        left.sort_unstable();
+        left.dedup();
+        let mut newest: Vec<String> = here.into_iter().cloned().collect();
+        'next: for (_, id) in left.into_iter().rev() {
+            for n in &newest {
+                if self.is_ancestor(&id, n)? {
+                    continue 'next;
+                }
+            }
+            newest.push(id);
+        }
+        if let Some(own) = here {
+            let side = |id: &String| Before {
+                side: Some(id.clone()),
+                ..Before::at(own)
+            };
+            let sides = newest[1..].iter().map(side);
+            return Ok([Before::at(own)].into_iter().chain(sides).collect());
+        }
+        if newest.is_empty() && !brought.is_empty() {
+            // A history of its own: every branch is heard.
+            newest = there.into_iter().cloned().collect();
+        }
+        newest.extend(refs.gone.get(branch).cloned());
+        Ok(newest.iter().map(|id| Before::at(id)).collect())
+    }
+
+    /// Whether a merge is among the commits that `new` has and `old` has not.
+    fn merges(&self, old: &str, new: &str) -> Result<bool> {
+        for id in self.range_from(&[old], new)? {
+            if self.read_commit(&id)?.parents.len() > 1 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// What the rules at `new` open that those at any of `before` kept closed.
+    fn opens_here(
+        &self,
+        to: &Repo,
+        before: &[Before],
+        new: &str,
+        yes: bool,
+        v: Option<&Vault>,
+    ) -> Result<Vec<String>> {
+        let mut all = Vec::new();
+        for old in before {
+            for o in self.opens_between(to, old, new, yes, v)? {
+                if !all.contains(&o) {
+                    all.push(o);
+                }
+            }
+        }
+        Ok(all)
     }
 
     /// Whether `by` may take back `last`, the last move of the current branch.
@@ -250,27 +406,43 @@ impl Repo {
         Ok(true)
     }
 
-    /// What the rules at `new` let everyone read that those at `old` kept
-    /// closed. With `yes`, not what a person agreed to in between.
+    /// What the rules at `new` let everyone read that those `before` kept
+    /// closed. With `yes`, not what a person agreed to in between, and did
+    /// not undo here or in `to`.
     fn opens_between(
         &self,
-        old: &str,
+        to: &Repo,
+        before: &Before,
         new: &str,
         yes: bool,
         v: Option<&Vault>,
     ) -> Result<Vec<String>> {
-        if self.same_policy_file(old, new)? {
+        let mut same = true;
+        for id in before.ids() {
+            same &= self.same_policy_file(id, new)?;
+        }
+        if same {
             return Ok(vec![]);
         }
-        let was = self.rules_or_private(&self.snapshot_visible(old, v)?, v)?;
-        let now = self.rules_or_private(&self.snapshot_visible(new, v)?, v)?;
-        let opens = now.opens(&was, None, &[]);
+        let rules = |id: &str| self.rules_or_private(&self.snapshot_visible(id, v)?, v);
+        let (was, now) = (rules(&before.at)?, rules(new)?);
+        let merged = match &before.side {
+            Some(side) => Some(policy::Merged {
+                theirs: rules(side)?,
+                base: match self.merge_base(&before.at, side)? {
+                    Some(b) => Some(rules(&b)?),
+                    None => None,
+                },
+            }),
+            None => None,
+        };
+        let opens = now.opens(&was, merged.as_ref(), &[]);
         if opens.is_empty() || !yes {
             return Ok(opens);
         }
-        match self.agreed(Some(old), new, v)? {
+        match self.agreed(to, Some(&before.at), new, v)? {
             a if a.is_empty() => Ok(opens),
-            a => Ok(now.opens(&was, None, &a)),
+            a => Ok(now.opens(&was, merged.as_ref(), &a)),
         }
     }
 
@@ -295,9 +467,10 @@ impl Repo {
 
     /// The commits that `new` has and `old` has not, for which a person said
     /// yes to what they open, each with the later ones that closed something
-    /// again. Not one that was undone here since, and is not back.
+    /// again. Not one that was undone here or in `to` since, and is not back.
     pub(super) fn agreed(
         &self,
+        to: &Repo,
         old: Option<&str>,
         new: &str,
         v: Option<&Vault>,
@@ -315,8 +488,11 @@ impl Repo {
             }
             let c = self.read_commit(&id)?;
             // `sc` lets only a person get past a question, and notes what it
-            // was about: files, or the rules file.
-            if !c.exposed.is_empty() {
+            // was about: files, or the rules file. So one that says it of an
+            // agent's commit, or of nobody's, says nothing. (That a client says
+            // it of a person's, nobody can tell until people sign: T45.)
+            let person = c.by.person.as_ref().filter(|p| !p.trim().is_empty());
+            if !c.exposed.is_empty() && c.by.agent.is_none() && person.is_some() {
                 yes.push(id.clone());
             }
             for p in &c.parents {
@@ -330,7 +506,10 @@ impl Repo {
         if yes.is_empty() {
             return Ok(vec![]);
         }
-        let undone = self.undone()?;
+        let mut undone = self.undone()?;
+        if self.root != to.root {
+            undone.extend(to.undone()?);
+        }
         let step = |id: &str| -> Result<policy::Step> {
             let rules = |id: &str| self.rules_or_private(&self.snapshot_visible(id, v)?, v);
             let from = self.read_commit(id)?.parents;
@@ -548,6 +727,21 @@ mod tests {
             self.repo.write_in_order(&batch).unwrap();
             id
         }
+        /// The same, by `by` and with a yes to what its rules open.
+        fn agreed(&self, by: By, rules: &str, parents: &[&str]) -> String {
+            let c = Commit {
+                by,
+                exposed: vec![policy::POLICY_FILE.into()],
+                ..self
+                    .repo
+                    .read_commit(&self.unasked(rules, parents))
+                    .unwrap()
+            };
+            let full = framed("commit", &serde_json::to_vec(&c).unwrap());
+            let id = crypto::hex(&crypto::public_id(&full));
+            self.repo.write_in_order(&[(id.clone(), full)]).unwrap();
+            id
+        }
         /// Puts a branch somewhere unasked, to start a case from.
         fn at(&self, branch: &str, tip: &str) {
             let mut refs = self.repo.read_refs().unwrap();
@@ -634,8 +828,10 @@ mod tests {
                 t.repo.push(&hub, "main", &nobody, None, None).unwrap();
                 let id = t.unasked(OPEN, &[&shut]);
                 t.at("side", &id);
-                let sent = t.repo.push(&hub, "side", &nobody, None, None);
-                sent.unwrap();
+                // On a branch of its own, by somebody who agrees to that.
+                let mut agrees = Repo::open(t.repo.root()).unwrap();
+                agrees.exposure_ok = true;
+                agrees.push(&hub, "side", &nobody, None, None).unwrap();
                 if way == Way::Pull {
                     let mut far = Repo::open(&hub).unwrap();
                     far.exposure_ok = true;
@@ -684,8 +880,10 @@ mod tests {
                 save(OPEN);
                 git(&["branch", "other"]);
                 let r = t.repo.import_git(&g, &opts, by, None).unwrap();
-                // What is new comes in all the same.
-                assert!(t.repo.branches().unwrap().contains_key("other"));
+                // What is new comes in all the same, on no branch.
+                let agreed = r.asks.is_empty();
+                let other = t.repo.branches().unwrap().contains_key("other");
+                assert_eq!(other, agreed, "nor on another one");
                 assert_eq!(r.commits, 1);
                 ("git".into(), r.asks.first().cloned())
             }
@@ -725,6 +923,315 @@ mod tests {
         }
     }
 
+    /// A branch that was never here is compared with where it left the
+    /// others, by every way to make one.
+    #[test]
+    fn no_way_makes_an_open_branch_unasked() {
+        for way in [Way::Push, Way::Pull, Way::Import, Way::Branch, Way::Backup] {
+            for (by, yes) in [
+                (who("p", Some("bot")), true),
+                (who("p", None), false),
+                (who("p", None), true),
+            ] {
+                let mut t = T::new();
+                t.repo.exposure_ok = yes;
+                let agreed = yes && by.agent.is_none();
+                let refs = t.repo.read_refs().unwrap();
+                let (old, shut) = (t.tip("old"), t.tip("main"));
+                let kept = t.unasked(SHUT, &[&old]);
+                let asks = |new: &str| {
+                    let r = t.repo.may_move(&refs, "new", Some(new), way, &by, None);
+                    let name = format!("{way:?} {by:?} {yes}: {r:?}");
+                    let arrive = matches!(
+                        r,
+                        Err(RepoError::RulesArrive { is_new: true, agent, .. })
+                            if agent == by.agent.is_some()
+                    );
+                    assert!(r.is_ok() || arrive, "{name}");
+                    assert!(r.is_ok() || !agreed, "{name}");
+                    r.is_err()
+                };
+                // Closed where it left, by itself or with work in between.
+                let open = t.unasked(OPEN, &[&shut]);
+                assert_eq!(asks(&open), !agreed);
+                let more = t.unasked(OPEN, &[&t.unasked(SHUT, &[&shut])]);
+                assert_eq!(asks(&more), !agreed);
+                // Left where it was open, and took in what closed it.
+                let left = t.unasked(OPEN, &[&old]);
+                assert_eq!(asks(&t.unasked(OPEN, &[&left, &shut])), !agreed);
+                assert_eq!(asks(&t.unasked(OPEN, &[&shut, &left])), !agreed);
+                // A history of its own.
+                assert_eq!(asks(&t.unasked(OPEN, &[])), !agreed);
+                // As it was where it left, or closed: nothing to ask. Nor
+                // where another branch is already.
+                assert!(!asks(&left) && !asks(&old) && !asks(&shut));
+                assert!(!asks(&t.unasked(SHUT, &[&open])));
+                // One before another says nothing: `main` opened it since.
+                t.at("main", &open);
+                let refs = t.repo.read_refs().unwrap();
+                let took_in = t.unasked(OPEN, &[&t.unasked(SHUT, &[&shut]), &open]);
+                let r = t
+                    .repo
+                    .may_move(&refs, "new", Some(&took_in), way, &by, None);
+                assert!(r.is_ok(), "{way:?}: {r:?}");
+                // One that joins two others hears both, whichever is longer.
+                for (long, short) in [(&left, &shut), (&shut, &left)] {
+                    let long = t.unasked(
+                        if *long == left { OPEN } else { SHUT },
+                        &[&t.unasked(if *long == left { OPEN } else { SHUT }, &[long])],
+                    );
+                    t.at("one", &long);
+                    t.at("two", short);
+                    t.at("main", &old);
+                    let refs = t.repo.read_refs().unwrap();
+                    for both in [[&long, short], [short, &long]] {
+                        let new = t.unasked(OPEN, &[both[0], both[1]]);
+                        let r = t.repo.may_move(&refs, "new", Some(&new), way, &by, None);
+                        assert_eq!(r.is_err(), !agreed, "{way:?} {r:?}");
+                    }
+                }
+                t.repo.write_refs(&Refs::new("main")).unwrap();
+                // Every branch counts, not only `main`.
+                t.at("kept", &kept);
+                t.at("main", &old);
+                let refs = t.repo.read_refs().unwrap();
+                let open = t.unasked(OPEN, &[&kept]);
+                let r = t.repo.may_move(&refs, "new", Some(&open), way, &by, None);
+                assert_eq!(r.is_err(), !agreed);
+            }
+        }
+    }
+
+    /// A branch from before `main` closed something takes `main` in: that
+    /// counts, though the branch itself was open.
+    #[test]
+    fn what_a_branch_takes_in_is_heard() {
+        let mut t = T::new();
+        let (old, shut) = (t.tip("old"), t.tip("main"));
+        let (p, bot) = (who("p", None), who("p", Some("bot")));
+        let here = t.unasked(OPEN, &[&old]);
+        t.at("x", &here);
+        let refs = t.repo.read_refs().unwrap();
+        let ways = [Way::Push, Way::Pull, Way::Import, Way::FastForward];
+        let asks = |t: &T, refs: &Refs, new: &str, by: &By| {
+            ways.map(|way| {
+                let r = t.repo.may_move(refs, "x", Some(new), way, by, None);
+                let arrive = matches!(r, Err(RepoError::RulesArrive { is_new: false, .. }));
+                assert!(r.is_ok() || arrive, "{r:?}");
+                r.is_err()
+            })
+        };
+        let joined = t.unasked(OPEN, &[&here, &shut]);
+        let turned = t.unasked(OPEN, &[&shut, &here]);
+        // Not where it takes `main`'s side in, or nothing.
+        let closed = t.unasked(SHUT, &[&here, &shut]);
+        let more = t.unasked(OPEN, &[&t.unasked(OPEN, &[&here])]);
+        for by in [&p, &bot] {
+            for new in [&joined, &turned, &t.unasked(OPEN, &[&joined])] {
+                assert_eq!(asks(&t, &refs, new, by), [true; 4], "{by:?}");
+            }
+            for new in [&closed, &more] {
+                assert_eq!(asks(&t, &refs, new, by), [false; 4], "{by:?}");
+            }
+        }
+        // Once a person let it, taking in more of `main` asks nothing new.
+        t.at("x", &joined);
+        let later = t.unasked(SHUT, &[&shut]);
+        t.at("main", &later);
+        let refs = t.repo.read_refs().unwrap();
+        let again = t.unasked(OPEN, &[&joined, &later]);
+        assert_eq!(asks(&t, &refs, &again, &bot), [false; 4]);
+        // Nor does an open `main` ask when it takes in a branch from before
+        // a person opened it.
+        t.at("x", &t.unasked(OPEN, &[&shut]));
+        let refs = t.repo.read_refs().unwrap();
+        let took = t.unasked(OPEN, &[&t.tip("x"), &later]);
+        assert_eq!(asks(&t, &refs, &took, &bot), [false; 4]);
+        // A history that is replaced by another took nothing in.
+        t.at("x", &here);
+        let refs = t.repo.read_refs().unwrap();
+        let other = t.unasked(OPEN, &[&t.unasked(OPEN, &[]), &later]);
+        assert_eq!(asks(&t, &refs, &other, &bot), [false; 4]);
+        // The yes.
+        t.repo.exposure_ok = true;
+        t.at("x", &here);
+        let refs = t.repo.read_refs().unwrap();
+        assert_eq!(asks(&t, &refs, &joined, &p), [false; 4]);
+        assert_eq!(asks(&t, &refs, &joined, &bot), [true; 4]);
+    }
+
+    /// Who ends such a merge with a yes has given it for the push too, and
+    /// for what agents do with the branch.
+    #[test]
+    fn a_yes_at_a_merge_is_heard_at_the_push() {
+        let mut t = T::new();
+        let hub = t.top.path().join("hub");
+        fs::create_dir_all(&hub).unwrap();
+        Repo::init_bare(&hub, None).unwrap();
+        let (p, bot) = (who("p", None), who("p", Some("bot")));
+        t.repo.push(&hub, "main", &bot, None, None).unwrap();
+        t.repo.switch("old", None, false, &p).unwrap();
+        t.rules("public **\n# x\n");
+        t.repo.push(&hub, "old", &bot, None, None).unwrap();
+        t.repo.merge("main", &bot, None).unwrap();
+        (t.repo)
+            .resolve_conflict(policy::POLICY_FILE, crate::merge::Take::Ours, None)
+            .unwrap();
+        assert!(t.commit(&p).is_err() && t.commit(&bot).is_err());
+        t.repo.exposure_ok = true;
+        let yes = t.commit(&p).unwrap();
+        t.repo.exposure_ok = false;
+        assert_eq!(t.repo.read_commit(&yes).unwrap().parents.len(), 2);
+        t.put("a.txt", "more\n");
+        t.commit(&bot).unwrap();
+        t.repo.push(&hub, "old", &bot, None, None).unwrap();
+        assert_eq!(
+            Repo::open(&hub).unwrap().branches().unwrap()["old"],
+            t.tip("old")
+        );
+    }
+
+    /// And for nothing else: not for what is closed later, by another rule,
+    /// or again.
+    #[test]
+    fn a_yes_at_a_merge_is_for_what_that_closed() {
+        const MORE: &str = "public **\nprivate plans/**\nprivate art/**\n";
+        const OTHER: &str = "public **\nprivate plans/x\n";
+        let t = T::new();
+        let (old, shut) = (t.tip("old"), t.tip("main"));
+        let (p, bot) = (who("p", None), who("p", Some("bot")));
+        let here = t.unasked(OPEN, &[&old]);
+        let asks = |from: &str, new: &str| {
+            t.at("x", from);
+            let refs = t.repo.read_refs().unwrap();
+            [Way::Push, Way::Pull, Way::FastForward].map(|way| {
+                let r = t.repo.may_move(&refs, "x", Some(new), way, &bot, None);
+                r.is_err()
+            })
+        };
+        let yes = t.agreed(p.clone(), OPEN, &[&here, &shut]);
+        assert_eq!(asks(&here, &yes), [false; 3]);
+        assert_eq!(asks(&here, &t.unasked(OPEN, &[&yes])), [false; 3]);
+        let by_bot = t.agreed(bot.clone(), OPEN, &[&here, &shut]);
+        assert_eq!(asks(&here, &by_bot), [true; 3]);
+        // `main` closed more since, or that branch did and opened it again.
+        let more = t.unasked(MORE, &[&shut]);
+        t.at("main", &more);
+        assert_eq!(asks(&here, &t.unasked(OPEN, &[&yes, &more])), [true; 3]);
+        let again = t.unasked(OPEN, &[&t.unasked(SHUT, &[&yes])]);
+        assert_eq!(asks(&here, &again), [true; 3]);
+        t.at("main", &shut);
+        // Closed on both sides, by rules of their own: a yes to the one that
+        // was here says nothing of the other.
+        let own = t.unasked(SHUT, &[&old]);
+        let yes = t.agreed(p, OPEN, &[&own]);
+        assert_eq!(asks(&own, &yes), [false; 3]);
+        let same = t.unasked(OPEN, &[&yes, &shut]);
+        assert_eq!(asks(&own, &same), [false; 3]);
+        let other = t.unasked(OTHER, &[&old]);
+        t.at("main", &other);
+        assert_eq!(asks(&own, &t.unasked(OPEN, &[&yes, &other])), [true; 3]);
+    }
+
+    /// A push that is refused for its rules leaves nothing there to read.
+    #[test]
+    fn a_refused_push_sent_nothing() {
+        let t = T::new();
+        let hub = t.top.path().join("hub");
+        fs::create_dir_all(&hub).unwrap();
+        Repo::init_bare(&hub, None).unwrap();
+        let p = who("p", None);
+        for b in ["main", "b"] {
+            t.at(b, &t.tip("main"));
+            t.repo.push(&hub, b, &p, None, None).unwrap();
+        }
+        let open = t.unasked(OPEN, &[&t.tip("main")]);
+        for b in ["b", "new"] {
+            t.at(b, &open);
+            for by in [&p, &who("p", Some("bot"))] {
+                let no = t.repo.push(&hub, b, by, None, None).unwrap_err();
+                assert!(matches!(no, RepoError::RulesArrive { .. }), "{no}");
+                assert!(!Repo::open(&hub).unwrap().has_object(&open));
+            }
+        }
+    }
+
+    /// Whoever can read the shared repository can clone it, with a branch that
+    /// a person let in there.
+    #[test]
+    fn a_clone_gets_every_branch_unasked() {
+        let mut t = T::new();
+        let hub = t.top.path().join("hub");
+        fs::create_dir_all(&hub).unwrap();
+        Repo::init_bare(&hub, None).unwrap();
+        let (p, bot) = (who("p", None), who("p", Some("bot")));
+        t.at("opens", &t.unasked(OPEN, &[&t.tip("main")]));
+        t.repo.exposure_ok = true;
+        for b in ["main", "opens"] {
+            t.repo.push(&hub, b, &p, None, None).unwrap();
+        }
+        let to = t.top.path().join("clone");
+        let (c, _) = Repo::clone_from(&hub, &to, &bot, None, None).unwrap();
+        assert_eq!(c.branches().unwrap()["opens"], t.tip("opens"));
+    }
+
+    /// Others landed since, and a history of its own is compared with that:
+    /// the shared repository does it, where the sender cannot.
+    #[test]
+    fn a_sender_that_is_behind_is_judged_there() {
+        let t = T::new();
+        let (hub, to) = (t.top.path().join("hub"), t.top.path().join("other"));
+        fs::create_dir_all(&hub).unwrap();
+        Repo::init_bare(&hub, None).unwrap();
+        let p = who("p", None);
+        t.repo.push(&hub, "main", &p, None, None).unwrap();
+        let (repo, _) = Repo::clone_from(&hub, &to, &p, None, None).unwrap();
+        fs::write(to.join("a.txt"), "theirs\n").unwrap();
+        let opts = CommitOpts {
+            message: "m".into(),
+            by: p.clone(),
+            ..Default::default()
+        };
+        repo.commit(&opts, None).unwrap();
+        repo.push(&hub, "main", &p, None, None).unwrap();
+        t.at("open", &t.unasked(OPEN, &[]));
+        let no = t.repo.push(&hub, "open", &p, None, None).unwrap_err();
+        assert!(matches!(no, RepoError::RulesArrive { .. }), "{no}");
+        t.at("shut", &t.unasked(SHUT, &[]));
+        t.repo.push(&hub, "shut", &p, None, None).unwrap();
+    }
+
+    /// `sc` notes no yes on what an agent commits. One that is there was
+    /// written by something else.
+    #[test]
+    fn a_yes_on_a_commit_of_an_agent_or_nobody_is_none() {
+        let mut t = T::new();
+        let shut = t.tip("main");
+        let says = |by: By| t.agreed(by, OPEN, &[&shut]);
+        let (bots, ones) = (says(who("p", Some("bot"))), says(who("p", None)));
+        let nobodys = [By::default(), who(" ", None)].map(says);
+        let refs = t.repo.read_refs().unwrap();
+        for branch in ["main", "new"] {
+            for by in [who("p", Some("bot")), who("p", None)] {
+                let ask = |id: &str| {
+                    let r = t
+                        .repo
+                        .may_move(&refs, branch, Some(id), Way::Push, &by, None);
+                    r.is_err()
+                };
+                assert!(ask(&bots) && !ask(&ones), "{branch} {by:?}");
+                assert!(nobodys.iter().all(|id| ask(id)), "{branch} {by:?}");
+            }
+        }
+        // A person can still say yes to it.
+        t.repo.exposure_ok = true;
+        let p = who("p", None);
+        let r = t
+            .repo
+            .may_move(&refs, "main", Some(&bots), Way::Push, &p, None);
+        assert!(r.is_ok());
+    }
+
     /// A yes goes with its commit wherever that goes, until it is undone.
     #[test]
     fn a_yes_travels_with_the_commit_and_ends_with_an_undo() {
@@ -759,11 +1266,20 @@ mod tests {
             "{no}"
         );
         assert!(!t.open("main"));
+        // Also when it is sent somewhere that knows nothing of the undo.
+        let hub = t.top.path().join("hub");
+        fs::create_dir_all(&hub).unwrap();
+        Repo::init_bare(&hub, None).unwrap();
+        t.repo.push(&hub, "main", &bot, None, None).unwrap();
+        let send = |t: &T| t.repo.push(&hub, "copy", &bot, None, None);
+        let no = send(&t).unwrap_err();
+        assert!(matches!(no, RepoError::RulesArrive { .. }), "{no}");
 
         // Brought back, it is what a person agreed to once more.
         t.at("side", &yes);
         t.repo.merge("copy", &bot, None).unwrap();
         assert!(t.open("main"));
+        send(&t).unwrap();
     }
 
     /// Closed again after that yes, and then opened with nobody asked.
@@ -876,6 +1392,8 @@ mod tests {
                 assert_eq!(code.matches("Cleared::own(").count(), 1, "only an undo");
             } else {
                 assert!(!text.contains("Cleared::own("), "{name}");
+                let clone = text.matches("Cleared::clone(").count();
+                assert_eq!(clone, usize::from(name == "repo.rs"), "{name}: a new clone");
                 commit += text.matches("Cleared::commit(").count();
             }
         }

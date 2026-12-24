@@ -146,33 +146,35 @@ fn pairs(
         let Some(by) = news.last(&end).filter(|_| open(&news)) else {
             continue;
         };
-        let was = if !open(&olds) {
-            // Closed here. Did somebody say yes on the way, and does that
-            // still stand?
-            // It was for what kept this closed then. A rule that closes it
-            // here and was not there is one they never saw.
-            let here = olds.words(&end);
+        // Did somebody say yes on the way to what kept this closed there, and
+        // does that still stand?
+        // It was for what kept this closed then. A rule that closes it there
+        // and was not there then is one they never saw.
+        let agreed = |closed: &Numbered| {
+            let there = closed.words(&end);
             let opens = |(from, to): &(Vec<Numbered>, Option<Numbered>)| {
                 to.as_ref().is_some_and(open)
-                    && from.iter().any(|f| !open(f) && f.words(&end) == here)
+                    && from.iter().any(|f| !open(f) && f.words(&end) == there)
             };
             let closes = |(from, to): &(Vec<Numbered>, Option<Numbered>)| {
                 !to.as_ref().is_some_and(open) && from.iter().any(open)
             };
-            if agreed
+            agreed
                 .iter()
                 .any(|(yes, after)| opens(yes) && !after.iter().any(closes))
-            {
-                continue;
-            }
-            olds.last(&end)
-        } else {
-            match &merges {
-                Some((theirs, base)) if !open(theirs) && base.as_ref().is_none_or(open) => {
-                    theirs.last(&end)
-                }
-                _ => continue,
-            }
+        };
+        // Closed here, or by the other side since the two parted. A yes to
+        // one is none to the other.
+        let theirs = merges
+            .as_ref()
+            .filter(|(_, base)| base.as_ref().is_none_or(open));
+        let Some(was) = [Some(&olds), theirs.map(|(t, _)| t)]
+            .into_iter()
+            .flatten()
+            .find(|c| !open(c) && !agreed(c))
+            .map(|c| c.last(&end))
+        else {
+            continue;
         };
         let what = match was {
             Some(r) => format!("what `{}` kept closed", r.text),
