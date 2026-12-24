@@ -34,7 +34,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 mod answered;
 use answered::{Alike, Secrets};
-pub use answered::{LooksSecret, SecretsAsked, note_text, read_list, write_list};
+pub use answered::{Listed, LooksSecret, SecretsAsked, note_text, read_list, write_list};
 mod brought;
 mod chain;
 mod git;

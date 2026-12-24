@@ -861,7 +861,7 @@ pub fn github(cmd: GithubCmd, who: &Who) -> Res {
                     skip_private,
                     max_bytes: mb(max_mb),
                     allow_secrets: answer.allow_secret.clone(),
-                    allow_listed: answer.listed()?,
+                    allow_listed: answer.listed(|c, p, l| Some(page_of(&r, c, p, l)))?,
                     asked: asked.clone(),
                     ..Default::default()
                 },
@@ -906,7 +906,9 @@ pub fn github(cmd: GithubCmd, who: &Who) -> Res {
                 repo.confirm_exposure();
             }
             repo.allow_secrets(answer.allow_secret.clone());
-            repo.allow_listed(answer.listed()?);
+            let of = link::read(&repo).ok().flatten();
+            let of = of.and_then(|l| plain_repo(&l.repo).ok());
+            repo.allow_listed(answer.listed(|c, p, l| Some(page_of(of.as_ref()?, c, p, l)))?);
             let p = link::pull(
                 &hub,
                 &repo,
@@ -922,9 +924,8 @@ pub fn github(cmd: GithubCmd, who: &Who) -> Res {
                 },
             )
             .inspect_err(|_| {
-                let of = link::read(&repo).ok().flatten();
-                if let Some(of) = of.and_then(|l| plain_repo(&l.repo).ok()) {
-                    tell_secrets(&answer, &repo.secrets_found(), &of, "sc github pull");
+                if let Some(of) = &of {
+                    tell_secrets(&answer, &repo.secrets_found(), of, "sc github pull");
                 }
             })?;
             crate::cli_repo::say_opened(&repo);
@@ -943,9 +944,12 @@ fn tell_secrets(
     cmd: &'static str,
 ) {
     args.tell(found, crate::cli_repo::Hint::Command(cmd), |f| {
-        let page = repo.page(f.commit.as_deref()?, &f.path);
-        Some(format!("{page}#L{}", f.line))
+        Some(page_of(repo, f.commit.as_deref()?, &f.path, f.line))
     });
+}
+
+fn page_of(repo: &RepoName, commit: &str, path: &str, line: usize) -> String {
+    format!("{}#L{line}", repo.page(commit, path))
 }
 
 fn threads(

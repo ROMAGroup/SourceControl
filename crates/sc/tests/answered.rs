@@ -5,7 +5,7 @@
 mod common;
 use common::hub::{Hub, git, put};
 use common::{fails, ok, text};
-use sc::repo::{By, CommitOpts, ImportOpts, Repo, RepoError, read_list, write_list};
+use sc::repo::{By, CommitOpts, ImportOpts, Listed, Repo, RepoError, read_list, write_list};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -65,6 +65,12 @@ impl Lab {
     fn open(&self, one: &[String], list: &[String]) -> Repo {
         let mut r = Repo::open(&self.root).unwrap();
         r.allow_secrets(one.to_vec());
+        r.allow_listed(list.iter().cloned().map(Listed::from).collect());
+        r
+    }
+
+    fn with(&self, list: &[Listed]) -> Repo {
+        let mut r = self.open(&[], &[]);
         r.allow_listed(list.to_vec());
         r
     }
@@ -339,7 +345,7 @@ fn t44_a_made_up_shared_repository_lets_nothing_new_in() {
     let mut f = Repo::open(&fake).unwrap();
     commit(&f, &ann()).unwrap_err();
     let list = names(&f);
-    f.allow_listed(list);
+    f.allow_listed(list.into_iter().map(Listed::from).collect());
     commit(&f, &ann()).unwrap();
     assert_eq!(let_in(&fake).len(), 1);
     let r = l.open(&[], &[]);
@@ -475,8 +481,10 @@ fn a_name_given_twice() {
     assert!(matches!(&e, RepoError::Usage(m) if m.contains(&no)), "{e}");
     let short = format!("{}:a.py:1:10", &id[..12]);
     let other = format!("{}:.sc-visibility:1:1", &id[..12]);
-    let e = push(&[other], &[short]).unwrap_err();
+    let e = push(&[other], std::slice::from_ref(&short)).unwrap_err();
     assert!(e.to_string().contains(".sc-visibility:1:1"), "{e}");
+    let e = push(&[], &[short]).unwrap_err();
+    assert!(matches!(e, RepoError::Secrets(_)), "{e}");
     assert!(let_in(&hub).is_empty());
     push(&[yes], &[]).unwrap();
 }
@@ -509,8 +517,8 @@ fn the_list_is_for_a_person_to_read() {
     let mut names = read_list(&list).unwrap();
     assert_eq!(names.len(), 3);
     names.remove(1);
-    assert_eq!(l.asked(&l.open(&[], &names)).len(), 1);
-    l.import(&l.open(&[], &read_list(&list).unwrap()), &ann())
+    assert_eq!(l.asked(&l.with(&names)).len(), 1);
+    l.import(&l.with(&read_list(&list).unwrap()), &ann())
         .unwrap();
 
     // Beside each other on one line, as in a file made by a machine, and a
@@ -537,6 +545,151 @@ fn the_list_is_for_a_person_to_read() {
     assert!(found.iter().all(|f| f.same_as.is_none()), "{found:?}");
 }
 
+/// The list that a refusal gives.
+fn list_of(r: &Repo) -> Vec<Listed> {
+    read_list(&write_list(&r.secrets_found(), |_| None)).unwrap()
+}
+
+/// What each line of a list says is so when the list is used. Between writing
+/// it and the yes an agent could change it, or what it is about.
+#[test]
+fn t111_a_list_that_says_what_is_not_so() {
+    let refused = |e: RepoError, why: &str| {
+        assert!(matches!(&e, RepoError::Usage(m) if m.contains(why)), "{e}");
+    };
+    // A real key said to be the same as a made-up one.
+    let lies = |good: &[Listed], real: usize, made: usize| {
+        let mut same = good.to_vec();
+        same[real].same_as = Some(good[made].name.clone());
+        let mut kind = good.to_vec();
+        kind[real].what = Some("jwt".into());
+        let mut other = good.to_vec();
+        other[real].contents = good[made].contents.clone();
+        // One that is named nowhere is the same as nothing.
+        let mut gone = good.to_vec();
+        gone[real].same_as = Some(good[made].name.replace("a.py", "z.py"));
+        [
+            (same, "not the same"),
+            (gone, "not the same"),
+            (kind, "something else"),
+            (other, "other contents"),
+        ]
+    };
+
+    // An import.
+    let l = Lab::new();
+    l.commit(&[
+        ("a.py", Some(&key(1))),
+        ("b.py", Some(&key(2))),
+        ("c.py", Some(&format!("{}x\n", key(1)))),
+        ("d.py", Some(&format!("y\n{}", key(2)))),
+    ]);
+    let r = l.open(&[], &[]);
+    l.asked(&r);
+    let good = list_of(&r);
+    let of = |f: &str| good.iter().position(|x| x.name.contains(f)).unwrap();
+    assert_eq!(
+        good[of("d.py")].same_as.as_ref(),
+        Some(&good[of("b.py")].name)
+    );
+    for (bad, why) in lies(&good, of("b.py"), of("a.py")) {
+        refused(l.import(&l.with(&bad), &ann()).unwrap_err(), why);
+    }
+    // Each a copy of the other: then a person is shown neither.
+    let mut both = good.clone();
+    both[of("b.py")].same_as = Some(good[of("d.py")].name.clone());
+    refused(
+        l.import(&l.with(&both), &ann()).unwrap_err(),
+        "not the same",
+    );
+    assert!(!holds_key(&l.root) && let_in(&l.root).is_empty());
+    // One taken out is asked about, and what is the same as it is no lie.
+    let mut less = good.clone();
+    less.remove(of("b.py"));
+    let asked = l.asked(&l.with(&less));
+    assert_eq!(asked, [good[of("b.py")].name.clone()]);
+    l.import(&l.with(&good), &ann()).unwrap();
+
+    // A commit.
+    let l = Lab::new();
+    put(
+        &l.root,
+        &[
+            ("a.py", key(1).as_bytes()),
+            ("b.py", key(2).as_bytes()),
+            ("d.py", format!("y\n{}", key(2)).as_bytes()),
+        ],
+    );
+    let r = l.open(&[], &[]);
+    commit(&r, &ann()).unwrap_err();
+    let good = list_of(&r);
+    assert!(good[2].same_as.is_some());
+    for (bad, why) in lies(&good, 1, 0) {
+        refused(commit(&l.with(&bad), &ann()).unwrap_err(), why);
+    }
+    commit(&l.with(&good), &ann()).unwrap();
+
+    // A push.
+    let hub = l.d.path().join("hub");
+    Repo::init_bare(&hub, None).unwrap();
+    let push = |list: &[Listed]| {
+        let r = l.with(list);
+        let done = r.push(&hub, "main", &ann(), None, None).map(|_| ());
+        (done, r)
+    };
+    let good = list_of(&push(&[]).1);
+    assert!(good.len() == 3 && good[2].same_as.is_some());
+    for (bad, why) in lies(&good, 1, 0) {
+        refused(push(&bad).0.unwrap_err(), why);
+    }
+    assert!(let_in(&hub).is_empty());
+    push(&good).0.unwrap();
+}
+
+/// Git does not check what a folder gives for an id. So the list has the
+/// contents that were looked at.
+#[test]
+fn t111_contents_swapped_after_the_list() {
+    let l = Lab::new();
+    l.commit(&[("a.py", Some(&key(1)))]);
+    let r = l.open(&[], &[]);
+    l.asked(&r);
+    let list = list_of(&r);
+    put(&l.git, &[("real", key(9).as_bytes())]);
+    let real = git(&l.git, &["hash-object", "-w", "real"]);
+    let made = git(&l.git, &["rev-parse", "HEAD:a.py"]);
+    let object = |id: &str| l.git.join(".git/objects").join(&id[..2]).join(&id[2..]);
+    fs::remove_file(object(&made)).unwrap();
+    fs::copy(object(&real), object(&made)).unwrap();
+    let e = l.import(&l.with(&list), &ann()).unwrap_err();
+    assert!(e.to_string().contains("other contents"), "{e}");
+    assert!(!holds_key(&l.root));
+}
+
+/// Every line is whole: a short id can be made again in seconds.
+#[test]
+fn what_a_line_of_a_list_is() {
+    let (id, blob) = ("a".repeat(40), "b".repeat(64));
+    let line = format!("{id}:x y:1:2\tjwt\tcontents {blob}");
+    let all = read_list(&format!("# note\n\n{line}\r\n{line}\thttps://x.example/\n")).unwrap();
+    assert_eq!(all[0].name, format!("{id}:x y:1:2"));
+    assert_eq!((&all[0].page, &all[0].same_as), (&None, &None));
+    assert_eq!(all[1].page.as_deref(), Some("https://x.example/"));
+    let short = &id[..12];
+    for bad in [
+        format!("{id}:x:1:2"),
+        format!("{id}:x:1:2\tjwt"),
+        format!("{id}:x:1:2\tjwt\tthe same as {id}:y:1:2"),
+        format!("{short}:x:1:2\tjwt\tcontents {blob}"),
+        format!("{}:x:1:2\tjwt\tcontents {blob}", "g".repeat(40)),
+        format!("{id}:x:1:2\tjwt\tcontents {}", &blob[..12]),
+        format!("{line}\tthe same as {short}:y:1:2"),
+        format!("{line}\thttps://x.example/\tmore"),
+    ] {
+        assert_eq!(read_list(&format!("{line}\n{bad}\n")), Err(2), "{bad}");
+    }
+}
+
 /// A file name cannot end a line of the list and start another.
 #[test]
 fn a_name_from_a_stranger_writes_no_lines() {
@@ -549,6 +702,7 @@ fn a_name_from_a_stranger_writes_no_lines() {
             line: 1,
             column: 1,
             same_as: None,
+            contents: None,
         };
         let list = write_list(&[f], |_| None);
         assert!(!list.contains(&format!("a{bad}")), "{list:?}");
@@ -583,6 +737,13 @@ fn t111_a_clone_from_github_with_made_up_keys() {
         "{list}"
     );
     assert!(!list.contains("ghp_"));
+    // It leads to no other page.
+    put(top, &[("lie", list.replace("#L1", "#L2").as_bytes())]);
+    put(top, &[("far", list.replace("/ann/", "/eve/").as_bytes())]);
+    for bad in ["lie", "far"] {
+        let err = fails(&mut clone(&["--allow-secrets-in", bad]), 2);
+        assert!(err.contains("changed the list"), "{err}");
+    }
     // It does not write over a file.
     let err = fails(&mut clone(&["--list-secrets", "l"]), 1);
     assert!(err.contains("not written"), "{err}");
@@ -618,7 +779,7 @@ fn t111_a_clone_from_github_with_made_up_keys() {
     assert!(!c.join("new.py").exists());
     fails(&mut sc(&["github", "pull", "--list-secrets", "../l2"]), 1);
     let l2 = fs::read_to_string(top.join("l2")).unwrap();
-    let name = read_list(&l2).unwrap().remove(0);
+    let name = read_list(&l2).unwrap().remove(0).name;
     // The name is of what comes in, not of the merge commit after it.
     ok(&mut sc(&["github", "pull", "--allow-secret", &name]));
     assert!(c.join("new.py").exists() && c.join("mine").exists());

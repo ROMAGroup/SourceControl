@@ -5,7 +5,7 @@
 
 use super::fetch::{self, Scratch};
 use super::{GithubError, Hub, RepoName, Result};
-use crate::repo::{By, ImportOpts, ImportResult, Mirror, Repo, RepoError, SecretsAsked};
+use crate::repo::{By, ImportOpts, ImportResult, Listed, Mirror, Repo, RepoError, SecretsAsked};
 use crate::vault::Vault;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -277,7 +277,7 @@ pub struct PullOpts {
     /// repository that knows.
     pub allow_secrets: Vec<String>,
     /// See `allow_secrets`.
-    pub allow_listed: Vec<String>,
+    pub allow_listed: Vec<Listed>,
     /// Where a clone leaves what it was refused for, and what was let in.
     pub asked: SecretsAsked,
 }

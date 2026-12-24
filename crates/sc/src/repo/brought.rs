@@ -14,8 +14,9 @@
 //! What a branch has already is not looked at: a scanner that learns
 //! something new stops nobody's work (`sc leaks` looks through the history).
 
-use super::answered::{self, Alike, Secrets, Spot, Text};
+use super::answered::{self, Alike, Secrets, Spot, Text, Told};
 use super::*;
+use std::cell::RefCell;
 use std::collections::hash_map::Entry::{Occupied as Known, Vacant};
 
 /// Where a file with the contents asked about is: its path, and the commit.
@@ -24,6 +25,10 @@ type At = (String, String);
 /// What a person lets through ([`Repo::allow_secrets`]), and whether each was
 /// named by itself.
 type Named = BTreeMap<Spot, (String, bool)>;
+
+fn spot_key((blob, (line, column)): &Spot) -> String {
+    format!("{blob}:{line}:{column}")
+}
 
 impl Repo {
     /// Refuses to move `branch` of `to` from `old` to `tip` when that brings a
@@ -63,6 +68,8 @@ impl Repo {
             }
         }
         let named = self.named_secrets()?;
+        let list = &self.let_through.list;
+        let mut told = Told::default();
         let mut used = HashSet::new();
         let mut cleared = Vec::new();
         let mut found = Vec::new();
@@ -83,8 +90,17 @@ impl Repo {
                 },
             };
             let Some((path, id)) = at else { continue };
+            // What stands there matters only to a list that compares some.
+            let text = match list.iter().any(|l| l.same_as.is_some()) {
+                true => self.get_object("blob", &blob).ok().map(Text::new),
+                false => None,
+            };
             for (place, kinds) in secrets.at {
                 let key = (blob.clone(), place);
+                if !list.is_empty() {
+                    let says = text.as_ref().and_then(|t| t.at(place, &kinds));
+                    told.is(spot_key(&key), &kinds, &blob, says);
+                }
                 if answered.contains(&key) {
                     continue;
                 }
@@ -107,6 +123,7 @@ impl Repo {
                             line: place.0,
                             column: place.1,
                             same_as: None,
+                            contents: Some(blob.clone()),
                         },
                     });
                 }
@@ -124,11 +141,14 @@ impl Repo {
                         line: 0,
                         column: 0,
                         same_as: None,
+                        contents: None,
                     },
                 });
             }
             cleared.push(blob);
         }
+        let trees = RefCell::default();
+        told.check(list, |n| Ok(self.spot_of(&trees, n)?.map(|k| spot_key(&k))))?;
         let unused = |(k, n): &(&Spot, &(String, bool))| n.1 && !used.contains(*k);
         if let Some((_, (n, _))) = named.iter().find(unused) {
             return Err(RepoError::Usage(format!(
@@ -276,6 +296,29 @@ impl Repo {
         Ok(out)
     }
 
+    /// The place that a line of a list names. `trees`: of commits read before.
+    fn spot_of(
+        &self,
+        trees: &RefCell<HashMap<String, Option<String>>>,
+        name: &str,
+    ) -> Result<Option<Spot>> {
+        let Some((id, path, place)) = answered::split_name(name) else {
+            return Ok(None);
+        };
+        let mut trees = trees.borrow_mut();
+        if !trees.contains_key(id) {
+            let tree = match self.resolve(id) {
+                Ok(whole) if whole == id => Some(self.read_commit(id)?.tree),
+                _ => None,
+            };
+            trees.insert(id.to_string(), tree);
+        }
+        match &trees[id] {
+            Some(tree) => Ok(self.file_in(tree, path)?.map(|blob| (blob, place))),
+            None => Ok(None),
+        }
+    }
+
     /// The contents of one public file. Not all of them: a list can name many
     /// commits of a large project.
     fn file_in(&self, tree: &str, path: &str) -> Result<Option<String>> {
@@ -338,6 +381,7 @@ impl Repo {
                     line,
                     column,
                     same_as: None,
+                    contents: None,
                 },
             };
             if secrets.more > 0 {

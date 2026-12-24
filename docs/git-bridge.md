@@ -80,10 +80,11 @@ Tests and examples hold keys that open nothing. The scanner cannot tell, so an
 import, a commit and a push refuse them, and a person can answer once:
 
 1. With `--list-secrets FILE` the refusal looks through all of it, moves
-   nothing, and writes where each is: `COMMIT:PATH:LINE:COLUMN`, what it looks like and, from
-   GitHub, its page. Never what stands there. Those that say the same in
-   another version or file are listed apart, so only the different ones need
-   reading.
+   nothing, and writes where each is: `COMMIT:PATH:LINE:COLUMN`, what it looks
+   like, the id of the file's contents and, from GitHub, its page. Never what
+   stands there. Those that say the same in another version or file are listed
+   apart, so only the different ones need reading. In a Git folder,
+   `git show COMMIT:PATH` shows an old version.
 2. The person looks at each. A real one is taken out of the history, and
    replaced wherever it is used.
 3. The same command with `--allow-secrets-in FILE` lets in what is in the
@@ -97,6 +98,10 @@ and `sc push`.
   list still stops everything, and so does what a later pull brings. A change
   to such a file is a new version: it is asked about again, also for the lines
   that did not change.
+- **What a line says is checked when it is used**: the kind, the contents, the
+  page, and that it is the same as the one it names, which may be no copy
+  itself. So a list that somebody changed, or whose files changed since, is
+  refused. A line that starts with `#` is not checked.
 - **Only a person can**, by name, and not what an agent or a check started.
 - **The journal keeps who and what** (`sc journal`), and is where a yes is
   looked up again: the same version on another branch is not asked about.
@@ -109,8 +114,9 @@ and `sc push`.
   no new contents on that repository's word.
 - A file with over 1,000 of them, or whose name holds a hidden character, cannot
   be let in. A history with over 100,000 is refused before all of it is read.
-- Git does not check what it reads from a folder against its id. So import a
-  copy of your own, not a folder that others can change after you looked.
+- Git does not check what it reads from a folder against its id. A list has
+  the contents, so a file swapped after you looked is refused. A single
+  `--allow-secret NAME` has not: use a list for a folder that others can change.
 
 ## Export
 `sc git export <dir> [--branch b]... [--json]`. `<dir>` is created as a

@@ -39,6 +39,35 @@ pub struct LooksSecret {
     pub column: usize,
     /// The first in the list that says the same, this one left out.
     pub same_as: Option<String>,
+    /// The id of the whole contents of that version.
+    pub contents: Option<String>,
+}
+
+/// One line of the list a person says yes to ([`read_list`]), and what it
+/// says of the place it names. All of that has to be so when it is used.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Listed {
+    /// [`LooksSecret::name`].
+    pub name: String,
+    /// [`LooksSecret::what`].
+    pub what: Option<String>,
+    /// [`LooksSecret::contents`].
+    pub contents: Option<String>,
+    /// [`LooksSecret::same_as`].
+    pub same_as: Option<String>,
+    /// The address where it can be looked at. Who knows the right one
+    /// compares it.
+    pub page: Option<String>,
+}
+
+impl From<String> for Listed {
+    /// Only the name.
+    fn from(name: String) -> Listed {
+        Listed {
+            name,
+            ..Default::default()
+        }
+    }
 }
 
 /// What a commit would refuse one file for.
@@ -182,7 +211,60 @@ pub(super) struct Names {
     /// Given one by one.
     pub one: Vec<String>,
     /// Read from a list: it may name more than there is to ask about.
-    pub list: Vec<String>,
+    pub list: Vec<Listed>,
+}
+
+/// What stands at the places a list may be about, to hold against what the
+/// list says: between writing it and the yes, somebody can change the list, or
+/// the history it is about.
+#[derive(Default)]
+pub(super) struct Told(HashMap<String, (String, String, Option<[u8; 32]>)>);
+
+impl Told {
+    /// At `key` it looks like `what`, in `contents`, and says `text`.
+    pub fn is(&mut self, key: String, what: &str, contents: &str, text: Option<[u8; 32]>) {
+        self.0.insert(key, (what.into(), contents.into(), text));
+    }
+
+    /// Refuses `list` when a line of it that is about one of these says what is
+    /// not so. `key` finds a place by its name.
+    pub fn check(
+        &self,
+        list: &[Listed],
+        key: impl Fn(&str) -> Result<Option<String>>,
+    ) -> Result<()> {
+        let at = |name: &str| Ok::<_, RepoError>(key(name)?.and_then(|k| self.0.get(&k)));
+        // Two that name each other would both seem to be a copy of one that a
+        // person looks at. The one that is named is no copy.
+        let copies = list.iter().filter(|l| l.same_as.is_some());
+        let copies: HashSet<&str> = copies.map(|l| l.name.as_str()).collect();
+        for l in list {
+            let Some((what, contents, text)) = at(&l.name)? else {
+                continue;
+            };
+            let same = match &l.same_as {
+                Some(o) => {
+                    let as_that = at(o)?.is_some_and(|o| o.2 == *text);
+                    text.is_some() && as_that && !copies.contains(o.as_str())
+                }
+                None => true,
+            };
+            let wrong = if l.contents.as_ref().is_some_and(|c| c != contents) {
+                "the file has other contents"
+            } else if l.what.as_ref().is_some_and(|w| w != what) {
+                "it looks like something else"
+            } else if !same {
+                "it is not the same as the one that the list says"
+            } else {
+                continue;
+            };
+            return Err(RepoError::Usage(format!(
+                "--allow-secrets-in: {wrong} at {}. Somebody changed the list after --list-secrets wrote it, or the files. Write a new one, and look again",
+                l.name
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl Names {
@@ -193,7 +275,7 @@ impl Names {
     /// Each, taken apart, and whether it was given one by one.
     pub fn each(&self) -> impl Iterator<Item = Result<(&str, &str, &str, Place, bool)>> {
         let one = self.one.iter().map(|n| (n, true));
-        one.chain(self.list.iter().map(|n| (n, false)))
+        one.chain(self.list.iter().map(|l| (&l.name, false)))
             .map(|(n, one)| {
                 let (id, path, place) = split_name(n).ok_or_else(|| {
                     // A list that is none may be a file of secrets.
@@ -218,8 +300,8 @@ impl Repo {
 
     /// The same for a list of them ([`read_list`]), which may also name what
     /// is not asked about any more.
-    pub fn allow_listed(&mut self, names: Vec<String>) {
-        self.let_through.list = names;
+    pub fn allow_listed(&mut self, list: Vec<Listed>) {
+        self.let_through.list = list;
     }
 
     /// Whether `by` may use [`Repo::allow_secrets`]. The journal keeps who it
@@ -265,6 +347,7 @@ impl Repo {
         let mut blocked = Vec::new();
         let mut found = Vec::new();
         let mut alike = Alike::default();
+        let mut told = Told::default();
         for (f, secrets) in files {
             let text = f.data.as_ref().map(|d| Text::new(d.to_vec()));
             let before = found.len();
@@ -272,10 +355,14 @@ impl Repo {
                 !there.is_empty() && (had.iter()).any(|s| s.values().any(|e| e.key == f.blob));
             for (place, what) in secrets.at {
                 let spot = (f.blob.clone(), place);
+                let name = |id: &str| format!("{id}:{}:{}:{}", f.rel, place.0, place.1);
+                let says = text.as_ref().and_then(|t| t.at(place, &what));
+                if asked && !self.let_through.list.is_empty() {
+                    told.is(name(&f.blob), &what, &f.blob, says);
+                }
                 if answered.contains(&spot) || old && there.contains(&spot) {
                     continue;
                 }
-                let name = |id: &str| format!("{id}:{}:{}:{}", f.rel, place.0, place.1);
                 if let Some(at) = named.get_mut(&spot) {
                     let all = at.len();
                     at.retain(|(path, ..)| *path != f.rel);
@@ -288,10 +375,7 @@ impl Repo {
                     break;
                 }
                 let name = can_name(&f.rel).then(|| name(&f.blob));
-                let same_as = match (&name, &text) {
-                    (Some(n), Some(t)) => alike.of(t.at(place, &what), n),
-                    _ => None,
-                };
+                let same_as = name.as_ref().and_then(|n| alike.of(says, n));
                 found.push(LooksSecret {
                     name,
                     what,
@@ -300,6 +384,7 @@ impl Repo {
                     line: place.0,
                     column: place.1,
                     same_as,
+                    contents: Some(f.blob.clone()),
                 });
             }
             if secrets.more > 0 {
@@ -311,11 +396,15 @@ impl Repo {
                     line: 0,
                     column: 0,
                     same_as: None,
+                    contents: None,
                 });
             }
             if found.len() > before {
                 blocked.push(f.rel.clone());
             }
+        }
+        if asked {
+            told.check(&self.let_through.list, |n| Ok(Some(n.to_string())))?;
         }
         if !blocked.is_empty() {
             self.say_found(found);
@@ -447,6 +536,9 @@ pub(super) fn can_name(path: &str) -> bool {
     !path.contains(is_odd) && !path.contains(':')
 }
 
+const CONTENTS: &str = "contents ";
+const SAME_AS: &str = "the same as ";
+
 /// The list that a person reads through and then says yes to.
 /// `link` gives the address of a place, if it has one.
 pub fn write_list(found: &[LooksSecret], link: impl Fn(&LooksSecret) -> Option<String>) -> String {
@@ -455,7 +547,8 @@ pub fn write_list(found: &[LooksSecret], link: impl Fn(&LooksSecret) -> Option<S
         "# {} place(s) that look like a secret. What stands there is not in this list.\n\
          # Look at each. If one is a real secret, stop: take it out of the history and\n\
          # replace it where it is used. If none is, run the same command again with\n\
-         # --allow-secrets-in and this file. A place whose line you take out is refused.\n",
+         # --allow-secrets-in and this file. A place whose line you take out is refused.\n\
+         # What a line says is checked again then. A note like this one is not.\n",
         found.len()
     );
     let mut part = |title: String, all: Vec<&LooksSecret>| {
@@ -468,8 +561,11 @@ pub fn write_list(found: &[LooksSecret], link: impl Fn(&LooksSecret) -> Option<S
             match &f.name {
                 Some(n) => {
                     out += &format!("{n}\t{}", f.what);
+                    if let Some(c) = &f.contents {
+                        out += &format!("\t{CONTENTS}{c}");
+                    }
                     if let Some(l) = &f.same_as {
-                        out += &format!("\tthe same as {l}");
+                        out += &format!("\t{SAME_AS}{l}");
                     } else if let Some(l) = link(f) {
                         out += &format!("\t{l}");
                     }
@@ -490,19 +586,41 @@ pub fn write_list(found: &[LooksSecret], link: impl Fn(&LooksSecret) -> Option<S
     out
 }
 
-/// The names in such a list. The number of a line that is no part of one: not
-/// the line, for it could be any file.
-pub fn read_list(text: &str) -> std::result::Result<Vec<String>, usize> {
-    let mut out = vec![];
-    for (n, line) in text.lines().enumerate() {
-        let name = line.split('\t').next().unwrap_or_default().trim();
-        if name.is_empty() || name.starts_with('#') {
-            continue;
+/// Reads such a list. The number of a line that is no part of one: not the
+/// line, for it could be any file.
+pub fn read_list(text: &str) -> std::result::Result<Vec<Listed>, usize> {
+    let lines = text.lines().enumerate();
+    let lines = lines.filter(|(_, l)| !l.trim().is_empty() && !l.starts_with('#'));
+    lines
+        .map(|(n, l)| read_line(l.trim_end()).ok_or(n + 1))
+        .collect()
+}
+
+fn read_line(line: &str) -> Option<Listed> {
+    let mut parts = line.split('\t');
+    let name = parts.next()?;
+    // See `SHORT`. Git's are shorter than ours.
+    let whole = |n: &str| {
+        split_name(n).is_some_and(|(id, ..)| {
+            matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+    };
+    let what = parts.next()?;
+    let contents = parts.next()?.strip_prefix(CONTENTS)?;
+    let mut l = Listed {
+        name: name.into(),
+        what: Some(what.into()),
+        contents: Some(contents.into()),
+        ..Default::default()
+    };
+    if let Some(more) = parts.next() {
+        match more.strip_prefix(SAME_AS) {
+            Some(o) => l.same_as = Some(o.into()),
+            None => l.page = Some(more.into()),
         }
-        split_name(name).ok_or(n + 1)?;
-        out.push(name.to_string());
     }
-    Ok(out)
+    let good = whole(name) && is_id(contents) && l.same_as.as_deref().is_none_or(whole);
+    (good && parts.next().is_none()).then_some(l)
 }
 
 #[cfg(test)]
@@ -545,6 +663,44 @@ mod tests {
         note(&r, None, Some("ann"), &ids[3][..12]);
         let want = HashSet::from([(ids[0].clone(), (2, 3))]);
         assert_eq!(r.answered().unwrap(), want);
+    }
+
+    /// A scanner that learned something finds one more in a version that was
+    /// let in for another.
+    #[test]
+    fn a_yes_is_for_one_place_of_a_version() {
+        let (d, r) = lab();
+        let key = ["TOKEN = \"ghp_", "aB3dE5fG7hJ9kL1mN3pQ5rS7tV9wX1yZ3bC5\"\n"].concat();
+        fs::write(d.path().join("a"), &key).unwrap();
+        let by = By {
+            person: Some("ann".into()),
+            ..Default::default()
+        };
+        let commit = |by: &By| {
+            let o = CommitOpts {
+                message: "m".into(),
+                by: by.clone(),
+                ..Default::default()
+            };
+            r.commit(&o, None)
+        };
+        assert!(matches!(commit(&by), Err(RepoError::Blocked(_))));
+        let blob = r.secrets_found()[0].contents.clone().unwrap();
+        for (place, ok) in [("1:9", false), ("1:10", true)] {
+            let yes = vec![noted(&format!("0123456789ab:a:{place}"), "x", &blob)];
+            r.journal(&JournalEntry {
+                time: 1,
+                branch: "main".into(),
+                old: None,
+                new: None,
+                action: "commit".into(),
+                by: by.clone(),
+                prev: String::new(),
+                secrets_allowed: yes,
+            })
+            .unwrap();
+            assert_eq!(commit(&by).is_ok(), ok, "{place}");
+        }
     }
 
     /// Another repository, though a person set it.

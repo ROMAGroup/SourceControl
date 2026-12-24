@@ -1721,9 +1721,17 @@ struct Asked {
     /// Let in here before; read when it is needed.
     answered: Option<HashSet<answered::Spot>>,
     alike: Alike,
+    /// What the list says, and what is so. Both by Git's id of the contents.
+    told: answered::Told,
+    keys: HashMap<String, String>,
     /// The files, as the refusal names them.
     files: Vec<String>,
     found: Vec<LooksSecret>,
+}
+
+/// One place in one version of a file, by Git's id.
+fn key(blob: &str, (line, column): answered::Place) -> String {
+    format!("{blob}:{line}:{column}")
 }
 
 impl Asked {
@@ -1738,12 +1746,28 @@ impl Asked {
                 paths.entry(id).or_default().insert(path);
             }
         }
+        // Also the ones that others are said to be the same as.
+        let list = &r.let_through.list;
+        let same = list.iter().filter_map(|l| l.same_as.as_ref());
+        for (id, path, _) in same.clone().filter_map(|n| answered::split_name(n)) {
+            if new.contains(id) {
+                paths.entry(id).or_default().insert(path);
+            }
+        }
         let mut files: HashMap<(&str, &str), String> = HashMap::new();
         for (id, paths) in &paths {
             for f in pl.plan(id)?.files {
                 if let Some(p) = paths.get(f.path.as_str()) {
                     files.insert((id, p), f.blob);
                 }
+            }
+        }
+        let mut keys = HashMap::new();
+        for n in list.iter().map(|l| &l.name).chain(same) {
+            if let Some((id, path, place)) = answered::split_name(n)
+                && let Some(b) = files.get(&(id, path))
+            {
+                keys.insert(n.clone(), key(b, place));
             }
         }
         for each in r.let_through.each() {
@@ -1769,6 +1793,8 @@ impl Asked {
             named,
             answered: None,
             alike: Alike::default(),
+            told: Default::default(),
+            keys,
             files: vec![],
             found: vec![],
         })
@@ -1791,6 +1817,10 @@ impl Asked {
         let before = self.found.len();
         for (place, what) in secrets.at {
             let spot = (blob.clone(), place);
+            let says = text.at(place, &what);
+            if !self.keys.is_empty() {
+                self.told.is(key(&f.blob, place), &what, &blob, says);
+            }
             if self.answered.as_ref().is_some_and(|a| a.contains(&spot)) {
                 continue;
             }
@@ -1801,10 +1831,7 @@ impl Asked {
                 continue;
             }
             let name = answered::can_name(&f.path).then(|| name(sha));
-            let same_as = match &name {
-                Some(n) => self.alike.of(text.at(place, &what), n),
-                None => None,
-            };
+            let same_as = name.as_ref().and_then(|n| self.alike.of(says, n));
             self.found.push(LooksSecret {
                 name,
                 what,
@@ -1813,6 +1840,7 @@ impl Asked {
                 line: place.0,
                 column: place.1,
                 same_as,
+                contents: Some(blob.clone()),
             });
         }
         if secrets.more > 0 {
@@ -1824,6 +1852,7 @@ impl Asked {
                 line: 0,
                 column: 0,
                 same_as: None,
+                contents: None,
             });
         }
         if self.found.len() > before {
@@ -1848,6 +1877,8 @@ impl Asked {
 
     /// Refuses what is left. All the history was looked at.
     fn done(self, r: &Repo) -> Result<()> {
+        let list = &r.let_through.list;
+        self.told.check(list, |n| Ok(self.keys.get(n).cloned()))?;
         if !self.files.is_empty() {
             r.say_found(self.found);
             return Err(RepoError::Blocked(self.files));

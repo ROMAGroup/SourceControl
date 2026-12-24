@@ -3,7 +3,7 @@
 //! (secret, exposure, conflict, dirty tree, nothing to commit), 2 usage or setup.
 
 use clap::Subcommand;
-use sc::repo::{By, CommitOpts, LooksSecret, MAX_IN_MEMORY, Repo, RepoError};
+use sc::repo::{By, CommitOpts, Listed, LooksSecret, MAX_IN_MEMORY, Repo, RepoError};
 use sc::{config, merge, policy, vault};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -728,24 +728,41 @@ pub enum Hint {
 }
 
 impl SecretArgs {
-    /// The names in the list the person gave.
-    pub fn listed(&self) -> Result<Vec<String>, RepoError> {
+    /// The list the person gave. `page` gives the address of a place in a
+    /// commit (and file, and line), if it has one: the list may name no other.
+    pub fn listed(
+        &self,
+        page: impl Fn(&str, &str, usize) -> Option<String>,
+    ) -> Result<Vec<Listed>, RepoError> {
         let Some(p) = &self.allow_secrets_in else {
             return Ok(vec![]);
         };
         let text = std::fs::read_to_string(p)
             .map_err(|e| RepoError::Usage(format!("{}: {e}", p.display())))?;
-        sc::repo::read_list(&text).map_err(|line| {
+        let all = sc::repo::read_list(&text).map_err(|line| {
             RepoError::Usage(format!(
                 "{}: line {line} is not of a list that --list-secrets wrote",
                 p.display()
             ))
-        })
+        })?;
+        for l in all.iter().filter(|l| l.page.is_some()) {
+            let mut at = l.name.splitn(4, ':');
+            let (id, path, line) = (at.next(), at.next(), at.next());
+            let right = id.zip(path).zip(line.and_then(|l| l.parse().ok()));
+            if l.page != right.and_then(|((id, path), line)| page(id, path, line)) {
+                return Err(RepoError::Usage(format!(
+                    "{}: the address beside {} is not that of this place. Somebody changed the list. Write a new one, and look again",
+                    p.display(),
+                    sc::access::clean_line(&l.name)
+                )));
+            }
+        }
+        Ok(all)
     }
 
     fn give(&self, r: &mut Repo) -> Result<(), RepoError> {
         r.allow_secrets(self.allow_secret.clone());
-        r.allow_listed(self.listed()?);
+        r.allow_listed(self.listed(|_, _, _| None)?);
         Ok(())
     }
 
@@ -779,11 +796,18 @@ impl SecretArgs {
             let list = sc::repo::write_list(found, link);
             let new = std::fs::File::create_new(p);
             match new.and_then(|mut f| std::io::Write::write_all(&mut f, list.as_bytes())) {
-                Ok(()) => eprintln!(
-                    "sc: wrote {} place(s) to {}. A person reads it through, then runs `{cmd}` with --allow-secrets-in and that file",
-                    found.len(),
-                    p.display()
-                ),
+                Ok(()) => {
+                    eprintln!(
+                        "sc: wrote {} place(s) to {}. A person reads it through, then runs `{cmd}` with --allow-secrets-in and that file",
+                        found.len(),
+                        p.display()
+                    );
+                    if cmd == "sc git import" {
+                        eprintln!(
+                            "sc: to look at one that is not in the newest version, run `git show COMMIT:PATH` where it comes from"
+                        );
+                    }
+                }
                 Err(e) => eprintln!("sc: the list was not written to {}: {e}", p.display()),
             }
             return;
