@@ -13,6 +13,8 @@ pub const DB_FILE: &str = "host.db";
 pub const RESTORING: &str = "restore.unfinished";
 const HOST_LOCK: &str = "host.lock";
 const USE_LOCK: &str = "use.lock";
+/// Held by a program beside the host for as long as it changes the database.
+pub(crate) const TURN_LOCK: &str = "turn.lock";
 
 type Result<T> = std::result::Result<T, DbError>;
 
@@ -122,6 +124,11 @@ impl DataDir {
     /// Whether a host may be running on it now.
     pub(crate) fn shared(&self) -> bool {
         self.how == Use::Beside
+    }
+
+    /// The file with which a program beside the host asks for its turn.
+    pub(crate) fn turn(&self) -> Result<File> {
+        lock_file(&self.root, TURN_LOCK)
     }
 
     /// The directory's real path.
