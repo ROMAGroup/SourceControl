@@ -14,18 +14,21 @@
 //! What a branch has already is not looked at: a scanner that learns
 //! something new stops nobody's work (`sc leaks` looks through the history).
 
+use super::answered::{self, Alike, Secrets, Spot, Text, Told};
 use super::*;
+use std::cell::RefCell;
+use std::collections::hash_map::Entry::{Occupied as Known, Vacant};
 
 /// Where a file with the contents asked about is: its path, and the commit.
 type At = (String, String);
 
-/// Where in a file something looks like a secret: line and column. What
-/// starts there may look like more than one kind.
-type Place = (usize, usize);
+/// What a person lets through ([`Repo::allow_secrets`]), and whether each was
+/// named by itself.
+type Named = BTreeMap<Spot, (String, bool)>;
 
-/// What a person lets through ([`Repo::allow_secrets`]): one place in one
-/// version (`blob`) of a file.
-type Named = BTreeMap<(String, Place), String>;
+fn spot_key((blob, (line, column)): &Spot) -> String {
+    format!("{blob}:{line}:{column}")
+}
 
 impl Repo {
     /// Refuses to move `branch` of `to` from `old` to `tip` when that brings a
@@ -65,10 +68,18 @@ impl Repo {
             }
         }
         let named = self.named_secrets()?;
+        let list = &self.let_through.list;
+        let mut told = Told::default();
         let mut used = HashSet::new();
         let mut cleared = Vec::new();
         let mut found = Vec::new();
-        for (blob, added, secrets) in self.with_secrets(to, files)? {
+        let secret = self.with_secrets(to, files)?;
+        let answered = match secret.is_empty() {
+            true => HashSet::new(),
+            // Of the side that takes it, and of no other.
+            false => to.answered()?,
+        };
+        for (blob, added, secrets) in secret {
             let at_tip = now.iter().find(|(_, e)| e.key == blob).map(|(p, _)| p);
             let at = match at_tip {
                 // It is on another branch there, or new in any case.
@@ -79,36 +90,72 @@ impl Repo {
                 },
             };
             let Some((path, id)) = at else { continue };
+            // What stands there matters only to a list that compares some.
+            let text = match list.iter().any(|l| l.same_as.is_some()) {
+                true => self.get_object("blob", &blob).ok().map(Text::new),
+                false => None,
+            };
             for (place, kinds) in secrets.at {
-                let name = format!("{}:{path}:{}:{}", &id[..12], place.0, place.1);
-                let one = Found {
-                    gone: at_tip.is_none(),
-                    name: Some(name.clone()),
-                    text: format!("{name} ({kinds})"),
-                };
                 let key = (blob.clone(), place);
+                if !list.is_empty() {
+                    let says = text.as_ref().and_then(|t| t.at(place, &kinds));
+                    told.is(spot_key(&key), &kinds, &blob, says);
+                }
+                if answered.contains(&key) {
+                    continue;
+                }
+                let name = format!("{}:{path}:{}:{}", &id[..12], place.0, place.1);
                 if named.contains_key(&key) {
-                    to.let_in(format!("{} (contents {})", one.text, &blob[..12]));
+                    to.let_in(answered::noted(&name, &kinds, &blob));
                     used.insert(key);
                 } else {
-                    found.push(one);
+                    found.push(Found {
+                        gone: at_tip.is_none(),
+                        text: format!("{name} ({kinds})"),
+                        blob: blob.clone(),
+                        looks: LooksSecret {
+                            // The whole id, for a list.
+                            name: answered::can_name(&path)
+                                .then(|| format!("{id}{}", &name[answered::SHORT..])),
+                            what: kinds,
+                            commit: Some(id.clone()),
+                            path: path.clone(),
+                            line: place.0,
+                            column: place.1,
+                            same_as: None,
+                            contents: Some(blob.clone()),
+                        },
+                    });
                 }
             }
             if secrets.more > 0 {
                 found.push(Found {
                     gone: at_tip.is_none(),
-                    name: None,
                     text: format!("{} more in {}:{path}", secrets.more, &id[..12]),
+                    blob: blob.clone(),
+                    looks: LooksSecret {
+                        name: None,
+                        what: format!("{} more", secrets.more),
+                        commit: Some(id.clone()),
+                        path: path.clone(),
+                        line: 0,
+                        column: 0,
+                        same_as: None,
+                        contents: None,
+                    },
                 });
             }
             cleared.push(blob);
         }
-        if let Some((_, n)) = named.iter().find(|(k, _)| !used.contains(*k)) {
+        let trees = RefCell::default();
+        told.check(list, |n| Ok(self.spot_of(&trees, n)?.map(|k| spot_key(&k))))?;
+        let unused = |(k, n): &(&Spot, &(String, bool))| n.1 && !used.contains(*k);
+        if let Some((_, (n, _))) = named.iter().find(unused) {
             return Err(RepoError::Usage(format!(
                 "--allow-secret {n}: {branch} is not refused for this, so there is nothing to allow"
             )));
         }
-        refuse(branch, found, true)?;
+        self.refuse(branch, found, true)?;
         // With all of it let in: `to` asks next, and not about this again.
         for blob in cleared {
             self.is_clean(to, &blob);
@@ -203,76 +250,91 @@ impl Repo {
         Ok(None)
     }
 
-    // ---- what a person lets in ----
-
-    /// A person says that these may go to the shared repository, though they
-    /// look like secrets (`sc push --allow-secret`). Each is one place in one
-    /// version of one file, `COMMIT:PATH:LINE:COLUMN`, as the refusal names
-    /// it: a yes to one false alarm says nothing of what stands beside it. No
-    /// path holds a `:`. An agent cannot.
-    pub fn allow_secrets(&mut self, names: Vec<String>) {
-        self.secrets_ok = names;
-    }
-
-    /// Whether `by` may use [`Repo::allow_secrets`]. The journal keeps who it
-    /// was, so there has to be a name.
-    pub(super) fn may_allow_secrets(&self, by: &By) -> Result<()> {
-        if self.secrets_ok.is_empty() {
-            return Ok(());
-        }
-        if by.agent.is_some() {
-            return Err(RepoError::Governance(
-                "an agent cannot allow what looks like a secret (--allow-secret), nor can what an agent or a check started; a person runs this push".into(),
-            ));
-        }
-        if by.person.as_ref().is_none_or(|p| p.trim().is_empty()) {
-            return Err(RepoError::Usage(
-                "--allow-secret: the journal keeps who allowed it. Say who you are with --person or SC_PERSON".into(),
-            ));
-        }
-        Ok(())
-    }
-
+    /// The versions of files that the names a person gave are about.
     fn named_secrets(&self) -> Result<Named> {
         let mut out = BTreeMap::new();
-        for name in &self.secrets_ok {
-            let parts = name.split_once(':').and_then(|(id, rest)| {
-                let (rest, column) = rest.rsplit_once(':')?;
-                let (path, line) = rest.rsplit_once(':')?;
-                Some((id, path, (line.parse().ok()?, column.parse().ok()?)))
-            });
-            let Some((id, path, place)) = parts else {
-                return Err(RepoError::Usage(format!(
-                    "--allow-secret {name}: name one place as the refusal does, COMMIT:PATH:LINE:COLUMN"
-                )));
+        // A list names many places of a few commits.
+        let mut commits: HashMap<(&str, bool), Option<String>> = HashMap::new();
+        for each in self.let_through.each() {
+            let (name, short, path, place, one) = each?;
+            let no = |why: &str| match one {
+                true => Err(RepoError::Usage(format!("--allow-secret {name}: {why}"))),
+                // Of a commit that is not there any more.
+                false => Ok(()),
             };
-            let short = id;
-            let id = self.resolve(id)?;
-            // A branch moves, and another client can name one like a commit.
-            if short.len() < 12 || !id.starts_with(short) {
-                return Err(RepoError::Usage(format!(
-                    "--allow-secret {name}: {short} is not the id of a commit as the refusal gives it"
-                )));
-            }
-            let files = self.public_snapshot(&id, &self.read_commit(&id)?)?;
-            let blob = files.get(path).ok_or_else(|| {
-                RepoError::Usage(format!(
-                    "--allow-secret {name}: there is no such public file in that commit"
-                ))
-            })?;
-            out.insert((blob.key.clone(), place), name.clone());
+            // Of a list the whole id: see `SHORT`.
+            let of = commits.entry((short, one));
+            let tree = match of {
+                Known(t) => t.into_mut(),
+                Vacant(t) => {
+                    // A branch moves, and another client can name one like a
+                    // commit.
+                    let long = one && short.len() >= answered::SHORT;
+                    let id = match self.resolve(short) {
+                        Ok(id) if id == short || long && id.starts_with(short) => Some(id),
+                        Err(e) if one => return Err(e),
+                        _ => None,
+                    };
+                    let c = id.map(|id| self.read_commit(&id)).transpose()?;
+                    t.insert(c.map(|c| c.tree))
+                }
+            };
+            let Some(tree) = tree else {
+                no(&format!(
+                    "{short} is not the id of a commit as the refusal gives it"
+                ))?;
+                continue;
+            };
+            let Some(blob) = self.file_in(tree, path)? else {
+                no("there is no such public file in that commit")?;
+                continue;
+            };
+            let key = (blob, place);
+            let given = out.entry(key).or_insert_with(|| (name.to_string(), one));
+            given.1 |= one;
         }
         Ok(out)
     }
 
-    /// Notes for the journal of this repository what a person let in.
-    fn let_in(&self, what: String) {
-        self.let_in.lock().expect("let in").push(what);
+    /// The place that a line of a list names. `trees`: of commits read before.
+    fn spot_of(
+        &self,
+        trees: &RefCell<HashMap<String, Option<String>>>,
+        name: &str,
+    ) -> Result<Option<Spot>> {
+        let Some((id, path, place)) = answered::split_name(name) else {
+            return Ok(None);
+        };
+        let mut trees = trees.borrow_mut();
+        if !trees.contains_key(id) {
+            let tree = match self.resolve(id) {
+                Ok(whole) if whole == id => Some(self.read_commit(id)?.tree),
+                _ => None,
+            };
+            trees.insert(id.to_string(), tree);
+        }
+        match &trees[id] {
+            Some(tree) => Ok(self.file_in(tree, path)?.map(|blob| (blob, place))),
+            None => Ok(None),
+        }
     }
 
-    /// What [`Repo::allow_secrets`] was used for.
-    pub fn secrets_let_in(&self) -> Vec<String> {
-        self.let_in.lock().expect("let in").clone()
+    /// The contents of one public file. Not all of them: a list can name many
+    /// commits of a large project.
+    fn file_in(&self, tree: &str, path: &str) -> Result<Option<String>> {
+        let mut tree = tree.to_string();
+        let mut names = path.split('/').peekable();
+        while let Some(name) = names.next() {
+            let mut node = self.read_tree_node(&tree)?;
+            if names.peek().is_none() {
+                return Ok(node.files.remove(name));
+            }
+            match node.dirs.remove(name) {
+                Some(d) => tree = d,
+                None => break,
+            }
+        }
+        Ok(None)
     }
 
     fn is_clean(&self, to: &Repo, id: &str) {
@@ -297,16 +359,44 @@ impl Repo {
             .map(|(p, blob)| (blob.clone(), p.clone()))
             .collect();
         let mut found = Vec::new();
-        for (_, path, secrets) in self.with_secrets(self, new)? {
-            for ((line, column), kinds) in secrets.at {
-                found.push(Found {
-                    gone: false,
+        let secret = self.with_secrets(self, new)?;
+        let answered = match secret.is_empty() {
+            true => HashSet::new(),
+            false => {
+                let mut all = self.answered()?;
+                all.extend(self.answered_there()?);
+                all
+            }
+        };
+        for (blob, path, secrets) in secret {
+            let one = |text: String, what: String, (line, column)| Found {
+                gone: false,
+                text,
+                blob: blob.clone(),
+                looks: LooksSecret {
                     name: None,
-                    text: format!("{path}:{line}:{column} ({kinds})"),
-                });
+                    what,
+                    commit: None,
+                    path: path.clone(),
+                    line,
+                    column,
+                    same_as: None,
+                    contents: None,
+                },
+            };
+            if secrets.more > 0 {
+                let what = format!("{} more", secrets.more);
+                found.push(one(format!("{what} in {path}"), what, (0, 0)));
+            }
+            for (place, kinds) in secrets.at {
+                if !answered.contains(&(blob.clone(), place)) {
+                    let (line, column) = place;
+                    let text = format!("{path}:{line}:{column} ({kinds})");
+                    found.push(one(text, kinds, place));
+                }
             }
         }
-        refuse(branch, found, false)
+        self.refuse(branch, found, false)
     }
 
     /// The files of `tree` that none of `before` has under the same name with
@@ -386,69 +476,62 @@ impl Repo {
     }
 }
 
-pub(super) fn blocks(f: &crate::scan::Finding) -> bool {
-    f.severity == crate::scan::Severity::Block
-}
-
-/// What a commit would refuse one file for.
-struct Secrets {
-    /// Where, and what kinds it looks like.
-    at: BTreeMap<Place, String>,
-    /// How many more there were than a scan keeps.
-    more: usize,
-}
-
-impl Secrets {
-    fn of(r: &crate::scan::ScanResult) -> Secrets {
-        let mut at: BTreeMap<Place, String> = BTreeMap::new();
-        for f in r.findings.iter().filter(|f| blocks(f)) {
-            let kinds = at.entry((f.line, f.column)).or_default();
-            if !kinds.is_empty() {
-                kinds.push_str(", ");
-            }
-            kinds.push_str(f.kind);
-        }
-        Secrets {
-            at,
-            more: r.more.block,
-        }
-    }
-}
-
 /// One thing a branch is refused for.
 struct Found {
     /// Not in the newest version any more.
     gone: bool,
-    /// What `--allow-secret` takes for it.
-    name: Option<String>,
     /// As the message says it: where, and what kind. Never the secret.
     text: String,
+    /// The version of the file it is in.
+    blob: String,
+    /// As a list for a person has it.
+    looks: LooksSecret,
 }
 
-fn refuse(branch: &str, found: Vec<Found>, push: bool) -> Result<()> {
-    if found.is_empty() {
-        return Ok(());
-    }
-    let past = match found.iter().any(|f| f.gone) {
-        true => {
-            ". One that a later commit took out stays in the history: make those commits again without it"
+impl Repo {
+    fn refuse(&self, branch: &str, mut found: Vec<Found>, push: bool) -> Result<()> {
+        if found.is_empty() {
+            return Ok(());
         }
-        false => "",
-    };
-    let first = found.iter().find_map(|f| f.name.as_deref());
-    let all_the_same = match first.filter(|_| push) {
-        Some(name) => format!(
-            ". If one is none, a person can send it all the same: `sc push --allow-secret {}`, once for each",
-            for_the_shell(name, cfg!(windows))
-        ),
-        None => String::new(),
-    };
-    let text: Vec<String> = found.into_iter().map(|f| f.text).collect();
-    Err(RepoError::Secrets(format!(
-        "{branch} does not take this: {} place(s) in public files look like a secret: {}. Move the secret to `sc vault put`, or make the file private in .sc-visibility{past}{all_the_same}",
-        text.len(),
-        all_of(&text),
-    )))
+        // Those of one file and version are together: each is read once.
+        let mut alike = Alike::default();
+        let mut read: Option<(String, Option<Text>)> = None;
+        for f in found.iter_mut().filter(|_| push) {
+            let Some(name) = &f.looks.name else { continue };
+            if read.as_ref().is_none_or(|(b, _)| *b != f.blob) {
+                // One too large to read is shown for itself.
+                let text = self.get_object("blob", &f.blob).ok().map(Text::new);
+                read = Some((f.blob.clone(), text));
+            }
+            let Some((_, Some(text))) = &read else {
+                continue;
+            };
+            let text = text.at((f.looks.line, f.looks.column), &f.looks.what);
+            f.looks.same_as = alike.of(text, name);
+        }
+        self.say_found(found.iter().map(|f| f.looks.clone()).collect());
+        let past = match found.iter().any(|f| f.gone) {
+            true => {
+                ". One that a later commit took out stays in the history: make those commits again without it"
+            }
+            false => "",
+        };
+        let first = found.iter().find(|f| f.looks.name.is_some());
+        let first = first.and_then(|f| f.text.rsplit_once(" (")).map(|t| t.0);
+        let all_the_same = match first.filter(|_| push) {
+            Some(name) => format!(
+                ". If one is none, a person can send it all the same: `sc push --allow-secret {}`, once for each. For many, `sc push --list-secrets FILE` writes them all down for a person to look at, and `sc push --allow-secrets-in FILE` says yes to those in it",
+                for_the_shell(name, cfg!(windows))
+            ),
+            None => String::new(),
+        };
+        let text: Vec<String> = found.into_iter().map(|f| f.text).collect();
+        Err(RepoError::Secrets(format!(
+            "{branch} does not take this: {} place(s) in public files look like a secret: {}. Move the secret to `sc vault put`, or make the file private in .sc-visibility{past}{all_the_same}",
+            text.len(),
+            all_of(&text),
+        )))
+    }
 }
 
 /// `name`, to be pasted into a command: a path can hold what a shell runs.

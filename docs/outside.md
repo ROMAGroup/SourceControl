@@ -69,8 +69,9 @@ GitHub's branches live here as `github/<branch>` and move with GitHub only:
 commits, merges, pushes and imports of yours go on branches of your own. A
 first pull into an empty repository makes one, `main` or what GitHub calls
 it. It uses [the Git bridge](git-bridge.md), so its rules hold: a secret
-anywhere in the history refuses it (then `get` still works), and commits go
-back to Git unchanged.
+anywhere in the history refuses it, and commits go back to Git unchanged.
+(Made-up keys in tests: a person [answers for them once](git-bridge.md#keys-that-are-made-up).
+Or `get` brings the files without the history.)
 - Files of a public repository are marked public here. Those of a private one
   are private and go to the vault; if its own `.sc-visibility`, or the one
   here, marks its files public, nothing comes in until a person says

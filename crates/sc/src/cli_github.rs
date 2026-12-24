@@ -3,7 +3,7 @@
 //! a licence to look at), 2 usage, setup or network trouble.
 
 use crate::cli_outside::outside;
-use crate::cli_repo::Who;
+use crate::cli_repo::{SecretArgs, Who};
 use clap::{Subcommand, ValueEnum};
 use sc::access;
 use sc::github::{self, Hub, Kind, RepoName, Spec, link};
@@ -171,6 +171,8 @@ pub enum GithubCmd {
         skip_private: bool,
         #[arg(long, default_value_t = link::DEFAULT_MAX >> 20)]
         max_mb: u64,
+        #[command(flatten)]
+        answer: SecretArgs,
         #[arg(long)]
         json: bool,
     },
@@ -207,6 +209,8 @@ pub enum GithubCmd {
         /// kept closed.
         #[arg(long)]
         allow_exposure: bool,
+        #[command(flatten)]
+        answer: SecretArgs,
         #[arg(long)]
         json: bool,
     },
@@ -836,11 +840,13 @@ pub fn github(cmd: GithubCmd, who: &Who) -> Res {
             as_marked,
             skip_private,
             max_mb,
+            answer,
             json,
         } => {
             let r = plain_repo(&repo)?;
             let dir = dir.unwrap_or_else(|| PathBuf::from(&r.name));
             let v = crate::cli_repo::vault_opt()?;
+            let asked = sc::repo::SecretsAsked::default();
             let p = link::clone(
                 &hub,
                 &dir,
@@ -854,9 +860,14 @@ pub fn github(cmd: GithubCmd, who: &Who) -> Res {
                     no_merge: true,
                     skip_private,
                     max_bytes: mb(max_mb),
+                    allow_secrets: answer.allow_secret.clone(),
+                    allow_listed: answer.listed(&who.by(), |c, p, l| Some(page_of(&r, c, p, l)))?,
+                    asked: asked.clone(),
                     ..Default::default()
                 },
-            )?;
+            )
+            .inspect_err(|_| tell_secrets(&answer, &asked.found(), &r, "sc github clone"))?;
+            crate::cli_repo::say_let_in(&asked.let_in(), "the journal");
             return pulled(&p, json, hub.outside().access.is_some(), Some(&dir));
         }
         GithubCmd::Connect {
@@ -886,6 +897,7 @@ pub fn github(cmd: GithubCmd, who: &Who) -> Res {
             skip_private,
             max_mb,
             allow_exposure,
+            answer,
             json,
         } => {
             let v = crate::cli_repo::vault_opt()?;
@@ -893,6 +905,12 @@ pub fn github(cmd: GithubCmd, who: &Who) -> Res {
             if allow_exposure {
                 repo.confirm_exposure();
             }
+            repo.allow_secrets(answer.allow_secret.clone());
+            let of = link::read(&repo).ok().flatten();
+            let of = of.and_then(|l| plain_repo(&l.repo).ok());
+            repo.allow_listed(
+                answer.listed(&who.by(), |c, p, l| Some(page_of(of.as_ref()?, c, p, l)))?,
+            );
             let p = link::pull(
                 &hub,
                 &repo,
@@ -904,13 +922,36 @@ pub fn github(cmd: GithubCmd, who: &Who) -> Res {
                     max_bytes: mb(max_mb),
                     join,
                     take_github,
+                    ..Default::default()
                 },
-            )?;
+            )
+            .inspect_err(|_| {
+                if let Some(of) = &of {
+                    tell_secrets(&answer, &repo.secrets_found(), of, "sc github pull");
+                }
+            })?;
             crate::cli_repo::say_opened(&repo);
+            crate::cli_repo::say_let_in(&repo.secrets_let_in(), "the journal");
             return pulled(&p, json, hub.outside().access.is_some(), None);
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// What an import from `repo` was refused for, each with its page there.
+fn tell_secrets(
+    args: &SecretArgs,
+    found: &[sc::repo::LooksSecret],
+    repo: &RepoName,
+    cmd: &'static str,
+) {
+    args.tell(found, crate::cli_repo::Hint::Command(cmd), |f| {
+        Some(page_of(repo, f.commit.as_deref()?, &f.path, f.line))
+    });
+}
+
+fn page_of(repo: &RepoName, commit: &str, path: &str, line: usize) -> String {
+    format!("{}#L{line}", repo.page(commit, path))
 }
 
 fn threads(
