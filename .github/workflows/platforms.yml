@@ -135,12 +135,13 @@ jobs:
           cp "$sc" "$out/"
           "$out/sc$exe" init
           echo hi > a.txt
-          for s in code changes agents environment imports; do
-            timeout 60 $run "$out/sourcecontrol$exe" --screen "$s" --dump-state > dump.txt || { cat dump.txt; exit 1; }
-            cat dump.txt
-            grep -q "\"screen\":\"$s\"" dump.txt
-            grep -q '"error":null' dump.txt
+          for s in code changes branches agents environment imports; do
+            timeout 60 $run "$out/sourcecontrol$exe" --screen "$s" --dump-state > "$s.txt" || { cat "$s.txt"; exit 1; }
+            cat "$s.txt"
+            grep -q "\"screen\":\"$s\"" "$s.txt"
+            grep -q '"error":null' "$s.txt"
           done
+          grep -q '"path":"a.txt"' changes.txt
           # And with its window: it says when the first frame is on the screen,
           # and is still running then. (`timeout` also ends what xvfb-run started.)
           timeout 90 $run "$out/sourcecontrol$exe" --agent > events.txt 2>&1 &

@@ -14,12 +14,21 @@ mixin BranchWork on ScreenModel {
   String? current;
 
   /// The branch that is being merged here, until that is settled.
-  String? merging;
+  String? get merging => _merging;
+  String? _merging;
+  set merging(String? branch) {
+    // Merge comes back then.
+    if (_merging != null && branch == null) _mergeCame = now();
+    _merging = branch;
+  }
 
   /// Its last commit, when that was read.
   String? head;
 
   String? _branch, _from;
+
+  /// Where it started, when who opened it knew.
+  String? _start;
 
   /// The commit of the branch that is shown: its name may be another one's
   /// by now.
@@ -34,6 +43,9 @@ mixin BranchWork on ScreenModel {
   Forecast? forecast;
   final _open = OpenLines();
   int _ask = 0;
+
+  /// When Merge came on the screen. Something else could be there before.
+  DateTime? _mergeCame;
 
   String? get openFile => _open.path;
   List<DiffLine>? get lines => _open.lines;
@@ -53,13 +65,16 @@ mixin BranchWork on ScreenModel {
   /// Called when a merge was done: `true`, or stopped to ask: `false`.
   void Function({required bool clean})? onMerged;
 
+  /// Called with every read, when [current] and [merging] are known.
+  void Function()? onRead;
+
   /// Opens [branch], or nothing. [from]: where it started. [known]: what
   /// merging it would do, when that was already asked.
   @protected
   void openWork(String? branch, {String? from, Forecast? known}) {
     _ask++;
     _branch = branch;
-    _from = from;
+    _from = _start = from;
     _tip = known?.tip;
     files = null;
     cannot = null;
@@ -74,23 +89,26 @@ mixin BranchWork on ScreenModel {
     if (branch == null) return;
     List<Change>? f;
     Forecast? would;
-    String? why;
+    String? why, from;
     try {
       // What is merged is this commit, so its files are the ones to show.
       would = await repo.forecast(branch);
-      final from = would.base;
+      // Of one that is merged already: what it brought, when that is known.
+      from = would.outcome == 'up-to-date' ? _start ?? would.base : would.base;
       f = from == null ? const [] : await repo.between(from, would.tip);
     } on ScError catch (e) {
       why = e.message;
     }
     if (ask != _ask) return;
     if (would != null) {
-      _from = would.base;
+      _from = from;
       _tip = would.tip;
     }
+    final could = canMerge;
     files = f;
     forecast = would;
     cannot = why;
+    if (canMerge && !could) _mergeCame = now();
     if (shownChange == null) closeFile();
     changed();
     if (_open.path != null) await _readFile();
@@ -155,7 +173,8 @@ mixin BranchWork on ScreenModel {
   /// another by now, nothing is merged and it is read again.
   Future<void> merge() async {
     final branch = _branch, into = current, at = head, seen = forecast;
-    if (!canMerge || held || branch == null || tooSoon('merge')) return;
+    if (!canMerge || held || branch == null) return;
+    if (tooSoon('merge', since: _mergeCame)) return;
     var clean = true;
     final ok = await perform('merge', () async {
       final now = await _stillOn(into, 'merged');
@@ -276,9 +295,6 @@ class BranchesModel extends ScreenModel with BranchWork {
 
   /// What a new branch is to be called.
   String name = '';
-
-  /// Called with every read, when [current] and [merging] are known.
-  void Function()? onRead;
 
   static String branchId(String name) => 'on:$name';
   static const nameLabel = 'Name of a new branch';

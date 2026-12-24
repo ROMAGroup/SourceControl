@@ -149,7 +149,7 @@ Future<void> main(List<String> args) async {
       code: CodeModel(code, sc, onEvent: onEvent),
       changes: ChangesModel(sc, onEvent: onEvent),
       branches: BranchesModel(sc, onEvent: onEvent),
-      agents: AgentsModel(runs, onEvent: onEvent),
+      agents: AgentsModel(runs, sc, onEvent: onEvent),
       environment: EnvModel(code, onEvent: onEvent),
       imports: ImportsModel(runs, onEvent: onEvent),
     );

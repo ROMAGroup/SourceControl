@@ -436,15 +436,19 @@ class CliScSource implements ScSource {
         workingDirectory: folder,
         environment: environment,
       );
-      final out = p.stdout.transform(utf8.decoder).join();
-      final err = p.stderr.transform(utf8.decoder).join();
+      final said = Future.wait([
+        p.stdout.transform(utf8.decoder).join(),
+        p.stderr.transform(utf8.decoder).join(),
+      ]);
+      // It may fail while the input is still going in; it is waited for below.
+      said.ignore();
       try {
         p.stdin.write(input);
         await p.stdin.close();
       } on IOException {
         // It ended without reading; its exit code says why.
       }
-      final [o, e] = await Future.wait([out, err]);
+      final [o, e] = await said;
       r = ProcessResult(p.pid, await p.exitCode, o, e);
     } on ProcessException catch (e) {
       // The system says "no such file" for the folder too; don't blame `sc`.
@@ -469,10 +473,14 @@ class CliScSource implements ScSource {
     }
     if (!okCodes.contains(r.exitCode) ||
         (!silent && (r.stdout as String).isEmpty)) {
+      final said = (r.stderr as String).trim();
       throw ScError(
         args.first,
         r.exitCode,
-        _withCommand((r.stderr as String).trim(), args),
+        said.startsWith('error: unrecognized subcommand')
+            ? 'This sc ($sc) is too old for this screen. Install the newest '
+                  'one, then press Refresh.'
+            : _withCommand(said, args),
       );
     }
     return r.stdout as String;

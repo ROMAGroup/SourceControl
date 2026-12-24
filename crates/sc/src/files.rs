@@ -595,7 +595,10 @@ mod tests {
             let _stop = Stop(&stop);
             let mut did = 0;
             let t = std::time::Instant::now();
-            while t.elapsed() < std::time::Duration::from_secs(2) {
+            let secs = std::time::Duration::from_secs;
+            // Two seconds of tries, and more where the machine is so slow that
+            // hardly one read hits the moment in which the folder is there.
+            while t.elapsed() < secs(2) || did <= 10 && t.elapsed() < secs(60) {
                 if let Ok(t) = read(r, "a/x", 1, 9) {
                     assert_ne!(t.text, "theirs", "read from outside");
                     did += 1;

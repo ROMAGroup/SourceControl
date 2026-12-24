@@ -8,6 +8,7 @@ import 'code_model.dart';
 import 'env_model.dart';
 import 'folders_model.dart';
 import 'model.dart';
+import 'sc_source.dart';
 
 /// Which screen is showing.
 enum Screen {
@@ -36,7 +37,7 @@ typedef Models = ({
 /// What was typed in a repository and is nowhere else yet.
 typedef _Unsaved = ({
   String message,
-  String task,
+  TaskDraft task,
   Map<String, Doc> docs,
   String? current,
 });
@@ -91,23 +92,28 @@ class AppModel extends ChangeNotifier {
   Listenable get parts => Listenable.merge([..._all, ?folders]);
 
   void _wire() {
-    branches.onMerged = ({required clean}) {
-      // What is left to decide is decided there.
-      if (!clean) {
-        changes.moved();
-        show(Screen.changes);
-      }
-      changes.readAgain();
-    };
-    agents.onMerged = changes.readAgain;
-    // The rail is about the same branch, however it came to be another.
-    branches.onRead = () {
-      final s = changes.status;
-      if (s?.branch != branches.current || s?.merging != branches.merging) {
+    for (final m in <BranchWork>[branches, agents]) {
+      m.onMerged = ({required clean}) {
+        // What is left to decide is decided there.
+        if (!clean) {
+          changes.moved();
+          show(Screen.changes);
+        }
         changes.readAgain();
-      }
-    };
+      };
+      // The rail is about the same branch, however it came to be another.
+      m.onRead = () {
+        final s = changes.status;
+        if (s?.branch != m.current || s?.merging != m.merging) {
+          changes.readAgain();
+        }
+      };
+    }
+    imports.onChanged = changes.readAgain;
+    _seen();
   }
+
+  void _seen() => agents.showing = !choosing && screen == Screen.agents;
 
   ScreenModel get now => choosing
       ? folders!
@@ -130,7 +136,8 @@ class AppModel extends ChangeNotifier {
     if (_starting) return;
     final repo = _models;
     await read(now);
-    if (!choosing && screen != Screen.changes) await changes.refreshQuietly();
+    // After a read of it that [now] may have asked for: that is waited for.
+    if (!choosing && screen != Screen.changes) await changes.readAgain();
     if (repo != _models) return;
     if (changes.status?.root case final r?) folders?.recent.add(r);
   }
@@ -143,6 +150,7 @@ class AppModel extends ChangeNotifier {
     if (choosing) folders?.wish();
     choosing = false;
     screen = s;
+    _seen();
     notifyListeners();
     await refresh();
   }
@@ -152,10 +160,26 @@ class AppModel extends ChangeNotifier {
   /// which one to start with.
   bool get canChoose => folders != null && !_starting && !_atWork;
 
-  bool get _atWork => code.saving || _all.any((m) => m.busy);
+  bool get _atWork => code.saving || agents.starting || _all.any((m) => m.busy);
 
   /// What was being typed in each, for when it is opened again.
   final _drafts = <String, _Unsaved>{};
+
+  /// A task of the repository in [folder] could not start after another one
+  /// was opened: it waits there, or is given back at once when that one is
+  /// showing again.
+  void _lost(String folder, String task, ScError why) {
+    if (this.folder == folder) {
+      agents.giveBack(task, why);
+    } else if (_drafts[folder] case final d?) {
+      _drafts[folder] = (
+        message: d.message,
+        task: givenBack(d.task, task, why),
+        docs: d.docs,
+        current: d.current,
+      );
+    }
+  }
 
   /// Which one to start with is not known yet: nothing is read.
   bool _starting = false;
@@ -185,6 +209,7 @@ class AppModel extends ChangeNotifier {
   Future<void> chooseFolder() async {
     if (!canChoose) return;
     choosing = true;
+    _seen();
     // Start beside this one: the next is often there.
     final f = folders!, r = folder;
     f.begin(r == null ? f.at : f.disk.above(r) ?? r);
@@ -201,6 +226,7 @@ class AppModel extends ChangeNotifier {
     if (folders?.tooSoon('keep-folder') ?? false) return;
     folders?.wish();
     choosing = false;
+    _seen();
     notifyListeners();
   }
 
@@ -215,21 +241,25 @@ class AppModel extends ChangeNotifier {
     if (this.folder case final f?) {
       _drafts[f] = (
         message: changes.draft,
-        task: agents.task,
+        task: agents.draft,
         docs: {
           for (final d in code.docs.values)
             if (d.dirty) d.path: d,
         },
         current: code.current,
       );
+      agents.onLost = (task, why) => _lost(f, task, why);
     }
-    branches.onMerged = null;
-    branches.onRead = null;
-    agents.onMerged = null;
+    for (final m in <BranchWork>[branches, agents]) {
+      m
+        ..onMerged = null
+        ..onRead = null;
+    }
+    imports.onChanged = null;
     _models = open!(folder);
     if (_drafts[folder] case final d?) {
       changes.message = d.message;
-      agents.task = d.task;
+      agents.draft = d.task;
       code.takeBack(d.docs, d.current);
     }
     // A double click opens it, and is not also for what is under it there.

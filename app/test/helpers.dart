@@ -65,14 +65,18 @@ FakeScSource repoOf() =>
 AppModel appOf(
   ScSource repo, {
   Screen screen = Screen.changes,
+  AgentsSource? agents,
   void Function(String)? onEvent,
-}) => AppModel(modelsOf(repo, onEvent: onEvent), screen: screen);
+}) => AppModel(
+  modelsOf(repo, agents: agents, onEvent: onEvent),
+  screen: screen,
+);
 
 Models modelsOf(
   ScSource repo, {
+  AgentsSource? agents,
   void Function(String)? onEvent,
   DateTime Function()? clock,
-  AgentsSource? agents,
   CodeSource? code,
 }) {
   final a = agents ?? FakeAgentsSource(), c = code ?? FakeCodeSource();
@@ -81,9 +85,9 @@ Models modelsOf(
     code: CodeModel(c, repo, clock: time, onEvent: onEvent),
     changes: ChangesModel(repo, clock: clock ?? slowly(), onEvent: onEvent),
     branches: BranchesModel(repo, clock: clock ?? slowly(), onEvent: onEvent),
-    agents: AgentsModel(a, clock: time, onEvent: onEvent),
+    agents: AgentsModel(a, repo, clock: clock ?? slowly(), onEvent: onEvent),
     environment: EnvModel(c, clock: time, onEvent: onEvent),
-    imports: ImportsModel(a, clock: time, onEvent: onEvent),
+    imports: ImportsModel(a, clock: clock ?? slowly(), onEvent: onEvent),
   );
 }
 

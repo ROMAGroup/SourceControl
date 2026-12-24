@@ -1,6 +1,5 @@
-// Panels that scroll together, for screens with several short lists: Code,
-// Agents, Environment and Imports. [Box] is for one long list that scrolls
-// inside its own border.
+// Panels that scroll together, for a screen with several short lists:
+// Environment. [Box] is for one long list that scrolls inside its own border.
 import 'dart:math' as math;
 
 import 'package:flutter/rendering.dart';

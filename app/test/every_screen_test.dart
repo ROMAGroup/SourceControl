@@ -14,7 +14,7 @@ void main() {
   ) async {
     for (final (width, lists) in [(899.0, 1), (900.0, 2)]) {
       big(tester, size: Size(width, 700));
-      await open(tester, appOf(agents: agents.fake()));
+      await open(tester, appOf(code: env.fake(), screen: Screen.environment));
       expect(find.byType(CustomScrollView), findsNWidgets(lists));
     }
   });

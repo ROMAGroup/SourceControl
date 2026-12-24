@@ -303,7 +303,7 @@ fn listing(d: &Path) -> Vec<(PathBuf, Vec<u8>)> {
 fn t220_a_folder_swapped_for_a_link_leads_nowhere() {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
     use std::time::{Duration, Instant};
     let hub = Hub::start();
     let d = game(&hub);
@@ -326,7 +326,11 @@ fn t220_a_folder_swapped_for_a_link_leads_nowhere() {
 
     // As it is now, for every try.
     let (as_is, d) = (d, hub.net.dir.path().join("try"));
-    for i in 0..24u64 {
+    // A try in which nothing was swapped shows nothing. On a busy machine the
+    // folder of a get can come and the command end before the swapper has its
+    // turn: such a try is done again, and never counts.
+    let (mut i, mut idle) = (0u64, 0);
+    while i < 24 {
         let _ = fs::remove_dir_all(&d);
         let cp = Command::new("cp").arg("-r").args([&as_is, &d]).status();
         assert!(cp.unwrap().success());
@@ -342,23 +346,36 @@ fn t220_a_folder_swapped_for_a_link_leads_nowhere() {
         // A link for a moment, now and then, until the command is done: most
         // looks meet the folder, and some write meets the link.
         let done = Arc::new(AtomicBool::new(false));
-        let over = done.clone();
+        let swaps = Arc::new(AtomicU64::new(0));
+        let (over, n) = (done.clone(), swaps.clone());
         let swap = std::thread::spawn(move || {
-            let mut n = 0u64;
             while !over.load(Relaxed) {
-                n += u64::from(renameat_with(CWD, &a, CWD, &b, RenameFlags::EXCHANGE).is_ok());
+                if renameat_with(CWD, &a, CWD, &b, RenameFlags::EXCHANGE).is_ok() {
+                    n.fetch_add(1, Relaxed);
+                }
                 let link = fs::symlink_metadata(&a).is_ok_and(|m| m.is_symlink());
                 let t = Instant::now();
                 while t.elapsed() < Duration::from_micros(if link { 40 } else { 300 }) {
                     std::hint::spin_loop();
                 }
             }
-            n
         });
+        // Where the folder is there already, the swapping goes on first.
+        while dir.exists() && swaps.load(Relaxed) == 0 {
+            assert!(!swap.is_finished(), "the swapper stopped: {how:?}");
+            std::thread::yield_now();
+        }
+        let before = swaps.load(Relaxed);
         let o = hub.net.sc(&d).args(how).output().unwrap();
         done.store(true, Relaxed);
-        assert!(swap.join().unwrap() > 0, "no swap: {how:?} {:?}", text(&o));
+        swap.join().unwrap();
         assert_eq!(listing(&out), [], "try {i}, {how:?}: {:?}", text(&o));
+        if swaps.load(Relaxed) == before {
+            idle += 1;
+            assert!(idle < 100, "no swap: {how:?} {:?}", text(&o));
+            continue;
+        }
+        i += 1;
     }
 }
 

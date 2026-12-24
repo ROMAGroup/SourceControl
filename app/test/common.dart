@@ -39,7 +39,7 @@ AppModel appOf({
     code: CodeModel(c, s, clock: fixedClock, onEvent: onEvent),
     changes: ChangesModel(s, clock: fixedClock, onEvent: onEvent),
     branches: BranchesModel(s, clock: fixedClock, onEvent: onEvent),
-    agents: AgentsModel(a, clock: fixedClock, onEvent: onEvent),
+    agents: AgentsModel(a, s, clock: fixedClock, onEvent: onEvent),
     environment: EnvModel(c, clock: fixedClock, onEvent: onEvent),
     imports: ImportsModel(a, clock: fixedClock, onEvent: onEvent),
   ), screen: screen);

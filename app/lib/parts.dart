@@ -1,4 +1,5 @@
 // Pieces every screen shares: the rail, boxes, bars, buttons.
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import 'diff.dart';
@@ -385,6 +386,91 @@ class FieldAndButton extends StatelessWidget {
   );
 }
 
+/// Something to read that may be taller than its box. When it is, the keyboard
+/// can stop at it and scroll it: there may be no button in it to stop at.
+class Reading extends StatefulWidget {
+  const Reading({super.key, required this.label, required this.builder});
+
+  /// What it is, for someone who hears it.
+  final String label;
+  final Widget Function(ScrollController scroll) builder;
+
+  @override
+  State<Reading> createState() => _ReadingState();
+}
+
+class _ReadingState extends State<Reading> {
+  final _scroll = ScrollController();
+  bool _taller = false;
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  KeyEventResult _key(FocusNode node, KeyEvent e) {
+    // What stands in it has its own keys.
+    if (!node.hasPrimaryFocus || e is KeyUpEvent || !_scroll.hasClients) {
+      return KeyEventResult.ignored;
+    }
+    final p = _scroll.position;
+    final line = MediaQuery.textScalerOf(context).scale(60);
+    final page = p.viewportDimension - line;
+    final to = switch (e.logicalKey) {
+      LogicalKeyboardKey.arrowDown => p.pixels + line,
+      LogicalKeyboardKey.arrowUp => p.pixels - line,
+      LogicalKeyboardKey.pageDown ||
+      LogicalKeyboardKey.space => p.pixels + page,
+      LogicalKeyboardKey.pageUp => p.pixels - page,
+      LogicalKeyboardKey.home => p.minScrollExtent,
+      LogicalKeyboardKey.end => p.maxScrollExtent,
+      _ => null,
+    };
+    if (to == null) return KeyEventResult.ignored;
+    p.jumpTo(to.clamp(p.minScrollExtent, p.maxScrollExtent));
+    return KeyEventResult.handled;
+  }
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    label: widget.label,
+    container: true,
+    explicitChildNodes: true,
+    child: Focus(
+      canRequestFocus: _taller,
+      onKeyEvent: _key,
+      onFocusChange: (_) => setState(() {}),
+      child: Builder(
+        builder: (context) {
+          final focused = Focus.of(context).hasPrimaryFocus;
+          return DecoratedBox(
+            position: DecorationPosition.foreground,
+            decoration: BoxDecoration(
+              border: Border.all(
+                color: focused
+                    ? Tokens.of(context).focus
+                    : const Color(0x00000000),
+                width: 2,
+              ),
+            ),
+            child: NotificationListener<ScrollMetricsNotification>(
+              onNotification: (n) {
+                final taller = n.metrics.maxScrollExtent > 0;
+                if (n.depth == 0 && taller != _taller) {
+                  setState(() => _taller = taller);
+                }
+                return false;
+              },
+              child: widget.builder(_scroll),
+            ),
+          );
+        },
+      ),
+    ),
+  );
+}
+
 class Empty extends StatelessWidget {
   const Empty(this.text, this.tokens, {super.key});
   final String text;
@@ -509,6 +595,8 @@ class Btn extends StatelessWidget {
           child: Text(
             // Never colour alone.
             radio && on ? '✓ $text' : text,
+            // That it is chosen is said already.
+            semanticsLabel: radio && on ? text : null,
             style: TextStyle(
               fontWeight: on ? FontWeight.w600 : null,
               color: !can
