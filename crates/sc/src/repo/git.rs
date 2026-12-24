@@ -253,8 +253,19 @@ impl CatFile {
         })
     }
 
-    /// Reads one object, which must be of `kind`.
+    /// Reads one object, which must be of `kind` and what its id says.
     fn get(&mut self, id: &str, kind: &str) -> Result<Vec<u8>> {
+        let data = self.unchecked(id, kind)?;
+        if git_id(kind, &data, id.len()) != id {
+            return Err(RepoError::Usage(format!(
+                "Git object {id} has other contents than its id says: somebody changed the files of that repository, or they are damaged. `git fsck` there says more"
+            )));
+        }
+        Ok(data)
+    }
+
+    /// The same, for who compares the contents with what was read before.
+    fn unchecked(&mut self, id: &str, kind: &str) -> Result<Vec<u8>> {
         let input = self.input.as_mut().expect("open until drop");
         writeln!(input, "{id}")?;
         input.flush()?;
@@ -282,6 +293,22 @@ impl CatFile {
         self.output.read_exact(&mut nl)?;
         Ok(data)
     }
+}
+
+/// The id Git gives an object. Git does not compare it when it reads one, so a
+/// folder could give any contents for a commit that a person looked at.
+fn git_id(kind: &str, data: &[u8], hex_len: usize) -> String {
+    use ring::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY, SHA256};
+    let sha1 = hex_len == 40;
+    let mut h = Context::new(if sha1 {
+        &SHA1_FOR_LEGACY_USE_ONLY
+    } else {
+        &SHA256
+    });
+    h.update(format!("{kind} {}\0", data.len()).as_bytes());
+    h.update(data);
+    let id = h.finish();
+    id.as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 impl Drop for CatFile {
@@ -994,13 +1021,13 @@ impl Repo {
                 let key = match keys.get(&ck) {
                     Some(k) => k.clone(),
                     None => {
-                        let data = pl.blob(&f.blob)?;
-                        // Git does not check an object it reads against its
-                        // id, and the source may be anyone's.
-                        if public
-                            && f.blob != IMPORT_POLICY
-                            && scanned.get(&f.blob) != Some(&content_hash(&data))
-                        {
+                        let judged = public && f.blob != IMPORT_POLICY;
+                        let data = match judged {
+                            true => pl.cat.unchecked(&f.blob, "blob")?,
+                            false => pl.blob(&f.blob)?,
+                        };
+                        // The source may be anyone's, and change meanwhile.
+                        if judged && scanned.get(&f.blob) != Some(&content_hash(&data)) {
                             return Err(RepoError::Usage(format!(
                                 "{} in {} changed while it was being imported; run it again",
                                 f.path,

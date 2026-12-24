@@ -6,7 +6,7 @@ use clap::Subcommand;
 use sc::repo::{By, CommitOpts, Listed, LooksSecret, MAX_IN_MEMORY, Repo, RepoError};
 use sc::{config, merge, policy, vault};
 use serde_json::json;
-use std::io::{BufRead, Read, Write};
+use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -762,10 +762,13 @@ impl SecretArgs {
         }
         // An agent is refused for using a list at all.
         if by.agent.is_none() && !all.is_empty() {
-            let (out, answer) = (&mut std::io::stderr(), &mut std::io::stdin().lock());
-            if !agrees(&all, out, answer)? {
+            let (mut out, answer) = (std::io::stderr(), std::io::stdin());
+            // What a pipe or a file says, nobody typed; and where the names go
+            // elsewhere, nobody saw them.
+            let seen = answer.is_terminal() && out.is_terminal();
+            if !seen || !agrees(&all, &mut out, &mut answer.lock())? {
                 return Err(RepoError::Usage(
-                    "nothing was let in, as nobody typed yes. Run it yourself and answer the question".into(),
+                    "nothing was let in, as nobody typed yes at a terminal. Run it yourself and answer the question".into(),
                 ));
             }
         }
@@ -842,6 +845,28 @@ impl SecretArgs {
     }
 }
 
+/// A name for a person to compare: as it is when it is plain, and else in
+/// quotes with what shows nothing written out. So two that differ look
+/// different, and none can pass for what stands around it.
+fn shown(name: &str) -> String {
+    let plain = |c: char| c.is_ascii_graphic() && !matches!(c, '"' | '\'' | '\\' | '(' | ')' | ',');
+    if name.chars().all(plain) {
+        return name.into();
+    }
+    let mut out = String::from("\"");
+    let mut last = None;
+    for c in name.chars() {
+        // A row of spaces could push the rest out of sight.
+        let hides = sc::text::is_invisible(c) || c == ' ' && last == Some(' ');
+        match hides {
+            true => out.extend(c.escape_unicode()),
+            false => out.extend(c.escape_debug()),
+        }
+        last = Some(c);
+    }
+    out + "\""
+}
+
 /// Names every place in the list that is about to be used, and asks for a yes.
 /// Somebody can have put another list, as true, where the person's was: what
 /// they did not see there they see here, before anything comes in.
@@ -850,28 +875,25 @@ fn agrees(
     out: &mut impl Write,
     answer: &mut impl BufRead,
 ) -> std::io::Result<bool> {
-    use sc::access::clean_line;
-    writeln!(
-        out,
-        "sc: this lets in what looks like a secret, at {} place(s):",
-        all.len()
-    )?;
+    let n = all.len();
+    let mut ask = format!("sc: this lets in what looks like a secret, at {n} place(s):\n");
     for l in all {
-        write!(out, "sc:   {}", clean_line(&l.name))?;
+        ask += &format!("sc:   {}", shown(&l.name));
         if let Some(w) = &l.what {
-            write!(out, " ({})", clean_line(w))?;
+            let kinds: Vec<String> = w.split(", ").map(shown).collect();
+            ask += &format!(" ({})", kinds.join(", "));
         }
         if let Some(o) = &l.same_as {
-            write!(out, ", the same as {}", clean_line(o))?;
+            ask += &format!(", the same as {}", shown(o));
         } else if let Some(p) = &l.page {
-            write!(out, "\nsc:     {}", clean_line(p))?;
+            ask += &format!("\nsc:     {}", shown(p));
         }
-        writeln!(out)?;
+        ask.push('\n');
     }
-    write!(
-        out,
-        "sc: are these the ones you looked at, and none is a real secret? Type yes to let them in: "
-    )?;
+    ask += &format!(
+        "sc: are these {n} the ones you looked at, and none is a real secret? Type yes to let all {n} in: "
+    );
+    out.write_all(ask.as_bytes())?;
     out.flush()?;
     let mut said = String::new();
     answer.take(64).read_line(&mut said)?;
@@ -2517,4 +2539,85 @@ fn sync_report(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn asked(all: &[Listed], answer: &str) -> (bool, String) {
+        let mut out = Vec::new();
+        let yes = agrees(all, &mut out, &mut answer.as_bytes()).unwrap();
+        (yes, String::from_utf8(out).unwrap())
+    }
+
+    /// T44: only `yes` is one, and the question says how many it is about.
+    #[test]
+    fn t44_only_yes_lets_a_list_in() {
+        let all = ["c:a.py:1:1", "c:b.py:2:3"].map(|n| Listed::from(n.to_string()));
+        for (said, is) in [
+            ("yes\n", true),
+            ("yes\r\n", true),
+            (" yes ", true),
+            ("", false),
+            ("\n", false),
+            ("y\n", false),
+            ("YES\n", false),
+            ("yes and no\n", false),
+            ("no\nyes\n", false),
+        ] {
+            let (yes, out) = asked(&all, said);
+            assert_eq!(yes, is, "{said:?}");
+            assert!(
+                out.contains("sc:   c:a.py:1:1\nsc:   c:b.py:2:3\n"),
+                "{out}"
+            );
+            assert!(out.trim_end().ends_with("to let all 2 in:"), "{out}");
+        }
+        let long = format!("{}yes\n", " ".repeat(64));
+        assert!(!asked(&all, &long).0);
+    }
+
+    /// T44: no name wipes another from the screen, passes for what stands
+    /// around it, or looks like another one.
+    #[test]
+    fn t44_names_in_the_question_are_what_they_are() {
+        for (name, is) in [
+            ("c:a/b-c_1.py:1:1", "c:a/b-c_1.py:1:1"),
+            ("\u{1b}[1A\u{1b}[2Kx", r#""\u{1b}[1A\u{1b}[2Kx""#),
+            ("a\rb", r#""a\rb""#),
+            ("\u{202e}yp", r#""\u{202e}yp""#),
+            ("a\u{fe0f}.py", r#""a\u{fe0f}.py""#),
+            ("a\u{3164}.py", r#""a\u{3164}.py""#),
+            ("a\u{338}.py", r#""a\u{338}.py""#),
+            ("a\u{a0}b", r#""a\u{a0}b""#),
+            ("a  b", r#""a \u{20}b""#),
+            ("m\u{430}de.py", "\"m\u{430}de.py\""),
+            ("h\u{e9}.py", "\"h\u{e9}.py\""),
+            (r#"a"b"#, r#""a\"b""#),
+            (
+                "m.py (jwt), the same as t.py",
+                "\"m.py (jwt), the same as t.py\"",
+            ),
+        ] {
+            assert_eq!(shown(name), is, "{name:?}");
+            // Everywhere a line of the list says something.
+            let l = Listed {
+                name: name.into(),
+                what: Some(format!("jwt, {name}")),
+                same_as: Some(name.into()),
+                ..Default::default()
+            };
+            let page = Listed {
+                page: Some(name.into()),
+                ..Listed::from("x".to_string())
+            };
+            let out = asked(&[l, page], "").1;
+            let odd = |c: char| c != '\n' && (c.is_control() || sc::text::is_invisible(c));
+            assert!(!out.contains(odd), "{out:?}");
+            // Kinds are apart by a comma, so each part of it is in quotes there.
+            let times = if name.contains(", ") { 3 } else { 4 };
+            assert_eq!(out.matches(is).count(), times, "{out}");
+        }
+    }
 }

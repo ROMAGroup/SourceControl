@@ -650,8 +650,8 @@ fn t111_a_list_that_says_what_is_not_so() {
     push(&good).0.unwrap();
 }
 
-/// Git does not check what a folder gives for an id. So the list has the
-/// contents that were looked at.
+/// Git does not check what a folder gives for an id; `sc` does, so neither the
+/// list that was read nor a new one with the same names lets another key in.
 #[test]
 fn t111_contents_swapped_after_the_list() {
     let l = Lab::new();
@@ -665,8 +665,15 @@ fn t111_contents_swapped_after_the_list() {
     let object = |id: &str| l.git.join(".git/objects").join(&id[..2]).join(&id[2..]);
     fs::remove_file(object(&made)).unwrap();
     fs::copy(object(&real), object(&made)).unwrap();
-    let e = l.import(&l.with(&list), &ann()).unwrap_err();
-    assert!(e.to_string().contains("other contents"), "{e}");
+    for r in [
+        l.with(&list),
+        l.open(&[list[0].name.clone()], &[]),
+        l.open(&[], &[]),
+    ] {
+        let e = l.import(&r, &ann()).unwrap_err();
+        assert!(e.to_string().contains("other contents than its id"), "{e}");
+        assert!(r.secrets_found().is_empty());
+    }
     assert!(!holds_key(&l.root));
 }
 
@@ -714,13 +721,75 @@ fn a_name_from_a_stranger_writes_no_lines() {
     }
 }
 
-/// Runs it, and types this.
-fn said(c: &mut Command, answer: &str) -> std::process::Output {
+/// Runs it, and pipes this to it.
+fn piped(c: &mut Command, answer: &str) -> std::process::Output {
     let c = c.stdin(Stdio::piped()).stdout(Stdio::piped());
     let mut c = c.stderr(Stdio::piped()).spawn().unwrap();
     // It may be refused before it asks.
     let _ = c.stdin.take().unwrap().write_all(answer.as_bytes());
     c.wait_with_output().unwrap()
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Half {
+    Unseen,
+    Piped,
+}
+
+fn typed(c: &mut Command, answer: &str) -> Option<(i32, String)> {
+    at_terminal(c, answer, None)
+}
+
+/// Runs it at a terminal and types this once it asks: its exit code, and what
+/// was to be read there. At `half` of one the names go elsewhere, or the yes
+/// comes from a pipe.
+#[cfg(target_os = "linux")]
+fn at_terminal(c: &mut Command, answer: &str, half: Option<Half>) -> Option<(i32, String)> {
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    use std::io::Read;
+    use std::os::unix::ffi::OsStrExt;
+    let desk = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+    grantpt(&desk).unwrap();
+    unlockpt(&desk).unwrap();
+    let path = ptsname(&desk, Vec::new()).unwrap();
+    let path = std::ffi::OsStr::from_bytes(path.to_bytes());
+    let end = || {
+        let f = fs::File::options().read(true).write(true).open(path);
+        Stdio::from(f.unwrap())
+    };
+    let piped = half == Some(Half::Piped);
+    c.stdin(if piped { Stdio::piped() } else { end() });
+    c.stdout(Stdio::null());
+    c.stderr(match half {
+        Some(Half::Unseen) => Stdio::null(),
+        _ => end(),
+    });
+    let mut child = c.spawn().unwrap();
+    if let Some(mut i) = child.stdin.take() {
+        let _ = i.write_all(answer.as_bytes());
+    }
+    // So that only the program has the other end, and its end is seen here.
+    c.stdin(Stdio::null()).stderr(Stdio::null());
+    let mut desk = fs::File::from(desk);
+    let (mut said, mut buf, mut asked) = (Vec::new(), [0; 4096], false);
+    if half == Some(Half::Unseen) {
+        desk.write_all(answer.as_bytes()).unwrap();
+    }
+    while let Ok(n @ 1..) = desk.read(&mut buf) {
+        said.extend(&buf[..n]);
+        if half.is_none() && !asked && said.ends_with(b" in: ") {
+            asked = true;
+            desk.write_all(answer.as_bytes()).unwrap();
+        }
+    }
+    let code = child.wait().unwrap().code().unwrap();
+    Some((code, String::from_utf8_lossy(&said).replace("\r\n", "\n")))
+}
+
+/// There is no terminal to be had for a test here.
+#[cfg(not(target_os = "linux"))]
+fn at_terminal(_: &mut Command, _: &str, _: Option<Half>) -> Option<(i32, String)> {
+    None
 }
 
 /// Who can write the list can put a true one with a real key in its place.
@@ -744,16 +813,33 @@ fn t111_another_true_list_in_place_of_the_one_that_was_read() {
     fails(&mut import(&["--list-secrets", "../all"]), 1);
     let all = fs::read_to_string(l.d.path().join("all")).unwrap();
     assert!(all.contains("Use it right away"), "{all}");
-    let o = said(&mut import(&["--allow-secrets-in", "../all"]), "no\n");
+    let list = ["--allow-secrets-in", "../all"];
+    // Nobody typed what comes from a pipe, or saw what went elsewhere.
+    let o = piped(&mut import(&list), "yes\n");
     let err = text(&o).1;
-    assert!(err.contains("at 3 place(s)"), "{err}");
-    for l in read_list(&all).unwrap() {
-        assert!(err.contains(&l.name), "{} in {err}", l.name);
+    assert_eq!(o.status.code(), Some(2), "{err}");
+    assert!(err.contains("nobody typed yes at a terminal"), "{err}");
+    for half in [Half::Unseen, Half::Piped] {
+        let o = at_terminal(&mut import(&list), "yes\n", Some(half));
+        assert!(o.is_none_or(|(code, _)| code == 2));
     }
-    assert!(err.contains(", the same as "), "{err}");
-    assert!(!err.contains("ghp_") && !holds_key(&l.root));
-    let o = said(&mut import(&["--allow-secrets-in", "../all"]), "yes\n");
-    assert!(o.status.success(), "{}", text(&o).1);
+    assert!(!holds_key(&l.root) && let_in(&l.root).is_empty());
+    let Some((code, no)) = typed(&mut import(&list), "no\n") else {
+        return;
+    };
+    assert_eq!(code, 2, "{no}");
+    assert!(
+        no.contains("at 3 place(s)") && no.contains("let all 3 in"),
+        "{no}"
+    );
+    for l in read_list(&all).unwrap() {
+        assert!(no.contains(&l.name), "{} in {no}", l.name);
+    }
+    assert!(no.contains(", the same as "), "{no}");
+    assert!(!no.contains("ghp_") && !holds_key(&l.root));
+    let (code, yes) = typed(&mut import(&list), "yes\n").unwrap();
+    assert_eq!(code, 0, "{yes}");
+    assert_eq!(let_in(&l.root)[0].1.len(), 3);
 }
 
 /// From GitHub: a clone, and what comes later.
@@ -799,22 +885,22 @@ fn t111_a_clone_from_github_with_made_up_keys() {
         .unwrap();
     assert!(!o.status.success() && text(&o).1.contains("agent"));
     assert!(!top.join("copy").exists());
-    // It names what it would let in and asks. Only `yes` is one.
+    // It names what it would let in, with its page, and asks.
     let name = read_list(&list).unwrap().remove(0).name;
-    for no in ["", "\n", "y\n", "no\n", "yes and no\n"] {
-        let o = said(&mut clone(&["--allow-secrets-in", "l"]), no);
-        let err = text(&o).1;
-        assert_eq!(o.status.code(), Some(2), "{err}");
-        assert!(err.contains("nobody typed yes"), "{err}");
-        assert!(err.contains(&format!("{name} (github-token)")), "{err}");
-        assert!(err.contains("/a%20b.py#L1"), "{err}");
-        assert!(!top.join("copy").exists());
+    let o = piped(&mut clone(&["--allow-secrets-in", "l"]), "yes\n");
+    assert_eq!(o.status.code(), Some(2));
+    assert!(!top.join("copy").exists());
+    match typed(&mut clone(&["--allow-secrets-in", "l"]), "yes\n") {
+        Some((code, said)) => {
+            assert_eq!(code, 0, "{said}");
+            let named = format!("\"{name}\" (github-token)");
+            assert!(
+                said.contains(&named) && said.contains("/a%20b.py#L1"),
+                "{said}"
+            );
+        }
+        None => drop(ok(&mut clone(&["--allow-secret", &name]))),
     }
-    assert!(
-        said(&mut clone(&["--allow-secrets-in", "l"]), "yes\n")
-            .status
-            .success()
-    );
     let c = top.join("copy");
     let sc = |a: &[&str]| {
         let mut s = hub.net.sc(&c);
@@ -832,13 +918,11 @@ fn t111_a_clone_from_github_with_made_up_keys() {
     ok(&mut sc(&["commit", "-m", "mine"]));
     put(&w, &[("new.py", key(2).as_bytes())]);
     hub.commit("ann/engine", "new");
-    let o = said(
-        &mut sc(&["github", "pull", "--allow-secrets-in", "../l"]),
-        "yes\n",
-    );
-    let err = text(&o).1;
-    assert_eq!(o.status.code(), Some(1), "{err}");
-    assert!(err.contains("new.py:1:10"), "{err}");
+    let pull = ["github", "pull", "--allow-secrets-in", "../l"];
+    if let Some((code, said)) = typed(&mut sc(&pull), "yes\n") {
+        assert_eq!(code, 1, "{said}");
+        assert!(said.contains("new.py:1:10"), "{said}");
+    }
     assert!(!c.join("new.py").exists());
     fails(&mut sc(&["github", "pull", "--list-secrets", "../l2"]), 1);
     let l2 = fs::read_to_string(top.join("l2")).unwrap();
@@ -875,8 +959,15 @@ fn t111_a_clone_from_github_with_made_up_keys() {
         1,
     );
     let both = ["commit", "-m", "both", "--allow-secrets-in", "../l3"];
-    assert_eq!(said(&mut sc(&both), "").status.code(), Some(2));
-    assert!(said(&mut sc(&both), "yes\r\n").status.success());
+    assert_eq!(piped(&mut sc(&both), "yes\n").status.code(), Some(2));
+    match typed(&mut sc(&both), "yes\n") {
+        Some((code, said)) => assert_eq!(code, 0, "{said}"),
+        None => {
+            let l3 = fs::read_to_string(top.join("l3")).unwrap();
+            let name = read_list(&l3).unwrap().remove(0).name;
+            ok(&mut sc(&["commit", "-m", "both", "--allow-secret", &name]));
+        }
+    }
     assert_eq!(
         fs::read_to_string(c.join("new.py")).unwrap(),
         format!("# theirs\n{lines}ours\n")

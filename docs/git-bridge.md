@@ -88,8 +88,9 @@ import, a commit and a push refuse them, and a person can answer once:
 2. The person looks at each. A real one is taken out of the history, and
    replaced wherever it is used.
 3. The same command with `--allow-secrets-in FILE` names every place in the
-   list, asks, and lets them in when you type `yes`. `--allow-secret NAME` does
-   it for one, and does not ask. A name holds the whole id of the
+   list, asks, and lets them in when you type `yes` at a terminal. A name with
+   letters that show nothing, or spaces, is in quotes with those written out.
+   `--allow-secret NAME` does it for one, and does not ask. A name holds the whole id of the
    commit: another that starts the same can be made in seconds.
 
 It works for `sc github clone`, `sc github pull`, `sc git import`, `sc commit`
@@ -119,9 +120,9 @@ and `sc push`.
   no new contents on that repository's word.
 - A file with over 1,000 of them, or whose name holds a hidden character, cannot
   be let in. A history with over 100,000 is refused before all of it is read.
-- Git does not check what it reads from a folder against its id. A list has
-  the contents, so a file swapped after you looked is refused. A single
-  `--allow-secret NAME` has not: use a list for a folder that others can change.
+- Git does not check what it reads from a folder against its id; `sc` does, for
+  every commit, folder and file it reads. So a file swapped in that folder
+  after you looked refuses the import.
 
 ## Export
 `sc git export <dir> [--branch b]... [--json]`. `<dir>` is created as a
