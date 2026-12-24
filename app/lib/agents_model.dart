@@ -16,7 +16,8 @@ typedef TaskDraft = ({String task, List<String> waiting, ScError? why});
 
 /// [now] with [asked], which could not start, given back: in the box, or
 /// waiting for it when another is being written.
-TaskDraft givenBack(TaskDraft now, String asked, ScError e) => now.task.isEmpty
+TaskDraft givenBack(TaskDraft now, String asked, ScError e) =>
+    now.task.trim().isEmpty
     ? (task: asked, waiting: now.waiting, why: e)
     : (
         task: now.task,

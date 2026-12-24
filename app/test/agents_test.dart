@@ -1278,6 +1278,56 @@ void main() {
     expect((m.agents.task, m.agents.waiting.single), ('three', 'two'));
   });
 
+  test('a task given back during a read is in the box at once', () async {
+    final source = SlowSource(fake());
+    final m = appOf(source).agents;
+    await m.refresh();
+    source.list = Completer();
+    final read = m.refresh();
+    await pumpEventQueue();
+    var told = 0;
+    m.addListener(() => told++);
+    final back = m.giveBack('first', const ScError('agent', 2, 'no'));
+    expect((m.task, told), ('first', 1));
+    source.list!.complete();
+    await Future.wait([read, back]);
+  });
+
+  test('a run from an older sc could run commands, for all we know', () {
+    expect(runLike({'commands': null}).commands, isTrue);
+    expect(runLike({'commands': false}).commands, isFalse);
+  });
+
+  test('a box with only a blank in it is empty', () {
+    const why = ScError('agent', 2, 'no');
+    final d = givenBack(
+      (task: ' \n', waiting: const [], why: null),
+      'one',
+      why,
+    );
+    expect((d.task, d.why!.message), ('one', 'no'));
+  });
+
+  test('Agents is not showing under the folders', () async {
+    final m = AppModel(
+      modelsOf(repoOf(), agents: fake()),
+      screen: Screen.agents,
+      open: (_) => modelsOf(repoOf()),
+      folders: FoldersModel(
+        const RealDisk(),
+        Recent(null),
+        make: (_) async {},
+        clock: slowly(),
+      ),
+    );
+    await m.refresh();
+    expect(m.agents.showing, isTrue);
+    await m.chooseFolder();
+    expect(m.agents.showing, isFalse);
+    m.keepFolder();
+    expect(m.agents.showing, isTrue);
+  });
+
   testWidgets('typing never takes the place of a task that just came back', (
     tester,
   ) async {
@@ -2056,15 +2106,21 @@ exit 1
       addTearDown(() => dir.deleteSync(recursive: true));
       final home = Directory('${dir.path}/home')..createSync();
       final repo = Directory('${dir.path}/repo')..createSync();
-      final robot = File('${dir.path}/robot')
+      final windows = Platform.isWindows;
+      final robot = File('${dir.path}/robot${windows ? '.cmd' : ''}')
         ..writeAsStringSync(
-          '#!/bin/sh\ncat > task.txt\necho made > new.txt\necho all done\n',
+          windows
+              ? '@echo off\r\nfindstr "^" > task.txt\r\n'
+                    'echo made> new.txt\r\necho all done\r\n'
+              : '#!/bin/sh\ncat > task.txt\necho made > new.txt\necho all done\n',
         );
-      final sc = File('${dir.path}/sc')
+      final sc = File('${dir.path}/sc${windows ? '.cmd' : ''}')
         ..writeAsStringSync(
-          '#!/bin/sh\nSC_HOME="${home.path}" exec "$real" "\$@"\n',
+          windows
+              ? '@set "SC_HOME=${home.path}"\r\n@"$real" %*\r\n'
+              : '#!/bin/sh\nSC_HOME="${home.path}" exec "$real" "\$@"\n',
         );
-      Process.runSync('chmod', ['+x', robot.path, sc.path]);
+      if (!windows) Process.runSync('chmod', ['+x', robot.path, sc.path]);
       File('${home.path}/harnesses.json').writeAsStringSync(
         jsonEncode({
           'robot': {
