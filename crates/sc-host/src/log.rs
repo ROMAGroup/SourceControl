@@ -25,7 +25,7 @@ fn be(b: &[u8], at: usize) -> u32 {
 /// Goes on with a checksum of the log over `data`, whose length is a
 /// multiple of 8.
 fn sum((mut a, mut b): (u32, u32), data: &[u8], word: fn([u8; 4]) -> u32) -> (u32, u32) {
-    for w in data.chunks_exact(8) {
+    for w in data.as_chunks::<8>().0 {
         a = a
             .wrapping_add(word([w[0], w[1], w[2], w[3]]))
             .wrapping_add(b);

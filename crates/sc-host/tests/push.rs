@@ -2544,7 +2544,7 @@ fn breaks_every(port: u16, each: u64, through: Arc<AtomicU64>) -> u16 {
                     let mut b = [0u8; 4096];
                     while let Ok(n @ 1..) = from.read(&mut b) {
                         through.fetch_add(n as u64, SeqCst);
-                        let on = left.fetch_update(SeqCst, SeqCst, |l| l.checked_sub(n as u64));
+                        let on = left.try_update(SeqCst, SeqCst, |l| l.checked_sub(n as u64));
                         if on.is_err() || to.write_all(&b[..n]).is_err() {
                             break;
                         }

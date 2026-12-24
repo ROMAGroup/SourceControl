@@ -774,7 +774,7 @@ fn victim() {
     std::thread::scope(|s| {
         let (db, l) = (&db, &l);
         s.spawn(move || {
-            for i in 0.. {
+            for i in 0..=i64::MAX {
                 let key = format!("{}-{i}", std::process::id());
                 if let Ok((id, _)) = add(
                     db,

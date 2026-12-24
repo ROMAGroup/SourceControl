@@ -516,7 +516,7 @@ fn victim() {
                     })
                     .unwrap()
                     .unwrap();
-                for n in from / 8 + 1.. {
+                for n in from / 8 + 1..=i64::MAX {
                     let x = n * 8 + lane;
                     db.write("pair", LONG, move |tx| {
                         tx.run("INSERT INTO t (x) VALUES (?1)", [x])?;
