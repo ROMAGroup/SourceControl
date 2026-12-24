@@ -216,14 +216,22 @@ through only the addresses that need it, or put it behind a VPN, and set
 - **Every new commit is by the token's person,** and by the same agent if the
   token is an agent's. Else someone could write a change in another's name and
   approve it themselves. Bringing in others' commits (an imported history)
-  takes `admin` in that repository.
+  takes a person with `admin` in that repository, never an agent.
 
-- **No secrets that `sc`'s scanner knows** in a file the repository does not
-  have yet, in any of the new commits. `sc` does not commit such a file, but
-  another program can. The answer names the file, the line and the kind, never
-  the secret. The scanner has no way to let one through that only looks like
-  a secret, here or in `sc commit`: change that line. A history that already
-  has one cannot be pushed as it is, not by an admin either.
+**What a person can let through, and how the host hears of it.** Both are
+judged as on every other way into a branch ([merge.md](merge.md),
+[governance.md](governance.md)); but a host cannot know that a person typed a
+flag, so `sc push --allow-exposure` and `--allow-secret` send nothing to one
+and say so.
+- **Rules that make public what was private:** the host reads a person's yes
+  from the commit that changes the rules (`sc commit --allow-exposure`). It
+  counts only in a commit by a person, and that is who the token says, so no
+  agent can give or make up one. It is part of the commit: it holds for that
+  exact change and stays on the host. When a commit came about without one, a
+  person puts the rule back in one commit and changes it again in the next.
+- **What looks like a secret:** nobody can let one through to a host, not an
+  admin either, though it may be none. Write that line so that it does not
+  look like one. A history that already has one cannot be pushed as it is.
 
 **A clone or pull** asks for what is missing, puts it in a directory beside
 the working copy's objects, checks every id again and hands it to the

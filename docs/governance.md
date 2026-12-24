@@ -185,7 +185,8 @@ own** rules to what arrives:
 - Unsafe file names in a tree are refused before anything is written, and so
   is a public file with a secret, in any commit the remote does not have yet.
   Only a person can let one in, by name (`sc push --allow-secret`); the
-  remote's journal says who and what.
+  remote's journal says who and what. A host lets none in
+  ([host.md](host.md)).
 - `sc land` (the remote merges a branch by itself) refuses protected and
   held branches, and runs agent rules and freezes like any merge,
   fast-forwards included. For those, `sc queue` tests and lands branches in

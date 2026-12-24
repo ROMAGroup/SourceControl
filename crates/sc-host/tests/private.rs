@@ -381,6 +381,32 @@ fn t372_a_team_goes_on_after_an_older_backup_and_in_a_new_repository() {
     );
 }
 
+/// A host cannot know who typed a flag: nothing is sent, and `sc` says what
+/// does count.
+#[test]
+fn t45_no_flag_lets_anything_through_to_a_host() {
+    let w = studio();
+    let ada = w.computer("ada-desk");
+    ada.joined(&w.invite("ada"));
+    std::fs::create_dir(ada.home.join("game")).unwrap();
+    ada.sc(&["init", "game"]);
+    ada.write(".sc-visibility", "public **\nprivate design/**\n");
+    ada.sc(&["remote", "sc://studio/game"]);
+    ada.work("a.txt");
+    ada.write(".sc-visibility", "public **\n");
+    refused(&ada, &["commit", "-m", "open"]);
+    ada.sc(&["commit", "-m", "open", "--allow-exposure"]);
+    for flag in [
+        &["--allow-exposure"][..],
+        &["--allow-secret", "0123456789ab:a.txt:1:1"],
+    ] {
+        let said = refused(&ada, &[&["push"], flag].concat());
+        assert!(said.contains("nothing was sent"), "{said}");
+        assert!(said.contains("commit --allow-exposure"), "{said}");
+    }
+    ada.sc(&["push"]);
+}
+
 /// P8: somebody was there first, and nobody works with them.
 #[test]
 fn t371_somebody_who_was_first_keeps_nobody_from_starting() {

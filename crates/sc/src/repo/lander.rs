@@ -1690,7 +1690,7 @@ impl Repo {
             && r.bare
             && r.host_remote().as_deref() == Some(url)
         {
-            return Ok(r);
+            return Ok(r.served());
         }
         if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(RepoError::Corrupt(
@@ -1707,7 +1707,7 @@ impl Repo {
         fs::create_dir_all(at)?;
         let r = Repo::init_bare(at, Some(id))?;
         r.set_host_remote(url)?;
-        Ok(r)
+        Ok(r.served())
     }
 
     /// Makes a lander's copy hold exactly what the sealed parcel has of its

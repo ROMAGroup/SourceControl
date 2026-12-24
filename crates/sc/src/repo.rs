@@ -781,7 +781,7 @@ fn random_hex(n: usize) -> Result<String> {
     Ok(crypto::hex(&b))
 }
 
-/// A new temporary name in `dir`, never used twice.
+/// A new temporary name, never used twice.
 fn temp_name() -> io::Result<String> {
     let mut rnd = [0u8; 8];
     getrandom::fill(&mut rnd).map_err(|_| io::Error::other("random failed"))?;

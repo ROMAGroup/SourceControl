@@ -470,9 +470,9 @@ fn week(at: &str) -> i64 {
     (days + 2).div_euclid(7)
 }
 
-/// Removes what `kinds` do not keep. `made`, the one from just now, stays,
-/// whatever its name says: the clock may have been ahead when others were
-/// made, or it is the same second.
+/// Removes what `kinds` do not keep. `made`, the one from just now, counts as
+/// the newest, whatever its name says: the clock may have been ahead when
+/// others were made, or it is the same second.
 fn thin_out(dir: &Path, made: &Path, kinds: &[(&str, Keep)]) -> Result<()> {
     let _one = only_one(dir)?;
     let mut names: Vec<String> = Vec::new();
@@ -487,9 +487,10 @@ fn thin_out(dir: &Path, made: &Path, kinds: &[(&str, Keep)]) -> Result<()> {
             .iter()
             .filter_map(|n| Some((n.as_str(), taken_at(n).filter(|t| t.0 == kind)?.1)))
             .collect();
-        ours.sort_by(|a, b| (b.1, b.0).cmp(&(a.1, a.0)));
+        let new = |n: &str| dir.join(n) == made;
+        ours.sort_by(|a, b| (new(b.0), b.1, b.0).cmp(&(new(a.0), a.1, a.0)));
         let stay = staying(&ours, keep);
-        let goes = |n: &str| !stay.contains(n) && dir.join(n) != made;
+        let goes = |n: &str| !stay.contains(n) && !new(n);
         for (name, _) in ours.iter().filter(|(n, _)| goes(n)) {
             // The file before its note: a note alone is swept, a backup
             // without its note could not be checked any more.
@@ -1156,7 +1157,7 @@ mod tests {
         for _ in 0..3 {
             let made = backup(&d, keep).unwrap();
             assert!(made.is_file() && note_of(&made).is_file());
-            assert_eq!(list(&d).unwrap(), [ahead.clone(), made], "and no other");
+            assert_eq!(list(&d).unwrap(), [made], "one, as asked");
         }
     }
 
