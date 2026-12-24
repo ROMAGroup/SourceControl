@@ -449,8 +449,8 @@ void main() {
     big(tester);
     final m = appOf(fake(), screen: Screen.changes);
     await tester.pumpWidget(ScApp.all(app: m));
-    // Refresh, Changes, then Agents.
-    for (var i = 0; i < 3; i++) {
+    // Refresh, Code, Changes, Branches, then Agents.
+    for (var i = 0; i < 5; i++) {
       await tester.sendKeyEvent(LogicalKeyboardKey.tab);
     }
     await tester.sendKeyEvent(LogicalKeyboardKey.enter);
@@ -475,7 +475,7 @@ void main() {
 
   test('--screen picks the screen; another name is refused', () {
     Options o(List<String> a) => Options.parse(a, const {}, windows: false);
-    expect(o([]).screen, Screen.changes);
+    expect(o([]).screen, Screen.code);
     expect(o(['--screen', 'imports']).screen, Screen.imports);
     expect(() => o(['--screen', 'x']), throwsFormatException);
   });
@@ -1555,6 +1555,176 @@ void main() {
     expect(m.dumpState()['folder'], '/games/one');
   });
 
+  testWidgets('how its work fared stands beside it, and what to look at', (
+    tester,
+  ) async {
+    big(tester);
+    final m = appOf(
+      fake()
+        ..runsValue = [
+          runLike({
+            'sent_back': 2,
+            'notes': ['the agent changed how this project is tested'],
+            'checks': [
+              {'name': 'build', 'passed': true, 'seconds': 1.25, 'job': 'x'},
+              {'name': 'test', 'passed': false, 'seconds': 3, 'job': 'y'},
+            ],
+          }),
+          runLike({'id': 'plain', 'merged': true, 'no_commands': 'no sandbox'}),
+        ],
+    );
+    await tester.pumpWidget(ScApp.all(app: m));
+    await m.refresh();
+    await m.agents.select(a);
+    await tester.pumpAndSettle();
+    expect(find.text('build passed in 1.3 s'), findsOneWidget);
+    final failed = tester.widget<Text>(find.text('test failed in 3.0 s'));
+    expect(failed.style!.color, Tokens.light.error);
+    expect(find.textContaining('sent back 2 times'), findsOneWidget);
+    expect(find.text('Look at this first'), findsOneWidget);
+    expect(
+      find.text('the agent changed how this project is tested'),
+      findsOneWidget,
+    );
+    expect(find.text('Done, look first'), findsNWidgets(2));
+    expect((m.dumpState()['runs']! as List).first, {
+      ...(m.dumpState()['runs']! as List).first as Map,
+      'needs_you': true,
+      'checks': {'build': true, 'test': false},
+      'sent_back': 2,
+      'merged': false,
+    });
+    await m.agents.select('plain');
+    await tester.pumpAndSettle();
+    for (final none in ['Checked', 'Look at this first']) {
+      expect(find.text(none), findsNothing);
+    }
+    expect(find.textContaining('sent back'), findsNothing);
+    expect(find.textContaining(' · merged'), findsOneWidget);
+    expect(find.text('no sandbox'), findsOneWidget);
+  });
+
+  group('stopping a run', () {
+    final works = runLike({
+      'outcome': 'running',
+      'files': <Object?>[],
+      'more_files': 0,
+    });
+
+    testWidgets('ends it, once and only from its own view', (tester) async {
+      big(tester);
+      final source = fake()
+        ..runsValue = [
+          works,
+          runLike({'id': 'ended'}),
+        ];
+      final m = appOf(source);
+      await tester.pumpWidget(ScApp.all(app: m));
+      await m.refresh();
+      await tester.pumpAndSettle();
+      expect(at('stop-run'), findsNothing);
+      await m.agents.select('ended');
+      await tester.pumpAndSettle();
+      expect(at('stop-run'), findsNothing);
+      await m.agents.stop();
+      await m.agents.select(a);
+      await tester.pumpAndSettle();
+      expect(source.stopped, isEmpty);
+      await tester.tap(at('stop-run'));
+      await tester.pumpAndSettle();
+      expect(source.stopped, [a]);
+      expect(m.agents.notice, startsWith('Stopped.'));
+      m.dispose();
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    test('of another computer is not offered', () async {
+      final source = fake()
+        ..runsValue = [
+          runLike({'outcome': 'running', 'open': true}),
+        ];
+      final m = appOf(source).agents;
+      await m.refresh();
+      await m.select(a);
+      expect(m.controls().where((c) => c.id == 'stop-run'), isEmpty);
+      await m.stop();
+      expect(source.stopped, isEmpty);
+    });
+
+    test('is nobody\'s second click, and nor is Merge in its place', () async {
+      final source = fake()..runsValue = [works];
+      final repo = repoOf();
+      var now = fixedClock();
+      final m = modelsOf(repo, agents: source, clock: () => now).agents;
+      await m.refresh();
+      await m.select(a);
+      await m.stop();
+      expect(source.stopped, isEmpty, reason: 'the click that opened it');
+      now = now.add(const Duration(seconds: 1));
+      source.runsValue = [runLike(const {})];
+      await m.refresh();
+      expect(m.canMerge, isTrue);
+      await m.merge();
+      expect(repo.did, isEmpty);
+    });
+
+    test('that fails says why', () async {
+      final source = fake()..runsValue = [works];
+      final m = appOf(source).agents;
+      await m.refresh();
+      await m.select(a);
+      source.error = const ScError('agent', 2, 'it ended by itself');
+      await m.stop();
+      expect((m.error, m.notice), ('it ended by itself', null));
+    });
+  });
+
+  test('the usual agent program is chosen, and yours stays', () async {
+    final source = fake()
+      ..harnessesValue = const [
+        Harness('claude', installed: false, usual: true),
+        Harness('robot', installed: true),
+        Harness('other', installed: true),
+      ];
+    final m = appOf(source).agents;
+    await m.refresh();
+    expect(m.harness, 'robot', reason: 'the usual one is not here');
+    m.choose('other');
+    source.harnessesValue = const [
+      Harness('robot', installed: true, usual: true),
+      Harness('other', installed: true),
+    ];
+    await m.refresh();
+    expect(m.harness, 'other');
+    final fresh = appOf(
+      fake()
+        ..harnessesValue = const [
+          Harness('robot', installed: true),
+          Harness('other', installed: true, usual: true),
+        ],
+    ).agents;
+    await fresh.refresh();
+    expect(fresh.harness, 'other');
+  });
+
+  testWidgets('what a merged run brought is still there to read', (
+    tester,
+  ) async {
+    big(tester);
+    final repo = repoOf();
+    final m = appOf(fake(), repo: repo);
+    await tester.pumpWidget(ScApp.all(app: m));
+    await m.refresh();
+    await m.agents.select(a);
+    await m.agents.merge();
+    await tester.pumpAndSettle();
+    expect(m.agents.mergeWords, startsWith('All of it is already in'));
+    expect(m.agents.files, hasLength(2));
+    final work = m.dumpState()['work']! as Map;
+    expect(work['from'], '8def2f8eb675247ac1c640ef', reason: 'its start');
+    expect(at('merge'), findsNothing);
+  });
+
   testWidgets('a merge that clashes leads from Agents to Changes', (
     tester,
   ) async {
@@ -2113,21 +2283,17 @@ exit 1
       addTearDown(() => dir.deleteSync(recursive: true));
       final home = Directory('${dir.path}/home')..createSync();
       final repo = Directory('${dir.path}/repo')..createSync();
-      final windows = Platform.isWindows;
-      final robot = File('${dir.path}/robot${windows ? '.cmd' : ''}')
+      final env = {'SC_HOME': home.path};
+      final win = Platform.isWindows;
+      final robot = File('${dir.path}/robot${win ? '.bat' : ''}')
         ..writeAsStringSync(
-          windows
-              ? '@echo off\r\nfindstr "^" > task.txt\r\n'
-                    'echo made> new.txt\r\necho all done\r\n'
-              : '#!/bin/sh\ncat > task.txt\necho made > new.txt\necho all done\n',
+          win
+              ? '@findstr "^" > task.txt\r\n@echo made> new.txt\r\n'
+                    '@echo all done\r\n'
+              : '#!/bin/sh\ncat > task.txt\necho made > new.txt\n'
+                    'echo all done\n',
         );
-      final sc = File('${dir.path}/sc${windows ? '.cmd' : ''}')
-        ..writeAsStringSync(
-          windows
-              ? '@set "SC_HOME=${home.path}"\r\n@"$real" %*\r\n'
-              : '#!/bin/sh\nSC_HOME="${home.path}" exec "$real" "\$@"\n',
-        );
-      if (!windows) Process.runSync('chmod', ['+x', robot.path, sc.path]);
+      if (!win) Process.runSync('chmod', ['+x', robot.path]);
       File('${home.path}/harnesses.json').writeAsStringSync(
         jsonEncode({
           'robot': {
@@ -2138,7 +2304,12 @@ exit 1
         }),
       );
       Future<void> run(List<String> a) async {
-        final r = await Process.run(sc.path, a, workingDirectory: repo.path);
+        final r = await Process.run(
+          real,
+          a,
+          workingDirectory: repo.path,
+          environment: env,
+        );
         expect(r.exitCode, 0, reason: '${r.stderr}');
       }
 
@@ -2146,9 +2317,8 @@ exit 1
       File('${repo.path}/.sc-visibility').writeAsStringSync('public **\n');
       await run(['commit', '-m', 'first', '--person', 'tester']);
 
-      final m = appOf(
-        CliAgentsSource(CliScSource(sc: sc.path, repo: repo.path)),
-      );
+      final cli = CliScSource(sc: real, repo: repo.path, environment: env);
+      final m = appOf(CliAgentsSource(cli), repo: cli);
       await m.refresh();
       expect(m.error, isNull);
       m.agents.choose('robot');
@@ -2162,6 +2332,19 @@ exit 1
       expect(r.summary, 'all done');
       await m.agents.select(r.id);
       expect(m.agents.reached, isEmpty);
+      expect(m.agents.files!.map((f) => f.path), contains('new.txt'));
+      await m.agents.showFile('new.txt');
+      expect(m.agents.lines!.map((l) => l.text), contains(contains('made')));
+      expect(File('${repo.path}/new.txt').existsSync(), false);
+      await m.agents.merge();
+      expect(m.agents.error, isNull);
+      expect(
+        File('${repo.path}/new.txt').readAsStringSync(),
+        win ? 'made\r\n' : 'made\n',
+      );
+      // Merged, it still shows what it brought.
+      expect(m.agents.files!.map((f) => f.path), contains('new.txt'));
+      expect(m.agents.mergeWords, startsWith('All of it is already in'));
       await m.show(Screen.imports);
       expect(m.error, isNull);
       expect(m.imports.imports, isEmpty);

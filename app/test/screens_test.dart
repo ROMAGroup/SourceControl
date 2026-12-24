@@ -69,8 +69,10 @@ void main() {
     tester,
   ) async {
     final m = await open(tester);
-    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
-    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    // Refresh stands first when the tabs have a row of their own.
+    for (final _ in ['refresh', ...Screen.values.take(3)]) {
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    }
     await tester.sendKeyEvent(LogicalKeyboardKey.enter);
     await tester.pumpAndSettle();
     expect(m.screen, Screen.branches);
@@ -82,11 +84,21 @@ void main() {
     await tester.pumpAndSettle();
     expect(m.screen, Screen.changes);
 
-    await tester.sendKeyDownEvent(LogicalKeyboardKey.control);
-    await tester.sendKeyEvent(LogicalKeyboardKey.digit2);
-    await tester.sendKeyUpEvent(LogicalKeyboardKey.control);
-    await tester.pumpAndSettle();
-    expect(m.screen, Screen.branches);
+    const digits = [
+      LogicalKeyboardKey.digit1,
+      LogicalKeyboardKey.digit2,
+      LogicalKeyboardKey.digit3,
+      LogicalKeyboardKey.digit4,
+      LogicalKeyboardKey.digit5,
+      LogicalKeyboardKey.digit6,
+    ];
+    for (final (i, s) in Screen.values.indexed) {
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.control);
+      await tester.sendKeyEvent(digits[i]);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.control);
+      await tester.pumpAndSettle();
+      expect(m.screen, s);
+    }
   });
 
   testWidgets('a branch shows what it brings, and is merged', (tester) async {

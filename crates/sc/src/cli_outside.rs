@@ -215,14 +215,25 @@ pub fn reach(cmd: Option<ReachCmd>) -> Res {
         ReachCmd::Show { json } => {
             let a = Access::load()?;
             let path = access::home()?.join(access::ACCESS_FILE);
+            let closed = sc::agent::closed_places()?;
             if json {
+                let closed: Vec<_> = closed
+                    .iter()
+                    .map(|(p, there)| serde_json::json!({ "path": p, "there": there }))
+                    .collect();
                 println!(
                     "{}",
-                    serde_json::json!({ "file": path, "exists": path.is_file(), "access": a })
+                    serde_json::json!({
+                        "file": path, "exists": path.is_file(), "access": a, "closed": closed,
+                    })
                 );
                 return Ok(ExitCode::SUCCESS);
             }
             print!("{}", describe(&a));
+            for (p, there) in &closed {
+                let there = if *there { "" } else { "   (there is none)" };
+                println!("  closed  {}{there}", p.display());
+            }
             if path.is_file() {
                 println!("Set in {}", path.display());
             } else {

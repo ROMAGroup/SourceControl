@@ -3,6 +3,23 @@
 // what the agent may do, never this app.
 import 'sc_source.dart';
 
+/// The project's build or tests, run on an agent's work.
+class Check {
+  const Check(this.name, {required this.passed, required this.seconds});
+  factory Check.fromJson(Map<String, Object?> j) => Check(
+    j['name']! as String,
+    passed: j['passed']! as bool,
+    seconds: (j['seconds']! as num).toDouble(),
+  );
+  final String name;
+  final bool passed;
+  final double seconds;
+
+  String get words =>
+      '$name ${passed ? 'passed' : 'failed'} in '
+      '${seconds.toStringAsFixed(1)} s';
+}
+
 /// One run of `sc agent list --json`.
 class AgentRun {
   const AgentRun({
@@ -22,6 +39,12 @@ class AgentRun {
     this.wholeComputer = false,
     this.moreFiles = 0,
     this.moreLeftOut = 0,
+    this.checks = const [],
+    this.notes = const [],
+    this.sentBack = 0,
+    this.merged = false,
+    this.open = false,
+    this.noCommands,
   });
 
   factory AgentRun.fromJson(Map<String, Object?> j) => AgentRun(
@@ -47,6 +70,14 @@ class AgentRun {
     started: j['started']! as int,
     moreFiles: j['more_files'] as int? ?? 0,
     moreLeftOut: j['more_left_out'] as int? ?? 0,
+    checks: _list(j['checks'] ?? const <Object?>[], Check.fromJson),
+    notes: [
+      for (final n in j['notes'] as List<Object?>? ?? const []) n! as String,
+    ],
+    sentBack: j['sent_back'] as int? ?? 0,
+    merged: j['merged'] == true,
+    open: j['open'] == true,
+    noCommands: j['no_commands'] as String?,
   );
 
   final String id, harness, task, branch, base, summary;
@@ -66,6 +97,23 @@ class AgentRun {
   final bool commands, wholeComputer;
   final bool private;
 
+  /// How its work fared, the last time, and what a person should know before
+  /// taking it.
+  final List<Check> checks;
+  final List<String> notes;
+
+  /// How often its work did not pass and it was told to mend it.
+  final int sentBack;
+
+  /// Its work is in the branch it started from.
+  final bool merged;
+
+  /// Its agent program is elsewhere, and works through `sc` until it is closed.
+  final bool open;
+
+  /// Why `sc` started no commands for it, when it did not.
+  final String? noCommands;
+
   int get changed => files.length + moreFiles;
 
   /// Seconds since 1970, UTC.
@@ -83,16 +131,21 @@ class AgentRun {
       'stopped' => 'Stopped',
       _ => outcome,
     };
-    return leftOut.isEmpty ? words : '$words, files left out';
+    if (leftOut.isNotEmpty) return '$words, files left out';
+    return notes.isEmpty ? words : '$words, look first';
   }
 
   /// It has not ended.
   bool get works => outcome == 'running';
 
+  /// It works on this computer, so it can be ended from here.
+  bool get canStop => works && !open;
+
   /// Someone has to look at it.
   bool get needsYou =>
       const {'failed', 'timed-out', 'refused', 'stopped'}.contains(outcome) ||
-      leftOut.isNotEmpty;
+      leftOut.isNotEmpty ||
+      notes.isNotEmpty;
 }
 
 /// One thing a run reached outside, or was refused.
@@ -128,11 +181,17 @@ class Reached {
 
 /// An agent program, and whether it is installed.
 class Harness {
-  const Harness(this.name, {required this.installed});
-  factory Harness.fromJson(Map<String, Object?> j) =>
-      Harness(j['name']! as String, installed: j['program'] != null);
+  const Harness(this.name, {required this.installed, this.usual = false});
+  factory Harness.fromJson(Map<String, Object?> j) => Harness(
+    j['name']! as String,
+    installed: j['program'] != null,
+    usual: j['default'] == true,
+  );
   final String name;
   final bool installed;
+
+  /// The settings, or else what is installed, make it the one to use.
+  final bool usual;
 }
 
 /// One import of `sc origins list --json`.
@@ -237,6 +296,9 @@ abstract interface class AgentsSource {
 
   /// Ends when the run does.
   Future<void> start(String task, String harness);
+
+  /// Ends it now. What it did so far goes on its branch.
+  Future<void> stop(String run);
   Future<List<Import>> imports();
 
   /// What updating each import would do, or [record] alone; changes nothing.
@@ -278,6 +340,10 @@ class CliAgentsSource implements AgentsSource {
     okCodes: const {0, 1},
   );
 
+  @override
+  Future<void> stop(String run) =>
+      sc.run(['agent', 'stop', run], (_) {}, okCodes: const {0, 1});
+
   /// Exit 1 says that a record could not be read; the others are there.
   @override
   Future<List<Import>> imports() => sc.run(
@@ -293,7 +359,6 @@ class CliAgentsSource implements AgentsSource {
       'origins',
       'update',
       '--dry-run',
-      '--json',
       if (record != null) ...['--', record],
     ],
     (j) => _list(j, Newer.fromJson),
@@ -302,7 +367,7 @@ class CliAgentsSource implements AgentsSource {
 
   @override
   Future<Newer> update(String record) => sc.run(
-    ['origins', 'update', '--json', '--', record],
+    ['origins', 'update', '--', record],
     (j) => _list(j, Newer.fromJson).single,
     okCodes: const {0, 1},
   );
@@ -326,6 +391,7 @@ class FakeAgentsSource implements AgentsSource {
   ScError? error;
   final updated = <String>[];
   final started = <(String, String)>[];
+  final stopped = <String>[];
 
   T _give<T>(T v) => error == null ? v : throw error!;
 
@@ -353,4 +419,7 @@ class FakeAgentsSource implements AgentsSource {
     started.add((task, harness));
     _give(null);
   }
+
+  @override
+  Future<void> stop(String run) async => stopped.add(_give(run));
 }

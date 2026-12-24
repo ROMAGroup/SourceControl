@@ -4,234 +4,24 @@
 
 mod common;
 use common::hub::{Hub, TOKEN, put};
+use common::robot::{Tools, game, harness, run};
 use common::{Answer, fails, ok};
 use serde_json::{Value, json};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-
-/// A client for `sc agent mcp`.
-struct Tools {
-    child: Child,
-    to: Option<ChildStdin>,
-    from: BufReader<ChildStdout>,
-    n: u64,
-}
-
-impl Tools {
-    fn start(mut c: Command) -> Tools {
-        let mut child = c
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut t = Tools {
-            to: child.stdin.take(),
-            from: BufReader::new(child.stdout.take().unwrap()),
-            child,
-            n: 0,
-        };
-        let v = t.ask("initialize", json!({"protocolVersion": "2025-06-18"}));
-        assert_eq!(v["result"]["protocolVersion"], "2025-06-18");
-        t.send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
-        t
-    }
-    fn send(&mut self, line: &str) {
-        let to = self.to.as_mut().unwrap();
-        writeln!(to, "{line}").unwrap();
-        to.flush().unwrap();
-    }
-    fn next(&mut self) -> Value {
-        let mut l = String::new();
-        self.from.read_line(&mut l).unwrap();
-        serde_json::from_str(&l).unwrap_or_else(|e| panic!("{e}: {l:?}"))
-    }
-    fn ask(&mut self, method: &str, params: Value) -> Value {
-        self.n += 1;
-        let m = json!({"jsonrpc": "2.0", "id": self.n, "method": method, "params": params});
-        self.send(&m.to_string());
-        let v = self.next();
-        assert_eq!(v["id"], self.n);
-        v
-    }
-    fn names(&mut self) -> Vec<String> {
-        self.ask("tools/list", json!({}))["result"]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|t| t["name"].as_str().unwrap().to_string())
-            .collect()
-    }
-    /// The tool's text, and whether it failed.
-    fn call(&mut self, name: &str, args: Value) -> (String, bool) {
-        let v = self.ask("tools/call", json!({"name": name, "arguments": args}));
-        let r = &v["result"];
-        (
-            r["content"][0]["text"].as_str().unwrap().to_string(),
-            r["isError"] == true,
-        )
-    }
-}
-
-impl Drop for Tools {
-    fn drop(&mut self) {
-        self.to.take();
-        let _ = self.child.wait();
-    }
-}
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
 
 /// The stand-in harness. Not a test: it does something only when `sc`
 /// starts this program with a plan.
 #[test]
 fn stand_in_harness() {
-    let Ok(plan) = std::env::var("SC_TEST_PLAN") else {
-        return;
-    };
-    let plan: Vec<Value> = serde_json::from_str(&plan).unwrap();
-    let mut task = String::new();
-    std::io::Read::read_to_string(&mut std::io::stdin(), &mut task).unwrap();
-    assert!(task.contains("The task:"));
-    let cfg: Value =
-        serde_json::from_slice(&fs::read(std::env::var("SC_TEST_MCP").unwrap()).unwrap()).unwrap();
-    let s = &cfg["mcpServers"]["sourcecontrol"];
-    let mut c = Command::new(s["command"].as_str().unwrap());
-    c.args(
-        s["args"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|a| a.as_str().unwrap()),
-    );
-    for (k, v) in s["env"].as_object().unwrap() {
-        c.env(k, v.as_str().unwrap());
-    }
-    let mut tools = Tools::start(c);
-    let mut said = vec![];
-    println!(
-        "\n{}",
-        json!({"type": "system", "subtype": "init", "model": "stand-in-1"})
-    );
-    for step in plan {
-        let (what, x) = step.as_object().unwrap().iter().next().unwrap();
-        match what.as_str() {
-            "write" => put(
-                Path::new("."),
-                &[(x[0].as_str().unwrap(), x[1].as_str().unwrap().as_bytes())],
-            ),
-            "delete" => fs::remove_file(x.as_str().unwrap()).unwrap(),
-            "tool" => {
-                println!(
-                    "{}",
-                    json!({"type": "assistant", "message": {"content": [
-                    {"type": "tool_use", "name": format!("mcp__sourcecontrol__{}", x[0].as_str().unwrap()), "input": x[1]}]}})
-                );
-                let (t, bad) = tools.call(x[0].as_str().unwrap(), x[1].clone());
-                said.push(format!("{}: {t}", if bad { "NO" } else { "OK" }));
-            }
-            "tools" => said.push(tools.names().join(" ")),
-            "files" => {
-                let mut v: Vec<String> = fs::read_dir(".")
-                    .unwrap()
-                    .map(|e| e.unwrap().file_name().into_string().unwrap())
-                    .collect();
-                v.sort();
-                said.push(format!("files {}", v.join(" ")));
-            }
-            "env" => said.push(format!(
-                "env {}",
-                std::env::vars()
-                    .map(|(k, v)| format!("{k}={v}"))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            )),
-            // Its own `sc`, with `SC_AGENT` lost on the way.
-            "sc" => {
-                let args = x.as_array().unwrap().iter().map(|a| a.as_str().unwrap());
-                let o = Command::new(env!("CARGO_BIN_EXE_sc"))
-                    .args(args)
-                    .env_remove("SC_AGENT")
-                    .output()
-                    .unwrap();
-                said.push(format!(
-                    "sc {}: {}",
-                    o.status.code().unwrap(),
-                    String::from_utf8_lossy(&[&o.stdout[..], &o.stderr].concat())
-                ));
-            }
-            "say" => said.push(x.as_str().unwrap().into()),
-            "fail" => std::process::exit(3),
-            _ => panic!("{what}"),
-        }
-    }
-    println!(
-        "{}",
-        json!({"type": "result", "subtype": "success", "is_error": false,
-        "result": said.join("\n"), "usage": {"input_tokens": 10, "output_tokens": 5}})
-    );
+    common::robot::stand_in();
 }
 
 /// What a stand-in for a built-in harness says of itself.
 #[cfg(unix)]
 const VERSION: &str = "[ \"$1\" = --version ] && echo stand-in 99.0.0 && exit\n";
-
-/// Makes `name` a harness that follows `plan`. One whose name ends in `-sh`
-/// is said to run commands.
-fn harness(hub: &Hub, plans: &[(&str, Value)]) {
-    let me = std::env::current_exe().unwrap();
-    let all: serde_json::Map<String, Value> = plans
-        .iter()
-        .map(|(n, p)| {
-            (
-                n.to_string(),
-                json!({
-                    "program": me, "args": ["--exact", "stand_in_harness", "--nocapture"],
-                    "set": {"SC_TEST_PLAN": p.to_string(), "SC_TEST_MCP": "{mcp_config}"},
-                    "output": "claude", "commands": n.ends_with("-sh"),
-                }),
-            )
-        })
-        .collect();
-    fs::create_dir_all(hub.net.home()).unwrap();
-    fs::write(
-        hub.net.home().join("harnesses.json"),
-        Value::Object(all).to_string(),
-    )
-    .unwrap();
-}
-
-fn game(hub: &Hub) -> PathBuf {
-    let d = hub.sc_repo("game");
-    put(
-        &d,
-        &[
-            ("src/main.rs", b"fn main() {}\n"),
-            ("README.md", b"# Game\n"),
-        ],
-    );
-    ok(hub.net.sc(&d).args(["commit", "-m", "start"]));
-    d
-}
-
-/// Runs the harness `name`; gives the run and checks the exit code.
-fn run(hub: &Hub, d: &Path, name: &str, more: &[&str], code: i32) -> Value {
-    let o = hub
-        .net
-        .sc(d)
-        .args([
-            "agent",
-            "run",
-            "Improve the game",
-            "--json",
-            "--harness",
-            name,
-        ])
-        .args(more)
-        .output()
-        .unwrap();
-    assert_eq!(o.status.code(), Some(code), "{:?}", common::text(&o));
-    serde_json::from_slice(&o.stdout).unwrap()
-}
 
 #[test]
 fn an_agent_uses_the_web_and_github_and_its_work_waits_for_you() {
@@ -260,7 +50,7 @@ fn an_agent_uses_the_web_and_github_and_its_work_waits_for_you() {
     );
     // Work of yours that is not committed stays yours.
     put(&d, &[("mine.txt", b"mine")]);
-    let r = run(&hub, &d, "robot", &[], 0);
+    let r = run(&hub, &d, "robot", &["--confined"], 0);
     let id = r["id"].as_str().unwrap();
     assert_eq!(r["outcome"], "done");
     assert_eq!(r["model"], "stand-in-1");
@@ -435,11 +225,11 @@ fn t170_t176_private_files_and_keys_stay_with_you() {
     );
 
     fs::remove_file(hub.net.home().join("access")).unwrap();
-    let r = go("robot", &["--env", "GIVEN"]);
+    let r = go("robot", &["--confined", "--env", "GIVEN"]);
     let said = r["summary"].as_str().unwrap();
     assert!(said.contains("files .sc-visibility a.txt\n"), "{said}");
     assert!(
-        said.contains("GIVEN=yes-given") && said.contains("SC_AGENT=robot"),
+        said.contains("GIVEN=[secret GIVEN]") && said.contains("SC_AGENT=robot"),
         "{said}"
     );
     for no in [TOKEN, "zzz-other", "SC_VAULT", "vault.key"] {
@@ -464,7 +254,7 @@ fn t170_t176_private_files_and_keys_stay_with_you() {
     // Given them on purpose, the open web closes.
     put(&d, &[("a.txt", b"c\n")]);
     ok(sc(&d).args(["commit", "-m", "again"]));
-    let r = go("robot", &["--with-private"]);
+    let r = go("robot", &["--confined", "--with-private"]);
     let said = r["summary"].as_str().unwrap();
     assert!(
         said.contains("story") && said.matches("NO: ").count() == 2,
@@ -544,14 +334,14 @@ fn t171_a_run_has_the_limits_it_was_given() {
         )],
     );
     let said = |more: &[&str]| {
-        run(&hub, &d, "robot", more, 0)["summary"]
+        run(&hub, &d, "robot", &[&["--confined"], more].concat(), 0)["summary"]
             .as_str()
             .unwrap()
             .to_string()
     };
     let s = said(&["--web", "off", "--github", "off"]);
     assert!(
-        s.starts_with("repo_changes repo_history origins_list\n"),
+        s.starts_with("repo_changes repo_history repo_show origins_list\n"),
         "{s}"
     );
     assert_eq!(s.matches("NO: there is no tool").count(), 3, "{s}");
@@ -831,7 +621,7 @@ fn t172_t177_built_in_harnesses_are_started_safely() {
         assert_eq!(o.status.code(), Some(code), "{:?}", common::text(&o));
         fs::read_to_string(&out).unwrap_or_default()
     };
-    let s = go(&["--harness", "claude", "--model", "big"], 0);
+    let s = go(&["--confined", "--harness", "claude", "--model", "big"], 0);
     let line = |s: &str, l: &str| s.lines().any(|x| x == l);
     for want in [
         "--restricted",
@@ -851,7 +641,7 @@ fn t172_t177_built_in_harnesses_are_started_safely() {
             && !s.contains("WebFetch"),
         "{s}"
     );
-    let s = go(&["--harness", "claude", "--shell", "--web", "off"], 0);
+    let s = go(&["--harness", "claude", "--web", "off"], 0);
     assert!(
         line(&s, "--setting-sources") && line(&s, "user") && !line(&s, "--restricted"),
         "{s}"
@@ -860,7 +650,7 @@ fn t172_t177_built_in_harnesses_are_started_safely() {
         line(&s, "--allowedTools=mcp__sourcecontrol,Bash,PowerShell"),
         "{s}"
     );
-    let s = go(&["--harness", "codex"], 0);
+    let s = go(&["--confined", "--harness", "codex"], 0);
     for want in [
         "default_permissions='sourcecontrol'",
         "web_search='cached'",
@@ -877,7 +667,7 @@ fn t172_t177_built_in_harnesses_are_started_safely() {
             && !line(&s, "--sandbox"),
         "{s}"
     );
-    let s = go(&["--harness", "gemini"], 0);
+    let s = go(&["--confined", "--harness", "gemini"], 0);
     assert!(
         line(&s, "--approval-mode=auto_edit") && s.contains("GEMINI_CLI_SYSTEM_SETTINGS_PATH="),
         "{s}"
@@ -885,8 +675,9 @@ fn t172_t177_built_in_harnesses_are_started_safely() {
     // Settings in the repository that would run programs.
     put(&d, &[(".gemini/settings.json", b"{}")]);
     ok(hub.net.sc(&d).args(["commit", "-m", "settings"]));
-    go(&["--harness", "gemini"], 1);
-    go(&["--harness", "gemini", "--project-settings"], 0);
+    let gemini = ["--whole-computer", "--harness", "gemini"];
+    go(&gemini, 1);
+    go(&[&gemini[..], &["--project-settings"]].concat(), 0);
     // The first installed one is the default.
     let mut c = hub.net.sc(&d);
     let o = ok(c.env("PATH", &path).args(["agent", "run", "x", "--json"]));
@@ -966,15 +757,18 @@ fn t170_t172_what_a_built_in_harness_may_use() {
         ("gemini", "google_web_search"),
     ] {
         let has = |s: &str| s.contains(on) != (h == "gemini");
-        assert!(has(&go(h, &[]).0), "{h}");
+        assert!(has(&go(h, &["--confined"]).0), "{h}");
         assert!(
-            !has(&go(h, &["--with-private"]).0),
+            !has(&go(h, &["--confined", "--with-private"]).0),
             "{h} with private files"
         );
-        assert!(!has(&go(h, &["--host", "docs.rs"]).0), "{h} with one host");
+        assert!(
+            !has(&go(h, &["--confined", "--host", "docs.rs"]).0),
+            "{h} with one host"
+        );
     }
     // Gemini CLI: nothing from elsewhere runs or connects.
-    let (s, _) = go("gemini", &[]);
+    let (s, _) = go("gemini", &["--confined"]);
     let v = settings(&s);
     assert_eq!(v["hooksConfig"]["enabled"], false, "{v}");
     assert_eq!(v["mcp"]["allowed"], json!(["sourcecontrol"]), "{v}");

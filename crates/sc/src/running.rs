@@ -1,6 +1,6 @@
 //! A program and everything it starts, ended together (T177). `sc agent
-//! run` uses it for the harness: whatever way a run ends, nothing of it goes
-//! on working.
+//! run` uses it for the harness, and every command `sc` runs (`jobs`) for
+//! itself: whatever way it ends, nothing of it goes on working.
 //!
 //! - The program leads a process group of its own (Unix), and what it starts
 //!   is in that group. On Linux a process that left the group is still known
@@ -11,9 +11,16 @@
 //!   second `sc` ([`Guard`]) notices, because the pipe between them closes,
 //!   and ends them.
 //!
-//! A program that leaves the group and cleans its environment on purpose, or
-//! that leaves the group on macOS, or whose parent is gone on Windows,
-//! escapes this. Only a sandbox would hold it.
+//! - Windows has no such groups. There the program is put in a job object,
+//!   which holds all it starts from then on, also when the program itself is
+//!   gone. Windows ends everything in it when the last handle to it closes,
+//!   and only this `sc` has one: so also when `sc` is stopped by force.
+//!
+//! A program that leaves the group and cleans its environment on purpose,
+//! that leaves the group on macOS, or that asks Windows to start it outside
+//! the job, escapes this. Only a sandbox would hold it. So does, on Windows,
+//! one that is started and left alone in the moment before its parent is in
+//! the job.
 
 use std::io::{self, Read, Write};
 use std::process::{Child, Command, Stdio};
@@ -22,6 +29,8 @@ use std::time::{Duration, Instant};
 
 /// Names the run in the environment of all its programs.
 pub const MARK: &str = "SC_AGENT_RUN";
+/// Names one command (`jobs`) in the environment of its programs.
+pub const JOB_MARK: &str = "SC_JOB";
 /// How long programs get to stop by themselves.
 #[cfg(unix)]
 const GRACE: Duration = Duration::from_secs(5);
@@ -30,9 +39,27 @@ const GRACE: Duration = Duration::from_secs(5);
 pub struct Running {
     /// The program itself.
     pub child: Child,
-    run: String,
+    /// `NAME=value` in the environment of all its programs.
+    mark: String,
     guard: Option<Guard>,
     ended: bool,
+    /// It leads a group of its own.
+    apart: bool,
+    /// Holds all of them; closing it ends them.
+    #[cfg(windows)]
+    job: Option<win32job::Job>,
+}
+
+/// A job object that ends what is in it when it is closed, with `child` in
+/// it. `None` where Windows refuses: `taskkill` is then all there is.
+#[cfg(windows)]
+fn hold(child: &Child) -> Option<win32job::Job> {
+    use std::os::windows::io::AsRawHandle;
+    let mut limits = win32job::ExtendedLimitInfo::new();
+    limits.limit_kill_on_job_close().limit_breakaway_ok();
+    let job = win32job::Job::create_with_limit_info(&limits).ok()?;
+    job.assign_process(child.as_raw_handle() as isize).ok()?;
+    Some(job)
 }
 
 /// Makes `c` start apart from this program's own group, so Ctrl-C in a
@@ -46,28 +73,105 @@ fn apart(c: &mut Command) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        // CREATE_NEW_PROCESS_GROUP
-        c.creation_flags(0x200);
+        c.creation_flags(NEW_GROUP);
     }
     #[cfg(not(any(unix, windows)))]
     let _ = c;
 }
 
+/// `CREATE_NEW_PROCESS_GROUP`
+#[cfg(windows)]
+const NEW_GROUP: u32 = 0x200;
+
+/// Starts another `sc` that must outlive the run or the command this one may
+/// be part of: it says how something ended, or puts it in order.
+pub(crate) fn outliving(c: &mut Command) -> io::Result<Child> {
+    apart(c);
+    c.env_remove(MARK).env_remove(JOB_MARK);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_BREAKAWAY_FROM_JOB: `hold` allows it. A job that is not
+        // ours may not, and refuses the whole start.
+        c.creation_flags(NEW_GROUP | 0x0100_0000);
+        if let Ok(c) = c.spawn() {
+            return Ok(c);
+        }
+        c.creation_flags(NEW_GROUP);
+    }
+    c.spawn()
+}
+
+/// Keeps what this program starts from holding its input and output open.
+/// On Windows a new program gets every handle that was handed to this one,
+/// asked for or not: whoever reads this one's output to its end would wait
+/// for a command in the background too. So these are changed for copies that
+/// are not passed on. Call it first, before other threads.
+pub fn keep_own_output() {
+    #[cfg(windows)]
+    {
+        use filedescriptor::{FileDescriptor, StdioDescriptor as D};
+        use std::os::windows::io::AsRawHandle;
+        let (i, o, e) = (io::stdin(), io::stdout(), io::stderr());
+        let raw = [i.as_raw_handle(), o.as_raw_handle(), e.as_raw_handle()];
+        let was = [
+            FileDescriptor::redirect_stdio(&i, D::Stdin),
+            FileDescriptor::redirect_stdio(&o, D::Stdout),
+            FileDescriptor::redirect_stdio(&e, D::Stderr),
+        ];
+        for (n, w) in was.into_iter().enumerate() {
+            // Two of them can be one, which is closed once.
+            if raw[..n].contains(&raw[n]) {
+                std::mem::forget(w);
+            }
+        }
+    }
+}
+
 impl Running {
     /// Starts `c` as the program of `run`, watched over by `guard`.
-    pub fn start(c: &mut Command, run: &str, mut guard: Option<Guard>) -> io::Result<Running> {
+    pub fn start(c: &mut Command, run: &str, guard: Option<Guard>) -> io::Result<Running> {
+        Running::marked(c, MARK, run, guard)
+    }
+
+    /// The same with a mark of another name.
+    pub fn marked(
+        c: &mut Command,
+        name: &str,
+        value: &str,
+        guard: Option<Guard>,
+    ) -> io::Result<Running> {
         apart(c);
-        c.env(MARK, run);
+        let mut r = Running::here(c, name, value, guard)?;
+        r.apart = true;
+        Ok(r)
+    }
+
+    /// The same in this program's own group, for one that reads what a
+    /// person types: a terminal gives that to one group only. What it starts
+    /// is known by its mark alone, so not on macOS.
+    pub fn here(
+        c: &mut Command,
+        name: &str,
+        value: &str,
+        mut guard: Option<Guard>,
+    ) -> io::Result<Running> {
+        c.env(name, value);
         // On an error the guard is told so, by being dropped.
         let child = c.spawn()?;
+        #[cfg(windows)]
+        let job = hold(&child);
         if let Some(g) = &mut guard {
             g.watch(child.id());
         }
         Ok(Running {
             child,
-            run: run.into(),
+            mark: format!("{name}={value}"),
             guard,
             ended: false,
+            apart: false,
+            #[cfg(windows)]
+            job,
         })
     }
 
@@ -76,11 +180,14 @@ impl Running {
         if std::mem::replace(&mut self.ended, true) {
             return;
         }
-        let id = self.child.id();
+        // The group of a program that leads none is not its number.
+        let id = (self.apart || cfg!(windows)).then(|| self.child.id());
         let child = &mut self.child;
-        end_all(Some(id), &self.run, &mut || {
+        end_all(id, &self.mark, &mut || {
             let _ = child.try_wait();
         });
+        #[cfg(windows)]
+        drop(self.job.take());
         let _ = self.child.kill();
         let _ = self.child.wait();
         if let Some(g) = &mut self.guard {
@@ -110,14 +217,10 @@ pub struct Guard {
 impl Guard {
     /// Starts `c`, which must end up in [`stand_guard`].
     pub fn start(c: &mut Command) -> io::Result<Guard> {
-        apart(c);
-        let mut child = c
-            // It must outlive a run this program is itself part of.
-            .env_remove(MARK)
-            .stdin(Stdio::piped())
+        c.stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
+            .stderr(Stdio::null());
+        let mut child = outliving(c)?;
         let to = child.stdin.take();
         Ok(Guard { child, to })
     }
@@ -145,9 +248,10 @@ impl Drop for Guard {
     }
 }
 
-/// What the second `sc` does: waits, then ends the programs of `run` if the
-/// first `sc` went away without saying it was done. True when it did.
-pub fn stand_guard(run: &str, mut from: impl Read) -> bool {
+/// What the second `sc` does: waits, then ends the programs marked
+/// `name=value` if the first `sc` went away without saying it was done. True
+/// when it did.
+pub fn stand_guard(name: &str, value: &str, mut from: impl Read) -> bool {
     let mut said = Vec::new();
     // An error reads as the end: the other side is gone either way.
     let _ = (&mut from).take(64).read_to_end(&mut said);
@@ -157,15 +261,15 @@ pub fn stand_guard(run: &str, mut from: impl Read) -> bool {
     }
     let id = said.lines().next().and_then(|l| l.parse::<u32>().ok());
     let id = id.filter(|_| !said.contains("ended\n"));
-    end_all(id, run, &mut || {});
+    end_all(id, &format!("{name}={value}"), &mut || {});
     true
 }
 
-/// Ends the group led by `leader` and every program marked with `run`.
+/// Ends the group led by `leader` and every program with `mark`.
 /// `reap` is called while waiting, so a child of ours does not count as
 /// running once it stopped.
 #[cfg(unix)]
-fn end_all(leader: Option<u32>, run: &str, reap: &mut dyn FnMut()) {
+fn end_all(leader: Option<u32>, mark: &str, reap: &mut dyn FnMut()) {
     use rustix::process::{Pid, Signal, kill_process, kill_process_group, test_kill_process_group};
     let group = leader
         .and_then(|l| i32::try_from(l).ok())
@@ -175,7 +279,7 @@ fn end_all(leader: Option<u32>, run: &str, reap: &mut dyn FnMut()) {
         if let Some(g) = group {
             let _ = kill_process_group(g, s);
         }
-        for p in marked(run) {
+        for p in marked(mark) {
             if let Some(p) = Pid::from_raw(p) {
                 let _ = kill_process(p, s);
             }
@@ -183,7 +287,7 @@ fn end_all(leader: Option<u32>, run: &str, reap: &mut dyn FnMut()) {
     };
     let mut left = || {
         reap();
-        !marked(run).is_empty()
+        !marked(mark).is_empty()
             || group.is_some_and(|g| {
                 in_group(g.as_raw_nonzero().get())
                     .unwrap_or_else(|| test_kill_process_group(g).is_ok())
@@ -208,7 +312,7 @@ fn end_all(leader: Option<u32>, run: &str, reap: &mut dyn FnMut()) {
 }
 
 #[cfg(windows)]
-fn end_all(leader: Option<u32>, _run: &str, _reap: &mut dyn FnMut()) {
+fn end_all(leader: Option<u32>, _mark: &str, _reap: &mut dyn FnMut()) {
     if let Some(l) = leader {
         let _ = crate::started::program("taskkill")
             .args(["/T", "/F", "/PID", &l.to_string()])
@@ -220,7 +324,7 @@ fn end_all(leader: Option<u32>, _run: &str, _reap: &mut dyn FnMut()) {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn end_all(_leader: Option<u32>, _run: &str, _reap: &mut dyn FnMut()) {}
+fn end_all(_leader: Option<u32>, _mark: &str, _reap: &mut dyn FnMut()) {}
 
 /// Process ids in `/proc`, where there is one.
 #[cfg(unix)]
@@ -258,10 +362,9 @@ fn in_group(group: i32) -> Option<bool> {
     )
 }
 
-/// Running programs that carry the mark of `run`.
+/// Running programs that carry `mark`.
 #[cfg(unix)]
-fn marked(run: &str) -> Vec<i32> {
-    let want = format!("{MARK}={run}");
+fn marked(want: &str) -> Vec<i32> {
     let me = std::process::id();
     processes()
         .unwrap_or_default()

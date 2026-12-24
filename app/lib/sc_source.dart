@@ -368,12 +368,18 @@ const _whereToPutIt =
 class CliScSource implements ScSource {
   /// A path to [sc] counts from where the app was started. Left as typed it
   /// would count from [repo], and a repository could plant a program there.
-  CliScSource({required String sc, required this.repo})
-    : sc = sc.contains(Platform.pathSeparator) || sc.contains('/')
-          ? File(sc).absolute.path
-          : sc;
+  ///
+  /// [environment] is what it gets besides the app's own.
+  CliScSource({
+    required String sc,
+    required this.repo,
+    this.environment = const {},
+  }) : sc = sc.contains(Platform.pathSeparator) || sc.contains('/')
+           ? File(sc).absolute.path
+           : sc;
   final String sc;
   final String repo;
+  final Map<String, String> environment;
 
   /// The repository's own folder, once `sc status` said which it is. Paths
   /// count from it, and [repo] may be a folder inside it.
@@ -391,9 +397,12 @@ class CliScSource implements ScSource {
     String input = '',
     Set<int> okCodes = const {0},
   }) async {
+    // Before what is only words to `sc`, or it would be one of them.
+    final cut = args.contains('--') ? args.indexOf('--') : args.length;
     final out = await say(
-      // After `--` it would be read as a name.
-      args.contains('--json') ? args : [...args, '--json'],
+      args.take(cut).contains('--json')
+          ? args
+          : [...args.take(cut), '--json', ...args.skip(cut)],
       input: input,
       okCodes: okCodes,
       silent: false,
@@ -421,7 +430,12 @@ class CliScSource implements ScSource {
     final ProcessResult r;
     final folder = _root ?? repo;
     try {
-      final p = await Process.start(sc, args, workingDirectory: folder);
+      final p = await Process.start(
+        sc,
+        args,
+        workingDirectory: folder,
+        environment: environment,
+      );
       final said = Future.wait([
         p.stdout.transform(utf8.decoder).join(),
         p.stderr.transform(utf8.decoder).join(),

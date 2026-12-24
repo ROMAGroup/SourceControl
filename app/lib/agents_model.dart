@@ -134,7 +134,9 @@ class AgentsModel extends ScreenModel with BranchWork {
     harnesses = h;
     runs = r;
     if (!installed.any((x) => x.name == harness)) {
-      harness = installed.firstOrNull?.name;
+      harness =
+          (installed.where((x) => x.usual).firstOrNull ?? installed.firstOrNull)
+              ?.name;
     }
     final now = run;
     if (now == null) {
@@ -142,6 +144,8 @@ class AgentsModel extends ScreenModel with BranchWork {
       _forgetReached();
       openWork(null);
     } else if (now.outcome != before?.outcome) {
+      // Merge can come where Stop was.
+      moved();
       _openRun(now);
     }
     _keepWatch();
@@ -245,6 +249,16 @@ class AgentsModel extends ScreenModel with BranchWork {
     await readWork();
   }
 
+  /// Ends the chosen run. What it did so far is on its branch then.
+  Future<void> stop() async {
+    final r = run;
+    if (r == null || !r.canStop || held || tooSoon('stop-run')) return;
+    if (await perform('stop-run', () => source.stop(r.id), {'run': r.id})) {
+      notice = 'Stopped. What it did so far, if anything, is on its branch.';
+      changed();
+    }
+  }
+
   void choose(String name) {
     emit('action', {'id': harnessId(name)});
     harness = name;
@@ -304,6 +318,8 @@ class AgentsModel extends ScreenModel with BranchWork {
         oneLine('${r.ending}, ${r.harness}: ${r.task}'),
       ),
     if (isOpen) const Control('back', 'button', 'Back'),
+    if (openFile == null && (run?.canStop ?? false))
+      Control('stop-run', 'button', 'Stop this run', enabled: !held),
     ...workControls(),
   ];
 
@@ -339,6 +355,12 @@ class AgentsModel extends ScreenModel with BranchWork {
           'more_left_out': r.moreLeftOut,
           'commands': r.commands,
           'whole_computer': r.wholeComputer,
+          'no_commands': r.noCommands,
+          'open': r.open,
+          'checks': {for (final c in r.checks) c.name: c.passed},
+          'notes': r.notes,
+          'sent_back': r.sentBack,
+          'merged': r.merged,
           'private': r.private,
           'started': r.started,
         },

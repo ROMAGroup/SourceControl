@@ -77,18 +77,19 @@ mixin BranchWork on ScreenModel {
     if (branch == null) return;
     List<Change>? f;
     Forecast? would;
-    String? why;
+    String? why, from;
     try {
       // What is merged is this commit, so its files are the ones to show.
       would = await repo.forecast(branch);
-      final from = would.base;
+      // Of one that is merged already: what it brought, when that is known.
+      from = would.outcome == 'up-to-date' ? _from ?? would.base : would.base;
       f = from == null ? const [] : await repo.between(from, would.tip);
     } on ScError catch (e) {
       why = e.message;
     }
     if (ask != _ask) return;
     if (would != null) {
-      _from = would.base;
+      _from = from;
       _tip = would.tip;
     }
     files = f;

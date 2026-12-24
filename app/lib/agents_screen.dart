@@ -59,10 +59,12 @@ class _Start extends StatelessWidget {
                     none
                         ? 'No agent program is installed. Install Claude '
                               'Code, Codex or Gemini CLI, then press Refresh.'
-                        : 'It works in its own copy, without private files, '
-                              'from your last commit: what you have not '
-                              'committed it does not see. Its work waits on a '
-                              'branch until you merge it.',
+                        : 'It works by itself in its own copy: it sets up, '
+                              'builds, tests and mends until everything '
+                              'passes. It does not see private files, nor what '
+                              'you have not committed. Its work waits on a '
+                              'branch until you merge it. Environment says '
+                              'what an agent may do.',
                     style: TextStyle(color: t.muted),
                   ),
                 ),
@@ -84,19 +86,12 @@ class _Start extends StatelessWidget {
                     crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
                       for (final h in m.installed)
-                        Semantics(
-                          identifier: AgentsModel.harnessId(h.name),
-                          button: true,
-                          inMutuallyExclusiveGroup: true,
-                          checked: m.harness == h.name,
-                          child: Pressable(
-                            onPressed: () => m.choose(h.name),
-                            child: _Chip(
-                              h.name,
-                              on: m.harness == h.name,
-                              tokens: t,
-                            ),
-                          ),
+                        Btn(
+                          h.name,
+                          id: AgentsModel.harnessId(h.name),
+                          radio: true,
+                          on: m.harness == h.name,
+                          onPressed: () => m.choose(h.name),
                         ),
                       Btn(
                         'Start',
@@ -125,28 +120,6 @@ class _Start extends StatelessWidget {
       ],
     );
   }
-}
-
-class _Chip extends StatelessWidget {
-  const _Chip(this.text, {required this.on, required this.tokens});
-  final String text;
-  final bool on;
-  final Tokens tokens;
-
-  @override
-  Widget build(BuildContext context) => Container(
-    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-    decoration: BoxDecoration(
-      border: Border.all(color: on ? tokens.focus : tokens.edge),
-      borderRadius: BorderRadius.circular(6),
-    ),
-    child: Text(
-      on ? '✓ $text' : text,
-      // That it is chosen is said already.
-      semanticsLabel: text,
-      style: TextStyle(fontWeight: on ? FontWeight.w600 : null),
-    ),
-  );
 }
 
 /// A run that needs someone is red only when it went wrong.
@@ -327,10 +300,37 @@ class _Run extends StatelessWidget {
                     '${when(run.started)}'
                     '${run.commands ? ' · ${run.works ? 'can' : 'could'} run commands' : ''}'
                     '${run.wholeComputer ? ' that reach this whole computer' : ''}'
-                    '${run.private ? ' · ${run.works ? 'has' : 'had'} the private files' : ''}',
+                    '${run.private ? ' · ${run.works ? 'has' : 'had'} the private files' : ''}'
+                    '${run.sentBack == 0 ? '' : ' · sent back ${countOf(run.sentBack, 'time', 'times')}'}'
+                    '${run.merged ? ' · merged' : ''}',
                     style: muted,
                   ),
                   Text(plain(run.id), style: muted),
+                  if (run.canStop) ...[
+                    const SizedBox(height: 8),
+                    Btn(
+                      'Stop',
+                      id: 'stop-run',
+                      label: 'Stop this run',
+                      onPressed: m.held ? null : m.stop,
+                    ),
+                  ],
+                  if (run.notes.isNotEmpty) ...[
+                    head('Look at this first'),
+                    for (final n in run.notes) Text(paragraphs(n)),
+                  ],
+                  if (run.checks.isNotEmpty) ...[
+                    head('Checked'),
+                    for (final c in run.checks)
+                      Text(
+                        oneLine(c.words),
+                        style: TextStyle(color: c.passed ? null : t.error),
+                      ),
+                  ],
+                  if (run.noCommands case final w?) ...[
+                    head('It could run no commands'),
+                    Text(paragraphs(w)),
+                  ],
                   if (run.why?.trim() case final w?
                       when w.isNotEmpty && w != run.summary.trim()) ...[
                     head('Why'),

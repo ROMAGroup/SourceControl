@@ -4,15 +4,19 @@ import 'package:flutter/foundation.dart';
 
 import 'agents_model.dart';
 import 'branches_model.dart';
+import 'code_model.dart';
+import 'env_model.dart';
 import 'folders_model.dart';
 import 'model.dart';
 import 'sc_source.dart';
 
 /// Which screen is showing.
 enum Screen {
+  code('Code'),
   changes('Changes'),
   branches('Branches'),
   agents('Agents'),
+  environment('Environment'),
   imports('Imports');
 
   const Screen(this.title);
@@ -22,10 +26,20 @@ enum Screen {
 
 /// What the screens show of one repository.
 typedef Models = ({
+  CodeModel code,
   ChangesModel changes,
   BranchesModel branches,
   AgentsModel agents,
+  EnvModel environment,
   ImportsModel imports,
+});
+
+/// What was typed in a repository and is nowhere else yet.
+typedef _Unsaved = ({
+  String message,
+  TaskDraft task,
+  Map<String, Doc> docs,
+  String? current,
 });
 
 /// All the screens: what the running app shows, and what an agent reads.
@@ -60,10 +74,19 @@ class AppModel extends ChangeNotifier {
 
   ChangesModel get changes => _models.changes;
   BranchesModel get branches => _models.branches;
+  CodeModel get code => _models.code;
   AgentsModel get agents => _models.agents;
+  EnvModel get environment => _models.environment;
   ImportsModel get imports => _models.imports;
 
-  List<ScreenModel> get _all => [changes, branches, agents, imports];
+  List<ScreenModel> get _all => [
+    code,
+    changes,
+    branches,
+    agents,
+    environment,
+    imports,
+  ];
 
   /// Everything that can change what is on screen.
   Listenable get parts => Listenable.merge([..._all, ?folders]);
@@ -95,9 +118,11 @@ class AppModel extends ChangeNotifier {
   ScreenModel get now => choosing
       ? folders!
       : switch (screen) {
+          Screen.code => code,
           Screen.changes => changes,
           Screen.branches => branches,
           Screen.agents => agents,
+          Screen.environment => environment,
           Screen.imports => imports,
         };
 
@@ -133,14 +158,12 @@ class AppModel extends ChangeNotifier {
   /// Another repository can be gone to. Not while something is being done in
   /// this one: how that went would never be told. Nor before it is known
   /// which one to start with.
-  bool get canChoose =>
-      folders != null &&
-      !_starting &&
-      !agents.starting &&
-      !_all.any((m) => m.busy);
+  bool get canChoose => folders != null && !_starting && !_atWork;
+
+  bool get _atWork => code.saving || agents.starting || _all.any((m) => m.busy);
 
   /// What was being typed in each, for when it is opened again.
-  final _drafts = <String, ({String message, TaskDraft task})>{};
+  final _drafts = <String, _Unsaved>{};
 
   /// A task of the repository in [folder] could not start after another one
   /// was opened: it waits there, or is given back at once when that one is
@@ -152,6 +175,8 @@ class AppModel extends ChangeNotifier {
       _drafts[folder] = (
         message: d.message,
         task: givenBack(d.task, task, why),
+        docs: d.docs,
+        current: d.current,
       );
     }
   }
@@ -212,9 +237,17 @@ class AppModel extends ChangeNotifier {
     final folder = await folders?.disk.real(named) ?? named;
     if (still != null && !still()) return;
     final old = _all;
-    if (old.any((m) => m.busy)) return;
+    if (_atWork) return;
     if (this.folder case final f?) {
-      _drafts[f] = (message: changes.draft, task: agents.draft);
+      _drafts[f] = (
+        message: changes.draft,
+        task: agents.draft,
+        docs: {
+          for (final d in code.docs.values)
+            if (d.dirty) d.path: d,
+        },
+        current: code.current,
+      );
       agents.onLost = (task, why) => _lost(f, task, why);
     }
     for (final m in <BranchWork>[branches, agents]) {
@@ -227,6 +260,7 @@ class AppModel extends ChangeNotifier {
     if (_drafts[folder] case final d?) {
       changes.message = d.message;
       agents.draft = d.task;
+      code.takeBack(d.docs, d.current);
     }
     // A double click opens it, and is not also for what is under it there.
     for (final m in _all) {
