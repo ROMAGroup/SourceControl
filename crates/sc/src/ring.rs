@@ -1272,7 +1272,7 @@ mod tests {
         assert!(s.all.len() <= MAX_BODY && s.each.len() == MAX_MEMBERS);
         let mine = &s.each.iter().find(|e| e.0 == ada.public).unwrap().1;
         assert!(open(&ada, &id, mine, &s.all).unwrap().1 == r);
-        let changes: [(&str, &dyn Fn(&mut Ring)); 7] = [
+        let changes: [(&str, &dyn Fn(&mut Ring)); 9] = [
             ("a key", &|r| r.new_key(ada.public).unwrap()),
             ("a member", &|r| {
                 let m = Member::of(me().public, [ada.public]);
@@ -1292,6 +1292,8 @@ mod tests {
             }),
             ("a number", &|r| r.number += 1),
             ("no keys", &|r| r.keys.clear()),
+            ("a key twice", &|r| r.keys[0] = r.keys[1].clone()),
+            ("a key that is none", &|r| r.keys[0].key = "0".repeat(63)),
         ];
         for (what, change) in changes {
             let mut r = r.clone();

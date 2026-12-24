@@ -3997,6 +3997,23 @@ impl Repo {
         let (_, t) = self.side_by_side(Some(&ours), &theirs, v)?;
         let gov = self.branch_rules(&here, Some(&ours), v)?;
         let protected_branch = gov.is_protected_branch(&here);
+        // Private files that cannot be read would count as deleted there. (Where
+        // theirs goes on from ours, theirs is what comes out, and a branch may
+        // simply move there.)
+        let goes_on = base.as_deref() == Some(ours.as_str());
+        let readable = |may_move: bool| {
+            let sides = [(&theirs, Some(branch), may_move), (&ours, None, true)];
+            for (id, b, not_if_on) in sides {
+                if v.is_some()
+                    && !(goes_on && not_if_on)
+                    && matches!(self.snapshot(id, v), Err(RepoError::NotShared(_, true)))
+                {
+                    return Err(RepoError::MergesLocked(id.clone(), b.map(String::from)));
+                }
+            }
+            Ok(())
+        };
+        readable(!protected_branch)?;
         // Agent rules and freezes apply to every branch; approvals of
         // protected paths only on protected ones (RT-H6, RT-H8).
         let (approved_paths, freeze_override) = self.check_merge(
@@ -4055,14 +4072,7 @@ impl Repo {
                 auto: vec![],
             });
         }
-        // Private files that cannot be read would count as deleted there. (Where
-        // theirs goes on from ours, theirs is what comes out.)
-        let sides = [(&theirs, Some(branch)), (&ours, None)];
-        for (id, b) in &sides[..1 + usize::from(base.as_ref() != Some(&ours))] {
-            if v.is_some() && matches!(self.snapshot(id, v), Err(RepoError::NotShared(_, true))) {
-                return Err(RepoError::MergesLocked((*id).clone(), b.map(String::from)));
-            }
-        }
+        readable(false)?;
         let plan = self.plan_merge(&ours, &theirs, base.as_deref(), branch, v)?;
         let lines: Vec<String> = plan.conflicts.iter().map(conflict_line).collect();
         let _lock = self.lock()?;
@@ -5033,7 +5043,8 @@ impl Repo {
             // The very first commit of a repository sets up its rules. A
             // protected branch that is unborn later (for example after
             // its history was lost) cannot be restarted by a plain commit (RT-H1b).
-            if !refs.branches.is_empty() && gov.is_protected_branch(branch) {
+            let begun = refs.branches.keys().any(|b| b != SEALED);
+            if begun && gov.is_protected_branch(branch) {
                 return Err(RepoError::Governance(format!(
                     "{branch} is protected and has no commits here; create it from an existing protected branch instead"
                 )));
@@ -6083,7 +6094,12 @@ impl Repo {
             // Read only here: off a protected branch the base is not
             // needed, and a remote without the vault cannot read it all.
             let b = match base {
-                Some(b) => self.snapshot(b, v)?,
+                // Private files that nobody here could read count as new in
+                // theirs, so they ask for no less.
+                Some(b) => match self.snapshot(b, v) {
+                    Err(RepoError::NotShared(..)) => self.snapshot_visible(b, v)?,
+                    s => s?,
+                },
                 None => Snapshot::new(),
             };
             self.guarded(gov, &b, &self.snapshot(theirs, v)?, v)

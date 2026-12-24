@@ -2803,4 +2803,174 @@ mod tests {
         let found = bob.take(&host, accept(&ada));
         assert_eq!((bob.who().as_str(), found.other), ("3 ada bob cy", None));
     }
+
+    impl Someone {
+        /// A branch "bad" from the present commit on, whose newest commit
+        /// names private files that nobody has, and changes these public ones.
+        /// The folder goes there.
+        fn junk(&self, files: &[(&str, &[u8])]) -> String {
+            let tip = self.r.head().unwrap().unwrap();
+            let old = self.r.read_commit(&tip).unwrap();
+            let mut tree = self.r.read_tree(&old.tree).unwrap();
+            for (p, b) in files {
+                let id = self.r.put_stream(|o| Ok(o.write_all(b)?)).unwrap();
+                tree.insert(p.to_string(), id);
+            }
+            let mut batch = Vec::new();
+            let commit = Commit {
+                tree: self.r.write_tree(&tree, &mut batch).unwrap(),
+                parents: vec![tip],
+                private: Some("AB".repeat(16)),
+                ..old
+            };
+            let full = framed("commit", &serde_json::to_vec(&commit).unwrap());
+            let id = crypto::hex(&crypto::public_id(&full));
+            batch.push((id.clone(), full));
+            self.r.write_in_order(&batch).unwrap();
+            let mut refs = self.r.read_refs().unwrap();
+            let to = Cleared::bench(&refs, "bad", &id);
+            self.r.move_branch(&mut refs, to, &self.by).unwrap();
+            self.goes_to("bad", false);
+            id
+        }
+
+        fn goes_to(&self, branch: &str, new: bool) {
+            let v = Some(&self.v);
+            self.r.switch(branch, v, new, &self.by).unwrap();
+        }
+
+        fn merges(&self, branch: &str) -> Result<MergeResult> {
+            self.r.merge(branch, &self.by, Some(&self.v))
+        }
+
+        fn restores(&self) -> Result<Restored> {
+            self.r.restore_private(None, &self.by, &self.v)
+        }
+
+        fn skips(&self) -> String {
+            let o = CommitOpts {
+                message: "m".into(),
+                by: self.by.clone(),
+                allow_exposure: false,
+                skip_private: true,
+            };
+            self.r.commit(&o, Some(&self.v)).unwrap().id
+        }
+
+        fn at_path(&self, p: &str) -> PathBuf {
+            self.r.root().join(p)
+        }
+
+        /// The private files of the present commit, and those in the folder.
+        fn private_now(&self) -> (Vec<String>, Vec<String>) {
+            let tip = self.r.head().unwrap().unwrap();
+            let all = self.r.snapshot(&tip, Some(&self.v)).unwrap();
+            let all = all.into_iter().filter(|(_, e)| e.class == Class::Private);
+            let there = fs::read_dir(self.at_path("p")).into_iter().flatten();
+            let there = there.map(|e| format!("p/{}", e.unwrap().file_name().to_string_lossy()));
+            let mut there: Vec<String> = there.collect();
+            there.sort();
+            (all.map(|(p, _)| p).collect(), there)
+        }
+    }
+
+    /// Taken for deleted, the private files of the side that cannot be read
+    /// would go from the other one too (M3).
+    #[test]
+    fn t385_a_merge_with_private_files_nobody_can_open_deletes_none() {
+        let ([ada, _, host], _) = two(&[("p/a", b"a")]);
+        let junk = ada.junk(&[("new.txt", b"new")]);
+        assert!(!ada.at_path("p/a").exists());
+        ada.goes_to("main", false);
+        // Another branch like that is in nobody's way.
+        let c = ada.commit(&[("p/b", b"b")]);
+        ada.send(&host, None, &[c]).unwrap();
+        let said = |r: Result<MergeResult>| {
+            let e = r.err().expect("refused");
+            assert!(e.to_string().contains("sc private restore"), "{e}");
+            match e {
+                RepoError::MergesLocked(id, branch) => (id, branch),
+                e => panic!("{e}"),
+            }
+        };
+        assert_eq!(said(ada.merges("bad")), (junk.clone(), Some("bad".into())));
+        let all = ["p/a", "p/b"].map(String::from).to_vec();
+        assert_eq!(ada.private_now(), (all.clone(), all.clone()));
+        ada.goes_to("bad", false);
+        assert_eq!(said(ada.merges("main")), (junk, None));
+        let done = ada.restores().unwrap();
+        assert_eq!((done.files, done.left_out.len()), (1, 1));
+        assert_eq!(ada.merges("main").unwrap().outcome, "merged");
+        assert_eq!(ada.private_now(), (all.clone(), all));
+        assert!(ada.at_path("new.txt").exists());
+    }
+
+    /// A protected branch gets a merge commit also where it only goes forward.
+    #[test]
+    fn t385_a_protected_branch_is_mended_by_a_merge() {
+        let ada = someone("ada", None);
+        let host = someone("host", Some(ada.r.id()));
+        begin(&ada, &host);
+        fs::write(ada.at_path(gov::GOV_FILE), "branch main\nbranch bad\n").unwrap();
+        let c = ada.commit(&[("p/a", b"a")]);
+        ada.send(&host, None, &[c]).unwrap();
+        ada.junk(&[]);
+        ada.goes_to("mend", true);
+        ada.goes_to("main", false);
+        let r = ada.merges("bad");
+        assert!(matches!(r, Err(RepoError::MergesLocked(..))), "{r:?}");
+        ada.goes_to("mend", false);
+        ada.restores().unwrap();
+        ada.goes_to("bad", false);
+        assert!(!ada.at_path("p/a").exists());
+        assert_eq!(ada.merges("mend").unwrap().outcome, "merged");
+        let one = vec!["p/a".to_string()];
+        assert_eq!(ada.private_now(), (one.clone(), one));
+        // Where only what was checked may go in, nothing is restored directly.
+        let strict = someone("ada", None);
+        begin(&strict, &someone("host", Some(strict.r.id())));
+        fs::write(strict.at_path(gov::GOV_FILE), "branch bad\ncheck t true\n").unwrap();
+        let c = strict.commit(&[("p/a", b"a")]);
+        let ring = strict.kept().unwrap().ring;
+        strict
+            .r
+            .seal(&strict.v, &strict.me, (&ring, false), &[c], &[], &strict.by)
+            .unwrap();
+        strict.junk(&[]);
+        let r = strict.restores();
+        assert!(matches!(r, Err(RepoError::Checks(_))), "{r:?}");
+    }
+
+    /// Whoever made that commit can have changed more: what is to be private
+    /// again does not become public, and each case leads out.
+    #[test]
+    fn t385_what_a_commit_opened_is_closed_before_its_private_files_come_back() {
+        let ([ada, _, _], _) = two(&[("p/a", b"a")]);
+        let one = vec!["p/a".to_string()];
+        ada.junk(&[("p/a", b"in the open")]);
+        let e = ada.restores().unwrap_err().to_string();
+        assert!(e.contains("p/a is a public file"), "{e}");
+        fs::remove_file(ada.at_path("p/a")).unwrap();
+        ada.skips();
+        ada.restores().unwrap();
+        assert_eq!(ada.private_now(), (one.clone(), one.clone()));
+        assert_eq!(fs::read(ada.at_path("p/a")).unwrap(), b"a");
+
+        let ([ada, _, _], _) = two(&[("p/a", b"a")]);
+        ada.junk(&[(policy::POLICY_FILE, b"public **\n")]);
+        let e = ada.restores().unwrap_err().to_string();
+        assert!(
+            e.contains("do not say that these files are private: p/a"),
+            "{e}"
+        );
+        assert!(!ada.at_path("p/a").exists());
+        fs::write(
+            ada.at_path(policy::POLICY_FILE),
+            "public **\nprivate p/**\n",
+        )
+        .unwrap();
+        ada.skips();
+        ada.restores().unwrap();
+        assert_eq!(ada.private_now(), (one.clone(), one));
+    }
 }

@@ -533,6 +533,46 @@ fn t374_an_agents_token_changes_nothing_about_who_can_read() {
     }
     ada.sc(&["pull"]);
     assert_eq!(ada.read("design/bot.txt"), "from the agent");
+    // Where the list is not there, it does not send it either.
+    w.host(&["repository", "add", "again"]);
+    w.host(&["grant", "bot", "again", "push"]);
+    for args in [&["remote", "sc://studio/again"][..], &["push"]] {
+        let o = run(&as_bot, args);
+        let said = text(&o);
+        assert_eq!(o.status.success(), args[0] == "remote", "{said}");
+        assert!(
+            args[0] == "remote" || said.contains("only a person sends it"),
+            "{said}"
+        );
+    }
+}
+
+/// The host lost private files that everybody there has: whoever comes later
+/// gets them from the person who lets them in.
+#[test]
+fn t384_whoever_is_let_in_can_open_all_there_is() {
+    let mut w = studio();
+    let ada = started(&w);
+    let bob = member(&w, "bob");
+    let_in(&bob, &ada);
+    let refs = w.root.join("data/repositories/1/.sc/refs.json");
+    let read = || -> Value { serde_json::from_slice(&std::fs::read(&refs).unwrap()).unwrap() };
+    let old = read()["branches"][sc::repo::SEALED].clone();
+    for n in ["one", "two"] {
+        ada.write(&format!("design/{n}.txt"), n);
+        ada.work(&format!("{n}.txt"));
+    }
+    w.stop();
+    let mut now = read();
+    now["branches"][sc::repo::SEALED] = old;
+    std::fs::write(&refs, now.to_string()).unwrap();
+    w.run();
+    let cy = member(&w, "cy");
+    let_in(&cy, &ada);
+    for f in ["one", "two"] {
+        assert_eq!(cy.read(&format!("design/{f}.txt")), f);
+    }
+    assert_eq!(cy.read("design/plan.txt"), PLAN);
 }
 
 /// P6: whoever has the host puts the last number there is on a ring.
