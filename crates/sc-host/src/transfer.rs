@@ -13,16 +13,16 @@ use crate::server::{Bye, Conn, Host, WAIT};
 use crate::uploads::{self, Announced, HandOver, Upload};
 use sc::packet::{self, Frame, Kind, MAX_PAYLOAD, PIECE_HEADER, Piece};
 use sc::remote::take_in;
-use sc::repo::{By, Incoming, Outgoing, Records, Repo, RepoError};
-use sc::sync::{self, Ask, Fault, FaultKind, Fetched, OFFER, PAGE, PART, Refs};
+use sc::repo::{By, Incoming, Named, Outbound, Outgoing, Records, Repo, RepoError};
+use sc::sync::{self, Ask, Fault, FaultKind, Fetched, OFFER, PAGE, PART, Refs, TELL};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::timeout;
 
-/// Room for the last request of a push: its approvals and check results.
-const FINISH: usize = MAX_PAYLOAD;
+/// The largest message of a push or pull: a list of what is offered.
+const LIST: usize = MAX_PAYLOAD;
 
 /// Why a step with a repository did not work.
 pub(crate) enum Trouble {
@@ -123,6 +123,32 @@ impl Conn {
         self.pay(w, p, &[(Cost::Bytes, n as f64)]).await;
     }
 
+    /// Which of what was `offered` the client wants. Only of that: an id alone
+    /// opens nothing else here.
+    async fn wanted(
+        &mut self,
+        s: u32,
+        offered: impl Iterator<Item = &String>,
+    ) -> Result<Vec<(String, u64)>, Bye> {
+        let offered: std::collections::HashSet<&String> = offered.collect();
+        let (f, _room) = self.next(s).await?;
+        let ids = Some(&f)
+            .filter(|f| f.kind == Kind::Want)
+            .and_then(|f| packet::wants(&f.payload));
+        match ids {
+            Some(ids)
+                if ids.len() <= offered.len() && ids.iter().all(|(i, _)| offered.contains(i)) =>
+            {
+                Ok(ids)
+            }
+            _ => Self::no(
+                s,
+                FaultKind::BadRequest,
+                "say which of the offered objects you want",
+            ),
+        }
+    }
+
     /// Counts an offer of `ids` objects in `n` bytes, and waits like
     /// [`Conn::bytes`]. The host looks for each on the disk, so a whole list
     /// is as much work as a push, and a few are next to none.
@@ -159,7 +185,7 @@ impl Conn {
             }
             h = self.io.recv_header() => h?.ok_or(Bye::Silent)?,
         };
-        let got = self.message(head, FINISH).await?;
+        let got = self.message(head, LIST).await?;
         if got.0.stream != stream {
             return Err(Bye::Last(
                 stream,
@@ -266,7 +292,7 @@ impl Conn {
                 tips.extend(also.iter().cloned());
                 let out: Outgoing = repo.outgoing(&tips, &have)?;
                 also.extend(out.commits.iter().cloned());
-                let records: Vec<Records> = repo.records_of(&also)?;
+                let records: Vec<Named> = repo.record_names(&also, false)?;
                 Ok((Arc::new(repo), refs, out, records))
             })
             .await?;
@@ -280,36 +306,27 @@ impl Conn {
         for part in out.objects.chunks(OFFER) {
             let list = packet::id_list(part).ok_or(Bye::Silent)?;
             self.frame(Kind::Offer, s, list).await?;
-            let (f, _room) = self.next(s).await?;
+            let ids = self.wanted(s, part.iter()).await?;
             self.may(s, repository, Permission::Read).await?;
-            let ids = Some(&f)
-                .filter(|f| f.kind == Kind::Want)
-                .and_then(|f| packet::wants(&f.payload));
-            // Only what was offered: an id alone opens nothing else here.
-            let offered: std::collections::HashSet<&String> = part.iter().collect();
-            match ids {
-                Some(ids)
-                    if ids.len() <= part.len() && ids.iter().all(|(i, _)| offered.contains(i)) =>
-                {
-                    wanted.extend(ids)
-                }
-                _ => {
-                    return Self::no(
-                        s,
-                        FaultKind::BadRequest,
-                        "say which of the offered objects you want",
-                    );
-                }
-            }
+            wanted.extend(ids);
+        }
+        let mut told = Vec::new();
+        for part in records.chunks(TELL) {
+            let all: Vec<_> = part
+                .iter()
+                .map(|r| (r.commit.clone(), r.name.clone()))
+                .collect();
+            let list = packet::told_list(&all).ok_or(Bye::Silent)?;
+            self.frame(Kind::Told, s, list).await?;
+            let ids = self.wanted(s, part.iter().map(|r| &r.commit)).await?;
+            self.may(s, repository, Permission::Read).await?;
+            told.extend(ids.into_iter().map(|w| w.0));
         }
         self.frame(Kind::End, s, Vec::new()).await?;
         let mut at = (0usize, 0u64);
         let wanted = Arc::new(wanted);
         while at.0 < wanted.len() {
-            let room = self.h.memory.clone().acquire_many_owned(PART as u32);
-            let Ok(Ok(_room)) = timeout(self.h.set.message, room).await else {
-                return Self::no(s, FaultKind::Busy, "the host is busy; try again soon");
-            };
+            let _room = self.for_a_part(s).await?;
             let (r, ids) = (repo.clone(), wanted.clone());
             let (payload, next) = self.work(s, move |_| Ok(pack(&r, &ids, at)?)).await?;
             at = next;
@@ -318,7 +335,30 @@ impl Conn {
             self.may(s, repository, Permission::Read).await?;
             self.frame(Kind::Part, s, payload).await?;
         }
-        self.say(Kind::Answer, s, &records).await
+        let out = Arc::new(Mutex::new(Outbound::new(told, false)));
+        loop {
+            let _room = self.for_a_part(s).await?;
+            let (r, o) = (repo.clone(), out.clone());
+            let next =
+                move |_: &Host| Ok(o.lock().unwrap_or_else(PoisonError::into_inner).next(&r)?);
+            let Some(payload) = self.work(s, next).await? else {
+                break;
+            };
+            self.bytes(&w, &p, payload.len()).await;
+            self.may(s, repository, Permission::Read).await?;
+            self.frame(Kind::Records, s, payload).await?;
+        }
+        self.say(Kind::Answer, s, &serde_json::json!({ "ok": true }))
+            .await
+    }
+
+    /// Memory for one message with objects or records.
+    async fn for_a_part(&self, s: u32) -> Result<OwnedSemaphorePermit, Bye> {
+        let room = self.h.memory.clone().acquire_many_owned(PART as u32);
+        match timeout(self.h.set.message, room).await {
+            Ok(Ok(room)) => Ok(room),
+            _ => Self::no(s, FaultKind::Busy, "the host is busy; try again soon"),
+        }
     }
 
     pub(crate) async fn push(&mut self, s: u32, repository: &str, a: Announced) -> Result<(), Bye> {
@@ -386,14 +426,33 @@ impl Conn {
                     let list = packet::want_list(&wants).ok_or(Bye::Silent)?;
                     self.frame(Kind::Want, s, list).await?;
                 }
-                Kind::Part => {
+                Kind::Told => {
+                    let Some(all) = packet::told(&f.payload).filter(|a| a.len() <= TELL) else {
+                        return Self::no(s, FaultKind::BadRequest, "this offer does not read");
+                    };
+                    self.offered(&w, &p, all.len(), f.payload.len()).await;
+                    self.may(s, repository, Permission::Push).await?;
+                    let st = store.clone();
+                    let wants = self
+                        .work(s, move |_| {
+                            let mut st = st.lock().unwrap_or_else(PoisonError::into_inner);
+                            Ok(st.wants_records(&all)?)
+                        })
+                        .await?;
+                    let wants: Vec<_> = wants.into_iter().map(|c| (c, 0)).collect();
+                    let list = packet::want_list(&wants).ok_or(Bye::Silent)?;
+                    self.frame(Kind::Want, s, list).await?;
+                }
+                Kind::Part | Kind::Records => {
                     self.bytes(&w, &p, f.payload.len()).await;
                     let st = store.clone();
                     let took = self
                         .work(s, move |h| {
-                            st.lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .take(h, &f.payload)
+                            let mut st = st.lock().unwrap_or_else(PoisonError::into_inner);
+                            match f.kind {
+                                Kind::Part => st.take(h, &f.payload),
+                                _ => st.take_records(h, sync::read(&f)),
+                            }
                         })
                         .await;
                     // More of it may be on the way already, so what follows
@@ -405,19 +464,14 @@ impl Conn {
                     self.may(s, repository, Permission::Push).await?;
                 }
                 Kind::Ask => {
-                    let Some(Ask::Finish {
-                        upload,
-                        attempt,
-                        records,
-                    }) = sync::read(&f)
-                    else {
+                    let Some(Ask::Finish { upload, attempt }) = sync::read(&f) else {
                         return Self::no(s, FaultKind::BadRequest, "finish the push first");
                     };
                     if upload != up.id || !hex(&attempt, 32) {
                         return Self::no(s, FaultKind::BadRequest, "this is another upload");
                     }
                     drop(store);
-                    return self.finish(s, repository, up, attempt, records).await;
+                    return self.finish(s, repository, up, attempt).await;
                 }
                 Kind::End => {
                     return self
@@ -435,7 +489,6 @@ impl Conn {
         repository: &str,
         up: Upload,
         attempt: String,
-        records: Vec<Records>,
     ) -> Result<(), Bye> {
         // Asked anew: hours may have passed since the push began.
         let (w, p) = self.may(s, repository, Permission::Push).await?;
@@ -450,7 +503,7 @@ impl Conn {
                 let known =
                     h.db.read("push job", |v: &View<'_>| jobs::by_key(v, &key))?;
                 if known.is_none() {
-                    uploads::seal(&h.dir, &up, &records)?;
+                    uploads::seal(&h.dir, &up)?;
                 }
                 let l = h.jobs.clone();
                 Ok(h.db.write("hand over push", WAIT, move |tx| {
@@ -537,7 +590,10 @@ impl Store {
         parcel.drop_what_is_there()?;
         let mut halves = parcel.halves()?;
         let objects = parcel.root().join(".sc").join("objects");
+        let (n, bytes) = parcel.record_room()?;
         let mut came = uploads::size_of(&objects).map_err(RepoError::from)?
+            + bytes
+            + n * uploads::EACH
             + halves
                 .values()
                 .map(|o| o.got() + uploads::EACH)
@@ -589,6 +645,34 @@ impl Store {
             .iter()
             .map(|p| p.bytes.len() as u64 + if p.from == 0 { uploads::EACH } else { 0 })
             .sum();
+        self.make_room(h, new)?;
+        take_in(&self.parcel, &mut self.halves, &mut self.now, payload)?;
+        Ok(())
+    }
+
+    /// The same for the records of commits, by the names those have.
+    fn wants_records(&mut self, all: &[(String, String)]) -> Result<Vec<String>, RepoError> {
+        let room = |p: &Repo| {
+            let (files, bytes) = p.record_room()?;
+            Ok::<_, RepoError>(files * uploads::EACH + bytes)
+        };
+        let before = room(&self.parcel)?;
+        let wants = self.parcel.lacking_records(all)?;
+        self.came = (self.came).saturating_sub(before.saturating_sub(room(&self.parcel)?));
+        Ok(wants)
+    }
+
+    fn take_records(&mut self, h: &Host, all: Option<Vec<Records>>) -> Result<(), Trouble> {
+        let Some(all) = all else {
+            return Err(RepoError::Usage("these records do not read".into()).into());
+        };
+        let (files, bytes) = self.parcel.new_record_room(&all);
+        self.make_room(h, files * uploads::EACH + bytes)?;
+        Ok(self.parcel.take_records(&all, true)?)
+    }
+
+    /// Counts `new` bytes that came, before they are stored.
+    fn make_room(&mut self, h: &Host, new: u64) -> Result<(), Trouble> {
         if new > self.all - self.came {
             return Err(RepoError::Usage("this is more than was announced".into()).into());
         }
@@ -603,7 +687,6 @@ impl Store {
             }
         }
         self.came += new;
-        take_in(&self.parcel, &mut self.halves, &mut self.now, payload)?;
         Ok(())
     }
 }

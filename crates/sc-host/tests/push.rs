@@ -917,6 +917,7 @@ async fn raw_push(
         tip: tip.into(),
         objects: out.objects.len() as u64,
         bytes: out.bytes,
+        records: 0,
     };
     c.send(&sc::sync::frame(Kind::Ask, 1, &ask).unwrap())
         .await
@@ -950,7 +951,6 @@ async fn raw_push(
     let ask = Ask::Finish {
         upload: up.upload,
         attempt: "a".repeat(32),
-        records: vec![],
     };
     let _ = c.send(&sc::sync::frame(Kind::Ask, 1, &ask).unwrap()).await;
     let f = c.recv().await.unwrap().unwrap();
@@ -1047,6 +1047,7 @@ fn t347_an_announcement_that_makes_no_sense_is_not_stored() {
                 tip: tip.into(),
                 objects: 1,
                 bytes: 1,
+                records: 0,
             };
             match c.ask::<Upload>(&ask).await {
                 Err(HostError::Fault(f)) => assert_eq!(f.kind, FaultKind::BadRequest, "{ask:?}"),
@@ -1118,7 +1119,7 @@ async fn hostile(dir: &Path, r: &Repo, h: Hostile) -> u16 {
         for p in h.parts {
             let _ = c.send(&frame(Kind::Part, p)).await;
         }
-        let none = sc::sync::frame(Kind::Answer, 1, &Vec::<sc::repo::Records>::new()).unwrap();
+        let none = sc::sync::frame(Kind::Answer, 1, &serde_json::json!({})).unwrap();
         let _ = c.send(&none).await;
         let _ = c.recv().await;
     });
@@ -1431,6 +1432,7 @@ impl Shared {
             tip: "b".repeat(64),
             objects: 1,
             bytes: bytes - uploads::EACH,
+            records: 0,
         };
         self.db.write("announce", LONG, move |tx| {
             uploads::begin(tx, &who, &place, &a, Self::DISK)
@@ -1628,6 +1630,7 @@ fn t336_only_the_last_connection_of_an_upload_can_store_objects() {
         tip: a.head().unwrap().unwrap(),
         objects: 9,
         bytes: 9000,
+        records: 0,
     };
     let ask = sc::sync::frame(Kind::Ask, 1, &ask).unwrap();
     w.rt.block_on(async {
@@ -1891,6 +1894,7 @@ fn t344_a_token_revoked_during_a_transfer_ends_it_there() {
             tip: "a".repeat(64),
             objects: 1,
             bytes: 100,
+            records: 0,
         };
         c.send(&sc::sync::frame(Kind::Ask, 1, &ask).unwrap())
             .await
@@ -1936,6 +1940,7 @@ fn t369_offers_without_end_are_slowed_and_end_with_the_token() {
             tip: "a".repeat(64),
             objects: 1,
             bytes: 100,
+            records: 0,
         };
         c.send(&sc::sync::frame(Kind::Ask, 1, &ask).unwrap())
             .await
@@ -2092,6 +2097,7 @@ fn t347_an_upload_nobody_ends_is_cleaned_up() {
             tip: a.head().unwrap().unwrap(),
             objects: 9,
             bytes: 9000,
+            records: 0,
         };
         let u: Upload = c.ask(&ask).await.unwrap();
         // The same again goes on with the same one.
@@ -2140,6 +2146,7 @@ fn t349_a_push_asked_for_again_while_it_runs_leaves_no_promise() {
         tip: tip.clone(),
         objects: 9,
         bytes: 9000,
+        records: 0,
     };
     let limits = jobs::Limits::default();
     let (l, ask) = (limits.clone(), what.clone());
@@ -2174,7 +2181,7 @@ fn t349_a_push_asked_for_again_while_it_runs_leaves_no_promise() {
         o.add(&bytes).unwrap();
         o.finish().unwrap();
     }
-    uploads::seal(&d, &up, &[]).unwrap();
+    uploads::seal(&d, &up).unwrap();
     let did = uploads::push(&d, &limits, &job, &Handle::new(false));
     assert!(matches!(did.end, jobs::End::Done(_)), "{:?}", did.end);
     let l = limits.clone();
@@ -2211,6 +2218,7 @@ impl Queued {
             tip: tip.clone(),
             objects: 9,
             bytes: 9000,
+            records: 0,
         };
         let l = jobs::Limits::default();
         let (up, job) = db
@@ -2239,7 +2247,7 @@ impl Queued {
             o.add(&bytes).unwrap();
             o.finish().unwrap();
         }
-        uploads::seal(&d, &up, &[]).unwrap();
+        uploads::seal(&d, &up).unwrap();
         Queued {
             _tmp: tmp,
             d,

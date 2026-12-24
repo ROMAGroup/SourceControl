@@ -12,7 +12,7 @@ use crate::jobs::{Also, Did, End, Handle, Job, Limits, NewJob, State, Urgency, W
 use crate::places;
 use crate::quota::{self, NoRoom};
 use crate::record::{self, Line, Outcome};
-use sc::repo::{By, Records, Repo, RepoError};
+use sc::repo::{By, Repo, RepoError};
 use sc::sync::Pushed;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -101,12 +101,16 @@ pub struct Announced {
     pub objects: u64,
     /// Bytes of all of them.
     pub bytes: u64,
+    /// Room for the approvals and check results that may come.
+    pub records: u64,
 }
 
 impl Announced {
     /// Room for all of it.
     pub fn room(&self) -> u64 {
-        self.objects.saturating_mul(EACH).saturating_add(self.bytes)
+        (self.objects.saturating_mul(EACH))
+            .saturating_add(self.bytes)
+            .saturating_add(self.records)
     }
 }
 
@@ -358,13 +362,12 @@ impl From<DbError> for HandOver {
     }
 }
 
-/// Puts the approvals and check results that came with a push into its
-/// parcel, with the branch it is for.
-pub fn seal(d: &DataDir, u: &Upload, records: &[Records]) -> Result<(), RepoError> {
+/// Notes in the parcel of a push that all of it came, and the branch it is for.
+pub fn seal(d: &DataDir, u: &Upload) -> Result<(), RepoError> {
     let p = parcel(d, u)?;
     // Sent again after it landed: there is nothing left to seal.
     let branches = BTreeMap::from([(u.branch.clone(), u.tip.clone())]);
-    p.seal_parcel(&u.branch, &branches, records)
+    p.seal_parcel(&u.branch, &branches)
 }
 
 /// Lines of the record that pushes still in the queue will end.
@@ -562,6 +565,7 @@ fn land(d: &DataDir, p: &Payload, handle: &Handle) -> Result<Option<Pushed>, Rep
         tip: p.tip.clone(),
         commits: 0,
         objects: 0,
+        no_place: 0,
     };
     Ok(Some(r))
 }
@@ -593,6 +597,7 @@ fn take_in(
         tip: r.tip.unwrap_or_else(|| p.tip.clone()),
         commits: r.commits,
         objects: r.objects,
+        no_place: r.no_place,
     }))
 }
 

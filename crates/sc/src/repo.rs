@@ -47,6 +47,7 @@ mod locks;
 mod moves;
 mod parcel;
 mod queue;
+mod records;
 mod sealed;
 mod stream;
 mod whole;
@@ -56,10 +57,11 @@ use held::Before;
 pub use lander::{Far, Lander, LanderOpts, Step};
 pub use locks::{FileLock, LockEvent};
 use moves::{Cleared, Pretend, Refs, Way};
-pub use parcel::{Incoming, Outgoing, Records};
+pub use parcel::{Incoming, Outgoing};
 pub use queue::{
     Blocked, Entry as QueueEntry, Live, QueueEvent, QueueState, QueueStatus, Trying, Why,
 };
+pub use records::{Named, Outbound, Records};
 pub use sealed::{Absorbed, SEALED};
 use stream::{ChangedFile, Target, To, Was};
 pub use whole::ids_in;
@@ -1192,7 +1194,7 @@ pub struct Repo {
     also: Option<PathBuf>,
     /// The `.sc` of a parcel whose approvals and check results count here
     /// while it is judged ([`Repo::land_parcel`]). Never stored.
-    brought: Option<PathBuf>,
+    brought: Option<(PathBuf, std::sync::Arc<records::Places>)>,
     /// A host's ([`Repo::served`]).
     served: bool,
     /// Set once nobody waits for a long scan any more ([`Repo::land_parcel`]).
@@ -3361,11 +3363,11 @@ impl Repo {
                 key: None,
                 sig: None,
             };
-            let path = self.checks_path(&id);
+            let path = self.records_path("checks", &id);
             let mut line =
                 serde_json::to_vec(&rec).map_err(|e| RepoError::Corrupt(e.to_string()))?;
             line.push(b'\n');
-            self.append(&path, &line)?;
+            self.append_lines(&path, &line)?;
         }
         if !manifest.files.is_empty() {
             self.save_local_private(&id, &manifest)?;
@@ -5167,10 +5169,6 @@ impl Repo {
             .collect()
     }
 
-    fn checks_path(&self, commit: &str) -> PathBuf {
-        self.dir.join("checks").join(format!("{commit}.jsonl"))
-    }
-
     /// Check records stored for a commit, oldest first (not yet verified).
     pub fn check_records(&self, commit: &str) -> Result<Vec<CheckRecord>> {
         if !is_id(commit) {
@@ -5488,10 +5486,10 @@ impl Repo {
             rec.sign(seed, name).map_err(RepoError::Usage)?;
         }
         let _lock = self.lock()?;
-        let p = self.checks_path(&commit);
+        let p = self.records_path("checks", &commit);
         let mut line = serde_json::to_vec(&rec).map_err(|e| RepoError::Corrupt(e.to_string()))?;
         line.push(b'\n');
-        self.append(&p, &line)?;
+        self.append_lines(&p, &line)?;
         self.journal(&JournalEntry {
             time: rec.time,
             branch: String::new(),
@@ -6232,31 +6230,6 @@ impl Repo {
         Ok((None, frozen.is_some()))
     }
 
-    fn approvals_path(&self, commit: &str) -> PathBuf {
-        self.dir.join("approvals").join(format!("{commit}.jsonl"))
-    }
-
-    /// The lines of `kind` stored for a commit, and those that came with the
-    /// parcel under judgment, as they would be stored: each once.
-    fn stored_lines(&self, kind: &str, commit: &str) -> Result<String> {
-        let read = |dir: &Path| -> Result<String> {
-            let p = dir.join(kind).join(format!("{commit}.jsonl"));
-            if !p.exists() {
-                return Ok(String::new());
-            }
-            Ok(String::from_utf8_lossy(&read_capped(&p, MAX_META)?).into_owned())
-        };
-        let mut own = read(&self.dir)?;
-        if let Some(dir) = &self.brought {
-            let add = new_records(&own, &read(dir)?);
-            if !own.is_empty() && !own.ends_with('\n') {
-                own.push('\n');
-            }
-            own.push_str(&add);
-        }
-        Ok(own)
-    }
-
     /// Approvals recorded for a commit (signatures not yet checked).
     pub fn approvals(&self, commit: &str) -> Result<Vec<Approval>> {
         if !is_id(commit) {
@@ -6310,10 +6283,10 @@ impl Repo {
         )
         .map_err(RepoError::Usage)?;
         let _lock = self.lock()?;
-        let p = self.approvals_path(&commit);
+        let p = self.records_path("approvals", &commit);
         let mut line = serde_json::to_vec(&a).map_err(|e| RepoError::Corrupt(e.to_string()))?;
         line.push(b'\n');
-        self.append(&p, &line)?;
+        self.append_lines(&p, &line)?;
         self.journal(&JournalEntry {
             time: a.time,
             branch: String::new(),
@@ -6888,9 +6861,17 @@ pub struct SyncResult {
     pub private: usize,
     /// Commits whose private files could not be copied (no vault on one side).
     pub private_skipped: usize,
+    /// Approvals and check results that came along and found no place there:
+    /// a commit has so many for keys that no rules list.
+    #[serde(default, skip_serializing_if = "none")]
+    pub no_place: usize,
     /// Why this person cannot read some private files that came, if so.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub locked: Option<String>,
+}
+
+fn none(n: &usize) -> bool {
+    *n == 0
 }
 
 /// What [`Repo::verify`] returns.
@@ -7766,52 +7747,6 @@ impl Repo {
         Ok(named?)
     }
 
-    /// Copies approvals and check results for `commits` (and the tips they
-    /// merged) that `to` does not have yet.
-    fn send_records(&self, to: &Repo, commits: &[String]) -> Result<()> {
-        self.send_records_of(to, commits, true)
-    }
-
-    /// [`Repo::send_records`]; without `results`, approvals only.
-    fn send_records_of(&self, to: &Repo, commits: &[String], results: bool) -> Result<()> {
-        // Read-check-append on the receiver's record files: under its lock,
-        // so two senders cannot interleave or duplicate lines (RA-20).
-        let _lock = to.lock()?;
-        self.send_records_locked(to, commits, results)
-    }
-
-    /// [`Repo::send_records_of`] for a caller that holds `to`'s lock.
-    fn send_records_locked(&self, to: &Repo, commits: &[String], results: bool) -> Result<()> {
-        let mut ids: BTreeSet<String> = commits.iter().cloned().collect();
-        for c in commits {
-            ids.extend(self.read_commit(c)?.parents);
-        }
-        for id in ids {
-            for (from, dest) in [
-                (self.approvals_path(&id), to.approvals_path(&id)),
-                (self.checks_path(&id), to.checks_path(&id)),
-            ]
-            .into_iter()
-            .take(1 + usize::from(results))
-            {
-                if !from.exists() {
-                    continue;
-                }
-                let have = if dest.exists() {
-                    String::from_utf8_lossy(&read_capped(&dest, MAX_META)?).into_owned()
-                } else {
-                    String::new()
-                };
-                let raw = read_capped(&from, MAX_META)?;
-                let add = new_records(&have, &String::from_utf8_lossy(&raw));
-                if !add.is_empty() {
-                    to.append(&dest, add.as_bytes())?;
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Copies the private files of `commits` from one vault to another
     /// (both hold only ciphertext on disk). Returns (copied, commits skipped).
     fn send_private(
@@ -8349,6 +8284,7 @@ impl Repo {
             objects,
             private,
             private_skipped,
+            no_place: 0,
             locked: None,
         })
     }
@@ -8471,6 +8407,7 @@ impl Repo {
             objects,
             private,
             private_skipped,
+            no_place: 0,
             locked: None,
         };
         let _lock = self.lock()?;

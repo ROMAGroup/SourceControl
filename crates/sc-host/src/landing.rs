@@ -149,6 +149,7 @@ impl Conn {
                         tip,
                         commits: 0,
                         objects: 0,
+                        no_place: 0,
                     })
                 })
                 .await

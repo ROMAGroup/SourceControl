@@ -50,6 +50,16 @@ pub enum Kind {
     Offer = 11,
     /// Pieces of objects; see [`crate::sync::pieces`].
     Part = 12,
+    /// Commits for which the sender has approvals or check results; see
+    /// [`told_list`]. The other side replies with a [`Kind::Want`] of those of
+    /// which it has others or none.
+    Told = 13,
+    /// Those of some commits; payload is JSON
+    /// (a list of [`crate::repo::Records`]).
+    Records = 14,
+    /// The beginning of an answer too long for one frame; the rest follows on
+    /// the same stream, and its last piece as a [`Kind::Answer`].
+    More = 15,
 }
 
 impl Kind {
@@ -67,6 +77,9 @@ impl Kind {
             10 => Kind::Answer,
             11 => Kind::Offer,
             12 => Kind::Part,
+            13 => Kind::Told,
+            14 => Kind::Records,
+            15 => Kind::More,
             _ => return None,
         })
     }
@@ -237,6 +250,25 @@ pub fn id_list(ids: &[String]) -> Option<Vec<u8>> {
         out.extend(crate::crypto::unhex(i).filter(|b| b.len() == 32)?);
     }
     Some(out)
+}
+
+/// A payload that lists commits, each with the name of its records; `None` if
+/// one of either is not an id.
+pub fn told_list(all: &[(String, String)]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(all.len() * 64);
+    for id in all.iter().flat_map(|(commit, name)| [commit, name]) {
+        out.extend(crate::crypto::unhex(id).filter(|b| b.len() == 32)?);
+    }
+    Some(out)
+}
+
+/// Reads a [`told_list`].
+pub fn told(p: &[u8]) -> Option<Vec<(String, String)>> {
+    let (all, []) = p.as_chunks::<64>() else {
+        return None;
+    };
+    let hex = crate::crypto::hex;
+    Some(all.iter().map(|b| (hex(&b[..32]), hex(&b[32..]))).collect())
 }
 
 /// A payload that says which objects are wanted, and from which byte on: more

@@ -3,6 +3,7 @@
 //! after a running host.
 
 use crate::packet::{Frame, Kind};
+use crate::repo::Records;
 use crate::sync::{self, Ask, Fault, FaultKind, Hello, PROTOCOL, Welcome};
 use crate::transport::{self, Framed, TransportError};
 use rustls::pki_types::CertificateDer;
@@ -14,6 +15,9 @@ use tokio::time::timeout;
 /// Port of a host when none is named.
 pub const PORT: u16 = 7420;
 const CONNECT: Duration = Duration::from_secs(15);
+/// The longest answer read. The branches of a repository are the longest there
+/// is, and it cannot have more than this.
+const LONGEST: usize = 64 << 20;
 
 /// Why a request did not get its answer.
 #[derive(Debug, thiserror::Error)]
@@ -89,6 +93,22 @@ pub struct Way {
     /// Files with a certificate and key for this client, for a host that
     /// asks for one (`SC_HOST_CLIENT_CA`).
     pub identity: Option<(PathBuf, PathBuf)>,
+}
+
+/// What a host has and the client may lack.
+pub(crate) enum Offered {
+    /// Ids of objects.
+    Objects(Vec<String>),
+    /// Commits with records, and the names of those.
+    Records(Vec<(String, String)>),
+}
+
+/// What the client asked for.
+pub(crate) enum Wanted {
+    /// Pieces of objects.
+    Pieces(Vec<u8>),
+    /// Records of some commits.
+    Records(Vec<Records>),
 }
 
 /// How much later each further address is tried, so that the first wins when
@@ -214,27 +234,27 @@ impl Client {
     }
 
     /// The host's next offer, or `None` when it has no more.
-    pub(crate) async fn offer(&mut self) -> Result<Option<Vec<String>>, HostError> {
+    pub(crate) async fn offer(&mut self) -> Result<Option<Offered>, HostError> {
         let f = self.of_this().await?;
-        match f.kind {
-            Kind::End => Ok(None),
-            Kind::Offer => crate::packet::ids(&f.payload)
-                .map(Some)
-                .ok_or(HostError::Strange("an offer that does not read")),
-            _ => Err(HostError::Strange("not an offer")),
-        }
+        let read = match f.kind {
+            Kind::End => return Ok(None),
+            Kind::Offer => crate::packet::ids(&f.payload).map(Offered::Objects),
+            Kind::Told => crate::packet::told(&f.payload).map(Offered::Records),
+            _ => return Err(HostError::Strange("not an offer")),
+        };
+        read.map(Some)
+            .ok_or(HostError::Strange("an offer that does not read"))
     }
 
-    /// Objects (`Ok`), or the answer that ends them (`Err`).
-    pub(crate) async fn part_or_answer<T: DeserializeOwned>(
-        &mut self,
-    ) -> Result<Result<Vec<u8>, T>, HostError> {
+    /// What was wanted, or `None` once all of it came.
+    pub(crate) async fn wanted(&mut self) -> Result<Option<Wanted>, HostError> {
         let f = self.of_this().await?;
         match f.kind {
-            Kind::Part => Ok(Ok(f.payload)),
-            Kind::Answer => sync::read(&f)
-                .map(Err)
-                .ok_or(HostError::Strange("an answer that does not read")),
+            Kind::Part => Ok(Some(Wanted::Pieces(f.payload))),
+            Kind::Records => sync::read(&f)
+                .map(|r| Some(Wanted::Records(r)))
+                .ok_or(HostError::Strange("records that do not read")),
+            Kind::Answer => Ok(None),
             _ => Err(HostError::Strange("neither objects nor an answer")),
         }
     }
@@ -262,13 +282,31 @@ impl Client {
         sync::read(&got).ok_or(HostError::Strange("an answer that does not read"))
     }
 
-    /// The next message; a fault from the host is an error.
+    /// The next message, a long answer whole; a fault from the host is an
+    /// error.
     async fn receive(&mut self) -> Result<Frame, HostError> {
-        let f = match self.io.recv().await {
-            Ok(Some(f)) => f,
-            Ok(None) => return Err(HostError::Strange("it closed the connection")),
-            Err(TransportError::Timeout) => return Err(HostError::Silent),
-            Err(e) => return Err(e.into()),
+        let mut first: Vec<u8> = Vec::new();
+        let f = loop {
+            let mut f = match self.io.recv().await {
+                Ok(Some(f)) => f,
+                Ok(None) => return Err(HostError::Strange("it closed the connection")),
+                Err(TransportError::Timeout) => return Err(HostError::Silent),
+                Err(e) => return Err(e.into()),
+            };
+            if first.len() + f.payload.len() > LONGEST {
+                return Err(HostError::Strange("an answer without an end"));
+            }
+            match f.kind {
+                Kind::More if !f.payload.is_empty() => first.append(&mut f.payload),
+                Kind::Answer if !first.is_empty() => {
+                    first.append(&mut f.payload);
+                    f.payload = std::mem::take(&mut first);
+                    break f;
+                }
+                Kind::Error => break f,
+                _ if first.is_empty() => break f,
+                _ => return Err(HostError::Strange("half an answer")),
+            }
         };
         if f.kind == Kind::Error {
             let fault = sync::read(&f).unwrap_or(Fault::new(FaultKind::Internal, "(no reason)"));

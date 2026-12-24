@@ -52,6 +52,7 @@ impl Remote {
             objects: done.objects,
             private: 0,
             private_skipped: 0,
+            no_place: 0,
             locked: None,
         })
     }

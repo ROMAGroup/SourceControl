@@ -670,11 +670,22 @@ impl Conn {
         stream: u32,
         v: &T,
     ) -> Result<(), Bye> {
-        let f = sync::frame(kind, stream, v).map_err(|_| Bye::Silent)?;
-        match timeout(self.h.set.message, self.io.send(&f)).await {
-            Ok(Ok(())) => Ok(()),
-            _ => Err(Bye::Silent),
+        let all = serde_json::to_vec(v).map_err(|_| Bye::Silent)?;
+        let mut parts = all.chunks(sc::packet::MAX_PAYLOAD).peekable();
+        while let Some(part) = parts.next() {
+            // One too long for a frame goes in several.
+            let kind = if parts.peek().is_some() {
+                Kind::More
+            } else {
+                kind
+            };
+            let f = Frame::new(kind, stream, part.to_vec()).map_err(|_| Bye::Silent)?;
+            match timeout(self.h.set.message, self.io.send(&f)).await {
+                Ok(Ok(())) => {}
+                _ => return Err(Bye::Silent),
+            }
         }
+        Ok(())
     }
 
     async fn greet(&mut self) -> Result<(), Bye> {
@@ -1028,6 +1039,7 @@ impl Conn {
                 tip,
                 objects,
                 bytes,
+                records,
             } => {
                 let a = Announced {
                     of: id,
@@ -1035,6 +1047,7 @@ impl Conn {
                     tip,
                     objects,
                     bytes,
+                    records,
                 };
                 self.push(s, &repository, a).await
             }

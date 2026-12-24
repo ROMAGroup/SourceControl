@@ -689,9 +689,11 @@ impl Repo {
         let mut commits: Vec<String> = t.waiting.into_values().map(|e| e.commit).collect();
         commits.sort();
         commits.dedup();
-        let raw = serde_json::to_vec(&self.records_of(&commits)?)
-            .map_err(|e| RepoError::Corrupt(e.to_string()))?;
-        Ok((commits, content_hash(&raw)))
+        let mut names = String::new();
+        for n in self.record_names(&commits, false)? {
+            names += &format!("{} {}\n", n.commit, n.name);
+        }
+        Ok((commits, content_hash(names.as_bytes())))
     }
 
     /// Takes the changes a lander elsewhere made to the line as it was at
