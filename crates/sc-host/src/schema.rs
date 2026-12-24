@@ -45,6 +45,10 @@ pub(crate) const STEPS: &[Step] = &[
         name: "lines",
         sql: include_str!("migrations/0007_lines.sql"),
     },
+    Step {
+        name: "forget",
+        sql: include_str!("migrations/0008_forget.sql"),
+    },
 ];
 
 /// What identifies a step's text, whatever line endings a checkout gave it.
@@ -251,6 +255,46 @@ mod tests {
             let sql = format!("UPDATE tokens SET {set} WHERE id = 4");
             assert!(c.execute(&sql, []).is_err(), "{set}");
         }
+    }
+
+    /// T366, T395: whatever a bug in our code asks for, no token changes its
+    /// line, one that works is not removed, and what says that one was
+    /// replaced goes only with the one it names.
+    #[test]
+    fn t366_the_database_keeps_each_token_in_its_line() {
+        let c = at(STEPS);
+        c.execute_batch(
+            "INSERT INTO accounts (id, kind, name, max_bytes, created) VALUES (1, 'person', 'ada', 0, 1);
+             INSERT INTO tokens (id, account, hash, label, limited, created, expires, line, life, after) VALUES
+                 (3, 1, randomblob(32), '', 0, 100, 900, 0, 800, NULL),
+                 (4, 1, randomblob(32), '', 0, 100, 900, 4, 800, NULL),
+                 (5, 1, randomblob(32), '', 0, 100, 900, 5, 800, 4),
+                 (6, 1, randomblob(32), '', 0, 100, 900, 4, 800, 4);
+             UPDATE tokens SET line = 3 WHERE id = 3;",
+        )
+        .unwrap();
+        for sql in [
+            "UPDATE tokens SET line = 3 WHERE id = 4",
+            "UPDATE tokens SET line = 0 WHERE id = 4",
+            "UPDATE tokens SET life = 801 WHERE id = 4",
+            "UPDATE tokens SET after = 3 WHERE id = 4",
+            "UPDATE tokens SET after = 3 WHERE id = 5",
+            "UPDATE tokens SET after = NULL WHERE id = 5",
+            "DELETE FROM tokens WHERE id = 4",
+        ] {
+            assert!(c.execute(sql, []).is_err(), "{sql}");
+        }
+        c.execute_batch(
+            "UPDATE tokens SET revoked = 200 WHERE id = 4; DELETE FROM tokens WHERE id = 4;",
+        )
+        .unwrap();
+        let mut q = c.prepare("SELECT id, after FROM tokens").unwrap();
+        let all: Vec<(i64, Option<i64>)> = q
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(all, [(3, None), (5, None), (6, None)]);
     }
 
     /// `COMMIT` inside a step would end its transaction early.

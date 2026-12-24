@@ -11,6 +11,7 @@ use crate::error::DbError;
 use crate::record::{self, Line, Outcome, words};
 use rusqlite::{Connection, Row};
 use serde::Serialize;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::time::Duration;
 
@@ -33,8 +34,11 @@ const RENEWED_FOR: i64 = 366 * 24 * 3_600_000;
 /// Sign-ins one account can have that still work: a renewed token and the one
 /// before it are one.
 const TOKENS_EACH: i64 = 50;
-/// Tokens that ended, in the list a person gets of theirs.
+/// Lines that are over, in the list a person gets of theirs, and kept at most
+/// for one account.
 const ENDED_SHOWN: usize = 200;
+/// How long one that is over is kept, in ms.
+const ENDED_FOR: i64 = 30 * 24 * 3_600_000;
 /// Room for that list, in bytes, so that it fits into one answer.
 const LIST: usize = 900_000;
 /// `last_used` is written at most this often, not at every request.
@@ -240,6 +244,17 @@ pub struct Place {
     pub name: String,
 }
 
+/// What `w` may do by a row whose columns from the third on are the permission
+/// of the account, of its person and of the token's limits.
+fn least(r: &Row<'_>, w: &Who) -> rusqlite::Result<Option<Permission>> {
+    let own: Option<Permission> = r.get(2)?;
+    let persons: Option<Permission> = r.get(3)?;
+    let limit: Option<Permission> = r.get(4)?;
+    // `None` is less than any permission, so the least one counts.
+    let may = own.min(persons);
+    Ok(if w.limited { may.min(limit) } else { may })
+}
+
 /// The one place that decides whether the holder of token `token` may do
 /// `need` in `repository`. An agent never gets more than the person it works
 /// for, and a limited token never more than its limits.
@@ -260,20 +275,12 @@ pub fn allow(
          FROM repositories AS r WHERE r.name = ?1",
         (repository, w.account, w.person, w.token),
         |r| {
-            let own: Option<Permission> = r.get(2)?;
-            let persons: Option<Permission> = r.get(3)?;
-            let limit: Option<Permission> = r.get(4)?;
-            // `None` is less than any permission, so the least one counts.
-            let mut may = own.min(persons);
-            if w.limited {
-                may = may.min(limit);
-            }
             Ok((
                 Place {
                     id: r.get(0)?,
                     name: r.get(1)?,
                 },
-                may,
+                least(r, &w)?,
             ))
         },
     )?;
@@ -285,21 +292,33 @@ pub fn allow(
 }
 
 /// The repositories the holder of `token` can see, and what they may do
-/// there: [`allow`]'s answer for each, so the two never differ.
+/// there: [`allow`]'s answer for each ([`least`]), in one pass over what the
+/// account was given.
 pub fn visible(
     v: &View<'_>,
     token: i64,
 ) -> std::result::Result<Vec<(String, Permission)>, DbError> {
-    let names = v.all("SELECT name FROM repositories ORDER BY name", [], |r| {
-        r.get::<_, String>(0)
-    })?;
+    let Some(w) = still(v, token)? else {
+        return Ok(Vec::new());
+    };
+    let all = v.all(
+        "SELECT r.id, r.name, o.permission,
+                (SELECT permission FROM grants WHERE account = ?2 AND repository = r.id),
+                (SELECT permission FROM token_limits WHERE token = ?3 AND repository = r.id)
+         FROM grants AS o JOIN repositories AS r ON r.id = o.repository
+         WHERE o.account = ?1 ORDER BY r.name",
+        (w.account, w.person, w.token),
+        |r| Ok((r.get(1)?, least(r, &w)?)),
+    )?;
+    Ok(all.into_iter().filter_map(|(n, p)| Some((n, p?))).collect())
+}
+
+/// Those of `tokens` that do not work any more.
+pub fn over(v: &View<'_>, tokens: &[i64]) -> std::result::Result<Vec<i64>, DbError> {
     let mut out = Vec::new();
-    for n in names {
-        for p in [Permission::Admin, Permission::Push, Permission::Read] {
-            if let Verdict::Yes(_, place) = allow(v, token, &n, p)? {
-                out.push((place.name, p));
-                break;
-            }
+    for t in tokens {
+        if still(v, *t)?.is_none() {
+            out.push(*t);
         }
     }
     Ok(out)
@@ -639,7 +658,114 @@ fn insert_token(tx: &Tx<'_>, token: &Token, n: &New<'_>) -> Result<i64> {
     if line == 0 {
         tx.run("UPDATE tokens SET line = id WHERE id = ?1", [id])?;
     }
+    tidy(tx, n.account)?;
     Ok(id)
+}
+
+/// Rows removed at once.
+const TIDY: usize = 5000;
+
+/// Removes what is over of `account`'s sign-ins and tells nobody anything any
+/// more, so that it has a bounded number of rows whatever a client does.
+///
+/// - In a line that works stay its beginning, since an invite that is used
+///   again gives the same answer, and each one that was used: whichever number
+///   someone has at hand, it ends the line. One that nobody used goes.
+/// - Of a line that is over stay the last one and the one used last, for the
+///   list, for 30 days and as long as there are not 200 newer ones.
+/// - Whatever says that a sign-in was replaced by hand stays while that one
+///   works, or it could be renewed again.
+///
+/// Returns how many went.
+pub fn tidy(tx: &Tx<'_>, account: i64) -> std::result::Result<usize, DbError> {
+    struct One {
+        id: i64,
+        line: i64,
+        works: bool,
+        over: i64,
+        used: Option<i64>,
+        after: Option<i64>,
+    }
+    let now = now_ms();
+    let all = tx.all(
+        "SELECT id, line, revoked, expires, last_used, after FROM tokens WHERE account = ?1",
+        [account],
+        |r| {
+            let (revoked, expires): (Option<i64>, i64) = (r.get(2)?, r.get(3)?);
+            Ok(One {
+                id: r.get(0)?,
+                line: r.get(1)?,
+                works: revoked.is_none() && expires > now,
+                over: revoked.map_or(expires, |t| t.min(expires)),
+                used: r.get(4)?,
+                after: r.get(5)?,
+            })
+        },
+    )?;
+    let mut lines: HashMap<i64, Vec<&One>> = HashMap::new();
+    for t in &all {
+        lines.entry(t.line).or_default().push(t);
+    }
+    let works = |line: &i64| lines[line].iter().any(|t| t.works);
+    let line_of: HashMap<i64, i64> = all.iter().map(|t| (t.id, t.line)).collect();
+    // The two sides of a replacement by hand, while the replaced line works.
+    let replaced: HashSet<i64> = all
+        .iter()
+        .filter_map(|t| Some((t, t.after?, line_of.get(&t.after?)?)))
+        .filter(|(t, _, line)| t.line != **line && works(line))
+        .flat_map(|(t, after, _)| [t.id, after])
+        .collect();
+    let mut stay = replaced;
+    let mut over = Vec::new();
+    for (line, its) in &lines {
+        if works(line) {
+            let needed = |t: &&&One| t.works || t.id == t.line || t.used.is_some();
+            stay.extend(its.iter().filter(needed).map(|t| t.id));
+        } else {
+            over.push((its.iter().map(|t| t.over).max(), *line));
+        }
+    }
+    over.sort_unstable_by(|a, b| b.cmp(a));
+    let late = Some(now - ENDED_FOR);
+    for (_, line) in over
+        .iter()
+        .take(ENDED_SHOWN)
+        .filter(|(ended, _)| *ended > late)
+    {
+        let its = &lines[line];
+        stay.extend(its.iter().map(|t| t.id).max());
+        stay.extend(its.iter().max_by_key(|t| t.used).map(|t| t.id));
+    }
+    let go: Vec<i64> = all
+        .iter()
+        .map(|t| t.id)
+        .filter(|id| !stay.contains(id))
+        .take(TIDY)
+        .collect();
+    if go.is_empty() {
+        return Ok(0);
+    }
+    let ids = serde_json::to_string(&go).map_err(|_| DbError::Crashed("tidying up"))?;
+    let of = "IN (SELECT value FROM json_each(?1))";
+    tx.run(
+        &format!("UPDATE tokens SET revoked = expires WHERE revoked IS NULL AND id {of}"),
+        [&ids],
+    )?;
+    tx.run(
+        &format!("DELETE FROM token_limits WHERE token {of}"),
+        [&ids],
+    )?;
+    tx.run(&format!("DELETE FROM tokens WHERE id {of}"), [&ids])
+}
+
+/// Accounts with a sign-in that is over, for [`tidy`] now and then: one that
+/// nobody uses gets no new ones.
+pub fn untidy(v: &View<'_>) -> std::result::Result<Vec<i64>, DbError> {
+    v.all(
+        "SELECT DISTINCT account FROM tokens WHERE min(coalesce(revoked, expires), expires) <= ?1",
+        [now_ms()],
+        |r| r.get(0),
+    )
 }
 
 /// Ends the line of token `id`, of `person` and their agents if one is named.
@@ -859,7 +985,10 @@ pub fn renew(tx: &Tx<'_>, w: &Who, new: &Token, from: &str) -> Result<Who> {
     if expires <= w.expires {
         return bad("this computer joined a year ago: ask for a new invite");
     }
+    // Whoever asks for another one uses this one.
+    used(tx, w.token)?;
     // What is left are one this renewed and nobody used, and one before it.
+    // The first goes for good (`tidy`): the new one takes its place.
     tx.run(
         "UPDATE tokens SET revoked = ?3 WHERE line = ?1 AND id <> ?2 AND revoked IS NULL",
         (line, w.token, now),
@@ -890,39 +1019,60 @@ pub fn renew(tx: &Tx<'_>, w: &Who, new: &Token, from: &str) -> Result<Who> {
 
 /// The sign-ins of the person `w` and of their agents, for that person: one
 /// for each line, those that work first and all of them, then those that
-/// ended last.
+/// ended last. One pass over their rows.
 pub fn own_tokens(v: &View<'_>, w: &Who) -> std::result::Result<Vec<sc::sync::TokenLine>, DbError> {
     let now = now_ms();
-    let all = v.all(
-        "SELECT t.id, a.name, t.label, t.expires, t.revoked, t.invite,
-                (SELECT max(last_used) FROM tokens WHERE line = t.line),
-                t.line = (SELECT line FROM tokens WHERE id = ?2)
-         FROM tokens AS t JOIN accounts AS a ON a.id = t.account
-         WHERE (a.id = ?1 OR a.person = ?1) AND t.id =
-             (SELECT id FROM tokens WHERE line = t.line
-              ORDER BY revoked IS NULL AND expires > ?3 DESC, id DESC LIMIT 1)
-         ORDER BY t.revoked IS NULL AND t.expires > ?3 DESC, t.id DESC",
-        (w.person, w.token, now),
+    let mut lines: HashMap<i64, (bool, sc::sync::TokenLine)> = HashMap::new();
+    let mut this = None;
+    v.all(
+        "SELECT t.id, a.name, t.label, t.expires, t.revoked, t.invite, t.last_used, t.line
+         FROM accounts AS a JOIN tokens AS t ON t.account = a.id
+         WHERE a.id = ?1 OR a.person = ?1",
+        [w.person],
         |r| {
-            let expires: i64 = r.get(3)?;
-            let state = match (r.get::<_, Option<i64>>(4)?, r.get::<_, bool>(5)?) {
-                (Some(_), true) => "used",
-                (Some(_), false) => "revoked",
-                _ if expires <= now => "expired",
-                (None, true) => "invite",
-                (None, false) => "works",
+            let (id, expires, line): (i64, i64, i64) = (r.get(0)?, r.get(3)?, r.get(7)?);
+            let last_used: Option<i64> = r.get(6)?;
+            if id == w.token {
+                this = Some(line);
+            }
+            let revoked = r.get::<_, Option<i64>>(4)?.is_some();
+            let works = !revoked && expires > now;
+            // The newest one that works stands for its line, or the newest.
+            let had = lines.get(&line);
+            let used = had.and_then(|(_, t)| t.last_used).max(last_used);
+            if let Some((better, t)) = had
+                && (*better, t.id) > (works, id)
+            {
+                if let Some((_, t)) = lines.get_mut(&line) {
+                    t.last_used = used;
+                }
+                return Ok(());
+            }
+            let state = match (revoked, r.get::<_, bool>(5)?) {
+                (true, true) => "used",
+                (true, false) => "revoked",
+                _ if !works => "expired",
+                (false, true) => "invite",
+                (false, false) => "works",
             };
-            Ok(sc::sync::TokenLine {
-                id: r.get(0)?,
+            let t = sc::sync::TokenLine {
+                id,
                 account: r.get(1)?,
                 label: r.get(2)?,
                 state: state.into(),
                 expires,
-                last_used: r.get(6)?,
-                this: r.get(7)?,
-            })
+                last_used: used,
+                this: false,
+            };
+            lines.insert(line, (works, t));
+            Ok(())
         },
     )?;
+    if let Some((_, t)) = this.and_then(|l| lines.get_mut(&l)) {
+        t.this = true;
+    }
+    let mut all: Vec<_> = lines.into_values().collect();
+    all.sort_unstable_by_key(|(works, t)| std::cmp::Reverse((*works, t.id)));
     let (mut ended, mut room) = (0, LIST);
     let fits = |t: &sc::sync::TokenLine| {
         ended += usize::from(!matches!(&*t.state, "works" | "invite"));
@@ -932,7 +1082,8 @@ pub fn own_tokens(v: &View<'_>, w: &Who) -> std::result::Result<Vec<sc::sync::To
         room = room.saturating_sub(size);
         ok
     };
-    Ok(all.into_iter().take_while(fits).collect())
+    let all = all.into_iter().map(|(_, t)| t);
+    Ok(all.take_while(fits).collect())
 }
 
 /// Ends token `id`, with all of its line, at the wish of the person `w` it
