@@ -195,6 +195,124 @@ async fn t251_an_agent_cannot_touch_its_persons_tokens() {
     h.end().await;
 }
 
+/// A token of ada's in the last half of its time.
+fn old_token(h: &Host) -> (i64, String) {
+    let (id, t) = h.token("ada");
+    let sql = "UPDATE tokens SET created = created - ?2, expires = expires - ?2 WHERE id = ?1";
+    let days = 50 * 24 * 3_600_000i64;
+    h.db.write("age", LONG, move |tx| tx.run(sql, (id, days)))
+        .unwrap();
+    (id, t)
+}
+
+fn a_token() -> String {
+    accounts::Token::random().unwrap().reveal().into()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn t266_ending_a_sign_in_ends_its_line_on_open_connections_too() {
+    let h = start(|_| {}).await;
+    let (id, first) = old_token(&h);
+    let mut one = h.sign_in(&first).await.unwrap();
+    let next = a_token();
+    let ask = Ask::Renew {
+        token: next.clone(),
+    };
+    let _: Signed = one.ask(&ask).await.unwrap();
+    let mut two = h.sign_in(&next).await.unwrap();
+    let mut desk = h.sign_in(&h.token("ada").1).await.unwrap();
+    for c in [&mut one, &mut two] {
+        let _: Repositories = c.ask(&Ask::Repositories {}).await.unwrap();
+    }
+    let _: serde_json::Value = desk.ask(&Ask::Revoke { id }).await.unwrap();
+    for c in [&mut one, &mut two] {
+        let f = fault(c.ask::<Repositories>(&Ask::Repositories {}).await);
+        assert_eq!(f.kind, FaultKind::SignIn);
+    }
+    for t in [&first, &next] {
+        assert_eq!(fault(h.sign_in(t).await).kind, FaultKind::SignIn);
+    }
+    let _: Repositories = desk.ask(&Ask::Repositories {}).await.unwrap();
+    h.end().await;
+}
+
+/// The host looks who asks, and then changes something: between the two, the
+/// token may be ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn t266_a_token_ended_while_it_is_renewed_gives_no_other() {
+    let h = start(|_| {}).await;
+    let (id, t) = old_token(&h);
+    let (bobs, _) = h.token("bob");
+    let mut asks = Vec::new();
+    for ask in [
+        Ask::Renew { token: a_token() },
+        Ask::Revoke { id: bobs },
+        Ask::Tokens {},
+    ] {
+        asks.push((h.sign_in(&t).await.unwrap(), ask));
+    }
+    // Changes wait in line behind this one.
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let db = h.db.clone();
+    let slow = std::thread::spawn(move || {
+        db.write("slow", LONG, move |_| {
+            let _ = wait.recv_timeout(LONG);
+            Ok::<_, sc_host::DbError>(())
+        })
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let db = h.db.clone();
+    let ends =
+        std::thread::spawn(move || db.write("revoke", LONG, move |tx| accounts::revoke(tx, id)));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let all: Vec<_> = asks
+        .into_iter()
+        .map(|(mut c, ask)| {
+            tokio::spawn(async move { fault(c.ask::<serde_json::Value>(&ask).await).kind })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    go.send(()).unwrap();
+    slow.join().unwrap().unwrap();
+    ends.join().unwrap().unwrap();
+    for one in all {
+        assert_eq!(one.await.unwrap(), FaultKind::SignIn);
+    }
+    h.end().await;
+}
+
+/// T251: whoever finds a token that was limited on purpose gets no other with
+/// it, sees none and ends none, also when its person runs the host.
+#[tokio::test(flavor = "multi_thread")]
+async fn t251_a_token_with_limits_cannot_touch_its_persons_others() {
+    let h = start(|_| {}).await;
+    let (ada, _) = h.token("ada");
+    let t = accounts::Token::random().unwrap();
+    let text = t.reveal().to_string();
+    h.db.write("limited", LONG, move |tx| {
+        let only = [("game".to_string(), accounts::Permission::Admin)];
+        let id = accounts::make_token(tx, &t, "ada", "", None, &only)?;
+        let old = "UPDATE tokens SET created = created - ?2, expires = expires - ?2 WHERE id = ?1";
+        tx.run(old, (id, 50 * 24 * 3_600_000i64))?;
+        Ok::<_, accounts::AccountError>(())
+    })
+    .unwrap();
+    let mut c = h.sign_in(&text).await.unwrap();
+    for ask in [
+        Ask::Tokens {},
+        Ask::Revoke { id: ada },
+        Ask::Renew { token: a_token() },
+    ] {
+        let f = fault(c.ask::<serde_json::Value>(&ask).await);
+        assert_eq!(f.kind, FaultKind::NotAllowed, "{ask:?}");
+    }
+    let still = h.db.read("still", |v| accounts::still(v, ada)).unwrap();
+    assert!(still.is_some());
+    let r: Repositories = c.ask(&Ask::Repositories {}).await.unwrap();
+    assert_eq!(r.repositories.len(), 1);
+    h.end().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn t235_too_many_requests_are_told_how_long_to_wait() {
     let r = Rate {

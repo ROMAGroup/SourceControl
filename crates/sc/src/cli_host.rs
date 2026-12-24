@@ -201,6 +201,7 @@ fn run_inner(cmd: HostCmd, json: bool, person: Option<&str>) -> Res<ExitCode> {
                 tls_name: tls_name.unwrap_or(first),
                 ca: fs::read_to_string(&ca).map_err(|e| bad(format!("{}: {e}", ca.display())))?,
                 token: token.trim().into(),
+                next: None,
                 client: None,
             };
             k.way()?;

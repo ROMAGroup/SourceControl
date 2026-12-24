@@ -81,14 +81,15 @@ pub enum TokenCommand {
         /// What it is for
         #[arg(long, default_value = "")]
         label: String,
-        /// How long it works (default: 90 for a person, 7 for an agent)
+        /// How long it works (default: 90 for a person, 7 for an agent). A
+        /// person's is renewed for as long again while they use it, for a year
         #[arg(long)]
         days: Option<u64>,
         /// Allow only this: REPOSITORY=read, =push or =admin (may be repeated)
         #[arg(long, value_name = "REPOSITORY=MAY")]
         only: Vec<String>,
     },
-    /// End a token now
+    /// End a token now, with those it was renewed from and by
     Revoke { id: i64 },
     /// Make a new token in place of one, which goes on for a while
     Rotate {
@@ -359,8 +360,21 @@ pub fn token(data: &Path, what: TokenCommand) -> Result<Answer, AccountError> {
             Ok(shown(id, &t))
         }
         TokenCommand::Revoke { id } => {
-            write(data, "revoke token", move |tx| accounts::revoke(tx, id))?;
-            done(format!("token {id} no longer works"))
+            let all = write(data, "revoke token", move |tx| accounts::revoke(tx, id))?;
+            let others: Vec<String> = all
+                .iter()
+                .filter(|t| **t != id)
+                .map(ToString::to_string)
+                .collect();
+            let others = if others.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    ", nor what it was renewed from or by: {}",
+                    others.join(", ")
+                )
+            };
+            done(format!("token {id} no longer works{others}"))
         }
         TokenCommand::Rotate { id, overlap_hours } => {
             let overlap = Duration::from_secs(overlap_hours.saturating_mul(3600));

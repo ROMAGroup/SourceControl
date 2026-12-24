@@ -9,7 +9,7 @@ use hosted::{ca, private};
 use programs::*;
 use rcgen::{CertificateParams, KeyPair};
 use sc::host::{Client, Way};
-use sc::hosts::{Known, address};
+use sc::hosts::{Invite, Known, address};
 use sc::remote::RemoteError;
 use sc_host::accounts::{self, Permission::*, Token, Who};
 use sc_host::clock::now_ms;
@@ -134,10 +134,8 @@ fn t252_a_host_is_found_at_whichever_address_works_and_nobody_else_gets_the_toke
     pc.sc(&["host", "test", "studio"]);
 }
 
-#[test]
-fn t253_a_token_that_is_used_does_not_end_while_someone_travels() {
-    let w = studio();
-    let pc = w.computer("ada-pc");
+/// Gives `pc` a token for ada that lasts 20 days, and returns it.
+fn by_hand(w: &World, pc: &Computer) -> String {
     let made = w.host(&["--json", "token", "new", "ada", "--days", "20"]);
     let made: Value = serde_json::from_str(&made).unwrap();
     let old = made["token"].as_str().unwrap();
@@ -156,19 +154,158 @@ fn t253_a_token_that_is_used_does_not_end_while_someone_travels() {
     ];
     let o = pc.try_with(&[("SC_TOKEN", old)], "", &add);
     assert!(o.status.success(), "{}", text(&o));
-    pc.sc(&["clone", "sc://studio/game", "one"]);
-    let new = pc.known()["studio"]["token"].as_str().unwrap().to_string();
-    assert_ne!(new, old);
-    let life = |t: &str| {
-        let t = Token::parse(t).unwrap();
-        let w = w.db(move |tx| Ok(accounts::sign_in(tx, &t)?)).unwrap();
-        (w.expires - now_ms()) as f64 / DAY as f64
+    old.into()
+}
+
+fn token_of(pc: &Computer) -> String {
+    pc.known()["studio"]["token"].as_str().unwrap().into()
+}
+
+/// As if `days` had gone by for the token `t`.
+fn older(w: &World, t: &str, days: f64) -> Who {
+    let t = Token::parse(t).unwrap();
+    w.db(move |tx| {
+        let id = accounts::sign_in(tx, &t)?.unwrap().token;
+        Ok(age(tx, id, days))
+    })
+}
+
+/// The days `t` still works, or 0.
+fn days(w: &World, t: &str) -> f64 {
+    let t = Token::parse(t).unwrap();
+    let who = w.db(move |tx| Ok(accounts::sign_in(tx, &t)?));
+    who.map_or(0.0, |w| (w.expires - now_ms()) as f64 / DAY as f64)
+}
+
+#[test]
+fn t253_a_token_that_is_used_does_not_end_while_someone_travels() {
+    let w = studio();
+    let pc = w.computer("ada-pc");
+    let old = by_hand(&w, &pc);
+    let near = |t: &str, want: f64| {
+        let is = days(&w, t);
+        assert!((is - want).abs() < 0.1, "{is}, not {want}");
     };
-    assert!((life(&new) - 90.0).abs() < 0.1, "{}", life(&new));
-    assert!((life(old) - 1.0).abs() < 0.1, "{}", life(old));
     // With plenty of time left, it stays.
+    pc.sc(&["clone", "sc://studio/game", "one"]);
+    assert_eq!(token_of(&pc), old);
+    older(&w, &old, 12.0);
     pc.sc(&["clone", "sc://studio/game", "two"]);
-    assert_eq!(pc.known()["studio"]["token"], new);
+    let new = token_of(&pc);
+    assert_ne!(new, old);
+    // As long as the first, and that one is over a day after this one is used.
+    near(&new, 20.0);
+    pc.sc(&["clone", "sc://studio/game", "three"]);
+    near(&old, 1.0);
+    assert_eq!(token_of(&pc), new);
+}
+
+/// The first commit of the host's empty repository, from a new computer.
+fn began(w: &World, name: &str) -> Computer {
+    let pc = w.computer(name);
+    pc.joined(&w.invite("ada"));
+    std::fs::create_dir(pc.home.join("game")).unwrap();
+    pc.sc(&["init", "game"]);
+    pc.write(".sc-visibility", "public **\n");
+    pc.write(".sc-governance", "check tests true\n");
+    pc.sc(&["remote", "sc://studio/game"]);
+    pc.work("first.txt");
+    pc
+}
+
+#[test]
+fn t267_a_computer_keeps_one_sign_in_whatever_it_does() {
+    let w = studio();
+    let pc = began(&w, "ada-pc");
+    // Each of these makes several connections, and a lander one every few
+    // seconds, all begun with a token in the last half of its time.
+    older(&w, &token_of(&pc), 50.0);
+    let mut lander = pc.start(&["queue", "run"], "lander.txt");
+    pc.work("a.txt");
+    for i in 0..3 {
+        pc.sc(&["clone", "sc://studio/game", &format!("../copy{i}")]);
+    }
+    let first = pc.devices().len();
+    let live = w.db(|tx| Ok(working(tx)));
+    // The day the old one had is over, and the lander goes on.
+    w.db(|tx| {
+        let old = "UPDATE tokens SET expires = max(created + 1, ?1)
+             WHERE id IN (SELECT after FROM tokens)";
+        tx.run(old, [now_ms()])?;
+        Ok(())
+    });
+    std::thread::sleep(Duration::from_secs(8));
+    let runs = lander.try_wait().unwrap().is_none();
+    lander.kill().unwrap();
+    lander.wait().unwrap();
+    let said = pc.read("../lander.txt");
+    assert!(runs, "{said}");
+    assert!(!said.contains("does not work"), "{said}");
+    assert_eq!((first, live), (1, 2), "{:?}", pc.devices());
+    assert!(days(&w, &token_of(&pc)) > 89.0);
+}
+
+#[test]
+fn t267_a_renewal_that_fails_is_said_and_one_whose_answer_is_lost_goes_on() {
+    let w = studio();
+    let pc = began(&w, "ada-pc");
+    let old = token_of(&pc);
+    let who = older(&w, &old, 50.0);
+    // The host renewed it, and then the line broke.
+    let next = Token::random().unwrap();
+    let mut known = pc.known();
+    known["studio"]["next"] = next.reveal().into();
+    private(&pc.home.join("settings/hosts.json"), &known.to_string());
+    let (who2, text2) = (who.clone(), next.reveal().to_string());
+    w.db(move |tx| accounts::renew(tx, &who2, &next, "here"));
+    assert!(
+        (days(&w, &old) - 40.0).abs() < 0.1,
+        "nobody used the new one"
+    );
+    let o = pc.attempt(&["pull"]);
+    assert!(
+        o.status.success() && !text(&o).contains("note"),
+        "{}",
+        text(&o)
+    );
+    assert_eq!(token_of(&pc), text2);
+    assert!(pc.known()["studio"].get("next").is_none());
+
+    // The same, and nobody pulled until the old one was over.
+    let who = older(&w, &text2, 50.0);
+    let next = Token::random().unwrap();
+    let mut known = pc.known();
+    known["studio"]["next"] = next.reveal().into();
+    private(&pc.home.join("settings/hosts.json"), &known.to_string());
+    let text3 = next.reveal().to_string();
+    w.db(move |tx| {
+        accounts::renew(tx, &who, &next, "here")?;
+        let old = "UPDATE tokens SET expires = created + 1 WHERE id = ?1";
+        tx.run(old, [who.token])?;
+        Ok(())
+    });
+    pc.sc(&["pull"]);
+    assert_eq!(token_of(&pc), text3);
+
+    // A copy of this computer's settings: only one of the two goes on, and
+    // the other is told, at a pull that worked.
+    older(&w, &text3, 50.0);
+    let copy = w.computer("ada-copy");
+    std::fs::create_dir(copy.home.join("settings")).unwrap();
+    private(
+        &copy.home.join("settings/hosts.json"),
+        &pc.known().to_string(),
+    );
+    copy.sc(&["clone", "sc://studio/game", "game"]);
+    copy.sc(&["pull"]);
+    let o = pc.attempt(&["pull"]);
+    let said = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(o.status.success(), "{said}");
+    assert!(
+        said.contains("could not be renewed") && said.contains("sc host revoke"),
+        "{said}"
+    );
+    assert!(copy.sc(&["pull"]).contains("up to date"));
 }
 
 #[test]
@@ -209,6 +346,35 @@ fn t254_a_host_that_asks_for_a_certificate_lets_in_who_has_one() {
     assert!(text(&o).contains("certificate"), "{}", text(&o));
     // At once, not after two minutes of trying again.
     assert_eq!(o.status.code(), Some(2), "{}", text(&o));
+}
+
+#[test]
+fn t251_an_invite_is_not_used_up_with_nothing_to_show_for_it() {
+    let mut w = studio();
+    let pc = w.computer("ada-pc");
+    // The host took it, and then the list of hosts could not be written.
+    let first = w.invite("ada");
+    let blocked = pc.home.join("settings/hosts.json.tmp");
+    std::fs::create_dir_all(&blocked).unwrap();
+    assert!(!pc.join(&first).status.success());
+    std::fs::remove_dir(&blocked).unwrap();
+    pc.joined(&first);
+    // The host took it, and this computer went off before it heard so.
+    let second = w.invite("ada");
+    w.stop();
+    let o = pc.join(&second);
+    assert_eq!(o.status.code(), Some(3), "{}", text(&o));
+    let t = std::fs::read(pc.home.join("settings/joining.json")).unwrap();
+    let (_, token): (String, String) = serde_json::from_slice(&t).unwrap();
+    let code = Token::parse(&Invite::read(&second).unwrap().code).unwrap();
+    let new = Token::parse(&token).unwrap();
+    w.db(move |tx| accounts::join(tx, &code, &new, None, "here"))
+        .unwrap();
+    w.run();
+    pc.joined(&second);
+    assert_eq!(token_of(&pc), token);
+    pc.sc(&["host", "test", "studio"]);
+    assert!(!pc.home.join("settings/joining.json").exists());
 }
 
 /// A database alone, for what takes a year.
@@ -316,6 +482,7 @@ fn t253_renewing_has_an_end_and_is_for_people() {
             next.token,
             "after a lost answer"
         );
+        accounts::used(tx, next.token)?;
         let old = accounts::sign_in(tx, &first)?.unwrap();
         assert!(old.expires <= now_ms() + DAY);
         // Again and again, but not for ever: the next ones know when the first
@@ -337,6 +504,176 @@ fn t253_renewing_has_an_end_and_is_for_people() {
         let old = accounts::still(tx, old.token)?.unwrap();
         let e = renew(&old, &Token::random()?).unwrap_err().to_string();
         assert!(e.contains("new invite"), "{e}");
+        Ok(())
+    });
+}
+
+/// As if `days` had gone by for token `t`.
+fn age(tx: &Tx<'_>, t: i64, days: f64) -> Who {
+    let ms = (days * DAY as f64) as i64;
+    tx.run(
+        "UPDATE tokens SET created = created - ?2, expires = expires - ?2 WHERE id = ?1",
+        (t, ms),
+    )
+    .unwrap();
+    accounts::still(tx, t).unwrap().unwrap()
+}
+
+/// Renews `w`, and signs in with what that gave.
+fn renewed(tx: &Tx<'_>, w: &Who) -> Who {
+    let t = Token::random().unwrap();
+    accounts::renew(tx, w, &t, "here").unwrap();
+    let w = accounts::sign_in(tx, &t).unwrap().unwrap();
+    accounts::used(tx, w.token).unwrap();
+    w
+}
+
+fn works(tx: &Tx<'_>, w: &Who) -> bool {
+    accounts::still(tx, w.token).unwrap().is_some()
+}
+
+fn working(tx: &Tx<'_>) -> i64 {
+    let n = "SELECT count(*) FROM tokens WHERE revoked IS NULL AND expires > ?1";
+    tx.one(n, [now_ms()], |r| r.get(0)).unwrap().unwrap()
+}
+
+#[test]
+fn t266_ending_one_sign_in_ends_all_that_came_of_it() {
+    let w = quiet();
+    w.db(|tx| {
+        let (_, desk) = new(tx, "ada", &[]);
+        // Five ways to name the lost laptop: its invite, and any of its
+        // tokens, ended by themselves long ago or not.
+        for which in 0..5 {
+            let code = invited(tx, "ada", &[]);
+            let first = Token::random()?;
+            let first = accounts::join(tx, &code, &first, None, "here")?.unwrap();
+            let invite: i64 = tx
+                .one("SELECT max(id) FROM tokens WHERE invite = 1", (), |r| {
+                    r.get(0)
+                })?
+                .unwrap();
+            let second = renewed(tx, &age(tx, first.token, 80.0));
+            let third = renewed(tx, &age(tx, second.token, 80.0));
+            // Renewed, and the answer got lost: nobody knows of this one.
+            let thief = Token::random()?;
+            let fourth = accounts::renew(tx, &age(tx, third.token, 80.0), &thief, "there")?;
+            assert!(works(tx, &third) && works(tx, &fourth));
+            let id = [invite, first.token, second.token, third.token, fourth.token][which];
+            if which % 2 == 0 {
+                accounts::revoke(tx, id)?;
+            } else {
+                accounts::revoke_own(tx, &desk, id, "here")?;
+            }
+            for t in [&first, &second, &third, &fourth] {
+                assert!(!works(tx, t), "{which}: {} still works", t.token);
+            }
+            assert!(accounts::revoke(tx, id).is_err(), "nothing is left to end");
+            // What had its own beginning goes on.
+            assert!(works(tx, &desk));
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn t266_a_stolen_token_makes_no_others_and_the_list_shows_what_works() {
+    let w = quiet();
+    w.db(|tx| {
+        let renew = |w: &Who| accounts::renew(tx, w, &Token::random()?, "there");
+        let (_, desk) = new(tx, "ada", &[]);
+        let (_, stolen) = new(tx, "ada", &[]);
+        let e = renew(&stolen).unwrap_err().to_string();
+        assert!(e.contains("last"), "{e}");
+        assert!(renew(&age(tx, stolen.token, 44.0)).is_err());
+        // Then it can, and however often it does, one place more is taken.
+        let old = age(tx, stolen.token, 2.0);
+        for _ in 0..60 {
+            renew(&old)?;
+        }
+        assert_eq!(working(tx), 3);
+        // Hundreds that are over do not hide the ones that work.
+        for _ in 0..250 {
+            let (_, t) = new(tx, "ada", &[]);
+            accounts::revoke(tx, t.token)?;
+        }
+        let all = accounts::own_tokens(tx, &desk)?;
+        let of = |state: &str| all.iter().filter(|t| t.state == state).count();
+        assert_eq!((of("works"), all[0].state.as_str()), (2, "works"));
+        assert_eq!(all[1].state, "works", "first those");
+        assert!(all.iter().any(|t| t.this && t.id == desk.token));
+        assert_eq!(accounts::tokens(tx)?[2].revoked, None);
+        Ok(())
+    });
+}
+
+#[test]
+fn t267_renewing_takes_no_place_and_a_lost_answer_costs_nothing() {
+    let w = quiet();
+    w.db(|tx| {
+        // All 50 places of a person are taken.
+        let mut one = new(tx, "ada", &[]).1;
+        for _ in 1..50 {
+            new(tx, "ada", &[]);
+        }
+        one = age(tx, one.token, 50.0);
+        let lost = accounts::renew(tx, &one, &Token::random()?, "here")?;
+        // Nobody signed in with it: the old one is as good as before.
+        let now = accounts::still(tx, one.token)?.unwrap();
+        assert_eq!(now.expires, one.expires);
+        let next = renewed(tx, &one);
+        assert!(!works(tx, &lost), "in its place, not beside it");
+        assert_eq!(working(tx), 51);
+        // Whatever still runs with the old one has a day.
+        let now = accounts::still(tx, one.token)?.unwrap();
+        assert!(now.expires <= now_ms() + DAY);
+        // From then on the old one, wherever a copy of it is, takes nobody's
+        // place.
+        let e = accounts::renew(tx, &now, &Token::random()?, "there").unwrap_err();
+        assert!(e.to_string().contains("already"), "{e}");
+        assert!(works(tx, &next));
+        let last = renewed(tx, &age(tx, next.token, 50.0));
+        assert!(!works(tx, &one) && works(tx, &next) && works(tx, &last));
+        Ok(())
+    });
+}
+
+#[test]
+fn t266_a_token_that_was_replaced_by_hand_is_not_renewed() {
+    let w = quiet();
+    w.db(|tx| {
+        let (_, old) = new(tx, "ada", &[]);
+        let old = age(tx, old.token, 50.0);
+        // Whoever has it was quicker, and still loses it.
+        let copy = accounts::renew(tx, &old, &Token::random()?, "there")?;
+        let day = Duration::from_secs(24 * 3600);
+        let by_hand = accounts::rotate(tx, old.token, &Token::random()?, day)?;
+        for t in [&old, &copy] {
+            let t = accounts::still(tx, t.token)?.unwrap();
+            assert!(t.expires <= now_ms() + DAY);
+            assert!(accounts::renew(tx, &t, &Token::random()?, "there").is_err());
+        }
+        // The old one can be ended early, and the new one goes on.
+        accounts::revoke(tx, old.token)?;
+        assert!(!works(tx, &copy));
+        assert!(accounts::still(tx, by_hand)?.is_some());
+        Ok(())
+    });
+}
+
+#[test]
+fn t253_a_token_made_for_a_day_never_becomes_a_longer_one() {
+    let w = quiet();
+    w.db(|tx| {
+        let t = Token::random()?;
+        let day = Duration::from_secs(24 * 3600);
+        accounts::make_token(tx, &t, "ada", "x", Some(day), &[])?;
+        let mut now = accounts::sign_in(tx, &t)?.unwrap();
+        assert!(accounts::renew(tx, &now, &Token::random()?, "here").is_err());
+        for _ in 0..5 {
+            now = renewed(tx, &age(tx, now.token, 0.6));
+            assert!(now.expires <= now_ms() + DAY, "{}", now.expires);
+        }
         Ok(())
     });
 }

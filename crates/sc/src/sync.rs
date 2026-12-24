@@ -56,6 +56,10 @@ pub struct Welcome {
     /// When the token stops working, in ms since 1970.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires: Option<i64>,
+    /// From when on the host makes another in its place ([`Ask::Renew`]), if
+    /// it ever does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renews: Option<i64>,
 }
 
 /// A request.
@@ -82,15 +86,19 @@ pub enum Ask {
         label: Option<String>,
     },
     /// Makes `token`, new, work in place of the one that signed in, which
-    /// goes on for a day. Answered with [`Signed`].
+    /// goes on until a day after `token` was used. Asked again after a lost
+    /// answer, for the same token, it answers the same. Answered with
+    /// [`Signed`].
     Renew {
         /// As in [`Ask::Join`].
         token: String,
     },
-    /// The tokens of the person who signed in and of their agents. Answered
-    /// with a list of [`TokenLine`].
+    /// The sign-ins of the person who signed in and of their agents, those
+    /// that work first. A token and those it was renewed from are one.
+    /// Answered with a list of [`TokenLine`].
     Tokens {},
-    /// Ends one of those now: a computer was lost, say.
+    /// Ends one of those now, and what it was renewed from or by: a computer
+    /// was lost, say.
     Revoke {
         /// Its number.
         id: i64,
@@ -327,7 +335,7 @@ pub struct TokenLine {
     pub expires: i64,
     /// Last used, to within an hour.
     pub last_used: Option<i64>,
-    /// The one asking.
+    /// Of the one asking.
     pub this: bool,
 }
 

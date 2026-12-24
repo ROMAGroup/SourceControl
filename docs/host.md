@@ -32,7 +32,8 @@ sc remote sc://studio/game           # for a repository you have already
   within 3 days unless said. `sc` makes a new token of its own and the host
   exchanges the code for it, so the token that lasts was never in a mail or
   chat. Whoever uses the invite first is that person to the host: if yours
-  "does not work", tell whoever sent it at once.
+  "does not work", tell whoever sent it at once. If joining broke off, join
+  again with the same invite on the same computer.
 - **Joined hosts** are in `~/.sc/hosts.json` (or `$SC_HOME`), for you alone to
   read: addresses, CA and token. A working copy holds `sc://studio/game` only.
 - **From any network.** A host can have several addresses: at home, in a VPN,
@@ -40,13 +41,21 @@ sc remote sc://studio/game           # for a repository you have already
   that shows the right certificate. The token goes to no other: in another
   network, the same address can be somebody else's computer. When an address
   changes, `sc host at studio <address>...`; `sc host test studio` tries each.
-- **The sign-in goes on by itself.** A person's token lasts 90 days and is
-  replaced by a clone, pull or push in its last 45, for a year from the
-  invite. Then a new invite is needed, so that a token stolen and never missed
-  has an end. An agent's token and one with `--only` are never replaced.
-- **A lost computer:** `sc host devices studio` lists what can sign in as you
-  or your agents, `sc host revoke studio <number>` ends one now, from anywhere.
+- **The sign-in goes on by itself.** A person's token lasts 90 days, or what
+  `--days` said, and in the last half of that time the next clone, pull or push
+  replaces it by one that lasts as long, for a year from the invite. Then a new
+  invite is needed, so that a token stolen and never missed has an end. The old
+  one goes on until a day after the new one was first used. When renewing
+  fails, `sc` says so, and tries again the next time. An agent's token and one
+  with `--only` are never replaced.
+- **A lost computer:** `sc host devices studio` lists the sign-ins that are
+  yours or your agents', those that work first, and
+  `sc host revoke studio <number>` ends one now, from anywhere: with every
+  token that was renewed from it, by whomever, and every one before it.
   `sc host forget studio` ends and removes the one you are at.
+- **Settings copied to another computer** are one sign-in, not two: only the
+  computer that renews it first goes on, and the other is told. Make an invite
+  for each.
 - **Without an invite,** the address can be written out,
   `sc://host.example[:port]/game`, with the CA's file in `SC_HOST_CA`, the token
   in `SC_TOKEN` and, if the host asks for one, a certificate of your own in
@@ -406,6 +415,12 @@ write its data directory is in charge of it anyway.
 - **A token** is `sct_` and 256 random bits. Only its BLAKE3 hash is stored.
   A person's works for 90 days and an agent's for 7 unless you say otherwise,
   a year at most. `sc` refuses to commit one to a public file.
+- **Each token belongs to a line,** which begins with an invite or a
+  `token new`; a renewed one is the next in the same line. `token revoke` with
+  any number of a line, also the invite's or one that ended long ago, ends all
+  of it. At most two of a line work at once, and together they take one of the
+  50 places an account has. `token rotate` begins a new line and lets the old
+  one run out: it can't be renewed any more.
 - **The token decides the name** that a push, a lock or the record gets. What a
   client says about itself counts for nothing.
 - **An agent never may more than its person**, whatever it was granted itself,

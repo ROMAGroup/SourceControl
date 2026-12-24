@@ -11,21 +11,21 @@ use crate::access;
 use crate::crypto;
 use crate::host::{Client, HostError, PORT, Way};
 use crate::remote::RemoteError;
-use crate::sync::{Ask, Signed};
+use crate::sync::{Ask, FaultKind, Signed};
 use rustls::pki_types::{CertificateDer, pem::PemObject};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 const FILE: &str = "hosts.json";
+/// The token of a join that has not ended.
+const JOINING: &str = "joining.json";
 const MAX: u64 = 1 << 20;
 /// How an invite begins. The scanner blocks it in public files.
 pub const INVITE: &str = "sc-invite-v1:";
-/// A person's token is renewed when it is used this long before its end, in
-/// ms: whoever travels has weeks to do so without thinking of it.
-const RENEW_BEFORE: i64 = 45 * 24 * 3_600_000;
 
 type Result<T> = std::result::Result<T, RemoteError>;
 
@@ -46,6 +46,10 @@ pub struct Known {
     pub ca: String,
     /// The token to sign in with.
     pub token: String,
+    /// The one that is to take its place, while the host was asked for it and
+    /// its answer did not come: it may work already.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
     /// Files with a certificate and key for this client.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client: Option<(PathBuf, PathBuf)>,
@@ -219,18 +223,42 @@ pub fn change<T>(f: impl FnOnce(&mut All) -> Result<T>) -> Result<T> {
     let mut all = read(&path)?;
     let out = f(&mut all)?;
     let text = serde_json::to_vec_pretty(&all).map_err(|e| trouble(e.into()))?;
-    let tmp = dir.join(format!("{FILE}.tmp"));
+    put(&path, &text)?;
+    Ok(out)
+}
+
+/// Writes a file for its owner alone to read: all of it, or none.
+fn put(path: &Path, text: &[u8]) -> Result<()> {
+    let tmp = path.with_extension("json.tmp");
     let _ = fs::remove_file(&tmp);
     let done = owner_only()
         .create_new(true)
         .open(&tmp)
-        .and_then(|mut f| f.write_all(&text).and_then(|()| f.sync_all()))
-        .and_then(|()| fs::rename(&tmp, &path));
+        .and_then(|mut f| f.write_all(text).and_then(|()| f.sync_all()))
+        .and_then(|()| fs::rename(&tmp, path));
     if done.is_err() {
         let _ = fs::remove_file(&tmp);
     }
-    done.map_err(trouble)?;
-    Ok(out)
+    done.map_err(|e| bad(format!("{}: {e}", path.display())))
+}
+
+/// The token to join with by `code`: the one of the last try, if that was by
+/// the same. An invite works once, so what it is exchanged for must be on the
+/// disk before the host hears of it.
+fn token_for(code: &str, at: &Path) -> Result<String> {
+    let code = blake3::hash(code.as_bytes()).to_hex().to_string();
+    let last = fs::read(at).ok();
+    let last = last.and_then(|t| serde_json::from_slice::<(String, String)>(&t).ok());
+    if let Some((_, token)) = last.filter(|(c, _)| *c == code) {
+        return Ok(token);
+    }
+    let token = new_token()?;
+    let text = serde_json::to_vec(&(code, &token)).map_err(|e| bad(e.to_string()))?;
+    if let Some(dir) = at.parent() {
+        fs::create_dir_all(dir).map_err(|e| bad(format!("{}: {e}", dir.display())))?;
+    }
+    put(at, &text)?;
+    Ok(token)
 }
 
 /// A new token, as the host makes them too.
@@ -252,19 +280,21 @@ fn block<T>(f: impl Future<Output = Result<T>>) -> Result<T> {
 /// name.
 pub fn join(invite: &Invite, name: &str, label: Option<String>) -> Result<String> {
     check_name(name)?;
-    let token = new_token()?;
+    if find(name)?.is_some_and(|old| old.ca != invite.ca) {
+        return Err(bad(format!(
+            "you joined another host as {name:?}: choose a name with --as, or `sc host forget {name}` first"
+        )));
+    }
+    let joining = path()?.with_file_name(JOINING);
+    let token = token_for(&invite.code, &joining)?;
     let k = Known {
         at: invite.at.clone(),
         tls_name: invite.tls_name.clone(),
         ca: invite.ca.clone(),
         token: token.clone(),
+        next: None,
         client: None,
     };
-    if find(name)?.is_some_and(|old| old.ca != k.ca) {
-        return Err(bad(format!(
-            "you joined another host as {name:?}: choose a name with --as, or `sc host forget {name}` first"
-        )));
-    }
     let way = k.way()?;
     let ask = Ask::Join {
         code: invite.code.clone(),
@@ -272,7 +302,7 @@ pub fn join(invite: &Invite, name: &str, label: Option<String>) -> Result<String
         label,
     };
     // Twice: the code works once, and an answer can get lost.
-    let signed: Signed = block(async {
+    let signed: Result<Signed> = block(async {
         for last in [false, true] {
             let done = async { Client::through(&way, None).await?.ask(&ask).await }.await;
             match done {
@@ -282,11 +312,18 @@ pub fn join(invite: &Invite, name: &str, label: Option<String>) -> Result<String
             }
         }
         unreachable!("the last try returns")
-    })?;
+    });
+    if let Err(RemoteError::Host(HostError::Fault(f))) = &signed
+        && f.kind == FaultKind::SignIn
+    {
+        let _ = fs::remove_file(&joining);
+    }
+    let signed = signed?;
     change(|all| {
         all.insert(name.into(), k);
         Ok(())
     })?;
+    let _ = fs::remove_file(&joining);
     Ok(signed.who)
 }
 
@@ -324,28 +361,99 @@ pub fn try_each(name: &str) -> Result<Vec<(String, std::result::Result<u128, Str
     })
 }
 
-/// Renews the token of the connection `c` to `name` when it ends soon. What
-/// goes wrong is left for the next time: the work itself is done.
-pub(crate) async fn keep_signed_in(name: &str, c: &mut Client) {
+/// What is known about `name` now, if it is still the host `k` was: another
+/// program, or this one an hour ago, may have renewed the token.
+pub(crate) fn latest(name: &str, k: &Known) -> Known {
+    let now = find(name).ok().flatten().filter(|now| now.ca == k.ca);
+    now.unwrap_or_else(|| k.clone())
+}
+
+/// Takes `next` for the token of `name` from now on.
+pub(crate) fn step_on(name: &str, next: &str) -> Result<()> {
+    change(|all| {
+        let k = all.get_mut(name);
+        if let Some(k) = k.filter(|k| k.next.as_deref() == Some(next)) {
+            k.token = next.into();
+            k.next = None;
+        }
+        Ok(())
+    })
+}
+
+/// Renews the token `used` of the connection `c` to `name` when the host says
+/// that it is time. The work itself is done, so what goes wrong is said and
+/// left for the next time.
+pub(crate) async fn keep_signed_in(name: &str, used: &str, c: &mut Client) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
-    if c.expires.is_none_or(|e| e - now > RENEW_BEFORE) {
+    if c.renews.is_none_or(|t| now < t) {
         return;
     }
-    let Ok(token) = new_token() else { return };
-    let ask = Ask::Renew {
-        token: token.clone(),
+    if let Err(e) = renew(name, used, c).await {
+        let ends = c
+            .expires
+            .map_or(0, |e| u64::try_from(e / 1000).unwrap_or(0));
+        let ends: String = crate::repo::utc_time(ends).chars().take(10).collect();
+        say_once(format!(
+            "note: this computer's sign-in to {name} ends on {ends}, and could not be renewed: {e}"
+        ));
+    }
+}
+
+async fn renew(name: &str, used: &str, c: &mut Client) -> Result<()> {
+    // Written down first. When the answer is lost, or another program asks at
+    // the same time, the same one is asked for again, and all agree on it.
+    let next = change(|all| {
+        let Some(k) = all.get_mut(name).filter(|k| k.token == used) else {
+            return Ok(None); // Renewed meanwhile, or forgotten.
+        };
+        let next = match &k.next {
+            Some(n) => n.clone(),
+            None => new_token()?,
+        };
+        k.next = Some(next.clone());
+        Ok(Some((next, k.way()?)))
+    })?;
+    let Some((next, way)) = next else {
+        return Ok(());
     };
-    // If the answer is lost, the old token goes on, and the new one, which
-    // nobody has then, ends by itself.
-    if c.ask::<Signed>(&ask).await.is_ok() {
-        let _ = change(|all| {
-            if let Some(k) = all.get_mut(name) {
-                k.token = token;
-            }
+    let ask = Ask::Renew {
+        token: next.clone(),
+    };
+    match c.ask::<Signed>(&ask).await {
+        Ok(_) => {
+            step_on(name, &next)?;
+            // Used once, it is this computer's: until then, a copy of the old
+            // one could still put another in its place. If this does not
+            // work, the next connection does it.
+            let _ = Client::through(&way, Some(next)).await;
             Ok(())
-        });
+        }
+        Err(e) => {
+            // The host did not take it, so it need not be kept.
+            if matches!(&e, HostError::Fault(f) if f.kind == FaultKind::Refused) {
+                change(|all| {
+                    let k = all.get_mut(name);
+                    if let Some(k) = k.filter(|k| k.next.as_ref() == Some(&next)) {
+                        k.next = None;
+                    }
+                    Ok(())
+                })?;
+            }
+            Err(e.into())
+        }
+    }
+}
+
+/// Prints `text` for whoever runs this, unless it was the last thing said: a
+/// lander makes a connection every few seconds.
+fn say_once(text: String) {
+    static LAST: Mutex<String> = Mutex::new(String::new());
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    if *last != text {
+        eprintln!("{text}");
+        *last = text;
     }
 }
 

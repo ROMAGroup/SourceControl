@@ -780,6 +780,7 @@ async fn hostile(dir: &Path, r: &Repo, h: Hostile) -> u16 {
             protocol: 1,
             who: None,
             expires: None,
+            renews: None,
         };
         let hello = sc::sync::frame(Kind::Hello, 0, &hello).unwrap();
         c.send(&hello).await.unwrap();

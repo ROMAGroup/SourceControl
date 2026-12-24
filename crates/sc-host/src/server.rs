@@ -711,6 +711,7 @@ impl Conn {
         }
         let who = self.who.as_ref().map(|w| w.name.clone());
         let expires = self.who.as_ref().map(|w| w.expires);
+        let renews = self.who.as_ref().and_then(Who::renews);
         self.say(
             Kind::Hello,
             0,
@@ -718,6 +719,7 @@ impl Conn {
                 protocol: PROTOCOL,
                 who,
                 expires,
+                renews,
             },
         )
         .await
@@ -833,16 +835,30 @@ impl Conn {
         s: u32,
         f: impl FnOnce(&crate::db::Tx<'_>, &Who, &str) -> Result<T, AccountError> + Send + 'static,
     ) -> Result<T, Bye> {
-        let w = self.still(s, Who::for_themselves).await?;
+        let token = self.still(s, Who::for_themselves).await?.token;
         let from = place_name(self.ip);
         let done = self
             .h
-            .blocking(move |h| Ok(h.db.write("tokens", WAIT, move |tx| f(tx, &w, &from))))
+            .blocking(move |h| {
+                // Asked again where nothing can come between: the token may
+                // have been ended since.
+                Ok(h.db.write("tokens", WAIT, move |tx| {
+                    let w = accounts::still(tx, token)?.filter(Who::for_themselves);
+                    w.map(|w| f(tx, &w, &from)).transpose()
+                }))
+            })
             .await;
         match done {
-            Ok(r) => r.map_err(|e| self.said(s, e)),
+            Ok(Ok(Some(t))) => Ok(t),
+            Ok(Ok(None)) => Err(self.over(s)),
+            Ok(Err(e)) => Err(self.said(s, e)),
             Err(e) => Err(self.failed(s, &e)),
         }
+    }
+
+    fn over(&self, s: u32) -> Bye {
+        let f = Fault::new(FaultKind::SignIn, "this token does not work any more");
+        Bye::No(s, f)
     }
 
     /// Tells the log what failed inside, and the client only that it did.
@@ -942,6 +958,8 @@ impl Conn {
                     let f = Fault::new(FaultKind::BadRequest, "this is no token");
                     return Err(Bye::No(s, f));
                 };
+                // Each is written down for good.
+                self.count(s, Cost::Heavy)?;
                 let w = self
                     .tokens(s, move |tx, w, from| accounts::renew(tx, w, &new, from))
                     .await?;
@@ -1046,15 +1064,7 @@ impl Conn {
 
     /// Counts one request against everyone it belongs to.
     async fn limit(&self, stream: u32) -> Result<(), Bye> {
-        let mut wants: Vec<_> = places(self.ip).into_iter().flatten().collect();
-        if let Some(w) = &self.who {
-            wants.extend([Key::Token(w.token), Key::Person(w.person)]);
-        }
-        let wants: Vec<_> = wants
-            .into_iter()
-            .map(|k| (k, Cost::Requests, 1.0))
-            .collect();
-        let Err(wait) = self.h.limiter.take(Instant::now(), &wants) else {
+        let Err(bye) = self.count(stream, Cost::Requests) else {
             return Ok(());
         };
         let who = self
@@ -1062,13 +1072,24 @@ impl Conn {
             .as_ref()
             .map_or("(unknown)".into(), |w| w.name.clone());
         self.h.flood("request", who, place_name(self.ip)).await;
-        Err(Bye::No(
-            stream,
-            Fault {
-                retry_ms: u64::try_from(wait.as_millis().max(1)).ok(),
-                ..Fault::new(FaultKind::TooMuch, "too many requests: wait a moment")
-            },
-        ))
+        Err(bye)
+    }
+
+    fn count(&self, stream: u32, what: Cost) -> Result<(), Bye> {
+        let mut wants: Vec<_> = places(self.ip).into_iter().flatten().collect();
+        if let Some(w) = &self.who {
+            wants.extend([Key::Token(w.token), Key::Person(w.person)]);
+        }
+        let wants: Vec<_> = wants.into_iter().map(|k| (k, what, 1.0)).collect();
+        self.h.limiter.take(Instant::now(), &wants).map_err(|wait| {
+            Bye::No(
+                stream,
+                Fault {
+                    retry_ms: u64::try_from(wait.as_millis().max(1)).ok(),
+                    ..Fault::new(FaultKind::TooMuch, "too many requests: wait a moment")
+                },
+            )
+        })
     }
 
     /// The account, if its token still works and `also` holds.
@@ -1083,7 +1104,7 @@ impl Conn {
             .blocking(move |h| h.db.read("still", |v| accounts::still(v, token)))
             .await
             .map_err(|e| self.failed(stream, &e))?
-            .ok_or_else(|| fault(FaultKind::SignIn, "this token does not work any more"))?;
+            .ok_or_else(|| self.over(stream))?;
         if !also(&w) {
             return Err(fault(
                 FaultKind::NotAllowed,

@@ -30,8 +30,13 @@ const OVERLAP: Duration = Duration::from_secs(DAY);
 /// say again that this computer is welcome: a token that was stolen and never
 /// missed would otherwise work for ever.
 const RENEWED_FOR: i64 = 366 * 24 * 3_600_000;
-/// Tokens one account can have that still work.
+/// Sign-ins one account can have that still work: a renewed token and the one
+/// before it are one.
 const TOKENS_EACH: i64 = 50;
+/// Tokens that ended, in the list a person gets of theirs.
+const ENDED_SHOWN: usize = 200;
+/// Room for that list, in bytes, so that it fits into one answer.
+const LIST: usize = 900_000;
 /// `last_used` is written at most this often, not at every request.
 const LAST_USED_EVERY: i64 = 3_600_000;
 
@@ -142,6 +147,8 @@ pub struct Who {
     /// The token works until.
     #[serde(skip)]
     pub expires: i64,
+    #[serde(skip)]
+    life: i64,
 }
 
 impl Who {
@@ -160,6 +167,12 @@ impl Who {
         self.kind == Kind::Person && !self.limited
     }
 
+    /// From when on [`renew`] replaces the token, if ever: in the last half
+    /// of the time a sign-in of its line lasts.
+    pub fn renews(&self) -> Option<i64> {
+        self.for_themselves().then(|| self.expires - self.life / 2)
+    }
+
     /// Whether [`used`] has something to write.
     pub fn due(&self) -> bool {
         self.last_used
@@ -168,7 +181,7 @@ impl Who {
 }
 
 const WHO: &str =
-    "SELECT t.id, a.id, a.kind, a.name, p.id, p.name, a.model, a.host_admin, t.limited, t.last_used, t.expires
+    "SELECT t.id, a.id, a.kind, a.name, p.id, p.name, a.model, a.host_admin, t.limited, t.last_used, t.expires, t.life
      FROM tokens AS t JOIN accounts AS a ON a.id = t.account
      JOIN accounts AS p ON p.id = coalesce(a.person, a.id)
      WHERE t.revoked IS NULL AND t.expires > ?2 AND t.invite = 0 AND a.active = 1 AND p.active = 1";
@@ -186,6 +199,7 @@ fn who(r: &Row<'_>) -> rusqlite::Result<Who> {
         limited: r.get(8)?,
         last_used: r.get(9)?,
         expires: r.get(10)?,
+        life: r.get(11)?,
     })
 }
 
@@ -291,11 +305,19 @@ pub fn visible(
     Ok(out)
 }
 
-/// Notes that a token was used. Call it only when [`Who::due`].
+/// Notes that a token was used. Call it only when [`Who::due`]. The one it
+/// renewed goes on for a day from its first use, not before: until then,
+/// nobody may know the new one.
 pub fn used(tx: &Tx<'_>, token: i64) -> std::result::Result<(), DbError> {
+    let now = now_ms();
     tx.run(
         "UPDATE tokens SET last_used = ?2 WHERE id = ?1",
-        (token, now_ms()),
+        (token, now),
+    )?;
+    tx.run(
+        "UPDATE tokens SET expires = max(created + 1, min(expires, ?2))
+         WHERE (id, line) = (SELECT after, line FROM tokens WHERE id = ?1)",
+        (token, now + ms(OVERLAP)),
     )?;
     Ok(())
 }
@@ -512,13 +534,23 @@ fn make(
     }
     check_label(label)?;
     let now = now_ms();
-    let expires = now + ms(life);
     let limits = only
         .iter()
         .map(|(r, p)| Ok((repository_id(tx, r)?, *p)))
         .collect::<Result<Vec<_>>>()?;
-    let kind = if invite { INVITE } else { FIRST };
-    let id = insert_token(tx, token, a, label, !limits.is_empty(), now, expires, kind)?;
+    let new = New {
+        account: a,
+        label,
+        limited: !limits.is_empty(),
+        now,
+        expires: now + ms(life),
+        origin: if invite {
+            Origin::Invite
+        } else {
+            Origin::Hand(None)
+        },
+    };
+    let id = insert_token(tx, token, &new)?;
     for (r, p) in limits {
         tx.run(
             "INSERT OR REPLACE INTO token_limits (token, repository, permission) VALUES (?1, ?2, ?3)",
@@ -530,71 +562,129 @@ fn make(
     Ok(id)
 }
 
-/// Whether a row is an invite, and when the first token before it was made.
-type Origin = (bool, i64);
-const FIRST: Origin = (false, 0);
-const INVITE: Origin = (true, 0);
+/// Where a token comes from. Each belongs to a line: it begins with an invite
+/// or a token made by hand, and renewing puts the next one in. Ending any of
+/// them ends the line, or whoever copied one would keep what they made of it.
+enum Origin {
+    /// An invite: a new line.
+    Invite,
+    /// Made by hand, perhaps in place of this token: a new line.
+    Hand(Option<i64>),
+    /// Out of the invite with this number.
+    Joined(i64),
+    /// In place of this token of the line, whose first was made at `born` and
+    /// lasted for `life`.
+    Renewed {
+        of: i64,
+        line: i64,
+        born: i64,
+        life: i64,
+    },
+}
 
-#[allow(clippy::too_many_arguments)]
-fn insert_token(
-    tx: &Tx<'_>,
-    token: &Token,
+struct New<'a> {
     account: i64,
-    label: &str,
+    label: &'a str,
     limited: bool,
     now: i64,
     expires: i64,
-    (invite, born): Origin,
-) -> Result<i64> {
+    origin: Origin,
+}
+
+fn insert_token(tx: &Tx<'_>, token: &Token, n: &New<'_>) -> Result<i64> {
+    let whole = n.expires - n.now;
+    let (invite, after, line, born, life) = match n.origin {
+        Origin::Invite => (true, None, 0, 0, 0),
+        Origin::Hand(before) => (false, before, 0, 0, whole),
+        Origin::Joined(invite) => (false, None, invite, 0, whole),
+        Origin::Renewed {
+            of,
+            line,
+            born,
+            life,
+        } => (false, Some(of), line, born, life),
+    };
     let live = tx
         .one(
-            "SELECT count(*) FROM tokens WHERE account = ?1 AND revoked IS NULL AND expires > ?2",
-            (account, now),
+            "SELECT count(DISTINCT line) FROM tokens
+             WHERE account = ?1 AND revoked IS NULL AND expires > ?2",
+            (n.account, n.now),
             |r| r.get::<_, i64>(0),
         )?
         .unwrap_or(0);
-    if live >= TOKENS_EACH {
+    // One more of a line that has its place takes none.
+    if line == 0 && live >= TOKENS_EACH {
         return Err(AccountError::Bad(format!(
             "this account has {live} working tokens: revoke some first"
         )));
     }
     tx.run(
-        "INSERT INTO tokens (account, hash, label, limited, created, expires, invite, born)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT INTO tokens (account, hash, label, limited, created, expires, invite, born, line, after, life)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         rusqlite::params![
-            account,
+            n.account,
             &token.hash()[..],
-            label,
-            limited,
-            now,
-            expires,
+            n.label,
+            n.limited,
+            n.now,
+            n.expires,
             invite,
-            born
+            born,
+            line,
+            after,
+            life
         ],
     )?;
-    Ok(tx.last_id())
+    let id = tx.last_id();
+    if line == 0 {
+        tx.run("UPDATE tokens SET line = id WHERE id = ?1", [id])?;
+    }
+    Ok(id)
 }
 
-/// Ends a token for good, now.
-pub fn revoke(tx: &Tx<'_>, token: i64) -> Result<()> {
-    let n = tx.run(
-        "UPDATE tokens SET revoked = ?2 WHERE id = ?1 AND revoked IS NULL",
-        (token, now_ms()),
+/// Ends the line of token `id`, of `person` and their agents if one is named.
+/// Returns what still worked of it.
+fn end_line(tx: &Tx<'_>, id: i64, person: Option<i64>) -> Result<Vec<i64>> {
+    let of = "revoked IS NULL AND line = (SELECT line FROM tokens WHERE id = ?1)
+         AND (?2 IS NULL OR account IN (SELECT id FROM accounts WHERE id = ?2 OR person = ?2))";
+    let all = tx.all(
+        &format!("SELECT id FROM tokens WHERE {of} ORDER BY id"),
+        (id, person),
+        |r| r.get(0),
     )?;
-    if n == 0 {
+    tx.run(
+        &format!("UPDATE tokens SET revoked = ?3 WHERE {of}"),
+        (id, person, now_ms()),
+    )?;
+    Ok(all)
+}
+
+fn numbers(ids: &[i64]) -> String {
+    let all: Vec<String> = ids.iter().map(ToString::to_string).collect();
+    format!("token {}", all.join(", "))
+}
+
+/// Ends a token for good, now, with all of its line: those it was renewed
+/// from, those made of it, and the invite. Returns the numbers of those that
+/// had not ended.
+pub fn revoke(tx: &Tx<'_>, token: i64) -> Result<Vec<i64>> {
+    let ended = end_line(tx, token, None)?;
+    if ended.is_empty() {
         return Err(AccountError::Missing(format!("working token {token}")));
     }
-    note(tx, "token.revoke", None, format!("token {token}"))
+    note(tx, "token.revoke", None, numbers(&ended))?;
+    Ok(ended)
 }
 
 /// Replaces a working token by `new`, with the same account, label, limits
-/// and length of life. The old one goes on for `overlap` at most, so that
-/// whatever uses it can be changed without a gap.
+/// and length of life, which begins a line of its own. The old one goes on for
+/// `overlap` at most, so that whatever uses it can be changed without a gap,
+/// and so does whatever was renewed from it, by whomever.
 pub fn rotate(tx: &Tx<'_>, old: i64, new: &Token, overlap: Duration) -> Result<i64> {
     let now = now_ms();
     let (account, label, limited, life) = tx
         .one(
-            "SELECT account, label, limited, expires - created FROM tokens
+            "SELECT account, label, limited, life FROM tokens
              WHERE id = ?1 AND revoked IS NULL AND expires > ?2 AND invite = 0",
             (old, now),
             |r| {
@@ -607,12 +697,20 @@ pub fn rotate(tx: &Tx<'_>, old: i64, new: &Token, overlap: Duration) -> Result<i
             },
         )?
         .ok_or_else(|| AccountError::Missing(format!("working token {old}")))?;
-    let id = insert_token(tx, new, account, &label, limited, now, now + life, FIRST)?;
+    let made = New {
+        account,
+        label: &label,
+        limited,
+        now,
+        expires: now + life,
+        origin: Origin::Hand(Some(old)),
+    };
+    let id = insert_token(tx, new, &made)?;
     copy_limits(tx, old, id)?;
-    let until = now + i64::try_from(overlap.as_millis()).unwrap_or(0);
     tx.run(
-        "UPDATE tokens SET expires = max(created + 1, min(expires, ?2)) WHERE id = ?1",
-        (old, until),
+        "UPDATE tokens SET expires = max(created + 1, min(expires, ?2))
+         WHERE line = (SELECT line FROM tokens WHERE id = ?1)",
+        (old, now.saturating_add(ms(overlap))),
     )?;
     note(tx, "token.rotate", None, format!("token {old} by {id}"))?;
     Ok(id)
@@ -668,7 +766,7 @@ pub fn join(
     };
     if used {
         // By this very token, then: nobody else can know it.
-        return Ok(sign_in(tx, new)?.filter(|w| w.account == account));
+        return in_line(tx, new, invite);
     }
     let label = label.unwrap_or(&usual_label);
     check_label(label)?;
@@ -676,8 +774,15 @@ pub fn join(
         "UPDATE tokens SET revoked = ?2 WHERE id = ?1",
         (invite, now),
     )?;
-    let expires = now + ms(usual(kind));
-    let id = insert_token(tx, new, account, label, limited, now, expires, FIRST)?;
+    let made = New {
+        account,
+        label,
+        limited,
+        now,
+        expires: now + ms(usual(kind)),
+        origin: Origin::Joined(invite),
+    };
+    let id = insert_token(tx, new, &made)?;
     copy_limits(tx, invite, id)?;
     noted(
         tx,
@@ -689,52 +794,90 @@ pub fn join(
     Ok(sign_in(tx, new)?)
 }
 
+/// Who `token` belongs to, if it works and is of the line `line`.
+fn in_line(tx: &Tx<'_>, token: &Token, line: i64) -> Result<Option<Who>> {
+    let Some(w) = sign_in(tx, token)? else {
+        return Ok(None);
+    };
+    let its: Option<i64> = tx.one("SELECT line FROM tokens WHERE id = ?1", [w.token], |r| {
+        r.get(0)
+    })?;
+    Ok((its == Some(line)).then_some(w))
+}
+
 /// Makes `new` in place of the token `w` signed in with, for a person only: an
-/// agent's ends when it ends. The old one goes on for a day.
+/// agent's ends when it ends. It lasts as long as the first of its line did.
+/// The old one goes on for a day after the new one was used; until then it may
+/// ask again, for the same token or, if that one was lost, for another, which
+/// then takes its place.
 pub fn renew(tx: &Tx<'_>, w: &Who, new: &Token, from: &str) -> Result<Who> {
+    let bad = |m: &str| Err(AccountError::Bad(m.into()));
     let now = now_ms();
-    if let Some(done) = sign_in(tx, new)?.filter(|n| n.account == w.account) {
+    let Some(begins) = w.renews() else {
+        return bad("an agent's token is not renewed: its person makes another");
+    };
+    let (label, limited, created, born, line, life) = tx
+        .one(
+            "SELECT label, limited, created, born, line, life FROM tokens WHERE id = ?1",
+            [w.token],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, bool>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                ))
+            },
+        )?
+        .ok_or_else(|| AccountError::Missing("such token".into()))?;
+    if let Some(done) = in_line(tx, new, line)? {
         return Ok(done);
     }
-    let old = tx.one(
-        "SELECT label, limited, created, born FROM tokens WHERE id = ?1",
-        [w.token],
-        |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, bool>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, i64>(3)?,
-            ))
-        },
-    )?;
-    let Some((label, limited, created, born)) = old.filter(|_| w.for_themselves()) else {
-        return Err(AccountError::Bad(
-            "an agent's token is not renewed: its person makes another".into(),
-        ));
-    };
-    let born = if born == 0 { created } else { born };
-    let expires = (now + ms(USUAL.0)).min(born + RENEWED_FOR);
-    if expires <= w.expires {
-        return Err(AccountError::Bad(
-            "this computer joined a year ago: ask for a new invite".into(),
-        ));
+    let known = "SELECT 1 FROM tokens WHERE hash = ?1";
+    if tx.one(known, [&new.hash()[..]], |_| Ok(()))?.is_some() {
+        return bad("this token was given out before: choose another");
     }
-    let id = insert_token(
-        tx,
-        new,
-        w.account,
-        &label,
+    let replaced = "SELECT 1 FROM tokens AS n JOIN tokens AS o ON o.id = n.after
+         WHERE o.line = ?1 AND n.line <> ?1";
+    if tx.one(replaced, [line], |_| Ok(()))?.is_some() {
+        return bad("who runs the host has replaced this sign-in: ask them for the new one");
+    }
+    // Whose the later one is, only its owner knows. It stays; this one ends.
+    let later = "SELECT 1 FROM tokens WHERE after = ?1 AND last_used IS NOT NULL";
+    if tx.one(later, [w.token], |_| Ok(()))?.is_some() {
+        return bad(
+            "this sign-in was renewed already, and the new one is in use elsewhere. If that is not you, end it with `sc host revoke`; then ask for a new invite",
+        );
+    }
+    if now < begins {
+        return bad("a sign-in is renewed in the last half of its time, not before");
+    }
+    let born = if born == 0 { created } else { born };
+    let expires = (now + life).min(born + RENEWED_FOR);
+    if expires <= w.expires {
+        return bad("this computer joined a year ago: ask for a new invite");
+    }
+    // What is left are one this renewed and nobody used, and one before it.
+    tx.run(
+        "UPDATE tokens SET revoked = ?3 WHERE line = ?1 AND id <> ?2 AND revoked IS NULL",
+        (line, w.token, now),
+    )?;
+    let made = New {
+        account: w.account,
+        label: &label,
         limited,
         now,
         expires,
-        (false, born),
-    )?;
-    copy_limits(tx, w.token, id)?;
-    tx.run(
-        "UPDATE tokens SET expires = max(created + 1, min(expires, ?2)) WHERE id = ?1",
-        (w.token, now + ms(OVERLAP)),
-    )?;
+        origin: Origin::Renewed {
+            of: w.token,
+            line,
+            born,
+            life,
+        },
+    };
+    let id = insert_token(tx, new, &made)?;
     noted(
         tx,
         "token.renew",
@@ -745,17 +888,24 @@ pub fn renew(tx: &Tx<'_>, w: &Who, new: &Token, from: &str) -> Result<Who> {
     sign_in(tx, new)?.ok_or_else(|| AccountError::Missing("such token".into()))
 }
 
-/// The tokens of the person `w` and of their agents, for that person.
+/// The sign-ins of the person `w` and of their agents, for that person: one
+/// for each line, those that work first and all of them, then those that
+/// ended last.
 pub fn own_tokens(v: &View<'_>, w: &Who) -> std::result::Result<Vec<sc::sync::TokenLine>, DbError> {
     let now = now_ms();
-    v.all(
-        "SELECT t.id, a.name, t.label, t.expires, t.revoked, t.last_used, t.invite
+    let all = v.all(
+        "SELECT t.id, a.name, t.label, t.expires, t.revoked, t.invite,
+                (SELECT max(last_used) FROM tokens WHERE line = t.line),
+                t.line = (SELECT line FROM tokens WHERE id = ?2)
          FROM tokens AS t JOIN accounts AS a ON a.id = t.account
-         WHERE a.id = ?1 OR a.person = ?1 ORDER BY t.id DESC LIMIT 200",
-        [w.person],
+         WHERE (a.id = ?1 OR a.person = ?1) AND t.id =
+             (SELECT id FROM tokens WHERE line = t.line
+              ORDER BY revoked IS NULL AND expires > ?3 DESC, id DESC LIMIT 1)
+         ORDER BY t.revoked IS NULL AND t.expires > ?3 DESC, t.id DESC",
+        (w.person, w.token, now),
         |r| {
-            let (id, expires): (i64, i64) = (r.get(0)?, r.get(3)?);
-            let state = match (r.get::<_, Option<i64>>(4)?, r.get::<_, bool>(6)?) {
+            let expires: i64 = r.get(3)?;
+            let state = match (r.get::<_, Option<i64>>(4)?, r.get::<_, bool>(5)?) {
                 (Some(_), true) => "used",
                 (Some(_), false) => "revoked",
                 _ if expires <= now => "expired",
@@ -763,33 +913,40 @@ pub fn own_tokens(v: &View<'_>, w: &Who) -> std::result::Result<Vec<sc::sync::To
                 (None, false) => "works",
             };
             Ok(sc::sync::TokenLine {
-                id,
+                id: r.get(0)?,
                 account: r.get(1)?,
                 label: r.get(2)?,
                 state: state.into(),
                 expires,
-                last_used: r.get(5)?,
-                this: id == w.token,
+                last_used: r.get(6)?,
+                this: r.get(7)?,
             })
         },
-    )
+    )?;
+    let (mut ended, mut room) = (0, LIST);
+    let fits = |t: &sc::sync::TokenLine| {
+        ended += usize::from(!matches!(&*t.state, "works" | "invite"));
+        // A quote or backslash takes two bytes, the rest of a line under 200.
+        let size = 200 + 2 * (t.account.len() + t.label.len());
+        let ok = ended <= ENDED_SHOWN && size <= room;
+        room = room.saturating_sub(size);
+        ok
+    };
+    Ok(all.into_iter().take_while(fits).collect())
 }
 
-/// Ends token `id` at the wish of the person `w` it belongs to, or whose
-/// agent it belongs to. Whoever stole a token could end the others with it;
-/// that is worth less than being able to end a stolen one from anywhere.
+/// Ends token `id`, with all of its line, at the wish of the person `w` it
+/// belongs to, or whose agent it belongs to. Whoever stole a token could end
+/// the others with it; that is worth less than being able to end a stolen one
+/// from anywhere.
 pub fn revoke_own(tx: &Tx<'_>, w: &Who, id: i64, from: &str) -> Result<()> {
-    let n = tx.run(
-        "UPDATE tokens SET revoked = ?2 WHERE id = ?1 AND revoked IS NULL
-         AND account IN (SELECT id FROM accounts WHERE id = ?3 OR person = ?3)",
-        (id, now_ms(), w.person),
-    )?;
-    if n == 0 {
+    let ended = end_line(tx, id, Some(w.person))?;
+    if ended.is_empty() {
         return Err(AccountError::Missing(format!(
             "working token {id} of yours"
         )));
     }
-    noted(tx, "token.revoke", &w.name, from, format!("token {id}"))
+    noted(tx, "token.revoke", &w.name, from, numbers(&ended))
 }
 
 /// Takes from `new`, a database just restored, every right that `now`, the
@@ -858,14 +1015,17 @@ pub struct TokenInfo {
     pub last_used: Option<i64>,
     /// Only good for [`join`].
     pub invite: bool,
+    /// The number of the first of its line: ending one ends all with the same.
+    pub line: i64,
 }
 
-/// Every token, newest first.
+/// Every token: first those that work, then the others, each newest first.
 pub fn tokens(v: &View<'_>) -> std::result::Result<Vec<TokenInfo>, DbError> {
     v.all(
-        "SELECT t.id, a.name, t.label, t.created, t.expires, t.revoked, t.last_used, t.invite
-         FROM tokens AS t JOIN accounts AS a ON a.id = t.account ORDER BY t.id DESC LIMIT 10000",
-        [],
+        "SELECT t.id, a.name, t.label, t.created, t.expires, t.revoked, t.last_used, t.invite, t.line
+         FROM tokens AS t JOIN accounts AS a ON a.id = t.account
+         ORDER BY t.revoked IS NULL AND t.expires > ?1 DESC, t.id DESC LIMIT 10000",
+        [now_ms()],
         |r| {
             Ok(TokenInfo {
                 id: r.get(0)?,
@@ -876,6 +1036,7 @@ pub fn tokens(v: &View<'_>) -> std::result::Result<Vec<TokenInfo>, DbError> {
                 revoked: r.get(5)?,
                 last_used: r.get(6)?,
                 invite: r.get(7)?,
+                line: r.get(8)?,
             })
         },
     )

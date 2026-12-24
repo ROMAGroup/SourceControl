@@ -104,6 +104,8 @@ pub struct Client {
     pub who: Option<String>,
     /// When the token stops working, in ms since 1970.
     pub expires: Option<i64>,
+    /// From when on it can be renewed.
+    pub(crate) renews: Option<i64>,
 }
 
 impl Client {
@@ -158,13 +160,14 @@ impl Client {
             stream: 0,
             who: None,
             expires: None,
+            renews: None,
         };
         let hello = Hello {
             protocol: PROTOCOL,
             token,
         };
         let w: Welcome = c.exchange(Kind::Hello, Kind::Hello, 0, &hello).await?;
-        (c.who, c.expires) = (w.who, w.expires);
+        (c.who, c.expires, c.renews) = (w.who, w.expires, w.renews);
         Ok(c)
     }
 

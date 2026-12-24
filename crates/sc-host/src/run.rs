@@ -291,6 +291,7 @@ pub fn ask_here(what: Question, data: &Path) -> Result<Answer, AccountError> {
         tls_name: setup::TLS_NAME.into(),
         ca,
         token: String::new(),
+        next: None,
         client: None,
     }
     .way()

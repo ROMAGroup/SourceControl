@@ -41,6 +41,10 @@ pub(crate) const STEPS: &[Step] = &[
         name: "invites",
         sql: include_str!("migrations/0006_invites.sql"),
     },
+    Step {
+        name: "lines",
+        sql: include_str!("migrations/0007_lines.sql"),
+    },
 ];
 
 /// What identifies a step's text, whatever line endings a checkout gave it.
@@ -215,6 +219,37 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(left, 0, "half a step stayed");
+        }
+    }
+
+    /// T266: tokens from before begin a line each, with their own length, and
+    /// nothing moves one to another line afterwards.
+    #[test]
+    fn t266_tokens_from_before_there_were_lines_get_one_each() {
+        let mut c = at(&STEPS[..6]);
+        c.execute_batch(
+            "INSERT INTO accounts (id, kind, name, max_bytes, created) VALUES (1, 'person', 'ada', 0, 1);
+             INSERT INTO tokens (id, account, hash, label, limited, created, expires, invite, born) VALUES
+                 (3, 1, randomblob(32), '', 0, 100, 900, 1, 0),
+                 (4, 1, randomblob(32), '', 0, 100, 700, 0, 0),
+                 (9, 1, randomblob(32), '', 0, 500, 900, 0, 100);
+             UPDATE tokens SET revoked = 5 WHERE id = 3;",
+        )
+        .unwrap();
+        migrate(&mut c, 6, STEPS).unwrap();
+        let mut q = c
+            .prepare("SELECT id, line, life, after FROM tokens ORDER BY id")
+            .unwrap();
+        type Row = (i64, i64, i64, Option<i64>);
+        let all: Vec<Row> = q
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(all, [(3, 3, 0, None), (4, 4, 600, None), (9, 9, 400, None)]);
+        for set in ["line = 3", "life = 601", "after = 3"] {
+            let sql = format!("UPDATE tokens SET {set} WHERE id = 4");
+            assert!(c.execute(&sql, []).is_err(), "{set}");
         }
     }
 

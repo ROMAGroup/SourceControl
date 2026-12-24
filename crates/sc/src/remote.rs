@@ -168,6 +168,20 @@ fn split(url: &str) -> Option<(String, u16, String)> {
     (!name.is_empty() && port != 0).then(|| (name.to_string(), port, repository.to_string()))
 }
 
+/// Signs in to the joined host `name`: with the token that is to take the
+/// place of the present one, if that one is over.
+async fn sign_in(name: &str, k: Known) -> Result<(Client, String)> {
+    let way = k.way()?;
+    match (Client::through(&way, Some(k.token.clone())).await, k.next) {
+        (Err(HostError::Fault(f)), Some(next)) if f.kind == FaultKind::SignIn => {
+            let c = Client::through(&way, Some(next.clone())).await?;
+            crate::hosts::step_on(name, &next)?;
+            Ok((c, next))
+        }
+        (c, _) => Ok((c?, k.token)),
+    }
+}
+
 impl Remote {
     /// The repository `url` names: on a host this person joined, or one whose
     /// CA and token are in the environment. Neither is ever part of the
@@ -242,15 +256,17 @@ impl Remote {
         loop {
             self.moved.set(false);
             let done: Result<T> = async {
-                let way = match &self.at {
-                    Where::Address(a, own) => a.way(own.as_ref())?,
-                    Where::Known(_, k) => k.way()?,
+                let (name, k) = match &self.at {
+                    Where::Address(a, own) => {
+                        let way = a.way(own.as_ref())?;
+                        let mut c = Client::through(&way, Some(self.token.clone())).await?;
+                        return f(&mut c).await;
+                    }
+                    Where::Known(name, k) => (name, crate::hosts::latest(name, k)),
                 };
-                let mut c = Client::through(&way, Some(self.token.clone())).await?;
+                let (mut c, token) = sign_in(name, k).await?;
                 let done = f(&mut c).await?;
-                if let Where::Known(name, _) = &self.at {
-                    crate::hosts::keep_signed_in(name, &mut c).await;
-                }
+                crate::hosts::keep_signed_in(name, &token, &mut c).await;
                 Ok(done)
             }
             .await;
