@@ -58,6 +58,7 @@ sc remote sc://studio/game           # for a repository you have already
   work, 2 anything else.
 
 ## Running it
+Step by step from an empty machine, with a checklist: [host-setup.md](host-setup.md).
 ```sh
 export SC_HOST_DATA=/var/lib/sc-host/data SC_HOST_LISTEN=0.0.0.0:7420
 sc-host setup --name studio --at host.example --at 192.0.2.7   # once

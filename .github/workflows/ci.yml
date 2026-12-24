@@ -63,7 +63,7 @@ jobs:
           getent ahosts api.github.com
           if getent ahosts api.github.com | grep -q '^127\.'; then
             sudo sed -i '/api\.github\.com/d' /etc/hosts
-            echo '140.82.112.6 api.github.com' | sudo tee -a /etc/hosts
+            echo '140.82.112.3 api.github.com' | sudo tee -a /etc/hosts
             getent ahosts api.github.com
           fi
       - run: cargo xtask check outside

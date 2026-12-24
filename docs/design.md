@@ -314,8 +314,8 @@ Decided by the studio lead, 2026-12-22: SourceControl's home is **a machine
 ROMA runs itself**, the studio's own "cloud". GitHub is a place it reads from
 and keeps in step with, never the main home. The agent program (harness) may
 run on another computer, and the host passes results back to it. The host is
-`crates/sc-host` ([host.md](host.md)); what is built must not stand in its
-way.
+`crates/sc-host` ([host.md](host.md), [host-setup.md](host-setup.md)); what is
+built must not stand in its way.
 
 Rules for new work:
 - **Do not assume one computer.** The repository, the person, the GitHub
