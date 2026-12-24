@@ -17,7 +17,7 @@ use super::*;
 use crate::crypto::{Key, SEAL_OVERHEAD};
 use crate::ring::{self, Me, Opened, Person, Ring, RingError};
 use crate::vault::CHUNK_SIZE;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 /// The branch with the encrypted private files.
@@ -31,6 +31,11 @@ const SEALED_CHUNK: u64 = (CHUNK_SIZE + SEAL_OVERHEAD) as u64;
 /// A pack is ended when it has this much, so that a large commit can go on
 /// after a break and fits wherever a file fits.
 const PART: u64 = if cfg!(test) { 3 << 20 } else { 512 << 20 };
+/// How far the number of a ring may be above the one before it. A team whose
+/// host was put back from an older backup, or that goes to a new one, is ahead
+/// of it. Nobody gets near the last number there is, after which nobody could
+/// change anything: that would take four thousand million rings.
+const RING_JUMP: u64 = 1 << 32;
 /// So nothing in the branch is taken for private by its own rules.
 const VISIBILITY: &str = "public **\n";
 
@@ -66,8 +71,6 @@ pub struct Absorbed {
     pub broken: usize,
     /// A ring waits that says it is from this person, whom nobody here knows.
     pub stranger: Option<Person>,
-    /// There are rings, and none of them is for this person.
-    pub left_out: bool,
 }
 
 fn aad(repo: &str, token: &str, salt: &[u8], chunk: u64, last: bool) -> Vec<u8> {
@@ -267,18 +270,38 @@ impl Read for PackReader<'_, '_> {
 }
 
 /// Whether an error is about what stands in a pack, not about this computer.
+/// One about the vault never is: see [`FromPack`].
 fn is_bad_pack(e: &RepoError) -> bool {
+    match e {
+        RepoError::Corrupt(_) => true,
+        RepoError::Io(e) => is_bad_read(e),
+        _ => false,
+    }
+}
+
+fn is_bad_read(io: &io::Error) -> bool {
     use io::ErrorKind::{InvalidData, UnexpectedEof};
-    let io = match e {
-        RepoError::Corrupt(_) => return true,
-        RepoError::Io(e) | RepoError::Vault(VaultError::Io(e)) => e,
-        _ => return false,
-    };
     let about = |e: &(dyn std::error::Error + Send + Sync + 'static)| {
         matches!(e.downcast_ref(), Some(VaultError::Corrupt(_)))
             || e.downcast_ref().is_some_and(is_bad_pack)
     };
     matches!(io.kind(), InvalidData | UnexpectedEof) || io.get_ref().is_some_and(about)
+}
+
+/// A file read from a pack on its way into the vault. The vault says "damaged"
+/// of such a file in the same words as of its own, so this notes whose fault
+/// it was.
+struct FromPack<'c, R> {
+    from: R,
+    bad: &'c Cell<bool>,
+}
+
+impl<R: Read> Read for FromPack<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.from
+            .read(buf)
+            .inspect_err(|e| self.bad.set(is_bad_read(e)))
+    }
 }
 
 fn pack_dir(token: &str) -> String {
@@ -303,11 +326,18 @@ fn under<'t>(
         .take_while(move |(p, _)| p.starts_with(dir))
 }
 
+fn ring_number(path: &str) -> Option<u64> {
+    number(path.strip_prefix("r/")?.split('/').next()?)
+}
+
 fn newest_ring(tree: &BTreeMap<String, String>) -> u64 {
-    under(tree, "r/")
-        .filter_map(|(p, _)| number(p.split('/').nth(1)?))
-        .max()
-        .unwrap_or(0)
+    let all = under(tree, "r/").filter_map(|(p, _)| ring_number(p));
+    all.max().unwrap_or(0)
+}
+
+/// Whether ring `n` has something for `who`, as it has for whoever makes one.
+fn has_member(tree: &BTreeMap<String, String>, n: u64, who: Person) -> bool {
+    tree.contains_key(&format!("r/{n}/{}", who.short()))
 }
 
 impl Repo {
@@ -392,9 +422,33 @@ impl Repo {
         Ok(at.files.contains_key("0"))
     }
 
-    /// Takes the newest ring that is for this person and from someone they
-    /// know: a member of the ring they have, or without one, anybody they
-    /// accepted. `also` counts as known in any case.
+    /// The rings for this person from number `from` on, the oldest first.
+    fn rings_for<'t>(
+        tree: &'t BTreeMap<String, String>,
+        me: &Me,
+        from: u64,
+    ) -> BTreeMap<u64, &'t String> {
+        let file = me.public.short();
+        under(tree, "r/")
+            .filter(|(p, _)| p.split('/').nth(2) == Some(&file))
+            .filter_map(|(p, blob)| Some((ring_number(p)?, blob)))
+            .filter(|(n, _)| *n >= from)
+            .collect()
+    }
+
+    fn ring_bytes(&self, blob: &str) -> Result<Vec<u8>> {
+        Ok(self.object_piece(blob, BLOB_HEAD.len() as u64, 4 << 20)?.1)
+    }
+
+    /// Goes up from the ring this person has to the newest one, step by step.
+    /// Each counts only if a member of the one right before it made it, so
+    /// whoever was taken out in one can make none after it, also for someone
+    /// who was away meanwhile. Without a ring, anybody they accepted in this
+    /// repository can make the first. What does not read or is from someone
+    /// else is passed over: whoever may push can put it there.
+    ///
+    /// `also` is someone this person accepts right now. They count too, unless
+    /// a ring on the way takes them out.
     fn take_ring(
         &self,
         v: &Vault,
@@ -403,46 +457,77 @@ impl Repo {
         also: Option<Person>,
         found: &mut Absorbed,
     ) -> Result<Option<Ring>> {
-        let mut mine = Ring::find(v, &self.id)?;
-        let known = ring::known(v)?;
-        let file = me.public.short();
-        let mut all: Vec<(u64, &String)> = under(tree, "r/")
-            .filter_map(|(p, blob)| {
-                let mut parts = p.split('/').skip(1);
-                let n = number(parts.next()?)?;
-                (parts.next()? == file).then_some((n, blob))
-            })
-            .collect();
-        all.sort_unstable_by_key(|r| std::cmp::Reverse(r.0));
-        let have = mine.as_ref().map_or(0, |r| r.number);
-        found.left_out = newest_ring(tree) > 0 && all.is_empty() && mine.is_none();
-        for (n, blob) in all {
-            if n <= have {
-                break;
-            }
-            let (_, raw) = self.object_piece(blob, BLOB_HEAD.len() as u64, 4 << 20)?;
+        let had = Ring::find(v, &self.id)?;
+        let known = ring::known(v, &self.id)?;
+        let mut mine = had.clone();
+        let mut out: BTreeSet<Person> = BTreeSet::new();
+        let have = had.as_ref().map_or(1, |r| r.number);
+        for (n, blob) in Self::rings_for(tree, me, have) {
             let trusted = |p: Person| {
-                also == Some(p)
+                // Only this person's own key makes one that is from them, and
+                // `sc` may have been stopped before it was kept.
+                p == me.public
+                    || also == Some(p) && !out.contains(&p)
                     || match &mine {
-                        Some(r) => r.members.values().any(|m| *m == p),
+                        Some(r) => r.has(p),
                         None => known.values().any(|k| *k == p),
                     }
             };
-            match Ring::open(me, trusted, &self.id, n, &raw) {
-                Ok(Opened::Ring(r)) => {
-                    r.keep(v)?;
-                    mine = Some(*r);
+            match Ring::open(me, trusted, &self.id, n, &self.ring_bytes(blob)?) {
+                Ok(Opened::Ring(mut r)) => {
                     found.stranger = None;
-                    break;
+                    mine = Some(match mine {
+                        // Another one than this person's with the same number:
+                        // each made it from the one before. Theirs stays.
+                        Some(mut m) if m.number == n => {
+                            m.learn(&r);
+                            m
+                        }
+                        Some(m) => {
+                            out.extend(m.members.values().filter(|p| !r.has(**p)));
+                            r.learn(&m);
+                            *r
+                        }
+                        None => *r,
+                    });
                 }
-                Ok(Opened::Stranger(p)) => {
-                    found.stranger.get_or_insert(p);
-                }
-                // Anybody who may push can put rubbish there.
-                Err(_) => {}
+                Ok(Opened::Stranger(p)) if has_member(tree, n, p) => found.stranger = Some(p),
+                Ok(Opened::Stranger(_)) | Err(_) => {}
             }
         }
+        if let Some(r) = &mine
+            && !had.is_some_and(|h| h.number == r.number && h.same(r))
+        {
+            r.keep(v)?;
+        }
         Ok(mine)
+    }
+
+    /// Whether the shared side has `ring` as this person has it, for them.
+    pub fn has_ring(&self, me: &Me, ring: &Ring) -> Result<bool> {
+        let tree = self.sealed_tree(self.sealed_tip()?.as_deref())?;
+        let all = Self::rings_for(&tree, me, ring.number);
+        let Some(blob) = all.get(&ring.number) else {
+            return Ok(false);
+        };
+        let raw = self.ring_bytes(blob)?;
+        // Whoever made it: it has the same keys, so it is that one.
+        let there = Ring::open(me, |_| true, &self.id, ring.number, &raw);
+        Ok(matches!(there, Ok(Opened::Ring(r)) if r.same(ring)))
+    }
+
+    /// Whether somebody seems to have private files here already: there is a
+    /// ring that is not plainly rubbish. Whoever makes the first one is in it.
+    pub fn someones_ring(&self) -> Result<bool> {
+        let tree = self.sealed_tree(self.sealed_tip()?.as_deref())?;
+        for (p, blob) in under(&tree, "r/") {
+            if let Some(who) = Ring::maker(&self.ring_bytes(blob)?)
+                && ring_number(p).is_some_and(|n| has_member(&tree, n, who))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Opens the encrypted private files here that this vault does not have
@@ -470,21 +555,22 @@ impl Repo {
         // A commit's files can be in the packs of those before it.
         let mut waiting = Vec::new();
         for (token, blobs) in parts {
-            match self.open_packs(v, &ring, token, &blobs) {
-                Ok(Some(f)) => waiting.push((token, f)),
-                Ok(None) => found.locked += 1,
-                // Or one bad push would keep everybody from pulling.
-                Err(e) if is_bad_pack(&e) => found.broken += 1,
-                Err(e) => return Err(e),
+            let (files, locked) = self.open_packs(v, &ring, token, &blobs)?;
+            match files {
+                Some(f) => waiting.push((token, f, locked)),
+                None if locked => found.locked += 1,
+                None => found.broken += 1,
             }
         }
         let mut whole = Vec::new();
-        for (token, files) in waiting {
+        for (token, files, locked) in waiting {
             let names = files.values().map(|h| blob_name(&self.id, h)).collect();
             if v.missing(names)?.is_empty() {
                 let raw = serde_json::to_vec(&PrivateManifest { files })
                     .map_err(|e| RepoError::Corrupt(e.to_string()))?;
                 whole.push((manifest_name(&self.id, token), raw));
+            } else if locked {
+                found.locked += 1;
             } else {
                 found.broken += 1;
             }
@@ -501,55 +587,78 @@ impl Repo {
     }
 
     /// Puts what the packs of one commit hold into the vault. Returns the
-    /// commit's private files, or `None` if the ring lacks a key for them.
+    /// commit's private files, if a pack lists them, and whether the ring lacks
+    /// a key for one. A pack that is not what `sc` puts there is passed over:
+    /// whoever may push can add one, and the others may have all there is.
     fn open_packs(
         &self,
         v: &Vault,
         ring: &Ring,
         token: &str,
         blobs: &[&String],
-    ) -> Result<Option<BTreeMap<String, String>>> {
+    ) -> Result<(Option<BTreeMap<String, String>>, bool)> {
         let mut files = None;
         let mut locked = false;
         for blob in blobs {
-            let Some(pack) = Pack::of(self, blob, token, ring)? else {
-                locked = true;
-                continue;
-            };
-            let (head, mut at) = pack.head()?;
-            files = files.or(head.files);
-            let mut there = Vec::new();
-            for (h, len) in head.blobs {
-                there.push((h, at, len));
-                at += len;
-            }
-            let names = there.iter().map(|b| blob_name(&self.id, &b.0)).collect();
-            let new: HashSet<String> = v.missing(names)?.into_iter().collect();
-            let items: Vec<(String, vault::Source)> = there
-                .iter()
-                .map(|(h, at, len)| (blob_name(&self.id, h), h, *at, *len))
-                .filter(|b| new.contains(&b.0))
-                .map(|(name, h, at, len)| {
-                    let pack = &pack;
-                    let open = move || -> io::Result<Box<dyn Read + '_>> {
-                        Ok(Box::new(stream::HashFrom {
-                            from: pack.at(at).take(len),
-                            hash: blake3::Hasher::new(),
-                            want: h.clone(),
-                        }))
-                    };
-                    (name, vault::Source::Open(Box::new(open)))
-                })
-                .collect();
-            if !items.is_empty() {
-                v.put_all(&items)?;
+            match self.open_pack(v, ring, token, blob) {
+                Ok(Some(f)) => files = files.or(f),
+                Ok(None) => locked = true,
+                // Or one bad push would keep everybody from pulling.
+                Err(e) if is_bad_pack(&e) => {}
+                Err(e) => return Err(e),
             }
         }
-        if locked {
+        Ok((files, locked))
+    }
+
+    /// One of them: the list in it, if it has one. `None`: there is no key.
+    #[allow(clippy::type_complexity)]
+    fn open_pack(
+        &self,
+        v: &Vault,
+        ring: &Ring,
+        token: &str,
+        blob: &str,
+    ) -> Result<Option<Option<BTreeMap<String, String>>>> {
+        let Some(pack) = Pack::of(self, blob, token, ring)? else {
             return Ok(None);
+        };
+        let (head, mut at) = pack.head()?;
+        let mut there = Vec::new();
+        for (h, len) in head.blobs {
+            there.push((h, at, len));
+            at += len;
         }
-        let none = || RepoError::Corrupt("private files without a list of them".into());
-        files.ok_or_else(none).map(Some)
+        let names = there.iter().map(|b| blob_name(&self.id, &b.0)).collect();
+        let new: HashSet<String> = v.missing(names)?.into_iter().collect();
+        let bad = Cell::new(false);
+        let items: Vec<(String, vault::Source)> = there
+            .iter()
+            .map(|(h, at, len)| (blob_name(&self.id, h), h, *at, *len))
+            .filter(|b| new.contains(&b.0))
+            .map(|(name, h, at, len)| {
+                let (pack, bad) = (&pack, &bad);
+                let open = move || -> io::Result<Box<dyn Read + '_>> {
+                    let from = stream::HashFrom {
+                        from: pack.at(at).take(len),
+                        hash: blake3::Hasher::new(),
+                        want: h.clone(),
+                    };
+                    Ok(Box::new(FromPack { from, bad }))
+                };
+                (name, vault::Source::Open(Box::new(open)))
+            })
+            .collect();
+        if !items.is_empty() {
+            let put = v.put_all(&items);
+            if let Err(e) = put {
+                return Err(match bad.get() {
+                    true => RepoError::Corrupt(e.to_string()),
+                    false => e.into(),
+                });
+            }
+        }
+        Ok(Some(head.files))
     }
 
     fn lacking_path(&self) -> PathBuf {
@@ -654,11 +763,24 @@ impl Repo {
         let tip = self.sealed_tip()?;
         let mut tree = self.sealed_tree(tip.as_deref())?;
         let before = tree.len();
-        if ring.number > newest_ring(&tree) {
+        let mut at = newest_ring(&tree);
+        if ring.number > at {
+            let mut last = String::new();
             for who in ring.members.values() {
                 let raw = ring.seal(me, *who)?;
-                let id = self.put_stream(|out| Ok(out.write_all(&raw)?))?;
-                tree.insert(format!("r/{}/{}", ring.number, who.short()), id);
+                last = self.put_stream(|out| Ok(out.write_all(&raw)?))?;
+                tree.insert(format!("r/{}/{}", ring.number, who.short()), last.clone());
+            }
+            // Further than one step may go: something at each step between. It
+            // opens for nobody under that number.
+            if (ring.number - at) / RING_JUMP > 10_000 {
+                return Err(RepoError::Usage(
+                    "the list of who can read the private files has a number far beyond any other: whoever made it did so on purpose".into(),
+                ));
+            }
+            while ring.number - at > RING_JUMP {
+                at += RING_JUMP;
+                tree.insert(format!("r/{at}/{}", me.public.short()), last.clone());
             }
         }
         let key = ring.newest()?;
@@ -758,9 +880,11 @@ impl Repo {
 
     /// The rule of the shared side for [`SEALED`], in place of all others:
     /// one line of commits, each of which only adds encrypted files where they
-    /// belong. Whoever may push can add rubbish there, but take nothing away
-    /// and hide nothing readable. (`self` has the objects.)
-    pub(super) fn check_sealed(&self, old: Option<&str>, tip: &str) -> Result<()> {
+    /// belong, a commit's packs and a ring all at once: nothing is ever put
+    /// beside what is there. Whoever may push can add rubbish there, but take
+    /// nothing away and hide nothing readable. An agent changes nothing about
+    /// who can read. (`self` has the objects.)
+    pub(super) fn check_sealed(&self, old: Option<&str>, tip: &str, by: &By) -> Result<()> {
         let no = |what: &str| {
             RepoError::Usage(format!(
                 "{SEALED} is where `sc` keeps encrypted private files, and it {what}: push private files with `sc push`"
@@ -787,8 +911,24 @@ impl Repo {
             if before.iter().any(|(p, b)| now.get(p) != Some(b)) {
                 return Err(no("only ever grows"));
             }
-            let next = newest_ring(&before) + 1;
-            for (p, blob) in now.iter().filter(|(p, _)| !before.contains_key(*p)) {
+            let new = || now.iter().filter(|(p, _)| !before.contains_key(*p));
+            let rings: BTreeSet<u64> = new().filter_map(|(p, _)| ring_number(p)).collect();
+            if by.agent.is_some() && !rings.is_empty() {
+                return Err(RepoError::Governance(
+                    "who can read the private files is a person's decision, not an agent's: a person sends the first private file, shares and removes".into(),
+                ));
+            }
+            let mut last = newest_ring(&before);
+            for n in rings {
+                if n <= last {
+                    return Err(no("takes a ring only as a whole, after the ones there"));
+                }
+                if n - last > RING_JUMP {
+                    return Err(no("takes no ring with a number that far ahead"));
+                }
+                last = n;
+            }
+            for (p, blob) in new() {
                 let parts: Vec<&str> = p.split('/').collect();
                 let begins: &[u8] = match parts[..] {
                     ["p", ab, t, n]
@@ -796,10 +936,16 @@ impl Repo {
                             && t[..2] == *ab
                             && number(n).is_some_and(|n| n < 10_000) =>
                     {
+                        let dir = pack_dir(t);
+                        if under(&before, &dir).next().is_some()
+                            || !now.contains_key(&format!("{dir}0"))
+                        {
+                            return Err(no("takes the private files of a commit once and whole"));
+                        }
                         PACK
                     }
                     ["r", n, who]
-                        if number(n).is_some_and(|n| n > 0 && n <= next)
+                        if number(n).is_some_and(|n| n > 0)
                             && who.len() == 16
                             && who.bytes().all(|b| b.is_ascii_hexdigit()) =>
                     {
@@ -851,7 +997,7 @@ mod tests {
         let at = d.path().join("r");
         let r = match id {
             None => Repo::init(&at).unwrap(),
-            Some(id) => Repo::new_clone(&at, id, "main", "nowhere").unwrap(),
+            Some(id) => Repo::new_clone(&at, id, "main", "sc://host.example/x").unwrap(),
         };
         let by = By {
             person: Some(name.into()),
@@ -911,7 +1057,7 @@ mod tests {
             .seal(&ada.v, &ada.me, &ring, std::slice::from_ref(&c), &ada.by)
             .unwrap()
             .unwrap();
-        ring::trust(&bob.v, "ada", ada.me.public).unwrap();
+        ring::trust(&bob.v, ada.r.id(), "ada", ada.me.public).unwrap();
         (ada, bob, ring, c)
     }
 
@@ -1059,18 +1205,18 @@ mod tests {
     #[test]
     fn t257_the_shared_side_keeps_what_is_there_and_takes_only_encrypted_files() {
         let (ada, _, ring, _) = two(&[("p/a", b"a")]);
-        let r = &ada.r;
+        let (r, by) = (&ada.r, &ada.by);
         let old = r.sealed_tip().unwrap().unwrap();
-        r.check_sealed(None, &old).unwrap();
-        r.check_sealed(Some(&old), &old).unwrap();
+        r.check_sealed(None, &old, by).unwrap();
+        r.check_sealed(Some(&old), &old, by).unwrap();
         let c2 = ada.commit(&[("p/b", b"b")]);
         let next = r
             .seal(&ada.v, &ada.me, &ring, &[c2], &ada.by)
             .unwrap()
             .unwrap();
-        r.check_sealed(Some(&old), &next).unwrap();
+        r.check_sealed(Some(&old), &next, by).unwrap();
         assert!(matches!(
-            r.check_sealed(Some(&next), &old),
+            r.check_sealed(Some(&next), &old, by),
             Err(RepoError::Behind(_))
         ));
         let tree = r.sealed_tree(Some(&old)).unwrap();
@@ -1088,7 +1234,7 @@ mod tests {
             let id = crypto::hex(&crypto::public_id(&full));
             batch.push((id.clone(), full));
             r.write_in_order(&batch).unwrap();
-            r.check_sealed(Some(&old), &id)
+            r.check_sealed(Some(&old), &id, by)
         };
         let t = "0123456789abcdef0123456789abcdef";
         let p = format!("p/01/{t}/0");
@@ -1111,7 +1257,13 @@ mod tests {
         no("readable", put(&p, &blob(b"a readable secret")));
         no("a ring as a pack", put(&p, &ring_blob));
         no("a pack as a ring", put(&format!("r/2/{who}"), &pack));
-        no("a number far ahead", put(&format!("r/9/{who}"), &ring_blob));
+        put(&format!("r/{}/{who}", 1 + RING_JUMP), &ring_blob).unwrap();
+        let far = format!("r/{}/{who}", 2 + RING_JUMP);
+        no("a number far ahead", put(&far, &ring_blob));
+        no(
+            "the last number",
+            put(&format!("r/{}/{who}", u64::MAX), &ring_blob),
+        );
         no("no number", put(&format!("r/02/{who}"), &ring_blob));
         for path in [
             "x",
@@ -1158,7 +1310,479 @@ mod tests {
             batch.push((last.clone(), full));
         }
         r.write_in_order(&batch).unwrap();
-        no("away and back", r.check_sealed(Some(&old), &last));
+        no("away and back", r.check_sealed(Some(&old), &last, by));
+    }
+
+    impl Someone {
+        fn tree(&self) -> BTreeMap<String, String> {
+            self.r
+                .sealed_tree(self.r.sealed_tip().unwrap().as_deref())
+                .unwrap()
+        }
+
+        /// What anybody who may push can do: `more` beside what is there.
+        fn put(&self, more: &[(String, Vec<u8>)]) -> String {
+            let mut tree = self.tree();
+            for (p, b) in more {
+                let id = self.r.put_stream(|o| Ok(o.write_all(b)?)).unwrap();
+                tree.insert(p.clone(), id);
+            }
+            let tip = self.r.sealed_tip().unwrap();
+            let mut batch = Vec::new();
+            let commit = Commit {
+                format: FORMAT,
+                parents: tip.into_iter().collect(),
+                tree: self.r.write_tree(&tree, &mut batch).unwrap(),
+                private: None,
+                message: "x".into(),
+                by: self.by.clone(),
+                time: now(),
+                exposed: Vec::new(),
+                git: None,
+            };
+            let full = framed("commit", &serde_json::to_vec(&commit).unwrap());
+            let id = crypto::hex(&crypto::public_id(&full));
+            batch.push((id.clone(), full));
+            self.r.write_in_order(&batch).unwrap();
+            let mut refs = self.r.read_refs().unwrap();
+            self.r
+                .move_branch(&mut refs, SEALED, Some(id.clone()), "x", &self.by)
+                .unwrap();
+            id
+        }
+
+        /// Sends `ring` on top of what `host` has, as the shared side takes it.
+        fn send(&self, host: &Someone, ring: &Ring, commits: &[String]) -> Result<()> {
+            self.r.take_sealed(Some(&host.r), &self.by).unwrap();
+            let old = host.r.sealed_tip().unwrap();
+            let tip = self.r.seal(&self.v, &self.me, ring, commits, &self.by)?;
+            let tip = tip.expect("something to send");
+            self.r.check_sealed(old.as_deref(), &tip, &self.by)?;
+            host.r.take_sealed(Some(&self.r), &self.by)
+        }
+
+        fn take(&self, host: &Someone, also: Option<Person>) -> Absorbed {
+            self.r.take_sealed(Some(&host.r), &self.by).unwrap();
+            self.r.open_sealed(&self.v, also).unwrap()
+        }
+
+        fn ring(&self) -> Option<Ring> {
+            Ring::find(&self.v, self.r.id()).unwrap()
+        }
+
+        fn who(&self) -> String {
+            let r = self.ring().expect("a ring");
+            let names: Vec<&str> = r.members.keys().map(String::as_str).collect();
+            format!("{} {}", r.number, names.join(" "))
+        }
+    }
+
+    /// A pack whose list says `files`, with these contents behind it.
+    fn pack(
+        ring: &Ring,
+        repo: &str,
+        token: &str,
+        files: &[(&str, &str)],
+        blobs: &[(&str, &[u8])],
+    ) -> Vec<u8> {
+        let own = |s: &&str| s.to_string();
+        let head = Head {
+            files: Some(files.iter().map(|(p, h)| (own(p), own(h))).collect()),
+            blobs: blobs
+                .iter()
+                .map(|(h, b)| (own(h), b.len() as u64))
+                .collect(),
+        };
+        let raw = serde_json::to_vec(&head).unwrap();
+        let mut out = Vec::new();
+        let mut to = Sealer::new(&mut out, &ring.newest().unwrap(), repo, token).unwrap();
+        to.write_all(&(raw.len() as u32).to_be_bytes()).unwrap();
+        to.write_all(&raw).unwrap();
+        for (_, b) in blobs {
+            to.write_all(b).unwrap();
+        }
+        to.end().unwrap();
+        out
+    }
+
+    /// ada, bob and eve share; `host` has their first ring.
+    fn three() -> [Someone; 4] {
+        let ada = someone("ada", None);
+        let id = ada.r.id().to_string();
+        let [bob, eve, host] = ["bob", "eve", "host"].map(|n| someone(n, Some(&id)));
+        let mut ring = Ring::first(&id, "ada", &ada.me).unwrap();
+        for p in [&bob, &eve] {
+            let name = p.by.person.clone().unwrap();
+            ring = ring.with(&name, p.me.public).unwrap();
+            ring::trust(&p.v, &id, "ada", ada.me.public).unwrap();
+        }
+        ring.number = 1;
+        ring.keep(&ada.v).unwrap();
+        ada.send(&host, &ring, &[]).unwrap();
+        for p in [&bob, &eve] {
+            p.take(&host, None);
+            assert_eq!(p.who(), "1 ada bob eve");
+        }
+        [ada, bob, eve, host]
+    }
+
+    /// Eve is taken out while bob is away. The ring she makes then is the
+    /// newest, and bob still has the old one, with her in it.
+    #[test]
+    fn t270_who_was_taken_out_makes_no_ring_that_counts() {
+        let [ada, bob, eve, host] = three();
+        let without = ada.ring().unwrap().without("eve").unwrap();
+        ada.send(&host, &without, &[]).unwrap();
+        without.keep(&ada.v).unwrap();
+        eve.take(&host, None);
+        assert_eq!(eve.who(), "1 ada bob eve");
+        let mallory = someone("mallory", None);
+        let mut hers = eve.ring().unwrap();
+        hers = hers.with("mallory", mallory.me.public).unwrap();
+        hers.number = 3;
+        eve.send(&host, &hers, &[]).unwrap();
+        let mut again = hers.clone();
+        again.number = 4;
+        eve.send(&host, &again, &[]).unwrap();
+
+        // Not even when bob accepts her once more, not knowing.
+        for (p, also) in [(&ada, None), (&bob, Some(eve.me.public)), (&bob, None)] {
+            p.take(&host, also);
+            assert_eq!(p.who(), "2 ada bob");
+        }
+        // One made in time does count, for whoever comes after all of it.
+        let mut next = bob.ring().unwrap();
+        next.number = 5;
+        bob.send(&host, &next, &[]).unwrap();
+        ada.take(&host, None);
+        assert_eq!(ada.who(), "5 ada bob");
+        let (old, new) = (eve.ring().unwrap(), ada.ring().unwrap());
+        assert!(old.key(&new.newest().unwrap().0).unwrap().is_none());
+    }
+
+    /// Bob is away while others come, let in others, and go.
+    #[test]
+    fn t270_someone_away_for_many_rings_goes_up_step_by_step() {
+        let [ada, bob, eve, host] = three();
+        let id = ada.r.id().to_string();
+        let mut last = ada;
+        let mut ring = last.ring().unwrap();
+        for n in 0..6 {
+            // Each new one is let in by the one before, who then goes.
+            let name = format!("new{n}");
+            let next = someone(&name, Some(&id));
+            ring::trust(&next.v, &id, "x", last.me.public).unwrap();
+            ring = ring.with(&name, next.me.public).unwrap();
+            last.send(&host, &ring, &[]).unwrap();
+            next.take(&host, None);
+            assert_eq!(next.ring().unwrap().number, ring.number);
+            let gone = last.by.person.clone().unwrap();
+            ring = ring.without(&gone).unwrap();
+            next.send(&host, &ring, &[]).unwrap();
+            last = next;
+        }
+        let c = last.commit(&[("p/x", b"x")]);
+        ring.keep(&last.v).unwrap();
+        last.send(&host, &ring, &[c]).unwrap();
+        for p in [&bob, &eve] {
+            let found = p.take(&host, None);
+            assert_eq!((found.opened, found.locked), (1, 0));
+            assert_eq!(p.who(), "13 bob eve new5");
+        }
+    }
+
+    /// The host was put back to its first ring, and bob had not seen what ada
+    /// did after it: both go on, with the same number.
+    #[test]
+    fn t272_after_an_older_backup_two_rings_with_one_number_become_one() {
+        let [ada, bob, eve, host] = three();
+        let hers = ada.ring().unwrap().without("eve").unwrap();
+        hers.keep(&ada.v).unwrap();
+        let cy = someone("cy", Some(ada.r.id()));
+        // With a key of its own, which nobody else has.
+        let his = bob.ring().unwrap().with("cy", cy.me.public).unwrap();
+        let mut his = his.without("eve").unwrap();
+        his.number = 2;
+        his.keep(&bob.v).unwrap();
+        let c = bob.commit(&[("p/b", b"bob's")]);
+        bob.send(&host, &his, &[c]).unwrap();
+        // Ada keeps hers: who was taken out stays out.
+        let found = ada.take(&host, None);
+        assert_eq!((found.opened, ada.who()), (1, "2 ada bob".to_string()));
+        let mut mine = ada.ring().unwrap();
+        assert_eq!(mine.newest().unwrap().0, hers.newest().unwrap().0);
+        // The host does not have it, and says so.
+        assert!(!ada.r.has_ring(&ada.me, &mine).unwrap());
+        mine.number = 3;
+        let c = ada.commit(&[("p/a", b"ada's")]);
+        ada.send(&host, &mine, &[c]).unwrap();
+        assert!(ada.r.has_ring(&ada.me, &mine).unwrap());
+        let found = bob.take(&host, None);
+        assert_eq!((found.opened, bob.who()), (1, "3 ada bob".to_string()));
+        assert!(bob.has(&content_hash(b"ada's")));
+        let found = eve.take(&host, None);
+        assert!(found.locked == 2 && !eve.has(&content_hash(b"ada's")));
+    }
+
+    /// A key only one side has is not lost when the other's newer ring comes.
+    #[test]
+    fn t272_a_newer_ring_takes_no_key_away() {
+        let [ada, bob, _, host] = three();
+        let hers = ada.ring().unwrap().without("eve").unwrap();
+        hers.keep(&ada.v).unwrap();
+        for n in 2..4 {
+            let mut his = bob.ring().unwrap();
+            his.number = n;
+            bob.send(&host, &his, &[]).unwrap();
+        }
+        ada.take(&host, None);
+        let now = ada.ring().unwrap();
+        assert_eq!(now.number, 3);
+        assert!(now.key(&hers.newest().unwrap().0).unwrap().is_some());
+        assert!(!ada.r.has_ring(&ada.me, &now).unwrap());
+    }
+
+    /// A team that is ahead of its host by any number goes on, and nobody
+    /// gets to the last number there is.
+    #[test]
+    fn t272_a_ring_far_ahead_goes_in_steps_and_none_is_the_last() {
+        let [ada, bob, _, host] = three();
+        for (n, steps) in [(9, 0), (9 + RING_JUMP, 0), (5 + 5 * RING_JUMP, 3)] {
+            let mut ring = ada.ring().unwrap();
+            ring.number = n;
+            let before = ada.tree().len();
+            ada.send(&host, &ring, &[]).unwrap();
+            assert_eq!(ada.tree().len(), before + 3 + steps, "{n}");
+            bob.take(&host, None);
+            assert_eq!(bob.ring().unwrap().number, n);
+        }
+        let mut ring = ada.ring().unwrap();
+        ring.number = u64::MAX;
+        assert!(ring.without("eve").is_err() && ring.with("eve", ada.me.public).is_err());
+        assert!(ring.with("cy", someone("cy", None).me.public).is_err());
+        ada.r.take_sealed(Some(&host.r), &ada.by).unwrap();
+        assert!(ada.r.seal(&ada.v, &ada.me, &ring, &[], &ada.by).is_err());
+    }
+
+    /// Being accepted in one repository gives nothing in another.
+    #[test]
+    fn t274_whoever_is_accepted_in_one_repository_begins_no_ring_in_another() {
+        let (ada, eve) = (someone("ada", None), someone("eve", None));
+        let host = someone("host", Some(ada.r.id()));
+        ring::trust(&ada.v, eve.r.id(), "eve", eve.me.public).unwrap();
+        let eve = Someone {
+            r: Repo::new_clone(&eve._d.path().join("a"), ada.r.id(), "main", "x").unwrap(),
+            ..eve
+        };
+        let ring = Ring::first(ada.r.id(), "eve", &eve.me).unwrap();
+        let mut ring = ring.with("ada", ada.me.public).unwrap();
+        ring.number = 1;
+        eve.send(&host, &ring, &[]).unwrap();
+        assert_eq!(ada.take(&host, None).stranger, Some(eve.me.public));
+        assert!(ada.ring().is_none());
+        // Accepted here, it counts.
+        ada.take(&host, Some(eve.me.public));
+        assert_eq!(ada.who(), "1 ada eve");
+    }
+
+    /// Who can read is a person's decision, whatever the client checks.
+    #[test]
+    fn t274_the_shared_side_takes_no_ring_from_an_agent() {
+        let [ada, _, _, host] = three();
+        let agent = By {
+            agent: Some("bot".into()),
+            ..ada.by.clone()
+        };
+        let old = host.r.sealed_tip().unwrap();
+        let mut ring = ada.ring().unwrap();
+        let c = ada.commit(&[("p/a", b"a")]);
+        let seal = |ring: &Ring, commits: &[String]| {
+            ada.r.take_sealed(Some(&host.r), &ada.by).unwrap();
+            let tip = (ada.r)
+                .seal(&ada.v, &ada.me, ring, commits, &agent)
+                .unwrap()
+                .unwrap();
+            ada.r.check_sealed(old.as_deref(), &tip, &agent)
+        };
+        seal(&ring, std::slice::from_ref(&c)).unwrap();
+        ring.number = 2;
+        for commits in [&[][..], &[c]] {
+            let r = seal(&ring, commits);
+            assert!(matches!(r, Err(RepoError::Governance(_))), "{r:?}");
+            // And so says a push, by whom it is told is pushing.
+            let r = ada.r.push(host.r.root(), SEALED, &agent, None, None);
+            assert!(matches!(r, Err(RepoError::Governance(_))), "{r:?}");
+        }
+        let r = ada.r.push(host.r.root(), SEALED, &ada.by, None, None);
+        assert_eq!(r.unwrap().outcome, "pushed");
+    }
+
+    /// Good files stay readable for whoever comes later, whatever somebody
+    /// puts beside them, and the shared side does not let them.
+    #[test]
+    fn t271_nothing_beside_good_private_files_makes_them_unreadable() {
+        let (ada, bob, ring, c) = two(&[("p/a", b"a"), ("p/b", b"b")]);
+        let dir = pack_dir(&token(&ada.r, &c));
+        let old = ada.r.sealed_tip().unwrap();
+        let other = Ring::first(ada.r.id(), "x", &ada.me).unwrap();
+        let t = token(&ada.r, &c);
+        let sealed_with = |r: &Ring, repo: &str| pack(r, repo, &t, &[], &[]);
+        let rubbish = [
+            [PACK, &[7; 99]].concat(),
+            PACK.to_vec(),
+            sealed_with(&other, ada.r.id()),
+            // Of a member, but for another repository.
+            sealed_with(&ring, "another"),
+        ];
+        for (n, raw) in rubbish.iter().enumerate() {
+            let tip = ada.put(&[(format!("{dir}{}", n + 1), raw.clone())]);
+            let r = ada.r.check_sealed(old.as_deref(), &tip, &ada.by);
+            assert!(matches!(r, Err(RepoError::Usage(_))), "{n}: {r:?}");
+        }
+        // A host of before took them.
+        let found = bob.take(&ada, None);
+        assert_eq!((found.opened, found.locked, found.broken), (1, 0, 0));
+        assert!(bob.has(&content_hash(b"a")) && bob.has(&content_hash(b"b")));
+        // Nor a part without the first, which is not whole, nor beside a ring.
+        let t = "0123456789abcdef0123456789abcdef";
+        let old = ada.r.sealed_tip().unwrap();
+        for path in [format!("p/01/{t}/1"), "r/1/0123456789abcdef".into()] {
+            let raw = [if path.starts_with('p') { PACK } else { RING }, &[7; 99]].concat();
+            let tip = ada.put(&[(path.clone(), raw)]);
+            let r = ada.r.check_sealed(old.as_deref(), &tip, &ada.by);
+            let mut refs = ada.r.read_refs().unwrap();
+            ada.r
+                .move_branch(&mut refs, SEALED, old.clone(), "x", &ada.by)
+                .unwrap();
+            assert!(matches!(r, Err(RepoError::Usage(_))), "{path}: {r:?}");
+        }
+    }
+
+    /// Whoever has or had a key can make packs that open and lie. They cost
+    /// nobody the rest, and no file gets into a vault under a hash not its own.
+    #[test]
+    fn t271_a_pack_that_lies_about_its_files_stops_nothing_and_leaves_nothing() {
+        let (ada, bob, ring, _) = two(&[("p/a", b"a")]);
+        let id = ada.r.id().to_string();
+        let t = |n: u8| format!("{n:02x}").repeat(16);
+        let at = |n: u8| format!("{}0", pack_dir(&t(n)));
+        let want = content_hash(b"true words");
+        let short = content_hash(b"none");
+        let of = |n: u8, path: &str, h: &str, blobs: &[(&str, &[u8])]| {
+            (at(n), pack(&ring, &id, &t(n), &[(path, h)], blobs))
+        };
+        let mut long = of(5, "p/x", &short, &[]).1;
+        let head = Head {
+            files: None,
+            blobs: vec![(short.clone(), 1 << 30)],
+        };
+        let raw = serde_json::to_vec(&head).unwrap();
+        long.clear();
+        let mut to = Sealer::new(&mut long, &ring.newest().unwrap(), &id, &t(5)).unwrap();
+        to.write_all(&(raw.len() as u32).to_be_bytes()).unwrap();
+        to.write_all(&raw).unwrap();
+        to.end().unwrap();
+        ada.put(&[
+            of(1, "p/t", &want, &[(&want, b"FALSE WORD")]),
+            of(2, "../x", &want, &[]),
+            of(3, "p/t", "no hash", &[]),
+            of(4, "p/t", &short, &[]),
+            (at(5), long),
+            // A right one, of another repository with the same people.
+            (
+                at(6),
+                pack(
+                    &ring,
+                    "another",
+                    &t(6),
+                    &[("p/t", &short)],
+                    &[(&short, b"none")],
+                ),
+            ),
+        ]);
+        let good = ada.commit(&[("p/good", b"good")]);
+        ada.r
+            .seal(&ada.v, &ada.me, &ring, &[good], &ada.by)
+            .unwrap();
+        let found = bob.take(&ada, None);
+        assert_eq!((found.opened, found.locked, found.broken), (2, 0, 6));
+        assert!(!bob.has(&want) && !bob.has(&short) && bob.has(&content_hash(b"good")));
+        // And again, with nothing half done.
+        let found = bob.take(&ada, None);
+        assert_eq!((found.opened, found.broken), (0, 6));
+    }
+
+    /// The same words about one's own vault are no reason to go on.
+    #[test]
+    fn t271_damage_to_the_own_vault_is_not_taken_for_a_bad_pack() {
+        fn each(dir: &Path, f: &mut dyn FnMut(&Path)) {
+            for e in fs::read_dir(dir).unwrap() {
+                let p = e.unwrap().path();
+                match p.is_dir() {
+                    true => each(&p, f),
+                    false => f(&p),
+                }
+            }
+        }
+        let (ada, bob, ring, _) = two(&[("p/a", b"a")]);
+        // Bob's vault has "b" already, and its object is damaged: it says so
+        // when the same file comes again.
+        ring.keep(&bob.v).unwrap();
+        let name = blob_name(ada.r.id(), &content_hash(b"b"));
+        let objects = bob._d.path().join("v").join("objects");
+        let mut before = HashSet::new();
+        each(&objects, &mut |p| {
+            before.insert(p.to_path_buf());
+        });
+        bob.v.put(&name, &b"b"[..]).unwrap();
+        each(&objects, &mut |p| {
+            if !before.contains(p) {
+                fs::write(p, b"damaged").unwrap();
+            }
+        });
+        let e = RepoError::from(bob.v.get(&name, io::sink()).unwrap_err());
+        assert!(!is_bad_pack(&e), "{e:?}");
+        assert!(!is_bad_pack(&RepoError::Vault(VaultError::Corrupt(
+            "x".into()
+        ))));
+        // What a pack is to blame for is told apart where it is read.
+        let c = ada.commit(&[("p/b", b"b")]);
+        ada.r.seal(&ada.v, &ada.me, &ring, &[c], &ada.by).unwrap();
+        bob.r.take_sealed(Some(&ada.r), &bob.by).unwrap();
+        let index = bob._d.path().join("v").join("index");
+        let index = if index.exists() {
+            index
+        } else {
+            panic!("the vault's index has another name")
+        };
+        fs::write(&index, b"damaged").unwrap();
+        let r = bob.r.open_sealed(&bob.v, None);
+        assert!(matches!(r, Err(RepoError::Vault(_))), "{r:?}");
+    }
+
+    /// Rubbish where the first ring belongs is nobody's.
+    #[test]
+    fn t271_rubbish_is_not_taken_for_somebodys_ring() {
+        let ada = someone("ada", None);
+        assert!(!ada.r.someones_ring().unwrap());
+        let me = ada.me.public.short();
+        ada.put(&[
+            (format!("r/1/{me}"), [RING, &[0; 999]].concat()),
+            ("r/1/0123456789abcdef".into(), RING.to_vec()),
+        ]);
+        assert!(!ada.r.someones_ring().unwrap());
+        let found = ada.r.open_sealed(&ada.v, None).unwrap();
+        assert!(found.stranger.is_none() && ada.ring().is_none());
+        let mut ring = Ring::first(ada.r.id(), "ada", &ada.me).unwrap();
+        ring.number = 2;
+        ada.r
+            .seal(&ada.v, &ada.me, &ring, &[], &ada.by)
+            .unwrap()
+            .unwrap();
+        assert!(ada.r.someones_ring().unwrap());
+        // `sc` was stopped before it kept the ring it had sent: it is hers.
+        ada.r.open_sealed(&ada.v, None).unwrap();
+        assert_eq!(ada.who(), "2 ada");
     }
 
     #[test]
@@ -1181,7 +1805,7 @@ mod tests {
             .unwrap()
             .unwrap();
         eve.r
-            .check_sealed(None, &eve.r.sealed_tip().unwrap().unwrap())
+            .check_sealed(None, &eve.r.sealed_tip().unwrap().unwrap(), &eve.by)
             .unwrap();
         let found = take(&eve, &bob);
         assert_eq!(found.stranger, Some(eve.me.public));

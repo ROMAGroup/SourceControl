@@ -439,7 +439,10 @@ impl Repo {
                     .collect())
             };
             let approvals = lines(&self.approvals_path(&commit))?;
-            let checks = lines(&self.checks_path(&commit))?;
+            let mut checks = Vec::new();
+            for l in lines(&self.checks_path(&commit))? {
+                checks.extend(self.for_others(&commit, l)?);
+            }
             if !approvals.is_empty() || !checks.is_empty() {
                 size += approvals
                     .iter()
@@ -459,6 +462,42 @@ impl Repo {
             )));
         }
         Ok(out)
+    }
+
+    /// The check result `line` of `commit` as others may read it. `sc` of
+    /// before wrote the names of private files into it and a plain hash of what
+    /// the checks printed. A signed one cannot be changed: it stays here.
+    fn for_others(&self, commit: &str, line: String) -> Result<Option<String>> {
+        let Ok(mut r) = serde_json::from_str::<gov::CheckRecord>(&line) else {
+            return Ok(Some(line));
+        };
+        let mut runs = r.checks.iter().chain(&r.replay_checks);
+        let hashed = runs.any(|c| !c.output_hash.is_empty());
+        if r.restored.is_empty() && !hashed {
+            return Ok(Some(line));
+        }
+        let base = r.base.as_ref().filter(|b| is_id(b) && self.has_object(b));
+        let mut public = HashSet::new();
+        let mut private = false;
+        for id in [Some(&commit.to_string()), base].into_iter().flatten() {
+            let c = self.read_commit(id)?;
+            private |= c.private.is_some();
+            public.extend(self.read_tree(&c.tree)?.into_keys());
+        }
+        let names = public_names(&r.restored, |p| public.contains(p));
+        if names == r.restored && !(hashed && private) {
+            return Ok(Some(line));
+        }
+        if r.sig.is_some() {
+            return Ok(None);
+        }
+        r.restored = names;
+        for c in r.checks.iter_mut().chain(&mut r.replay_checks) {
+            c.output_hash.clear();
+        }
+        serde_json::to_string(&r)
+            .map(Some)
+            .map_err(|e| RepoError::Corrupt(e.to_string()))
     }
 
     /// Puts what came with a push or pull into the parcel: its records, and

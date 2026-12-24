@@ -696,11 +696,16 @@ pub struct CheckRun {
     pub exit: Option<i32>,
     /// Wall time in milliseconds.
     pub ms: u64,
-    /// BLAKE3 of everything it printed.
+    /// Empty. Records of before hold the BLAKE3 of everything it printed, with
+    /// which anyone reading them could confirm a guess at a private file it
+    /// quoted.
     pub output_hash: String,
     /// The end of what it printed.
     pub tail: String,
 }
+
+/// What stands for the names of private files where others can read them.
+pub const PRIVATE_FILE: &str = "(private file)";
 
 /// What `sc verify` found for one commit: the checks run on a clean copy of
 /// exactly that commit, and the same checks with the tests put back as
@@ -721,7 +726,8 @@ pub struct CheckRecord {
     pub checks: Vec<CheckRun>,
     /// `not-needed` (no existing test was changed), `passed` or `failed`.
     pub replay: String,
-    /// Test files put back to their earlier contents for the replay.
+    /// Test files put back to their earlier contents for the replay. Private
+    /// ones are one [`PRIVATE_FILE`] together: a record is public.
     pub restored: Vec<String>,
     /// How many held-out test files were taken from the target branch
     /// instead of from the change (their names stay out of the record).

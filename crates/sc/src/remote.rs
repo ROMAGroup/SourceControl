@@ -312,7 +312,7 @@ impl Remote {
         match self.push_branch(repo, branch, false) {
             Err(RemoteError::PrivateFirst(commits)) => {
                 let v = v.ok_or(RepoError::NeedVault(commits.len()))?;
-                self.send_private(repo, &commits, by, v, None)?;
+                self.send_private(repo, &commits, by, v, None, false)?;
                 let mut done = self.push_branch(repo, branch, true)?;
                 done.private = commits.len();
                 Ok(done)
@@ -460,9 +460,10 @@ impl Remote {
         Ok(repo.open_sealed(v, also)?)
     }
 
-    /// Sends the private files of `commits`, encrypted, and the ring if it
-    /// changed. `change` makes the new ring from the present one; it runs
-    /// again when someone else was faster.
+    /// Sends the private files of `commits`, encrypted, and the ring if the
+    /// host does not have it as this person does. `change` makes a new ring
+    /// from the present one; it runs again when someone else was faster.
+    /// `begin`: this person starts a ring of their own, whatever is there.
     fn send_private(
         &self,
         repo: &Repo,
@@ -470,15 +471,25 @@ impl Remote {
         by: &By,
         v: &Vault,
         change: Option<Change>,
+        begin: bool,
     ) -> Result<()> {
+        let person = by.agent.is_none();
+        if change.is_some() && !person {
+            return Err(RemoteError::Setup(
+                "a person decides who can read private files, not an agent".into(),
+            ));
+        }
         let me = Me::in_vault(v).map_err(RepoError::from)?;
         let mut tries = 5;
         loop {
             let found = self.take_private(repo, by, v, None)?;
             let had = Ring::find(v, repo.id()).map_err(RepoError::from)?;
-            let ring = match (had, &by.person) {
+            let newest = repo.newest_ring()?;
+            let next = || Ring::after(newest).map_err(RepoError::from);
+            let first = had.is_none();
+            let mut ring = match (had, &by.person) {
                 (Some(r), _) => r,
-                (None, _) if repo.newest_ring()? > 0 => {
+                (None, _) if !begin && repo.someones_ring()? => {
                     return Err(RemoteError::Setup(not_yet(&found, &me)));
                 }
                 (None, Some(name)) => Ring::first(repo.id(), name, &me).map_err(RepoError::from)?,
@@ -488,32 +499,56 @@ impl Remote {
                     ));
                 }
             };
-            let mut ring = match change {
-                Some(f) => f(&ring).map_err(RepoError::from)?,
-                None => ring,
-            };
-            if change.is_some() {
-                // Whatever stands there under later numbers was not for us.
-                ring.number = ring.number.max(repo.newest_ring()? + 1);
+            if let Some(f) = change {
+                ring = f(&ring).map_err(RepoError::from)?;
             }
-            if repo.seal(v, &me, &ring, commits, by)?.is_none() {
+            if first {
+                ring.number = next()?;
+            } else if change.is_some() {
+                // Whatever stands there under later numbers was not for us.
+                ring.number = ring.number.max(next()?);
+            } else if person
+                && ring.number <= newest
+                && ring.has(me.public)
+                && !repo.has_ring(&me, &ring)?
+            {
+                // The host was put back to an earlier day, and someone went on
+                // from the ring of then: with this one everybody has all keys.
+                ring.number = next()?;
+            }
+            if !person && ring.number > newest {
+                return Err(RemoteError::Setup(
+                    "the host does not have the list of who can read the private files, and only a person sends it: `sc push` by a person first, with the vault".into(),
+                ));
+            }
+            let Some(tip) = repo.seal(v, &me, &ring, commits, by)? else {
+                if change.is_some() {
+                    return Err(RemoteError::Setup("nothing was changed: try again".into()));
+                }
+                return Ok(());
+            };
+            let before = self.refs()?.branches.remove(SEALED);
+            let e = match self.push_branch(repo, SEALED, true) {
+                Ok(r) if r.tip.as_ref() == Some(&tip) => None,
+                Ok(_) => Some(HostError::Strange("it took something else").into()),
+                Err(e) => Some(e),
+            };
+            let now = match e {
+                None => Some(tip.clone()),
+                Some(_) => self.refs()?.branches.remove(SEALED),
+            };
+            // Also when only the answer was lost.
+            if now.as_ref() == Some(&tip) {
+                ring.keep(v).map_err(RepoError::from)?;
                 return Ok(());
             }
-            let before = self.refs()?.branches.remove(SEALED);
-            match self.push_branch(repo, SEALED, true) {
-                Ok(_) => {
-                    ring.keep(v).map_err(RepoError::from)?;
-                    return Ok(());
-                }
-                Err(e) => {
-                    tries -= 1;
-                    // Someone else's came first: ours goes on top of it.
-                    let moved = self.refs()?.branches.remove(SEALED) != before
-                        || repo.sealed_parent()? != before;
-                    if tries == 0 || !moved {
-                        return Err(e);
-                    }
-                }
+            tries -= 1;
+            // Someone else's came first: ours goes on top of it.
+            let moved = now != before || repo.sealed_parent()? != before;
+            if let Some(e) = e
+                && (tries == 0 || !moved)
+            {
+                return Err(e);
             }
         }
     }
@@ -528,16 +563,21 @@ impl Remote {
         by: &By,
         v: &Vault,
     ) -> Result<Person> {
-        self.send_private(repo, &[], by, v, Some(&|r: &Ring| r.with(name, who)))?;
+        let with = |r: &Ring| r.with(name, who);
+        self.send_private(repo, &[], by, v, Some(&with), false)?;
         Ok(Me::in_vault(v).map_err(RepoError::from)?.public)
     }
 
     /// Takes `name` out of those who can read what is private from now on.
     pub fn unshare(&self, repo: &Repo, name: &str, by: &By, v: &Vault) -> Result<()> {
-        self.send_private(repo, &[], by, v, Some(&|r: &Ring| r.without(name)))
+        let without = |r: &Ring| r.without(name);
+        self.send_private(repo, &[], by, v, Some(&without), false)
     }
 
-    /// Takes the ring that `who`, called `name`, sealed for this person.
+    /// Takes the ring that `who`, called `name`, sealed for this person. With
+    /// their own key it is theirs that counts: they begin one if they have
+    /// none, whoever put something there before, and send it again if the host
+    /// lost it.
     pub fn accept(
         &self,
         repo: &Repo,
@@ -546,7 +586,16 @@ impl Remote {
         by: &By,
         v: &Vault,
     ) -> Result<Absorbed> {
-        ring::trust(v, name, who).map_err(RepoError::from)?;
+        if who == Me::in_vault(v).map_err(RepoError::from)?.public {
+            self.send_private(repo, &[], by, v, Some(&|r: &Ring| Ok(r.clone())), true)?;
+            return Ok(Absorbed::default());
+        }
+        if by.agent.is_some() {
+            return Err(RemoteError::Setup(
+                "a person decides whose word counts for private files, not an agent".into(),
+            ));
+        }
+        ring::trust(v, repo.id(), name, who).map_err(RepoError::from)?;
         let found = self.take_private(repo, by, v, Some(who))?;
         repo.fill_private(v)?;
         Ok(found)
@@ -750,12 +799,16 @@ impl Remote {
 
 /// Why this person cannot read a repository's private files yet.
 fn not_yet(found: &Absorbed, me: &Me) -> String {
+    let first = format!(
+        "If nobody you work with has any here, `sc private accept {}` (your own key) makes you the first",
+        me.public
+    );
     match found.stranger {
         Some(p) => format!(
-            "someone whose key you did not accept yet lets you read this repository's private files. If this is the key they told you themselves, `sc private accept {p}`"
+            "someone whose key you did not accept yet lets you read this repository's private files. If this is the key they told you themselves, `sc private accept {p}`. {first}"
         ),
         None => format!(
-            "others have private files here, and you cannot read them yet. Send one of them your key, {}, and ask for `sc private share`",
+            "others have private files here, and you cannot read them yet. Send one of them your key, {}, and ask for `sc private share`. {first}",
             me.public
         ),
     }
@@ -779,9 +832,15 @@ fn open_private(repo: &Repo, parcel: &Repo, by: &By, v: Option<&Vault>) -> Resul
     let me = Me::in_vault(v).map_err(RepoError::from)?;
     let has = Ring::find(v, repo.id()).map_err(RepoError::from)?.is_some();
     Ok(Some(if has {
+        let other = found.stranger.map(|p| {
+            format!(
+                ", or by someone who is not among them. If that is a person who should be, and this is the key they told you themselves, `sc private accept {p}`"
+            )
+        });
         format!(
-            "the private files of {} commit(s) are locked for you: they were made after someone took you out of those who can read them",
-            found.locked
+            "the private files of {} commit(s) are locked for you: they were made after someone took you out of those who can read them{}",
+            found.locked,
+            other.unwrap_or_default()
         )
     } else {
         not_yet(&found, &me)

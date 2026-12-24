@@ -203,7 +203,11 @@ sc switch main && sc merge fix-total
   The child process gets none of SourceControl's settings: every `SC_`
   variable is removed.
 - **What checks print stays local.** Output can quote private files, so the
-  stored result keeps only a hash of it.
+  stored result keeps nothing of it, not even a hash, with which anyone could
+  confirm a guess. Private test files that were put back for the replay are
+  in it as one `(private file)`; whoever ran `sc verify` sees their names. So
+  a repository without the vault asks for an approval of them, but cannot say
+  whose rule in `.sc-governance` they fall under.
 - **Until a shared remote is in use, enforcement is local** (T55): someone
   editing `.sc` by hand can skip it, and `sc evidence` shows that they did.
   A remote that people push to closes this for everyone else.
