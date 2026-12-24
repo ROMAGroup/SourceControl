@@ -24,7 +24,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - run: rustup toolchain install --no-self-update # the version in rust-toolchain.toml
       - uses: Swatinem/rust-cache@v2
         with:
           # Its own key leaves out the profiles, so a changed one was never saved.
@@ -103,7 +103,7 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q ninja-build libgtk-3-dev xvfb
-      - uses: dtolnay/rust-toolchain@stable
+      - run: rustup toolchain install --no-self-update # the version in rust-toolchain.toml
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ hashFiles('Cargo.toml') }}
