@@ -2,16 +2,118 @@
 //! `run`, one line per step) with `--json`. Exit codes as everywhere: 0 ok,
 //! 1 refused or sent back, 2 usage, set-up, or still waiting.
 
-use crate::cli_repo::{Who, remote_vault, short, time, vault_opt};
+use crate::cli_repo::{Who, host_of, remote_vault, short, time, vault_opt};
 use clap::Subcommand;
-use sc::repo::{Lander, LanderOpts, QueueEntry, QueueState, QueueStatus, Repo, RepoError, Step};
+use sc::remote::{Landing, Remote};
+use sc::repo::{
+    By, Lander, LanderOpts, QueueEntry, QueueEvent, QueueState, QueueStatus, Repo, RepoError, Step,
+};
 use sc::{access, config};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+/// The queue of this working copy's shared repository.
+enum Line {
+    /// In a directory.
+    Here(Repo),
+    /// On a host.
+    There(Box<Remote>, Repo),
+}
+
+type Said<T> = Result<T, Box<dyn std::error::Error>>;
+
+impl Line {
+    fn find() -> Said<Line> {
+        let r = Repo::discover(std::path::Path::new("."))?;
+        Ok(match host_of(&r)? {
+            Some(h) => Line::There(Box::new(h), r),
+            None => Line::Here(r),
+        })
+    }
+
+    fn status(&self, onto: &str) -> Said<QueueStatus> {
+        Ok(match self {
+            Line::Here(r) => r.queue_status(onto)?,
+            Line::There(h, _) => h.queue_status(onto)?,
+        })
+    }
+
+    fn entry(&self, id: u64) -> Said<QueueEntry> {
+        Ok(match self {
+            Line::Here(r) => r.queue_entry(id)?,
+            Line::There(h, _) => h.queue_entry(id)?,
+        })
+    }
+
+    fn events(&self) -> Said<Vec<QueueEvent>> {
+        Ok(match self {
+            Line::Here(r) => r.queue_events()?,
+            Line::There(h, _) => h.queue_events()?,
+        })
+    }
+
+    fn add(&self, branch: Option<String>, onto: &str, note: &str, by: &By) -> Said<QueueEntry> {
+        let (Line::Here(r) | Line::There(_, r)) = self;
+        let branch = match branch {
+            Some(b) => b,
+            None => r.current_branch()?,
+        };
+        let v = vault_opt()?;
+        Ok(match self {
+            Line::Here(r) => {
+                let rv = match r.remote() {
+                    Some(p) => remote_vault(&p, true)?,
+                    None => None,
+                };
+                r.queue_add(&branch, onto, note, by, v.as_ref(), rv.as_ref())?
+            }
+            Line::There(h, r) => {
+                if branch != onto {
+                    h.push_with(r, &branch, by, v.as_ref())?;
+                }
+                h.queue_add(r, &branch, onto, note)?
+            }
+        })
+    }
+
+    fn remove(&self, id: u64, by: &By) -> Said<QueueEntry> {
+        Ok(match self {
+            Line::Here(r) => r.queue_remove(id, by)?,
+            Line::There(h, _) => h.queue_remove(id)?,
+        })
+    }
+
+    fn first(&self, id: u64, by: &By) -> Said<QueueEntry> {
+        Ok(match self {
+            Line::Here(r) => r.queue_first(id, by)?,
+            Line::There(h, _) => h.queue_first(id)?,
+        })
+    }
+
+    fn pause(&self, onto: &str, why: Option<&str>, by: &By) -> Said<QueueStatus> {
+        Ok(match self {
+            Line::Here(r) => {
+                r.queue_pause(onto, why, by)?;
+                r.queue_status(onto)?
+            }
+            Line::There(h, _) => h.queue_pause(onto, why)?,
+        })
+    }
+
+    /// How long to wait before looking again.
+    fn poll(&self) -> Duration {
+        match self {
+            Line::Here(_) => POLL,
+            Line::There(..) => FAR_POLL,
+        }
+    }
+}
+
 /// How often the queue is looked at again while nothing happens.
 const POLL: Duration = Duration::from_secs(1);
+/// The same when it is on a host.
+const FAR_POLL: Duration = Duration::from_secs(4);
 /// Finished entries shown to people; `--json` has more.
 const SHOWN_DONE: usize = 8;
 
@@ -103,7 +205,7 @@ pub fn run(args: QueueArgs, who: &Who) -> Res {
     let r = || Repo::discover(std::path::Path::new("."));
     match args.cmd {
         None => {
-            let s = r()?.queue_status(&onto)?;
+            let s = Line::find()?.status(&onto)?;
             if json {
                 println!("{}", serde_json::to_string(&s)?);
             } else {
@@ -111,21 +213,12 @@ pub fn run(args: QueueArgs, who: &Who) -> Res {
             }
         }
         Some(QueueCmd::Add { branch, note, wait }) => {
-            let r = r()?;
-            let branch = match branch {
-                Some(b) => b,
-                None => r.current_branch()?,
-            };
-            let v = vault_opt()?;
-            let rv = match r.remote() {
-                Some(p) => remote_vault(&p, true)?,
-                None => None,
-            };
-            let e = r.queue_add(&branch, &onto, &note, &by, v.as_ref(), rv.as_ref())?;
+            let l = Line::find()?;
+            let e = l.add(branch, &onto, &note, &by)?;
             if wait {
-                return wait_for(&r, e.id, None, json);
+                return wait_for(&l, e.id, None, json);
             }
-            let s = r.queue_status(&onto)?;
+            let s = l.status(&onto)?;
             if json {
                 println!("{}", serde_json::to_string(&e)?);
             } else {
@@ -144,32 +237,32 @@ pub fn run(args: QueueArgs, who: &Who) -> Res {
                 }
             }
         }
-        Some(QueueCmd::Show { id }) => show(&r()?.queue_entry(id)?, json)?,
-        Some(QueueCmd::Wait { id, minutes }) => return wait_for(&r()?, id, minutes, json),
+        Some(QueueCmd::Show { id }) => show(&Line::find()?.entry(id)?, json)?,
+        Some(QueueCmd::Wait { id, minutes }) => return wait_for(&Line::find()?, id, minutes, json),
         Some(QueueCmd::Remove { id }) => {
-            say(&r()?.queue_remove(id, &by)?, json, "is out of the line")?
+            say(&Line::find()?.remove(id, &by)?, json, "is out of the line")?
         }
-        Some(QueueCmd::First { id }) => say(&r()?.queue_first(id, &by)?, json, "goes first now")?,
+        Some(QueueCmd::First { id }) => {
+            say(&Line::find()?.first(id, &by)?, json, "goes first now")?
+        }
         Some(QueueCmd::Pause { reason }) => {
-            let r = r()?;
-            r.queue_pause(&onto, Some(&reason), &by)?;
+            let s = Line::find()?.pause(&onto, Some(&reason), &by)?;
             if json {
-                println!("{}", serde_json::to_string(&r.queue_status(&onto)?)?);
+                println!("{}", serde_json::to_string(&s)?);
             } else {
                 println!("nothing lands on {onto} until `sc queue resume`");
             }
         }
         Some(QueueCmd::Resume) => {
-            let r = r()?;
-            r.queue_pause(&onto, None, &by)?;
+            let s = Line::find()?.pause(&onto, None, &by)?;
             if json {
-                println!("{}", serde_json::to_string(&r.queue_status(&onto)?)?);
+                println!("{}", serde_json::to_string(&s)?);
             } else {
                 println!("the queue for {onto} goes on");
             }
         }
         Some(QueueCmd::Log) => {
-            let events = r()?.queue_events()?;
+            let events = Line::find()?.events()?;
             if json {
                 println!("{}", serde_json::to_string(&events)?);
             } else {
@@ -194,12 +287,13 @@ pub fn run(args: QueueArgs, who: &Who) -> Res {
             bench,
         }) => {
             let hub = match at {
-                Some(p) => Repo::open(&p)?,
+                Some(p) => Some(Repo::open(&p)?),
                 None => {
                     let r = r()?;
                     match r.remote() {
-                        Some(p) => Repo::open(&p)?,
-                        None => r,
+                        _ if r.host_remote().is_some() => None,
+                        Some(p) => Some(Repo::open(&p)?),
+                        None => Some(r),
                     }
                 }
             };
@@ -214,16 +308,37 @@ pub fn run(args: QueueArgs, who: &Who) -> Res {
                 }
                 (None, _) => None,
             };
-            let bench = match bench {
-                Some(b) => std::path::absolute(b)?,
-                None => access::home()?.join("queue").join(hub.bench_name(&onto)?),
-            };
             let opts = LanderOpts {
                 onto,
                 check_limit: Duration::from_secs(minutes.max(1).saturating_mul(60)),
                 retries,
                 ..Default::default()
             };
+            let place = |of: &Repo, onto: &str| {
+                let own = access::home()?.join("queue").join(of.bench_name(onto)?);
+                Ok::<_, Box<dyn std::error::Error>>(match &bench {
+                    Some(b) => std::path::absolute(b)?,
+                    None => own,
+                })
+            };
+            let Some(hub) = hub else {
+                let r = r()?;
+                let url = r.host_remote().unwrap_or_default();
+                let at = place(&r, &opts.onto)?;
+                // The bench is the lander's to clear; this is beside it.
+                let mut name = at.file_name().unwrap_or_default().to_os_string();
+                name.push("-host");
+                let host = Remote::open(&url)?;
+                let copy =
+                    Repo::lander_copy(&at.with_file_name(name), &host.repository_id()?, &url)?;
+                let far = Landing::new(host, copy.lander_name()?, vault_opt()?);
+                let far = std::sync::Arc::new(far);
+                let lander =
+                    Lander::start_far(copy, far, &at, opts, runner, vault_opt()?, vault_opt()?)?;
+                eprintln!("{TRUST_FAR}");
+                return work(lander, once, json, FAR_POLL);
+            };
+            let bench = place(&hub, &opts.onto)?;
             let hub_vault = remote_vault(hub.root(), false)?;
             let lander = Lander::start(
                 hub.root(),
@@ -235,14 +350,17 @@ pub fn run(args: QueueArgs, who: &Who) -> Res {
                 hub_vault,
             )?;
             eprintln!("{TRUST}");
-            return work(lander, once, json);
+            return work(lander, once, json, POLL);
         }
     }
     Ok(ExitCode::SUCCESS)
 }
 
+/// The same where the shared repository is on a host.
+const TRUST_FAR: &str = "note: the checks of every branch in line run with your rights on this computer, and could use its sign-in to the host. Give a lander an account of its own, on the computer and on the host, and start it only where you trust everyone who can put a branch in line (docs/queue.md, \"On a host\")";
+
 /// Works through the line until it is empty (`once`) or until stopped.
-fn work(mut lander: Lander, once: bool, json: bool) -> Res {
+fn work(mut lander: Lander, once: bool, json: bool, poll: Duration) -> Res {
     let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (flag, stop) = (stopped.clone(), lander.stop_flag());
     // Ctrl-C, or being told to end, ends the check under way with it.
@@ -253,12 +371,21 @@ fn work(mut lander: Lander, once: bool, json: bool) -> Res {
         }
     });
     let is_stopped = || stopped.load(std::sync::atomic::Ordering::SeqCst);
-    let mut told = None;
+    let (mut told, mut away) = (None, None);
     loop {
         let step = match lander.step() {
             Err(_) if is_stopped() => break,
             // Another command is taking its time there; it ends by itself.
             Err(RepoError::Locked(_)) if !once => continue,
+            // The way to the host comes back, or the host does.
+            Err(RepoError::Away(why)) if !once => {
+                if away.as_ref() != Some(&why) {
+                    eprintln!("{why}; what waits stays in line, and this goes on by itself");
+                }
+                away = Some(why);
+                pause(FAR_POLL, &is_stopped);
+                continue;
+            }
             r => r?,
         };
         let idle = matches!(step, Step::Idle { .. });
@@ -270,6 +397,7 @@ fn work(mut lander: Lander, once: bool, json: bool) -> Res {
             }
         }
         told = Some(step);
+        away = None;
         if is_stopped() {
             break;
         }
@@ -277,16 +405,20 @@ fn work(mut lander: Lander, once: bool, json: bool) -> Res {
             if once {
                 return Ok(ExitCode::SUCCESS);
             }
-            let until = Instant::now() + POLL;
-            while Instant::now() < until && !is_stopped() {
-                std::thread::sleep(Duration::from_millis(50));
-            }
+            pause(poll, &is_stopped);
         }
     }
     if !json {
         println!("stopped. What was being tested is still in line.");
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn pause(time: Duration, is_stopped: &impl Fn() -> bool) {
+    let until = Instant::now() + time;
+    while Instant::now() < until && !is_stopped() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn wait_for_end() -> std::io::Result<()> {
@@ -310,11 +442,11 @@ fn wait_for_end() -> std::io::Result<()> {
     })
 }
 
-fn wait_for(r: &Repo, id: u64, minutes: Option<u64>, json: bool) -> Res {
+fn wait_for(l: &Line, id: u64, minutes: Option<u64>, json: bool) -> Res {
     let until =
         minutes.and_then(|m| Instant::now().checked_add(Duration::from_secs(m.saturating_mul(60))));
     loop {
-        let e = r.queue_entry(id)?;
+        let e = l.entry(id)?;
         let late = until.is_some_and(|u| Instant::now() >= u);
         if e.state != QueueState::Waiting || late {
             show(&e, json)?;
@@ -324,7 +456,7 @@ fn wait_for(r: &Repo, id: u64, minutes: Option<u64>, json: bool) -> Res {
                 _ => 1,
             }));
         }
-        std::thread::sleep(POLL);
+        std::thread::sleep(l.poll());
     }
 }
 
@@ -411,7 +543,7 @@ fn show(e: &QueueEntry, json: bool) -> Result<(), serde_json::Error> {
 }
 
 fn print_status(s: &QueueStatus) {
-    let health = match s.health {
+    let health = match s.health.as_str() {
         "works" => "works: these exact files passed every check".to_string(),
         "broken" => format!(
             "fails its own check \"{}\"",
@@ -454,6 +586,9 @@ fn print_status(s: &QueueStatus) {
     }
     for e in s.recent.iter().take(SHOWN_DONE) {
         println!("  done     {}  {}{}", e.name(), stands(e), titled(e));
+    }
+    if s.more > 0 {
+        println!("  and {} more (`sc queue log`)", s.more);
     }
     if s.waiting.is_empty() && s.recent.is_empty() {
         println!("  empty. Put a branch in line with `sc queue add <branch>`");

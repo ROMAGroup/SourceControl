@@ -6,7 +6,7 @@
 //! [`Ask`] at a time and gets an answer or a [`Fault`], on the same stream id.
 
 use crate::packet::{Frame, Kind, PacketError};
-use crate::repo::{FileLock, LockEvent, Records};
+use crate::repo::{By, FileLock, Live, LockEvent, QueueEvent, Records};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -138,6 +138,113 @@ pub enum Ask {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
+    /// Merges a pushed branch into another, if that settles nothing a person or
+    /// test should look at (`sc land`). Answered with [`Pushed`].
+    Land {
+        /// Which repository.
+        repository: String,
+        /// The branch.
+        branch: String,
+        /// The commit it is at, as the client knows it.
+        tip: String,
+        /// The branch to move.
+        onto: String,
+    },
+    /// The landing queue. Answered with a
+    /// [`QueueStatus`](crate::repo::QueueStatus).
+    Queue {
+        /// Which repository.
+        repository: String,
+        /// The branch things land on.
+        onto: String,
+    },
+    /// All of one entry of it. Answered with a
+    /// [`QueueEntry`](crate::repo::QueueEntry), as the next three.
+    QueueEntry {
+        /// Which repository.
+        repository: String,
+        /// Its number.
+        id: u64,
+    },
+    /// Puts a pushed branch in line, for the one who signed in.
+    QueueAdd {
+        /// Which repository.
+        repository: String,
+        /// The branch.
+        branch: String,
+        /// The commit it is at, as the client knows it.
+        commit: String,
+        /// The branch it is for.
+        onto: String,
+        /// A word to everyone.
+        note: String,
+    },
+    /// Takes an entry out.
+    QueueRemove {
+        /// Which repository.
+        repository: String,
+        /// Its number.
+        id: u64,
+    },
+    /// Puts an entry at the front.
+    QueueFirst {
+        /// Which repository.
+        repository: String,
+        /// Its number.
+        id: u64,
+    },
+    /// Stops the line, or without a reason lets it go on. Answered as
+    /// [`Ask::Queue`].
+    QueuePause {
+        /// Which repository.
+        repository: String,
+        /// The branch things land on.
+        onto: String,
+        /// Why.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        why: Option<String>,
+    },
+    /// Everything that happened to it. Answered with [`QueueLog`], a part at a
+    /// time.
+    QueueLog {
+        /// Which repository.
+        repository: String,
+        /// From this change on, 0 being the oldest.
+        from: usize,
+    },
+    /// All of the queue, for a lander. Answered with [`QueuePart`].
+    QueueTable {
+        /// Which repository.
+        repository: String,
+        /// The state the client knows ([`QueuePart::tip`]).
+        known: String,
+        /// Bytes of the present one it has already.
+        from: usize,
+    },
+    /// "I land what waits here", said again and again while it is so. Answered
+    /// with [`LanderIs`]. Another one is refused meanwhile.
+    LanderBeat {
+        /// Which repository.
+        repository: String,
+        /// What the lander calls itself, the same whenever it runs.
+        lander: String,
+        /// What it does now; nothing when it leaves.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        live: Option<Live>,
+    },
+    /// What the lander did with the queue. Answered with [`Took`].
+    LanderChange {
+        /// Which repository.
+        repository: String,
+        /// As in [`Ask::LanderBeat`].
+        lander: String,
+        /// The branch it lands on.
+        onto: String,
+        /// The state of the queue it decided on.
+        last: String,
+        /// The changes, in order.
+        events: Vec<QueueEvent>,
+    },
     /// What a repository holds that the client lacks. Answered with
     /// [`Fetched`]; then the host offers objects, the client says which it wants after
     /// each offer, and after an `End` from the host come the wanted ones and
@@ -150,6 +257,10 @@ pub enum Ask {
         repository: String,
         /// Commits the client has: its branches' tips.
         have: Vec<String>,
+        /// Commits in the landing queue, with all approvals and results they
+        /// have now. What is not in it is left out.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        also: Vec<String>,
     },
     /// Announces a push. Answered with [`Upload`]. Then the client offers
     /// objects, gets back which are wanted and from which byte on
@@ -287,6 +398,45 @@ pub struct LockLog {
     pub events: Vec<LockEvent>,
     /// Whether there are later ones.
     pub more: bool,
+}
+
+/// The answer to [`Ask::QueueLog`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueueLog {
+    /// Oldest first.
+    pub events: Vec<QueueEvent>,
+    /// Whether there are later ones.
+    pub more: bool,
+}
+
+/// The answer to [`Ask::QueueTable`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueuePart {
+    /// Names this state of the queue. Another one than in the part before:
+    /// begin again.
+    pub tip: String,
+    /// The commits in line.
+    pub commits: Vec<String>,
+    /// Names the approvals and results those have now.
+    pub records: String,
+    /// A piece of the queue as JSON; nothing if it is the one the client knows.
+    pub text: String,
+    /// Whether there is more of it.
+    pub more: bool,
+}
+
+/// The answer to [`Ask::LanderBeat`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LanderIs {
+    /// The account it signed in with: whose name is on what it lands.
+    pub by: By,
+}
+
+/// The answer to [`Ask::LanderChange`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Took {
+    /// `false`: the queue is at another state now, and nothing was changed.
+    pub took: bool,
 }
 
 /// The answer to [`Ask::Lock`] and [`Ask::Unlock`].

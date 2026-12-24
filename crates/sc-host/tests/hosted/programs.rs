@@ -157,23 +157,39 @@ pub struct Computer {
 }
 
 impl Computer {
-    pub fn try_with(&self, env: &[(&str, &str)], stdin: &str, args: &[&str]) -> Output {
+    fn command(&self, args: &[&str]) -> Command {
         let mut c = Command::new(sc());
         for (k, _) in std::env::vars_os() {
             if k.to_string_lossy().starts_with("SC_") {
                 c.env_remove(k);
             }
         }
-        let mut p = c
-            .current_dir(if self.home.join("game/.sc").exists() {
-                self.home.join("game")
-            } else {
-                self.home.clone()
-            })
-            .env("SC_HOME", self.home.join("settings"))
+        c.current_dir(if self.home.join("game/.sc").exists() {
+            self.home.join("game")
+        } else {
+            self.home.clone()
+        })
+        .env("SC_HOME", self.home.join("settings"))
+        .args(["--person", &self.person])
+        .args(args);
+        c
+    }
+
+    /// Starts one that goes on until it is told to end. What it prints goes to
+    /// `into`, beside the working copy.
+    pub fn start(&self, args: &[&str], into: &str) -> Child {
+        let file = std::fs::File::create(self.home.join(into)).unwrap();
+        let mut c = self.command(args);
+        c.stdin(Stdio::null())
+            .stderr(file.try_clone().unwrap())
+            .stdout(file);
+        c.spawn().unwrap()
+    }
+
+    pub fn try_with(&self, env: &[(&str, &str)], stdin: &str, args: &[&str]) -> Output {
+        let mut p = self
+            .command(args)
             .envs(env.iter().copied())
-            .args(["--person", &self.person])
-            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

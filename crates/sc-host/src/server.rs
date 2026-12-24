@@ -112,6 +112,7 @@ pub(crate) struct Host {
     tls: RwLock<Arc<rustls::ServerConfig>>,
     ready: Mutex<Option<(Instant, Ready)>>,
     pub(crate) stopping: watch::Receiver<bool>,
+    pub(crate) landers: crate::landing::Landers,
     began: Instant,
     seen: Seen,
 }
@@ -222,6 +223,7 @@ impl Server {
             tls,
             ready: Mutex::new(None),
             stopping,
+            landers: Default::default(),
             began: Instant::now(),
             seen: Seen::default(),
             dir,
@@ -984,11 +986,23 @@ impl Conn {
                 })
                 .await
             }
+            ask @ (Ask::Land { .. }
+            | Ask::Queue { .. }
+            | Ask::QueueEntry { .. }
+            | Ask::QueueLog { .. }
+            | Ask::QueueAdd { .. }
+            | Ask::QueueRemove { .. }
+            | Ask::QueueFirst { .. }
+            | Ask::QueuePause { .. }
+            | Ask::QueueTable { .. }
+            | Ask::LanderBeat { .. }
+            | Ask::LanderChange { .. }) => self.landing(s, ask).await,
             Ask::Fetch {
                 repository,
                 have,
                 branches,
-            } => self.fetch(s, &repository, have, branches).await,
+                also,
+            } => self.fetch(s, &repository, have, branches, also).await,
             Ask::Push {
                 repository,
                 id,

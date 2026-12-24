@@ -981,6 +981,7 @@ fn t233_a_repository_opens_only_for_who_may() {
     w.rt.block_on(async {
         let mut c = raw_hello(&w, &bob).await;
         let ask = Ask::Fetch {
+            also: vec![],
             branches: Vec::new(),
             repository: "game".into(),
             have: vec![],
@@ -1016,6 +1017,7 @@ fn t247_a_place_no_object_has_is_refused() {
         w.rt.block_on(async {
             let mut c = raw_hello(&w, &ada).await;
             let ask = Ask::Fetch {
+                also: vec![],
                 branches: Vec::new(),
                 repository: "game".into(),
                 have: vec![],
@@ -1501,6 +1503,7 @@ fn t244_a_token_revoked_during_a_transfer_ends_it_there() {
         // A pull: the first part comes, the next ones take seconds.
         let mut c = raw_hello(&w, &bob).await;
         let ask = Ask::Fetch {
+            also: vec![],
             branches: Vec::new(),
             repository: name(),
             have: vec![],
@@ -2033,4 +2036,427 @@ fn a_repositorys_directory_is_whole_or_not_there() {
     let d = sc_host::dir::DataDir::open(&root, sc_host::dir::Use::Host).unwrap();
     let r = places::open(&d, 2).unwrap();
     assert!(r.is_bare() && r.branches().unwrap().is_empty());
+}
+
+/// A lander gets a word in what everyone sees of the queue. It can say how its
+/// work went, and nothing that the host can see is not so.
+#[test]
+fn t264_a_lander_that_lies_is_not_believed() {
+    use sc::remote::Landing;
+    use sc::repo::{Far, Live, QueueEntry, QueueEvent};
+    let w = World::new(|_| {});
+    let (ada, bob) = (w.h.token("ada").1, w.h.token("bob").1);
+    let a = fresh(&w.work.join("a"), "ada");
+    put(&a, ".sc-governance", "check tests true\n");
+    let start = commit(&a, &by("ada"), "a check");
+    let far = w.remote(&ada, "game");
+    far.push(&a, "main").unwrap();
+    for name in ["one", "two"] {
+        a.switch("main", None, false, &by("ada")).unwrap();
+        a.switch(name, None, true, &by("ada")).unwrap();
+        put(&a, &format!("{name}.txt"), name);
+        commit(&a, &by("ada"), name);
+        far.push(&a, name).unwrap();
+        far.queue_add(&a, name, "main", "").unwrap();
+    }
+    let copy = |name: &str| {
+        let id = far.repository_id().unwrap();
+        Repo::lander_copy(&w.work.join(name), &id, &w.url("game")).unwrap()
+    };
+    let (his, hers) = (copy("his"), copy("hers"));
+    let liar = Landing::new(w.remote(&bob, "game"), "1".repeat(32), None);
+    let live = Live {
+        onto: "main".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        liar.beat(Some(&live)).unwrap().person.as_deref(),
+        Some("bob")
+    );
+    liar.refresh(&his).unwrap();
+    // One at a time, whatever it calls itself, and nobody sends it away.
+    let other = Landing::new(w.remote(&ada, "game"), "1".repeat(32), None);
+    other.refresh(&hers).unwrap();
+    let no = |r: Result<bool, RepoError>| r.unwrap_err().to_string();
+    assert!(
+        other
+            .beat(Some(&live))
+            .unwrap_err()
+            .to_string()
+            .contains("bob")
+    );
+    assert!(other.beat(None).is_err());
+    // By another name it is another one, also with the same account; and only
+    // the one at work changes the line.
+    let twin = Landing::new(w.remote(&bob, "game"), "2".repeat(32), None);
+    for l in [&twin, &other] {
+        assert!(l.beat(Some(&live)).is_err() && l.beat(None).is_err());
+        let works = serde_json::json!({"time": 1, "by": {}, "action": "works",
+            "onto": "main", "prev": ""});
+        let works = vec![serde_json::from_value(works).unwrap()];
+        let last = w.hosted().queue_table().unwrap().0;
+        assert!(no(l.change(&hers, "main", &last, works)).contains("another lander"));
+    }
+
+    let status = || far.queue_status("main").unwrap();
+    let before = status();
+    let last = || -> String {
+        let raw = w.hosted().queue_table().unwrap();
+        raw.0
+    };
+    let tip = w.hosted().branches().unwrap()["main"].clone();
+    let one = || before.waiting[0].clone();
+    let event = |action: &str, entry: Option<QueueEntry>| -> QueueEvent {
+        let v = serde_json::json!({"time": 1, "by": {"person": "ada"}, "action": action,
+            "onto": "main", "entry": entry, "prev": ""});
+        serde_json::from_value(v).unwrap()
+    };
+    let say = |e: Vec<QueueEvent>| liar.change(&his, "main", &last(), e);
+    let landed = |mut e: QueueEntry| {
+        e.landed_as = Some(tip.clone());
+        e.tested = true;
+        e
+    };
+    let elsewhere = QueueEntry {
+        onto: "two".into(),
+        ..one()
+    };
+    let long = QueueEntry {
+        needs: vec!["x".repeat(400); 400],
+        ..one()
+    };
+    let unknown = QueueEntry { id: 77, ..one() };
+    let decide = "not a lander's to decide";
+    for (action, e, why) in [
+        ("landed", Some(landed(one())), "not on the branch"),
+        ("landed", None, "which entry"),
+        ("blocked", None, "which entry"),
+        ("removed", Some(one()), decide),
+        ("added", Some(one()), decide),
+        ("updated", Some(one()), decide),
+        ("first", Some(one()), decide),
+        ("paused", None, decide),
+        ("resumed", None, decide),
+        ("rubbish", Some(one()), decide),
+        ("trying", Some(unknown), "no #77"),
+        ("failed", Some(long), "too long"),
+        ("broken", None, "another commit"),
+    ] {
+        let said = no(say(vec![event(action, e.clone())]));
+        assert!(said.contains(why), "{action}: {said}");
+        // Not even with something true before it: all or nothing.
+        let both = vec![event("blocked", Some(one())), event(action, e)];
+        assert!(no(say(both)).contains(why), "{action}");
+    }
+    // An entry waits for the branch it was put in line for, and what is said of
+    // a branch is about one there is.
+    let there = |onto: &str, e| liar.change(&his, onto, &last(), vec![e]);
+    assert!(no(there("two", event("failed", Some(elsewhere)))).contains("for another branch"));
+    let mut nowhere = event("broken", None);
+    nowhere.broken =
+        serde_json::from_value(serde_json::json!({"commit": "", "check": "x", "since": 1}))
+            .unwrap();
+    assert!(no(there("nowhere", nowhere)).contains("no branch named"));
+    assert!(no(there("nowhere", event("works", None))).contains("no branch named"));
+    let now = status();
+    assert_eq!(
+        (now.health, now.paused, now.broken),
+        ("not-tested".into(), None, None)
+    );
+    assert_eq!(
+        serde_json::to_value(status().waiting).unwrap(),
+        serde_json::to_value(&before.waiting).unwrap()
+    );
+    assert_eq!(far.queue_events().unwrap().len(), 2, "nothing was noted");
+    let broken = |commit: &str| {
+        let mut e = event("broken", None);
+        let b = serde_json::json!({"commit": commit, "check": "x", "since": 1});
+        e.broken = serde_json::from_value(b).unwrap();
+        e
+    };
+    assert!(no(say(vec![broken(&"0".repeat(64))])).contains("another commit"));
+    // More than belongs to it is dropped.
+    let with_more = |mut e: QueueEvent| {
+        let mut gone = one();
+        gone.state = sc::repo::QueueState::Removed;
+        e.entry = Some(gone);
+        e.pause =
+            serde_json::from_value(serde_json::json!({"why": "x", "by": {}, "since": 1})).unwrap();
+        e
+    };
+    assert!(say(vec![with_more(broken(&tip))]).unwrap());
+    assert_eq!(status().health, "broken");
+    assert!(say(vec![with_more(event("works", None))]).unwrap());
+    assert_eq!(status().health, "not-tested");
+    let log = far.queue_events().unwrap();
+    assert!(
+        log.iter()
+            .skip(2)
+            .all(|e| e.entry.is_none() && e.pause.is_none())
+    );
+    assert_eq!(status().waiting.len(), 2);
+    // What it may say changes nothing that is not its own.
+    let mut e = one();
+    (e.branch, e.title, e.note) = ("main".into(), "mine".into(), "pwned".into());
+    (e.commit, e.by) = ("0".repeat(64), by("mallory"));
+    (e.first, e.turn, e.added) = (true, u64::MAX, 0);
+    (e.state, e.finished) = (sc::repo::QueueState::Removed, Some(1));
+    e.blocked = Some(sc::repo::Blocked {
+        kind: "x".into(),
+        // What is only long is cut, as everywhere.
+        why: format!("\x1b[2Jgone{}", "x".repeat(200_000)),
+    });
+    assert!(say(vec![event("not-tested", Some(e))]).unwrap());
+    let mut e = far.queue_entry(1).unwrap();
+    assert_eq!(e.state, sc::repo::QueueState::Waiting);
+    assert_eq!(e.finished, None);
+    assert!(e.turn < 100 && !e.blocked.unwrap().why.contains('\x1b'));
+    // Nor does it get before others by a place further to the front.
+    (e.turn, e.blocked) = (0, None);
+    let turn = far.queue_entry(1).unwrap().turn;
+    assert!(say(vec![event("not-tested", Some(e))]).unwrap());
+    assert_eq!(far.queue_entry(1).unwrap().turn, turn);
+    let (was, now) = (one(), far.queue_entry(1).unwrap());
+    assert_eq!(
+        (
+            &now.branch,
+            &now.title,
+            &now.note,
+            &now.commit,
+            &now.by,
+            now.first,
+            now.added
+        ),
+        (
+            &was.branch,
+            &was.title,
+            &was.note,
+            &was.commit,
+            &was.by,
+            was.first,
+            was.added
+        )
+    );
+    let log = far.queue_events().unwrap();
+    assert_eq!(log.last().unwrap().by.person.as_deref(), Some("bob"));
+    // By a line that has changed since it decides nothing.
+    let old = last();
+    far.queue_first(2).unwrap();
+    assert!(
+        !liar
+            .change(&his, "main", &old, vec![event("blocked", Some(one()))])
+            .unwrap()
+    );
+    // Once it is on the branch it landed, as a commit that has it and no other.
+    a.switch("one", None, false, &by("ada")).unwrap();
+    assert_eq!(far.land(&a, "one", "main").unwrap().outcome, "fast-forward");
+    let of = |id: u64| far.queue_entry(id).unwrap();
+    let as_ = |commit: Option<&String>| {
+        let mut e = landed(of(1));
+        e.landed_as = commit.cloned();
+        event("landed", Some(e))
+    };
+    a.switch("later", None, true, &by("ada")).unwrap();
+    put(&a, "later.txt", "x");
+    let later = commit(&a, &by("ada"), "on top of it, and not landed");
+    far.push(&a, "later").unwrap();
+    for commit in [None, Some(&start), Some(&of(2).commit), Some(&later)] {
+        assert!(no(say(vec![as_(commit)])).contains("not on the branch"));
+    }
+    assert!(say(vec![as_(Some(&of(1).commit))]).unwrap());
+    assert_eq!(of(1).state, sc::repo::QueueState::Landed);
+    let mut e = of(2);
+    e.why = Some(sc::repo::Why {
+        kind: "\x1b[2Jbad".into(),
+        ..Default::default()
+    });
+    assert!(say(vec![event("sent-back", Some(e))]).unwrap());
+    assert_eq!(of(2).state, sc::repo::QueueState::SentBack);
+    let kind = |r: Repo| r.queue_entry(2).unwrap().why.unwrap().kind;
+    assert_eq!(kind(w.hosted()), "[2Jbad");
+    // What is done stays so.
+    for action in ["sent-back", "failed", "blocked", "trying"] {
+        assert!(no(say(vec![event(action, Some(of(1)))])).contains("not in line any more"));
+    }
+    // Text for people comes without what moves a terminal.
+    let ugly = Live {
+        onto: "main".into(),
+        stopped: Some("\x1b[2Jgone".into()),
+        ..Default::default()
+    };
+    liar.beat(Some(&ugly)).unwrap();
+    liar.beat(None).unwrap();
+    assert_eq!(status().stopped.as_deref(), Some("[2Jgone"));
+    // Nor is it more than an answer holds.
+    let trying = sc::repo::Trying {
+        entries: vec![1; 2_000],
+        check: "x".repeat(1_000),
+        since: 1,
+    };
+    let much = Live {
+        trying: vec![trying; 20],
+        ..ugly
+    };
+    liar.beat(Some(&much)).unwrap();
+    let trying = status().trying;
+    assert_eq!(
+        (trying.len(), trying[0].entries.len(), trying[0].check.len()),
+        (16, 1_000, 500)
+    );
+    liar.beat(None).unwrap();
+    // Who may only read is no lander.
+    w.h.db
+        .write("less", LONG, |tx| {
+            accounts::set_grant(tx, "bob", "game", Some(Read))
+        })
+        .unwrap();
+    assert!(liar.beat(Some(&live)).is_err());
+    assert!(say(vec![event("works", None)]).is_err());
+    other.beat(Some(&live)).unwrap();
+    w.end();
+}
+
+/// Beside its branches a repository gives out only commits that wait to land:
+/// one that no branch has any more is nobody's to ask for.
+#[test]
+fn t264_only_what_waits_to_land_is_given_out_by_its_id() {
+    let w = World::new(|_| {});
+    let ada = w.h.token("ada").1;
+    let a = fresh(&w.work.join("a"), "ada");
+    put(&a, ".sc-governance", "check tests true\n");
+    commit(&a, &by("ada"), "a check");
+    let far = w.remote(&ada, "game");
+    far.push(&a, "main").unwrap();
+    a.switch("one", None, true, &by("ada")).unwrap();
+    put(&a, "one.txt", "one");
+    let one = commit(&a, &by("ada"), "one");
+    far.push(&a, "one").unwrap();
+    let comes = |also: Vec<String>| {
+        w.rt.block_on(async {
+            let mut c = raw_hello(&w, &ada).await;
+            let ask = Ask::Fetch {
+                also,
+                branches: vec!["main".into()],
+                repository: "game".into(),
+                have: vec![],
+            };
+            c.send(&sc::sync::frame(Kind::Ask, 1, &ask).unwrap())
+                .await
+                .unwrap();
+            let f: Fetched = sc::sync::read(&c.recv().await.unwrap().unwrap()).unwrap();
+            f.objects
+        })
+    };
+    let main = comes(vec![]);
+    assert_eq!(comes(vec![one.clone()]), main);
+    assert_eq!(comes(vec!["../x".into(), "0".repeat(64)]), main);
+    let e = far.queue_add(&a, "one", "main", "").unwrap();
+    assert!(comes(vec![one.clone()]) > main);
+    far.queue_remove(e.id).unwrap();
+    assert_eq!(comes(vec![one]), main);
+    w.end();
+}
+
+/// `sc` pushes before it lands, but the host cannot count on it.
+#[test]
+fn t263_a_branch_lands_as_who_asks_knows_it_and_only_for_who_may_push() {
+    let w = World::new(|_| {});
+    let (ada, bob) = (w.h.token("ada").1, w.h.token("bob").1);
+    let a = fresh(&w.work.join("a"), "ada");
+    put(&a, ".sc-governance", "check tests true\n");
+    commit(&a, &by("ada"), "a check");
+    let far = w.remote(&ada, "game");
+    far.push(&a, "main").unwrap();
+    a.switch("one", None, true, &by("ada")).unwrap();
+    put(&a, "one.txt", "one");
+    commit(&a, &by("ada"), "one");
+    far.push(&a, "one").unwrap();
+    let main = || w.hosted().branches().unwrap()["main"].clone();
+    let was = main();
+    let refused = |r: &Remote, repo: &Repo, branch: &str, onto: &str| {
+        let land = said(r.land(repo, branch, onto));
+        let add = said(r.queue_add(repo, branch, onto, ""));
+        assert_eq!((land.kind, &land.message), (add.kind, &add.message));
+        assert_eq!(main(), was);
+        assert!(far.queue_events().unwrap().is_empty());
+        land
+    };
+    // It has moved since.
+    let b = w.clone(&bob, "b", "bob");
+    b.switch("one", None, false, &by("bob")).unwrap();
+    put(&b, "more.txt", "more");
+    commit(&b, &by("bob"), "more");
+    let his = w.remote(&bob, "game");
+    his.push(&b, "one").unwrap();
+    let f = refused(&far, &a, "one", "main");
+    assert!(f.message.contains("another commit"), "{f:?}");
+    // It was never there, or is no branch to land there.
+    a.switch("new", None, true, &by("ada")).unwrap();
+    let f = refused(&far, &a, "new", "main");
+    assert!(f.message.contains("push it first"), "{f:?}");
+    let f = refused(&his, &b, "one", "one");
+    assert!(f.message.contains("cannot land"), "{f:?}");
+    // Who may only read lands nothing and puts nothing in line.
+    w.h.db
+        .write("less", LONG, |tx| {
+            accounts::set_grant(tx, "bob", "game", Some(Read))
+        })
+        .unwrap();
+    assert_eq!(refused(&his, &b, "one", "main").kind, FaultKind::NotAllowed);
+    w.end();
+}
+
+/// Each change to the line is written down for good, so they count as work;
+/// looking at it and saying "I am here" do not.
+#[test]
+fn t235_a_lander_changes_the_line_only_so_often() {
+    let w = World::new(|s| {
+        s.rates.heavy = [Rate {
+            burst: 3.0,
+            each_second: 0.001,
+        }; 4]
+    });
+    let bob = w.h.token("bob").1;
+    w.rt.block_on(async {
+        let mut c = raw_hello(&w, &bob).await;
+        let (repository, lander) = (|| "game".to_string(), || "1".repeat(32));
+        for n in 0..5 {
+            let ask = Ask::LanderChange {
+                repository: repository(),
+                lander: lander(),
+                onto: "main".into(),
+                last: "another".into(),
+                events: vec![],
+            };
+            c.send(&sc::sync::frame(Kind::Ask, 1, &ask).unwrap())
+                .await
+                .unwrap();
+            let f = c.recv().await.unwrap().unwrap();
+            if n < 3 {
+                assert_eq!(f.kind, Kind::Answer);
+            } else {
+                assert_eq!(
+                    sc::sync::read::<Fault>(&f).unwrap().kind,
+                    FaultKind::TooMuch
+                );
+            }
+        }
+        for ask in [
+            Ask::LanderBeat {
+                repository: repository(),
+                lander: lander(),
+                live: None,
+            },
+            Ask::Queue {
+                repository: repository(),
+                onto: "main".into(),
+            },
+        ] {
+            c.send(&sc::sync::frame(Kind::Ask, 1, &ask).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(c.recv().await.unwrap().unwrap().kind, Kind::Answer);
+        }
+    });
+    w.end();
 }

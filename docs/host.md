@@ -17,7 +17,7 @@ against: threats T220 on in [security/threat-model.md](security/threat-model.md)
 | Clone, push and pull over the network | built, for public files |
 | Private files, which the host cannot read | [private-files.md](private-files.md) |
 | File locks | built: [locks.md](locks.md) |
-| `sc land` over the network | not yet: "Not done yet" below |
+| `sc land` and the landing queue | built: [queue.md](queue.md#on-a-host); the host runs no checks |
 
 ## Using a host
 Whoever runs the host makes an invite (`sc-host invite ada`) and sends it to
@@ -500,9 +500,6 @@ sc-host jobs cancel 12
 requests that changed them.
 
 ## Not done yet
-- **`sc land` and the landing queue.** Needed: requests to put a pushed branch
-  in the queue, follow it and take it out, with the token's name; and a job
-  that lets the queue go on. The queue keeps its own files and rules.
 - Forgetting objects no branch needs, on the host and in its backup.
 - **Windows** was compiled for, never run.
 - Power cuts are not tested, only `kill -9` (which leaves the system's own

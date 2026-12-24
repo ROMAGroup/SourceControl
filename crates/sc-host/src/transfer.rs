@@ -25,7 +25,7 @@ use tokio::time::timeout;
 const FINISH: usize = MAX_PAYLOAD;
 
 /// Why a step with a repository did not work.
-enum Trouble {
+pub(crate) enum Trouble {
     Db(DbError),
     Repo(RepoError),
 }
@@ -58,7 +58,7 @@ impl Conn {
 
     /// Blocking work with a repository. A client hears what is wrong with
     /// what it sent; what is wrong here goes to the log.
-    async fn work<T: Send + 'static>(
+    pub(crate) async fn work<T: Send + 'static>(
         &self,
         stream: u32,
         f: impl FnOnce(&Host) -> Result<T, Trouble> + Send + 'static,
@@ -97,7 +97,7 @@ impl Conn {
     }
 
     /// Counts a request that makes the host work.
-    fn heavy(&self, stream: u32, w: &Who, p: &Place) -> Result<(), Bye> {
+    pub(crate) fn heavy(&self, stream: u32, w: &Who, p: &Place) -> Result<(), Bye> {
         let wants: Vec<_> = self
             .payers(w, p)
             .into_iter()
@@ -225,6 +225,7 @@ impl Conn {
         repository: &str,
         have: Vec<String>,
         only: Vec<String>,
+        also: Vec<String>,
     ) -> Result<(), Bye> {
         let (w, p) = self.may(s, repository, Permission::Read).await?;
         self.heavy(s, &w, &p)?;
@@ -237,9 +238,18 @@ impl Conn {
                 if !only.is_empty() {
                     refs.branches.retain(|b, _| only.contains(b));
                 }
-                let tips: Vec<String> = refs.branches.values().cloned().collect();
+                let mut tips: Vec<String> = refs.branches.values().cloned().collect();
+                // Only what waits to land: a commit no branch has any more is
+                // nobody's to ask for.
+                let mut also = also;
+                if !also.is_empty() {
+                    let waits = repo.queue_waits()?.0;
+                    also.retain(|c| waits.contains(c));
+                }
+                tips.extend(also.iter().cloned());
                 let out: Outgoing = repo.outgoing(&tips, &have)?;
-                let records: Vec<Records> = repo.records_of(&out.commits)?;
+                also.extend(out.commits.iter().cloned());
+                let records: Vec<Records> = repo.records_of(&also)?;
                 Ok((Arc::new(repo), refs, out, records))
             })
             .await?;

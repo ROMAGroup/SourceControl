@@ -46,10 +46,12 @@ mod whole;
 pub(crate) use git::Mirror;
 pub use git::{BridgedBranch, ExportResult, GitOrigin, ImportOpts, ImportResult, tidy};
 use held::Before;
-pub use lander::{Lander, LanderOpts, Step};
+pub use lander::{Far, Lander, LanderOpts, Step};
 pub use locks::{FileLock, LockEvent};
 pub use parcel::{Incoming, Outgoing, Records};
-pub use queue::{Blocked, Entry as QueueEntry, QueueEvent, QueueState, QueueStatus, Why};
+pub use queue::{
+    Blocked, Entry as QueueEntry, Live, QueueEvent, QueueState, QueueStatus, Trying, Why,
+};
 pub use sealed::{Absorbed, SEALED};
 use stream::{ChangedFile, Target, To, Was};
 pub use whole::ids_in;
@@ -168,6 +170,12 @@ pub enum RepoError {
     /// A merge has conflicts to resolve.
     #[error("merge has {} conflict(s): {}. Fix the files, then `sc commit`; or `sc merge --abort`", .0.len(), .0.join(", "))]
     Conflicts(Vec<String>),
+    /// The host with the shared repository says no, in its words.
+    #[error("the host says: {0}")]
+    Host(String),
+    /// It is out of reach just now; nobody here is at fault.
+    #[error("{0}")]
+    Away(String),
     /// Told to end before it was done (`sc queue run`): it decided nothing.
     #[error("stopped before it was done; nothing was decided")]
     Stopped,
@@ -199,6 +207,7 @@ impl RepoError {
             | RepoError::NeedsLocalMerge(_)
             | RepoError::Checks(_)
             | RepoError::Governance(_)
+            | RepoError::Host(_)
             | RepoError::FileLocked(_) => 1,
             _ => 2,
         }
@@ -7637,6 +7646,19 @@ impl Repo {
         res.outcome = outcome;
         res.tip = Some(new_tip);
         Ok(res)
+    }
+
+    /// [`Repo::land`] on the host of a shared repository, where the branch was
+    /// pushed to before: `tip` is what its owner means.
+    pub fn land_pushed(
+        &self,
+        branch: &str,
+        tip: &str,
+        onto: &str,
+        by: &By,
+    ) -> Result<(&'static str, String)> {
+        self.check_pushed(branch, tip, onto)?;
+        self.land_here(branch, tip, onto, false, by, None)
     }
 
     /// Brings `branch` from the repository at `remote`. If only the remote

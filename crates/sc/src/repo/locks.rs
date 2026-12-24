@@ -143,7 +143,7 @@ fn not_a_directory(p: &str) -> RepoError {
 
 /// The first of `all`, one at least, that take `most` bytes together, and
 /// whether something is left.
-fn page<T: Serialize>(all: impl Iterator<Item = T>, most: usize) -> (Vec<T>, bool) {
+pub(super) fn page<T: Serialize>(all: impl Iterator<Item = T>, most: usize) -> (Vec<T>, bool) {
     let (mut out, mut bytes) = (Vec::new(), 0);
     for one in all {
         bytes += serde_json::to_vec(&one).map_or(0, |v| v.len() + 1);
@@ -540,11 +540,16 @@ impl Repo {
     /// host is asked over the network ([`crate::remote::Remote::lock`]): a
     /// lock kept only here would stop nobody.
     fn locks_in_reach(&self) -> Result<Option<Repo>> {
+        self.store_in_reach("locks")
+    }
+
+    /// The shared repository, if it is a directory, for its `what`.
+    pub(super) fn store_in_reach(&self, what: &str) -> Result<Option<Repo>> {
         let store = self.lock_store()?;
         let s = store.as_ref().unwrap_or(self);
         match s.host_remote() {
             Some(url) => Err(RepoError::Usage(format!(
-                "the locks are on {url}: run this in {}, which is connected to it",
+                "the {what} is on {url}: run this in {}, which is connected to it",
                 s.root.display()
             ))),
             None => Ok(store),

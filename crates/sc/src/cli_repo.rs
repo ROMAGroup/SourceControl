@@ -665,7 +665,7 @@ fn host_url(p: &Path) -> Option<String> {
 }
 
 /// The host that keeps this working copy's shared repository, if one does.
-fn host_of(r: &Repo) -> Result<Option<sc::remote::Remote>, sc::remote::RemoteError> {
+pub(crate) fn host_of(r: &Repo) -> Result<Option<sc::remote::Remote>, sc::remote::RemoteError> {
     r.host_remote()
         .map(|u| sc::remote::Remote::open(&u))
         .transpose()
@@ -759,12 +759,19 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 Some(b) => b,
                 None => r.current_branch()?,
             };
-            if host_url(&remote).is_some() {
-                return Err("sc land does not work over the network yet: push your branch, and have it landed on the host".into());
-            }
             let v = vault_opt()?;
-            let rv = remote_vault(&remote, true)?;
-            let res = r.land(&remote, &branch, &onto, &by, v.as_ref(), rv.as_ref())?;
+            let res = match host_url(&remote) {
+                Some(url) => {
+                    if branch != onto {
+                        Remote::open(&url)?.push_with(&r, &branch, &by, v.as_ref())?;
+                    }
+                    Remote::open(&url)?.land(&r, &branch, &onto)?
+                }
+                None => {
+                    let rv = remote_vault(&remote, true)?;
+                    r.land(&remote, &branch, &onto, &by, v.as_ref(), rv.as_ref())?
+                }
+            };
             if json {
                 println!("{}", serde_json::to_string(&res)?);
             } else {

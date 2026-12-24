@@ -16,11 +16,14 @@
 //! what was put in line.
 
 use super::chain::{self, Chained};
-use super::locks::{clean, clean_by, same_holder};
+use super::locks::{clean, clean_by, page, same_holder};
 use super::*;
 
 /// The queue's folder in the shared repository's `.sc/`.
 const QUEUE_DIR: &str = "queue";
+/// In a lander's copy of a host's repository: the host's line, as it was heard
+/// of last (`.sc/local/`).
+const HOST_QUEUE: &str = "host-queue.json";
 /// Version of the JSON `sc queue` prints.
 pub const QUEUE_SCHEMA: &str = "sc.queue/1";
 /// Most entries waiting at once.
@@ -34,6 +37,10 @@ const MAX_TITLE: usize = 200;
 const MAX_WHY: usize = 2_000;
 /// Most of a failing check's output kept with an entry.
 const MAX_OUTPUT: usize = 2_000;
+/// Most bytes of one entry that a lander elsewhere hands over: well over what
+/// [`some_names`] and the limits above leave, or one lander could make the
+/// queue too large to be read.
+const MAX_SAID: usize = 128 << 10;
 /// Most characters of file names kept with an entry.
 const MAX_NAMES: usize = 8_000;
 /// Failures of a branch (a failed try or being sent back) since it last
@@ -184,7 +191,7 @@ impl Entry {
     /// Another process may have written it: what is shown is cleaned.
     /// Also done before it is written, so that what was written is what is
     /// read.
-    fn cleaned(mut self) -> Result<Entry> {
+    pub(crate) fn cleaned(mut self) -> Result<Entry> {
         let bad = |what: &str| RepoError::Corrupt(format!("queue entry {}: {what}", self.id));
         if check_branch_name(&self.branch).is_err() || check_branch_name(&self.onto).is_err() {
             return Err(bad("bad branch name"));
@@ -200,6 +207,7 @@ impl Entry {
         }
         self.blocked = self.blocked.map(|b| Blocked::new(&b.kind, &b.why));
         if let Some(w) = &mut self.why {
+            w.kind = clean(&w.kind, 40);
             w.summary = clean(&w.summary, MAX_WHY);
             w.check = w.check.as_ref().map(|c| clean(c, MAX_NOTE));
             w.output = w.output.as_ref().map(|o| clean_output(o));
@@ -299,7 +307,7 @@ fn failures_of(e: &Entry) -> String {
 }
 
 /// One change to the line.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueEvent {
     /// Seconds since the Unix epoch.
     pub time: u64,
@@ -325,6 +333,55 @@ pub struct QueueEvent {
     pub prev: String,
 }
 
+impl QueueEvent {
+    /// Fit to be shown to someone who did not write it.
+    pub(crate) fn cleaned(mut self) -> Result<QueueEvent> {
+        (self.action, self.onto) = (clean(&self.action, 40), clean(&self.onto, MAX_TITLE));
+        self.by = clean_by(&self.by);
+        self.entry = self.entry.map(Entry::cleaned).transpose()?;
+        self.pause = self.pause.map(Pause::cleaned);
+        self.broken = self.broken.map(Broken::cleaned);
+        Ok(self)
+    }
+}
+
+impl Pause {
+    fn cleaned(self) -> Pause {
+        Pause {
+            why: clean(&self.why, MAX_NOTE),
+            by: clean_by(&self.by),
+            ..self
+        }
+    }
+}
+
+impl Broken {
+    fn cleaned(self) -> Broken {
+        Broken {
+            commit: clean(&self.commit, 64),
+            check: clean(&self.check, MAX_NOTE),
+            ..self
+        }
+    }
+}
+
+impl QueueStatus {
+    /// The same for what a host says.
+    pub(crate) fn cleaned(mut self) -> Result<QueueStatus> {
+        (self.schema, self.onto) = (clean(&self.schema, 40), clean(&self.onto, MAX_TITLE));
+        (self.health, self.tip) = (clean(&self.health, 40), self.tip.map(|t| clean(&t, 64)));
+        self.stopped = self.stopped.map(|w| clean(&w, MAX_NOTE));
+        self.paused = self.paused.map(Pause::cleaned);
+        self.broken = self.broken.map(Broken::cleaned);
+        for t in &mut self.trying {
+            t.check = clean(&t.check, MAX_NOTE);
+        }
+        let each = |l: Vec<Entry>| l.into_iter().map(Entry::cleaned).collect::<Result<_>>();
+        (self.waiting, self.recent) = (each(self.waiting)?, each(self.recent)?);
+        Ok(self)
+    }
+}
+
 impl Chained for QueueEvent {
     fn prev(&mut self) -> &mut String {
         &mut self.prev
@@ -332,6 +389,23 @@ impl Chained for QueueEvent {
 }
 
 impl Table {
+    /// What was read is shown to people and names branches and commits.
+    fn cleaned(mut self, file: &str) -> Result<Table> {
+        for (id, e) in std::mem::take(&mut self.waiting) {
+            if id != e.id {
+                return Err(RepoError::Corrupt(format!("{file}: key {id}")));
+            }
+            self.waiting.insert(id, e.cleaned()?);
+        }
+        let done = std::mem::take(&mut self.done).into_iter();
+        self.done = done.map(Entry::cleaned).collect::<Result<_>>()?;
+        let paused = std::mem::take(&mut self.paused).into_iter();
+        self.paused = paused.map(|(k, p)| (k, p.cleaned())).collect();
+        let broken = std::mem::take(&mut self.broken).into_iter();
+        self.broken = broken.map(|(k, b)| (k, b.cleaned())).collect();
+        Ok(self)
+    }
+
     /// Takes one event in. The table is never changed any other way, so it
     /// is always what the log says.
     fn apply(&mut self, e: &QueueEvent) {
@@ -458,6 +532,20 @@ pub struct Live {
     pub stopped: Option<String>,
 }
 
+impl Live {
+    /// Fit to be kept by a host and shown to people.
+    pub(super) fn cleaned(mut self) -> Live {
+        self.onto = clean(&self.onto, MAX_TITLE);
+        self.stopped = self.stopped.map(|w| clean(&w, MAX_NOTE));
+        self.trying.truncate(16);
+        for t in &mut self.trying {
+            t.entries.truncate(MAX_WAITING);
+            t.check = clean(&t.check, MAX_NOTE);
+        }
+        self
+    }
+}
+
 /// One test under way.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Trying {
@@ -470,26 +558,26 @@ pub struct Trying {
 }
 
 /// The queue for one branch, for people and agents to read.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueueStatus {
     /// [`QUEUE_SCHEMA`].
-    pub schema: &'static str,
+    pub schema: String,
     /// The branch landed on.
     pub onto: String,
     /// Its commit.
     pub tip: Option<String>,
     /// `works` (tested exactly as it is), `broken` or `not-tested`.
-    pub health: &'static str,
+    pub health: String,
     /// What is known when it is broken.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub broken: Option<Broken>,
     /// Set while the line stands still.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused: Option<Pause>,
     /// Whether a lander is at work.
     pub running: bool,
     /// Why the last one ended, when its computer was at fault.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped: Option<String>,
     /// What it tests now.
     pub trying: Vec<Trying>,
@@ -497,6 +585,13 @@ pub struct QueueStatus {
     pub waiting: Vec<Entry>,
     /// Done, latest first.
     pub recent: Vec<Entry>,
+    /// Entries left out of both, because a host's answer has an end.
+    #[serde(default, skip_serializing_if = "is_none_left")]
+    pub more: usize,
+}
+
+fn is_none_left(n: &usize) -> bool {
+    *n == 0
 }
 
 impl Repo {
@@ -507,13 +602,16 @@ impl Repo {
     /// The repository that holds the queue: the shared one, as for file
     /// locks. `None` is this one.
     fn queue_store(&self) -> Result<Option<Repo>> {
-        self.lock_store()
+        self.store_in_reach("queue")
     }
 
     /// The line as it is. The table counts only when it names the log's
     /// last line; otherwise the log is replayed, and a table naming a line
     /// the log lacks is damage (as for file locks: RL-10, RL-12).
     pub(super) fn read_queue(&self) -> Result<Table> {
+        if self.host_remote().is_some() {
+            return self.host_queue();
+        }
         let (log, table) = (self.queue_path("log.jsonl"), self.queue_path("state.json"));
         let table = match read_capped(&table, MAX_META) {
             Ok(raw) => Some(
@@ -524,7 +622,7 @@ impl Repo {
             Err(e) => return Err(e),
         };
         let (last, _) = chain::tail::<QueueEvent>(&log)?;
-        let mut t = match table {
+        let t = match table {
             Some(t) if t.last == last => t,
             table => {
                 let events = chain::parse::<QueueEvent>(&chain::read_raw(&log)?, &log)?;
@@ -544,24 +642,166 @@ impl Repo {
                 t
             }
         };
-        for (id, e) in std::mem::take(&mut t.waiting) {
-            if id != e.id {
-                return Err(RepoError::Corrupt(format!("queue/state.json: key {id}")));
+        t.cleaned("queue/state.json")
+    }
+
+    /// In a lander's copy of a host's repository: the line as the host said
+    /// last.
+    fn host_queue(&self) -> Result<Table> {
+        match read_capped(&self.dir.join("local").join(HOST_QUEUE), MAX_META) {
+            Ok(raw) => serde_json::from_slice::<Table>(&raw)
+                .map_err(|e| RepoError::Corrupt(format!("{HOST_QUEUE}: {e}")))?
+                .cleaned(HOST_QUEUE),
+            Err(RepoError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(Table::default()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Keeps the line a host sent ([`Repo::queue_table`]).
+    pub(crate) fn know_queue(&self, raw: &[u8]) -> Result<()> {
+        let t: Table = serde_json::from_slice(raw)
+            .map_err(|_| RepoError::Corrupt("the host sent a queue that cannot be read".into()))?;
+        let t = t.cleaned("the host's queue")?;
+        fs::create_dir_all(self.dir.join("local"))?;
+        let raw = serde_json::to_vec(&t).map_err(|e| RepoError::Corrupt(e.to_string()))?;
+        Ok(vault::write_atomic(
+            &self.dir.join("local").join(HOST_QUEUE),
+            &raw,
+        )?)
+    }
+
+    /// Names the state of the line this repository knows.
+    pub(crate) fn queue_tip(&self) -> Result<String> {
+        Ok(self.read_queue()?.last)
+    }
+
+    /// All of the line, for a lander elsewhere, and its name.
+    pub fn queue_table(&self) -> Result<(String, Vec<u8>)> {
+        let t = self.read_queue()?;
+        let raw = serde_json::to_vec(&t).map_err(|e| RepoError::Corrupt(e.to_string()))?;
+        Ok((t.last, raw))
+    }
+
+    /// The commits in line, and a name for the approvals and results they have
+    /// now: one that comes in moves no branch.
+    pub fn queue_waits(&self) -> Result<(Vec<String>, String)> {
+        let t = self.read_queue()?;
+        let mut commits: Vec<String> = t.waiting.into_values().map(|e| e.commit).collect();
+        commits.sort();
+        commits.dedup();
+        let raw = serde_json::to_vec(&self.records_of(&commits)?)
+            .map_err(|e| RepoError::Corrupt(e.to_string()))?;
+        Ok((commits, content_hash(&raw)))
+    }
+
+    /// Takes the changes a lander elsewhere made to the line as it was at
+    /// `last`. `false`, and nothing done: it is another one now. A lander may
+    /// say how its work on an entry went, nothing else; that something landed
+    /// is looked up here.
+    pub fn queue_from_lander(
+        &self,
+        by: &By,
+        onto: &str,
+        last: &str,
+        events: Vec<QueueEvent>,
+    ) -> Result<bool> {
+        self.change_queue(by, onto, |t, out| {
+            if t.last != last {
+                return Ok(false);
             }
-            t.waiting.insert(id, e.cleaned()?);
+            let Some(tip) = self.branches()?.remove(onto) else {
+                return Err(RepoError::Usage(format!("no branch named {onto:?} here")));
+            };
+            for mut e in events {
+                self.may_say(t, onto, &tip, &mut e)?;
+                out.push(e);
+            }
+            Ok(true)
+        })
+    }
+
+    fn may_say(&self, t: &Table, onto: &str, tip: &str, e: &mut QueueEvent) -> Result<()> {
+        let no = |why: &str| Err(RepoError::Usage(format!("a lander cannot say that: {why}")));
+        e.pause = None;
+        let state = match e.action.as_str() {
+            "broken" => {
+                e.entry = None;
+                e.broken = e.broken.take().map(Broken::cleaned);
+                return match &e.broken {
+                    Some(b) if b.commit == tip => Ok(()),
+                    _ => no("the branch is at another commit"),
+                };
+            }
+            "works" => {
+                (e.entry, e.broken) = (None, None);
+                return Ok(());
+            }
+            "blocked" | "unblocked" | "trying" | "not-tested" | "failed" | "flaky" => {
+                QueueState::Waiting
+            }
+            "landed" => QueueState::Landed,
+            "sent-back" => QueueState::SentBack,
+            _ => return no("it is not a lander's to decide"),
+        };
+        e.broken = None;
+        let Some(new) = &mut e.entry else {
+            return no("which entry?");
+        };
+        let old = t.find(new.id)?;
+        // What is not its business stays, whatever was sent.
+        *new = Entry {
+            id: old.id,
+            branch: old.branch.clone(),
+            commit: old.commit.clone(),
+            onto: old.onto.clone(),
+            by: old.by.clone(),
+            added: old.added,
+            title: old.title.clone(),
+            note: old.note.clone(),
+            // A place further back is all it can give.
+            first: old.first && new.first,
+            turn: new.turn.clamp(old.turn, t.last_turn().max(old.turn)),
+            state,
+            finished: (state != QueueState::Waiting).then(now),
+            ..new.clone()
+        };
+        *new = new.clone().cleaned()?;
+        if serde_json::to_vec(new).map_or(true, |v| v.len() > MAX_SAID) {
+            return no("it is too long");
         }
-        t.done = t
-            .done
-            .into_iter()
-            .map(Entry::cleaned)
-            .collect::<Result<_>>()?;
-        for p in t.paused.values_mut() {
-            (p.why, p.by) = (clean(&p.why, MAX_NOTE), clean_by(&p.by));
+        if old.onto != onto {
+            return no("the entry is for another branch");
         }
-        for b in t.broken.values_mut() {
-            b.check = clean(&b.check, MAX_NOTE);
+        if state == QueueState::Landed {
+            let there = |c: &str| self.has_object(c) && self.is_ancestor(c, tip).unwrap_or(false);
+            let with_it = |c: &str| there(c) && self.is_ancestor(&old.commit, c).unwrap_or(false);
+            if !new.landed_as.as_deref().is_some_and(with_it) {
+                return no("it is not on the branch");
+            }
+        } else if old.state != QueueState::Waiting {
+            return no("the entry is not in line any more");
         }
-        Ok(t)
+        Ok(())
+    }
+
+    /// [`Repo::change_queue`] where the line is on a host: `f` decides by the
+    /// line as known here, `send` hands over what it said, if the host's is
+    /// still at that state; otherwise it learns the new one and `f` decides
+    /// again.
+    pub(super) fn change_host_queue<R>(
+        &self,
+        f: impl Fn(&Table, &mut Vec<QueueEvent>) -> Result<R>,
+        send: impl Fn(&str, Vec<QueueEvent>) -> Result<bool>,
+    ) -> Result<R> {
+        for _ in 0..100 {
+            let t = self.host_queue()?;
+            let mut events = Vec::new();
+            let r = f(&t, &mut events)?;
+            if events.is_empty() || send(&t.last, events)? {
+                return Ok(r);
+            }
+        }
+        Err(RepoError::Away("the queue changes too fast".into()))
     }
 
     /// Changes the line under this repository's lock: `f` reads it and says
@@ -620,11 +860,59 @@ impl Repo {
             .get(branch)
             .cloned()
             .ok_or_else(|| RepoError::Usage(format!("no branch named {branch:?} here")))?;
-        let title = self.read_commit(&commit)?.message;
-        let title = title.lines().next().unwrap_or_default().to_string();
         if let Some(s) = &store {
             self.push(&s.root, branch, by, v, shared_vault)?;
         }
+        s.put_in_line(branch, &commit, onto, note, by)
+    }
+
+    /// [`Repo::queue_add`] for the host of a shared repository, where the
+    /// branch was pushed to before: `commit` is what its owner means.
+    pub fn queue_put(
+        &self,
+        branch: &str,
+        commit: &str,
+        onto: &str,
+        note: &str,
+        by: &By,
+    ) -> Result<Entry> {
+        self.check_pushed(branch, commit, onto)?;
+        self.queue_can_land(onto, None)?;
+        self.put_in_line(branch, commit, onto, note, by)
+    }
+
+    /// Whether `branch` is at `commit` here and can go onto `onto` at all.
+    pub(super) fn check_pushed(&self, branch: &str, commit: &str, onto: &str) -> Result<()> {
+        check_branch_name(branch)?;
+        check_branch_name(onto)?;
+        if branch == onto || branch == SEALED || onto == SEALED {
+            return Err(RepoError::Usage(format!(
+                "{branch:?} cannot land on {onto:?}"
+            )));
+        }
+        match self.branches()?.get(branch) {
+            Some(at) if at == commit => Ok(()),
+            Some(_) => Err(RepoError::Behind(format!(
+                "{branch} is at another commit there now: push yours, then try again"
+            ))),
+            None => Err(RepoError::Usage(format!(
+                "the shared repository has no branch named {branch:?}: push it first"
+            ))),
+        }
+    }
+
+    /// Puts a commit this repository, the shared one, has in its line.
+    fn put_in_line(
+        &self,
+        branch: &str,
+        commit: &str,
+        onto: &str,
+        note: &str,
+        by: &By,
+    ) -> Result<Entry> {
+        let (s, commit) = (self, commit.to_string());
+        let title = s.read_commit(&commit)?.message;
+        let title = title.lines().next().unwrap_or_default().to_string();
         s.change_queue(by, onto, |t, events| {
             let tip = s.branches()?.get(onto).cloned().unwrap_or_default();
             if s.is_ancestor(&commit, &tip)? {
@@ -816,14 +1104,29 @@ impl Repo {
         let events = chain::parse::<QueueEvent>(&chain::read_raw(&log)?, &log)?;
         // A log cut short still chains: the table says where it ended.
         s.read_queue()?;
-        events
-            .into_iter()
-            .map(|(mut e, _)| {
-                e.by = clean_by(&e.by);
-                e.entry = e.entry.map(Entry::cleaned).transpose()?;
-                Ok(e)
-            })
-            .collect()
+        events.into_iter().map(|(e, _)| e.cleaned()).collect()
+    }
+
+    /// Of [`Repo::queue_events`] about `most` bytes from number `from` on,
+    /// and whether there are later ones.
+    pub fn queue_events_from(&self, from: usize, most: usize) -> Result<(Vec<QueueEvent>, bool)> {
+        Ok(page(self.queue_events()?.into_iter().skip(from), most))
+    }
+
+    /// [`Repo::queue_status`] in about `most` bytes: of what waits the next
+    /// ones, of what is done the latest.
+    pub fn queue_status_within(&self, onto: &str, most: usize) -> Result<QueueStatus> {
+        let mut s = self.queue_status(onto)?;
+        let all = s.waiting.len() + s.recent.len();
+        // What is done says little when much waits, and the other way round.
+        let (waiting, recent) = (
+            std::mem::take(&mut s.waiting),
+            std::mem::take(&mut s.recent),
+        );
+        s.waiting = page(waiting.into_iter(), most * 3 / 4).0;
+        s.recent = page(recent.into_iter(), most / 4).0;
+        s.more = all - s.waiting.len() - s.recent.len();
+        Ok(s)
     }
 
     /// The queue for `onto`: what waits, what is being tested, what landed.
@@ -851,13 +1154,14 @@ impl Repo {
             .iter()
             .any(|d| d.tested && d.landed_as.is_some() && d.landed_as == tip);
         Ok(QueueStatus {
-            schema: QUEUE_SCHEMA,
+            schema: QUEUE_SCHEMA.into(),
             onto: onto.into(),
             health: match (broken, tested) {
                 (Some(_), _) => "broken",
                 (None, true) => "works",
                 _ => "not-tested",
-            },
+            }
+            .into(),
             tip,
             broken: broken.cloned(),
             paused: t.pause(onto).cloned(),
@@ -866,6 +1170,7 @@ impl Repo {
             trying,
             waiting: t.line(onto),
             recent: t.done.iter().filter(|e| e.onto == onto).cloned().collect(),
+            more: 0,
         })
     }
 

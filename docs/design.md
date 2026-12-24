@@ -305,15 +305,17 @@ machine. `sc clone`, `sc push`, `sc pull`.
   missing, the objects wait apart until all are there and right, and then the
   same push or pull as from a directory takes them. So there is one set of
   rules, not two. How: [host.md](host.md), "Push and pull".
-- **Not built yet:** locks and landing over the network, and partial clones.
+- **Landing over the network:** the host keeps the line, a lander on another
+  computer tests: [queue.md](queue.md#on-a-host).
+- **Not built yet:** partial clones.
 
 ## Where it runs (direction)
 Decided by the studio lead, 2026-12-22: SourceControl's home is **a machine
 ROMA runs itself**, the studio's own "cloud". GitHub is a place it reads from
 and keeps in step with, never the main home. The agent program (harness) may
 run on another computer, and the host passes results back to it. The host is
-being built (`crates/sc-host`, [host.md](host.md)); what is built must not
-stand in its way.
+`crates/sc-host` ([host.md](host.md)); what is built must not stand in its
+way.
 
 Rules for new work:
 - **Do not assume one computer.** The repository, the person, the GitHub
@@ -330,7 +332,7 @@ Rules for new work:
 How today's parts fit, and what is missing:
 | Part | Today | Missing for the host |
 |------|-------|----------------------|
-| Shared repository | `sc init --bare`; everyone clones, pushes, pulls and lands through a directory | landing and locks over the network; clone, push and pull work, under the name of a token ([host.md](host.md)) |
+| Shared repository | `sc init --bare`; everyone clones, pushes, pulls and lands through a directory | nothing: all of it works over the network under the name of a token ([host.md](host.md)) |
 | GitHub | The shared repository can follow GitHub itself (`sc github connect`, `pull` in it); people then need no GitHub access (`github::a_shared_repository_follows_github_for_everyone`) | pulling on a schedule or when GitHub calls; new files from GitHub landing by themselves once `main` holds private files (their names cannot be read there); sending work back to GitHub is still `sc git export` by a person |
 | Imported files | Their record is a file in the repository, so it goes wherever the repository goes | nothing |
 | Limits and record of what agents reach | In the folder of the person who runs `sc` (`~/.sc`) | one set per person and agent on the host, set by an owner |

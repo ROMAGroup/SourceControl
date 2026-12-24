@@ -532,22 +532,15 @@ fn a_host_as_the_remote_says_what_is_missing() {
         "{text}"
     );
     assert_eq!(run(&["remote", "sc://host.example/game"]).0, 0);
-    for args in [&["push"][..], &["pull"]] {
+    // `land` and `lock` too: a queue or lock kept only here would guard nothing.
+    for args in [&["push"][..], &["pull"], &["land"], &["lock", "a.txt"]] {
         let (code, text) = run(args);
         assert!(
             code == 2 && text.contains("SC_HOST_CA is not set"),
             "{text}"
         );
     }
-    // Things that would quietly guard nothing are refused.
-    let (code, text) = run(&["land"]);
-    assert!(
-        code == 2 && text.contains("not work over the network"),
-        "{text}"
-    );
-    let (code, text) = run(&["lock", "a.txt"]);
-    assert!(
-        code != 0 && text.contains("not work over the network"),
-        "{text}"
-    );
+    for file in ["locks.json", "locks.jsonl", "queue"] {
+        assert!(!e.root.join(".sc").join(file).exists(), "{file}");
+    }
 }

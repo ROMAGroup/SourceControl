@@ -22,6 +22,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+mod landing;
+pub use landing::Landing;
+
 /// How such a remote begins.
 pub const SCHEME: &str = "sc://";
 /// The CA that signed the host's certificate.
@@ -623,6 +626,11 @@ impl Remote {
     /// Fetches what the host has on `only` (or all) of its branches and `into`
     /// lacks into a parcel.
     fn fetch(&self, into: &Repo, only: Vec<String>) -> Result<Repo> {
+        self.fetch_also(into, only, &[])
+    }
+
+    /// The same with these commits of the landing queue.
+    fn fetch_also(&self, into: &Repo, only: Vec<String>, also: &[String]) -> Result<Repo> {
         let dir = into.parcel_dir();
         let have: Vec<String> = into.branches()?.into_values().take(1000).collect();
         self.run(async |c: &mut Client| {
@@ -630,6 +638,7 @@ impl Remote {
                 repository: self.repository.clone(),
                 have: have.clone(),
                 branches: only.clone(),
+                also: also.to_vec(),
             };
             let Fetched { refs, objects, bytes } = c.ask(&ask).await?;
             if refs.id != into.id() {

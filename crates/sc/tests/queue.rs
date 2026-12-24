@@ -31,7 +31,10 @@ fn good_changes_land_in_order_and_everyones_work_is_there() {
         assert!(q.has(&format!("f{i}")));
     }
     let s = q.w.queue_status("main").unwrap();
-    assert_eq!((s.health, s.waiting.len(), s.recent.len()), ("works", 0, 4));
+    assert_eq!(
+        (s.health.as_str(), s.waiting.len(), s.recent.len()),
+        ("works", 0, 4)
+    );
     assert!(s.running);
     // Who wrote what stays in the history; the landing is the lander's.
     let log = q.hub().log(&q.tip(), usize::MAX).unwrap();
@@ -122,7 +125,7 @@ fn nobody_is_blamed_while_main_itself_fails_and_what_mends_it_lands() {
     );
     let s = q.w.queue_status("main").unwrap();
     assert_eq!(
-        (s.health, s.broken.unwrap().check.as_str()),
+        (s.health.as_str(), s.broken.unwrap().check.as_str()),
         ("broken", "tests")
     );
     // The change that takes it out lands, and then the other one.
