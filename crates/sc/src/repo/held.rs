@@ -60,6 +60,13 @@ struct Closed {
     contents: BTreeMap<String, Gone>,
 }
 
+fn is_denied(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct HeldFile {
     /// It was never to be stored; otherwise it was private.
@@ -195,13 +202,15 @@ impl Repo {
                 ))
             }),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Held::default()),
-            // It is for its owner alone, and someone else may run this.
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                let why = format!("{}: {e}", self.held_path().display());
-                Err(io::Error::new(e.kind(), why).into())
-            }
-            Err(e) => Err(e.into()),
+            Err(e) => Err(self.about_the_list(e)),
         }
+    }
+
+    /// `e` with the name of the list: it is its owner's alone, so one that
+    /// another account made (`sudo sc ...`) stops every commit.
+    fn about_the_list(&self, e: io::Error) -> RepoError {
+        let at = self.held_path();
+        io::Error::new(e.kind(), format!("{}: {e}", at.display())).into()
     }
 
     fn write_held(&self, was: &Held, held: &Held) -> Result<()> {
@@ -209,7 +218,9 @@ impl Repo {
             return Ok(());
         }
         let raw = serde_json::to_vec(held).map_err(|e| RepoError::Corrupt(e.to_string()))?;
-        Ok(self.inner()?.put_as("local/held.json", &raw, true, true)?)
+        self.inner()?
+            .put_as("local/held.json", &raw, true, true)
+            .map_err(|e| self.about_the_list(e))
     }
 
     /// The rules in `s`. `None` when they cannot be read here (private, and
@@ -399,7 +410,7 @@ impl Repo {
             let g = held.now.contents.get(hash);
             g.is_some_and(|g| path.is_none_or(|p| g.names.contains(&fold_name(p))))
         };
-        if known(&self.read_held()?) {
+        if self.read_held().is_ok_and(|held| known(&held)) {
             return Ok(());
         }
         let note = || -> Result<()> {
@@ -410,16 +421,23 @@ impl Repo {
             self.write_held(&was, &held)
         };
         match note() {
-            Err(RepoError::Io(e))
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
-                ) =>
-            {
-                Ok(())
-            }
+            Err(RepoError::Io(e)) if is_denied(&e) && self.takes_no_commit() => Ok(()),
             r => r,
         }
+    }
+
+    /// Whether this account cannot write where a commit puts its branch.
+    /// Asked of the system by trying: a mode alone does not tell.
+    fn takes_no_commit(&self) -> bool {
+        let probe = self.dir.join(format!("probe-{}", std::process::id()));
+        let made = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe);
+        if made.is_ok() {
+            let _ = fs::remove_file(&probe);
+        }
+        made.is_err_and(|e| is_denied(&e))
     }
 
     /// Which of `files`, judged by the rules `pol`, this commit would store

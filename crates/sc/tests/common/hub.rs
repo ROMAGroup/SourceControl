@@ -137,6 +137,37 @@ fn smart_http(root: &Path, a: &Asked) -> Answer {
     Answer::new(200, &format!("application/x-git-upload-pack-{kind}"), out)
 }
 
+/// GitHub is only read from (docs/outside.md). Whether a request reads: a
+/// fetch, a question about large files, or a sign-in.
+fn reads(a: &Asked) -> bool {
+    let path = a.path.split('?').next().unwrap_or("");
+    let body = || serde_json::from_slice::<serde_json::Value>(&a.body).unwrap_or_default();
+    match a.method.as_str() {
+        "GET" | "HEAD" => !a.path.contains("git-receive-pack"),
+        "POST" if path.ends_with("/info/lfs/objects/batch") => body()["operation"] == "download",
+        "POST" => path.ends_with("/git-upload-pack") || path.starts_with("/login/"),
+        _ => false,
+    }
+}
+
+/// Every test that uses it checks that nothing was sent to GitHub.
+impl Drop for Hub {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        for a in self.net.asked() {
+            assert!(
+                !a.host.contains("github") || reads(&a),
+                "not a read: {} {}{}",
+                a.method,
+                a.host,
+                a.path
+            );
+        }
+    }
+}
+
 impl Hub {
     /// Git's copy of a public repository that `sc` keeps for later pulls.
     pub fn kept(&self) -> Option<PathBuf> {

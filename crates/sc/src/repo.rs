@@ -142,6 +142,12 @@ pub enum RepoError {
         /// An agent asked for it, who cannot agree.
         agent: bool,
     },
+    /// Public files an agent would take away from everyone.
+    #[error("commit refused: .sc-visibility here takes {} file(s) out of what is public: {}. This commit would delete them for everyone who takes it. A person makes this change (with the vault open, private files are kept)", .0.len(), .0.join(", "))]
+    Hidden(Vec<String>),
+    /// A policy change would take private files out of the repository.
+    #[error("commit refused: .sc-visibility now says `never` for {} private file(s) this repository holds: {}. Later versions of them would be kept nowhere. Change the rule, or a person confirms with --allow-exposure{}", .0.len(), all_of(.0), .0.also)]
+    Dropped(Asked),
     /// The commit would store files that were never to be stored.
     #[error("commit refused: {} file(s) that were never stored would go into the vault: {}. Mark them `never` in .sc-visibility, or a person must confirm with --allow-exposure{}", .0.len(), all_of(.0), .0.also)]
     NoLongerNever(Asked),
@@ -209,6 +215,7 @@ impl RepoError {
         matches!(
             self,
             RepoError::Exposure(_)
+                | RepoError::Dropped(_)
                 | RepoError::NoLongerNever(_)
                 | RepoError::RulesOpen(_)
                 | RepoError::RulesArrive { .. }
@@ -222,6 +229,8 @@ impl RepoError {
             RepoError::Blocked(_)
             | RepoError::Secrets(_)
             | RepoError::Exposure(_)
+            | RepoError::Hidden(_)
+            | RepoError::Dropped(_)
             | RepoError::NoLongerNever(_)
             | RepoError::RulesOpen(_)
             | RepoError::RulesArrive { .. }
@@ -915,8 +924,8 @@ fn hash_file(path: &Path, public: bool) -> io::Result<String> {
 
 /// `fs::copy` of a working file, permissions too, that never waits for a
 /// pipe put in its place.
-fn copy_plain(from: &Path, to: &Path) -> io::Result<()> {
-    let mut from = policy::open_plain(from)?;
+fn copy_plain(e: &WorkEntry, to: &Path) -> io::Result<()> {
+    let mut from = crate::within::read_below(&e.abs, &e.rel)?;
     let mut to = fs::File::create(to)?;
     io::copy(&mut from, &mut to)?;
     to.set_permissions(from.metadata()?.permissions())
@@ -1290,6 +1299,15 @@ impl Repo {
         })
     }
 
+    /// Opens the repository whose data is in `data`/.sc with its working
+    /// files in `root`, another folder. Nothing in `root` is read as data:
+    /// not even a `.sc` someone made there.
+    pub fn open_apart(data: &Path, root: &Path) -> Result<Repo> {
+        let mut r = Repo::open(data)?;
+        r.root = root.to_path_buf();
+        Ok(r)
+    }
+
     /// The working folder, held: see [`crate::within`].
     pub(crate) fn top(&self) -> Result<Folder> {
         Ok(Folder::open(&self.root)?)
@@ -1301,6 +1319,7 @@ impl Repo {
     }
 
     fn inner_of(dir: &Path) -> Result<Folder> {
+        // Not always in the working folder ([`Repo::open_apart`]).
         let in_ = dir.parent().unwrap_or(Path::new("."));
         Ok(Folder::open(in_)?.at(DIR)?)
     }
@@ -1959,6 +1978,18 @@ impl Repo {
         {
             return Ok(m);
         }
+        // The same token names the same private files: a commit made without
+        // the vault, as an agent's, carries its parent's. Those of the
+        // current commit are at hand.
+        if let Some(h) = self.head()?
+            && h != commit_id
+            && self.read_commit(&h)?.private.as_ref() == Some(token)
+            && let Ok(raw) = read_capped(&self.local_private_path(&h), MAX_META)
+            && let Ok(m) = serde_json::from_slice::<PrivateManifest>(&raw)
+        {
+            self.save_local_private(commit_id, &m)?;
+            return Ok(m);
+        }
         let v = v.ok_or(RepoError::NeedVault(1))?;
         let mut raw = Vec::new();
         v.get(&manifest_name(&self.id, token), &mut raw)?;
@@ -2115,6 +2146,35 @@ impl Repo {
         }
     }
 
+    /// Two commits, to turn the working files of `from` into those of `to`.
+    /// Refuses when the private files of only `from` can be seen: they would
+    /// read as deleted in `to`, and be removed here.
+    fn side_by_side(
+        &self,
+        from: Option<&str>,
+        to: &str,
+        v: Option<&Vault>,
+    ) -> Result<(Snapshot, Snapshot)> {
+        let a = match from {
+            Some(f) => self.snapshot_visible(f, v)?,
+            None => Snapshot::new(),
+        };
+        let b = self.snapshot(to, v).or_else(|e| match e {
+            RepoError::NeedVault(_) if v.is_none() => {
+                let n = a.values().filter(|e| e.class == Class::Private).count();
+                if n > 0 {
+                    return Err(RepoError::Usage(format!(
+                        "the private files of {} differ from the {n} here, and only the vault tells how. Set SC_VAULT_DIR and SC_VAULT_KEY_FILE (see README) and run this again. Nothing was changed",
+                        &to[..12]
+                    )));
+                }
+                self.snapshot_visible(to, v)
+            }
+            e => Err(e),
+        })?;
+        Ok((a, b))
+    }
+
     fn head_snapshot(&self, v: Option<&Vault>) -> Result<Snapshot> {
         match self.head()? {
             Some(h) => self.snapshot(&h, v),
@@ -2133,6 +2193,15 @@ impl Repo {
         let commit = self.resolve(branch).ok()?;
         let s = self.snapshot_visible(&commit, v).ok()?;
         self.read_entry(s.get(path)?, v).ok()
+    }
+
+    /// A working file as it is now, never through a link. `None` when it is
+    /// larger than `max`.
+    pub fn read_working(&self, path: &str, max: u64) -> io::Result<Option<Vec<u8>>> {
+        let f = crate::within::read_below(&self.root.join(path), path)?;
+        let mut out = Vec::new();
+        f.take(max.saturating_add(1)).read_to_end(&mut out)?;
+        Ok((out.len() as u64 <= max).then_some(out))
     }
 
     /// Contents of one file in a commit.
@@ -2457,15 +2526,73 @@ impl Repo {
         Ok(diff_snapshots(&a, &self.snapshot(to, v)?))
     }
 
+    /// Changes of the public files between two commits. Needs no vault.
+    pub fn diff_public(&self, from: &str, to: &str) -> Result<Vec<Change>> {
+        let at = |id: &str| self.public_snapshot(id, &self.read_commit(id)?);
+        Ok(diff_snapshots(&*at(from)?, &*at(to)?))
+    }
+
+    /// The text of `.sc-visibility` in a commit's snapshot; empty without.
+    fn policy_text(&self, s: &Snapshot, v: Option<&Vault>) -> Result<String> {
+        Ok(match s.get(policy::POLICY_FILE) {
+            Some(e) => String::from_utf8_lossy(&self.read_entry(e, v)?).into_owned(),
+            None => String::new(),
+        })
+    }
+
+    /// The text of `.sc-visibility` in a commit, as far as it can be seen.
+    pub fn policy_at(&self, commit: &str, v: Option<&Vault>) -> Result<String> {
+        self.policy_text(&self.snapshot_visible(commit, v)?, v)
+    }
+
+    /// True when a commit holds files as private that its own policy calls
+    /// public or `never`: a policy change nobody was asked about. The next
+    /// commit would publish them, or drop them from the repository.
+    fn opens_private(&self, s: &Snapshot, v: Option<&Vault>) -> Result<bool> {
+        if !s.values().any(|e| e.class == Class::Private) {
+            return Ok(false);
+        }
+        let Ok(pol) = Policy::parse(&self.policy_text(s, v)?) else {
+            return Ok(false);
+        };
+        Ok(s.iter()
+            .any(|(p, e)| e.class == Class::Private && pol.classify(p) != Class::Private))
+    }
+
     // ---- commit ----
 
     /// Records the working tree as a new commit on the current branch.
     pub fn commit(&self, opts: &CommitOpts, v: Option<&Vault>) -> Result<CommitResult> {
+        self.commit_as(opts, v, false)
+    }
+
+    /// As [`Repo::commit`], but never to end a merge: that commit runs the
+    /// project's checks and audits, so whoever may not run programs here may
+    /// not make it.
+    pub fn commit_running_nothing(
+        &self,
+        opts: &CommitOpts,
+        v: Option<&Vault>,
+    ) -> Result<CommitResult> {
+        self.commit_as(opts, v, true)
+    }
+
+    fn commit_as(
+        &self,
+        opts: &CommitOpts,
+        v: Option<&Vault>,
+        runs_nothing: bool,
+    ) -> Result<CommitResult> {
         let _lock = self.lock()?;
         let mut refs = self.read_refs()?;
         self.check_not_followed(&refs.head)?;
         let parent = refs.branches.get(&refs.head).cloned();
         let merge = self.sealed_merge_state()?;
+        if runs_nothing && merge.is_some() {
+            return Err(RepoError::Usage(
+                "a merge is in progress, and the commit that ends it runs this project's checks, so a person makes it with `sc commit` (or drops the merge with `sc merge --abort`)".into(),
+            ));
+        }
         let pol = Policy::load(&self.root)?;
         let entries = self.entries_to_commit(&pol)?;
         let mut folded = HashSet::new();
@@ -2614,6 +2741,43 @@ impl Repo {
             return Err(RepoError::Blocked(blocked));
         }
 
+        // Files that are public here and that the working policy takes out
+        // of the tree: this commit would read as deleting them, and whoever
+        // takes it loses them. With the vault, private ones are carried.
+        // (A repository that came from Git may hold files of a kind never
+        // stored here; that is not this change's doing.)
+        if opts.by.agent.is_some() && parent.is_some() {
+            let changed = self.policy_text(&parent_snap, v)? != pol.text();
+            let hidden: Vec<String> = parent_snap
+                .iter()
+                .filter(|(p, e)| {
+                    e.class == Class::Public
+                        && match pol.classify(p) {
+                            Class::Public => false,
+                            Class::Private => blind,
+                            Class::Never => changed,
+                        }
+                        && self.root.join(p).exists()
+                })
+                .map(|(p, _)| p.clone())
+                .collect();
+            if !hidden.is_empty() {
+                return Err(RepoError::Hidden(hidden));
+            }
+        }
+
+        // Private files that are still here and are not to be stored any
+        // more: this commit would read as deleting them, and later versions
+        // would be lost. Asked, whoever wrote the rule.
+        let dropped: Vec<String> = parent_snap
+            .iter()
+            .filter(|(p, e)| {
+                e.class == Class::Private
+                    && pol.classify(p) == Class::Never
+                    && self.root.join(p).exists()
+            })
+            .map(|(p, _)| p.clone())
+            .collect();
         // Storing a file more openly than it was needs a person.
         let before = Before {
             parent: parent.as_deref(),
@@ -2621,6 +2785,36 @@ impl Repo {
             merge: merge.as_ref(),
         };
         let more = self.more_open(&before, &pol, &files, v)?;
+        if !dropped.is_empty()
+            && (!(opts.allow_exposure || self.exposure_ok) || opts.by.agent.is_some())
+        {
+            // One yes is for all of it, so all of it is in the question.
+            let mut also = String::new();
+            for (files, what) in [
+                (&dropped, ""),
+                (&more.public, "makes {} file(s) public that were not"),
+                (
+                    &more.vault,
+                    "puts {} file(s) that were never stored into the vault",
+                ),
+            ] {
+                if !what.is_empty() && !files.is_empty() {
+                    let what = what.replace("{}", &files.len().to_string());
+                    also += &format!(". That also {what}: {}", all_of(files));
+                }
+                if let Some(rest) = rest_of(files) {
+                    also += &format!(". The files not named: {rest}");
+                }
+            }
+            if !more.rules.is_empty() {
+                also += &format!(
+                    ". That yes would also let .sc-visibility make public {}, for every file to come",
+                    more.rules.join(", ")
+                );
+            }
+            let files = dropped;
+            return Err(RepoError::Dropped(Asked { files, also }));
+        }
         if !opts.allow_exposure && !self.exposure_ok {
             // One yes is for all of it, so all of it is in the question.
             let mut also = String::new();
@@ -2751,7 +2945,7 @@ impl Repo {
                     if let Some(d) = to.parent() {
                         fs::create_dir_all(d)?;
                     }
-                    copy_plain(&e.abs, &to)?;
+                    copy_plain(e, &to)?;
                 }
                 self.run_checks(&dir, &gov.checks)
             })();
@@ -3416,11 +3610,7 @@ impl Repo {
         }
         let work = self.refuse_dirty()?;
         // Without the vault, private files are left exactly as they are.
-        let cur = match self.head()? {
-            Some(h) => self.snapshot_visible(&h, v)?,
-            None => Snapshot::new(),
-        };
-        let next = self.snapshot_visible(&target, v)?;
+        let (cur, next) = self.side_by_side(self.head()?.as_deref(), &target, v)?;
         self.checkout(&cur, &next, &BTreeMap::new(), &work, v)?;
         refs.head = name.to_string();
         self.write_refs(&refs)?;
@@ -3610,7 +3800,7 @@ impl Repo {
             });
         }
         let base = self.merge_base(&ours, &theirs)?;
-        let t = self.snapshot_visible(&theirs, v)?;
+        let (_, t) = self.side_by_side(Some(&ours), &theirs, v)?;
         let here = self.current_branch()?;
         let gov = self.branch_rules(&here, Some(&ours), v)?;
         let protected_branch = gov.is_protected_branch(&here);
@@ -3643,7 +3833,13 @@ impl Repo {
         // ...and so does a frozen one, so a remote can bind what lands to
         // the approved commit.
         let frozen_here = gov.frozen(&here, (now() / 86_400) as i64).is_some();
-        if base.as_deref() == Some(ours.as_str()) && !protected_branch && !frozen_here {
+        // One whose policy opens private files is made as a commit too: a
+        // commit asks a person before it publishes them (T173).
+        if base.as_deref() == Some(ours.as_str())
+            && !protected_branch
+            && !frozen_here
+            && !self.opens_private(&t, v)?
+        {
             self.check_rules_parse(&here, &theirs, v)?;
             let public = |s: &Snapshot| -> Vec<(String, String)> {
                 let public = s.iter().filter(|(_, e)| e.class == Class::Public);
@@ -4368,7 +4564,9 @@ impl Repo {
                 .map_err(|e| RepoError::Usage(e.to_string()))
         };
         let Some(c) = commit else {
-            return match fs::read(self.root.join(gov::GOV_FILE)) {
+            return match crate::within::read_rules(&self.root, gov::GOV_FILE, |t| {
+                Governance::parse(t).is_ok()
+            }) {
                 Ok(b) => parse(&b).map(Some),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
                 Err(e) => Err(e.into()),
@@ -5361,7 +5559,7 @@ impl Repo {
                 match changed.get(e.rel.as_str()) {
                     Some(f) => f.copy_to(&mut fs::File::create(&to)?)?,
                     None => {
-                        copy_plain(&e.abs, &to)?;
+                        copy_plain(e, &to)?;
                     }
                 }
             }
@@ -6655,8 +6853,13 @@ pub(crate) fn scratch_dir(what: &str) -> Result<PathBuf> {
 
 fn scratch_in(at: &Path, what: &str) -> Result<PathBuf> {
     let d = at.join(format!("sc-{what}-{}", random_hex(8)?));
-    stream::private_dir().create(&d)?;
+    owner_dir(&d)?;
     Ok(d)
+}
+
+/// Makes a new directory that only its owner can open.
+pub(crate) fn owner_dir(d: &Path) -> io::Result<()> {
+    stream::private_dir().create(d)
 }
 
 fn last_line(s: &str) -> &str {
@@ -8053,11 +8256,7 @@ impl Repo {
         }
         let mut here = None;
         if current {
-            let cur = match &old {
-                Some(o) => self.snapshot_visible(o, v)?,
-                None => Snapshot::new(),
-            };
-            let next = self.snapshot_visible(&tip, v)?;
+            let (cur, next) = self.side_by_side(old.as_deref(), &tip, v)?;
             self.checkout(&cur, &next, &BTreeMap::new(), &work, v)?;
             here = Some(next);
         }
@@ -8094,6 +8293,32 @@ impl Repo {
         v: Option<&Vault>,
         remote_vault: Option<&Vault>,
     ) -> Result<(Repo, Vec<SyncResult>)> {
+        Repo::clone_some(src, dst, None, by, v, remote_vault)
+    }
+
+    /// [`Repo::clone_from`] with only `branch`, which becomes the current
+    /// one: a small copy for one piece of work. Its data goes in `data`/.sc
+    /// and its files in `root` ([`Repo::open_apart`]).
+    pub fn clone_apart(
+        src: &Path,
+        data: &Path,
+        root: &Path,
+        branch: &str,
+        by: &By,
+        v: Option<&Vault>,
+    ) -> Result<Repo> {
+        fs::create_dir_all(root)?;
+        Ok(Repo::clone_some(src, data, Some((branch, root)), by, v, v)?.0)
+    }
+
+    fn clone_some(
+        src: &Path,
+        dst: &Path,
+        only: Option<(&str, &Path)>,
+        by: &By,
+        v: Option<&Vault>,
+        remote_vault: Option<&Vault>,
+    ) -> Result<(Repo, Vec<SyncResult>)> {
         let from = Repo::open(src)?;
         if dst.join(DIR).exists() {
             return Err(RepoError::Setup(format!(
@@ -8101,13 +8326,21 @@ impl Repo {
                 dst.display()
             )));
         }
-        let repo = Repo::init_copy_of(&from, dst)?;
+        let mut repo = Repo::init_copy_of(&from, dst)?;
+        if let Some((_, root)) = only {
+            repo.root = root.to_path_buf();
+        }
+        let only = only.map(|o| o.0);
         let src_refs = from.read_refs()?;
         let mut refs = repo.read_refs()?;
-        refs.head = src_refs.head.clone();
+        refs.head = only.map_or_else(|| src_refs.head.clone(), String::from);
         repo.write_refs(&refs)?;
         let mut out = Vec::new();
-        for b in src_refs.branches.keys() {
+        for b in src_refs
+            .branches
+            .keys()
+            .filter(|b| only.is_none_or(|o| o == b.as_str()))
+        {
             out.push(repo.pull_inner(src, b, false, by, v, remote_vault, false)?);
         }
         repo.set_remote(src)?;

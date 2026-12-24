@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 type Result<T> = std::result::Result<T, GithubError>;
@@ -1019,8 +1019,14 @@ fn remove(root: &Path, path: &str) -> Result<()> {
 
 fn read_here(root: &Path, path: &str) -> Result<Option<Vec<u8>>> {
     let p = inside(root, path)?;
-    match fs::read(&p) {
+    let read = || -> io::Result<Vec<u8>> {
+        let mut d = Vec::new();
+        crate::within::read_below(&p, path)?.read_to_end(&mut d)?;
+        Ok(d)
+    };
+    match read() {
         Ok(d) => Ok(Some(d)),
+        Err(_) if p.is_dir() => Err(refused(format!("{path} is a folder here"))),
         // A file where a folder should be: nothing is there either.
         Err(e)
             if matches!(
@@ -1030,7 +1036,6 @@ fn read_here(root: &Path, path: &str) -> Result<Option<Vec<u8>>> {
         {
             Ok(None)
         }
-        Err(e) if p.is_dir() => Err(refused(format!("{path} is a folder here: {e}"))),
         Err(e) => Err(e.into()),
     }
 }
@@ -1546,10 +1551,14 @@ pub struct Found {
 fn load_record(root: &Path, record: &str) -> Result<Origin> {
     let p = inside(root, record)?;
     let bad = |why: &str| GithubError::Usage(format!("{record}: {why}"));
-    if fs::metadata(&p)?.len() > MAX_RECORD {
+    let mut raw = Vec::new();
+    crate::within::read_below(&p, record)?
+        .take(MAX_RECORD + 1)
+        .read_to_end(&mut raw)?;
+    if raw.len() as u64 > MAX_RECORD {
         return Err(bad("too large to be a record"));
     }
-    let o: Origin = serde_json::from_slice(&fs::read(&p)?)
+    let o: Origin = serde_json::from_slice(&raw)
         .map_err(|e| bad(&format!("not a record of an import ({e})")))?;
     if o.schema != SCHEMA {
         return Err(bad("written by a newer version of sc"));

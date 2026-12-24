@@ -35,12 +35,12 @@ unicode-normalization = "0.1.26"
 ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "gzip"] }
 zeroize = { version = "1.9.2", features = ["zeroize_derive"] }
 
-# Already in the tree (ring, tokio). Only its open flags are used.
+# `libc` was in the tree already (ring, tokio): only its open flags are used.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 # Already in the tree (tempfile). Naming files from an open folder, which the
-# standard library cannot do yet.
-rustix = { version = "1.1.6", default-features = false, features = ["std", "fs"] }
+# standard library cannot do yet, and ending a run's programs.
+rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "process"] }
 
 [dev-dependencies]
 proptest = "1.12.0"

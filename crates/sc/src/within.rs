@@ -12,6 +12,10 @@
 //! cannot be renamed or removed, so its path keeps leading to it.
 //!
 //! The way to the top itself is the person's, links included.
+//!
+//! What is read of a working file to be stored or shown goes the same way
+//! ([`read_below`]): a folder swapped for a link would have a file of the
+//! person's from elsewhere committed, or shown to the agent.
 
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -64,6 +68,72 @@ fn split(rel: &Path) -> io::Result<(&Path, &str)> {
         .and_then(|n| n.to_str())
         .ok_or_else(|| refused(rel, "has no name"))?;
     Ok((rel.parent().unwrap_or(Path::new("")), name))
+}
+
+/// Opens the plain file at `abs`, which is `rel` below a folder, to read it.
+/// Links on the way from that folder are refused; what is not (or no longer)
+/// a plain file is `NotFound`, and never waited for.
+pub(crate) fn read_below(abs: &Path, rel: &str) -> io::Result<File> {
+    let depth = parts(Path::new(rel))?.len();
+    let top = abs
+        .ancestors()
+        .nth(depth)
+        .ok_or_else(|| refused(abs, "is not below a folder"))?;
+    let gone = |_| {
+        let what = format!("{} is no longer a plain file", abs.display());
+        io::Error::new(io::ErrorKind::NotFound, what)
+    };
+    // As the system has the names: `rel` has stand-ins for what is not text.
+    let below = abs.strip_prefix(top).map_err(io::Error::other)?;
+    let (Some(up), Some(name)) = (below.parent(), below.file_name()) else {
+        return Err(refused(abs, "has no name"));
+    };
+    let dir = match Folder::open(top)?.at(up) {
+        // A link or a file where a folder was when it was listed.
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::InvalidInput | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Err(gone(e));
+        }
+        r => r?,
+    };
+    dir.open_read(name)
+}
+
+/// Reads a rules file at the top of a working folder. One that is a link to
+/// rules kept elsewhere counts, but only if they are rules: a complaint about
+/// a line would show a line of whatever the link leads to.
+/// `NotFound` only when nothing is there, since no rules is an answer.
+pub(crate) fn read_rules(
+    root: &Path,
+    name: &str,
+    are_rules: impl Fn(&str) -> bool,
+) -> io::Result<Vec<u8>> {
+    let at = root.join(name);
+    let mut out = Vec::new();
+    let link = match read_below(&at, name) {
+        Ok(mut f) => return io::Read::read_to_end(&mut f, &mut out).map(|_| out),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        Err(e) => match fs::symlink_metadata(&at) {
+            Ok(m) => m.file_type().is_symlink(),
+            Err(_) => return Err(e),
+        },
+    };
+    let no = || refused(&at, "is no plain file, nor a link to one with such rules");
+    if !link {
+        return Err(no());
+    }
+    let to = fs::canonicalize(&at).map_err(|_| no())?;
+    let f = crate::policy::open_plain(&to).map_err(|_| no())?;
+    // Rules are short; what is longer is something else.
+    io::Read::read_to_end(&mut io::Read::take(f, 1 << 20), &mut out).map_err(|_| no())?;
+    match std::str::from_utf8(&out) {
+        Ok(t) if out.len() < 1 << 20 && are_rules(t) => Ok(out),
+        _ => Err(no()),
+    }
 }
 
 impl Folder {
@@ -275,7 +345,27 @@ mod sys {
                 })
         }
 
-        fn file(&self, name: &str, how: OFlags, mode: u32) -> io::Result<File> {
+        pub(super) fn open_read(&self, name: &std::ffi::OsStr) -> io::Result<File> {
+            let how = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+            let gone = || {
+                let what = format!(
+                    "{} is no longer a plain file",
+                    self.path.join(name).display()
+                );
+                io::Error::new(io::ErrorKind::NotFound, what)
+            };
+            match self.file(name, how, 0) {
+                Ok(f) if f.metadata()?.is_file() => Ok(f),
+                Ok(_) => Err(gone()),
+                // A link or a socket does not open at all.
+                Err(e) => match self.kind(name)? {
+                    Some(Kind::File) => Err(e),
+                    _ => Err(gone()),
+                },
+            }
+        }
+
+        fn file(&self, name: impl rustix::path::Arg, how: OFlags, mode: u32) -> io::Result<File> {
             #[allow(clippy::useless_conversion)] // 16 bits on macOS
             let mode = Mode::from_raw_mode(mode.try_into().expect("a small number"));
             let f: OwnedFd = rustix::fs::openat(&self.held, name, how, mode)?;
@@ -390,6 +480,16 @@ mod sys {
 
         pub(super) fn make_one(&self, name: &Path) -> io::Result<()> {
             fs::create_dir(self.path.join(name))
+        }
+
+        pub(super) fn open_read(&self, name: &std::ffi::OsStr) -> io::Result<File> {
+            let path = self.path.join(name);
+            // (A link to a file: opened, it is the file that it leads to.)
+            if fs::symlink_metadata(&path)?.file_type().is_symlink() {
+                let what = format!("{} is no longer a plain file", path.display());
+                return Err(io::Error::new(io::ErrorKind::NotFound, what));
+            }
+            crate::policy::open_plain(&path)
         }
 
         /// What is at `name`, if anything.
@@ -578,6 +678,45 @@ mod tests {
         let real = if swapped { away } else { top.join("a") };
         assert!(real.join("new").exists() && real.join("deep/er").exists());
         assert!(!real.join("old").exists());
+    }
+
+    /// For reading: only a plain file in the folder itself is one.
+    #[test]
+    fn t223_what_a_link_leads_to_is_not_read() {
+        let (_d, top, out) = top();
+        fs::write(out.join("key"), "secret").unwrap();
+        fs::write(top.join("a/f"), "mine").unwrap();
+        let read = |rel: &str| {
+            let mut s = String::new();
+            let mut f = read_below(&top.join(rel), rel)?;
+            io::Read::read_to_string(&mut f, &mut s).map(|_| s)
+        };
+        assert_eq!(read("a/f").unwrap(), "mine");
+        link(&out, &top.join("l"));
+        #[cfg(unix)]
+        link(&out.join("key"), &top.join("k"));
+        for no in ["l/key", "k", "a", "a/f/x", "none", "none/x"] {
+            assert_eq!(
+                read(no).unwrap_err().kind(),
+                io::ErrorKind::NotFound,
+                "{no}"
+            );
+        }
+        assert_eq!(
+            read_rules(&top, "none", |_| true).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        // Rules may be kept elsewhere. What is not rules is not shown.
+        #[cfg(unix)]
+        {
+            assert_eq!(read_rules(&top, "k", |_| true).unwrap(), b"secret");
+            let e = read_rules(&top, "k", |_| false).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+            assert!(!e.to_string().contains("secret"), "{e}");
+            assert!(read_rules(&top, "l", |_| true).is_err());
+            fs::write(out.join("key"), "#\n".repeat(1 << 19)).unwrap();
+            assert!(read_rules(&top, "k", |_| true).is_err());
+        }
     }
 
     /// A link instead of the file itself.

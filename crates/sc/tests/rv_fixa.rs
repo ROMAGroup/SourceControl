@@ -136,21 +136,34 @@ fn an_undo_holds_a_printed_entry_again() {
 }
 
 /// Where nothing can be written, nothing can be committed: reading goes on.
+/// Where only the list cannot be, a commit still works: nothing gets out,
+/// and the error names the list. (Root writes everywhere: CI is no root.)
 #[test]
-fn a_repository_that_cannot_be_written_still_gives_out_entries() {
+fn only_a_repository_that_cannot_be_written_gives_out_entries_unnoted() {
     use std::os::unix::fs::PermissionsExt;
     let (t, d) = start("SECRETPLAN from the vault\n");
-    let set = |mode| {
-        for p in [".sc/local", ".sc", ".sc/lock"] {
-            if d.join(p).exists() {
-                fs::set_permissions(d.join(p), fs::Permissions::from_mode(mode)).unwrap();
-            }
+    let set = |paths: &[&str], mode| {
+        for p in paths.iter().filter(|p| d.join(p).exists()) {
+            fs::set_permissions(d.join(p), fs::Permissions::from_mode(mode)).unwrap();
         }
     };
-    set(0o555);
-    let root = fs::write(d.join(".sc/probe"), "").is_ok(); // root writes anywhere
-    let got = sc(t.path(), &d, &["vault", "get", "door-pin"], "60");
-    set(0o755);
+    let get = || sc(t.path(), &d, &["vault", "get", "door-pin"], "60");
+    fs::create_dir_all(d.join(".sc/local")).unwrap();
+
+    set(&[".sc/local"], 0o555);
+    let root = fs::write(d.join(".sc/local/probe"), "").is_ok();
+    let got = get();
+    set(&[".sc/local"], 0o755);
+    if !root {
+        let said = String::from_utf8_lossy(&got.stderr).into_owned();
+        assert!(!got.status.success() && got.stdout.is_empty(), "{got:?}");
+        assert!(said.contains("held.json"), "{said}");
+    }
+
+    let all = [".sc/local", ".sc", ".sc/lock"];
+    set(&all, 0o555);
+    let got = get();
+    set(&all, 0o755);
     assert!(got.status.success(), "{got:?} (root: {root})");
     assert_eq!(got.stdout, b"SECRETPLAN from the vault\n");
 }

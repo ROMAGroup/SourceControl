@@ -319,10 +319,11 @@ machine. `sc clone`, `sc push`, `sc pull`.
 
 ## Where it runs (direction)
 Decided by the studio lead, 2026-12-22: SourceControl's home is **a machine
-ROMA runs itself**, the studio's own "cloud". GitHub is a place it reads from
-and keeps in step with, never the main home. The agent program (harness) may
-run on another computer, and the host passes results back to it. The host is
-not built yet; what is built must not stand in its way.
+ROMA runs itself**, the studio's own "cloud". GitHub is only a place it reads
+from (repeated 2026-12-23): no project has its home there, and nothing is
+sent there. The agent program (harness) may run on another computer, and the
+host passes results back to it. The host is not built yet; what is built must
+not stand in its way.
 
 Rules for new work:
 - **Do not assume one computer.** The repository, the person, the GitHub
@@ -340,7 +341,7 @@ How today's parts fit, and what is missing:
 | Part | Today | Missing for the host |
 |------|-------|----------------------|
 | Shared repository | `sc init --bare`; everyone clones, pushes, pulls and lands through a directory | the same over the network, with an identity for each person and agent (BUILD.md sections 2 and 10) |
-| GitHub | The shared repository can follow GitHub itself (`sc github connect`, `pull` in it); people then need no GitHub access (`github::a_shared_repository_follows_github_for_everyone`) | pulling on a schedule or when GitHub calls; new files from GitHub landing by themselves once `main` holds private files (their names cannot be read there); sending work back to GitHub is still `sc git export` by a person |
+| GitHub | The shared repository can follow GitHub itself (`sc github connect`, `pull` in it); people then need no GitHub access (`github::a_shared_repository_follows_github_for_everyone`) | pulling on a schedule or when GitHub calls; new files from GitHub landing by themselves once `main` holds private files (their names cannot be read there). Nothing is sent to GitHub, and none of it is planned |
 | Imported files | Their record is a file in the repository, so it goes wherever the repository goes | nothing |
 | Limits and record of what agents reach | In the folder of the person who runs `sc` (`~/.sc`) | one set per person and agent on the host, set by an owner |
 | Agents' tools | A harness starts `sc` and talks to it over standard input and output, so the two can be joined by anything that carries bytes, SSH included | a network entrance with a sign-in of its own |
