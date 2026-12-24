@@ -131,6 +131,12 @@ impl Repo {
         let there: Vec<&String> = (there.iter())
             .filter_map(|b| refs.branches.get(*b))
             .collect();
+        self.new_to(to, &there, tip)
+    }
+
+    /// The commits below `tip` that none of these commits of `to` has, oldest
+    /// first.
+    pub(super) fn new_to(&self, to: &Repo, there: &[&String], tip: &str) -> Result<Vec<String>> {
         let mut near: Vec<String> = (there.iter())
             .filter(|t| self.has_object(t))
             .map(|t| t.to_string())

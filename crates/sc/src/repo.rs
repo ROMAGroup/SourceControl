@@ -133,10 +133,12 @@ pub enum RepoError {
     RulesOpen(Vec<String>),
     /// A branch would get rules that let everyone read what its rules kept
     /// closed, by another way than a commit here.
-    #[error("refused: this gives {branch} rules that make public {}, and no commit it brings says that a person agreed. {branch} stays as it is. {}", .opens.join(", "), if *.agent { "A person has to run this, with --allow-exposure if they agree" } else { "If you agree, run it again with --allow-exposure" })]
+    #[error("refused: this gives {branch} rules that make public {}, and no commit it brings says that a person agreed. {} {}", .opens.join(", "), if *.is_new { format!("There is no {branch} yet, and none was made.") } else { format!("{branch} stays as it is.") }, if *.agent { "A person has to run this, with --allow-exposure if they agree" } else { "If you agree, run it again with --allow-exposure" })]
     RulesArrive {
         /// Which branch.
         branch: String,
+        /// It was not here before.
+        is_new: bool,
         /// Each rule that kept something closed, and the one that opens it.
         opens: Vec<String>,
         /// An agent asked for it, who cannot agree.
@@ -8055,6 +8057,9 @@ impl Repo {
         if old != Some(tip.as_str()) || !self.secrets_ok.is_empty() {
             self.check_brought(&to, &refs, branch, old, &tip)?;
         }
+        if old.is_some() || !refs.branches.contains_key(branch) {
+            self.may_send(&to, &refs, branch, &tip, by, v)?;
+        }
         let (commits, objects) = self.send_objects(&to, &tip)?;
         // Records for the tip too, even when the remote already has its
         // objects: an approval given after an earlier push (or after a
@@ -8248,7 +8253,10 @@ impl Repo {
             }
             work = self.refuse_dirty()?;
         }
-        let to = self.may_move(&refs, branch, Some(&tip), Way::Pull, by, v)?;
+        let to = match judge {
+            true => self.may_move(&refs, branch, Some(&tip), Way::Pull, by, v)?,
+            false => Cleared::clone(branch, &tip),
+        };
         // The replaced history is kept on a backup branch, made only now
         // that nothing else can refuse the pull (RH-18).
         if let Some(old) = &backup {
