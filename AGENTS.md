@@ -16,8 +16,8 @@ governance (protected branches and paths, signed human approvals, freezes),
 test integrity, a landing queue, sync between directories, and under them
 encryption, the vault, TLS transport and the public/private policy. It also
 reads the web and GitHub, runs agents in any harness, and is the environment
-they build and test in. GitHub is only read from, never pushed to (studio lead,
-2026-12-23). No network server yet
+they build and test in. `sc` only reads from GitHub: no feature that pushes
+there (studio lead, 2026-12-23). No network server yet
 ([where it will run](docs/design.md#where-it-runs-direction)) and no review UI.
 [docs/design.md](docs/design.md) says how it works, [BUILD.md](BUILD.md) what
 comes next.
