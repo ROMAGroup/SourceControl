@@ -5,7 +5,9 @@ mod hosted;
 mod programs;
 
 use programs::*;
+use serde_json::Value;
 use std::path::Path;
+use std::sync::atomic::Ordering::Relaxed;
 
 /// Whether any file under `dir` holds `what`.
 fn holds(dir: &Path, what: &[u8]) -> bool {
@@ -147,12 +149,10 @@ fn t355_who_is_taken_out_reads_nothing_new() {
     let eve = w.computer("eve-pc");
     eve.sc(&["private", "setup", "--no-recovery"]);
     bob.sc(&["private", "share", "eve", &key(&eve)]);
-    let said = ada.sc(&["private", "members"]);
-    assert!(!said.contains("eve") && !said.contains("bob"), "{said}");
+    assert_eq!(members(&ada), ["ada"]);
     ada.sc(&["pull"]);
     assert!(ada.has("free.txt") && ada.has("design/plan.txt"));
-    let said = ada.sc(&["private", "members"]);
-    assert!(!said.contains("eve") && !said.contains("bob"), "{said}");
+    assert_eq!(members(&ada), ["ada"]);
     ada.write("design/plan.txt", "still not for bob");
     ada.work("d.txt");
     assert!(bob.sc(&["pull"]).contains("locked"));
@@ -369,16 +369,14 @@ fn t372_a_team_goes_on_after_an_older_backup_and_in_a_new_repository() {
     ada.sc(&["private", "share", "cy", &key(&cy)]);
     bob.sc(&["pull"]);
     assert_eq!(members(&bob), ["ada", "bob", "cy"]);
-    // A name is another member's choice, and stands on one line.
-    let name = "x\u{1b}[2J\ny";
+    // A name is one that people can type and tell from others.
     let new = w.computer("x-new");
     new.sc(&["private", "setup", "--no-recovery"]);
-    ada.sc(&["private", "share", name, &key(&new)]);
-    let said = ada.sc(&["private", "members"]);
-    assert!(
-        said.lines().count() == 4 && !said.contains('\u{1b}'),
-        "{said}"
-    );
+    for name in ["x\u{1b}[2J\ny", "b0b", "bob\u{200b}", "Ada"] {
+        let said = refused(&ada, &["private", "share", name, &key(&new)]);
+        assert!(!said.contains('\u{1b}'), "{said}");
+    }
+    assert_eq!(members(&ada), ["ada", "bob", "cy"]);
 }
 
 /// A host cannot know who typed a flag: nothing is sent, and `sc` says what
@@ -548,7 +546,7 @@ fn t372_what_did_not_happen_is_not_reported_as_done() {
     std::fs::rename(ada.home.join("game"), ada.home.join("aside")).unwrap();
     ada.sc(&["clone", "sc://studio/game", "game"]);
     ada.sc(&["switch", "-c", "trap"]);
-    ada.write(&format!("r/{}/0123456789abcdef", u64::MAX), "sc-ring-1\n");
+    ada.write(&format!("r/{}/all", u64::MAX), "sc-ring-1\n");
     ada.work("t.txt");
     std::fs::rename(ada.home.join("game"), ada.home.join("trap")).unwrap();
     std::fs::rename(ada.home.join("aside"), ada.home.join("game")).unwrap();
@@ -620,4 +618,452 @@ fn t373_check_results_tell_the_host_no_name_and_no_hash() {
         "{there}"
     );
     assert_eq!(there.lines().count(), 2, "{there}");
+}
+
+/// What a person's vault holds of the repository's ring, for a member who
+/// does not use it as `sc` does.
+struct Hand {
+    v: sc::vault::Vault,
+    entry: String,
+    kept: Value,
+}
+
+impl Hand {
+    fn of(c: &Computer) -> Hand {
+        let at = c.home.join("settings");
+        let key = sc::config::load_key(&at.join("vault.key")).unwrap();
+        let v = sc::vault::Vault::open(&at.join("vault"), &key).unwrap();
+        let r = sc::repo::Repo::open(&c.home.join("game")).unwrap();
+        let entry = format!("sc-ring/{}", r.id());
+        let mut raw = Vec::new();
+        v.get(&entry, &mut raw).unwrap();
+        let kept = serde_json::from_slice(&raw).unwrap();
+        Hand { v, entry, kept }
+    }
+
+    fn members(&mut self) -> &mut serde_json::Map<String, Value> {
+        self.kept["ring"]["members"].as_object_mut().unwrap()
+    }
+
+    /// Puts it there. `private accept` with one's own key then sends it.
+    fn put(&self) {
+        let raw = self.kept.to_string();
+        self.v.put(&self.entry, raw.as_bytes()).unwrap();
+    }
+}
+
+fn somebodys_key() -> String {
+    let d = tempfile::tempdir().unwrap();
+    let key = sc::crypto::Key::generate().unwrap();
+    let v = sc::vault::Vault::init(&d.path().join("v"), &key).unwrap();
+    let who = sc::ring::Me::in_vault(&v).unwrap().public;
+    who.to_string()
+}
+
+/// ada, and three she let in.
+fn four(w: &World) -> [Computer; 4] {
+    let ada = started(w);
+    let [bob, cy, mal] = ["bob", "cy", "mal"].map(|n| {
+        let c = member(w, n);
+        let_in(&c, &ada);
+        c
+    });
+    for c in [&bob, &cy, &mal] {
+        c.sc(&["pull"]);
+        assert_eq!(members(c), ["ada", "bob", "cy", "mal"]);
+    }
+    [ada, bob, cy, mal]
+}
+
+/// `who` makes a new private file, which `readers` get and the others don't.
+fn writes_for(who: &Computer, file: &str, readers: &[&Computer], not: &[&Computer]) {
+    let private = &format!("design/{file}.txt");
+    who.write(private, "after that");
+    who.work(&format!("{file}.txt"));
+    for c in readers {
+        c.sc(&["pull"]);
+        assert_eq!(c.read(private), "after that", "{}", c.person);
+    }
+    for c in not {
+        assert!(c.sc(&["pull"]).contains("locked"), "{}", c.person);
+        assert!(!c.has(private), "{}", c.person);
+    }
+}
+
+/// H1: before he is taken out, mal makes the ring as large as it can be. Those
+/// after it can still be read, and it ends for him.
+#[test]
+fn t380_a_member_who_filled_the_ring_is_taken_out_for_everybody() {
+    let w = studio();
+    let [ada, bob, cy, mal] = four(&w);
+    let mut h = Hand::of(&mal);
+    let his = key(&mal);
+    let mut n = 0u32;
+    let mut more = || {
+        n += 1;
+        let k = blake3::hash(&n.to_be_bytes()).to_hex().to_string();
+        serde_json::json!({ "key": k, "by": his })
+    };
+    let have = h.kept["all"].as_array().unwrap().len();
+    let new: Vec<Value> = (have..sc::ring::MAX_KEYS).map(|_| more()).collect();
+    for at in ["/all", "/ring/keys"] {
+        let all = h.kept.pointer_mut(at).unwrap().as_array_mut().unwrap();
+        all.splice(0..0, new.iter().cloned());
+    }
+    h.put();
+    mal.sc(&["private", "accept", &his]);
+    ada.sc(&["pull"]);
+    let kept = Hand::of(&ada).kept;
+    let keys = kept["ring"]["keys"].as_array().unwrap();
+    assert_eq!(keys.len(), sc::ring::MAX_KEYS);
+    let said = ada.sc(&["private", "remove", "mal"]);
+    assert!(said.contains("for ada, bob, cy alone"), "{said}");
+    let said = bob.sc(&["pull"]);
+    assert!(said.contains("ada took mal out"), "{said}");
+    assert_eq!(members(&bob), ["ada", "bob", "cy"]);
+    writes_for(&bob, "bob", &[&ada, &cy], &[&mal]);
+    // One more than there may be, and he cannot even send it.
+    let all = h.kept.pointer_mut("/ring/keys").unwrap();
+    all.as_array_mut().unwrap().insert(0, more());
+    h.put();
+    refused(&mal, &["private", "accept", &his]);
+}
+
+/// H2: before he is taken out, mal lets himself in once more, under other
+/// names, and says that ada did it.
+#[test]
+fn t381_who_is_taken_out_goes_with_every_key_they_let_in() {
+    let w = studio();
+    let [ada, bob, cy, mal] = four(&w);
+    let hers = key(&ada);
+    let mut h = Hand::of(&mal);
+    for name in ["zoe", "dan"] {
+        let m = serde_json::json!({ "key": somebodys_key(), "by": [hers] });
+        h.members().insert(name.into(), m);
+    }
+    h.put();
+    mal.sc(&["private", "accept", &key(&mal)]);
+    let said = bob.sc(&["pull"]);
+    assert!(said.contains("mal let dan, zoe in"), "{said}");
+    let said = ada.sc(&["private", "members"]);
+    assert!(!said.contains("zoe"), "{said}");
+    // She is told, and nothing happens before she has said what she wants.
+    let said = refused(&ada, &["private", "remove", "mal"]);
+    for what in [
+        "mal let dan, zoe in",
+        "zoe is there on the word of",
+        "--keep",
+        "--with-theirs",
+    ] {
+        assert!(said.contains(what), "{what}: {said}");
+    }
+    let said = ada.sc(&["private", "members"]);
+    assert!(said.contains("mal let dan, zoe in"), "{said}");
+    let line = said.lines().find(|l| l.starts_with("zoe")).unwrap();
+    assert!(line.contains("mal"), "{said}");
+    let said = refused(&ada, &["private", "remove", "mal", "--keep", "zoe"]);
+    assert!(
+        said.contains("dan is there") && !said.contains("zoe is there"),
+        "{said}"
+    );
+    let said = ada.sc(&["private", "remove", "mal", "--with-theirs"]);
+    assert!(said.contains("out: mal, dan, zoe"), "{said}");
+    bob.sc(&["pull"]);
+    assert_eq!(members(&bob), ["ada", "bob", "cy"]);
+    writes_for(&bob, "bob", &[&ada, &cy], &[&mal]);
+
+    // The first one can go, and the team stays, on bob's word.
+    refused(&bob, &["private", "remove", "ada"]);
+    bob.sc(&["private", "remove", "ada", "--keep", "cy"]);
+    cy.sc(&["pull"]);
+    let said = cy.sc(&["private", "members"]);
+    assert_eq!(said.matches("on the word of bob").count(), 1, "{said}");
+    assert_eq!(said.matches("on their own word").count(), 1, "{said}");
+    writes_for(&cy, "cy", &[&bob], &[&ada, &mal]);
+    let said = refused(&cy, &["private", "remove", "cy"]);
+    assert!(said.contains("someone else has to take you out"), "{said}");
+}
+
+/// Mal takes ada out for bob alone, and she cannot read that. She is told that
+/// it may be so, and what bob does.
+#[test]
+fn t382_a_list_for_one_member_alone_is_not_passed_over_in_silence() {
+    let w = studio();
+    let [ada, bob, cy, mal] = four(&w);
+    let mut h = Hand::of(&mal);
+    let mals = Value::from(key(&mal));
+    h.members().retain(|n, _| n == "bob" || n == "mal");
+    for m in h.members().values_mut() {
+        m["by"] = serde_json::json!([mals]);
+    }
+    h.put();
+    mal.sc(&["private", "accept", &key(&mal)]);
+    let said = bob.sc(&["pull"]);
+    assert!(said.contains("mal took ada, cy out"), "{said}");
+    let hers = key(&ada);
+    let o = ada.attempt(&["private", "remove", "mal"]);
+    let said = text(&o);
+    assert_eq!(o.status.code(), Some(1), "{said}");
+    let todo = format!("sc private accept --name ada {hers}");
+    assert!(
+        said.contains("bob: there is a list from mal") && said.contains(&todo),
+        "{said}"
+    );
+    assert!(!said.contains("cy: there"), "{said}");
+    // He goes on for mal until he does it.
+    let accept = ["private", "accept", "--name", "ada", &hers];
+    let said = refused(&bob, &accept);
+    assert!(
+        said.contains("mal took ada out") && said.contains("--again"),
+        "{said}"
+    );
+    assert_eq!(members(&bob), ["bob", "mal"]);
+    let said = bob.sc(&[&accept[..], &["--again"]].concat());
+    assert!(said.contains("accepted: ada, bob, cy can read"), "{said}");
+    writes_for(&bob, "bob", &[&ada, &cy], &[&mal]);
+    // Said once: the next one is not about that any more.
+    ada.sc(&["private", "remove", "cy"]);
+    bob.sc(&["pull"]);
+    assert_eq!(members(&bob), ["ada", "bob"]);
+}
+
+static JUNK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Puts a file into a stored directory, and says what that is called then.
+fn with(
+    read: &dyn Fn(&str) -> Value,
+    write: &dyn Fn(&str, &[u8]) -> String,
+    dir: Option<&str>,
+    path: &[&str],
+    blob: &str,
+) -> String {
+    let mut tree = dir.map_or_else(|| serde_json::json!({}), read);
+    for part in ["files", "dirs"] {
+        if tree.get(part).is_none() {
+            tree[part] = serde_json::json!({});
+        }
+    }
+    if let [file] = path {
+        tree["files"][file] = blob.into();
+    } else {
+        let under = tree["dirs"][path[0]].as_str().map(String::from);
+        let new = with(read, write, under.as_deref(), &path[1..], blob);
+        tree["dirs"][path[0]] = new.into();
+    }
+    write("tree", tree.to_string().as_bytes())
+}
+
+/// A commit on `branch` at the host by someone who may push and has no key: it
+/// brings a public file, and private ones that are none.
+fn junk_commit(w: &mut World, branch: &str) -> String {
+    w.stop();
+    let dir = w.root.join("data/repositories/1/.sc");
+    let at = |id: &str| dir.join("objects").join(&id[..2]).join(&id[2..]);
+    let read = |id: &str| -> Value {
+        let raw = std::fs::read(at(id)).unwrap();
+        let from = raw.iter().position(|b| *b == b'\n').unwrap() + 1;
+        serde_json::from_slice(&raw[from..]).unwrap()
+    };
+    let write = |kind: &str, data: &[u8]| {
+        let full = [format!("sc-{kind}\n").as_bytes(), data].concat();
+        let id = blake3::hash(&full).to_hex().to_string();
+        std::fs::create_dir_all(at(&id).parent().unwrap()).unwrap();
+        std::fs::write(at(&id), full).unwrap();
+        id
+    };
+    let refs = dir.join("refs.json");
+    let mut v: Value = serde_json::from_slice(&std::fs::read(&refs).unwrap()).unwrap();
+    // What stands for its private files came first, as the host wants it.
+    let token = format!("ABCDEF{:026X}", JUNK.fetch_add(1, Relaxed));
+    let private = sc::repo::SEALED;
+    let sealed = v["branches"][private].as_str().unwrap().to_string();
+    let mut line = read(&sealed);
+    let blob = write("blob", &[&b"sc-pack-1\n"[..], &[7; 99]].concat());
+    let root = line["tree"].as_str().unwrap().to_string();
+    let place = ["p", &token[..2], &token, "0", "0"];
+    line["tree"] = with(&read, &write, Some(&root), &place, &blob).into();
+    line["parents"] = serde_json::json!([sealed]);
+    v["branches"][private] = write("commit", line.to_string().as_bytes()).into();
+
+    let tip = v["branches"][branch].as_str().unwrap().to_string();
+    let mut commit = read(&tip);
+    let eve = write("blob", token.as_bytes());
+    let root = commit["tree"].as_str().unwrap().to_string();
+    commit["tree"] = with(&read, &write, Some(&root), &["eve.txt"], &eve).into();
+    commit["parents"] = serde_json::json!([tip]);
+    commit["private"] = token.into();
+    commit["by"] = serde_json::json!({ "person": "eve" });
+    commit["message"] = "junk".into();
+    let id = write("commit", commit.to_string().as_bytes());
+    v["branches"][branch] = id.clone().into();
+    std::fs::write(&refs, v.to_string()).unwrap();
+    w.run();
+    id
+}
+
+const RESTORE: &str = "sc private restore";
+
+/// Commits here, the newest first.
+fn line(c: &Computer) -> Vec<String> {
+    let all = c.sc(&["log"]);
+    let ids = all.lines().filter(|l| !l.starts_with(' '));
+    ids.filter_map(|l| Some(l.split_whitespace().next()?.to_string()))
+        .collect()
+}
+
+fn newest_backup(c: &Computer) -> String {
+    let all = c.sc(&["branch"]);
+    let all = all.split_whitespace().filter(|b| b.starts_with("backup/"));
+    all.max().unwrap().into()
+}
+
+/// M3: anybody who can read private files mends main, from wherever they
+/// stand, and nobody loses one.
+#[test]
+fn t385_a_main_whose_private_files_nobody_can_open_is_mended() {
+    let mut w = studio();
+    let [ada, bob, cy, mal] = four(&w);
+    // Bob has a branch from before, cy a commit of her own on main.
+    bob.sc(&["switch", "-c", "keep"]);
+    bob.write("design/bob.txt", "bob's");
+    bob.work("b.txt");
+    bob.sc(&["switch", "main"]);
+    cy.write("design/cy.txt", "cy's");
+    cy.sc(&["commit", "-m", "cy"]);
+    let good = line(&ada).remove(0);
+    let junk = junk_commit(&mut w, "main");
+
+    // A pull says so, and what to do. A commit does not go over it.
+    let said = ada.sc(&["pull"]);
+    assert!(said.contains(RESTORE), "{said}");
+    assert!(!said.contains("SC_VAULT_DIR"), "{said}");
+    assert!(!ada.has("design/plan.txt") && ada.has("eve.txt"));
+    ada.write("design/new.txt", "ada's");
+    let said = refused(&ada, &["commit", "-m", "x"]);
+    assert!(said.contains(RESTORE) && said.contains("share"), "{said}");
+    // One without private files can be made on top.
+    ada.write("free.txt", "free");
+    ada.sc(&["commit", "-m", "free", "--skip-private"]);
+    // Someone's own file is not written over.
+    ada.write("design/plan.txt", "ada's own plan");
+    let said = refused(&ada, &["private", "restore"]);
+    assert!(said.contains("design/plan.txt"), "{said}");
+    assert_eq!(ada.read("design/plan.txt"), "ada's own plan");
+    ada.move_away("design/plan.txt");
+    let said = ada.sc(&["private", "restore"]);
+    assert!(said.contains(&good) && said.contains("by ada"), "{said}");
+    assert!(
+        said.contains(&junk[..12]) && said.contains("by eve"),
+        "{said}"
+    );
+    assert_eq!(ada.read("design/plan.txt"), PLAN);
+    let said = ada.sc(&["status", "--json"]);
+    assert!(
+        said.contains("design/new.txt") && said.matches("path").count() == 1,
+        "{said}"
+    );
+    let said = refused(&ada, &["private", "restore"]);
+    assert!(said.contains("nothing to restore"), "{said}");
+
+    // Bob, at the same time. Merging it would have taken his files away.
+    bob.sc(&["pull"]);
+    bob.sc(&["switch", "keep"]);
+    let said = refused(&bob, &["merge", "main"]);
+    assert!(
+        said.contains(RESTORE) && said.contains("sc switch main"),
+        "{said}"
+    );
+    assert_eq!(bob.read("design/plan.txt"), PLAN);
+    assert_eq!(bob.read("design/bob.txt"), "bob's");
+    assert_eq!(bob.sc(&["status", "--json"]).matches("path").count(), 0);
+    // Cy, who has to take the host's side first.
+    let o = cy.attempt(&["pull"]);
+    let said = text(&o);
+    assert!(said.contains("moved both here and on the remote"), "{said}");
+    cy.sc(&["pull", "--take-remote"]);
+    assert!(!cy.has("design/plan.txt"));
+    let hers = newest_backup(&cy);
+    let said = refused(&cy, &["merge", &hers]);
+    assert!(said.contains(RESTORE), "{said}");
+    cy.sc(&["private", "restore"]);
+    cy.sc(&["merge", &hers]);
+    assert_eq!(cy.read("design/cy.txt"), "cy's");
+    assert_eq!(cy.read("design/plan.txt"), PLAN);
+
+    // The first to push is taken; the others merge, as ever.
+    ada.sc(&["push"]);
+    bob.sc(&["switch", "main"]);
+    bob.sc(&["pull"]);
+    assert_eq!(bob.read("design/plan.txt"), PLAN);
+    bob.sc(&["merge", "keep"]);
+    assert_eq!(bob.read("design/plan.txt"), PLAN);
+    assert_eq!(bob.read("design/bob.txt"), "bob's");
+    bob.sc(&["push"]);
+    refused(&cy, &["push"]);
+    cy.sc(&["pull", "--take-remote"]);
+    cy.sc(&["merge", &newest_backup(&cy)]);
+    cy.sc(&["push"]);
+    // Someone who had only the junk goes on as if nothing had been.
+    ada.move_away("design/new.txt");
+    for c in [&ada, &bob, &mal] {
+        c.sc(&["pull"]);
+        for (f, is) in [("plan", PLAN), ("bob", "bob's"), ("cy", "cy's")] {
+            assert_eq!(c.read(&format!("design/{f}.txt")), is, "{}", c.person);
+        }
+        assert_eq!(c.sc(&["status", "--json"]).matches("path").count(), 0);
+    }
+}
+
+/// Whoever comes to it with a new clone, or takes it back.
+#[test]
+fn t385_a_clone_of_such_a_main_and_an_undo_lose_nothing() {
+    let mut w = studio();
+    let ada = started(&w);
+    let bob = member(&w, "bob");
+    let_in(&bob, &ada);
+    let first = line(&ada).remove(0);
+    ada.write("design/two.txt", "two");
+    ada.work("two.txt");
+    junk_commit(&mut w, "main");
+    std::fs::rename(bob.home.join("game"), bob.home.join("old")).unwrap();
+    let said = bob.sc(&["clone", "sc://studio/game", "game"]);
+    assert!(
+        said.contains(RESTORE) && !bob.has("design/plan.txt"),
+        "{said}"
+    );
+    // On a branch, which is merged into main then.
+    bob.sc(&["switch", "-c", "mend"]);
+    bob.sc(&["private", "restore"]);
+    assert_eq!(bob.read("design/two.txt"), "two");
+    // An older one, when that is what is wanted.
+    let said = bob.sc(&["private", "restore", &first]);
+    assert!(said.contains(&first) && said.contains("left out"), "{said}");
+    assert!(bob.has("design/plan.txt") && !bob.has("design/two.txt"));
+    bob.sc(&["undo"]);
+    bob.write("design/two.txt", "two");
+    assert_eq!(bob.sc(&["status", "--json"]).matches("path").count(), 0);
+    bob.sc(&["push"]);
+    let said = refused(&bob, &["land", "mend", "--onto", "main"]);
+    assert!(said.contains("Merge on your side"), "{said}");
+    bob.sc(&["switch", "main"]);
+    assert!(!bob.has("design/plan.txt"));
+    bob.sc(&["merge", "mend"]);
+    bob.sc(&["push"]);
+
+    ada.sc(&["pull"]);
+    assert_eq!(ada.read("design/plan.txt"), PLAN);
+    // Ada pulls the next, takes the pull back, and commits: what is not in her
+    // folder was not deleted by her.
+    junk_commit(&mut w, "main");
+    ada.sc(&["pull"]);
+    assert!(!ada.has("design/plan.txt"));
+    ada.sc(&["undo"]);
+    ada.write("design/three.txt", "three");
+    ada.sc(&["commit", "-m", "three"]);
+    let tip = line(&ada).remove(0);
+    for (f, is) in [("plan", PLAN), ("two", "two"), ("three", "three")] {
+        let f = format!("design/{f}.txt");
+        assert_eq!(ada.read(&f), is);
+        assert_eq!(ada.sc(&["cat", &tip, &f]), is);
+    }
 }

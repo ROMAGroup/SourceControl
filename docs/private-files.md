@@ -27,10 +27,12 @@ this repository alone; in another one you do it again.
 
 | To | Do |
 |----|----|
-| see who can read them | `sc private members` |
-| keep new ones from someone | `sc private remove bob` |
+| see who can read them | `sc private members`: also on whose word each one is there, and what changed last |
+| keep new ones from someone | `sc private remove bob`. Did bob let others in? Then `sc` names them, does nothing yet, and you choose: `--with-theirs` takes all of them out, `--keep cy` keeps the one whose key you know is hers |
 | work on another computer | `sc private setup` there, and share with it under another name (`ada-laptop`), or bring the vault and its key along |
-| replace a lost computer | the same name with the new key: `sc private share ada sc-person-v1:...`, by anybody who is in. Alone? The recovery key opens the vault, and without either the files are gone |
+| replace a lost computer | the same name with the new key: `sc private share ada sc-person-v1:...`, by anybody who is in. Whom the old key let in is asked about as above. Alone? The recovery key opens the vault, and without either the files are gone |
+| go on after a commit whose private files nobody can open | `sc private restore`, then `sc push`. See "A commit without its private files" |
+| find out which list you go by | `sc private accept --name ada sc-person-v1:...` with ada's key again: it says who can read, and whether ada's list is another one |
 | begin although a stranger was first | `sc private accept` with your own key: you are the first in a ring of your own, and theirs says nothing to you |
 | go on after the host was put back from an older backup | nothing: the next push of a private file brings the host what it lost. Did you take someone out since that backup? Then do not wait for one: `sc private accept` with your own key sends the newer ring at once |
 | work without the key | nothing: public files come and go as always. To commit next to private files: `sc commit --skip-private`, which leaves them as they are |
@@ -40,8 +42,45 @@ never the one in your home directory, and it cannot share, accept or remove:
 the host takes no ring from an agent's token either. So a person sends a
 repository's first private file.
 
+**Names** of members are what a host takes as the name of an account: letters,
+digits, `-`, `_` and `.`. No two may look alike (`bob`, `b0b`, `Bob`), and no key
+has two of them, so whoever you take out by name is the one you mean.
+
+**`sc` says who came in and who went out, and by whom**, whenever a pull, push,
+clone or accept brings that: "mal let zoe in". Read it: any member can let people
+in, and this is how the others notice. `sc private members` shows it again.
+
+**When `remove` says it is not sure** (and ends with an error), somebody made a
+list that is for one of the others and not for you. That can be rubbish; it can
+also be a member who tells people different things. It cannot be told from your
+side, so those people run the command it prints.
+
 If a file of your own stands where a private one belongs, nothing is
 overwritten: `sc` names it, and goes on once you moved it away.
+
+## A commit without its private files
+Whoever may push can make a commit that names private files and brings none:
+on purpose, or because their vault is gone. Everybody who takes it lacks the
+private files in the folder, `sc` says so, and refuses commits that would lose
+them. Nothing is lost: earlier commits still have theirs.
+```sh
+sc private restore          # on the branch with that commit
+sc push
+```
+makes a new commit with the public files as they are and the private files of
+the newest earlier commit that you can read. It says which one that was, by whom,
+and what it leaves out. `sc private restore <commit>` takes those of another one.
+A file of your own in their place is not overwritten.
+
+| You are | Do |
+|---------|----|
+| on that branch, after a pull, a clone or a switch, also with commits of your own on top | `sc private restore` |
+| on another branch, and want to merge it | the merge is refused: `sc switch main`, `sc private restore`, `sc switch` back, merge |
+| ahead of it with commits of your own on the same branch | `sc pull --take-remote`, `sc private restore`, then `sc merge` the backup/ branch that the pull made |
+| on a protected main | make a branch there, restore on it, and merge it as any other |
+
+Someone who was taken out sees the same words for what came after. They need
+`sc private share` from a member instead.
 
 ## What the host sees
 That there are private files, how many commits changed them and when, about how
@@ -58,22 +97,48 @@ for them too: going on after a break, limits, room, the record. `sc` keeps
 that branch out of sight.
 
 ```text
-p/<ab>/<token>/<part>   what the commit with that token added, in parts of 512 MB
-r/<number>/<person>     the ring, sealed for one member
+p/<ab>/<token>/<n>/<part>   what the commit with that token added, in parts of 512 MB
+r/<place>/all               a ring: the list of who can read, and the keys
+r/<place>/<person>          130 bytes that open it for one member
 ```
 - **Pack.** A list of the commit's private files with their hashes, then the
   contents that its parents did not have. Encrypted in pieces of 1 MB with
   XChaCha20-Poly1305. Repository, commit, place and "this is the last piece"
   are part of what is checked, so nothing can be moved, cut or put elsewhere.
-- **Ring.** The keys of the repository and who has them, sealed for each member
-  with HPKE. It opens only if it comes from someone the reader knows. Someone
-  who was away goes up from the ring they have, one after the other, and each
-  counts only if a member of the one right before it made it; at first it is
-  someone they accepted in this repository. An older one never replaces a newer
-  one, and one that does not read is passed over.
+- **The token is a promise.** It is a hash of that list with 32 random bytes,
+  which stand beside the list. So whoever can read the list sees that it is the
+  one the commit was made with, the same for everybody, and nobody else learns
+  anything from it. Commits by `sc` of before have a random token that promises
+  nothing; they are read as ever.
+- **Versions.** Whoever may push can be first with rubbish in a commit's place.
+  So several versions may stand there, one after the other, and a reader takes
+  the first that is right and whole. Whoever sends private files looks at what is
+  there for their commits and those before them, and puts a right version beside
+  it if none is. `sc private share` looks at all of the history, so the new
+  person can open it.
+- **Ring.** One list for all: the keys of the repository and who has them,
+  encrypted once under a key of its own. Each member gets that key sealed with
+  HPKE, together with a hash of exactly these bytes, so two members who can both
+  open a ring read the same one. It opens only as "from ada", and counts only if
+  ada is in the ring the reader had before it; at first it is someone they
+  accepted in this repository. A ring that breaks a rule (more than 500 members
+  or 4,000 keys, two names that look alike, a key that had another name) is
+  passed over by everybody, and `sc` makes none.
+- **Place is not number.** The place says only what came first, and rubbish can
+  take one. The number is inside, sealed, and one higher than that of the ring its
+  maker had. Everybody counts from their own.
+- **On whose word.** Each member's entry says who let them in. A reader works
+  that out from what they saw and does not believe the maker: whoever makes a ring
+  answers for everything in it that is new. `sc private remove` follows it, so a
+  second key that someone let in for themselves goes with them.
 - **Leaving.** `sc private remove` makes a new key for what follows, and no
   ring that person makes later counts. What someone could read, they may have
-  kept, so nothing is encrypted anew. Change secrets that were among it.
+  kept, so nothing is encrypted anew. Change secrets that were among it. Nobody
+  takes themselves out: whoever makes the new key knows it.
+- **Full.** With more keys than a ring may have, its maker leaves some out: those
+  that seal nothing, then what people brought who are gone, then the latest of
+  whoever brought most. So nobody can fill it to stay in. Your own vault keeps
+  what you had.
 - **Two rings with one number** can come from two people who each went on after
   an older backup was put back. Each keeps their own list of people and takes
   the other's keys; the next push of a private file sends one ring with all
@@ -81,10 +146,10 @@ r/<number>/<person>     the ring, sealed for one member
 
 **What the host insists on:** the branch only ever grows, by files in those
 places that begin like encrypted ones, and a commit with private files comes
-only after they did. The packs of a commit come all at once, and so does a
-ring, under a number after the last one and not far from it: nothing is put
-beside what is there. Whoever may push can add rubbish in new places, but not
-change or remove what is there. A pack that does not open is counted and said,
+only after they did. A version of a commit's packs and a ring each come all at
+once, right after the last one there, and a ring has its list, no more than 500
+members and no more than 2 MB. Whoever may push can add rubbish in new places,
+but not change or remove what is there. What does not open is counted and said,
 and stops nothing else.
 
 ## Limits
@@ -100,15 +165,22 @@ and stops nothing else.
   whoever was taken out since is in it. They get nothing sealed under a newer
   key, but anyone who only knows the old ring still seals for them, until the
   newer one is there.
-- Packs that came after such a backup are sent again by whoever still has them.
-  Someone who may push and knows the commit's token can be first and put rubbish
-  in that place. Then those files of that commit don't get there again, and
-  whoever never pulled them has to ask the one who has them.
+- Packs that came after such a backup are sent again by whoever still has them,
+  with their next push. Whoever sends a commit that nobody there can open, a
+  damaged one for example, sends a note in its place, and says so.
+- A member can tell one person another list than the rest. `sc` finds that when
+  someone is taken out, and says it, but cannot see from outside who took which
+  list. A member can also let in a second key of their own, and have that one take
+  them out: then it stays, on its own word. `sc` says both when it happens.
+- Any member can take any other out. The rest see who did.
+- Commits by `sc` of before: a member can give two people different lists for one
+  of those, on a host that does not have it yet.
 - `sc` of before wrote names of private tests, and a hash of what was printed,
   into check results. It takes both out before it sends such a result. It cannot
   change a signed one, so that one is not sent: run `sc verify` again.
 - Someone who may push, without a key, can make a commit that goes back to
-  private files of an earlier one. It shows in the history as theirs.
+  private files of an earlier one. It shows in the history as theirs, and
+  `sc private restore <commit>` goes on from the right one.
 - Private files take their room twice on a person's computer, in the vault and
   encrypted, besides the folder. The host has them once.
 - A computer that records everything today and breaks X25519 one day, with a

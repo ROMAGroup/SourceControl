@@ -680,6 +680,7 @@ impl Repo {
             private: 0,
             private_skipped,
             locked: None,
+            notes: Vec::new(),
         })
     }
 

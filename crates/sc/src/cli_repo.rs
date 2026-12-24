@@ -968,7 +968,8 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
         RepoCmd::Clone { src, dst } if host_url(&src).is_some() => {
             let url = src.to_string_lossy();
             let v = vault_opt()?;
-            let (r, res) = Remote::open(&url)?.clone_to(&url, &dst, &by, v.as_ref())?;
+            let host = Remote::open(&url)?;
+            let (r, res) = or_notes(&host, host.clone_to(&url, &dst, &by, v.as_ref()))?;
             let objects: usize = res.iter().map(|x| x.objects).sum();
             println!(
                 "cloned into {}: {} branch(es), {objects} object(s); on {}",
@@ -976,7 +977,7 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 res.len(),
                 r.current_branch()?
             );
-            if let Some(why) = res.iter().find_map(|x| x.locked.as_deref()) {
+            for why in res.iter().flat_map(|x| x.notes.iter().chain(&x.locked)) {
                 println!("  {why}");
             }
         }
@@ -1032,7 +1033,8 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                     return Err(NOT_TO_A_HOST.into());
                 }
                 let v = vault_opt()?;
-                let res = Remote::open(&url)?.push_with(&r, &branch, &by, v.as_ref())?;
+                let host = Remote::open(&url)?;
+                let res = or_notes(&host, host.push_with(&r, &branch, &by, v.as_ref()))?;
                 sync_report(&res, json, "to")?;
                 return Ok(ExitCode::SUCCESS);
             }
@@ -1064,7 +1066,11 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             let res = match host_url(&remote) {
                 Some(url) => {
                     if branch != onto {
-                        Remote::open(&url)?.push_with(&r, &branch, &by, v.as_ref())?;
+                        let host = Remote::open(&url)?;
+                        let res = or_notes(&host, host.push_with(&r, &branch, &by, v.as_ref()))?;
+                        for n in &res.notes {
+                            eprintln!("{n}");
+                        }
                     }
                     Remote::open(&url)?.land(&r, &branch, &onto)?
                 }
@@ -1281,7 +1287,10 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             };
             let v = vault_opt()?;
             let res = match host_url(&remote) {
-                Some(url) => Remote::open(&url)?.pull(&r, &branch, take_remote, &by, v.as_ref())?,
+                Some(url) => {
+                    let host = Remote::open(&url)?;
+                    or_notes(&host, host.pull(&r, &branch, take_remote, &by, v.as_ref()))?
+                }
                 None => {
                     let rv = remote_vault(&remote, false)?;
                     r.pull(&remote, &branch, take_remote, &by, v.as_ref(), rv.as_ref())?
@@ -2599,6 +2608,16 @@ pub(crate) fn remote_vault(
     }
 }
 
+/// What came with something that failed and would not be said again.
+pub(crate) fn or_notes<T, E>(host: &Remote, done: Result<T, E>) -> Result<T, E> {
+    if done.is_err() {
+        for n in host.notes() {
+            eprintln!("{n}");
+        }
+    }
+    done
+}
+
 fn sync_report(
     res: &sc::repo::SyncResult,
     json: bool,
@@ -2620,7 +2639,7 @@ fn sync_report(
             res.branch, res.commits, res.objects
         ),
     }
-    if let Some(why) = &res.locked {
+    for why in res.notes.iter().chain(&res.locked) {
         println!("  {why}");
     }
     if res.private > 0 {

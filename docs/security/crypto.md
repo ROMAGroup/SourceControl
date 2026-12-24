@@ -45,9 +45,16 @@ library. Adding or replacing one goes through the research stage of
   name the key, a random salt of 16 bytes, then pieces of 1 MiB in the seal
   format above. The key is an HKDF subkey of a ring key. The AAD is the
   repository, the commit's token, the salt, the piece's number and whether it is
-  the last. A ring is `sc-ring-1`, the sender's public key, HPKE's
-  encapsulated key and its ciphertext, with the repository and the ring's
-  number as AAD ([../private-files.md](../private-files.md)).
+  the last. A ring is `sc-ring-1`, a tag of 32 bytes made from its key (BLAKE3
+  `derive_key`) that says which key opens it, then the text in the seal format
+  under an HKDF subkey of that key, with the repository and the ring's number as
+  AAD. For each member: `sc-ring-1`, the sender's public key, the number, HPKE's
+  encapsulated key and the sealed key, with the repository, the number and the
+  BLAKE3 hash of the ring's bytes as AAD
+  ([../private-files.md](../private-files.md)).
+- **The token of a commit with private files:** BLAKE3 `derive_key` over 32 random
+  bytes and the list of paths and hashes, each with its length before it, cut to
+  16 bytes and written in capitals. The random bytes stay beside the list, sealed.
 
 ## Not used, and why
 - AES-GCM: fine where AES hardware exists, but nonce misuse is catastrophic

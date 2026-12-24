@@ -342,9 +342,7 @@ fn note(tx: &Tx<'_>, what: &'static str, repository: Option<&str>, more: String)
 /// A name that is safe in an address, a log and on a screen, and that no
 /// other can be mistaken for.
 fn check_name(what: &str, s: &str) -> Result<()> {
-    let ok = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
-    let edge = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
-    if s.len() > 64 || !s.chars().all(ok) || !edge(s.chars().next()) || !edge(s.chars().last()) {
+    if !sc::ring::is_name(s) {
         return Err(AccountError::Bad(format!(
             "the name of {what} is 1 to 64 letters, digits, `-`, `_` or `.`, and starts and ends with a letter or digit"
         )));
