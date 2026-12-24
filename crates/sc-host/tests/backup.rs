@@ -73,7 +73,7 @@ fn sc_host(data: &Path, args: &[&str]) -> Output {
 }
 
 #[test]
-fn t229_a_backup_made_under_load_is_one_moment_and_restores_row_by_row() {
+fn t329_a_backup_made_under_load_is_one_moment_and_restores_row_by_row() {
     let (_t, p) = place();
     let (d, db) = host(&p);
     let stop = std::sync::atomic::AtomicBool::new(false);
@@ -124,7 +124,7 @@ fn t229_a_backup_made_under_load_is_one_moment_and_restores_row_by_row() {
 }
 
 #[test]
-fn t229_a_changed_backup_is_never_restored() {
+fn t329_a_changed_backup_is_never_restored() {
     let (_t, p) = place();
     let (d, db) = host(&p);
     (0..50).for_each(|x| pair(&db, x));
@@ -177,7 +177,7 @@ fn t229_a_changed_backup_is_never_restored() {
 }
 
 #[test]
-fn t229_a_restore_that_stopped_half_way_keeps_the_host_from_starting_empty() {
+fn t329_a_restore_that_stopped_half_way_keeps_the_host_from_starting_empty() {
     let (_t, p) = place();
     let (d, db) = host(&p);
     pair(&db, 1);
@@ -196,7 +196,7 @@ fn t229_a_restore_that_stopped_half_way_keeps_the_host_from_starting_empty() {
 }
 
 #[test]
-fn t230_leftovers_go_and_other_files_stay() {
+fn t330_leftovers_go_and_other_files_stay() {
     let (_t, p) = place();
     let (d, db) = host(&p);
     pair(&db, 1);
@@ -238,7 +238,7 @@ fn t230_leftovers_go_and_other_files_stay() {
 }
 
 #[test]
-fn t230_a_backup_killed_at_any_point_leaves_only_whole_ones() {
+fn t330_a_backup_killed_at_any_point_leaves_only_whole_ones() {
     let (_t, p) = place();
     let (d, db) = host(&p);
     db.write("fill", LONG, |tx| {
@@ -330,7 +330,7 @@ fn the_commands_answer_people_and_programs() {
 }
 
 #[test]
-fn t230_never_two_backups_at_once() {
+fn t330_never_two_backups_at_once() {
     let (_t, p) = place();
     let (d, _db) = host(&p);
     let dir = d.sub(BACKUPS).unwrap();

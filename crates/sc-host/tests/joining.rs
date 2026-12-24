@@ -25,7 +25,7 @@ use std::time::Duration;
 const DAY: i64 = 24 * 3_600_000;
 
 #[test]
-fn t251_people_join_with_an_invite_and_work_with_nothing_else_set() {
+fn t351_people_join_with_an_invite_and_work_with_nothing_else_set() {
     let w = studio();
     assert_eq!(w.host(&["ask", "ready"]).trim(), "ready");
     let desk = w.computer("ada-desk");
@@ -88,7 +88,7 @@ fn t251_people_join_with_an_invite_and_work_with_nothing_else_set() {
 }
 
 #[test]
-fn t252_a_host_is_found_at_whichever_address_works_and_nobody_else_gets_the_token() {
+fn t352_a_host_is_found_at_whichever_address_works_and_nobody_else_gets_the_token() {
     let mut w = studio();
     let pc = w.computer("ada-pc");
     pc.joined(&w.invite("ada"));
@@ -180,7 +180,7 @@ fn days(w: &World, t: &str) -> f64 {
 }
 
 #[test]
-fn t253_a_token_that_is_used_does_not_end_while_someone_travels() {
+fn t353_a_token_that_is_used_does_not_end_while_someone_travels() {
     let w = studio();
     let pc = w.computer("ada-pc");
     let old = by_hand(&w, &pc);
@@ -216,7 +216,7 @@ fn began(w: &World, name: &str) -> Computer {
 }
 
 #[test]
-fn t267_a_computer_keeps_one_sign_in_whatever_it_does() {
+fn t367_a_computer_keeps_one_sign_in_whatever_it_does() {
     let w = studio();
     let pc = began(&w, "ada-pc");
     // Each of these makes several connections, and a lander one every few
@@ -248,7 +248,7 @@ fn t267_a_computer_keeps_one_sign_in_whatever_it_does() {
 }
 
 #[test]
-fn t267_a_renewal_that_fails_is_said_and_one_whose_answer_is_lost_goes_on() {
+fn t367_a_renewal_that_fails_is_said_and_one_whose_answer_is_lost_goes_on() {
     let w = studio();
     let pc = began(&w, "ada-pc");
     let old = token_of(&pc);
@@ -311,7 +311,7 @@ fn t267_a_renewal_that_fails_is_said_and_one_whose_answer_is_lost_goes_on() {
 }
 
 #[test]
-fn t254_a_host_that_asks_for_a_certificate_lets_in_who_has_one() {
+fn t354_a_host_that_asks_for_a_certificate_lets_in_who_has_one() {
     let mut w = studio();
     let pc = w.computer("ada-pc");
     pc.joined(&w.invite("ada"));
@@ -395,7 +395,7 @@ fn hostile(dir: &Path, said: Value) -> String {
 }
 
 #[test]
-fn t268_a_hosts_names_are_only_text_on_the_screen() {
+fn t368_a_hosts_names_are_only_text_on_the_screen() {
     let w = World::new();
     let bad = "ada\u{1b}[2J\u{9b}1m\u{202e};rm -rf /\n    9  works    eve";
     let pc = w.computer("ada-pc");
@@ -437,7 +437,7 @@ fn t268_a_hosts_names_are_only_text_on_the_screen() {
 }
 
 #[test]
-fn t251_an_invite_is_not_used_up_with_nothing_to_show_for_it() {
+fn t351_an_invite_is_not_used_up_with_nothing_to_show_for_it() {
     let mut w = studio();
     let pc = w.computer("ada-pc");
     // The host took it, and then the list of hosts could not be written.
@@ -492,7 +492,7 @@ fn invited(tx: &Tx<'_>, who: &str, only: &[(String, accounts::Permission)]) -> T
 }
 
 #[test]
-fn t251_an_invite_does_one_thing_once() {
+fn t351_an_invite_does_one_thing_once() {
     let w = quiet();
     w.db(|tx| {
         let game = [("game".to_string(), Read)];
@@ -543,7 +543,7 @@ fn t251_an_invite_does_one_thing_once() {
 }
 
 #[test]
-fn t253_renewing_has_an_end_and_is_for_people() {
+fn t353_renewing_has_an_end_and_is_for_people() {
     let w = quiet();
     w.db(|tx| {
         let renew = |w: &Who, t: &Token| accounts::renew(tx, w, t, "here");
@@ -626,7 +626,7 @@ fn working(tx: &Tx<'_>) -> i64 {
 }
 
 #[test]
-fn t266_ending_one_sign_in_ends_all_that_came_of_it() {
+fn t366_ending_one_sign_in_ends_all_that_came_of_it() {
     let w = quiet();
     w.db(|tx| {
         let (_, desk) = new(tx, "ada", &[]);
@@ -665,7 +665,7 @@ fn t266_ending_one_sign_in_ends_all_that_came_of_it() {
 }
 
 #[test]
-fn t266_a_stolen_token_makes_no_others_and_the_list_shows_what_works() {
+fn t366_a_stolen_token_makes_no_others_and_the_list_shows_what_works() {
     let w = quiet();
     w.db(|tx| {
         let renew = |w: &Who| accounts::renew(tx, w, &Token::random()?, "there");
@@ -696,7 +696,7 @@ fn t266_a_stolen_token_makes_no_others_and_the_list_shows_what_works() {
 }
 
 #[test]
-fn t267_renewing_takes_no_place_and_a_lost_answer_costs_nothing() {
+fn t367_renewing_takes_no_place_and_a_lost_answer_costs_nothing() {
     let w = quiet();
     w.db(|tx| {
         // All 50 places of a person are taken.
@@ -727,7 +727,7 @@ fn t267_renewing_takes_no_place_and_a_lost_answer_costs_nothing() {
 }
 
 #[test]
-fn t266_a_token_that_was_replaced_by_hand_is_not_renewed() {
+fn t366_a_token_that_was_replaced_by_hand_is_not_renewed() {
     let w = quiet();
     w.db(|tx| {
         let (_, old) = new(tx, "ada", &[]);
@@ -750,7 +750,7 @@ fn t266_a_token_that_was_replaced_by_hand_is_not_renewed() {
 }
 
 #[test]
-fn t253_a_token_made_for_a_day_never_becomes_a_longer_one() {
+fn t353_a_token_made_for_a_day_never_becomes_a_longer_one() {
     let w = quiet();
     w.db(|tx| {
         let t = Token::random()?;
@@ -767,7 +767,7 @@ fn t253_a_token_made_for_a_day_never_becomes_a_longer_one() {
 }
 
 #[test]
-fn t251_a_person_sees_and_ends_their_own_tokens_only() {
+fn t351_a_person_sees_and_ends_their_own_tokens_only() {
     let w = quiet();
     w.db(|tx| {
         accounts::add_account(tx, "bob", None, false, 1 << 30)?;
@@ -787,7 +787,7 @@ fn t251_a_person_sees_and_ends_their_own_tokens_only() {
 }
 
 #[test]
-fn t252_setting_up_again_keeps_what_people_trust() {
+fn t352_setting_up_again_keeps_what_people_trust() {
     let w = World::new();
     let d = DataDir::open(&w.root.join("data"), Use::Host).unwrap();
     let about = |name: &str, at: &[&str]| About {

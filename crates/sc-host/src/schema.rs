@@ -160,7 +160,7 @@ mod tests {
     }
 
     #[test]
-    fn t220_a_newer_changed_or_foreign_database_is_refused() {
+    fn t320_a_newer_changed_or_foreign_database_is_refused() {
         let c = at(TWO);
         assert!(matches!(
             version(&c, &TWO[..1]),
@@ -195,7 +195,7 @@ mod tests {
     }
 
     #[test]
-    fn t220_a_step_that_fails_changes_nothing() {
+    fn t320_a_step_that_fails_changes_nothing() {
         for broken in [
             "CREATE TABLE c (x INTEGER) STRICT; CREATE TABLE a (x INTEGER) STRICT;",
             "CREATE TABLE c (x INTEGER) STRICT; PRAGMA defer_foreign_keys = 1; INSERT INTO b VALUES (7);",
@@ -222,10 +222,10 @@ mod tests {
         }
     }
 
-    /// T266: tokens from before begin a line each, with their own length, and
+    /// T366: tokens from before begin a line each, with their own length, and
     /// nothing moves one to another line afterwards.
     #[test]
-    fn t266_tokens_from_before_there_were_lines_get_one_each() {
+    fn t366_tokens_from_before_there_were_lines_get_one_each() {
         let mut c = at(&STEPS[..6]);
         c.execute_batch(
             "INSERT INTO accounts (id, kind, name, max_bytes, created) VALUES (1, 'person', 'ada', 0, 1);

@@ -939,7 +939,7 @@ mod tests {
 
     /// Not a test: the program the next one ends at a step of a restore.
     #[test]
-    #[ignore = "started by t229_*"]
+    #[ignore = "started by t329_*"]
     fn victim() {
         let Some(root) = std::env::var_os("SC_HOST_VICTIM") else {
             return;
@@ -995,7 +995,7 @@ mod tests {
     }
 
     #[test]
-    fn t229_a_restore_cut_off_at_any_step_starts_again_from_what_was_there() {
+    fn t329_a_restore_cut_off_at_any_step_starts_again_from_what_was_there() {
         let mut cut = Vec::new();
         for steps in 0.. {
             let (_t, p) = place();
@@ -1028,7 +1028,7 @@ mod tests {
     }
 
     #[test]
-    fn t229_what_a_killed_restore_left_beside_its_copy_is_not_mixed_in() {
+    fn t329_what_a_killed_restore_left_beside_its_copy_is_not_mixed_in() {
         let (_t, p) = place();
         let b = two_rows(&p);
         // A journal of another database of that name, as a kill leaves it.
@@ -1052,7 +1052,7 @@ mod tests {
     }
 
     #[test]
-    fn t229_a_copy_that_is_not_what_was_copied_is_never_used() {
+    fn t329_a_copy_that_is_not_what_was_copied_is_never_used() {
         let (_t, p) = place();
         let b = two_rows(&p);
         let before = names(&p);
@@ -1084,7 +1084,7 @@ mod tests {
     }
 
     #[test]
-    fn t229_a_restore_that_fails_before_anything_moved_leaves_the_host_usable() {
+    fn t329_a_restore_that_fails_before_anything_moved_leaves_the_host_usable() {
         let (_t, p) = place();
         let b = two_rows(&p);
         fs::create_dir(p.join(INCOMING)).unwrap();
@@ -1104,7 +1104,7 @@ mod tests {
     }
 
     #[test]
-    fn t230_no_copy_is_begun_on_a_disk_without_room() {
+    fn t330_no_copy_is_begun_on_a_disk_without_room() {
         let (_t, p) = place();
         let b = two_rows(&p);
         dir::tests::FREE.set(Some(SPARE));
@@ -1137,7 +1137,7 @@ mod tests {
     /// The clock was ahead, or two are made in one second: the names of
     /// others say that they are newer.
     #[test]
-    fn t230_the_backup_just_made_stays_whatever_its_name_says() {
+    fn t330_the_backup_just_made_stays_whatever_its_name_says() {
         let (_t, p) = place();
         two_rows(&p);
         let keep = Keep {

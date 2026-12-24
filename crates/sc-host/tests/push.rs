@@ -336,7 +336,7 @@ fn a_host_moves_to_another_machine_and_no_repository_says_where_it_is() {
 }
 
 #[test]
-fn t248_a_commit_in_someone_elses_name_is_refused() {
+fn t348_a_commit_in_someone_elses_name_is_refused() {
     let w = World::new(|_| {});
     let (ada, bob) = (w.h.token("ada").1, w.h.token("bob").1);
     let a = fresh(&w.work.join("a"), "ada");
@@ -419,7 +419,7 @@ fn t248_a_commit_in_someone_elses_name_is_refused() {
 }
 
 #[test]
-fn t247_private_files_and_the_repositorys_rules_stop_a_push_whole() {
+fn t347_private_files_and_the_repositorys_rules_stop_a_push_whole() {
     let w = World::new(|_| {});
     let ada = w.h.token("ada").1;
     let a = fresh(&w.work.join("a"), "ada");
@@ -525,7 +525,7 @@ fn used(db: &Db) -> (u64, u64) {
 
 /// Whatever the reason, not one byte stays, nor does an approval or a check.
 #[test]
-fn t275_a_refused_push_leaves_nothing_in_the_repository() {
+fn t375_a_refused_push_leaves_nothing_in_the_repository() {
     let w = World::new(|_| {});
     let (ada, bob) = (w.h.token("ada").1, w.h.token("bob").1);
     let key = sc::crypto::Key::generate().unwrap();
@@ -766,7 +766,7 @@ async fn raw_push(
 }
 
 #[test]
-fn t247_objects_that_are_wrong_missing_or_too_many_never_reach_the_repository() {
+fn t347_objects_that_are_wrong_missing_or_too_many_never_reach_the_repository() {
     let w = World::new(|_| {});
     let bob = w.h.token("bob").1;
     let a = fresh(&w.work.join("a"), "bob");
@@ -824,7 +824,7 @@ fn t247_objects_that_are_wrong_missing_or_too_many_never_reach_the_repository() 
 }
 
 #[test]
-fn t247_an_announcement_that_makes_no_sense_is_not_stored() {
+fn t347_an_announcement_that_makes_no_sense_is_not_stored() {
     let w = World::new(|_| {});
     let bob = w.h.token("bob").1;
     let long = "b".repeat(301);
@@ -931,7 +931,7 @@ async fn hostile(dir: &Path, r: &Repo, h: Hostile) -> u16 {
 }
 
 #[test]
-fn t247_a_client_takes_only_what_it_asked_for_and_the_host_announced() {
+fn t347_a_client_takes_only_what_it_asked_for_and_the_host_announced() {
     let w = World::new(|_| {});
     let a = fresh(&w.work.join("a"), "bob");
     let object = |n: usize| {
@@ -1057,7 +1057,7 @@ fn t247_a_client_takes_only_what_it_asked_for_and_the_host_announced() {
 }
 
 #[test]
-fn t233_a_repository_opens_only_for_who_may() {
+fn t333_a_repository_opens_only_for_who_may() {
     let w = World::new(|_| {});
     let (ada, bob) = (w.h.token("ada").1, w.h.token("bob").1);
     let a = fresh(&w.work.join("a"), "ada");
@@ -1129,7 +1129,7 @@ fn want_all(offer: &Frame, from: u64) -> Frame {
 }
 
 #[test]
-fn t247_a_place_no_object_has_is_refused() {
+fn t347_a_place_no_object_has_is_refused() {
     let w = World::new(|_| {});
     let ada = w.h.token("ada").1;
     let a = fresh(&w.work.join("a"), "ada");
@@ -1157,7 +1157,7 @@ fn t247_a_place_no_object_has_is_refused() {
 }
 
 #[test]
-fn t236_a_push_that_does_not_fit_is_refused_before_it_is_sent() {
+fn t336_a_push_that_does_not_fit_is_refused_before_it_is_sent() {
     let w = World::new(|_| {});
     let bob = w.h.token("bob").1;
     let a = fresh(&w.work.join("a"), "bob");
@@ -1264,7 +1264,7 @@ impl Shared {
 }
 
 #[test]
-fn t236_announcing_without_sending_takes_little_room_and_not_for_long() {
+fn t336_announcing_without_sending_takes_little_room_and_not_for_long() {
     let cap = 1_000_000_000;
     let w = Shared::new(cap);
     // As much as there is: honest or not, that may be announced.
@@ -1292,7 +1292,7 @@ fn t236_announcing_without_sending_takes_little_room_and_not_for_long() {
 }
 
 #[test]
-fn t236_one_person_has_only_so_many_uploads_under_way() {
+fn t336_one_person_has_only_so_many_uploads_under_way() {
     let w = Shared::new(1 << 40);
     let open = (0..99)
         .take_while(|i| w.announce(0, &format!("b{i}"), 5000).is_ok())
@@ -1313,7 +1313,7 @@ fn t236_one_person_has_only_so_many_uploads_under_way() {
 }
 
 #[test]
-fn t236_room_is_promised_before_it_is_taken_and_only_while_there_is_some() {
+fn t336_room_is_promised_before_it_is_taken_and_only_while_there_is_some() {
     let cap = 1_000_000_000;
     let w = Shared::new(cap);
     let all = 900_000_000;
@@ -1340,7 +1340,7 @@ fn t236_room_is_promised_before_it_is_taken_and_only_while_there_is_some() {
 
 /// The machine's clock was a year ahead for a while, then was put right.
 #[test]
-fn t236_an_upload_from_a_wrong_clock_ends_like_any_other() {
+fn t336_an_upload_from_a_wrong_clock_ends_like_any_other() {
     let w = Shared::new(1 << 30);
     let u = w.announce(0, "main", 1 << 30).unwrap();
     w.grow(&u, 1000, 1 << 30).unwrap();
@@ -1361,7 +1361,7 @@ fn t236_an_upload_from_a_wrong_clock_ends_like_any_other() {
 /// The disk's free space shrinks as an upload arrives. That must not count
 /// twice, or a push of more than half of it would stop half way.
 #[test]
-fn t236_what_has_arrived_does_not_count_twice_against_the_disk() {
+fn t336_what_has_arrived_does_not_count_twice_against_the_disk() {
     const ALL: u64 = 900_000_000;
     let w = Shared::new(1 << 40);
     let u = w.announce(0, "main", ALL).unwrap();
@@ -1379,7 +1379,7 @@ fn t236_what_has_arrived_does_not_count_twice_against_the_disk() {
 }
 
 #[test]
-fn t236_a_large_push_fills_an_empty_repository_and_gets_its_room() {
+fn t336_a_large_push_fills_an_empty_repository_and_gets_its_room() {
     let w = World::new(|_| {});
     let bob = w.h.token("bob").1;
     let a = fresh(&w.work.join("a"), "bob");
@@ -1408,7 +1408,7 @@ fn t236_a_large_push_fills_an_empty_repository_and_gets_its_room() {
 
 /// Else each of a hundred connections could store all that one promise is for.
 #[test]
-fn t236_only_the_last_connection_of_an_upload_can_store_objects() {
+fn t336_only_the_last_connection_of_an_upload_can_store_objects() {
     let w = World::new(|_| {});
     let bob = w.h.token("bob").1;
     let a = fresh(&w.work.join("a"), "bob");
@@ -1490,7 +1490,7 @@ fn breaks_after(port: u16, bytes: Arc<AtomicU64>) -> u16 {
 }
 
 #[test]
-fn t249_a_push_goes_on_after_a_break_without_sending_twice() {
+fn t349_a_push_goes_on_after_a_break_without_sending_twice() {
     let w = World::new(|_| {});
     let bob = w.h.token("bob").1;
     let a = fresh(&w.work.join("a"), "bob");
@@ -1518,7 +1518,7 @@ fn t249_a_push_goes_on_after_a_break_without_sending_twice() {
 /// Part of a push that broke off lands on another branch: the rest still fits
 /// into what is announced then.
 #[test]
-fn t249_a_push_goes_on_when_part_of_it_landed_another_way() {
+fn t349_a_push_goes_on_when_part_of_it_landed_another_way() {
     let w = World::new(|_| {});
     let bob = w.h.token("bob").1;
     let a = fresh(&w.work.join("a"), "bob");
@@ -1552,7 +1552,7 @@ fn t249_a_push_goes_on_when_part_of_it_landed_another_way() {
 }
 
 #[test]
-fn t249_the_same_push_again_after_a_lost_answer_is_done_once() {
+fn t349_the_same_push_again_after_a_lost_answer_is_done_once() {
     let w = World::new(|_| {});
     let bob = w.h.token("bob").1;
     let a = fresh(&w.work.join("a"), "bob");
@@ -1613,7 +1613,7 @@ fn an_approval_given_after_the_push_comes_with_the_next_one() {
 }
 
 #[test]
-fn t244_a_token_revoked_during_a_push_ends_it() {
+fn t344_a_token_revoked_during_a_push_ends_it() {
     let w = World::new(|_| {});
     let (id, bob) = w.h.token("bob");
     let a = fresh(&w.work.join("a"), "bob");
@@ -1633,7 +1633,7 @@ fn t244_a_token_revoked_during_a_push_ends_it() {
 
 /// Not only at the end: a long transfer must not outlive its token.
 #[test]
-fn t244_a_token_revoked_during_a_transfer_ends_it_there() {
+fn t344_a_token_revoked_during_a_transfer_ends_it_there() {
     let w = World::new(|s| {
         s.rates.bytes = [Rate {
             burst: 300_000.0,
@@ -1722,7 +1722,7 @@ fn t244_a_token_revoked_during_a_transfer_ends_it_there() {
 
 /// A list of objects makes the host look for each on its disk.
 #[test]
-fn t269_offers_without_end_are_slowed_and_end_with_the_token() {
+fn t369_offers_without_end_are_slowed_and_end_with_the_token() {
     let w = World::new(|s| {
         s.rates.heavy = [Rate {
             burst: 3.0,
@@ -1780,7 +1780,7 @@ fn t269_offers_without_end_are_slowed_and_end_with_the_token() {
 
 /// Nor does a pull go on: not even with what else there is to have.
 #[test]
-fn t269_a_pull_ends_with_its_token_while_it_is_asked_what_it_wants() {
+fn t369_a_pull_ends_with_its_token_while_it_is_asked_what_it_wants() {
     let w = World::new(|_| {});
     let (id, bob) = w.h.token("bob");
     let a = fresh(&w.work.join("a"), "bob");
@@ -1812,7 +1812,7 @@ fn t269_a_pull_ends_with_its_token_while_it_is_asked_what_it_wants() {
 }
 
 #[test]
-fn t235_transfers_are_slowed_to_their_rate_and_not_refused() {
+fn t335_transfers_are_slowed_to_their_rate_and_not_refused() {
     let w = World::new(|s| {
         s.rates.bytes = [Rate {
             burst: 100_000.0,
@@ -1839,7 +1839,7 @@ fn t235_transfers_are_slowed_to_their_rate_and_not_refused() {
 }
 
 #[test]
-fn t249_many_people_push_at_once_and_nothing_is_lost() {
+fn t349_many_people_push_at_once_and_nothing_is_lost() {
     let w = World::new(|s| s.places.each_known = 200);
     let bob = w.h.token("bob").1;
     let a = fresh(&w.work.join("a"), "bob");
@@ -1884,7 +1884,7 @@ fn t249_many_people_push_at_once_and_nothing_is_lost() {
 }
 
 #[test]
-fn t247_an_upload_nobody_ends_is_cleaned_up() {
+fn t347_an_upload_nobody_ends_is_cleaned_up() {
     let w = World::new(|s| s.reload = Duration::from_millis(50));
     let bob = w.h.token("bob").1;
     let a = fresh(&w.work.join("a"), "bob");
@@ -1932,7 +1932,7 @@ fn t247_an_upload_nobody_ends_is_cleaned_up() {
 /// A client that lost its connection asks again while the job of its first
 /// try still runs. Then there are two promises, and one push to end both.
 #[test]
-fn t249_a_push_asked_for_again_while_it_runs_leaves_no_promise() {
+fn t349_a_push_asked_for_again_while_it_runs_leaves_no_promise() {
     let tmp = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(tmp.path()).unwrap();
     let d = DataDir::open(&root.join("data"), Use::Host).unwrap();
@@ -2072,7 +2072,7 @@ impl Queued {
 }
 
 #[test]
-fn t236_a_push_that_is_cancelled_or_given_up_leaves_nothing_open() {
+fn t336_a_push_that_is_cancelled_or_given_up_leaves_nothing_open() {
     let failed = |why: &str| (0, Some((Outcome::Failed, Some(why.to_string()))));
     // Cancelled while it waits.
     let q = Queued::new();
@@ -2127,7 +2127,7 @@ fn t236_a_push_that_is_cancelled_or_given_up_leaves_nothing_open() {
 /// client asks again meanwhile, finds nothing to send, and so its upload may
 /// begin anew before the push is looked at a second time.
 #[test]
-fn t249_a_push_that_got_there_before_the_host_stopped_is_done() {
+fn t349_a_push_that_got_there_before_the_host_stopped_is_done() {
     let l = jobs::Limits::default;
     for state in ["whole", "begun anew", "half gone", "gone"] {
         let q = Queued::new();
@@ -2189,7 +2189,7 @@ fn there(q: &Queued) -> u64 {
 
 /// A push needs its room once: what arrived gets a second name, or moves.
 #[test]
-fn t275_a_push_that_lands_takes_its_room_once() {
+fn t375_a_push_that_lands_takes_its_room_once() {
     let q = Queued::new();
     let l = jobs::Limits::default();
     let job =
@@ -2222,7 +2222,7 @@ fn t275_a_push_that_lands_takes_its_room_once() {
 /// A landing that stops halfway, here at its commit: what is there by then is
 /// paid for once, however the push ends, and the next one goes on with it.
 #[test]
-fn t275_what_a_landing_that_stopped_put_there_is_counted_once() {
+fn t375_what_a_landing_that_stopped_put_there_is_counted_once() {
     for how in [
         "goes on",
         "is given up",
@@ -2311,7 +2311,7 @@ fn t275_what_a_landing_that_stopped_put_there_is_counted_once() {
 }
 
 #[test]
-fn t249_a_parcel_cut_off_while_it_was_made_is_made_again() {
+fn t349_a_parcel_cut_off_while_it_was_made_is_made_again() {
     let tmp = tempfile::tempdir().unwrap();
     let into = fresh(&tmp.path().join("into"), "ada");
     let at = tmp.path().join("parcel");
@@ -2366,7 +2366,7 @@ fn breaks_every(port: u16, each: u64, through: Arc<AtomicU64>) -> u16 {
 /// A line that never holds long enough for the whole file, as on a train or
 /// from another country: more breaks than tries, and one file.
 #[test]
-fn t249_a_large_file_gets_through_a_line_that_keeps_breaking() {
+fn t349_a_large_file_gets_through_a_line_that_keeps_breaking() {
     let w = World::new(|_| {});
     let bob = w.h.token("bob").1;
     let a = fresh(&w.work.join("a"), "bob");
@@ -2403,7 +2403,7 @@ fn t249_a_large_file_gets_through_a_line_that_keeps_breaking() {
 
 /// Nothing arrives for good, so the tries do end.
 #[test]
-fn t249_a_line_that_brings_nothing_forward_is_given_up() {
+fn t349_a_line_that_brings_nothing_forward_is_given_up() {
     let w = World::new(|_| {});
     let bob = w.h.token("bob").1;
     let a = fresh(&w.work.join("a"), "bob");
@@ -2445,7 +2445,7 @@ fn a_repositorys_directory_is_whole_or_not_there() {
 /// A lander gets a word in what everyone sees of the queue. It can say how its
 /// work went, and nothing that the host can see is not so.
 #[test]
-fn t264_a_lander_that_lies_is_not_believed() {
+fn t364_a_lander_that_lies_is_not_believed() {
     use sc::remote::Landing;
     use sc::repo::{Far, Live, QueueEntry, QueueEvent};
     let w = World::new(|_| {});
@@ -2723,7 +2723,7 @@ fn t264_a_lander_that_lies_is_not_believed() {
 /// Beside its branches a repository gives out only commits that wait to land:
 /// one that no branch has any more is nobody's to ask for.
 #[test]
-fn t264_only_what_waits_to_land_is_given_out_by_its_id() {
+fn t364_only_what_waits_to_land_is_given_out_by_its_id() {
     let w = World::new(|_| {});
     let ada = w.h.token("ada").1;
     let a = fresh(&w.work.join("a"), "ada");
@@ -2763,7 +2763,7 @@ fn t264_only_what_waits_to_land_is_given_out_by_its_id() {
 
 /// `sc` pushes before it lands, but the host cannot count on it.
 #[test]
-fn t263_a_branch_lands_as_who_asks_knows_it_and_only_for_who_may_push() {
+fn t363_a_branch_lands_as_who_asks_knows_it_and_only_for_who_may_push() {
     let w = World::new(|_| {});
     let (ada, bob) = (w.h.token("ada").1, w.h.token("bob").1);
     let a = fresh(&w.work.join("a"), "ada");
@@ -2813,7 +2813,7 @@ fn t263_a_branch_lands_as_who_asks_knows_it_and_only_for_who_may_push() {
 /// Each change to the line is written down for good, so they count as work;
 /// looking at it and saying "I am here" do not.
 #[test]
-fn t235_a_lander_changes_the_line_only_so_often() {
+fn t335_a_lander_changes_the_line_only_so_often() {
     let w = World::new(|s| {
         s.rates.heavy = [Rate {
             burst: 3.0,

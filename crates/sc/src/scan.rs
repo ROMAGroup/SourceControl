@@ -2830,9 +2830,9 @@ mod tests {
         }
     }
 
-    /// T251: a mail cuts it after 76 characters, some chats much earlier.
+    /// T351: a mail cuts it after 76 characters, some chats much earlier.
     #[test]
-    fn t251_an_invite_is_found_however_it_was_cut_into_lines() {
+    fn t351_an_invite_is_found_however_it_was_cut_into_lines() {
         let whole = format!("{}{}.", crate::hosts::INVITE, "0123456789abcdef".repeat(40));
         for width in [24, 30, 60, 76, 78, whole.len()] {
             for quote in ["", "> ", "    "] {

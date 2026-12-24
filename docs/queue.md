@@ -8,7 +8,7 @@ back with the reason. Nobody rebases, waits or watches.
 Code: `crates/sc/src/repo/queue.rs` (the line), `repo/lander.rs` (what works
 through it), `cli_queue.rs`. Tests: `crates/sc/tests/queue.rs`, attacks in
 `redteam_queue.rs`. Over the network: `remote/landing.rs`, `crates/sc-host/src/landing.rs`, tests in
-`crates/sc-host/tests/landing.rs`. Threats T200 to T212 and T263 to T265 in
+`crates/sc-host/tests/landing.rs`. Threats T200 to T212 and T363 to T365 in
 [security/threat-model.md](security/threat-model.md). Why this
 and not something else:
 [security/research/landing-queue.md](security/research/landing-queue.md).

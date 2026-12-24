@@ -495,7 +495,7 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn t227_only_the_hosts_user_and_root_may_own_or_change_the_way_to_it() {
+    fn t327_only_the_hosts_user_and_root_may_own_or_change_the_way_to_it() {
         let t = tempfile::tempdir().unwrap();
         let p = fs::canonicalize(t.path()).unwrap().join("data");
         drop(data(&p, Use::Host));
@@ -523,7 +523,7 @@ pub(crate) mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn t227_a_directory_on_a_network_drive_is_refused() {
+    fn t327_a_directory_on_a_network_drive_is_refused() {
         let t = tempfile::tempdir().unwrap();
         let p = fs::canonicalize(t.path()).unwrap().join("data");
         let nfs = format!("30 22 0:40 / {} rw - nfs4 host:/x rw\n", p.display());

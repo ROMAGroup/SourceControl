@@ -1140,7 +1140,7 @@ mod tests {
     }
 
     #[test]
-    fn t221_a_failed_flush_is_never_answered_nothing_changed_and_is_the_last_write() {
+    fn t321_a_failed_flush_is_never_answered_nothing_changed_and_is_the_last_write() {
         let (_t, p) = place();
         // No gathering: each write is a save of its own.
         let (d, db) = open(
@@ -1190,7 +1190,7 @@ mod tests {
     }
 
     #[test]
-    fn t231_a_clock_set_back_over_a_restart_does_not_take_the_time_back() {
+    fn t331_a_clock_set_back_over_a_restart_does_not_take_the_time_back() {
         let (_t, p) = place();
         let (d, db) = open(&p, Settings::default());
         db.close().unwrap();
@@ -1221,7 +1221,7 @@ mod tests {
     }
 
     #[test]
-    fn t220_an_update_is_copied_once_first_and_never_made_beside_a_host() {
+    fn t320_an_update_is_copied_once_first_and_never_made_beside_a_host() {
         const MORE: [Step; 2] = [
             STEPS[0],
             Step {
@@ -1286,7 +1286,7 @@ mod tests {
     }
 
     #[test]
-    fn t222_a_write_whose_time_ran_out_in_the_queue_is_not_started() {
+    fn t322_a_write_whose_time_ran_out_in_the_queue_is_not_started() {
         let (_t, p) = place();
         let (_d, db) = open(&p, Settings::default());
         // Its caller has not noticed yet: only the time tells.

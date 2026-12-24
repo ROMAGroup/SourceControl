@@ -31,7 +31,7 @@ fn run(root: &Path, port: u16) -> Child {
 
 /// Rounds: a few in CI; `SC_HOST_KILLS=60` for a long run.
 #[test]
-fn t249_a_host_killed_while_people_push_loses_and_doubles_nothing() {
+fn t349_a_host_killed_while_people_push_loses_and_doubles_nothing() {
     let tmp = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(tmp.path()).unwrap();
     let ca = ca();

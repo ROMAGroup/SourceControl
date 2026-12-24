@@ -293,7 +293,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn t265_a_lander_that_went_silent_makes_room() {
+    fn t365_a_lander_that_went_silent_makes_room() {
         let t = tempfile::tempdir().unwrap();
         let r = Repo::init_bare(t.path(), None).unwrap();
         let (all, live, by) = (Landers::default(), Live::default(), By::default());

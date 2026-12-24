@@ -94,7 +94,7 @@ fn done() -> End {
 }
 
 #[test]
-fn t238_the_same_key_is_the_same_job() {
+fn t338_the_same_key_is_the_same_job() {
     let (_h, _d, db) = host();
     let l = quick();
     let new = |payload: &str| NewJob {
@@ -123,7 +123,7 @@ fn t238_the_same_key_is_the_same_job() {
 }
 
 #[test]
-fn t238_a_job_goes_to_one_worker_and_only_that_one_ends_it() {
+fn t338_a_job_goes_to_one_worker_and_only_that_one_ends_it() {
     let (_h, _d, db) = host();
     let l = Limits {
         busy_lane: 1000,
@@ -170,7 +170,7 @@ fn t238_a_job_goes_to_one_worker_and_only_that_one_ends_it() {
 }
 
 #[test]
-fn t239_what_waits_is_bounded_in_all_for_a_repository_and_for_a_person() {
+fn t339_what_waits_is_bounded_in_all_for_a_repository_and_for_a_person() {
     let (_h, _d, db) = host();
     let l = Limits {
         all: 10,
@@ -216,7 +216,7 @@ fn t239_what_waits_is_bounded_in_all_for_a_repository_and_for_a_person() {
 }
 
 #[test]
-fn t239_repositories_take_turns_and_one_writes_at_a_time() {
+fn t339_repositories_take_turns_and_one_writes_at_a_time() {
     let (_h, _d, db) = host();
     let l = Limits {
         busy_lane: 3,
@@ -276,7 +276,7 @@ fn t239_repositories_take_turns_and_one_writes_at_a_time() {
 
 /// A cancelled job's code may still be in the middle of a change.
 #[test]
-fn t239_a_cancelled_job_keeps_its_repository_until_its_code_returns() {
+fn t339_a_cancelled_job_keeps_its_repository_until_its_code_returns() {
     let (_h, _d, db) = host();
     let l = quick();
     let writer = |k: &str| NewJob {
@@ -304,7 +304,7 @@ fn t239_a_cancelled_job_keeps_its_repository_until_its_code_returns() {
 }
 
 #[test]
-fn t239_urgent_work_goes_first_but_never_starves_the_rest() {
+fn t339_urgent_work_goes_first_but_never_starves_the_rest() {
     let (_h, _d, db) = host();
     let l = quick();
     let new = |k: &str, urgency| NewJob {
@@ -331,7 +331,7 @@ fn t239_urgent_work_goes_first_but_never_starves_the_rest() {
 }
 
 #[test]
-fn t240_a_job_that_keeps_failing_is_given_up_with_its_reason() {
+fn t340_a_job_that_keeps_failing_is_given_up_with_its_reason() {
     let (_h, _d, db) = host();
     let l = Limits {
         pause: Duration::from_millis(40),
@@ -401,7 +401,7 @@ fn t240_a_job_that_keeps_failing_is_given_up_with_its_reason() {
 }
 
 #[test]
-fn t240_late_and_old_jobs_go() {
+fn t340_late_and_old_jobs_go() {
     let (_h, _d, db) = host();
     let l = Limits {
         keep_done: Duration::from_millis(60),
@@ -440,7 +440,7 @@ fn t240_late_and_old_jobs_go() {
 
 /// The machine's clock was a year ahead for a while, then was put right.
 #[test]
-fn t240_a_clock_that_was_ahead_leaves_nothing_waiting_for_its_time() {
+fn t340_a_clock_that_was_ahead_leaves_nothing_waiting_for_its_time() {
     let (_h, _d, db) = host();
     let l = quick();
     let ended = add(&db, &l, NewJob::new("ended", "k", 1)).unwrap().0;
@@ -479,7 +479,7 @@ fn t240_a_clock_that_was_ahead_leaves_nothing_waiting_for_its_time() {
 }
 
 #[test]
-fn t240_a_panic_or_a_silent_answer_never_stops_the_workers() {
+fn t340_a_panic_or_a_silent_answer_never_stops_the_workers() {
     let (_h, _d, db) = host();
     let l = quick();
     let ws = Workers::start(
@@ -514,7 +514,7 @@ fn t240_a_panic_or_a_silent_answer_never_stops_the_workers() {
 }
 
 #[test]
-fn t240_a_long_job_keeps_its_lease_and_a_cancelled_one_hears_of_it() {
+fn t340_a_long_job_keeps_its_lease_and_a_cancelled_one_hears_of_it() {
     let (_h, _d, db) = host();
     let l = Limits {
         lease: Duration::from_millis(200),
@@ -579,7 +579,7 @@ fn hanging(db: &Arc<Db>, l: &Limits, n: usize) -> (Workers, Arc<AtomicUsize>, im
 }
 
 #[test]
-fn t240_jobs_that_hang_are_taken_away_and_others_go_on() {
+fn t340_jobs_that_hang_are_taken_away_and_others_go_on() {
     let (_h, _d, db) = host();
     let l = Limits {
         lease: Duration::from_millis(80),
@@ -626,7 +626,7 @@ fn t240_jobs_that_hang_are_taken_away_and_others_go_on() {
 }
 
 #[test]
-fn t240_only_so_many_threads_are_started_for_those_that_hang() {
+fn t340_only_so_many_threads_are_started_for_those_that_hang() {
     let (_h, _d, db) = host();
     let l = Limits {
         lease: Duration::from_millis(80),
@@ -653,7 +653,7 @@ fn t240_only_so_many_threads_are_started_for_those_that_hang() {
 }
 
 #[test]
-fn t238_stopping_waits_a_while_and_gives_back_the_rest() {
+fn t338_stopping_waits_a_while_and_gives_back_the_rest() {
     let (_h, _d, db) = host();
     let l = quick();
     let (go, wait) = std::sync::mpsc::channel::<()>();
@@ -703,7 +703,7 @@ fn t238_stopping_waits_a_while_and_gives_back_the_rest() {
 }
 
 #[test]
-fn t238_a_new_host_takes_back_what_the_last_one_held() {
+fn t338_a_new_host_takes_back_what_the_last_one_held() {
     let (_h, _d, db) = host();
     let l = quick();
     let id = add(&db, &l, NewJob::new("held", "k", 1)).unwrap().0;
@@ -716,7 +716,7 @@ fn t238_a_new_host_takes_back_what_the_last_one_held() {
 
 /// What belongs to a job's end is in the same write: both or neither.
 #[test]
-fn t238_what_a_job_changes_counts_once_or_not_at_all() {
+fn t338_what_a_job_changes_counts_once_or_not_at_all() {
     let (_h, _d, db) = host();
     let ws = Workers::start(
         db.clone(),
@@ -762,7 +762,7 @@ fn t238_what_a_job_changes_counts_once_or_not_at_all() {
 /// Not a test: the host that the next one kills. Each job leaves one row, in
 /// the write that ends it.
 #[test]
-#[ignore = "started by t238_kill_*"]
+#[ignore = "started by t338_kill_*"]
 fn victim() {
     let Some(root) = std::env::var_os("SC_HOST_VICTIM") else {
         return;
@@ -812,7 +812,7 @@ fn victim() {
 
 /// Rounds: a few in CI; `SC_HOST_KILLS=200` for a long run.
 #[test]
-fn t238_kill_9_loses_no_job_and_doubles_none() {
+fn t338_kill_9_loses_no_job_and_doubles_none() {
     use std::io::Read;
     let (h, d, db) = host();
     drop((db, d));

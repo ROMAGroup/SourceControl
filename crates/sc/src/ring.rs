@@ -467,7 +467,7 @@ mod tests {
     }
 
     #[test]
-    fn t255_a_ring_opens_only_for_a_member_and_from_someone_known() {
+    fn t355_a_ring_opens_only_for_a_member_and_from_someone_known() {
         let ((_a, _, ada), (_b, _, bob), (_e, _, eve)) = (someone(), someone(), someone());
         let r = Ring::first("repo", "ada", &ada).unwrap();
         let r = r.with("bob", bob.public).unwrap();
@@ -496,7 +496,7 @@ mod tests {
     }
 
     #[test]
-    fn t255_who_leaves_does_not_get_the_next_key() {
+    fn t355_who_leaves_does_not_get_the_next_key() {
         let ((_a, v, ada), (_b, _, bob)) = (someone(), someone());
         let one = Ring::first("repo", "ada", &ada).unwrap();
         let two = one.with("bob", bob.public).unwrap();

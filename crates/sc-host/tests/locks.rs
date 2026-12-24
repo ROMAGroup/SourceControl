@@ -39,7 +39,7 @@ fn refused(c: &Computer, args: &[&str]) -> String {
 }
 
 #[test]
-fn t262_a_lock_taken_on_one_computer_holds_on_every_other() {
+fn t362_a_lock_taken_on_one_computer_holds_on_every_other() {
     let (_w, ada, bob) = two();
     // Not known at bob's yet: the host refuses his push.
     ada.sc(&["lock", "art/hero.txt", "--note", "new hair"]);
@@ -188,7 +188,7 @@ fn t118_a_private_name_never_reaches_the_host() {
 }
 
 #[test]
-fn t262_very_many_locks_come_in_parts_and_a_bad_list_is_asked_for_anew() {
+fn t362_very_many_locks_come_in_parts_and_a_bad_list_is_asked_for_anew() {
     let (_w, ada, bob) = two();
     let note = "n".repeat(500);
     for k in 0..2 {

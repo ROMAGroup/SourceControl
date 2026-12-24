@@ -1066,7 +1066,7 @@ mod tests {
     }
 
     #[test]
-    fn t255_large_and_many_private_files_arrive_whole() {
+    fn t355_large_and_many_private_files_arrive_whole() {
         // More than one part, more than one chunk, exactly one chunk, none.
         let sizes = [2 << 20, 2 << 20, 5 << 20, CHUNK_SIZE, CHUNK_SIZE - 1, 1, 0];
         let files: Vec<(String, Vec<u8>)> = sizes
@@ -1111,7 +1111,7 @@ mod tests {
     /// What anybody who may push can do to the packs: everything of them that
     /// is not as it was is noticed, and keeps nobody from the rest.
     #[test]
-    fn t256_a_changed_pack_opens_for_nobody_and_stops_nothing_else() {
+    fn t356_a_changed_pack_opens_for_nobody_and_stops_nothing_else() {
         let big = noise(1, 3 * CHUNK_SIZE);
         let (ada, bob, ring, c) = two(&[("p/a", &big), ("p/b", b"small")]);
         let good = ada.commit(&[("p/good", b"good")]);
@@ -1203,7 +1203,7 @@ mod tests {
 
     /// The shared side takes additions to the branch and nothing else.
     #[test]
-    fn t257_the_shared_side_keeps_what_is_there_and_takes_only_encrypted_files() {
+    fn t357_the_shared_side_keeps_what_is_there_and_takes_only_encrypted_files() {
         let (ada, _, ring, _) = two(&[("p/a", b"a")]);
         let (r, by) = (&ada.r, &ada.by);
         let old = r.sealed_tip().unwrap().unwrap();
@@ -1429,7 +1429,7 @@ mod tests {
     /// Eve is taken out while bob is away. The ring she makes then is the
     /// newest, and bob still has the old one, with her in it.
     #[test]
-    fn t270_who_was_taken_out_makes_no_ring_that_counts() {
+    fn t370_who_was_taken_out_makes_no_ring_that_counts() {
         let [ada, bob, eve, host] = three();
         let without = ada.ring().unwrap().without("eve").unwrap();
         ada.send(&host, &without, &[]).unwrap();
@@ -1462,7 +1462,7 @@ mod tests {
 
     /// Bob is away while others come, let in others, and go.
     #[test]
-    fn t270_someone_away_for_many_rings_goes_up_step_by_step() {
+    fn t370_someone_away_for_many_rings_goes_up_step_by_step() {
         let [ada, bob, eve, host] = three();
         let id = ada.r.id().to_string();
         let mut last = ada;
@@ -1494,7 +1494,7 @@ mod tests {
     /// The host was put back to its first ring, and bob had not seen what ada
     /// did after it: both go on, with the same number.
     #[test]
-    fn t272_after_an_older_backup_two_rings_with_one_number_become_one() {
+    fn t372_after_an_older_backup_two_rings_with_one_number_become_one() {
         let [ada, bob, eve, host] = three();
         let hers = ada.ring().unwrap().without("eve").unwrap();
         hers.keep(&ada.v).unwrap();
@@ -1526,7 +1526,7 @@ mod tests {
 
     /// A key only one side has is not lost when the other's newer ring comes.
     #[test]
-    fn t272_a_newer_ring_takes_no_key_away() {
+    fn t372_a_newer_ring_takes_no_key_away() {
         let [ada, bob, _, host] = three();
         let hers = ada.ring().unwrap().without("eve").unwrap();
         hers.keep(&ada.v).unwrap();
@@ -1545,7 +1545,7 @@ mod tests {
     /// A team that is ahead of its host by any number goes on, and nobody
     /// gets to the last number there is.
     #[test]
-    fn t272_a_ring_far_ahead_goes_in_steps_and_none_is_the_last() {
+    fn t372_a_ring_far_ahead_goes_in_steps_and_none_is_the_last() {
         let [ada, bob, _, host] = three();
         for (n, steps) in [(9, 0), (9 + RING_JUMP, 0), (5 + 5 * RING_JUMP, 3)] {
             let mut ring = ada.ring().unwrap();
@@ -1566,7 +1566,7 @@ mod tests {
 
     /// Being accepted in one repository gives nothing in another.
     #[test]
-    fn t274_whoever_is_accepted_in_one_repository_begins_no_ring_in_another() {
+    fn t374_whoever_is_accepted_in_one_repository_begins_no_ring_in_another() {
         let (ada, eve) = (someone("ada", None), someone("eve", None));
         let host = someone("host", Some(ada.r.id()));
         ring::trust(&ada.v, eve.r.id(), "eve", eve.me.public).unwrap();
@@ -1587,7 +1587,7 @@ mod tests {
 
     /// Who can read is a person's decision, whatever the client checks.
     #[test]
-    fn t274_the_shared_side_takes_no_ring_from_an_agent() {
+    fn t374_the_shared_side_takes_no_ring_from_an_agent() {
         let [ada, _, _, host] = three();
         let agent = By {
             agent: Some("bot".into()),
@@ -1620,7 +1620,7 @@ mod tests {
     /// Good files stay readable for whoever comes later, whatever somebody
     /// puts beside them, and the shared side does not let them.
     #[test]
-    fn t271_nothing_beside_good_private_files_makes_them_unreadable() {
+    fn t371_nothing_beside_good_private_files_makes_them_unreadable() {
         let (ada, bob, ring, c) = two(&[("p/a", b"a"), ("p/b", b"b")]);
         let dir = pack_dir(&token(&ada.r, &c));
         let old = ada.r.sealed_tip().unwrap();
@@ -1661,7 +1661,7 @@ mod tests {
     /// Whoever has or had a key can make packs that open and lie. They cost
     /// nobody the rest, and no file gets into a vault under a hash not its own.
     #[test]
-    fn t271_a_pack_that_lies_about_its_files_stops_nothing_and_leaves_nothing() {
+    fn t371_a_pack_that_lies_about_its_files_stops_nothing_and_leaves_nothing() {
         let (ada, bob, ring, _) = two(&[("p/a", b"a")]);
         let id = ada.r.id().to_string();
         let t = |n: u8| format!("{n:02x}").repeat(16);
@@ -1714,7 +1714,7 @@ mod tests {
 
     /// The same words about one's own vault are no reason to go on.
     #[test]
-    fn t271_damage_to_the_own_vault_is_not_taken_for_a_bad_pack() {
+    fn t371_damage_to_the_own_vault_is_not_taken_for_a_bad_pack() {
         fn each(dir: &Path, f: &mut dyn FnMut(&Path)) {
             for e in fs::read_dir(dir).unwrap() {
                 let p = e.unwrap().path();
@@ -1762,7 +1762,7 @@ mod tests {
 
     /// Rubbish where the first ring belongs is nobody's.
     #[test]
-    fn t271_rubbish_is_not_taken_for_somebodys_ring() {
+    fn t371_rubbish_is_not_taken_for_somebodys_ring() {
         let ada = someone("ada", None);
         assert!(!ada.r.someones_ring().unwrap());
         let me = ada.me.public.short();
@@ -1786,7 +1786,7 @@ mod tests {
     }
 
     #[test]
-    fn t255_rings_are_taken_only_from_people_one_knows_and_never_older_ones() {
+    fn t355_rings_are_taken_only_from_people_one_knows_and_never_older_ones() {
         let (ada, bob, ring, _) = two(&[("p/a", b"a")]);
         let eve = someone("eve", Some(ada.r.id()));
         let take = |from: &Someone, to: &Someone| {

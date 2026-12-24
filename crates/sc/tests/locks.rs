@@ -697,7 +697,7 @@ fn rv_6b_a_branch_at_an_undone_commit_in_the_hub_is_checked_against_locks() {
 
 /// What a host says of its locks names files and is shown to people.
 #[test]
-fn t262_a_hosts_list_of_locks_is_checked_before_it_is_kept() {
+fn t362_a_hosts_list_of_locks_is_checked_before_it_is_kept() {
     let t = tempfile::tempdir().unwrap();
     let r = Repo::init(t.path()).unwrap();
     std::fs::write(t.path().join(".sc/local/remote"), "sc://studio/game").unwrap();

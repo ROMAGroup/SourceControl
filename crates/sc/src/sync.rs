@@ -534,7 +534,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn t245_a_hello_never_prints_its_token_and_unknown_words_are_refused() {
+    fn t345_a_hello_never_prints_its_token_and_unknown_words_are_refused() {
         let h = Hello {
             protocol: 1,
             token: Some("sct_secret".into()),

@@ -752,7 +752,7 @@ impl Repo {
     /// - every new commit says it is by `by`, unless `others` (an admin
     ///   bringing in someone's work or an imported history). Otherwise a
     ///   person could write a change in someone else's name and approve it
-    ///   themselves (T248).
+    ///   themselves (T348).
     pub fn check_parcel(&self, to: &Repo, tip: &str, by: &By, others: bool) -> Result<()> {
         let mut seen = HashSet::new();
         let mut q = VecDeque::from([tip.to_string()]);
@@ -920,9 +920,9 @@ impl Repo {
 mod tests {
     use super::*;
 
-    /// T247: each check by itself, since the push after it has its own.
+    /// T347: each check by itself, since the push after it has its own.
     #[test]
-    fn t247_an_object_that_comes_in_wrong_is_not_kept() {
+    fn t347_an_object_that_comes_in_wrong_is_not_kept() {
         let d = tempfile::tempdir().unwrap();
         let r = Repo::init(d.path()).unwrap();
         let id_of = |b: &[u8]| blake3::hash(b).to_hex().to_string();
@@ -970,9 +970,9 @@ mod tests {
         assert!(r.has_object(&id_of(good)));
     }
 
-    /// T249: a large object goes on where it was, and nothing wrong gets in.
+    /// T349: a large object goes on where it was, and nothing wrong gets in.
     #[test]
-    fn t249_the_beginning_of_a_large_object_is_kept_and_gone_on_with() {
+    fn t349_the_beginning_of_a_large_object_is_kept_and_gone_on_with() {
         let d = tempfile::tempdir().unwrap();
         let into = Repo::init(&d.path().join("into")).unwrap();
         let p = Repo::parcel(&d.path().join("p"), into.id(), &into).unwrap();
@@ -1035,7 +1035,7 @@ mod tests {
     /// Whatever a landing or push is stopped at, a commit or directory that is
     /// there has all that is in it: the next push stops looking at it.
     #[test]
-    fn t275_what_is_there_after_a_stop_lacks_nothing_beneath_it() {
+    fn t375_what_is_there_after_a_stop_lacks_nothing_beneath_it() {
         let d = tempfile::tempdir().unwrap();
         let by = By {
             person: Some("ada".into()),

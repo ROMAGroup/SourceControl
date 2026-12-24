@@ -90,7 +90,7 @@ const FOREVER: &str =
     "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT max(i) FROM n";
 
 #[test]
-fn t221_a_write_that_fails_or_panics_leaves_nothing_and_harms_no_other() {
+fn t321_a_write_that_fails_or_panics_leaves_nothing_and_harms_no_other() {
     let h = Host::new();
     let (_d, db) = h.open(Settings {
         gather: LONG,
@@ -128,7 +128,7 @@ fn t221_a_write_that_fails_or_panics_leaves_nothing_and_harms_no_other() {
 }
 
 #[test]
-fn t221_a_write_that_ends_the_shared_transaction_loses_it_for_all_and_says_so() {
+fn t321_a_write_that_ends_the_shared_transaction_loses_it_for_all_and_says_so() {
     let h = Host::new();
     let (_d, db) = h.open(Settings {
         gather: LONG,
@@ -157,7 +157,7 @@ fn t221_a_write_that_ends_the_shared_transaction_loses_it_for_all_and_says_so() 
 }
 
 #[test]
-fn t222_a_full_queue_answers_busy_and_abandoned_work_is_never_done() {
+fn t322_a_full_queue_answers_busy_and_abandoned_work_is_never_done() {
     let h = Host::new();
     let (_d, db) = h.open(Settings {
         queue: 2,
@@ -195,7 +195,7 @@ fn t222_a_full_queue_answers_busy_and_abandoned_work_is_never_done() {
 }
 
 #[test]
-fn t222_a_write_that_already_runs_is_waited_for() {
+fn t322_a_write_that_already_runs_is_waited_for() {
     let h = Host::new();
     let (_d, db) = h.open(Settings::default());
     let got = db.write("outlives its caller", Duration::from_millis(20), |tx| {
@@ -206,7 +206,7 @@ fn t222_a_write_that_already_runs_is_waited_for() {
 }
 
 #[test]
-fn t223_endless_statements_are_stopped_and_the_rest_goes_on() {
+fn t323_endless_statements_are_stopped_and_the_rest_goes_on() {
     let h = Host::new();
     let (_d, db) = h.open(Settings {
         read_limit: Duration::from_millis(150),
@@ -237,7 +237,7 @@ fn t223_endless_statements_are_stopped_and_the_rest_goes_on() {
 }
 
 #[test]
-fn t223_a_reader_cannot_write_and_a_panic_gives_its_connection_back() {
+fn t323_a_reader_cannot_write_and_a_panic_gives_its_connection_back() {
     let h = Host::new();
     let (_d, db) = h.open(Settings {
         readers: 1,
@@ -270,7 +270,7 @@ fn a_read_sees_one_moment() {
 }
 
 #[test]
-fn t223_the_log_stays_small_while_reads_overlap() {
+fn t323_the_log_stays_small_while_reads_overlap() {
     let h = Host::new();
     let max = 1 << 20;
     let (_d, db) = h.open(Settings {
@@ -308,7 +308,7 @@ fn t223_the_log_stays_small_while_reads_overlap() {
 }
 
 #[test]
-fn t223_the_log_has_an_end_beside_a_reader_that_never_stops() {
+fn t323_the_log_has_an_end_beside_a_reader_that_never_stops() {
     let h = Host::new();
     let end = 2 << 20;
     let (_d, db) = h.open(Settings {
@@ -338,7 +338,7 @@ fn t223_the_log_has_an_end_beside_a_reader_that_never_stops() {
 }
 
 #[test]
-fn t221_a_save_waits_for_the_disk_and_sql_cannot_edit_the_file_itself() {
+fn t321_a_save_waits_for_the_disk_and_sql_cannot_edit_the_file_itself() {
     let h = Host::new();
     let (_d, db) = h.open(Settings::default());
     let sync = db.write("sync", LONG, |tx| {
@@ -353,7 +353,7 @@ fn t221_a_save_waits_for_the_disk_and_sql_cannot_edit_the_file_itself() {
 }
 
 #[test]
-fn t224_a_full_disk_loses_only_the_write_that_did_not_fit() {
+fn t324_a_full_disk_loses_only_the_write_that_did_not_fit() {
     let h = Host::new();
     let (_d, db) = h.open(Settings {
         max_bytes: 512 << 10,
@@ -376,7 +376,7 @@ fn t224_a_full_disk_loses_only_the_write_that_did_not_fit() {
 }
 
 #[test]
-fn t225_a_request_sent_again_is_done_once_and_gets_its_answer() {
+fn t325_a_request_sent_again_is_done_once_and_gets_its_answer() {
     let h = Host::new();
     let (_d, db) = h.open(Settings::default());
     let print = *blake3::hash(b"add one").as_bytes();
@@ -422,7 +422,7 @@ fn t225_a_request_sent_again_is_done_once_and_gets_its_answer() {
 }
 
 #[test]
-fn t225_kept_answers_are_bounded_and_expire() {
+fn t325_kept_answers_are_bounded_and_expire() {
     let h = Host::new();
     let set = Settings {
         answers_each: 3,
@@ -495,7 +495,7 @@ fn closing_finishes_what_waits_and_leaves_one_file() {
 /// Not a test: the program the next one kills. Each write adds two rows that
 /// belong together and prints the number once it is answered.
 #[test]
-#[ignore = "started by t226_*"]
+#[ignore = "started by t326_*"]
 fn victim() {
     let Some(root) = std::env::var_os("SC_HOST_VICTIM") else {
         return;
@@ -560,7 +560,7 @@ fn killed_after(root: &Path, many: usize) -> Vec<i64> {
 }
 
 #[test]
-fn t226_a_log_that_lost_answered_writes_is_refused_not_cut_short_in_silence() {
+fn t326_a_log_that_lost_answered_writes_is_refused_not_cut_short_in_silence() {
     const PAGE: usize = 24 + 4096;
     type Harm = fn(&mut Vec<u8>);
     const fn middle(len: usize) -> usize {
@@ -643,7 +643,7 @@ fn t226_a_log_that_lost_answered_writes_is_refused_not_cut_short_in_silence() {
 }
 
 #[test]
-fn t226_damage_in_the_database_is_looked_for_after_a_crash() {
+fn t326_damage_in_the_database_is_looked_for_after_a_crash() {
     let h = Host::new();
     let (d, db) = h.open(Settings::default());
     for x in 0..200 {
@@ -666,7 +666,7 @@ fn t226_damage_in_the_database_is_looked_for_after_a_crash() {
 }
 
 #[test]
-fn t231_the_time_is_written_down_while_the_host_runs() {
+fn t331_the_time_is_written_down_while_the_host_runs() {
     let h = Host::new();
     let (_d, db) = h.open(Settings {
         keep_time: Duration::from_millis(5),
@@ -686,7 +686,7 @@ fn t231_the_time_is_written_down_while_the_host_runs() {
 
 /// Rounds: a few in CI; `SC_HOST_KILLS=300` for a long run.
 #[test]
-fn t226_kill_9_loses_no_answered_write_and_leaves_no_half() {
+fn t326_kill_9_loses_no_answered_write_and_leaves_no_half() {
     use std::io::Read;
     let h = Host::new();
     drop(h.open(Settings::default()));
@@ -752,7 +752,7 @@ fn t226_kill_9_loses_no_answered_write_and_leaves_no_half() {
 /// `SC_HOST_SMALL_DISK=/mnt/x cargo test -p sc-host --test db -- --ignored small_disk`.
 #[test]
 #[ignore = "needs a small disk"]
-fn t224_small_disk() {
+fn t324_small_disk() {
     let Some(at) = std::env::var_os("SC_HOST_SMALL_DISK") else {
         return;
     };

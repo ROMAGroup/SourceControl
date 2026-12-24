@@ -50,7 +50,7 @@ fn key(c: &Computer) -> String {
 }
 
 #[test]
-fn t255_private_files_reach_who_may_read_them_and_nobody_else() {
+fn t355_private_files_reach_who_may_read_them_and_nobody_else() {
     let w = studio();
     let ada = started(&w);
     // Her other computer has another key: to the files it is another person.
@@ -120,7 +120,7 @@ fn t255_private_files_reach_who_may_read_them_and_nobody_else() {
 }
 
 #[test]
-fn t255_who_is_taken_out_reads_nothing_new() {
+fn t355_who_is_taken_out_reads_nothing_new() {
     let w = studio();
     let ada = started(&w);
     let bob = bob(&w, "bob-pc");
@@ -184,7 +184,7 @@ fn t255_who_is_taken_out_reads_nothing_new() {
 
 /// Two people send private files at the same moment, and both of them arrive.
 #[test]
-fn t257_private_files_of_two_people_at_once_all_arrive() {
+fn t357_private_files_of_two_people_at_once_all_arrive() {
     let w = studio();
     let ada = started(&w);
     let bob = bob(&w, "bob-pc");
@@ -223,7 +223,7 @@ fn t257_private_files_of_two_people_at_once_all_arrive() {
 
 /// Files that were here before the key are never written over.
 #[test]
-fn t255_a_file_in_the_way_of_a_private_one_is_kept() {
+fn t355_a_file_in_the_way_of_a_private_one_is_kept() {
     let w = studio();
     let ada = started(&w);
     let bob = bob(&w, "bob-pc");
@@ -282,7 +282,7 @@ fn refused(c: &Computer, args: &[&str]) -> String {
 /// P1: cy has not pulled since bob was taken out. Bob can still push, and
 /// makes the newest ring there is.
 #[test]
-fn t270_who_was_taken_out_gets_nothing_from_someone_who_was_away() {
+fn t370_who_was_taken_out_gets_nothing_from_someone_who_was_away() {
     let w = studio();
     let ada = started(&w);
     let (bob, cy) = (member(&w, "bob"), member(&w, "cy"));
@@ -308,7 +308,7 @@ fn t270_who_was_taken_out_gets_nothing_from_someone_who_was_away() {
 /// P4: people came and went, so the ring is far from the first. The host is
 /// put back to an earlier day, or the team goes to a new repository.
 #[test]
-fn t272_a_team_goes_on_after_an_older_backup_and_in_a_new_repository() {
+fn t372_a_team_goes_on_after_an_older_backup_and_in_a_new_repository() {
     fn copy(from: &Path, to: &Path) {
         std::fs::create_dir_all(to).unwrap();
         for e in std::fs::read_dir(from).unwrap() {
@@ -383,7 +383,7 @@ fn t272_a_team_goes_on_after_an_older_backup_and_in_a_new_repository() {
 
 /// P8: somebody was there first, and nobody works with them.
 #[test]
-fn t271_somebody_who_was_first_keeps_nobody_from_starting() {
+fn t371_somebody_who_was_first_keeps_nobody_from_starting() {
     let w = studio();
     let ada = w.computer("ada-desk");
     ada.joined(&w.invite("ada"));
@@ -424,7 +424,7 @@ fn t271_somebody_who_was_first_keeps_nobody_from_starting() {
 
 /// P11.
 #[test]
-fn t255_sharing_can_come_before_the_first_private_file() {
+fn t355_sharing_can_come_before_the_first_private_file() {
     let w = studio();
     let ada = w.computer("ada-desk");
     ada.joined(&w.invite("ada"));
@@ -444,7 +444,7 @@ fn t255_sharing_can_come_before_the_first_private_file() {
 
 /// P9: an agent that does not say it is one, with a vault it was given.
 #[test]
-fn t274_an_agents_token_changes_nothing_about_who_can_read() {
+fn t374_an_agents_token_changes_nothing_about_who_can_read() {
     let w = studio();
     let ada = started(&w);
     let bob = member(&w, "bob");
@@ -513,7 +513,7 @@ fn t274_an_agents_token_changes_nothing_about_who_can_read() {
 
 /// P6: whoever has the host puts the last number there is on a ring.
 #[test]
-fn t272_what_did_not_happen_is_not_reported_as_done() {
+fn t372_what_did_not_happen_is_not_reported_as_done() {
     let mut w = studio();
     let ada = started(&w);
     let bob = member(&w, "bob");
@@ -541,7 +541,7 @@ fn t272_what_did_not_happen_is_not_reported_as_done() {
 
 /// P5: what a private test is called, and what a check printed of it.
 #[test]
-fn t273_check_results_tell_the_host_no_name_and_no_hash() {
+fn t373_check_results_tell_the_host_no_name_and_no_hash() {
     let mut w = studio();
     let ada = started(&w);
     const NAME: &str = "ghost-boss";

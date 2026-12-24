@@ -975,7 +975,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn t239_counting_never_reads_every_job() {
+    fn t339_counting_never_reads_every_job() {
         let db = rusqlite::Connection::open_in_memory().unwrap();
         db.execute_batch(include_str!("migrations/0002_people.sql"))
             .unwrap();

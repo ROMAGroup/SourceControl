@@ -1561,7 +1561,7 @@ mod tests {
     }
 
     #[test]
-    fn t259_everything_comes_back_on_another_machine_and_goes_on_there() {
+    fn t359_everything_comes_back_on_another_machine_and_goes_on_there() {
         let w = World::new();
         let made = w.backup(Keep::default()).unwrap();
         assert!(made.problems.is_empty(), "{:?}", made.problems);
@@ -1580,7 +1580,7 @@ mod tests {
     }
 
     #[test]
-    fn t259_a_backup_copies_only_what_is_new_and_drops_what_is_old() {
+    fn t359_a_backup_copies_only_what_is_new_and_drops_what_is_old() {
         let w = World::new();
         let first = w.backup(LAST).unwrap();
         w.push(1, "two");
@@ -1606,7 +1606,7 @@ mod tests {
     }
 
     #[test]
-    fn t259_what_is_pushed_meanwhile_is_there_whole_or_not_at_all() {
+    fn t359_what_is_pushed_meanwhile_is_there_whole_or_not_at_all() {
         let w = std::rc::Rc::new(World::new());
         let (w2, mut n) = (w.clone(), 0);
         HOOK.set(Some(Box::new(move |name| {
@@ -1628,7 +1628,7 @@ mod tests {
     }
 
     #[test]
-    fn t259_a_backup_stopped_at_any_step_harms_no_other() {
+    fn t359_a_backup_stopped_at_any_step_harms_no_other() {
         let mut stopped = BTreeSet::new();
         for n in 0.. {
             let w = World::new();
@@ -1670,7 +1670,7 @@ mod tests {
     }
 
     #[test]
-    fn t259_a_restore_stopped_at_any_step_is_run_again() {
+    fn t359_a_restore_stopped_at_any_step_is_run_again() {
         let w = World::new();
         w.backup(LAST).unwrap();
         let mut stopped = BTreeSet::new();
@@ -1712,7 +1712,7 @@ mod tests {
     /// Whatever is changed in the place or taken from it is noticed, by the
     /// rehearsal and by the restore.
     #[test]
-    fn t260_no_damage_in_a_backup_goes_unnoticed() {
+    fn t360_no_damage_in_a_backup_goes_unnoticed() {
         let w = World::new();
         // One that no branch needs any more.
         let id = blake3::hash(b"loose").to_hex().to_string();
@@ -1748,7 +1748,7 @@ mod tests {
     }
 
     #[test]
-    fn t260_a_damaged_repository_is_named_and_does_not_end_the_backups() {
+    fn t360_a_damaged_repository_is_named_and_does_not_end_the_backups() {
         let w = World::new();
         w.backup(LAST).unwrap();
         w.push(1, "two");
@@ -1813,7 +1813,7 @@ mod tests {
     }
 
     #[test]
-    fn t260_a_damaged_earlier_moment_removes_no_file() {
+    fn t360_a_damaged_earlier_moment_removes_no_file() {
         let w = World::new();
         let first = w.backup(Keep::default()).unwrap().moment;
         w.push(1, "two");
@@ -1831,7 +1831,7 @@ mod tests {
     }
 
     #[test]
-    fn t261_a_backup_goes_only_where_it_belongs() {
+    fn t361_a_backup_goes_only_where_it_belongs() {
         let w = World::new();
         let d = patient(&w.data, Use::Beside);
         let no = |at: &Path, why: &str| {
@@ -1877,7 +1877,7 @@ mod tests {
     }
 
     #[test]
-    fn t261_a_restore_never_writes_over_a_host_or_beside_its_directory() {
+    fn t361_a_restore_never_writes_over_a_host_or_beside_its_directory() {
         let w = World::new();
         w.backup(LAST).unwrap();
         let before = tree(&w.data);
@@ -1935,7 +1935,7 @@ mod tests {
     }
 
     #[test]
-    fn t259_a_backup_or_restore_without_room_says_so_and_changes_nothing() {
+    fn t359_a_backup_or_restore_without_room_says_so_and_changes_nothing() {
         use crate::dir::tests::FREE;
         let w = World::new();
         w.backup(LAST).unwrap();
@@ -1971,7 +1971,7 @@ mod tests {
 
     /// One file that is not there: it is named, and all the rest comes back.
     #[test]
-    fn t277_one_missing_file_does_not_keep_the_rest_away() {
+    fn t377_one_missing_file_does_not_keep_the_rest_away() {
         let w = World::new();
         w.backup(LAST).unwrap();
         let p = Place::to_read(&w.to).unwrap();
@@ -2007,7 +2007,7 @@ mod tests {
     }
 
     #[test]
-    fn t277_without_its_database_a_backup_says_to_take_another() {
+    fn t377_without_its_database_a_backup_says_to_take_another() {
         let w = World::new();
         let first = w.backup(Keep::default()).unwrap().moment;
         let db = Db::open(&patient(&w.data, Use::Host), Settings::default()).unwrap();
@@ -2031,7 +2031,7 @@ mod tests {
 
     /// Stopped, and then run for another moment: nothing of the first stays.
     #[test]
-    fn t277_a_restore_holds_one_moment_and_nothing_of_another() {
+    fn t377_a_restore_holds_one_moment_and_nothing_of_another() {
         let w = World::new();
         let first = w.backup(Keep::default()).unwrap().moment;
         let then = lasting(&w.data);
@@ -2070,7 +2070,7 @@ mod tests {
     /// The host lost an object. The backup has it, or nobody has: either way
     /// no later backup says that all is well.
     #[test]
-    fn t276_what_vanished_at_the_host_is_named_every_time() {
+    fn t376_what_vanished_at_the_host_is_named_every_time() {
         let w = World::new();
         w.backup(LAST).unwrap();
         let when = || own(&patient(&w.data, Use::Beside)).unwrap().unwrap().at;
@@ -2125,7 +2125,7 @@ mod tests {
     /// Objects of other moments lie beside those of this one: the rehearsal
     /// does not take them for its own.
     #[test]
-    fn t276_the_rehearsal_sees_what_the_restore_will_lack() {
+    fn t376_the_rehearsal_sees_what_the_restore_will_lack() {
         let w = World::new();
         let made = w.backup(LAST).unwrap();
         let p = Place::to_read(&w.to).unwrap();
@@ -2153,7 +2153,7 @@ mod tests {
     }
 
     #[test]
-    fn t276_a_key_that_vanished_at_the_host_stays_in_the_backup() {
+    fn t376_a_key_that_vanished_at_the_host_stays_in_the_backup() {
         let w = World::new();
         w.backup(LAST).unwrap();
         let key = w.data.join("tls/ca.key");
@@ -2170,7 +2170,7 @@ mod tests {
     /// Whoever pushes waits while a repository's small files are read, and not
     /// while anything is written to the backup's disk, which may hang.
     #[test]
-    fn t278_a_repository_is_locked_while_it_is_read_and_not_while_it_is_copied() {
+    fn t378_a_repository_is_locked_while_it_is_read_and_not_while_it_is_copied() {
         let w = World::new();
         let locks = [1, 2].map(|n| w.hosted(n).join(".sc/lock"));
         let free = move |p: &PathBuf| {
@@ -2201,7 +2201,7 @@ mod tests {
     /// Put back to an older moment, the host has fewer repositories than the
     /// newest one in the same place. That is not a loss.
     #[test]
-    fn t259_a_host_that_went_back_makes_good_backups() {
+    fn t359_a_host_that_went_back_makes_good_backups() {
         let w = World::new();
         let first = w.backup(Keep::default()).unwrap().moment;
         {
@@ -2235,7 +2235,7 @@ mod tests {
     /// A rehearsal that was killed: whatever it had there goes with the next
     /// use of the place, and the authority's key was never part of it.
     #[test]
-    fn t279_nothing_that_was_left_half_done_stays_in_the_backup() {
+    fn t379_nothing_that_was_left_half_done_stays_in_the_backup() {
         let w = World::new();
         w.backup(LAST).unwrap();
         let key = fs::read(w.data.join("tls/ca.key")).unwrap();
@@ -2277,7 +2277,7 @@ mod tests {
 
     /// Each of these by itself: another check would find most damage as well.
     #[test]
-    fn t260_a_moment_is_what_was_written_and_a_file_is_no_link() {
+    fn t360_a_moment_is_what_was_written_and_a_file_is_no_link() {
         let w = World::new();
         let made = w.backup(LAST).unwrap();
         let at = w.to.join(MOMENTS).join(&made.moment);

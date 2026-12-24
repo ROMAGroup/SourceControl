@@ -33,7 +33,7 @@ fn lost(w: &mut World) {
 }
 
 #[test]
-fn t259_a_studio_goes_on_when_its_host_is_lost() {
+fn t359_a_studio_goes_on_when_its_host_is_lost() {
     let mut w = studio();
     let ada = started(&w);
     let to = to(&w);
@@ -74,7 +74,7 @@ fn t259_a_studio_goes_on_when_its_host_is_lost() {
 }
 
 #[test]
-fn t259_with_keep_tokens_nobody_notices() {
+fn t359_with_keep_tokens_nobody_notices() {
     let mut w = studio();
     let ada = started(&w);
     let to = to(&w);
@@ -98,7 +98,7 @@ fn newest(place: &Path) -> Option<String> {
 }
 
 #[test]
-fn t259_a_running_host_backs_itself_up() {
+fn t359_a_running_host_backs_itself_up() {
     let mut w = World::new();
     let at = format!("127.0.0.1:{}", w.port);
     w.host(&["setup", "--name", "studio", "--at", &at]);
@@ -120,7 +120,7 @@ fn t259_a_running_host_backs_itself_up() {
 
 /// Rounds: a few in CI; `SC_HOST_KILLS=60` for a long run.
 #[test]
-fn t259_backups_killed_while_people_push_leave_only_good_ones() {
+fn t359_backups_killed_while_people_push_leave_only_good_ones() {
     let w = studio();
     let ada = started(&w);
     let to = to(&w);
@@ -168,7 +168,7 @@ fn t259_backups_killed_while_people_push_leave_only_good_ones() {
 
 /// Somebody works in one repository for longer than a backup waits.
 #[test]
-fn t259_a_repository_that_is_busy_does_not_end_the_backup() {
+fn t359_a_repository_that_is_busy_does_not_end_the_backup() {
     let w = studio();
     let ada = started(&w);
     let to = to(&w);
@@ -189,7 +189,7 @@ fn t259_a_repository_that_is_busy_does_not_end_the_backup() {
 /// ended by nobody, so it must be another program than the host.
 #[cfg(target_os = "linux")]
 #[test]
-fn t278_a_host_touches_the_backups_disk_only_through_another_program() {
+fn t378_a_host_touches_the_backups_disk_only_through_another_program() {
     /// What a process has open below `at`.
     fn open(pid: u32, at: &Path) -> usize {
         let all = std::fs::read_dir(format!("/proc/{pid}/fd")).into_iter();

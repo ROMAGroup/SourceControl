@@ -25,7 +25,7 @@ fn why(p: &Path) -> String {
 }
 
 #[test]
-fn t227_two_hosts_never_share_a_directory_and_commands_work_beside_one() {
+fn t327_two_hosts_never_share_a_directory_and_commands_work_beside_one() {
     let (_t, p) = place();
     let data = p.join("data");
     let host = DataDir::open(&data, Use::Host).unwrap();
@@ -57,7 +57,7 @@ fn t227_two_hosts_never_share_a_directory_and_commands_work_beside_one() {
 }
 
 #[test]
-fn t227_a_directory_inside_a_repository_or_a_relative_one_is_refused() {
+fn t327_a_directory_inside_a_repository_or_a_relative_one_is_refused() {
     let (_t, p) = place();
     for mark in [".git", ".sc"] {
         let repo = p.join(format!("work{mark}"));
@@ -68,7 +68,7 @@ fn t227_a_directory_inside_a_repository_or_a_relative_one_is_refused() {
 }
 
 #[test]
-fn t228_a_log_without_its_database_is_not_thrown_away() {
+fn t328_a_log_without_its_database_is_not_thrown_away() {
     let (_t, p) = place();
     let data = p.join("data");
     drop(start(&data).unwrap());
@@ -85,7 +85,7 @@ fn t228_a_log_without_its_database_is_not_thrown_away() {
 }
 
 #[test]
-fn t228_another_programs_file_is_refused_and_left_as_it_was() {
+fn t328_another_programs_file_is_refused_and_left_as_it_was() {
     let (_t, p) = place();
     let data = p.join("data");
     drop(DataDir::open(&data, Use::Host).unwrap());
@@ -122,7 +122,7 @@ mod unix {
     }
 
     #[test]
-    fn t227_everything_made_is_the_owners_alone() {
+    fn t327_everything_made_is_the_owners_alone() {
         let (_t, p) = place();
         let data = p.join("data");
         let host = DataDir::open(&data, Use::Host).unwrap();
@@ -149,7 +149,7 @@ mod unix {
     }
 
     #[test]
-    fn t227_open_doors_are_refused() {
+    fn t327_open_doors_are_refused() {
         let (_t, p) = place();
         let data = p.join("data");
         drop(start(&data).unwrap());
@@ -168,7 +168,7 @@ mod unix {
     }
 
     #[test]
-    fn t227_a_parent_that_its_group_can_change_is_refused() {
+    fn t327_a_parent_that_its_group_can_change_is_refused() {
         let (_t, p) = place();
         let data = p.join("data");
         drop(start(&data).unwrap());
@@ -179,7 +179,7 @@ mod unix {
     }
 
     #[test]
-    fn t227_deleting_the_lock_files_lets_no_second_host_in() {
+    fn t327_deleting_the_lock_files_lets_no_second_host_in() {
         let (_t, p) = place();
         let data = p.join("data");
         let host = DataDir::open(&data, Use::Host).unwrap();
@@ -195,7 +195,7 @@ mod unix {
     }
 
     #[test]
-    fn t227_links_are_refused() {
+    fn t327_links_are_refused() {
         let (_t, p) = place();
         let data = p.join("data");
         drop(start(&data).unwrap());

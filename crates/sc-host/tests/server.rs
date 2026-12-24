@@ -85,7 +85,7 @@ async fn answers_whoever_may_ask() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn t244_a_token_revoked_in_the_middle_ends_there() {
+async fn t344_a_token_revoked_in_the_middle_ends_there() {
     let h = start(|_| {}).await;
     let (id, t) = h.token("ada");
     let mut c = h.sign_in(&t).await.unwrap();
@@ -101,7 +101,7 @@ async fn t244_a_token_revoked_in_the_middle_ends_there() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn t235_wrong_tokens_slow_down_only_themselves_and_all_sound_alike() {
+async fn t335_wrong_tokens_slow_down_only_themselves_and_all_sound_alike() {
     let h = start(|s| {
         s.rates.failures = [Rate {
             burst: 3.0,
@@ -141,7 +141,7 @@ async fn t235_wrong_tokens_slow_down_only_themselves_and_all_sound_alike() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn t251_guessing_an_invite_costs_what_guessing_a_token_does() {
+async fn t351_guessing_an_invite_costs_what_guessing_a_token_does() {
     let h = start(|s| {
         s.rates.failures = [Rate {
             burst: 2.0,
@@ -173,7 +173,7 @@ async fn t251_guessing_an_invite_costs_what_guessing_a_token_does() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn t251_an_agent_cannot_touch_its_persons_tokens() {
+async fn t351_an_agent_cannot_touch_its_persons_tokens() {
     let h = start(|_| {}).await;
     h.db.write("agent", LONG, |tx| {
         accounts::add_account(tx, "builder", Some(("ada", "model-5")), false, 1 << 30)
@@ -210,7 +210,7 @@ fn a_token() -> String {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn t266_ending_a_sign_in_ends_its_line_on_open_connections_too() {
+async fn t366_ending_a_sign_in_ends_its_line_on_open_connections_too() {
     let h = start(|_| {}).await;
     let (id, first) = old_token(&h);
     let mut one = h.sign_in(&first).await.unwrap();
@@ -239,7 +239,7 @@ async fn t266_ending_a_sign_in_ends_its_line_on_open_connections_too() {
 /// The host looks who asks, and then changes something: between the two, the
 /// token may be ended.
 #[tokio::test(flavor = "multi_thread")]
-async fn t266_a_token_ended_while_it_is_renewed_gives_no_other() {
+async fn t366_a_token_ended_while_it_is_renewed_gives_no_other() {
     let h = start(|_| {}).await;
     let (id, t) = old_token(&h);
     let (bobs, _) = h.token("bob");
@@ -281,10 +281,10 @@ async fn t266_a_token_ended_while_it_is_renewed_gives_no_other() {
     h.end().await;
 }
 
-/// T251: whoever finds a token that was limited on purpose gets no other with
+/// T351: whoever finds a token that was limited on purpose gets no other with
 /// it, sees none and ends none, also when its person runs the host.
 #[tokio::test(flavor = "multi_thread")]
-async fn t251_a_token_with_limits_cannot_touch_its_persons_others() {
+async fn t351_a_token_with_limits_cannot_touch_its_persons_others() {
     let h = start(|_| {}).await;
     let (ada, _) = h.token("ada");
     let t = accounts::Token::random().unwrap();
@@ -314,7 +314,7 @@ async fn t251_a_token_with_limits_cannot_touch_its_persons_others() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn t235_too_many_requests_are_told_how_long_to_wait() {
+async fn t335_too_many_requests_are_told_how_long_to_wait() {
     let r = Rate {
         burst: 5.0,
         each_second: 10.0,
@@ -342,7 +342,7 @@ async fn t235_too_many_requests_are_told_how_long_to_wait() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn t241_a_flood_of_connections_leaves_room_for_people() {
+async fn t341_a_flood_of_connections_leaves_room_for_people() {
     let h = start(|s| {
         s.places = Places {
             all: 40,
@@ -380,7 +380,7 @@ async fn t241_a_flood_of_connections_leaves_room_for_people() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn t241_connections_that_are_opened_and_closed_run_out_too() {
+async fn t341_connections_that_are_opened_and_closed_run_out_too() {
     let h = start(|s| {
         s.rates.connections = [sc_host::limits::Rate {
             burst: 5.0,
@@ -398,7 +398,7 @@ async fn t241_connections_that_are_opened_and_closed_run_out_too() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn t241_a_person_with_too_many_connections_is_told_and_others_get_in() {
+async fn t341_a_person_with_too_many_connections_is_told_and_others_get_in() {
     let h = start(|s| (s.places.own, s.places.each_person) = (0, 3)).await;
     let bob = h.token("bob").1;
     let mut open = Vec::new();
@@ -419,7 +419,7 @@ async fn t241_a_person_with_too_many_connections_is_told_and_others_get_in() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn t242_slow_and_silent_clients_are_let_go() {
+async fn t342_slow_and_silent_clients_are_let_go() {
     let short = Duration::from_millis(150);
     let h = start(|s| {
         (s.greet, s.idle, s.message) = (short, short, short);
@@ -468,7 +468,7 @@ async fn t242_slow_and_silent_clients_are_let_go() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn t243_lying_lengths_and_nonsense_end_the_connection_and_only_that() {
+async fn t343_lying_lengths_and_nonsense_end_the_connection_and_only_that() {
     let h = start(|_| {}).await;
     let token = h.token("bob").1;
     let header = |kind: u8, len: u32| {
@@ -540,7 +540,7 @@ async fn t243_lying_lengths_and_nonsense_end_the_connection_and_only_that() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn t243_messages_of_all_connections_share_one_memory() {
+async fn t343_messages_of_all_connections_share_one_memory() {
     let h = start(|s| {
         s.memory = 2 << 20;
         s.message = Duration::from_secs(2);
@@ -574,7 +574,7 @@ async fn t243_messages_of_all_connections_share_one_memory() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn t245_neither_answers_nor_the_log_say_what_they_should_not() {
+async fn t345_neither_answers_nor_the_log_say_what_they_should_not() {
     let h = start(|s| s.floor = u64::MAX).await;
     let token = h.token("ada").1;
     let mut c = h.sign_in(&token).await.unwrap();
@@ -607,7 +607,7 @@ async fn t245_neither_answers_nor_the_log_say_what_they_should_not() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn t246_unsafe_settings_keep_the_host_from_starting() {
+async fn t346_unsafe_settings_keep_the_host_from_starting() {
     let why = |r: Result<Host, StartError>| match r {
         Err(e) => e.to_string(),
         Ok(_) => panic!("it started"),
@@ -654,7 +654,7 @@ async fn t246_unsafe_settings_keep_the_host_from_starting() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn t246_a_new_certificate_is_used_without_a_restart_and_a_broken_one_is_not() {
+async fn t346_a_new_certificate_is_used_without_a_restart_and_a_broken_one_is_not() {
     let h = start(|s| s.reload = Duration::from_millis(30)).await;
     let mut before = h.stranger().await;
     let logged = |what: &'static str| {
@@ -781,7 +781,7 @@ async fn the_program_runs_answers_and_stops_when_the_system_says_so() {
 /// Many shells allow 1024 open files, fewer than all connections need.
 #[cfg(target_os = "linux")]
 #[test]
-fn t241_too_few_open_files_are_said_at_the_start() {
+fn t341_too_few_open_files_are_said_at_the_start() {
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
     let tmp = tempfile::tempdir().unwrap();

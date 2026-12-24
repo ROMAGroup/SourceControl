@@ -221,7 +221,7 @@ fn t70_the_record_of_a_merged_result_leaves_the_output_out() {
     let merged = e.repo.head().unwrap().unwrap();
     let rec = e.repo.check_records(&merged).unwrap();
     assert_eq!(rec.len(), 1);
-    // Nor does it keep a hash of what they printed (T273).
+    // Nor does it keep a hash of what they printed (T373).
     assert!(rec[0].checks.iter().all(|c| c.output_hash.is_empty()));
     for f in fs::read_dir(e.root.join(".sc/checks")).unwrap() {
         for l in fs::read_to_string(f.unwrap().path()).unwrap().lines() {

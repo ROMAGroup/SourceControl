@@ -4,7 +4,7 @@
 own, keeps the shared repositories and lets people and agents reach them
 from other computers ([design.md](design.md), "Where it runs"). This page says
 how it works, how to run it and what it does not do yet. What it protects
-against: threats T220 on in [security/threat-model.md](security/threat-model.md).
+against: threats T320 on in [security/threat-model.md](security/threat-model.md).
 
 ## What there is
 | Part | State |

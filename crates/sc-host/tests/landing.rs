@@ -97,7 +97,7 @@ fn a_branch_lands_from_another_computer() {
 }
 
 #[test]
-fn t263_the_line_is_one_for_everyone_and_the_token_says_who_asks() {
+fn t363_the_line_is_one_for_everyone_and_the_token_says_who_asks() {
     let (w, ada, bob) = two();
     branch(&bob, "one", "main");
     branch(&bob, "two", "main");
@@ -216,7 +216,7 @@ fn steps(l: &[Value]) -> Vec<&str> {
 }
 
 #[test]
-fn t263_a_lander_on_another_computer_tests_and_lands_what_waits() {
+fn t363_a_lander_on_another_computer_tests_and_lands_what_waits() {
     let (w, ada, bob) = two();
     let ci = ci(&w);
     branch(&bob, "one", "main");
@@ -291,7 +291,7 @@ fn lander(c: &Computer, log: &str) -> Going {
 
 #[cfg(unix)]
 #[test]
-fn t265_a_lander_that_dies_comes_back_and_one_that_is_told_to_ends() {
+fn t365_a_lander_that_dies_comes_back_and_one_that_is_told_to_ends() {
     let (w, ada, bob) = two();
     let ci = ci(&w);
     // The check hangs until this file is there, or the test is over.
@@ -370,7 +370,7 @@ fn turned_away(c: &Computer) -> String {
 }
 
 #[test]
-fn t265_a_lander_outlasts_its_host() {
+fn t365_a_lander_outlasts_its_host() {
     let (mut w, ada, bob) = two();
     let ci = ci(&w);
     let mut going = lander(&ci, "run.log");
@@ -412,7 +412,7 @@ fn t265_a_lander_outlasts_its_host() {
 
 /// Of ada's private file, whoever may read it, and the lander, which may not.
 #[test]
-fn t263_private_files_land_with_a_lander_that_may_read_them_and_one_that_may_not() {
+fn t363_private_files_land_with_a_lander_that_may_read_them_and_one_that_may_not() {
     let w = studio();
     let ada = w.computer("ada-desk");
     ada.joined(&w.invite("ada"));
@@ -460,7 +460,7 @@ fn t263_private_files_land_with_a_lander_that_may_read_them_and_one_that_may_not
 
 /// What needs a person waits for one, wherever they approve it.
 #[test]
-fn t263_an_approval_given_later_on_another_computer_lets_a_branch_land() {
+fn t363_an_approval_given_later_on_another_computer_lets_a_branch_land() {
     let (w, ada, bob) = two();
     let ci = ci(&w);
     let key = sc::crypto::Key::generate().unwrap();
@@ -501,7 +501,7 @@ fn t263_an_approval_given_later_on_another_computer_lets_a_branch_land() {
 /// The host goes away while a check runs, and is back when it is over.
 #[cfg(unix)]
 #[test]
-fn t265_nobody_is_blamed_for_a_host_that_was_away() {
+fn t365_nobody_is_blamed_for_a_host_that_was_away() {
     let (mut w, ada, bob) = two();
     let ci = ci(&w);
     let gate = w.root.join("gate");

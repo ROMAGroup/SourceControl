@@ -310,7 +310,7 @@ mod tests {
     }
 
     #[test]
-    fn t241_strangers_never_take_the_reserved_places() {
+    fn t341_strangers_never_take_the_reserved_places() {
         let g = small();
         let me = enter(&g, ip(1)).unwrap();
         assert!(me.welcome(1, Instant::now()));
@@ -332,7 +332,7 @@ mod tests {
     }
 
     #[test]
-    fn t241_known_addresses_never_take_the_places_of_people() {
+    fn t341_known_addresses_never_take_the_places_of_people() {
         let g = small();
         // Nobody stays signed in, so all of these are at the door.
         for n in 1..=9 {
@@ -368,7 +368,7 @@ mod tests {
     }
 
     #[test]
-    fn t241_one_person_never_takes_the_places_of_others() {
+    fn t341_one_person_never_takes_the_places_of_others() {
         let g = small();
         let mut kept = Vec::new();
         // Origin many addresses, and by whatever agents.
@@ -398,7 +398,7 @@ mod tests {
     }
 
     #[test]
-    fn t241_one_site_with_many_ipv6_networks_is_a_few_addresses() {
+    fn t341_one_site_with_many_ipv6_networks_is_a_few_addresses() {
         let g = Gate::new(places_of(2));
         let site = |n: u16| IpAddr::from([0x2001, 0xdb8, 7, n, 0, 0, 0, 1]);
         for n in 0..9 {
@@ -411,7 +411,7 @@ mod tests {
     /// Opened and closed again at once they never fill a place, but each
     /// costs the host a handshake.
     #[test]
-    fn t241_connections_that_come_too_fast_are_turned_away() {
+    fn t341_connections_that_come_too_fast_are_turned_away() {
         let (g, l) = (
             Gate::new(Places::default()),
             Limiter::new(Rates::default(), 1000),
@@ -446,7 +446,7 @@ mod tests {
     }
 
     #[test]
-    fn t241_a_sign_in_opens_the_door_for_a_day_and_to_few_addresses() {
+    fn t341_a_sign_in_opens_the_door_for_a_day_and_to_few_addresses() {
         let (g, t0) = (small(), Instant::now());
         let sign_in = |n: u8, person: i64, t: Instant| {
             let l = Limiter::new(Rates::default(), 9);

@@ -83,7 +83,7 @@ mod tests {
     }
 
     #[test]
-    fn t231_time_never_goes_back_when_the_clock_is_set_back() {
+    fn t331_time_never_goes_back_when_the_clock_is_set_back() {
         let hour = 3_600_000;
         let before = super::now_ms();
         SET_TO.set(hour);

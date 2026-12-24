@@ -1,7 +1,7 @@
 //! Hosts this person joined: where each is and what opens it. Kept in
 //! `~/.sc/hosts.json` (or `$SC_HOME/hosts.json`), readable by its owner only,
 //! and never in a repository. A working copy names its host, `sc://studio/game`,
-//! so nothing that is shared says where the machine is (T250).
+//! so nothing that is shared says where the machine is (T350).
 //!
 //! A clone cannot say where it comes from before it is there. So the way in is
 //! an *invite*: one text, made on the host, with its addresses, its CA and a
@@ -483,7 +483,7 @@ mod tests {
     }
 
     #[test]
-    fn t251_an_invite_survives_a_chat_and_a_cut_one_is_noticed() {
+    fn t351_an_invite_survives_a_chat_and_a_cut_one_is_noticed() {
         let i = Invite {
             name: "studio".into(),
             at: vec!["host.example".into(), "192.0.2.1:99".into()],

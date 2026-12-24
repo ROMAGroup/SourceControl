@@ -88,7 +88,7 @@ fn ask(db: &Db, token: i64, repo: &str, need: accounts::Permission) -> &'static 
 }
 
 #[test]
-fn t231_a_token_is_random_shown_once_and_kept_only_as_a_hash() {
+fn t331_a_token_is_random_shown_once_and_kept_only_as_a_hash() {
     let (h, d, db) = host();
     let (_, a) = token(&db, "ada", &[]);
     let (_, b) = token(&db, "ada", &[]);
@@ -129,7 +129,7 @@ fn t231_a_token_is_random_shown_once_and_kept_only_as_a_hash() {
 }
 
 #[test]
-fn t231_revoked_expired_and_switched_off_tokens_stop_at_once() {
+fn t331_revoked_expired_and_switched_off_tokens_stop_at_once() {
     let (_h, _d, db) = host();
     let (id, t) = token(&db, "ada", &[]);
     assert_eq!(ask(&db, id, "game", Push), "yes");
@@ -174,7 +174,7 @@ fn t231_revoked_expired_and_switched_off_tokens_stop_at_once() {
 
 /// Our own code asking for it must not be enough.
 #[test]
-fn t231_the_database_itself_refuses_to_give_a_token_more() {
+fn t331_the_database_itself_refuses_to_give_a_token_more() {
     let (_h, _d, db) = host();
     let (id, _) = token(&db, "ada", &[("game", Read)]);
     for sql in [
@@ -197,7 +197,7 @@ fn t231_the_database_itself_refuses_to_give_a_token_more() {
 }
 
 #[test]
-fn t231_a_rotated_token_overlaps_and_keeps_its_limits() {
+fn t331_a_rotated_token_overlaps_and_keeps_its_limits() {
     let (_h, _d, db) = host();
     let (old, old_text) = token(&db, "ada", &[("game", Read)]);
     let turn = |id: i64, overlap: Duration| {
@@ -219,7 +219,7 @@ fn t231_a_rotated_token_overlaps_and_keeps_its_limits() {
 }
 
 #[test]
-fn t232_the_token_decides_the_name() {
+fn t332_the_token_decides_the_name() {
     let (_h, _d, db) = host();
     let by = sign_in(&db, &token(&db, "builder", &[]).1).unwrap().by();
     assert_eq!(by.person.as_deref(), Some("ada"));
@@ -285,7 +285,7 @@ fn t232_the_token_decides_the_name() {
 }
 
 #[test]
-fn t233_every_case_of_who_may_do_what() {
+fn t333_every_case_of_who_may_do_what() {
     let (_h, _d, db) = host();
     let (ada, _) = token(&db, "ada", &[]);
     let (bob, _) = token(&db, "bob", &[]);
@@ -326,7 +326,7 @@ fn sc_host(root: &Path, args: &[&str]) -> (i32, serde_json::Value) {
 }
 
 #[test]
-fn t234_a_restore_never_gives_back_what_was_taken_away() {
+fn t334_a_restore_never_gives_back_what_was_taken_away() {
     let (h, d, db) = host();
     let (kept, kept_text) = token(&db, "ada", &[]);
     let (gone, gone_text) = token(&db, "ada", &[]);
@@ -417,7 +417,7 @@ fn rights(root: &Path) -> (Vec<String>, Vec<(String, String)>) {
 }
 
 #[test]
-fn t234_a_restore_run_again_after_a_kill_gives_no_right_back() {
+fn t334_a_restore_run_again_after_a_kill_gives_no_right_back() {
     for step in [
         "nothing moved",
         "log moved",
@@ -473,7 +473,7 @@ fn t234_a_restore_run_again_after_a_kill_gives_no_right_back() {
 }
 
 #[test]
-fn t234_without_the_replaced_database_nobody_has_a_right_left() {
+fn t334_without_the_replaced_database_nobody_has_a_right_left() {
     let (h, d, db) = host();
     let b = taken_since_a_backup(&d, &db);
     drop((db, d));
@@ -491,7 +491,7 @@ fn t234_without_the_replaced_database_nobody_has_a_right_left() {
 }
 
 #[test]
-fn t234_a_restore_gives_no_number_out_again() {
+fn t334_a_restore_gives_no_number_out_again() {
     let (h, d, db) = host();
     let b = sc_host::backup::backup(&d, Default::default()).unwrap();
     let known = act(&db, |tx| accounts::add_repository(tx, "secret", GB)).unwrap();
@@ -540,7 +540,7 @@ fn t234_a_restore_gives_no_number_out_again() {
 }
 
 #[test]
-fn t234_first_uses_at_once_make_one_whole_repository() {
+fn t334_first_uses_at_once_make_one_whole_repository() {
     let (_h, d, _db) = host();
     for id in 1..40 {
         let go = std::sync::Barrier::new(4);
@@ -558,7 +558,7 @@ fn t234_first_uses_at_once_make_one_whole_repository() {
 }
 
 #[test]
-fn t231_an_expired_token_stays_expired_when_the_clock_is_set_back() {
+fn t331_an_expired_token_stays_expired_when_the_clock_is_set_back() {
     let (h, d, db) = host();
     token(&db, "ada", &[]);
     db.close().unwrap();
@@ -627,7 +627,7 @@ fn small_rates() -> Rates {
 }
 
 #[test]
-fn t235_a_bucket_empties_refills_and_takes_all_or_nothing() {
+fn t335_a_bucket_empties_refills_and_takes_all_or_nothing() {
     let l = Limiter::new(small_rates(), 100);
     let t0 = Instant::now();
     let at = |s: f64| t0 + Duration::from_secs_f64(s);
@@ -672,7 +672,7 @@ fn t235_a_bucket_empties_refills_and_takes_all_or_nothing() {
 }
 
 #[test]
-fn t235_the_wait_it_names_is_enough() {
+fn t335_the_wait_it_names_is_enough() {
     let l = Limiter::new(small_rates(), 100);
     let mut now = Instant::now();
     for i in 0..200 {
@@ -685,7 +685,7 @@ fn t235_the_wait_it_names_is_enough() {
 }
 
 #[test]
-fn t235_addresses_share_what_one_attacker_can_make_up() {
+fn t335_addresses_share_what_one_attacker_can_make_up() {
     let l = Limiter::new(small_rates(), 100);
     let now = Instant::now();
     let from = |s: String| {
@@ -719,7 +719,7 @@ fn t235_addresses_share_what_one_attacker_can_make_up() {
 }
 
 #[test]
-fn t235_a_flood_of_addresses_takes_no_memory_and_no_ones_place() {
+fn t335_a_flood_of_addresses_takes_no_memory_and_no_ones_place() {
     let l = Limiter::new(small_rates(), 1000);
     let now = Instant::now();
     let me = [(Key::Person(1), Cost::Requests, 1.0)];
@@ -750,7 +750,7 @@ fn t235_a_flood_of_addresses_takes_no_memory_and_no_ones_place() {
 }
 
 #[test]
-fn t236_many_uploads_at_once_never_pass_a_limit() {
+fn t336_many_uploads_at_once_never_pass_a_limit() {
     let (_h, _d, db) = host();
     act(&db, |tx| {
         tx.run("UPDATE repositories SET max_bytes = 1000 WHERE id = 1", [])?;
@@ -798,7 +798,7 @@ fn t236_many_uploads_at_once_never_pass_a_limit() {
 }
 
 #[test]
-fn t236_a_promise_nobody_ends_runs_out() {
+fn t336_a_promise_nobody_ends_runs_out() {
     let (_h, _d, db) = host();
     let hold = |life| {
         db.write("hold", LONG, move |tx| {
@@ -824,7 +824,7 @@ fn t236_a_promise_nobody_ends_runs_out() {
 }
 
 #[test]
-fn t237_the_record_shows_every_change_to_it() {
+fn t337_the_record_shows_every_change_to_it() {
     let (_h, _d, db) = host();
     let whole = record::check(&db, None).unwrap();
     assert!(whole.lines >= 10 && whole.problem.is_none(), "{whole:?}");
@@ -892,7 +892,7 @@ fn by_hand(root: &Path, sql: &str) {
 }
 
 #[test]
-fn t237_lines_cut_off_the_end_are_missed_without_a_noted_tip() {
+fn t337_lines_cut_off_the_end_are_missed_without_a_noted_tip() {
     for (sql, line) in [
         ("DELETE FROM record WHERE seq > 6", "after 6"),
         ("DELETE FROM record", "after 0"),
@@ -909,7 +909,7 @@ fn t237_lines_cut_off_the_end_are_missed_without_a_noted_tip() {
 }
 
 #[test]
-fn t237_every_field_of_a_line_is_in_its_hash() {
+fn t337_every_field_of_a_line_is_in_its_hash() {
     let (_h, _d, db) = host();
     let line = Line {
         what: "push",
@@ -956,7 +956,7 @@ fn t237_every_field_of_a_line_is_in_its_hash() {
 }
 
 #[test]
-fn t237_what_a_crash_cut_off_is_said() {
+fn t337_what_a_crash_cut_off_is_said() {
     let (_h, _d, db) = host();
     let line = Line {
         what: "push",
@@ -1002,7 +1002,7 @@ fn t237_what_a_crash_cut_off_is_said() {
 }
 
 #[test]
-fn t237_a_flood_is_a_line_a_minute() {
+fn t337_a_flood_is_a_line_a_minute() {
     let f = Floods::default();
     let t0 = Instant::now();
     let lines: Vec<i64> = (0..60_000u64)
