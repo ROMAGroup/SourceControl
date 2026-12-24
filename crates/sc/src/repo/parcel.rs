@@ -13,6 +13,9 @@ const MAX_NODE: u64 = if cfg!(test) { 1 << 20 } else { 64 << 20 };
 const MIN_OBJECT: u64 = 8;
 /// Bytes that tell what kind of object it is.
 const HEAD: usize = 10;
+/// In a parcel: what its landing brings into the repository, with the sizes.
+/// Written before the first of it is there.
+const LANDED: &str = "landed";
 /// Lines of approvals and check results one push may bring, in bytes.
 const MAX_RECORDS: usize = 512 << 10;
 
@@ -268,6 +271,23 @@ impl Repo {
             .collect()
     }
 
+    /// Removes from this parcel what the place it is going to has meanwhile,
+    /// so that only what a push still needs takes room here.
+    pub fn drop_what_is_there(&self) -> Result<()> {
+        let Some(there) = &self.also else {
+            return Ok(());
+        };
+        for id in self.object_ids()? {
+            if there.join(&id[..2]).join(&id[2..]).is_file() {
+                match fs::remove_file(self.object_path(&id)) {
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Gets ready to receive object `id` of `total` bytes.
     pub fn incoming(&self, id: &str, total: u64) -> Result<Incoming> {
         if !is_id(id) || !(MIN_OBJECT..=MAX_BLOB).contains(&total) {
@@ -505,6 +525,186 @@ impl Repo {
             head: head.into(),
             branches: branches.clone(),
         })
+    }
+
+    /// Sends `branch` of this parcel to the repository at `into`, which the
+    /// parcel was made for: [`Repo::push`] where nothing gets there before it
+    /// was judged. The repository reads what it judges from the parcel; once
+    /// every rule has said yes, under the same lock, each object gets a name
+    /// there and the branch moves. So a refused push leaves nothing, and one
+    /// that lands takes its room once. Stopped halfway, the same call again
+    /// goes on; [`Repo::brought_into`] says what is there by then.
+    pub fn land_parcel(&self, into: &Path, branch: &str, by: &By) -> Result<SyncResult> {
+        check_branch_name(branch)?;
+        // `there` sees what the repository has, `judge` also what came.
+        let there = Repo::open(into)?;
+        let mut judge = Repo::open(into)?;
+        judge.also = Some(self.dir.join("objects"));
+        judge.brought = Some(self.dir.clone());
+        // As in `push`: one nothing was pushed to yet takes this one's id.
+        judge.id = self.id.clone();
+        let tip = self
+            .branches()?
+            .get(branch)
+            .cloned()
+            .ok_or_else(|| RepoError::Usage(format!("no branch named {branch:?} here")))?;
+        let missing = self.missing_there(&there, &tip)?;
+        self.flush(&missing)?;
+        let mut commits: Vec<String> = missing.commits.iter().map(|c| c.0.clone()).collect();
+        let (n, private_skipped) = (
+            commits.len(),
+            missing.commits.iter().try_fold(0, |n, c| {
+                Ok::<_, RepoError>(n + usize::from(self.read_commit(&c.0)?.private.is_some()))
+            })?,
+        );
+        if !commits.contains(&tip) {
+            commits.push(tip.clone());
+        }
+        let _lock = judge.lock()?;
+        let mut refs = judge.read_refs()?;
+        // Asked under the lock: another push may have been the first.
+        let anew = Repo::open(into)?.id != self.id;
+        if anew && !(there.bare && refs.branches.is_empty()) {
+            return Err(RepoError::Usage(
+                "the remote is a different repository; only clones of one repository sync".into(),
+            ));
+        }
+        let mut objects = 0;
+        let outcome = judge.receive_then(&mut refs, branch, &tip, by, None, || {
+            if anew {
+                Repo::adopt(into, &self.id)?;
+            }
+            objects = self.name_there(&there, &missing)?;
+            self.send_records_locked(&there, &commits, true)
+        })?;
+        if outcome == "up-to-date" {
+            // An approval given after an earlier push still has to get there.
+            self.send_records_locked(&there, &commits, true)?;
+        }
+        Ok(SyncResult {
+            branch: branch.to_string(),
+            outcome,
+            tip: Some(tip),
+            commits: n,
+            objects,
+            private: 0,
+            private_skipped,
+            locked: None,
+        })
+    }
+
+    /// Checks each file of `m` against its id and makes it last, here in the
+    /// parcel. (Commits and directories were checked when they were read.)
+    fn flush(&self, m: &Missing) -> Result<()> {
+        let nodes = m
+            .trees
+            .iter()
+            .chain(&m.commits)
+            .map(|n| (n.0.as_str(), false));
+        let all: Vec<(&str, bool)> = (m.blobs.iter().map(|b| (b.as_str(), true)))
+            .chain(nodes)
+            .collect();
+        for done in par_map_min(&all, 2, |(id, blob)| {
+            if *blob {
+                self.stream_object("blob", id, MAX_BLOB, |_| Ok(()))?;
+            }
+            // Windows flushes only what may be written to.
+            match OpenOptions::new().write(true).open(self.object_path(id)) {
+                Ok(f) => Ok(f.sync_all()?),
+                // The repository got it another way since.
+                Err(e) if e.kind() == io::ErrorKind::NotFound && self.has_object(id) => Ok(()),
+                Err(e) => Err(missing(id, e)),
+            }
+        }) {
+            done?;
+        }
+        Ok(())
+    }
+
+    /// Gives the objects of `m` a name in `to` as well: files first, then
+    /// directories, each after those in it, then commits, oldest first. A kill
+    /// at any point so leaves nothing there that lacks what is beneath it.
+    /// Returns how many were new. The caller holds the lock of `to`.
+    fn name_there(&self, to: &Repo, m: &Missing) -> Result<usize> {
+        let blobs = m.blobs.iter().map(|b| (b.as_str(), "blob"));
+        let trees = m.trees.iter().map(|t| (t.0.as_str(), "tree"));
+        let commits = m.commits.iter().rev().map(|c| (c.0.as_str(), "commit"));
+        let under: Vec<(&str, &str)> = blobs
+            .chain(trees)
+            .filter(|(id, _)| !to.object_path(id).is_file())
+            .collect();
+        let commits: Vec<(&str, &str)> = commits
+            .filter(|(id, _)| !to.object_path(id).is_file())
+            .collect();
+        self.note_landing(under.iter().chain(&commits).map(|o| o.0))?;
+        for part in [&under, &commits] {
+            let objects = to.dir.join("objects");
+            let mut shards: Vec<PathBuf> =
+                part.iter().map(|(id, _)| objects.join(&id[..2])).collect();
+            shards.sort();
+            shards.dedup();
+            for d in &shards {
+                fs::create_dir_all(d)?;
+            }
+            for (id, kind) in part {
+                self.name_one(to, kind, id)?;
+            }
+            if !shards.is_empty() {
+                shards.push(objects);
+            }
+            sync_dirs(&shards)?;
+        }
+        Ok(under.len() + commits.len())
+    }
+
+    fn name_one(&self, to: &Repo, kind: &str, id: &str) -> Result<()> {
+        let (from, at) = (self.object_path(id), to.object_path(id));
+        // A second name for the same bytes takes no room and leaves the parcel
+        // whole. Where a disk has no such names the file moves, and from one
+        // disk to another it is copied, which needs its room twice.
+        if fs::hard_link(&from, &at).is_ok()
+            || at.is_file()
+            || fs::rename(&from, &at).is_ok()
+            || at.is_file()
+        {
+            return Ok(());
+        }
+        to.copy_object_from(self, kind, id)
+    }
+
+    /// Adds `ids` to the list of what this parcel brings.
+    fn note_landing<'a>(&self, ids: impl Iterator<Item = &'a str>) -> Result<()> {
+        let mut all = self.landing()?;
+        for id in ids {
+            let m = fs::metadata(self.open_object_path(id)?).map_err(|e| missing(id, e))?;
+            all.insert(id.to_string(), m.len());
+        }
+        let text: String = all.iter().map(|(id, n)| format!("{id} {n}\n")).collect();
+        Ok(vault::write_atomic(
+            &self.dir.join(LANDED),
+            text.as_bytes(),
+        )?)
+    }
+
+    fn landing(&self) -> Result<BTreeMap<String, u64>> {
+        let raw = match fs::read_to_string(self.dir.join(LANDED)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+            other => other?,
+        };
+        Ok(raw
+            .lines()
+            .filter_map(|l| l.split_once(' '))
+            .filter(|(id, _)| is_id(id))
+            .filter_map(|(id, n)| Some((id.to_string(), n.parse().ok()?)))
+            .collect())
+    }
+
+    /// How many objects this parcel has brought into `into`, and their bytes:
+    /// all of them if it landed, some if that was stopped halfway.
+    pub fn brought_into(&self, into: &Repo) -> Result<(u64, u64)> {
+        let all = self.landing()?;
+        let there = all.iter().filter(|(id, _)| into.object_path(id).is_file());
+        Ok(there.fold((0, 0), |(n, bytes), (_, b)| (n + 1, bytes + b)))
     }
 
     /// What a host checks in a parcel before the ordinary push judges it,
@@ -791,5 +991,85 @@ mod tests {
         assert!(e.unwrap_err().to_string().contains("does not match its id"));
         assert_eq!(halves(), 0);
         assert!(!p.has_object(&id));
+    }
+
+    /// Whatever a landing or push is stopped at, a commit or directory that is
+    /// there has all that is in it: the next push stops looking at it.
+    #[test]
+    fn t275_what_is_there_after_a_stop_lacks_nothing_beneath_it() {
+        let d = tempfile::tempdir().unwrap();
+        let by = By {
+            person: Some("ada".into()),
+            ..By::default()
+        };
+        let from = Repo::init(&d.path().join("from")).unwrap();
+        // One directory in two others, and another one deep down.
+        for (n, f) in ["y/same/a", "x/same/a", "x/b/c/d/e", "x/z"]
+            .iter()
+            .enumerate()
+        {
+            let p = from.root().join(f);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, if n < 2 { "same" } else { f }).unwrap();
+            fs::write(from.root().join(".sc-visibility"), "public **\n").unwrap();
+            let o = CommitOpts {
+                message: f.to_string(),
+                by: by.clone(),
+                allow_exposure: true,
+                skip_private: false,
+            };
+            from.commit(&o, None).unwrap();
+        }
+        let tip = from.head().unwrap().unwrap();
+        let all = from
+            .outgoing(std::slice::from_ref(&tip), &[])
+            .unwrap()
+            .objects;
+        assert!(all.len() > 15);
+        for net in [false, true] {
+            for (n, stop) in all.iter().enumerate() {
+                let dir = d.path().join(format!("{net}-{n}"));
+                let to = Repo::init_bare(&dir.join("to"), Some(from.id())).unwrap();
+                let parcel = Repo::parcel(&dir.join("parcel"), from.id(), &to).unwrap();
+                for id in &all {
+                    let mut o = parcel
+                        .incoming(id, fs::metadata(from.object_path(id)).unwrap().len())
+                        .unwrap();
+                    o.add(&fs::read(from.object_path(id)).unwrap()).unwrap();
+                    o.finish().unwrap();
+                }
+                let at = BTreeMap::from([("main".to_string(), tip.clone())]);
+                parcel.seal_parcel("main", &at, &[]).unwrap();
+                let go = || match net {
+                    true => parcel.land_parcel(to.root(), "main", &by),
+                    false => from.push(to.root(), "main", &by, None, None),
+                };
+                fs::create_dir_all(to.object_path(stop).join("x")).unwrap();
+                go().unwrap_err();
+                assert!(to.branches().unwrap().is_empty());
+                let seen = Repo::open(to.root()).unwrap();
+                for id in all.iter().filter(|i| to.object_path(i).is_file()) {
+                    let beneath = match (seen.read_commit(id), seen.read_tree_node(id)) {
+                        (Ok(c), _) => c.parents.into_iter().chain([c.tree]).collect::<Vec<_>>(),
+                        (_, Ok(t)) => t.files.into_values().chain(t.dirs.into_values()).collect(),
+                        _ => continue,
+                    };
+                    for b in beneath {
+                        assert!(
+                            to.object_path(&b).is_file(),
+                            "{net}: {id} without {b}, stopped at {stop}"
+                        );
+                    }
+                }
+                fs::remove_dir_all(to.object_path(stop)).unwrap();
+                assert_eq!(go().unwrap().outcome, "created");
+                assert_eq!(Repo::open(to.root()).unwrap().fsck().unwrap(), [""; 0]);
+                let (n, bytes) = parcel.brought_into(&to).unwrap();
+                if net {
+                    let size = |i: &String| fs::metadata(to.object_path(i)).unwrap().len();
+                    assert_eq!((n, bytes), (all.len() as u64, all.iter().map(size).sum()));
+                }
+            }
+        }
     }
 }

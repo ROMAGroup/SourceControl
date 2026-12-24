@@ -389,6 +389,11 @@ fn over(
     outcome: Outcome,
     note: String,
 ) -> Result<(), DbError> {
+    // Two jobs can be for one upload, when its client asked again under
+    // another name. The first to end pays for what is there.
+    let upload = "SELECT 1 FROM uploads WHERE id = ?1";
+    let first = tx.one(upload, [p.upload], |_| Ok(()))?.is_some();
+    let used = if first { used } else { 0 };
     quota::settle(tx, p.hold, (p.repository, p.person), used)?;
     // Asked for again while this ran, it was promised room anew.
     tx.run(
@@ -401,7 +406,8 @@ fn over(
 }
 
 /// Ends what a push held whose job was cancelled or given up without its
-/// code. Its files go with the next [`sweep`].
+/// code. What a try that was killed put into the repository stays there, so
+/// it is counted before its files go.
 pub fn let_go(tx: &Tx<'_>, job: &Job) -> Result<(), DbError> {
     let Ok(p) = serde_json::from_str::<Payload>(&job.payload) else {
         return Ok(());
@@ -410,7 +416,39 @@ pub fn let_go(tx: &Tx<'_>, job: &Job) -> Result<(), DbError> {
         State::Cancelled => "cancelled",
         _ => "given up",
     };
-    over(tx, &p, 0, Outcome::Failed, note.into())
+    over(tx, &p, 0, Outcome::Failed, note.into())?;
+    let left = Left {
+        upload: p.upload,
+        repository: p.repository,
+        person: p.person,
+    };
+    let new = NewJob {
+        payload: serde_json::to_string(&left).map_err(|_| DbError::Crashed("counting"))?,
+        ..NewJob::new(format!("count:{}", p.upload), CLEAN, 0)
+    };
+    match submit(tx, &Limits::default(), &new) {
+        Ok(_) | Err(crate::jobs::JobError::TooMany(_)) => Ok(()),
+        Err(crate::jobs::JobError::Db(e)) => Err(e),
+    }
+}
+
+/// An upload that is over without its code having said how much of it is in
+/// the repository.
+#[derive(Debug, Serialize, Deserialize)]
+struct Left {
+    upload: i64,
+    repository: i64,
+    person: i64,
+}
+
+/// Room taken in the repository by what an upload brought there.
+fn brought(d: &DataDir, upload: i64, repository: i64) -> Result<u64, RepoError> {
+    let at = dir(d, upload).map_err(|e| RepoError::Setup(e.to_string()))?;
+    if !at.join(".sc").join("config.json").is_file() {
+        return Ok(0);
+    }
+    let (n, bytes) = Repo::open(&at)?.brought_into(&places::open(d, repository)?)?;
+    Ok(bytes + n * EACH)
 }
 
 /// Does one push job.
@@ -427,17 +465,15 @@ pub fn push(d: &DataDir, l: &Limits, job: &Job, handle: &Handle) -> Did {
     let root = d.root().to_string_lossy().into_owned();
     let say = |e: &RepoError| e.to_string().replace(&root, "(host)");
     let last = job.tries >= job.max_tries;
-    let (end, used, outcome, note) = match done {
-        Ok((r, bytes)) => {
+    let (end, outcome, note) = match done {
+        Ok(r) => {
             let note = format!("{}, {} commits", r.outcome, r.commits);
-            let used = if r.objects == 0 { 0 } else { bytes };
             let answer = serde_json::to_string(&r).unwrap_or_default();
-            (End::Done(answer), used, Outcome::Done, note)
+            (End::Done(answer), Outcome::Done, note)
         }
         Err(e) => match judge(&e) {
             Judged::No => (
                 End::Never(say(&e)),
-                0,
                 Outcome::Refused,
                 "refused by the repository".into(),
             ),
@@ -445,11 +481,17 @@ pub fn push(d: &DataDir, l: &Limits, job: &Job, handle: &Handle) -> Did {
             Judged::Broken if !last => return End::Again(say(&e)).into(),
             _ => (
                 End::Never("it could not be stored; who runs the host can see why".into()),
-                0,
                 Outcome::Failed,
                 "not stored".into(),
             ),
         },
+    };
+    // Also when it failed, or landed in a try that was killed before the
+    // database knew: what is there is paid for.
+    let used = match brought(d, p.upload, p.repository) {
+        Ok(used) => used,
+        Err(e) if !last => return End::Again(say(&e)).into(),
+        Err(_) => 0,
     };
     let l = l.clone();
     let also: Also = Arc::new(move |tx| {
@@ -498,7 +540,7 @@ fn judge(e: &RepoError) -> Judged {
 /// The push itself. Safe to do again from the start: objects that are there
 /// stay, and a branch that is at the commit already stays. `None`: it was
 /// told to stop before it changed anything.
-fn land(d: &DataDir, p: &Payload, handle: &Handle) -> Result<Option<(Pushed, u64)>, RepoError> {
+fn land(d: &DataDir, p: &Payload, handle: &Handle) -> Result<Option<Pushed>, RepoError> {
     let into = places::open(d, p.repository)?;
     let at = dir(d, p.upload).map_err(|e| RepoError::Setup(e.to_string()))?;
     let is_there = into.id() == p.of && into.branches()?.get(&p.branch) == Some(&p.tip);
@@ -521,7 +563,7 @@ fn land(d: &DataDir, p: &Payload, handle: &Handle) -> Result<Option<(Pushed, u64
         commits: 0,
         objects: 0,
     };
-    Ok(Some((r, 0)))
+    Ok(Some(r))
 }
 
 const UNFINISHED: &str = "this upload was not finished: push again";
@@ -532,7 +574,7 @@ fn take_in(
     at: &Path,
     p: &Payload,
     handle: &Handle,
-) -> Result<Option<(Pushed, u64)>, RepoError> {
+) -> Result<Option<Pushed>, RepoError> {
     if !at.exists() {
         return Err(RepoError::Usage("this upload is over: push again".into()));
     }
@@ -540,7 +582,6 @@ fn take_in(
     if parcel.branches()?.get(&p.branch) != Some(&p.tip) {
         return Err(RepoError::Usage(UNFINISHED.into()));
     }
-    let bytes = size_of(&at.join(".sc").join("objects"))?;
     parcel.check_parcel(into, &p.tip, &p.by, p.others)?;
     // Judging can take long, and the job may be somebody else's by now.
     // What is encrypted has nothing to find in it, and is checked to be that.
@@ -548,16 +589,13 @@ fn take_in(
     if open && !parcel.check_secrets(into, &p.tip, || handle.stop())? || handle.stop() {
         return Ok(None);
     }
-    let r = parcel.push(into.root(), &p.branch, &p.by, None, None)?;
-    Ok(Some((
-        Pushed {
-            outcome: r.outcome.to_string(),
-            tip: r.tip.unwrap_or_else(|| p.tip.clone()),
-            commits: r.commits,
-            objects: r.objects,
-        },
-        bytes,
-    )))
+    let r = parcel.land_parcel(into.root(), &p.branch, &p.by)?;
+    Ok(Some(Pushed {
+        outcome: r.outcome.to_string(),
+        tip: r.tip.unwrap_or_else(|| p.tip.clone()),
+        commits: r.commits,
+        objects: r.objects,
+    }))
 }
 
 /// Room the objects in an `objects/` directory take.
@@ -575,9 +613,24 @@ pub fn size_of(dir: &Path) -> std::io::Result<u64> {
 }
 
 /// Does one clean-up job.
-pub fn clean(d: &DataDir, job: &Job) -> End {
+pub fn clean(d: &DataDir, l: &Limits, job: &Job) -> Did {
+    if let Ok(left) = serde_json::from_str::<Left>(&job.payload) {
+        let used = match brought(d, left.upload, left.repository) {
+            Ok(used) => used,
+            Err(e) => return End::Again(e.to_string()).into(),
+        };
+        let l = l.clone();
+        let also: Also = Arc::new(move |tx| {
+            quota::settle(tx, 0, (left.repository, left.person), used)?;
+            clean_later(tx, &l, left.upload)
+        });
+        return Did {
+            end: End::Done(String::new()),
+            also: Some(also),
+        };
+    }
     let Ok(id) = job.payload.parse::<i64>() else {
-        return End::Never("its payload does not read".into());
+        return End::Never("its payload does not read".into()).into();
     };
     let gone = dir(d, id).map_err(|e| e.to_string()).and_then(|p| {
         if p.exists() {
@@ -586,8 +639,8 @@ pub fn clean(d: &DataDir, job: &Job) -> End {
         Ok(())
     });
     match gone {
-        Ok(()) => End::Done(String::new()),
-        Err(e) => End::Again(e),
+        Ok(()) => End::Done(String::new()).into(),
+        Err(e) => End::Again(e).into(),
     }
 }
 
@@ -646,7 +699,7 @@ pub fn workers(d: Arc<DataDir>, db: Arc<Db>, mut l: Limits, n: usize) -> Result<
     let limits = l.clone();
     let work = move |j: &Job, h: &Handle| match j.kind.as_str() {
         PUSH => push(&d, &limits, j, h),
-        CLEAN => clean(&d, j).into(),
+        CLEAN => clean(&d, &limits, j),
         _ => End::Never("this version has no such work".into()).into(),
     };
     Workers::start(db, l, n, Box::new(work))

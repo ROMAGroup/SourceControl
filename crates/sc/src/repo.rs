@@ -753,6 +753,25 @@ fn sync_dirs(dirs: &[PathBuf]) -> io::Result<()> {
     Ok(())
 }
 
+/// The lines of `text` that a side with `have` takes from another. Only
+/// well-formed records of a sane size travel, each once: a junk record cannot
+/// fill the receiver's file until a real approval no longer fits (RF-17,
+/// RF-18).
+fn new_records(have: &str, text: &str) -> String {
+    let mut have: HashSet<&str> = have.lines().collect();
+    let mut add = String::new();
+    for l in text.lines() {
+        let ok = l.len() <= MAX_RECORD
+            && (serde_json::from_str::<Approval>(l).is_ok()
+                || serde_json::from_str::<CheckRecord>(l).is_ok());
+        if ok && have.insert(l) {
+            add.push_str(l);
+            add.push('\n');
+        }
+    }
+    add
+}
+
 fn is_id(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
@@ -1010,6 +1029,16 @@ fn no_rules() -> Governance {
     Governance::parse("").expect("an empty file parses")
 }
 
+/// Objects one repository has and another lacks, with what is in the small
+/// ones.
+struct Missing {
+    /// Newest first.
+    commits: Vec<(String, Vec<u8>)>,
+    /// Each after those in it.
+    trees: Vec<(String, Vec<u8>)>,
+    blobs: Vec<String>,
+}
+
 /// Lock held while a command changes the repository (`.sc/lock`; see
 /// [`crate::lockfile`]).
 type RepoLock = crate::lockfile::Held;
@@ -1034,6 +1063,9 @@ pub struct Repo {
     /// Another repository's `objects/`, read when one is missing here. Only
     /// for a parcel (`repo/parcel.rs`), and never stored.
     also: Option<PathBuf>,
+    /// The `.sc` of a parcel whose approvals and check results count here
+    /// while it is judged ([`Repo::land_parcel`]). Never stored.
+    brought: Option<PathBuf>,
     /// Limits on the checks this process runs here (the landing queue's).
     limits: Option<std::sync::Arc<CheckLimits>>,
 }
@@ -1120,6 +1152,7 @@ impl Repo {
             graph: Default::default(),
             rules: Default::default(),
             also: None,
+            brought: None,
             limits: None,
         };
         repo.write_refs(&Refs {
@@ -1181,6 +1214,7 @@ impl Repo {
             graph: Default::default(),
             rules: Default::default(),
             also: None,
+            brought: None,
             limits: None,
         })
     }
@@ -1541,36 +1575,23 @@ impl Repo {
         }
     }
 
-    /// Writes a batch of prepared objects in parallel. Each is still
-    /// written atomically and flushed before this returns, so the caller
-    /// may then move a branch to them; doing them together costs about one
-    /// flush instead of one per object.
+    /// Writes a batch of prepared objects, each visible only after every one
+    /// before it ([`Repo::write_in_order`]), and flushes their directories
+    /// before this returns, so the caller may then build on them.
     fn write_batch<B: AsRef<[u8]> + Sync>(&self, batch: &[(String, B)]) -> Result<()> {
-        // Two files with the same contents are one object: write it once.
-        let mut once = HashSet::new();
-        let missing: Vec<&(String, B)> = batch
+        let mut shards: Vec<PathBuf> = batch
             .iter()
-            .filter(|(id, _)| once.insert(id.as_str()) && !self.object_path(id).is_file())
-            .collect();
-        let mut shards: Vec<PathBuf> = missing
-            .iter()
+            .filter(|(id, _)| !self.object_path(id).is_file())
             .map(|(id, _)| self.dir.join("objects").join(&id[..2]))
             .collect();
         shards.sort();
         shards.dedup();
-        for d in &shards {
-            fs::create_dir_all(d)?;
-        }
-        let written = par_map_min(&missing, 2, |(id, full)| {
-            self.put_object_file(id, |f| Ok(f.write_all(full.as_ref())?))
-        })
-        .into_iter()
-        .collect::<Result<Vec<()>>>();
+        let written = self.write_in_order(batch);
         // Flush even when one object failed: the others are already renamed
         // into place, and a later write skips them as present.
+        shards.retain(|d| d.is_dir());
         sync_dirs(&shards)?;
-        written?;
-        Ok(())
+        written
     }
 
     /// Copies blobs from `from`, streamed in parallel and each checked
@@ -4582,12 +4603,8 @@ impl Repo {
         if !is_id(commit) {
             return Err(RepoError::Usage("bad commit id".into()));
         }
-        let p = self.checks_path(commit);
-        if !p.exists() {
-            return Ok(vec![]);
-        }
-        let raw = read_capped(&p, MAX_META)?;
-        Ok(String::from_utf8_lossy(&raw)
+        Ok(self
+            .stored_lines("checks", commit)?
             .lines()
             .filter_map(|l| serde_json::from_str(l).ok())
             .collect())
@@ -5640,17 +5657,34 @@ impl Repo {
         self.dir.join("approvals").join(format!("{commit}.jsonl"))
     }
 
+    /// The lines of `kind` stored for a commit, and those that came with the
+    /// parcel under judgment, as they would be stored: each once.
+    fn stored_lines(&self, kind: &str, commit: &str) -> Result<String> {
+        let read = |dir: &Path| -> Result<String> {
+            let p = dir.join(kind).join(format!("{commit}.jsonl"));
+            if !p.exists() {
+                return Ok(String::new());
+            }
+            Ok(String::from_utf8_lossy(&read_capped(&p, MAX_META)?).into_owned())
+        };
+        let mut own = read(&self.dir)?;
+        if let Some(dir) = &self.brought {
+            let add = new_records(&own, &read(dir)?);
+            if !own.is_empty() && !own.ends_with('\n') {
+                own.push('\n');
+            }
+            own.push_str(&add);
+        }
+        Ok(own)
+    }
+
     /// Approvals recorded for a commit (signatures not yet checked).
     pub fn approvals(&self, commit: &str) -> Result<Vec<Approval>> {
         if !is_id(commit) {
             return Err(RepoError::Usage("bad commit id".into()));
         }
-        let p = self.approvals_path(commit);
-        if !p.exists() {
-            return Ok(vec![]);
-        }
-        let raw = read_capped(&p, MAX_META)?;
-        Ok(String::from_utf8_lossy(&raw)
+        Ok(self
+            .stored_lines("approvals", commit)?
             .lines()
             .filter_map(|l| serde_json::from_str(l).ok())
             .collect())
@@ -6976,6 +7010,29 @@ impl Repo {
     /// guarantee that), so the walk stops there. Returns the new commits
     /// (newest first) and the number of objects written.
     fn send_objects(&self, to: &Repo, tip: &str) -> Result<(Vec<String>, usize)> {
+        let Missing {
+            mut commits,
+            trees,
+            blobs,
+        } = self.missing_there(to, tip)?;
+        // Files first, streamed in parallel (each is checked against its id
+        // as it is copied, so memory stays flat whatever their size), and
+        // their directories flushed; then directories, each after what is in
+        // it; commits last, oldest first. So a commit or directory on disk
+        // always has everything beneath it, which is what lets the walk stop
+        // early, also after a kill in the middle of this.
+        to.copy_blobs_from(self, &blobs)?;
+        to.write_batch(&trees)?;
+        commits.reverse();
+        to.write_in_order(&commits)?;
+        commits.reverse();
+        let n = blobs.len() + trees.len() + commits.len();
+        Ok((commits.into_iter().map(|c| c.0).collect(), n))
+    }
+
+    /// Every object `tip` needs that `to` lacks. A commit or directory `to`
+    /// already has is taken as complete, so the walk stops there.
+    fn missing_there(&self, to: &Repo, tip: &str) -> Result<Missing> {
         let mut new_commits: Vec<(String, Vec<u8>)> = Vec::new();
         let mut trees: Vec<(String, Vec<u8>)> = Vec::new();
         let mut blobs: Vec<String> = Vec::new();
@@ -7025,18 +7082,35 @@ impl Repo {
             q.extend(c.parents.iter().cloned());
             new_commits.push((id, raw));
         }
-        // Files first, streamed in parallel (each is checked against its id
-        // as it is copied, so memory stays flat whatever their size), and
-        // their directories flushed; then directories; commits last, oldest
-        // first. So a commit object on disk always has everything beneath
-        // it, which is what lets the walk above stop early.
-        to.copy_blobs_from(self, &blobs)?;
-        to.write_batch(&trees)?;
-        new_commits.reverse();
-        to.write_in_order(&new_commits)?;
-        new_commits.reverse();
-        let n = blobs.len() + trees.len() + new_commits.len();
-        Ok((new_commits.into_iter().map(|c| c.0).collect(), n))
+        Ok(Missing {
+            trees: self.leaves_first(trees)?,
+            commits: new_commits,
+            blobs,
+        })
+    }
+
+    /// Orders directories so that each comes after those in it.
+    fn leaves_first(&self, trees: Vec<(String, Vec<u8>)>) -> Result<Vec<(String, Vec<u8>)>> {
+        let ids: Vec<String> = trees.iter().map(|t| t.0.clone()).collect();
+        let mut left: HashMap<String, Vec<u8>> = trees.into_iter().collect();
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            // Looked at twice: first what is in it, then itself.
+            let mut stack = vec![(id, false)];
+            while let Some((id, inner_done)) = stack.pop() {
+                if !left.contains_key(&id) {
+                    continue;
+                }
+                if inner_done {
+                    out.extend(left.remove(&id).map(|raw| (id, raw)));
+                    continue;
+                }
+                let inner = self.read_tree_node(&id)?;
+                stack.push((id, true));
+                stack.extend(inner.dirs.values().map(|d| (d.clone(), false)));
+            }
+        }
+        Ok(out)
     }
 
     /// Writes objects so that each becomes visible only after every one
@@ -7064,10 +7138,16 @@ impl Repo {
         })
         .into_iter()
         .collect::<io::Result<_>>()?;
+        let mut named = Ok(());
         for ((id, _), tmp) in missing.iter().zip(tmps) {
-            vault::retry_io(|| fs::rename(&tmp, self.object_path(id)))?;
+            if named.is_ok() {
+                named = vault::retry_io(|| fs::rename(&tmp, self.object_path(id)));
+            }
+            if named.is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
         }
-        Ok(())
+        Ok(named?)
     }
 
     /// Copies approvals and check results for `commits` (and the tips they
@@ -7081,6 +7161,11 @@ impl Repo {
         // Read-check-append on the receiver's record files: under its lock,
         // so two senders cannot interleave or duplicate lines (RA-20).
         let _lock = to.lock()?;
+        self.send_records_locked(to, commits, results)
+    }
+
+    /// [`Repo::send_records_of`] for a caller that holds `to`'s lock.
+    fn send_records_locked(&self, to: &Repo, commits: &[String], results: bool) -> Result<()> {
         let mut ids: BTreeSet<String> = commits.iter().cloned().collect();
         for c in commits {
             ids.extend(self.read_commit(c)?.parents);
@@ -7101,22 +7186,8 @@ impl Repo {
                 } else {
                     String::new()
                 };
-                let mut have: HashSet<&str> = have.lines().collect();
                 let raw = read_capped(&from, MAX_META)?;
-                let text = String::from_utf8_lossy(&raw);
-                let mut add = String::new();
-                for l in text.lines() {
-                    // Only well-formed records of a sane size travel, each
-                    // once: a junk record cannot fill the receiver's file
-                    // until a real approval no longer fits (RF-17, RF-18).
-                    let ok = l.len() <= MAX_RECORD
-                        && (serde_json::from_str::<Approval>(l).is_ok()
-                            || serde_json::from_str::<CheckRecord>(l).is_ok());
-                    if ok && have.insert(l) {
-                        add.push_str(l);
-                        add.push('\n');
-                    }
-                }
+                let add = new_records(&have, &String::from_utf8_lossy(&raw));
                 if !add.is_empty() {
                     fs::create_dir_all(dest.parent().expect("has parent"))?;
                     let mut f = OpenOptions::new().create(true).append(true).open(&dest)?;
@@ -7193,12 +7264,27 @@ impl Repo {
         by: &By,
         v: Option<&Vault>,
     ) -> Result<&'static str> {
+        self.receive_then(refs, branch, tip, by, v, || Ok(()))
+    }
+
+    /// [`Repo::receive_locked`], which calls `bring` once every rule has said
+    /// yes and before the branch moves: until then nothing of it need be here.
+    fn receive_then(
+        &self,
+        refs: &mut Refs,
+        branch: &str,
+        tip: &str,
+        by: &By,
+        v: Option<&Vault>,
+        bring: impl FnOnce() -> Result<()>,
+    ) -> Result<&'static str> {
         let old = refs.branches.get(branch).cloned();
         if old.as_deref() == Some(tip) {
             return Ok("up-to-date");
         }
         if branch == SEALED {
             self.check_sealed(old.as_deref(), tip)?;
+            bring()?;
             self.move_branch(refs, branch, Some(tip.to_string()), "push", by)?;
             return Ok(if old.is_some() { "pushed" } else { "created" });
         }
@@ -7221,6 +7307,7 @@ impl Repo {
             let to = self.snapshot_visible(tip, v)?;
             self.hold(Some(&to), None, &|_| false, false, v)?;
         }
+        bring()?;
         self.move_branch(refs, branch, Some(tip.to_string()), "push", by)?;
         Ok(if old.is_some() { "pushed" } else { "created" })
     }

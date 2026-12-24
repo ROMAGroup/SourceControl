@@ -190,9 +190,15 @@ through only the addresses that need it, or put it behind a VPN, and set
    in messages of up to 256 KB. Each object is checked against its id as it
    arrives and gets its name only when all of it is there.
 3. The objects wait in a directory of their own (`uploads/<n>`), where no
-   other request looks. When the client says it is done, a job gives them to
-   the same push that a directory gets, under the repository's lock and its
-   own rules (docs/governance.md). A refused push leaves nothing behind.
+   other request looks. When the client says it is done, a job lets the
+   repository judge them by its own rules (docs/governance.md) where they lie,
+   approvals that came along included. Only once every rule has said yes does
+   anything get into the repository, under the same lock: each object gets a
+   second name there, files first and commits last, and the branch moves. So a
+   refused push leaves nothing behind, whatever the reason, and one that lands
+   takes its room once. (On a disk without second names, like exFAT, the files
+   move.) A landing that was stopped halfway goes on in its next try; if it has
+   none, what it put there stays, whole, and counts for who sent it.
 
 **What the host checks on top,** because only it knows who is there:
 - **Private files only encrypted.** A commit that has some is taken once they

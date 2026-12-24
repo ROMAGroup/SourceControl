@@ -509,6 +509,9 @@ impl Store {
     /// Opens an upload's parcel, with what an earlier connection left in it.
     fn open(h: &Host, upload: Upload, all: u64) -> Result<Store, Trouble> {
         let mut parcel = uploads::parcel(&h.dir, &upload)?;
+        // What got into the repository another way since is not announced any
+        // more: with it, the rest would seem to be too much.
+        parcel.drop_what_is_there()?;
         let mut halves = parcel.halves()?;
         let objects = parcel.root().join(".sc").join("objects");
         let mut came = uploads::size_of(&objects).map_err(RepoError::from)?
@@ -532,7 +535,7 @@ impl Store {
             promised: 0,
             asked: None,
         };
-        if came > 0 {
+        if came > 0 || st.upload.came > 0 {
             st.ask(h, 0)?;
         }
         Ok(st)
