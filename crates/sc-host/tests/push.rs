@@ -664,9 +664,11 @@ fn t8_the_host_refuses_a_secret_that_another_program_committed() {
     assert_eq!(a.head().unwrap(), Some(new.clone()));
     let f = said(w.remote(&bob, "game").push(&a, "main"));
     assert_eq!(f.kind, FaultKind::Refused);
-    for part in ["\"deploy/notes.txt\" line 3", "github-token", &new[..12]] {
-        assert!(f.message.contains(part), "{part}: {}", f.message);
-    }
+    let at = format!("{}:deploy/notes.txt:3:1 (github-token)", &new[..12]);
+    assert!(f.message.contains(&at), "{}", f.message);
+    // No flag gets there, so none is offered.
+    assert!(f.message.contains("A host lets none through"));
+    assert!(!f.message.contains("--allow-secret"), "{}", f.message);
     assert_eq!(w.hosted().branches().unwrap(), before);
     w.clean();
     // Not in the answer, and nowhere on the host.
@@ -674,6 +676,150 @@ fn t8_the_host_refuses_a_secret_that_another_program_committed() {
     let said = format!("{f:?} {jobs:?} {:?}", w.last_push());
     assert!(!said.contains(&secret[..12]), "{said}");
     assert!(w.hosted().leaks().unwrap().is_empty());
+    w.end();
+}
+
+/// The newest commit of `r` made anew by hand: by `who`, and with or without
+/// the note that a person agreed to what its rules open.
+fn made_anew(r: &Repo, who: &By, agreed: bool) -> String {
+    let id = r.head().unwrap().unwrap();
+    let raw = r.object_piece(&id, 0, MAX_PAYLOAD).unwrap().1;
+    let raw = raw.strip_prefix(b"sc-commit\n").unwrap();
+    let mut c: serde_json::Value = serde_json::from_slice(raw).unwrap();
+    c["by"] = serde_json::to_value(who).unwrap();
+    c.as_object_mut().unwrap().remove("exposed");
+    if agreed {
+        c["exposed"] = serde_json::json!([".sc-visibility"]);
+    }
+    let new = forge(r, format!("sc-commit\n{c}").as_bytes());
+    let branch = r.current_branch().unwrap();
+    set_branch(r, &branch, &new);
+    new
+}
+
+/// Rules that let everyone read what was closed get to the host only with a
+/// person's yes in the commit itself, and the host knows whose commit it is.
+#[test]
+fn t45_rules_that_open_need_the_yes_of_the_person_who_is_signed_in() {
+    const SHUT: &str = "public **\nprivate plans/**\n";
+    let w = World::new(|_| {});
+    let (ada, bob) = (w.h.token("ada").1, w.h.token("bob").1);
+    w.h.db
+        .write("agent", LONG, |tx| {
+            accounts::add_account(tx, "helper", Some(("ada", "m1")), false, 1 << 30)?;
+            accounts::set_grant(tx, "helper", "game", Some(Admin))
+        })
+        .unwrap();
+    let helper = w.h.token("helper").1;
+    let agent = By {
+        person: Some("ada".into()),
+        agent: Some("helper".into()),
+        model: Some("m1".into()),
+    };
+    let a = fresh(&w.work.join("a"), "ada");
+    put(&a, ".sc-visibility", SHUT);
+    commit(&a, &by("ada"), "plans are ours");
+    w.remote(&ada, "game").push(&a, "main").unwrap();
+    let before = w.hosted().branches().unwrap();
+
+    let open = |r: &Repo, branch: &str, who: &By, agreed: bool| {
+        r.switch("main", None, false, who).unwrap();
+        r.switch(branch, None, true, who).unwrap();
+        put(r, ".sc-visibility", "public **\n");
+        commit(r, &by("ada"), "open");
+        let id = made_anew(r, who, agreed);
+        (Repo::open(r.root()).unwrap(), id)
+    };
+    for (n, (token, who, agreed, why)) in [
+        // An agent's yes is none, whatever its rights are here.
+        (&helper, &agent, true, "a person who agrees"),
+        (&helper, &agent, false, "a person who agrees"),
+        // Nor does it speak for a person, its own one included.
+        (&helper, &by("ada"), true, "signed in as"),
+        // And a person has to say so.
+        (&bob, &by("bob"), false, "a person who agrees"),
+        (&bob, &by("ada"), true, "signed in as"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("c{n}");
+        let r = w.clone(token, &name, "bob");
+        // On a branch that is there, and on one that is new.
+        let (r, id) = open(&r, &name, who, agreed);
+        set_branch(&r, "main", &id);
+        for branch in ["main", &name] {
+            let r = Repo::open(r.root()).unwrap();
+            let f = said(w.remote(token, "game").push(&r, branch));
+            assert_eq!(f.kind, FaultKind::Refused, "{n} {branch}");
+            assert!(f.message.contains(why), "{n} {branch}: {}", f.message);
+            assert!(!f.message.contains("run it again"), "{}", f.message);
+            assert_eq!(w.hosted().branches().unwrap(), before, "{n} {branch}");
+        }
+    }
+
+    // What the refusal says to do works: here for a person who first took
+    // over what an agent did.
+    let b = w.clone(&bob, "b", "bob");
+    let (b, _) = open(&b, "side", &by("bob"), false);
+    w.remote(&bob, "game").push(&b, "side").unwrap_err();
+    put(&b, ".sc-visibility", SHUT);
+    commit(&b, &by("bob"), "back");
+    put(&b, ".sc-visibility", "public **\n");
+    let o = CommitOpts {
+        message: "open".into(),
+        by: by("bob"),
+        allow_exposure: false,
+        skip_private: false,
+    };
+    b.commit(&o, None).unwrap_err();
+    commit(&b, &by("bob"), "open, and I agree");
+    let far = w.remote(&bob, "game");
+    far.push(&b, "side").unwrap();
+    // Others need no second yes for what it has: the commit says it.
+    w.remote(&helper, "game")
+        .pull(&a, "side", false, &agent, None)
+        .unwrap();
+    a.switch("side", None, false, &agent).unwrap();
+    put(&a, "more.txt", "more");
+    commit(&a, &agent, "on top");
+    w.remote(&helper, "game").push(&a, "side").unwrap();
+    // A landing changes no such rules, whoever agreed.
+    let f = said(far.land(&w.clone(&bob, "l", "bob"), "side", "main"));
+    assert!(f.message.contains(".sc-visibility"), "{}", f.message);
+    assert_eq!(w.hosted().branches().unwrap()["main"], before["main"]);
+    // The push that moves `main` there is one.
+    set_branch(&b, "main", &b.head().unwrap().unwrap());
+    far.push(&Repo::open(b.root()).unwrap(), "main").unwrap();
+    w.end();
+}
+
+/// A yes that a person gives when they merge counts as one in a commit.
+#[test]
+fn t45_a_yes_at_a_merge_gets_to_the_host() {
+    let w = World::new(|_| {});
+    let ada = w.h.token("ada").1;
+    let far = w.remote(&ada, "game");
+    let a = fresh(&w.work.join("a"), "ada");
+    a.switch("old", None, true, &by("ada")).unwrap();
+    a.switch("main", None, false, &by("ada")).unwrap();
+    put(&a, ".sc-visibility", "public **\nprivate plans/**\n");
+    commit(&a, &by("ada"), "plans are ours");
+    far.push(&a, "main").unwrap();
+    // The other side opens more, and nobody was asked.
+    a.switch("side", None, true, &by("ada")).unwrap();
+    put(&a, ".sc-visibility", "public **\n");
+    commit(&a, &by("ada"), "open");
+    made_anew(&a, &by("ada"), false);
+    let a = Repo::open(a.root()).unwrap();
+    a.switch("main", None, false, &by("ada")).unwrap();
+    put(&a, "b.txt", "b");
+    commit(&a, &by("ada"), "meanwhile");
+    a.merge("side", &by("ada"), None).unwrap_err();
+    commit(&a, &by("ada"), "merge, and I agree");
+    far.push(&a, "main").unwrap();
+    let now = w.hosted().branches().unwrap()["main"].clone();
+    assert_eq!(Some(now), a.head().unwrap());
     w.end();
 }
 

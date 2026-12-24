@@ -241,7 +241,7 @@ impl Landing {
             let nobody = By::default();
             open_private(copy, &parcel, &nobody, v.as_ref())?;
             copy.mirror(&parcel, &part.commits)?;
-            let _ = std::fs::remove_dir_all(copy.parcel_dir());
+            let _ = copy.drop_parcel();
             *records = part.records;
         }
         if !text.is_empty() {

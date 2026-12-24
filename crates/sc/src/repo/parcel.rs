@@ -240,7 +240,8 @@ impl Repo {
             // Not there, or left by a crash while it was made: until the last
             // step it has no config, or one with an id of its own.
             None => {
-                if half.exists() {
+                if half.symlink_metadata().is_ok() {
+                    // (Of a link only the link.)
                     fs::remove_dir_all(&half)?;
                 }
                 Repo::init_bare(at, Some(id))?
@@ -885,6 +886,22 @@ impl Repo {
             .filter(|s| s.starts_with(crate::remote::SCHEME))
     }
 
+    /// The parcel of a pull into this working copy. Folders on the way are
+    /// made and looked at first: a link in place of one would lead it all to
+    /// somewhere else.
+    pub fn parcel_here(&self, id: &str) -> Result<Repo> {
+        self.inner()?.make(INCOMING)?;
+        Repo::parcel(&self.parcel_dir(), id, self)
+    }
+
+    /// Removes that parcel.
+    pub fn drop_parcel(&self) -> Result<()> {
+        let inner = self.inner()?;
+        inner.at(INCOMING)?;
+        fs::remove_dir_all(self.parcel_dir())?;
+        Ok(())
+    }
+
     /// Where this working copy keeps a parcel while a pull runs.
     pub fn parcel_dir(&self) -> PathBuf {
         self.dir.join(INCOMING)
@@ -894,6 +911,55 @@ impl Repo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// T220: a link where a pull keeps what comes in leads nothing elsewhere.
+    #[cfg(unix)]
+    #[test]
+    fn t220_a_pull_follows_no_link_out_of_its_folder() {
+        let id = "0123456789abcdef0123456789abcdef";
+        for part in [
+            "local",
+            "local/incoming",
+            "local/incoming/.sc",
+            "local/incoming/.sc/objects",
+            "local/incoming/.sc/halves",
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let r = Repo::init(&d.path().join("w")).unwrap();
+            let out = d.path().join("out");
+            r.parcel_here(id)
+                .unwrap()
+                .inner()
+                .unwrap()
+                .make(HALVES)
+                .unwrap();
+            let at = r.dir.join(part);
+            // What is there is whole, only elsewhere.
+            fs::rename(&at, &out).unwrap();
+            std::os::unix::fs::symlink(&out, &at).unwrap();
+            let all = || {
+                let mut all = vec![];
+                let mut q = vec![out.clone()];
+                while let Some(p) = q.pop() {
+                    if p.is_dir() {
+                        q.extend(fs::read_dir(&p).unwrap().map(|e| e.unwrap().path()));
+                    }
+                    all.push(p);
+                }
+                all.sort();
+                all
+            };
+            let before = all();
+            let good = b"sc-blob\nhello";
+            let got = r.parcel_here(id).and_then(|p| {
+                let mut o = p.incoming(&content_hash(good), good.len() as u64)?;
+                o.add(good)?;
+                o.finish()
+            });
+            let _ = r.drop_parcel();
+            assert_eq!(all(), before, "{part}: {got:?}");
+        }
+    }
 
     /// T347: each check by itself, since the push after it has its own.
     #[test]
@@ -998,6 +1064,7 @@ mod tests {
             assert!(o.goes_on(from, of).is_none(), "{more} {of}");
         }
         let at = p.halves().unwrap().remove(&id).unwrap().tmp.clone();
+        let at = p.dir.join(HALVES).join(at);
         let mut bytes = fs::read(&at).unwrap();
         bytes[1_000_000] ^= 1;
         fs::write(&at, bytes).unwrap();

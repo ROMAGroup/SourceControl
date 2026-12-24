@@ -456,7 +456,7 @@ impl Remote {
         } else {
             repo.take_sealed(None, by)?;
         }
-        let _ = std::fs::remove_dir_all(repo.parcel_dir());
+        let _ = repo.drop_parcel();
         Ok(repo.open_sealed(v, also)?)
     }
 
@@ -696,7 +696,6 @@ impl Remote {
 
     /// The same with these commits of the landing queue.
     fn fetch_also(&self, into: &Repo, only: Vec<String>, also: &[String]) -> Result<Repo> {
-        let dir = into.parcel_dir();
         let have: Vec<String> = into.branches()?.into_values().take(1000).collect();
         self.run(async |c: &mut Client| {
             let ask = Ask::Fetch {
@@ -712,7 +711,7 @@ impl Remote {
                 )
                 .into());
             }
-            let parcel = Repo::parcel(&dir, &refs.id, into)?;
+            let parcel = into.parcel_here(&refs.id)?;
             let mut halves = parcel.halves()?;
             let mut missing = Vec::new();
             let mut due = Due { left: objects, ids: HashSet::new(), bytes };
@@ -759,7 +758,7 @@ impl Remote {
         let mut done = repo.pull_parcel(&parcel, branch, take_remote, by, v)?;
         done.locked = locked;
         // Everything in it is in the repository now, or not wanted.
-        let _ = std::fs::remove_dir_all(repo.parcel_dir());
+        let _ = repo.drop_parcel();
         Ok(done)
     }
 
@@ -792,7 +791,7 @@ impl Remote {
         if let Some(d) = done.first_mut() {
             d.locked = locked;
         }
-        let _ = std::fs::remove_dir_all(repo.parcel_dir());
+        let _ = repo.drop_parcel();
         Ok((repo, done))
     }
 }
