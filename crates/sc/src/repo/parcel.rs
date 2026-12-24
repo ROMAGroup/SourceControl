@@ -917,6 +917,12 @@ mod tests {
     #[test]
     fn t220_a_pull_follows_no_link_out_of_its_folder() {
         let id = "0123456789abcdef0123456789abcdef";
+        let good = b"sc-blob\nhello";
+        let take = |p: Repo| -> Result<()> {
+            let mut o = p.incoming(&content_hash(good), good.len() as u64)?;
+            o.add(good)?;
+            o.finish()
+        };
         for part in [
             "local",
             "local/incoming",
@@ -924,40 +930,41 @@ mod tests {
             "local/incoming/.sc/objects",
             "local/incoming/.sc/halves",
         ] {
-            let d = tempfile::tempdir().unwrap();
-            let r = Repo::init(&d.path().join("w")).unwrap();
-            let out = d.path().join("out");
-            r.parcel_here(id)
-                .unwrap()
-                .inner()
-                .unwrap()
-                .make(HALVES)
-                .unwrap();
-            let at = r.dir.join(part);
-            // What is there is whole, only elsewhere.
-            fs::rename(&at, &out).unwrap();
-            std::os::unix::fs::symlink(&out, &at).unwrap();
-            let all = || {
-                let mut all = vec![];
-                let mut q = vec![out.clone()];
-                while let Some(p) = q.pop() {
-                    if p.is_dir() {
-                        q.extend(fs::read_dir(&p).unwrap().map(|e| e.unwrap().path()));
-                    }
-                    all.push(p);
+            // What the link leads to is a whole parcel, or empty; and it was
+            // put there before the pull, or while it runs.
+            for (empty, runs) in [(false, false), (true, false), (false, true), (true, true)] {
+                let d = tempfile::tempdir().unwrap();
+                let r = Repo::init(&d.path().join("w")).unwrap();
+                let out = d.path().join("out");
+                let begun = r.parcel_here(id).unwrap();
+                begun.inner().unwrap().make(HALVES).unwrap();
+                let at = r.dir.join(part);
+                fs::rename(&at, &out).unwrap();
+                if empty {
+                    fs::remove_dir_all(&out).unwrap();
+                    fs::create_dir(&out).unwrap();
                 }
-                all.sort();
-                all
-            };
-            let before = all();
-            let good = b"sc-blob\nhello";
-            let got = r.parcel_here(id).and_then(|p| {
-                let mut o = p.incoming(&content_hash(good), good.len() as u64)?;
-                o.add(good)?;
-                o.finish()
-            });
-            let _ = r.drop_parcel();
-            assert_eq!(all(), before, "{part}: {got:?}");
+                std::os::unix::fs::symlink(&out, &at).unwrap();
+                let all = || {
+                    let mut all = vec![];
+                    let mut q = vec![out.clone()];
+                    while let Some(p) = q.pop() {
+                        if p.is_dir() {
+                            q.extend(fs::read_dir(&p).unwrap().map(|e| e.unwrap().path()));
+                        }
+                        all.push(p);
+                    }
+                    all.sort();
+                    all
+                };
+                let before = all();
+                let got = match runs {
+                    true => take(begun),
+                    false => r.parcel_here(id).and_then(take),
+                };
+                let _ = r.drop_parcel();
+                assert_eq!(all(), before, "{part} {empty} {runs}: {got:?}");
+            }
         }
     }
 
@@ -1121,6 +1128,14 @@ mod tests {
                 }
                 let at = BTreeMap::from([("main".to_string(), tip.clone())]);
                 parcel.seal_parcel("main", &at, &[]).unwrap();
+                // One told to stop leaves nothing there either.
+                let told = std::sync::Arc::new(true.into());
+                let e = parcel.land_parcel(to.root(), "main", &by, told);
+                let RepoError::Io(e) = e.unwrap_err() else {
+                    panic!("something else")
+                };
+                assert_eq!(e.kind(), io::ErrorKind::Interrupted);
+                assert!(all.iter().all(|i| !to.object_path(i).is_file()));
                 let go = || match net {
                     true => parcel.land_parcel(to.root(), "main", &by, Default::default()),
                     false => from.push(to.root(), "main", &by, None, None),
