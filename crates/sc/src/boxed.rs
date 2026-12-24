@@ -560,6 +560,14 @@ fn words(l: &str) -> impl Iterator<Item = &str> {
     l.split(|c: char| c.is_whitespace() || "'\"`:(),‘’".contains(c))
 }
 
+/// What a program says when it knew the address, from `/etc/hosts` for one,
+/// and there was no way there.
+const CONNECTS: [&str; 3] = [
+    "Could not connect to server",
+    "Couldn't connect to server",
+    "connect ENETUNREACH",
+];
+
 fn missing(refused: &[(String, String)], net: bool, said: &str) -> Vec<String> {
     let mut v: Vec<String> = refused
         .iter()
@@ -570,10 +578,16 @@ fn missing(refused: &[(String, String)], net: bool, said: &str) -> Vec<String> {
             )
         })
         .collect();
+    // A server on this computer that does not answer is no matter of the
+    // network's.
+    let near = |l: &str| {
+        CONNECTS.iter().any(|w| l.contains(w))
+            && ["127.", "localhost", "::1"].iter().any(|h| l.contains(h))
+    };
     let line = |words: &[&str]| {
         said.lines()
             .rev()
-            .find(|l| words.iter().any(|w| l.contains(w)))
+            .find(|l| words.iter().any(|w| l.contains(w)) && !near(l))
             .map(|l| clean_line(l.trim()).chars().take(200).collect::<String>())
     };
     let mut add = |words: &[&str], what: &str| {
@@ -612,6 +626,9 @@ fn missing(refused: &[(String, String)], net: bool, said: &str) -> Vec<String> {
                 "getaddrinfo ENOTFOUND",
                 "getaddrinfo EAI_AGAIN",
                 "no such host",
+                CONNECTS[0],
+                CONNECTS[1],
+                CONNECTS[2],
             ],
             if net {
                 "It went to the network by itself. Only https to the package registries and the hosts you listed is open, and only through the proxy that HTTPS_PROXY names; a program that ignores it needs `--whole-computer`."
@@ -888,6 +905,38 @@ fn pass(a: std::net::TcpStream) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A name in `/etc/hosts` needs no looking up, so the words are others.
+    #[test]
+    fn t235_a_closed_network_is_named_however_it_is_met() {
+        let curl = |host: &str, said: &str| {
+            format!("curl: (7) Failed to connect to {host} port 443 after 0 ms: {said}")
+        };
+        let node = "Error: connect ENETUNREACH 192.0.2.1:443 - Local (0.0.0.0:0)";
+        for said in [
+            "curl: (6) Could not resolve host: api.example.com".into(),
+            curl("api.example.com", "Could not connect to server"),
+            curl("api.example.com", "Couldn't connect to server"),
+            node.into(),
+        ] {
+            let closed = missing(&[], false, &said);
+            assert!(
+                closed.len() == 1 && closed[0].contains("`web off`"),
+                "{said}"
+            );
+            let open = missing(&[], true, &said);
+            assert!(open.len() == 1 && open[0].contains("HTTPS_PROXY"), "{said}");
+            // The door has said why already.
+            let refused = [("api.example.com".into(), "not listed".into())];
+            assert_eq!(missing(&refused, true, &said).len(), 1, "{said}");
+        }
+        for host in ["127.0.0.1", "localhost", "::1"] {
+            for net in [true, false] {
+                let said = curl(host, "Could not connect to server");
+                assert_eq!(missing(&[], net, &said), [""; 0], "{said}");
+            }
+        }
+    }
 
     #[test]
     fn t235_another_proxy_does_not_count_in_the_box() {
