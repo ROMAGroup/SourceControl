@@ -31,8 +31,7 @@ foundation.
 
 There is no network server yet ([where it will run](docs/design.md#where-it-runs-direction)) or review UI. The desktop UI has started in
 `app/` (one screen): Dart (AOT) + Flutter, usable by agents as fully as by people (studio lead, 2026-12-18;
-handbook standards/agent-operable-ui.md). scui, the earlier Rust UI engine
-prototype in `ui/`, gets no new work.
+handbook standards/agent-operable-ui.md). scui (`ui/`) gets no new work.
 Flutter's budgets are in [docs/ui/engine.md](docs/ui/engine.md). What to build next: [BUILD.md](BUILD.md).
 
 ## Build and test
@@ -48,7 +47,7 @@ cargo run -p sc -- --help
 ```
 Paste the `summary` block from each in the PR. `NOT RUN` is not a pass.
 The summary times each step; CI fails a job that breaks the handbook's
-[speed budgets](https://github.com/ROMAGroup/DevelopmentHandbook/blob/main/standards/speed.md)).
+[speed budgets](https://github.com/ROMAGroup/DevelopmentHandbook/blob/main/standards/speed.md).
 After merge, `.github/workflows/platforms.yml` runs every test on Windows
 (tier 3); a red run there is fixed before anything else merges. macOS is
 paused there (studio lead, 2026-12-18): a PR whose change differs on macOS
@@ -62,8 +61,9 @@ says "macOS: not tested (paused)".
 | `crates/sc/tests/transport.rs` | TLS tests over loopback with a throwaway CA. |
 | `crates/sc/tests/history.rs` | History and governance tests; attacks named `t4x_...`/`t5x_...` after threat ids. |
 | `crates/sc/src/{net,access,web}.rs` | Everything that goes outside: the one HTTPS client, agent limits, reading pages ([docs/outside.md](docs/outside.md)). |
-| `crates/sc/src/github*`, `origin.rs`, `cli_github.rs` | GitHub: signing in, looking around, importing files or history; where imports came from and their licences. |
-| `crates/sc/tests/{outside,github,rt*,rv_*}.rs`, `tests/common/` | The real `sc` against a stand-in internet and a stand-in GitHub; `rt*` from red teams. |
+| `crates/sc/src/github*`, `origin.rs`, `cli_github.rs` | GitHub: sign-in, looking around, importing; origins and licences. |
+| `crates/sc/src/{agent,cli_agent,mcp,running}.rs` | Agent runs in a harness, with tools over MCP. |
+| `crates/sc/tests/{outside,github,agent,rt*,rv_*}.rs`, `tests/common/` | The real `sc` against a stand-in internet, GitHub and harness; `r*` from red teams. |
 | `crates/sc/tests/integrity.rs` | Test integrity, checks, the new merge and sync; attacks named `t6x_...`. |
 | `crates/sc/tests/growth/` | "Is it linear?" timing check for tests; use it instead of a limit in seconds. |
 | `crates/sc/examples/bench.rs` | The benchmark behind `cargo xtask bench`. |

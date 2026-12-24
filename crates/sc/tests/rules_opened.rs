@@ -684,3 +684,28 @@ mod by_hand {
         );
     }
 }
+
+/// Rules that stop storing private files ask first, and one yes is for all
+/// that they do.
+#[test]
+fn a_question_about_dropped_files_names_the_rest_too() {
+    let e = E::new(&format!("{SHUT}private keep/**\nnever own/**\n"));
+    e.put("plans/a.md", "the plan for one reader\n");
+    e.put("keep/b.md", "kept for a few\n");
+    e.put("own/c.md", "never to be stored\n");
+    e.ok(person());
+    e.rules("public **\nnever plans/**\nprivate own/**\n");
+    for by in [person(), agent()] {
+        let said = e.commit(by, false).unwrap_err().to_string();
+        for part in [
+            "`never` for 1 private file(s) this repository holds: plans/a.md",
+            "makes 1 file(s) public that were not: keep/b.md",
+            "puts 1 file(s) that were never stored into the vault: own/c.md",
+            "make public what `private keep/**` kept closed",
+        ] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+    }
+    assert!(e.commit(agent(), true).is_err());
+    e.commit(person(), true).unwrap();
+}

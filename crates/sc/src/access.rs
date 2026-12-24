@@ -327,7 +327,7 @@ impl Access {
                 "{host} is not on the list of hosts agents may open"
             )),
             Web::Open if private_here => Err(format!(
-                "private files are readable here (in the folder, its history or an open vault), so an agent may only open hosts you listed, and {host} is not one: a page could talk it into sending those files out. Add `host {host}` to your access file, or run the agent with `sc agent run`, whose workspace holds no private files"
+                "private files are readable here (in the folder, its history, an open vault, or by commands it runs), so an agent may only open hosts you listed, and {host} is not one: a page could talk it into sending those files out. Add `host {host}` to your access file, or use `sc agent run` with a harness that runs no commands (claude or gemini, without --shell and --with-private)"
             )),
             Web::Open => Ok(()),
         }
@@ -342,6 +342,15 @@ impl Access {
             return Err(format!("{host} is on your deny-host list"));
         }
         Ok(())
+    }
+
+    /// Every pattern on a `deny-host` list that counts here.
+    pub fn denied(&self) -> Vec<String> {
+        let mut all = self.within.as_ref().map_or(vec![], |w| w.denied());
+        all.extend(self.deny_hosts.iter().cloned());
+        all.sort();
+        all.dedup();
+        all
     }
 
     /// May an agent read this GitHub repository, and with the person's

@@ -1,10 +1,12 @@
 //! `sc`: command-line interface. Human-readable output by default, `--json`
 //! for agents. Exit codes: 0 ok, 1 check failed, 2 usage or setup error.
 
+mod cli_agent;
 mod cli_github;
 mod cli_outside;
 mod cli_queue;
 mod cli_repo;
+mod mcp;
 
 use clap::{Parser, Subcommand};
 use sc::{config, policy, report, vault};
@@ -51,6 +53,10 @@ enum Cmd {
         #[command(subcommand)]
         cmd: Option<cli_github::OriginsCmd>,
     },
+    /// Run an agent on a task, in Claude Code, Codex, Gemini CLI or a
+    /// program you name, and see what it did.
+    #[command(subcommand)]
+    Agent(cli_agent::AgentCmd),
     /// What agents may reach outside this repository, and what they did reach.
     Reach {
         #[command(subcommand)]
@@ -180,6 +186,7 @@ fn run() -> ExitCode {
             return cli_outside::finish(cli_github::origins(cmd, &cli.who), &cli.who);
         }
         Cmd::Reach { cmd } => return cli_outside::finish(cli_outside::reach(cmd), &cli.who),
+        Cmd::Agent(cmd) => return cli_outside::finish(cli_agent::agent(cmd, &cli.who), &cli.who),
         Cmd::Key {
             cmd: KeyCmd::New { path },
         } => key_new(&path),

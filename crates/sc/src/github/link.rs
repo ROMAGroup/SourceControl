@@ -603,7 +603,9 @@ fn marked_public(copy: &Path, commit: &str, root: &Path) -> Result<Option<(Strin
     if let Some(t) = rules_of(copy, commit)? {
         texts.push((t, "its own"));
     }
-    match fs::read(root.join(crate::policy::POLICY_FILE)) {
+    match crate::within::read_rules(root, crate::policy::POLICY_FILE, |t| {
+        crate::policy::Policy::parse(t).is_ok()
+    }) {
         Ok(t) => texts.push((t, "the rules here in")),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
