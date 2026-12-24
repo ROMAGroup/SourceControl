@@ -43,7 +43,10 @@ sc remote sc://studio/game           # for a repository you have already
   changes, `sc host at studio <address>...`; `sc host test studio` tries each.
 - **The sign-in goes on by itself.** A person's token lasts 90 days, or what
   `--days` said, and in the last half of that time the next clone, pull or push
-  replaces it by one that lasts as long, for a year from the invite. Then a new
+  replaces it by one that lasts as long, for a year from the invite. So a
+  person's `--days 1` token goes on a day at a time while it is used, and ends
+  after a day in which it was not: to end it for sure, `sc-host token revoke`
+  it. After the year a new
   invite is needed, so that a token stolen and never missed has an end. The old
   one goes on until a day after the new one was first used. When renewing
   fails, `sc` says so, and tries again the next time. An agent's token and one
@@ -135,7 +138,10 @@ for a browser, so what browsers can be tricked into does not apply.
 2. The client asks, one request at a time (`crates/sc/src/sync.rs`), and gets an
    answer or a fault with a kind and, if waiting helps, for how long. A fault
    ends the connection only when the token stopped working or what follows
-   could not be understood.
+   could not be understood. The host looks every second whether each token that
+   is signed in still works: when it was ended, expired or its account was
+   switched off, its connections are closed, also silent ones and those in the
+   middle of something.
 3. Without a token it can ask for `health` (something answers) and `ready`
    (the host can work: a row was written and read back, the disk has room, no
    job has waited for 15 minutes). Both answer in words only. And it can ask to
@@ -291,6 +297,13 @@ host itself must remember.
 - **One thread writes.** SQLite allows one writer anyway; a queue in front of
   it makes waiting fair and gives it an end. The queue has a fixed length
   (1024). When it is full the answer is "busy, try again in N ms", at once.
+- **A command beside the host goes first.** `sc-host account off`, `token
+  revoke`, `grant`, `invite` and the others are programs of their own, and
+  SQLite lets whoever looks at the right moment write next. So such a command
+  locks `turn.lock` in the data directory until its change is saved, and the
+  host stands back before its next save. It gets its turn when the save under
+  way ends, whatever clients do. A command that hangs holds the host up for 2
+  seconds, and is then not heeded for 30.
 - **A write is all or nothing,** also when its code fails or panics. Writes
   that wait together are saved with one flush to disk (`synchronous=FULL`),
   and none is answered before it. That makes many small writes fast without
@@ -456,6 +469,11 @@ write its data directory is in charge of it anyway.
   of it. At most two of a line work at once, and together they take one of the
   50 places an account has. `token rotate` begins a new line and lets the old
   one run out: it can't be renewed any more.
+- **What is over goes.** Renewing again before the new token was used puts the
+  next one in its place, and the row of the one before is removed. A line that
+  works keeps its beginning and every token that was used. Of one that is over
+  the last and the one used last stay for 30 days, for 200 lines of an account
+  at most. The record keeps what was done with each number.
 - **The token decides the name** that a push, a lock or the record gets. What a
   client says about itself counts for nothing.
 - **An agent never may more than its person**, whatever it was granted itself,
@@ -470,6 +488,12 @@ write its data directory is in charge of it anyway.
 repository, counting requests, bytes, heavy work, new connections and failed
 sign-ins. A request takes from all its buckets or from none, and a refusal
 says how long to wait.
+- **The host's time** has a bucket as well: how long its disk and database
+  worked for a person, whatever was asked. One person with all their agents gets
+  2 seconds of it each second, a token 1, and 120 and 60 at once; who had more
+  waits until that is made up for. One connection asks for one thing at a time
+  and never gets there. Nor does one person ever have more than 16 of the 64
+  hands that do this work, also when it only waits.
 - IPv6 counts by /64, since one machine has all of it, and more loosely by /48.
 - Failed sign-ins count against the address, never against a name, so a
   stranger cannot lock anyone out.
@@ -484,6 +508,9 @@ so many at once cannot pass a limit together.
   the repository's largest size if that is less, but not under 1 MB). So
   announcing a huge push takes little from the others, and one honest push can
   still fill an empty repository.
+- **Branches:** the names of all go out in one message at each clone, pull and
+  push, so a new one is refused when they would not fit (about 4,600 of the
+  longest names, 8,000 of usual ones). Nothing removes a branch yet.
 - **One person** can have 32 uploads under way, and promises for what has not
   arrived in at most a quarter of a repository, however often they announce.
   Then the host says to try again later. Several people together can still take

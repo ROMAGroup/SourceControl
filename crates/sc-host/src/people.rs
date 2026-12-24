@@ -75,14 +75,19 @@ impl May {
 
 #[derive(Subcommand)]
 pub enum TokenCommand {
-    /// Make a token and show it, this once
+    /// Make a token and show it, this once. A person's goes on while it is
+    /// used, for up to a year, also one made with `--days 1`
     New {
         account: String,
         /// What it is for
         #[arg(long, default_value = "")]
         label: String,
-        /// How long it works (default: 90 for a person, 7 for an agent). A
-        /// person's is renewed for as long again while they use it, for a year
+        /// How long it works (default: 90 for a person, 7 for an agent).
+        ///
+        /// A person's is renewed for as long again whenever they use it in the
+        /// last half of that time, up to a year in all: with `--days 1` it goes
+        /// on a day at a time for as long as it is used. An agent's token and
+        /// one with `--only` end when they end.
         #[arg(long)]
         days: Option<u64>,
         /// Allow only this: REPOSITORY=read, =push or =admin (may be repeated)
