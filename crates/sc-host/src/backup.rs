@@ -27,7 +27,7 @@ type Result<T> = std::result::Result<T, DbError>;
 
 /// Where backups go, inside the data directory.
 pub const BACKUPS: &str = "backups";
-const PARTIAL: &str = ".partial-";
+pub(crate) const PARTIAL: &str = ".partial-";
 const REHEARSAL: &str = ".rehearsal-";
 /// Left free on the disk when a copy is made.
 const SPARE: u64 = 64 << 20;
@@ -575,7 +575,7 @@ pub(crate) fn first_database(d: &DataDir, backup: &Path, keep_tokens: bool) -> R
 }
 
 /// The restored database until it takes its place.
-const INCOMING: &str = ".restore.db";
+pub(crate) const INCOMING: &str = ".restore.db";
 /// In front of the name of the directory in the marker of a restore.
 const ASIDE_IS: &str = "put aside in: ";
 /// In the marker of a restore that found no database.

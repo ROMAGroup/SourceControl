@@ -33,6 +33,7 @@ const MOMENTS: &str = "moments";
 const FILES: &str = "files";
 const OBJECTS: &str = "repositories";
 const TMP: &str = ".tmp-";
+const REHEARSAL: &str = ".rehearsal-";
 /// In the data directory: which host this is, and its last whole backup.
 const OWN: &str = "backup.json";
 /// What `setup` made. A host may have none of it.
@@ -77,6 +78,9 @@ struct Repository {
     objects: u64,
     /// Their ids, sorted, 32 bytes each.
     list: Kept,
+    /// These are all that its branches need. Looked at when it was copied.
+    #[serde(default)]
+    whole: bool,
 }
 
 /// Everything there was at one moment. The database is the oldest part of
@@ -109,10 +113,14 @@ pub struct Own {
     /// Where.
     #[serde(default)]
     pub to: Option<PathBuf>,
+    /// The moment this host was put back to, until it made a new one: later
+    /// ones say what it had then, not what it should have now.
+    #[serde(default)]
+    pub back_at: Option<String>,
 }
 
 /// What a backup did.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Made {
     /// The moment it kept.
     pub moment: String,
@@ -217,7 +225,7 @@ fn open_plain(p: &Path) -> io::Result<File> {
 }
 
 /// Copies all of `from`, or only reads it. Says what it was.
-fn pour(p: &Path, from: &mut File, mut to: Option<&mut File>) -> io::Result<Kept> {
+fn pour(p: &Path, from: &mut impl Read, mut to: Option<&mut File>) -> io::Result<Kept> {
     let (mut h, mut bytes) = (blake3::Hasher::new(), 0);
     let mut buf = vec![0u8; 256 << 10];
     loop {
@@ -265,6 +273,35 @@ impl Drop for Unnamed {
     fn drop(&mut self) {
         drop(self.file.take());
         let _ = fs::remove_file(&self.tmp);
+    }
+}
+
+/// Small files of a repository as they were at one moment, in one file on the
+/// host's own disk. Copying them to the backup's disk can take for ever, if
+/// that hangs, and must not happen while the repository is locked for them.
+struct Spool {
+    file: File,
+    /// By name: where it begins, and what it is.
+    parts: Vec<(String, u64, Kept)>,
+}
+
+impl Spool {
+    fn new(d: &DataDir) -> Result<Spool> {
+        let p = d.sub(backup::BACKUPS)?;
+        let p = p.join(format!("{}{}", backup::PARTIAL, random(8)?));
+        let file = dir::new_private_file(&p)?;
+        // It stays until this is dropped, or the program ends. Where a system
+        // does not let go of the name now, the next backup removes it.
+        let _ = fs::remove_file(&p);
+        let parts = Vec::new();
+        Ok(Spool { file, parts })
+    }
+
+    fn add(&mut self, name: &str, from: &Path) -> io::Result<()> {
+        let at = self.parts.last().map_or(0, |(_, at, k)| at + k.bytes);
+        let k = pour(from, &mut open_plain(from)?, Some(&mut self.file))?;
+        self.parts.push((name.to_string(), at, k));
+        Ok(())
     }
 }
 
@@ -427,7 +464,28 @@ impl Place {
                 p.root.display()
             )));
         }
+        p.tidy();
         Ok(p)
+    }
+
+    /// Removes what a killed backup or rehearsal left beside the rest, as far
+    /// as it can be: it may be a disk that is only read. This program has the
+    /// place alone.
+    fn tidy(&self) {
+        for (dir, left) in [
+            (self.root.clone(), &[TMP, REHEARSAL][..]),
+            (self.root.join(MOMENTS), &[TMP]),
+        ] {
+            for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if left.iter().any(|l| name.starts_with(l)) {
+                    let _ = match e.file_type() {
+                        Ok(t) if t.is_dir() => fs::remove_dir_all(e.path()),
+                        _ => fs::remove_file(e.path()),
+                    };
+                }
+            }
+        }
     }
 
     /// The place `at`, to read from.
@@ -444,6 +502,7 @@ impl Place {
             root,
         };
         p.host()?;
+        p.tidy();
         Ok(p)
     }
 
@@ -531,14 +590,28 @@ impl Place {
     fn keep(&self, from: &Path) -> io::Result<(Kept, Option<Unnamed>)> {
         let mut f = open_plain(from)?;
         let k = pour(from, &mut f, None)?;
+        let new = self.keep_part(from, &mut f, 0, &k)?;
+        // Changed meanwhile, it is what was copied.
+        Ok((new.as_ref().map_or(k, |n| n.0.clone()), new.map(|n| n.1)))
+    }
+
+    /// Keeps `k.bytes` of `f` from byte `at` on, unless they are there.
+    fn keep_part(
+        &self,
+        from: &Path,
+        f: &mut File,
+        at: u64,
+        k: &Kept,
+    ) -> io::Result<Option<(Kept, Unnamed)>> {
+        step("keep", from);
         if by_hash(&self.files(), &k.blake3).is_file() {
-            return Ok((k, None));
+            return Ok(None);
         }
-        f.rewind()?;
+        f.seek(io::SeekFrom::Start(at))?;
         let mut new = Unnamed::new(self.files().join(format!("{TMP}x")))?;
-        let k = pour(from, &mut f, new.file.as_mut())?;
+        let k = pour(from, &mut f.take(k.bytes), new.file.as_mut())?;
         new.to = by_hash(&self.files(), &k.blake3);
-        Ok((k, Some(new)))
+        Ok(Some((k, new)))
     }
 
     fn keep_bytes(&self, data: &[u8]) -> Result<(Kept, Option<Unnamed>)> {
@@ -576,27 +649,66 @@ impl Place {
         settle(&self.root, dirs)
     }
 
-    /// Copies what repository `n` has and this place does not.
-    fn take(&self, n: i64, at: &Path, made: &mut Made) -> Result<Repository> {
+    /// Copies what repository `n` has and this place does not. `before` is
+    /// what it had in the last backup.
+    fn take(
+        &self,
+        d: &DataDir,
+        n: i64,
+        at: &Path,
+        before: Option<&Repository>,
+        made: &mut Made,
+    ) -> Result<Repository> {
         let when = now_ms();
         let repo = Repo::open(at).map_err(of_repo)?;
         let mut files = BTreeMap::new();
         let mut new = Vec::new();
+        let mut spool = Spool::new(d)?;
         repo.at_one_moment(|all| {
-            for (name, path) in all {
-                let (k, u) = self.keep(path)?;
-                files.insert(name.clone(), k);
-                new.extend(u);
-            }
-            Ok(())
+            all.iter().try_for_each(|(name, path)| {
+                step("reading", path);
+                spool.add(name, path)
+            })
         })
         .map_err(of_repo)?;
+        for (name, from, k) in spool.parts {
+            let u = self.keep_part(at, &mut spool.file, from, &k);
+            let u = u.map_err(of_io)?;
+            if u.as_ref().is_some_and(|(was, _)| *was != k) {
+                let why = "the disk with the data gave back something else than it was given";
+                return Err(DbError::Broken(why.into()));
+            }
+            new.extend(u.map(|u| u.1));
+            files.insert(name, k);
+        }
         step("read", at);
+        let roots = repo.roots().map_err(of_repo)?;
         // The objects after what names them: see `Repo::object_ids`.
-        let ids = repo.object_ids().map_err(of_repo)?;
+        let mut ids = repo.object_ids().map_err(of_repo)?;
         let to = self.objects(n);
         dir::private_dir(&to)?;
         let have: HashSet<String> = ids_in(&to).map_err(of_repo)?.into_iter().collect();
+        // Objects are never removed. One that was in the last backup and is not
+        // here now was lost here; the backup keeps it, and says so each time.
+        let had: HashSet<String> = before
+            .and_then(|b| self.ids(b).ok())
+            .into_iter()
+            .flatten()
+            .collect();
+        let now: HashSet<&String> = ids.iter().collect();
+        let mut gone: Vec<String> = had.iter().filter(|i| !now.contains(i)).cloned().collect();
+        gone.sort_unstable();
+        let known = made.problems.len();
+        some(&gone, &mut made.problems, |id| {
+            let kept = match have.contains(id) {
+                true => format!("its copy stays: {}", by_hash(&to, id).display()),
+                false => "the backup has no copy".into(),
+            };
+            format!("repository {n}: object {id} was here and is gone; {kept}")
+        });
+        gone.retain(|i| have.contains(i));
+        ids.extend(gone);
+        ids.sort_unstable();
         let missing: Vec<&String> = ids.iter().filter(|i| !have.contains(*i)).collect();
         let source = |id: &str| repo.object_file(id).map_err(of_repo);
         let bytes: u64 = missing
@@ -630,8 +742,24 @@ impl Place {
             &self.root,
             missing.iter().map(|id| parent(&by_hash(&to, id))),
         )?;
+        // Is it all? What was whole then needs no second look.
+        let there: HashSet<String> = ids
+            .iter()
+            .filter(|i| !lost.contains(i.as_str()))
+            .cloned()
+            .collect();
+        let was_whole = before.is_some_and(|b| b.whole) && made.problems.len() == known;
+        let had = if was_whole { had } else { HashSet::new() };
+        let mut gaps = Repo::open(at)
+            .map_err(of_repo)?
+            .with_objects_of(&to)
+            .gaps(&roots, &had, &there);
+        gaps.retain(|i| !lost.contains(i.as_str()));
+        some(&gaps, &mut made.problems, |id| {
+            format!("repository {n}: object {id} is needed here and is missing or damaged")
+        });
         let mut list = Vec::with_capacity(ids.len() * 32);
-        for id in ids.iter().filter(|i| !lost.contains(i.as_str())) {
+        for id in ids.iter().filter(|i| there.contains(*i)) {
             list.extend(sc::crypto::unhex(id).unwrap_or_default());
         }
         let (list, u) = self.keep_bytes(&list)?;
@@ -643,8 +771,9 @@ impl Place {
         Ok(Repository {
             at: when,
             files,
-            objects: (ids.len() - lost.len()) as u64,
+            objects: there.len() as u64,
             list,
+            whole: made.problems.len() == known,
         })
     }
 
@@ -733,6 +862,15 @@ impl Moment {
     }
 }
 
+/// Says something about each of `ids`, but not without end.
+fn some(ids: &[String], to: &mut Vec<String>, what: impl Fn(&str) -> String) {
+    const NAMED: usize = 100;
+    to.extend(ids.iter().take(NAMED).map(|i| what(i)));
+    if let Some(more) = ids.len().checked_sub(NAMED).filter(|n| *n > 0) {
+        to.push(format!("and {more} more like the last"));
+    }
+}
+
 /// Whether both are on one disk, where that can be told.
 fn same_disk(a: &Path, b: &Path) -> bool {
     #[cfg(unix)]
@@ -773,10 +911,14 @@ pub fn backup(d: &DataDir, at: &Path, keep: Keep, anew: bool) -> Result<Made> {
         same_disk: same_disk(d.root(), &place.root),
     };
     let now = now_ms();
-    let last = place.moments()?.iter().find_map(|n| place.moment(n).ok());
+    let newest = place.moments()?.iter().find_map(|n| place.moment(n).ok());
     // Names go by the second, and the clock may have been set back: the
     // newest one always has the latest name.
-    let when = last.as_ref().map_or(now, |l| now.max(l.at + 1000));
+    let when = newest.as_ref().map_or(now, |l| now.max(l.at + 1000));
+    // What there should be: what there was in the last one, or in the one that
+    // this host was put back to since.
+    let back_at = own.back_at.take().and_then(|n| place.moment(&n).ok());
+    let last = back_at.or(newest);
     // The database first. A push that ends meanwhile is then in a repository
     // and not in the database, never the other way round.
     let db = backup::backup(d, Keep::default())?;
@@ -802,12 +944,33 @@ pub fn backup(d: &DataDir, at: &Path, keep: Keep, anew: bool) -> Result<Made> {
         note: take(&backup::note_of(&db))?,
     };
     let mut files = BTreeMap::new();
+    let mut gone = Vec::new();
     for f in SET_UP {
         let p = d.root().join(f);
-        if dir::plain_file(&p)?.is_some() {
-            files.insert(f.to_string(), take(&p)?);
+        let why = match fs::symlink_metadata(&p) {
+            Ok(_) => match take(&p) {
+                Ok(k) => {
+                    files.insert(f.to_string(), k);
+                    continue;
+                }
+                Err(DbError::Broken(why)) => why,
+                Err(e) => return Err(e),
+            },
+            Err(_) => "it is gone".into(),
+        };
+        // A host may never have had it.
+        let old = last.as_ref().and_then(|m| m.files.get(f)).cloned();
+        if old.is_some() || why != "it is gone" {
+            let stays = if old.is_some() {
+                " (its last copy stays)"
+            } else {
+                ""
+            };
+            gone.push(format!("{f} could not be copied: {why}{stays}"));
         }
+        files.extend(old.map(|k| (f.to_string(), k)));
     }
+    made.problems.extend(gone);
     place.name(new)?;
     step("database", &place.root);
     let all = places::all(d)?;
@@ -824,7 +987,7 @@ pub fn backup(d: &DataDir, at: &Path, keep: Keep, anew: bool) -> Result<Made> {
         .collect::<BTreeSet<_>>()
     {
         let taken = if here.contains(&n) {
-            place.take(n, &all.join(n.to_string()), &mut made)
+            place.take(d, n, &all.join(n.to_string()), before.get(&n), &mut made)
         } else {
             Err(DbError::Broken("it is gone".into()))
         };
@@ -832,8 +995,8 @@ pub fn backup(d: &DataDir, at: &Path, keep: Keep, anew: bool) -> Result<Made> {
             Ok(r) => {
                 repositories.insert(n, r);
             }
-            Err(DbError::Broken(why)) => {
-                // One bad repository must not end the backups of the others,
+            Err(DbError::Broken(why) | DbError::InUse(why)) => {
+                // One bad or busy repository must not end the backups of the others,
                 // nor push its last good copy out.
                 let old = before.get(&n);
                 made.problems.push(format!(
@@ -916,18 +1079,21 @@ fn look(at: &Path, objects: Option<&Path>, ids: &[String]) -> Result<Vec<String>
     let mut have: HashSet<String> = repo.object_ids().map_err(of_repo)?.into_iter().collect();
     let repo = match objects {
         Some(o) => {
-            have.extend(ids_in(o).map_err(of_repo)?);
+            have.extend(ids_in(o).unwrap_or_default());
             repo.with_objects_of(o)
         }
         None => repo,
     };
     let mut bad = repo.fsck().map_err(of_repo)?;
     bad.extend(repo.audit().map_err(of_repo)?.problems);
-    bad.extend(
-        ids.iter()
-            .filter(|i| !have.contains(*i))
-            .map(|i| format!("object {i} is missing")),
-    );
+    let mut gone: Vec<String> = ids.iter().filter(|i| !have.contains(*i)).cloned().collect();
+    // Beside those of this moment lie the objects of others, and only its own
+    // come back.
+    let own: HashSet<String> = ids.iter().filter(|i| have.contains(*i)).cloned().collect();
+    gone.extend(repo.gaps(&repo.roots().map_err(of_repo)?, &HashSet::new(), &own));
+    gone.sort_unstable();
+    gone.dedup();
+    some(&gone, &mut bad, |i| format!("object {i} is missing"));
     Ok(bad)
 }
 
@@ -937,7 +1103,7 @@ pub fn check(from: &Path, which: Option<&str>) -> Result<Back> {
     let place = Place::to_read(from)?;
     let (name, m) = choose(&place, which)?;
     let mut problems = m.problems.clone();
-    let scratch = Scratch(place.root.join(format!(".rehearsal-{}", random(8)?)));
+    let scratch = Scratch(place.root.join(format!("{REHEARSAL}{}", random(8)?)));
     dir::private_dir(&scratch.0)?;
     let trial = |k: &Kept, name: &str| place.give(k, scratch.0.join(name));
     let mut tried = |r: Result<()>| {
@@ -952,16 +1118,32 @@ pub fn check(from: &Path, which: Option<&str>) -> Result<Back> {
             .and_then(|()| backup::check(&db).map(|_| ())),
     );
     for (f, k) in &m.files {
-        tried(trial(k, &f.replace('/', "-")));
+        // Only read: the authority's key need not lie there once more.
+        let p = by_hash(&place.files(), &k.blake3);
+        tried(
+            match open_plain(&p).and_then(|mut f| pour(&p, &mut f, None)) {
+                Ok(was) if was == *k => Ok(()),
+                Ok(_) => Err(DbError::Broken(format!(
+                    "{f}: {} is not what it was",
+                    p.display()
+                ))),
+                Err(e) => Err(DbError::Broken(format!("{f}: {e}"))),
+            },
+        );
     }
     for (n, r) in &m.repositories {
         let at = scratch.0.join(n.to_string());
-        let found =
-            put_together(&place, r, &at).and_then(|ids| look(&at, Some(&place.objects(*n)), &ids));
+        let mut bad = Vec::new();
+        let found = place.ids(r).and_then(|ids| {
+            put_together(&place, r, &at, &mut bad)?;
+            look(&at, Some(&place.objects(*n)), &ids)
+        });
         match found {
-            Ok(bad) => problems.extend(bad.iter().map(|b| format!("repository {n}: {b}"))),
-            Err(e) => problems.push(format!("repository {n}: {e}")),
+            Ok(more) => bad.extend(more),
+            Err(e) => bad.push(e.to_string()),
         }
+        problems.extend(bad.iter().map(|b| format!("repository {n}: {b}")));
+        step("rehearsing", &scratch.0);
         let _ = fs::remove_dir_all(&at);
     }
     Ok(Back {
@@ -982,19 +1164,64 @@ impl Drop for Scratch {
     }
 }
 
-/// Writes everything of a repository but its objects to `at`; returns the ids
-/// of those.
-fn put_together(place: &Place, r: &Repository, at: &Path) -> Result<Vec<String>> {
+/// Writes everything of a repository but its objects to `at`. What the backup
+/// lacks is named in `bad`.
+fn put_together(place: &Place, r: &Repository, at: &Path, bad: &mut Vec<String>) -> Result<()> {
     let sc = at.join(DIR);
     for d in ["objects", "local"] {
         dir::private_dir(&sc.join(d))?;
     }
     let files: Vec<(&String, &Kept)> = r.files.iter().collect();
-    for done in each(&files, |(name, k)| place.give(k, sc.join(name))) {
-        done?;
+    let done = each(&files, |(name, k)| place.give(k, sc.join(name)));
+    let mut dirs = vec![sc.join("objects"), sc.join("local")];
+    for ((name, _), done) in files.iter().zip(done) {
+        match done {
+            Ok(()) => dirs.push(parent(&sc.join(name))),
+            Err(DbError::Broken(why)) => bad.push(format!("{name}: {why}")),
+            Err(e) => return Err(e),
+        }
     }
-    settle(at, r.files.keys().map(|f| parent(&sc.join(f))))?;
-    place.ids(r)
+    settle(at, dirs)
+}
+
+/// In the marker of a data directory that is being filled: with what.
+const WHICH: &str = "moment: ";
+/// The marker until it has its name ([`setup::put`]).
+const MARKING: &str = "restore.new";
+
+/// Removes what an earlier try put into a data directory that is being
+/// filled. No host has ever started there.
+fn empty(d: &DataDir) -> Result<()> {
+    for e in fs::read_dir(d.root())? {
+        let e = e?;
+        let name = e.file_name().to_string_lossy().into_owned();
+        let whole = [backup::BACKUPS, OBJECTS, "tls"].contains(&name.as_str());
+        if whole && e.file_type()?.is_dir() {
+            fs::remove_dir_all(e.path())?;
+        } else if ["host.json", OWN].contains(&name.as_str())
+            || name.starts_with(dir::DB_FILE)
+            || name.starts_with(backup::INCOMING)
+        {
+            fs::remove_file(e.path())?;
+        }
+    }
+    Ok(sync_dir(d.root())?)
+}
+
+/// Removes files below `dir` that a try which was killed left half written.
+fn drop_unfinished(dir: &Path) -> Result<()> {
+    for e in fs::read_dir(dir)? {
+        let e = e?;
+        if e.file_type()?.is_dir() {
+            // What is not ours to read is not ours.
+            if e.file_name() != "lost+found" {
+                drop_unfinished(&e.path())?;
+            }
+        } else if e.file_name().to_string_lossy().starts_with(TMP) {
+            fs::remove_file(e.path())?;
+        }
+    }
+    Ok(())
 }
 
 /// Fills the empty data directory `data` with a backup. Stopped, it is run
@@ -1006,11 +1233,22 @@ pub fn restore(data: &Path, from: &Path, which: Option<&str>, keep_tokens: bool)
     let (name, m) = choose(&place, which)?;
     let d = DataDir::open(data, Use::Alone)?;
     let marker = d.root().join(RESTORING);
-    let begun = read_small(&marker)?.is_some_and(|t| t.starts_with(FILLING.as_bytes()));
-    if !begun {
+    let said = read_small(&marker)?.unwrap_or_default();
+    let said = String::from_utf8_lossy(&said);
+    let begun = said.starts_with(FILLING);
+    let which = format!("{WHICH}{name}");
+    if begun && !said.lines().any(|l| l == which) {
+        // Of another moment, or nobody knows of which: nothing of it may stay
+        // beside what comes now.
+        empty(&d)?;
+        step("emptied", d.root());
+    } else if begun {
+        drop_unfinished(d.root())?;
+    } else {
         let there = fs::read_dir(d.root())?.find_map(|e| {
             let n = e.ok()?.file_name().to_string_lossy().into_owned();
-            (!["lost+found", "host.lock", "use.lock"].contains(&n.as_str())).then_some(n)
+            let ours = ["lost+found", "host.lock", "use.lock", MARKING];
+            (!ours.contains(&n.as_str())).then_some(n)
         });
         if let Some(n) = there {
             return Err(unsafe_(format!(
@@ -1018,17 +1256,25 @@ pub fn restore(data: &Path, from: &Path, which: Option<&str>, keep_tokens: bool)
                 d.root().display()
             )));
         }
-        let mut f = dir::new_private_file(&marker)?;
-        f.write_all(format!("{FILLING}. If it stopped, run it again.\n").as_bytes())?;
-        f.sync_all()?;
-        sync_dir(d.root())?;
     }
+    let mark = format!("{FILLING}. If it stopped, run it again.\n{which}\n");
+    setup::put(&marker, mark.as_bytes())?;
     step("begun", d.root());
+    let mut problems = m.problems.clone();
     let mut lists = Vec::new();
     let mut bytes: u64 = m.kept().map(|k| k.bytes).sum();
     for (n, r) in &m.repositories {
-        let ids = place.ids(r)?;
         let from = place.objects(*n);
+        // One file that is damaged or missing must not keep the rest away.
+        let ids = match place.ids(r) {
+            Ok(ids) => ids,
+            Err(e) => {
+                problems.push(format!(
+                    "repository {n}: which objects it had cannot be read, so all there are come back: {e}"
+                ));
+                ids_in(&from).unwrap_or_default()
+            }
+        };
         let sizes = each(&ids, |i| {
             fs::metadata(by_hash(&from, i)).map_or(0, |m| m.len())
         });
@@ -1038,15 +1284,30 @@ pub fn restore(data: &Path, from: &Path, which: Option<&str>, keep_tokens: bool)
     if free_space(d.root())? < bytes.saturating_add(SPARE) {
         return Err(DbError::Full);
     }
-    let mut problems = m.problems.clone();
+    // The database first: without one no host has anything.
+    let db = d.sub(backup::BACKUPS)?.join(&m.database.name);
+    place
+        .give(&m.database.file, db.clone())
+        .and_then(|()| place.give(&m.database.note, backup::note_of(&db)))
+        .map_err(|e| match e {
+            DbError::Broken(why) => DbError::Broken(format!(
+                "the database of this backup is damaged or missing, and nothing can be put back without it: {why}. Take another one: --list, then --at"
+            )),
+            e => e,
+        })?;
+    settle(d.root(), [parent(&db)])?;
     for (f, k) in &m.files {
-        place.give(k, d.root().join(f))?;
-        settle(d.root(), [parent(&d.root().join(f))])?;
+        match place.give(k, d.root().join(f)) {
+            Ok(()) => settle(d.root(), [parent(&d.root().join(f))])?,
+            Err(DbError::Broken(why)) => problems.push(format!("{f}: {why}")),
+            Err(e) => return Err(e),
+        }
     }
     let all = places::all(&d)?;
     for (n, r, ids) in lists {
         let at = all.join(n.to_string());
-        put_together(&place, r, &at)?;
+        let mut bad = Vec::new();
+        put_together(&place, r, &at, &mut bad)?;
         let (from, to) = (place.objects(n), at.join(DIR).join("objects"));
         let copied = each(&ids, |i| {
             let to = by_hash(&to, i);
@@ -1055,28 +1316,30 @@ pub fn restore(data: &Path, from: &Path, which: Option<&str>, keep_tokens: bool)
             }
             copy(&by_hash(&from, i), i, to)
         });
-        for e in copied.into_iter().filter_map(std::result::Result::err) {
-            match e {
+        let mut dirs = Vec::new();
+        for (i, done) in ids.iter().zip(copied) {
+            match done {
+                Ok(_) => dirs.push(parent(&by_hash(&to, i))),
                 // `look` names what is not there.
-                DbError::Broken(_) => {}
-                e => return Err(e),
+                Err(DbError::Broken(_)) => {}
+                Err(e) => return Err(e),
             }
         }
-        settle(&all, ids.iter().map(|i| parent(&by_hash(&to, i))))?;
-        let bad = look(&at, None, &ids)?;
+        settle(&all, dirs)?;
+        match look(&at, None, &ids) {
+            Ok(more) => bad.extend(more),
+            Err(e) => bad.push(e.to_string()),
+        }
         problems.extend(bad.iter().map(|b| format!("repository {n}: {b}")));
         step("repository", &at);
     }
     // The same host goes on, and with the same place.
     let own = Own {
         host: m.host.clone(),
+        back_at: Some(name.clone()),
         ..Own::default()
     };
     setup::put(&d.root().join(OWN), &json(&own)?)?;
-    let db = d.sub(backup::BACKUPS)?.join(&m.database.name);
-    place.give(&m.database.file, db.clone())?;
-    place.give(&m.database.note, backup::note_of(&db))?;
-    settle(d.root(), [parent(&db)])?;
     // Last, for without a database no host has anything.
     let tokens = backup::first_database(&d, &db, keep_tokens)?;
     Ok(Back {
@@ -1683,9 +1946,371 @@ mod tests {
         FREE.set(None);
         assert!(matches!(e, DbError::Full), "{e}");
         assert!(matches!(back, Err(DbError::Full)));
+        assert!(!new.join("repositories").exists(), "known before it began");
         assert_eq!(check(&w.to, None).unwrap().problems, [""; 0]);
         // With room, the same call goes on.
         restore(&new, &w.to, None, true).unwrap();
         w.backup(LAST).unwrap();
+    }
+
+    /// The restored host in `new` has all but repository `bad`.
+    fn whole_but(w: &World, bad: i64, new: &Path) {
+        for n in [1, 2].into_iter().filter(|n| *n != bad) {
+            let at = format!("repositories/{n}");
+            let r = Repo::open(&new.join(&at)).unwrap();
+            assert_eq!(r.fsck().unwrap(), [""; 0]);
+            let of = |d: &Path| {
+                let mut all = lasting(d);
+                all.retain(|p, _| p.starts_with(&format!("{at}/")));
+                all
+            };
+            assert_eq!(of(new), of(&w.data), "{n}");
+        }
+        assert_eq!(accounts_in(new), 1);
+    }
+
+    /// One file that is not there: it is named, and all the rest comes back.
+    #[test]
+    fn t277_one_missing_file_does_not_keep_the_rest_away() {
+        let w = World::new();
+        w.backup(LAST).unwrap();
+        let p = Place::to_read(&w.to).unwrap();
+        let m = p.moment(&p.moments().unwrap()[0]).unwrap();
+        let mut each: Vec<(String, i64, PathBuf)> = Vec::new();
+        let kept = |k: &Kept| by_hash(&p.files(), &k.blake3);
+        let r = &m.repositories[&1];
+        for id in p.ids(r).unwrap() {
+            let at = by_hash(&p.objects(1), &id);
+            each.push((id, 1, at));
+        }
+        each.push(("which objects".into(), 1, kept(&r.list)));
+        for (name, k) in &r.files {
+            each.push((name.clone(), 1, kept(k)));
+        }
+        for (name, k) in &m.files {
+            each.push((name.clone(), 0, kept(k)));
+        }
+        drop(p);
+        assert!(each.len() > 12, "{each:?}");
+        for (i, (name, repository, file)) in each.iter().enumerate() {
+            let was = fs::read(file).unwrap();
+            fs::remove_file(file).unwrap();
+            let (new, back) = w.restore(&format!("new-{i}"));
+            let said = back.unwrap_or_else(|e| panic!("{name}: {e}")).problems;
+            assert!(
+                said.iter().any(|p| p.contains(name.as_str())),
+                "{name}: {said:?}"
+            );
+            whole_but(&w, *repository, &new);
+            fs::write(file, was).unwrap();
+        }
+    }
+
+    #[test]
+    fn t277_without_its_database_a_backup_says_to_take_another() {
+        let w = World::new();
+        let first = w.backup(Keep::default()).unwrap().moment;
+        let db = Db::open(&patient(&w.data, Use::Host), Settings::default()).unwrap();
+        db.write("more", Duration::from_secs(30), |tx| {
+            accounts::add_repository(tx, "more", 1 << 30)
+        })
+        .unwrap();
+        db.close().unwrap();
+        let second = w.backup(Keep::default()).unwrap().moment;
+        let p = Place::to_read(&w.to).unwrap();
+        let m = p.moment(&second).unwrap();
+        fs::remove_file(by_hash(&p.files(), &m.database.file.blake3)).unwrap();
+        drop(p);
+        let new = w.root.join("new");
+        let e = restore(&new, &w.to, None, true).unwrap_err().to_string();
+        assert!(e.contains("--at"), "{e}");
+        let back = restore(&new, &w.to, Some(&first), true).unwrap();
+        assert_eq!(back.problems, [""; 0]);
+        assert_eq!(accounts_in(&new), 1);
+    }
+
+    /// Stopped, and then run for another moment: nothing of the first stays.
+    #[test]
+    fn t277_a_restore_holds_one_moment_and_nothing_of_another() {
+        let w = World::new();
+        let first = w.backup(Keep::default()).unwrap().moment;
+        let then = lasting(&w.data);
+        w.push(1, "two");
+        let locked = ["a.txt".to_string()];
+        let hosted = Repo::open(&w.hosted(1)).unwrap();
+        hosted.take_locks(&locked, "mine", &by()).unwrap();
+        w.backup(Keep::default()).unwrap();
+        let mut stopped = BTreeSet::new();
+        for n in 0.. {
+            let new = w.root.join(format!("new-{n}"));
+            let Some(at) = stopped_at(n, || restore(&new, &w.to, None, true)) else {
+                break;
+            };
+            let half = by_hash(&new.join("repositories/1/.sc/objects"), &"ab".repeat(32));
+            dir::private_dir(&parent(&half)).unwrap();
+            fs::write(half.with_file_name(".tmp-0123"), "half").unwrap();
+            // That is stopped as well, everywhere.
+            for m in 0.. {
+                let try_ = || restore(&new, &w.to, Some(&first), true);
+                let Some(at) = stopped_at(m, try_) else {
+                    break;
+                };
+                stopped.insert(at);
+            }
+            assert_eq!(lasting(&new), then, "{at}");
+            assert_eq!(accounts_in(&new), 1);
+            assert!(!tree(&new).keys().any(|f| f.contains(".tmp-")), "{at}");
+        }
+        assert!(
+            stopped.contains("emptied") && stopped.contains("repository"),
+            "{stopped:?}"
+        );
+    }
+
+    /// The host lost an object. The backup has it, or nobody has: either way
+    /// no later backup says that all is well.
+    #[test]
+    fn t276_what_vanished_at_the_host_is_named_every_time() {
+        let w = World::new();
+        w.backup(LAST).unwrap();
+        let when = || own(&patient(&w.data, Use::Beside)).unwrap().unwrap().at;
+        let all: Vec<String> = Repo::open(&w.hosted(1)).unwrap().object_ids().unwrap();
+        for id in &all {
+            let at = by_hash(&w.hosted(1).join(".sc/objects"), id);
+            let was = fs::read(&at).unwrap();
+            fs::remove_file(&at).unwrap();
+            let last = when();
+            for n in 0..2 {
+                let made = w.backup(LAST).unwrap();
+                assert_eq!(made.problems.len(), 1, "{n}: {:?}", made.problems);
+                assert!(
+                    made.problems[0].contains(id) && made.problems[0].contains("its copy stays")
+                );
+                assert_eq!(when(), last, "not a good one");
+            }
+            // It comes back with a restore, and so all of it is whole.
+            let (new, back) = w.restore(&format!("new-{id}"));
+            assert_eq!(back.unwrap().problems.len(), 1);
+            assert!(
+                Repo::open(&new.join("repositories/1"))
+                    .unwrap()
+                    .fsck()
+                    .unwrap()
+                    .is_empty()
+            );
+            fs::write(&at, was).unwrap();
+            assert_eq!(w.backup(LAST).unwrap().problems, [""; 0]);
+        }
+        // Gone before any backup had it, or damaged there.
+        for id in &all {
+            let w = World::new();
+            let all = Repo::open(&w.hosted(1)).unwrap().object_ids().unwrap();
+            let Some(id) = all.iter().find(|i| *i == id) else {
+                continue; // a commit, whose id has its time in it
+            };
+            fs::remove_file(by_hash(&w.hosted(1).join(".sc/objects"), id)).unwrap();
+            for _ in 0..2 {
+                let made = w.backup(LAST).unwrap();
+                assert!(
+                    made.problems.iter().any(|p| p.contains(id)),
+                    "{:?}",
+                    made.problems
+                );
+                let said = check(&w.to, None).unwrap().problems;
+                assert!(said.iter().any(|p| p.contains(id)), "{said:?}");
+            }
+        }
+    }
+
+    /// Objects of other moments lie beside those of this one: the rehearsal
+    /// does not take them for its own.
+    #[test]
+    fn t276_the_rehearsal_sees_what_the_restore_will_lack() {
+        let w = World::new();
+        let made = w.backup(LAST).unwrap();
+        let p = Place::to_read(&w.to).unwrap();
+        let mut m = p.moment(&made.moment).unwrap();
+        fs::remove_file(w.to.join(MOMENTS).join(&made.moment)).unwrap();
+        let r = m.repositories.get_mut(&1).unwrap();
+        let mut ids = p.ids(r).unwrap();
+        let left = ids.remove(1);
+        let raw: Vec<u8> = ids
+            .iter()
+            .flat_map(|i| sc::crypto::unhex(i).unwrap())
+            .collect();
+        let (list, new) = p.keep_bytes(&raw).unwrap();
+        r.list = list;
+        p.name(new.into_iter().collect()).unwrap();
+        let raw = json(&m).unwrap();
+        let hash = blake3::hash(&raw).to_hex();
+        let name = format!("{}-{}.json", stamp(m.at), &hash[..16]);
+        fs::write(w.to.join(MOMENTS).join(name), raw).unwrap();
+        drop(p);
+        let said = check(&w.to, None).unwrap().problems;
+        assert!(said.iter().any(|p| p.contains(&left)), "{said:?}");
+        let (_, back) = w.restore("new");
+        assert!(back.unwrap().problems.iter().any(|p| p.contains(&left)));
+    }
+
+    #[test]
+    fn t276_a_key_that_vanished_at_the_host_stays_in_the_backup() {
+        let w = World::new();
+        w.backup(LAST).unwrap();
+        let key = w.data.join("tls/ca.key");
+        let was = fs::read(&key).unwrap();
+        fs::remove_file(&key).unwrap();
+        for _ in 0..2 {
+            let made = w.backup(LAST).unwrap();
+            assert!(made.problems.len() == 1 && made.problems[0].contains("tls/ca.key"));
+        }
+        let (new, _) = w.restore("new");
+        assert_eq!(fs::read(new.join("tls/ca.key")).unwrap(), was);
+    }
+
+    /// Whoever pushes waits while a repository's small files are read, and not
+    /// while anything is written to the backup's disk, which may hang.
+    #[test]
+    fn t278_a_repository_is_locked_while_it_is_read_and_not_while_it_is_copied() {
+        let w = World::new();
+        let locks = [1, 2].map(|n| w.hosted(n).join(".sc/lock"));
+        let free = move |p: &PathBuf| {
+            let held = sc::lockfile::lock(p, Duration::ZERO).unwrap();
+            held.is_some()
+        };
+        let seen = std::rc::Rc::new(RefCell::new(BTreeMap::<String, usize>::new()));
+        let mine = seen.clone();
+        HOOK.set(Some(Box::new(move |name| {
+            let free = locks.iter().filter(|p| free(p)).count();
+            let want = if name == "reading" { 1 } else { 2 };
+            assert_eq!(free, want, "at {name}");
+            *mine.borrow_mut().entry(name.into()).or_default() += 1;
+        })));
+        let made = w.backup(LAST);
+        HOOK.set(None);
+        assert_eq!(made.unwrap().problems, [""; 0]);
+        let seen = seen.borrow();
+        assert!(
+            seen["reading"] >= 4 && seen["keep"] >= seen["reading"],
+            "{seen:?}"
+        );
+        // Nothing of what was read first stays on the host's disk.
+        let left = tree(&w.data.join("backups"));
+        assert!(!left.keys().any(|f| f.starts_with('.')), "{left:?}");
+    }
+
+    /// Put back to an older moment, the host has fewer repositories than the
+    /// newest one in the same place. That is not a loss.
+    #[test]
+    fn t259_a_host_that_went_back_makes_good_backups() {
+        let w = World::new();
+        let first = w.backup(Keep::default()).unwrap().moment;
+        {
+            let d = patient(&w.data, Use::Host);
+            let db = Db::open(&d, Settings::default()).unwrap();
+            db.write("later", Duration::from_secs(30), |tx| {
+                accounts::add_repository(tx, "later", 1 << 30)
+            })
+            .unwrap();
+            db.close().unwrap();
+            places::open(&d, 3).unwrap();
+        }
+        Repo::init(&w.desk(3)).unwrap();
+        w.push(3, "one");
+        w.push(1, "two");
+        assert_eq!(w.backup(Keep::default()).unwrap().repositories, 3);
+        let new = w.root.join("new");
+        restore(&new, &w.to, Some(&first), true).unwrap();
+        for _ in 0..2 {
+            let d = patient(&new, Use::Beside);
+            let made = backup(&d, &w.to, Keep::default(), false).unwrap();
+            assert_eq!((made.repositories, made.problems), (2, vec![]));
+        }
+        // One that is lost after that is missed again.
+        fs::remove_dir_all(new.join("repositories/2")).unwrap();
+        let d = patient(&new, Use::Beside);
+        let made = backup(&d, &w.to, Keep::default(), false).unwrap();
+        assert!(made.problems.len() == 1 && made.problems[0].contains("repository 2"));
+    }
+
+    /// A rehearsal that was killed: whatever it had there goes with the next
+    /// use of the place, and the authority's key was never part of it.
+    #[test]
+    fn t279_nothing_that_was_left_half_done_stays_in_the_backup() {
+        let w = World::new();
+        w.backup(LAST).unwrap();
+        let key = fs::read(w.data.join("tls/ca.key")).unwrap();
+        let to = w.to.clone();
+        let left = || {
+            let mut all = tree(&w.to);
+            all.retain(|f, _| f.starts_with('.') || f.contains("/."));
+            all
+        };
+        let hash = blake3::hash(&key).to_hex().to_string();
+        let seen = std::rc::Rc::new(std::cell::Cell::new(0));
+        let mine = seen.clone();
+        HOOK.set(Some(Box::new(move |name| {
+            if name == "rehearsing" {
+                let all = tree(&to);
+                let copies = all.values().filter(|h| **h == hash).count();
+                assert_eq!(copies, 1, "the key is there once");
+                mine.set(mine.get() + all.keys().filter(|f| f.starts_with(REHEARSAL)).count());
+            }
+        })));
+        check(&w.to, None).unwrap();
+        HOOK.set(None);
+        assert!(seen.get() > 0);
+        let litter = || {
+            let old = w.to.join(".rehearsal-0123/1/.sc");
+            dir::private_dir(&old).unwrap();
+            fs::write(old.join("refs.json"), "x").unwrap();
+            fs::write(w.to.join(".tmp-0123"), "x").unwrap();
+            fs::write(w.to.join(MOMENTS).join(".tmp-0123"), "x").unwrap();
+            assert_eq!(left().len(), 3);
+        };
+        litter();
+        moments(&w.to).unwrap();
+        assert!(left().is_empty());
+        litter();
+        w.backup(LAST).unwrap();
+        assert!(left().is_empty());
+    }
+
+    /// Each of these by itself: another check would find most damage as well.
+    #[test]
+    fn t260_a_moment_is_what_was_written_and_a_file_is_no_link() {
+        let w = World::new();
+        let made = w.backup(LAST).unwrap();
+        let at = w.to.join(MOMENTS).join(&made.moment);
+        let was = fs::read_to_string(&at).unwrap();
+        // It reads as well as before.
+        let bad = was.replacen("\"problems\": []", "\"problems\": [ ]", 1);
+        assert_ne!(bad, was);
+        fs::write(&at, bad).unwrap();
+        let e = check(&w.to, None).unwrap_err().to_string();
+        assert!(e.contains("not what was written"), "{e}");
+        fs::write(&at, was).unwrap();
+        #[cfg(unix)]
+        {
+            let p = Place::to_read(&w.to).unwrap();
+            let m = p.moment(&made.moment).unwrap();
+            let id = p.ids(&m.repositories[&1]).unwrap().remove(0);
+            let refs = &m.repositories[&1].files["refs.json"].blake3;
+            for f in [by_hash(&p.objects(1), &id), by_hash(&p.files(), refs)] {
+                // The same bytes, but somebody else says what they are later.
+                let aside = w.root.join("aside");
+                fs::rename(&f, &aside).unwrap();
+                std::os::unix::fs::symlink(&aside, &f).unwrap();
+                let into = w.root.join("into");
+                let e = copy(&f, &hash_of(&aside), into).unwrap_err().to_string();
+                assert!(e.contains("no plain file"), "{e}");
+                fs::remove_file(&f).unwrap();
+                fs::rename(&aside, &f).unwrap();
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn hash_of(p: &Path) -> String {
+        blake3::hash(&fs::read(p).unwrap()).to_hex().to_string()
     }
 }

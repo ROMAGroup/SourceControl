@@ -496,6 +496,126 @@ fn t247_private_files_and_the_repositorys_rules_stop_a_push_whole() {
     w.end();
 }
 
+/// All that a repository on the host is, but not what `sc` only remembers to
+/// be faster.
+fn lasting(repo: &Repo) -> Vec<(PathBuf, Vec<u8>)> {
+    let at = repo.root().join(".sc");
+    let mut all = files(&at);
+    all.retain(|(p, _)| !p.starts_with(at.join("local")) && !p.ends_with("lock"));
+    all.sort();
+    all
+}
+
+/// Puts a branch of `r` at `tip`, as someone does who goes round the rules
+/// of their own `sc`.
+fn set_branch(r: &Repo, branch: &str, tip: &str) {
+    let p = r.root().join(".sc/refs.json");
+    let mut refs: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+    refs["branches"][branch] = tip.into();
+    std::fs::write(&p, refs.to_string()).unwrap();
+}
+
+/// What a repository and a person are down for.
+fn used(db: &Db) -> (u64, u64) {
+    let sql =
+        "SELECT (SELECT sum(used_bytes) FROM repositories), (SELECT sum(used_bytes) FROM accounts)";
+    let both = db.read("used", |v| v.one(sql, [], |r| Ok((r.get(0)?, r.get(1)?))));
+    both.unwrap().unwrap()
+}
+
+/// Whatever the reason, not one byte stays, nor does an approval or a check.
+#[test]
+fn t275_a_refused_push_leaves_nothing_in_the_repository() {
+    let w = World::new(|_| {});
+    let (ada, bob) = (w.h.token("ada").1, w.h.token("bob").1);
+    let key = sc::crypto::Key::generate().unwrap();
+    let public = sc::gov::public_key_hex(&key).unwrap();
+    let a = fresh(&w.work.join("a"), "ada");
+    put(
+        &a,
+        ".sc-governance",
+        format!("branch main\nprotect core/\napprover carol {public}\n"),
+    );
+    commit(&a, &by("ada"), "rules");
+    w.remote(&ada, "game").push(&a, "main").unwrap();
+    let b = w.clone(&bob, "b", "bob");
+    w.clean();
+    let start = (lasting(&w.hosted()), used(&w.h.db));
+    let mut n = 0;
+    // Each on a branch of its own at bob's, sent as `to`.
+    let mut refused = |file: &str, to: &str, why: &str, start: &(Vec<_>, _)| {
+        n += 1;
+        let from = format!("try-{n}");
+        b.switch("main", None, false, &by("bob")).unwrap();
+        b.switch(&from, None, true, &by("bob")).unwrap();
+        put(&b, file, format!("{why}\n").repeat(50_000));
+        let tip = commit(&b, &by("bob"), why);
+        // An approval by somebody who may not give one comes along.
+        let mallory = sc::crypto::Key::generate().unwrap();
+        b.approve(&tip, to, &mallory, "mallory", false, "", &by("mallory"))
+            .unwrap();
+        let was = b.branches().unwrap().get(to).cloned();
+        set_branch(&b, to, &tip);
+        let f = said(w.remote(&bob, "game").push(&b, to));
+        assert_eq!(f.kind, FaultKind::Refused);
+        assert!(f.message.contains(why), "{why}: {}", f.message);
+        set_branch(&b, to, &was.unwrap_or(tip));
+        w.clean();
+        assert!(lasting(&w.hosted()) == start.0, "{why}: something stayed");
+        assert_eq!(used(&w.h.db), start.1, "{why}");
+    };
+    refused("core/a.txt", "main", "approv", &start);
+    // A file somebody else has locked, on a new branch.
+    let locked = ["src/a.txt".to_string()];
+    w.hosted().take_locks(&locked, "", &by("ada")).unwrap();
+    let start = (lasting(&w.hosted()), used(&w.h.db));
+    refused("src/a.txt", "side", "locked", &start);
+    w.hosted().unlock_files(&locked, &by("ada"), None).unwrap();
+    // The branch moved meanwhile.
+    put(&a, "later.txt", "x");
+    commit(&a, &by("ada"), "later");
+    w.remote(&ada, "game").push(&a, "main").unwrap();
+    w.clean();
+    let start = (lasting(&w.hosted()), used(&w.h.db));
+    refused("mine.txt", "main", "Pull first", &start);
+    w.end();
+}
+
+/// The approval a rule asks for may come in the same push.
+#[test]
+fn an_approval_that_comes_with_its_commit_counts() {
+    let w = World::new(|_| {});
+    let ada = w.h.token("ada").1;
+    let key = sc::crypto::Key::generate().unwrap();
+    let public = sc::gov::public_key_hex(&key).unwrap();
+    let a = fresh(&w.work.join("a"), "ada");
+    put(
+        &a,
+        ".sc-governance",
+        format!("branch main\nprotect core/\napprover carol {public}\n"),
+    );
+    commit(&a, &by("ada"), "rules");
+    let far = w.remote(&ada, "game");
+    far.push(&a, "main").unwrap();
+    a.switch("core", None, true, &by("ada")).unwrap();
+    put(&a, "core/a.txt", "x");
+    let tip = commit(&a, &by("ada"), "the core");
+    a.approve(&tip, "main", &key, "carol", false, "read it", &by("carol"))
+        .unwrap();
+    a.switch("main", None, false, &by("ada")).unwrap();
+    a.merge("core", &by("ada"), None).unwrap();
+    // Without it, the host says no.
+    let kept = a.root().join(".sc/approvals");
+    let aside = w.work.join("approvals");
+    std::fs::rename(&kept, &aside).unwrap();
+    assert!(said(far.push(&a, "main")).message.contains("approv"));
+    std::fs::rename(&aside, &kept).unwrap();
+    assert_eq!(far.push(&a, "main").unwrap().outcome, "pushed");
+    assert_eq!(w.hosted().approvals(&tip).unwrap().len(), 1);
+    w.clean();
+    w.end();
+}
+
 /// Stores `raw` as an object of `r`, as another program than `sc` could.
 fn forge(r: &Repo, raw: &[u8]) -> String {
     let id = blake3::hash(raw).to_hex().to_string();
@@ -1395,6 +1515,42 @@ fn t249_a_push_goes_on_after_a_break_without_sending_twice() {
     w.end();
 }
 
+/// Part of a push that broke off lands on another branch: the rest still fits
+/// into what is announced then.
+#[test]
+fn t249_a_push_goes_on_when_part_of_it_landed_another_way() {
+    let w = World::new(|_| {});
+    let bob = w.h.token("bob").1;
+    let a = fresh(&w.work.join("a"), "bob");
+    let noise = |i: u32| -> Vec<u8> {
+        (0..100_000u32)
+            .flat_map(|n| (n * 31 + i).wrapping_mul(2_654_435_761).to_le_bytes())
+            .collect()
+    };
+    (0..2).for_each(|i| put(&a, &format!("f{i}"), noise(i)));
+    let part = commit(&a, &by("bob"), "a fifth of it");
+    a.create_branch("part", Some(&part), &by("bob")).unwrap();
+    (2..10).for_each(|i| put(&a, &format!("f{i}"), noise(i)));
+    commit(&a, &by("bob"), "the rest");
+    let all = Arc::new(AtomicU64::new(2_800_000));
+    let port = breaks_after(w.h.at.port, all);
+    let url = format!("sc://localhost:{port}/game");
+    let shaky = Remote::new(&url, w.h.at.ca.clone(), &bob).unwrap();
+    shaky.with_pauses(vec![]).push(&a, "main").unwrap_err();
+    let parcel = data(&w.h.tmp).join("uploads/1/.sc/objects");
+    let until = Instant::now() + LONG;
+    while !uploads::size_of(&parcel).is_ok_and(|n| n > 1_200_000) {
+        assert!(Instant::now() < until, "too little came");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    w.remote(&bob, "game").push(&a, "part").unwrap();
+    let r = w.remote(&bob, "game").push(&a, "main").unwrap();
+    assert_eq!(r.outcome, "created");
+    assert!(w.hosted().fsck().unwrap().is_empty());
+    w.clean();
+    w.end();
+}
+
 #[test]
 fn t249_the_same_push_again_after_a_lost_answer_is_done_once() {
     let w = World::new(|_| {});
@@ -1962,6 +2118,162 @@ fn t249_a_push_that_got_there_before_the_host_stopped_is_done() {
             Repo::parcel(&at, into.id(), &into).unwrap();
         }
         assert_eq!(again(), "up-to-date", "{state}");
+    }
+}
+
+const LATER: i64 = 1 << 60;
+
+/// Does the job in the queue whose turn it is, as a worker does.
+fn work_once(q: &Queued) -> Option<jobs::End> {
+    let l = jobs::Limits::default();
+    let (l2, l3) = (l.clone(), l.clone());
+    let job =
+        q.db.write("take", LONG, move |tx| {
+            tx.run(
+                "UPDATE jobs SET not_before = 0 WHERE not_before < ?1",
+                [LATER],
+            )?;
+            jobs::claim(tx, &l2, b"me")
+        })
+        .unwrap()?;
+    let did = match job.kind.as_str() {
+        uploads::PUSH => uploads::push(&q.d, &l, &job, &Handle::new(false)),
+        _ => uploads::clean(&q.d, &l, &job),
+    };
+    let end = did.end.clone();
+    q.db.write("end", LONG, move |tx| {
+        assert!(jobs::end(tx, &l3, job.id, b"me", did.end)?);
+        did.also.map_or(Ok(()), |also| also(tx))
+    })
+    .unwrap();
+    Some(end)
+}
+
+/// Room of what is in the repository on the host.
+fn there(q: &Queued) -> u64 {
+    uploads::size_of(&q.d.root().join("repositories/1/.sc/objects")).unwrap()
+}
+
+/// A push needs its room once: what arrived gets a second name, or moves.
+#[test]
+fn t275_a_push_that_lands_takes_its_room_once() {
+    let q = Queued::new();
+    let l = jobs::Limits::default();
+    let job =
+        q.db.write("take", LONG, move |tx| jobs::claim(tx, &l, b"me"))
+            .unwrap()
+            .unwrap();
+    uploads::push(&q.d, &jobs::Limits::default(), &job, &Handle::new(false));
+    let into = places::open(&q.d, 1).unwrap();
+    let parcel = uploads::dir(&q.d, 1).unwrap().join(".sc/objects");
+    let ids = into.object_ids().unwrap();
+    assert!(ids.len() >= 4);
+    for id in ids {
+        let here = parcel.join(&id[..2]).join(&id[2..]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let ino = |p: &Path| std::fs::metadata(p).unwrap().ino();
+            let there = into.object_file(&id).unwrap();
+            assert!(
+                !here.exists() || ino(&here) == ino(&there),
+                "{id} is there twice"
+            );
+        }
+        #[cfg(not(unix))]
+        let _ = here;
+    }
+    assert!(into.fsck().unwrap().is_empty());
+}
+
+/// A landing that stops halfway, here at its commit: what is there by then is
+/// paid for once, however the push ends, and the next one goes on with it.
+#[test]
+fn t275_what_a_landing_that_stopped_put_there_is_counted_once() {
+    for how in [
+        "goes on",
+        "is given up",
+        "is cancelled",
+        "killed before the database knew",
+        "asked for under two names",
+    ] {
+        let q = Queued::new();
+        let blocked = !matches!(
+            how,
+            "killed before the database knew" | "asked for under two names"
+        );
+        let into = places::open(&q.d, 1).unwrap();
+        let tip = q._tmp.path().join("a");
+        let tip = Repo::open(&tip).unwrap().head().unwrap().unwrap();
+        // Something in the way of the commit, so that it cannot be stored.
+        let shard = into.root().join(".sc/objects").join(&tip[..2]);
+        let way = shard.join(&tip[2..]);
+        let block = || std::fs::create_dir_all(way.join("x")).unwrap();
+        let id = q.job;
+        if blocked {
+            block();
+            assert!(matches!(work_once(&q), Some(jobs::End::Again(_))), "{how}");
+            assert!(into.branches().unwrap().is_empty());
+            assert!(there(&q) > 0, "its files are there");
+            assert_eq!(used(&q.db), (0, 0));
+        }
+        match how {
+            "goes on" => {
+                std::fs::remove_dir_all(&way).unwrap();
+                assert!(matches!(work_once(&q), Some(jobs::End::Done(_))));
+            }
+            "is given up" => while matches!(work_once(&q), Some(jobs::End::Again(_))) {},
+            "is cancelled" => {
+                q.db.write("cancel", LONG, move |tx| jobs::cancel(tx, id))
+                    .unwrap();
+            }
+            "asked for under two names" => {
+                q.db.write("again", LONG, |tx| {
+                    let t = accounts::Token::random()?;
+                    accounts::make_token(tx, &t, "bob", "", None, &[])?;
+                    let who = accounts::sign_in(tx, &t)?.unwrap();
+                    let place = accounts::Place {
+                        id: 1,
+                        name: "game".into(),
+                    };
+                    let l = jobs::Limits::default();
+                    uploads::hand_over(tx, &l, &who, &place, false, "::1".into(), 1, "y").unwrap();
+                    Ok::<_, accounts::AccountError>(())
+                })
+                .unwrap();
+                assert!(matches!(work_once(&q), Some(jobs::End::Done(_))));
+                // The second comes before the first one's files are gone.
+                let later = |at: i64| {
+                    let sql = "UPDATE jobs SET not_before = ?1 WHERE kind = 'clean'";
+                    let n = q.db.write("later", LONG, move |tx| tx.run(sql, [at]));
+                    assert_eq!(n.unwrap(), 1);
+                };
+                later(LATER);
+                assert!(matches!(work_once(&q), Some(jobs::End::Done(_))));
+                later(0);
+            }
+            _ => {
+                let l = jobs::Limits::default();
+                let first =
+                    q.db.write("take", LONG, move |tx| jobs::claim(tx, &l, b"me"));
+                let job = first.unwrap().unwrap();
+                uploads::push(&q.d, &jobs::Limits::default(), &job, &Handle::new(false));
+                let l = jobs::Limits::default();
+                q.db.write("start again", LONG, move |tx| jobs::recover(tx, &l))
+                    .unwrap();
+                assert_eq!(used(&q.db), (0, 0));
+                assert!(matches!(work_once(&q), Some(jobs::End::Done(_))));
+            }
+        }
+        while work_once(&q).is_some() {}
+        assert_eq!(q.left().0, 0, "{how}");
+        assert!(!uploads::dir(&q.d, 1).unwrap().exists(), "{how}");
+        let _ = std::fs::remove_dir_all(&way);
+        assert!(there(&q) > 0);
+        assert_eq!(used(&q.db), (there(&q), there(&q)), "{how}");
+        // Whatever is there is whole.
+        let bad = into.fsck().unwrap();
+        assert!(bad.is_empty(), "{how}: {bad:?}");
     }
 }
 

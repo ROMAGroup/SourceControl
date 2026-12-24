@@ -165,3 +165,89 @@ fn t259_backups_killed_while_people_push_leave_only_good_ones() {
     }
     assert!(unfinished > 0, "none was killed");
 }
+
+/// Somebody works in one repository for longer than a backup waits.
+#[test]
+fn t259_a_repository_that_is_busy_does_not_end_the_backup() {
+    let w = studio();
+    let ada = started(&w);
+    let to = to(&w);
+    ada.work("b.txt");
+    let lock = w.root.join("data/repositories/1/.sc/lock");
+    let held = sc::lockfile::lock(&lock, Duration::from_secs(9)).unwrap();
+    let mut c = w.host_command();
+    c.env("SC_LOCK_WAIT", "1").args(["backup", "--to", &to]);
+    let o = c.output().unwrap();
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    assert!(text(&o).contains("repository 1 could not be copied"));
+    assert!(newest(Path::new(&to)).is_some(), "the rest is there");
+    drop(held);
+    w.host(&["backup", "--to", &to]);
+}
+
+/// The disk for backups stops to answer. Whoever waits for it then can be
+/// ended by nobody, so it must be another program than the host.
+#[cfg(target_os = "linux")]
+#[test]
+fn t278_a_host_touches_the_backups_disk_only_through_another_program() {
+    /// What a process has open below `at`.
+    fn open(pid: u32, at: &Path) -> usize {
+        let all = std::fs::read_dir(format!("/proc/{pid}/fd")).into_iter();
+        all.flatten()
+            .filter_map(|f| std::fs::read_link(f.ok()?.path()).ok())
+            .filter(|f| f.starts_with(at))
+            .count()
+    }
+    fn begun_by(pid: u32) -> Option<u32> {
+        let tasks = std::fs::read_dir(format!("/proc/{pid}/task")).ok()?;
+        tasks.flatten().find_map(|t| {
+            let all = std::fs::read_to_string(t.path().join("children")).ok()?;
+            all.split_whitespace().next()?.parse().ok()
+        })
+    }
+    fn signal(what: &str, pid: u32) {
+        let mut c = std::process::Command::new("kill");
+        let done = c.args([what, &pid.to_string()]).status().unwrap();
+        assert!(done.success());
+    }
+    let mut w = studio();
+    let ada = started(&w);
+    w.stop();
+    let disk = w.root.join("disk");
+    let host = w.root.join("data/repositories/1/.sc/lock");
+    // It waits here, with its files on the disk open, for as long as we like.
+    let held = sc::lockfile::lock(&host, Duration::from_secs(9)).unwrap();
+    w.more = vec![
+        ("SC_HOST_BACKUP_TO", to(&w)),
+        ("SC_LOCK_WAIT", "600".into()),
+    ];
+    w.run();
+    let me = w.host.as_ref().unwrap().id();
+    let end = Instant::now() + Duration::from_secs(60);
+    let other = loop {
+        if let Some(p) = begun_by(me).filter(|p| open(*p, &disk) > 0) {
+            break p;
+        }
+        assert_eq!(open(me, &disk), 0, "the host itself touches that disk");
+        assert!(Instant::now() < end, "no other program makes the backup");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    signal("-STOP", other);
+    drop(held);
+    // Work goes on, the host stops at once, and starts again.
+    ada.work("meanwhile.txt");
+    let end = Instant::now() + Duration::from_secs(20);
+    signal("-TERM", me);
+    let old = w.host.as_mut().unwrap();
+    while old.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < end, "it waits for its backup");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    w.run();
+    ada.work("after.txt");
+    let end = Instant::now() + Duration::from_secs(60);
+    while newest(&disk).is_none() {
+        assert!(Instant::now() < end, "no backup came");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
