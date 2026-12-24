@@ -26,16 +26,70 @@ jobs:
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      # Nobody reads debug information here, and writing it into a hundred
+      # test binaries took a third of the build. A panic still says where.
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo xtask check
-      # `check` already ran the red-team suites with every other test; `fuzz`
-      # adds the part it lacks, so the suites don't run twice (handbook: speed.md).
-      - run: cargo xtask fuzz
+        with:
+          # Its own key leaves out the profiles, so a changed one was never saved.
+          key: ${{ hashFiles('Cargo.toml') }}
+      - run: cargo xtask check core
+  outside:
+    # Another part of `cargo xtask check`: the tests against a stand-in
+    # internet and GitHub, side by side with it so that all keep to the
+    # five minutes of one job (handbook: speed.md).
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ hashFiles('Cargo.toml') }}
+      # Some of GitHub's machines lead api.github.com to themselves
+      # (127.0.0.2). `sc` refuses that, as it should, and nine tests failed
+      # twice on 2026-12-22. The tests talk to a stand-in, so any public
+      # address will do; nothing connects to it.
+      - name: api.github.com leads to a public address
+        run: |
+          getent ahosts api.github.com
+          if getent ahosts api.github.com | grep -q '^127\.'; then
+            sudo sed -i '/api\.github\.com/d' /etc/hosts
+            echo '140.82.112.6 api.github.com' | sudo tee -a /etc/hosts
+            getent ahosts api.github.com
+          fi
+      # What `sc` starts for an agent runs in bubblewrap (docs/environment.md).
+      # Ubuntu allows its namespaces only to programs with a profile; this
+      # machine is thrown away afterwards. The tests must not go without.
+      - name: bubblewrap works
+        run: |
+          command -v bwrap || (sudo apt-get update && sudo apt-get install -y bubblewrap)
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          bwrap --unshare-user --unshare-net --ro-bind / / true
+      - run: cargo xtask check outside
+        env:
+          SC_TEST_BOX: must
+  queue:
+    # The landing queue's tests, which run real landers and wait for them.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ hashFiles('Cargo.toml') }}
+      - run: cargo xtask check queue
   audit:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -43,11 +97,19 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ hashFiles('Cargo.toml') }}
       # Prebuilt binaries: compiling both tools from source took minutes.
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-audit,cargo-deny
       - run: cargo xtask audit
+      # `check` already ran the red-team suites with every other test; `fuzz`
+      # adds the part it lacks, so the suites don't run twice. It is here
+      # because `check` has no room for a release build when the cache is
+      # empty (handbook: speed.md).
+      - run: cargo xtask fuzz
+        if: ${{ !cancelled() }}
   ui:
     # The UI engine (docs/ui/engine.md) is its own workspace in ui/, so
     # `cargo xtask check` does not build winit and wgpu.
@@ -109,6 +171,8 @@ jobs:
       # A real sc, so a change to its JSON that breaks the app fails here.
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ hashFiles('Cargo.toml') }}
       - run: cargo build --locked -p sc
         working-directory: .
       - run: flutter test
@@ -116,7 +180,7 @@ jobs:
           SC_BIN: ${{ github.workspace }}/target/debug/sc
   budget:
     # Fails a run that breaks the time budgets (handbook: speed.md).
-    needs: [repo-standard, no-python, check, audit, ui, app]
+    needs: [repo-standard, no-python, check, outside, queue, audit, ui, app]
     if: ${{ !cancelled() }}
     permissions:
       actions: read

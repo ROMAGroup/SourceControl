@@ -5,6 +5,8 @@
 use crate::cli_repo::Who;
 use clap::Subcommand;
 use sc::access::{self, Access, AccessError, Outside};
+use sc::agent::AgentError;
+use sc::github::GithubError;
 use sc::net::NetError;
 use sc::repo::{Repo, RepoError};
 use sc::web;
@@ -26,6 +28,22 @@ pub enum WebCmd {
         /// Print HTML as it is instead of as text.
         #[arg(long)]
         raw: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Save a file from the web (a picture, a font, a release file) into
+    /// this repository, with a record of where it came from.
+    Save {
+        url: String,
+        /// File or folder to save it as or in.
+        dest: Option<String>,
+        /// The licence its page names, as an SPDX id (CC0-1.0, MIT...).
+        #[arg(long)]
+        license: Option<String>,
+        #[arg(long)]
+        force: bool,
+        #[arg(long, default_value_t = 512)]
+        max_mb: u64,
         #[arg(long)]
         json: bool,
     },
@@ -55,19 +73,53 @@ pub enum ReachCmd {
 
 type Res = Result<ExitCode, Box<dyn std::error::Error>>;
 
-/// Turns an error into its message and exit code.
-pub fn finish(r: Res) -> ExitCode {
+/// Turns an error into its message and exit code. For an agent, what may
+/// hold a name or a sentence that GitHub or a repository chose is marked as
+/// someone else's, like every other word of theirs.
+pub fn finish(r: Res, who: &Who) -> ExitCode {
     match r {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("sc: {e}");
-            let refused = matches!(
-                e.downcast_ref::<AccessError>(),
-                Some(AccessError::Net(
-                    NetError::Refused(_) | NetError::NotAllowed(_)
-                ))
+            let theirs = e.is::<RepoError>()
+                || matches!(e.downcast_ref::<GithubError>(), Some(g) if !matches!(g, GithubError::Access(_)));
+            if theirs && who.by().agent.is_some() {
+                eprintln!(
+                    "sc: it did not work. {}",
+                    sc::web::for_agent(
+                        "this message, which can hold names chosen on GitHub",
+                        &e.to_string()
+                    )
+                );
+            } else {
+                // Nobody may be reading any more; the exit code still counts.
+                let _ =
+                    std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("sc: {e}\n"));
+            }
+            let net = |e: &AccessError| {
+                matches!(
+                    e,
+                    AccessError::Net(NetError::Refused(_) | NetError::NotAllowed(_))
+                )
+            };
+            let code = match e.downcast_ref::<AgentError>() {
+                Some(AgentError::Refused(_)) => Some(1),
+                Some(AgentError::Repo(r)) => Some(r.exit_code()),
+                Some(AgentError::Access(a)) if net(a) => Some(1),
+                _ => None,
+            };
+            let code = code.unwrap_or(
+                match (
+                    e.downcast_ref::<AccessError>(),
+                    e.downcast_ref::<GithubError>(),
+                    e.downcast_ref::<RepoError>(),
+                ) {
+                    (Some(a), _, _) | (_, Some(GithubError::Access(a)), _) if net(a) => 1,
+                    (_, Some(GithubError::Refused(_)), _) => 1,
+                    (_, Some(GithubError::Repo(r)), _) | (_, _, Some(r)) => r.exit_code(),
+                    _ => 2,
+                },
             );
-            ExitCode::from(if refused { 1 } else { 2 })
+            ExitCode::from(code)
         }
     }
 }
@@ -87,7 +139,7 @@ pub fn private_here(dir: &Path) -> Result<bool, Box<dyn std::error::Error>> {
 }
 
 /// Whoever is asking, for a command typed in the current folder.
-fn outside(who: &Who) -> Result<Outside, Box<dyn std::error::Error>> {
+pub fn outside(who: &Who) -> Result<Outside, Box<dyn std::error::Error>> {
     let by = who.by();
     let private = by.agent.is_some() && private_here(&std::env::current_dir()?)?;
     Ok(Outside::new(&by, None, None, private)?)
@@ -95,6 +147,22 @@ fn outside(who: &Who) -> Result<Outside, Box<dyn std::error::Error>> {
 
 pub fn web(cmd: WebCmd, who: &Who) -> Res {
     match cmd {
+        WebCmd::Save {
+            url,
+            dest,
+            license,
+            force,
+            max_mb,
+            json,
+        } => crate::cli_github::web_save(
+            &url,
+            dest.as_deref(),
+            license.as_deref(),
+            force,
+            max_mb,
+            json,
+            who,
+        ),
         WebCmd::Fetch {
             url,
             from,
@@ -147,14 +215,25 @@ pub fn reach(cmd: Option<ReachCmd>) -> Res {
         ReachCmd::Show { json } => {
             let a = Access::load()?;
             let path = access::home()?.join(access::ACCESS_FILE);
+            let closed = sc::agent::closed_places()?;
             if json {
+                let closed: Vec<_> = closed
+                    .iter()
+                    .map(|(p, there)| serde_json::json!({ "path": p, "there": there }))
+                    .collect();
                 println!(
                     "{}",
-                    serde_json::json!({ "file": path, "exists": path.is_file(), "access": a })
+                    serde_json::json!({
+                        "file": path, "exists": path.is_file(), "access": a, "closed": closed,
+                    })
                 );
                 return Ok(ExitCode::SUCCESS);
             }
             print!("{}", describe(&a));
+            for (p, there) in &closed {
+                let there = if *there { "" } else { "   (there is none)" };
+                println!("  closed  {}{there}", p.display());
+            }
             if path.is_file() {
                 println!("Set in {}", path.display());
             } else {

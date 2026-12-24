@@ -3,6 +3,8 @@
 
 #![allow(dead_code)]
 
+mod forged;
+
 use sc::crypto::Key;
 use sc::gov::{self, Approval};
 use sc::repo::{By, CommitOpts, Repo, RepoError};
@@ -137,7 +139,7 @@ fn refused(r: &Result<sc::repo::SyncResult, RepoError>) -> bool {
 /// A merge commit made the way T55 allows: merge state written by hand.
 fn hand_merge(w: &W, theirs: &str, by: By) -> String {
     let state = serde_json::json!({ "theirs": theirs, "branch": "work" });
-    fs::write(w.root.join(".sc/local/merge.json"), state.to_string()).unwrap();
+    forged::merge(&w.root, &state.to_string());
     commit(w, "Merge work", by)
 }
 fn forge(w: &W, id: &str, a: &Approval) {

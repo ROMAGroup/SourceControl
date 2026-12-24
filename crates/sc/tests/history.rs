@@ -203,7 +203,8 @@ fn commit_refuses_a_file_still_holding_this_merges_markers() {
 /// committed, and then `cat`, `clone` and `switch` failed on that history
 /// for good. Commit refuses it up front, before reading it.
 /// Linux only: the test file is sparse, which Linux file systems keep
-/// without writing 2 GiB to disk.
+/// without writing it to disk. (The limit was 2 GiB until files were
+/// streamed; the rule is the same.)
 #[cfg(target_os = "linux")]
 #[test]
 fn commit_refuses_a_public_file_too_large_to_read_back() {
@@ -212,7 +213,7 @@ fn commit_refuses_a_public_file_too_large_to_read_back() {
     commit(&e, "1", person("p")).unwrap();
     let head = e.repo.resolve("main").unwrap();
     let f = fs::File::create(e.root.join("big.bin")).unwrap();
-    f.set_len(1 << 31).unwrap();
+    f.set_len(sc::repo::MAX_FILE + 1).unwrap();
     drop(f);
     let msg = commit(&e, "big", person("p")).unwrap_err().to_string();
     assert!(
@@ -556,6 +557,39 @@ fn t46_protected_change_needs_an_owner_who_did_not_write_it() {
         )
         .ok();
     assert!(g.e.repo.merge("feat", &person("x"), None).is_err());
+}
+
+/// T149: a rule that names everything binds everything. `protect **`,
+/// `owner **` and `agent-deny * **` matched no file, so all of it landed on
+/// `main` with nobody asked.
+#[test]
+fn t149_a_rule_for_everything_covers_everything() {
+    for rule in ["protect **", "owner ** bob"] {
+        let g = governed(rule);
+        put(&g.e, "src/s.rs", "direct\n");
+        assert!(
+            matches!(
+                commit(&g.e, "direct", agent("claude", "p")),
+                Err(RepoError::Governance(_))
+            ),
+            "{rule}: committed straight onto main"
+        );
+        put(&g.e, "src/s.rs", "s\n");
+        let tip = feature(&g, "top.txt", agent("claude", "p"));
+        let go = || g.e.repo.merge("feat", &agent("claude", "p"), None);
+        assert!(matches!(go(), Err(RepoError::Governance(_))), "{rule}");
+        g.e.repo
+            .approve(&tip, "main", &g.bob, "bob", false, "", &person("bob"))
+            .unwrap();
+        assert_eq!(go().unwrap().outcome, "merged", "{rule}");
+    }
+    let g = governed("agent-deny * **");
+    put(&g.e, "top.txt", "x\n");
+    assert!(matches!(
+        commit(&g.e, "x", agent("claude", "p")),
+        Err(RepoError::Governance(_))
+    ));
+    commit(&g.e, "x", person("p")).unwrap();
 }
 
 #[test]
@@ -1045,4 +1079,79 @@ fn review_56_why_and_rules_take_absolute_and_roundabout_paths() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// What is private on the branch being merged in is private to the merge
+/// too, whichever side's rules it keeps (RV96-17). No conflict is needed:
+/// here only our side changed the rules.
+#[test]
+fn rv96_17_a_merge_does_not_make_the_other_sides_private_files_public() {
+    let e = env("public a*\n");
+    let p = || person("p");
+    let v = || Some(&e.vault);
+    let exposed = |r: Result<String, RepoError>| match r {
+        Err(RepoError::Exposure(l)) => l,
+        r => panic!("{r:?}"),
+    };
+    let open = || {
+        all_files(&e.root.join(".sc")).iter().any(|f| {
+            let d = fs::read(f).unwrap();
+            d.windows(10)
+                .any(|w| w == b"the secret" || w == b"our secret")
+        })
+    };
+    put(&e, "a.txt", "one\n");
+    put(&e, "both.txt", "1\n2\n3\n4\n5\n");
+    commit(&e, "base", p()).unwrap();
+    e.repo.create_branch("side", None, &p()).unwrap();
+    e.repo.switch("side", v(), false, &p()).unwrap();
+    put(&e, "plan.txt", "the secret plan\n");
+    put(&e, "both.txt", "the secret\n2\n3\n4\n5\n");
+    commit(&e, "private work", p()).unwrap();
+    e.repo.switch("main", v(), false, &p()).unwrap();
+    // Everything here now is meant to be public, and a person says so.
+    put(&e, ".sc-visibility", "public **\n");
+    put(&e, "both.txt", "1\n2\n3\n4\nfive\n");
+    e.repo
+        .commit(
+            &CommitOpts {
+                message: "open".into(),
+                by: p(),
+                allow_exposure: true,
+                ..Default::default()
+            },
+            v(),
+        )
+        .unwrap();
+    // The other branch's file, and the text joined from both.
+    let l = exposed(e.repo.merge("side", &p(), v()).map(|m| m.outcome.into()));
+    assert_eq!(l, ["both.txt", "plan.txt"]);
+    // Trying again as a plain commit says the same, also after an edit or
+    // under another name.
+    put(&e, "plan.txt", "the secret plan, edited\n");
+    assert_eq!(exposed(commit(&e, "m", p())), ["both.txt", "plan.txt"]);
+    fs::write(e.root.join("plan.txt"), "the secret plan\n").unwrap();
+    fs::rename(e.root.join("plan.txt"), e.root.join("moved.txt")).unwrap();
+    assert_eq!(exposed(commit(&e, "m", p())), ["both.txt", "moved.txt"]);
+    assert!(!open());
+    // An agent cannot say yes.
+    let r = e.repo.commit(
+        &CommitOpts {
+            message: "m".into(),
+            by: agent("a", "p"),
+            allow_exposure: true,
+            ..Default::default()
+        },
+        v(),
+    );
+    assert!(matches!(r, Err(RepoError::Governance(_))), "{r:?}");
+    // Marked private, it goes through and nothing lies in the open.
+    fs::rename(e.root.join("moved.txt"), e.root.join("plan.txt")).unwrap();
+    put(
+        &e,
+        ".sc-visibility",
+        "public **\nprivate plan.txt\nprivate both.txt\n",
+    );
+    commit(&e, "m", p()).unwrap();
+    assert!(!open());
 }

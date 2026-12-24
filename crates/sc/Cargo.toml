@@ -13,6 +13,8 @@ getrandom = "0.4.3"
 globset = "0.4.22"
 hkdf = "0.13.0"
 regex = "1.13.2"
+# Already in the tree, with these features (regex).
+regex-automata = { version = "0.4.18", default-features = false, features = ["std", "syntax", "dfa-build", "dfa-search"] }
 ring = "0.17.14"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 rustls-native-certs = "0.8.5"
@@ -20,7 +22,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.3"
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["net", "io-util", "rt", "macros", "time"] }
+tokio = { version = "1.54.1", features = ["net", "io-util", "rt", "macros", "signal", "time"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
 tree-sitter = "0.27"
 tree-sitter-c = "0.24"
@@ -33,9 +35,24 @@ unicode-normalization = "0.1.26"
 ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "gzip"] }
 zeroize = { version = "1.9.2", features = ["zeroize_derive"] }
 
+# `libc` was in the tree already (ring, tokio): only its open flags are used.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+# Already in the tree (tempfile). `process` ends a group of programs; `fs` names
+# files from an open folder. The standard library can do neither yet.
+rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+filedescriptor = "0.8.3"
+win32job = "2.1.0"
+
 [dev-dependencies]
 proptest = "1.12.0"
 rcgen = "0.14.10"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros"] }
+
+# A terminal to type in, for the tests of what asks a person.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { version = "1.1.6", default-features = false, features = ["pty"] }

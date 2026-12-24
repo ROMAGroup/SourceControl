@@ -114,6 +114,22 @@ fn builtin_secrets_reports_server_details_in_public_files_without_quoting_them()
     assert_eq!(rep.blocking, 1);
 }
 
+/// A file with more findings than are named still says how many there are.
+#[test]
+fn builtin_secrets_counts_what_it_does_not_name() {
+    let e = setup(
+        "audit secrets block=medium builtin:secrets\n",
+        &[("old.txt", "hi\n")],
+        &[("access.log", &"10.40.3.10\n".repeat(1002))],
+    );
+    let rep = audits(&e);
+    let f = &rep.audits[0].findings;
+    assert_eq!(f.len(), 1001);
+    let more: Vec<_> = f.iter().filter(|f| f.rule == "secret:more").collect();
+    assert_eq!((more.len(), more[0].severity), (1, Severity::Medium));
+    assert!(more[0].message.starts_with("2 more"), "{}", more[0].message);
+}
+
 #[test]
 fn builtin_risky_code_reports_only_what_the_change_adds() {
     let e = setup(

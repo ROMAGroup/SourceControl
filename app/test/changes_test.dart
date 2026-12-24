@@ -3,14 +3,18 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
+import 'dart:ui' show Tristate;
 
-import 'package:flutter/semantics.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sc_app/main.dart';
 import 'package:sc_app/model.dart';
+import 'package:sc_app/parts.dart';
 import 'package:sc_app/sc_source.dart';
+import 'package:sc_app/theme.dart';
 
 // Captured from `sc status --json` and `sc log --json`.
 const statusJson =
@@ -67,6 +71,17 @@ Future<String?> errorFrom(String sc) async {
   return m.error;
 }
 
+/// The largest difference in one channel, 0 to 1.
+double colorGap(Color a, Color b) =>
+    [(a.r - b.r).abs(), (a.g - b.g).abs(), (a.b - b.b).abs()].reduce(math.max);
+
+/// Wide enough for the lists and what is open side by side.
+void wideWindow(WidgetTester tester) {
+  tester.view.physicalSize = const Size(1204, 700);
+  tester.view.devicePixelRatio = 1;
+  addTearDown(tester.view.reset);
+}
+
 void main() {
   test('parses sc JSON and dumps the whole screen', () async {
     final m = ChangesModel(fake(), clock: fixedClock);
@@ -85,6 +100,8 @@ void main() {
     );
     expect((d['controls']! as List).map((c) => (c as Map)['id']), [
       'refresh',
+      'message',
+      'commit',
       'change:a.txt',
       'change:notes/plan.md',
       'commit:8def2f8eb675',
@@ -119,6 +136,7 @@ void main() {
       'action refresh',
       'state',
       'action change:notes/plan.md',
+      'state', // its lines are read
     ]);
     expect(events.every((e) => e['schema'] == 'roma.ui-state/1'), isTrue);
   });
@@ -239,20 +257,329 @@ void main() {
   });
 
   testWidgets('a selected row is marked by more than colour', (tester) async {
+    wideWindow(tester);
     final m = ChangesModel(fake(), clock: fixedClock);
     await tester.pumpWidget(ScApp(model: m));
     await m.refresh();
     m.select('a.txt');
     await tester.pumpAndSettle();
-    FontWeight? weight(String path) =>
-        tester.widget<Text>(find.text(path)).style?.fontWeight;
+    FontWeight? weight(String path) => tester
+        .widget<Text>(
+          find.descendant(
+            of: find.bySemanticsIdentifier('change:$path'),
+            matching: find.text(path),
+          ),
+        )
+        .style
+        ?.fontWeight;
     expect(weight('a.txt'), FontWeight.w700);
     expect(weight('notes/plan.md'), isNull);
   });
 
+  /// [n] changed files, `f0` up.
+  FakeScSource many(int n) => FakeScSource(
+    statusValue: Status(
+      branch: 'main',
+      head: null,
+      merging: null,
+      changes: [
+        for (var i = 0; i < n; i++)
+          Change(path: 'f$i', change: 'added', visibility: 'public'),
+      ],
+    ),
+    commits: fake().commits,
+  );
+
+  Future<ChangesModel> show(WidgetTester tester, int n, Size size) async {
+    addTearDown(tester.view.reset);
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = size;
+    final m = ChangesModel(many(n), clock: fixedClock);
+    await tester.pumpWidget(ScApp(key: UniqueKey(), model: m));
+    await m.refresh();
+    await tester.pumpAndSettle();
+    return m;
+  }
+
+  Future<void> press(WidgetTester tester, LogicalKeyboardKey key) async {
+    await tester.sendKeyEvent(key);
+    await tester.pumpAndSettle();
+  }
+
+  // Edges blend a little with what is beside them.
+  Matcher isColor(Color c) =>
+      within(distance: 0.04, from: c, distanceFunction: colorGap);
+
+  // The boxes for text scroll too, so not simply the first one.
+  final changesScroll = find.descendant(
+    of: find.byType(CustomScrollView).first,
+    matching: find.byType(Scrollable),
+  );
+  ScrollPosition changesList(WidgetTester tester) =>
+      tester.state<ScrollableState>(changesScroll).position;
+
+  /// In a narrow window what is open covers the lists.
+  Future<void> uncover(WidgetTester tester, Size size) async {
+    if (size.width >= 900) return;
+    await tester.tap(find.bySemanticsIdentifier('back'));
+    await tester.pumpAndSettle();
+  }
+
+  // 1204 puts the panels' edges on whole pixels.
+  for (final size in const [Size(1204, 700), Size(604, 700)]) {
+    final layout = size.width < 900 ? 'stacked' : 'side by side';
+
+    testWidgets('a long list builds only the rows near the screen, $layout', (
+      tester,
+    ) async {
+      final handle = tester.ensureSemantics();
+      final m = await show(tester, 5000, size);
+      expect(find.text('added').evaluate().length, inInclusiveRange(6, 60));
+      expect((m.dumpState()['changes']! as List).length, 5000);
+      // The keyboard walks past the last row on screen.
+      // Refresh, the message and the filter come first.
+      for (var i = 0; i < 44; i++) {
+        await press(tester, LogicalKeyboardKey.tab);
+      }
+      await press(tester, LogicalKeyboardKey.enter);
+      expect(m.selected, 'f40');
+      await uncover(tester, size);
+
+      // An agent scrolls to a row, as the README says, and taps it by id.
+      final row = find.bySemanticsIdentifier('change:f300');
+      await tester.scrollUntilVisible(
+        row,
+        400,
+        scrollable: changesScroll,
+        maxScrolls: 10000,
+      );
+      await tester.tap(row);
+      await tester.pumpAndSettle();
+      expect(m.selected, 'f300');
+      await uncover(tester, size);
+
+      final list = changesList(tester);
+      list.jumpTo(list.maxScrollExtent);
+      await tester.pumpAndSettle();
+      await tester.tap(find.bySemanticsIdentifier('change:f4999'));
+      await tester.pumpAndSettle();
+      expect(m.selected, 'f4999');
+      await uncover(tester, size);
+      expect(find.text('added').evaluate().length, lessThan(60));
+      expect(find.text('first'), findsOneWidget); // History
+      handle.dispose();
+    });
+
+    testWidgets('the keyboard only reaches what is on screen, $layout', (
+      tester,
+    ) async {
+      for (final n in [0, 3]) {
+        final m = await show(tester, n, size);
+        String? at() {
+          String? id;
+          void visit(SemanticsNode node) {
+            final d = node.getSemanticsData();
+            if (d.flagsCollection.isFocused == Tristate.isTrue) {
+              id = d.identifier;
+            }
+            node.visitChildren((c) {
+              visit(c);
+              return true;
+            });
+          }
+
+          visit(
+            tester
+                .binding
+                .renderViews
+                .first
+                .owner!
+                .semanticsOwner!
+                .rootSemanticsNode!,
+          );
+          return id;
+        }
+
+        final handle = tester.ensureSemantics();
+        await tester.pump();
+        final seen = <String?>[];
+        final want = [
+          'refresh',
+          if (n > 0) 'message', // nothing to say about no changes
+          for (var i = 0; i < n; i++) 'change:f$i',
+          'commit:8def2f8eb675',
+        ];
+        // One more goes round to the first: nothing hidden sits between.
+        for (var i = 0; i < want.length + 1; i++) {
+          await press(tester, LogicalKeyboardKey.tab);
+          seen.add(at());
+        }
+        expect(seen, [...want, 'refresh']);
+        handle.dispose();
+        m.dispose();
+        await tester.pumpWidget(const SizedBox());
+      }
+    });
+
+    testWidgets('a focused row keeps focus when it scrolls away, $layout', (
+      tester,
+    ) async {
+      final m = await show(tester, 5000, size);
+      for (var i = 0; i < 9; i++) {
+        await press(tester, LogicalKeyboardKey.tab);
+      }
+      final list = changesList(tester);
+      list.jumpTo(list.maxScrollExtent);
+      await tester.pumpAndSettle();
+      await press(tester, LogicalKeyboardKey.enter);
+      expect(m.selected, 'f5');
+
+      if (size.width < 900) {
+        // What opened took the keyboard, so the far row is let go; going
+        // back finds the list where it was, and nothing to trip over.
+        final at = list.pixels;
+        await uncover(tester, size);
+        expect(changesList(tester).pixels, at);
+        expect(m.selected, isNull);
+        return;
+      }
+
+      // Kept only while it has the focus.
+      final f5 = find.bySemanticsIdentifier('change:f5', skipOffstage: false);
+      expect(f5, findsOneWidget);
+      FocusManager.instance.primaryFocus!.unfocus();
+      await tester.pumpAndSettle();
+      expect(f5, findsNothing);
+    });
+
+    testWidgets('a panel is a box with round corners and one line, $layout', (
+      tester,
+    ) async {
+      Future<Color Function(double, double)> pixels() async {
+        final layer = tester.binding.renderViews.first.debugLayer!;
+        final data = (await tester.runAsync(() async {
+          final image = await (layer as OffsetLayer).toImage(
+            Offset.zero & size,
+          );
+          final bytes = await image.toByteData();
+          image.dispose();
+          return bytes!;
+        }))!;
+        return (double x, double y) {
+          final i = (y.toInt() * size.width.toInt() + x.toInt()) * 4;
+          return Color.fromARGB(
+            data.getUint8(i + 3),
+            data.getUint8(i),
+            data.getUint8(i + 1),
+            data.getUint8(i + 2),
+          );
+        };
+      }
+
+      addTearDown(tester.platformDispatcher.clearPlatformBrightnessTestValue);
+      await show(tester, 5000, size);
+      final list = changesList(tester);
+      final box = tester.getRect(find.byType(Box).first);
+      for (final t in [Tokens.light, Tokens.dark]) {
+        // Changing the colours in place repaints the box.
+        tester.platformDispatcher.platformBrightnessTestValue = t.isDark
+            ? Brightness.dark
+            : Brightness.light;
+        // Wherever its list is scrolled to, the box stays whole.
+        for (final to in [0.0, 100000.0, list.maxScrollExtent]) {
+          list.jumpTo(to);
+          await tester.pumpAndSettle();
+          final at = await pixels();
+          Color edge(double dx, double dy) => at(box.left + dx, box.top + dy);
+          final w = box.width - 1, h = box.height - 1;
+          for (final (dx, dy) in [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)]) {
+            expect(edge(dx, dy), isColor(t.ground), reason: 'corner $dx,$dy');
+          }
+          for (final (dx, dy) in [(w / 2, 0.0), (w / 2, h), (0.0, h / 2)]) {
+            expect(edge(dx, dy), isColor(t.line), reason: 'line $dx,$dy');
+          }
+          expect(edge(w, h / 2), isColor(t.line), reason: 'right line');
+          expect(edge(w / 2, 4), isColor(t.panel), reason: 'inside');
+          // Its rows are painted over it. The test font draws solid blocks.
+          final word = tester.getRect(find.text('added').at(2)).center;
+          expect(at(word.dx, word.dy), isColor(t.muted), reason: 'a row');
+        }
+      }
+
+      // A short list has a box that ends with it, and History comes next.
+      await show(tester, 2, size);
+      final short = tester.getRect(find.byType(Box).first);
+      final last = tester.getRect(find.bySemanticsIdentifier('change:f1'));
+      expect(short.bottom - last.bottom, inInclusiveRange(4, 12));
+      expect(
+        tester.getRect(find.byType(Box).at(1)).top - short.bottom,
+        inInclusiveRange(12, 16),
+      );
+    });
+
+    testWidgets('titles are headings and no row is cut, $layout', (
+      tester,
+    ) async {
+      final handle = tester.ensureSemantics();
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      for (final scale in [1.0, 2.0]) {
+        tester.platformDispatcher.textScaleFactorTestValue = scale;
+        // The test font is wide: at 604 and double size the top bar is full.
+        await show(tester, 2, Size(math.max(size.width, 880), 700));
+        for (final title in ['Changes', 'History']) {
+          expect(
+            tester.getSemantics(find.text(title)),
+            isSemantics(label: title, isHeader: true),
+          );
+        }
+        // The longest word `sc` uses for a change is not cut, nor in a row
+        // too low for it. Twice as large, this font, with letters as wide as
+        // they are high, leaves room for a shorter one only.
+        final said = scale == 1 ? 'reclassified' : 'modified';
+        await tester.pumpWidget(const SizedBox());
+        final long = ChangesModel(
+          FakeScSource(
+            statusValue: Status(
+              branch: 'main',
+              head: null,
+              merging: null,
+              changes: [Change(path: 'f', change: said, visibility: 'public')],
+            ),
+          ),
+          clock: fixedClock,
+        );
+        await tester.pumpWidget(ScApp(key: UniqueKey(), model: long));
+        await long.refresh();
+        await tester.pumpAndSettle();
+        final row = tester.getSize(find.bySemanticsIdentifier('change:f'));
+        final drawn = tester.renderObject<RenderParagraph>(find.text(said));
+        final word = TextPainter(
+          text: drawn.text,
+          textDirection: TextDirection.ltr,
+          textScaler: TextScaler.linear(scale),
+        )..layout();
+        expect(drawn.size.width, greaterThanOrEqualTo(word.width));
+        expect(row.height, greaterThanOrEqualTo(word.height + 14));
+        word.dispose();
+      }
+      handle.dispose();
+    });
+  }
+
+  test('a folder that is not there is not blamed on sc', () async {
+    final m = ChangesModel(
+      CliScSource(sc: Platform.resolvedExecutable, repo: '/no/such/folder'),
+    );
+    await m.refresh();
+    expect(m.error, 'There is no folder /no/such/folder.');
+  });
+
   group('sc that cannot be read becomes words, not a crash', () {
     test('no such program', () async {
-      expect(await errorFrom('/no/such/sc'), startsWith('Could not run /no'));
+      expect(
+        await errorFrom('/no/such/sc'),
+        allOf(startsWith('Could not run /no'), contains('Put it beside')),
+      );
     });
     test('a program that is not SourceControl', () async {
       expect(await errorFrom(fakeSc('hello')), contains('Is '));
@@ -304,7 +631,7 @@ void main() {
 
     test('defaults and flags', () {
       final d = parse([]);
-      expect((d.sc, d.repo), ('sc', Directory.current.path));
+      expect((d.sc, d.repo), ('sc', null));
       expect((d.agent, d.dumpState), (false, false));
       final o = parse(['--agent', '--repo', 'r', '--dump-state', '--sc', 's']);
       expect((o.sc, o.repo, o.agent, o.dumpState), ('s', 'r', true, true));
@@ -317,15 +644,108 @@ void main() {
       expect(() => parse(['--agnet']), refused);
     });
     test('Windows never falls back to its own sc', () {
-      expect(() => parse([], windows: true), refused);
-      expect(() => parse([], env: {'SC_BIN': ''}, windows: true), refused);
+      expect(parse([], windows: true).sc, isNull);
+      expect(parse([], env: {'SC_BIN': ''}, windows: true).sc, isNull);
       expect(parse([], env: {'SC_BIN': 'e'}, windows: true).sc, 'e');
     });
+
+    test('sc beside the program is found; --sc and SC_BIN still win', () {
+      final dir = Directory.systemTemp.createTempSync('sc-app-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final program = '${dir.path}/sourcecontrol';
+      expect(scBeside(program, windows: false), isNull);
+      File('${dir.path}/sc.exe').createSync();
+      expect(scBeside(program, windows: false), isNull);
+      final sc = scBeside(program, windows: true);
+      expect(sc, endsWith('sc.exe'));
+      Options o(List<String> a, [Map<String, String> env = const {}]) =>
+          Options.parse(a, env, windows: true, beside: sc);
+      expect(o([]).sc, sc);
+      expect(o([], {'SC_BIN': 'e'}).sc, 'e');
+      expect(o(['--sc', 's'], {'SC_BIN': 'e'}).sc, 's');
+    });
+  });
+
+  test('the program reads from the sc it was given, or from none', () {
+    Options o({required bool windows, List<String> args = const []}) =>
+        Options.parse(args, const {}, windows: windows);
+    expect(sourceFor(o(windows: true).sc, 'r'), isA<NoScSource>());
+    final given = sourceFor(o(windows: true, args: ['--sc', 'x']).sc, 'r');
+    expect(given, isNot(isA<NoScSource>()));
+    expect((given.sc, given.repo), ('x', 'r'));
+    expect(sourceFor(o(windows: false).sc, 'r').sc, 'sc');
+  });
+
+  testWidgets('without an sc to run, the screen says what to do', (t) async {
+    final m = ChangesModel(sourceFor(null, '.'), clock: fixedClock);
+    await t.pumpWidget(ScApp(model: m));
+    await m.refresh();
+    await t.pumpAndSettle();
+    expect(find.textContaining('Put it beside this program'), findsOne);
+    expect(find.textContaining('Nothing could be read here'), findsOne);
+    expect(find.textContaining('Press Refresh to read'), findsNothing);
+    expect(m.dumpState()['error'], contains('Put it beside'));
+  });
+
+  testWidgets('the top bar fits a small screen: the name goes', (t) async {
+    addTearDown(t.view.reset);
+    t.view.devicePixelRatio = 1;
+    final m = ChangesModel(fake(), clock: fixedClock);
+    await t.pumpWidget(ScApp(model: m));
+    await m.refresh();
+    for (final (width, name) in [(320.0, findsNothing), (720.0, findsOne)]) {
+      t.view.physicalSize = Size(width, 700);
+      await t.pumpAndSettle();
+      expect(t.takeException(), isNull);
+      expect(find.text('SourceControl'), name);
+      expect(find.bySemanticsIdentifier('refresh'), findsOne);
+      expect(find.bySemanticsIdentifier('branch'), findsOne);
+    }
+  });
+
+  testWidgets('a long badge is cut, a short one is not', (t) async {
+    Future<Size> size(String text) async {
+      await t.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: Row(children: [Badge(text, const Color(0xFF000000))]),
+        ),
+      );
+      expect(t.takeException(), isNull);
+      return t.getSize(find.byType(Badge));
+    }
+
+    final short = await size('public');
+    final long = await size('public ' * 40);
+    expect(short.width, lessThan(200));
+    expect(long, Size(200, short.height));
+    expect(t.widget<Text>(find.byType(Text)).overflow, TextOverflow.ellipsis);
+  });
+
+  test('an agent hears when the first frame is there', () {
+    final lines = <String>[];
+    ChangesModel(fake(), clock: fixedClock, onEvent: lines.add).shown();
+    expect(lines.single, contains('"event":"shown"'));
+  });
+
+  test('an agent hears when the app itself fails, and so does stderr', () {
+    final lines = <String>[], before = FlutterError.onError;
+    addTearDown(() => FlutterError.onError = before);
+    var also = 0;
+    FlutterError.onError = (_) => also++;
+    listenForBreaks(
+      ChangesModel(fake(), clock: fixedClock, onEvent: lines.add),
+    );
+    FlutterError.reportError(FlutterErrorDetails(exception: StateError('x')));
+    expect(lines.single, contains('"event":"broken"'));
+    expect(lines.single, contains('Bad state: x'));
+    expect(also, 1);
   });
 
   testWidgets('an agent reads loading, selection and visibility by id', (
     tester,
   ) async {
+    wideWindow(tester);
     final handle = tester.ensureSemantics();
     final source = SlowScSource();
     final m = ChangesModel(source, clock: fixedClock);

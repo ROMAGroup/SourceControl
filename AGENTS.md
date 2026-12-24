@@ -13,17 +13,21 @@ import it.
 ## Status
 Offline version control with business controls: history and merging,
 governance (protected branches and paths, signed human approvals, freezes),
-test integrity, sync between directories, and under them encryption, the
-vault, TLS transport and the public/private policy. It reads the
-web ([docs/outside.md](docs/outside.md)). No network server or review UI yet.
+test integrity, a landing queue, sync between directories, and under them
+encryption, the vault, TLS transport and the public/private policy. It also
+reads the web and GitHub, runs agents in any harness, and is the environment
+they build and test in. GitHub is only read from, never pushed to (studio lead,
+2026-12-23). No network server yet
+([where it will run](docs/design.md#where-it-runs-direction)) and no review UI.
 [docs/design.md](docs/design.md) says how it works, [BUILD.md](BUILD.md) what
 comes next.
 
 The desktop UI is in `app/`: Dart (AOT) with Flutter, usable by agents as fully
 as by people (studio lead, 2026-12-18), inside
 [Flutter's budgets](docs/ui/engine.md#flutters-budgets), about 280 MB idle
-memory among them (studio lead, 2026-12-19). `ui/` is scui, an earlier Rust engine
-kept for reference: no new work there.
+memory among them (studio lead, 2026-12-19). Its screens and how to run them:
+[app/README.md](app/README.md). `ui/` is scui, an earlier Rust engine kept for
+reference: no new work there.
 
 ## Build and test
 ```sh
@@ -47,10 +51,10 @@ tested (paused)".
 | Path | What to know |
 |------|--------------|
 | `crates/sc/src/` | The library and the `sc` CLI, one module per concern. |
-| `crates/sc/tests/` | Attack tests are usually named after the threat they prove: `t<n>_...` for threat-model ids, `rt...` and `redteam_...` for red-team findings. `common/` holds a stand-in internet. `growth/` tests "is it linear?"; use it instead of a limit in seconds. |
+| `crates/sc/tests/` | Attack tests are usually named after the threat they prove: `t<n>_...` for threat-model ids, `rt...`, `rv...` and `redteam_...` files for red-team and review findings. `common/` is a stand-in internet, GitHub and harness. `growth/` tests "is it linear?"; use it instead of a limit in seconds. |
 | `xtask/` | Repo tooling for every platform. |
 | `docs/security/` | Threat model, crypto choices, audits, red-team reports. Long: search them for the threat or module you touch. |
-| `docs/{governance,integrity,merge,locks,outside,audits,git-bridge}.md` | How each part works and what it doesn't cover. |
+| `docs/<part>.md` | How each part works and what it doesn't cover: `governance`, `integrity`, `merge`, `locks`, `queue`, `outside` (web, GitHub, agent runs), `environment` (builds, tests, the sandbox), `audits`, `git-bridge`. |
 
 ## Repo-specific rules
 - **Security work follows [docs/agents/workflow.md](docs/agents/workflow.md)**,
@@ -58,7 +62,8 @@ tested (paused)".
   model, build and test, audit, and a red team by a separate session that did
   not write the code. It covers keys, encryption, the network, the
   public/private split, authentication, storage formats and parsing of
-  untrusted input; docs and pure refactors skip it. Why: one missed check leaks a public studio's private data.
+  untrusted input; docs and pure refactors skip it. Why: this repo holds keys
+  and private data for a public studio; one missed check leaks it.
 - **No new cryptography.** Only the libraries in
   [docs/security/crypto.md](docs/security/crypto.md). Adding one is a research
   task first.
@@ -73,19 +78,19 @@ tested (paused)".
   corruption tests and must keep old data readable.
 - **One way out**: every network request goes through `access::Outside` and
   `net::Client`. Never open a connection another way.
-- **New crates**: name them in the PR with why; `cargo xtask audit` must pass.
+- **New crates**, Dart packages too: name them in the PR with why;
+  `cargo xtask audit` must pass.
 - **Agents never approve.** Never create, hold or use an approver key
   (`sc-approver-key-v1:`), and never run `sc approve`. Approvals are a
   person's decision (docs/governance.md).
 - **Agents never sign check results.** Never hold or use a runner key
   (`sc-runner-key-v1:`). Run `sc verify` without `--as`.
-- **Never weaken a test to get green.** If a test is wrong, say so and let a
-  person change it; until then it stands, red. `sc integrity` shows
-  what counts ([docs/integrity.md](docs/integrity.md)).
+- **Never weaken a test to get green.** If a test is wrong, say so and let
+  a person change it. `sc integrity` shows what counts (docs/integrity.md).
 - **Speed claims need numbers** from `cargo xtask bench`, before and after,
   measured at the same time on the same machine.
-- Merging a GitHub PR yourself is not an approval in the sense above, which is
-  about `sc`'s own signed ones.
+- Merging a GitHub PR yourself is separate from "Agents never approve" above,
+  which is about `sc`'s own signed approvals and still holds.
 
 ## UI work
 For any human-facing screen, the HTML report included; CLI text and JSON follow
@@ -99,5 +104,5 @@ upstream at the vetted commit in [docs/ui/skills.md](docs/ui/skills.md): shape a
 new screen before building it, then critique, audit and harden it. Never rerun
 its `init` or `document` over PRODUCT.md or DESIGN.md without the studio lead.
 Never install its hooks or run its launcher in a checkout: they download and run
-a binary. taste-skill
-is not used here (studio lead, 2026-12-02).
+a binary. Its detector runs only in a throwaway container, on built HTML.
+taste-skill is not used here (studio lead, 2026-12-02).

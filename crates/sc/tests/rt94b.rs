@@ -104,20 +104,11 @@ fn rv94_21_one_line_boxes_are_shown() {
 /// page each time: 2 MiB took 34 s in a release build, and 8 MiB are read.
 #[test]
 fn rv94_22_a_page_of_comments_takes_linear_time() {
-    let took = |n: usize| {
-        let h = "<!-- --!>".repeat(n);
-        let one = || {
-            let t = std::time::Instant::now();
-            html_text(&h, None);
-            t.elapsed()
-        };
-        one().min(one()).min(one())
-    };
-    let (small, big) = (took(4_000), took(32_000));
-    assert!(
-        big < small * 24,
-        "8 times the page took {big:?} against {small:?}"
-    );
+    // A second here; at the square of its length this took minutes.
+    let h = "<!-- --!>".repeat((2 << 20) / 9);
+    let t = std::time::Instant::now();
+    html_text(&h, None);
+    assert!(t.elapsed().as_secs() < 30, "{:?}", t.elapsed());
 }
 
 /// What the first round of sabotage found nothing would notice.
@@ -161,6 +152,20 @@ fn rv94_23_guards_nothing_tested() {
     let v: Vec<serde_json::Value> = serde_json::from_str(&seen).unwrap();
     assert_eq!(v.len(), 1, "{seen}");
     assert_eq!(v[0]["outcome"], "ok");
+
+    // Also when it is the only line of its request.
+    let net = site();
+    net.access("web off\n");
+    fails(&mut bot(&net, "https://docs.example.com/x"), 1);
+    let whole = log(&net);
+    assert_eq!(whole.lines().count(), 1);
+    fs::write(
+        net.home().join("reach.jsonl"),
+        format!("{}{whole}", &whole[..30]),
+    )
+    .unwrap();
+    let seen = ok(net.sc(net.dir.path()).args(["reach", "log", "--json"]));
+    assert!(seen.contains("refused"), "{seen}");
 
     // Only the newest 32 full records are kept.
     let net = site();
@@ -253,6 +258,43 @@ fn rv94_20b_formatting_ends_where_a_browser_ends_it() {
     ] {
         assert!(!t(hidden).contains("EVIL"), "{hidden}: {:?}", t(hidden));
     }
+}
+
+/// A browser throws away a value it does not understand and keeps the other.
+#[test]
+fn rv94_24_a_value_no_browser_takes_does_not_show_hidden_text() {
+    for h in [
+        "<p style='display:x!important;display:none'>EVIL</p>",
+        "<p style='opacity:0;opacity:1x'>EVIL</p>",
+        "<p style='font-size:0;font-size:9zz'>EVIL</p>",
+        "<p style='position:absolute;left:-9999px;left:5'>EVIL</p>",
+    ] {
+        assert!(!html_text(h, None).1.contains("EVIL"), "{h}");
+    }
+    for h in [
+        "<p style='opacity:0;opacity:.9'>SEEN</p>",
+        "<p style='font-size:0;font-size:2rem'>SEEN</p>",
+        "<p style='left:-9999px;left:0'>SEEN</p>",
+        "<p style='height:0;height:50%;overflow:hidden'>SEEN</p>",
+    ] {
+        assert!(html_text(h, None).1.contains("SEEN"), "{h}");
+    }
+}
+
+/// `</b>` inside a table cannot reach the `<b>` outside it, so a browser
+/// ignores it and opens that `<b>` again later.
+#[test]
+fn rv94_25_an_end_tag_that_reaches_nothing_ends_no_formatting() {
+    let h = "<div><b hidden><table></b></table></div>EVIL";
+    assert!(!html_text(h, None).1.contains("EVIL"));
+}
+
+/// Paragraphs that never end their `<b>` are common; a browser keeps three.
+#[test]
+fn rv94_27_unclosed_formatting_does_not_pile_up() {
+    let h = format!("{}<p>SEEN", "<p><b>x</p>".repeat(700));
+    let t = html_text(&h, None).1;
+    assert!(t.contains("SEEN") && !t.contains("too deeply"));
 }
 
 /// Short links on a page with a long address do not grow into gigabytes, and

@@ -6,6 +6,9 @@
 //! it, so nothing in the product is switched off or replaced for a test.
 #![allow(dead_code)]
 
+pub mod hub;
+pub mod robot;
+
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -187,9 +190,32 @@ impl Net {
     }
 }
 
+/// Whether SourceControl's own sandbox works on this computer. Where it must
+/// (`SC_TEST_BOX=must`, in CI), a test that would go without it fails.
+pub fn boxed() -> bool {
+    static SEEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SEEN.get_or_init(|| {
+        let works = cfg!(target_os = "linux")
+            && Command::new("bwrap")
+                .args(["--unshare-user", "--unshare-pid", "--unshare-net"])
+                .args(["--disable-userns", "--ro-bind", "/", "/"])
+                .args(["--proc", "/proc", "--dev", "/dev", "true"])
+                .output()
+                .is_ok_and(|o| o.status.success());
+        let must = std::env::var_os("SC_TEST_BOX").is_some_and(|v| v == "must");
+        assert!(works || !must, "bubblewrap does not work here");
+        works
+    })
+}
+
+/// What a run needs so that `sc` starts commands for it here.
+pub fn commands() -> &'static [&'static str] {
+    if boxed() { &[] } else { &["--whole-computer"] }
+}
+
 /// Removes what the machine running the tests may have set.
 pub fn clean(c: &mut Command) {
-    for (k, _) in std::env::vars_os() {
+    for (k, v) in std::env::vars_os() {
         let n = k.to_string_lossy().to_ascii_uppercase();
         if n.starts_with("SC_")
             || n.ends_with("_PROXY")
@@ -197,6 +223,14 @@ pub fn clean(c: &mut Command) {
             || n.starts_with("GIT_")
             || n.contains("GITHUB")
             || n == "GH_TOKEN"
+            || n == sc::started::STARTED_FOR
+            // An agent's own session, whose texts a test would print.
+            || n.starts_with("CLAUDE")
+            || n.starts_with("CCR_")
+            || n.starts_with("ANTHROPIC")
+            || n.starts_with("AWS_")
+            || n.starts_with("CLOUDSDK_")
+            || (v.len() > 500 && n != "PATH")
         {
             c.env_remove(&k);
         }

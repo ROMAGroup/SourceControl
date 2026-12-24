@@ -7,9 +7,7 @@ decisions. Make them, write each big one down in `docs/design.md` with the
 reason, and mark anything only the studio lead can decide as `TODO(lead)`.
 
 ## Before you start
-1. Read About's [AGENTS.md](https://github.com/ROMAGroup/About/blob/main/AGENTS.md),
-   the [DevelopmentHandbook](https://github.com/ROMAGroup/DevelopmentHandbook/blob/main/AGENTS.md)
-   and this repo's [AGENTS.md](AGENTS.md).
+1. Read this repo's [AGENTS.md](AGENTS.md) and the handbook page it starts with.
 2. Read what exists: `crates/sc` already has encryption, the vault, wire
    framing, TLS transport, the public/private policy and the secret scanner.
    Build on them; replace one only with a written reason.
@@ -35,8 +33,8 @@ reason, and mark anything only the studio lead can decide as `TODO(lead)`.
 ---
 
 ## 0. Core version control (needed by everything below)
-**Built (offline)**: see "History" in docs/design.md. Left: streaming
-large files (section 3) and a commit index for very long histories.
+**Built (offline)**: see "History" in docs/design.md. Left: a commit index
+for very long histories.
 - **Need:** snapshots of a tree, history between them, named lines of work,
   and merging. Public and private files in the same snapshot, using the
   vault for private ones.
@@ -48,8 +46,9 @@ large files (section 3) and a commit index for very long histories.
 **Started**: each agent works in its own clone and lands with `sc land`;
 the shared repository merges under an OS lock that crashed commands cannot
 leave held. 100 agents land at once with nothing lost (`agents::hundred_*`,
-numbers in docs/design.md "Speed"). Left: work that needs a local merge
-still races; workspaces that share one object store instead of full
+numbers in docs/design.md "Speed"). Work for a branch with checks goes
+through the landing queue (`sc queue`, docs/queue.md). Left: the queue tests
+one change at a time; workspaces that share one object store instead of full
 clones; landing time grows with history (threat T92: needs a commit-graph
 index). The vault's lock waits and survives crashes like the repository's.
 - **Need:** dozens to hundreds of agents (and people) working on their own
@@ -73,6 +72,13 @@ the network, the 100-client benchmark, and packing objects.
   the PR reports the numbers and what limits them.
 
 ## 3. Extremely large push, pull and merge
+**Started (offline)**: files are streamed everywhere, up to 512 GiB each, so
+memory does not grow with the size of a change; a 10 GB, 200,000-file change
+was committed, pushed, killed halfway, resumed without resending whole files,
+cloned and checked (docs/design.md "Large files" and "Speed"). Left: resuming
+inside one file (needs chunked blobs), memory that still grows with the
+number of files (about 2 KB each), the same over the network, and a test of
+this size that runs by itself.
 - **Need:** single changes with huge files and huge file counts (game assets,
   generated data): many gigabytes, hundreds of thousands of files. A change
   of any size must eventually land: if it is too big to send in one go, the
@@ -91,8 +97,8 @@ the network, the 100-client benchmark, and packing objects.
 
 ## 3b. Repository size
 - **Need:** one repository can hold at least **1 TB** of content and history
-  (studio lead, 2026-12-01). Where the server runs is not decided, so storage
-  must not assume one provider.
+  (studio lead, 2026-12-01). The server is a machine ROMA runs itself, so
+  storage must not need a cloud provider.
 - **Must:** clone, fetch and status stay usable at that size (people and
   agents don't download the whole terabyte to work on a part of it).
 - **Done when:** a test or benchmark fills a repository past 1 TB (generated
@@ -114,8 +120,12 @@ the network, the 100-client benchmark, and packing objects.
   asked what. Include a red-team pass on its API.
 
 ## 5. Built-in development environment
-**Started**: agents and people can read the web within limits
-([docs/outside.md](docs/outside.md), which plans GitHub and agent runs).
+**Started**: a project's build, tests, variables, secrets and settings;
+agents with every permission that work until everything passes, in the
+harness you choose or from another computer; an editor, output and
+environment in the app ([docs/environment.md](docs/environment.md)).
+Missing: the sandbox for its commands on Windows and macOS, many machines at once, a debugger and
+language servers in the editor.
 - **Need:** a development environment that is part of SourceControl, not an
   add-on: people can write and test code in it, and agents can run massive
   parallel operations (builds, tests, edits across many workspaces) quickly.
@@ -199,8 +209,9 @@ Closes threat T19 (server shows different history to different clients).
 **Built (offline)**: `sc git import` and `sc git export`; a round trip
 keeps every all-public Git commit identical (docs/git-bridge.md). Left:
 Git LFS, symlinks and submodules; files over 2 GiB.
-- **Need:** import existing Git repositories (ROMA's are on GitHub today) and
-  export back, so the studio can move over gradually.
+- **Need:** import existing Git repositories (ROMA's are on GitHub today), and
+  export to a folder, so that nobody is locked in. Never a push to GitHub
+  (studio lead, 2026-12-23).
 - **Done when:** a round trip Git -> SourceControl -> Git keeps history and
   file contents identical for public files.
 
@@ -213,6 +224,7 @@ Git LFS, symlinks and submodules; files over 2 GiB.
 
 ## Open decisions
 - TODO(lead): which sections to build first.
-- TODO(lead): where the server runs (self-hosted or cloud) and who operates
-  it. Known so far: it must hold at least 1 TB per repository.
+- TODO(lead): which machine the server is and who operates it. Decided: it is
+  one ROMA runs itself, not a cloud provider's service (docs/design.md, "Where
+  it runs"), and it must hold at least 1 TB per repository.
 - TODO(lead): whether the code safety monitor may ever see private contents.

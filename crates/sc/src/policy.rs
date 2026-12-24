@@ -15,21 +15,23 @@
 //! file. A short built-in list (keys, `.env` files) is always `never`, and no
 //! rule can override it.
 
+use crate::pattern::{Pattern, other_cases};
 use crate::scan::{self, Finding, Severity};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use unicode_normalization::UnicodeNormalization;
 
+mod opened;
 mod stored;
 
 /// File name of the policy file at the repository root.
 pub const POLICY_FILE: &str = ".sc-visibility";
 
 /// Where a file's contents may live.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Class {
     /// Plaintext in the public view of the repository.
@@ -75,38 +77,44 @@ const HARD_ALLOW: &[&str] = &["**/.env.example", "**/*.example.pem"];
 pub(crate) const SKIP_ANYWHERE: &[&str] = &[".git", ".sc"];
 pub(crate) const SKIP_AT_ROOT: &[&str] = &["target", "node_modules"];
 
-/// Builds a user rule with gitignore-like meaning, so a rule does what people
-/// expect instead of silently matching nothing:
-/// - `*` and `?` never cross `/`; `**` does.
-/// - A pattern with no `/` (like `*.psd`) matches at any depth.
-/// - A leading `/` anchors to the root; a trailing `/` means a directory.
-/// - A pattern also matches everything under a directory it names.
-/// - Text is NFC-normalised (macOS reports names in NFD).
-/// - `private` and `never` rules ignore case, because Windows and macOS do;
-///   `public` rules do not, so a case mismatch errs towards private.
-fn user_glob(raw: &str, class: Class) -> Result<GlobSet, globset::Error> {
-    let norm: String = raw.nfc().collect();
-    let anchored = norm.starts_with('/');
-    let mut pat = norm
-        .trim_start_matches('/')
-        .trim_end_matches('/')
-        .to_string();
-    if pat.is_empty() {
-        pat = "**".into();
+/// What the name of a file or folder on its way into the working tree
+/// starts with (`repo/stream.rs`): then 16 hex digits, `-` and a number. No
+/// commit can hold such a name: `~` and a digit is refused in one
+/// (`repo::bad_component`), by older `sc`s too.
+pub(crate) const STAGED: &str = ".sc-stage~0-";
+
+/// Whether `name` is that of a staged file or folder: not the user's, so
+/// never listed, classified, scanned or committed.
+pub fn is_staged(name: &str) -> bool {
+    name.strip_prefix(STAGED)
+        .and_then(|n| n.split_once('-'))
+        .is_some_and(|(id, n)| {
+            id.len() == 16
+                && id.bytes().all(|b| b.is_ascii_hexdigit())
+                && !n.is_empty()
+                && n.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
+/// Opens a file that was listed as a plain file. If a pipe, a device or a
+/// link has taken its place since, that is `NotFound`: the file is gone.
+/// Never waits for the other end of a pipe, as a plain open would.
+pub(crate) fn open_plain(path: &Path) -> io::Result<fs::File> {
+    let mut how = fs::OpenOptions::new();
+    how.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut how, libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    let gone = || {
+        let what = format!("{} is no longer a plain file", path.display());
+        io::Error::new(io::ErrorKind::NotFound, what)
+    };
+    match how.open(path) {
+        Ok(f) if f.metadata()?.is_file() => Ok(f),
+        Ok(_) => Err(gone()),
+        // A link, a socket or a folder does not open at all.
+        Err(_) if fs::symlink_metadata(path).is_ok_and(|m| !m.is_file()) => Err(gone()),
+        Err(e) => Err(e),
     }
-    if !anchored && !pat.contains('/') {
-        pat = format!("**/{pat}");
-    }
-    let mut b = GlobSetBuilder::new();
-    for p in [pat.clone(), format!("{pat}/**")] {
-        b.add(
-            GlobBuilder::new(&p)
-                .literal_separator(true)
-                .case_insensitive(class != Class::Public)
-                .build()?,
-        );
-    }
-    b.build()
 }
 
 /// Refuses rule forms that would match no path, so a `private` or `never`
@@ -114,7 +122,7 @@ fn user_glob(raw: &str, class: Class) -> Result<GlobSet, globset::Error> {
 /// the root, with no `.`, `..` or empty folder names). A backslash is
 /// refused too: it separates folders on Windows but escapes on Unix, so the
 /// same rule would mean different things on different machines.
-fn check_rule_form(glob: &str, class: Class) -> Result<(), String> {
+pub(crate) fn check_rule_form(glob: &str, class: Class) -> Result<(), String> {
     if glob.len() > MAX_RULE_LEN {
         return Err(format!(
             "a rule of {} bytes is longer than {MAX_RULE_LEN}; split it into several rules",
@@ -282,7 +290,7 @@ fn outside_class_problem(glob: &str, class: Class) -> Option<&'static str> {
 }
 
 /// Most `{a,b}` alternatives one rule may spell out.
-const MAX_ALTERNATIVES: usize = 1024;
+pub(crate) const MAX_ALTERNATIVES: usize = 1024;
 
 /// Longest rule, in bytes. Bounds the time and memory the form check
 /// spends on a rule from an imported commit (review of #62).
@@ -295,7 +303,7 @@ const MAX_BRACES: usize = 64;
 /// Index of the `]` that closes the `[...]` class opening at `b[open]`,
 /// read the way globset reads it: after `[`, then an optional `!` or `^`,
 /// a `]` is a member, not the end. `None` when the class never closes.
-fn class_end(b: &[u8], open: usize) -> Option<usize> {
+pub(crate) fn class_end(b: &[u8], open: usize) -> Option<usize> {
     let mut i = open + 1;
     if matches!(b.get(i), Some(b'!' | b'^')) {
         i += 1;
@@ -310,7 +318,7 @@ fn class_end(b: &[u8], open: usize) -> Option<usize> {
 /// can match, read as globset reads it: an optional leading `!` or `^`
 /// negates, a leading `]` or `-` is a member, `a-z` is a range and a
 /// trailing `-` is a member. `[:name:]` is refused before this is called.
-fn class_members(body: &str) -> (bool, Vec<(char, char)>) {
+pub(crate) fn class_members(body: &str) -> (bool, Vec<(char, char)>) {
     let mut chars = body.chars().peekable();
     let negated = matches!(chars.peek(), Some('!' | '^'));
     if negated {
@@ -323,8 +331,10 @@ fn class_members(body: &str) -> (bool, Vec<(char, char)>) {
         if c == '-' && !first && !in_range {
             in_range = true;
         } else if in_range {
-            if let Some(r) = ranges.last_mut() {
-                r.1 = c;
+            match ranges.last_mut() {
+                // `9-/-z`: the part that runs backwards stays to be seen.
+                Some(r) if r.0 <= r.1 => r.1 = c,
+                _ => ranges.push((c, c)),
             }
             in_range = false;
         } else {
@@ -347,22 +357,25 @@ fn class_members(body: &str) -> (bool, Vec<(char, char)>) {
 /// A `never` rule keeps them: it may rightly name a working-tree file with
 /// `:` in it, which `sc commit` tells people to mark `never`.
 ///
-/// Globset matches a class against one byte, so a class never matches a
-/// character outside ASCII: `private s/[é]/**` protects nothing (review of
-/// #68). Only ASCII characters count, which may refuse a rule but never
-/// accepts one that protects nothing.
+/// Only ASCII characters count, which may refuse a rule but never accepts
+/// one that protects nothing. So `private s/[é]/**` is refused, as it was
+/// when a class matched one byte and protected nothing there (review of
+/// #68): an older `sc` in the same project still reads it so.
 ///
 /// With `ignore_case` (`private` and `never` rules), a class also holds the
 /// other case of each member: `[!-\0-,0-@B-\u{10ffff}]` leaves only `.`,
-/// since `a` is a member and so `A` goes too (review of #68). Folding is
-/// ASCII only: the Kelvin sign in a class does not match `k` (a lone one
-/// works only because NFC rewrites it to `K` before this is read).
+/// since `a` is a member and so `A` goes too (review of #68). Members
+/// outside ASCII only take away: `[!\u{212a}]`, the Kelvin sign, leaves out
+/// `k`, but `[\u{17f}]`, a long s, is not taken for one that matches `s`.
 fn class_matches(body: &str, storable_only: bool, ignore_case: bool) -> u128 {
     let (negated, ranges) = class_members(body);
     let holds = |c: char| ranges.iter().any(|&(lo, hi)| lo <= c && c <= hi);
     let member = |c: char| {
         holds(c)
-            || (ignore_case && (holds(c.to_ascii_lowercase()) || holds(c.to_ascii_uppercase())))
+            || (ignore_case
+                && other_cases(c)
+                    .iter()
+                    .any(|o| (negated || o.is_ascii()) && holds(*o)))
     };
     // NUL is in no file name on any OS, so it never counts, even in a
     // `never` rule (review of #68).
@@ -436,7 +449,7 @@ fn classes_as_written(
 /// `x/z` and `y/z`), so a rule's form is checked per alternative. Braces
 /// inside a `[...]` class are literal ([`class_end`]). `None` beyond `limit` alternatives.
 /// An unclosed `{` is left as written: the glob parser refuses it.
-fn brace_alternatives(glob: &str, limit: usize) -> Option<Vec<String>> {
+pub(crate) fn brace_alternatives(glob: &str, limit: usize) -> Option<Vec<String>> {
     let b = glob.as_bytes();
     let mut open = None;
     let mut i = 0;
@@ -522,7 +535,9 @@ pub enum PolicyError {
 
 struct Rule {
     class: Class,
-    set: GlobSet,
+    /// `private` and `never` ignore case, because Windows and macOS do;
+    /// `public` does not, so a case mismatch errs towards private.
+    pattern: Pattern,
     line: usize,
     text: String,
 }
@@ -548,6 +563,8 @@ pub struct Explanation {
 
 /// A parsed policy.
 pub struct Policy {
+    /// The text it was read from.
+    text: String,
     rules: Vec<Rule>,
     never: GlobSet,
     allow: GlobSet,
@@ -597,15 +614,17 @@ impl Policy {
             // Checked in the form globset gets: user_glob NFC-normalizes the
             // rule first, so `[e\u{301}]` is `[é]` (review of #68).
             check_rule_form(&glob.nfc().collect::<String>(), class).map_err(err)?;
-            let gs = user_glob(glob, class).map_err(|e| err(e.to_string()))?;
+            let pattern = Pattern::path(glob, class != Class::Public)
+                .map_err(|e| err(format!("{glob:?}: {e}")))?;
             rules.push(Rule {
                 class,
-                set: gs,
+                pattern,
                 line: i + 1,
                 text: line.to_string(),
             });
         }
         Ok(Policy {
+            text: text.to_string(),
             rules,
             never: set(HARD_NEVER),
             allow: set(HARD_ALLOW),
@@ -615,10 +634,45 @@ impl Policy {
     /// Loads `.sc-visibility` from `root`. A missing file means every path is
     /// private (except the built-in `never` list).
     pub fn load(root: &Path) -> Result<Policy, PolicyError> {
-        match fs::read_to_string(root.join(POLICY_FILE)) {
+        let text = crate::within::read_rules(root, POLICY_FILE, |t| Policy::parse(t).is_ok())
+            .and_then(|t| {
+                String::from_utf8(t).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+            });
+        match text {
             Ok(t) => Policy::parse(&t),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Policy::parse(""),
             Err(e) => Err(e.into()),
+        }
+    }
+
+    /// The text of these rules: what to compare the file with, so that one
+    /// read decides (the file can change at any time).
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Whether both hold the same rules in the same order.
+    pub(crate) fn same_rules(&self, other: &Policy) -> bool {
+        self.rules
+            .iter()
+            .map(|r| &r.text)
+            .eq(other.rules.iter().map(|r| &r.text))
+    }
+
+    /// What these rules let everyone read that `old` kept private or never
+    /// stored, whether or not such a file is there: a line for people about
+    /// each rule that does it. Not what a person `agreed` to in the commits
+    /// that bring it. In a merge, `old` are the rules of this side, and what
+    /// the other one closed since they parted counts too.
+    pub(crate) fn opens(
+        &self,
+        old: &Policy,
+        merged: Option<&Merged>,
+        agreed: &[Agreed],
+    ) -> Vec<String> {
+        match self.same_rules(old) && merged.is_none_or(|m| self.same_rules(&m.theirs)) {
+            true => vec![],
+            false => opened::opened(old, merged, agreed, self),
         }
     }
 
@@ -632,7 +686,7 @@ impl Policy {
         self.rules
             .iter()
             .rev()
-            .find(|r| r.set.is_match(rel))
+            .find(|r| r.pattern.is_match(rel))
             .map_or(Class::Private, |r| r.class)
     }
 
@@ -643,7 +697,7 @@ impl Policy {
         let matched: Vec<&Rule> = self
             .rules
             .iter()
-            .filter(|r| r.set.is_match(&norm))
+            .filter(|r| r.pattern.is_match(&norm))
             .collect();
         let base = Explanation {
             path: rel.to_string(),
@@ -683,6 +737,29 @@ impl Policy {
     }
 }
 
+/// The rules of the branch that is merged in, and those where it left this
+/// one (`None`: it never was part of it).
+pub(crate) struct Merged {
+    pub theirs: Policy,
+    pub base: Option<Policy>,
+}
+
+/// A commit for which a person said yes to what its rules open: from which
+/// rules (one set for each parent) to which. And the commits after it whose
+/// rules closed something, in the same form: those take the yes back.
+#[derive(Default)]
+pub(crate) struct Agreed {
+    pub yes: Step,
+    pub closed_after: Vec<Step>,
+}
+
+/// The rules of a commit's parents, and its own.
+#[derive(Default)]
+pub(crate) struct Step {
+    pub from: Vec<Policy>,
+    pub to: Option<Policy>,
+}
+
 /// What to do with one file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
@@ -707,21 +784,27 @@ pub struct FileReport {
     pub class: Class,
     /// Overall verdict.
     pub verdict: Verdict,
-    /// Suspected secrets (never the secret itself).
+    /// Suspected secrets (never the secret itself): the first
+    /// [`scan::MAX_FINDINGS`] of each severity.
     pub findings: Vec<Finding>,
+    /// How many more there were.
+    pub more: usize,
     /// Plain-language reason for the verdict.
     pub reason: String,
 }
 
 /// Classifies and scans one file's contents.
 pub fn check_file(policy: &Policy, rel: &str, data: Option<&[u8]>) -> FileReport {
+    check_scanned(policy, rel, data.map(scan::scan_bytes))
+}
+
+/// [`check_file`] with the scan already done, for contents read piece by
+/// piece. No scan: not a regular file.
+pub fn check_scanned(policy: &Policy, rel: &str, scan: Option<scan::ScanResult>) -> FileReport {
     let class = policy.classify(rel);
-    let (findings, skipped) = match data {
-        Some(d) => {
-            let r = scan::scan_bytes(d);
-            (r.findings, r.skipped)
-        }
-        None => (vec![], Some("not a regular file")),
+    let (findings, more, skipped) = match scan {
+        Some(r) => (r.findings, r.more.total(), r.skipped),
+        None => (vec![], 0, Some("not a regular file")),
     };
     let worst = findings.iter().map(|f| f.severity).max();
     let (verdict, reason) = match (class, worst, skipped) {
@@ -750,6 +833,7 @@ pub fn check_file(policy: &Policy, rel: &str, data: Option<&[u8]>) -> FileReport
         class,
         verdict,
         findings,
+        more,
         reason,
     }
 }
@@ -773,8 +857,11 @@ pub fn check_tree(root: &Path, policy: &Policy) -> io::Result<Vec<FileReport>> {
         for e in entries {
             let ft = e.file_type()?;
             let path = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
+            if is_staged(&name) {
+                continue;
+            }
             if ft.is_dir() {
-                let name = e.file_name().to_string_lossy().into_owned();
                 let skip = SKIP_ANYWHERE.contains(&name.as_str())
                     || (dir == root && SKIP_AT_ROOT.contains(&name.as_str()));
                 if !skip {
@@ -784,12 +871,13 @@ pub fn check_tree(root: &Path, policy: &Policy) -> io::Result<Vec<FileReport>> {
             }
             let rel = rel_path(root, &path);
             if ft.is_file() {
-                let mut data = Vec::new();
-                use io::Read;
-                fs::File::open(&path)?
-                    .take(scan::MAX_SCAN as u64 + 1)
-                    .read_to_end(&mut data)?;
-                out.push(check_file(policy, &rel, Some(&data)));
+                // Nothing is said of what is in a file that is never stored,
+                // so it is not read: it can be a disk image of many GB.
+                let scan = match policy.classify(&rel) {
+                    Class::Never => None,
+                    _ => Some(scan::scan_reader(open_plain(&path)?, scan::cores())?),
+                };
+                out.push(check_scanned(policy, &rel, scan));
             } else {
                 out.push(check_file(policy, &rel, None));
             }
@@ -811,6 +899,10 @@ pub(crate) fn any_not_public(root: &Path, policy: &Policy) -> io::Result<bool> {
                 || (dir == root && SKIP_AT_ROOT.contains(&name.as_str()));
             if skip {
                 continue;
+            }
+            // Left by a crash, or being written now: it may be private.
+            if is_staged(&name) {
+                return Ok(true);
             }
             if e.file_type()?.is_dir() {
                 stack.push(e.path());
@@ -899,6 +991,33 @@ pub fn summarize(reports: &[FileReport]) -> Summary {
         }
     }
     s
+}
+
+/// What makes the policy `new` less strict than `old` for some path, in
+/// words, or `None` when it surely is for none. A policy is a list where the
+/// last rule that matches wins, so `new` is as strict when it is `old` with
+/// nothing but strict rules put in: `never` anywhere, `private` where no
+/// `never` comes before. Anything else counts as looser, even where it
+/// happens not to be.
+pub fn looser(old: &str, new: &str) -> Option<String> {
+    if old == new {
+        return None;
+    }
+    let (Ok(o), Ok(n)) = (Policy::parse(old), Policy::parse(new)) else {
+        return Some("its rules changed, and one of the two versions cannot be read".into());
+    };
+    let words = |r: &Rule| r.text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut kept = o.rules.iter().peekable();
+    let mut after_never = false;
+    for r in &n.rules {
+        if let Some(k) = kept.next_if(|k| words(k) == words(r)) {
+            after_never |= k.class == Class::Never;
+        } else if r.class == Class::Public || (r.class == Class::Private && after_never) {
+            return Some(format!("line {} (`{}`) is new here", r.line, words(r)));
+        }
+    }
+    kept.next()
+        .map(|k| format!("`{}` is gone or moved", words(k)))
 }
 
 #[cfg(test)]
@@ -1069,5 +1188,32 @@ mod tests {
             check_file(&p, "big.bin", Some(&[0, 1, 2])).verdict,
             Verdict::Review
         );
+    }
+
+    #[test]
+    fn t173_a_looser_policy_is_seen() {
+        let old = "public **\nprivate story/**\nnever *.psd\n";
+        for same in [
+            old,
+            "# why\npublic   **\nprivate story/**\nnever *.psd",
+            "public **\nprivate story/**\nnever *.psd\nnever art/**\n",
+            "public **\nprivate story/**\nprivate plans/**\nnever *.psd\n",
+        ] {
+            assert_eq!(looser(old, same), None, "{same}");
+        }
+        for loose in [
+            "",
+            "public **\n",
+            "public **\nnever *.psd\n",
+            "private story/**\npublic **\nnever *.psd\n",
+            "public **\nprivate story/**\nnever *.psd\npublic story/end.md\n",
+            "public **\nprivate story/**\nnever *.psd\nprivate art/**\n",
+            "public **\nprivate stories/**\nnever *.psd\n",
+            "nonsense",
+        ] {
+            assert!(looser(old, loose).is_some(), "{loose}");
+        }
+        assert!(looser("", "public a\n").is_some());
+        assert_eq!(looser("", "private a\n"), None);
     }
 }

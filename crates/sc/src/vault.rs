@@ -21,7 +21,7 @@
 
 use crate::crypto::{self, CryptoError, Key, ObjectId};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -272,6 +272,15 @@ pub struct Vault {
     seen: Option<seen::Seen>,
 }
 
+/// Contents to store ([`Vault::put_all`]).
+pub enum Source<'a> {
+    /// In memory.
+    Bytes(&'a [u8]),
+    /// Read piece by piece when their turn comes. The function opens the
+    /// reader; a read error, also one at the end, stops the whole write.
+    Open(Box<dyn Fn() -> io::Result<Box<dyn Read + 'a>> + 'a>),
+}
+
 /// One entry in [`Vault::list`].
 #[derive(Debug, Serialize)]
 pub struct Entry {
@@ -279,6 +288,96 @@ pub struct Entry {
     pub name: String,
     /// Plaintext length in bytes.
     pub len: u64,
+}
+
+/// The vault error inside a read error from [`EntryReader`], or the read
+/// error itself.
+pub(crate) fn from_read(e: io::Error) -> VaultError {
+    e.downcast().unwrap_or_else(VaultError::Io)
+}
+
+/// Reads one entry ([`Vault::open_entry`]).
+pub struct EntryReader<'a> {
+    vault: &'a Vault,
+    /// Bytes the manifest says are still to come.
+    left: u64,
+    chunks: std::vec::IntoIter<String>,
+    now: io::Cursor<Vec<u8>>,
+}
+
+impl EntryReader<'_> {
+    /// Bytes still to come, as the manifest says.
+    pub fn left(&self) -> u64 {
+        self.left
+    }
+}
+
+impl Read for EntryReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let damaged = |why: &str| io::Error::other(VaultError::Corrupt(why.into()));
+        loop {
+            let n = self.now.read(buf)?;
+            if n > 0 || buf.is_empty() {
+                return Ok(n);
+            }
+            let Some(c) = self.chunks.next() else {
+                if self.left > 0 {
+                    return Err(damaged("entry shorter than its manifest"));
+                }
+                return Ok(0);
+            };
+            let data = parse_id(&c)
+                .and_then(|id| self.vault.get_object(&id, MAX_SEALED_CHUNK))
+                .map_err(io::Error::other)?;
+            self.left = self
+                .left
+                .checked_sub(data.len() as u64)
+                .ok_or_else(|| damaged("entry longer than its manifest"))?;
+            self.now = io::Cursor::new(data);
+        }
+    }
+}
+
+/// Objects one write has sealed and flushed, still under temporary names.
+/// They get their own names only once the whole write is known to be good,
+/// so one that fails (a file that changed while it was read, a rotated
+/// vault) leaves nothing. Taking objects back after they were placed would
+/// not do: another writer may have found one there and relied on it.
+#[derive(Default)]
+struct Unplaced {
+    ids: HashSet<ObjectId>,
+    /// Temporary and final path.
+    files: Vec<(PathBuf, PathBuf)>,
+}
+
+impl Unplaced {
+    /// Gives every object its name and flushes the directories, so an index
+    /// written after this never names an object a crash can take away.
+    fn place(mut self) -> io::Result<()> {
+        #[cfg(unix)]
+        let dirs: HashSet<PathBuf> = self
+            .files
+            .iter()
+            .filter_map(|(_, path)| path.parent().map(Path::to_path_buf))
+            .collect();
+        while let Some((tmp, path)) = self.files.last() {
+            retry_io(|| fs::rename(tmp, path))?;
+            self.files.pop();
+        }
+        #[cfg(unix)]
+        for d in dirs {
+            File::open(d)?.sync_all()?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Unplaced {
+    fn drop(&mut self) {
+        for (tmp, _) in &self.files {
+            let _ = fs::remove_file(tmp);
+        }
+    }
 }
 
 fn check_name(name: &str) -> Result<(), VaultError> {
@@ -321,12 +420,26 @@ pub(crate) fn retry_io<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T
 /// Writes `data` to `path` so that a crash leaves either the old file or the
 /// new one, never a partial file.
 pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
+    write_atomic_as(path, data, false)
+}
+
+/// [`write_atomic`]; with `owner_only`, nobody else on this computer may read
+/// the file (on Windows the folder decides).
+pub(crate) fn write_atomic_as(path: &Path, data: &[u8], owner_only: bool) -> io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     let mut rnd = [0u8; 8];
     getrandom::fill(&mut rnd).map_err(|_| io::Error::other("random failed"))?;
     let tmp = dir.join(format!(".tmp-{}", crypto::hex(&rnd)));
     let result = (|| {
-        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if owner_only {
+            std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        }
+        #[cfg(not(unix))]
+        let _ = owner_only;
+        let mut f = opts.open(&tmp)?;
         f.write_all(data)?;
         f.sync_all()?;
         drop(f);
@@ -905,18 +1018,24 @@ impl Vault {
     /// Stores one object and returns its id. Identical plaintext is stored
     /// once, but an existing copy is only trusted after it opens and matches;
     /// a damaged copy is replaced.
-    fn put_object(&self, plain: &[u8], made: &mut Vec<PathBuf>) -> Result<ObjectId, VaultError> {
+    /// Seals one object into `made`, unless the vault or `made` has it.
+    fn put_object(&self, plain: &[u8], made: &mut Unplaced) -> Result<ObjectId, VaultError> {
         let id = crypto::private_id(&self.ids, plain);
         let path = self.object_path(&id);
-        if path.exists() && self.get_object(&id, MAX_META).is_ok() {
+        if made.ids.contains(&id) || (path.exists() && self.get_object(&id, MAX_META).is_ok()) {
             return Ok(id);
         }
-        made.push(path.clone());
         let sealed = crypto::seal(&self.enc, &Self::aad(&id), &pad(plain))?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        write_atomic(&path, &sealed)?;
+        let dir = path.parent().expect("an object is in a shard");
+        fs::create_dir_all(dir)?;
+        let mut rnd = [0u8; 8];
+        getrandom::fill(&mut rnd).map_err(|_| io::Error::other("random failed"))?;
+        let tmp = dir.join(format!(".tmp-{}", crypto::hex(&rnd)));
+        made.files.push((tmp.clone(), path));
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(&sealed)?;
+        f.sync_all()?;
+        made.ids.insert(id);
         Ok(id)
     }
 
@@ -1021,15 +1140,9 @@ impl Vault {
         Ok(lock)
     }
 
-    /// Writes an entry's chunks and manifest; returns the manifest id. The
-    /// entry is not visible until the index names it.
-    /// Writes an entry's objects; `made` collects the paths this call
-    /// created, so a write that turns out stale can take them back.
-    fn store(
-        &self,
-        mut reader: impl Read,
-        made: &mut Vec<PathBuf>,
-    ) -> Result<ObjectId, VaultError> {
+    /// Writes an entry's chunks and manifest into `made`; returns the
+    /// manifest id. The entry is not visible until the index names it.
+    fn store(&self, mut reader: impl Read, made: &mut Unplaced) -> Result<ObjectId, VaultError> {
         let mut chunks = Vec::new();
         let mut len = 0u64;
         let mut buf = vec![0u8; CHUNK_SIZE];
@@ -1042,6 +1155,8 @@ impl Vault {
                 }
                 filled += n;
             }
+            // Short of a chunk only after a read gave nothing: the reader
+            // always sees its end, where it may still report an error.
             if filled == 0 {
                 break;
             }
@@ -1056,25 +1171,6 @@ impl Vault {
         self.put_object(&manifest, made)
     }
 
-    /// [`Vault::lock_for_write`] after objects were written outside the
-    /// lock. If the vault was rotated meanwhile, the objects just written
-    /// are sealed under the retired key: they are removed, so the rotated
-    /// vault holds nothing it cannot read (RV-1). Their ids are keyed by the
-    /// old key, so they cannot be any object the new vault uses.
-    fn locked_or_clean(&self, made: &[PathBuf]) -> Result<IndexLock, VaultError> {
-        match self.lock_for_write() {
-            Ok(l) => Ok(l),
-            Err(e) => {
-                if matches!(e, VaultError::Setup(ref m) if m.contains("open it again")) {
-                    for p in made {
-                        let _ = fs::remove_file(p);
-                    }
-                }
-                Err(e)
-            }
-        }
-    }
-
     /// Stores everything `reader` yields under `name`, replacing any old entry.
     /// Returns the index counter after the write.
     pub fn put(&self, name: &str, reader: impl Read) -> Result<u64, VaultError> {
@@ -1082,11 +1178,14 @@ impl Vault {
         // Checked again under the lock; this one avoids writing objects
         // under a stale key.
         self.ensure_current()?;
-        let mut made = Vec::new();
+        let mut made = Unplaced::default();
         let mid = self.store(reader, &mut made)?;
-        let _lock = self.locked_or_clean(&made)?;
+        // If the vault was rotated meanwhile this fails, and what was just
+        // sealed under the retired key goes with `made` (RV-1).
+        let _lock = self.lock_for_write()?;
         let mut index = self.read_index()?;
         index.counter = next_counter(index.counter)?;
+        made.place()?;
         index.entries.insert(name.to_string(), crypto::hex(&mid));
         self.write_index(&index)?;
         Ok(index.counter)
@@ -1095,18 +1194,39 @@ impl Vault {
     /// Stores many entries with one index write: all of them appear
     /// together, or (on any error) none do. Returns the index counter.
     pub fn put_many(&self, items: &[(String, &[u8])]) -> Result<u64, VaultError> {
+        let items: Vec<(String, Source)> = items
+            .iter()
+            .map(|(name, data)| (name.clone(), Source::Bytes(data)))
+            .collect();
+        self.put_all(&items)
+    }
+
+    /// [`Vault::put_many`] for contents of any size: each is read and sealed
+    /// chunk by chunk, so memory stays flat and no plaintext is written.
+    pub fn put_all(&self, items: &[(String, Source)]) -> Result<u64, VaultError> {
         for (name, _) in items {
             check_name(name)?;
         }
         self.ensure_current()?;
         let mut ids = Vec::with_capacity(items.len());
-        let mut made = Vec::new();
-        for (name, data) in items {
-            ids.push((name.clone(), self.store(*data, &mut made)?));
+        let mut made = Unplaced::default();
+        for (name, source) in items {
+            let mid = match source {
+                Source::Bytes(data) => self.store(*data, &mut made)?,
+                Source::Open(open) => open()
+                    .map_err(VaultError::Io)
+                    .and_then(|r| self.store(r, &mut made))
+                    .map_err(|e| match e {
+                        VaultError::Io(io) => from_read(io),
+                        e => e,
+                    })?,
+            };
+            ids.push((name.clone(), mid));
         }
-        let _lock = self.locked_or_clean(&made)?;
+        let _lock = self.lock_for_write()?;
         let mut index = self.read_index()?;
         index.counter = next_counter(index.counter)?;
+        made.place()?;
         for (name, mid) in ids {
             index.entries.insert(name, crypto::hex(&mid));
         }
@@ -1150,6 +1270,24 @@ impl Vault {
             ));
         }
         Ok(written)
+    }
+
+    /// Plaintext length of an entry.
+    pub fn len_of(&self, name: &str) -> Result<u64, VaultError> {
+        Ok(self.manifest(name)?.len)
+    }
+
+    /// The entry's plaintext as a reader, one checked chunk in memory at a
+    /// time. An entry longer or shorter than its manifest says is an error
+    /// from the read that notices.
+    pub fn open_entry(&self, name: &str) -> Result<EntryReader<'_>, VaultError> {
+        let m = self.manifest(name)?;
+        Ok(EntryReader {
+            vault: self,
+            left: m.len,
+            chunks: m.chunks.into_iter(),
+            now: io::Cursor::new(Vec::new()),
+        })
     }
 
     /// Removes an entry from the index. Its objects stay until a future
@@ -1253,6 +1391,93 @@ fn parse_id(hex: &str) -> Result<ObjectId, VaultError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Objects have only temporary names until a write is known to be good,
+    /// one for the same contents however often they come, and none at all
+    /// when it is not.
+    #[test]
+    fn a_write_places_nothing_before_it_is_good() {
+        let (d, _, v) = setup();
+        let files = || {
+            let mut out = Vec::new();
+            for shard in fs::read_dir(d.path().join("v/objects")).unwrap() {
+                for o in fs::read_dir(shard.unwrap().path()).unwrap() {
+                    out.push(o.unwrap().file_name().to_string_lossy().into_owned());
+                }
+            }
+            out
+        };
+        let was = files();
+        let zeros = vec![0u8; 3 * CHUNK_SIZE];
+        let store = || {
+            let mut made = Unplaced::default();
+            v.store(&zeros[..], &mut made).unwrap();
+            made
+        };
+        let made = store();
+        let now = files();
+        assert_eq!(now.len(), was.len() + 2, "a chunk and a manifest");
+        assert_eq!(now.iter().filter(|f| f.starts_with(".tmp-")).count(), 2);
+        drop(made);
+        assert_eq!(files().len(), was.len());
+        store().place().unwrap();
+        let now = files();
+        assert_eq!(now.len(), was.len() + 2);
+        assert!(!now.iter().any(|f| f.starts_with(".tmp-")));
+    }
+
+    /// T103 for the write a commit and a push make: when the keys change
+    /// while it seals its files, it is refused, and the vault holds nothing
+    /// sealed under the old key.
+    #[test]
+    fn a_commits_write_leaves_nothing_in_a_vault_rotated_meanwhile() {
+        let (d, k, v) = setup();
+        v.put("kept", &b"kept"[..]).unwrap();
+        let dir = d.path().join("v");
+        let new = Key::generate().unwrap();
+        let rotate_then_read = || -> io::Result<Box<dyn Read>> {
+            let other = Vault::open(&dir, &k).unwrap();
+            other.rotate(&new, None).unwrap();
+            Ok(Box::new(&b"sealed under the old key"[..]))
+        };
+        let items = [
+            ("one".to_string(), Source::Bytes(b"sealed before")),
+            ("two".to_string(), Source::Open(Box::new(rotate_then_read))),
+        ];
+        let r = v.put_all(&items);
+        assert!(matches!(r, Err(VaultError::Setup(_))), "{r:?}");
+        let v = Vault::open(&dir, &new).unwrap();
+        assert_eq!(v.verify().unwrap(), Vec::<String>::new());
+        let names: Vec<_> = v.list().unwrap().into_iter().map(|e| e.name).collect();
+        assert_eq!(names, ["kept"]);
+    }
+
+    /// An entry whose chunks hold more or less than its manifest says is
+    /// damaged, however it is read.
+    #[test]
+    fn an_entry_of_another_length_than_its_manifest_is_refused() {
+        let (_d, _, v) = setup();
+        v.put("a", &[7u8; 1000][..]).unwrap();
+        let chunks = v.manifest("a").unwrap().chunks;
+        for (len, fine) in [(999, false), (1000, true), (1001, false)] {
+            let chunks = chunks.clone();
+            let raw = serde_json::to_vec(&Manifest { len, chunks }).unwrap();
+            let mut made = Unplaced::default();
+            let id = v.put_object(&raw, &mut made).unwrap();
+            made.place().unwrap();
+            let mut index = v.read_index().unwrap();
+            index.entries.insert("b".into(), crypto::hex(&id));
+            index.counter = next_counter(index.counter).unwrap();
+            v.write_index(&index).unwrap();
+            let mut out = Vec::new();
+            let read = v.open_entry("b").unwrap().read_to_end(&mut out);
+            assert_eq!(read.is_ok(), fine, "{len}");
+            if let Err(e) = read {
+                assert!(matches!(from_read(e), VaultError::Corrupt(_)));
+            }
+            assert_eq!(v.get("b", io::sink()).is_ok(), fine, "{len}");
+        }
+    }
 
     fn setup() -> (tempfile::TempDir, Key, Vault) {
         let d = tempfile::tempdir().unwrap();

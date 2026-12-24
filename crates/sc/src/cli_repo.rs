@@ -3,9 +3,10 @@
 //! (secret, exposure, conflict, dirty tree, nothing to commit), 2 usage or setup.
 
 use clap::Subcommand;
-use sc::repo::{By, CommitOpts, Repo, RepoError};
+use sc::repo::{By, CommitOpts, Listed, LooksSecret, MAX_IN_MEMORY, Repo, RepoError};
 use sc::{config, merge, policy, vault};
 use serde_json::json;
+use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -15,7 +16,8 @@ pub struct Who {
     /// Person responsible (default: SC_PERSON, then the OS user name).
     #[arg(long, global = true)]
     person: Option<String>,
-    /// Agent making the change (default: SC_AGENT).
+    /// Agent making the change (default: SC_AGENT; in what `sc` starts, such as
+    /// a check, the agent it was started for).
     #[arg(long, global = true)]
     agent: Option<String>,
     /// The agent's model (default: SC_MODEL).
@@ -25,7 +27,11 @@ pub struct Who {
 
 impl Who {
     pub fn by(&self) -> By {
-        let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+        // Also one that is no text: an agent is not a person for that.
+        let env = |k: &str| {
+            let v = std::env::var_os(k)?.to_string_lossy().into_owned();
+            (!v.trim().is_empty()).then_some(v)
+        };
         let clean = |s: String| -> String {
             s.chars()
                 .filter(|c| !c.is_control() && !sc::text::is_format_char(*c))
@@ -40,7 +46,10 @@ impl Who {
                 .or_else(|| env("USERNAME"))
                 .or_else(|| env("USER"))
                 .map(clean),
-            agent: self.agent.clone().or_else(|| env("SC_AGENT")).map(clean),
+            agent: (self.agent.clone())
+                .or_else(|| env("SC_AGENT"))
+                .or_else(sc::started::agent)
+                .map(clean),
             model: self.model.clone().or_else(|| env("SC_MODEL")).map(clean),
         }
     }
@@ -62,6 +71,12 @@ pub enum GitCmd {
         /// Leave private files out when no vault is configured.
         #[arg(long)]
         skip_private: bool,
+        /// A person agrees that this lets everyone read what the rules here
+        /// kept closed.
+        #[arg(long)]
+        allow_exposure: bool,
+        #[command(flatten)]
+        secrets: SecretArgs,
         #[arg(long)]
         json: bool,
     },
@@ -100,6 +115,12 @@ pub enum RepoCmd {
         /// Remote directory (default: the one set with `sc remote`).
         #[arg(long)]
         to: Option<PathBuf>,
+        /// A person agrees that this lets everyone read what the rules here
+        /// kept closed.
+        #[arg(long)]
+        allow_exposure: bool,
+        #[command(flatten)]
+        secrets: SecretArgs,
         #[arg(long)]
         json: bool,
     },
@@ -121,6 +142,10 @@ pub enum RepoCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Branches waiting to land on `main`: each is merged with what is there,
+    /// tested like that, and lands only when every check passes. `main`
+    /// always works, and nobody merges by hand.
+    Queue(crate::cli_queue::QueueArgs),
     /// Lock files (art, audio, levels: anything that cannot be merged) so
     /// nobody else commits a change to them until you unlock. Locks live in
     /// the remote, so every clone sees them. Public files only for now.
@@ -169,6 +194,10 @@ pub enum RepoCmd {
         /// local commits on a `backup/...` branch.
         #[arg(long)]
         take_remote: bool,
+        /// A person agrees that this lets everyone read what the rules here
+        /// kept closed.
+        #[arg(long)]
+        allow_exposure: bool,
         #[arg(long)]
         json: bool,
     },
@@ -188,6 +217,8 @@ pub enum RepoCmd {
         /// Leave private files out when no vault is configured.
         #[arg(long)]
         skip_private: bool,
+        #[command(flatten)]
+        secrets: SecretArgs,
         #[arg(long)]
         json: bool,
     },
@@ -204,9 +235,15 @@ pub enum RepoCmd {
     Show {
         #[arg(default_value = "HEAD")]
         rev: String,
-        /// Include line diffs of text files.
+        /// Include line diffs of text files. With --json they are each
+        /// change's `patch`; `no_patch` says why a file has none: binary,
+        /// unreadable, too-large, or too-long (over 1 MiB of patch: read it
+        /// without --json).
         #[arg(short, long)]
         patch: bool,
+        /// Only this file. Repeat for more.
+        #[arg(long = "path", value_name = "FILE")]
+        paths: Vec<String>,
         #[arg(long)]
         json: bool,
     },
@@ -214,6 +251,12 @@ pub enum RepoCmd {
     Diff {
         from: Option<String>,
         to: Option<String>,
+        /// With --json: the line diffs too, as in `sc show`.
+        #[arg(short, long)]
+        patch: bool,
+        /// Only this file. Repeat for more.
+        #[arg(long = "path", value_name = "FILE")]
+        paths: Vec<String>,
         #[arg(long)]
         json: bool,
     },
@@ -242,12 +285,18 @@ pub enum RepoCmd {
         /// Show what the merge would do without changing anything.
         #[arg(long, conflicts_with = "abort")]
         preview: bool,
+        /// A person agrees that this lets everyone read what the rules here
+        /// kept closed.
+        #[arg(long)]
+        allow_exposure: bool,
         #[arg(long)]
         json: bool,
     },
     /// Forecast: how each other branch would merge into this one right now,
     /// so collisions show up while they are still cheap to avoid.
     Overlap {
+        /// Only this branch.
+        branch: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -267,6 +316,10 @@ pub enum RepoCmd {
     /// Undo the last move of the current branch. Files are not touched;
     /// running it again redoes.
     Undo {
+        /// A person agrees that this lets everyone read what the rules here
+        /// kept closed.
+        #[arg(long)]
+        allow_exposure: bool,
         #[arg(long)]
         json: bool,
     },
@@ -445,7 +498,7 @@ pub enum ApproverCmd {
     },
 }
 
-fn vault_opt() -> Result<Option<vault::Vault>, Box<dyn std::error::Error>> {
+pub fn vault_opt() -> Result<Option<vault::Vault>, Box<dyn std::error::Error>> {
     if std::env::var_os(config::VAULT_DIR).is_none() {
         return Ok(None);
     }
@@ -454,11 +507,11 @@ fn vault_opt() -> Result<Option<vault::Vault>, Box<dyn std::error::Error>> {
     Ok(Some(config::remember(vault::Vault::open(&dir, &key)?)?))
 }
 
-fn short(id: &str) -> &str {
+pub(crate) fn short(id: &str) -> &str {
     &id[..12.min(id.len())]
 }
 
-fn time(t: u64) -> String {
+pub(crate) fn time(t: u64) -> String {
     sc::repo::utc_time(t)
 }
 
@@ -642,6 +695,246 @@ fn here() -> Result<Repo, RepoError> {
     Repo::discover(Path::new("."))
 }
 
+/// What a person agreed to with `--allow-exposure`: they may not have been
+/// asked first. On stderr, beside the JSON too.
+pub(crate) fn say_opened(r: &Repo) {
+    for o in r.opened() {
+        eprintln!("sc: now public (confirmed): {o}");
+    }
+}
+
+/// What a person says of places that look like a secret.
+#[derive(clap::Args, Clone, Debug, Default)]
+pub struct SecretArgs {
+    /// A person lets one place through that looks like a secret and is none,
+    /// named as the refusal does. The journal keeps it. Once for each.
+    #[arg(long, value_name = "COMMIT:PATH:LINE:COLUMN")]
+    pub allow_secret: Vec<String>,
+    /// The same for every place in FILE, a list that --list-secrets wrote and
+    /// a person read through. It names them all and asks for a yes first.
+    #[arg(long, value_name = "FILE")]
+    pub allow_secrets_in: Option<PathBuf>,
+    /// If this is refused for what looks like secrets, write where each is to
+    /// FILE (a new one), for a person to read through.
+    #[arg(long, value_name = "FILE")]
+    pub list_secrets: Option<PathBuf>,
+}
+
+/// What to say below a refusal.
+pub enum Hint {
+    /// It says itself how to go on.
+    Said,
+    /// The command that takes [`SecretArgs`].
+    Command(&'static str),
+}
+
+impl SecretArgs {
+    /// The list the person gave, once they said yes to what it names. `page`
+    /// gives the address of a place in a commit (and file, and line), if it has
+    /// one: the list may name no other.
+    pub fn listed(
+        &self,
+        by: &By,
+        page: impl Fn(&str, &str, usize) -> Option<String>,
+    ) -> Result<Vec<Listed>, RepoError> {
+        let Some(p) = &self.allow_secrets_in else {
+            return Ok(vec![]);
+        };
+        let text = std::fs::read_to_string(p)
+            .map_err(|e| RepoError::Usage(format!("{}: {e}", p.display())))?;
+        let all = sc::repo::read_list(&text).map_err(|line| {
+            RepoError::Usage(format!(
+                "{}: line {line} is not of a list that --list-secrets wrote",
+                p.display()
+            ))
+        })?;
+        for l in all.iter().filter(|l| l.page.is_some()) {
+            let mut at = l.name.splitn(4, ':');
+            let (id, path, line) = (at.next(), at.next(), at.next());
+            let right = id.zip(path).zip(line.and_then(|l| l.parse().ok()));
+            if l.page != right.and_then(|((id, path), line)| page(id, path, line)) {
+                return Err(RepoError::Usage(format!(
+                    "{}: the address beside {} is not that of this place. Somebody changed the list. Write a new one, and look again",
+                    p.display(),
+                    sc::access::clean_line(&l.name)
+                )));
+            }
+        }
+        // An agent is refused for using a list at all.
+        if by.agent.is_none() && !all.is_empty() {
+            let (mut out, answer) = (std::io::stderr(), std::io::stdin());
+            // What a pipe or a file says, nobody typed; and where the names go
+            // elsewhere, nobody saw them.
+            let seen = answer.is_terminal() && out.is_terminal();
+            if !seen || !agrees(&all, &mut out, &mut answer.lock())? {
+                return Err(RepoError::Usage(
+                    "nothing was let in, as nobody typed yes at a terminal. Run it yourself and answer the question".into(),
+                ));
+            }
+        }
+        Ok(all)
+    }
+
+    fn give(&self, r: &mut Repo, by: &By) -> Result<(), RepoError> {
+        r.allow_secrets(self.allow_secret.clone());
+        r.allow_listed(self.listed(by, |_, _, _| None)?);
+        Ok(())
+    }
+
+    /// After a refusal: writes the list, or says how to get it.
+    fn after(&self, e: RepoError, found: &[LooksSecret], hint: Hint) -> RepoError {
+        self.tell(found, hint, |_| None);
+        e
+    }
+
+    /// The same, where each place has a page to look at.
+    pub fn tell(
+        &self,
+        found: &[LooksSecret],
+        hint: Hint,
+        link: impl Fn(&LooksSecret) -> Option<String>,
+    ) {
+        if found.is_empty() {
+            return;
+        }
+        // What came in is here, and a merge of it waits. That is a commit's.
+        let waits = found.iter().all(|f| f.commit.is_none());
+        let hint = match hint {
+            Hint::Command(_) if waits => Hint::Command("sc commit"),
+            h => h,
+        };
+        if let Some(p) = &self.list_secrets {
+            let cmd = match hint {
+                Hint::Said => "sc push",
+                Hint::Command(c) => c,
+            };
+            let list = sc::repo::write_list(found, link);
+            let new = std::fs::File::create_new(p);
+            match new.and_then(|mut f| std::io::Write::write_all(&mut f, list.as_bytes())) {
+                Ok(()) => {
+                    eprintln!(
+                        "sc: wrote {} place(s) to {}. A person reads it through, then runs `{cmd}` with --allow-secrets-in and that file",
+                        found.len(),
+                        p.display()
+                    );
+                    if cmd == "sc git import" {
+                        eprintln!(
+                            "sc: to look at one that is not in the newest version, run `git show COMMIT:PATH` where it comes from"
+                        );
+                    }
+                }
+                Err(e) => eprintln!("sc: the list was not written to {}: {e}", p.display()),
+            }
+            return;
+        }
+        let Hint::Command(cmd) = hint else { return };
+        const SHOWN: usize = 5;
+        for f in found.iter().take(SHOWN) {
+            let at = match &f.name {
+                Some(n) => n.clone(),
+                None => sc::access::clean_line(&f.path),
+            };
+            eprintln!("sc:   {at} ({})", f.what);
+        }
+        if found.len() > SHOWN {
+            eprintln!("sc:   and {} more place(s)", found.len() - SHOWN);
+        }
+        eprintln!(
+            "sc: if none is a real secret, a person can say so: `{cmd} --list-secrets FILE` writes all of them down to look at, `--allow-secrets-in FILE` says yes to those in it, `--allow-secret NAME` to one"
+        );
+    }
+}
+
+/// A name for a person to compare: as it is when it is plain, and else in
+/// quotes with what shows nothing written out. So two that differ look
+/// different, and none can pass for what stands around it.
+fn shown(name: &str) -> String {
+    let plain = |c: char| c.is_ascii_graphic() && !matches!(c, '"' | '\'' | '\\' | '(' | ')' | ',');
+    if name.chars().all(plain) {
+        return name.into();
+    }
+    let mut out = String::from("\"");
+    let mut last = None;
+    for c in name.chars() {
+        // A row of spaces could push the rest out of sight.
+        let hides = sc::text::is_invisible(c) || c == ' ' && last == Some(' ');
+        match hides {
+            true => out.extend(c.escape_unicode()),
+            false => out.extend(c.escape_debug()),
+        }
+        last = Some(c);
+    }
+    out + "\""
+}
+
+/// Names every place in the list that is about to be used, and asks for a yes.
+/// Somebody can have put another list, as true, where the person's was: what
+/// they did not see there they see here, before anything comes in.
+fn agrees(
+    all: &[Listed],
+    out: &mut impl Write,
+    answer: &mut impl BufRead,
+) -> std::io::Result<bool> {
+    let n = all.len();
+    let mut ask = format!("sc: this lets in what looks like a secret, at {n} place(s):\n");
+    for l in all {
+        ask += &format!("sc:   {}", shown(&l.name));
+        if let Some(w) = &l.what {
+            let kinds: Vec<String> = w.split(", ").map(shown).collect();
+            ask += &format!(" ({})", kinds.join(", "));
+        }
+        if let Some(o) = &l.same_as {
+            ask += &format!(", the same as {}", shown(o));
+        } else if let Some(p) = &l.page {
+            ask += &format!("\nsc:     {}", shown(p));
+        }
+        ask.push('\n');
+    }
+    ask += &format!(
+        "sc: are these {n} the ones you looked at, and none is a real secret? Type yes to let all {n} in: "
+    );
+    out.write_all(ask.as_bytes())?;
+    out.flush()?;
+    let mut said = String::new();
+    answer.take(64).read_line(&mut said)?;
+    writeln!(out)?;
+    Ok(said.trim() == "yes")
+}
+
+/// What the journal keeps of a yes, its name as in the question.
+fn note_shown(note: &str) -> String {
+    let note = sc::repo::note_text(note);
+    // The kinds and the contents come after the name, each in brackets.
+    let ends: Vec<usize> = note.rmatch_indices(" (").map(|(i, _)| i).take(2).collect();
+    match ends[..] {
+        [_, name] => shown(&note[..name]) + &sc::access::clean_line(&note[name..]),
+        _ => sc::access::clean_line(&note),
+    }
+}
+
+/// Says what a person's yes was used for: a list can be long.
+pub fn say_let_in(all: &[String], journal: &str) {
+    const SHOWN: usize = 20;
+    for f in all.iter().take(SHOWN) {
+        eprintln!("sc: let through, and noted in {journal}: {}", note_shown(f));
+    }
+    if all.len() > SHOWN {
+        eprintln!(
+            "sc: and {} more, all in `sc journal` there",
+            all.len() - SHOWN
+        );
+    }
+}
+
+/// [`here`], and whether a person agrees to what this lets everyone read.
+fn here_with(allow_exposure: bool) -> Result<Repo, RepoError> {
+    let mut r = here()?;
+    if allow_exposure {
+        r.confirm_exposure();
+    }
+    Ok(r)
+}
+
 fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
     let by = who.by();
     match cmd {
@@ -670,8 +963,15 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 },
             }
         }
-        RepoCmd::Push { branch, to, json } => {
-            let r = here()?;
+        RepoCmd::Push {
+            branch,
+            to,
+            allow_exposure,
+            secrets,
+            json,
+        } => {
+            let mut r = here_with(allow_exposure)?;
+            secrets.give(&mut r, &by)?;
             let remote = to
                 .or_else(|| r.remote())
                 .ok_or("no remote: pass --to <directory> or set one with `sc remote`")?;
@@ -681,8 +981,12 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             };
             let v = vault_opt()?;
             let rv = remote_vault(&remote, true)?;
-            let res = r.push(&remote, &branch, &by, v.as_ref(), rv.as_ref())?;
+            let res = r
+                .push(&remote, &branch, &by, v.as_ref(), rv.as_ref())
+                .map_err(|e| secrets.after(e, &r.secrets_found(), Hint::Said))?;
             sync_report(&res, json, "to")?;
+            say_opened(&r);
+            say_let_in(&r.secrets_let_in(), "the remote's journal");
         }
         RepoCmd::Land {
             branch,
@@ -711,6 +1015,7 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 }
             }
         }
+        RepoCmd::Queue(args) => return crate::cli_queue::run(args, who),
         RepoCmd::Lock { paths, note, json } => {
             let r = here()?;
             let paths: Vec<String> = paths.iter().map(|p| repo_path(&r, p)).collect();
@@ -794,15 +1099,22 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             src,
             branches,
             skip_private,
+            allow_exposure,
+            secrets,
             json,
         }) => {
-            let r = here()?;
+            let mut r = here_with(allow_exposure)?;
+            secrets.give(&mut r, &by)?;
             let v = vault_opt()?;
             let opts = sc::repo::ImportOpts {
                 branches,
                 skip_private,
             };
-            let res = r.import_git(&src, &opts, &by, v.as_ref())?;
+            let res = r.import_git(&src, &opts, &by, v.as_ref()).map_err(|e| {
+                secrets.after(e, &r.secrets_found(), Hint::Command("sc git import"))
+            })?;
+            say_opened(&r);
+            say_let_in(&r.secrets_let_in(), "the journal");
             if json {
                 println!("{}", serde_json::to_string(&res)?);
             } else {
@@ -831,6 +1143,12 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                         res.signatures_dropped
                     );
                 }
+                for a in &res.asks {
+                    eprintln!("sc: {a}");
+                }
+            }
+            if !res.asks.is_empty() {
+                return Ok(ExitCode::from(1));
             }
         }
         RepoCmd::Git(GitCmd::Export {
@@ -870,9 +1188,10 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             branch,
             from,
             take_remote,
+            allow_exposure,
             json,
         } => {
-            let r = here()?;
+            let r = here_with(allow_exposure)?;
             let remote = from
                 .or_else(|| r.remote())
                 .ok_or("no remote: pass --from <directory> or set one with `sc remote`")?;
@@ -884,6 +1203,7 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             let rv = remote_vault(&remote, false)?;
             let res = r.pull(&remote, &branch, take_remote, &by, v.as_ref(), rv.as_ref())?;
             sync_report(&res, json, "from")?;
+            say_opened(&r);
             if res.outcome == "diverged" {
                 return Ok(ExitCode::from(1));
             }
@@ -917,7 +1237,7 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             if json {
                 println!(
                     "{}",
-                    json!({ "branch": branch, "head": r.head()?, "merging": merging, "changes": changes })
+                    json!({ "root": r.root().to_string_lossy(), "branch": branch, "head": r.head()?, "merging": merging, "merging_commit": r.merging_commit(), "changes": changes })
                 );
             } else {
                 println!("on branch {branch}");
@@ -954,13 +1274,16 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             message,
             allow_exposure,
             skip_private,
+            secrets,
             json,
         } => {
             if message.trim().is_empty() {
                 return Err("give a message with -m: say why, not just what".into());
             }
-            let r = here()?;
+            let mut r = here()?;
+            secrets.give(&mut r, &by)?;
             let v = vault_opt()?;
+            crate::cli_env::no_leaks(&r, &message)?;
             let res = r.commit(
                 &CommitOpts {
                     message,
@@ -969,7 +1292,10 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                     skip_private,
                 },
                 v.as_ref(),
-            )?;
+            );
+            let res =
+                res.map_err(|e| secrets.after(e, &r.secrets_found(), Hint::Command("sc commit")))?;
+            say_let_in(&r.secrets_let_in(), "the journal");
             if json {
                 println!("{}", serde_json::to_string(&res)?);
             } else {
@@ -993,6 +1319,12 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 }
                 for p in &res.exposed {
                     println!("  now public (confirmed): {p}");
+                }
+                for o in &res.opened {
+                    println!("  now public for files to come (confirmed): {o}");
+                }
+                for p in &res.no_longer_never {
+                    println!("  now stored, encrypted (confirmed): {p}");
                 }
                 if !res.integrity.is_empty() {
                     println!("  test integrity (see `sc integrity HEAD`):");
@@ -1034,18 +1366,29 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                     );
                     println!("    {}", c.message.lines().next().unwrap_or(""));
                     if !c.exposed.is_empty() {
-                        println!("    made public: {}", c.exposed.join(", "));
+                        match c.exposed == [crate::policy::POLICY_FILE] {
+                            true => println!("    opened the rules for files to come"),
+                            false => println!("    made public: {}", c.exposed.join(", ")),
+                        }
                     }
                 }
             }
         }
-        RepoCmd::Show { rev, patch, json } => {
+        RepoCmd::Show {
+            rev,
+            patch,
+            paths,
+            json,
+        } => {
             let r = here()?;
             let v = vault_opt()?;
             let id = r.resolve(&rev)?;
             let c = r.read_commit(&id)?;
-            let changes = r.diff(c.parents.first().map(String::as_str), &id, v.as_ref())?;
+            let mut changes = r.diff(c.parents.first().map(String::as_str), &id, v.as_ref())?;
+            only(&r, &mut changes, &paths);
             if json {
+                let from = c.parents.first().map(String::as_str);
+                let changes = changes_json(&r, from, Some(&id), &changes, patch, v.as_ref())?;
                 println!("{}", json!({ "id": id, "commit": c, "changes": changes }));
             } else {
                 println!("commit {id}");
@@ -1064,20 +1407,29 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 println!("\n    {}\n", c.message.replace('\n', "\n    "));
                 changes_text(&changes);
                 if patch {
-                    print_patches(
-                        &r,
-                        c.parents.first().map(String::as_str),
-                        Some(&id),
-                        &changes,
-                        v.as_ref(),
-                    )?;
+                    print!(
+                        "{}",
+                        patches(
+                            &r,
+                            c.parents.first().map(String::as_str),
+                            Some(&id),
+                            &changes,
+                            v.as_ref(),
+                        )
+                    );
                 }
             }
         }
-        RepoCmd::Diff { from, to, json } => {
+        RepoCmd::Diff {
+            from,
+            to,
+            patch,
+            paths,
+            json,
+        } => {
             let r = here()?;
             let v = vault_opt()?;
-            let (a, b, changes) = match (from, to) {
+            let (a, b, mut changes) = match (from, to) {
                 (None, _) => (r.head()?, None, r.status()?),
                 (Some(f), None) => {
                     let f = r.resolve(&f)?;
@@ -1096,10 +1448,16 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                     (Some(f), Some(t), ch)
                 }
             };
+            only(&r, &mut changes, &paths);
             if json {
+                let changes =
+                    changes_json(&r, a.as_deref(), b.as_deref(), &changes, patch, v.as_ref())?;
                 println!("{}", json!({ "from": a, "to": b, "changes": changes }));
             } else {
-                print_patches(&r, a.as_deref(), b.as_deref(), &changes, v.as_ref())?;
+                print!(
+                    "{}",
+                    patches(&r, a.as_deref(), b.as_deref(), &changes, v.as_ref())
+                );
             }
         }
         RepoCmd::Cat { rev, path } => {
@@ -1107,6 +1465,7 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             let v = vault_opt()?;
             let id = r.resolve(&rev)?;
             let data = r.read_file(&id, &path, v.as_ref())?;
+            r.shown(&id, &path, v.as_ref())?;
             use std::io::Write;
             std::io::stdout().lock().write_all(&data)?;
         }
@@ -1146,9 +1505,10 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             branch,
             abort,
             preview,
+            allow_exposure,
             json,
         } => {
-            let r = here()?;
+            let r = here_with(allow_exposure)?;
             let v = vault_opt()?;
             if abort {
                 r.merge_abort(v.as_ref())?;
@@ -1159,8 +1519,20 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             let res = if preview {
                 r.merge_preview(&branch, v.as_ref())?
             } else {
-                r.merge(&branch, &by, v.as_ref())?
+                r.merge(&branch, &by, v.as_ref()).map_err(|e| {
+                    // One that only moves the branch cannot be answered here.
+                    let named = r.secrets_found().iter().any(|f| f.name.is_some());
+                    match named {
+                        true => SecretArgs::default().after(
+                            e,
+                            &r.secrets_found(),
+                            Hint::Command("sc commit"),
+                        ),
+                        false => e,
+                    }
+                })?
             };
+            say_opened(&r);
             if json {
                 println!("{}", serde_json::to_string(&res)?);
             } else {
@@ -1203,10 +1575,10 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 return Ok(ExitCode::from(1));
             }
         }
-        RepoCmd::Overlap { json } => {
+        RepoCmd::Overlap { branch, json } => {
             let r = here()?;
             let v = vault_opt()?;
-            let f = r.overlap(v.as_ref())?;
+            let f = r.overlap_of(branch.as_deref(), v.as_ref())?;
             if json {
                 println!("{}", serde_json::to_string(&f)?);
             } else if f.is_empty() {
@@ -1231,14 +1603,20 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
         }
         RepoCmd::Conflicts { json } => {
             let r = here()?;
-            let c = r.conflicts();
+            let c = r.conflicts_now()?;
             if json {
                 println!("{}", serde_json::to_string(&c)?);
             } else if c.is_empty() {
                 println!("no recorded conflicts");
             } else {
-                for c in &c {
-                    println!("{} ({})", c.path, c.kind);
+                for now in &c {
+                    let c = &now.conflict;
+                    let by_hand = if now.edited && !now.marks {
+                        ", edited: `sc commit` takes it as it is"
+                    } else {
+                        ""
+                    };
+                    println!("{} ({}{by_hand})", c.path, c.kind);
                     println!("  {}", c.hint);
                     for (side, list) in [("ours", &c.ours_by), ("theirs", &c.theirs_by)] {
                         for i in list.iter() {
@@ -1283,10 +1661,14 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 println!("settled; {left} file(s) still in conflict (`sc conflicts`)");
             }
         }
-        RepoCmd::Undo { json } => {
-            let r = here()?;
+        RepoCmd::Undo {
+            allow_exposure,
+            json,
+        } => {
+            let r = here_with(allow_exposure)?;
             let v = vault_opt()?;
             let e = r.undo(&by, v.as_ref())?;
+            say_opened(&r);
             if json {
                 println!(
                     "{}",
@@ -1320,6 +1702,12 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                         e.new.as_deref().map_or("-", short),
                         e.by.display()
                     );
+                    for f in &e.secrets_allowed {
+                        println!(
+                            "      let through though it looks like a secret: {}",
+                            note_shown(f)
+                        );
+                    }
                 }
             }
         }
@@ -1399,6 +1787,10 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                             f.line,
                             f.column
                         );
+                    }
+                    if l.more > 0 {
+                        let c = short(&l.commit);
+                        println!("LEAK {} in commit {c}: and {} more", l.path, l.more);
                     }
                 }
                 println!(
@@ -1565,11 +1957,12 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
         RepoCmd::Hook {
             cmd: HookCmd::Install { force },
         } => {
+            use std::io::Write as _;
             let dir = git(&["rev-parse", "--git-path", "hooks"])?;
             let dir = PathBuf::from(String::from_utf8_lossy(&dir).trim());
             std::fs::create_dir_all(&dir)?;
             let hook = dir.join("pre-commit");
-            if hook.exists() && !force {
+            if std::fs::symlink_metadata(&hook).is_ok() && !force {
                 return Err(format!(
                     "{} already exists; add `sc guard` to it yourself, or pass --force to replace it",
                     hook.display()
@@ -1583,7 +1976,16 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 "#!/bin/sh\n# Installed by `sc hook install`: blocks secrets and key files before they reach Git.\nexec \"{}\" guard\n",
                 exe.replace('"', "\\\"")
             );
-            std::fs::write(&hook, body)?;
+            if std::fs::symlink_metadata(&hook).is_ok_and(|m| m.is_symlink()) {
+                // The link goes, not what it leads to.
+                std::fs::remove_file(&hook)?;
+            }
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&hook)?
+                .write_all(body.as_bytes())?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -1797,43 +2199,131 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
     Ok(ExitCode::SUCCESS)
 }
 
-fn print_patches(
+/// Keeps the changes to `paths`; no paths keeps them all.
+fn only(r: &Repo, changes: &mut Vec<sc::repo::Change>, paths: &[String]) {
+    if !paths.is_empty() {
+        let changed = |p: &String| changes.iter().any(|c| c.path == *p);
+        // First as it is named: that file may be a link by now, and what the
+        // link leads to is another file.
+        let want: Vec<String> = paths
+            .iter()
+            .map(|p| {
+                as_named(r, p)
+                    .filter(changed)
+                    .unwrap_or_else(|| repo_path(r, p))
+            })
+            .collect();
+        changes.retain(|c| want.contains(&c.path));
+    }
+}
+
+/// A path as typed, from the current directory, as a repository path with no
+/// link inside the repository followed. The way to the repository may lead
+/// through links, and need not be written as the system writes it. None
+/// outside the repository.
+fn as_named(r: &Repo, p: &str) -> Option<String> {
+    let cwd = std::env::current_dir().ok()?;
+    let root = std::fs::canonicalize(r.root()).ok()?;
+    let named = lexical(&cwd.join(p.replace('\\', "/")));
+    // The outermost: further in, a link may lead back to the repository.
+    let top = named
+        .ancestors()
+        .filter(|a| std::fs::canonicalize(a).is_ok_and(|a| a == root))
+        .last()?;
+    named.strip_prefix(top).ok().map(slash_join)
+}
+
+/// The changes as data, each with its lines when `patch` asks for them.
+fn changes_json(
+    r: &Repo,
+    from: Option<&str>,
+    to: Option<&str>,
+    changes: &[sc::repo::Change],
+    patch: bool,
+    v: Option<&vault::Vault>,
+) -> Result<serde_json::Value, serde_json::Error> {
+    let mut all = Vec::with_capacity(changes.len());
+    for c in changes {
+        let mut j = serde_json::to_value(c)?;
+        if patch {
+            match patch_of(r, from, to, c, v) {
+                Ok(text) if text.len() > MAX_JSON_PATCH => j["no_patch"] = "too-long".into(),
+                Ok(text) => j["patch"] = text.into(),
+                Err(why) => j["no_patch"] = why.into(),
+            }
+        }
+        all.push(j);
+    }
+    Ok(all.into())
+}
+
+/// The changes as one patch.
+pub fn patches(
     r: &Repo,
     from: Option<&str>,
     to: Option<&str>,
     changes: &[sc::repo::Change],
     v: Option<&vault::Vault>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> String {
+    let mut out = String::new();
     for c in changes {
-        let old = match from {
-            Some(f) if c.change != "added" => r.read_file(f, &c.path, v).ok(),
-            _ => None,
-        };
-        let new = match to {
-            Some(t) if c.change != "deleted" => r.read_file(t, &c.path, v).ok(),
-            None if c.change != "deleted" => std::fs::read(r.root().join(&c.path)).ok(),
-            _ => None,
-        };
-        let text = |d: &Option<Vec<u8>>| -> Option<String> {
-            match d {
-                None => Some(String::new()),
-                Some(b) if !b.contains(&0) => String::from_utf8(b.clone()).ok(),
-                _ => None,
-            }
-        };
-        match (text(&old), text(&new)) {
-            (Some(a), Some(b)) => print!(
-                "{}",
-                merge::unified(&a, &b, &format!("a/{}", c.path), &format!("b/{}", c.path))
-            ),
-            _ => println!("binary file {} {}", c.path, c.change),
-        }
+        out.push_str(&match patch_of(r, from, to, c, v) {
+            Ok(text) => text,
+            Err(TOO_LARGE) => format!("file too large to compare {} {}\n", c.path, c.change),
+            Err(UNREADABLE) => format!("could not read {} {}\n", c.path, c.change),
+            Err(_) => format!("binary file {} {}\n", c.path, c.change),
+        });
     }
-    Ok(())
+    out
+}
+
+/// A longer patch would only stall whoever parses the whole answer.
+const MAX_JSON_PATCH: usize = 1 << 20;
+const TOO_LARGE: &str = "too-large";
+const UNREADABLE: &str = "unreadable";
+const BINARY: &str = "binary";
+
+/// One changed file's line diff, or why it has none.
+fn patch_of(
+    r: &Repo,
+    from: Option<&str>,
+    to: Option<&str>,
+    c: &sc::repo::Change,
+    v: Option<&vault::Vault>,
+) -> Result<String, &'static str> {
+    // A side too large to hold is no text to compare, not an empty file; nor
+    // is one that cannot be read.
+    let stored = |rev: &str| {
+        r.read_file(rev, &c.path, v).map_err(|e| match e {
+            RepoError::TooLarge(..) => TOO_LARGE,
+            _ => UNREADABLE,
+        })
+    };
+    let old = match from {
+        Some(f) if c.change != "added" => stored(f)?,
+        _ => Vec::new(),
+    };
+    let new = match to {
+        _ if c.change == "deleted" => Vec::new(),
+        Some(t) => stored(t)?,
+        None => r
+            .read_working(&c.path, MAX_IN_MEMORY)
+            .map_err(|_| UNREADABLE)?
+            .ok_or(TOO_LARGE)?,
+    };
+    let text = |b: Vec<u8>| {
+        if b.contains(&0) {
+            return Err(BINARY);
+        }
+        String::from_utf8(b).map_err(|_| BINARY)
+    };
+    let (old, new) = (text(old)?, text(new)?);
+    let (a, b) = (format!("a/{}", c.path), format!("b/{}", c.path));
+    Ok(merge::unified(&old, &new, &a, &b))
 }
 
 fn git(args: &[&str]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let out = std::process::Command::new("git")
+    let out = sc::started::program("git")
         .args(args)
         .output()
         .map_err(|e| format!("could not run git: {e}"))?;
@@ -1872,8 +2362,11 @@ fn guard(json: bool) -> Res {
         let as_public =
             policy::check_file(&policy::Policy::parse("public **")?, &path, Some(&data));
         match (r.class, as_public.verdict) {
+            // Left by a checkout that was cut off. Its name says nothing of
+            // the file it was to be, which may be a private one.
+            _ if path.split('/').any(policy::is_staged) => blocked.push(json!({ "path": path, "reason": "half-written by an sc command that was cut off, and may be private: never commit it. The next sc command that changes the repository removes it" })),
             (policy::Class::Never, _) => blocked.push(json!({ "path": path, "reason": "key, .env or credential file: never commit it" })),
-            (_, policy::Verdict::Block) => blocked.push(json!({ "path": path, "reason": as_public.reason, "findings": as_public.findings })),
+            (_, policy::Verdict::Block) => blocked.push(json!({ "path": path, "reason": as_public.reason, "findings": as_public.findings, "more": as_public.more })),
             (policy::Class::Private, _) if has_policy => warned.push(json!({ "path": path, "reason": ".sc-visibility marks it private, but Git stores it in plaintext" })),
             _ => {}
         }
@@ -2002,7 +2495,7 @@ fn print_findings(findings: &[sc::integrity::Finding]) {
 /// The vault that travels with a remote: `<remote>/vault`, opened with the
 /// same key as the local one. It holds only ciphertext. Created on the
 /// first push when the local vault is configured.
-fn remote_vault(
+pub(crate) fn remote_vault(
     remote: &Path,
     create: bool,
 ) -> Result<Option<vault::Vault>, Box<dyn std::error::Error>> {
@@ -2054,4 +2547,101 @@ fn sync_report(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn asked(all: &[Listed], answer: &str) -> (bool, String) {
+        let mut out = Vec::new();
+        let yes = agrees(all, &mut out, &mut answer.as_bytes()).unwrap();
+        (yes, String::from_utf8(out).unwrap())
+    }
+
+    /// T44: only `yes` is one, and the question says how many it is about.
+    #[test]
+    fn t44_only_yes_lets_a_list_in() {
+        let all = ["c:a.py:1:1", "c:b.py:2:3"].map(|n| Listed::from(n.to_string()));
+        for (said, is) in [
+            ("yes\n", true),
+            ("yes\r\n", true),
+            (" yes ", true),
+            ("", false),
+            ("\n", false),
+            ("y\n", false),
+            ("YES\n", false),
+            ("yes and no\n", false),
+            ("no\nyes\n", false),
+        ] {
+            let (yes, out) = asked(&all, said);
+            assert_eq!(yes, is, "{said:?}");
+            assert!(
+                out.contains("sc:   c:a.py:1:1\nsc:   c:b.py:2:3\n"),
+                "{out}"
+            );
+            assert!(out.trim_end().ends_with("to let all 2 in:"), "{out}");
+        }
+        let long = format!("{}yes\n", " ".repeat(64));
+        assert!(!asked(&all, &long).0);
+    }
+
+    /// The lines after the yes show a name as the question did.
+    #[test]
+    fn t44_a_note_shows_the_same_name() {
+        let blob = "ab".repeat(32);
+        for (name, is) in [
+            ("c:a.py:1:1", "c:a.py:1:1"),
+            ("c:a\u{fe0f} (jwt).py:1:1", r#""c:a\u{fe0f} (jwt).py:1:1""#),
+        ] {
+            assert_eq!(
+                note_shown(&format!("{name} (jwt, pem) (contents {blob})")),
+                format!("{is} (jwt, pem) (contents abababababab)")
+            );
+        }
+        assert_eq!(note_shown("a\u{1b}[2Kb"), "a [2Kb");
+    }
+
+    /// T44: no name wipes another from the screen, passes for what stands
+    /// around it, or looks like another one.
+    #[test]
+    fn t44_names_in_the_question_are_what_they_are() {
+        for (name, is) in [
+            ("c:a/b-c_1.py:1:1", "c:a/b-c_1.py:1:1"),
+            ("\u{1b}[1A\u{1b}[2Kx", r#""\u{1b}[1A\u{1b}[2Kx""#),
+            ("a\rb", r#""a\rb""#),
+            ("\u{202e}yp", r#""\u{202e}yp""#),
+            ("a\u{fe0f}.py", r#""a\u{fe0f}.py""#),
+            ("a\u{3164}.py", r#""a\u{3164}.py""#),
+            ("a\u{338}.py", r#""a\u{338}.py""#),
+            ("a\u{a0}b", r#""a\u{a0}b""#),
+            ("a  b", r#""a \u{20}b""#),
+            ("m\u{430}de.py", "\"m\u{430}de.py\""),
+            ("h\u{e9}.py", "\"h\u{e9}.py\""),
+            (r#"a"b"#, r#""a\"b""#),
+            (
+                "m.py (jwt), the same as t.py",
+                "\"m.py (jwt), the same as t.py\"",
+            ),
+        ] {
+            assert_eq!(shown(name), is, "{name:?}");
+            // Everywhere a line of the list says something.
+            let l = Listed {
+                name: name.into(),
+                what: Some(format!("jwt, {name}")),
+                same_as: Some(name.into()),
+                ..Default::default()
+            };
+            let page = Listed {
+                page: Some(name.into()),
+                ..Listed::from("x".to_string())
+            };
+            let out = asked(&[l, page], "").1;
+            let odd = |c: char| c != '\n' && (c.is_control() || sc::text::is_invisible(c));
+            assert!(!out.contains(odd), "{out:?}");
+            // Kinds are apart by a comma, so each part of it is in quotes there.
+            let times = if name.contains(", ") { 3 } else { 4 };
+            assert_eq!(out.matches(is).count(), times, "{out}");
+        }
+    }
 }

@@ -357,6 +357,90 @@ fn conflicts_are_data_with_who_and_why_and_can_be_resolved_by_command() {
     assert!(e.repo.merging().is_none());
 }
 
+/// `path: marks edited` for each conflict, as `sc conflicts` has them.
+fn stands(e: &Env) -> Vec<String> {
+    let c = e.repo.conflicts_now().unwrap();
+    c.iter()
+        .map(|c| format!("{}: {} {}", c.conflict.path, c.marks, c.edited))
+        .collect()
+}
+
+#[test]
+fn a_conflict_settled_by_hand_is_told_from_one_that_waits() {
+    let e = env("public **\n");
+    two_sides(
+        &e,
+        &[
+            ("a.txt", "top\nx\nbottom\n"),
+            ("b.bin", "\u{0}base"),
+            ("d.txt", "there"),
+            ("m.txt", "long enough to be known again after a move"),
+        ],
+        &[
+            ("a.txt", Some("top\nours\nbottom\n")),
+            ("b.bin", Some("\u{0}ours")),
+            ("d.txt", None),
+            ("m.txt", None),
+            (
+                "ours.txt",
+                Some("long enough to be known again after a move"),
+            ),
+        ],
+        &[
+            ("a.txt", Some("top\ntheirs\nbottom\n")),
+            ("b.bin", Some("\u{0}theirs")),
+            ("d.txt", Some("changed")),
+            ("m.txt", None),
+            (
+                "theirs.txt",
+                Some("long enough to be known again after a move"),
+            ),
+        ],
+    );
+    let m = e.repo.merge("feat", &person("p"), None).unwrap();
+    assert_eq!(m.outcome, "conflicts");
+    let by_name = |mut v: Vec<String>| {
+        v.sort();
+        v
+    };
+    assert_eq!(
+        by_name(stands(&e)),
+        [
+            "a.txt: true false",
+            "b.bin: false false",
+            "d.txt: false false",
+            "m.txt: false false",
+        ]
+    );
+
+    // Worked on, and one of the marks still there: `sc commit` says no.
+    let marked = read(&e.root, "a.txt");
+    fs::write(e.root.join("a.txt"), marked.replace("<<<<<<< ours\n", "")).unwrap();
+    assert!(stands(&e).contains(&"a.txt: true true".into()));
+    let no = commit(&e, "x", person("p")).unwrap_err().to_string();
+    assert!(no.contains("conflict markers"), "{no}");
+
+    fs::write(e.root.join("a.txt"), "top\nboth, by hand\nbottom\n").unwrap();
+    fs::write(e.root.join("b.bin"), "\u{0}mixed").unwrap();
+    fs::remove_file(e.root.join("d.txt")).unwrap();
+    assert_eq!(
+        by_name(stands(&e)),
+        [
+            "a.txt: false true",
+            "b.bin: false true",
+            "d.txt: false true",
+            "m.txt: false false",
+        ]
+    );
+    // The other side's copy, put there by hand, is one of the two.
+    fs::write(e.root.join("b.bin"), "\u{0}theirs").unwrap();
+    assert!(stands(&e).contains(&"b.bin: false false".into()));
+    fs::remove_file(e.root.join("a.txt")).unwrap();
+    assert!(stands(&e).contains(&"a.txt: false true".into()));
+    commit(&e, "settled", person("p")).unwrap();
+    assert!(stands(&e).is_empty());
+}
+
 // ---- test integrity ----
 
 /// T61: an agent cannot commit a change that switches off, deletes or guts

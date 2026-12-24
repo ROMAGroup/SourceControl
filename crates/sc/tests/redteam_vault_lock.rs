@@ -492,9 +492,12 @@ fn rv_14_writers_and_rotation_lose_no_acknowledged_write_and_leave_it_clean() {
     let key = Arc::new(Mutex::new(k0));
     let acked = Arc::new(Mutex::new(Vec::<String>::new()));
     let stop = Arc::new(AtomicBool::new(false));
+    // Why the last write that did not happen didn't.
+    let refused = Arc::new(Mutex::new(String::new()));
     let mut ws = Vec::new();
     for w in 0..4 {
         let (dir, key, acked, stop) = (dir.clone(), key.clone(), acked.clone(), stop.clone());
+        let refused = refused.clone();
         ws.push(std::thread::spawn(move || {
             let mut n = 0;
             while !stop.load(Ordering::Relaxed) {
@@ -506,19 +509,38 @@ fn rv_14_writers_and_rotation_lose_no_acknowledged_write_and_leave_it_clean() {
                         acked.lock().unwrap().push(name);
                         n += 1;
                     }
-                    Err(_) => std::thread::sleep(Duration::from_millis(2)), // stale or mid-swap: retry
+                    Err(e) => {
+                        // stale or mid-swap: retry
+                        *refused.lock().unwrap() = e.to_string();
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
                 }
             }
         }));
     }
-    for _ in 0..6 {
-        std::thread::sleep(Duration::from_millis(150));
+    // Each rotation follows a new write, however long one takes, and meets
+    // the writes that began meanwhile. A write stores its data before it
+    // takes the lock, so with a fixed pause between rotations a disk slower
+    // than the pause made every write stale and none was ever done.
+    let mut seen = 0;
+    for round in 0..6 {
+        let start = Instant::now();
+        while acked.lock().unwrap().len() == seen {
+            assert!(
+                start.elapsed() < Duration::from_secs(120),
+                "round {round}: no write done; the last was refused: {}",
+                refused.lock().unwrap()
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let old = key.lock().unwrap().clone();
         let nk = Key::generate().unwrap();
         // Writers reading the key store mid-rotation only retry.
         let v = Vault::open(&dir, &old).unwrap();
         v.rotate(&nk, None).unwrap();
         *key.lock().unwrap() = nk;
+        // A write done before the swap does not count for the next round.
+        seen = acked.lock().unwrap().len();
     }
     stop.store(true, Ordering::Relaxed);
     for w in ws {
@@ -528,7 +550,6 @@ fn rv_14_writers_and_rotation_lose_no_acknowledged_write_and_leave_it_clean() {
     let v = Vault::open(&dir, &k).unwrap();
     let names: Vec<String> = v.list().unwrap().into_iter().map(|e| e.name).collect();
     let acked = acked.lock().unwrap();
-    assert!(!acked.is_empty());
     // An ack that raced a rotation by writing into the OLD vault after it
     // was copied would be missing here.
     for n in acked.iter() {

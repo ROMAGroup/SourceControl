@@ -10,21 +10,34 @@
 #![warn(missing_docs)]
 
 pub mod access;
+pub mod agent;
 pub mod audit;
+mod boxed;
 pub mod config;
 pub mod crypto;
+pub mod env;
+pub mod files;
+pub mod github;
 pub mod gov;
+pub mod hide;
 pub mod integrity;
+pub mod jobs;
+pub(crate) mod licence;
 pub mod lockfile;
 pub mod merge;
 pub mod net;
+pub mod origin;
 pub mod packet;
+mod pattern;
 pub mod policy;
 mod python_stdlib;
 pub mod repo;
 pub mod report;
+pub mod running;
 pub mod scan;
+pub mod started;
 pub mod text;
 pub mod transport;
 pub mod vault;
 pub mod web;
+pub(crate) mod within;

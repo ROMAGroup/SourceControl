@@ -1,0 +1,951 @@
+//! The landing queue: branches waiting to go onto another branch (`main`),
+//! one at a time, each tested as it will be there. This file is the line
+//! itself, kept in the shared repository's `.sc/queue/`; [`super::lander`]
+//! is what works through it. Design and limits: `docs/queue.md`.
+//!
+//! - `log.jsonl` is the record: every change to the line, hash-chained like
+//!   the file locks' log. An event holds the whole entry as it became, so
+//!   replaying the log gives the line back.
+//! - `state.json` is a copy of what the log says, naming the log line it
+//!   was built from.
+//! - `live.json` is what the lander does right now, for whoever watches. It
+//!   decides nothing.
+//! - `lander.lock` is held while a lander works.
+//!
+//! An entry is one exact commit. A branch that moves on does not change
+//! what was put in line.
+
+use super::chain::{self, Chained};
+use super::locks::{clean, clean_by, same_holder};
+use super::*;
+
+/// The queue's folder in the shared repository's `.sc/`.
+const QUEUE_DIR: &str = "queue";
+/// Version of the JSON `sc queue` prints.
+pub const QUEUE_SCHEMA: &str = "sc.queue/1";
+/// Most entries waiting at once.
+const MAX_WAITING: usize = 1_000;
+/// Finished entries kept in the table (the log keeps all).
+const KEEP_DONE: usize = 200;
+/// Longest note, reason and explanation.
+const MAX_NOTE: usize = 500;
+/// Longest title.
+const MAX_TITLE: usize = 200;
+const MAX_WHY: usize = 2_000;
+/// Most of a failing check's output kept with an entry.
+const MAX_OUTPUT: usize = 2_000;
+/// Most characters of file names kept with an entry.
+const MAX_NAMES: usize = 8_000;
+/// Failures of a branch (a failed try or being sent back) since it last
+/// landed after which an agent has to ask a person to put it in line again:
+/// three rounds of a try, another and being sent back.
+const AGENT_FAILURES: u32 = 6;
+/// Most branches one agent can have in line.
+const AGENT_WAITING: usize = 100;
+/// Branches whose failures are remembered.
+const KEEP_FAILURES: usize = 1_000;
+
+/// Where an entry is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum QueueState {
+    /// In line.
+    Waiting,
+    /// On the branch it was for.
+    Landed,
+    /// Refused, with why. The branch is untouched.
+    SentBack,
+    /// Taken out by someone, or replaced by a newer commit.
+    Removed,
+}
+
+/// Why an entry stays in line without being tried.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Blocked {
+    /// `needs-approval`, `needs-person`, `needs-key` or `locked`.
+    pub kind: String,
+    /// In words.
+    pub why: String,
+}
+
+impl Blocked {
+    pub(super) fn new(kind: &str, why: &str) -> Blocked {
+        Blocked {
+            kind: clean(kind, 40),
+            why: clean(why, MAX_WHY),
+        }
+    }
+}
+
+/// Why an entry was sent back.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Why {
+    /// `check-failed`, `check-killed`, `conflict`, `needs-person` or `refused`.
+    pub kind: String,
+    /// In words, with what to do.
+    pub summary: String,
+    /// The check that failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<String>,
+    /// The end of what it printed, when that is known to be safe to share
+    /// (docs/queue.md).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    /// The files that conflict.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    /// The summary can quote `.sc-visibility`: not for everyone where that
+    /// is private. Never written.
+    #[serde(skip)]
+    pub(super) quotes_rules: bool,
+}
+
+/// One branch in line, or done.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    /// Its number in this repository's queue.
+    pub id: u64,
+    /// The branch it came from.
+    pub branch: String,
+    /// The commit that lands: what the branch was at when it was added.
+    pub commit: String,
+    /// The branch it is for.
+    pub onto: String,
+    /// Who added it.
+    pub by: By,
+    /// Seconds since the Unix epoch.
+    pub added: u64,
+    /// The first line of that commit's message.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    /// In the words of whoever added it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    /// A person put it at the front.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub first: bool,
+    /// Its place in line: the lowest is tried first. One that failed, or
+    /// was replaced after a try, gets the last.
+    pub turn: u64,
+    /// Times it was tested.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub tries: u32,
+    /// Where it is.
+    pub state: QueueState,
+    /// Why it waits without being tried.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<Blocked>,
+    /// Things in it a person has to approve that only testing showed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub needs: Vec<String>,
+    /// Times it failed so far. Once can be chance.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub failed: u32,
+    /// Checks that failed and then passed on the very same files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flaky: Vec<String>,
+    /// When it landed, was sent back or removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished: Option<u64>,
+    /// The commit that brought it onto the branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landed_as: Option<String>,
+    /// The queue tested exactly the files of `landed_as`. Not so when it
+    /// only found the change on the branch already.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tested: bool,
+    /// Why it was sent back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<Why>,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+impl Entry {
+    /// "#12 fix-total".
+    pub fn name(&self) -> String {
+        format!("#{} {}", self.id, self.branch)
+    }
+
+    /// Order in line: what a person put first, then by turn.
+    fn place(&self) -> (bool, u64) {
+        (!self.first, self.turn)
+    }
+
+    pub(super) fn finish(&mut self, state: QueueState) {
+        self.state = state;
+        self.finished = Some(now());
+        self.blocked = None;
+    }
+
+    pub(super) fn send_back(&mut self, why: Why) {
+        self.finish(QueueState::SentBack);
+        self.why = Some(why);
+    }
+
+    /// Another process may have written it: what is shown is cleaned.
+    /// Also done before it is written, so that what was written is what is
+    /// read.
+    fn cleaned(mut self) -> Result<Entry> {
+        let bad = |what: &str| RepoError::Corrupt(format!("queue entry {}: {what}", self.id));
+        if check_branch_name(&self.branch).is_err() || check_branch_name(&self.onto).is_err() {
+            return Err(bad("bad branch name"));
+        }
+        if !is_id(&self.commit) || !self.landed_as.as_deref().is_none_or(is_id) {
+            return Err(bad("bad commit id"));
+        }
+        self.by = clean_by(&self.by);
+        self.title = clean(&self.title, MAX_TITLE);
+        self.note = clean(&self.note, MAX_NOTE);
+        for l in [&mut self.needs, &mut self.flaky] {
+            l.iter_mut().for_each(|s| *s = clean(s, MAX_NOTE));
+        }
+        self.blocked = self.blocked.map(|b| Blocked::new(&b.kind, &b.why));
+        if let Some(w) = &mut self.why {
+            w.summary = clean(&w.summary, MAX_WHY);
+            w.check = w.check.as_ref().map(|c| clean(c, MAX_NOTE));
+            w.output = w.output.as_ref().map(|o| clean_output(o));
+            w.files.iter_mut().for_each(|f| *f = clean(f, 4_096));
+        }
+        Ok(self)
+    }
+}
+
+/// As many of these file names as an entry keeps. The rest is only missing
+/// from what is shown: every rule looks at the change itself again.
+pub(super) fn some_names(names: Vec<String>) -> Vec<String> {
+    let (mut room, all) = (MAX_NAMES, names.len());
+    let mut kept: Vec<String> = names
+        .into_iter()
+        .map_while(|n| {
+            room = room.checked_sub(n.chars().count())?;
+            Some(n)
+        })
+        .collect();
+    if kept.len() < all {
+        kept.push(format!("(and {} more)", all - kept.len()));
+    }
+    kept
+}
+
+/// The end of printed text, without what would act on a terminal.
+pub(super) fn clean_output(s: &str) -> String {
+    let s = all_shown(s);
+    let skip = s.chars().count().saturating_sub(MAX_OUTPUT);
+    s.chars().skip(skip).collect()
+}
+
+/// [`clean_output`] without its limit.
+pub(super) fn all_shown(s: &str) -> String {
+    let s = crate::text::without_escapes(s, "");
+    let shown = |c: &char| *c == '\n' || !c.is_control() && !crate::text::is_format_char(*c);
+    s.chars().filter(shown).collect()
+}
+
+/// The line stands still, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pause {
+    /// Why, in words.
+    pub why: String,
+    /// Who stopped it.
+    pub by: By,
+    /// Since when.
+    pub since: u64,
+}
+
+/// A branch that fails its own checks, before anything in line is added.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Broken {
+    /// The commit that fails.
+    pub commit: String,
+    /// The check.
+    pub check: String,
+    /// Since when that is known.
+    pub since: u64,
+}
+
+/// The line, as the log leaves it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(super) struct Table {
+    format: u32,
+    /// The log line this includes ("" for none).
+    last: String,
+    /// The number the next entry gets.
+    next: u64,
+    /// The turn the next one gets that goes to the back.
+    turns: u64,
+    waiting: BTreeMap<u64, Entry>,
+    done: VecDeque<Entry>,
+    /// By branch landed on.
+    paused: BTreeMap<String, Pause>,
+    broken: BTreeMap<String, Broken>,
+    /// By [`failures_of`].
+    failures: BTreeMap<String, Failures>,
+}
+
+/// How a branch did since it last landed, or since a person put it in line.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Failures {
+    count: u32,
+    /// The entry and commit last sent back.
+    sent_back: Option<(u64, String)>,
+    /// The commit that last failed a try, and how often it had by then.
+    tried: Option<(String, u32)>,
+    /// When the last one was.
+    time: u64,
+}
+
+/// What a branch's failures are kept under.
+fn failures_of(e: &Entry) -> String {
+    format!("{} {}", e.onto, e.branch)
+}
+
+/// One change to the line.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueueEvent {
+    /// Seconds since the Unix epoch.
+    pub time: u64,
+    /// `added`, `updated`, `first`, `removed`, `blocked`, `unblocked`,
+    /// `trying`, `failed` (tried again), `flaky`, `landed`, `sent-back`, `paused`,
+    /// `resumed`, `broken` or `works`.
+    pub action: String,
+    /// Who did it.
+    pub by: By,
+    /// The branch landed on.
+    pub onto: String,
+    /// The entry as it is from here on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<Entry>,
+    /// For `paused`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause: Option<Pause>,
+    /// For `broken`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broken: Option<Broken>,
+    /// BLAKE3 of the previous line.
+    #[serde(default)]
+    pub prev: String,
+}
+
+impl Chained for QueueEvent {
+    fn prev(&mut self) -> &mut String {
+        &mut self.prev
+    }
+}
+
+impl Table {
+    /// Takes one event in. The table is never changed any other way, so it
+    /// is always what the log says.
+    fn apply(&mut self, e: &QueueEvent) {
+        if let Some(entry) = &e.entry {
+            self.count_failure(e, entry);
+            self.next = self.next.max(entry.id.saturating_add(1));
+            self.turns = self.turns.max(entry.turn.saturating_add(1));
+            self.waiting.remove(&entry.id);
+            self.done.retain(|d| d.id != entry.id);
+            if entry.state == QueueState::Waiting {
+                self.waiting.insert(entry.id, entry.clone());
+            } else {
+                self.done.push_front(entry.clone());
+                if self.done.len() > KEEP_DONE {
+                    // What was only taken out goes first: it says least.
+                    let out = |d: &Entry| d.state == QueueState::Removed;
+                    let i = self.done.iter().rposition(out);
+                    self.done.remove(i.unwrap_or(self.done.len() - 1));
+                }
+            }
+        }
+        let onto = e.onto.clone();
+        match e.action.as_str() {
+            "paused" => {
+                if let Some(p) = &e.pause {
+                    self.paused.insert(onto, p.clone());
+                }
+            }
+            "resumed" => drop(self.paused.remove(&onto)),
+            "broken" => {
+                if let Some(b) = &e.broken {
+                    self.broken.insert(onto, b.clone());
+                }
+            }
+            "works" => drop(self.broken.remove(&onto)),
+            _ => {}
+        }
+    }
+
+    fn count_failure(&mut self, e: &QueueEvent, entry: &Entry) {
+        let key = failures_of(entry);
+        match e.action.as_str() {
+            "landed" => drop(self.failures.remove(&key)),
+            "added" | "updated" if e.by.agent.is_none() => drop(self.failures.remove(&key)),
+            "failed" | "sent-back" => {
+                let f = self.failures.entry(key).or_default();
+                (f.count, f.time) = (f.count.saturating_add(1), e.time);
+                f.tried = Some((entry.commit.clone(), entry.failed));
+                if e.action == "sent-back" {
+                    f.sent_back = Some((entry.id, entry.commit.clone()));
+                }
+                if self.failures.len() > KEEP_FAILURES {
+                    let oldest = self.failures.iter().min_by_key(|(_, f)| f.time);
+                    let oldest = oldest.map(|(k, _)| k.clone());
+                    oldest.map(|k| self.failures.remove(&k));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Everything waiting for `onto`, in the order it is tried.
+    pub(super) fn line(&self, onto: &str) -> Vec<Entry> {
+        let mut l: Vec<Entry> = self
+            .waiting
+            .values()
+            .filter(|e| e.onto == onto)
+            .cloned()
+            .collect();
+        l.sort_by_key(Entry::place);
+        l
+    }
+
+    pub(super) fn entry(&self, id: u64) -> Option<&Entry> {
+        self.waiting
+            .get(&id)
+            .or_else(|| self.done.iter().find(|e| e.id == id))
+    }
+
+    pub(super) fn last_turn(&self) -> u64 {
+        self.turns
+    }
+
+    pub(super) fn pause(&self, onto: &str) -> Option<&Pause> {
+        self.paused.get(onto)
+    }
+
+    pub(super) fn broken(&self, onto: &str) -> Option<&Broken> {
+        self.broken.get(onto)
+    }
+
+    fn find(&self, id: u64) -> Result<Entry> {
+        self.entry(id)
+            .cloned()
+            .ok_or_else(|| RepoError::Usage(format!("there is no #{id} in the queue (`sc queue`)")))
+    }
+
+    fn find_waiting(&self, id: u64) -> Result<Entry> {
+        let e = self.find(id)?;
+        if e.state != QueueState::Waiting {
+            return Err(RepoError::Usage(format!(
+                "{} is no longer in line: it {}",
+                e.name(),
+                match e.state {
+                    QueueState::Landed => "landed",
+                    QueueState::SentBack => "was sent back",
+                    _ => "was removed",
+                }
+            )));
+        }
+        Ok(e)
+    }
+}
+
+/// What the lander does right now. Written by it for whoever watches.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Live {
+    /// The branch it lands on.
+    pub onto: String,
+    /// What is being tested.
+    pub trying: Vec<Trying>,
+    /// Why it ended, when that was a fault of the computer it runs on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped: Option<String>,
+}
+
+/// One test under way.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Trying {
+    /// The entries in it. Empty: the branch by itself.
+    pub entries: Vec<u64>,
+    /// The check that runs.
+    pub check: String,
+    /// Since when, in seconds since the Unix epoch.
+    pub since: u64,
+}
+
+/// The queue for one branch, for people and agents to read.
+#[derive(Debug, Clone, Serialize)]
+pub struct QueueStatus {
+    /// [`QUEUE_SCHEMA`].
+    pub schema: &'static str,
+    /// The branch landed on.
+    pub onto: String,
+    /// Its commit.
+    pub tip: Option<String>,
+    /// `works` (tested exactly as it is), `broken` or `not-tested`.
+    pub health: &'static str,
+    /// What is known when it is broken.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub broken: Option<Broken>,
+    /// Set while the line stands still.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paused: Option<Pause>,
+    /// Whether a lander is at work.
+    pub running: bool,
+    /// Why the last one ended, when its computer was at fault.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stopped: Option<String>,
+    /// What it tests now.
+    pub trying: Vec<Trying>,
+    /// In line, next one first.
+    pub waiting: Vec<Entry>,
+    /// Done, latest first.
+    pub recent: Vec<Entry>,
+}
+
+impl Repo {
+    pub(super) fn queue_path(&self, file: &str) -> PathBuf {
+        self.dir.join(QUEUE_DIR).join(file)
+    }
+
+    /// The repository that holds the queue: the shared one, as for file
+    /// locks. `None` is this one.
+    fn queue_store(&self) -> Result<Option<Repo>> {
+        self.lock_store()
+    }
+
+    /// The line as it is. The table counts only when it names the log's
+    /// last line; otherwise the log is replayed, and a table naming a line
+    /// the log lacks is damage (as for file locks: RL-10, RL-12).
+    pub(super) fn read_queue(&self) -> Result<Table> {
+        let (log, table) = (self.queue_path("log.jsonl"), self.queue_path("state.json"));
+        let table = match read_capped(&table, MAX_META) {
+            Ok(raw) => Some(
+                serde_json::from_slice::<Table>(&raw)
+                    .map_err(|e| RepoError::Corrupt(format!("queue/state.json: {e}")))?,
+            ),
+            Err(RepoError::Io(e)) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        let (last, _) = chain::tail::<QueueEvent>(&log)?;
+        let mut t = match table {
+            Some(t) if t.last == last => t,
+            table => {
+                let events = chain::parse::<QueueEvent>(&chain::read_raw(&log)?, &log)?;
+                if let Some(t) = &table
+                    && !t.last.is_empty()
+                    && !events.iter().any(|(_, h)| *h == t.last)
+                {
+                    return Err(RepoError::Corrupt(
+                        "queue/state.json names a line queue/log.jsonl does not have (the log was cut short or the table edited)".into(),
+                    ));
+                }
+                let mut t = Table::default();
+                for (e, h) in &events {
+                    t.apply(e);
+                    t.last = h.clone();
+                }
+                t
+            }
+        };
+        for (id, e) in std::mem::take(&mut t.waiting) {
+            if id != e.id {
+                return Err(RepoError::Corrupt(format!("queue/state.json: key {id}")));
+            }
+            t.waiting.insert(id, e.cleaned()?);
+        }
+        t.done = t
+            .done
+            .into_iter()
+            .map(Entry::cleaned)
+            .collect::<Result<_>>()?;
+        for p in t.paused.values_mut() {
+            (p.why, p.by) = (clean(&p.why, MAX_NOTE), clean_by(&p.by));
+        }
+        for b in t.broken.values_mut() {
+            b.check = clean(&b.check, MAX_NOTE);
+        }
+        Ok(t)
+    }
+
+    /// Changes the line under this repository's lock: `f` reads it and says
+    /// what happens. This repository is the shared one.
+    pub(super) fn change_queue<R>(
+        &self,
+        by: &By,
+        onto: &str,
+        f: impl FnOnce(&Table, &mut Vec<QueueEvent>) -> Result<R>,
+    ) -> Result<R> {
+        let _lock = self.lock()?;
+        let mut t = self.read_queue()?;
+        let mut events = Vec::new();
+        let r = f(&t, &mut events)?;
+        if events.is_empty() {
+            return Ok(r);
+        }
+        for e in &mut events {
+            (e.time, e.by, e.onto) = (now(), by.clone(), onto.to_string());
+            e.entry = e.entry.take().map(Entry::cleaned).transpose()?;
+            t.apply(e);
+        }
+        self.inner()?.make(QUEUE_DIR)?;
+        t.format = 1;
+        t.last = chain::append(self, &self.queue_path("log.jsonl"), &mut events)?;
+        let raw = serde_json::to_vec(&t).map_err(|e| RepoError::Corrupt(e.to_string()))?;
+        self.put(self.queue_path("state.json"), &raw)?;
+        Ok(r)
+    }
+
+    /// Sends `branch` to the shared repository and puts its commit in line
+    /// for `onto`. A branch already in line keeps its place and gets the
+    /// newer commit (at the back, when it was tried already); the same commit
+    /// changes nothing.
+    pub fn queue_add(
+        &self,
+        branch: &str,
+        onto: &str,
+        note: &str,
+        by: &By,
+        v: Option<&Vault>,
+        shared_vault: Option<&Vault>,
+    ) -> Result<Entry> {
+        if branch == onto {
+            return Err(RepoError::Usage(format!(
+                "put a branch in line for another one: {branch:?} for itself lands nothing"
+            )));
+        }
+        check_branch_name(onto)?;
+        self.check_not_followed(onto)?;
+        let store = self.queue_store()?;
+        let s = store.as_ref().unwrap_or(self);
+        s.queue_can_land(onto, shared_vault)?;
+        let commit = self
+            .branches()?
+            .get(branch)
+            .cloned()
+            .ok_or_else(|| RepoError::Usage(format!("no branch named {branch:?} here")))?;
+        let title = self.read_commit(&commit)?.message;
+        let title = title.lines().next().unwrap_or_default().to_string();
+        if let Some(s) = &store {
+            self.push(&s.root, branch, by, v, shared_vault)?;
+        }
+        s.change_queue(by, onto, |t, events| {
+            let tip = s.branches()?.get(onto).cloned().unwrap_or_default();
+            if s.is_ancestor(&commit, &tip)? {
+                return Err(RepoError::Usage(format!("{onto} already has {branch}")));
+            }
+            let mut e = Entry {
+                id: t.next.max(1),
+                branch: branch.into(),
+                commit: commit.clone(),
+                onto: onto.into(),
+                by: by.clone(),
+                added: now(),
+                title: clean(&title, MAX_TITLE),
+                note: clean(note, MAX_NOTE),
+                first: false,
+                turn: t.last_turn(),
+                tries: 0,
+                state: QueueState::Waiting,
+                blocked: None,
+                needs: vec![],
+                failed: 0,
+                flaky: vec![],
+                finished: None,
+                landed_as: None,
+                tested: false,
+                why: None,
+            };
+            let same = |o: &&Entry| o.branch == branch && o.onto == onto;
+            let mut replaced = None;
+            if let Some(old) = t.waiting.values().find(same) {
+                if old.commit == commit {
+                    return Ok(old.clone());
+                }
+                if same_holder(&old.by, by) {
+                    if by.agent.is_some() {
+                        agent_may_retry(t, &e)?;
+                    }
+                    (e.id, e.added) = (old.id, old.added);
+                    // Its place too, unless it had its turn already: or
+                    // whoever keeps pushing would keep everyone waiting.
+                    if old.tries == 0 {
+                        (e.first, e.turn) = (old.first, old.turn);
+                    }
+                    if e.note.is_empty() {
+                        e.note = old.note.clone();
+                    }
+                    events.push(event("updated", &e));
+                    return Ok(e);
+                }
+                if by.agent.is_some() {
+                    return Err(RepoError::Governance(format!(
+                        "{} is {}'s; only they or a person put a newer commit of it in line",
+                        old.name(),
+                        old.by.display()
+                    )));
+                }
+                // Someone else's newer commit does not get their place.
+                let mut old = old.clone();
+                old.finish(QueueState::Removed);
+                replaced = Some(event("removed", &old));
+            }
+            if by.agent.is_some() {
+                agent_may_add(t, &e)?;
+                // Taken out and added again, it has the tries it had left.
+                if let Some(Failures {
+                    tried: Some((commit, n)),
+                    ..
+                }) = t.failures.get(&failures_of(&e))
+                    && *commit == e.commit
+                {
+                    e.failed = *n;
+                }
+            }
+            if t.waiting.len() >= MAX_WAITING {
+                return Err(RepoError::Governance(format!(
+                    "{MAX_WAITING} branches are in line already; wait until some have landed"
+                )));
+            }
+            // In this order: stopped in between, both are in line, not neither.
+            events.push(event("added", &e));
+            events.extend(replaced);
+            Ok(e)
+        })
+    }
+
+    /// Whether changes can land on `onto` here by a queue, or why not.
+    pub(super) fn queue_can_land(&self, onto: &str, v: Option<&Vault>) -> Result<()> {
+        self.check_not_followed(onto)?;
+        let refs = self.read_refs()?;
+        let Some(tip) = refs.branches.get(onto) else {
+            return Err(RepoError::Usage(format!(
+                "the shared repository has no branch named {onto:?} to land on"
+            )));
+        };
+        if !self.bare && refs.head == onto {
+            return Err(RepoError::Usage(format!(
+                "a queue lands in a shared repository, and {} has a working tree on {onto}. Make one with `sc init --bare <directory>`, then `sc remote <directory>` and `sc push {onto}` here",
+                self.root.display()
+            )));
+        }
+        if !self.branch_rules(onto, Some(tip), v)?.needs_record() {
+            return Err(RepoError::Usage(format!(
+                "{} on {onto} has no `check` line, so a queue has nothing to test. Add one (`check tests cargo test`), or use `sc land`",
+                gov::GOV_FILE
+            )));
+        }
+        Ok(())
+    }
+
+    /// Runs `f` on the entry `id` in the shared repository.
+    fn change_entry(
+        &self,
+        id: u64,
+        action: &str,
+        by: &By,
+        f: impl FnOnce(&mut Entry) -> Result<()>,
+    ) -> Result<Entry> {
+        let store = self.queue_store()?;
+        let s = store.as_ref().unwrap_or(self);
+        let onto = s.read_queue()?.find_waiting(id)?.onto;
+        s.change_queue(by, &onto, |t, events| {
+            let mut e = t.find_waiting(id)?;
+            f(&mut e)?;
+            events.push(event(action, &e));
+            Ok(e)
+        })
+    }
+
+    /// Takes an entry out of the line: whoever added it, or a person.
+    pub fn queue_remove(&self, id: u64, by: &By) -> Result<Entry> {
+        self.change_entry(id, "removed", by, |e| {
+            if by.agent.is_some() && !same_holder(&e.by, by) {
+                return Err(RepoError::Governance(format!(
+                    "{} is {}'s; an agent takes out only its own",
+                    e.name(),
+                    e.by.display()
+                )));
+            }
+            e.finish(QueueState::Removed);
+            Ok(())
+        })
+    }
+
+    /// Puts an entry at the front. A person's decision.
+    pub fn queue_first(&self, id: u64, by: &By) -> Result<Entry> {
+        self.change_entry(id, "first", by, |e| {
+            people_only(by, "puts something at the front")?;
+            e.first = true;
+            Ok(())
+        })
+    }
+
+    /// Stops the line for `onto` (with a reason), or lets it go on. What is
+    /// being tested when it stops does not land. A person's decision.
+    pub fn queue_pause(&self, onto: &str, why: Option<&str>, by: &By) -> Result<()> {
+        people_only(by, "stops or restarts the queue")?;
+        check_branch_name(onto)?;
+        let why = why.map(|w| clean(w, MAX_NOTE));
+        if why.as_ref().is_some_and(|w| w.trim().is_empty()) {
+            return Err(RepoError::Usage("say why, for everyone who waits".into()));
+        }
+        let store = self.queue_store()?;
+        let s = store.as_ref().unwrap_or(self);
+        s.change_queue(by, onto, |t, events| {
+            let mut e = plain_event(if why.is_some() { "paused" } else { "resumed" });
+            e.pause = why.map(|why| Pause {
+                why,
+                by: by.clone(),
+                since: now(),
+            });
+            if e.pause.is_some() || t.pause(onto).is_some() {
+                events.push(e);
+            }
+            Ok(())
+        })
+    }
+
+    /// One entry, waiting or done.
+    pub fn queue_entry(&self, id: u64) -> Result<Entry> {
+        let store = self.queue_store()?;
+        store.as_ref().unwrap_or(self).read_queue()?.find(id)
+    }
+
+    /// Every change to the queue, oldest first, with the chain checked.
+    pub fn queue_events(&self) -> Result<Vec<QueueEvent>> {
+        let store = self.queue_store()?;
+        let s = store.as_ref().unwrap_or(self);
+        let log = s.queue_path("log.jsonl");
+        let events = chain::parse::<QueueEvent>(&chain::read_raw(&log)?, &log)?;
+        // A log cut short still chains: the table says where it ended.
+        s.read_queue()?;
+        events
+            .into_iter()
+            .map(|(mut e, _)| {
+                e.by = clean_by(&e.by);
+                e.entry = e.entry.map(Entry::cleaned).transpose()?;
+                Ok(e)
+            })
+            .collect()
+    }
+
+    /// The queue for `onto`: what waits, what is being tested, what landed.
+    pub fn queue_status(&self, onto: &str) -> Result<QueueStatus> {
+        check_branch_name(onto)?;
+        let store = self.queue_store()?;
+        let s = store.as_ref().unwrap_or(self);
+        let t = s.read_queue()?;
+        let tip = s.branches()?.get(onto).cloned();
+        let running = s.lander_at_work()?;
+        let live: Option<Live> = read_capped(&s.queue_path("live.json"), MAX_META)
+            .ok()
+            .and_then(|raw| serde_json::from_slice(&raw).ok());
+        let live = live.filter(|l| l.onto == onto).unwrap_or_default();
+        let stopped = live.stopped.filter(|_| !running);
+        let mut trying = live.trying;
+        trying.retain(|_| running);
+        for x in &mut trying {
+            x.check = clean(&x.check, MAX_NOTE);
+        }
+        let broken = t.broken(onto).filter(|b| Some(&b.commit) == tip.as_ref());
+        // The queue tested exactly the files it moved the branch to.
+        let tested = t
+            .done
+            .iter()
+            .any(|d| d.tested && d.landed_as.is_some() && d.landed_as == tip);
+        Ok(QueueStatus {
+            schema: QUEUE_SCHEMA,
+            onto: onto.into(),
+            health: match (broken, tested) {
+                (Some(_), _) => "broken",
+                (None, true) => "works",
+                _ => "not-tested",
+            },
+            tip,
+            broken: broken.cloned(),
+            paused: t.pause(onto).cloned(),
+            running,
+            stopped: stopped.map(|w| clean(&w, MAX_NOTE)),
+            trying,
+            waiting: t.line(onto),
+            recent: t.done.iter().filter(|e| e.onto == onto).cloned().collect(),
+        })
+    }
+
+    fn lander_at_work(&self) -> Result<bool> {
+        let p = self.queue_path("lander.lock");
+        Ok(p.exists() && crate::lockfile::lock(&p, std::time::Duration::ZERO)?.is_none())
+    }
+}
+
+/// [`Why::kind`] of a change whose check was killed.
+pub(super) const KILLED_KIND: &str = "check-killed";
+
+/// Keeps one agent from filling the line.
+fn agent_may_add(t: &Table, e: &Entry) -> Result<()> {
+    let its = |o: &&Entry| o.by.agent == e.by.agent;
+    if t.waiting.values().filter(its).count() >= AGENT_WAITING {
+        return Err(RepoError::Governance(format!(
+            "{AGENT_WAITING} of this agent's branches are in line already; wait until some have landed"
+        )));
+    }
+    agent_may_retry(t, e)
+}
+
+/// An agent whose branch keeps failing stops using the machine: after
+/// [`AGENT_FAILURES`] a person decides. The commit last sent back is not
+/// tried again for it at all.
+fn agent_may_retry(t: &Table, e: &Entry) -> Result<()> {
+    let Some(f) = t.failures.get(&failures_of(e)) else {
+        return Ok(());
+    };
+    if let Some((id, commit)) = &f.sent_back
+        && *commit == e.commit
+    {
+        let why = t.entry(*id).and_then(|d| d.why.as_ref());
+        // That may have been the computer: it can be tried again as it is.
+        if why.is_some_and(|w| w.kind == KILLED_KIND) {
+            return Ok(());
+        }
+        return Err(RepoError::Governance(format!(
+            "exactly this commit was sent back as #{id}. {} Commit a fix first",
+            why.map_or("", |w| w.summary.as_str())
+        )));
+    }
+    if f.count >= AGENT_FAILURES {
+        return Err(RepoError::Governance(format!(
+            "{} failed {} times since it last landed; a person puts it in line again",
+            e.branch, f.count
+        )));
+    }
+    Ok(())
+}
+
+fn people_only(by: &By, what: &str) -> Result<()> {
+    match by.agent {
+        Some(_) => Err(RepoError::Governance(format!("only a person {what}"))),
+        None => Ok(()),
+    }
+}
+
+pub(super) fn plain_event(action: &str) -> QueueEvent {
+    QueueEvent {
+        time: 0,
+        action: action.into(),
+        by: By::default(),
+        onto: String::new(),
+        entry: None,
+        pause: None,
+        broken: None,
+        prev: String::new(),
+    }
+}
+
+/// An event that leaves an entry as `e` is.
+pub(super) fn event(action: &str, e: &Entry) -> QueueEvent {
+    QueueEvent {
+        entry: Some(e.clone()),
+        ..plain_event(action)
+    }
+}

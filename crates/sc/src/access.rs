@@ -15,8 +15,8 @@
 //! ```
 //!
 //! No file: `web open` and `github public`. The limits bind the tools
-//! SourceControl gives an agent. They do not confine a shell: an agent that
-//! may run commands can do what the person's own account can do.
+//! SourceControl gives an agent, and the commands it starts for one
+//! (`boxed`). A shell of the harness's own is the harness's to hold.
 
 use crate::net::{Client, NetError, Reply, Req, Step, Url};
 use crate::repo::By;
@@ -152,7 +152,7 @@ pub fn home() -> Result<PathBuf, AccessError> {
 
 /// True when host pattern `pat` (`docs.rs` or `*.rust-lang.org`) covers
 /// `host`. `*.x.org` covers names under `x.org`, not `x.org` itself.
-fn host_matches(pat: &str, host: &str) -> bool {
+pub(crate) fn host_matches(pat: &str, host: &str) -> bool {
     match pat.strip_prefix("*.") {
         Some(base) => host
             .strip_suffix(base)
@@ -327,10 +327,30 @@ impl Access {
                 "{host} is not on the list of hosts agents may open"
             )),
             Web::Open if private_here => Err(format!(
-                "private files are readable here (in the folder, its history or an open vault), so an agent may only open hosts you listed, and {host} is not one: a page could talk it into sending those files out. Add `host {host}` to your access file, or run the agent with `sc agent run`, whose workspace holds no private files"
+                "private files are readable here (in the folder, its history, an open vault, or by commands it runs), so an agent may only open hosts you listed, and {host} is not one: a page could talk it into sending those files out. Add `host {host}` to your access file, or use `sc agent run` with a harness that runs no commands (claude or gemini, without --shell and --with-private)"
             )),
             Web::Open => Ok(()),
         }
+    }
+
+    /// Refuses a host on the `deny-host` list, whatever else is allowed.
+    pub fn not_denied(&self, host: &str) -> Result<(), String> {
+        if let Some(w) = &self.within {
+            w.not_denied(host)?;
+        }
+        if self.deny_hosts.iter().any(|p| host_matches(p, host)) {
+            return Err(format!("{host} is on your deny-host list"));
+        }
+        Ok(())
+    }
+
+    /// Every pattern on a `deny-host` list that counts here.
+    pub fn denied(&self) -> Vec<String> {
+        let mut all = self.within.as_ref().map_or(vec![], |w| w.denied());
+        all.extend(self.deny_hosts.iter().cloned());
+        all.sort();
+        all.dedup();
+        all
     }
 
     /// May an agent read this GitHub repository, and with the person's
@@ -632,6 +652,42 @@ impl Outside {
         self.line(Some(s.req), &s.tool, &s.target, outcome, status, bytes, why)
     }
 
+    /// A connection to port 443 of `host` for the commands of an agent, on
+    /// record before it is made. `allow` is the run's own rule.
+    pub fn tunnel(
+        &self,
+        tool: &str,
+        host: &str,
+        allow: &dyn Fn(&str) -> Result<(), String>,
+    ) -> Result<(std::net::TcpStream, Sent), AccessError> {
+        let u = match Url::parse(&format!("https://{host}/")) {
+            Ok(u) if u.port == 443 && u.path == "/" => u,
+            _ => {
+                let e = NetError::Refused("this is not the name of a host".into());
+                let at = crate::net::shown(host);
+                self.note(tool, &at, "refused", None, 0, Some(e.to_string()))?;
+                return Err(e.into());
+            }
+        };
+        let at = for_record(&u);
+        if let Err(why) = allow(&u.host) {
+            self.note(tool, &at, "refused", None, 0, Some(why.clone()))?;
+            return Err(NetError::NotAllowed(why).into());
+        }
+        let sent = self.sending(tool, &at)?;
+        match self.client.tunnel(&u) {
+            Ok(s) => Ok((s, sent)),
+            Err(e) => {
+                let how = match e {
+                    NetError::Refused(_) => "refused",
+                    _ => "failed",
+                };
+                self.ended(sent, how, None, 0, Some(e.to_string()))?;
+                Err(e.into())
+            }
+        }
+    }
+
     /// Fetches a web address under the web limits.
     pub fn web(&self, tool: &str, url: &str, req: &Req) -> Result<Reply, AccessError> {
         let access = self.access.clone();
@@ -645,7 +701,7 @@ impl Outside {
     /// Fetches with the caller's own rule, recording every address asked,
     /// redirects included. An address holding something that looks like a
     /// secret is refused, for people too: it would be sent to that site and
-    /// kept in its logs. One a site redirects to is asked: download links are
+    /// kept in its logs. One a site gave (a redirect, `req.given`) is asked: download links are
     /// often signed, and what the site itself put there is no secret of ours.
     pub fn fetch(
         &self,
@@ -655,7 +711,9 @@ impl Outside {
         allow: &mut dyn FnMut(&Url) -> Result<(), String>,
     ) -> Result<Reply, AccessError> {
         // Before anything reads or repeats the address.
-        if let Some(f) = secret_in(url) {
+        if !req.given
+            && let Some(f) = secret_in(url)
+        {
             let site = Url::parse(url).map_or_else(|_| "an address".into(), |u| u.site());
             let e = NetError::Refused(format!(
                 "the address holds what looks like a secret ({f}); it would be sent to {site}"

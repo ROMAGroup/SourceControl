@@ -27,6 +27,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
+          # Its own key leaves out the profiles, so a changed one was never saved.
+          key: ${{ hashFiles('Cargo.toml') }}
           workspaces: |
             .
             ui
@@ -34,9 +36,135 @@ jobs:
       # on every OS and already run on Linux before merge.
       # --no-fail-fast: one failing test file must not hide the others.
       - run: cargo test --workspace --no-fail-fast
+      # The whole way to GitHub and back, on ROMA's own public repositories
+      # (the tests use a stand-in for GitHub). Reads only.
+      - name: Bring in GitHub for real
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          sc="$PWD/target/debug/sc"
+          export SC_PERSON=ci
+          cd "$(mktemp -d)"
+          "$sc" github clone ROMAGroup/Driftlight game
+          cd game
+          "$sc" github pull
+          "$sc" github get ROMAGroup/AgentEvals/evals/_template vendor/template
+          test -s vendor/template/sc-origin.json
+          "$sc" github get ROMAGroup/About vendor/about --with-agent-files
+          test -s vendor/about/README.md
+          "$sc" origins check
+          "$sc" origins update
+          "$sc" commit -m "Bring in ROMA's own files"
+          "$sc" github pull
       # The UI engine's own workspace (docs/ui/engine.md); builds the window
       # shell with both backends on Windows (and macOS once it is back on).
       # Runs even when the step above failed: a failure there hid a broken UI
       # test on 2026-12-22.
       - run: cargo test --manifest-path ui/Cargo.toml --no-fail-fast
         if: ${{ !cancelled() }}
+  app:
+    # The desktop program itself: build it, start it on a real repository and
+    # read what it shows. Its tests run on every PR (ci.yml).
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: windows
+            file: windows/flutter_windows_3.50.3-stable.zip
+            sha256: 83e0f5179acbef95a2f01db609753820296834fb7b4e15907a425726fb9963b3
+            out: build/windows/x64/runner/Release
+          - os: ubuntu-latest
+            target: linux
+            file: linux/flutter_linux_3.50.3-stable.tar.xz
+            sha256: 2e33e549e2dc61593bad95296ca55da2bae072c2d84e9c010d80a982037364ce
+            out: build/linux/x64/release/bundle
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v7
+      - name: Flutter SDK
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL -o sdk "https://storage.googleapis.com/flutter_infra_release/releases/stable/${{ matrix.file }}"
+          echo "${{ matrix.sha256 }}  sdk" | sha256sum -c -
+          case "${{ matrix.file }}" in
+            # Windows' own tar reads zip; Git's bash there has no unzip.
+            *.zip) /c/Windows/System32/tar.exe -xf sdk ;;
+            *) tar -xf sdk ;;
+          esac
+          echo "$PWD/flutter/bin" >> "$GITHUB_PATH"
+      - name: GTK and a display
+        if: matrix.target == 'linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q ninja-build libgtk-3-dev xvfb
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ hashFiles('Cargo.toml') }}
+      - run: cargo build --locked -p sc
+        working-directory: .
+      - run: flutter config --no-analytics
+      - run: flutter pub get --enforce-lockfile
+      # On every PR these run on Linux only. Here the app also works with a
+      # real sc: files, commands, environment.
+      - run: flutter test
+        env:
+          SC_BIN: ${{ github.workspace }}/target/debug/sc${{ matrix.target == 'windows' && '.exe' || '' }}
+      - run: flutter build ${{ matrix.target }} --release
+        if: ${{ !cancelled() }}
+      - name: Start it on a real repository
+        if: ${{ !cancelled() }}
+        run: |
+          exe=; run=
+          [ "${{ matrix.target }}" = windows ] && exe=.exe || run="xvfb-run -a"
+          sc="$PWD/../target/debug/sc$exe"
+          out="$PWD/${{ matrix.out }}"
+          repo=$(mktemp -d)
+          cd "$repo"
+          # Without an sc it says what to do, and that is no success.
+          if timeout 60 $run "$out/sourcecontrol$exe" --dump-state > none.txt; then exit 1; fi
+          cat none.txt
+          grep -q 'Put it beside this program' none.txt
+          rm none.txt
+          cp "$sc" "$out/"
+          "$out/sc$exe" init
+          echo hi > a.txt
+          for s in code changes branches agents environment imports; do
+            timeout 60 $run "$out/sourcecontrol$exe" --screen "$s" --dump-state > "$s.txt" || { cat "$s.txt"; exit 1; }
+            cat "$s.txt"
+            grep -q "\"screen\":\"$s\"" "$s.txt"
+            grep -q '"error":null' "$s.txt"
+          done
+          grep -q '"path":"a.txt"' changes.txt
+          # And with its window: it says when the first frame is on the screen,
+          # and is still running then. (`timeout` also ends what xvfb-run started.)
+          timeout 90 $run "$out/sourcecontrol$exe" --agent > events.txt 2>&1 &
+          for _ in $(seq 60); do
+            if grep -q '"event":"shown"' events.txt && grep -q '"event":"state"' events.txt; then
+              sleep 2 # what was read is drawn too
+              break
+            fi
+            kill -0 $! || break
+            sleep 1
+          done
+          # What it holds once it has settled: docs/ui/engine.md has the budget.
+          # Empty when it cannot be told: judged below, after what the app said.
+          sleep 5
+          if [ "${{ matrix.target }}" = windows ]; then
+            mb=$(powershell -NoProfile -Command '[int]((Get-Process sourcecontrol).WorkingSet64 / 1MB)' | tr -d '\r') || mb=
+          else
+            mb=$(awk '/^VmRSS/ { print int($2 / 1024) }' "/proc/$(pgrep -nx sourcecontrol)/status") || mb=
+          fi
+          kill $! || { cat events.txt; exit 1; }
+          cat events.txt
+          grep -q '"event":"shown"' events.txt
+          if grep -q '"event":"broken"' events.txt; then exit 1; fi
+          echo "idle memory: $mb MB"
+          # No Flutter window is that small: under 50 it is not the app's.
+          [ "$mb" -gt 50 ] && [ "$mb" -lt 280 ]

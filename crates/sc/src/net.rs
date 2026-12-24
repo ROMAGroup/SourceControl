@@ -13,8 +13,8 @@
 //! - **Limits** on size, time and redirects; the size counts after
 //!   decompression, so a small reply cannot unpack into a huge one.
 
-use std::io::Read;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
 use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
@@ -339,6 +339,20 @@ fn internal(host: &str, ip: IpAddr) -> ureq::Error {
     ureq::Error::Io(std::io::Error::other(Internal(host.into(), ip)))
 }
 
+/// The first lines of a message up to the empty one, and nothing after it.
+pub(crate) fn head(from: &mut impl Read) -> io::Result<String> {
+    let mut v = vec![];
+    let mut b = [0u8];
+    while !v.ends_with(b"\r\n\r\n") {
+        if v.len() >= 16 << 10 {
+            return Err(io::Error::other("an endless answer"));
+        }
+        from.read_exact(&mut b)?;
+        v.push(b[0]);
+    }
+    String::from_utf8(v).map_err(io::Error::other)
+}
+
 /// A finished reply.
 #[derive(Debug)]
 pub struct Reply {
@@ -383,6 +397,9 @@ pub struct Req<'a> {
     /// Longest the whole request may take, redirects included (default:
     /// five minutes, and more for a large `limit`).
     pub time: Option<Duration>,
+    /// The address is one a site gave for this request, and may be signed
+    /// with a key of its own: not a secret of ours leaving.
+    pub given: bool,
 }
 
 /// Where a fetch is, for whoever limits and records it.
@@ -401,6 +418,7 @@ pub enum Step<'a> {
 pub struct Client {
     agent: ureq::Agent,
     proxied: bool,
+    proxy: Option<ureq::Proxy>,
 }
 
 impl Client {
@@ -447,7 +465,69 @@ impl Client {
         Ok(Client {
             agent: ureq::Agent::with_parts(config, DefaultConnector::default(), guard),
             proxied: proxy.is_some(),
+            proxy,
         })
+    }
+
+    /// A connection to `u`'s host, for a program in a sandbox that speaks TLS
+    /// over it by itself. The same guard as for a fetch: https only, and to
+    /// the public addresses that were checked. What passes is not seen here.
+    pub fn tunnel(&self, u: &Url) -> Result<TcpStream> {
+        let wait = Duration::from_secs(20);
+        let site = u.site();
+        let fail = |e: io::Error| NetError::Failed(format!("{site}: {e}"));
+        check_address(u, self.proxied, &mut |host, port| {
+            Ok((host, port).to_socket_addrs()?.collect())
+        })?;
+        let uri = u.to_string().parse::<ureq::http::Uri>();
+        let by = self.proxy.as_ref();
+        let by = by.filter(|p| !uri.is_ok_and(|u| p.is_no_proxy(&u)));
+        let connect = |to: Vec<SocketAddr>| {
+            let mut last = io::Error::other("it has no address");
+            for a in to {
+                match TcpStream::connect_timeout(&a, wait) {
+                    Ok(s) => return Ok(s),
+                    Err(e) => last = e,
+                }
+            }
+            Err(last)
+        };
+        let Some(p) = by else {
+            let host = u.host.trim_matches(['[', ']']);
+            let to: Vec<_> = (host, u.port).to_socket_addrs().map_err(fail)?.collect();
+            // Looked up once more, so checked once more.
+            if let Some(a) = to.iter().find(|a| !is_public_ip(a.ip())) {
+                return Err(NetError::Refused(Internal(host.into(), a.ip()).to_string()));
+            }
+            return connect(to).map_err(fail);
+        };
+        if p.protocol() != ureq::ProxyProtocol::Http {
+            return Err(NetError::Failed(
+                "commands in a sandbox reach the network through an http:// proxy only, and HTTPS_PROXY names another kind".into(),
+            ));
+        }
+        let to = (p.host(), p.port()).to_socket_addrs().map_err(fail)?;
+        let mut s = connect(to.collect()).map_err(fail)?;
+        let at = format!("{}:{}", u.host, u.port);
+        let mut ask = format!("CONNECT {at} HTTP/1.1\r\nHost: {at}\r\n");
+        if let Some(name) = p.username() {
+            let word = format!("{name}:{}", p.password().unwrap_or(""));
+            let word = crate::github::base64(word.as_bytes());
+            ask.push_str(&format!("Proxy-Authorization: Basic {word}\r\n"));
+        }
+        ask.push_str("\r\n");
+        s.set_read_timeout(Some(wait)).map_err(fail)?;
+        s.write_all(ask.as_bytes()).map_err(fail)?;
+        let head = head(&mut s).map_err(fail)?;
+        let status = head.split(' ').nth(1).unwrap_or("");
+        if !(status.len() == 3 && status.starts_with('2')) {
+            return Err(NetError::Failed(format!(
+                "{site}: the proxy answered {}",
+                crate::access::clean_line(head.lines().next().unwrap_or("nothing"))
+            )));
+        }
+        s.set_read_timeout(None).map_err(fail)?;
+        Ok(s)
     }
 
     /// Fetches `url`, telling `step` before every request, redirects
@@ -615,6 +695,9 @@ fn check_address(
 
 fn failed(at: &str, e: ureq::Error) -> NetError {
     match e {
+        ureq::Error::ConnectProxyFailed(m) => NetError::Failed(format!(
+            "{at}: the proxy this network goes through did not let it pass ({m})"
+        )),
         ureq::Error::Io(e) if inside(&e).is_some() => {
             NetError::Refused(inside(&e).expect("just seen").to_string())
         }
@@ -732,6 +815,16 @@ mod tests {
         for ip in ["127.0.0.1", "10.0.0.8", "169.254.169.254"] {
             assert!(matches!(to(ip), Err(NetError::Refused(_))), "{ip}");
         }
+    }
+
+    #[test]
+    fn t154_limits_are_asked_before_a_name_is_looked_up() {
+        // A refused name never reaches a name server. This one would be
+        // refused for where it leads, if that were asked first.
+        let c = Client::new().unwrap();
+        let u = Url::parse("https://10.0.0.1/").unwrap();
+        let r = c.fetch(&u, &Req::default(), &mut |_| Err("not listed".into()));
+        assert!(matches!(r, Err(NetError::NotAllowed(_))), "{r:?}");
     }
 
     #[test]
