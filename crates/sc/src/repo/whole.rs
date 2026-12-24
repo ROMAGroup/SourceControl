@@ -59,6 +59,57 @@ impl Repo {
         ids_in(&self.dir.join("objects"))
     }
 
+    /// The commits everything else is found from: those at a branch, and those
+    /// that wait to land. Asked for before [`Repo::object_ids`], which then
+    /// has what they need.
+    pub fn roots(&self) -> Result<Vec<String>> {
+        let mut all: Vec<String> = self.read_refs()?.branches.into_values().collect();
+        all.extend(self.queue_waits()?.0);
+        Ok(all)
+    }
+
+    /// Objects that `roots` need and `has` has not, or that cannot be read
+    /// here. What is in `whole` is known to have all it needs.
+    pub fn gaps(
+        &self,
+        roots: &[String],
+        whole: &HashSet<String>,
+        has: &HashSet<String>,
+    ) -> Vec<String> {
+        let mut gaps = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut commits: Vec<String> = roots.to_vec();
+        while let Some(id) = commits.pop() {
+            if whole.contains(&id) || !seen.insert(id.clone()) {
+                continue;
+            }
+            let Some(Ok(c)) = has.contains(&id).then(|| self.read_commit(&id)) else {
+                gaps.push(id);
+                continue;
+            };
+            commits.extend(c.parents);
+            let mut trees = vec![c.tree];
+            while let Some(id) = trees.pop() {
+                if whole.contains(&id) || !seen.insert(id.clone()) {
+                    continue;
+                }
+                match has.contains(&id).then(|| self.read_tree_node(&id)) {
+                    Some(Ok(t)) => {
+                        for b in t.files.into_values() {
+                            if !has.contains(&b) && seen.insert(b.clone()) {
+                                gaps.push(b);
+                            }
+                        }
+                        trees.extend(t.dirs.into_values());
+                    }
+                    _ => gaps.push(id),
+                }
+            }
+        }
+        gaps.sort_unstable();
+        gaps
+    }
+
     /// The file that holds object `id`. Its BLAKE3 is the id.
     pub fn object_file(&self, id: &str) -> Result<PathBuf> {
         self.open_object_path(id)

@@ -12,9 +12,11 @@ use sc_host::jobs::Limits;
 use sc_host::server::{Server, Settings, asked_to_stop};
 use sc_host::{DbError, clock, record, setup, uploads, whole};
 use serde_json::json;
+use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
 /// Worker threads for jobs. They wait for the disk most of the time.
@@ -148,11 +150,115 @@ fn told(m: &whole::Made) -> String {
     )
 }
 
-/// Backs up everything now and then while the host runs. A thread of its own:
-/// one that waits for a slow disk holds up nobody, and it ends with the
-/// program. What that leaves behind, the next backup removes.
-fn keep_backups(dir: Arc<DataDir>, to: PathBuf, every: Duration) {
+/// Backs up everything now and then while the host runs, in a program of its
+/// own. A disk that does not answer, like a network drive that went away,
+/// holds whatever touches it, and nothing can end that. So this program never
+/// touches it: the host goes on, stops and starts all the same.
+struct Backups(Arc<Mutex<Copying>>);
+
+#[derive(Default)]
+struct Copying {
+    now: Option<Child>,
+    /// The host stops.
+    over: bool,
+}
+
+impl Drop for Backups {
+    /// Ends the backup that runs, and does not wait for that. What it leaves
+    /// behind, the next one removes.
+    fn drop(&mut self) {
+        let mut c = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        c.over = true;
+        if let Some(p) = &mut c.now {
+            let _ = p.kill();
+        }
+    }
+}
+
+/// This program, also when a newer one lies in its place by now.
+fn myself() -> std::io::Result<PathBuf> {
+    let own = PathBuf::from("/proc/self/exe");
+    if cfg!(target_os = "linux") && own.exists() {
+        return Ok(own);
+    }
+    std::env::current_exe()
+}
+
+/// Has another program make a backup of `data` at `to`; `None` if the host
+/// stops. Says so now and then when it takes longer than `long`.
+fn made_beside(
+    copying: &Mutex<Copying>,
+    data: &Path,
+    to: &Path,
+    long: Duration,
+) -> Option<Result<whole::Made, String>> {
+    let lock = || copying.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut out = {
+        let mut c = lock();
+        if c.over {
+            return None;
+        }
+        let begun = myself().and_then(|me| {
+            let mut program = Command::new(me);
+            #[cfg(unix)]
+            std::os::unix::process::CommandExt::arg0(&mut program, "sc-host");
+            program
+                .args(["--json", "--data"])
+                .arg(data)
+                .args(["backup", "--to"])
+                .arg(to)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .spawn()
+        });
+        match begun {
+            Ok(mut p) => {
+                let out = p.stdout.take();
+                c.now = Some(p);
+                out?
+            }
+            Err(e) => return Some(Err(format!("it could not be started: {e}"))),
+        }
+    };
+    let (tell, told) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut said = String::new();
+        let _ = tell.send(out.read_to_string(&mut said).map(|_| said));
+    });
+    let said = loop {
+        match told.recv_timeout(long) {
+            Ok(said) => break said,
+            Err(mpsc::RecvTimeoutError::Timeout) => say(&format!(
+                "the backup to {} is still not done: does that disk answer?",
+                to.display()
+            )),
+            Err(mpsc::RecvTimeoutError::Disconnected) => break Ok(String::new()),
+        }
+    };
+    let ended = {
+        let mut c = lock();
+        if c.over {
+            return None;
+        }
+        c.now.take().map(|mut p| p.wait())
+    };
+    let said = said.unwrap_or_default();
+    Some(serde_json::from_str(&said).map_err(|_| {
+        let error = serde_json::from_str::<serde_json::Value>(&said)
+            .ok()
+            .and_then(|v| v["error"].as_str().map(String::from));
+        error.unwrap_or_else(|| match ended {
+            Some(Ok(how)) => format!("the program that makes it ended with {how}"),
+            _ => "the program that makes it ended".into(),
+        })
+    }))
+}
+
+fn keep_backups(dir: Arc<DataDir>, to: PathBuf, every: Duration) -> Backups {
+    let long = every.min(Duration::from_secs(3600));
     let every = i64::try_from(every.as_millis()).unwrap_or(i64::MAX);
+    let copying = Arc::new(Mutex::new(Copying::default()));
+    let mine = copying.clone();
     std::thread::spawn(move || {
         let mut failed = false;
         loop {
@@ -161,7 +267,9 @@ fn keep_backups(dir: Arc<DataDir>, to: PathBuf, every: Duration) {
             // A clock that was wrong and ahead must not end the backups.
             let due = last.is_none_or(|at| !(at..at.saturating_add(every)).contains(&now));
             if due {
-                let made = whole::backup(&dir, &to, Keep::default(), false);
+                let Some(made) = made_beside(&mine, dir.root(), &to, long) else {
+                    return;
+                };
                 failed = match &made {
                     Ok(m) => !m.problems.is_empty(),
                     Err(_) => true,
@@ -180,6 +288,7 @@ fn keep_backups(dir: Arc<DataDir>, to: PathBuf, every: Duration) {
             std::thread::sleep(Duration::from_secs(if failed { 3600 } else { 60 }));
         }
     });
+    Backups(copying)
 }
 
 /// Runs the host until it is asked to stop.
@@ -237,15 +346,12 @@ pub fn run(data: &Path) -> Result<Answer, AccountError> {
         .enable_all()
         .build()
         .map_err(DbError::from)?;
-    match backup_to() {
-        Some(to) => keep_backups(
-            dir.clone(),
-            to,
-            Duration::from_secs(every.saturating_mul(3600)),
-        ),
-        None => say(
+    let every = Duration::from_secs(every.saturating_mul(3600));
+    let backups = backup_to().map(|to| keep_backups(dir.clone(), to, every));
+    if backups.is_none() {
+        say(
             "nothing copies this host to another disk: set SC_HOST_BACKUP_TO (docs/host.md, \"Backup of everything\")",
-        ),
+        );
     }
     rt.block_on(async {
         if own {

@@ -310,7 +310,7 @@ fn rehearse(from: &Path, at: Option<&str>) -> Result<Answer, DbError> {
             )
         } else {
             format!(
-                "this backup is DAMAGED ({}):{}\nA file in it that is not what it was: delete that file, and the next backup copies it again.",
+                "this backup is DAMAGED ({}):{}\nWhile the host still has everything: delete a file that is not what it was, and the next backup copies it again, as it does with one that is missing. If the host is lost, delete nothing: `sc-host restore` brings back all that is good and names the rest.",
                 b.moment,
                 problems(&b.problems)
             )
@@ -328,7 +328,7 @@ fn restore(
 ) -> Result<Answer, AccountError> {
     let b = whole::restore(data, from, at, keep_tokens)?;
     let rights = if keep_tokens {
-        "Tokens, accounts and permissions are as they were then, also ones taken away since. Look at them: `sc-host token list`, `sc-host account list`."
+        "Tokens, accounts and permissions are as they were then, also ones taken away since. Look at them: `sc-host token list`."
     } else {
         "Which rights were taken away since then, nobody can tell. So every token has ended, every account is off and nobody may do anything: `sc-host account on`, `sc-host grant`, `sc-host invite`."
     };
@@ -337,7 +337,7 @@ fn restore(
         String::new()
     } else {
         format!(
-            "\nNOT all of it is there. Whoever has a clone can push what is missing:{}",
+            "\nNOT all of it is there. An object that is missing is in the clones that have its commit, under .sc/objects/: copy it to the same place in the repository here.{}",
             problems(&b.problems)
         )
     };

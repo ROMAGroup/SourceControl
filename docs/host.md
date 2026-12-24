@@ -329,14 +329,28 @@ the last good one was made.
   moments as below, each complete, however few files it added.
 - **Stopped at any point,** it leaves the earlier ones as they were. A file gets
   its name when it is whole and on the disk, and a moment is written last.
-- **A damaged repository** does not end the backups of the others. It is named,
-  the command fails, and the last good copy of it stays until there is a
-  better one.
+- **A damaged or busy repository** does not end the backups of the others. It
+  is named, the command fails, and the last good copy of it stays until there
+  is a better one.
+- **Something that vanished here** (an object, a key) is named by every backup
+  from then on, and its last copy stays. Each looks whether the branches have
+  all that they need: at first for all of a repository, then for what is new.
+- **The disk may hang,** as a network drive does that went away. The backup is
+  made by another program that the host starts, and no repository is locked
+  while anything is written to that disk. So people go on, and the host stops
+  and starts as always; its log says that the backup is still not done. That
+  other program may stay until the disk answers or the machine starts again.
+  Meanwhile no other backup is made there, and `restore` and `db restore`
+  find the data directory in use.
 - **On any machine:** `restore` fills an empty data directory, before `setup`.
   The certificate authority comes along, so people's computers go on trusting
   this host; if the address changed, `sc host at` tells them. It ends with a
   check of every repository. Until it is done no host starts there; run it
-  again if it was stopped.
+  again if it was stopped, also for another moment: then nothing of the first
+  one stays.
+- **Damage in the backup** does not keep the rest away: `restore` brings back
+  all that is good, names what is not, and fails at its end. Only without the
+  database of a moment it stops; take another one with `--at`.
 - **Rights:** the machine that is gone was the only one to know which were
   taken away since the backup. So nobody has any after a restore, and each
   person gets a new invite. `--keep-tokens` lets those of the backup count.
@@ -349,7 +363,8 @@ the last good one was made.
   then the disk is not attached. Two hosts cannot share one.
 - **Whoever has it has the studio:** all code that is not private, and the
   authority's key. It must be for the host's user only, like the data
-  directory; it is not encrypted, so encrypt a disk that leaves the house.
+  directory; it is not encrypted, so encrypt a disk that leaves the house. What a killed backup or rehearsal
+  left there goes with the next command that uses the place.
 - Repositories are copied one after the other, each at one moment of its own,
   after the database. Objects of old backups stay for good, as they do on the
   host.
