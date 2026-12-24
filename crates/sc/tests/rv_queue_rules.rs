@@ -87,6 +87,9 @@ fn sent_back(shut: &str, commits: &[String], approve: bool, read: bool) {
     let mut agreed = Repo::open(&root).unwrap();
     agreed.confirm_exposure();
     agreed.import_git(&g, &opts, &ann, Some(&v)).unwrap();
+    agreed
+        .push(&hub, "side", &ann, Some(&v), Some(&hv))
+        .unwrap();
     save(&root, shut);
     let e = w.queue_add("side", "main", "", &bot, Some(&v), Some(&hv));
     let id = e.unwrap().id;

@@ -177,8 +177,9 @@ fn t45_open_rules_nobody_agreed_to_do_not_help_an_import() {
     w.put(&[(".sc-visibility", "public **\n")]);
     w.refused(&own, "p/their (Git commit ");
     w.put(&[(".sc-visibility", RULES)]);
-    let r = w.ok(&["--agent", "bot", "git", "import", &own]);
-    assert!(r.contains("created     next"), "{r}");
+    // It comes in, and its branch waits for a person.
+    let (code, r) = w.sc(&["--agent", "bot", "git", "import", &own]);
+    assert!(code == Some(1) && r.contains("waits       next"), "{r}");
     assert!(!w.open("Theirs, for a few"));
 
     let g = w.git(

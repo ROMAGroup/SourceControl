@@ -66,7 +66,8 @@ remote checks the same things again when the merge is pushed
 Rules that would let everyone read what this branch keeps closed wait for a
 person (`--allow-exposure`), unless one agreed when they were committed. In a
 merge the side that closed something since the two parted is heard, whichever
-side's rules are kept.
+side's rules are kept. The same goes for a push, a pull and an import, and for
+a new branch, which is compared with where it left the others.
 
 ## Commands
 | Command | Does |
