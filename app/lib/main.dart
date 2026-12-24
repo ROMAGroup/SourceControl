@@ -1,10 +1,12 @@
 // Entry point. Flags:
-//   --repo <dir>   repository to show (default: current directory)
+//   --repo <dir>   repository to show (default: the current directory's, then
+//                  the last one opened)
 //   --sc <path>    the sc binary (default: $SC_BIN, then the one beside this
 //                  program, then `sc` on PATH; never the last on Windows,
 //                  where `sc` is Windows' own Service Control)
 //   --agent        log events as JSON lines to stderr and register the
 //                  read-only `ext.roma.state` service extension
+//   --screen <s>   changes (default) or branches
 //   --dump-state   read the repository once, print the state dump, exit
 import 'dart:async';
 import 'dart:convert';
@@ -13,6 +15,9 @@ import 'dart:io';
 
 import 'package:flutter/widgets.dart';
 
+import 'app_model.dart';
+import 'branches_model.dart';
+import 'folders_model.dart';
 import 'model.dart';
 import 'sc_source.dart';
 import 'screens.dart';
@@ -24,6 +29,7 @@ class Options {
     required this.sc,
     required this.agent,
     required this.dumpState,
+    this.screen = Screen.changes,
   });
 
   /// Throws a [FormatException] with words for the person who typed it.
@@ -37,7 +43,7 @@ class Options {
     final flags = <String>{};
     for (var i = 0; i < args.length; i++) {
       final a = args[i];
-      if (a == '--repo' || a == '--sc') {
+      if (a == '--repo' || a == '--sc' || a == '--screen') {
         if (i + 1 == args.length || args[i + 1].startsWith('--')) {
           throw FormatException('$a needs a value.');
         }
@@ -50,20 +56,44 @@ class Options {
     }
     final fromEnv = env['SC_BIN'] ?? '';
     final sc = values['--sc'] ?? (fromEnv.isEmpty ? beside : fromEnv);
+    final name = values['--screen'];
+    final screen = name == null
+        ? Screen.changes
+        : Screen.values.where((s) => s.name == name).firstOrNull;
+    if (screen == null) {
+      throw FormatException(
+        '--screen is ${Screen.values.map((s) => s.name).join(', ')}: $name',
+      );
+    }
     return Options(
-      repo: values['--repo'] ?? Directory.current.path,
+      repo: values['--repo'],
       sc: sc ?? (windows ? null : 'sc'),
       agent: flags.contains('--agent'),
       dumpState: flags.contains('--dump-state'),
+      screen: screen,
     );
   }
 
-  final String repo;
+  /// Null when none was asked for.
+  final String? repo;
 
   /// `null`: there is none to run, which the screen then says.
   final String? sc;
   final bool agent;
   final bool dumpState;
+  final Screen screen;
+}
+
+/// Where to start when no repository was named: [current] when it is in one,
+/// else the last one opened that is still there, else nowhere: an app started
+/// from a menu starts in a folder that means nothing.
+Future<String?> startIn(String current, Disk disk, List<String> recent) async {
+  if (await repositoryOf(current, disk) != null) return current;
+  final there = await Future.wait(recent.map(disk.isRepo));
+  return [
+    for (final (i, r) in recent.indexed)
+      if (there[i]) r,
+  ].firstOrNull;
 }
 
 /// The `sc` in the same folder as [program], if there is one.
@@ -106,7 +136,43 @@ Future<void> main(List<String> args) async {
     exit(2);
   }
   final onEvent = o.agent ? stderr.writeln : null;
-  final model = ChangesModel(sourceFor(o.sc, o.repo), onEvent: onEvent);
+  Models open(String repo) {
+    final sc = sourceFor(o.sc, repo);
+    return (
+      changes: ChangesModel(sc, onEvent: onEvent),
+      branches: BranchesModel(sc, onEvent: onEvent),
+    );
+  }
+
+  const disk = RealDisk();
+  final recent = Recent.of(
+    Platform.environment,
+    RealDisk.homeIn(Platform.environment),
+  );
+  final repo =
+      o.repo ??
+      await startIn(
+        Directory.current.path,
+        disk,
+        o.dumpState ? const [] : recent.all,
+      );
+  final model = AppModel(
+    open(repo ?? Directory.current.path),
+    screen: o.screen,
+    asked: repo == null
+        ? null
+        : await repositoryOf(await disk.real(repo), disk),
+    open: open,
+    // A single read leaves no trace.
+    folders: o.dumpState
+        ? null
+        : FoldersModel(
+            disk,
+            recent,
+            make: (folder) => sourceFor(o.sc, folder).init(),
+            onEvent: onEvent,
+          ),
+  );
 
   if (o.dumpState) {
     await model.refresh();
@@ -124,23 +190,27 @@ Future<void> main(List<String> args) async {
     );
   }
 
-  listenForBreaks(model);
-  runApp(ScApp(model: model));
+  listenForBreaks(model.changes);
+  runApp(ScApp.all(app: model));
   // Only a frame that is on the screen says so: platforms.yml waits for this.
   unawaited(
     WidgetsBinding.instance.waitUntilFirstFrameRasterized.then(
-      (_) => model.shown(),
+      (_) => model.changes.shown(),
     ),
   );
   // Files change in other programs: read again when the person comes back.
   AppLifecycleListener(onResume: model.refreshQuietly);
-  await model.refresh();
+  await model.start(repo);
 }
 
 class ScApp extends StatelessWidget {
-  const ScApp({super.key, required this.model});
+  /// The Changes screen alone.
+  const ScApp({super.key, required ChangesModel this.model}) : app = null;
 
-  final ChangesModel model;
+  /// Every screen, with tabs.
+  const ScApp.all({super.key, required AppModel this.app}) : model = null;
+  final ChangesModel? model;
+  final AppModel? app;
 
   @override
   Widget build(BuildContext context) => WidgetsApp(
@@ -151,6 +221,9 @@ class ScApp extends StatelessWidget {
       settings: settings,
       pageBuilder: (c, _, _) => builder(c),
     ),
-    home: ChangesAlone(model: model),
+    home: switch (app) {
+      final a? => AppScreens(model: a),
+      null => ChangesAlone(model: model!),
+    },
   );
 }

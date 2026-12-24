@@ -145,7 +145,18 @@ jobs:
             kill -0 $! || break
             sleep 1
           done
+          # What it holds once it has settled: docs/ui/engine.md has the budget.
+          # Empty when it cannot be told: judged below, after what the app said.
+          sleep 5
+          if [ "${{ matrix.target }}" = windows ]; then
+            mb=$(powershell -NoProfile -Command '[int]((Get-Process sourcecontrol).WorkingSet64 / 1MB)' | tr -d '\r') || mb=
+          else
+            mb=$(awk '/^VmRSS/ { print int($2 / 1024) }' "/proc/$(pgrep -nx sourcecontrol)/status") || mb=
+          fi
           kill $! || { cat events.txt; exit 1; }
           cat events.txt
           grep -q '"event":"shown"' events.txt
           if grep -q '"event":"broken"' events.txt; then exit 1; fi
+          echo "idle memory: $mb MB"
+          # No Flutter window is that small: under 50 it is not the app's.
+          [ "$mb" -gt 50 ] && [ "$mb" -lt 280 ]

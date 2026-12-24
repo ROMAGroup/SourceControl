@@ -23,6 +23,9 @@ class Frame extends StatelessWidget {
     this.error,
     this.onBack,
     this.tabs,
+    this.onFolder,
+    this.hasOthers = false,
+    this.choosing = false,
     this.bars = const [],
   });
   final Widget child;
@@ -37,6 +40,13 @@ class Frame extends StatelessWidget {
   final VoidCallback? onBack;
   final Widget? tabs;
 
+  /// Goes to the folders to choose another repository; while [choosing],
+  /// back from there.
+  final VoidCallback? onFolder;
+
+  /// There are other repositories to open, if not right now.
+  final bool hasOthers;
+  final bool choosing;
   final List<Widget> bars;
 
   @override
@@ -75,6 +85,9 @@ class Frame extends StatelessWidget {
                   loading: loading,
                   onRefresh: loading ? null : onRefresh,
                   tabs: tabs,
+                  onFolder: onFolder,
+                  hasOthers: hasOthers,
+                  choosing: choosing,
                 ),
                 if (error case final e?) ErrorBar(e, tokens: t),
                 ...bars,

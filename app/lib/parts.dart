@@ -17,6 +17,9 @@ class Rail extends StatelessWidget {
     required this.onRefresh,
     this.folder,
     this.tabs,
+    this.onFolder,
+    this.hasOthers = false,
+    this.choosing = false,
   });
   final Tokens tokens;
 
@@ -28,6 +31,12 @@ class Rail extends StatelessWidget {
   final bool loading;
   final VoidCallback? onRefresh;
   final Widget? tabs;
+
+  /// Goes to the folders to choose another repository; while [choosing],
+  /// back from there.
+  final VoidCallback? onFolder;
+  final bool hasOthers;
+  final bool choosing;
 
   @override
   Widget build(BuildContext context) {
@@ -108,8 +117,50 @@ class Rail extends StatelessWidget {
     );
   }
 
-  /// The repository and the branch.
+  /// The repository and the branch. The repository is a button when another
+  /// can be opened.
   Widget _where(Color white) {
+    Widget button(String text, String id, String label, {double size = 14}) =>
+        Semantics(
+          identifier: id,
+          label: label,
+          button: true,
+          enabled: onFolder != null,
+          excludeSemantics: true,
+          onTap: onFolder,
+          child: Pressable(
+            onRail: true,
+            onPressed: onFolder,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+              child: Text(
+                text,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: white,
+                  fontSize: size,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          ),
+        );
+    if (choosing && onFolder == null) {
+      return Text(
+        'Open a repository',
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(color: tokens.railText, fontSize: 16),
+      );
+    }
+    if (choosing) {
+      return button(
+        folder == null ? '‹ Back' : '‹ Back to ${plain(nameOf(folder!))}',
+        'keep-folder',
+        'Back',
+      );
+    }
     final name = folder == null ? null : plain(nameOf(folder!));
     final repo = Semantics(
       identifier: 'folder',
@@ -129,7 +180,19 @@ class Rail extends StatelessWidget {
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        if (name != null) Flexible(child: repo),
+        if (hasOthers)
+          Flexible(
+            child: button(
+              '${name ?? 'Open a repository'} ▾',
+              'open-folder',
+              name == null
+                  ? 'Open a repository'
+                  : 'Repository $folder. Open another',
+              size: 16,
+            ),
+          )
+        else if (name != null)
+          Flexible(child: repo),
         const SizedBox(width: 10),
         Flexible(
           child: Semantics(
@@ -294,7 +357,8 @@ String readHint(ScreenModel m) => m.error == null
     ? m.loading
           ? 'Reading…'
           : 'Press Refresh to read this repository.'
-    : 'Nothing could be read here. Mend it and press Refresh.';
+    : 'Nothing could be read here. Mend it and press Refresh, or open '
+          'another repository.';
 
 /// A text box with the button that uses it: beside it, or under it when
 /// large text leaves no room.
