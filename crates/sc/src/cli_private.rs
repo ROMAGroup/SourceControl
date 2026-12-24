@@ -3,6 +3,7 @@
 
 use crate::cli_repo::vault_opt;
 use clap::Subcommand;
+use sc::access::clean_line;
 use sc::config;
 use sc::remote::Remote;
 use sc::repo::{By, Repo};
@@ -37,7 +38,9 @@ pub enum PrivateCmd {
         /// from a page or the host
         key: String,
     },
-    /// Take what someone shared with you, after they told you their key
+    /// Take what someone shared with you, after they told you their key. With
+    /// your own key: begin on your own where nobody you work with has private
+    /// files yet, or send the host again who can read yours
     Accept {
         /// Their key
         key: String,
@@ -121,6 +124,12 @@ fn setup(recovery_out: Option<PathBuf>) -> Res<()> {
     Ok(())
 }
 
+/// The members, for a sentence. Other members chose the names.
+fn names(ring: &Ring) -> String {
+    let all: Vec<String> = ring.members.keys().map(|n| clean_line(n)).collect();
+    all.join(", ")
+}
+
 pub fn run(cmd: PrivateCmd, by: &By) -> ExitCode {
     match run_inner(cmd, by) {
         Ok(()) => ExitCode::SUCCESS,
@@ -162,11 +171,22 @@ fn run_inner(cmd: PrivateCmd, by: &By) -> Res<()> {
             let v = vault()?;
             let found = remote.accept(&r, &name, who, by, &v)?;
             match Ring::find(&v, r.id())? {
+                Some(ring) if ring.has(who) && Me::in_vault(&v)?.public == who => {
+                    println!(
+                        "sent: {} can read this repository's private files",
+                        names(&ring)
+                    );
+                }
                 None => println!(
                     "accepted. Nothing from {name} waits for you in this repository yet: `sc pull` takes it when it is there"
                 ),
-                Some(_) => println!(
-                    "accepted: the private files of {} commit(s) are in your vault, and those of this one in the folder{}",
+                Some(ring) if !ring.has(who) => println!(
+                    "accepted, but nothing from {name} waits for you here that counts: those who can read the private files are {}",
+                    names(&ring)
+                ),
+                Some(ring) => println!(
+                    "accepted: {} can read this repository's private files. Those of {} commit(s) are in your vault now, and those of this one in the folder{}",
+                    names(&ring),
                     found.opened,
                     if found.locked + found.broken > 0 {
                         format!(
@@ -187,7 +207,8 @@ fn run_inner(cmd: PrivateCmd, by: &By) -> Res<()> {
                 println!("{}", serde_json::to_string(&ring.members)?);
             } else {
                 for (name, key) in &ring.members {
-                    println!("{name}  {key}");
+                    // Another member chose it.
+                    println!("{}  {key}", clean_line(name));
                 }
             }
         }

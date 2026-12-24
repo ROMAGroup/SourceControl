@@ -7220,7 +7220,7 @@ impl Repo {
             return Ok("up-to-date");
         }
         if branch == SEALED {
-            self.check_sealed(old.as_deref(), tip)?;
+            self.check_sealed(old.as_deref(), tip, by)?;
             self.move_branch(refs, branch, Some(tip.to_string()), "push", by)?;
             return Ok(if old.is_some() { "pushed" } else { "created" });
         }
@@ -7815,7 +7815,7 @@ impl Repo {
         // A forward move or a new branch, judged as a push would be.
         let sealed = branch == SEALED;
         if hub && backup.is_none() && sealed {
-            self.check_sealed(old.as_deref(), &tip)?;
+            self.check_sealed(old.as_deref(), &tip, by)?;
         }
         if hub && backup.is_none() && !sealed {
             self.check_received_rules(&refs, branch, old.as_deref(), &tip, v)?;

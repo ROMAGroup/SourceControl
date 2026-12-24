@@ -22,7 +22,8 @@ sc private share bob sc-person-v1:...       # you; it shows your own key
 sc private accept --name ada sc-person-v1:...   # they, with that key
 ```
 From then on both of you get all private files of the repository, old and new,
-with every pull, and `sc` asks for nothing more.
+with every pull, and `sc` asks for nothing more. Accepting someone counts for
+this repository alone; in another one you do it again.
 
 | To | Do |
 |----|----|
@@ -30,10 +31,14 @@ with every pull, and `sc` asks for nothing more.
 | keep new ones from someone | `sc private remove bob` |
 | work on another computer | `sc private setup` there, and share with it under another name (`ada-laptop`), or bring the vault and its key along |
 | replace a lost computer | the same name with the new key: `sc private share ada sc-person-v1:...`, by anybody who is in. Alone? The recovery key opens the vault, and without either the files are gone |
+| begin although a stranger was first | `sc private accept` with your own key: you are the first in a ring of your own, and theirs says nothing to you |
+| go on after the host was put back from an older backup | nothing: the next push of a private file brings the host what it lost. Did you take someone out since that backup? Then do not wait for one: `sc private accept` with your own key sends the newer ring at once |
 | work without the key | nothing: public files come and go as always. To commit next to private files: `sc commit --skip-private`, which leaves them as they are |
 
 An agent uses the vault that `SC_VAULT_DIR` and the key named with it give it,
-never the one in your home directory, and it cannot share, accept or remove.
+never the one in your home directory, and it cannot share, accept or remove:
+the host takes no ring from an agent's token either. So a person sends a
+repository's first private file.
 
 If a file of your own stands where a private one belongs, nothing is
 overwritten: `sc` names it, and goes on once you moved it away.
@@ -61,24 +66,40 @@ r/<number>/<person>     the ring, sealed for one member
   XChaCha20-Poly1305. Repository, commit, place and "this is the last piece"
   are part of what is checked, so nothing can be moved, cut or put elsewhere.
 - **Ring.** The keys of the repository and who has them, sealed for each member
-  with HPKE. It opens only if it comes from someone the reader knows: a member
-  of the ring they have, or at first the one they accepted. An older one never
-  replaces a newer one.
-- **Leaving.** `sc private remove` makes a new key for what follows. What
-  someone could read, they may have kept, so nothing is encrypted anew. Change
-  secrets that were among it.
+  with HPKE. It opens only if it comes from someone the reader knows. Someone
+  who was away goes up from the ring they have, one after the other, and each
+  counts only if a member of the one right before it made it; at first it is
+  someone they accepted in this repository. An older one never replaces a newer
+  one, and one that does not read is passed over.
+- **Leaving.** `sc private remove` makes a new key for what follows, and no
+  ring that person makes later counts. What someone could read, they may have
+  kept, so nothing is encrypted anew. Change secrets that were among it.
+- **Two rings with one number** can come from two people who each went on after
+  an older backup was put back. Each keeps their own list of people and takes
+  the other's keys; the next push of a private file sends one ring with all
+  keys. Whoever only one of the two let in is let in again.
 
 **What the host insists on:** the branch only ever grows, by files in those
 places that begin like encrypted ones, and a commit with private files comes
-only after they did. Whoever may push can add rubbish, but not change or remove
-what is there. A pack that does not open is counted and said, and stops nothing
-else.
+only after they did. The packs of a commit come all at once, and so does a
+ring, under a number after the last one and not far from it: nothing is put
+beside what is there. Whoever may push can add rubbish in new places, but not
+change or remove what is there. A pack that does not open is counted and said,
+and stops nothing else.
 
 ## Limits
 - A repository's private files are for all its members or none. Two groups
   need two repositories.
 - The host can hold back the newest ring or files, as it can any push. What it
-  shows is never wrong, only old.
+  shows is never wrong, only old. A host that helps someone who was taken out
+  can so keep that from a member who has not pulled since, and show them a ring
+  of that person's instead.
+- Two people taken out by the same ring still know each other: if one makes a
+  ring, the other takes it. What they send then, only the two of them read.
+- After an older backup was put back, the host has the ring of then, and
+  whoever was taken out since is in it. They get nothing sealed under a newer
+  key, but anyone who only knows the old ring still seals for them, until the
+  newer one is there.
 - `sc` of before wrote names of private tests, and a hash of what was printed,
   into check results. It takes both out before it sends such a result. It cannot
   change a signed one, so that one is not sent: run `sc verify` again.

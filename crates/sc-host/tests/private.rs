@@ -251,6 +251,294 @@ fn t255_a_file_in_the_way_of_a_private_one_is_kept() {
     assert_eq!(bob.sc(&["status", "--json"]).matches("path").count(), 0);
 }
 
+/// Someone with a vault of their own, a clone, and the right to push.
+fn member(w: &World, name: &str) -> Computer {
+    w.host(&["account", "add", name]);
+    w.host(&["grant", name, "game", "push"]);
+    let c = w.computer(&format!("{name}-pc"));
+    c.joined(&w.invite(name));
+    c.sc(&["private", "setup", "--no-recovery"]);
+    c.sc(&["clone", "sc://studio/game", "game"]);
+    c
+}
+
+fn let_in(who: &Computer, by: &Computer) {
+    by.sc(&["private", "share", &who.person, &key(who)]);
+    who.sc(&["private", "accept", &key(by), "--name", &by.person]);
+}
+
+fn members(c: &Computer) -> Vec<String> {
+    let v = c.sc(&["private", "members", "--json"]);
+    let v: std::collections::BTreeMap<String, String> = serde_json::from_str(&v).unwrap();
+    v.into_keys().collect()
+}
+
+fn refused(c: &Computer, args: &[&str]) -> String {
+    let o = c.attempt(args);
+    assert!(!o.status.success(), "{args:?}: {}", text(&o));
+    text(&o)
+}
+
+/// P1: cy has not pulled since bob was taken out. Bob can still push, and
+/// makes the newest ring there is.
+#[test]
+fn t270_who_was_taken_out_gets_nothing_from_someone_who_was_away() {
+    let w = studio();
+    let ada = started(&w);
+    let (bob, cy) = (member(&w, "bob"), member(&w, "cy"));
+    let_in(&bob, &ada);
+    let_in(&cy, &ada);
+    bob.sc(&["pull"]);
+    ada.sc(&["private", "remove", "bob"]);
+    let eve = member(&w, "eve");
+    bob.sc(&["private", "share", "eve", &key(&eve)]);
+    cy.sc(&["pull"]);
+    assert_eq!(members(&cy), ["ada", "cy"]);
+    cy.write("design/cy.txt", "not for bob or eve");
+    cy.work("cy.txt");
+    ada.sc(&["pull"]);
+    assert_eq!(ada.read("design/cy.txt"), "not for bob or eve");
+    eve.sc(&["private", "accept", &key(&bob)]);
+    for c in [&bob, &eve] {
+        assert!(c.sc(&["pull"]).contains("locked"));
+        assert!(!c.has("design/cy.txt"));
+    }
+}
+
+/// P4: people came and went, so the ring is far from the first. The host is
+/// put back to an earlier day, or the team goes to a new repository.
+#[test]
+fn t272_a_team_goes_on_after_an_older_backup_and_in_a_new_repository() {
+    fn copy(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap() {
+            let e = e.unwrap();
+            let to = to.join(e.file_name());
+            match e.file_type().unwrap().is_dir() {
+                true => copy(&e.path(), &to),
+                false => drop(std::fs::copy(e.path(), to).unwrap()),
+            }
+        }
+    }
+    let mut w = studio();
+    let ada = started(&w);
+    let (bob, cy) = (member(&w, "bob"), member(&w, "cy"));
+    let_in(&bob, &ada);
+    // The day of the backup.
+    let repository = w.root.join("data/repositories/1");
+    w.stop();
+    copy(&repository, &w.root.join("older"));
+    w.run();
+    let_in(&cy, &ada);
+    ada.sc(&["private", "remove", "cy"]);
+    ada.write("design/late.txt", "after the backup");
+    ada.work("late.txt");
+    w.stop();
+    std::fs::rename(&repository, w.root.join("lost")).unwrap();
+    copy(&w.root.join("older"), &repository);
+    w.run();
+
+    // Bob knows only the ring of then, and gets to the number ada is at.
+    for n in ["dan", "eve"] {
+        bob.sc(&["private", "share", n, &key(&member(&w, n))]);
+    }
+    ada.write("design/new.txt", "after the restore");
+    ada.work("new.txt");
+    bob.sc(&["pull"]);
+    assert_eq!(members(&bob), ["ada", "bob"]);
+    assert_eq!(bob.read("design/late.txt"), "after the backup");
+    assert_eq!(bob.read("design/new.txt"), "after the restore");
+    assert!(cy.sc(&["pull"]).contains("locked") && !cy.has("design/new.txt"));
+
+    // A repository nothing was sent to yet.
+    w.host(&["repository", "add", "again"]);
+    for (c, may) in [(&ada, "admin"), (&bob, "push")] {
+        w.host(&["grant", &c.person, "again", may]);
+        c.sc(&["remote", "sc://studio/again"]);
+    }
+    ada.sc(&["push"]);
+    // The ring goes there with the first private file, or at once.
+    assert!(
+        ada.sc(&["private", "accept", &key(&ada)])
+            .contains("sent: ada, bob")
+    );
+    bob.write("design/bob.txt", "bob's, there");
+    bob.work("b.txt");
+    ada.sc(&["pull"]);
+    assert_eq!(ada.read("design/bob.txt"), "bob's, there");
+    ada.sc(&["private", "share", "cy", &key(&cy)]);
+    bob.sc(&["pull"]);
+    assert_eq!(members(&bob), ["ada", "bob", "cy"]);
+    // A name is another member's choice, and stands on one line.
+    let name = "x\u{1b}[2J\ny";
+    let new = w.computer("x-new");
+    new.sc(&["private", "setup", "--no-recovery"]);
+    ada.sc(&["private", "share", name, &key(&new)]);
+    let said = ada.sc(&["private", "members"]);
+    assert!(
+        said.lines().count() == 4 && !said.contains('\u{1b}'),
+        "{said}"
+    );
+}
+
+/// P8: somebody was there first, and nobody works with them.
+#[test]
+fn t271_somebody_who_was_first_keeps_nobody_from_starting() {
+    let w = studio();
+    let ada = w.computer("ada-desk");
+    ada.joined(&w.invite("ada"));
+    ada.sc(&["private", "setup", "--no-recovery"]);
+    std::fs::create_dir(ada.home.join("game")).unwrap();
+    ada.sc(&["init", "game"]);
+    ada.write(".sc-visibility", "public **\nprivate design/**\n");
+    ada.sc(&["remote", "sc://studio/game"]);
+    ada.work("a.txt");
+    let bob = member(&w, "bob");
+    bob.sc(&["switch", "-c", "bob"]);
+    bob.write("design/bob.txt", "bob's idea");
+    bob.work("b.txt");
+    ada.write("design/plan.txt", PLAN);
+    ada.sc(&["commit", "-m", "plan"]);
+    let said = refused(&ada, &["push"]);
+    let hers = key(&ada);
+    assert!(
+        said.contains(&format!("sc private accept {hers}")),
+        "{said}"
+    );
+    ada.sc(&["private", "accept", &hers]);
+    assert_eq!(members(&ada), ["ada"]);
+    ada.sc(&["push"]);
+    assert!(bob.sc(&["pull", "main"]).contains("locked"));
+    // He may come in after all, and brings what he had alone.
+    let_in(&bob, &ada);
+    bob.sc(&["pull", "main"]);
+    bob.sc(&["merge", "main"]);
+    assert_eq!(bob.read("design/plan.txt"), PLAN);
+    bob.write("design/more.txt", "more");
+    bob.work("c.txt");
+    ada.sc(&["pull", "bob"]);
+    ada.sc(&["merge", "bob"]);
+    assert_eq!(ada.read("design/bob.txt"), "bob's idea");
+    assert_eq!(ada.read("design/more.txt"), "more");
+}
+
+/// P11.
+#[test]
+fn t255_sharing_can_come_before_the_first_private_file() {
+    let w = studio();
+    let ada = w.computer("ada-desk");
+    ada.joined(&w.invite("ada"));
+    ada.sc(&["private", "setup", "--no-recovery"]);
+    std::fs::create_dir(ada.home.join("game")).unwrap();
+    ada.sc(&["init", "game"]);
+    ada.write(".sc-visibility", "public **\nprivate design/**\n");
+    ada.sc(&["remote", "sc://studio/game"]);
+    ada.work("a.txt");
+    let bob = member(&w, "bob");
+    let_in(&bob, &ada);
+    ada.write("design/plan.txt", PLAN);
+    ada.work("b.txt");
+    bob.sc(&["pull"]);
+    assert_eq!(bob.read("design/plan.txt"), PLAN);
+}
+
+/// P9: an agent that does not say it is one, with a vault it was given.
+#[test]
+fn t274_an_agents_token_changes_nothing_about_who_can_read() {
+    let w = studio();
+    let ada = started(&w);
+    let bob = member(&w, "bob");
+    w.host(&[
+        "account",
+        "add",
+        "bot",
+        "--agent-of",
+        "ada",
+        "--model",
+        "m-1",
+    ]);
+    w.host(&["grant", "bot", "game", "push"]);
+    let bot = w.computer("bot-box");
+    bot.joined(&w.invite("bot"));
+    let hers = ada.home.join("settings");
+    let (vault, its_key) = (hers.join("vault"), hers.join("vault.key"));
+    let env = [
+        ("SC_VAULT_DIR", vault.to_str().unwrap()),
+        ("SC_VAULT_KEY_FILE", its_key.to_str().unwrap()),
+    ];
+    let as_ada = ["--person", "ada"];
+    let as_bot = ["--person", "ada", "--agent", "bot", "--model", "m-1"];
+    let run = |who: &[&str], args: &[&str]| {
+        let mut bot = Computer {
+            home: bot.home.clone(),
+            person: "ada".into(),
+        };
+        if who.len() == 2 {
+            bot.person = who[1].into();
+        }
+        let all: Vec<&str> = who[2..].iter().chain(args).copied().collect();
+        bot.try_with(&env, "", &all)
+    };
+    let o = run(&as_bot, &["clone", "sc://studio/game", "game"]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(bot.read("design/plan.txt"), PLAN);
+    let his = key(&bob);
+    for args in [
+        &["private", "share", "bob", &his][..],
+        &["private", "accept", &key(&ada)],
+    ] {
+        for who in [&as_ada[..], &as_bot] {
+            let o = run(who, args);
+            let said = text(&o);
+            let who = ["a person", "you are signed in as bot"];
+            assert!(
+                !o.status.success() && who.iter().any(|w| said.contains(w)),
+                "{said}"
+            );
+        }
+    }
+    let o = ada.sc(&["private", "members"]);
+    assert!(!o.contains("bob"), "{o}");
+    bob.sc(&["pull"]);
+    assert!(!bob.has("design/plan.txt"));
+    // It works with private files as before.
+    bot.write("design/bot.txt", "from the agent");
+    for args in [&["commit", "-m", "x"][..], &["push"]] {
+        let o = run(&as_bot, args);
+        assert!(o.status.success(), "{}", text(&o));
+    }
+    ada.sc(&["pull"]);
+    assert_eq!(ada.read("design/bot.txt"), "from the agent");
+}
+
+/// P6: whoever has the host puts the last number there is on a ring.
+#[test]
+fn t272_what_did_not_happen_is_not_reported_as_done() {
+    let mut w = studio();
+    let ada = started(&w);
+    let bob = member(&w, "bob");
+    let_in(&bob, &ada);
+    // Made as an ordinary branch, and given the other name on the host.
+    std::fs::rename(ada.home.join("game"), ada.home.join("aside")).unwrap();
+    ada.sc(&["clone", "sc://studio/game", "game"]);
+    ada.sc(&["switch", "-c", "trap"]);
+    ada.write(&format!("r/{}/0123456789abcdef", u64::MAX), "sc-ring-1\n");
+    ada.work("t.txt");
+    std::fs::rename(ada.home.join("game"), ada.home.join("trap")).unwrap();
+    std::fs::rename(ada.home.join("aside"), ada.home.join("game")).unwrap();
+    w.stop();
+    let refs = w.root.join("data/repositories/1/.sc/refs.json");
+    let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&refs).unwrap()).unwrap();
+    let tip = v["branches"]["trap"].clone();
+    assert!(tip.is_string(), "{v}");
+    v["branches"]["sc/private-files"] = tip;
+    std::fs::write(&refs, v.to_string()).unwrap();
+    w.run();
+    let said = refused(&ada, &["private", "remove", "bob"]);
+    assert!(said.contains("nothing was changed"), "{said}");
+    assert_eq!(members(&ada), ["ada", "bob"]);
+}
+
 /// P5: what a private test is called, and what a check printed of it.
 #[test]
 fn t273_check_results_tell_the_host_no_name_and_no_hash() {

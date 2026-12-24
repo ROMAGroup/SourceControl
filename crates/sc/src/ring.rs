@@ -30,7 +30,7 @@ const MAGIC: &[u8] = b"sc-ring-1\n";
 const INFO: &[u8] = b"sourcecontrol ring v1";
 /// Vault entries.
 const MY_KEY: &str = "sc-person/key";
-const KNOWN: &str = "sc-person/known";
+const KNOWN: &str = "sc-person/known-in/";
 /// Most members of one ring.
 pub const MAX_MEMBERS: usize = 500;
 
@@ -163,9 +163,11 @@ impl Me {
     }
 }
 
-/// People whose word this person takes, by name.
-pub fn known(v: &Vault) -> Result<BTreeMap<String, Person>> {
-    match get(v, KNOWN)? {
+/// People whose word this person takes in `repository`, by name. Accepting
+/// someone in one says nothing about another. (Vaults of before have one list
+/// for all, `sc-person/known`: it is not used, and `sc` asks again.)
+pub fn known(v: &Vault, repository: &str) -> Result<BTreeMap<String, Person>> {
+    match get(v, &format!("{KNOWN}{repository}"))? {
         None => Ok(BTreeMap::new()),
         Some(raw) => serde_json::from_slice(&raw)
             .map_err(|_| bad("the list of people you know does not read")),
@@ -173,11 +175,11 @@ pub fn known(v: &Vault) -> Result<BTreeMap<String, Person>> {
 }
 
 /// Adds one of them.
-pub fn trust(v: &Vault, name: &str, who: Person) -> Result<()> {
-    let mut all = known(v)?;
+pub fn trust(v: &Vault, repository: &str, name: &str, who: Person) -> Result<()> {
+    let mut all = known(v, repository)?;
     if all.insert(name.into(), who) != Some(who) {
         let raw = serde_json::to_vec(&all).map_err(|e| bad(e.to_string()))?;
-        v.put(KNOWN, raw.as_slice())?;
+        v.put(&format!("{KNOWN}{repository}"), raw.as_slice())?;
     }
     Ok(())
 }
@@ -222,6 +224,38 @@ impl Ring {
         Ok(())
     }
 
+    /// The number after `number`, which someone may have made as large as they
+    /// like.
+    pub fn after(number: u64) -> Result<u64> {
+        number.checked_add(1).ok_or_else(|| {
+            bad("the list of who can read the private files has a number after which there is none: nothing was changed")
+        })
+    }
+
+    /// Whether `who` is a member.
+    pub fn has(&self, who: Person) -> bool {
+        self.members.values().any(|p| *p == who)
+    }
+
+    /// Takes the keys of `other` that are lacking here. They open what is
+    /// there; new files are still sealed with this ring's own last one. Keys
+    /// that only one of two rings has are no fault: after a backup is put back,
+    /// two people can each go on from the ring they know.
+    pub fn learn(&mut self, other: &Ring) {
+        let have: std::collections::HashSet<String> =
+            self.keys.iter().map(|k| k.key.clone()).collect();
+        let new = other.keys.iter().filter(|k| !have.contains(&k.key));
+        self.keys.splice(0..0, new.cloned().collect::<Vec<_>>());
+    }
+
+    /// The same members and the same keys.
+    pub fn same(&self, other: &Ring) -> bool {
+        let keys = |r: &Ring| -> std::collections::BTreeSet<String> {
+            r.keys.iter().map(|k| k.key.clone()).collect()
+        };
+        self.members == other.members && keys(self) == keys(other)
+    }
+
     /// This ring with one more person, who can read all there is.
     pub fn with(&self, name: &str, who: Person) -> Result<Ring> {
         if let Some((other, _)) = self.members.iter().find(|(n, p)| **p == who && *n != name) {
@@ -231,7 +265,7 @@ impl Ring {
             return Err(bad(format!("a ring has {MAX_MEMBERS} members at most")));
         }
         let mut r = self.clone();
-        r.number += 1;
+        r.number = Ring::after(r.number)?;
         if r.members.insert(name.into(), who).is_some_and(|p| p != who) {
             // Another key for the same name: the old one may be lost.
             r.new_key()?;
@@ -242,7 +276,7 @@ impl Ring {
     /// This ring without one of them, and with a new key for what follows.
     pub fn without(&self, name: &str) -> Result<Ring> {
         let mut r = self.clone();
-        r.number += 1;
+        r.number = Ring::after(r.number)?;
         r.members
             .remove(name)
             .ok_or_else(|| bad(format!("{name} is no member here")))?;
@@ -322,6 +356,18 @@ impl Ring {
         )
         .map_err(|_| bad("the ring could not be sealed"))?;
         Ok([MAGIC, &me.public.0, &enc.to_bytes(), &sealed].concat())
+    }
+
+    /// Who says to have made this, if it can be what [`Ring::seal`] makes as
+    /// far as one can tell who it is not for. Only a hint: anybody can make
+    /// such bytes.
+    pub fn maker(sealed: &[u8]) -> Option<Person> {
+        let rest = sealed.strip_prefix(MAGIC)?;
+        let (from, rest) = rest.split_at_checked(32)?;
+        let (enc, sealed) = rest.split_at_checked(32)?;
+        <Dh as Kem>::EncappedKey::from_bytes(enc).ok()?;
+        // Longer than its JSON with one member and one key.
+        Person::new(from).ok().filter(|_| sealed.len() > 200)
     }
 
     /// Opens what [`Ring::seal`] made for `me`, if `from` wrote it. Says who
