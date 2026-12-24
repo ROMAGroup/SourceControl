@@ -1995,6 +1995,13 @@ void main() {
       return CliAgentsSource(CliScSource(sc: sc.path, repo: dir.path));
     }
 
+    test('the program that was chosen gets the task', () async {
+      final sc = saying('printf "%s\\n" "\$@" > args\necho "{}"\n');
+      await sc.start('x', 'robot');
+      final args = File('${sc.sc.repo}/args').readAsLinesSync();
+      expect(args, ['agent', 'run', '-', '--harness', 'robot', '--json']);
+    });
+
     test('one record that cannot be read does not hide the others', () async {
       final found = await saying("cat <<'X'\n$importsJson\nX\nexit 1\n")
           .imports();
