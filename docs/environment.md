@@ -100,7 +100,8 @@ one run no commands, no settings and no secrets.
 The harness holds the commands it starts itself ([outside.md](outside.md#harnesses)).
 Those that `sc` starts for an agent run what the agent wrote just as well: the
 `run` and `task` tools, `setup`, and the build and tests that judge its work.
-So `sc` holds them to the same limits, with bubblewrap (`crates/sc/src/boxed.rs`):
+So `sc` holds them to the same limits, with bubblewrap (`crates/sc/src/boxed.rs`).
+The landing queue runs its tests in it too ([queue.md](queue.md#the-sandbox)):
 
 | | In the sandbox |
 |---|---|

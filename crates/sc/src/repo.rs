@@ -103,6 +103,11 @@ pub enum RepoError {
     /// Something this computer could not do, whatever it was asked to test.
     #[error("{0}")]
     Computer(String),
+    /// A lander that would run what nobody read without a sandbox (T210).
+    #[error(
+        "no lander is started: the tests of every branch in line would run with all that your account may do, the shared repository included, because {0}. A person can start it with --whole-computer to allow that, where everyone who can put a branch in line is trusted (docs/queue.md, \"Limits\")"
+    )]
+    NoSandbox(String),
     /// Not inside a repository, or one already exists.
     #[error("{0}")]
     Setup(String),
@@ -1159,11 +1164,52 @@ struct CheckLimits {
     stop: AtomicBool,
     /// Where copies to test and what checks print are put.
     scratch: PathBuf,
+    /// What the commands may reach. `None`: all that this program may.
+    walls: Option<crate::boxed::Walls>,
     /// Told the name of each check as it starts.
     started: Box<dyn Fn(&str) + Send + Sync>,
     /// The last run of checks here: the commands, and the name and output
     /// of the one that failed.
     last: std::sync::Mutex<Option<LastRun>>,
+}
+
+impl CheckLimits {
+    /// An error when this computer has run out of something, or makes no
+    /// sandbox any more: then a check that failed in `dir` says nothing.
+    fn still_fit(&self, dir: &Path) -> Result<()> {
+        room_left(dir)?;
+        match self.walls.as_ref().and_then(|_| crate::boxed::no_longer()) {
+            Some(why) => Err(RepoError::Computer(format!(
+                "the sandbox for the checks cannot be made any more: {why}"
+            ))),
+            None => Ok(()),
+        }
+    }
+}
+
+/// A new folder for a copy to test. It goes when this does.
+pub(crate) struct Scratch {
+    top: PathBuf,
+    /// The copy.
+    pub at: PathBuf,
+    /// The sandbox that its commands run in, if they do.
+    pub cell: Option<crate::boxed::Cell>,
+}
+
+impl Scratch {
+    /// A place for a file that the commands of a sandbox cannot change.
+    pub fn beside(&self, name: &str) -> PathBuf {
+        self.top.join(name)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if fs::remove_dir_all(&self.top).is_err() {
+            crate::agent::open_up(&self.top);
+            let _ = fs::remove_dir_all(&self.top);
+        }
+    }
 }
 
 /// See [`CheckLimits::last`].
@@ -2955,19 +3001,16 @@ impl Repo {
         let gov = self.branch_rules(&refs.head, parent.as_deref(), v)?;
         let mut merged_checks: Option<Vec<CheckRun>> = None;
         if merge.as_ref().is_some_and(|m| m.needs_checks) {
-            let dir = self.scratch("merged")?;
-            let run = (|| {
-                for e in &entries {
-                    let to = dir.join(&e.rel);
-                    if let Some(d) = to.parent() {
-                        fs::create_dir_all(d)?;
-                    }
-                    copy_plain(e, &to)?;
+            let copy = self.scratch("merged")?;
+            for e in &entries {
+                let to = copy.at.join(&e.rel);
+                if let Some(d) = to.parent() {
+                    fs::create_dir_all(d)?;
                 }
-                self.run_checks(&dir, &gov.checks)
-            })();
-            let _ = fs::remove_dir_all(&dir);
-            let run = run?;
+                copy_plain(e, &to)?;
+            }
+            let run = self.run_checks(&copy, &gov.checks)?;
+            drop(copy);
             let failed: Vec<String> = run
                 .iter()
                 .filter(|c| !c.ok)
@@ -5165,19 +5208,58 @@ impl Repo {
     }
 
     /// [`run_checks`], within this process's limits when it has any.
-    fn run_checks(&self, dir: &Path, checks: &[(String, String)]) -> Result<Vec<CheckRun>> {
+    fn run_checks(&self, copy: &Scratch, checks: &[(String, String)]) -> Result<Vec<CheckRun>> {
         match &self.limits {
-            None => Ok(run_checks(dir, checks)),
-            Some(l) => run_checks_within(dir, checks, l),
+            None => Ok(run_checks(&copy.at, checks)),
+            Some(l) => run_checks_within(copy, checks, l),
         }
     }
 
     /// A new folder for a copy to test.
-    fn scratch(&self, what: &str) -> Result<PathBuf> {
-        match &self.limits {
-            None => scratch_dir(what),
-            Some(l) => scratch_in(&l.scratch, what),
+    fn scratch(&self, what: &str) -> Result<Scratch> {
+        self.scratch_with(what, &[])
+    }
+
+    /// The same, whose commands may write in `write` too.
+    fn scratch_with(&self, what: &str, write: &[PathBuf]) -> Result<Scratch> {
+        let Some(l) = &self.limits else {
+            let at = scratch_dir(what)?;
+            let top = at.clone();
+            return Ok(Scratch {
+                top,
+                at,
+                cell: None,
+            });
+        };
+        let top = scratch_in(&l.scratch, what)?;
+        let mut s = Scratch {
+            at: top.join("copy"),
+            top,
+            cell: None,
+        };
+        owner_dir(&s.at)?;
+        if let Some(w) = &l.walls {
+            s.cell = Some(w.around(&s.top, &s.at, write)?);
         }
+        Ok(s)
+    }
+
+    /// Puts test files back as they were (`None`: takes one out) in `dir`,
+    /// where checks ran. They may have left links there that lead anywhere.
+    fn put_back(
+        &self,
+        files: &[(String, Option<Entry>)],
+        dir: &Path,
+        v: Option<&Vault>,
+    ) -> Result<()> {
+        let dir = crate::within::Folder::open(dir)?;
+        for (p, old) in files {
+            match old {
+                Some(old) => self.write_entry(old, v, &mut dir.anew(p)?)?,
+                None => dir.take_out(p)?,
+            }
+        }
+        Ok(())
     }
 
     /// Proves a commit: runs the checks that `into`'s rules name on a clean
@@ -5263,39 +5345,22 @@ impl Repo {
                 held_out += 1;
             }
         }
-        let dir = self.scratch("verify")?;
-        let result = (|| {
-            self.export(&snap, &dir, v)?;
-            let checks = self.run_checks(&dir, &gov.checks)?;
-            let mut replay_checks = Vec::new();
-            let mut replay = "not-needed".to_string();
-            // Only worth replaying if the change passes as it is.
-            if !restore.is_empty() && !checks.is_empty() && checks.iter().all(|c| c.ok) {
-                for (p, old) in &restore {
-                    let to = dir.join(p);
-                    match old {
-                        Some(old) => {
-                            if let Some(d) = to.parent() {
-                                fs::create_dir_all(d)?;
-                            }
-                            self.write_entry(old, v, &mut fs::File::create(&to)?)?;
-                        }
-                        None => {
-                            let _ = fs::remove_file(&to);
-                        }
-                    }
-                }
-                replay_checks = self.run_checks(&dir, &gov.checks)?;
-                replay = if replay_checks.iter().all(|c| c.ok) {
-                    "passed".into()
-                } else {
-                    "failed".into()
-                };
-            }
-            Ok::<_, RepoError>((checks, replay, replay_checks))
-        })();
-        let _ = fs::remove_dir_all(&dir);
-        let (mut checks, replay, mut replay_checks) = result?;
+        let copy = self.scratch("verify")?;
+        self.export(&snap, &copy.at, v)?;
+        let mut checks = self.run_checks(&copy, &gov.checks)?;
+        let mut replay_checks = Vec::new();
+        let mut replay = "not-needed".to_string();
+        // Only worth replaying if the change passes as it is.
+        if !restore.is_empty() && !checks.is_empty() && checks.iter().all(|c| c.ok) {
+            self.put_back(&restore, &copy.at, v)?;
+            replay_checks = self.run_checks(&copy, &gov.checks)?;
+            replay = if replay_checks.iter().all(|c| c.ok) {
+                "passed".into()
+            } else {
+                "failed".into()
+            };
+        }
+        drop(copy);
         // The audits `into`'s rules name, on the same commit against the
         // same base. The record keeps how many findings at each severity; the findings go
         // to whoever ran this, as with `sc audits`.
@@ -5498,15 +5563,13 @@ impl Repo {
                 checks_snap.insert(p.clone(), e.clone());
             }
         }
-        let fresh_copy = || -> std::io::Result<PathBuf> {
-            let d = self
-                .scratch("audit-run")
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
-            if let Err(e) = self.export(&checks_snap, &d, v) {
-                let _ = fs::remove_dir_all(&d);
-                return Err(std::io::Error::other(e.to_string()));
-            }
-            Ok(d)
+        let fresh_copy = || -> std::io::Result<Scratch> {
+            let made = (|| {
+                let copy = self.scratch("audit-run")?;
+                self.export(&checks_snap, &copy.at, v)?;
+                Ok::<_, RepoError>(copy)
+            })();
+            made.map_err(|e| std::io::Error::other(e.to_string()))
         };
         let write_copy = |d: &Path| self.export(&snap, d, v);
         let audits = self.run_audit_job(
@@ -5590,24 +5653,19 @@ impl Repo {
             .filter(|(p, _)| gov.is_holdout(p))
             .map(|(p, e)| (p.clone(), e.clone()))
             .collect();
-        let fresh_copy = || -> std::io::Result<PathBuf> {
-            let d = self
-                .scratch("audit-run")
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let fresh_copy = || -> std::io::Result<Scratch> {
             let made = (|| {
-                write_copy(&d)?;
+                let copy = self.scratch("audit-run")?;
+                write_copy(&copy.at)?;
                 for e in entries {
                     if gov.is_holdout(&e.rel) {
-                        fs::remove_file(d.join(&e.rel))?;
+                        fs::remove_file(copy.at.join(&e.rel))?;
                     }
                 }
-                self.export(&holdouts, &d, v)
+                self.export(&holdouts, &copy.at, v)?;
+                Ok::<_, RepoError>(copy)
             })();
-            if let Err(e) = made {
-                let _ = fs::remove_dir_all(&d);
-                return Err(std::io::Error::other(e.to_string()));
-            }
-            Ok(d)
+            made.map_err(|e| std::io::Error::other(e.to_string()))
         };
         let is_test_side = |p: &str| test_side(gov, p);
         let runs = self.run_audit_job(
@@ -5667,39 +5725,34 @@ impl Repo {
             let dir = self.scratch("audit")?;
             let meta = self.scratch("audit-meta")?;
             let tools = if is_command {
-                Some(self.scratch("audit-tools")?)
+                // It may run the change's code there, and writes its findings.
+                let write = [dir.at.clone(), meta.at.clone()];
+                Some(self.scratch_with("audit-tools", &write)?)
             } else {
                 None
             };
-            let result = (|| {
-                (job.write_copy)(&dir)?;
-                if let Some(t) = &tools {
-                    self.export(job.tools_snap, t, v)?;
-                }
-                let ctx = audit::AuditContext {
-                    base_file: job.base_file,
-                    dir: &dir,
-                    tools: tools.as_deref(),
-                    meta: &meta,
-                    commit: job.commit,
-                    into: job.into,
-                    base: job.base,
-                    changes: job.changes,
-                    checks: job.checks,
-                    is_test_side: job.is_test_side,
-                    fresh_copy: job.fresh_copy,
-                    stop,
-                };
-                Ok::<_, RepoError>(audit::run(r, &ctx))
-            })();
-            let _ = fs::remove_dir_all(&dir);
-            let _ = fs::remove_dir_all(&meta);
+            (job.write_copy)(&dir.at)?;
             if let Some(t) = &tools {
-                let _ = fs::remove_dir_all(t);
+                self.export(job.tools_snap, &t.at, v)?;
             }
-            let run = result?;
+            let ctx = audit::AuditContext {
+                base_file: job.base_file,
+                dir: &dir.at,
+                tools: tools.as_ref(),
+                meta: &meta,
+                commit: job.commit,
+                into: job.into,
+                base: job.base,
+                changes: job.changes,
+                checks: job.checks,
+                is_test_side: job.is_test_side,
+                fresh_copy: job.fresh_copy,
+                stop,
+            };
+            let run = audit::run(r, &ctx);
+            drop((dir, meta, tools));
             if let Some(l) = self.limits.as_ref().filter(|_| !run.completed) {
-                room_left(&l.scratch)?;
+                l.still_fit(&l.scratch)?;
             }
             audits.push(run);
             if stop.load(Relaxed) {
@@ -6778,7 +6831,7 @@ struct AuditJob<'a> {
     base_file: &'a dyn Fn(&str) -> Option<Vec<u8>>,
     checks: &'a [(String, String)],
     is_test_side: &'a dyn Fn(&str) -> bool,
-    fresh_copy: &'a dyn Fn() -> std::io::Result<PathBuf>,
+    fresh_copy: &'a dyn Fn() -> std::io::Result<Scratch>,
 }
 
 /// Test-integrity findings under each rules file's own `tests` lines, put
@@ -6999,7 +7052,7 @@ fn room_left(dir: &Path) -> Result<()> {
 /// when `limits.stop` is set (then an error: checks cut short say nothing
 /// about the commit). A check over its time limit has failed.
 fn run_checks_within(
-    dir: &Path,
+    copy: &Scratch,
     checks: &[(String, String)],
     limits: &CheckLimits,
 ) -> Result<Vec<CheckRun>> {
@@ -7011,11 +7064,15 @@ fn run_checks_within(
         }
         (limits.started)(name);
         let t = std::time::Instant::now();
-        let ended = audit::run_check(command, dir, limits.each, &limits.stop, &out);
+        let ended = audit::run_check(command, copy, limits.each, &limits.stop, &out);
         let ms = t.elapsed().as_millis() as u64;
         if limits.stop.load(Relaxed) {
             return Err(RepoError::Stopped);
         }
+        let (ended, missing) = match ended {
+            Ok(e) => (Ok(e.status), e.missing),
+            Err(e) => (Err(e), vec![]),
+        };
         let (status, said) = match ended {
             Ok(Some(s)) => (Some(s), None),
             Ok(None) => (
@@ -7034,7 +7091,7 @@ fn run_checks_within(
                 }),
             ),
             // The one before it removed the folder.
-            Err(e) if !dir.is_dir() => (None, Some(format!("could not start: {e}"))),
+            Err(e) if !copy.at.is_dir() => (None, Some(format!("could not start: {e}"))),
             Err(e) if out_of(&e).is_some() => return Err(e.into()),
             Err(e) => {
                 return Err(RepoError::Computer(format!(
@@ -7045,7 +7102,7 @@ fn run_checks_within(
         let passed = status.is_some_and(|s| s.success());
         // Then its failure says nothing about what it tested.
         if !passed {
-            room_left(&out_dir)?;
+            limits.still_fit(&out_dir)?;
         }
         let (output_hash, mut tail) = output_end(&out)?;
         let killed = status.is_some_and(|s| match s.code() {
@@ -7054,6 +7111,9 @@ fn run_checks_within(
         });
         if let Some(said) = said.or(killed.then(|| KILLED.to_string())) {
             tail = format!("{tail}\n{said}").trim_start().to_string();
+        }
+        for m in missing {
+            tail = format!("{}\n{m}", tail.trim_end());
         }
         Ok(CheckRun {
             name: name.clone(),

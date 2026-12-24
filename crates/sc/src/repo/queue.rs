@@ -457,6 +457,9 @@ pub struct Live {
     pub onto: String,
     /// What is being tested.
     pub trying: Vec<Trying>,
+    /// It runs the tests without a sandbox: a person said so.
+    #[serde(default)]
+    pub whole_computer: bool,
     /// Why it ended, when that was a fault of the computer it runs on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped: Option<String>,
@@ -492,6 +495,9 @@ pub struct QueueStatus {
     pub paused: Option<Pause>,
     /// Whether a lander is at work.
     pub running: bool,
+    /// Whether that one runs the tests without a sandbox, with all rights of
+    /// whoever started it.
+    pub whole_computer: bool,
     /// Why the last one ended, when its computer was at fault.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stopped: Option<String>,
@@ -866,6 +872,7 @@ impl Repo {
             broken: broken.cloned(),
             paused: t.pause(onto).cloned(),
             running,
+            whole_computer: running && live.whole_computer,
             stopped: stopped.map(|w| clean(&w, MAX_NOTE)),
             trying,
             waiting: t.line(onto),

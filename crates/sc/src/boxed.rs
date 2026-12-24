@@ -12,8 +12,12 @@
 //! through one socket to this program ([`Net`]), which opens https to named
 //! hosts and nothing else.
 //!
+//! The tests of what waits in the landing queue run in it too ([`Walls`],
+//! T210): nobody may have read them.
+//!
 //! Elsewhere there is none yet ([`cannot`]). `jobs` then starts no command
-//! that has limits: it is never run without them instead.
+//! that has limits, and the queue does not start: nothing is run without
+//! them instead.
 
 use crate::access::clean_line;
 #[cfg(unix)]
@@ -22,12 +26,14 @@ use crate::agent::Reach;
 use crate::repo::By;
 use crate::started;
 use serde::{Deserialize, Serialize};
-use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::io::Write;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
 /// What a boxed command is started with, handed to [`inside`] over its
-/// input: not in the arguments, which every program on the computer can
+/// input, a socket: not in the arguments, which every program on the computer can
 /// read, and not in the environment of the sandbox's own program, which
 /// would load what a variable like `LD_PRELOAD` names before anything holds
 /// it.
@@ -204,9 +210,12 @@ fn look() -> Result<Vec<PathBuf>, String> {
 
 /// A command ready to start in its box.
 pub struct Boxed {
-    /// Start this; it needs its input.
+    /// Start this, drop it, and [`Boxed::tell`] it what to do.
     pub command: Command,
     order: Vec<u8>,
+    /// The other end of its input.
+    #[cfg(unix)]
+    line: std::os::unix::net::UnixStream,
     net: Option<Net>,
     /// What is closed, and what is open in that.
     closed: Vec<PathBuf>,
@@ -236,13 +245,76 @@ pub fn limits(f: &Path) -> io::Result<Limits> {
     let raw = std::fs::read(f).map_err(why)?;
     let to = serde_json::from_slice(&raw).map_err(|e| why(io::Error::other(e)))?;
     let dir = f.parent().unwrap_or(Path::new("/")).to_path_buf();
-    Ok(Limits { to, dir })
+    let me = std::env::current_exe()?;
+    Ok(Limits { to, dir, me })
 }
 
 /// [`Reach`] and the folder it is kept in, which holds the run's copies.
+#[derive(Clone)]
 pub struct Limits {
     to: Reach,
     dir: PathBuf,
+    /// The `sc` that starts the command, in the box.
+    me: PathBuf,
+}
+
+/// What the checks and audits of a landing queue may reach, wherever each
+/// works.
+pub struct Walls {
+    to: Reach,
+    by: By,
+    me: PathBuf,
+}
+
+impl Walls {
+    /// `by` runs the queue; `me` is the `sc` to start in the box.
+    pub fn new(to: Reach, by: By, me: PathBuf) -> Walls {
+        Walls { to, by, me }
+    }
+
+    /// Around the copy `work` in `dir`, a folder that nothing else uses. The
+    /// folders `write` are open to be changed too.
+    pub fn around(&self, dir: &Path, work: &Path, write: &[PathBuf]) -> io::Result<Cell> {
+        Ok(Cell {
+            limits: Limits {
+                to: self.to.at(dir, work, write)?,
+                dir: dir.to_path_buf(),
+                me: self.me.clone(),
+            },
+            by: self.by.clone(),
+        })
+    }
+}
+
+/// A box for the commands of one test, one after another.
+pub struct Cell {
+    limits: Limits,
+    by: By,
+}
+
+impl Cell {
+    /// `command` in the copy, with `env` and with `own`: variables that `sc`
+    /// itself has for it.
+    pub fn command(
+        &self,
+        command: &str,
+        env: Vec<(String, String)>,
+        own: Vec<(String, String)>,
+    ) -> io::Result<Boxed> {
+        let mut l = self.limits.clone();
+        l.to.env.extend(own);
+        let whose = For {
+            by: self.by.clone(),
+            run: None,
+            dir: &l.dir,
+        };
+        l.command(command, &l.to.work, &l.to.work, env, whose)
+    }
+}
+
+/// Why no box can be made any more, though one could before.
+pub fn no_longer() -> Option<String> {
+    look().err()
 }
 
 /// One place in the box.
@@ -264,13 +336,13 @@ impl Limits {
         whose: For,
     ) -> io::Result<Boxed> {
         let way = maker().map_err(|why| io::Error::other(no_box(&why)))?;
-        let me = std::env::current_exe()?;
+        let me = self.me.as_path();
         let mut c = started::program(&way[0]);
         c.args(&way[1..]).args(APART);
         for p in KERNEL {
             c.args(["--ro-bind-try", p, p]);
         }
-        for a in self.places(work, &me)? {
+        for a in self.places(work, me)? {
             c.arg(a);
         }
         let agent = whose.by.agent.clone();
@@ -281,10 +353,16 @@ impl Limits {
             c.arg("--ro-bind").arg(&n.path).arg(SOCKET);
             Some(n)
         };
-        c.args(["--chdir", "/", "--"]).arg(&me);
+        c.args(["--chdir", "/", "--"]).arg(me);
         c.args(["jobs", "inside"]);
         // Nothing of the command's own: see [`Order`].
-        c.env_clear().current_dir("/").stdin(Stdio::piped());
+        c.env_clear().current_dir("/");
+        #[cfg(unix)]
+        let line = {
+            let (line, its) = std::os::unix::net::UnixStream::pair()?;
+            c.stdin(std::os::fd::OwnedFd::from(its));
+            line
+        };
         let mut env: Vec<_> = env
             .into_iter()
             .filter(|(k, _)| !gone(k))
@@ -306,6 +384,8 @@ impl Limits {
         Ok(Boxed {
             command: c,
             order: serde_json::to_vec(&order).map_err(io::Error::other)?,
+            #[cfg(unix)]
+            line,
             net,
             closed: self.to.deny.clone(),
             kept: self.to.kept.clone(),
@@ -440,13 +520,39 @@ pub fn no_box(why: &str) -> String {
 }
 
 impl Boxed {
-    /// Tells the started box what to run. On a thread: a pipe holds little,
+    /// Tells the started box what to run. On a thread: a socket holds little,
     /// and a box that does not start reads nothing.
-    pub fn tell(&mut self, mut to: std::process::ChildStdin) {
+    pub fn tell(&mut self) -> io::Result<()> {
         let order = std::mem::take(&mut self.order);
-        std::thread::spawn(move || {
-            let _ = to.write_all(&order);
-        });
+        #[cfg(unix)]
+        {
+            let mut line = self.line.try_clone()?;
+            std::thread::spawn(move || {
+                let _ = line.write_all(&order);
+                let _ = line.shutdown(std::net::Shutdown::Write);
+            });
+        }
+        #[cfg(not(unix))]
+        drop(order);
+        Ok(())
+    }
+
+    /// Why the command itself did not start, once the box has ended: no
+    /// fault of what it would have done.
+    #[cfg(unix)]
+    pub fn not_started(&mut self) -> Option<String> {
+        let mut why = String::new();
+        let wait = std::time::Duration::from_secs(1);
+        self.line.set_read_timeout(Some(wait)).ok()?;
+        // An error is what there is of it.
+        let _ = (&mut self.line).take(4096).read_to_string(&mut why);
+        (!why.is_empty()).then(|| clean_line(&why))
+    }
+
+    /// There is no box here.
+    #[cfg(not(unix))]
+    pub fn not_started(&mut self) -> Option<String> {
+        None
     }
 
     /// What the command, which failed, asked for in vain, each with what a
@@ -837,6 +943,10 @@ impl Drop for Net {
 /// input, passes its connections on to the socket, and ends as it ends.
 /// What is left running then ends with the box.
 pub fn inside() -> io::Result<ExitCode> {
+    // The command, which is of the same user, must not reach the socket in
+    // here and say that it did not start.
+    #[cfg(target_os = "linux")]
+    rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)?;
     let mut raw = vec![];
     io::stdin().read_to_end(&mut raw)?;
     let o: Order = serde_json::from_slice(&raw).map_err(io::Error::other)?;
@@ -869,15 +979,26 @@ pub fn inside() -> io::Result<ExitCode> {
             }
         });
     }
-    let s = match c.status() {
-        Ok(s) => s,
+    #[cfg(unix)]
+    let mut line = {
+        use std::os::fd::AsFd;
+        std::os::unix::net::UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?)
+    };
+    let child = c.spawn();
+    let mut child = match child {
+        Ok(c) => {
+            #[cfg(unix)]
+            line.shutdown(std::net::Shutdown::Write)?;
+            c
+        }
         Err(e) => {
-            return Err(io::Error::new(
-                e.kind(),
-                format!("the command does not start in {}: {e}", o.folder.display()),
-            ));
+            let why = format!("the command does not start in {}: {e}", o.folder.display());
+            #[cfg(unix)]
+            line.write_all(why.as_bytes())?;
+            return Err(io::Error::new(e.kind(), why));
         }
     };
+    let s = child.wait()?;
     #[cfg(unix)]
     if let Some(n) = std::os::unix::process::ExitStatusExt::signal(&s) {
         return Ok(ExitCode::from(128u8.saturating_add(n as u8)));

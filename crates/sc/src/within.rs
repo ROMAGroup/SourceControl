@@ -207,6 +207,40 @@ impl Folder {
         r
     }
 
+    /// A new, empty file at `rel`, over whatever is there: a link is removed
+    /// and not followed, also one in place of a folder on the way.
+    pub fn anew(&self, rel: impl AsRef<Path>) -> io::Result<File> {
+        self.take_out(&rel)?;
+        let (dir, name) = split(rel.as_ref())?;
+        self.make(dir)?.create_new(name, false)
+    }
+
+    /// Removes whatever is at `rel`, a folder with all in it too, and
+    /// whatever is on the way there and is no folder. Never what a link
+    /// leads to. Nothing there is no error.
+    pub fn take_out(&self, rel: impl AsRef<Path>) -> io::Result<()> {
+        let (dir, name) = split(rel.as_ref())?;
+        let mut at = self.again()?;
+        for part in parts(dir)? {
+            match at.kind(part)? {
+                None => return Ok(()),
+                Some(Kind::Folder) => at = at.step(Path::new(part))?,
+                Some(_) => return at.remove_one(split(Path::new(part))?.1),
+            }
+        }
+        match at.kind(name)? {
+            None => Ok(()),
+            Some(Kind::Folder) => fs::remove_dir_all(at.path.join(name)),
+            Some(_) => at.remove_one(name),
+        }
+    }
+
+    /// A file or a link. Windows removes a link to a folder as a folder.
+    fn remove_one(&self, name: &str) -> io::Result<()> {
+        self.remove_file(name)
+            .or_else(|e| self.remove_folder(name).map_err(|_| e))
+    }
+
     /// Opens `rel` to add at its end, making it and folders on the way. Only
     /// a plain file: a link there could lead to the person's shell settings.
     pub fn append(&self, rel: impl AsRef<Path>) -> io::Result<File> {
@@ -584,6 +618,36 @@ mod sys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// T214: what tests left where the original ones go back leads nowhere.
+    #[test]
+    fn t214_a_file_put_anew_follows_no_link() {
+        let (_d, top, out) = top();
+        fs::write(out.join("mine"), "mine").unwrap();
+        let f = Folder::open(&top).unwrap();
+        let put = |rel: &str| {
+            f.anew(rel).unwrap().write_all(b"new").unwrap();
+            assert_eq!(fs::read(top.join(rel)).unwrap(), b"new", "{rel}");
+        };
+        // In place of a folder on the way, of the file, and deeper.
+        link(&out, &top.join("gone"));
+        put("gone/mine");
+        link(&out, &top.join("a/b/mine"));
+        put("a/b/mine");
+        fs::create_dir_all(top.join("a/c/mine/x")).unwrap();
+        link(&out, &top.join("a/c/mine/x/y"));
+        put("a/c/mine");
+        fs::hard_link(out.join("mine"), top.join("hard")).unwrap();
+        put("hard");
+        // Something else than a folder on the way.
+        put("hard/below");
+        link(&out, &top.join("way"));
+        f.take_out("way/mine").unwrap();
+        assert!(fs::symlink_metadata(top.join("way")).is_err());
+        f.take_out("way/mine").unwrap();
+        assert_eq!(fs::read(out.join("mine")).unwrap(), b"mine");
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 1);
+    }
 
     fn top() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let d = tempfile::tempdir().unwrap();

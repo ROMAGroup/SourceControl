@@ -199,7 +199,8 @@ sc switch main && sc merge fix-total
 - **Check commands are code from the repository.** `sc verify` runs them on
   this machine with your user's rights, like any test run. The commands
   come from the protected branch, not from the change, but the tests they
-  run are the change's. Run untrusted work in a sandbox or on a CI machine.
+  run are the change's. Put untrusted work in the queue, which tests it in [a
+  sandbox](queue.md#the-sandbox), or verify it on a CI machine.
   The child process gets none of SourceControl's settings: every `SC_`
   variable is removed.
 - **What checks print stays local.** Output can quote private files, so the

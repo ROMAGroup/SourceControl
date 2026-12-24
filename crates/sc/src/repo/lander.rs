@@ -41,6 +41,20 @@ pub struct LanderOpts {
     /// How long after the branch was found to fail by itself it is tested
     /// again: the cause may have been outside it.
     pub recheck: Duration,
+    /// Has the tests run with all that this program may do, not in a
+    /// sandbox. Only a person may say so.
+    pub whole_computer: bool,
+    /// Folders of the person's that the tests may read. A person's word too.
+    pub see: Vec<PathBuf>,
+    /// Folders that they may change. What one branch's tests leave there,
+    /// those of the next one find.
+    pub write: Vec<PathBuf>,
+    /// What they must not see, wherever it is: the runner's key, a clone
+    /// with private files in it.
+    pub closed: Vec<PathBuf>,
+    /// The `sc` that starts them in the sandbox, when it is not this program
+    /// itself.
+    pub program: Option<PathBuf>,
 }
 
 impl Default for LanderOpts {
@@ -50,6 +64,11 @@ impl Default for LanderOpts {
             check_limit: Duration::from_secs(60 * 60),
             retries: 1,
             recheck: Duration::from_secs(10 * 60),
+            whole_computer: false,
+            see: vec![],
+            write: vec![],
+            closed: vec![],
+            program: None,
         }
     }
 }
@@ -208,15 +227,30 @@ impl Lander {
                     .into(),
             ));
         }
+        let opened = opts.whole_computer || !opts.see.is_empty() || !opts.write.is_empty();
+        if opened && by.agent.is_some() {
+            return Err(RepoError::Governance(
+                "what the tests in the queue may reach on this computer is a person's to say, not an agent's"
+                    .into(),
+            ));
+        }
+        if let Some(why) = crate::boxed::cannot().filter(|_| !opts.whole_computer) {
+            return Err(RepoError::NoSandbox(why));
+        }
         hub.inner()?.make("queue")?;
         let held = crate::lockfile::lock(&hub.queue_path("lander.lock"), LOCK_WAIT)?
             .ok_or_else(|| RepoError::Usage("a lander is already at work here".into()))?;
         let live = Arc::new(std::sync::Mutex::new(Live {
             onto: opts.onto.clone(),
+            whole_computer: opts.whole_computer,
             ..Default::default()
         }));
         let bench_at = bench.to_path_buf();
         let bench_held = own_bench(&hub, bench)?;
+        let walls = match opts.whole_computer {
+            true => None,
+            false => Some(walls(&hub, &bench_at, &opts, by)?),
+        };
         // A lander that was killed left the copies it was testing.
         let scratch = bench_at.join("copies");
         if scratch.exists() {
@@ -229,7 +263,12 @@ impl Lander {
         let limits = Arc::new(CheckLimits {
             each: opts.check_limit,
             stop: AtomicBool::new(false),
-            scratch: scratch.clone(),
+            // As it is without links: the sandbox has none of the person's.
+            scratch: match &walls {
+                Some(_) => scratch.canonicalize()?,
+                None => scratch.clone(),
+            },
+            walls,
             started: Box::new(move |check| {
                 let mut l = shown.lock().expect("live");
                 for t in &mut l.trying {
@@ -259,7 +298,9 @@ impl Lander {
             shared_fault: Default::default(),
             _held: [held, bench_held],
         };
-        l.bench.limits = Some(limits);
+        l.bench.limits = Some(limits.clone());
+        // It runs none; should it ever, then no other way.
+        l.hub.limits = Some(limits);
         l.show(None);
         Ok(l)
     }
@@ -954,13 +995,10 @@ impl Lander {
         let v = self.v.as_ref();
         let gov = self.bench.branch_rules(&self.opts.onto, Some(commit), v)?;
         let snap = self.bench.snapshot(commit, v)?;
-        let dir = self.bench.scratch("queue")?;
-        let run = self
-            .bench
-            .export(&snap, &dir, v)
-            .and_then(|()| self.bench.run_checks(&dir, &gov.checks));
-        let _ = fs::remove_dir_all(&dir);
-        Ok(match run?.into_iter().find(|c| !c.ok) {
+        let copy = self.bench.scratch("queue")?;
+        self.bench.export(&snap, &copy.at, v)?;
+        let run = self.bench.run_checks(&copy, &gov.checks)?;
+        Ok(match run.into_iter().find(|c| !c.ok) {
             Some(c) => Tested::Failed(c.name, c.tail),
             None => Tested::Passed,
         })
@@ -1505,6 +1543,23 @@ impl Repo {
 
 /// Best effort: whoever watches sees it a little later. `dir` is the shared
 /// repository's own folder.
+/// What the tests may reach: not the shared repository, not the bench but
+/// for the copy each one is in, and nothing that is closed to agents.
+fn walls(hub: &Repo, bench: &Path, opts: &LanderOpts, by: &By) -> Result<crate::boxed::Walls> {
+    let mut closed = vec![hub.root.clone(), hub.dir.clone(), bench.to_path_buf()];
+    closed.extend(opts.closed.iter().cloned());
+    for p in &mut closed {
+        *p = std::path::absolute(&p)?;
+    }
+    let to = crate::agent::Reach::of_checks(&closed, &opts.see, &opts.write)
+        .map_err(|e| RepoError::Usage(e.to_string()))?;
+    let me = opts
+        .program
+        .clone()
+        .map_or_else(std::env::current_exe, Ok)?;
+    Ok(crate::boxed::Walls::new(to, by.clone(), me))
+}
+
 fn write_live(dir: &Path, l: &Live) {
     if let Ok(raw) = serde_json::to_vec(l) {
         let _ = Repo::inner_of(dir).map(|d| d.put("queue/live.json", &raw));

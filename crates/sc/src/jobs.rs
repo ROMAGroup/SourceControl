@@ -639,8 +639,8 @@ fn go(
     };
     // Our own ends of the pipe, or its end would never come.
     drop(c);
-    if let (Some(b), Some(to)) = (&mut held, run.child.stdin.take()) {
-        b.tell(to);
+    if let Some(b) = &mut held {
+        b.tell()?;
     }
     let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(64);
     std::thread::spawn(move || {

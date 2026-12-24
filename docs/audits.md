@@ -108,7 +108,8 @@ audit   mutants  block=medium timeout=1800  builtin:mutants
   change with held-out tests from the target branch, so nothing one run
   leaves behind decides the next. `HOME` and the temp directory point
   into a private directory. The checks are the change's own code, run as
-  you, as in `sc verify`: not a sandbox.
+  you, as in `sc verify`: not in a sandbox, but [in the
+  queue](queue.md#the-sandbox) it is.
 - An edit whose checks run three times longer than the change's, plus 5
   seconds, is stopped and counts as caught (an endless loop is a bug the
   tests found). An edit cut short by the audit's own `timeout`, before
@@ -235,12 +236,13 @@ a guess at a private finding). Then:
   much as a check is: only a person can change it.
 - It runs outside the working tree, with no `SC_` settings, no standard
   input, a time limit and capped output.
-- **Not sandboxed yet.** An audit can reach the network and the files of
-  the user who runs it. On Windows a process it starts in the background
-  can outlive it (on Unix its process group is stopped). Run audits on code you do not trust only in a
-  container or VM. A sandboxed runner (no network unless the rule allows
-  it, no files outside the copy) is the next safety step; it needs an OS
-  sandbox per platform, so it is its own research task.
+- **Sandboxed in the queue only** ([queue.md](queue.md#the-sandbox)), on
+  Linux: there it writes in its copies and its findings file and nowhere else.
+  Started by `sc audits`, `sc verify` or `sc merge`, an audit can reach the
+  network and the files of the user who runs it, and on Windows a process it
+  starts in the background can outlive it (on Unix its process group is
+  stopped). Put code you do not trust in the queue, or run its audits in a
+  container or VM.
 - The secret audit and the risky-code audit are patterns: they miss what
   has no recognisable shape. A clean result is not proof. The secret audit
   reads files of any size and names the first 1,000 findings of each

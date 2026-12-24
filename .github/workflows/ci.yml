@@ -89,7 +89,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ hashFiles('Cargo.toml') }}
+      # They run in bubblewrap, and must not go without: as in `outside`.
+      - name: bubblewrap works
+        run: |
+          command -v bwrap || (sudo apt-get update && sudo apt-get install -y bubblewrap)
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          bwrap --unshare-user --unshare-net --ro-bind / / true
       - run: cargo xtask check queue
+        env:
+          SC_TEST_BOX: must
   audit:
     runs-on: ubuntu-latest
     timeout-minutes: 10
