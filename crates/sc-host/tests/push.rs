@@ -1426,6 +1426,33 @@ fn t249_the_same_push_again_after_a_lost_answer_is_done_once() {
     w.end();
 }
 
+/// A person approves what was pushed before: the branch stays where it is, and
+/// the approval has to get there all the same.
+#[test]
+fn an_approval_given_after_the_push_comes_with_the_next_one() {
+    let w = World::new(|_| {});
+    let ada = w.h.token("ada").1;
+    let key = sc::crypto::Key::generate().unwrap();
+    let public = sc::gov::public_key_hex(&key).unwrap();
+    let a = fresh(&w.work.join("a"), "ada");
+    let rules = format!("branch main\nprotect core/\napprover carol {public}\n");
+    put(&a, ".sc-governance", &rules);
+    commit(&a, &by("ada"), "rules");
+    let far = w.remote(&ada, "game");
+    far.push(&a, "main").unwrap();
+    a.switch("core", None, true, &by("ada")).unwrap();
+    put(&a, "core/a.txt", "x");
+    let tip = commit(&a, &by("ada"), "the core");
+    far.push(&a, "core").unwrap();
+    a.approve(&tip, "main", &key, "carol", false, "read it", &by("carol"))
+        .unwrap();
+    assert!(w.hosted().approvals(&tip).unwrap().is_empty());
+    assert_eq!(far.push(&a, "core").unwrap().outcome, "up-to-date");
+    assert_eq!(w.hosted().approvals(&tip).unwrap().len(), 1);
+    w.clean();
+    w.end();
+}
+
 #[test]
 fn t244_a_token_revoked_during_a_push_ends_it() {
     let w = World::new(|_| {});
@@ -1843,6 +1870,37 @@ fn t236_a_push_that_is_cancelled_or_given_up_leaves_nothing_open() {
         into.branches().unwrap().is_empty(),
         "it landed all the same"
     );
+}
+
+/// The host stopped after the branch moved and before it noted that. Its
+/// client asks again meanwhile, finds nothing to send, and so its upload may
+/// begin anew before the push is looked at a second time.
+#[test]
+fn t249_a_push_that_got_there_before_the_host_stopped_is_done() {
+    let l = jobs::Limits::default;
+    for state in ["whole", "begun anew", "half gone", "gone"] {
+        let q = Queued::new();
+        let job =
+            q.db.write("take", LONG, move |tx| jobs::claim(tx, &l(), b"me"))
+                .unwrap()
+                .unwrap();
+        let again = || match uploads::push(&q.d, &l(), &job, &Handle::new(false)).end {
+            jobs::End::Done(said) => serde_json::from_str::<Pushed>(&said).unwrap().outcome,
+            other => panic!("{state}: {other:?}"),
+        };
+        assert_eq!(again(), "created");
+        let into = places::open(&q.d, 1).unwrap();
+        let at = uploads::dir(&q.d, 1).unwrap();
+        match state {
+            "whole" => {}
+            "half gone" => std::fs::remove_dir_all(at.join(".sc/objects")).unwrap(),
+            _ => std::fs::remove_dir_all(&at).unwrap(),
+        }
+        if state == "begun anew" {
+            Repo::parcel(&at, into.id(), &into).unwrap();
+        }
+        assert_eq!(again(), "up-to-date", "{state}");
+    }
 }
 
 #[test]

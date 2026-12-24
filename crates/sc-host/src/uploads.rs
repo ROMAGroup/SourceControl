@@ -500,31 +500,52 @@ fn judge(e: &RepoError) -> Judged {
 /// told to stop before it changed anything.
 fn land(d: &DataDir, p: &Payload, handle: &Handle) -> Result<Option<(Pushed, u64)>, RepoError> {
     let into = places::open(d, p.repository)?;
-    if into.id() == p.of && into.branches()?.get(&p.branch) == Some(&p.tip) {
-        let r = Pushed {
-            outcome: "up-to-date".into(),
-            tip: p.tip.clone(),
-            commits: 0,
-            objects: 0,
-        };
-        return Ok(Some((r, 0)));
-    }
     let at = dir(d, p.upload).map_err(|e| RepoError::Setup(e.to_string()))?;
+    let is_there = into.id() == p.of && into.branches()?.get(&p.branch) == Some(&p.tip);
+    if !is_there {
+        return take_in(&into, &at, p, handle);
+    }
+    // Done before, then, but what came may bring an approval. If the host
+    // stopped after the branch moved, the client asks again, has nothing left
+    // to send, and its upload begins anew and empty, maybe while this reads it.
+    let whole = at.join(".sc").join("refs.json").is_file();
+    match whole.then(|| take_in(&into, &at, p, handle)) {
+        None => {}
+        Some(Err(RepoError::Io(e))) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Some(Err(RepoError::Usage(e))) if e == UNFINISHED => {}
+        Some(r) => return r,
+    }
+    let r = Pushed {
+        outcome: "up-to-date".into(),
+        tip: p.tip.clone(),
+        commits: 0,
+        objects: 0,
+    };
+    Ok(Some((r, 0)))
+}
+
+const UNFINISHED: &str = "this upload was not finished: push again";
+
+/// Judges what arrived at `at` and brings it into the repository.
+fn take_in(
+    into: &Repo,
+    at: &Path,
+    p: &Payload,
+    handle: &Handle,
+) -> Result<Option<(Pushed, u64)>, RepoError> {
     if !at.exists() {
         return Err(RepoError::Usage("this upload is over: push again".into()));
     }
-    let parcel = Repo::parcel(&at, &p.of, &into)?;
+    let parcel = Repo::parcel(at, &p.of, into)?;
     if parcel.branches()?.get(&p.branch) != Some(&p.tip) {
-        return Err(RepoError::Usage(
-            "this upload was not finished: push again".into(),
-        ));
+        return Err(RepoError::Usage(UNFINISHED.into()));
     }
     let bytes = size_of(&at.join(".sc").join("objects"))?;
-    parcel.check_parcel(&into, &p.tip, &p.by, p.others)?;
+    parcel.check_parcel(into, &p.tip, &p.by, p.others)?;
     // Judging can take long, and the job may be somebody else's by now.
     // What is encrypted has nothing to find in it, and is checked to be that.
     let open = p.branch != sc::repo::SEALED;
-    if open && !parcel.check_secrets(&into, &p.tip, || handle.stop())? || handle.stop() {
+    if open && !parcel.check_secrets(into, &p.tip, || handle.stop())? || handle.stop() {
         return Ok(None);
     }
     let r = parcel.push(into.root(), &p.branch, &p.by, None, None)?;
