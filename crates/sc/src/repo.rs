@@ -5263,39 +5263,34 @@ impl Repo {
                 held_out += 1;
             }
         }
-        let dir = self.scratch("verify")?;
-        let result = (|| {
-            self.export(&snap, &dir, v)?;
-            let checks = self.run_checks(&dir, &gov.checks)?;
-            let mut replay_checks = Vec::new();
-            let mut replay = "not-needed".to_string();
-            // Only worth replaying if the change passes as it is.
-            if !restore.is_empty() && !checks.is_empty() && checks.iter().all(|c| c.ok) {
-                for (p, old) in &restore {
-                    let to = dir.join(p);
-                    match old {
-                        Some(old) => {
-                            if let Some(d) = to.parent() {
-                                fs::create_dir_all(d)?;
-                            }
-                            self.write_entry(old, v, &mut fs::File::create(&to)?)?;
-                        }
-                        None => {
-                            let _ = fs::remove_file(&to);
-                        }
-                    }
+        // Each run has a copy of its own. What the edited tests leave in
+        // theirs, or build there, is nothing the original ones may find.
+        let run = |snap: &Snapshot| {
+            let dir = self.scratch("verify")?;
+            let r = self
+                .export(snap, &dir, v)
+                .and_then(|()| self.run_checks(&dir, &gov.checks));
+            let _ = fs::remove_dir_all(&dir);
+            r
+        };
+        let mut checks = run(&snap)?;
+        let mut replay_checks = Vec::new();
+        let mut replay = "not-needed".to_string();
+        // Only worth replaying if the change passes as it is.
+        if !restore.is_empty() && !checks.is_empty() && checks.iter().all(|c| c.ok) {
+            for (p, old) in &restore {
+                match old {
+                    Some(old) => put_in(&mut snap, p, old),
+                    None => drop(snap.remove(p)),
                 }
-                replay_checks = self.run_checks(&dir, &gov.checks)?;
-                replay = if replay_checks.iter().all(|c| c.ok) {
-                    "passed".into()
-                } else {
-                    "failed".into()
-                };
             }
-            Ok::<_, RepoError>((checks, replay, replay_checks))
-        })();
-        let _ = fs::remove_dir_all(&dir);
-        let (mut checks, replay, mut replay_checks) = result?;
+            replay_checks = run(&snap)?;
+            replay = if replay_checks.iter().all(|c| c.ok) {
+                "passed".into()
+            } else {
+                "failed".into()
+            };
+        }
         // The audits `into`'s rules name, on the same commit against the
         // same base. The record keeps how many findings at each severity; the findings go
         // to whoever ran this, as with `sc audits`.
@@ -6904,11 +6899,34 @@ fn sweep<T>(all: &Path, drop: impl Fn(&Path) -> T) {
     }
 }
 
+/// Puts a file in a snapshot, in place of a file that is now where one of its
+/// folders was, or of a folder that is now where it was itself.
+fn put_in(snap: &mut Snapshot, path: &str, e: &Entry) {
+    let below = |a: &str, b: &str| {
+        b.strip_prefix(a)
+            .is_some_and(|rest| rest.starts_with('/') || rest.is_empty())
+    };
+    snap.retain(|p, _| !below(p, path) && !below(path, p));
+    snap.insert(path.into(), e.clone());
+}
+
+/// Opens the folder of a copy again: the check before may have shut it.
+/// Where the next one then could not start, that would look like a fault of
+/// this computer, and stop the line for everybody.
+fn reopen(_dir: &Path) {
+    #[cfg(unix)]
+    if fs::symlink_metadata(_dir).is_ok_and(|m| m.is_dir()) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(_dir, fs::Permissions::from_mode(0o700));
+    }
+}
+
 /// Runs each check command in `dir` through the system shell.
 fn run_checks(dir: &Path, checks: &[(String, String)]) -> Vec<CheckRun> {
     checks
         .iter()
         .map(|(name, command)| {
+            reopen(dir);
             let mut c = crate::started::shell(command);
             c.current_dir(dir);
             let t = std::time::Instant::now();
@@ -7010,6 +7028,7 @@ fn run_checks_within(
             return Err(RepoError::Stopped);
         }
         (limits.started)(name);
+        reopen(dir);
         let t = std::time::Instant::now();
         let ended = audit::run_check(command, dir, limits.each, &limits.stop, &out);
         let ms = t.elapsed().as_millis() as u64;

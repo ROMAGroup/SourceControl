@@ -1240,6 +1240,20 @@ fn rv114_a_check_that_prints_for_ever_is_stopped() {
     assert!(why.output.unwrap().contains("printed more than 64 MiB"));
 }
 
+/// A check that shuts its copy does not keep the next one from starting:
+/// that would be taken for a fault of this computer, and stop the line.
+/// (Root goes into any folder, so there this shows nothing.)
+#[test]
+#[cfg(unix)]
+fn rv138_a_check_that_shuts_its_copy_does_not_stop_the_line() {
+    let mut q = Q::new("check tests if test -e shut; then chmod 0 .; fi\ncheck second true\n");
+    let a = q.put("a", &[("shut", "x")]);
+    let b = q.put("b", &[("f", "x")]);
+    assert_eq!(drain(&mut q.lander()), None);
+    assert_eq!(q.state(a.id), QueueState::Landed);
+    assert_eq!(q.state(b.id), QueueState::Landed);
+}
+
 /// Nor does one that leaves something printing behind.
 #[test]
 fn rv114_what_a_check_left_printing_ends_with_it() {
