@@ -463,9 +463,18 @@ fn t235_a_service_on_a_socket_is_out_of_reach() {
         .unwrap();
     let at = t.path().join("s");
     let _l = std::os::unix::net::UnixListener::bind(&at).unwrap();
+    // Closed inside what is hidden anyway, as `/run/media` is where there is
+    // one: that shows no more of it.
+    let keys = t.path().join("keys");
+    fs::create_dir(&keys).unwrap();
+    fs::create_dir_all(k.hub.net.home()).unwrap();
+    let list = k.hub.net.home().join("closed");
+    fs::write(list, format!("{}\n", keys.display())).unwrap();
     let (id, _) = k.open(&[]);
-    let s = k.tells(&id, &format!("test -e {}", at.display()));
-    assert!(!passed(&s), "{s}");
+    for p in [&at, &keys, t.path()] {
+        let s = k.tells(&id, &format!("test -e {}", p.display()));
+        assert!(!passed(&s), "{} {s}", p.display());
+    }
     let s = k.tells(&id, "ls -A /run | grep -v '^sc$' | grep -v current-system");
     assert!(!passed(&s), "{s}");
 }

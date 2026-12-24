@@ -365,11 +365,26 @@ impl Limits {
                 .find(|(a, _)| p.starts_with(a) && p != a)
                 .is_some_and(|(_, is)| *is == Is::Closed)
         };
+        let services: Vec<_> = SERVICES
+            .iter()
+            .filter_map(|p| Path::new(p).canonicalize().ok())
+            .collect();
+        // Inside those, with nothing opened again around it.
+        let gone = |p: &Path| {
+            at.iter()
+                .rev()
+                .filter(|(a, _)| p.starts_with(a) && p != a)
+                .take_while(|(_, is)| *is == Is::Closed)
+                .any(|(a, _)| services.contains(a))
+        };
         for (i, (p, is)) in at.iter().enumerate() {
             let same = at.get(i + 1).is_some_and(|(n, _)| n == p);
             match is {
                 // It is opened again as a whole.
                 Is::Closed if same => {}
+                // Not there at all, then: closing it would show its name. (A
+                // home stays, if empty: programs expect to have one.)
+                Is::Closed if gone(p) => {}
                 Is::Closed if Path::new(TMP) == p => {
                     // A folder nobody but this program can swap for a link.
                     let on_disk = own.join("tmp");
