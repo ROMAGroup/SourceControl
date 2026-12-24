@@ -84,7 +84,8 @@ fn rules() -> &'static [Rule] {
             // A sign-in to the host (crates/sc-host, docs/host.md).
             r("sc-host-token", Block, r"\bsct_[0-9a-f]{64}\b", None, 0.0),
             // It has a code in it that works like one, once.
-            r("sc-host-invite", Block, r"sc-invite-v1:[0-9a-f]{64}", None, 0.0),
+            // A mail or chat may have cut it into lines: this much is on the first.
+            r("sc-host-invite", Block, r"sc-invite-v1:[0-9a-f]{8}", None, 0.0),
             r(
                 "aws-secret-key",
                 Block,
@@ -2826,6 +2827,30 @@ mod tests {
             }
             out.sort_by_key(|f| (f.line, f.column));
             out
+        }
+    }
+
+    /// T251: a mail cuts it after 76 characters, some chats much earlier.
+    #[test]
+    fn t251_an_invite_is_found_however_it_was_cut_into_lines() {
+        let whole = format!("{}{}.", crate::hosts::INVITE, "0123456789abcdef".repeat(40));
+        for width in [24, 30, 60, 76, 78, whole.len()] {
+            for quote in ["", "> ", "    "] {
+                let lines: Vec<String> = whole
+                    .as_bytes()
+                    .chunks(width)
+                    .map(|l| format!("{quote}{}", String::from_utf8_lossy(l)))
+                    .collect();
+                let found = scan_text(&lines.join("\n"));
+                assert_eq!(
+                    found.first().map(|f| f.kind),
+                    Some("sc-host-invite"),
+                    "{width}"
+                );
+            }
+        }
+        for no in ["sc-invite-v1:", "`sc-invite-v1:<text>`"] {
+            assert!(scan_text(no).is_empty(), "{no}");
         }
     }
 

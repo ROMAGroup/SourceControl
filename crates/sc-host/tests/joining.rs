@@ -10,7 +10,9 @@ use programs::*;
 use rcgen::{CertificateParams, KeyPair};
 use sc::host::{Client, Way};
 use sc::hosts::{Invite, Known, address};
+use sc::packet::Kind;
 use sc::remote::RemoteError;
+use sc::transport;
 use sc_host::accounts::{self, Permission::*, Token, Who};
 use sc_host::clock::now_ms;
 use sc_host::db::Tx;
@@ -346,6 +348,92 @@ fn t254_a_host_that_asks_for_a_certificate_lets_in_who_has_one() {
     assert!(text(&o).contains("certificate"), "{}", text(&o));
     // At once, not after two minutes of trying again.
     assert_eq!(o.status.code(), Some(2), "{}", text(&o));
+}
+
+/// A host that answers every request with `said`, and an invite to it.
+fn hostile(dir: &Path, said: Value) -> String {
+    let ca = ca();
+    std::fs::create_dir(dir).unwrap();
+    hosted::certificate(&ca, dir);
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let invite = Invite {
+        name: "studio".into(),
+        at: vec![l.local_addr().unwrap().to_string()],
+        tls_name: "localhost".into(),
+        ca: ca.as_ref().pem(),
+        code: Token::random().unwrap().reveal().into(),
+    };
+    let tls = transport::server_config(
+        transport::load_certs(&dir.join("cert.pem")).unwrap(),
+        transport::load_key(&dir.join("key.pem")).unwrap(),
+        None,
+    )
+    .unwrap();
+    std::thread::spawn(move || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            l.set_nonblocking(true).unwrap();
+            let l = tokio::net::TcpListener::from_std(l).unwrap();
+            while let Ok((tcp, _)) = l.accept().await {
+                let Ok(mut c) = transport::accept(tcp, tls.clone()).await else {
+                    continue;
+                };
+                while let Ok(Some(f)) = c.recv().await {
+                    let hello = serde_json::json!({ "protocol": 1, "who": "ada" });
+                    let (kind, v) = match f.kind {
+                        Kind::Hello => (Kind::Hello, &hello),
+                        _ => (Kind::Answer, &said),
+                    };
+                    let f = sc::sync::frame(kind, f.stream, v).unwrap();
+                    if c.send(&f).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+    });
+    invite.text()
+}
+
+#[test]
+fn t268_a_hosts_names_are_only_text_on_the_screen() {
+    let w = World::new();
+    let bad = "ada\u{1b}[2J\u{9b}1m\u{202e};rm -rf /\n    9  works    eve";
+    let pc = w.computer("ada-pc");
+    let evil = hostile(
+        &w.root.join("evil"),
+        serde_json::json!({ "who": bad, "expires": 1 }),
+    );
+    let o = pc.join(&evil);
+    let said = text(&o);
+    assert!(o.status.success(), "{said}");
+    let harm = |s: &str| {
+        s.contains(|c: char| c.is_control() && c != '\n' || c == '\u{202e}') || s.contains("rm -rf")
+    };
+    assert!(!harm(&said), "{said:?}");
+    assert_eq!(said.trim_end().lines().count(), 2, "{said:?}");
+
+    let line = serde_json::json!([{ "id": 1, "account": bad, "label": bad, "state": bad,
+        "expires": i64::MAX, "last_used": i64::MIN, "this": true }]);
+    let other = w.computer("ada-other");
+    let mut known = pc.known();
+    let at = Invite::read(&hostile(&w.root.join("evil2"), line)).unwrap();
+    known["studio"]["at"] = at.at.clone().into();
+    known["studio"]["ca"] = at.ca.clone().into();
+    std::fs::create_dir(other.home.join("settings")).unwrap();
+    private(&other.home.join("settings/hosts.json"), &known.to_string());
+    let seen = |s: &str| {
+        !s.contains(|c: char| c.is_control() && c != '\n' || c == '\u{202e}')
+            && s.trim_end().lines().count() == 1
+    };
+    for json in [
+        &["host", "devices", "studio"][..],
+        &["host", "devices", "studio", "--json"],
+    ] {
+        let said = other.sc(json);
+        assert!(seen(&said), "{said:?}");
+        // Nor hidden in the JSON, where it would come out again.
+        assert!(!said.contains("\\u"), "{said:?}");
+    }
 }
 
 #[test]
