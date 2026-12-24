@@ -1067,3 +1067,35 @@ fn t385_a_clone_of_such_a_main_and_an_undo_lose_nothing() {
         assert_eq!(ada.sc(&["cat", &tip, &f]), is);
     }
 }
+
+/// What `sc` keeps in a vault is not written by hand, by an agent with a
+/// person's vault for example.
+#[test]
+fn t387_nobody_writes_who_can_read_into_a_vault_by_hand() {
+    let w = studio();
+    let ada = started(&w);
+    let entry = Hand::of(&ada).entry;
+    ada.write("x", "{}");
+    let env = [
+        ("SC_VAULT_DIR", ada.home.join("settings/vault")),
+        ("SC_VAULT_KEY_FILE", ada.home.join("settings/vault.key")),
+    ];
+    let env = env.each_ref().map(|(k, v)| (*k, v.to_str().unwrap()));
+    for args in [
+        &["vault", "put", &entry, "x"][..],
+        &["vault", "put", "sc-person/key", "x"],
+        &["vault", "rm", &entry],
+    ] {
+        let o = ada.try_with(&env, "", args);
+        let said = text(&o);
+        assert!(
+            !o.status.success() && said.contains("begin with sc-"),
+            "{said}"
+        );
+    }
+    assert_eq!(members(&ada), ["ada"]);
+    for args in [&["vault", "put", "mine", "x"][..], &["vault", "rm", "mine"]] {
+        let o = ada.try_with(&env, "", args);
+        assert!(o.status.success(), "{}", text(&o));
+    }
+}
