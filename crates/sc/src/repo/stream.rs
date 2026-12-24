@@ -70,7 +70,7 @@ pub(super) struct ChangedFile {
     /// The secret scan, for a public file.
     pub scan: Option<ScanResult>,
     /// The contents, when they were kept.
-    data: Option<FileBytes>,
+    pub(super) data: Option<FileBytes>,
 }
 
 impl ChangedFile {

@@ -679,6 +679,55 @@ fn t8_the_host_refuses_a_secret_that_another_program_committed() {
     w.end();
 }
 
+/// Tests can need made-up keys. Whoever runs the host lets them in on its own
+/// machine, where the hosted repository is a folder; then nobody is asked again.
+#[test]
+fn t44_made_up_keys_come_in_on_the_machine_of_the_host() {
+    let w = World::new(|_| {});
+    let ada = w.h.token("ada").1;
+    let far = w.remote(&ada, "game");
+    let mut a = fresh(&w.work.join("a"), "ada");
+    far.push(&a, "main").unwrap();
+    let key = format!("let key = \"ghp_{}\";\n", "aB3dE5fG7h".repeat(4));
+    put(&a, "tests/key.rs", &key);
+    let o = CommitOpts {
+        message: "a made-up key".into(),
+        by: by("ada"),
+        allow_exposure: false,
+        skip_private: false,
+    };
+    let looks = |a: &Repo| a.secrets_found()[0].name.clone().unwrap();
+    a.commit(&o, None).unwrap_err();
+    a.allow_secrets(vec![looks(&a)]);
+    a.commit(&o, None).unwrap();
+    // Her yes here is in her own journal, and no host reads that.
+    let mut a = Repo::open(a.root()).unwrap();
+    let f = said(far.push(&a, "main"));
+    assert!(f.message.contains("tests/key.rs:1:"), "{}", f.message);
+    let hosted = w.hosted().root().to_path_buf();
+    a.push(&hosted, "main", &by("ada"), None, None).unwrap_err();
+    a.allow_secrets(vec![looks(&a)]);
+    a.push(&hosted, "main", &by("ada"), None, None).unwrap();
+    // From then on it is like any other file there.
+    let b = w.clone(&ada, "b", "ada");
+    b.switch("moved", None, true, &by("ada")).unwrap();
+    std::fs::rename(b.root().join("tests/key.rs"), b.root().join("key.rs")).unwrap();
+    // (`sc` asks about a commit here, as ever; the host does not.)
+    let mut b = Repo::open(b.root()).unwrap();
+    b.commit(&o, None).unwrap_err();
+    b.allow_secrets(vec![looks(&b)]);
+    b.commit(&o, None).unwrap();
+    far.push(&b, "moved").unwrap();
+    // A change to it is new.
+    put(&b, "key.rs", key.replace("aB3", "bC4"));
+    let mut b = Repo::open(b.root()).unwrap();
+    b.commit(&o, None).unwrap_err();
+    b.allow_secrets(vec![looks(&b)]);
+    b.commit(&o, None).unwrap();
+    assert_eq!(said(far.push(&b, "moved")).kind, FaultKind::Refused);
+    w.end();
+}
+
 /// The newest commit of `r` made anew by hand: by `who`, and with or without
 /// the note that a person agreed to what its rules open.
 fn made_anew(r: &Repo, who: &By, agreed: bool) -> String {

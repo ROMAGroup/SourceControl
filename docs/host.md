@@ -221,17 +221,22 @@ through only the addresses that need it, or put it behind a VPN, and set
 **What a person can let through, and how the host hears of it.** Both are
 judged as on every other way into a branch ([merge.md](merge.md),
 [governance.md](governance.md)); but a host cannot know that a person typed a
-flag, so `sc push --allow-exposure` and `--allow-secret` send nothing to one
-and say so.
+flag, so `sc push --allow-exposure`, `--allow-secret` and the like send nothing to
+one and say so.
 - **Rules that make public what was private:** the host reads a person's yes
   from the commit that changes the rules (`sc commit --allow-exposure`). It
   counts only in a commit by a person, and that is who the token says, so no
   agent can give or make up one. It is part of the commit: it holds for that
   exact change and stays on the host. When a commit came about without one, a
   person puts the rule back in one commit and changes it again in the next.
-- **What looks like a secret:** nobody can let one through to a host, not an
-  admin either, though it may be none. Write that line so that it does not
-  look like one. A history that already has one cannot be pushed as it is.
+- **What looks like a secret:** nobody can let one through to a host over the
+  network, not an admin either, though it may be none. Write that line so that
+  it does not look like one. For a history with made-up keys that its tests
+  need, whoever runs the host does it once on its machine: as the host's user,
+  in a working copy there, `sc push --to` the hosted repository's folder
+  (`repositories/<number>` in the data directory) with a list a person read
+  ([git-bridge.md](git-bridge.md#keys-that-are-made-up)). Its journal keeps who
+  said so, and from then on those files are like any others there.
 
 **A clone or pull** asks for what is missing, puts it in a directory beside
 the working copy's objects, checks every id again and hands it to the

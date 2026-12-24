@@ -297,9 +297,13 @@ machine. `sc clone`, `sc push`, `sc pull`.
     `sc push --allow-secret COMMIT:PATH:LINE:COLUMN`, as the refusal names it.
     Each is one place in one version of one file, so a yes says nothing of a
     secret beside it. The journal there keeps it with who it was
-    (`secrets_allowed`), and `sc journal` shows it.
-    `sc land`, `sc queue` and a merge have no such flag: a file that is there
-    now can be changed.
+    (`secrets_allowed`), and `sc journal` shows it. That version is not asked
+    about again there, on whichever branch. For many at once, and for imports
+    and commits: [git-bridge.md](git-bridge.md#keys-that-are-made-up).
+    `sc land` and `sc queue` have no such flag: a file that is there now can be
+    changed, or let in by a push of the branch. A merge has none either: what
+    it makes of a file that both sides changed is let in by the `sc commit`
+    that finishes it.
   - A first push of 2,000 files takes about 10% longer; a landing and a small
     push no more than before, also from a clone that is behind.
 - **Landing (`sc land`).** Pushes a branch, then asks the remote to merge

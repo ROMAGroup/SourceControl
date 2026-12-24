@@ -110,6 +110,20 @@ impl RepoName {
     pub fn git_url(&self) -> String {
         format!("https://github.com/{self}")
     }
+
+    /// The page of the file `path` in `commit`.
+    pub fn page(&self, commit: &str, path: &str) -> String {
+        let mut out = format!("https://github.com/{self}/blob/{commit}/");
+        for b in path.bytes() {
+            match b {
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => {
+                    out.push(b as char)
+                }
+                _ => out += &format!("%{b:02X}"),
+            }
+        }
+        out
+    }
 }
 
 /// A place in a repository, as a person writes or pastes it.
