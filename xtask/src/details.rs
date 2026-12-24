@@ -70,7 +70,7 @@ const NAMES: &[&str] = &[
     "runner",
     "db",
     "metadata.google",
-    "maven.repo",
+    "dmaven.repo",
     "self",
     "b",
 ];
