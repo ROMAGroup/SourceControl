@@ -679,6 +679,47 @@ fn u20_nor_does_an_undo_in_such_a_copy_lose_any() {
     }
 }
 
+/// The files never came, the folder goes elsewhere, and comes back with the
+/// key: from then on they are here, and can be deleted like any other.
+#[test]
+fn u21_the_note_ends_where_the_files_come() {
+    for how in ["switch", "merge", "restore"] {
+        let t = Two::new(&["x.bin"]);
+        t.ada().create_branch("side", None, &by(false)).unwrap();
+        if how == "merge" {
+            // One commit further, with the same private files.
+            t.ada_commits(&[("b.txt", "ada\n")]);
+        }
+        t.ada_on("side");
+        fs::remove_file(t.ada.join("x.bin")).unwrap();
+        t.ada_commits(&[("c.txt", "side\n")]);
+        t.ada_on("main");
+        t.clone(None);
+        let (r, v) = (t.bob(), Some(&t.full));
+        r.switch("side", None, false, &by(false)).unwrap();
+        match how {
+            "switch" => r.switch("main", v, false, &by(false)).unwrap(),
+            "merge" => {
+                // (From where main was, so that it only goes forward.)
+                let main = r.resolve("main").unwrap();
+                let from = r.log(&main, 2).unwrap()[1].0.clone();
+                r.create_branch("old", Some(&from), &by(false)).unwrap();
+                r.switch("old", None, false, &by(false)).unwrap();
+                let did = r.merge("main", &by(false), v).unwrap();
+                assert_eq!(did.outcome, "fast-forward");
+            }
+            _ => {
+                let was = r.resolve("main").unwrap();
+                r.restore_private(Some(&was), &by(false), &t.full).unwrap();
+            }
+        }
+        assert!(t.bob.join("x.bin").exists(), "{how}");
+        fs::remove_file(t.bob.join("x.bin")).unwrap();
+        let id = commit(&t.bob, v, false).unwrap();
+        assert_eq!(t.truth(&id), Some(set(&[])), "{how}");
+    }
+}
+
 /// A note that cannot be read says nothing. So nothing is taken for deleted.
 #[test]
 fn u19_a_note_that_cannot_be_read_deletes_nothing() {
