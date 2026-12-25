@@ -147,14 +147,13 @@ fn filtered_to_nothing(line: &str) -> bool {
 /// The same tests run, each binary's output is printed whole when it ends, and the
 /// "every test filtered out" check still applies. Doc tests run after.
 ///
-/// `part`: only those tests. Those outside [`Part::Core`] wait for processes
-/// most of the time and take about as long as all the others, so CI gives
-/// each part a job of its own.
+/// `part`: only those tests. CI gives each part a job of its own, so that
+/// all of them keep to the time of one job.
 fn all_tests(part: Option<Part>) -> Step {
     let name = "tests";
     println!("\n==> {name}: cargo test --workspace (test binaries in parallel), then --doc");
     let started = Instant::now();
-    let mut build = vec!["test", "--workspace", "--no-run", "--message-format=json"];
+    let mut build = vec!["test", "--no-run", "--message-format=json"];
     let some = part
         .map(|p| part_of_the_tests(Path::new("."), p))
         .transpose();
@@ -168,6 +167,7 @@ fn all_tests(part: Option<Part>) -> Step {
             };
         }
     };
+    build.extend(Part::packages(part));
     build.extend(some.iter().map(String::as_str));
     let built = Command::new("cargo")
         .args(build)
@@ -214,9 +214,9 @@ fn all_tests(part: Option<Part>) -> Step {
     if let Some(note) = note {
         println!("\n{note}");
     }
-    if part.is_none_or(|p| p == Part::Core) {
+    if part.is_none_or(Part::has_unit_tests) {
         let mut doc = Command::new("cargo");
-        doc.args(["test", "--workspace", "--doc"]);
+        doc.args(["test", "--doc"]).args(Part::packages(part));
         let doc = run_tests(doc, "cargo");
         if outcome == Outcome::Pass && doc != Outcome::Pass {
             outcome = doc;
@@ -231,10 +231,10 @@ fn all_tests(part: Option<Part>) -> Step {
 
 /// What cargo has to build for one part: linking a hundred test binaries
 /// takes a minute, and each part needs only its own. `root` is the
-/// workspace. Unit tests are in `core`.
+/// workspace. Which packages: [`Part::packages`].
 fn part_of_the_tests(root: &Path, part: Part) -> std::io::Result<Vec<String>> {
     let mut args: Vec<String> = vec![];
-    if part == Part::Core {
+    if part.has_unit_tests() {
         args.extend(["--lib".into(), "--bins".into()]);
     }
     let mut dirs = vec![root.join("xtask")];
@@ -242,13 +242,13 @@ fn part_of_the_tests(root: &Path, part: Part) -> std::io::Result<Vec<String>> {
         dirs.push(krate?.path());
     }
     let mut files = vec![];
-    for tests in dirs.iter().map(|d| d.join("tests")).filter(|t| t.is_dir()) {
-        for f in std::fs::read_dir(tests)? {
-            files.push(f?.path());
+    for krate in dirs.iter().filter(|d| d.join("tests").is_dir()) {
+        for f in std::fs::read_dir(krate.join("tests"))? {
+            files.push((f?.path(), krate));
         }
     }
     files.sort();
-    for f in files {
+    for (f, krate) in files {
         // Cargo's own rule: `name.rs`, or a folder with a `main.rs`.
         let file = if f.is_dir() {
             f.join("main.rs")
@@ -256,7 +256,7 @@ fn part_of_the_tests(root: &Path, part: Part) -> std::io::Result<Vec<String>> {
             f.clone()
         };
         let known = file.extension().is_some_and(|e| e == "rs") && file.is_file();
-        if known && Part::of(&file.to_string_lossy()) == part {
+        if known && Part::of_test_file(krate, &file) == part {
             let name = f.file_stem().unwrap_or_default().to_string_lossy();
             args.extend(["--test".into(), name.into_owned()]);
         }
@@ -269,6 +269,9 @@ fn part_of_the_tests(root: &Path, part: Part) -> std::io::Result<Vec<String>> {
 enum Part {
     /// Everything in no other part.
     Core,
+    /// The host's own package: its unit tests, and the test files that are in
+    /// neither part below.
+    Host,
     /// Runs against the stand-in internet: the file says `mod common;`.
     Outside,
     /// Runs a landing queue: the file says `mod queue_common;`, or starts one
@@ -276,17 +279,52 @@ enum Part {
     Queue,
 }
 
+/// The folder and the package of [`Part::Host`].
+const HOST: &str = "sc-host";
+
 impl Part {
-    /// The part a test file is in. One that cannot be read is in `Core`, so
-    /// it still runs.
-    fn of(file: &str) -> Part {
+    /// The part a file of `krate`'s `tests` folder is in. One that cannot be
+    /// read is where its package is, so it still runs.
+    fn of_test_file(krate: &Path, file: &Path) -> Part {
         let text = std::fs::read_to_string(file).unwrap_or_default();
         let says = |what: &str| text.lines().any(|l| l.trim() == what);
         match (says("mod common;"), says("mod queue_common;")) {
             (true, _) => Part::Outside,
             (_, true) => Part::Queue,
             _ if text.contains("queue_run(") => Part::Queue,
-            _ => Part::Core,
+            _ => Part::of_unit_tests(krate),
+        }
+    }
+
+    /// The part `krate`'s unit tests are in. Never told from what the source
+    /// says: this file names the marks above, was taken for a queue test, and
+    /// its own tests ran in no part (review of #143).
+    fn of_unit_tests(krate: &Path) -> Part {
+        if krate.file_name().is_some_and(|n| n == HOST) {
+            Part::Host
+        } else {
+            Part::Core
+        }
+    }
+
+    fn of_binary(b: &TestBinary) -> Part {
+        if is_test_file(b) {
+            Part::of_test_file(&b.dir, Path::new(&b.target))
+        } else {
+            Part::of_unit_tests(&b.dir)
+        }
+    }
+
+    fn has_unit_tests(self) -> bool {
+        matches!(self, Part::Core | Part::Host)
+    }
+
+    /// The packages cargo looks in for one part, or for all tests.
+    fn packages(part: Option<Part>) -> &'static [&'static str] {
+        match part {
+            Some(Part::Core) => &["--workspace", "--exclude", HOST],
+            Some(Part::Host) => &["--package", HOST],
+            _ => &["--workspace"],
         }
     }
 }
@@ -301,7 +339,7 @@ fn those_to_run(
 ) -> Result<Vec<TestBinary>, String> {
     let bins: Vec<_> = bins
         .into_iter()
-        .filter(|b| part.is_none_or(|p| p == Part::of(&b.target)))
+        .filter(|b| part.is_none_or(|p| p == Part::of_binary(b)))
         .collect();
     let built = bins.iter().filter(|b| is_test_file(b)).count();
     let wanted = asked.iter().filter(|a| *a == "--test").count();
@@ -429,20 +467,24 @@ fn test_binaries(json_lines: &str) -> Vec<TestBinary> {
 /// The test files that take longest, longest first. They start first: one
 /// that starts last keeps every other core waiting for it. A file missing
 /// here still runs, after these.
-const LONGEST: [&str; 13] = [
+const LONGEST: [&str; 17] = [
     "rv_follow2.rs",
     "rv_follow.rs",
     "github.rs",
     "redteam_queue.rs",
     "queue.rs",
     "large_files.rs",
-    "rules_add_to_main.rs",
-    "rt_github.rs",
-    "rv_fix.rs",
-    "review4_pr43.rs",
     "lib.rs",
+    "records.rs",
+    "private.rs",
     "redteam_rules_index.rs",
+    "busy.rs",
     "agents.rs",
+    "rules_add_to_main.rs",
+    "locks.rs",
+    "push.rs",
+    "review4_pr43.rs",
+    "rv_fix.rs",
 ];
 
 fn start_order(target: &str) -> usize {
@@ -509,7 +551,7 @@ fn optional(name: &'static str, sub: &'static str, args: &[&str]) -> Step {
 }
 
 fn check(part: Option<Part>) -> Vec<Step> {
-    if let Some(Part::Outside | Part::Queue) = part {
+    if let Some(Part::Host | Part::Outside | Part::Queue) = part {
         return vec![all_tests(part)];
     }
     vec![
@@ -710,10 +752,11 @@ fn main() -> ExitCode {
         "check" => match std::env::args().nth(2).as_deref() {
             None => check(None),
             Some("core") => check(Some(Part::Core)),
+            Some("host") => check(Some(Part::Host)),
             Some("outside") => check(Some(Part::Outside)),
             Some("queue") => check(Some(Part::Queue)),
             Some(other) => {
-                eprintln!("check takes core, outside, queue or nothing, not {other:?}");
+                eprintln!("check takes core, host, outside, queue or nothing, not {other:?}");
                 return ExitCode::from(2);
             }
         },
@@ -818,15 +861,56 @@ mod tests {
             }
             p.display().to_string()
         };
-        let part = |name, text| super::Part::of(&file(name, text));
-        use super::Part::{Core, Outside, Queue};
+        let part = |name, text| {
+            let file = file(name, text);
+            super::Part::of_test_file("/w/crates/sc".as_ref(), file.as_ref())
+        };
+        use super::Part::{Core, Host, Outside, Queue};
         assert_eq!(part("a.rs", Some("#![cfg(unix)]\nmod common;\n")), Outside);
         assert_eq!(part("b.rs", Some("mod growth;\n// mod common;\n")), Core);
         assert_eq!(part("c.rs", Some("mod queue_common;\n")), Queue);
         let beside = "mod hosted;\npc.start(&queue_run(&[]));";
         assert_eq!(part("d.rs", Some(beside)), Queue);
         assert_eq!(part("gone.rs", None), Core);
+        // The same files in the host's package.
+        let host = |name: &str| {
+            super::Part::of_test_file("/w/crates/sc-host".as_ref(), d.join(name).as_ref())
+        };
+        assert_eq!(host("a.rs"), Outside);
+        assert_eq!(host("b.rs"), Host);
+        assert_eq!(host("d.rs"), Queue);
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Found in review of #143: these very tests were in the part that runs
+    /// queue tests, which builds no unit tests, so CI ran them nowhere.
+    #[test]
+    fn unit_tests_are_in_a_part_that_builds_them() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut dirs = vec![root.join("xtask")];
+        for krate in std::fs::read_dir(root.join("crates")).unwrap() {
+            dirs.push(krate.unwrap().path());
+        }
+        let mut seen = 0;
+        for dir in dirs {
+            for src in ["src/lib.rs", "src/main.rs"] {
+                let target = dir.join(src);
+                if !target.is_file() {
+                    continue;
+                }
+                seen += 1;
+                let bin = TestBinary {
+                    target: target.display().to_string(),
+                    exe: "/t/x".into(),
+                    dir: dir.clone(),
+                };
+                let part = super::Part::of_binary(&bin);
+                assert!(part.has_unit_tests(), "{target:?} is in {part:?}");
+                let host = dir.file_name().unwrap() == super::HOST;
+                assert_eq!(part == super::Part::Host, host, "{target:?}");
+            }
+        }
+        assert!(seen >= 4, "{seen}");
     }
 
     /// A test file left out of every part would never run in CI.
@@ -835,8 +919,11 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let part = |p| super::part_of_the_tests(&root, p).unwrap();
         let core = part(super::Part::Core);
+        let host = part(super::Part::Host);
         assert_eq!(core[..2], ["--lib", "--bins"]);
-        let mut every = core[2..].to_vec();
+        assert_eq!(host[..2], ["--lib", "--bins"]);
+        assert!(host.len() > 2);
+        let mut every = [&core[2..], &host[2..]].concat();
         every.extend(part(super::Part::Outside));
         every.extend(part(super::Part::Queue));
         every.retain(|a| a != "--test");
