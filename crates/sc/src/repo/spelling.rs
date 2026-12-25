@@ -2,7 +2,7 @@
 //! `read.me` apart; on Windows and macOS they are one file, which answers to
 //! both names and is listed under one of them.
 
-use super::fold_name;
+use super::{Entry, Snapshot, fold_name};
 use crate::within::Folder;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -43,10 +43,31 @@ impl Names {
             here
         })
     }
+
+    /// Whether `path` is there under another spelling than this one.
+    pub fn spelled_otherwise(&mut self, path: &str) -> bool {
+        fs::symlink_metadata(self.root.join(path)).is_ok() && !self.has(path)
+    }
+
+    /// Whether the disk of this working folder takes two such names for one:
+    /// then a new file can end up in a folder that is called otherwise.
+    pub fn are_one_here(&mut self) -> bool {
+        self.spelled_otherwise(".SC")
+    }
 }
 
-/// Gives each of `paths`, which are there under another spelling, the
-/// spelling it has here, the folders on the way too. What cannot be renamed,
+/// The file that `s` has as `path`, or under a name that differs from it only
+/// in case or Unicode form.
+pub(super) fn under_any_case<'a>(s: &'a Snapshot, path: &str) -> Option<&'a Entry> {
+    s.get(path).or_else(|| {
+        let folded = fold_name(path);
+        let other = s.iter().find(|(p, _)| fold_name(p) == folded);
+        other.map(|(_, e)| e)
+    })
+}
+
+/// Gives each of `paths` that is there under another spelling the one it
+/// has here, the folders on the way too. What cannot be renamed,
 /// because another program has it open say, keeps its name: it still is the
 /// right file, and `sc status` shows it.
 pub(super) fn respell<'a>(root: &Path, top: &Folder, paths: impl Iterator<Item = &'a str>) {

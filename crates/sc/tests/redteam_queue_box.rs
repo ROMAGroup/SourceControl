@@ -178,22 +178,32 @@ fn t210_the_clone_stays_shut_with_at() {
     };
     let config = q.w.root().join(".sc/config.json");
     let good = fs::read(&config).unwrap();
-    // The other one cannot be opened (#142).
-    for (n, text) in [("a", &good[..]), ("b", b"{")] {
+    // The others are damaged and cannot be opened (#142).
+    let states = [Some(&good[..]), Some(b"{"), None, Some(b"a folder")];
+    for (n, text) in ["a", "b", "c", "d"].into_iter().zip(states) {
         let id = attack(&mut q, n, &lines);
         fs::write(q.w.root().join("plan"), "find-me").unwrap();
-        fs::write(&config, text).unwrap();
+        fs::remove_file(&config).unwrap();
+        match text {
+            Some(b"a folder") => fs::create_dir(&config).unwrap(),
+            Some(text) => fs::write(&config, text).unwrap(),
+            None => {}
+        }
         let o = run(&q);
         assert!(o.status.success(), "{o:?}");
         landed(&q, id);
         assert_eq!(fs::read_to_string(&got).unwrap(), "open-to-it", "{n}");
         fs::remove_file(&got).unwrap();
         fs::remove_file(q.w.root().join("plan")).unwrap();
+        if config.is_dir() {
+            fs::remove_dir(&config).unwrap();
+        }
         fs::write(&config, &good).unwrap();
     }
     // Where there is no telling whether there is one, no lander starts.
-    fs::remove_file(&config).unwrap();
-    std::os::unix::fs::symlink("config.json", &config).unwrap();
+    let dir = q.w.root().join(".sc");
+    fs::rename(&dir, q.d.path().join("aside")).unwrap();
+    std::os::unix::fs::symlink(".sc", &dir).unwrap();
     let o = run(&q);
     let said = String::from_utf8_lossy(&o.stderr);
     assert!(

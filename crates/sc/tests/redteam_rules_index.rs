@@ -407,15 +407,16 @@ fn rr_10_index_past_the_read_cap_stops_growing() {
 /// RR-11: loading cost. The index is read and parsed whole on every push of
 /// a new branch, and holds a line per tip ever seen, so a hub with 3
 /// branches and a long history of moves pays for the history, not the
-/// branches. 400,000 lines (26 MB, under the cap then) must not make a push
-/// of a new branch much slower: the first one drops them.
+/// branches. 200,000 lines (13 MB: more than 16 MB is not read at all, RR-10)
+/// must not make a push of a new branch much slower: the first one reads them
+/// and drops them.
 #[test]
 fn rr_11_a_large_index_slows_every_new_branch_push() {
     let (small, large) = (world("\n"), world("\n"));
     for w in [&small, &large] {
         evader(w, "warm").unwrap();
     }
-    let dead: String = (0..400_000).map(|i| format!("{i:064x} -\n")).collect();
+    let dead: String = (0..200_000).map(|i| format!("{i:064x} -\n")).collect();
     let time = |w: &W, n: &str| {
         let t = growth::Clock::start();
         evader(w, n).unwrap();
@@ -440,7 +441,7 @@ fn rr_11_a_large_index_slows_every_new_branch_push() {
             return;
         }
     }
-    panic!("push of a new branch: {base:?} with a small index, {big:?} with 400k lines");
+    panic!("push of a new branch: {base:?} with a small index, {big:?} with 200k lines");
 }
 
 fn timed_probe(w: &W, n: usize) -> std::time::Duration {

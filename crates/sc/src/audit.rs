@@ -1962,6 +1962,64 @@ fn parse_finding(line: &str) -> Option<AuditFinding> {
 mod tests {
     use super::*;
 
+    /// How the checks end that an audit runs, and what is told of those that
+    /// could not be started.
+    #[cfg(unix)]
+    fn end_of(checks: &[&str]) -> (ChecksOutcome, Vec<String>) {
+        let d = tempfile::tempdir().unwrap();
+        let (copy, meta) = (d.path().join("a"), d.path().join("b"));
+        let (copy, meta) = (Scratch::new(copy), Scratch::new(meta));
+        let checks: Vec<_> = checks
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (format!("c{i}"), c.to_string()))
+            .collect();
+        let told = std::cell::RefCell::new(vec![]);
+        let ctx = AuditContext {
+            dir: &copy.at,
+            tools: None,
+            meta: &meta,
+            commit: "",
+            into: "main",
+            base: None,
+            changes: &[],
+            base_file: &|_| None,
+            checks: &checks,
+            is_test_side: &|_| false,
+            fresh_copy: &|| Err(std::io::ErrorKind::Unsupported.into()),
+            stop: &AtomicBool::new(false),
+            not_started: &|what, _| told.borrow_mut().push(what),
+        };
+        let out = meta.beside("out");
+        let end = checks_pass(&ctx, &copy, &meta.at, Duration::from_secs(60), &out);
+        (end, told.into_inner())
+    }
+
+    /// #142: a check that cannot be started here, in an audit that runs the
+    /// checks, is told of: it is no finding against the change.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn i142_a_check_of_an_audit_that_cannot_start_is_told_of() {
+        // More than Linux takes as one word.
+        let long = format!(": {}", "x".repeat(200_000));
+        let (end, told) = end_of(&["true", &long]);
+        assert!(matches!(end, ChecksOutcome::NoStart(_)));
+        assert_eq!(told, ["the check c1"]);
+        let (end, told) = end_of(&["true", "false"]);
+        assert!(matches!(end, ChecksOutcome::Failed) && told.is_empty());
+    }
+
+    /// Nor does a check that shuts its copy keep the next from starting: that
+    /// would stop the line. (Root goes into any folder, so there this shows
+    /// nothing.)
+    #[cfg(unix)]
+    #[test]
+    fn rv146_a_check_of_an_audit_that_shuts_its_copy_does_not_stop_the_next() {
+        let (end, told) = end_of(&["chmod 0 .", "true"]);
+        assert!(matches!(end, ChecksOutcome::Passed), "{told:?}");
+        assert!(told.is_empty());
+    }
+
     /// Reviews of #72: only operators the parser reports are edited, so
     /// text in comments, strings, templates and types is never touched,
     /// and code is found wherever it sits on its line.
