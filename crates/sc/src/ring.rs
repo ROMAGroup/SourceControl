@@ -897,10 +897,20 @@ impl Kept {
 
     /// The next ring without one of them, and with a new key for what follows.
     pub fn without(&self, me: &Me, name: &str, choice: &Choice) -> Result<Ring> {
-        let member = self.ring.members.get(name);
-        let gone = member
-            .ok_or_else(|| bad(format!("{name} is no member here")))?
-            .key;
+        let Some(member) = self.ring.members.get(name) else {
+            // Who has a second key can take the first out with it, and stay.
+            let was = self.out.values().filter(|(n, _)| n == name);
+            let by: BTreeSet<&str> = was.map(|(_, by)| by.as_str()).collect();
+            let by: Vec<String> = by.into_iter().map(String::from).collect();
+            return Err(bad(match by.is_empty() {
+                true => format!("{name} is no member here"),
+                false => format!(
+                    "{name} is out already, taken out by {}. If that was not somebody whose key you know, take them out too: `sc private members` says on whose word each is there",
+                    list(&by)
+                ),
+            }));
+        };
+        let gone = member.key;
         if gone == me.public {
             return Err(bad(
                 "someone else has to take you out: whoever makes the new key knows it",
@@ -1617,9 +1627,17 @@ mod tests {
         // Zoe takes out who let her in, and is there on her own word. It is
         // said when it happens.
         let r = k.without(&zoe, "mal", &Choice::default()).unwrap();
-        let (_, said) = Kept::step(Some(k.clone()), r, zoe.public, "x", 1);
+        let (k3, said) = Kept::step(Some(k.clone()), r, zoe.public, "x", 1);
         assert_eq!(said[0], "zoe took mal out");
         assert!(said[1].contains("on the word of mal"), "{said:?}");
+        // And to whoever wants to take him out after that.
+        let e = k3.without(&ada, "mal", &ALL).err().unwrap().to_string();
+        assert!(
+            e.contains("taken out by zoe") && e.contains("take them out too"),
+            "{e}"
+        );
+        let e = k3.without(&ada, "nobody", &ALL).err().unwrap().to_string();
+        assert_eq!(e, "nobody is no member here");
     }
 
     /// Whoever takes a person out by name must not take out another one.

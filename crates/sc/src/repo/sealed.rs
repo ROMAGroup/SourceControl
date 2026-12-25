@@ -2264,10 +2264,13 @@ mod tests {
         let far = u64::MAX;
         for number in [4, 1 << 32, 1 << 40, far - 1, far] {
             place += 1;
-            let mut files = vec![(format!("r/{place}/all"), [RING, &[7; 999]].concat())];
-            for p in [&ada, &bob, &eve] {
+            let mut files = vec![(
+                format!("r/{place}/all"),
+                [RING, &[place as u8; 999]].concat(),
+            )];
+            for (n, p) in (1..).zip([&ada, &bob, &eve]) {
                 let maker = &host.raw(&part_of(3, ada.me.public))[RING.len()..RING.len() + 32];
-                let head = [RING, maker, &u64::to_be_bytes(number), &[9; 80]].concat();
+                let head = [RING, maker, &u64::to_be_bytes(number), &[9 * n; 80]].concat();
                 assert_eq!(Ring::peek(&head).unwrap().1, number);
                 files.push((part_of(place, p.me.public), head));
             }
@@ -2926,9 +2929,11 @@ mod tests {
             let id = crypto::hex(&crypto::public_id(&full));
             batch.push((id.clone(), full));
             self.r.write_in_order(&batch).unwrap();
-            let mut refs = self.r.read_refs().unwrap();
-            let to = Cleared::bench(&refs, "bad", &id);
-            self.r.move_branch(&mut refs, to, &self.by).unwrap();
+            let refs = self.r.read_refs().unwrap();
+            let mut all = self.r.branches().unwrap();
+            all.insert("bad".into(), id.clone());
+            all.extend(self.r.sealed_tip().unwrap().map(|t| (SEALED.into(), t)));
+            self.r.write_refs(&Refs::carried(&refs.head, &all)).unwrap();
             self.goes_to("bad", false);
             id
         }
