@@ -6,11 +6,15 @@
 //! runs as low, with all it starts, and what is low writes only to what is
 //! marked low: here the copy, its temporary folder and its caches. Everything
 //! else is "medium" without a mark. So every command is started by a copy of
-//! `cmd.exe` that is marked so.
+//! `cmd.exe` that is marked so. It waits for a word before it goes on, until it
+//! is in a job that ends all of it: what one command leaves running could
+//! otherwise write in the copy of the next.
 //!
 //! What it does not hold is why a person has to choose it.
 
 use super::*;
+use std::io::Write;
+use std::process::Child;
 use std::sync::OnceLock;
 
 /// Why it cannot be done here, if it cannot: tried once.
@@ -66,8 +70,21 @@ fn tried_in(d: &Path) -> io::Result<Option<String>> {
 }
 
 fn ended(c: &mut Command) -> io::Result<()> {
-    c.stdin(Stdio::null()).stdout(Stdio::null());
-    c.stderr(Stdio::null()).status().map(drop)
+    let mut child = c.stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+    let _job = go(&mut child)?;
+    child.wait().map(drop)
+}
+
+/// What [`shell`] started may begin, held by what this gives: all it starts
+/// ends with that.
+pub(super) fn go(child: &mut Child) -> io::Result<win32job::Job> {
+    let job = crate::running::hold_with(child, false).ok_or_else(|| {
+        io::Error::other("Windows does not let the sandbox hold what a command starts")
+    })?;
+    let mut line = child.stdin.take().expect("a pipe");
+    // One that has ended already says so by itself.
+    let _ = line.write_all(b"go\r\n");
+    Ok(job)
 }
 
 fn system(name: &str) -> PathBuf {
@@ -103,7 +120,7 @@ pub(super) fn plain(p: &Path) -> PathBuf {
     }
 }
 
-/// Windows' shell with `command`, as low. `place` is a folder no such command
+/// Windows' shell with `command`, as low, which waits for [`go`]. `place` is a folder no such command
 /// can write to; the shell's copy stays there until that is removed.
 pub(super) fn shell(place: &Path, command: &str) -> io::Result<Command> {
     use std::os::windows::process::CommandExt;
@@ -113,6 +130,8 @@ pub(super) fn shell(place: &Path, command: &str) -> io::Result<Command> {
     std::fs::copy(system("cmd.exe"), &to)?;
     mark(&to, "low")?;
     let mut c = started::program(&to);
-    c.raw_arg(format!("/S /C \"{command}\""));
+    // Without the word it ends: nothing runs that is not held.
+    c.raw_arg(format!("/S /C \"set /p _=||exit 1&{command}\""));
+    c.stdin(Stdio::piped());
     Ok(c)
 }

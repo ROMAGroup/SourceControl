@@ -1666,8 +1666,12 @@ fn run_shell(
     // Its ends of the pipe.
     drop(c);
     let mut child = child?;
-    if let Some(b) = &mut held {
-        b.tell()?;
+    if let Some(b) = &mut held
+        && let Err(e) = b.go(&mut child)
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(e);
     }
     let group = child.id();
     // A limit too long to represent is none.
@@ -1693,6 +1697,9 @@ fn run_shell(
         }
     };
     stop_group(group);
+    if let Some(b) = &mut held {
+        b.end();
+    }
     let over = kept.map_or(Ok(false), Kept::end)?;
     let status = status.filter(|_| !over);
     let missing = match held {

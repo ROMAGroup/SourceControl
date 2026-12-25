@@ -229,6 +229,9 @@ pub struct Boxed {
     open: Vec<PathBuf>,
     /// Only what it writes is held.
     half: bool,
+    /// Ends all it started, when that is closed.
+    #[cfg(windows)]
+    job: Option<win32job::Job>,
 }
 
 /// Who a boxed command is for, for the record of what it reached.
@@ -385,7 +388,7 @@ impl Limits {
     fn low(&self, command: &str, env: Vec<(String, String)>) -> io::Result<Boxed> {
         let mut c = low::shell(&self.dir, command)?;
         c.current_dir(low::plain(&self.to.work));
-        c.env_clear().stdin(Stdio::null());
+        c.env_clear();
         // (Windows takes `Path` and `PATH` for one: the last one counts.)
         let env = env
             .into_iter()
@@ -404,6 +407,7 @@ impl Limits {
             kept: vec![],
             open: vec![],
             half: true,
+            job: None,
         })
     }
 
@@ -477,6 +481,8 @@ impl Limits {
             ]
             .concat(),
             half: false,
+            #[cfg(windows)]
+            job: None,
         })
     }
 
@@ -607,6 +613,19 @@ pub fn no_box(why: &str) -> String {
 }
 
 impl Boxed {
+    /// [`Boxed::tell`] for one that was started as `child`, also where only
+    /// what it writes is held.
+    pub fn go(&mut self, child: &mut std::process::Child) -> io::Result<()> {
+        #[cfg(windows)]
+        if self.half {
+            self.job = Some(low::go(child)?);
+            return Ok(());
+        }
+        #[cfg(not(windows))]
+        let _ = child;
+        self.tell()
+    }
+
     /// Tells the started box what to run. On a thread: a socket holds little,
     /// and a box that does not start reads nothing.
     pub fn tell(&mut self) -> io::Result<()> {
@@ -622,6 +641,13 @@ impl Boxed {
         #[cfg(not(unix))]
         drop(order);
         Ok(())
+    }
+
+    /// The command ended: so does what it left running, where the box did not
+    /// see to that.
+    pub fn end(&mut self) {
+        #[cfg(windows)]
+        drop(self.job.take());
     }
 
     /// Why the command itself did not start, once the box has ended: no

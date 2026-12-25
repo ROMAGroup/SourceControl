@@ -54,9 +54,18 @@ pub struct Running {
 /// it. `None` where Windows refuses: `taskkill` is then all there is.
 #[cfg(windows)]
 fn hold(child: &Child) -> Option<win32job::Job> {
+    hold_with(child, true)
+}
+
+/// The same, which nothing in it may leave unless `leave`.
+#[cfg(windows)]
+pub(crate) fn hold_with(child: &Child, leave: bool) -> Option<win32job::Job> {
     use std::os::windows::io::AsRawHandle;
     let mut limits = win32job::ExtendedLimitInfo::new();
-    limits.limit_kill_on_job_close().limit_breakaway_ok();
+    limits.limit_kill_on_job_close();
+    if leave {
+        limits.limit_breakaway_ok();
+    }
     let job = win32job::Job::create_with_limit_info(&limits).ok()?;
     job.assign_process(child.as_raw_handle() as isize).ok()?;
     Some(job)

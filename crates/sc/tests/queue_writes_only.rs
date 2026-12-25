@@ -172,14 +172,27 @@ exit 1"#,
     assert!(said.contains("CAN read"), "{said}");
 }
 
-/// What one branch's tests leave behind, the next one's do not find.
+/// What one branch's tests leave behind, the next one's do not find; and what
+/// they leave running ends with them, or it could write in the next one's
+/// copy.
 #[cfg(windows)]
 #[test]
-fn t210_the_next_one_starts_clean() {
+fn t210_nothing_of_one_reaches_the_next() {
     let mut q = Q::new(RULE);
-    let first =
-        "echo x> left & echo x> \"%TEMP%\\left\" & start /b ping -n 20 127.0.0.1 >nul\nexit 0";
-    assert_eq!(ran(&mut q, first), None);
+    let mark = format!("sc-left-{}", std::process::id());
+    let first = format!(
+        r#"echo x> left
+echo x> "%TEMP%\left"
+copy "%SystemRoot%\System32\ping.exe" {mark}.exe >nul
+start "" /b {mark}.exe -n 120 127.0.0.1 >nul 2>&1
+tasklist | findstr {mark} >nul && echo it runs
+exit 1"#
+    );
+    let said = ran(&mut q, &first).expect("it says no");
+    let all = std::process::Command::new("tasklist").output().unwrap();
+    let all = String::from_utf8_lossy(&all.stdout).into_owned();
+    assert!(!all.contains(&mark[..12]), "{all}");
+    assert!(said.contains("it runs"), "{said}");
     let script =
         "@echo off\r\nif exist left exit 1\r\nif exist \"%TEMP%\\left\" exit 2\r\nexit 0\r\n";
     let e = q.put("second", &[("probe.cmd", script)]);

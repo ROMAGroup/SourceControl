@@ -28,7 +28,8 @@ sc queue run                 # keeps working; Ctrl-C ends it, nothing is lost
 The tests of what waits run in [a sandbox](#the-sandbox), because nobody may
 have read them. Where there is none yet (Windows, macOS, Linux without
 `bwrap`), it does not start, says why, and leaves it to a person to start it
-with `--whole-computer`.
+with `--whole-computer`, or on Windows with half a sandbox,
+[`--writes-only`](#on-windows).
 
 Anyone, person or agent, from their own clone:
 ```sh
@@ -120,6 +121,32 @@ runs.
 
 All three are a person's to say. An agent can start a lander in the sandbox,
 and opens nothing.
+
+### On Windows
+SourceControl has no whole sandbox for Windows yet, so a lander does not start
+there by itself. A person can start one with `sc queue run --writes-only`.
+**That stops writing. It does not stop reading, nor the network**:
+
+| A branch's tests | With `--writes-only` |
+|---|---|
+| change files | only their copy, a temporary folder and caches of their own, new for every test and gone after it. (And what other programs left open to all such programs, `AppData\LocalLow`) |
+| change the registry, tasks, services | no |
+| **read files** | **all that your account can: your keys, your sign-ins, the vault's key, the shared repository** |
+| **use the network** | **all of it, so they can send away what they read** |
+| variables | yours, but for `SC_...` and what looks like a credential |
+
+So it keeps a careless test, or one that goes wrong, from doing harm, and a
+branch from putting a commit on `main` that nobody judged. It does not keep a
+secret from a branch that wants it. Start a lander like this only where
+everyone who can put a branch in line may see what your account can, or from an
+account that has nothing to hide. `sc queue run` says so at the start, `sc
+queue` shows it to everyone while it runs, an agent cannot choose it, and
+`--see` and `--write` do not go with it.
+
+It is Windows' own integrity levels (`crates/sc/src/boxed/low.rs`): each
+command is started as "low", which writes only to what is marked so. At the
+start, and when a check fails, the lander tries whether that holds here, also
+through this computer's own file shares, and does not start where it does not.
 
 It costs next to nothing: 20 landings with an empty check took 1.5 to 1.6 s
 in it and 1.4 to 1.5 s without (4 cores, release build, three rounds each,
