@@ -1557,3 +1557,135 @@ fn u35_an_import_without_the_key_deletes_no_private_file() {
     import(Some(&t.full)).unwrap();
     assert_ne!(r.resolve("side").unwrap(), was);
 }
+
+/// Both sides changed a line of a public file. Somebody without the key can
+/// begin that merge, settle the line and end it, or go back, also where nobody
+/// with the key ever looked: the private files are those of the side that
+/// changed any. Where both did, only the key ends it, so it does not begin.
+#[test]
+fn u36_a_public_clash_is_settled_without_the_key() {
+    for case in 0..32u32 {
+        let on = |i: u32| case & (1 << i) != 0;
+        let (looked, changes, own) = (on(0), [on(1), on(2)], on(3));
+        let how = format!("looked {looked}, ours and theirs changed {changes:?}, own vault {own}");
+        let t = Two::new(&["x.bin", "y.bin"]);
+        t.ada().create_branch("side", None, &by(false)).unwrap();
+        for (side, (branch, gone)) in [("main", "x.bin"), ("side", "y.bin")].iter().enumerate() {
+            t.ada_on(branch);
+            if changes[side] {
+                fs::remove_file(t.ada.join(gone)).unwrap();
+            }
+            t.ada_commits(&[("a.txt", &format!("{branch}\n"))]);
+        }
+        t.ada_on("main");
+        t.clone(None);
+        let r = t.bob();
+        if looked {
+            for b in ["main", "side"] {
+                let id = r.resolve(b).unwrap();
+                for id in r.log(&id, 2).unwrap().into_iter().map(|c| c.0) {
+                    let _ = r.read_file(&id, "x.bin", Some(&t.full));
+                }
+            }
+        }
+        let (head, v) = (t.head(), own.then_some(&t.own));
+        let told = r.merge_preview("side", v).unwrap().outcome;
+        let did = r.merge("side", &by(on(4)), v);
+        let blocked = changes == [true, true] || (looked && changes != [false, false]);
+        match did {
+            Ok(m) => {
+                assert_eq!((m.outcome, told), ("conflicts", "would-conflict"), "{how}");
+                if changes == [true, true] {
+                    // (All lists are here, so nothing is out of sight.)
+                    assert!(looked, "{how}");
+                    r.merge_abort(v).unwrap();
+                    assert_eq!(t.head(), head, "{how}");
+                    continue;
+                }
+                let c = &m.details[0];
+                assert_eq!(
+                    (&*c.path, c.ours_by.len(), c.theirs_by.len()),
+                    ("a.txt", 1, 1)
+                );
+            }
+            Err(e) => {
+                assert!(blocked, "{how}: {e}");
+                assert!(r.merging().is_none(), "{how}");
+                assert_eq!(t.head(), head, "{how}");
+                continue;
+            }
+        }
+        r.merge_abort(v).unwrap();
+        assert!(r.status().unwrap().is_empty(), "{how}");
+        r.merge("side", &by(on(4)), v).unwrap();
+        r.resolve_conflict("a.txt", Take::Theirs, v).unwrap();
+        let id = commit(&t.bob, v, true).unwrap();
+        let mut left = set(&["x.bin", "y.bin"]);
+        for (side, gone) in ["x.bin", "y.bin"].iter().enumerate() {
+            if changes[side] {
+                left.remove(gone);
+            }
+        }
+        assert_eq!(t.truth(&id), Some(left.clone()), "{how}");
+        // Nor does the next commit with the key delete any.
+        put(&t.bob, "b.txt", "next\n");
+        let id = commit(&t.bob, Some(&t.full), false).unwrap();
+        assert_eq!(t.truth(&id), Some(left), "{how}");
+    }
+}
+
+/// One side made a file private that the other changed or deleted. Without the
+/// key that looks like deleted there, so nothing is said about it, and no merge
+/// begins. Nor does one where that is known, but not who did it.
+#[test]
+fn u37_made_private_there_is_not_called_deleted() {
+    for case in 0..16u32 {
+        let on = |i: u32| case & (1 << i) != 0;
+        let (private, looked, theirs, gone) = (on(0), on(1), on(2), on(3));
+        if gone && !(private && looked) {
+            continue; // Deleted on both sides, as far as is known here.
+        }
+        let how = format!("private {private} looked {looked} theirs {theirs} gone {gone}");
+        let (its, others) = if theirs {
+            ("side", "main")
+        } else {
+            ("main", "side")
+        };
+        let t = Two::new(&["x.bin"]);
+        t.ada().create_branch("side", None, &by(false)).unwrap();
+        t.ada_on(others);
+        if gone {
+            fs::remove_file(t.ada.join("a.txt")).unwrap();
+            t.ada_commits(&[]);
+        } else {
+            t.ada_commits(&[("a.txt", "others\n")]);
+        }
+        t.ada_on(its);
+        if private {
+            t.ada_commits(&[(".sc-visibility", &format!("{RULES}private /a.txt\n"))]);
+            t.ada_commits(&[("a.txt", "its\n")]);
+        } else {
+            fs::remove_file(t.ada.join("a.txt")).unwrap();
+            t.ada_commits(&[]);
+        }
+        t.ada_on("main");
+        t.clone(None);
+        let r = t.bob();
+        if looked {
+            for b in ["main", "side"] {
+                let id = r.resolve(b).unwrap();
+                r.read_file(&id, "x.bin", Some(&t.full)).unwrap();
+            }
+        }
+        let told = r.merge_preview("side", None).unwrap().outcome;
+        let did = r.merge("side", &by(false), None);
+        if private {
+            assert_eq!(told, "needs-vault", "{how}: {did:?}");
+            assert!(matches!(did, Err(RepoError::OnlyInVault)), "{how}: {did:?}");
+            assert!(r.merging().is_none(), "{how}");
+        } else {
+            let did = did.unwrap().outcome;
+            assert_eq!((told, did), ("would-conflict", "conflicts"), "{how}");
+        }
+    }
+}

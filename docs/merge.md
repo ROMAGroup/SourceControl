@@ -64,8 +64,9 @@ files.
   <tip>` is what it brings.
 - Both say `needs-vault` where it cannot be told, because the merge would
   refuse and change nothing without private files that you cannot open here:
-  the branch has some that this computer cannot tell from its own, or the merge
-  would have to read or judge them. `sc private setup` makes a vault, or set
+  the branch has some that this computer cannot tell from its own, the merge
+  would have to read or judge them, or there are conflicts and both sides changed
+  private files. `sc private setup` makes a vault, or set
   `SC_VAULT_DIR` and `SC_VAULT_KEY_FILE`; if you were not let in yet, someone
   who can read them runs `sc private share` for you
   ([private-files.md](private-files.md)). Conflicts that can be told are told
@@ -82,6 +83,8 @@ files.
   on: `sc commit --skip-private`, `sc commit` once you can open them, or back
   with `sc merge --abort`. If the other side changed private files, `sc commit`
   asks for a new merge, because this one was worked out without them.
+  Conflicts in public files are yours to settle all the same, if at most one side
+  changed private files.
   Where neither side changed any, they stay out of the merge, also after somebody
   with the key looked at some of them here.
 - Where you can open the private files of both sides, but not those of the

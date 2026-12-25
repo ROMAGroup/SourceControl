@@ -804,6 +804,27 @@ pub struct Conflict {
     pub hint: String,
 }
 
+/// Whether [`Repo::touched`] goes on where it cannot read which private files
+/// a commit has.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Blind {
+    No,
+    /// Where this vault was not let in.
+    Unshared,
+    /// Always: it is asked about public files only.
+    Public,
+}
+
+impl Blind {
+    fn may(self, e: &RepoError) -> bool {
+        match e {
+            RepoError::NotShared(..) => self != Blind::No,
+            RepoError::OnlyInVault => self == Blind::Public,
+            _ => false,
+        }
+    }
+}
+
 /// A conflict of the merge in progress, and how its file stands now.
 #[derive(Debug, Clone, Serialize)]
 pub struct ConflictNow {
@@ -4812,9 +4833,15 @@ impl Repo {
         }
         // Say who touched each conflicting file on each side, and why.
         if !conflicts.is_empty() {
-            let some = !unsure.is_empty();
-            let ours_by = self.touched(theirs, ours, some, v)?;
-            let theirs_by = self.touched(ours, theirs, some, v)?;
+            let blind = if self.told_in_public(ours, theirs, base, &conflicts, [&o, &t])? {
+                Blind::Public
+            } else if !unsure.is_empty() {
+                Blind::Unshared
+            } else {
+                Blind::No
+            };
+            let ours_by = self.touched(theirs, ours, blind, v)?;
+            let theirs_by = self.touched(ours, theirs, blind, v)?;
             for c in &mut conflicts {
                 c.ours_by = ours_by.get(&c.path).cloned().unwrap_or_default();
                 c.theirs_by = theirs_by.get(&c.path).cloned().unwrap_or_default();
@@ -4831,13 +4858,13 @@ impl Repo {
     }
 
     /// For each path, the commits `tip` has that `other` lacks which
-    /// changed it, newest first (at most five per path). `unsure`: as far as
-    /// this person can see it ([`Repo::base_private`]).
+    /// changed it, newest first (at most five per path). `blind`: what may
+    /// stay unsaid of private files.
     fn touched(
         &self,
         other: &str,
         tip: &str,
-        unsure: bool,
+        blind: Blind,
         v: Option<&Vault>,
     ) -> Result<BTreeMap<String, Vec<Intent>>> {
         let mut commits: Vec<(String, Commit)> = Vec::new();
@@ -4855,7 +4882,7 @@ impl Repo {
             let changes = match before.and_then(|b| Ok(diff_snapshots(&b, &self.snapshot(&id, v)?)))
             {
                 // Not for this person to know what it did to private files.
-                Err(RepoError::NotShared(..)) if unsure => match c.parents.first() {
+                Err(e) if blind.may(&e) => match c.parents.first() {
                     Some(p) => self.diff_public(p, &id)?,
                     None => vec![],
                 },

@@ -44,6 +44,12 @@ the list can delete from it, one file or all: anybody else's commit is refused
 where private files are missing from the folder, and `--skip-private` leaves them
 as they are.
 
+One limit: that private files never came to a folder is noted in
+`.sc/local/private-missing`. If someone deletes that note, or a damaged disk
+cuts it off between two lines, and somebody with the key has looked at the
+current commit there, their next commit deletes the files. `sc status` lists them
+as deleted before it, and `sc undo` brings them back.
+
 An agent uses the vault that `SC_VAULT_DIR` and the key named with it give it,
 never the one in your home directory, and it cannot share, accept or remove:
 the host takes no ring from an agent's token either. So a person sends a

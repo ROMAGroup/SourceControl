@@ -110,6 +110,39 @@ impl Repo {
         })
     }
 
+    /// Whether these `conflicts` of a merge are all about public files, and
+    /// whoever settles them can end the merge without the key. `o`, `t`: the
+    /// files of ours and theirs, as far as they are known.
+    ///
+    /// A side that lacks such a file, and changed private ones, may have made
+    /// it private: that is not told from deleted. And of two sides that both
+    /// changed private files, no commit without the key keeps both.
+    pub(super) fn told_in_public(
+        &self,
+        ours: &str,
+        theirs: &str,
+        base: Option<&str>,
+        conflicts: &[Conflict],
+        [o, t]: [&Snapshot; 2],
+    ) -> Result<bool> {
+        let had = match base {
+            Some(base) => self.read_commit(base)?.private,
+            None => None,
+        };
+        let ours = self.read_commit(ours)?.private;
+        let theirs = self.read_commit(theirs)?.private;
+        if ours != had && theirs != had && ours != theirs {
+            return Ok(false);
+        }
+        let public = |side: &Snapshot, same: bool, path: &str| match side.get(path) {
+            Some(e) => e.class == Class::Public,
+            None => same,
+        };
+        Ok(conflicts
+            .iter()
+            .all(|c| public(o, ours == had, &c.path) && public(t, theirs == had, &c.path)))
+    }
+
     /// In a merge where the private files of both `sides` are known, and those
     /// of `base`, where the two parted, are not: the files of which nothing
     /// tells whether one side deleted them or the other added them.
