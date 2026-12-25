@@ -438,6 +438,29 @@ impl Ring {
         all.find(|(_, m)| m.key == who).map(|(n, _)| n.as_str())
     }
 
+    /// The names of those here whose key `other` does not have.
+    pub fn not_in(&self, other: &Ring) -> Vec<String> {
+        let all = self.members.iter().filter(|(_, m)| !other.has(m.key));
+        all.map(|(n, _)| n.clone()).collect()
+    }
+
+    /// Of those, whom neither a member of `other` let in, nor somebody let in
+    /// by one, and so on.
+    pub fn on_no_word_of(&self, other: &Ring) -> Vec<String> {
+        let mut known: BTreeSet<Person> = other.members.values().map(|m| m.key).collect();
+        loop {
+            let all = self.members.values();
+            let more = all.filter(|m| !known.contains(&m.key) && m.by.is_subset(&known));
+            let more: Vec<Person> = more.map(|m| m.key).collect();
+            if more.is_empty() {
+                break;
+            }
+            known.extend(more);
+        }
+        let all = self.members.iter().filter(|(_, m)| !known.contains(&m.key));
+        all.map(|(n, _)| n.clone()).collect()
+    }
+
     /// On whose word `m` is there, by name.
     pub fn word(&self, m: &Member) -> Vec<String> {
         let name = |p: &Person| self.name_of(*p).map(String::from);

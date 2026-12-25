@@ -21,6 +21,19 @@ pub fn is_invisible(c: char) -> bool {
             | 0x3164 | 0xFE00..=0xFE0F | 0xFFA0 | 0xFFF0..=0xFFF8 | 0xE0000..=0xE0FFF)
 }
 
+/// What does not belong into words of a stranger on one line: it acts on a
+/// terminal, breaks the line, or cannot be seen.
+pub fn is_hidden(c: char) -> bool {
+    c.is_control() || is_invisible(c) || matches!(c, '\u{2028}' | '\u{2029}')
+}
+
+/// A stranger's words on one line, `most` characters of them at most, without
+/// what [`is_hidden`] and without whole escape sequences.
+pub fn plain(s: &str, most: usize) -> String {
+    let s = without_escapes(s, "");
+    s.chars().filter(|c| !is_hidden(*c)).take(most).collect()
+}
+
 /// Text without the sequences that colour or move things on a terminal, each
 /// replaced by `with`.
 pub fn without_escapes(s: &str, with: &str) -> String {

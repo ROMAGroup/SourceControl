@@ -193,7 +193,10 @@ class _Changes extends StatelessWidget {
       tokens: tokens,
       on: on,
       clash: model.isConflict(c.path),
-      onPressed: () => model.select(on ? null : c.path),
+      onPressed: () => model.pressRow(
+        ChangesModel.changeId(c.path),
+        () => model.select(on ? null : c.path),
+      ),
     );
   }
 }
@@ -248,7 +251,10 @@ class _History extends StatelessWidget {
       selected: on,
       child: Pressable(
         radius: 0,
-        onPressed: () => on ? model.select(null) : model.showCommit(c.id),
+        onPressed: () => model.pressRow(
+          ChangesModel.commitId(c.id),
+          () => on ? model.select(null) : model.showCommit(c.id),
+        ),
         child: Container(
           color: on ? tokens.focus.withValues(alpha: 0.12) : null,
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 5),

@@ -16,6 +16,8 @@ import 'package:sc_app/parts.dart';
 import 'package:sc_app/sc_source.dart';
 import 'package:sc_app/theme.dart';
 
+import 'helpers.dart' show slowly;
+
 // Captured from `sc status --json` and `sc log --json`.
 const statusJson =
     '{"branch":"main","changes":[{"change":"modified","class":"public","path":"a.txt"},{"change":"added","class":"private","path":"notes/plan.md"}],"head":"8def2f8eb675247ac1c640ef61276f9a7fb43b95200143fb50abdcd3fa1ae749","merging":null}';
@@ -748,7 +750,7 @@ void main() {
     wideWindow(tester);
     final handle = tester.ensureSemantics();
     final source = SlowScSource();
-    final m = ChangesModel(source, clock: fixedClock);
+    final m = ChangesModel(source, clock: slowly());
     await tester.pumpWidget(ScApp(model: m));
     final read = m.refresh();
     await tester.pump();

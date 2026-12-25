@@ -783,12 +783,13 @@ impl Repo {
         if e.class == Class::Public {
             return self.stream_blob(&e.key, |b| Ok(out.write_all(b)?));
         }
-        let v = v.ok_or(RepoError::NeedVault(1))?;
+        let v = v.ok_or(RepoError::OnlyInVault)?;
         let mut to = HashTo {
             out,
             hash: blake3::Hasher::new(),
         };
-        v.get(&blob_name(&self.id, &e.key), &mut to)?;
+        v.get(&blob_name(&self.id, &e.key), &mut to)
+            .map_err(|e| self.not_in_vault(e))?;
         if to.hash.finalize().to_hex().as_str() != e.key {
             return Err(RepoError::Corrupt(
                 "private blob does not match its hash".into(),
@@ -804,8 +805,9 @@ impl Repo {
             let len = fs::metadata(path).map_err(|x| missing(&e.key, x))?.len();
             return Ok(len.saturating_sub(BLOB_HEAD.len() as u64));
         }
-        let v = v.ok_or(RepoError::NeedVault(1))?;
-        Ok(v.len_of(&blob_name(&self.id, &e.key))?)
+        let v = v.ok_or(RepoError::OnlyInVault)?;
+        v.len_of(&blob_name(&self.id, &e.key))
+            .map_err(|e| self.not_in_vault(e))
     }
 
     /// Whether a merge treats a large stored file as binary: it holds a NUL

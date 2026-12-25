@@ -60,7 +60,9 @@ mixin BranchWork on ScreenModel {
       merging == null &&
       files != null &&
       forecast != null &&
-      forecast!.outcome != 'up-to-date';
+      forecast!.outcome != 'up-to-date' &&
+      forecast!.outcome != 'needs-vault' &&
+      forecast!.outcome != 'same-name';
 
   /// Called when a merge was done: `true`, or stopped to ask: `false`.
   void Function({required bool clean})? onMerged;
@@ -222,6 +224,16 @@ mixin BranchWork on ScreenModel {
       _ when cannot != null => cannot!,
       null => 'Working out what a merge would do…',
       'up-to-date' => 'All of it is already in $into.',
+      'needs-vault' =>
+        'Merging it needs private files that you cannot open here. In a '
+            'terminal, `sc private setup` makes a vault (or set SC_VAULT_DIR '
+            'and SC_VAULT_KEY_FILE and start this program again). If you were '
+            'not let in yet, someone who can read them runs `sc private share` '
+            'for you, and you run `sc pull`.',
+      'same-name' =>
+        'It cannot be merged yet: ${forecast!.conflicts.map(plain).join(' and ')} '
+            'would be one file on Windows and macOS. Rename one of them, on '
+            'its branch, first.',
       'would-conflict' =>
         'Clashes with $into in '
             '${countOf(forecast!.conflicts.length, 'file', 'files')}. Merge '
@@ -426,5 +438,7 @@ class BranchesModel extends ScreenModel with BranchWork {
 String forecastWords(Forecast f) => switch (f.outcome) {
   'up-to-date' => 'merged',
   'would-conflict' => 'clashes',
+  'needs-vault' => 'needs the vault',
+  'same-name' => 'needs a new name',
   _ => 'can merge',
 };

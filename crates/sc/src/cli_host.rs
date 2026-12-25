@@ -118,22 +118,6 @@ fn day(ms: i64) -> String {
     t.chars().take(10).collect()
 }
 
-/// An account's name as a host sent it: any computer can say it is a host, and
-/// this goes to a terminal, and into a command to copy.
-fn account(s: &str) -> String {
-    let ok = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
-    let c = s.chars().take(64);
-    c.map(|c| if ok(c) { c } else { '?' }).collect()
-}
-
-/// Other text of a host's, on one line and without what would act on a
-/// terminal or not be seen.
-fn plain(s: &str) -> String {
-    let hidden = |c: &char| c.is_control() || sc::text::is_invisible(*c);
-    let s = sc::text::without_escapes(s, "");
-    s.chars().filter(|c| !hidden(c)).take(200).collect()
-}
-
 fn joined(name: &str) -> Res<Known> {
     hosts::find(name)?.ok_or_else(|| bad(format!("no host named {name:?} was joined here")))
 }
@@ -183,7 +167,7 @@ fn run_inner(cmd: HostCmd, json: bool, person: Option<&str>) -> Res<ExitCode> {
             }
             let i = Invite::read(&text_of(&invite)?)?;
             let name = name.unwrap_or_else(|| i.name.clone());
-            let who = account(&hosts::join(&i, &name, label)?);
+            let who = hosts::join(&i, &name, label)?;
             // It takes no commit in another's name.
             let hint = if person == Some(who.as_str()) {
                 String::new()
@@ -207,6 +191,7 @@ fn run_inner(cmd: HostCmd, json: bool, person: Option<&str>) -> Res<ExitCode> {
             ca,
         } => {
             hosts::check_name(&name)?;
+            hosts::check_many(&at)?;
             let token = std::env::var(sc::remote::TOKEN)
                 .ok()
                 .filter(|t| !t.trim().is_empty())
@@ -260,14 +245,14 @@ fn run_inner(cmd: HostCmd, json: bool, person: Option<&str>) -> Res<ExitCode> {
                 .iter()
                 .map(|(at, r)| match r {
                     Ok(ms) => format!("{at}: signed in after {ms} ms"),
-                    Err(e) => format!("{at}: {}", plain(e)),
+                    Err(e) => format!("{at}: {e}"),
                 })
                 .collect();
             let v: Vec<_> = got
                 .iter()
                 .map(|(at, r)| match r {
                     Ok(ms) => json!({ "at": at, "ms": ms }),
-                    Err(e) => json!({ "at": at, "error": plain(e) }),
+                    Err(e) => json!({ "at": at, "error": e }),
                 })
                 .collect();
             say(
@@ -278,6 +263,7 @@ fn run_inner(cmd: HostCmd, json: bool, person: Option<&str>) -> Res<ExitCode> {
             return Ok(ExitCode::from(if works { 0 } else { 3 }));
         }
         HostCmd::At { name, addresses } => {
+            hosts::check_many(&addresses)?;
             for a in &addresses {
                 hosts::address(a)?;
             }
@@ -326,12 +312,7 @@ fn run_inner(cmd: HostCmd, json: bool, person: Option<&str>) -> Res<ExitCode> {
             );
         }
         HostCmd::Devices { name } => {
-            let mut all: Vec<TokenLine> = hosts::ask(&name, &Ask::Tokens {})?;
-            for t in &mut all {
-                t.account = account(&t.account);
-                t.state = account(&t.state);
-                t.label = plain(&t.label);
-            }
+            let all: Vec<TokenLine> = hosts::ask(&name, &Ask::Tokens {})?;
             let lines: Vec<String> = all
                 .iter()
                 .map(|t| {

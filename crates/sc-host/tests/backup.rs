@@ -7,7 +7,7 @@ use sc_host::dir::{DataDir, RESTORING, Use};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const LONG: Duration = Duration::from_secs(30);
 
@@ -77,10 +77,12 @@ fn t329_a_backup_made_under_load_is_one_moment_and_restores_row_by_row() {
     let (_t, p) = place();
     let (d, db) = host(&p);
     let stop = std::sync::atomic::AtomicBool::new(false);
+    let done = std::sync::atomic::AtomicI64::new(0);
     let made = std::thread::scope(|s| {
         s.spawn(|| {
             for x in 0.. {
                 pair(&db, x);
+                done.store(x, std::sync::atomic::Ordering::SeqCst);
                 if stop.load(std::sync::atomic::Ordering::SeqCst) {
                     break;
                 }
@@ -88,7 +90,13 @@ fn t329_a_backup_made_under_load_is_one_moment_and_restores_row_by_row() {
         });
         let made: Vec<PathBuf> = (0..4)
             .map(|_| {
-                std::thread::sleep(Duration::from_millis(30));
+                // More than there was at the last one, on a slow disk too.
+                let had = done.load(std::sync::atomic::Ordering::SeqCst);
+                let until = Instant::now() + LONG;
+                while done.load(std::sync::atomic::Ordering::SeqCst) < had + 2 {
+                    assert!(Instant::now() < until, "nothing is written");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
                 let beside = data(&p, Use::Beside);
                 backup::backup(&beside, Keep::default()).unwrap()
             })

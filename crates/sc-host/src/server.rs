@@ -45,7 +45,8 @@ pub struct Settings {
     pub rates: Rates,
     /// Memory for the messages of all connections together, in bytes.
     pub memory: usize,
-    /// Time for the TLS handshake, and then for the first message.
+    /// Time for the TLS handshake, and then for the first message. Who has not
+    /// signed in is let go after six times that, whatever they ask for.
     pub greet: Duration,
     /// Time a signed-in client may be silent between requests.
     pub idle: Duration,
@@ -250,6 +251,14 @@ async fn ended(over: Option<watch::Receiver<bool>>) {
         return;
     }
     std::future::pending().await
+}
+
+/// Ends at that time, if there is one.
+async fn at(time: Option<tokio::time::Instant>) {
+    match time {
+        Some(t) => tokio::time::sleep_until(t).await,
+        None => std::future::pending().await,
+    }
 }
 
 /// A running host.
@@ -770,6 +779,10 @@ impl Host {
 }
 
 pub(crate) const WAIT: Duration = Duration::from_secs(10);
+/// How much of what is still on its way is read, and forgotten, after the last
+/// word on a connection. With something unread the word may never arrive.
+const HEARD: u64 = 16 << 20;
+const HEARD_STRANGER: u64 = 64 << 10;
 
 pub(crate) struct Conn {
     pub(crate) h: Arc<Host>,
@@ -784,15 +797,26 @@ impl Conn {
     async fn serve(mut self) {
         let mut stopping = self.h.stopping.clone();
         if let Err(bye) = self.talk(&mut stopping).await {
+            let mut most = 0;
             if let Bye::No(stream, fault) | Bye::Last(stream, fault) = bye {
                 let _ = self.fault(stream, &fault).await;
+                // Someone may be in the middle of sending something large.
+                most = if self.who.is_some() {
+                    HEARD
+                } else {
+                    HEARD_STRANGER
+                };
             }
-            let _ = timeout(Duration::from_secs(2), self.io.shutdown()).await;
+            let _ = timeout(Duration::from_secs(2), self.io.part(most)).await;
         }
     }
 
     async fn talk(&mut self, stopping: &mut watch::Receiver<bool>) -> Result<(), Bye> {
         self.greet().await?;
+        // Whoever asks for something now and then would keep a stranger's place
+        // for ever, and there are few.
+        let begun = tokio::time::Instant::now();
+        let stranger = self.who.is_none().then_some(begun + self.h.set.greet * 6);
         let (over, payer) = self
             .seat
             .as_ref()
@@ -811,6 +835,7 @@ impl Conn {
                     return Err(Bye::Last(0, f));
                 }
                 () = ended(over.clone()) => return Err(self.out(0)),
+                () = at(stranger) => return Err(Bye::Silent),
                 h = self.io.recv_header() => h?,
             };
             let Some(head) = head else { return Ok(()) };
@@ -1183,7 +1208,9 @@ impl Conn {
                 self.say(Kind::Answer, s, &r).await
             }
             Ask::Numbers {} => {
-                self.still(s, |w| w.host_admin).await?;
+                // Not with a token that was limited to a repository.
+                self.still(s, |w| w.host_admin && w.for_themselves())
+                    .await?;
                 let n = self
                     .h
                     .blocking(Host::numbers)
@@ -1245,6 +1272,22 @@ impl Conn {
                     r.unlock_files(&paths, by, reason.as_deref())
                 })
                 .await
+            }
+            Ask::RemoveBranch {
+                repository,
+                branch,
+                tip,
+            } => {
+                self.change_branch(s, &repository, branch, crate::transfer::Change::Remove(tip))
+                    .await
+            }
+            Ask::RestoreBranch {
+                repository,
+                branch,
+                at,
+            } => {
+                self.change_branch(s, &repository, branch, crate::transfer::Change::Restore(at))
+                    .await
             }
             ask @ (Ask::Land { .. }
             | Ask::Queue { .. }

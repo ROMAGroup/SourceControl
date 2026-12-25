@@ -643,11 +643,18 @@ pub struct Did {
     pub end: End,
     /// What belongs to that end.
     pub also: Option<Also>,
+    /// What the thread does once that write is done, before it takes another
+    /// job. The host may be killed before it.
+    pub then: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl From<End> for Did {
     fn from(end: End) -> Did {
-        Did { end, also: None }
+        Did {
+            end,
+            also: None,
+            then: None,
+        }
     }
 }
 
@@ -898,14 +905,19 @@ impl Desk {
         if let Some(h) = self.here().held.get_mut(&job.id) {
             h.until = None;
         }
+        let mut ended = false;
         for _ in 0..20 {
             let (l, h, how, id) = (self.limits.clone(), holder.clone(), how.clone(), job.id);
             match self.db.write("end job", WAIT, move |tx| match how.also {
-                Some(also) if end(tx, &l, id, &h, how.end.clone())? => also(tx),
-                Some(_) => Ok(()),
-                None => end_for(tx, &l, id, &h, how.end).map(|_| ()),
+                Some(also) if end(tx, &l, id, &h, how.end.clone())? => also(tx).map(|()| true),
+                Some(_) => Ok(false),
+                None => end_for(tx, &l, id, &h, how.end).map(|_| true),
             }) {
-                Err(DbError::Closed | DbError::Damaged(_)) | Ok(_) => break,
+                Ok(done) => {
+                    ended = done;
+                    break;
+                }
+                Err(DbError::Closed | DbError::Damaged(_)) => break,
                 // An answer too large to keep, or another broken rule.
                 Err(DbError::Sql(_)) => {
                     let (l, h) = (self.limits.clone(), holder.clone());
@@ -923,6 +935,9 @@ impl Desk {
         here.hung.retain(|h| h.holder != holder);
         drop(here);
         self.changed.notify_all();
+        if let Some(then) = how.then.filter(|_| ended) {
+            let _ = catch_unwind(AssertUnwindSafe(|| then()));
+        }
     }
 
     /// Keeps leases alive, takes jobs from threads that hang and does

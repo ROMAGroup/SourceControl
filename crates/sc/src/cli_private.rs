@@ -40,7 +40,8 @@ pub enum PrivateCmd {
         #[command(flatten)]
         rest: Rest,
     },
-    /// Take what someone shared with you, after they told you their key. With
+    /// Take what someone shared with you, after they told you their key. It
+    /// counts for this repository and every copy of it, on any host. With
     /// your own key: begin on your own where nobody you work with has private
     /// files yet, or send the host again who can read yours
     Accept {

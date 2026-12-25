@@ -66,6 +66,18 @@ struct Head {
     blobs: Vec<(String, u64)>,
 }
 
+/// How a person's list of who can read differs from the one on a host that did
+/// not see it. Names.
+#[derive(Debug)]
+pub struct Elsewhere {
+    /// In theirs alone.
+    pub new: Vec<String>,
+    /// In the host's alone.
+    pub gone: Vec<String>,
+    /// Of the new ones, whom nobody let in whose word counts there.
+    pub strange: Vec<String>,
+}
+
 /// What [`Repo::open_sealed`] found.
 #[derive(Debug, Default)]
 pub struct Absorbed {
@@ -782,6 +794,26 @@ impl Repo {
         Ok(there.is_some_and(|(_, r)| r.same(&kept.ring)))
     }
 
+    /// How the list of `kept` differs from the newest one there, if it did not
+    /// come from there: the host was put back to an earlier day, or `kept` is
+    /// from another copy of this repository, which has the same id.
+    pub fn elsewhere(&self, me: &Me, kept: &Kept) -> Result<Option<Elsewhere>> {
+        let tree = self.sealed_tree(self.sealed_tip()?.as_deref())?;
+        if body_of(&tree, kept.at).map(String::as_str) == kept.newest_id() {
+            return Ok(None);
+        }
+        for p in places(&tree).into_iter().rev() {
+            if let Some((_, there)) = self.ring_there(&tree, p, me)? {
+                let gone = there.not_in(&kept.ring);
+                let new = kept.ring.not_in(&there);
+                let strange = kept.ring.on_no_word_of(&there);
+                let differs = !gone.is_empty() || !new.is_empty();
+                return Ok(differs.then_some(Elsewhere { new, gone, strange }));
+            }
+        }
+        Ok(None)
+    }
+
     /// Whether somebody there can open what is sealed with the newest key of
     /// `kept`: a ring for this person has it.
     pub fn has_newest(&self, me: &Me, kept: &Kept) -> Result<bool> {
@@ -1067,32 +1099,6 @@ impl Repo {
         ))
     }
 
-    fn lacking_path(&self) -> PathBuf {
-        self.dir.join("local").join("private-missing")
-    }
-
-    /// True when the current commit has private files that are not in the
-    /// folder: nobody here could read them when the folder came to it.
-    pub(super) fn lacks_private(&self) -> bool {
-        self.lacking_path().exists()
-    }
-
-    /// Notes whether that is so, now that the folder has the files of `next`.
-    pub(super) fn note_lacking(&self, next: &Snapshot) -> Result<()> {
-        let private = match self.head()? {
-            Some(h) => self.read_commit(&h)?.private.is_some(),
-            None => false,
-        };
-        let at = self.lacking_path();
-        if private && next.values().all(|e| e.class == Class::Public) {
-            self.put(&at, b"")?;
-        } else if at.exists() {
-            let (dir, name) = (self.inner()?.at("local")?, "private-missing");
-            dir.remove_file(name)?;
-        }
-        Ok(())
-    }
-
     /// Puts the private files of the current commit into the folder, if they
     /// could not be read here before. Until then `sc status` says nothing of
     /// them. Returns how many.
@@ -1102,7 +1108,7 @@ impl Repo {
     }
 
     pub(super) fn fill(&self, v: &Vault) -> Result<usize> {
-        if self.bare || !self.lacks_private() {
+        if self.bare || !self.lacks_private()? {
             return Ok(0);
         }
         let Some(id) = self.head()? else {
@@ -1112,8 +1118,14 @@ impl Repo {
             Err(RepoError::NotShared(..)) => return Ok(0),
             s => s?,
         };
+        // Known by name, and still not to be read with this vault.
+        let private = next.values().filter(|e| e.class == Class::Private);
+        if !self.beyond(private.map(|e| &e.key), Some(v))?.is_empty() {
+            return Ok(0);
+        }
         let (cur, work) = self.head_and_working()?;
         self.checkout(&cur, &next, &BTreeMap::new(), &work, Some(v))?;
+        self.they_came(&id, Some(v))?;
         self.landed(&next)?;
         Ok(next.len() - cur.len())
     }
@@ -1419,6 +1431,7 @@ impl Repo {
             parents: tip.iter().cloned().collect(),
             tree: self.write_tree(&tree, &mut batch)?,
             private: None,
+            replaces_private: false,
             message: "Private files, encrypted".into(),
             by: by.clone(),
             time: now(),
@@ -1639,6 +1652,7 @@ mod tests {
                 parents: tip.into_iter().collect(),
                 tree: self.r.write_tree(tree, &mut batch).unwrap(),
                 private: None,
+                replaces_private: false,
                 message: "x".into(),
                 by: self.by.clone(),
                 time: now(),
@@ -3178,7 +3192,7 @@ mod tests {
             let Err(e) = r else { panic!("not refused") };
             assert!(e.to_string().contains("sc private restore"), "{e}");
             match e {
-                RepoError::MergesLocked(id, branch) => (id, branch),
+                RepoError::MergesLocked(id, branch, true) => (id, branch),
                 e => panic!("{e}"),
             }
         };
@@ -3192,6 +3206,31 @@ mod tests {
         assert_eq!(ada.merges("main").unwrap().outcome, "merged");
         assert_eq!(ada.private_now(), (all.clone(), all));
         assert!(ada.at_path("new.txt").exists());
+    }
+
+    /// A branch may simply go forward to such a commit: that deletes nothing,
+    /// and the vault has the files that leave the folder.
+    #[test]
+    fn t385_a_branch_moves_to_a_commit_nobody_can_open() {
+        let ([ada, _, _], _) = two(&[("p/a", b"a")]);
+        let junk = ada.junk(&[("new.txt", b"new")]);
+        ada.goes_to("main", false);
+        assert!(ada.at_path("p/a").exists());
+        let said = ada.r.overlap_of(Some("bad"), Some(&ada.v)).unwrap();
+        assert_eq!(said[0].outcome, "would-fast-forward");
+        assert_eq!(ada.merges("bad").unwrap().outcome, "fast-forward");
+        assert_eq!(ada.r.head().unwrap(), Some(junk));
+        assert!(!ada.at_path("p/a").exists());
+        // Back again the folder still has none of them. So the next commit
+        // brings them, and does not take them for deleted.
+        ada.r.undo(&ada.by, Some(&ada.v)).unwrap();
+        ada.commit(&[("b.txt", b"b")]);
+        let one = vec!["p/a".to_string()];
+        assert_eq!(ada.private_now(), (one.clone(), one));
+        ada.goes_to("bad", false);
+        assert!(!ada.at_path("p/a").exists());
+        assert_eq!(ada.restores().unwrap().files, 1);
+        assert!(ada.at_path("p/a").exists());
     }
 
     /// A protected branch gets a merge commit also where it only goes forward.
@@ -3212,7 +3251,11 @@ mod tests {
         ada.restores().unwrap();
         ada.goes_to("bad", false);
         assert!(!ada.at_path("p/a").exists());
+        let said = ada.r.overlap_of(Some("mend"), Some(&ada.v)).unwrap();
+        assert_eq!(said[0].outcome, "would-fast-forward");
         assert_eq!(ada.merges("mend").unwrap().outcome, "merged");
+        // The files that came are not taken for new ones.
+        assert!(ada.r.status().unwrap().is_empty());
         let one = vec!["p/a".to_string()];
         assert_eq!(ada.private_now(), (one.clone(), one));
         // Where only what was checked may go in, nothing is restored directly.

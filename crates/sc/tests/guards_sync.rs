@@ -103,6 +103,124 @@ fn set_ref(root: &Path, b: &str, id: &str) {
     fs::write(&p, refs.to_string()).unwrap();
 }
 
+/// What lasts of a repository: every file in `.sc` but caches and locks.
+fn lasting(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let at = root.join(".sc");
+    let (mut dirs, mut all) = (vec![at.clone()], Vec::new());
+    while let Some(d) = dirs.pop() {
+        for e in fs::read_dir(d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                dirs.push(p);
+            } else if !p.starts_with(at.join("local")) && !p.ends_with("lock") {
+                all.push((p.clone(), fs::read(p).unwrap()));
+            }
+        }
+    }
+    all.sort();
+    all
+}
+
+/// Between two directories too: whatever the reason, a refused push leaves no
+/// file, approval or private file in the shared one.
+#[test]
+fn t423_a_refused_push_to_a_directory_leaves_nothing_there() {
+    let key = Key::generate().unwrap();
+    let public = gov::public_key_hex(&key).unwrap();
+    let e = env(&format!(
+        "branch main\nprotect core/\napprover carol {public}\n"
+    ));
+    let h = hub(&e);
+    let refused = |from: &str, to: &str, why: &str| {
+        let was = lasting(&h);
+        let back = tip(&e.root, to);
+        set_ref(&e.root, to, from);
+        let said = push(&e, &h, to).unwrap_err().to_string();
+        assert!(said.contains(why), "{said}");
+        assert!(lasting(&h) == was, "{why}: something stayed");
+        if let Some(b) = back {
+            set_ref(&e.root, to, &b);
+        }
+    };
+    // Without the approval the rules ask for, but with one that says nothing.
+    let core = on(&e, "core", "core/a.txt", "x\n", person("p"));
+    let mallory = Key::generate().unwrap();
+    (e.repo)
+        .approve(&core, "main", &mallory, "mallory", false, "", &person("m"))
+        .unwrap();
+    refused(&core, "main", "approv");
+    // A file that somebody else has locked, on a new branch.
+    let locked = ["src/a.txt".to_string()];
+    let far = Repo::open(&h).unwrap();
+    far.take_locks(&locked, "", &person("ann")).unwrap();
+    let art = on(&e, "art", "src/a.txt", "x\n", person("p"));
+    refused(&art, "art", "has locked");
+    far.unlock_files(&locked, &person("ann"), None).unwrap();
+    // Nor does a pull that the shared repository is told to do.
+    set_ref(&e.root, "main", &core);
+    let was = lasting(&h);
+    let r = far.pull(&e.root, "main", false, &person("p"), None, None);
+    assert!(r.unwrap_err().to_string().contains("approv"));
+    assert!(lasting(&h) == was, "a pull left something");
+    set_ref(&e.root, "main", &tip(&h, "main").unwrap());
+
+    // The branch moved meanwhile.
+    let other = on(&e, "other", "b.txt", "x\n", person("p"));
+    let e2 = e.d.path().join("e2");
+    let (two, _) = Repo::clone_from(&h, &e2, &person("q"), None, None).unwrap();
+    put(&e2, "c.txt", "c\n");
+    commit(&two, "c", person("q"));
+    two.push(&h, "main", &person("q"), None, None).unwrap();
+    refused(&other, "main", "Pull first");
+
+    // What it needs may come in the same push, and then it lands.
+    push(&e, &h, "core").unwrap();
+    e.repo
+        .pull(&h, "main", false, &person("p"), None, None)
+        .unwrap();
+    (e.repo)
+        .approve(&core, "main", &key, "carol", false, "", &person("carol"))
+        .unwrap();
+    e.repo.merge("core", &person("p"), None).unwrap();
+    assert_eq!(push(&e, &h, "main").unwrap().outcome, "pushed");
+}
+
+/// The same with a vault on both sides: what is private does not go ahead of
+/// the answer either.
+#[test]
+fn t423_a_refused_push_leaves_no_private_file_in_the_shared_vault() {
+    let e = env("");
+    let vault = |n: &str| Vault::init(&e.d.path().join(n), &Key::generate().unwrap()).unwrap();
+    let (v, hv) = (vault("v"), vault("hv"));
+    let h = e.d.path().join("hub");
+    Repo::init_bare(&h, None).unwrap();
+    let p = person("p");
+    let go = |b: &str| e.repo.push(&h, b, &p, Some(&v), Some(&hv));
+    let save = |file: &str| {
+        put(&e.root, file, &format!("{file}\n"));
+        let opts = CommitOpts {
+            message: file.into(),
+            by: p.clone(),
+            ..Default::default()
+        };
+        e.repo.commit(&opts, Some(&v)).unwrap()
+    };
+    put(&e.root, ".sc-visibility", "public **\nprivate plans/**\n");
+    save("plans/a.txt");
+    go("main").unwrap();
+    let far = Repo::open(&h).unwrap();
+    let locked = ["b.txt".to_string()];
+    far.take_locks(&locked, "", &person("ann")).unwrap();
+    put(&e.root, "plans/b.txt", "the next plan\n");
+    save("b.txt");
+    let (was, items) = (lasting(&h), hv.list().unwrap().len());
+    assert!(matches!(go("main"), Err(RepoError::FileLocked(_))));
+    assert!(lasting(&h) == was && hv.list().unwrap().len() == items);
+    far.unlock_files(&locked, &person("ann"), None).unwrap();
+    let done = go("main").unwrap();
+    assert!(done.outcome == "pushed" && hv.list().unwrap().len() > items);
+}
+
 /// Writes an object as it is, under its true id.
 fn object(root: &Path, kind: &str, data: &[u8]) -> String {
     let mut full = format!("sc-{kind}\n").into_bytes();
