@@ -5,6 +5,7 @@
 #![allow(dead_code)]
 
 mod addrules;
+mod growth;
 
 use sc::crypto::Key;
 use sc::gov;
@@ -439,6 +440,7 @@ fn rv146_an_edit_follows_a_name_into_another_case() {
         (("read.me", &base), ("Read.me", &last), "read.me"),
         (("Read.me", &first), ("read.me", &last), "read.me"),
         (("READ.me", &first), ("read.me", &last), "READ.me"),
+        (("read.me", &first), ("read.me", &last), "read.me"),
     ] {
         let e = env("public **\n");
         let x = person("p");
@@ -488,6 +490,45 @@ fn rv146_a_conflict_under_a_name_in_another_case_can_be_settled() {
         commit(&e, "settled", x.clone()).unwrap();
         spelled(&e, &[("data.bin", text), ("docs/a", "1\n")]);
     }
+}
+
+/// #146: the list of conflicts reads each side once, not once for each file
+/// that one side deleted and the other changed.
+#[test]
+fn rv146_many_conflicts_are_listed_in_linear_time() {
+    let merging = |n: usize| {
+        let e = env("public **\n");
+        let x = person("p");
+        let name = |i: usize| format!("Src/Part{}/File{i}.txt", i % 20);
+        for i in 0..n {
+            put(&e, &name(i), "as it was\n");
+        }
+        commit(&e, "base", x.clone()).unwrap();
+        e.repo.switch("b", None, true, &x).unwrap();
+        for i in 0..n / 5 {
+            put(&e, &name(i), "changed\n");
+        }
+        commit(&e, "changed", x.clone()).unwrap();
+        e.repo.switch("main", None, false, &x).unwrap();
+        for i in 0..n / 5 {
+            fs::remove_file(e.root.join(name(i))).unwrap();
+        }
+        commit(&e, "deleted", x.clone()).unwrap();
+        e.repo.merge("b", &x, None).unwrap();
+        e
+    };
+    let (small, large) = (merging(400), merging(400 * growth::STEP));
+    let list = |e: &Env| {
+        let c = e.repo.conflicts_now().unwrap();
+        assert!(c.iter().all(|c| c.deleted_by == Some("ours")));
+        c.len()
+    };
+    let most = std::time::Duration::from_secs(60);
+    let (a, b) = (
+        || assert_eq!(list(&small), 80),
+        || assert_eq!(list(&large), 320),
+    );
+    growth::assert_linear("sc conflicts", most, a, b);
 }
 
 /// #146: two new files whose names differ only in case are two files: a

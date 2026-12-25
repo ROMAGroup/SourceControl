@@ -55,7 +55,7 @@ pub use lander::{Lander, LanderOpts, Step};
 pub use locks::{FileLock, LockEvent};
 use moves::{Cleared, Pretend, Refs, Way};
 pub use queue::{Blocked, Entry as QueueEntry, QueueEvent, QueueState, QueueStatus, Why};
-use spelling::{Names, respell, under_any_case};
+use spelling::{AnyCase, Names, respell, under_any_case};
 use stream::{ChangedFile, Target, To, Was};
 
 /// Directory holding repository data, at the repository root.
@@ -4133,8 +4133,9 @@ impl Repo {
         }
         for (from, to) in &moved_o {
             match moved_t.get(from) {
-                // One name, spelled in two new ways: ours.
-                Some(their_to) if their_to != to && fold_name(their_to) == fold_name(to) => {
+                // One name, maybe spelled in two new ways: ours. Both sides'
+                // edits are to the file as it was.
+                Some(their_to) if fold_name(their_to) == fold_name(to) => {
                     if let Some(e) = t.remove(their_to) {
                         t.insert(to.clone(), e);
                     }
@@ -4468,6 +4469,8 @@ impl Repo {
                 sides.push((name, self.snapshot_visible(id, None)?));
             }
         }
+        let sides: Vec<(&str, AnyCase)> =
+            sides.iter().map(|(n, s)| (*n, AnyCase::new(s))).collect();
         let mut out = Vec::new();
         for c in state.conflicts {
             check_stored_path(&c.path)?;
@@ -4485,7 +4488,7 @@ impl Repo {
                 // Nothing is at the old path, whatever was decided.
                 "both-moved" => (false, false),
                 _ => {
-                    let known = sides.iter().filter_map(|s| under_any_case(&s.1, &c.path));
+                    let known = sides.iter().filter_map(|s| s.1.get(&c.path));
                     let mut known = known.peekable();
                     let edited = known.peek().is_some()
                         && !known.any(|e| {
@@ -4495,9 +4498,7 @@ impl Repo {
                 }
             };
             // (Private on both sides, and no vault: that cannot be told.)
-            let mut without = sides
-                .iter()
-                .filter(|s| under_any_case(&s.1, &c.path).is_none());
+            let mut without = sides.iter().filter(|s| s.1.get(&c.path).is_none());
             let deleted_by = match (without.next(), without.next()) {
                 (Some(s), None) if c.kind == "delete-vs-change" => Some(s.0),
                 _ => None,

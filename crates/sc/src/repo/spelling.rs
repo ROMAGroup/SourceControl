@@ -66,6 +66,24 @@ pub(super) fn under_any_case<'a>(s: &'a Snapshot, path: &str) -> Option<&'a Entr
     })
 }
 
+/// [`under_any_case`] for many paths: the files of a tree are folded once.
+pub(super) struct AnyCase<'a> {
+    tree: &'a Snapshot,
+    folded: HashMap<String, &'a Entry>,
+}
+
+impl<'a> AnyCase<'a> {
+    pub fn new(tree: &'a Snapshot) -> AnyCase<'a> {
+        let folded = tree.iter().map(|(p, e)| (fold_name(p), e)).collect();
+        AnyCase { tree, folded }
+    }
+
+    pub fn get(&self, path: &str) -> Option<&'a Entry> {
+        let other = || self.folded.get(&fold_name(path)).copied();
+        self.tree.get(path).or_else(other)
+    }
+}
+
 /// Gives each of `paths` that is there under another spelling the one it
 /// has here, the folders on the way too. What cannot be renamed,
 /// because another program has it open say, keeps its name: it still is the
