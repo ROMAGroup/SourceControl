@@ -55,10 +55,7 @@ fn t349_a_host_killed_while_people_push_loses_and_doubles_nothing() {
         })
         .unwrap()
     };
-    let port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
+    let port = hosted::free_port();
     let rounds: u64 = std::env::var("SC_HOST_KILLS")
         .ok()
         .and_then(|n| n.parse().ok())

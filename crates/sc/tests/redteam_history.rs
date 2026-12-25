@@ -553,6 +553,277 @@ fn rv146_two_new_files_that_differ_in_case_are_named() {
     spelled(&e, &ours);
 }
 
+/// One commit has a folder in two spellings, as Linux allows and old history
+/// can hold. Windows and macOS have one folder for them: nothing is changed
+/// there that nobody changed, no file is lost, and what is committed there
+/// calls the other files as they were called.
+#[test]
+fn t238_a_folder_in_two_spellings_is_no_change() {
+    let e = env("public **\n");
+    let x = person("p");
+    commit_only(&e, &[("docs/IN/d", "main\n"), ("z", "z\n")]);
+    let files = [
+        ("Docs/a", "a\n"),
+        ("docs/b", "b\n"),
+        ("docs/In/c", "c\n"),
+        ("Docs/in/d", "d\n"),
+    ];
+    let mut tree: Vec<(&str, &[u8])> = vec![(".sc-visibility", b"public **\n")];
+    tree.extend(files.iter().map(|(p, t)| (*p, t.as_bytes())));
+    forge_branch(&e, "mixed", &tree);
+    let holds = |rev: &str, files: &[(&str, &str)]| {
+        let id = e.repo.resolve(rev).unwrap();
+        let tree = e.repo.snapshot(&id, None).unwrap();
+        let mut are: Vec<&String> = tree.keys().filter(|p| *p != ".sc-visibility").collect();
+        are.sort();
+        let mut want: Vec<&str> = files.iter().map(|f| f.0).collect();
+        want.sort();
+        assert_eq!(are, want);
+    };
+    let here = |files: &[(&str, &str)]| {
+        let changes = e.repo.status().unwrap();
+        assert!(changes.is_empty(), "{changes:?}");
+        for (p, t) in files {
+            assert_eq!(fs::read_to_string(e.root.join(p)).unwrap(), *t, "{p}");
+        }
+        let there = all_files(&e.root);
+        let there = there.iter().filter(|p| !p.starts_with(e.root.join(".sc")));
+        assert_eq!(there.count(), files.len() + 1);
+    };
+    for _ in 0..2 {
+        e.repo.switch("mixed", None, false, &x).unwrap();
+        here(&files);
+        e.repo.switch("main", None, false, &x).unwrap();
+        here(&[("docs/IN/d", "main\n"), ("z", "z\n")]);
+    }
+    // Work goes on there: an edit, one that goes, and a name in another case.
+    e.repo.switch("mixed", None, false, &x).unwrap();
+    e.repo.switch("work", None, true, &x).unwrap();
+    put(&e, "docs/b", "edited\n");
+    fs::remove_file(e.root.join("Docs/in/d")).unwrap();
+    fs::rename(e.root.join("docs/In/c"), e.root.join("docs/In/C")).unwrap();
+    commit(&e, "work", x.clone()).unwrap();
+    let worked = [
+        ("Docs/a", "a\n"),
+        ("docs/b", "edited\n"),
+        ("docs/In/C", "c\n"),
+    ];
+    holds("work", &worked);
+    here(&worked);
+    // A merge, one that is given up, and one spelling for all.
+    e.repo.switch("mixed", None, false, &x).unwrap();
+    e.repo.switch("other", None, true, &x).unwrap();
+    put(&e, "docs/b", "other\n");
+    put(&e, "Docs/a", "other\n");
+    commit(&e, "other", x.clone()).unwrap();
+    let mut other = files;
+    (other[0].1, other[1].1) = ("other\n", "other\n");
+    holds("other", &other);
+    let m = e.repo.merge("work", &x, None).unwrap();
+    assert_eq!(m.outcome, "conflicts");
+    e.repo.merge_abort(None).unwrap();
+    here(&other);
+    e.repo.merge("work", &x, None).unwrap();
+    e.repo
+        .resolve_conflict("docs/b", Take::Theirs, None)
+        .unwrap();
+    commit(&e, "merged", x.clone()).unwrap();
+    let merged = [("Docs/a", "other\n"), worked[1], worked[2]];
+    holds("other", &merged);
+    here(&merged);
+    let one = [
+        ("docs/a", "one\n"),
+        ("docs/b", "one\n"),
+        ("docs/in/c", "one\n"),
+    ];
+    let mut tree: Vec<(&str, &[u8])> = vec![(".sc-visibility", b"public **\n")];
+    tree.extend(one.iter().map(|(p, t)| (*p, t.as_bytes())));
+    forge_branch(&e, "one", &tree);
+    e.repo.switch("one", None, false, &x).unwrap();
+    spelled(&e, &one);
+    e.repo.switch("mixed", None, false, &x).unwrap();
+    here(&files);
+}
+
+/// The same where the folder's name on the disk comes from the files that go,
+/// or from a merge that is given up, and other files in it stay.
+#[test]
+fn t238_a_folder_is_called_as_the_files_that_stay_say() {
+    let e = env("public **\n");
+    let x = person("p");
+    commit_only(&e, &[("start", "s\n")]);
+    type Files = &'static [(&'static str, &'static [u8])];
+    let trees: [(&str, Files); 4] = [
+        (
+            "one",
+            &[("docs/In/r", b"r"), ("Docs/in/s", b"s"), ("n", b"1")],
+        ),
+        ("two", &[("docs/In/r", b"r"), ("Docs/x", b"x"), ("n", b"2")]),
+        ("ours", &[("Docs/X", b"X"), ("n", b"\0ours")]),
+        ("theirs", &[("docs/y", b"y"), ("n", b"\0theirs")]),
+    ];
+    for (name, files) in trees {
+        let mut tree: Vec<(&str, &[u8])> = vec![(".sc-visibility", b"public **\n")];
+        tree.extend(files);
+        forge_branch(&e, name, &tree);
+    }
+    let clean = |at: &str| {
+        let changes = e.repo.status().unwrap();
+        assert!(changes.is_empty(), "{at}: {changes:?}");
+    };
+    for to in ["one", "two", "one", "ours", "two", "ours"] {
+        e.repo.switch(to, None, false, &x).unwrap();
+        clean(to);
+    }
+    let m = e.repo.merge("theirs", &x, None).unwrap();
+    assert_eq!((m.outcome, m.conflicts.len()), ("conflicts", 1));
+    e.repo.merge_abort(None).unwrap();
+    clean("given up");
+    spelled(&e, &[("Docs/X", "X"), ("n", "\0ours")]);
+}
+
+/// When a commit ends such a folder, or an undo goes back to before it, the
+/// folder is called as in the commit that is left.
+#[test]
+fn t238_a_folder_gets_its_one_name_when_a_commit_or_an_undo_ends_the_other() {
+    let e = env("public **\n");
+    let x = person("p");
+    commit_only(&e, &[("start", "s\n")]);
+    let tree: [(&str, &[u8]); 5] = [
+        (".sc-visibility", b"public **\n"),
+        ("Docs/In/a", b"a"),
+        ("Docs/in/b", b"b"),
+        ("docs/In/c", b"c"),
+        ("docs/In/d", b"d"),
+    ];
+    forge_branch(&e, "mixed", &tree);
+    let clean = |at: &str| {
+        let changes = e.repo.status().unwrap();
+        assert!(changes.is_empty(), "{at}: {changes:?}");
+    };
+    for (gone, left) in [
+        (
+            &["docs/In/c", "docs/In/d", "Docs/In/a"][..],
+            &[("Docs/in/b", "b")][..],
+        ),
+        (
+            &["Docs/In/a", "Docs/in/b"],
+            &[("docs/In/c", "c"), ("docs/In/d", "d")],
+        ),
+    ] {
+        e.repo.switch("mixed", None, false, &x).unwrap();
+        e.repo.switch(left[0].0, None, true, &x).unwrap();
+        for p in gone {
+            fs::remove_file(e.root.join(p)).unwrap();
+        }
+        commit(&e, "one spelling", x.clone()).unwrap();
+        clean(left[0].0);
+        spelled(&e, left);
+        e.repo.switch("main", None, false, &x).unwrap();
+        e.repo.switch(left[0].0, None, false, &x).unwrap();
+        clean("back");
+    }
+    // A merge makes one, and is undone.
+    e.repo.switch("main", None, false, &x).unwrap();
+    commit_only(&e, &[("Lib/a", "a\n"), ("z", "z\n")]);
+    e.repo.switch("adds", None, true, &x).unwrap();
+    put(&e, "Lib/new", "new\n");
+    commit(&e, "new", x.clone()).unwrap();
+    e.repo.switch("main", None, false, &x).unwrap();
+    fs::rename(e.root.join("Lib"), e.root.join("lib")).unwrap();
+    commit(&e, "rename", x.clone()).unwrap();
+    e.repo.merge("adds", &x, None).unwrap();
+    clean("merged");
+    e.repo.undo(&x, None).unwrap();
+    let left = e.repo.status().unwrap();
+    let left: Vec<(&str, &str)> = left.iter().map(|c| (c.path.as_str(), c.change)).collect();
+    let one = fs::symlink_metadata(e.root.join(".SC")).is_ok();
+    let new = if one { "lib/new" } else { "Lib/new" };
+    assert_eq!(left, [(new, "added")]);
+}
+
+/// The same when a merge ends one: undone, where it had renamed the folder, or
+/// settled, where the last file of one spelling goes.
+#[test]
+fn t238_a_folder_gets_its_one_name_after_a_merge() {
+    let e = env("public **\n");
+    let x = person("p");
+    let one_file = fs::symlink_metadata(e.root.join(".SC")).is_ok();
+    commit_only(&e, &[("Lib/a", "a\n"), ("z", "z\n")]);
+    e.repo.switch("renames", None, true, &x).unwrap();
+    fs::rename(e.root.join("Lib"), e.root.join("lib")).unwrap();
+    commit(&e, "rename", x.clone()).unwrap();
+    e.repo.switch("main", None, false, &x).unwrap();
+    put(&e, "Lib/new", "new\n");
+    commit(&e, "new", x.clone()).unwrap();
+    let m = e.repo.merge("renames", &x, None).unwrap();
+    assert_eq!((m.outcome, m.conflicts.len()), ("merged", 0));
+    e.repo.undo(&x, None).unwrap();
+    // An undo leaves the files where they are. Where the two folders are
+    // one, that is where they were.
+    let left = e.repo.status().unwrap();
+    let mut left: Vec<(&str, &str)> = left.iter().map(|c| (c.path.as_str(), c.change)).collect();
+    left.sort_unstable();
+    let apart = [("Lib/a", "deleted"), ("lib/a", "added")];
+    assert_eq!(left, if one_file { &[][..] } else { &apart[..] });
+
+    let tree: [(&str, &[u8]); 3] = [
+        (".sc-visibility", b"public **\n"),
+        ("Docs/a", b"a"),
+        ("docs/b", b"b"),
+    ];
+    let e = env("public **\n");
+    commit_only(&e, &[("start", "s\n")]);
+    forge_branch(&e, "mixed", &tree);
+    e.repo.switch("mixed", None, false, &x).unwrap();
+    e.repo.switch("deletes", None, true, &x).unwrap();
+    fs::remove_file(e.root.join("docs/b")).unwrap();
+    commit(&e, "delete", x.clone()).unwrap();
+    e.repo.switch("mixed", None, false, &x).unwrap();
+    put(&e, "docs/b", "edited");
+    commit(&e, "edit", x.clone()).unwrap();
+    let m = e.repo.merge("deletes", &x, None).unwrap();
+    assert_eq!((m.outcome, m.conflicts.len()), ("conflicts", 1));
+    let theirs = sc::merge::Take::Theirs;
+    e.repo.resolve_conflict("docs/b", theirs, None).unwrap();
+    commit(&e, "settled", x.clone()).unwrap();
+    spelled(&e, &[("Docs/a", "a")]);
+}
+
+/// A merge can make such a folder: one side renames it, the other adds a file
+/// to it. It says so once, and the next merge does not say it again.
+#[test]
+fn t238_a_merge_says_when_it_makes_one() {
+    let e = env("public **\n");
+    let x = person("p");
+    commit_only(&e, &[("Docs/a", "a\n"), ("z", "z\n")]);
+    e.repo.switch("add", None, true, &x).unwrap();
+    commit_only(
+        &e,
+        &[("Docs/a", "a\n"), ("Docs/new", "new\n"), ("z", "z\n")],
+    );
+    e.repo.switch("more", None, true, &x).unwrap();
+    commit_only(
+        &e,
+        &[("Docs/a", "a\n"), ("Docs/new", "new\n"), ("z", "more\n")],
+    );
+    e.repo.switch("main", None, false, &x).unwrap();
+    fs::rename(e.root.join("Docs"), e.root.join("docs")).unwrap();
+    commit(&e, "rename", x.clone()).unwrap();
+    let said = |name: &str| {
+        let m = e.repo.merge(name, &x, None).unwrap();
+        assert_eq!((m.outcome, m.conflicts.len()), ("merged", 0));
+        assert!(e.repo.status().unwrap().is_empty(), "{name}");
+        let notes = m.auto.iter().filter(|a| a.how == "folder-case");
+        notes.map(|a| a.path.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(said("add"), ["Docs"]);
+    let tree = e.repo.snapshot(&e.repo.resolve("HEAD").unwrap(), None);
+    let names: Vec<String> = tree.unwrap().into_keys().collect();
+    assert_eq!(names, [".sc-visibility", "Docs/new", "docs/a", "z"]);
+    assert_eq!(said("more"), [""; 0]);
+}
+
 /// T24 says a person must confirm; an agent passes the flag itself.
 #[test]
 fn rt_h14_agent_can_confirm_its_own_exposure() {
