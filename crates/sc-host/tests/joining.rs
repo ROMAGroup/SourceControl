@@ -271,7 +271,7 @@ fn t367_a_computer_keeps_one_sign_in_whatever_it_does() {
     // Each of these makes several connections, and a lander one every few
     // seconds, all begun with a token in the last half of its time.
     older(&w, &token_of(&pc), 50.0);
-    let mut lander = pc.start(&["queue", "run"], "lander.txt");
+    let mut lander = pc.start(&queue_run(&[]), "lander.txt");
     pc.work("a.txt");
     for i in 0..3 {
         pc.sc(&["clone", "sc://studio/game", &format!("../copy{i}")]);

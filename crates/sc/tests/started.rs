@@ -71,7 +71,7 @@ fn state(at: &Path) -> State {
             // Locks and caches, and objects that nothing names.
             if p.is_dir() && name != "objects" && name != "tmp" {
                 todo.push(p);
-            } else if p.is_file() && !["lock", "index.json"].contains(&&*name) {
+            } else if p.is_file() && !["lock", "index.json", "said"].contains(&&*name) {
                 out.insert(p.clone(), fs::read(p).unwrap());
             }
         }
@@ -308,7 +308,7 @@ impl Lab {
     }
 
     fn said(&self, at: &Path) -> PathBuf {
-        at.with_extension("said")
+        at.join("said")
     }
 
     /// A project whose rules start every case, by a check or an audit.
@@ -379,14 +379,33 @@ fn t222_a_check_that_verify_runs_is_no_person() {
 #[test]
 fn t222_a_check_that_the_queue_runs_is_no_person() {
     let l = Lab::new();
+    let boxed = sc::agent::no_box().is_none();
     for (way, who) in [("qa", Some("bot")), ("qp", None)] {
         let (w, ready) = l.outer(way, "check");
         ok(&w, &["push"]);
         let o = sc(&w, Some("bot"), &["queue", "add", "change"]);
         assert!(o.status.success(), "{}", said(&o));
-        let o = sc(&w, who, &["queue", "run", "--once"]);
-        assert!(o.status.success(), "{}", said(&o));
-        l.all_refused(&ready);
+        let mut args = vec!["queue", "run", "--once"];
+        // In the sandbox a check does not even find them, unless a person
+        // opens them; an agent opens nothing.
+        let open = ready.iter().map(|(at, _)| at.display().to_string());
+        let open: Vec<String> = open.collect();
+        if who.is_none() && boxed {
+            args.extend(open.iter().flat_map(|p| ["--write", p]));
+        } else if who.is_none() {
+            args.push("--whole-computer");
+        }
+        let o = sc(&w, who, &args);
+        if who.is_none() {
+            assert!(o.status.success(), "{}", said(&o));
+            l.all_refused(&ready);
+            continue;
+        }
+        assert_eq!(o.status.success(), boxed, "{}", said(&o));
+        for (at, was) in &ready {
+            assert!(!l.said(at).exists(), "{}", at.display());
+            assert!(&state(at) == was, "{}: changed", at.display());
+        }
     }
 }
 

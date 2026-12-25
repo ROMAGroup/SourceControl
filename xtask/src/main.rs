@@ -271,7 +271,8 @@ enum Part {
     Core,
     /// Runs against the stand-in internet: the file says `mod common;`.
     Outside,
-    /// Runs a landing queue: the file says `mod queue_common;`.
+    /// Runs a landing queue: the file says `mod queue_common;`, or starts one
+    /// beside a host with `queue_run(`.
     Queue,
 }
 
@@ -284,6 +285,7 @@ impl Part {
         match (says("mod common;"), says("mod queue_common;")) {
             (true, _) => Part::Outside,
             (_, true) => Part::Queue,
+            _ if text.contains("queue_run(") => Part::Queue,
             _ => Part::Core,
         }
     }
@@ -821,6 +823,8 @@ mod tests {
         assert_eq!(part("a.rs", Some("#![cfg(unix)]\nmod common;\n")), Outside);
         assert_eq!(part("b.rs", Some("mod growth;\n// mod common;\n")), Core);
         assert_eq!(part("c.rs", Some("mod queue_common;\n")), Queue);
+        let beside = "mod hosted;\npc.start(&queue_run(&[]));";
+        assert_eq!(part("d.rs", Some(beside)), Queue);
         assert_eq!(part("gone.rs", None), Core);
         std::fs::remove_dir_all(&d).unwrap();
     }

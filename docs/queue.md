@@ -7,9 +7,9 @@ back with the reason. Nobody rebases, waits or watches.
 
 Code: `crates/sc/src/repo/queue.rs` (the line), `repo/lander.rs` (what works
 through it), `cli_queue.rs`. Tests: `crates/sc/tests/queue.rs`, attacks in
-`redteam_queue.rs`. Over the network: `remote/landing.rs`, `crates/sc-host/src/landing.rs`, tests in
-`crates/sc-host/tests/landing.rs`. Threats T200 to T212 and T363 to T365 in
-[security/threat-model.md](security/threat-model.md). Why this
+`redteam_queue.rs` and `redteam_queue_box.rs`. Over the network: `remote/landing.rs`,
+`crates/sc-host/src/landing.rs`, tests in `crates/sc-host/tests/landing.rs`. Threats T200 to
+T214 and T363 to T365 in [security/threat-model.md](security/threat-model.md). Why this
 and not something else:
 [security/research/landing-queue.md](security/research/landing-queue.md).
 
@@ -25,11 +25,10 @@ folder; for one on a host, [below](#on-a-host)), once:
 ```sh
 sc queue run                 # keeps working; Ctrl-C ends it, nothing is lost
 ```
-**Only where everyone who can put a branch in line is trusted.** The tests in
-a branch run with the lander's rights, and nothing keeps them from writing to
-the shared repository itself: then a commit is on `main` that no rule, test or
-person has seen. `sc queue run` says so at every start. Running checks where
-they cannot reach it comes next ([Limits](#limits), T210).
+The tests of what waits run in [a sandbox](#the-sandbox), because nobody may
+have read them. Where there is none yet (Windows, macOS, Linux without
+`bwrap`), it does not start, says why, and leaves it to a person to start it
+with `--whole-computer`.
 
 Anyone, person or agent, from their own clone:
 ```sh
@@ -63,10 +62,12 @@ sc host join -                              # on the lander's computer, as its o
 sc clone sc://studio/game game && cd game
 sc queue run                                # keeps working, also when the host is away
 ```
-**Give it an account of its own, on that computer and on the host.** The checks
-of every branch in line run with its rights, and can use its token: whoever
-puts a branch in line can then do what that token may. So `push` to this one
-repository, no more, and only branches of people and agents you trust.
+The checks of what waits run in [the sandbox](#the-sandbox) there too: they see
+neither its sign-in to the host nor its copy, and cannot reach the host. So it
+runs Linux with bubblewrap, or a person starts it with `--whole-computer`: then
+whoever puts a branch in line can do what its token may, and `sc queue` says so
+to everyone. **Either way, give it an account of its own, on that computer and
+on the host,** with `push` to this one repository and no more.
 
 - **It works with a copy**, beside its bench in `~/.sc/queue/`: branches, what
   is in line with its approvals, and the line. It asks again before each
@@ -89,6 +90,40 @@ repository, no more, and only branches of people and agents you trust.
   computer has it at once.
 - **Killed, or without the host,** it loses nothing: what waits stays in line
   and nobody is blamed. It tries again by itself every few seconds.
+
+## The sandbox
+A check runs what a branch brings, as whoever started the lander. So every
+check, audit and red team of the queue runs in the sandbox that agents'
+commands run in ([environment.md](environment.md#the-sandbox)): bubblewrap,
+and by the same rules.
+
+| | A check in the queue |
+|---|---|
+| **Files** | reads the system and your installed tools; changes its copy, `$TMPDIR` and caches of its own, which are new for every test and gone after it. The shared repository, the bench, the runner's key, the clone you start it in, your home folder and all else that is closed to agents: not there |
+| **Network** | https to package registries, GitHub's file hosts and the hosts in your access file, each on record (`sc reach log`) |
+| **Variables** | yours, but for `SC_...` and what looks like a credential |
+| **Programs** | its own only, which end with it, or with the lander |
+
+When something it needs is closed, the entry says what and how you open it:
+| It needs | You start the lander with |
+|---|---|
+| another host | `host NAME` in `~/.sc/access` (read at the start) |
+| to read a folder, such as a compiler in an unusual place | `--see FOLDER` |
+| to change one | `--write FOLDER`. What one branch's tests leave there, those of the next one find: never a cache that something is built from |
+| Docker, a sandbox of its own, a device, a credential, plain http | `--whole-computer` |
+
+**`--whole-computer` runs them with all your rights**, the shared repository
+included: then a test can put a commit on `main` that no rule, test or person
+has seen. Only where everyone who can put a branch in line is trusted. `sc
+queue run` says so at the start, and `sc queue` shows it to everyone while it
+runs.
+
+All three are a person's to say. An agent can start a lander in the sandbox,
+and opens nothing.
+
+It costs next to nothing: 20 landings with an empty check took 1.5 to 1.6 s
+in it and 1.4 to 1.5 s without (4 cores, release build, three rounds each,
+2026-12-24).
 
 ## What happens to an entry
 1. **Can it land at all?** Locks, freezes, `agent-deny` and approvals are
@@ -178,30 +213,38 @@ The queue is as public as the shared repository, so:
   looks like a secret is replaced by where to see it.
 - Where `.sc-visibility` is itself private in a commit that comes in or on the
   branch, a refusal over its rules is replaced in the same way: it quotes them.
-- A check sees the lander's environment, except `SC_...`. One that prints a
-  variable puts it in the queue, unless the scanner knows it for a secret: keep
-  keys out of the environment you start the lander in.
+- A check sees the lander's environment, except `SC_...` and what looks like a
+  credential by its name or value. One that prints a variable puts it in the
+  queue, unless the scanner knows it for a secret: keep keys out of the
+  environment you start the lander in.
 
 ## Limits
-- **It runs the repository's checks with the rights of whoever started it**,
-  on code nobody may have read yet (T131, T210). An account of its own keeps
-  them from the rest of the computer, not from the shared repository, which
-  that account must be able to write to. Where that one has files of its own
-  (`sc init` without `--bare`), its `.sc/local/held.json` must be readable for
-  the lander too: it says what was private there. A runner's key file is within their
-  reach too. Until checks run in a sandbox: only branches of people and agents
-  you trust, and the rules list runners.
+- **The sandbox is on Linux only**, and not another computer: the kernel is
+  shared, and [what holds for agents](environment.md#limits-stated-plainly)
+  holds here. A test beside private files can send them to a host that is open
+  (T235).
+- `sc verify`, `sc audits` and `sc merge`, which a person starts on a branch by
+  name, run its checks without a sandbox, as before (T131).
+- With `--whole-computer`, an account of its own keeps the checks from the rest
+  of the computer, not from the shared repository, which that account must be
+  able to write to.
+- Where the shared repository has files of its own (`sc init` without
+  `--bare`), its `.sc/local/held.json` must be readable for the lander: it
+  says what was private there.
 - A check that prints more than 64 MiB is stopped and has failed. What it left
   running can print nothing more once it ended.
 - One lander per shared repository, testing one change at a time: with slow
   checks the line is as slow as they are. Testing several together comes
   next.
-- Checks run in a fresh copy each time, so a build starts cold.
-- Killed with no warning (`kill -9`, power), a lander leaves the check it ran
-  running until that ends by itself, and the copy it tested, private files too,
-  in the bench's folder until the next one starts. Ctrl-C and a plain `kill` end both, but
-  not what a check moved into a session of its own (`setsid`), and on Windows
-  not what a check left running after it had ended.
+- Checks run in a fresh copy each time, so a build starts cold, and in the
+  sandbox it downloads its packages anew. So does every edit of
+  `builtin:mutants`.
+- Killed with no warning (`kill -9`, power), a lander leaves the copy it tested,
+  private files too, in the bench's folder until the next one starts.
+- Without the sandbox it then also leaves the check it ran running until that
+  ends by itself. Ctrl-C and a plain `kill` end both, but not what a check
+  moved into a session of its own (`setsid`), and on Windows not what a check
+  left running after it had ended.
 - An audit that looks at all files instead of what changed refuses an approved
   change again when `main` moved since: that approval covers one commit, not
   the merge.

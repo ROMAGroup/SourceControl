@@ -87,7 +87,8 @@ fn read_task(task: Option<&str>) -> std::io::Result<String> {
     }
 }
 
-fn folders(v: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+/// As they are without links, for a sandbox to open.
+pub(crate) fn folders(v: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     v.iter()
         .map(|p| std::fs::canonicalize(p).map_err(|e| format!("{}: {e}", p.display())))
         .collect()

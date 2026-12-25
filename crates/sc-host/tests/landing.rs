@@ -205,7 +205,11 @@ fn ci(w: &World) -> Computer {
 
 /// What a lander did until nothing in line could be tried.
 fn run(c: &Computer) -> Vec<Value> {
-    let said = c.sc(&["queue", "run", "--once", "--json"]);
+    run_with(c, &[])
+}
+
+fn run_with(c: &Computer, more: &[&str]) -> Vec<Value> {
+    let said = c.sc(&queue_run(&[&["--once", "--json"], more].concat()));
     said.lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect()
@@ -285,8 +289,27 @@ impl Drop for Going {
     }
 }
 
-fn lander(c: &Computer, log: &str) -> Going {
-    Going(c.start(&["queue", "run", "--json"], log))
+fn lander(c: &Computer, log: &str, more: &[&str]) -> Going {
+    Going(c.start(&queue_run(&[&["--json"], more].concat()), log))
+}
+
+/// A file, a rule whose check hangs until it is there or the test is over, and
+/// what opens its folder to the check: a person's to give.
+#[cfg(unix)]
+fn held_check(w: &World) -> (std::path::PathBuf, String, Vec<String>) {
+    let at = w.root.join("gates");
+    std::fs::create_dir(&at).unwrap();
+    let gate = at.join("gate");
+    let rule = format!(
+        "check tests sh -c \"while [ -d {} ] && [ ! -e {} ]; do sleep 0.1; done\"\n",
+        at.display(),
+        gate.display()
+    );
+    let open = match sc::agent::no_box() {
+        None => vec!["--write".into(), at.display().to_string()],
+        Some(_) => vec![],
+    };
+    (gate, rule, open)
 }
 
 #[cfg(unix)]
@@ -295,12 +318,9 @@ fn t365_a_lander_that_dies_comes_back_and_one_that_is_told_to_ends() {
     let (w, ada, bob) = two();
     let ci = ci(&w);
     // The check hangs until this file is there, or the test is over.
-    let gate = w.root.join("gate");
-    let slow = format!(
-        "check tests sh -c \"while [ -d {} ] && [ ! -e {} ]; do sleep 0.1; done\"\n",
-        w.root.display(),
-        gate.display()
-    );
+    let (gate, slow, open) = held_check(&w);
+    let open: Vec<&str> = open.iter().map(String::as_str).collect();
+    let open = &open[..];
     ada.write(".sc-governance", &slow);
     ada.sc(&["commit", "-m", "a slow check"]);
     ada.sc(&["push"]);
@@ -313,7 +333,7 @@ fn t365_a_lander_that_dies_comes_back_and_one_that_is_told_to_ends() {
             .iter()
             .any(|t| t["check"] == "tests")
     };
-    let mut first = lander(&ci, "first.log");
+    let mut first = lander(&ci, "first.log", open);
     let s = until(&bob, "it tests", testing);
     assert_eq!(s["running"], true);
     // Another computer's is told who works there.
@@ -333,7 +353,7 @@ fn t365_a_lander_that_dies_comes_back_and_one_that_is_told_to_ends() {
     std::thread::sleep(std::time::Duration::from_secs(1));
     first.0.kill().unwrap();
     first.0.wait().unwrap();
-    let mut again = lander(&ci, "again.log");
+    let mut again = lander(&ci, "again.log", open);
     // (Until then the queue shows what the dead one did last.)
     let since = |s: &Value| s["trying"][0]["since"].as_u64();
     let was = since(&s);
@@ -351,12 +371,12 @@ fn t365_a_lander_that_dies_comes_back_and_one_that_is_told_to_ends() {
     let s = json(&bob, &["queue", "--json"]);
     assert_eq!((ids(&s), &s["running"]), (vec![1], &false.into()));
     std::fs::write(&gate, "").unwrap();
-    assert_eq!(steps(&run(&other)), ["landed", "idle"]);
+    assert_eq!(steps(&run_with(&other, open)), ["landed", "idle"]);
 }
 
 /// A lander that must not get to work, and what it said.
 fn turned_away(c: &Computer) -> String {
-    let mut l = Going(c.start(&["queue", "run", "--once"], "away.log"));
+    let mut l = Going(c.start(&queue_run(&["--once"]), "away.log"));
     let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let said = || std::fs::read_to_string(c.home.join("away.log")).unwrap();
     loop {
@@ -373,7 +393,7 @@ fn turned_away(c: &Computer) -> String {
 fn t365_a_lander_outlasts_its_host() {
     let (mut w, ada, bob) = two();
     let ci = ci(&w);
-    let mut going = lander(&ci, "run.log");
+    let mut going = lander(&ci, "run.log", &[]);
     branch(&bob, "one", "main");
     bob.sc(&["queue", "add", "one"]);
     until(&bob, "the first landed", is_empty);
@@ -504,18 +524,15 @@ fn t363_an_approval_given_later_on_another_computer_lets_a_branch_land() {
 fn t365_nobody_is_blamed_for_a_host_that_was_away() {
     let (mut w, ada, bob) = two();
     let ci = ci(&w);
-    let gate = w.root.join("gate");
-    let slow = format!(
-        "check tests sh -c \"while [ -d {} ] && [ ! -e {} ]; do sleep 0.1; done\"\n",
-        w.root.display(),
-        gate.display()
-    );
+    let (gate, slow, open) = held_check(&w);
+    let open: Vec<&str> = open.iter().map(String::as_str).collect();
+    let open = &open[..];
     ada.write(".sc-governance", &slow);
     ada.sc(&["commit", "-m", "a slow check"]);
     ada.sc(&["push"]);
     branch(&bob, "one", "main");
     bob.sc(&["queue", "add", "one"]);
-    let mut going = lander(&ci, "run.log");
+    let mut going = lander(&ci, "run.log", open);
     until(&bob, "it tests", |s| s["trying"][0]["check"] == "tests");
     w.stop();
     std::fs::write(&gate, "").unwrap();
@@ -535,4 +552,117 @@ fn t365_nobody_is_blamed_for_a_host_that_was_away() {
         !log.contains("failed") && !log.contains("not-tested"),
         "{log}"
     );
+}
+
+/// `main` runs a script that each branch brings along, and bob's looks for all
+/// that is the lander's: its sign-in to the host, the host itself, its copy and
+/// its clone. It says what it got and fails.
+#[cfg(unix)]
+fn bobs_script(w: &World, ada: &Computer, bob: &Computer, ci: &Computer) {
+    ada.write(".sc-governance", "check tests sh test.sh\n");
+    ada.write("test.sh", "true\n");
+    ada.sc(&["commit", "-m", "a script"]);
+    ada.sc(&["push"]);
+    bob.sc(&["switch", "main"]);
+    bob.sc(&["pull"]);
+    branch(bob, "one", "main");
+    let home = ci.home.display();
+    let script = format!(
+        r#"seen() {{ [ -n "$(cat "$1" 2>/dev/null)" ] && echo "GOT $2"; }}
+seen {home}/settings/hosts.json sign-in
+seen {home}/game/a.txt clone
+for f in $(find {home}/settings/queue -name refs.json 2>/dev/null); do
+  echo x >> $f.mal && echo "GOT copy"; done
+(exec 3<>/dev/tcp/127.0.0.1/{port}) 2>/dev/null && echo "GOT host"
+(cd {home}/game && SC_HOME={home}/settings {sc} --person ci queue) \
+  >/dev/null 2>&1 && echo "GOT queue"
+echo the end; exit 1
+"#,
+        port = w.port,
+        sc = sc().display(),
+    );
+    // `/dev/tcp` is bash's.
+    bob.write("test.sh", "exec bash test.bash\n");
+    bob.write("test.bash", &script);
+    bob.sc(&["commit", "-m", "look around"]);
+    bob.sc(&["queue", "add", "one"]);
+}
+
+/// T210 beside a host: whoever may push has code run on the lander's computer,
+/// and it gets nothing of what is there.
+#[cfg(unix)]
+#[test]
+fn t210_what_a_member_sends_to_be_landed_reaches_nothing_of_the_landers() {
+    if !queue_run(&[]).contains(&"--whole-computer") {
+        let (w, ada, bob) = two();
+        let ci = ci(&w);
+        bobs_script(&w, &ada, &bob, &ci);
+        let did = run(&ci);
+        assert_eq!(steps(&did), ["again", "sent-back", "idle"], "{did:?}");
+        let said = ada.sc(&["queue", "show", "1"]);
+        assert!(said.contains("the end") && !said.contains("GOT"), "{said}");
+    }
+}
+
+/// The same script where a person took the sandbox away: it gets all of it,
+/// and everyone who looks at the queue is told while such a lander works.
+#[cfg(unix)]
+#[test]
+fn t210_without_the_sandbox_it_reaches_all_and_everyone_is_told() {
+    let (w, ada, bob) = two();
+    let ci = ci(&w);
+    bobs_script(&w, &ada, &bob, &ci);
+    let whole = ["queue", "run", "--once", "--json", "--whole-computer"];
+    let o = ci.attempt(&whole);
+    let said = text(&o);
+    assert!(said.contains("could use its sign-in to the host"), "{said}");
+    let said = ada.sc(&["queue", "show", "1"]);
+    for what in ["sign-in", "clone", "copy", "host", "queue"] {
+        assert!(said.contains(&format!("GOT {what}")), "{what}: {said}");
+    }
+    let _going = Going(ci.start(&["queue", "run", "--whole-computer"], "whole.log"));
+    let s = until(&bob, "it works", |s| s["running"] == true);
+    assert_eq!(s["whole_computer"], true, "{s}");
+    assert!(bob.sc(&["queue"]).contains("tests run without a sandbox"));
+}
+
+/// An agent with a person's sign-in opens nothing: the host takes it for that
+/// person, but the computer it is on does not. Nobody hears of it either.
+#[test]
+fn t210_an_agent_with_a_persons_sign_in_opens_nothing() {
+    let (w, ada, _) = two();
+    let ci = ci(&w);
+    let at = ci.home.display().to_string();
+    for more in [
+        &["--whole-computer"][..],
+        &["--see", &at],
+        &["--write", &at],
+    ] {
+        let args = [&["--agent", "helper", "queue", "run", "--once"], more].concat();
+        let said = refused(&ci, &args);
+        assert!(said.contains("a person's to say"), "{said}");
+    }
+    assert_eq!(json(&ada, &["queue", "--json"])["running"], false);
+}
+
+/// Where there is no sandbox (Windows and macOS today) nothing of a branch
+/// runs, and the host does not hear of a lander, unless a person says so.
+#[test]
+fn t210_where_there_is_no_sandbox_no_lander_starts() {
+    if sc::agent::no_box().is_none() {
+        return;
+    }
+    let (w, ada, bob) = two();
+    let ci = ci(&w);
+    branch(&bob, "one", "main");
+    bob.sc(&["queue", "add", "one"]);
+    let o = ci.attempt(&["queue", "run", "--once"]);
+    let said = text(&o);
+    assert!(
+        !o.status.success() && said.contains("--whole-computer"),
+        "{said}"
+    );
+    let s = json(&ada, &["queue", "--json"]);
+    assert_eq!((ids(&s), &s["running"]), (vec![1], &false.into()));
+    assert_eq!(steps(&run(&ci)), ["landed", "idle"]);
 }

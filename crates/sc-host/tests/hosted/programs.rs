@@ -27,6 +27,20 @@ pub fn sc() -> &'static Path {
     })
 }
 
+/// `sc queue run` as it works here: in the sandbox where there is one. Where
+/// there must be (`SC_TEST_BOX=must`, in CI), a test that would go without fails.
+pub fn queue_run<'a>(more: &[&'a str]) -> Vec<&'a str> {
+    let why = sc::agent::no_box();
+    let must = std::env::var_os("SC_TEST_BOX").is_some_and(|v| v == "must");
+    assert!(why.is_none() || !must, "{why:?}");
+    let mut all = vec!["queue", "run"];
+    all.extend(more);
+    if why.is_some() {
+        all.push("--whole-computer");
+    }
+    all
+}
+
 pub fn free_port() -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     l.local_addr().unwrap().port()

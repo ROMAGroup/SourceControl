@@ -19,7 +19,7 @@ fn start(q: &Q, by: &By, bench: &str, v: Option<Vault>, hv: Option<Vault>) -> La
     Lander::start(
         &q.hub,
         &q.d.path().join(bench),
-        LanderOpts::default(),
+        opts_of(by),
         by,
         None,
         v,
@@ -72,7 +72,7 @@ fn wait_for_file(p: &Path) {
 /// An approved change beside something that landed since: tested a second
 /// time inside `land`. Replaced, removed or paused then?
 fn second_test(how: &str) {
-    let d = tempfile::tempdir().unwrap();
+    let d = signals();
     let (mark, go) = (d.path().join("mark"), d.path().join("go"));
     let bob = Key::generate().unwrap();
     // Slow only on the merged files.
@@ -233,7 +233,7 @@ fn rt_q8_onto_another_branch_follows_mains_new_rules() {
         .unwrap();
     let opts = || LanderOpts {
         onto: "release".into(),
-        ..Default::default()
+        ..opts()
     };
     let mut l = q.lander_with(opts(), None).unwrap();
     drain(&mut l);
@@ -283,7 +283,7 @@ fn rt_q9a_names_that_differ_in_case() {
 }
 #[test]
 fn rt_q9c_a_first_private_file_and_a_lander_without_the_vault() {
-    let d = tempfile::tempdir().unwrap();
+    let d = signals();
     let key = Key::generate().unwrap();
     let (v, hv) = (
         Vault::init(&d.path().join("v"), &key).unwrap(),
@@ -310,7 +310,7 @@ fn rt_q9c_a_first_private_file_and_a_lander_without_the_vault() {
 /// What a check printed on the merged files, in the reason.
 #[test]
 fn rt_q10_a_checks_output_does_not_reach_the_queue_through_the_reason() {
-    let d = tempfile::tempdir().unwrap();
+    let d = signals();
     let token = format!("ghp_{}", &"a1B2c3D4e5F6g7H8i9J0".repeat(2)[..36]);
     let file = d.path().join("token");
     fs::write(&file, &token).unwrap();
@@ -337,7 +337,7 @@ fn rt_q10_a_checks_output_does_not_reach_the_queue_through_the_reason() {
 /// The end of a long key: its first line, which names it, is cut off.
 #[test]
 fn rt_q11a_a_long_private_key_is_not_shared() {
-    let d = tempfile::tempdir().unwrap();
+    let d = signals();
     let body: String = (0..48)
         .map(|i| {
             format!(
@@ -370,7 +370,7 @@ fn rt_q11a_a_long_private_key_is_not_shared() {
 }
 #[test]
 fn rt_q11b_a_token_with_an_invisible_character_is_not_shared() {
-    let d = tempfile::tempdir().unwrap();
+    let d = signals();
     let token = format!("ghp_{}", &"a1B2c3D4e5F6g7H8i9J0".repeat(2)[..36]);
     let file = d.path().join("k");
     fs::write(&file, token.replacen("ghp_a1", "ghp_a\u{200b}1", 1)).unwrap();
@@ -393,7 +393,7 @@ struct Vs {
 impl Vs {
     fn new() -> Vs {
         let s = Vs {
-            d: tempfile::tempdir().unwrap(),
+            d: signals(),
             key: Key::generate().unwrap(),
         };
         for n in ["v", "hv", "bv"] {
@@ -454,6 +454,9 @@ fn rt_q12_private_held_out_tests_do_not_leak_through_an_approved_change() {
 /// A lander an agent started, and a person's change to what agents may not.
 #[test]
 fn rt_q14_a_lander_started_by_an_agent_does_not_blame_a_persons_change() {
+    if !boxed() {
+        return; // An agent starts none without a sandbox.
+    }
     let mut q = Q::new(&format!("{}agent-deny * art/**\n", rules()));
     q.branch("a", &[("art/x", "x")], &person("ann"));
     let e = q.add("a", &person("ann"));
@@ -486,7 +489,7 @@ fn rt_q16_a_left_behind_writer_does_not_hold_the_lander() {
 /// Main failed for a while for a reason outside it.
 #[test]
 fn rt_q17_main_that_failed_by_outside_cause_is_looked_at_again() {
-    let d = tempfile::tempdir().unwrap();
+    let d = signals();
     let down = d.path().join("down");
     fs::write(&down, "").unwrap();
     let mut q = Q::new(&format!(
@@ -497,7 +500,7 @@ fn rt_q17_main_that_failed_by_outside_cause_is_looked_at_again() {
     q.put("b", &[("bad", "x")]);
     let opts = LanderOpts {
         recheck: Duration::ZERO,
-        ..Default::default()
+        ..opts()
     };
     let mut l = q.lander_with(opts, None).unwrap();
     drain(&mut l);
@@ -844,7 +847,7 @@ fn rt_q15_stop_during_an_audit_lands_nothing() {
 /// Ctrl-C during the second test of an approved change.
 #[test]
 fn rt_q21_stopping_the_lander_blames_nobody() {
-    let d = tempfile::tempdir().unwrap();
+    let d = signals();
     let mark = d.path().join("mark");
     let bob = Key::generate().unwrap();
     let mut q = Q::new(&format!(
@@ -973,6 +976,7 @@ fn rt_q9h_the_program_does_not_end_on_one_bad_entry() {
     for _ in 0..3 {
         std::process::Command::new(env!("CARGO_BIN_EXE_sc"))
             .args(["queue", "run", "--once"])
+            .args(run_args())
             .current_dir(&w)
             .env("SC_HOME", &home)
             .env_remove("SC_AGENT")
@@ -988,6 +992,7 @@ fn rt_h1_relative_paths_work() {
     let c = q.put("c", &[("f", "x")]);
     std::process::Command::new(env!("CARGO_BIN_EXE_sc"))
         .args(["queue", "run", "--once", "--at", "hub", "--bench", "b"])
+        .args(run_args())
         .current_dir(q.d.path())
         .env("SC_HOME", q.d.path().join("home"))
         .env_remove("SC_AGENT")
@@ -1014,7 +1019,7 @@ fn rt_h2_odd_benches() {
     fs::create_dir(&mine).unwrap();
     fs::write(mine.join("tree"), "my own").unwrap();
     std::os::unix::fs::symlink(&mine, q.d.path().join("bench")).unwrap();
-    assert!(q.lander_with(LanderOpts::default(), None).is_err());
+    assert!(q.lander_with(opts(), None).is_err());
     assert_eq!(fs::read_to_string(mine.join("tree")).unwrap(), "my own");
     fs::remove_file(q.d.path().join("bench")).unwrap();
     // The tree of a real bench swapped for a link to someone's folder.
@@ -1049,7 +1054,7 @@ fn rt_h3_rough_checks() {
                 LanderOpts {
                     check_limit: Duration::from_secs(1),
                     retries: 0,
-                    ..Default::default()
+                    ..opts()
                 },
                 None,
             )
@@ -1070,9 +1075,7 @@ fn rt_h4_hostile_files() {
         let mut q = Q::new(&rules());
         q.put("a", &[("f", "x")]);
         fs::write(q.hub.join(".sc/queue").join(f), text).unwrap();
-        let r = q
-            .lander_with(LanderOpts::default(), None)
-            .and_then(|mut l| l.step());
+        let r = q.lander_with(opts(), None).and_then(|mut l| l.step());
         assert!(r.is_err());
     }
     let mut q = Q::new(&rules());
@@ -1082,7 +1085,7 @@ fn rt_h4_hostile_files() {
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink("/etc/hostname", q.hub.join(".sc/queue/lander.lock")).unwrap();
-        assert!(q.lander_with(LanderOpts::default(), None).is_err());
+        assert!(q.lander_with(opts(), None).is_err());
     }
 }
 /// Held: the entry's branch is gone from the shared repository, or `onto` is.
@@ -1158,8 +1161,9 @@ fn rv114_a_made_up_failure_a_little_ahead_on_an_approved_change() {
 fn rv114_the_approvers_own_failed_try_does_not_send_it_back() {
     let bob = Key::generate().unwrap();
     let ann = person("ann");
-    let tool = tempfile::NamedTempFile::new().unwrap();
-    let t = tool.path().display().to_string();
+    let d = signals();
+    let t = d.path().join("tool").display().to_string();
+    fs::write(&t, "").unwrap();
     let mut q = Q::new(&format!(
         "branch main\ncheck tests test -e '{t}' && {{ ! test -e tests/expected.txt || cmp src/value.txt tests/expected.txt; }}\napprover bob {}\n",
         gov::public_key_hex(&bob).unwrap()
@@ -1232,7 +1236,7 @@ fn rv114_a_check_that_prints_for_ever_is_stopped() {
     let from = Instant::now();
     let opts = LanderOpts {
         retries: 0,
-        ..Default::default()
+        ..opts()
     };
     drain(&mut q.lander_with(opts, None).unwrap());
     assert!(from.elapsed() < Duration::from_secs(60));
@@ -1260,7 +1264,7 @@ fn rv138_a_check_that_shuts_its_copy_does_not_stop_the_line() {
 /// Nor does one that leaves something printing behind.
 #[test]
 fn rv114_what_a_check_left_printing_ends_with_it() {
-    let notes = tempfile::tempdir().unwrap();
+    let notes = signals();
     let beat = notes.path().join("beat");
     let left = format!(
         "while echo x; do echo x > '{}'; sleep 0.1; done 2>&1",
@@ -1315,7 +1319,7 @@ fn rt_q25_what_a_failed_check_left_behind_is_not_the_next_ones_fault() {
 #[test]
 #[cfg(unix)] // Windows ends no program for its memory.
 fn rv114_a_killed_check_is_not_a_failed_one() {
-    let d = tempfile::tempdir().unwrap();
+    let d = signals();
     let all = d.path().join("all");
     let mut q = Q::new(&format!(
         "check tests if test -e big || test -e '{}'; then kill -9 $$; fi\n",
@@ -1351,7 +1355,7 @@ fn rv114_a_killed_check_is_not_a_failed_one() {
 /// A program the checks need is gone from this computer after `main` passed.
 #[test]
 fn rv114_a_missing_tool_is_nobodys_fault() {
-    let d = tempfile::tempdir().unwrap();
+    let d = signals();
     let tool = d.path().join("tool");
     fs::write(&tool, "exit 0\n").unwrap();
     let mut q = Q::new(&format!("check tests sh '{}'\n", tool.display()));
@@ -1390,6 +1394,7 @@ fn rv114_a_check_that_cannot_start_is_nobodys_fault() {
         c.args(["-c", "ulimit -s 2048 && exec \"$0\" \"$@\""])
             .arg(env!("CARGO_BIN_EXE_sc"))
             .args(["queue", "run", "--once", "--retries", "0"])
+            .args(run_args())
             .current_dir(q.w.root())
             .env_clear()
             .env("SC_HOME", q.d.path().join("home"))

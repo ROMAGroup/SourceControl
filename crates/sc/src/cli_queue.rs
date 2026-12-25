@@ -2,6 +2,7 @@
 //! `run`, one line per step) with `--json`. Exit codes as everywhere: 0 ok,
 //! 1 refused or sent back, 2 usage, set-up, or still waiting.
 
+use crate::cli_agent::folders;
 use crate::cli_repo::{Who, host_of, remote_vault, short, time, vault_opt};
 use clap::Subcommand;
 use sc::remote::{Landing, Remote};
@@ -131,9 +132,8 @@ pub struct QueueArgs {
 #[derive(Subcommand)]
 enum QueueCmd {
     /// Put a branch in line. Its commit as it is now is what lands; run it
-    /// again after more commits to land those instead. Its tests run with
-    /// all rights of whoever started the lander, so put in only what you
-    /// trust.
+    /// again after more commits to land those instead. Its tests run on the
+    /// lander's computer, in a sandbox.
     Add {
         /// Branch (default: current).
         branch: Option<String>,
@@ -168,7 +168,10 @@ enum QueueCmd {
     Log,
     /// Work through the line: merge, test and land, one after another. Runs
     /// the repository's checks on this computer, so start it on the one that
-    /// holds the shared repository, or one that can reach its folder.
+    /// holds the shared repository, or one that can reach its folder. They
+    /// run in a sandbox: they see the copy they test and your installed
+    /// tools, not your other files or the shared repository, and reach
+    /// package registries and the hosts in your access file.
     Run {
         /// The shared repository (default: this one, or its remote).
         #[arg(long)]
@@ -191,12 +194,26 @@ enum QueueCmd {
         /// Where to keep the working copy it merges in (default: in ~/.sc).
         #[arg(long)]
         bench: Option<PathBuf>,
+        /// Let the checks read this folder of yours too, such as a compiler
+        /// outside the usual places (repeat for more). People only.
+        #[arg(long = "see", value_name = "FOLDER")]
+        see: Vec<PathBuf>,
+        /// Let them change this folder too (repeat for more). What one
+        /// branch's checks leave there, those of the next one find. People
+        /// only.
+        #[arg(long = "write", value_name = "FOLDER")]
+        write: Vec<PathBuf>,
+        /// Run them without the sandbox: they then reach all that your
+        /// account can, the shared repository included. Only where everyone
+        /// who can put a branch in line is trusted. People only.
+        #[arg(long, conflicts_with_all = ["see", "write"])]
+        whole_computer: bool,
     },
 }
 
 type Res = Result<ExitCode, Box<dyn std::error::Error>>;
 
-/// Said at every start, until checks run where they cannot do this (T210).
+/// Said at every start without a sandbox (T210).
 const TRUST: &str = "note: the checks of every branch in line run with your rights, and could change the shared repository itself. Start a lander only where you trust everyone who can put a branch in line (docs/queue.md, \"Limits\")";
 
 pub fn run(args: QueueArgs, who: &Who) -> Res {
@@ -285,11 +302,20 @@ pub fn run(args: QueueArgs, who: &Who) -> Res {
             name,
             runner_key,
             bench,
+            see,
+            write,
+            whole_computer,
         }) => {
+            // The clone it is started in is no business of the tests either.
+            let mut closed = vec![];
             let hub = match at {
-                Some(p) => Some(Repo::open(&p)?),
+                Some(p) => {
+                    closed.extend(r().ok().map(|r| r.root().to_path_buf()));
+                    Some(Repo::open(&p)?)
+                }
                 None => {
                     let r = r()?;
+                    closed.push(r.root().to_path_buf());
                     match r.remote() {
                         _ if r.host_remote().is_some() => None,
                         Some(p) => Some(Repo::open(&p)?),
@@ -299,6 +325,7 @@ pub fn run(args: QueueArgs, who: &Who) -> Res {
             };
             let key =
                 runner_key.or_else(|| std::env::var_os("SC_RUNNER_KEY_FILE").map(PathBuf::from));
+            closed.extend(key.clone());
             let runner = match (name, key) {
                 (Some(n), Some(p)) => {
                     Some((n, config::load_key_kind(&p, config::KeyKind::Runner)?))
@@ -312,6 +339,10 @@ pub fn run(args: QueueArgs, who: &Who) -> Res {
                 onto,
                 check_limit: Duration::from_secs(minutes.max(1).saturating_mul(60)),
                 retries,
+                whole_computer,
+                see: folders(&see)?,
+                write: folders(&write)?,
+                closed,
                 ..Default::default()
             };
             let place = |of: &Repo, onto: &str| {
@@ -333,9 +364,19 @@ pub fn run(args: QueueArgs, who: &Who) -> Res {
                     Repo::lander_copy(&at.with_file_name(name), &host.repository_id()?, &url)?;
                 let far = Landing::new(host, copy.lander_name()?, vault_opt()?);
                 let far = std::sync::Arc::new(far);
-                let lander =
-                    Lander::start_far(copy, far, &at, opts, runner, vault_opt()?, vault_opt()?)?;
-                eprintln!("{TRUST_FAR}");
+                let lander = Lander::start_far(
+                    copy,
+                    far,
+                    &at,
+                    opts,
+                    &who.by(),
+                    runner,
+                    vault_opt()?,
+                    vault_opt()?,
+                )?;
+                if whole_computer {
+                    eprintln!("{TRUST_FAR}");
+                }
                 return work(lander, once, json, FAR_POLL);
             };
             let bench = place(&hub, &opts.onto)?;
@@ -349,7 +390,9 @@ pub fn run(args: QueueArgs, who: &Who) -> Res {
                 vault_opt()?,
                 hub_vault,
             )?;
-            eprintln!("{TRUST}");
+            if whole_computer {
+                eprintln!("{TRUST}");
+            }
             return work(lander, once, json, POLL);
         }
     }
@@ -563,6 +606,11 @@ fn print_status(s: &QueueStatus) {
         println!("the lander ended: {why}. Mend that, then start it again with `sc queue run`");
     } else if !s.running {
         println!("no lander is at work: start one with `sc queue run`");
+    }
+    if s.whole_computer {
+        println!(
+            "tests run without a sandbox (--whole-computer), with all rights of whoever started the lander"
+        );
     }
     for t in &s.trying {
         let what = match t.entries.as_slice() {

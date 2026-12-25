@@ -4,7 +4,7 @@
 mod queue_common;
 use queue_common::*;
 use sc::crypto::Key;
-use sc::repo::{CommitOpts, ImportOpts, Lander, LanderOpts, QueueState, Repo};
+use sc::repo::{CommitOpts, ImportOpts, Lander, QueueState, Repo};
 use sc::vault::Vault;
 use std::path::Path;
 use std::{fs, process::Command};
@@ -28,7 +28,7 @@ impl Vaults {
     fn land(&self, hub: &Path) -> String {
         let bench = self.0.path().join("at");
         let (b, h) = (Some(self.open("bench")), Some(self.open("hub")));
-        let (o, by) = (LanderOpts::default(), person("ops"));
+        let (o, by) = (opts(), person("ops"));
         drain(&mut Lander::start(hub, &bench, o, &by, None, b, h).unwrap());
         ["state.json", "log.jsonl"]
             .iter()

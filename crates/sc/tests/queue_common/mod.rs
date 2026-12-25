@@ -23,6 +23,59 @@ pub fn agent(a: &str) -> By {
     }
 }
 
+/// Whether checks run in the sandbox here, as they should. Where they must
+/// (`SC_TEST_BOX=must`, in CI), a test that would go without it fails.
+pub fn boxed() -> bool {
+    let why = sc::agent::no_box();
+    let must = std::env::var_os("SC_TEST_BOX").is_some_and(|v| v == "must");
+    assert!(why.is_none() || !must, "{why:?}");
+    why.is_none()
+}
+
+/// Every folder of [`signals`].
+fn all_signals() -> &'static Path {
+    static ALL: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    ALL.get_or_init(|| {
+        let d = std::env::temp_dir().join(format!("sc-signals-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        d.canonicalize().unwrap()
+    })
+}
+
+/// A folder that a test and the checks in it both reach, to tell each other
+/// something.
+pub fn signals() -> tempfile::TempDir {
+    tempfile::tempdir_in(all_signals()).unwrap()
+}
+
+/// How a lander works here: in the sandbox where there is one, with
+/// [`signals`] open.
+pub fn opts() -> LanderOpts {
+    LanderOpts {
+        whole_computer: !boxed(),
+        write: vec![all_signals().to_path_buf()],
+        program: Some(env!("CARGO_BIN_EXE_sc").into()),
+        ..Default::default()
+    }
+}
+
+/// The same for `sc queue run`.
+pub fn run_args() -> Vec<String> {
+    match boxed() {
+        true => vec!["--write".into(), all_signals().display().to_string()],
+        false => vec!["--whole-computer".into()],
+    }
+}
+
+/// [`opts`] for `by`: an agent opens nothing.
+pub fn opts_of(by: &By) -> LanderOpts {
+    let mut o = opts();
+    if by.agent.is_some() {
+        o.write.clear();
+    }
+    o
+}
+
 /// Passes unless there is a file `bad`, or both `left` and `right`.
 pub fn check() -> &'static str {
     if cfg!(windows) {
@@ -161,7 +214,7 @@ impl Q {
     }
 
     pub fn lander(&self) -> Lander {
-        self.lander_with(LanderOpts::default(), None).unwrap()
+        self.lander_with(opts(), None).unwrap()
     }
 
     pub fn lander_with(

@@ -40,7 +40,7 @@ Working offline version control with business controls; no server yet.
   push). Anything that needs judgment is refused and merged locally.
 - **A queue that keeps `main` working.** `sc queue add` puts a branch in
   line; the lander merges each with `main`, runs `main`'s checks on exactly
-  that, and lands it or sends it back with the reason.
+  that, in a sandbox (Linux), and lands it or sends it back with the reason.
   See [docs/queue.md](docs/queue.md).
 - **Fast.** On 2,000 files: status in about 16 ms, a one-file commit in
   tens of milliseconds. Numbers and limits: [docs/design.md](docs/design.md).
