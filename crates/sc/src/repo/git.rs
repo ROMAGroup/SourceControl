@@ -1080,11 +1080,27 @@ impl Repo {
                 }
             };
             let tree = self.write_tree(&tree_files, &mut pending)?;
+            // Which parents have other private files, and whether whoever
+            // imports knew them: Git has those of every commit of this run,
+            // and only a vault those of before.
+            let mut knew = Vec::new();
+            for (p, sha) in parents.iter().zip(&plan.gc.parents) {
+                let before = boundary.contains(sha);
+                let had = match before {
+                    true => self.read_commit(p)?.private,
+                    false => manifests.get(p).and_then(|m| m.0.clone()),
+                };
+                if had.is_some() && had != token {
+                    let one = std::slice::from_ref(p);
+                    knew.push(!before || self.replaces_private(one, token.as_ref(), v)?);
+                }
+            }
             let commit = Commit {
                 format: FORMAT,
                 parents,
                 tree,
                 private: token.clone(),
+                replaces_private: !knew.is_empty() && !knew.contains(&false),
                 message: plan.gc.message,
                 by: By {
                     person: Some(ident_name(&plan.gc.author)),
@@ -1226,6 +1242,10 @@ impl Repo {
                 }
             }
             self.check_received_locks(refs, old.as_deref(), new)?;
+            // From a copy it goes to the shared side by a push, which asks.
+            if self.bare || self.remote().is_none() {
+                self.check_kept(self, refs, &self.maybe_new(self, refs, b, new)?)?;
+            }
             if empty && seen.branches.is_empty() {
                 seen.at(b, new);
             }

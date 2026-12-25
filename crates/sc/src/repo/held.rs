@@ -559,7 +559,7 @@ impl Repo {
                     base,
                 });
                 if !pol.opens(old, merged.as_ref(), &[]).is_empty() {
-                    agreed = self.agreed(self, Some(p), &m.theirs, v)?;
+                    agreed = self.agreed(self, Some(p), &m.theirs, true, v)?;
                 }
             }
             out.rules = pol.opens(old, merged.as_ref(), &agreed);

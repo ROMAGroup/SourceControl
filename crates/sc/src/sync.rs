@@ -6,7 +6,7 @@
 //! [`Ask`] at a time and gets an answer or a [`Fault`], on the same stream id.
 
 use crate::packet::{Frame, Kind, PacketError};
-use crate::repo::{By, FileLock, Live, LockEvent, QueueEvent};
+use crate::repo::{By, Ended, FileLock, Live, LockEvent, QueueEvent};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -148,6 +148,29 @@ pub enum Ask {
         /// Why someone else's lock is broken.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+    },
+    /// Takes a branch away. What is on no other branch stays in the
+    /// repository, and [`Ask::RestoreBranch`] brings it back. Answered with
+    /// [`BranchAt`]; asked again after a lost answer, with the same.
+    RemoveBranch {
+        /// Which repository.
+        repository: String,
+        /// The branch.
+        branch: String,
+        /// The commit it is at, as the client knows it.
+        tip: String,
+    },
+    /// Puts a removed branch back where it was. Answered with [`BranchAt`].
+    RestoreBranch {
+        /// Which repository.
+        repository: String,
+        /// The branch.
+        branch: String,
+        /// The commit it was at, of a removal before the last one: 12
+        /// characters or more. (A host that does not know this word refuses
+        /// the request, and brings nothing else back.)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<String>,
     },
     /// Merges a pushed branch into another, if that settles nothing a person or
     /// test should look at (`sc land`). Answered with [`Pushed`].
@@ -370,6 +393,23 @@ pub struct Pushed {
     /// Approvals and check results that found no place there.
     #[serde(default)]
     pub no_place: usize,
+    /// Commits of others that came with it and carry a yes to making files
+    /// public.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub yes_brought: Vec<String>,
+}
+
+/// The answer to [`Ask::RemoveBranch`] and [`Ask::RestoreBranch`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BranchAt {
+    /// The commit it was at, or is at again.
+    pub tip: String,
+    /// How many commits up to there are on no other branch.
+    pub only_there: usize,
+    /// Where else it was when it was removed before, after a restore that did
+    /// not say which it meant.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ends: Vec<Ended>,
 }
 
 /// The first answer to [`Ask::Fetch`].

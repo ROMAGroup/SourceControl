@@ -28,7 +28,7 @@ sc clone sc://studio/game game       # `studio` is what the host calls itself
 cd game && sc pull && sc push        # as with a directory
 sc remote sc://studio/game           # for a repository you have already
 ```
-- **An invite** has the host's addresses, its CA and a code that works once,
+- **An invite** has the host's addresses (8 at most), its CA and a code that works once,
   within 3 days unless said. `sc` makes a new token of its own and the host
   exchanges the code for it, so the token that lasts was never in a mail or
   chat. Whoever uses the invite first is that person to the host: if yours
@@ -68,6 +68,14 @@ sc remote sc://studio/game           # for a repository you have already
   browsers do not count. An address with a name or password in it is refused.
 - Exit codes as always: 1 the host's rules say no, 3 trying again later may
   work, 2 anything else.
+- **What a host says is only text.** Notes, reasons, labels, names and refusals
+  lose what acts on a terminal, breaks a line or cannot be seen, in words and in
+  `--json`; accents, every script and emoji stay. Branches, file names and ids
+  are never changed, since they would mean something else then: an answer with
+  one that no repository can have is refused as a whole. All of it happens once,
+  where `sc` reads an answer (`crates/sc/src/heard.rs`). What a commit says is
+  cleaned where `sc` shows it, and stays as it is in `--json`: its id is made
+  of it.
 
 ## Running it
 Step by step from an empty machine, with a checklist: [host-setup.md](host-setup.md).
@@ -148,8 +156,9 @@ for a browser, so what browsers can be tricked into does not apply.
    join with an invite; a wrong code counts like a wrong token and ends the
    connection.
 
-**What each connection gets:** 10 seconds for TLS and again for its hello, 2
-minutes of silence, a minute for one message in either direction, an hour for a
+**What each connection gets:** 10 seconds for TLS and again for its hello, a
+minute in all if nobody signs in on it, whatever it asks meanwhile, 2 minutes of
+silence, a minute for one message in either direction, an hour for a
 request. Messages of all connections share 256 MB: room is taken before a
 message is read, and one too large for its step is refused unread.
 
@@ -211,19 +220,38 @@ through only the addresses that need it, or put it behind a VPN, and set
    approvals that came along included. Only once every rule has said yes does
    anything get into the repository, under the same lock: each object gets a
    second name there, files first and commits last, and the branch moves. So a
-   refused push leaves nothing behind, whatever the reason, and one that lands
+   refused push leaves nothing behind, whatever the reason, its files in
+   `uploads/` go right after the answer, and one that lands
    takes its room once. (On a disk without second names, like exFAT, the files
    move.) A landing that was stopped halfway goes on in its next try; if it has
    none, what it put there stays, whole, and counts for who sent it.
+   Whoever sends the same commit again meanwhile gets that landing's answer. If
+   they have an approval or result by now that it lacks, the answer is "busy":
+   `sc` waits and sends it after.
 
 **What the host checks on top,** because only it knows who is there:
 - **Private files only encrypted.** A commit that has some is taken once they
   are there, on a branch that may only grow
   ([private-files.md](private-files.md)).
+- **No shared private files taken away unread.** A commit with others than its
+  parent's, or none, says that its maker could read those; one that does not,
+  as from an older `sc`, is refused ([private-files.md](private-files.md),
+  "What the host insists on").
+- **Nothing readable where the rules say private.** That is the repository's
+  own check, for every way in ([governance.md](governance.md)): a push, a
+  landing, the queue's push. `sc` never sends such a commit, but whoever may
+  push can run another client. No flag lets one through; an old history that
+  has such files comes in on the host's own machine, as made-up keys do (below),
+  with `--allow-exposure`.
 - **Every new commit is by the token's person,** and by the same agent if the
   token is an agent's. Else someone could write a change in another's name and
   approve it themselves. Bringing in others' commits (an imported history)
-  takes a person with `admin` in that repository, never an agent.
+  takes a person with `admin` in that repository, never an agent. A yes to
+  making files public in such a commit counts like any other, though nobody at
+  the host can tell whether that person gave it. So the push names each of
+  these commits and whose yes it is (20 at most), and the repository's journal
+  keeps them (`yes_brought`, 1,000 for one push; `sc journal` in the hosted
+  repository's folder). Whoever pushes them answers for them.
 
 **What a person can let through, and how the host hears of it.** Both are
 judged as on every other way into a branch ([merge.md](merge.md),
@@ -234,8 +262,10 @@ one and say so.
   from the commit that changes the rules (`sc commit --allow-exposure`). It
   counts only in a commit by a person, and that is who the token says, so no
   agent can give or make up one. It is part of the commit: it holds for that
-  exact change and stays on the host. When a commit came about without one, a
-  person puts the rule back in one commit and changes it again in the next.
+  exact change, until the path is closed again on the branch where it was given
+  ([governance.md](governance.md#a-yes-to-making-files-public)). When a commit
+  came about without one, a person puts the rule back in one commit and changes
+  it again in the next.
 - **What looks like a secret:** nobody can let one through to a host over the
   network, not an admin either, though it may be none. Write that line so that
   it does not look like one. For a history with made-up keys that its tests
@@ -276,7 +306,11 @@ second; a transfer that is over is slowed, not refused. Asking which of 16,384
 objects are there counts like a push, and fewer in proportion. Stored bytes count
 against both sizes, and each object 4096 bytes more, since the smallest file
 takes that on disk. Each commit's approvals, and its check results, are a file
-too and count the same way.
+too and count the same way. **The same contents are there once in a repository
+and paid for once,** by whoever's push landed first. Two people who send them at
+once both need the room until one of the pushes has landed. In another
+repository they are there and paid for again: to be let off would tell somebody
+what others have in one that they may not see.
 
 ## Approvals and check results
 They belong to a commit and are stored beside it, one line each. There may be
@@ -502,7 +536,10 @@ write its data directory is in charge of it anyway.
   the ones before it, given for each repository. There are no roles yet.
 - **A token** is `sct_` and 256 random bits. Only its BLAKE3 hash is stored.
   A person's works for 90 days and an agent's for 7 unless you say otherwise,
-  a year at most. `sc` refuses to commit one to a public file.
+  a year at most. `sc` refuses to commit one to a public file. **A person's goes
+  on by itself while it is used, for up to a year, also one made with
+  `--days 1`** ("Using a host"). One that has to end after a day: `--only`, or
+  `token revoke`.
 - **Each token belongs to a line,** which begins with an invite or a
   `token new`; a renewed one is the next in the same line. `token revoke` with
   any number of a line, also the invite's or one that ended long ago, ends all
@@ -518,7 +555,8 @@ write its data directory is in charge of it anyway.
   client says about itself counts for nothing.
 - **An agent never may more than its person**, whatever it was granted itself,
   and stops with them. A token with `--only` never may more than that, nor
-  more than its account.
+  more than its account. It reads nothing about the host or its owner's other
+  sign-ins either: not the numbers, also when a host admin has it.
 - **Every request asks the database** (`accounts::allow`, the only place that
   decides), so taking something away works at once. Someone who may not read a
   repository gets the same answer as for one that does not exist.
@@ -550,7 +588,13 @@ so many at once cannot pass a limit together.
   still fill an empty repository.
 - **Branches:** the names of all go out at each clone, pull and push, so a new
   one is refused when they would be over 8 MB (about 48,000 of the longest
-  names, 80,000 of usual ones). Nothing removes a branch yet.
+  names, 80,000 of usual ones). `sc branch --remove --remote <name>` makes room
+  again; `--restore` in its place brings one back, with `--at <commit>` one that
+  was removed before the last of that name (an older host refuses that)
+  ([design.md](design.md), "Removing a branch"). Whoever may push may do both,
+  for other people's commits that are on no other branch only a person with
+  `admin`, and the record has a line for each. What such a branch brought stays
+  and counts as before. An older host says that it does not know this request.
 - **One person** can have 32 uploads under way, and promises for what has not
   arrived in at most a quarter of a repository, however often they announce.
   Then the host says to try again later. Several people together can still take
@@ -648,6 +692,7 @@ push one commit 1.2 s, clone 9 s. Nothing larger was tried.
 | Directory with its names, in one object | 64 MB: about 700,000 names in one directory |
 | Branches | the list may have 8 MB: about 48,000 of the longest names; 40,000 were tried |
 | Approvals and check results | none, but for the places of one commit above |
+| Commits with private files | none, but each pull reads the list of all their packs and looks at those that this person cannot open: 50 ms for 1,900 of them (measured 2026-12-25), about 1 s for 20,000. Rubbish that somebody pushed there counts as such, and stays. Each takes at least 4 kB of its sender's room |
 
 **What grows with the whole and not with the change:** each push reads all
 names in its newest commit (about 4 ms for 1,000 files) and writes the list of

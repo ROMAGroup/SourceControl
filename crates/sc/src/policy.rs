@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use unicode_normalization::UnicodeNormalization;
 
 mod opened;
@@ -746,18 +747,30 @@ pub(crate) struct Merged {
 
 /// A commit for which a person said yes to what its rules open: from which
 /// rules (one set for each parent) to which. And the commits after it whose
-/// rules closed something, in the same form: those take the yes back.
+/// rules closed something, in the same form: those take the yes back. Commits
+/// can share a step, and steps their rules: then each is looked at once.
 #[derive(Default)]
 pub(crate) struct Agreed {
-    pub yes: Step,
-    pub closed_after: Vec<Step>,
+    pub yes: Rc<Step>,
+    pub closed_after: Vec<Rc<Step>>,
+    /// For each repository that knew the commit before: the branches there
+    /// that the yes opened. It stands for what one of them still opens.
+    pub given_at: Vec<Vec<GivenAt>>,
+}
+
+/// A branch that a yes opened: the rules at its end now. With `opened`, what
+/// that move of the branch closed before and opened after is all it speaks for.
+#[derive(Clone)]
+pub(crate) struct GivenAt {
+    pub now: Rc<Policy>,
+    pub opened: Option<(Rc<Policy>, Rc<Policy>)>,
 }
 
 /// The rules of a commit's parents, and its own.
 #[derive(Default)]
 pub(crate) struct Step {
-    pub from: Vec<Policy>,
-    pub to: Option<Policy>,
+    pub from: Vec<Rc<Policy>>,
+    pub to: Option<Rc<Policy>>,
 }
 
 /// What to do with one file.

@@ -32,7 +32,8 @@ fn spot_key((blob, (line, column)): &Spot) -> String {
 
 impl Repo {
     /// Refuses to move `branch` of `to` from `old` to `tip` when that brings a
-    /// public file with a secret. `self` has the objects: the sending side,
+    /// public file with a secret, or one that the rules call private
+    /// ([`Repo::check_readable`]). `self` has the objects: the sending side,
     /// so that nothing of it is copied first, or `to` itself. `refs` are the
     /// branches of `to`.
     pub(super) fn check_brought(
@@ -42,10 +43,14 @@ impl Repo {
         branch: &str,
         old: Option<&str>,
         tip: &str,
+        by: &By,
     ) -> Result<()> {
+        let new = self.maybe_new(to, refs, branch, tip)?;
+        self.check_readable(to, refs, branch, old, tip, &new, by)?;
+        self.check_kept(to, refs, &new)?;
         // By contents: every commit that adds them somewhere, oldest first.
         let mut files: BTreeMap<String, Vec<At>> = BTreeMap::new();
-        for id in self.maybe_new(to, refs, branch, tip)? {
+        for id in new {
             let c = self.read_commit(&id)?;
             let mut before = Vec::new();
             for p in &c.parents {
@@ -168,7 +173,13 @@ impl Repo {
     /// The commits below `tip` that may be on no branch of `to`, oldest
     /// first. Not told from every branch: there can be thousands. One that is
     /// there after all costs a scan, and is looked up before it counts.
-    fn maybe_new(&self, to: &Repo, refs: &Refs, branch: &str, tip: &str) -> Result<Vec<String>> {
+    pub(super) fn maybe_new(
+        &self,
+        to: &Repo,
+        refs: &Refs,
+        branch: &str,
+        tip: &str,
+    ) -> Result<Vec<String>> {
         if self.clean.lock().expect("clean lock").contains(tip)
             || refs.branches.values().any(|t| t == tip)
         {
@@ -400,7 +411,7 @@ impl Repo {
 
     /// The files of `tree` that none of `before` has under the same name with
     /// the same contents. Folders that did not change are not read.
-    fn new_files(
+    pub(super) fn new_files(
         &self,
         tree: &str,
         before: &[String],

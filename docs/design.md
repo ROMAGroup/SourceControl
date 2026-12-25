@@ -44,7 +44,10 @@ A repository is a `.sc/` directory at the root.
   `sc-repo/<id>/snap/<token>`. All of them are written in one index update
   (`Vault::put_many`), so they appear together or not at all. A commit holds
   only the random `token`, so public history shows neither the names nor the
-  contents of private files.
+  contents of private files. A commit whose token is not that of a parent that
+  has one also holds `"replaces_private": true` if whoever made it could read
+  that parent's list. It is left out otherwise, so commits of before keep their
+  ids, and an older `sc` passes over it.
 - **`never` files** are not stored.
 - **Refs.** The current branch and all branch tips are one JSON file,
   `refs.json`, replaced atomically. One file means no ref can be half
@@ -52,6 +55,24 @@ A repository is a `.sc/` directory at the root.
 - **Journal.** `journal.jsonl` is append-only and is written before refs
   move, so `sc undo` can always find the previous tip. Each line carries the
   BLAKE3 hash of the line before it (`sc audit`).
+- **Removing a branch** (`sc branch --remove <name>`, with `--remote` in the
+  shared repository, a directory or on a host; `repo/removed.rs`) takes the
+  name away and nothing else. The journal gets a line `remove` with the commit
+  it was at and who did it, and all its objects stay, so that commit can still
+  be named there and nobody hides work this way: `sc branch --restore <name>`
+  puts the branch back where it was last. If that name was removed more than
+  once, at other commits, it lists them (20 at most: commit, when, who), and
+  `--at <commit>` brings back that one, by the same rules. `main` stays, whose rules hold for the others, and so do
+  the current and the only branch, `sc`'s own, one in the landing queue, and
+  one that is protected, frozen or held ([governance.md](governance.md)). Who
+  asks names the commit they mean; if the branch moved since, nothing happens.
+  - What is on no other branch goes out of sight. So an agent removes only a
+    branch where that is all its own, and no file its rules deny it. On a host
+    other people's takes a person with `admin`. If somebody else has a lock on
+    a file such a commit changed, the branch stays until they unlock it.
+  - A branch that changed `.sc-visibility` stays in `refs.json` as gone: what
+    goes on from its commits later is asked about what it opens as if the branch
+    were there.
 - **Lock.** A command that changes the repository holds an OS lock on
   `.sc/lock` (format 3); the vault does the same on `<vault>.lock`, next
   to the vault directory, not inside it (vault format 3): a rotation
@@ -286,7 +307,14 @@ machine. `sc clone`, `sc push`, `sc pull`.
   plaintext. A host has no vault: there they are on a branch, encrypted for
   its members ([private-files.md](private-files.md)).
 - **The receiver applies its own rules** (see governance.md): branches only
-  move forward, and protected branches re-judge every change.
+  move forward, and protected branches re-judge every change. It is asked
+  before anything is sent, reading from the sender what it judges
+  (`Repo::judged_there`), and again under its lock when all is there. So a
+  refused push leaves nothing, unless the branch moved or a lock was taken in
+  between. Where private files are needed to judge and only the receiver's
+  vault will have them, it is asked only the second time.
+- **No readable file comes in under a private path** (`repo/readable.rs`): the
+  same commits are judged, each by its own rules, as `sc commit` judges.
 - **No secret comes in with commits made elsewhere** (`repo/brought.rs`). The
   sender scans every public file of the commits no branch there has yet,
   before it copies any, and what differs from the branch as it was; the

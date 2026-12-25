@@ -23,7 +23,7 @@ sc private accept --name ada sc-person-v1:...   # they, with that key
 ```
 From then on both of you get all private files of the repository, old and new,
 with every pull, and `sc` asks for nothing more. Accepting someone counts for
-this repository alone; in another one you do it again.
+this repository and every copy of it, not for others: see "Copies" below.
 
 | To | Do |
 |----|----|
@@ -55,6 +55,11 @@ list that is for one of the others and not for you. That can be rubbish; it can
 also be a member who tells people different things. It cannot be told from your
 side, so those people run the command it prints.
 
+**When `remove` says it was NOT done** (exit code 3), others sent something in
+between each of 20 tries. That can be somebody who does it on purpose, to stay.
+Run it again; whoever runs the host can keep them off it meanwhile
+(`sc-host account off`).
+
 If a file of your own stands where a private one belongs, nothing is
 overwritten: `sc` names it, and goes on once you moved it away.
 
@@ -81,6 +86,24 @@ A file of your own in their place is not overwritten.
 
 Someone who was taken out sees the same words for what came after. They need
 `sc private share` from a member instead.
+
+## Copies
+A copy of a repository, on another host or under another name, has the same id:
+that is why it can be pulled from and pushed to. For your vault the two are
+one repository, so that a team can move to another host and go on. So whoever
+you accept in a copy is accepted in the original too, and their list becomes the
+one you go by there.
+- `sc` sends nothing private to a host whose list has nobody who let them in: it
+  says "nothing was sent" and whom it is about, and you decide in that
+  repository. It cannot tell when the copy's list says that somebody from
+  the original let them in and you accepted no other list before; then it only
+  says, after the push, whom your list has and that one had not.
+- **Working with other people on a copy?** Accept nobody there whom you would not
+  let read the original. Use a vault of its own for it (`SC_VAULT_DIR`), or
+  begin a new repository (`sc init`) with the files instead of a copy.
+- **It happened already:** in the original, `sc private members`, then `sc
+  private remove` for whoever does not belong there and `sc private share` for
+  whom that list left out.
 
 ## What the host sees
 That there are private files, how many commits changed them and when, about how
@@ -152,6 +175,28 @@ members and no more than 2 MB. Whoever may push can add rubbish in new places,
 but not change or remove what is there. What does not open is counted and said,
 and stops nothing else.
 
+**No commit takes private files away that its maker could not read.** Without a
+vault, or with one that nobody let in yet, a commit could name no private files,
+or only its maker's own, and delete everybody's. So a commit that has others than
+a parent says that whoever made it could read that parent's (`replaces_private`
+in the commit, [design.md](design.md)); `sc` writes that only when the vault has
+the list, or for `sc private restore`. A shared repository, a host or a
+directory with that branch, refuses a new commit that does not say so, before
+anything of it is stored. It takes one that keeps the private files of its
+parent, and a merge that keeps those of the side that changed them
+(`--skip-private` makes both).
+
+| Refused, and you | Do |
+|------------------|----|
+| cannot open them yet | have somebody run `sc private share`, `sc pull`, then `sc undo` (your files stay as they are), `sc commit`, and merge again if it was a merge |
+| did not mean to touch them | `sc undo`, `sc commit --skip-private` |
+| can open them, and made the commit with an older `sc` | the same with a new one: `sc undo`, `sc commit` |
+| have more commits after that one | `sc undo` takes back only the last, and a second one puts it back. So bring in what is new there (`sc pull` says how), `sc clone` to another folder, make the files there the same as yours (all but `.sc`: what you deleted goes there too), and commit there |
+
+A repository's first push is not asked, however old its commits are: nothing is
+there yet. A second branch of it is, if an older `sc` changed private files on it
+after it left the first: copy its files onto a new branch and commit them there.
+
 ## Limits
 - A repository's private files are for all its members or none. Two groups
   need two repositories.
@@ -184,7 +229,12 @@ and stops nothing else.
 - `sc` of before wrote names of private tests, and a hash of what was printed,
   into check results. It takes both out before it sends such a result. It cannot
   change a signed one, so that one is not sent: run `sc verify` again.
-- Someone who may push, without a key, can make a commit that goes back to
+- That a commit's maker could read the private files it replaces is their word:
+  the host cannot look. Someone who may push can write a commit by hand that says
+  so, and take private files away as they can delete public ones. It shows in
+  the history as theirs, earlier commits still have the files, and `sc private
+  restore <commit>` goes on from there.
+- In the same way, without a key, they can make a commit that goes back to
   private files of an earlier one. It shows in the history as theirs, and
   `sc private restore <commit>` goes on from the right one.
 - Private files take their room twice on a person's computer, in the vault and

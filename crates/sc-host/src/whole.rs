@@ -1644,6 +1644,56 @@ mod tests {
         assert!(e.unwrap_err().to_string().contains(&kept));
     }
 
+    /// What a backup's lists look like must stay readable for good. They are
+    /// written here by hand, as the first host that was given out wrote them
+    /// (fbe1440), before anything had been left out or added since.
+    #[test]
+    fn t359_a_backup_of_the_first_hosts_comes_back() {
+        let w = World::new();
+        w.backup(LAST).unwrap();
+        let p = Place::to_read(&w.to).unwrap();
+        let name = p.moments().unwrap().remove(0);
+        let m = p.moment(&name).unwrap();
+        drop(p);
+        let q = |s: &str| serde_json::to_string(s).unwrap();
+        let kept = |k: &Kept| format!(r#"{{"blake3":"{}","bytes":{}}}"#, k.blake3, k.bytes);
+        let files = |all: &BTreeMap<String, Kept>| {
+            let all = all.iter().map(|(n, k)| format!("{}:{}", q(n), kept(k)));
+            all.collect::<Vec<_>>().join(",")
+        };
+        let repositories = m.repositories.iter().map(|(n, r)| {
+            format!(
+                r#""{n}":{{"at":{},"files":{{{}}},"objects":{},"list":{},"whole":{}}}"#,
+                r.at,
+                files(&r.files),
+                r.objects,
+                kept(&r.list),
+                r.whole
+            )
+        });
+        let old = format!(
+            r#"{{"format":1,"host":{},"at":{},"database":{{"name":{},"file":{},"note":{}}},"files":{{{}}},"repositories":{{{}}},"problems":[]}}"#,
+            q(&m.host),
+            m.at,
+            q(&m.database.name),
+            kept(&m.database.file),
+            kept(&m.database.note),
+            files(&m.files),
+            repositories.collect::<Vec<_>>().join(",")
+        );
+        fs::remove_file(w.to.join(MOMENTS).join(&name)).unwrap();
+        let hash = blake3::hash(old.as_bytes()).to_hex();
+        let new = format!("{}-{}.json", name.rsplit_once('-').unwrap().0, &hash[..16]);
+        fs::write(w.to.join(MOMENTS).join(new), &old).unwrap();
+        let marker = format!(r#"{{"format":1,"host":{}}}"#, q(&m.host));
+        fs::write(w.to.join(MARKER), marker).unwrap();
+        assert_eq!(check(&w.to, None).unwrap().problems, [""; 0]);
+        let (data, back) = w.restore("new");
+        assert_eq!(back.unwrap().problems, [""; 0]);
+        assert_eq!(lasting(&data), lasting(&w.data));
+        assert_eq!(accounts_in(&data), 1);
+    }
+
     #[test]
     fn t359_what_is_pushed_meanwhile_is_there_whole_or_not_at_all() {
         let w = std::rc::Rc::new(World::new());

@@ -2,6 +2,8 @@
 //! non-regressing behaviour; a failing test is a confirmed defect.
 //! Helpers copied from `redteam_receive_names.rs`.
 
+mod legacy;
+
 use sc::repo::{By, CommitOpts, Repo};
 use std::collections::BTreeMap;
 use std::fs;
@@ -126,7 +128,7 @@ impl Lab {
     /// build from before the check accepted it ("legacy history").
     fn legacy_main(&self, id: &str) {
         set_ref(&self.root, "main", id);
-        let _ = self.repo.push(&self.hub, "main", &person("p"), None, None); // copies objects
+        legacy::objects(&self.root, &self.hub);
         set_ref(&self.hub, "main", id);
     }
 

@@ -4,12 +4,12 @@ mod hosted;
 
 use hosted::*;
 use rcgen::KeyPair;
-use sc::host::{Client, HostError};
+use sc::host::{Address, Client, HostError};
 use sc::packet::{Frame, HEADER_LEN, Kind};
 use sc::sync::{Ask, Fault, FaultKind, Hello, Ready, Repositories, Signed};
 use sc::transport::{self, Framed};
 use sc_host::DbError;
-use sc_host::accounts;
+use sc_host::accounts::{self, Permission};
 use sc_host::db::{self, Db};
 use sc_host::dir::{DataDir, Use};
 use sc_host::gate::Places;
@@ -17,7 +17,7 @@ use sc_host::limits::{Rate, Rates};
 use sc_host::record;
 use sc_host::server::{Settings, StartError};
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 fn fault<T>(r: Result<T, HostError>) -> Fault {
@@ -84,6 +84,171 @@ async fn answers_whoever_may_ask() {
     h.end().await;
 }
 
+/// A token for one repository, also of who looks after the host, says nothing
+/// about the host.
+#[tokio::test(flavor = "multi_thread")]
+async fn t412_a_limited_token_reads_no_numbers_of_the_host() {
+    let h = start(|_| {}).await;
+    let limited = |only: &'static str, may| {
+        let made = h.db.write("token", LONG, move |tx| {
+            let t = accounts::Token::random()?;
+            accounts::make_token(tx, &t, "ada", "", None, &[(only.into(), may)])?;
+            Ok::<_, accounts::AccountError>(t.reveal().to_string())
+        });
+        made.unwrap()
+    };
+    for may in [Permission::Read, Permission::Admin] {
+        let mut c = h.sign_in(&limited("game", may)).await.unwrap();
+        for ask in [Ask::Numbers {}, Ask::Tokens {}, Ask::Revoke { id: 1 }] {
+            let f = fault(c.ask::<serde_json::Value>(&ask).await);
+            assert_eq!(f.kind, FaultKind::NotAllowed, "{ask:?}");
+        }
+        let r: Repositories = c.ask(&Ask::Repositories {}).await.unwrap();
+        assert_eq!(r.repositories.len(), 1);
+    }
+    let mut c = h.sign_in(&h.token("ada").1).await.unwrap();
+    let _: serde_json::Value = c.ask(&Ask::Numbers {}).await.unwrap();
+    h.end().await;
+}
+
+/// J10: whoever asks for something now and then, even a ping, was never silent
+/// for long enough to be let go, and there are few places for strangers.
+#[tokio::test(flavor = "multi_thread")]
+async fn t413_a_stranger_keeps_no_place_by_asking_again_and_again() {
+    let h = start(|s| s.greet = Duration::from_secs(3)).await;
+    let mut ada = h.sign_in(&h.token("ada").1).await.unwrap();
+    let still = Duration::from_millis(100);
+    let mut c = h.stranger().await;
+    let until = Instant::now() + 2 * LONG;
+    while c.ask::<serde_json::Value>(&Ask::Health {}).await.is_ok() {
+        assert!(Instant::now() < until, "it may stay");
+        tokio::time::sleep(still).await;
+    }
+    let mut c = h.raw().await;
+    c.send(&hello(None)).await.unwrap();
+    c.recv().await.unwrap();
+    let until = Instant::now() + 2 * LONG;
+    let ping = Frame::new(Kind::Ping, 6, b"still there?".to_vec()).unwrap();
+    while c.send(&ping).await.is_ok() && matches!(c.recv().await, Ok(Some(_))) {
+        assert!(Instant::now() < until, "it may stay");
+        tokio::time::sleep(still).await;
+    }
+    // Who signed in stays.
+    let _: Repositories = ada.ask(&Ask::Repositories {}).await.unwrap();
+    h.end().await;
+}
+
+/// T354: the last word on a connection arrives, though its other side sent
+/// more than the host read by then, and nobody stays by going on with that.
+#[tokio::test(flavor = "multi_thread")]
+async fn t354_the_last_word_arrives_while_something_is_on_its_way() {
+    let h = start(|_| {}).await;
+    let mut ada = h.sign_in(&h.token("ada").1).await.unwrap();
+    let ping = Frame::new(Kind::Ping, 6, vec![0; 1000]).unwrap().encode();
+    let roots = transport::roots(&transport::load_certs(&h.at.ca).unwrap()).unwrap();
+    let tls = tokio_rustls::TlsConnector::from(transport::client_config(roots, None).unwrap());
+    let tcp = TcpStream::connect(("127.0.0.1", h.at.port)).await.unwrap();
+    let mut c = tls
+        .connect("localhost".try_into().unwrap(), tcp)
+        .await
+        .unwrap();
+    // Not what comes first here, and more after it.
+    c.write_all(&ping.repeat(40)).await.unwrap();
+    // It is closed there by the time this one listens.
+    let until = Instant::now() + 2 * LONG;
+    loop {
+        let n: serde_json::Value = ada.ask(&Ask::Numbers {}).await.unwrap();
+        if n["connections"] == 1 {
+            break;
+        }
+        assert!(Instant::now() < until, "it stays");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let mut said = vec![];
+    c.read_to_end(&mut said).await.expect("reset");
+    assert!(String::from_utf8_lossy(&said).contains("say hello first"));
+    // Linux tells of a reset only here, Windows instead of what was said.
+    assert!(c.get_ref().0.take_error().unwrap().is_none(), "reset");
+    drop(c);
+    let mut c = h.raw().await;
+    let until = Instant::now() + 2 * LONG;
+    while c
+        .send(&Frame::new(Kind::Ping, 6, vec![0; 1000]).unwrap())
+        .await
+        .is_ok()
+    {
+        assert!(Instant::now() < until, "it may stay");
+    }
+    h.end().await;
+}
+
+/// T354: a host ends a connection by itself, says why, and closes. Whoever
+/// asks something on it after that hears it, and sends nothing any more: on
+/// Windows the answer to that, a reset, throws away what had arrived.
+#[test]
+fn t354_the_last_word_is_heard_before_anything_is_asked() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ca = hosted::ca();
+    hosted::certificate(&ca, tmp.path());
+    std::fs::write(tmp.path().join("ca.pem"), ca.as_ref().pem()).unwrap();
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = Address {
+        name: "localhost".into(),
+        port: l.local_addr().unwrap().port(),
+        ca: tmp.path().join("ca.pem"),
+    };
+    let tls = transport::server_config(
+        transport::load_certs(&tmp.path().join("cert.pem")).unwrap(),
+        transport::load_key(&tmp.path().join("key.pem")).unwrap(),
+        None,
+    )
+    .unwrap();
+    let (said, heard) = std::sync::mpsc::channel();
+    let host = std::thread::spawn(move || {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            l.set_nonblocking(true).unwrap();
+            let l = tokio::net::TcpListener::from_std(l).unwrap();
+            let mut sent = vec![];
+            for why in [Some(FaultKind::SignIn), None] {
+                let tcp = l.accept().await.unwrap().0;
+                let mut c = transport::accept(tcp, tls.clone()).await.unwrap();
+                c.recv().await.unwrap().unwrap();
+                let hello = serde_json::json!({ "protocol": 1 });
+                let hello = sc::sync::frame(Kind::Hello, 0, &hello).unwrap();
+                c.send(&hello).await.unwrap();
+                if let Some(why) = why {
+                    let f = Fault::new(why, "sign in again");
+                    let f = sc::sync::frame(Kind::Error, 0, &f).unwrap();
+                    c.send(&f).await.unwrap();
+                }
+                c.shutdown().await.unwrap();
+                said.send(()).unwrap();
+                while let Ok(Some(f)) = c.recv().await {
+                    sent.push(f.kind);
+                }
+            }
+            sent
+        })
+    });
+    // As in `sc`: nothing looks at the network between two requests.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for why in [Some(FaultKind::SignIn), None] {
+        let mut c = rt.block_on(Client::connect(&at, None)).unwrap();
+        heard.recv_timeout(LONG).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let r = rt.block_on(c.ask::<Repositories>(&Ask::Repositories {}));
+        match why {
+            Some(why) => assert_eq!(fault(r).kind, why),
+            None => assert!(matches!(r, Err(HostError::Strange(_))), "{r:?}"),
+        }
+    }
+    assert_eq!(host.join().unwrap(), [], "something was asked");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn t344_a_token_revoked_in_the_middle_ends_there() {
     let h = start(|_| {}).await;
@@ -107,7 +272,6 @@ async fn t335_wrong_tokens_slow_down_only_themselves_and_all_sound_alike() {
             burst: 3.0,
             each_second: 0.001,
         }; 4];
-        s.greet = Duration::from_millis(200);
     })
     .await;
     let (id, revoked) = h.token("bob");
@@ -147,7 +311,6 @@ async fn t351_guessing_an_invite_costs_what_guessing_a_token_does() {
             burst: 2.0,
             each_second: 0.001,
         }; 4];
-        s.greet = Duration::from_millis(200);
     })
     .await;
     // A token is no invite either.
@@ -250,25 +413,34 @@ async fn t366_a_token_ended_while_it_is_renewed_gives_no_other() {
     let mut list = h.sign_in(&t).await.unwrap();
     // Changes wait in line behind this one.
     let (go, wait) = std::sync::mpsc::channel::<()>();
+    let (began, begun) = std::sync::mpsc::channel::<()>();
     let db = h.db.clone();
     let slow = std::thread::spawn(move || {
         db.write("slow", LONG, move |_| {
+            let _ = began.send(());
             let _ = wait.recv_timeout(LONG);
             Ok::<_, sc_host::DbError>(())
         })
     });
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    begun.recv_timeout(LONG).unwrap();
+    let in_line = async |n: usize| {
+        let until = Instant::now() + LONG;
+        while h.db.status().waiting < n {
+            assert!(Instant::now() < until, "not {n} in line");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
     let db = h.db.clone();
     let ends =
         std::thread::spawn(move || db.write("revoke", LONG, move |tx| accounts::revoke(tx, id)));
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    in_line(1).await;
     let all: Vec<_> = asks
         .into_iter()
         .map(|(mut c, ask)| {
             tokio::spawn(async move { fault(c.ask::<serde_json::Value>(&ask).await).kind })
         })
         .collect();
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    in_line(3).await;
     // The list changes nothing, so it does not wait for those who do (T396).
     let mine: Vec<sc::sync::TokenLine> = list.ask(&Ask::Tokens {}).await.unwrap();
     assert_eq!((mine[0].id, &*mine[0].state), (id, "works"));
@@ -319,7 +491,8 @@ async fn t351_a_token_with_limits_cannot_touch_its_persons_others() {
 async fn t335_too_many_requests_are_told_how_long_to_wait() {
     let r = Rate {
         burst: 5.0,
-        each_second: 10.0,
+        // Not so many that a slow machine never asks for too much.
+        each_second: 1.0,
     };
     let h = start(|s| {
         s.rates = Rates {
@@ -422,7 +595,8 @@ async fn t341_a_person_with_too_many_connections_is_told_and_others_get_in() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn t342_slow_and_silent_clients_are_let_go() {
-    let short = Duration::from_millis(150);
+    // Enough for a slow machine to get as far as it is let go for.
+    let short = Duration::from_secs(1);
     let h = start(|s| {
         (s.greet, s.idle, s.message) = (short, short, short);
     })
@@ -545,7 +719,8 @@ async fn t343_lying_lengths_and_nonsense_end_the_connection_and_only_that() {
 async fn t343_messages_of_all_connections_share_one_memory() {
     let h = start(|s| {
         s.memory = 2 << 20;
-        s.message = Duration::from_secs(2);
+        // All of them have to be there at once.
+        s.message = Duration::from_secs(10);
         s.places.each_known = 100;
     })
     .await;
