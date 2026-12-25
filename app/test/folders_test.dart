@@ -27,15 +27,17 @@ class _Disk implements Disk {
   @override
   String get home => '/';
   @override
-  Future<bool> exists(String path) async {
+  Future<bool?> exists(String path) async {
     await slow['exists $path']?.future;
     final p = await real(path);
+    if (path == '/gone' && silent.contains(path)) return null;
     return p == '/' || all.contains(p);
   }
 
   @override
-  Future<bool> isRepo(String path) async {
+  Future<bool?> isRepo(String path) async {
     await slow['isRepo $path']?.future;
+    if (silent.contains(path) && !noRepo.contains(path)) return null;
     return repos.contains(path);
   }
 
@@ -66,6 +68,12 @@ class _Disk implements Disk {
   /// Folders that answer only when they are told to, or never.
   final slow = <String, Completer<void>>{};
   final locked = <String>{};
+
+  /// Those that do not say in time what they are, or whether they are there.
+  final silent = <String>{};
+
+  /// Of those, the ones that do say that they are no repository.
+  final noRepo = <String>{};
 }
 
 FakeScSource repoAt(String folder) => FakeScSource(
@@ -542,6 +550,174 @@ void main() {
     expect(said, isA<FileSystemException>());
   });
 
+  testWidgets('a disk gets three seconds to say what is there', (tester) async {
+    const disk = RealDisk();
+    final said = <String, Object?>{};
+    IOOverrides.runZoned(
+      () {
+        for (final (what, asked) in [
+          ('repo', disk.isRepo('/slow')),
+          ('there', disk.exists('/slow')),
+        ]) {
+          unawaited(asked.then((yes) => said[what] = yes));
+        }
+      },
+      createDirectory: _Hangs.new,
+      createFile: _HangsFile.new,
+    );
+    await tester.pump(const Duration(milliseconds: 2900));
+    expect(said, isEmpty);
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(said, {'repo': null, 'there': null}, reason: 'that is not a no');
+  });
+
+  test('a disk that does not answer is not one without a repository', () async {
+    disk = _Disk()..silent.add('/games/one');
+    made = [];
+    Future<void> make(String folder) async => made.add(folder);
+    final f = FoldersModel(disk, Recent(null), clock: slowly(), make: make);
+    // In the list it is a folder. Going into it asks again.
+    await f.choose(const Folder('/games/one', isRepo: false));
+    expect((f.at, f.holder, f.canMake), ('/games/one', null, false));
+    expect(f.error, contains('/games/one does not answer'));
+    expect(f.folders!.map((x) => x.path), ['/games/one/src']);
+    // Nor is one inside it known not to be in one.
+    await f.choose(const Folder('/games/one/src', isRepo: false));
+    expect((f.canMake, f.error != null), (false, true));
+    await f.makeHere();
+    expect(made, isEmpty);
+    disk.silent.clear();
+    await f.refresh();
+    expect((f.holder, f.error), ('/games/one', null));
+  });
+
+  test('typed, one that does not answer is not said to be gone', () async {
+    for (final way in ['/games/one', '/gone']) {
+      final f = chooser(_Disk()..silent.add(way))..type(way);
+      await f.goTyped();
+      expect(f.error, contains('$way does not answer'));
+      expect((f.at, f.typed), ('/', way), reason: 'to press Go again');
+    }
+  });
+
+  test('right before one is started it is asked again', () async {
+    for (final silent in [false, true]) {
+      disk = _Disk();
+      made = [];
+      final f = FoldersModel(
+        disk,
+        Recent(null),
+        clock: slowly(),
+        make: (folder) async => made.add(folder),
+      )..onOpen = (_) => fail('there is nothing to open');
+      await f.choose(const Folder('/games/new', isRepo: false));
+      expect(f.canMake, isTrue);
+      // Another program was first, or the disk went away.
+      silent ? disk.silent.add('/games') : disk.repos.add('/games');
+      await f.makeHere();
+      expect(made, isEmpty);
+      expect(
+        f.error,
+        contains(silent ? 'Nothing was started' : '/games is a repository'),
+      );
+      expect((f.canMake, f.holder), (false, silent ? null : '/games'));
+    }
+  });
+
+  test('while a folder is read nothing can be started there', () async {
+    final disk = _Disk();
+    final f = chooser(disk);
+    await f.choose(const Folder('/games/new', isRepo: false));
+    expect(f.canMake, isTrue);
+    disk.slow['/games'] = Completer();
+    unawaited(f.choose(const Folder('/games', isRepo: false)));
+    await pumpEventQueue();
+    expect((f.at, f.canMake), ('/games', false));
+    disk.slow['/games']!.complete();
+    await pumpEventQueue();
+    expect(f.canMake, isTrue);
+  });
+
+  test('why nothing was started stays with that folder', () async {
+    final disk = _Disk();
+    var now = fixedClock();
+    final f = chooser(disk, clock: () => now);
+    final opened = <String>[];
+    f.onOpen = opened.add;
+    await f.choose(const Folder('/games/new', isRepo: false));
+    now = now.add(const Duration(seconds: 1));
+    disk.repos.add('/games');
+    await f.makeHere();
+    expect(f.error, contains('nothing was started'));
+    // Its button is now the one that opens the other repository: the second
+    // press of a double click is not for that.
+    expect(f.holder, '/games');
+    f.openHere();
+    expect(opened, isEmpty);
+    now = now.add(const Duration(seconds: 1));
+    f.openHere();
+    expect(opened, ['/games']);
+    await f.choose(const Folder('/games/one/src', isRepo: false));
+    expect(f.error, isNull);
+  });
+
+  test('in a folder that cannot be read nothing can be started', () async {
+    final disk = _Disk()..locked.add('/games/new');
+    final f = chooser(disk);
+    await f.choose(const Folder('/games/new', isRepo: false));
+    expect(f.error, contains('cannot be read'));
+    expect(f.canMake, isFalse);
+    expect(f.controls().map((c) => c.id), isNot(contains('make-here')));
+    // It was readable once: that does not count for another one.
+    disk.locked.clear();
+    await f.refresh();
+    expect(f.canMake, isTrue);
+    disk.locked.add('/games/new');
+    await f.refresh();
+    expect(f.canMake, isFalse);
+  });
+
+  test('one that was asked for is opened, however slow its disk', () async {
+    final disk = _Disk()..silent.add('/games/one');
+    expect(await startIn('/games/one/src', disk, ['/games/two']), isNotNull);
+    final m = AppModel(
+      modelsOf(repoAt('/games/one')),
+      folders: chooser(disk),
+      open: (f) => modelsOf(repoAt(f)),
+    );
+    await m.start('/games/one');
+    expect((m.choosing, m.changes.status?.branch), (false, 'main'));
+    // One that does not say whether it is there is not said to be gone.
+    disk.silent
+      ..clear()
+      ..add('/gone');
+    disk.noRepo.add('/gone');
+    await m.start('/gone');
+    expect((m.choosing, m.error), (true, null));
+  });
+
+  test('back from the folders, the repository is read again', () async {
+    final source = repoAt('/games/one');
+    final m = AppModel(
+      modelsOf(source),
+      screen: Screen.changes,
+      folders: chooser(_Disk(), clock: slowly()),
+      open: (f) => modelsOf(repoAt(f)),
+    );
+    await m.refresh();
+    await m.chooseFolder();
+    source.statusValue = const Status(
+      branch: 'topic',
+      head: null,
+      merging: null,
+      root: '/games/one',
+      changes: [],
+    );
+    m.keepFolder();
+    await pumpEventQueue();
+    expect((m.choosing, m.changes.status!.branch), (false, 'topic'));
+  });
+
   test('a folder that never answers keeps nobody', () async {
     final disk = _Disk();
     final f = chooser(disk);
@@ -767,6 +943,10 @@ void main() {
       expect(await of(p('shut')), asRoot ? hasLength(1) : p('shut'));
       expect(await const RealDisk().exists(p('shut/in')), asRoot);
       expect(await const RealDisk().isRepo(p('shut/in')), isFalse);
+      // (Closed to an administrator in a container too.)
+      if (Platform.isLinux) {
+        expect(await const RealDisk().exists('/proc/1/root/x'), isFalse);
+      }
       final m = AppModel(
         modelsOf(repoAt(dir.path)),
         open: (folder) => modelsOf(repoAt(folder)),
@@ -847,12 +1027,24 @@ void main() {
 class _Hangs implements Directory {
   _Hangs(this.path);
   @override
+  Future<bool> exists() => Completer<bool>().future;
+  @override
   final String path;
   @override
   Stream<FileSystemEntity> list({
     bool recursive = false,
     bool followLinks = true,
   }) => StreamController<FileSystemEntity>().stream;
+  @override
+  Object? noSuchMethod(Invocation i) => super.noSuchMethod(i);
+}
+
+class _HangsFile implements File {
+  _HangsFile(this.path);
+  @override
+  final String path;
+  @override
+  Future<bool> exists() => Completer<bool>().future;
   @override
   Object? noSuchMethod(Invocation i) => super.noSuchMethod(i);
 }

@@ -660,6 +660,27 @@ void main() {
     expect(source.did, ['resolve src/a.rs theirs']);
   });
 
+  test('a yes while something else is being done does nothing', () async {
+    final source = _Slow(work(merging: 'topic', unsettled: [edited()]));
+    final m = ChangesModel(source, clock: slowly());
+    await m.refresh();
+    m.select('src/a.rs');
+    await settle();
+    await m.resolve('theirs');
+    expect(m.confirmingTake, 'theirs');
+    final hold = source.gate = Completer();
+    final reading = m.refresh();
+    expect(m.held, isTrue);
+    await m.takeYes();
+    expect(m.error, isNull);
+    hold.complete();
+    await reading;
+    await settle();
+    expect(source.did, isEmpty);
+    await m.takeYes();
+    expect(source.did, ['resolve src/a.rs theirs']);
+  });
+
   test('older commits are asked for once at a time', () async {
     final source = _Slow(work())
       ..commits = [

@@ -166,7 +166,10 @@ class _Runs extends StatelessWidget {
       button: true,
       child: Pressable(
         radius: 0,
-        onPressed: () => model.select(on ? null : r.id),
+        onPressed: () => model.pressRow(
+          AgentsModel.runId(r.id),
+          () => model.select(on ? null : r.id),
+        ),
         child: Container(
           color: on ? tokens.focus.withValues(alpha: 0.12) : null,
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 5),

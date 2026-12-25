@@ -5,7 +5,7 @@
 use clap::Subcommand;
 use sc::access::clean_line;
 use sc::remote::{Remote, RemoteError};
-use sc::repo::{By, CommitOpts, Listed, LooksSecret, MAX_IN_MEMORY, Repo, RepoError};
+use sc::repo::{By, CommitOpts, Listed, LooksSecret, MAX_IN_MEMORY, OPEN_VAULT, Repo, RepoError};
 use sc::{config, merge, policy, vault};
 use serde_json::json;
 use std::io::{BufRead, IsTerminal, Read, Write};
@@ -1752,6 +1752,15 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                     ),
                     "would-fast-forward" => println!("would fast-forward to {branch}"),
                     "would-merge" => println!("would merge {branch} cleanly"),
+                    "needs-vault" => println!(
+                        "cannot be told: merging {branch} needs private files that you cannot open here. To open them: {OPEN_VAULT}"
+                    ),
+                    "same-name" => {
+                        println!("would be refused: these names differ only in case");
+                        for c in &res.conflicts {
+                            println!("  {c}");
+                        }
+                    }
                     "would-conflict" => {
                         println!("would conflict in {} file(s):", res.conflicts.len());
                         for c in &res.conflicts {
@@ -1775,8 +1784,10 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                     );
                 }
             }
-            if res.outcome == "conflicts" || res.outcome == "would-conflict" {
-                return Ok(ExitCode::from(1));
+            match res.outcome {
+                "conflicts" | "would-conflict" | "same-name" => return Ok(ExitCode::from(1)),
+                "needs-vault" => return Ok(ExitCode::from(2)),
+                _ => {}
             }
         }
         RepoCmd::Overlap { branch, json } => {
@@ -1796,13 +1807,28 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                             "merges cleanly ({} file(s) changed on both sides)",
                             b.shared_files.len()
                         ),
+                        "needs-vault" => {
+                            "cannot be told: it needs private files that you cannot open here"
+                                .to_string()
+                        }
+                        "same-name" => format!(
+                            "WOULD BE REFUSED: rename one of {}, whose names differ only in case",
+                            b.conflicts.join(" and ")
+                        ),
                         _ => format!("WOULD CONFLICT in {}", b.conflicts.join(", ")),
                     };
                     println!("{:<24} {}  [{}]", b.branch, what, b.by);
                 }
             }
-            if f.iter().any(|b| b.outcome == "would-conflict") {
+            let some = |what| f.iter().any(|b| b.outcome == what);
+            if !json && some("needs-vault") {
+                println!("To open private files: {OPEN_VAULT}");
+            }
+            if some("would-conflict") || some("same-name") {
                 return Ok(ExitCode::from(1));
+            }
+            if some("needs-vault") {
+                return Ok(ExitCode::from(2));
             }
         }
         RepoCmd::Conflicts { json } => {

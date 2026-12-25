@@ -361,7 +361,7 @@ impl Remote {
     ) -> Result<SyncResult> {
         match self.push_branch(repo, branch, false) {
             Err(RemoteError::PrivateFirst(commits)) => {
-                let v = v.ok_or(RepoError::NeedVault(commits.len()))?;
+                let v = v.ok_or(RepoError::OnlyInVault)?;
                 let sent = self.send_private(repo, &commits, by, v, None, false)?;
                 let mut done = self.push_branch(repo, branch, true)?;
                 done.private = commits.len();

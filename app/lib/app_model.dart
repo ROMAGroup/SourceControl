@@ -1,5 +1,7 @@
 // All the screens as one: which is showing, of which repository, and what an
 // agent reads. Kept apart from widgets.
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 
 import 'agents_model.dart';
@@ -193,8 +195,9 @@ class AppModel extends ChangeNotifier {
     final bool inOne, there;
     try {
       at = repo == null ? null : await f.disk.real(repo);
-      inOne = at != null && await repositoryOf(at, f.disk) != null;
-      there = at == null || inOne || await f.disk.exists(at);
+      inOne = at != null && await seemsInOne(at, f.disk);
+      // (One that does not answer is not said to be gone.)
+      there = at == null || inOne || (await f.disk.exists(at) ?? true);
     } finally {
       _starting = false;
     }
@@ -220,7 +223,7 @@ class AppModel extends ChangeNotifier {
   /// There is one to go back to: not when the app started without any.
   bool get canKeep => changes.status != null || changes.error != null;
 
-  /// Back to the repository that was showing.
+  /// Back to the repository that was showing. It may have changed meanwhile.
   void keepFolder() {
     // The second press of a double click on the name is on this one.
     if (folders?.tooSoon('keep-folder') ?? false) return;
@@ -228,6 +231,7 @@ class AppModel extends ChangeNotifier {
     choosing = false;
     _seen();
     notifyListeners();
+    unawaited(refreshQuietly());
   }
 
   /// Goes to the repository in [folder].

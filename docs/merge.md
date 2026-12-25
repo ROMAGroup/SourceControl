@@ -62,6 +62,25 @@ files.
   it before starting work on a file, or a person before a release. `--json`
   also has each branch's `base`, where it left this one: `sc diff <base>
   <tip>` is what it brings.
+- Both say `needs-vault` where it cannot be told, because the merge would
+  refuse and change nothing without private files that you cannot open here:
+  the branch has some that this computer cannot tell from its own, or the merge
+  would have to read or judge them. `sc private setup` makes a vault, or set
+  `SC_VAULT_DIR` and `SC_VAULT_KEY_FILE`; if you were not let in yet, someone
+  who can read them runs `sc private share` for you
+  ([private-files.md](private-files.md)). Conflicts that can be told are told
+  first.
+- Both say `same-name` where the merge would refuse two files, because their
+  names differ only in case (`Notes.txt`, `notes.txt`): that is one file on
+  Windows and macOS. Rename one of them on its branch first.
+- A private file that you cannot read never counts as deleted. So a merge, a
+  pull or a switch is refused, and changes nothing, where it would take private
+  files out of your folder, you cannot see whether the other side still has
+  them, and your vault could not bring them back.
+- Where this side has private files that you cannot open and a merge makes a
+  commit, it stops before that commit, with the files merged. It says how to go
+  on: `sc commit --skip-private`, `sc commit` once you can open them, or back
+  with `sc merge --abort`.
 
 ## 5. Nothing lands that the rules refuse
 A merge into a protected branch needs approvals for protected paths and
@@ -86,7 +105,8 @@ a new branch, which is compared with where it left the others.
 | `sc resolve <path> --take ours\|theirs\|both` | Settles one file |
 | `sc merge --abort` | Restores the files |
 
-Exit code 1 means conflicts (or a would-be conflict); 0 means clean.
+Exit code 1 means conflicts, or that there would be (or `same-name`), 2 that something is wrong
+or that a branch needs the vault, and 0 clean.
 
 A merge in progress is yours, on this computer and in this folder: `sc commit`
 and `sc resolve` refuse one that something else wrote or changed, because the

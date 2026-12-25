@@ -146,13 +146,14 @@ impl Repo {
         let to = self.may_move(&refs, &refs.head, Some(&id), moves::Way::Commit, by, v)?;
         // The folder first: a file in the way stops this before anything
         // moved, and stopped after it, the same again finds its own files.
-        let work = if self.lacks_private() {
+        let work = if self.lacks_private()? {
             self.head_and_working()?.1
         } else {
             self.clean_or_going_on(&mut before, &next)?
         };
         self.checkout(&before, &next, &BTreeMap::new(), &work, v)?;
         self.save_local_private(&id, &files)?;
+        self.note_next(&id, &next)?;
         self.move_branch(&mut refs, to, by)?;
         self.landed(&next)?;
 

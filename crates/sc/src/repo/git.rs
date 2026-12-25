@@ -1289,6 +1289,7 @@ impl Repo {
                 };
                 let (cur, next) = self.side_by_side(old.as_deref(), &new, v)?;
                 self.checkout(&cur, &next, &BTreeMap::new(), &work, v)?;
+                self.note_next(&new, &next)?;
                 here = Some(next);
             }
             let mut outcome = match &old {
@@ -1377,6 +1378,7 @@ impl Repo {
             let (mut cur, next) = self.side_by_side(Some(&at), new, v)?;
             let work = self.clean_or_going_on(&mut cur, &next)?;
             self.checkout(&cur, &next, &BTreeMap::new(), &work, v)?;
+            self.note_next(new, &next)?;
             here = Some(next);
         }
         if over {
