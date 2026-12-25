@@ -47,6 +47,7 @@ mod locks;
 mod moves;
 mod parcel;
 mod queue;
+mod restore;
 mod sealed;
 mod stream;
 mod whole;
@@ -60,7 +61,8 @@ pub use parcel::{Incoming, Outgoing, Records};
 pub use queue::{
     Blocked, Entry as QueueEntry, Live, QueueEvent, QueueState, QueueStatus, Trying, Why,
 };
-pub use sealed::{Absorbed, SEALED};
+pub use restore::Restored;
+pub use sealed::{Absorbed, Accept, SEALED, Sent};
 use stream::{ChangedFile, Target, To, Was};
 pub use whole::ids_in;
 
@@ -179,11 +181,18 @@ pub enum RepoError {
         "{0} private file(s) need the vault: `sc private setup` makes one (docs/private-files.md), or set SC_VAULT_DIR and SC_VAULT_KEY_FILE, or pass --skip-private to leave them out of this commit"
     )]
     NeedVault(usize),
-    /// This vault does not have the private files of a commit.
+    /// This vault does not have the private files of a commit. `true`: this
+    /// person can read others of the repository.
     #[error(
-        "the private files of commit {} are locked for you: `sc pull` once someone who can read them ran `sc private share` for you (docs/private-files.md). To commit public files next to them all the same: --skip-private", &.0[..12]
+        "the private files of commit {} are locked for you: {}. To commit public files next to them all the same: --skip-private", &.0[..12], if *.1 { CANNOT_OPEN } else { "`sc pull` once someone who can read them ran `sc private share` for you (docs/private-files.md)" }
     )]
-    NotShared(String),
+    NotShared(String, bool),
+    /// One side of a merge has private files that this person cannot open.
+    /// Taken for deleted, they would go from the other side as well.
+    #[error(
+        "the private files of commit {} are locked for you, so this merge would take yours away: {CANNOT_OPEN}. {}Nothing was changed", &.0[..12], .1.as_ref().map_or_else(String::new, |b| format!("That commit is on {b}: run it there (`sc switch {b}`), then merge again. "))
+    )]
+    MergesLocked(String, Option<String>),
     /// Nothing changed.
     #[error("nothing to commit: the working tree matches {0}")]
     NothingToCommit(String),
@@ -223,6 +232,10 @@ pub enum RepoError {
     #[error("stopped before it was done; nothing was decided")]
     Stopped,
 }
+
+/// What a person who can read a repository's private files does about a commit
+/// whose private files they cannot open.
+pub(crate) const CANNOT_OPEN: &str = "either someone took you out of those who can read them, and you ask for `sc private share`; or whoever made that commit (`sc log`) sent something else in their place, and `sc private restore` goes on from the last ones you can read (docs/private-files.md)";
 
 impl RepoError {
     /// What is wrong with this computer, when that is what this says and
@@ -271,6 +284,7 @@ impl RepoError {
             | RepoError::Checks(_)
             | RepoError::Governance(_)
             | RepoError::Host(_)
+            | RepoError::MergesLocked(..)
             | RepoError::FileLocked(_) => 1,
             _ => 2,
         }
@@ -324,7 +338,8 @@ pub struct Commit {
     pub parents: Vec<String>,
     /// Id of the public tree.
     pub tree: String,
-    /// Random token naming this commit's private manifest in the vault.
+    /// Names this commit's private manifest in the vault, and is a promise of
+    /// what it lists (`repo/sealed.rs`); random in commits of before.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub private: Option<String>,
     /// Message.
@@ -505,6 +520,10 @@ fn try_par_map<T: Sync, R: Send>(
 struct PrivateManifest {
     /// Path to BLAKE3 of contents; contents live in the vault under [`blob_name`].
     files: BTreeMap<String, String>,
+    /// With what the token of the commit is a promise of `files`
+    /// (`repo/sealed.rs`). None in those of before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    salt: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -2091,12 +2110,19 @@ impl Repo {
             // Only where they are shared by key is that nothing to worry
             // about. Anywhere else the vault lost them (RB-1).
             Err(VaultError::NotFound(_)) if !self.bare && self.branches()?.contains_key(SEALED) => {
-                return Err(RepoError::NotShared(commit_id.into()));
+                let reads = crate::ring::Kept::find(v, &self.id)?.is_some();
+                return Err(RepoError::NotShared(commit_id.into(), reads));
             }
             r => r?,
         };
         let m: PrivateManifest = serde_json::from_slice(&raw)
             .map_err(|e| RepoError::Corrupt(format!("private manifest: {e}")))?;
+        if !m.fits(token) {
+            return Err(RepoError::Corrupt(format!(
+                "the vault has other private files for commit {} than it was made with",
+                &commit_id[..12.min(commit_id.len())]
+            )));
+        }
         for (p, h) in &m.files {
             check_stored_path(p)?;
             if !is_id(h) {
@@ -2240,7 +2266,7 @@ impl Repo {
     /// change may land use [`Repo::snapshot`], which refuses instead.
     fn snapshot_visible(&self, commit: &str, v: Option<&Vault>) -> Result<Snapshot> {
         match self.snapshot(commit, v) {
-            Err(RepoError::NeedVault(_) | RepoError::NotShared(_)) => {
+            Err(RepoError::NeedVault(_) | RepoError::NotShared(..)) => {
                 let c = self.read_commit(commit)?;
                 Ok((*self.public_snapshot(commit, &c)?).clone())
             }
@@ -2267,7 +2293,7 @@ impl Repo {
             None => Snapshot::new(),
         };
         let b = self.snapshot(to, v).or_else(|e| match e {
-            RepoError::NotShared(_) => self.snapshot_visible(to, v),
+            RepoError::NotShared(..) => self.snapshot_visible(to, v),
             RepoError::NeedVault(_) if v.is_none() => {
                 let n = a.values().filter(|e| e.class == Class::Private).count();
                 if n > 0 {
@@ -2620,7 +2646,7 @@ impl Repo {
     /// [`Repo::head_here`], as far as this side can see it.
     fn head_here_visible(&self, v: Option<&Vault>) -> Result<Snapshot> {
         match self.head_here(v) {
-            Err(RepoError::NeedVault(_) | RepoError::NotShared(_)) => self.head_public_only(),
+            Err(RepoError::NeedVault(_) | RepoError::NotShared(..)) => self.head_public_only(),
             r => r,
         }
     }
@@ -2724,6 +2750,25 @@ impl Repo {
                 "a merge is in progress, and the commit that ends it runs this project's checks, so a person makes it with `sc commit` (or drops the merge with `sc merge --abort`)".into(),
             ));
         }
+        // "Blind": committing without the vault, leaving private files
+        // alone. Private files this side cannot see are carried forward
+        // unchanged, never dropped: the commit keeps its parent's private
+        // manifest. This is how an agent without the key works next to
+        // private files, including hidden tests.
+        // A vault that does not have them is as good as none.
+        let locked = match &parent {
+            Some(p) if opts.skip_private && v.is_some() => {
+                matches!(self.snapshot(p, v), Err(RepoError::NotShared(..)))
+            }
+            _ => false,
+        };
+        let v = v.filter(|_| !locked);
+        if let Some(v) = v {
+            // Before the folder is read: else this commit would delete what
+            // never came here.
+            self.fill(v)?;
+        }
+        let blind = v.is_none() && opts.skip_private;
         let pol = Policy::load(&self.root)?;
         let entries = self.entries_to_commit(&pol)?;
         let mut folded = HashSet::new();
@@ -2770,31 +2815,24 @@ impl Repo {
         if entries.iter().any(|e| e.rel == gov::GOV_FILE) {
             self.own_rules(None, v)?;
         }
-        // "Blind": committing without the vault, leaving private files
-        // alone. Private files this side cannot see are carried forward
-        // unchanged, never dropped: the commit keeps its parent's private
-        // manifest. This is how an agent without the key works next to
-        // private files, including hidden tests.
-        // A vault that does not have them is as good as none.
-        let locked = match &parent {
-            Some(p) if opts.skip_private && v.is_some() => {
-                matches!(self.snapshot(p, v), Err(RepoError::NotShared(_)))
-            }
-            _ => false,
-        };
-        let v = v.filter(|_| !locked);
-        if let Some(v) = v {
-            // Else this commit would delete what never came here.
-            self.fill(v)?;
-        }
-        let blind = v.is_none() && opts.skip_private;
         let parent_commit = match &parent {
             Some(p) => Some(self.read_commit(p)?),
             None => None,
         };
         let parent_snap = match (&parent, &parent_commit) {
             (Some(p), Some(c)) if blind => (*self.public_snapshot(p, c)?).clone(),
-            (Some(p), _) => self.snapshot(p, v)?,
+            (Some(p), _) => match self.snapshot(p, v) {
+                // What is merged goes on from it, and has private files that
+                // can be read (see `merge_as`): nothing of it is lost.
+                Err(RepoError::NotShared(..))
+                    if let Some(m) = &merge
+                        && self.is_ancestor(p, &m.theirs)?
+                        && self.snapshot(&m.theirs, v).is_ok() =>
+                {
+                    self.snapshot_visible(p, v)?
+                }
+                s => s?,
+            },
             _ => Snapshot::new(),
         };
 
@@ -3272,7 +3310,7 @@ impl Repo {
             parent_token
         } else {
             let v = v.expect("checked above");
-            let t = random_hex(16)?;
+            let t = manifest.new_token()?;
             manifest_raw =
                 serde_json::to_vec(&manifest).map_err(|e| RepoError::Corrupt(e.to_string()))?;
             private_items.push((
@@ -3955,10 +3993,27 @@ impl Repo {
             });
         }
         let base = self.merge_base(&ours, &theirs)?;
-        let (_, t) = self.side_by_side(Some(&ours), &theirs, v)?;
         let here = self.current_branch()?;
+        let (_, t) = self.side_by_side(Some(&ours), &theirs, v)?;
         let gov = self.branch_rules(&here, Some(&ours), v)?;
         let protected_branch = gov.is_protected_branch(&here);
+        // Private files that cannot be read would count as deleted there. (Where
+        // theirs goes on from ours, theirs is what comes out, and a branch may
+        // simply move there.)
+        let goes_on = base.as_deref() == Some(ours.as_str());
+        let readable = |may_move: bool| {
+            let sides = [(&theirs, Some(branch), may_move), (&ours, None, true)];
+            for (id, b, not_if_on) in sides {
+                if v.is_some()
+                    && !(goes_on && not_if_on)
+                    && matches!(self.snapshot(id, v), Err(RepoError::NotShared(_, true)))
+                {
+                    return Err(RepoError::MergesLocked(id.clone(), b.map(String::from)));
+                }
+            }
+            Ok(())
+        };
+        readable(!protected_branch)?;
         // Agent rules and freezes apply to every branch; approvals of
         // protected paths only on protected ones (RT-H6, RT-H8).
         let (approved_paths, freeze_override) = self.check_merge(
@@ -4017,6 +4072,7 @@ impl Repo {
                 auto: vec![],
             });
         }
+        readable(false)?;
         let plan = self.plan_merge(&ours, &theirs, base.as_deref(), branch, v)?;
         let lines: Vec<String> = plan.conflicts.iter().map(conflict_line).collect();
         let _lock = self.lock()?;
@@ -4987,7 +5043,8 @@ impl Repo {
             // The very first commit of a repository sets up its rules. A
             // protected branch that is unborn later (for example after
             // its history was lost) cannot be restarted by a plain commit (RT-H1b).
-            if !refs.branches.is_empty() && gov.is_protected_branch(branch) {
+            let begun = refs.branches.keys().any(|b| b != SEALED);
+            if begun && gov.is_protected_branch(branch) {
                 return Err(RepoError::Governance(format!(
                     "{branch} is protected and has no commits here; create it from an existing protected branch instead"
                 )));
@@ -6037,7 +6094,12 @@ impl Repo {
             // Read only here: off a protected branch the base is not
             // needed, and a remote without the vault cannot read it all.
             let b = match base {
-                Some(b) => self.snapshot(b, v)?,
+                // Private files that nobody here could read count as new in
+                // theirs, so they ask for no less.
+                Some(b) => match self.snapshot(b, v) {
+                    Err(RepoError::NotShared(..)) => self.snapshot_visible(b, v)?,
+                    s => s?,
+                },
                 None => Snapshot::new(),
             };
             self.guarded(gov, &b, &self.snapshot(theirs, v)?, v)
@@ -6891,6 +6953,10 @@ pub struct SyncResult {
     /// Why this person cannot read some private files that came, if so.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub locked: Option<String>,
+    /// What people should know about the repository's private files: who can
+    /// read them now, and who did that.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 /// What [`Repo::verify`] returns.
@@ -8350,6 +8416,7 @@ impl Repo {
             private,
             private_skipped,
             locked: None,
+            notes: Vec::new(),
         })
     }
 
@@ -8472,6 +8539,7 @@ impl Repo {
             private,
             private_skipped,
             locked: None,
+            notes: Vec::new(),
         };
         let _lock = self.lock()?;
         let mut refs = self.read_refs()?;

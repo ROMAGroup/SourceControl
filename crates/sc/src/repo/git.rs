@@ -1066,9 +1066,12 @@ impl Repo {
                 None
             } else {
                 match parents.first().and_then(|p| manifests.get(p)) {
-                    Some((t, m)) if t.is_some() && m.files == manifest.files => t.clone(),
+                    Some((t, m)) if t.is_some() && m.files == manifest.files => {
+                        manifest.salt.clone_from(&m.salt);
+                        t.clone()
+                    }
                     _ => {
-                        let t = random_hex(16)?;
+                        let t = manifest.new_token()?;
                         let raw = serde_json::to_vec(&manifest)
                             .map_err(|e| RepoError::Corrupt(e.to_string()))?;
                         pending_private.push((manifest_name(&self.id, &t), raw));

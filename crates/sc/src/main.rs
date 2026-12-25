@@ -467,6 +467,13 @@ new key is stored. Copies already made elsewhere (server, backups) stay readable
                 );
             }
         }
+        VaultCmd::Put { name, .. } | VaultCmd::Rm { name } if name.starts_with(sc::ring::OWN) => {
+            return Err(format!(
+                "names that begin with {} are for what `sc` keeps in the vault itself, such as who can read the private files (`sc private`): take another one",
+                sc::ring::OWN
+            )
+            .into());
+        }
         VaultCmd::Put { name, file } => {
             let v = open_vault(false)?;
             let input: Box<dyn Read> = match file {

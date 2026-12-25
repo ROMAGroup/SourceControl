@@ -2,7 +2,7 @@
 //! (docs/queue.md, "On a host"). The host does it with its own copy and by its
 //! own rules; the name on everything is the token's.
 
-use super::{Remote, RemoteError, Result, open_private};
+use super::{Remote, RemoteError, Result};
 use crate::host::{Client, HostError};
 use crate::repo::{
     By, Far, Live, QueueEntry, QueueEvent, QueueStatus, Repo, RepoError, SEALED, SyncResult,
@@ -53,6 +53,7 @@ impl Remote {
             private: 0,
             private_skipped: 0,
             locked: None,
+            notes: Vec::new(),
         })
     }
 
@@ -239,7 +240,7 @@ impl Landing {
             let only = branches.into_keys().collect();
             let parcel = host.fetch_also(copy, only, &part.commits)?;
             let nobody = By::default();
-            open_private(copy, &parcel, &nobody, v.as_ref())?;
+            host.open_private(copy, &parcel, &nobody, v.as_ref())?;
             copy.mirror(&parcel, &part.commits)?;
             let _ = copy.drop_parcel();
             *records = part.records;
