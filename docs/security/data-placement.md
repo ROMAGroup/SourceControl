@@ -39,8 +39,10 @@ client must notice (see [threat-model.md](threat-model.md)).
   itself will be: it can be of a private file. Only the person can open that
   folder, as with the keys beside it. The sandbox of agents closes it to them;
   one that was given the whole computer, or that the person runs without `sc`,
-  can read it like the file itself. The text goes away when it is saved, or
-  else when that folder is deleted.
+  can read it like the file itself. The text goes away when it is saved or
+  when the person deletes it in the app's list of repositories. The folder has
+  a `CACHEDIR.TAG`, so that a backup can leave it out; whoever backs up or syncs
+  `~/.sc` without that has the text in the clear in there.
 - Approver keys (`sc-approver-key-v1:`): client only, kept by one person.
   The scanner blocks them in public files.
 
