@@ -23,7 +23,7 @@ jobs:
           if ((Get-Volume V).FileSystem -ne 'FAT32') { throw 'no FAT disk' }
           "SC_TEST_FAT=V:\" >> $env:GITHUB_ENV
       - run: cargo test -p sc-rights --no-fail-fast
-      - run: cargo test -p sc --lib --no-fail-fast -- config:: own::
+      - run: 'cargo test -p sc --lib --no-fail-fast -- config:: own::'
         if: ${{ !cancelled() }}
       - run: cargo test -p sc --no-fail-fast --test reserved_names
         if: ${{ !cancelled() }}
