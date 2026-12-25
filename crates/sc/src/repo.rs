@@ -1294,6 +1294,32 @@ impl Repo {
         Ok(repo)
     }
 
+    /// The folder of the repository containing `start`, also of one that
+    /// cannot be opened. An error when there is no telling.
+    pub fn around(start: &Path) -> Result<Option<PathBuf>> {
+        let abs = fs::canonicalize(start)?;
+        for dir in abs.ancestors() {
+            let config = dir.join(DIR).join("config.json");
+            match fs::metadata(&config) {
+                Ok(m) if m.is_file() => return Ok(Some(dir.to_path_buf())),
+                Ok(_) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) => {}
+                Err(e) => {
+                    return Err(RepoError::Setup(format!(
+                        "cannot tell whether {} is a repository: {}: {e}",
+                        dir.display(),
+                        config.display()
+                    )));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Opens the repository containing `start` (it or any parent directory).
     pub fn discover(start: &Path) -> Result<Repo> {
         let abs = fs::canonicalize(start)?;
@@ -5761,6 +5787,7 @@ impl Repo {
             if let Some(t) = &tools {
                 self.export(job.tools_snap, &t.at, v)?;
             }
+            let broke = std::cell::RefCell::new(None);
             let ctx = audit::AuditContext {
                 base_file: job.base_file,
                 dir: &dir.at,
@@ -5774,11 +5801,22 @@ impl Repo {
                 is_test_side: job.is_test_side,
                 fresh_copy: job.fresh_copy,
                 stop,
+                not_started: &|what, e| {
+                    broke.borrow_mut().get_or_insert((what, e));
+                },
             };
             let run = audit::run(r, &ctx);
             drop((dir, meta, tools));
-            if let Some(l) = self.limits.as_ref().filter(|_| !run.completed) {
-                l.still_fit(&l.scratch)?;
+            // In the queue nobody is there to see that this says nothing
+            // about the change.
+            if let Some(l) = &self.limits {
+                let broke = broke.into_inner();
+                if !run.completed || broke.is_some() {
+                    l.still_fit(&l.scratch)?;
+                }
+                if let Some((what, e)) = broke {
+                    return Err(no_start(&format!("{what} (audit {})", r.name), e));
+                }
             }
             audits.push(run);
             if stop.load(Relaxed) {
@@ -7003,7 +7041,7 @@ fn put_over(snap: &mut Snapshot, files: Vec<(String, Entry)>) {
 /// Opens the folder of a copy again: the check before may have shut it.
 /// Where the next one then could not start, that would look like a fault of
 /// this computer, and stop the line for everybody.
-fn reopen(_dir: &Path) {
+pub(crate) fn reopen(_dir: &Path) {
     #[cfg(unix)]
     if fs::symlink_metadata(_dir).is_ok_and(|m| m.is_dir()) {
         use std::os::unix::fs::PermissionsExt;
@@ -7085,6 +7123,14 @@ fn out_of(e: &io::Error) -> Option<&'static str> {
     })
 }
 
+/// `what` could not be started, and what is tested is not the cause.
+fn no_start(what: &str, e: io::Error) -> RepoError {
+    match out_of(&e) {
+        Some(_) => e.into(),
+        None => RepoError::Computer(format!("{what} could not be started on this computer: {e}")),
+    }
+}
+
 /// An error when there is hardly any room left where checks work: in `dir`,
 /// or for temporary files.
 fn room_left(dir: &Path) -> Result<()> {
@@ -7148,12 +7194,7 @@ fn run_checks_within(
             ),
             // The one before it removed the folder.
             Err(e) if !copy.at.is_dir() => (None, Some(format!("could not start: {e}"))),
-            Err(e) if out_of(&e).is_some() => return Err(e.into()),
-            Err(e) => {
-                return Err(RepoError::Computer(format!(
-                    "the check {name} could not be started on this computer: {e}"
-                )));
-            }
+            Err(e) => return Err(no_start(&format!("the check {name}"), e)),
         };
         let passed = status.is_some_and(|s| s.success());
         // Then its failure says nothing about what it tested.

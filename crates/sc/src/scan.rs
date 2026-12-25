@@ -1775,6 +1775,29 @@ mod tests {
         format!("{prefix}{body}")
     }
 
+    /// #142: the rule and [`assigned_quoted`] each read these values, from
+    /// another name on the line. That is one secret, found once, and hides
+    /// no second one.
+    #[test]
+    fn i142_a_value_that_both_patterns_find_is_one_secret() {
+        let (v, w) = (
+            concat!("kJ8vQ2xZ", "9mW4pL7n"),
+            concat!("Zt5rB1yX", "7cN3hG6d"),
+        );
+        for (line, from) in [
+            (format!("password: secret = \"{v}\""), 11),
+            (format!("password: api_key = '{v}'"), 11),
+            (format!("secret password = \"{v}\""), 8),
+        ] {
+            let quoted: Vec<usize> = assigned_quoted(&line).iter().map(|q| q.0 + 1).collect();
+            assert_eq!(quoted, [1], "both have to find it: {line}");
+            let columns = |l: &str| scan_text(l).iter().map(|f| f.column).collect::<Vec<_>>();
+            assert_eq!(columns(&line), [from], "{line}");
+            let two = format!("{line}; let password: &str = \"{w}\"");
+            assert_eq!(columns(&two), [from, line.len() + 7], "{two}");
+        }
+    }
+
     #[test]
     fn finds_known_token_shapes() {
         let pem = format!("-----BEGIN {}PRIVATE KEY-----", "RSA ");

@@ -213,11 +213,12 @@ pub fn run(args: QueueArgs, who: &Who) -> Res {
             write,
             whole_computer,
         }) => {
-            // The clone it is started in is no business of the tests either.
+            // The clone it is started in is no business of the tests either,
+            // nor is one that cannot be opened.
             let mut closed = vec![];
             let hub = match at {
                 Some(p) => {
-                    closed.extend(r().ok().map(|r| r.root().to_path_buf()));
+                    closed.extend(Repo::around(std::path::Path::new("."))?);
                     Repo::open(&p)?
                 }
                 None => {

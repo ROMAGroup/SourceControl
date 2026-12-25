@@ -36,7 +36,9 @@ separate session, before it merges.
 | medium | The test of that claim could not fail: it wrote to the socket by a path that never opens one. It now takes the socket itself from the processes around it |
 | low | With `--at`, the clone the lander is started in was not closed. Fixed |
 | low | `--see` opened the shared repository, the bench or the key when it named them. Refused, as `--write` does |
-| low | An audit that cannot be started, for a cause on this computer, counts against the branch, where a check in its place stops the lander and blames nobody. Left for later |
+| low | An audit that cannot be started, for a cause on this computer, counts against the branch, where a check in its place stops the lander and blames nobody. Fixed (#142) |
+| low | A box that ended well counted as a passed check, also when the check never started in it. Fixed (#142): the program in the box says over its socket that it is there before it starts the check, and without that word the lander stops |
+| low | With `--at`, a clone around the lander that could not be opened was left out of what is closed, without a word. Fixed (#142): it is closed whatever state it is in, and where there is no telling no lander starts |
 
 ## What is left
 - Linux only. On Windows and macOS a lander needs `--whole-computer`.

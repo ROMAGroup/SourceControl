@@ -1410,8 +1410,20 @@ fn rv114_a_missing_tool_is_nobodys_fault() {
 #[test]
 #[cfg(target_os = "linux")]
 fn rv114_a_check_that_cannot_start_is_nobodys_fault() {
+    a_line_that_cannot_start_is_nobodys_fault("check");
+}
+
+/// #142: nor is an audit's.
+#[test]
+#[cfg(target_os = "linux")]
+fn i142_an_audit_that_cannot_start_is_nobodys_fault() {
+    a_line_that_cannot_start_is_nobodys_fault("audit");
+}
+
+#[cfg(target_os = "linux")]
+fn a_line_that_cannot_start_is_nobodys_fault(kind: &str) {
     let long = "x".repeat(60_000);
-    let mut q = Q::new(&format!("branch main\ncheck t : {long}\n"));
+    let mut q = Q::new(&format!("branch main\n{kind} t : {long}\n"));
     let e = q.put("a", &[("f", "x")]);
     let run = |full: bool| {
         let mut c = std::process::Command::new("sh");

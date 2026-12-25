@@ -162,23 +162,74 @@ fn t210_the_clone_stays_shut_with_at() {
         at.display(),
         got.display()
     );
-    let id = attack(&mut q, "a", &lines);
-    fs::write(q.w.root().join("plan"), "find-me").unwrap();
-    let o = std::process::Command::new(env!("CARGO_BIN_EXE_sc"))
-        .args(["queue", "run", "--once"])
-        .args(run_args())
-        .arg("--see")
-        .arg(&at)
-        .arg("--at")
-        .arg(&q.hub)
-        .current_dir(q.w.root())
-        .env("SC_HOME", q.d.path().join("home"))
-        .env_remove("SC_AGENT")
-        .output()
-        .unwrap();
-    assert!(o.status.success(), "{o:?}");
-    landed(&q, id);
-    assert_eq!(fs::read_to_string(&got).unwrap(), "open-to-it");
+    let run = |q: &Q| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_sc"))
+            .args(["queue", "run", "--once"])
+            .args(run_args())
+            .arg("--see")
+            .arg(&at)
+            .arg("--at")
+            .arg(&q.hub)
+            .current_dir(q.w.root())
+            .env("SC_HOME", q.d.path().join("home"))
+            .env_remove("SC_AGENT")
+            .output()
+            .unwrap()
+    };
+    let config = q.w.root().join(".sc/config.json");
+    let good = fs::read(&config).unwrap();
+    // The other one cannot be opened (#142).
+    for (n, text) in [("a", &good[..]), ("b", b"{")] {
+        let id = attack(&mut q, n, &lines);
+        fs::write(q.w.root().join("plan"), "find-me").unwrap();
+        fs::write(&config, text).unwrap();
+        let o = run(&q);
+        assert!(o.status.success(), "{o:?}");
+        landed(&q, id);
+        assert_eq!(fs::read_to_string(&got).unwrap(), "open-to-it", "{n}");
+        fs::remove_file(&got).unwrap();
+        fs::remove_file(q.w.root().join("plan")).unwrap();
+        fs::write(&config, &good).unwrap();
+    }
+    // Where there is no telling whether there is one, no lander starts.
+    fs::remove_file(&config).unwrap();
+    std::os::unix::fs::symlink("config.json", &config).unwrap();
+    let o = run(&q);
+    let said = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        !o.status.success() && said.contains("cannot tell whether"),
+        "{said}"
+    );
+}
+
+/// #142: a box that ends as if all was well, and in which the check never
+/// started, has not passed it. That is this computer's fault, nobody else's.
+/// (Here another program is in the place of the one that starts it.)
+#[cfg(unix)]
+#[test]
+fn i142_a_box_in_which_nothing_started_passes_nothing() {
+    if !boxed() {
+        return;
+    }
+    let audit = "branch main\naudit t true\n".to_string();
+    for rules in [rules(), audit] {
+        let mut q = Q::new(&rules);
+        let id = q.put("a", &[("f", "x")]).id;
+        let program = ["/usr/bin/true", "/bin/true"].map(std::path::PathBuf::from);
+        let program = program.into_iter().find(|p| p.exists());
+        let mut l = q
+            .lander_with(LanderOpts { program, ..opts() }, None)
+            .unwrap();
+        let e = l.step().err().expect("it landed");
+        assert!(
+            matches!(&e, RepoError::Computer(why) if why.contains("without a word")),
+            "{e}"
+        );
+        assert_eq!((q.state(id), q.entry(id).failed), (QueueState::Waiting, 0));
+        drop(l);
+        drain(&mut q.lander());
+        landed(&q, id);
+    }
 }
 
 /// T210: what one branch's tests leave in a cache, the home folder or a

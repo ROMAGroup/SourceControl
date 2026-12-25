@@ -37,7 +37,7 @@
 //! Design and limits: `docs/audits.md`.
 
 use crate::boxed::{Boxed, Cell};
-use crate::repo::Scratch;
+use crate::repo::{Scratch, reopen};
 use crate::{integrity, scan, started};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -323,6 +323,9 @@ pub(crate) struct AuditContext<'a> {
     pub fresh_copy: &'a dyn Fn() -> std::io::Result<Scratch>,
     /// Set to end whatever runs. The result then means nothing.
     pub stop: &'a AtomicBool,
+    /// Told why a command could not be started when nothing that the change
+    /// brings can be the cause. The result then means nothing either.
+    pub not_started: &'a dyn Fn(String, std::io::Error),
 }
 
 /// Runs one audit.
@@ -1043,6 +1046,8 @@ fn checks_pass(
     let envs = if copy.cell.is_some() { &[] } else { &envs[..] };
     for (name, cmd) in ctx.checks {
         let left = deadline.saturating_duration_since(Instant::now());
+        // The check before may have shut it.
+        reopen(&copy.at);
         // The project's own checks run in their usual environment; only an
         // audit's own command gets Python isolated.
         let run = run_shell(cmd, copy, envs, false, left, ctx.stop, u64::MAX, out);
@@ -1052,7 +1057,14 @@ fn checks_pass(
             Ok(None) => {
                 return ChecksOutcome::TimedOut(format!("check {name} did not finish in time"));
             }
-            Err(e) => return ChecksOutcome::NoStart(format!("check {name} could not start: {e}")),
+            Err(e) => {
+                let why = format!("check {name} could not start: {e}");
+                // Unless the one before it removed the folder.
+                if copy.at.is_dir() {
+                    (ctx.not_started)(format!("the check {name}"), e);
+                }
+                return ChecksOutcome::NoStart(why);
+            }
         }
     }
     ChecksOutcome::Passed
@@ -1479,6 +1491,8 @@ fn command(cmd: &str, timeout_secs: u64, ctx: &AuditContext) -> CommandOutcome {
                 "audit-error",
                 format!("could not start: {e}"),
             ));
+            // (It runs in a copy of its own of the target branch.)
+            (ctx.not_started)("the audit".into(), e);
         }
         Ok(Ended { status: None, .. }) => {
             completed = false;
@@ -1682,9 +1696,16 @@ fn run_shell(
     let over = kept.map_or(Ok(false), Kept::end)?;
     let status = status.filter(|_| !over);
     let missing = match held {
-        Some(mut b) if status.is_none_or(|s| !s.success()) => {
-            if let Some(why) = b.not_started() {
+        Some(mut b) => {
+            let well = status.is_some_and(|s| s.success());
+            if let Some(why) = b.not_started(well) {
                 return Err(std::io::Error::other(why));
+            }
+            if well {
+                return Ok(Ended {
+                    status,
+                    missing: vec![],
+                });
             }
             // Its end: that is where a command says why it failed.
             let said = read_end(out, 32 << 10)?;
@@ -1694,7 +1715,7 @@ fn run_shell(
             said.map(|m| m.replace("when the run is started", "when the lander is started"))
                 .collect()
         }
-        _ => vec![],
+        None => vec![],
     };
     Ok(Ended { status, missing })
 }
