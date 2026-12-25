@@ -650,6 +650,7 @@ mod tests {
             },
             prev: String::new(),
             secrets_allowed: vec![noted("0123456789ab:p (contents x) (y:2:3", "jwt, x", blob)],
+            yes_brought: vec![],
         })
         .unwrap();
     }
@@ -699,6 +700,7 @@ mod tests {
                 by: by.clone(),
                 prev: String::new(),
                 secrets_allowed: yes,
+                yes_brought: vec![],
             })
             .unwrap();
             assert_eq!(commit(&by).is_ok(), ok, "{place}");
@@ -791,6 +793,7 @@ mod tests {
                 },
                 prev: String::new(),
                 secrets_allowed: r.note_let_in(),
+                yes_brought: vec![],
             })
             .unwrap();
             assert_eq!(brought().is_ok(), ok);

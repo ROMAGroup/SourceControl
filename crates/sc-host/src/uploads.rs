@@ -62,6 +62,8 @@ pub struct Upload {
     pub hold: i64,
     /// Bytes that have arrived, when they were last counted.
     pub came: u64,
+    /// All of it came, and a job takes it in: nothing is added any more.
+    pub landing: bool,
 }
 
 const COLUMNS: &str = "id, repository, account, person, of, branch, tip, hold, bytes";
@@ -77,6 +79,7 @@ fn upload(r: &rusqlite::Row<'_>) -> rusqlite::Result<Upload> {
         tip: r.get(6)?,
         hold: r.get(7)?,
         came: r.get(8)?,
+        landing: false,
     })
 }
 
@@ -139,6 +142,12 @@ fn disk_before(tx: &Tx<'_>, (free, floor): (u64, u64)) -> Result<(u64, u64), DbE
     Ok((free.saturating_add(came.unwrap_or(0)), floor))
 }
 
+/// The job that takes an upload in, or will.
+fn landing(tx: &Tx<'_>, upload: i64) -> Result<Option<i64>, DbError> {
+    let sql = "SELECT id FROM jobs WHERE kind = ?1 AND ended IS NULL AND json_extract(payload, '$.upload') = ?2";
+    tx.one(sql, (PUSH, upload), |r| r.get(0))
+}
+
 /// Starts an upload, or goes on with the one that was cut off. All of it must
 /// fit now, but only room for its beginning is promised: see [`grow`]. The
 /// connection that had it before can store no more.
@@ -154,8 +163,16 @@ pub fn begin(
         (who.account, place.id, &a.branch, &a.tip),
         upload,
     )?;
-    // Its old promise ends; what it needs now is asked for anew.
     if let Some(u) = &there {
+        // Its client lost the answer, and will ask for that job. Whatever else
+        // it did here would get in the way of the job.
+        if landing(tx, u.id)?.is_some() {
+            return Ok(Upload {
+                landing: true,
+                ..u.clone()
+            });
+        }
+        // Its old promise ends; what it needs now is asked for anew.
         tx.run("DELETE FROM holds WHERE id = ?1", [u.hold])?;
     }
     let ids = (place.id, who.person);
@@ -215,6 +232,7 @@ pub fn begin(
         tip: a.tip.clone(),
         hold,
         came,
+        landing: false,
     })
 }
 
@@ -302,6 +320,10 @@ pub fn hand_over(
     let u = find(tx, upload, who.account)?
         .filter(|u| u.repository == place.id)
         .ok_or(HandOver::NoUpload)?;
+    // The same push once more, by the same account: one of them is enough.
+    if let Some(job) = landing(tx, u.id)? {
+        return Ok(job);
+    }
     let line = Line {
         what: "push",
         who: who.by().display(),
@@ -498,6 +520,7 @@ pub fn push(d: &DataDir, l: &Limits, job: &Job, handle: &Handle) -> Did {
         Err(_) => 0,
     };
     let l = l.clone();
+    let then = gone_with(d, p.upload);
     let also: Also = Arc::new(move |tx| {
         over(tx, &p, used, outcome, note.clone())?;
         clean_later(tx, &l, p.upload)
@@ -505,7 +528,17 @@ pub fn push(d: &DataDir, l: &Limits, job: &Job, handle: &Handle) -> Did {
     Did {
         end,
         also: Some(also),
+        then,
     }
+}
+
+/// Removes an upload's files right after the write that ended its promise:
+/// from then on they are counted to nobody. So there are never more such files
+/// than those of as many uploads as threads work, however many are refused.
+fn gone_with(d: &DataDir, upload: i64) -> Option<Arc<dyn Fn() + Send + Sync>> {
+    let at = dir(d, upload).ok()?;
+    // What fails here, [`clean`] does.
+    Some(Arc::new(move || drop(std::fs::remove_dir_all(&at))))
 }
 
 /// Removing files is a job as well: it must happen after the write that ends
@@ -567,6 +600,7 @@ fn land(d: &DataDir, p: &Payload, handle: &Handle) -> Result<Option<Pushed>, Rep
         commits: 0,
         objects: 0,
         no_place: 0,
+        yes_brought: vec![],
     };
     Ok(Some(r))
 }
@@ -579,7 +613,7 @@ const UNFINISHED: &str = "this upload was not finished: push again";
 const BRANCHES: usize = 8 * MAX_PAYLOAD;
 
 /// Whether the list of branches has room for `new`.
-fn room_for_branch(all: &BTreeMap<String, String>, new: &str) -> Result<(), RepoError> {
+pub(crate) fn room_for_branch(all: &BTreeMap<String, String>, new: &str) -> Result<(), RepoError> {
     // Quotes, a colon and a comma.
     let size = |name: &str| name.len() + 64 + 6;
     let has: usize = all.keys().map(|b| size(b)).sum();
@@ -619,6 +653,7 @@ fn take_in(
         commits: r.commits,
         objects: r.objects,
         no_place: r.no_place,
+        yes_brought: r.notes,
     }))
 }
 
@@ -644,6 +679,7 @@ pub fn clean(d: &DataDir, l: &Limits, job: &Job) -> Did {
             Err(e) => return End::Again(e.to_string()).into(),
         };
         let l = l.clone();
+        let then = gone_with(d, left.upload);
         let also: Also = Arc::new(move |tx| {
             quota::settle(tx, 0, (left.repository, left.person), used)?;
             clean_later(tx, &l, left.upload)
@@ -651,6 +687,7 @@ pub fn clean(d: &DataDir, l: &Limits, job: &Job) -> Did {
         return Did {
             end: End::Done(String::new()),
             also: Some(also),
+            then,
         };
     }
     let Ok(id) = job.payload.parse::<i64>() else {

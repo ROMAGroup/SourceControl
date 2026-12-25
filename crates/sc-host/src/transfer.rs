@@ -9,6 +9,7 @@ use crate::jobs;
 use crate::limits::{Cost, Key, place_name, places as address_places};
 use crate::places;
 use crate::quota::NoRoom;
+use crate::record::{self, Line, Outcome};
 use crate::server::{Bye, Conn, Host, Turn, WAIT};
 use crate::uploads::{self, Announced, HandOver, Upload};
 use sc::packet::{self, Frame, Kind, MAX_PAYLOAD, PIECE_HEADER, Piece};
@@ -26,10 +27,36 @@ const LIST: usize = MAX_PAYLOAD;
 /// A fetch of more commits than this waits for its turn.
 const FEW: usize = 500;
 
+/// What happens to a branch as a whole.
+pub(crate) enum Change {
+    /// It goes, and is at this commit now.
+    Remove(String),
+    /// It comes back: to where it was last, or at the removal that this commit
+    /// names.
+    Restore(Option<String>),
+}
+
 /// Why a step with a repository did not work.
 pub(crate) enum Trouble {
     Db(DbError),
     Repo(RepoError),
+    /// The upload ended, or another connection has it: the same push finds
+    /// what became of it on a new one.
+    Over,
+    /// A job takes the same push in, and that lacks approvals or results that
+    /// this one has: they can come when it is done.
+    Landing,
+}
+
+fn over() -> Fault {
+    soon(NoRoom::Over.to_string())
+}
+
+fn soon(why: String) -> Fault {
+    Fault {
+        retry_ms: Some(500),
+        ..Fault::new(FaultKind::Busy, why)
+    }
 }
 
 impl From<DbError> for Trouble {
@@ -48,6 +75,7 @@ impl From<NoRoom> for Trouble {
     fn from(e: NoRoom) -> Trouble {
         match e {
             NoRoom::Db(e) => Trouble::Db(e),
+            NoRoom::Over => Trouble::Over,
             e => Trouble::Repo(RepoError::Usage(e.to_string())),
         }
     }
@@ -76,6 +104,11 @@ impl Conn {
                     FaultKind::Internal,
                     "something failed inside the host; who runs it can see what",
                 )
+            }
+            Err(Trouble::Over) => Err(Bye::No(stream, over())),
+            Err(Trouble::Landing) => {
+                let why = "this push is being taken in, without the approvals or results that came since: push again when it is done";
+                Err(Bye::No(stream, soon(why.into())))
             }
             Err(Trouble::Repo(e)) => {
                 let root = self.h.dir.root().to_string_lossy().into_owned();
@@ -265,6 +298,90 @@ impl Conn {
         self.say(Kind::Answer, s, &sync::Changed { paths }).await
     }
 
+    /// Takes `branch` away or puts one back. Written down before and after,
+    /// like a push.
+    pub(crate) async fn change_branch(
+        &mut self,
+        s: u32,
+        repository: &str,
+        branch: String,
+        change: Change,
+    ) -> Result<(), Bye> {
+        let (w, p) = self.may(s, repository, Permission::Push).await?;
+        self.heavy(s, &w, &p)?;
+        let (tip, least) = match &change {
+            Change::Remove(tip) => (Some(tip), 64),
+            Change::Restore(at) => (at.as_ref(), 12),
+        };
+        let hex = |t: &&String| {
+            (least..=64).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_hexdigit())
+        };
+        if sc::repo::check_branch_name(&branch).is_err() || !tip.as_ref().is_none_or(hex) {
+            return Self::no(s, FaultKind::BadRequest, "this is no branch or commit id");
+        }
+        // As for commits of others in a push: never an agent.
+        let others = w.kind == crate::accounts::Kind::Person
+            && self.may(s, repository, Permission::Admin).await.is_ok();
+        let line = Line {
+            what: match change {
+                Change::Remove(_) => "branch.remove",
+                Change::Restore(_) => "branch.restore",
+            },
+            who: w.by().display(),
+            token: Some(w.token),
+            repository: Some(p.name.clone()),
+            address: Some(place_name(self.ip)),
+            note: Some(match tip {
+                Some(t) => format!(
+                    "{} at {}",
+                    branch.chars().take(60).collect::<String>(),
+                    &t[..12]
+                ),
+                None => branch.chars().take(60).collect(),
+            }),
+        };
+        let _turn = self.a_turn(s).await?;
+        let done = self
+            .work(s, move |h| {
+                let repo = places::open(&h.dir, p.id)?;
+                let line = h.db.write("begin branch", WAIT, move |tx| {
+                    record::add(tx, &line, Outcome::Started, None, 1)
+                })?;
+                let done = match &change {
+                    Change::Remove(t) => {
+                        repo.remove_branch(&branch, Some(t), others, &w.by(), None)
+                    }
+                    Change::Restore(at) => uploads::room_for_branch(&repo.branches()?, &branch)
+                        .and_then(|()| {
+                            repo.restore_branch_at(&branch, at.as_deref(), &w.by(), None)
+                        }),
+                };
+                let (how, note) = match &done {
+                    Ok(d) => (Outcome::Done, format!("at {}", &d.tip[..12])),
+                    Err(RepoError::Io(_) | RepoError::Setup(_) | RepoError::Locked(_)) => {
+                        (Outcome::Failed, "not done".into())
+                    }
+                    Err(_) => (Outcome::Refused, "refused by the repository".into()),
+                };
+                h.db.write("end branch", WAIT, move |tx| {
+                    record::end(tx, line, how, Some(note)).map(|_| ())
+                })?;
+                let done = done?;
+                let ends = match &change {
+                    // It is back, whatever else there is to say.
+                    Change::Restore(None) => repo.other_ends(&branch, &done.tip),
+                    _ => Ok(vec![]),
+                };
+                Ok(sync::BranchAt {
+                    tip: done.tip,
+                    only_there: done.only_there,
+                    ends: ends.unwrap_or_default(),
+                })
+            })
+            .await?;
+        self.say(Kind::Answer, s, &done).await
+    }
+
     pub(crate) async fn fetch(
         &mut self,
         s: u32,
@@ -435,8 +552,12 @@ impl Conn {
             Ok(Err(e)) => return Self::no(s, FaultKind::Refused, e.to_string()),
         };
         let u = up.clone();
-        let store = self.work(s, move |h| Store::open(h, u, all)).await?;
-        let store = Arc::new(Mutex::new(store));
+        let open = move |h: &Host| match u.landing {
+            true => Ok(None),
+            false => Store::open(h, u, all).map(Some),
+        };
+        // None while a job takes in what came: then no object is missing.
+        let store = Arc::new(Mutex::new(self.work(s, open).await?));
         self.say(Kind::Answer, s, &sync::Upload { upload: up.id })
             .await?;
         loop {
@@ -451,10 +572,8 @@ impl Conn {
                     let st = store.clone();
                     let wants = self
                         .work(s, move |_| {
-                            Ok(st
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .wants(&ids))
+                            let st = st.lock().unwrap_or_else(PoisonError::into_inner);
+                            Ok(st.as_ref().map_or(vec![], |st| st.wants(&ids)))
                         })
                         .await?;
                     let list = packet::want_list(&wants).ok_or(Bye::Silent)?;
@@ -466,11 +585,18 @@ impl Conn {
                     };
                     self.offered(&w, &p, all.len(), f.payload.len()).await;
                     self.may(s, repository, Permission::Push).await?;
-                    let st = store.clone();
+                    let (st, id) = (store.clone(), up.id);
                     let wants = self
-                        .work(s, move |_| {
+                        .work(s, move |h| {
                             let mut st = st.lock().unwrap_or_else(PoisonError::into_inner);
-                            Ok(st.wants_records(&all)?)
+                            if let Some(st) = st.as_mut() {
+                                return Ok(st.wants_records(&all)?);
+                            }
+                            let there = places::open(&h.dir, p.id)?;
+                            match there.has_records(&uploads::dir(&h.dir, id)?, &all) {
+                                true => Ok(vec![]),
+                                false => Err(Trouble::Landing),
+                            }
                         })
                         .await?;
                     let wants: Vec<_> = wants.into_iter().map(|c| (c, 0)).collect();
@@ -483,6 +609,7 @@ impl Conn {
                     let took = self
                         .work(s, move |h| {
                             let mut st = st.lock().unwrap_or_else(PoisonError::into_inner);
+                            let st = st.as_mut().ok_or(Trouble::Over)?;
                             match f.kind {
                                 Kind::Part => st.take(h, &f.payload),
                                 _ => st.take_records(h, sync::read(&f)),
@@ -536,7 +663,7 @@ impl Conn {
             .work(s, move |h| {
                 let known =
                     h.db.read("push job", |v: &View<'_>| jobs::by_key(v, &key))?;
-                if known.is_none() {
+                if known.is_none() && !up.landing {
                     uploads::seal(&h.dir, &up)?;
                 }
                 let l = h.jobs.clone();
@@ -548,7 +675,7 @@ impl Conn {
         let job = match job {
             Ok(id) => id,
             Err(HandOver::Job(jobs::JobError::Db(e))) => return Err(self.failed(s, &e)),
-            Err(e @ HandOver::NoUpload) => return Self::no(s, FaultKind::Refused, e.to_string()),
+            Err(HandOver::NoUpload) => return Err(Bye::No(s, over())),
             Err(e) => {
                 let f = Fault {
                     retry_ms: Some(5000),

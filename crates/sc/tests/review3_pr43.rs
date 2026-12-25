@@ -4,6 +4,8 @@
 
 #![allow(dead_code)]
 
+mod legacy;
+
 use sc::repo::{By, CommitOpts, Repo};
 use std::collections::BTreeMap;
 use std::fs;
@@ -128,14 +130,14 @@ impl Lab {
     /// build from before the check accepted it ("legacy history").
     fn legacy_main(&self, id: &str) {
         set_ref(&self.root, "main", id);
-        let _ = self.repo.push(&self.hub, "main", &person("p"), None, None); // copies objects
+        legacy::objects(&self.root, &self.hub);
         set_ref(&self.hub, "main", id);
     }
 
     /// Install `id` as hub branch `b` without the receive check.
     fn legacy_branch(&self, b: &str, id: &str) {
         set_ref(&self.root, b, id);
-        let _ = self.repo.push(&self.hub, b, &person("p"), None, None);
+        legacy::objects(&self.root, &self.hub);
         set_ref(&self.hub, b, id);
     }
 

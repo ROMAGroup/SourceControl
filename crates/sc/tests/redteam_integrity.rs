@@ -6,6 +6,8 @@
 
 mod forged;
 
+mod legacy;
+
 use sc::integrity::{FileChange, Level, analyze};
 
 mod growth;
@@ -1281,7 +1283,7 @@ fn rv_10b_old_bad_names_do_not_block_pushes_but_new_ones_are_refused() {
     let head = e.repo.head().unwrap().unwrap();
     let old = legacy(&head, &[]);
     set(&e.root, &old);
-    let _ = e.repo.push(&h, "main", &person("p"), None, None); // copies the objects
+    legacy::objects(&e.root, &h);
     set(&h, &old);
     // Adds a good file on top: accepted.
     let good = legacy(&old, &[("b.txt", "2")]);
@@ -1320,7 +1322,7 @@ fn rv_10c_a_hub_with_old_bad_names_still_clones_and_takes_new_branches() {
         refs["branches"]["main"] = old.clone().into();
         fs::write(&p, refs.to_string()).unwrap();
     }
-    let _ = e.repo.push(&h, "main", &person("p"), None, None);
+    legacy::objects(&e.root, &h);
     let other = e.d.path().join("c");
     let r = Repo::clone_from(&h, &other, &person("bea"), None, None);
     assert!(

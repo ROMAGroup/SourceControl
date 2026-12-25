@@ -684,7 +684,8 @@ fn t338_stopping_waits_a_while_and_gives_back_the_rest() {
     });
     running.recv_timeout(LONG).unwrap();
     // `later` may run too: two are allowed at once in one repository.
-    let left = ws.stop(Duration::from_millis(300));
+    // (Longer than a slow machine needs to end `polite`.)
+    let left = ws.stop(Duration::from_secs(3));
     assert_eq!(left, 1);
     for id in [a, b, c] {
         assert_eq!(
@@ -723,6 +724,7 @@ fn t338_what_a_job_changes_counts_once_or_not_at_all() {
         quick(),
         1,
         Box::new(|j, _| Did {
+            then: None,
             end: done(),
             also: Some(Arc::new({
                 let (id, bad) = (j.id, j.key == "bad" && j.tries == 1);

@@ -230,6 +230,42 @@ fn t357_private_files_of_two_people_at_once_all_arrive() {
     assert_eq!(bob.read("design/bob2.txt"), "bob's 2");
 }
 
+/// Somebody whom nobody let in yet sees what merging each branch would do, can
+/// merge the public files, and gets back out of it.
+#[test]
+fn t355_somebody_not_let_in_yet_can_see_merges_coming_and_drop_one() {
+    let w = studio();
+    let ada = started(&w);
+    ada.sc(&["switch", "-c", "side"]);
+    ada.work("b.txt");
+    let bob = bob(&w, "bob-pc");
+    bob.sc(&["clone", "sc://studio/game", "game"]);
+    bob.write("c.txt", "his");
+    bob.sc(&["commit", "-m", "mine", "--skip-private"]);
+    let sees = || {
+        let said = bob.sc(&["overlap"]);
+        assert_eq!(said.lines().count(), 1, "{said}");
+        assert!(said.contains("merges cleanly"), "{said}");
+    };
+    sees();
+    let said = text(&bob.attempt(&["merge", "side"]));
+    for way in ["`sc merge --abort`", "`sc commit --skip-private`"] {
+        assert!(said.contains(way), "{said}");
+    }
+    assert!(bob.has("b.txt"));
+    bob.sc(&["merge", "--abort"]);
+    assert!(!bob.has("b.txt") && bob.has("c.txt"));
+    // A vault that opens none of them yet changes nothing.
+    bob.sc(&["private", "setup", "--no-recovery"]);
+    sees();
+    text(&bob.attempt(&["merge", "side"]));
+    bob.sc(&["commit", "-m", "merged", "--skip-private"]);
+    assert!(bob.sc(&["overlap"]).contains("already merged here"));
+    // The private files are still there for those who can read them.
+    let_in(&bob, &ada);
+    assert_eq!(bob.read("design/plan.txt"), PLAN);
+}
+
 /// Files that were here before the key are never written over.
 #[test]
 fn t355_a_file_in_the_way_of_a_private_one_is_kept() {
@@ -1294,6 +1330,112 @@ fn t387_nobody_reads_a_persons_key_out_of_a_vault_by_hand() {
 
 /// What `sc` keeps in a vault is not written by hand, by an agent with a
 /// person's vault for example.
+/// Passes connections on to the host of `w`, after `first` for each: what
+/// comes in between, at whatever moment. Returns where.
+fn between(w: &World, first: impl Fn() + Send + 'static) -> u16 {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (here, host) = (l.local_addr().unwrap().port(), w.port);
+    std::thread::spawn(move || {
+        for a in l.incoming() {
+            let a = a.unwrap();
+            first();
+            let b = std::net::TcpStream::connect(("127.0.0.1", host)).unwrap();
+            for (mut from, mut to) in [(a.try_clone().unwrap(), b.try_clone().unwrap()), (b, a)] {
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut from, &mut to);
+                    let _ = to.shutdown(std::net::Shutdown::Write);
+                });
+            }
+        }
+    });
+    here
+}
+
+/// mal sends lists without a pause, so that ada, who takes him out, is never
+/// first. That takes her a while, not many commands; and while it did not
+/// work, she is not told that it did.
+#[test]
+fn t416_whoever_sends_lists_without_a_pause_is_taken_out_all_the_same() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    let w = studio();
+    let ada = started(&w);
+    let mal = member(&w, "mal");
+    let_in(&mal, &ada);
+    // Each try of hers makes five connections. His lists come before the third
+    // and fourth: she has seen what is there and is about to send hers.
+    let (made, until) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (n, end, his) = (made.clone(), until.clone(), key(&mal));
+    let port = between(&w, move || {
+        let k = n.fetch_add(1, Relaxed);
+        if k < end.load(Relaxed) && matches!(k % 5, 2 | 3) {
+            mal.sc(&["private", "accept", &his]);
+        }
+    });
+    ada.sc(&["host", "at", "studio", &format!("127.0.0.1:{port}")]);
+    let remove = |tries: usize| {
+        made.store(0, Relaxed);
+        until.store(tries.saturating_mul(5), Relaxed);
+        ada.attempt(&["private", "remove", "mal"])
+    };
+    // He never stops.
+    let o = remove(usize::MAX);
+    let said = text(&o);
+    assert_eq!(o.status.code(), Some(3), "{said}");
+    assert!(said.contains("NOT done"), "{said}");
+    assert!(!said.contains("out: mal"), "{said}");
+    assert_eq!(members(&ada), ["ada", "mal"]);
+    // He is first seven times.
+    let o = remove(7);
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(text(&o).contains("out: mal"), "{}", text(&o));
+    assert_eq!(made.load(Relaxed), 8 * 5 - 1, "as said above");
+    assert_eq!(members(&ada), ["ada"]);
+}
+
+/// mal is nobody in `game`. In a copy of it, on the same host or another one,
+/// he lets bob in and bob accepts him. The two have the same id, so bob goes by
+/// mal's list in `game` as well: what he pushes there next would be for mal, and
+/// not for ada.
+#[test]
+fn t415_who_was_accepted_in_a_copy_gets_nothing_of_the_real_repository() {
+    let w = studio();
+    let ada = started(&w);
+    let (bob, mal) = (member(&w, "bob"), member(&w, "mal"));
+    let_in(&bob, &ada);
+    w.host(&["repository", "add", "copy"]);
+    w.host(&["grant", "mal", "copy", "admin"]);
+    w.host(&["grant", "bob", "copy", "push"]);
+    mal.sc(&["remote", "sc://studio/copy"]);
+    mal.sc(&["push"]);
+    mal.sc(&["private", "accept", &key(&mal)]);
+    mal.sc(&["private", "share", "bob", &key(&bob)]);
+    bob.sc(&["remote", "sc://studio/copy"]);
+    bob.sc(&["private", "accept", &key(&mal), "--name", "mal"]);
+    bob.sc(&["remote", "sc://studio/game"]);
+    bob.write("design/bob.txt", "for ada");
+    bob.sc(&["commit", "-m", "x"]);
+    let said = refused(&bob, &["push"]);
+    assert!(said.contains("nothing was sent"), "{said}");
+    assert!(said.contains("lets mal read"), "{said}");
+    assert!(said.contains("share` for ada"), "{said}");
+    mal.sc(&["remote", "sc://studio/game"]);
+    mal.sc(&["pull"]);
+    assert!(!mal.has("design/bob.txt"));
+    // Nor does letting ada in hand mal the keys of what is there.
+    let said = refused(&bob, &["private", "share", "ada", &key(&ada)]);
+    assert!(said.contains("lets mal read"), "{said}");
+    // What it tells him to do puts it right.
+    bob.sc(&["private", "remove", "mal"]);
+    bob.sc(&["private", "share", "ada", &key(&ada)]);
+    bob.sc(&["push"]);
+    ada.sc(&["pull"]);
+    assert_eq!(ada.read("design/bob.txt"), "for ada");
+    assert_eq!(members(&ada), ["ada", "bob"]);
+    mal.sc(&["pull"]);
+    assert!(!mal.has("design/bob.txt"));
+}
+
 #[test]
 fn t387_nobody_writes_who_can_read_into_a_vault_by_hand() {
     let w = studio();
@@ -1326,4 +1468,261 @@ fn t387_nobody_writes_who_can_read_into_a_vault_by_hand() {
         let o = ada.try_with(&env, "", args);
         assert!(o.status.success(), "{}", text(&o));
     }
+}
+
+/// Ada's repository on the host: `early` has nothing private, main after it
+/// has her plan and notes.
+fn since_early(w: &World) -> Computer {
+    let ada = w.computer("ada-desk");
+    ada.joined(&w.invite("ada"));
+    ada.sc(&["private", "setup", "--no-recovery"]);
+    std::fs::create_dir(ada.home.join("game")).unwrap();
+    ada.sc(&["init", "game"]);
+    ada.write(".sc-visibility", "public **\nprivate design/**\n");
+    ada.sc(&["remote", "sc://studio/game"]);
+    ada.work("a.txt");
+    ada.sc(&["switch", "-c", "early"]);
+    ada.sc(&["push"]);
+    ada.sc(&["switch", "main"]);
+    ada.write("design/plan.txt", PLAN);
+    ada.write("design/notes.txt", "notes");
+    ada.work("b.txt");
+    ada
+}
+
+/// The commit of a branch in somebody's copy, and what it says.
+fn at(c: &Computer, branch: &str) -> (String, Value) {
+    let dir = c.home.join("game/.sc");
+    let v: Value = serde_json::from_slice(&std::fs::read(dir.join("refs.json")).unwrap()).unwrap();
+    let id = v["branches"][branch].as_str().unwrap().to_string();
+    let raw = std::fs::read(dir.join("objects").join(&id[..2]).join(&id[2..])).unwrap();
+    let from = raw.iter().position(|b| *b == b'\n').unwrap() + 1;
+    (id, serde_json::from_slice(&raw[from..]).unwrap())
+}
+
+/// Puts a branch in somebody's copy at a commit after `parents`, with the
+/// public files of the first and these private ones, as an `sc` makes it that
+/// is older than T430. Returns it.
+fn by_hand(c: &Computer, branch: &str, parents: &[&str], private: &Value) -> String {
+    let dir = c.home.join("game/.sc");
+    let sides: Vec<(String, Value)> = parents.iter().map(|b| at(c, b)).collect();
+    let mut commit = sides[0].1.clone();
+    commit["parents"] = sides.iter().map(|s| s.0.clone()).collect();
+    commit["by"] = serde_json::json!({ "person": c.person });
+    commit["message"] = "by an older one".into();
+    let all = commit.as_object_mut().unwrap();
+    all.remove("replaces_private");
+    all.remove("private");
+    if !private.is_null() {
+        commit["private"] = private.clone();
+    }
+    let full = [&b"sc-commit\n"[..], commit.to_string().as_bytes()].concat();
+    let id = blake3::hash(&full).to_hex().to_string();
+    let to = dir.join("objects").join(&id[..2]);
+    std::fs::create_dir_all(&to).unwrap();
+    std::fs::write(to.join(&id[2..]), full).unwrap();
+    put_at(c, branch, &id);
+    id
+}
+
+fn put_at(c: &Computer, branch: &str, id: &str) {
+    let refs = c.home.join("game/.sc/refs.json");
+    let mut v: Value = serde_json::from_slice(&std::fs::read(&refs).unwrap()).unwrap();
+    v["branches"][branch] = id.into();
+    std::fs::write(&refs, v.to_string()).unwrap();
+}
+
+/// T430: somebody who cannot read the shared private files sends a commit that
+/// names none, or only their own. The host says no before anything is there.
+#[test]
+fn t430_who_cannot_read_private_files_takes_none_away() {
+    let w = studio();
+    let ada = since_early(&w);
+    let there = w.root.join("data/repositories/1/.sc/objects");
+    let no = |c: &Computer, id: &str| {
+        let said = refused(c, &["push", "main"]);
+        for what in [&id[..12], "take away private files", "`sc private share`"] {
+            assert!(said.contains(what), "{said}");
+        }
+        assert!(!there.join(&id[..2]).join(&id[2..]).exists());
+        ada.sc(&["pull"]);
+        assert_eq!(ada.read("design/plan.txt"), PLAN);
+        assert_eq!(ada.read("design/notes.txt"), "notes");
+    };
+    // Without a vault: a commit, and a merge with work from before there were
+    // private files, on whichever side.
+    let bob = bob(&w, "bob-pc");
+    bob.sc(&["clone", "sc://studio/game", "game"]);
+    bob.sc(&["switch", "early"]);
+    bob.work("bob.txt");
+    bob.sc(&["switch", "main"]);
+    let (main, _) = at(&bob, "main");
+    for sides in [&["main"][..], &["main", "early"], &["early", "main"]] {
+        let id = by_hand(&bob, "main", sides, &Value::Null);
+        no(&bob, &id);
+        put_at(&bob, "main", &main);
+    }
+
+    // With one that nobody let in, whose owner began a ring of their own.
+    let cy = member(&w, "cy");
+    cy.sc(&["private", "accept", &key(&cy)]);
+    cy.sc(&["switch", "-c", "cy"]);
+    put_at(&cy, "cy", &at(&cy, "early").0);
+    std::fs::rename(cy.home.join("game/b.txt"), cy.home.join("b.txt")).unwrap();
+    cy.write("design/cy.txt", "cy's own");
+    cy.sc(&["commit", "-m", "mine"]);
+    // Hers takes nothing from anybody: there was nothing on that branch.
+    cy.sc(&["push"]);
+    let own = at(&cy, "cy").1["private"].clone();
+    assert!(own.is_string());
+    for sides in [&["main"][..], &["main", "cy"], &["cy", "main"]] {
+        let id = by_hand(&cy, "main", sides, &own);
+        no(&cy, &id);
+        put_at(&cy, "main", &main);
+    }
+
+    // The way on that it names: she is let in, and merges.
+    let_in(&cy, &ada);
+    cy.sc(&["pull", "main"]);
+    cy.sc(&["merge", "main"]);
+    assert_eq!(cy.read("design/plan.txt"), PLAN);
+    cy.sc(&["push"]);
+    ada.sc(&["pull", "cy"]);
+    ada.sc(&["merge", "cy"]);
+    ada.sc(&["push"]);
+    assert_eq!(ada.read("design/cy.txt"), "cy's own");
+    assert_eq!(ada.read("design/plan.txt"), PLAN);
+}
+
+/// T430: what the refusal says to do about several commits of an older `sc`,
+/// done to the letter: nothing of one's own is lost, or of what others did.
+#[test]
+fn t430_several_commits_of_an_older_sc_are_made_again() {
+    let w = studio();
+    let ada = since_early(&w);
+    let bob = member(&w, "bob");
+    let_in(&bob, &ada);
+    bob.sc(&["pull"]);
+    let (main, _) = at(&bob, "main");
+    bob.write("design/plan.txt", "bob's plan");
+    bob.sc(&["commit", "-m", "plan"]);
+    let plan = at(&bob, "main").1["private"].clone();
+    bob.move_away("design/notes.txt");
+    bob.sc(&["commit", "-m", "no notes"]);
+    let none = at(&bob, "main").1["private"].clone();
+    // The same two, as an older one makes them.
+    put_at(&bob, "main", &main);
+    let first = by_hand(&bob, "main", &["main"], &plan);
+    // An undo helps with the last one.
+    let said = refused(&bob, &["push"]);
+    assert!(said.contains("make it again: `sc undo`"), "{said}");
+    by_hand(&bob, "main", &["main"], &none);
+    let said = refused(&bob, &["push"]);
+    assert!(said.contains(&first[..12]), "{said}");
+    assert!(said.contains("in a new clone, because `sc undo`"), "{said}");
+
+    ada.write("design/more.txt", "more");
+    ada.work("c.txt");
+    refused(&bob, &["pull"]);
+    // (Reads the private files of the commit that was put there by hand.)
+    assert_eq!(bob.sc(&["cat", "main", "design/plan.txt"]), "bob's plan");
+    bob.sc(&["pull", "--take-remote"]);
+    bob.sc(&["merge", &newest_backup(&bob)]);
+    let said = refused(&bob, &["push"]);
+    assert!(said.contains("in a new clone, because `sc undo`"), "{said}");
+    bob.sc(&["clone", "sc://studio/game", "../new"]);
+    let (old, new) = (bob.home.join("game"), bob.home.join("new"));
+    for (from, to) in [(&new, bob.home.join("not")), (&old, new.clone())] {
+        std::fs::create_dir_all(&to).unwrap();
+        for f in std::fs::read_dir(from).unwrap() {
+            let name = f.unwrap().file_name();
+            if name != ".sc" {
+                std::fs::rename(from.join(&name), to.join(&name)).unwrap();
+            }
+        }
+    }
+    std::fs::rename(&old, bob.home.join("old")).unwrap();
+    std::fs::rename(&new, &old).unwrap();
+    bob.sc(&["commit", "-m", "again"]);
+    bob.sc(&["push"]);
+    ada.sc(&["pull"]);
+    assert_eq!(ada.read("design/plan.txt"), "bob's plan");
+    assert_eq!(ada.read("design/more.txt"), "more");
+    assert!(ada.has("c.txt") && !ada.has("design/notes.txt"));
+}
+
+/// T430: nobody who can read them is kept from changing them, and nobody who
+/// cannot from working next to them.
+#[test]
+fn t430_who_can_read_them_changes_and_deletes_private_files() {
+    let mut w = studio();
+    let ada = since_early(&w);
+    let bob = member(&w, "bob");
+    let_in(&bob, &ada);
+    let says = |c: &Computer, branch: &str| {
+        let commit = at(c, branch).1;
+        (commit["replaces_private"] == true, commit)
+    };
+    // One changed, one deleted, by two people at once.
+    bob.move_away("design/notes.txt");
+    bob.sc(&["commit", "-m", "no notes"]);
+    ada.write("design/plan.txt", "a better plan");
+    ada.work("c.txt");
+    assert!(says(&ada, "main").0);
+    refused(&bob, &["push"]);
+    bob.sc(&["pull", "--take-remote"]);
+    bob.sc(&["merge", &newest_backup(&bob)]);
+    bob.sc(&["push"]);
+    ada.sc(&["pull"]);
+    assert!(!ada.has("design/notes.txt"));
+    assert_eq!(ada.read("design/plan.txt"), "a better plan");
+
+    // Without a vault, a person's commit, an agent's, and a merge: each keeps
+    // what is there.
+    w.try_host(&["account", "add", "cy"]);
+    w.host(&["grant", "cy", "game", "push"]);
+    let cy = w.computer("cy-pc");
+    cy.joined(&w.invite("cy"));
+    cy.sc(&["clone", "sc://studio/game", "game"]);
+    cy.sc(&["switch", "-c", "hers"]);
+    cy.write("cy.txt", "cy's");
+    cy.sc(&["commit", "-m", "x", "--skip-private"]);
+    cy.write("agent.txt", "an agent's");
+    let agent = ["--agent", "x", "--model", "m", "commit", "-m", "x"];
+    cy.sc(&[&agent[..], &["--skip-private"]].concat());
+    ada.write("design/plan.txt", "the best plan");
+    ada.work("d.txt");
+    cy.sc(&["pull", "main"]);
+    let o = cy.attempt(&["merge", "main"]);
+    if !o.status.success() {
+        cy.sc(&["commit", "-m", "merged", "--skip-private"]);
+    }
+    let (said, commit) = says(&cy, "hers");
+    assert!(!said && commit["parents"].as_array().unwrap().len() == 2);
+    assert_eq!(commit["private"], at(&ada, "main").1["private"]);
+    cy.sc(&["push"]);
+    ada.sc(&["pull", "hers"]);
+    ada.sc(&["merge", "hers"]);
+    ada.sc(&["push"]);
+    assert_eq!(ada.read("design/plan.txt"), "the best plan");
+    assert!(ada.has("agent.txt"));
+
+    // The last one, and then what somebody put in its place by hand.
+    bob.sc(&["pull"]);
+    bob.move_away("design/plan.txt");
+    bob.sc(&["commit", "-m", "none"]);
+    bob.sc(&["push"]);
+    let (said, commit) = says(&bob, "main");
+    assert!(said && commit["private"].is_null());
+    ada.sc(&["pull"]);
+    assert!(!ada.has("design/plan.txt"));
+    ada.write("design/plan.txt", PLAN);
+    ada.work("e.txt");
+    assert!(!says(&ada, "main").0);
+    junk_commit(&mut w, "main");
+    ada.sc(&["pull"]);
+    ada.sc(&["private", "restore"]);
+    assert!(says(&ada, "main").0);
+    ada.sc(&["push"]);
+    assert_eq!(ada.read("design/plan.txt"), PLAN);
 }

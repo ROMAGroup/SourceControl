@@ -16,7 +16,7 @@
 //! what was put in line.
 
 use super::chain::{self, Chained};
-use super::locks::{clean, clean_by, page, same_holder};
+use super::locks::{clean, clean_by, clean_path, page, same_holder};
 use super::*;
 
 /// The queue's folder in the shared repository's `.sc/`.
@@ -215,7 +215,7 @@ impl Entry {
             w.summary = clean(&w.summary, MAX_WHY);
             w.check = w.check.as_ref().map(|c| clean(c, MAX_NOTE));
             w.output = w.output.as_ref().map(|o| clean_output(o));
-            w.files.iter_mut().for_each(|f| *f = clean(f, 4_096));
+            w.files.iter_mut().for_each(|f| *f = clean_path(f));
         }
         Ok(self)
     }
@@ -248,7 +248,7 @@ pub(super) fn clean_output(s: &str) -> String {
 /// [`clean_output`] without its limit.
 pub(super) fn all_shown(s: &str) -> String {
     let s = crate::text::without_escapes(s, "");
-    let shown = |c: &char| *c == '\n' || !c.is_control() && !crate::text::is_format_char(*c);
+    let shown = |c: &char| *c == '\n' || !crate::text::is_hidden(*c);
     s.chars().filter(shown).collect()
 }
 
@@ -372,8 +372,11 @@ impl Broken {
 impl QueueStatus {
     /// The same for what a host says.
     pub(crate) fn cleaned(mut self) -> Result<QueueStatus> {
-        (self.schema, self.onto) = (clean(&self.schema, 40), clean(&self.onto, MAX_TITLE));
-        (self.health, self.tip) = (clean(&self.health, 40), self.tip.map(|t| clean(&t, 64)));
+        check_branch_name(&self.onto)?;
+        if !self.tip.as_deref().is_none_or(is_id) {
+            return Err(RepoError::Corrupt("the queue: bad commit id".into()));
+        }
+        (self.schema, self.health) = (clean(&self.schema, 40), clean(&self.health, 40));
         self.stopped = self.stopped.map(|w| clean(&w, MAX_NOTE));
         self.paused = self.paused.map(Pause::cleaned);
         self.broken = self.broken.map(Broken::cleaned);
@@ -653,6 +656,14 @@ impl Repo {
             }
         };
         t.cleaned("queue/state.json")
+    }
+
+    /// An entry that waits to land from or on `branch`.
+    pub(super) fn in_line(&self, branch: &str) -> Result<Option<String>> {
+        let t = self.read_queue()?;
+        let mut all = t.waiting.values();
+        let of = all.find(|e| e.branch == branch || e.onto == branch);
+        Ok(of.map(|e| format!("{} (for {})", e.name(), e.onto)))
     }
 
     /// In a lander's copy of a host's repository: the line as the host said

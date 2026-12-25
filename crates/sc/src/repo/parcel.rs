@@ -539,7 +539,7 @@ impl Repo {
         let refs = judge.read_refs()?;
         let old = refs.branches.get(branch).map(String::as_str);
         if branch != SEALED && old != Some(tip.as_str()) {
-            judge.check_brought(&judge, &refs, branch, old, &tip)?;
+            judge.check_brought(&judge, &refs, branch, old, &tip, by)?;
         }
         judge.go_on()?;
         let _lock = judge.lock()?;
@@ -574,7 +574,13 @@ impl Repo {
             private_skipped,
             no_place,
             locked: None,
-            notes: Vec::new(),
+            // As the journal has them: the host sends them on, and `sc` there
+            // makes sentences of them.
+            notes: judge
+                .yes_brought()
+                .into_iter()
+                .take(MOST_NAMED + 1)
+                .collect(),
         })
     }
 
