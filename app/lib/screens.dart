@@ -27,48 +27,56 @@ class AppScreens extends StatelessWidget {
       // Another repository has other parts.
       listenable: model.parts,
       builder: (context, _) => CallbackShortcuts(
-        bindings: {
-          for (final (i, s) in Screen.values.indexed)
-            for (final mac in [false, true])
-              SingleActivator(_digits[i], control: !mac, meta: mac): () =>
-                  model.show(s),
-          for (final mac in [false, true])
-            SingleActivator(LogicalKeyboardKey.keyO, control: !mac, meta: mac):
-                model.chooseFolder,
-          if (model.screen == Screen.code && !model.choosing)
-            for (final mac in [false, true])
-              SingleActivator(
-                LogicalKeyboardKey.keyS,
-                control: !mac,
-                meta: mac,
-              ): model.code.save,
-        },
-        child: _framed(
-          model.now,
-          model.changes.status,
-          Tokens.of(context),
-          folder: model.folder,
-          onFolder: model.folders == null
-              ? null
-              : model.choosing
-              ? (model.canKeep ? model.keepFolder : null)
-              : model.canChoose
-              ? model.chooseFolder
-              : null,
-          hasOthers: model.folders != null,
-          choosing: model.choosing,
-          tabs: model.choosing ? null : _Tabs(model: model),
-          child: model.choosing
-              ? FoldersScreen(model: model.folders!)
-              : switch (model.screen) {
-                  Screen.code => CodeScreen(model: model.code),
-                  Screen.changes => ChangesScreen(model: model.changes),
-                  Screen.branches => BranchesScreen(model: model.branches),
-                  Screen.agents => AgentsScreen(model: model.agents),
-                  Screen.environment => EnvScreen(model: model.environment),
-                  Screen.imports => ImportsScreen(model: model.imports),
-                  Screen.private => PrivateScreen(model: model.private),
-                },
+        bindings: model.leaving
+            ? const {}
+            : {
+                for (final (i, s) in Screen.values.indexed)
+                  for (final mac in [false, true])
+                    SingleActivator(_digits[i], control: !mac, meta: mac): () =>
+                        model.show(s),
+                for (final mac in [false, true])
+                  SingleActivator(
+                    LogicalKeyboardKey.keyO,
+                    control: !mac,
+                    meta: mac,
+                  ): model.chooseFolder,
+                if (model.screen == Screen.code && !model.choosing)
+                  for (final mac in [false, true])
+                    SingleActivator(
+                      LogicalKeyboardKey.keyS,
+                      control: !mac,
+                      meta: mac,
+                    ): model.code.save,
+              },
+        child: _Asked(
+          model: model,
+          child: _framed(
+            model.now,
+            model.changes.status,
+            Tokens.of(context),
+            folder: model.folder,
+            onFolder: model.folders == null
+                ? null
+                : model.choosing
+                ? (model.canKeep ? model.keepFolder : null)
+                : model.canChoose
+                ? model.chooseFolder
+                : null,
+            hasOthers: model.folders != null,
+            choosing: model.choosing,
+            tabs: model.choosing ? null : _Tabs(model: model),
+            child: model.choosing
+                ? FoldersScreen(model: model.folders!)
+                : switch (model.screen) {
+                    Screen.code => CodeScreen(model: model.code),
+                    Screen.changes => ChangesScreen(model: model.changes),
+                    Screen.branches => BranchesScreen(model: model.branches),
+                    Screen.agents => AgentsScreen(model: model.agents),
+                    Screen.environment => EnvScreen(model: model.environment),
+                    Screen.imports => ImportsScreen(model: model.imports),
+                    Screen.private => PrivateScreen(model: model.private),
+                  },
+          ),
         ),
       ),
     ),
@@ -83,6 +91,140 @@ class AppScreens extends StatelessWidget {
     LogicalKeyboardKey.digit6,
     LogicalKeyboardKey.digit7,
   ];
+}
+
+/// [child], and over it the question what to do with files that are not saved
+/// when the app is to close. Nothing under it can be used meanwhile.
+class _Asked extends StatelessWidget {
+  const _Asked({required this.model, required this.child});
+  final AppModel model;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => Stack(
+    fit: StackFit.expand,
+    children: [
+      ExcludeSemantics(
+        excluding: model.leaving,
+        child: ExcludeFocus(excluding: model.leaving, child: child),
+      ),
+      if (model.leaving) _Leave(model: model),
+    ],
+  );
+}
+
+class _Leave extends StatelessWidget {
+  const _Leave({required this.model});
+  final AppModel model;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = Tokens.of(context);
+    final here = model.unsavedHere;
+    final all = [
+      ...here,
+      for (final MapEntry(key: f, value: files)
+          in model.unsavedElsewhere.entries)
+        for (final p in files) '$p, in ${nameOf(f)}',
+    ];
+    const most = 6;
+    final what = [
+      model.safe
+          ? 'What you typed is kept on this computer, and is there when you '
+                'open the app again.'
+          : 'What you typed could not be kept anywhere else. Closing now '
+                'loses it.',
+      if (here.isNotEmpty && !model.canSaveAll)
+        'A file was changed by someone else too. Go back and choose which '
+            'version to keep, to save all of it.',
+    ].join(' ');
+    return CallbackShortcuts(
+      bindings: {const SingleActivator(LogicalKeyboardKey.escape): model.stay},
+      child: FocusScope(
+        autofocus: true,
+        child: ColoredBox(
+          // Over all of the window: it takes every press that is not for it.
+          color: const Color(0x99000000),
+          child: Center(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.all(16),
+              child: Semantics(
+                container: true,
+                explicitChildNodes: true,
+                scopesRoute: true,
+                namesRoute: true,
+                label: 'Before closing',
+                child: Container(
+                  constraints: const BoxConstraints(maxWidth: 520),
+                  padding: const EdgeInsets.all(20),
+                  decoration: BoxDecoration(
+                    color: t.panel,
+                    border: Border.all(color: t.edge),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: DefaultTextStyle(
+                    style: TextStyle(color: t.ink, fontSize: 14),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Semantics(
+                          header: true,
+                          child: Text(
+                            all.isEmpty
+                                ? 'Something you typed is not kept'
+                                : all.length == 1
+                                ? 'A file is not saved'
+                                : '${all.length} files are not saved',
+                            style: const TextStyle(
+                              fontSize: 18,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        for (final p in all.take(most))
+                          Text(p, style: TextStyle(fontFamily: mono)),
+                        if (all.length > most)
+                          Text('and ${all.length - most} more'),
+                        if (all.isNotEmpty) const SizedBox(height: 12),
+                        Text(what),
+                        const SizedBox(height: 16),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            Btn(
+                              'Save and close',
+                              id: AppModel.saveAndLeaveId,
+                              main: true,
+                              onPressed: model.canSaveAll
+                                  ? model.saveAndLeave
+                                  : null,
+                            ),
+                            Btn(
+                              model.leaveAnywayWords,
+                              id: AppModel.leaveAnywayId,
+                              onPressed: model.leaveAnyway,
+                            ),
+                            Btn(
+                              'Go back',
+                              id: AppModel.stayId,
+                              onPressed: model.stay,
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 /// The Changes screen alone.
