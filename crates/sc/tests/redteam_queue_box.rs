@@ -220,7 +220,9 @@ fn i142_a_box_in_which_nothing_started_passes_nothing() {
         let mut l = q
             .lander_with(LanderOpts { program, ..opts() }, None)
             .unwrap();
-        let e = l.step().err().expect("it landed");
+        let Err(e) = l.step() else {
+            panic!("it landed or was judged");
+        };
         assert!(
             matches!(&e, RepoError::Computer(why) if why.contains("without a word")),
             "{e}"
