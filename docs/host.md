@@ -416,8 +416,9 @@ the last good one was made.
   while anything is written to that disk. So people go on, and the host stops
   and starts as always; its log says that the backup is still not done. That
   other program may stay until the disk answers or the machine starts again.
-  Meanwhile no other backup is made there, and `restore` and `db restore`
-  find the data directory in use.
+  Meanwhile no other backup is made there: one waits `SC_LOCK_WAIT` seconds
+  (60 unless set) for another to end. `restore` and `db restore` find the data
+  directory in use.
 - **On any machine:** `restore` fills an empty data directory, before `setup`.
   The certificate authority comes along, so people's computers go on trusting
   this host; if the address changed, `sc host at` tells them. It ends with a

@@ -6,7 +6,7 @@ use sc_host::db::{Db, Settings};
 use sc_host::dir::{DataDir, RESTORING, Use};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 const LONG: Duration = Duration::from_secs(30);
@@ -334,11 +334,24 @@ fn t330_never_two_backups_at_once() {
     let (_t, p) = place();
     let (d, _db) = host(&p);
     let dir = d.sub(BACKUPS).unwrap();
-    let held = sc::lockfile::lock(&dir.join("backup.lock"), Duration::ZERO).unwrap();
-    assert!(matches!(
-        backup::backup(&d, Keep::default()),
-        Err(DbError::InUse(_))
-    ));
+    let held = sc::lockfile::lock(&dir.join("backup.lock"), LONG).unwrap();
+    let second = |wait: &str| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_sc-host"));
+        c.arg("--data").arg(&p).args(["db", "backup"]);
+        c.env("SC_LOCK_WAIT", wait).stderr(Stdio::piped());
+        c.stdout(Stdio::null()).spawn().unwrap()
+    };
+    let refused = second("0").wait_with_output().unwrap();
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("another backup"));
+    // It waits for one that is about to end. A host that was started again
+    // while its last backup was ending gave up, for an hour.
+    let mut waits = second("600");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(waits.try_wait().unwrap().is_none(), "it waits");
+    assert_eq!(backup::list(&d).unwrap().len(), 0, "and made none");
     drop(held);
+    assert!(waits.wait().unwrap().success());
+    assert_eq!(backup::list(&d).unwrap().len(), 1);
     backup::backup(&d, Keep::default()).unwrap();
 }

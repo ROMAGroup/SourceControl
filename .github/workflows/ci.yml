@@ -38,6 +38,20 @@ jobs:
           # Its own key leaves out the profiles, so a changed one was never saved.
           key: ${{ hashFiles('Cargo.toml') }}
       - run: cargo xtask check core
+  unit:
+    # Another part of `cargo xtask check`: the unit tests. One program has
+    # nearly all of them, and `check` waited for it.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install --no-self-update # the version in rust-toolchain.toml
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ hashFiles('Cargo.toml') }}
+      - run: cargo xtask check unit
   host:
     # Another part of `cargo xtask check`: the tests of the host's package.
     # With them `check` took 414 of its 300 seconds (2026-12-25).
@@ -198,7 +212,7 @@ jobs:
           SC_BIN: ${{ github.workspace }}/target/debug/sc
   budget:
     # Fails a run that breaks the time budgets (handbook: speed.md).
-    needs: [repo-standard, no-python, check, host, outside, queue, audit, ui, app]
+    needs: [repo-standard, no-python, check, unit, host, outside, queue, audit, ui, app]
     if: ${{ !cancelled() }}
     permissions:
       actions: read

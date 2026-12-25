@@ -208,8 +208,13 @@ fn all_tests(part: Option<Part>) -> Step {
             };
         }
     };
-    let jobs = std::thread::available_parallelism().map_or(2, |n| n.get());
-    let (failed, emptied) = run_binaries(bins, jobs);
+    let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+    // One file has nearly all the unit tests: by itself, with every core.
+    let (jobs, each) = match part {
+        Some(Part::Unit) => (1, cores),
+        _ => (cores, 1),
+    };
+    let (failed, emptied) = run_binaries(bins, jobs, each);
     let (mut outcome, note) = tests_outcome(failed, emptied);
     if let Some(note) = note {
         println!("\n{note}");
@@ -267,8 +272,10 @@ fn part_of_the_tests(root: &Path, part: Part) -> std::io::Result<Vec<String>> {
 /// The parts of the tests, one for each of CI's jobs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Part {
-    /// Everything in no other part.
+    /// The test files that are in no other part.
     Core,
+    /// The unit tests of every package but the host's.
+    Unit,
     /// The host's own package: its unit tests, and the test files that are in
     /// neither part below.
     Host,
@@ -282,6 +289,10 @@ enum Part {
 /// The folder and the package of [`Part::Host`].
 const HOST: &str = "sc-host";
 
+fn is_host(krate: &Path) -> bool {
+    krate.file_name().is_some_and(|n| n == HOST)
+}
+
 impl Part {
     /// The part a file of `krate`'s `tests` folder is in. One that cannot be
     /// read is where its package is, so it still runs.
@@ -292,7 +303,8 @@ impl Part {
             (true, _) => Part::Outside,
             (_, true) => Part::Queue,
             _ if text.contains("queue_run(") => Part::Queue,
-            _ => Part::of_unit_tests(krate),
+            _ if is_host(krate) => Part::Host,
+            _ => Part::Core,
         }
     }
 
@@ -300,10 +312,10 @@ impl Part {
     /// says: this file names the marks above, was taken for a queue test, and
     /// its own tests ran in no part (review of #143).
     fn of_unit_tests(krate: &Path) -> Part {
-        if krate.file_name().is_some_and(|n| n == HOST) {
+        if is_host(krate) {
             Part::Host
         } else {
-            Part::Core
+            Part::Unit
         }
     }
 
@@ -316,13 +328,13 @@ impl Part {
     }
 
     fn has_unit_tests(self) -> bool {
-        matches!(self, Part::Core | Part::Host)
+        matches!(self, Part::Unit | Part::Host)
     }
 
     /// The packages cargo looks in for one part, or for all tests.
     fn packages(part: Option<Part>) -> &'static [&'static str] {
         match part {
-            Some(Part::Core) => &["--workspace", "--exclude", HOST],
+            Some(Part::Core | Part::Unit) => &["--workspace", "--exclude", HOST],
             Some(Part::Host) => &["--package", HOST],
             _ => &["--workspace"],
         }
@@ -365,18 +377,20 @@ fn is_test_file(b: &TestBinary) -> bool {
 /// `rv_11_...` (1 s lock wait) lost its child, 3 of 6 local runs (seventh
 /// review of #72). No two binaries share a file, directory or variable;
 /// the shared thing was the CPU. One thread per binary keeps the total at
-/// the core count, as plain `cargo test` does.
-fn binary_command(bin: &TestBinary) -> Command {
+/// the core count, as plain `cargo test` does. More threads only where fewer
+/// binaries run at once.
+fn binary_command(bin: &TestBinary, threads: usize) -> Command {
     let mut c = Command::new(&bin.exe);
     c.env_remove(STARTED_FOR);
-    c.arg("--test-threads=1").current_dir(&bin.dir);
+    c.arg(format!("--test-threads={threads}"))
+        .current_dir(&bin.dir);
     c
 }
 
-/// Runs `bins`, `jobs` at a time, printing each binary's output whole when
+/// Runs `bins`, `jobs` at a time with `each` test threads, printing each binary's output whole when
 /// it ends. Returns how many failed (or did not start) and how many ran no
 /// test because every test was filtered out.
-fn run_binaries(bins: Vec<TestBinary>, jobs: usize) -> (usize, usize) {
+fn run_binaries(bins: Vec<TestBinary>, jobs: usize, each: usize) -> (usize, usize) {
     let queue = std::sync::Mutex::new(bins.into_iter());
     let failed = std::sync::atomic::AtomicUsize::new(0);
     let emptied = std::sync::atomic::AtomicUsize::new(0);
@@ -387,7 +401,7 @@ fn run_binaries(bins: Vec<TestBinary>, jobs: usize) -> (usize, usize) {
                 loop {
                     let next = queue.lock().unwrap().next();
                     let Some(bin) = next else { break };
-                    let out = binary_command(&bin).output();
+                    let out = binary_command(&bin, each).output();
                     let _held = print.lock().unwrap();
                     println!("     Running {} ({})", bin.target, bin.exe);
                     match out {
@@ -551,7 +565,7 @@ fn optional(name: &'static str, sub: &'static str, args: &[&str]) -> Step {
 }
 
 fn check(part: Option<Part>) -> Vec<Step> {
-    if let Some(Part::Host | Part::Outside | Part::Queue) = part {
+    if let Some(Part::Unit | Part::Host | Part::Outside | Part::Queue) = part {
         return vec![all_tests(part)];
     }
     vec![
@@ -752,11 +766,12 @@ fn main() -> ExitCode {
         "check" => match std::env::args().nth(2).as_deref() {
             None => check(None),
             Some("core") => check(Some(Part::Core)),
+            Some("unit") => check(Some(Part::Unit)),
             Some("host") => check(Some(Part::Host)),
             Some("outside") => check(Some(Part::Outside)),
             Some("queue") => check(Some(Part::Queue)),
             Some(other) => {
-                eprintln!("check takes core, host, outside, queue or nothing, not {other:?}");
+                eprintln!("check takes core, unit, host, outside, queue or nothing, not {other:?}");
                 return ExitCode::from(2);
             }
         },
@@ -920,10 +935,10 @@ mod tests {
         let part = |p| super::part_of_the_tests(&root, p).unwrap();
         let core = part(super::Part::Core);
         let host = part(super::Part::Host);
-        assert_eq!(core[..2], ["--lib", "--bins"]);
+        assert_eq!(part(super::Part::Unit), ["--lib", "--bins"]);
         assert_eq!(host[..2], ["--lib", "--bins"]);
         assert!(host.len() > 2);
-        let mut every = [&core[2..], &host[2..]].concat();
+        let mut every = [&core[..], &host[2..]].concat();
         every.extend(part(super::Part::Outside));
         every.extend(part(super::Part::Queue));
         every.retain(|a| a != "--test");
@@ -984,7 +999,11 @@ mod tests {
             ["--lib"].into_iter().chain(tests).map(Into::into).collect()
         };
         let run = |half: Vec<String>| super::those_to_run(bins(), Some(super::Part::Core), &half);
-        assert_eq!(run(half(&["a", "b"])).unwrap().len(), 3);
+        // The third holds unit tests, which are a part of their own.
+        assert_eq!(run(half(&["a", "b"])).unwrap().len(), 2);
+        let unit = super::those_to_run(bins(), Some(super::Part::Unit), &[]).unwrap();
+        assert_eq!(unit.len(), 1);
+        assert!(unit[0].target.ends_with("lib.rs"));
         for wrong in [&["a"][..], &["a", "b", "c"]] {
             assert!(run(half(wrong)).unwrap_err().contains("cargo built 2"));
         }
@@ -1001,7 +1020,7 @@ mod tests {
             exe: "x".into(),
             dir: ".".into(),
         };
-        let c = binary_command(&bin);
+        let c = binary_command(&bin, 1);
         let args: Vec<_> = c.get_args().collect();
         assert_eq!(args, ["--test-threads=1"]);
     }
@@ -1038,9 +1057,10 @@ mod tests {
                 bin("false"),
             ],
             2,
+            1,
         );
         assert_eq!((failed, emptied), (3, 0));
-        assert_eq!(run_binaries(vec![bin("true"), bin("true")], 3), (0, 0));
+        assert_eq!(run_binaries(vec![bin("true"), bin("true")], 3, 1), (0, 0));
     }
 
     use super::filtered_to_nothing;

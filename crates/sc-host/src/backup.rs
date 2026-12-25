@@ -170,14 +170,17 @@ fn room_for(dir: &Path, bytes: u64) -> Result<()> {
 pub(crate) const LOCK: &str = "backup.lock";
 
 /// Backups run one at a time, also from two programs; holding this means any
-/// partial file is left over from a run that was killed.
+/// partial file is left over from a run that was killed. Waits for another one
+/// like every other lock (`SC_LOCK_WAIT`): one that is about to end, or was
+/// killed when its host stopped, must not cost the next host its first backup,
+/// which it would try again only after an hour.
 pub(crate) fn only_one(dir: &Path) -> Result<sc::lockfile::Held> {
     let p = dir.join(LOCK);
     match dir::new_private_file(&p) {
         Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e.into()),
         _ => {}
     }
-    sc::lockfile::lock(&p, Duration::ZERO)?
+    sc::lockfile::lock(&p, sc::lockfile::wait()?)?
         .ok_or_else(|| DbError::InUse("another backup is being made: try again later".into()))
 }
 
