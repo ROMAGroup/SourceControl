@@ -868,10 +868,140 @@ fn t382_a_list_for_one_member_alone_is_not_passed_over_in_silence() {
     let said = bob.sc(&[&accept[..], &["--again"]].concat());
     assert!(said.contains("accepted: ada, bob, cy can read"), "{said}");
     writes_for(&bob, "bob", &[&ada, &cy], &[&mal]);
-    // Said once: the next one is not about that any more.
+    // The others know of it with that: the next one is not about it any more.
     ada.sc(&["private", "remove", "cy"]);
     bob.sc(&["pull"]);
     assert_eq!(members(&bob), ["ada", "bob"]);
+}
+
+/// Mal's list for bob and himself, far ahead of the others', which bob takes.
+fn a_list_for_bob(w: &World) -> [Computer; 4] {
+    let [ada, bob, cy, mal] = four(w);
+    let mut h = Hand::of(&mal);
+    let mals = Value::from(key(&mal));
+    h.members().retain(|n, _| n == "bob" || n == "mal");
+    for m in h.members().values_mut() {
+        m["by"] = serde_json::json!([mals]);
+    }
+    let n = h.kept["ring"]["number"].as_u64().unwrap();
+    h.kept["ring"]["number"] = (n + 50).into();
+    h.put();
+    mal.sc(&["private", "accept", &key(&mal)]);
+    bob.sc(&["pull"]);
+    assert_eq!(members(&bob), ["bob", "mal"]);
+    [ada, bob, cy, mal]
+}
+
+const BOBS: &str = "bob: there is a list from mal";
+
+/// `who` takes mal out, and is told of bob; until bob has done what it says,
+/// every such change ends so.
+fn is_told_of_bob(who: &Computer, bob: &Computer, mal: &Computer) {
+    let o = who.attempt(&["private", "remove", "mal"]);
+    let said = text(&o);
+    assert_eq!(o.status.code(), Some(1), "{said}");
+    assert!(said.contains(BOBS), "{said}");
+    who.sc(&["pull"]);
+    assert!(who.sc(&["private", "members"]).contains(BOBS));
+    let o = who.attempt(&["private", "remove", "cy"]);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    let hers = key(who);
+    let name = &who.person;
+    bob.sc(&["private", "accept", "--again", "--name", name, &hers]);
+    who.sc(&["pull"]);
+    assert!(!who.sc(&["private", "members"]).contains(BOBS));
+    writes_for(bob, "bob", &[who], &[mal]);
+}
+
+/// R1: she let somebody else in meanwhile, and was told then.
+#[test]
+fn t382_a_list_for_some_is_said_again_after_another_change() {
+    let w = studio();
+    let [ada, bob, _, mal] = a_list_for_bob(&w);
+    let zoe = member(&w, "zoe");
+    let said = ada.sc(&["private", "share", "zoe", &key(&zoe)]);
+    assert!(said.contains(BOBS), "{said}");
+    is_told_of_bob(&ada, &bob, &mal);
+}
+
+/// R1: she accepted her own key meanwhile, which said nothing.
+#[test]
+fn t382_a_list_for_some_is_said_after_accepting_ones_own_key() {
+    let w = studio();
+    let [ada, bob, _, mal] = a_list_for_bob(&w);
+    let said = ada.sc(&["private", "accept", "--name", "ada", &key(&ada)]);
+    assert!(said.contains(BOBS), "{said}");
+    is_told_of_bob(&ada, &bob, &mal);
+}
+
+/// R1: zoe came after it was made, and she is the one who takes mal out.
+#[test]
+fn t382_a_list_for_some_is_said_to_who_came_later() {
+    let w = studio();
+    let [ada, bob, _, mal] = a_list_for_bob(&w);
+    let zoe = member(&w, "zoe");
+    let_in(&zoe, &ada);
+    is_told_of_bob(&zoe, &bob, &mal);
+}
+
+/// Mal has a list with dan alone before ada lets dan in.
+#[test]
+fn t382_a_list_for_somebody_who_comes_in_later_is_said() {
+    let w = studio();
+    let [ada, _, _, mal] = four(&w);
+    let dan = member(&w, "dan");
+    let mut h = Hand::of(&mal);
+    let mals = Value::from(key(&mal));
+    h.members().retain(|n, _| n == "mal");
+    h.members()["mal"]["by"] = serde_json::json!([mals]);
+    h.put();
+    mal.sc(&["private", "share", "dan", &key(&dan)]);
+    ada.sc(&["pull"]);
+    let said = ada.sc(&["private", "share", "dan", &key(&dan)]);
+    assert!(said.contains("dan: there is a list from mal"), "{said}");
+}
+
+/// While a member has made another list that bob did not settle, his `sc push`
+/// sends no private file. Both answers are his to give, and each ends it.
+#[test]
+fn t382_nothing_private_is_sent_while_two_lists_differ() {
+    for hers_is_right in [true, false] {
+        let w = studio();
+        let [ada, bob, _, mal] = four(&w);
+        let hers = Hand::of(&ada);
+        let mut far = Hand::of(&mal);
+        far.kept["ring"]["number"] = 60.into();
+        far.put();
+        mal.sc(&["private", "accept", &key(&mal)]);
+        for c in [&ada, &bob] {
+            c.sc(&["pull"]);
+        }
+        // As if she had not been able to read it.
+        let mut h = Hand::of(&ada);
+        h.kept["ring"] = hers.kept["ring"].clone();
+        h.put();
+        ada.sc(&["private", "remove", "mal"]);
+
+        bob.work("public.txt");
+        bob.write("design/bob.txt", "is it for mal?");
+        bob.sc(&["commit", "-m", "b"]);
+        let (adas, bobs) = (key(&ada), key(&bob));
+        let said = refused(&bob, &["push"]);
+        for what in ["nothing was sent: ada made another list", &adas, &bobs] {
+            assert!(said.contains(what), "{said}");
+        }
+        mal.sc(&["pull"]);
+        assert!(mal.has("public.txt") && !mal.has("design/bob.txt"));
+        match hers_is_right {
+            true => bob.sc(&["private", "accept", "--name", "ada", &adas]),
+            false => bob.sc(&["private", "accept", &bobs]),
+        };
+        bob.sc(&["push"]);
+        ada.sc(&["pull"]);
+        assert_eq!(ada.read("design/bob.txt"), "is it for mal?");
+        mal.sc(&["pull"]);
+        assert_eq!(mal.has("design/bob.txt"), !hers_is_right);
+    }
 }
 
 static JUNK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

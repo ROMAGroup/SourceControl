@@ -643,7 +643,7 @@ impl Repo {
         {
             // The host was put back, or this is another one: what stands
             // where says nothing about what this person saw.
-            (k.at, k.told) = (0, 0);
+            k.at = 0;
         }
         let from = mine.as_ref().map_or(0, |k| k.at);
         self.go_up(v, me, tree, &mut mine, from, found)?;
@@ -693,9 +693,26 @@ impl Repo {
     ) -> Result<()> {
         let known = ring::known(v, &self.id)?;
         found.other = None;
+        // Before this person's first ring there is nothing they could know of,
+        // but for what they are told with it.
+        let (mut begun, mut before) = (from > 0, Vec::new());
         for p in places(tree) {
             if p <= from {
                 continue;
+            }
+            let there = self.ring_there(tree, p, me)?;
+            match mine {
+                _ if there.is_some() => begun = true,
+                Some(k) if begun => {
+                    let all: Vec<Person> = k.ring.members.values().map(|m| m.key).collect();
+                    for (who, by) in self.not_for(tree, p, me, all.into_iter())? {
+                        if k.name_of(by).is_some() {
+                            k.doubt(who, by);
+                        }
+                    }
+                }
+                None => before.push(p),
+                Some(_) => {}
             }
             let Some((maker, number)) = self.ring_hint(tree, p, me.public)? else {
                 continue;
@@ -717,7 +734,7 @@ impl Repo {
                 }
                 continue;
             }
-            let (Some(id), Some((_, r))) = (body_of(tree, p), self.ring_there(tree, p, me)?) else {
+            let (Some(id), Some((_, r))) = (body_of(tree, p), there) else {
                 continue;
             };
             match mine {
@@ -734,7 +751,15 @@ impl Repo {
                 Some(k) if number == have => k.beside(&r, maker),
                 Some(k) if k.renamed_in(&r) => found.stranger = Some(maker),
                 _ => {
-                    let (k, news) = Kept::step(mine.take(), r, maker, id, p);
+                    let first = mine.is_none();
+                    let (mut k, news) = Kept::step(mine.take(), r, maker, id, p);
+                    if first {
+                        let all: Vec<Person> = k.ring.members.values().map(|m| m.key).collect();
+                        for p in before.drain(..) {
+                            let there = self.not_for(tree, p, me, all.iter().copied())?;
+                            k.doubt_before(maker, &there);
+                        }
+                    }
                     if maker != me.public {
                         found.news.extend(news);
                     }
@@ -772,36 +797,50 @@ impl Repo {
         Ok(false)
     }
 
-    /// Who may go by another list than this person, and who made that one: a
-    /// member made a ring that is for another member, and does not open for
-    /// this person as it does for whoever is in it. That can be someone who
-    /// hides from them that others were taken out or let in; it can also be
-    /// bytes that anybody made up. Only those not named before.
-    pub fn doubts(&self, me: &Me, kept: &Kept) -> Result<Vec<(String, String)>> {
+    /// Looks at all places for rings for those that `kept` has and `had` had not
+    /// ([`Kept::doubt`]): what was made for them before they were let in.
+    pub fn look_back(&self, me: &Me, had: Option<&Kept>, kept: &mut Kept) -> Result<()> {
         let tree = self.sealed_tree(self.sealed_tip()?.as_deref())?;
-        let mut out = BTreeSet::new();
-        // Before this person's first ring there is nothing they could know of.
+        let members = kept.ring.members.values().map(|m| m.key);
+        let new: Vec<Person> = members
+            .filter(|p| had.is_some_and(|h| !h.ring.has(*p)))
+            .collect();
         let mut begun = false;
         for p in places(&tree) {
-            if self.ring_there(&tree, p, me)?.is_some() {
+            if new.is_empty() {
+                break;
+            } else if self.ring_there(&tree, p, me)?.is_some() {
                 begun = true;
-                continue;
-            }
-            if !begun || p <= kept.told {
-                continue;
-            }
-            for (name, m) in &kept.ring.members {
-                if m.key != me.public
-                    && let Some((maker, _)) = self.ring_hint(&tree, p, m.key)?
-                    && maker != me.public
-                    && maker != m.key
-                    && let Some(by) = kept.name_of(maker)
-                {
-                    out.insert((name.clone(), by.to_string()));
+            } else if begun {
+                for (who, by) in self.not_for(&tree, p, me, new.iter().copied())? {
+                    if kept.name_of(by).is_some() {
+                        kept.doubt(who, by);
+                    }
                 }
             }
         }
-        Ok(out.into_iter().collect())
+        Ok(())
+    }
+
+    /// For whom among `people` the ring at `place` is, which does not open for
+    /// `me`, each with who says to have made it.
+    fn not_for(
+        &self,
+        tree: &BTreeMap<String, String>,
+        place: u64,
+        me: &Me,
+        people: impl Iterator<Item = Person>,
+    ) -> Result<Vec<(Person, Person)>> {
+        let mut out = Vec::new();
+        for who in people.filter(|p| *p != me.public) {
+            if let Some((by, _)) = self.ring_hint(tree, place, who)?
+                && by != me.public
+                && by != who
+            {
+                out.push((who, by));
+            }
+        }
+        Ok(out)
     }
 
     /// Who seems to have taken this person out: a member made a newer ring than
@@ -1650,7 +1689,9 @@ mod tests {
         fn change(&self, host: &Someone, f: impl Fn(&Kept, &Me) -> Changed) -> u64 {
             let ring = f(&self.kept().unwrap(), &self.me).unwrap();
             let (id, place) = self.send(host, Some(&ring), &[]).unwrap().ring.unwrap();
-            let k = Kept::step(self.kept(), ring, self.me.public, &id, place).0;
+            let had = self.kept();
+            let mut k = Kept::step(had.clone(), ring, self.me.public, &id, place).0;
+            self.r.look_back(&self.me, had.as_ref(), &mut k).unwrap();
             k.keep(&self.v).unwrap();
             place
         }
@@ -1676,6 +1717,14 @@ mod tests {
 
         fn kept(&self) -> Option<Kept> {
             Kept::find(&self.v, self.r.id()).unwrap()
+        }
+
+        /// Who may go by another list, and who made it.
+        fn doubts(&self) -> Vec<String> {
+            let all = self.kept().unwrap().doubts(self.me.public);
+            all.into_iter()
+                .map(|(n, by)| format!("{n} by {by}"))
+                .collect()
         }
 
         fn name(&self) -> String {
@@ -2357,8 +2406,7 @@ mod tests {
             if way == 0 {
                 assert_eq!(bob.who(), "4 bob eve");
             }
-            let doubts = ada.r.doubts(&ada.me, &ada.kept().unwrap()).unwrap();
-            assert_eq!(doubts, [("bob".to_string(), "eve".to_string())], "{way}");
+            assert_eq!(ada.doubts(), ["bob by eve"], "{way}");
             if way == 2 {
                 // Told by ada while mal is still in, bob goes on from hers, and
                 // the one before it does not take him back.
@@ -2372,18 +2420,14 @@ mod tests {
                 continue;
             }
             ada.takes_out(&host, &mal);
-            let kept = ada.kept().unwrap();
-            let doubts = ada.r.doubts(&ada.me, &kept).unwrap();
-            assert_eq!(doubts, [("bob".to_string(), "eve".to_string())], "{way}");
-            // Said once.
-            let mut told = kept.clone();
-            told.told = kept.at;
-            assert!(ada.r.doubts(&ada.me, &told).unwrap().is_empty());
+            // Said until bob has settled it, whatever ada does meanwhile.
+            ada.change(&host, |k, _| k.again());
+            assert_eq!(ada.doubts(), ["bob by eve"], "{way}");
 
             let found = bob.take(&host, None);
             match way {
                 0 => assert_eq!(found.stranger, Some(ada.me.public)),
-                1 => assert_eq!((bob.who().as_str(), found.other), ("6 ada bob", None)),
+                1 => assert_eq!((bob.who().as_str(), found.other), ("7 ada bob", None)),
                 _ => {
                     assert_eq!(bob.who(), "1003 ada bob eve");
                     assert_eq!(found.other, Some(ada.me.public));
@@ -2399,14 +2443,150 @@ mod tests {
                 };
                 bob.take(&host, Some(again));
             }
-            assert_eq!(bob.who(), "6 ada bob", "{way}");
+            assert_eq!(bob.who(), "7 ada bob", "{way}");
             // It lasts, and mal's next one counts for nobody.
             mal.change(&host, |k, _| k.again());
             for p in [&ada, &bob] {
                 p.take(&host, None);
-                assert_eq!(p.who(), "6 ada bob");
+                assert_eq!(p.who(), "7 ada bob");
             }
+            // Bob's next ring settles it, also for who comes now.
+            bob.change(&host, |k, _| k.again());
+            ada.take(&host, None);
+            assert_eq!(ada.who(), "8 ada bob");
+            assert!(ada.doubts().is_empty() && bob.doubts().is_empty(), "{way}");
+            let cy = someone("cy", Some(ada.r.id()));
+            cy.trusts(&ada);
+            ada.lets_in(&host, &cy);
+            cy.take(&host, None);
+            assert!(cy.doubts().is_empty(), "{way}");
         }
+    }
+
+    /// Nothing that anybody but bob does ends the doubt about him, and whoever
+    /// comes later is told of it.
+    #[test]
+    fn t382_a_doubt_stays_until_the_one_it_is_about_settles_it() {
+        let [ada, bob, mal, host] = three();
+        for_bob_alone(&mal, &bob, &host);
+        let zoe = someone("zoe", Some(ada.r.id()));
+        zoe.trusts(&ada);
+        ada.take(&host, None);
+        ada.lets_in(&host, &zoe);
+        ada.change(&host, |k, _| k.again());
+        // Also when it is made anew from what the host has.
+        for p in [&ada, &zoe] {
+            p.take(&host, None);
+            p.take(&host, None);
+            assert_eq!(p.doubts(), ["bob by eve"], "{}", p.name());
+        }
+        // Zoe's own rings carry it on, and mal's do not take it away.
+        let yan = someone("yan", Some(ada.r.id()));
+        yan.trusts(&zoe);
+        zoe.lets_in(&host, &yan);
+        mal.take(&host, None);
+        let mut r = mal.kept().unwrap().again().unwrap();
+        r.clear_doubts();
+        mal.send(&host, Some(&r), &[]).unwrap();
+        for p in [&ada, &zoe, &yan] {
+            p.take(&host, None);
+            assert_eq!(p.doubts(), ["bob by eve"], "{}", p.name());
+        }
+        zoe.takes_out(&host, &mal);
+        yan.take(&host, None);
+        for p in [&zoe, &yan] {
+            assert_eq!(p.doubts(), ["bob by eve"], "{}", p.name());
+        }
+        // Bob is gone, and with him the doubt.
+        zoe.takes_out(&host, &bob);
+        yan.take(&host, None);
+        assert!(zoe.doubts().is_empty() && yan.doubts().is_empty());
+    }
+
+    /// Mal let zoe in, so what she knows of before is his word. Once he is out,
+    /// what he made for others before is a doubt.
+    #[test]
+    fn t382_who_came_on_the_word_of_somebody_gone_doubts_what_they_made() {
+        let [ada, bob, mal, host] = three();
+        for_bob_alone(&mal, &bob, &host);
+        let zoe = someone("zoe", Some(ada.r.id()));
+        zoe.trusts(&mal);
+        mal.lets_in(&host, &zoe);
+        zoe.take(&host, None);
+        assert!(zoe.doubts().is_empty(), "what ada made is no doubt");
+        zoe.change(&host, |k, me| k.without(me, "eve", &keep(&["ada", "bob"])));
+        assert_eq!(zoe.doubts(), ["bob by eve"]);
+        ada.take(&host, None);
+        assert_eq!(ada.doubts(), ["bob by eve"]);
+    }
+
+    /// The same without anything hidden: not once bob made a ring himself, and
+    /// not of what others made when she began on ada's word.
+    #[test]
+    fn t382_who_came_later_doubts_nobody_without_a_reason() {
+        for bob_settles in [true, false] {
+            let [ada, bob, eve, host] = three();
+            eve.change(&host, |k, _| k.again());
+            for p in [&ada, &bob] {
+                p.take(&host, None);
+            }
+            let zoe = someone("zoe", Some(ada.r.id()));
+            let first = if bob_settles { &eve } else { &ada };
+            zoe.trusts(first);
+            first.lets_in(&host, &zoe);
+            if bob_settles {
+                for p in [&bob, &ada] {
+                    p.take(&host, None);
+                    p.change(&host, |k, _| k.again());
+                }
+            }
+            zoe.take(&host, None);
+            zoe.change(&host, |k, me| k.without(me, "eve", &keep(&["ada", "bob"])));
+            assert_eq!(zoe.doubts(), Vec::<String>::new(), "{bob_settles}");
+        }
+    }
+
+    /// Mal has a list with bob before the others let bob in.
+    #[test]
+    fn t382_a_list_for_somebody_who_is_let_in_only_later_is_found() {
+        let [ada, _, mal, host] = three();
+        let dan = someone("dan", Some(ada.r.id()));
+        dan.trusts(&mal);
+        let k = mal.kept().unwrap();
+        let r = k.with(&mal.me, "dan", dan.me.public, &Choice::default());
+        let mut r = r.unwrap();
+        r.number = 60;
+        hidden(&mal, &host, &r, &[&ada]);
+        dan.take(&host, None);
+        ada.take(&host, None);
+        assert!(!ada.who().contains("dan"));
+        ada.lets_in(&host, &dan);
+        assert!(
+            ada.doubts().contains(&"dan by eve".into()),
+            "{:?}",
+            ada.doubts()
+        );
+    }
+
+    /// `ring` by `mal`, without the parts for `not`.
+    fn hidden(mal: &Someone, host: &Someone, ring: &Ring, not: &[&Someone]) {
+        let sent = mal.send(host, Some(ring), &[]).unwrap();
+        let mut tree = host.tree();
+        for p in not {
+            tree.remove(&part_of(sent.ring.as_ref().unwrap().1, p.me.public));
+        }
+        host.at(host.r.sealed_parent().unwrap().as_deref());
+        host.put_tree(&tree);
+    }
+
+    /// Mal shows bob a list that the others cannot read, far ahead of theirs.
+    fn for_bob_alone(mal: &Someone, bob: &Someone, host: &Someone) {
+        let k = mal.kept().unwrap();
+        let mut r = k.without(&mal.me, "ada", &keep(&["bob"])).unwrap();
+        r.number += 50;
+        hidden(mal, host, &r, &[]);
+        bob.take(host, None);
+        assert_eq!(bob.who(), "54 bob eve");
     }
 
     fn keep(names: &[&str]) -> Choice {
@@ -2431,10 +2611,12 @@ mod tests {
             p.take(&host, None);
             assert_eq!(p.who(), "5 ada bob cy");
             let mut k = p.kept().unwrap();
-            assert!(p.r.doubts(&p.me, &k).unwrap().is_empty(), "{}", p.name());
+            assert!(k.doubts(p.me.public).is_empty(), "{}", p.name());
             // Nor of what was there before they came, on another host too.
-            k.told = 0;
-            assert!(p.r.doubts(&p.me, &k).unwrap().is_empty(), "{}", p.name());
+            k.at = 0;
+            k.keep(&p.v).unwrap();
+            p.take(&host, None);
+            assert!(p.doubts().is_empty(), "{}", p.name());
         }
     }
 

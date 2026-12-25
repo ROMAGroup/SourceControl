@@ -168,10 +168,16 @@ and stops nothing else.
 - Packs that came after such a backup are sent again by whoever still has them,
   with their next push. Whoever sends a commit that nobody there can open, a
   damaged one for example, sends a note in its place, and says so.
-- A member can tell one person another list than the rest. `sc` finds that when
-  someone is taken out, and says it, but cannot see from outside who took which
-  list. A member can also let in a second key of their own, and have that one take
-  them out: then it stays, on its own word. `sc` says both when it happens.
+- A member can tell one person another list than the rest. `sc` finds that, but
+  cannot see from outside who took which list. It says so with every change,
+  and `remove` ends with an error, until that person has run `sc private accept`
+  with the key of somebody on the right list. The next `sc pull` of the others
+  takes that in. Whoever comes later is told as well. Meanwhile, whoever sees
+  that a member made another list than theirs sends no private files until they
+  have said which one counts. Someone who may push can cause the first with
+  made-up bytes; it is settled the same way.
+- A member can let in a second key of their own, and have that one take them
+  out: then it stays, on its own word. `sc` says it when it happens.
 - Any member can take any other out. The rest see who did.
 - Commits by `sc` of before: a member can give two people different lists for one
   of those, on a host that does not have it yet.

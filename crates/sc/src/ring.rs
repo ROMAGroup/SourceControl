@@ -295,6 +295,10 @@ pub struct Ring {
     keys: Vec<RingKey>,
     /// By name.
     pub members: BTreeMap<String, Member>,
+    /// Members who may go by another list, each with who made that one. It goes
+    /// from ring to ring, also to whoever comes later and cannot see it, until
+    /// that member makes a ring that the others go along ([`Kept::step`]).
+    doubts: BTreeMap<Person, Person>,
 }
 
 /// Whether `name` is one that people can tell apart from others on any screen
@@ -339,6 +343,7 @@ impl Ring {
             number: 1,
             keys: Vec::new(),
             members: BTreeMap::from([(tidy(name), own)]),
+            doubts: BTreeMap::new(),
         };
         r.new_key(me.public)?;
         Ok(r)
@@ -414,6 +419,11 @@ impl Ring {
                 return Err(bad(format!("nobody here answers for {name}")));
             }
         }
+        if !self.doubts.keys().all(|p| keys.contains(p)) {
+            return Err(bad(
+                "the list of who can read the private files does not read",
+            ));
+        }
         Ok(())
     }
 
@@ -442,6 +452,12 @@ impl Ring {
             r.members.iter().map(|(n, m)| (n.clone(), m.key)).collect()
         };
         people(self) == people(other) && keys(self) == keys(other)
+    }
+
+    /// As someone may send it who hides them.
+    #[cfg(test)]
+    pub fn clear_doubts(&mut self) {
+        self.doubts.clear();
     }
 
     /// Whether there are more keys than a ring may have.
@@ -671,8 +687,9 @@ pub struct Kept {
     pub log: Vec<(u64, String)>,
     /// Where the newest of them is on the host. 0: not known.
     pub at: u64,
-    /// Up to where they were told of lists that others may have been given.
-    pub told: u64,
+    /// For whom the person whose word they began with had made rings before,
+    /// which they cannot read. It says nothing, unless that person goes.
+    before: BTreeMap<Person, Person>,
 }
 
 /// Which change to make to a ring besides the first one named.
@@ -773,6 +790,14 @@ impl Kept {
             };
             *m = Member::of(m.key, by);
         }
+        // Whoever makes a ring that this person goes along goes by the same one.
+        let doubts = was.iter().flat_map(|w| &w.doubts).chain(&ring.doubts);
+        let doubts = doubts.filter(|(p, _)| **p != maker && people.contains(p));
+        let mut all = BTreeMap::new();
+        for (p, by) in doubts {
+            all.entry(*p).or_insert(*by);
+        }
+        new.doubts = all;
         let mut k = had.unwrap_or_else(|| Kept {
             ring: ring.clone(),
             all: ring.keys.clone(),
@@ -780,7 +805,7 @@ impl Kept {
             line: Vec::new(),
             log: Vec::new(),
             at: 0,
-            told: at,
+            before: BTreeMap::new(),
         });
         let by = ring.name_of(maker).unwrap_or("someone").to_string();
         for (name, m) in &k.ring.members {
@@ -802,6 +827,12 @@ impl Kept {
         if new.keys.len() + lacking.len() <= MAX_KEYS {
             new.keys.splice(0..0, lacking);
         }
+        k.before.remove(&maker);
+        for (p, by) in &k.before {
+            if people.contains(p) && !people.contains(by) {
+                new.doubts.entry(*p).or_insert(*by);
+            }
+        }
         k.ring = new;
         k.line.push(id.into());
         let long = k.line.len().saturating_sub(LINE);
@@ -812,6 +843,34 @@ impl Kept {
         let long = k.log.len().saturating_sub(LOG);
         k.log.drain(..long);
         (k, news)
+    }
+
+    /// Notes that there is a ring from `by` for `who`, a member, that this person
+    /// cannot read.
+    pub fn doubt(&mut self, who: Person, by: Person) {
+        if self.ring.has(who) {
+            self.ring.doubts.insert(who, by);
+        }
+    }
+
+    /// The same of what was there when this person began, on the word of
+    /// `first`: what others made then, `first` could read and has said.
+    pub fn doubt_before(&mut self, first: Person, rings: &[(Person, Person)]) {
+        let theirs = rings.iter().filter(|(_, by)| *by == first);
+        self.before.extend(theirs.take(MAX_KEYS).copied());
+    }
+
+    /// Who may go by another list than this person, `me`, and who made that
+    /// one. That can be someone who hides that others were taken out or let in;
+    /// it can also be bytes that anybody made up. It ends when they make a
+    /// ring on top of this person's list, as [`crate::remote::Remote::accept`]
+    /// does.
+    pub fn doubts(&self, me: Person) -> Vec<(String, String)> {
+        let all = self.ring.doubts.iter().filter(|(p, _)| **p != me);
+        let name = |p: &Person| self.name_of(*p).map_or_else(|| p.short(), String::from);
+        let mut all: Vec<_> = all.map(|(p, by)| (name(p), name(by))).collect();
+        all.sort();
+        all
     }
 
     /// Takes the keys of `other`, made by `maker`, that are lacking here.
@@ -957,6 +1016,7 @@ impl Kept {
             return Err(RingError::Others(others.map(say).collect()));
         }
         r.members.retain(|_, m| !all.contains(&m.key));
+        r.doubts.retain(|p, _| !all.contains(p));
         for m in r.members.values_mut() {
             if m.rests_on(&all) {
                 *m = Member::of(m.key, [me.public]);
@@ -1288,6 +1348,7 @@ mod tests {
             number: LAST,
             keys: (0..MAX_KEYS).map(key).collect(),
             members: all.iter().enumerate().map(member).collect(),
+            doubts: all.iter().map(|p| (*p, ada.public)).collect(),
         }
     }
 
@@ -1304,7 +1365,7 @@ mod tests {
         let mine = &s.each.iter().find(|e| e.0 == ada.public).unwrap().1;
         assert!(open(&ada, &id, mine, &s.all).unwrap().1 == r);
         type Change<'a> = (&'a str, &'a dyn Fn(&mut Ring));
-        let changes: [Change; 9] = [
+        let changes: [Change; 10] = [
             ("a key", &|r| r.new_key(ada.public).unwrap()),
             ("a member", &|r| {
                 let m = Member::of(me().public, [ada.public]);
@@ -1321,6 +1382,10 @@ mod tests {
             }),
             ("a stranger's word", &|r| {
                 r.members.values_mut().next().unwrap().by = BTreeSet::from([me().public]);
+            }),
+            ("a stranger who is doubted", &|r| {
+                r.doubts.pop_first();
+                r.doubts.insert(me().public, ada.public);
             }),
             ("a number", &|r| r.number += 1),
             ("no keys", &|r| r.keys.clear()),

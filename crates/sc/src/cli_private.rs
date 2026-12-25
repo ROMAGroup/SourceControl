@@ -184,7 +184,7 @@ fn say_doubts(doubts: &[(String, String)], me: &str, mine: Option<Person>) {
     }
     let key = mine.map_or_else(String::new, |k| k.to_string());
     println!(
-        "That cannot be told from here, and whoever goes by another list may go on writing for the wrong people. Each of them runs this, which says who can read:\n\n  sc private accept --name {me} {key}"
+        "That cannot be told from here, and whoever goes by another list may go on writing for the wrong people. Each of them runs this, which says who can read, and `sc private members` stops saying it here after your next `sc pull`:\n\n  sc private accept --name {me} {key}"
     );
 }
 
@@ -234,13 +234,15 @@ fn run_inner(cmd: PrivateCmd, by: &By) -> Res<ExitCode> {
             let who = Person::read(&key)?;
             let (r, remote) = here()?;
             let v = vault()?;
-            let (found, notes) = or_notes(&remote, remote.accept(&r, &name, who, again, by, &v))?;
-            say(&notes);
+            let (found, done) = or_notes(&remote, remote.accept(&r, &name, who, again, by, &v))?;
+            say(&done.notes);
             accepted(&r, &v, &name, who, &found)?;
+            say_doubts(&done.doubts, &own_name(&r, &v)?, done.mine);
         }
         PrivateCmd::Members { json } => {
             let (r, _) = here()?;
-            let kept = Kept::find(&vault()?, r.id())?
+            let v = vault()?;
+            let kept = Kept::find(&v, r.id())?
                 .ok_or("you cannot read this repository's private files (or it has none yet)")?;
             let ring = &kept.ring;
             if json {
@@ -262,6 +264,8 @@ fn run_inner(cmd: PrivateCmd, by: &By) -> Res<ExitCode> {
                 for (time, what) in kept.log.iter().rev().take(10) {
                     println!("  {}  {what}", sc::repo::utc_time(*time));
                 }
+                let me = Me::in_vault(&v)?.public;
+                say_doubts(&kept.doubts(me), &own_name(&r, &v)?, Some(me));
             }
         }
         PrivateCmd::Remove { name, rest } => {

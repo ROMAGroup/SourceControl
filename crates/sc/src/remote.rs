@@ -128,7 +128,7 @@ pub struct Done {
     /// should know.
     pub notes: Vec<String>,
     /// Members who may go by another list, each with who made that one
-    /// ([`Repo::doubts`]).
+    /// ([`Kept::doubts`]).
     pub doubts: Vec<(String, String)>,
 }
 
@@ -529,6 +529,17 @@ impl Remote {
             let found = self.take_private(repo, by, v, None)?;
             out.notes.extend(self.said(repo, v, &found)?);
             let had = Kept::find(v, repo.id()).map_err(RepoError::from)?;
+            // Until they say which list counts, no file goes to whoever the
+            // other one is without. Either answer is one command of their own.
+            if change.is_none()
+                && let (Some(k), Some(p)) = (&had, found.other)
+            {
+                return Err(RemoteError::Setup(format!(
+                    "nothing was sent: {0} made another list of who can read the private files than the one you go by. Ask {0}. If theirs is right: `sc private accept --name {0} {p}`; if yours is: `sc private accept {1}`",
+                    k.name_of(p).unwrap_or("someone"),
+                    me.public
+                )));
+            }
             let (mut ring, new) = match (&had, &by.person) {
                 (Some(k), _) => match change {
                     Some(f) => (f(k, &me).map_err(RepoError::from)?, true),
@@ -605,12 +616,12 @@ impl Remote {
                     ));
                 }
                 if let Some((id, place)) = &sent.ring {
-                    let mut kept = Kept::step(had, ring, me.public, id, *place).0;
+                    let mut kept = Kept::step(had.clone(), ring, me.public, id, *place).0;
                     kept.keep(v).map_err(RepoError::from)?;
                     if change.is_some() {
-                        out.doubts = repo.doubts(&me, &kept)?;
-                        kept.told = *place;
+                        repo.look_back(&me, had.as_ref(), &mut kept)?;
                         kept.keep(v).map_err(RepoError::from)?;
+                        out.doubts = kept.doubts(me.public);
                     }
                 }
                 repo.note_sent(&sent)?;
@@ -662,7 +673,8 @@ impl Remote {
     /// Takes the ring that `who`, called `name`, sealed for this person. With
     /// their own key it is theirs that counts: they begin one if they have
     /// none, whoever put something there before, and send it again if the host
-    /// lost it. `again`: also if someone took them out since.
+    /// lost it. `again`: also if someone took them out since. Whoever had a list
+    /// before sends the one they go by now, so that the others know it.
     pub fn accept(
         &self,
         repo: &Repo,
@@ -671,11 +683,11 @@ impl Remote {
         again: bool,
         by: &By,
         v: &Vault,
-    ) -> Result<(Absorbed, Vec<String>)> {
+    ) -> Result<(Absorbed, Done)> {
+        let same = |k: &Kept, _: &Me| k.again();
         if who == Me::in_vault(v).map_err(RepoError::from)?.public {
-            let same = |k: &Kept, _: &Me| k.again();
             let done = self.send_private(repo, &[], by, v, Some(&same), true)?;
-            return Ok((Absorbed::default(), done.notes));
+            return Ok((Absorbed::default(), done));
         }
         if by.agent.is_some() {
             return Err(RemoteError::Setup(
@@ -683,10 +695,21 @@ impl Remote {
             ));
         }
         ring::trust(v, repo.id(), name, who).map_err(RepoError::from)?;
+        let had = Kept::find(v, repo.id()).map_err(RepoError::from)?;
         let found = self.take_private(repo, by, v, Some(Accept { who, again }))?;
         let notes = self.said(repo, v, &found)?;
         repo.fill_private(v)?;
-        Ok((found, notes))
+        let mut done = Done::default();
+        if had.is_some() && found.taken_out_by.is_none() {
+            match self.send_private(repo, &[], by, v, Some(&same), false) {
+                Ok(sent) => done = sent,
+                Err(e) => done.notes.push(format!(
+                    "the others could not be told that you go by this list now, so do it once more later: {e}"
+                )),
+            }
+        }
+        done.notes.splice(0..0, notes);
+        Ok((found, done))
     }
 
     /// `private_sent`: what its commits have of private files is there.
