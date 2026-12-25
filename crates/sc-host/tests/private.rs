@@ -1284,6 +1284,50 @@ fn t385_a_clone_of_such_a_main_and_an_undo_lose_nothing() {
     }
 }
 
+/// The key to all that others share with a person, and the keys of each
+/// repository, are entries of the vault too. No command writes them out.
+#[test]
+fn t387_nobody_reads_a_persons_key_out_of_a_vault_by_hand() {
+    let w = studio();
+    let ada = started(&w);
+    let (vault, its_key) = (
+        ada.home.join("settings/vault"),
+        ada.home.join("settings/vault.key"),
+    );
+    let key = sc::config::load_key(&its_key).unwrap();
+    let v = sc::vault::Vault::open(&vault, &key).unwrap();
+    let names: Vec<String> = v.list().unwrap().into_iter().map(|e| e.name).collect();
+    for kind in ["sc-person/key", "sc-ring/", "sc-repo/"] {
+        assert!(names.iter().any(|n| n.starts_with(kind)), "{names:?}");
+    }
+    let env = [
+        ("SC_VAULT_DIR", vault.to_str().unwrap()),
+        ("SC_VAULT_KEY_FILE", its_key.to_str().unwrap()),
+    ];
+    let out = ada.home.join("out");
+    for name in &names {
+        for who in [&[][..], &["--agent", "bot"]] {
+            for to in [&[][..], &["--out", out.to_str().unwrap()]] {
+                let args = [who, &["vault", "get", name], to].concat();
+                let o = ada.try_with(&env, "", &args);
+                assert!(!o.status.success(), "{name}");
+                assert!(text(&o).contains("begin with sc-"), "{name}");
+                assert!(o.stdout.is_empty() && !out.exists(), "{name}");
+            }
+        }
+    }
+    // Nor does a command that lists or checks them say more than names.
+    for args in [&["vault", "list", "--json"][..], &["vault", "verify"]] {
+        let o = ada.try_with(&env, "", args);
+        assert!(o.status.success(), "{}", text(&o));
+        for name in &names {
+            let mut what = Vec::new();
+            v.get(name, &mut what).unwrap();
+            assert!(!o.stdout.windows(what.len()).any(|x| x == what), "{name}");
+        }
+    }
+}
+
 /// What `sc` keeps in a vault is not written by hand, by an agent with a
 /// person's vault for example.
 /// Passes connections on to the host of `w`, after `first` for each: what
@@ -1416,7 +1460,11 @@ fn t387_nobody_writes_who_can_read_into_a_vault_by_hand() {
         );
     }
     assert_eq!(members(&ada), ["ada"]);
-    for args in [&["vault", "put", "mine", "x"][..], &["vault", "rm", "mine"]] {
+    for args in [
+        &["vault", "put", "mine", "x"][..],
+        &["vault", "get", "mine"],
+        &["vault", "rm", "mine"],
+    ] {
         let o = ada.try_with(&env, "", args);
         assert!(o.status.success(), "{}", text(&o));
     }
