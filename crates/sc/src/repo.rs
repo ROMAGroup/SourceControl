@@ -169,11 +169,23 @@ pub enum RepoError {
         /// An agent asked.
         agent: bool,
     },
-    /// Private files exist but no vault is configured.
+    /// The commit has private files but no vault is configured. Only where
+    /// `--skip-private` is a way on; elsewhere [`RepoError::OnlyInVault`].
     #[error(
         "{0} private file(s) need the vault: set SC_VAULT_DIR and SC_VAULT_KEY_FILE (see README), or pass --skip-private to leave them out of this commit"
     )]
     NeedVault(usize),
+    /// What this has to read or write is only in the vault.
+    #[error(
+        "this needs private files that are only in the vault: set SC_VAULT_DIR and SC_VAULT_KEY_FILE (see README) and run it again"
+    )]
+    OnlyInVault,
+    /// A commit to go to has other private files than the ones here (so
+    /// many), and without the vault nothing says which.
+    #[error(
+        "the private files of {0} differ from the {1} here, and only the vault tells how. Set SC_VAULT_DIR and SC_VAULT_KEY_FILE (see README) and run this again. Nothing was changed"
+    )]
+    PrivateDiffer(String, usize),
     /// Nothing changed.
     #[error("nothing to commit: the working tree matches {0}")]
     NothingToCommit(String),
@@ -621,7 +633,8 @@ pub struct CommitResult {
 #[derive(Debug, Clone, Serialize)]
 pub struct MergeResult {
     /// `up-to-date`, `fast-forward`, `merged` or `conflicts`; a preview
-    /// says `would-fast-forward`, `would-merge` or `would-conflict`.
+    /// says `would-fast-forward`, `would-merge`, `would-conflict` or
+    /// `needs-vault` ([`Forecast::outcome`]).
     pub outcome: &'static str,
     /// Commit now at the branch, when the merge finished.
     pub commit: Option<String>,
@@ -709,7 +722,9 @@ pub struct Forecast {
     /// Where it left this branch: `sc diff <base> <tip>` is what it brings.
     /// None when they share no history.
     pub base: Option<String>,
-    /// `up-to-date`, `would-fast-forward`, `would-merge` or `would-conflict`.
+    /// `up-to-date`, `would-fast-forward`, `would-merge`, `would-conflict`, or
+    /// `needs-vault`: the merge would refuse without the vault, which this
+    /// was asked without. `conflicts` then holds those that can be told.
     pub outcome: &'static str,
     /// Files both branches changed since they split.
     pub shared_files: Vec<String>,
@@ -2045,7 +2060,7 @@ impl Repo {
             self.save_local_private(commit_id, &m)?;
             return Ok(m);
         }
-        let v = v.ok_or(RepoError::NeedVault(1))?;
+        let v = v.ok_or(RepoError::OnlyInVault)?;
         let mut raw = Vec::new();
         v.get(&manifest_name(&self.id, token), &mut raw)?;
         let m: PrivateManifest = serde_json::from_slice(&raw)
@@ -2193,7 +2208,7 @@ impl Repo {
     /// change may land use [`Repo::snapshot`], which refuses instead.
     fn snapshot_visible(&self, commit: &str, v: Option<&Vault>) -> Result<Snapshot> {
         match self.snapshot(commit, v) {
-            Err(RepoError::NeedVault(_)) if v.is_none() => {
+            Err(RepoError::OnlyInVault) if v.is_none() => {
                 let c = self.read_commit(commit)?;
                 Ok((*self.public_snapshot(commit, &c)?).clone())
             }
@@ -2215,13 +2230,10 @@ impl Repo {
             None => Snapshot::new(),
         };
         let b = self.snapshot(to, v).or_else(|e| match e {
-            RepoError::NeedVault(_) if v.is_none() => {
+            RepoError::OnlyInVault if v.is_none() => {
                 let n = a.values().filter(|e| e.class == Class::Private).count();
                 if n > 0 {
-                    return Err(RepoError::Usage(format!(
-                        "the private files of {} differ from the {n} here, and only the vault tells how. Set SC_VAULT_DIR and SC_VAULT_KEY_FILE (see README) and run this again. Nothing was changed",
-                        &to[..12]
-                    )));
+                    return Err(RepoError::PrivateDiffer(to[..12].to_string(), n));
                 }
                 self.snapshot_visible(to, v)
             }
@@ -2277,7 +2289,7 @@ impl Repo {
         match e.class {
             Class::Public => self.get_object("blob", &e.key),
             _ => {
-                let v = v.ok_or(RepoError::NeedVault(1))?;
+                let v = v.ok_or(RepoError::OnlyInVault)?;
                 let mut from = v.open_entry(&blob_name(&self.id, &e.key))?;
                 let len = from.left();
                 if len > MAX_OBJECT {
@@ -2502,7 +2514,7 @@ impl Repo {
     fn head_and_working(&self) -> Result<(Snapshot, Vec<WorkEntry>)> {
         let pol = Policy::load(&self.root)?;
         let head = self.head_snapshot(None).or_else(|e| match e {
-            RepoError::NeedVault(_) => self.head_public_only(),
+            RepoError::OnlyInVault => self.head_public_only(),
             e => Err(e),
         })?;
         Ok((head, self.working_entries(&pol)?))
@@ -2706,13 +2718,19 @@ impl Repo {
         // manifest. This is how an agent without the key works next to
         // private files, including hidden tests.
         let blind = v.is_none() && opts.skip_private;
+        let n_private = entries.iter().filter(|e| e.class == Class::Private).count();
+        // What only the vault can tell does not stop a blind commit.
+        let or_skip = |e| match e {
+            RepoError::OnlyInVault if !blind => RepoError::NeedVault(n_private.max(1)),
+            e => e,
+        };
         let parent_commit = match &parent {
             Some(p) => Some(self.read_commit(p)?),
             None => None,
         };
         let parent_snap = match (&parent, &parent_commit) {
             (Some(p), Some(c)) if blind => (*self.public_snapshot(p, c)?).clone(),
-            (Some(p), _) => self.snapshot(p, v)?,
+            (Some(p), _) => self.snapshot(p, v).map_err(or_skip)?,
             _ => Snapshot::new(),
         };
 
@@ -2810,7 +2828,7 @@ impl Repo {
         // (A repository that came from Git may hold files of a kind never
         // stored here; that is not this change's doing.)
         if opts.by.agent.is_some() && parent.is_some() {
-            let changed = self.policy_text(&parent_snap, v)? != pol.text();
+            let changed = self.policy_text(&parent_snap, v).map_err(or_skip)? != pol.text();
             let hidden: Vec<String> = parent_snap
                 .iter()
                 .filter(|(p, e)| {
@@ -2847,7 +2865,7 @@ impl Repo {
             parent_snap: &parent_snap,
             merge: merge.as_ref(),
         };
-        let more = self.more_open(&before, &pol, &files, v)?;
+        let more = self.more_open(&before, &pol, &files, v).map_err(or_skip)?;
         if !dropped.is_empty()
             && (!(opts.allow_exposure || self.exposure_ok) || opts.by.agent.is_some())
         {
@@ -2929,7 +2947,6 @@ impl Repo {
             self.say_opened(stored.map(|p| format!("{p}, never stored before, to the vault")));
         }
 
-        let n_private = entries.iter().filter(|e| e.class == Class::Private).count();
         if n_private > 0 && v.is_none() && !opts.skip_private {
             return Err(RepoError::NeedVault(n_private));
         }
@@ -3169,7 +3186,7 @@ impl Repo {
                     } else if parent_token == base {
                         theirs
                     } else {
-                        return Err(RepoError::NeedVault(1));
+                        return Err(RepoError::OnlyInVault);
                     }
                 }
             }
@@ -4283,20 +4300,98 @@ impl Repo {
             return Ok(simple("up-to-date"));
         }
         let base = self.merge_base(&ours, &theirs)?;
-        if base.as_deref() == Some(ours.as_str()) {
-            return Ok(simple("would-fast-forward"));
-        }
-        let plan = self.plan_merge(&ours, &theirs, base.as_deref(), branch, v)?;
+        let (outcome, plan) = self.foresee(&ours, &theirs, base.as_deref(), branch, v)?;
+        let Some(plan) = plan else {
+            return Ok(simple(outcome));
+        };
         Ok(MergeResult {
-            outcome: if plan.conflicts.is_empty() {
-                "would-merge"
-            } else {
-                "would-conflict"
-            },
+            outcome,
             commit: None,
             conflicts: plan.conflicts.iter().map(conflict_line).collect(),
             details: plan.conflicts,
             auto: plan.auto,
+        })
+    }
+
+    /// What merging `theirs`, which `ours` lacks, would come to, and the plan
+    /// where there is one.
+    fn foresee(
+        &self,
+        ours: &str,
+        theirs: &str,
+        base: Option<&str>,
+        branch: &str,
+        v: Option<&Vault>,
+    ) -> Result<(&'static str, Option<MergePlan>)> {
+        const NEEDS: &str = "needs-vault";
+        // Where the merge would stop for want of the vault, before anything
+        // here changes: what is private there cannot be told from what is
+        // here, or cannot be written.
+        let sides = if v.is_some() {
+            None
+        } else if self.rules_need_vault(ours, theirs, base)? {
+            return Ok((NEEDS, None));
+        } else {
+            match self.side_by_side(Some(ours), theirs, v) {
+                Err(RepoError::PrivateDiffer(..)) => return Ok((NEEDS, None)),
+                r => Some(r?),
+            }
+        };
+        if base == Some(ours) {
+            let stuck = sides
+                .as_ref()
+                .is_some_and(|(o, t)| self.writes_private(o, t, &BTreeMap::new()));
+            return Ok((if stuck { NEEDS } else { "would-fast-forward" }, None));
+        }
+        let plan = match self.plan_merge(ours, theirs, base, branch, v) {
+            Err(RepoError::OnlyInVault) if v.is_none() => return Ok((NEEDS, None)),
+            r => r?,
+        };
+        let stuck = sides
+            .as_ref()
+            .is_some_and(|(o, _)| self.writes_private(o, &plan.result, &plan.contents));
+        let outcome = if stuck {
+            NEEDS
+        } else if plan.conflicts.is_empty() {
+            "would-merge"
+        } else {
+            "would-conflict"
+        };
+        Ok((outcome, Some(plan)))
+    }
+
+    /// A protected branch judges every file a merge brings, private ones too:
+    /// whether those are out of sight without the vault.
+    fn rules_need_vault(&self, ours: &str, theirs: &str, base: Option<&str>) -> Result<bool> {
+        let here = self.current_branch()?;
+        // Rules that cannot be read are the merge's to tell.
+        let judged = self
+            .branch_rules(&here, Some(ours), None)
+            .is_ok_and(|g| g.is_protected_branch(&here));
+        for c in base.into_iter().chain([theirs]).filter(|_| judged) {
+            match self.snapshot(c, None) {
+                Err(RepoError::OnlyInVault) => return Ok(true),
+                r => r?,
+            };
+        }
+        Ok(false)
+    }
+
+    /// Whether [`Repo::checkout`] from `cur` to `next` has private contents to
+    /// write that come from the vault.
+    fn writes_private(
+        &self,
+        cur: &Snapshot,
+        next: &Snapshot,
+        texts: &BTreeMap<String, Vec<u8>>,
+    ) -> bool {
+        next.iter().any(|(p, e)| {
+            e.class == Class::Private
+                && !texts.contains_key(p)
+                && cur.get(p) != Some(e)
+                // One that lies here untracked, the same, is left as it is.
+                && (cur.contains_key(p)
+                    || hash_file(&self.root.join(p), false).map_or(true, |h| h != e.key))
         })
     }
 
@@ -4337,15 +4432,9 @@ impl Repo {
             if !mine.contains(tip) {
                 let base = self.merge_base(&ours, tip)?;
                 f.base.clone_from(&base);
-                if base.as_deref() == Some(ours.as_str()) {
-                    f.outcome = "would-fast-forward";
-                } else {
-                    let plan = self.plan_merge(&ours, tip, base.as_deref(), name, v)?;
-                    f.outcome = if plan.conflicts.is_empty() {
-                        "would-merge"
-                    } else {
-                        "would-conflict"
-                    };
+                let (outcome, plan) = self.foresee(&ours, tip, base.as_deref(), name, v)?;
+                f.outcome = outcome;
+                if let Some(plan) = plan {
                     f.conflicts = plan.conflicts.iter().map(|c| c.path.clone()).collect();
                     f.shared_files = plan.shared;
                 }
@@ -4643,7 +4732,7 @@ impl Repo {
             return Ok(None);
         };
         if e.class != Class::Public && v.is_none() {
-            return Err(RepoError::NeedVault(1));
+            return Err(RepoError::OnlyInVault);
         }
         if let Some(g) = self.rules.lock().expect("rules cache").get(&e.key) {
             return Ok(Some(g.clone()));

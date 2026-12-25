@@ -56,6 +56,10 @@ files.
   it before starting work on a file, or a person before a release. `--json`
   also has each branch's `base`, where it left this one: `sc diff <base>
   <tip>` is what it brings.
+- Asked without the vault, both say `needs-vault` where the merge would refuse
+  without it: when the branch has private files that this computer cannot tell
+  from its own, or that it would have to write. Set `SC_VAULT_DIR` and
+  `SC_VAULT_KEY_FILE` and ask again.
 
 ## 5. Nothing lands that the rules refuse
 A merge into a protected branch needs approvals for protected paths and
@@ -79,7 +83,8 @@ a new branch, which is compared with where it left the others.
 | `sc resolve <path> --take ours\|theirs\|both` | Settles one file |
 | `sc merge --abort` | Restores the files |
 
-Exit code 1 means conflicts (or a would-be conflict); 0 means clean.
+Exit code 1 means conflicts (or a would-be conflict); 0 means clean, or that
+the vault is needed to tell.
 
 A merge in progress is yours, on this computer and in this folder: `sc commit`
 and `sc resolve` refuse one that something else wrote or changed, because the

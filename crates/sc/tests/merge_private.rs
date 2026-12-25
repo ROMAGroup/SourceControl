@@ -224,6 +224,43 @@ fn m3c_a_private_conflict_is_told_without_the_vault() {
     assert!(!fresh.conflicts_now().unwrap()[0].edited);
 }
 
+/// Which side deleted a private file is told while that can be seen, and
+/// nobody is named when it cannot.
+#[test]
+fn m3d_who_deleted_a_private_file_is_told() {
+    for ours_deleted in [true, false] {
+        let e = env("public a*\n");
+        w(&e, "plan.txt", "the secret plan\n");
+        commit(&e, p()).unwrap();
+        e.repo.create_branch("side", None, &p()).unwrap();
+        let change = |delete: bool| {
+            if delete {
+                fs::remove_file(e.root.join("plan.txt")).unwrap();
+            } else {
+                w(&e, "plan.txt", "the secret plan, changed\n");
+            }
+            commit(&e, p()).unwrap();
+        };
+        change(ours_deleted);
+        sw(&e, "side");
+        change(!ours_deleted);
+        sw(&e, "main");
+        let r = e.repo.merge("side", &p(), Some(&e.vault)).unwrap();
+        assert_eq!(r.outcome, "conflicts", "precondition");
+        let by = || {
+            let c = Repo::open(&e.root).unwrap().conflicts_now().unwrap();
+            assert_eq!(c.len(), 1);
+            assert_eq!(c[0].conflict.kind, "delete-vs-change");
+            c[0].deleted_by
+        };
+        let who = if ours_deleted { "ours" } else { "theirs" };
+        assert_eq!(by(), Some(who));
+        // Nothing here says what the two sides held.
+        fs::remove_dir_all(e.root.join(".sc/local/private")).unwrap();
+        assert_eq!(by(), None);
+    }
+}
+
 /// The merge is worked out with the vault, and committed without it.
 #[test]
 fn m4_commit_without_the_vault() {
@@ -445,4 +482,169 @@ fn m9_random_merges() {
     }
     println!("merges {merges} refused {refused} leaks {found}");
     assert_eq!(found, 0);
+}
+
+/// What is in the folder and where the branches are.
+fn state(e: &Env) -> (Vec<(PathBuf, Vec<u8>)>, Vec<u8>) {
+    let mut files: Vec<_> = all_files(&e.root)
+        .into_iter()
+        .filter(|f| !f.starts_with(e.root.join(".sc")))
+        .map(|f| (f.clone(), fs::read(f).unwrap()))
+        .collect();
+    files.sort();
+    (files, fs::read(e.root.join(".sc/refs.json")).unwrap())
+}
+
+/// `sc overlap` and `sc merge --preview` say "needs the vault" where the
+/// merge without it would refuse, and only there. `make` gets the
+/// repository on `side`, one commit with a private file behind it.
+fn foretold(policy: &str, make: &dyn Fn(&Env), forget: bool, said: &str, with_vault: &str) {
+    let e = env(policy);
+    w(&e, "plan.bin", "\0the secret plan\n");
+    w(&e, "a.txt", "one\n");
+    commit(&e, p()).unwrap();
+    e.repo.create_branch("side", None, &p()).unwrap();
+    sw(&e, "side");
+    make(&e);
+    if forget {
+        // This computer never saw what is private there.
+        let side = e.repo.resolve("side").unwrap();
+        let known = e.root.join(".sc/local/private");
+        for f in all_files(&known) {
+            if f.to_string_lossy().contains(&side) {
+                fs::remove_file(f).unwrap();
+            }
+        }
+    }
+    let r = Repo::open(&e.root).unwrap();
+    let before = state(&e);
+    let told = |v| {
+        let f = r.overlap(v).unwrap();
+        let m = r.merge_preview("side", v).unwrap();
+        assert_eq!((f.len(), f[0].outcome), (1, m.outcome));
+        assert_eq!(f[0].conflicts.len(), m.conflicts.len());
+        m.outcome
+    };
+    assert_eq!(told(None), said);
+    let r2 = Repo::open(&e.root).unwrap();
+    let merged = r2.merge("side", &p(), None);
+    if said == "needs-vault" {
+        let why = merged.expect_err("the merge needs it too").to_string();
+        assert!(why.contains("et SC_VAULT_DIR"), "{why}");
+        assert!(!why.contains("--skip-private"), "{why}");
+        assert!(state(&e) == before, "a refused merge changed something");
+        assert_eq!(
+            Repo::open(&e.root)
+                .unwrap()
+                .merge_preview("side", Some(&e.vault))
+                .unwrap()
+                .outcome,
+            with_vault
+        );
+    } else {
+        assert_eq!(format!("would-{}", merged.unwrap().outcome), with_vault);
+    }
+}
+
+const OWN: &str = "public a*\npublic .sc-*\nprivate **\npublic a*\npublic .sc-*\n";
+
+/// They only went on: with another private file, known here or not.
+#[test]
+fn m10_a_fast_forward_that_needs_the_vault_is_foretold() {
+    let new = |e: &Env| {
+        w(e, "new.bin", "\0another secret\n");
+        commit(e, p()).unwrap();
+        sw(e, "main");
+    };
+    for forget in [true, false] {
+        foretold(OWN, &new, forget, "needs-vault", "would-fast-forward");
+    }
+    // Nothing private changed there.
+    let public = |e: &Env| {
+        w(e, "a.txt", "two\n");
+        commit(e, p()).unwrap();
+        sw(e, "main");
+    };
+    foretold(
+        OWN,
+        &public,
+        false,
+        "would-fast-forward",
+        "would-fast-forward",
+    );
+}
+
+/// Both went on.
+#[test]
+fn m11_a_merge_that_needs_the_vault_is_foretold() {
+    let both = |theirs: &'static str, ours: &'static str| {
+        move |e: &Env| {
+            w(e, theirs, "\0theirs, a secret\n");
+            commit(e, p()).unwrap();
+            sw(e, "main");
+            w(e, ours, "\0ours, something else\n");
+            commit(e, p()).unwrap();
+        }
+    };
+    for forget in [true, false] {
+        let new = both("new.bin", "a.txt");
+        foretold(OWN, &new, forget, "needs-vault", "would-merge");
+        let same = both("plan.bin", "plan.bin");
+        foretold(OWN, &same, forget, "needs-vault", "would-conflict");
+    }
+}
+
+/// A protected branch judges the private files a merge brings, so it has to
+/// see them, also where none are here.
+#[test]
+fn m12_a_protected_branch_that_needs_the_vault_is_foretold() {
+    let e = env("public **\nprivate *.bin\n");
+    w(&e, "a.txt", "one\n");
+    w(&e, ".sc-governance", "branch main\n");
+    commit(&e, p()).unwrap();
+    e.repo.create_branch("side", None, &p()).unwrap();
+    sw(&e, "side");
+    w(&e, "new.bin", "\0a secret\n");
+    commit(&e, p()).unwrap();
+    sw(&e, "main");
+    fs::remove_dir_all(e.root.join(".sc/local/private")).unwrap();
+    let r = Repo::open(&e.root).unwrap();
+    assert_eq!(r.overlap(None).unwrap()[0].outcome, "needs-vault");
+    let why = r.merge("side", &p(), None).unwrap_err().to_string();
+    assert!(why.contains("et SC_VAULT_DIR"), "{why}");
+}
+
+/// `--skip-private` is a way on for a commit, and for nothing else.
+#[test]
+fn m13_only_a_commit_is_told_to_skip_private_files() {
+    let e = env(OWN);
+    w(&e, "a.txt", "one\n");
+    w(&e, "plan.bin", "\0the secret plan\n");
+    commit(&e, p()).unwrap();
+    e.repo.create_branch("side", None, &p()).unwrap();
+    sw(&e, "side");
+    w(&e, "plan.bin", "\0the secret plan, theirs\n");
+    commit(&e, p()).unwrap();
+    let r = Repo::open(&e.root).unwrap();
+    let why = |r: Result<(), RepoError>| r.unwrap_err().to_string();
+    let to_main = why(r.switch("main", None, false, &p()));
+    assert!(to_main.contains("set SC_VAULT_DIR"), "{to_main}");
+    assert!(!to_main.contains("skip-private"), "{to_main}");
+    assert_eq!(r.current_branch().unwrap(), "side");
+
+    w(&e, "a.txt", "two\n");
+    let opts = |skip_private| CommitOpts {
+        message: "m".into(),
+        by: p(),
+        skip_private,
+        ..Default::default()
+    };
+    let blind = |o: &CommitOpts| Repo::open(&e.root).unwrap().commit(o, None);
+    let no = why(blind(&opts(false)).map(drop));
+    assert!(no.contains("or pass --skip-private"), "{no}");
+    // Also where this computer does not know which they are.
+    fs::remove_dir_all(e.root.join(".sc/local/private")).unwrap();
+    let no = why(blind(&opts(false)).map(drop));
+    assert!(no.contains("or pass --skip-private"), "{no}");
+    blind(&opts(true)).unwrap();
 }

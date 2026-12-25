@@ -783,7 +783,7 @@ impl Repo {
         if e.class == Class::Public {
             return self.stream_blob(&e.key, |b| Ok(out.write_all(b)?));
         }
-        let v = v.ok_or(RepoError::NeedVault(1))?;
+        let v = v.ok_or(RepoError::OnlyInVault)?;
         let mut to = HashTo {
             out,
             hash: blake3::Hasher::new(),
@@ -804,7 +804,7 @@ impl Repo {
             let len = fs::metadata(path).map_err(|x| missing(&e.key, x))?.len();
             return Ok(len.saturating_sub(BLOB_HEAD.len() as u64));
         }
-        let v = v.ok_or(RepoError::NeedVault(1))?;
+        let v = v.ok_or(RepoError::OnlyInVault)?;
         Ok(v.len_of(&blob_name(&self.id, &e.key))?)
     }
 

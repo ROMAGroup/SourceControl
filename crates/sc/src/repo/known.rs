@@ -93,7 +93,7 @@ impl Repo {
                 Ok(m) => m.files,
                 // As in a commit: without the vault, only what this computer
                 // has seen is known.
-                Err(RepoError::NeedVault(_)) if v.is_none() => continue,
+                Err(RepoError::OnlyInVault) if v.is_none() => continue,
                 // Another branch's files that never reached this vault.
                 Err(RepoError::Vault(VaultError::NotFound(_))) if !of_head => continue,
                 Err(e) => return Err(e),

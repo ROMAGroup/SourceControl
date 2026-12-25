@@ -291,7 +291,8 @@ class Forecast {
 
   final String branch, tip, by;
 
-  /// `up-to-date`, `would-fast-forward`, `would-merge` or `would-conflict`.
+  /// `up-to-date`, `would-fast-forward`, `would-merge`, `would-conflict`, or
+  /// `needs-vault`: `sc` would refuse to merge it without the vault.
   final String outcome;
 
   /// Where it left this branch; what it brings is counted from there.
@@ -374,12 +375,69 @@ class CliScSource implements ScSource {
     required String sc,
     required this.repo,
     this.environment = const {},
+    this.readLimit = const Duration(minutes: 2),
+    this.workLimit = const Duration(minutes: 10),
+    this.checksLimit = const Duration(hours: 1),
   }) : sc = sc.contains(Platform.pathSeparator) || sc.contains('/')
            ? File(sc).absolute.path
            : sc;
   final String sc;
   final String repo;
   final Map<String, String> environment;
+
+  /// How long an `sc` that only reads may take. Then it is ended.
+  final Duration readLimit;
+
+  /// How long to wait for one that changes something, and for one that may
+  /// build and test the project first. It is never ended half way, only no
+  /// longer waited for.
+  final Duration workLimit, checksLimit;
+
+  /// Commands, and what comes after some of them, that change nothing.
+  static const _reads = {
+    'status': null,
+    'log': null,
+    'journal': null,
+    'diff': null,
+    'show': null,
+    'conflicts': null,
+    'branch': null,
+    'overlap': null,
+    'files': {'list', 'read', 'search'},
+    'jobs': {'list', 'output'},
+    'env': {'show', 'changes'},
+    'agent': {'list', 'show', 'harnesses'},
+    'origins': {'list'},
+  };
+
+  static bool _onlyReads(List<String> args) =>
+      _reads.containsKey(args.first) &&
+      (_reads[args.first]?.contains(args.elementAtOrNull(1)) ?? true);
+
+  /// How long to wait for [args]; null is until it ends, as an agent's run
+  /// has limits of its own.
+  Duration? _limit(List<String> args) => switch (args) {
+    _ when _onlyReads(args) => readLimit,
+    ['agent', 'run', ...] => null,
+    ['merge', '--abort', ...] => workLimit,
+    ['commit' || 'merge', ...] => checksLimit,
+    _ => workLimit,
+  };
+
+  ScError _noAnswer(List<String> args, Duration after) {
+    final time = after.inMinutes < 1
+        ? '${after.inSeconds} seconds'
+        : '${after.inMinutes} minutes';
+    return ScError(
+      args.first,
+      0,
+      _onlyReads(args)
+          ? 'sc ${args.first} gave no answer in $time, so it was ended. Is '
+                'the disk slow, or out of reach? Press Refresh to try again.'
+          : 'sc ${args.first} is not done after $time. It may still be '
+                'running, so look with Refresh before you do it again.',
+    );
+  }
 
   /// The repository's own folder, once `sc status` said which it is. Paths
   /// count from it, and [repo] may be a folder inside it.
@@ -436,20 +494,16 @@ class CliScSource implements ScSource {
         workingDirectory: folder,
         environment: environment,
       );
-      final said = Future.wait([
-        p.stdout.transform(utf8.decoder).join(),
-        p.stderr.transform(utf8.decoder).join(),
-      ]);
-      // It may fail while the input is still going in; it is waited for below.
-      said.ignore();
-      try {
-        p.stdin.write(input);
-        await p.stdin.close();
-      } on IOException {
-        // It ended without reading; its exit code says why.
-      }
-      final [o, e] = await said;
-      r = ProcessResult(p.pid, await p.exitCode, o, e);
+      final done = _finish(p, input), limit = _limit(args);
+      r = limit == null
+          ? await done
+          : await done.timeout(
+              limit,
+              onTimeout: () {
+                if (_onlyReads(args)) p.kill();
+                throw _noAnswer(args, limit);
+              },
+            );
     } on ProcessException catch (e) {
       // The system says "no such file" for the folder too; don't blame `sc`.
       if (!Directory(folder).existsSync()) {
@@ -484,6 +538,24 @@ class CliScSource implements ScSource {
       );
     }
     return r.stdout as String;
+  }
+
+  /// Gives [p] its [input] and waits for all it has to say.
+  static Future<ProcessResult> _finish(Process p, String input) async {
+    final said = Future.wait([
+      p.stdout.transform(utf8.decoder).join(),
+      p.stderr.transform(utf8.decoder).join(),
+    ]);
+    // It may fail while the input is still going in; it is waited for below.
+    said.ignore();
+    try {
+      p.stdin.write(input);
+      await p.stdin.close();
+    } on IOException {
+      // It ended without reading; its exit code says why.
+    }
+    final [o, e] = await said;
+    return ProcessResult(p.pid, await p.exitCode, o, e);
   }
 
   /// Where `sc` waits for a person's yes, the whole command that gives it: a

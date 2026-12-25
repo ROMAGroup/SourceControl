@@ -60,7 +60,8 @@ mixin BranchWork on ScreenModel {
       merging == null &&
       files != null &&
       forecast != null &&
-      forecast!.outcome != 'up-to-date';
+      forecast!.outcome != 'up-to-date' &&
+      forecast!.outcome != 'needs-vault';
 
   /// Called when a merge was done: `true`, or stopped to ask: `false`.
   void Function({required bool clean})? onMerged;
@@ -222,6 +223,10 @@ mixin BranchWork on ScreenModel {
       _ when cannot != null => cannot!,
       null => 'Working out what a merge would do…',
       'up-to-date' => 'All of it is already in $into.',
+      'needs-vault' =>
+        'It has private files that only the vault can open, so it cannot be '
+            'merged from here. Set SC_VAULT_DIR and SC_VAULT_KEY_FILE (see '
+            'README), then start this program again.',
       'would-conflict' =>
         'Clashes with $into in '
             '${countOf(forecast!.conflicts.length, 'file', 'files')}. Merge '
@@ -426,5 +431,6 @@ class BranchesModel extends ScreenModel with BranchWork {
 String forecastWords(Forecast f) => switch (f.outcome) {
   'up-to-date' => 'merged',
   'would-conflict' => 'clashes',
+  'needs-vault' => 'needs the vault',
   _ => 'can merge',
 };

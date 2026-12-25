@@ -534,6 +534,8 @@ fn changes_text(changes: &[sc::repo::Change]) {
 
 type Res = Result<ExitCode, Box<dyn std::error::Error>>;
 
+const SET_VAULT: &str = "set SC_VAULT_DIR and SC_VAULT_KEY_FILE (see README)";
+
 /// Runs one history command. Repository errors keep their exit code.
 pub fn run(cmd: RepoCmd, who: &Who) -> ExitCode {
     match run_inner(cmd, who) {
@@ -1548,6 +1550,9 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                     ),
                     "would-fast-forward" => println!("would fast-forward to {branch}"),
                     "would-merge" => println!("would merge {branch} cleanly"),
+                    "needs-vault" => println!(
+                        "would need the vault, for what is private in {branch}: {SET_VAULT}"
+                    ),
                     "would-conflict" => {
                         println!("would conflict in {} file(s):", res.conflicts.len());
                         for c in &res.conflicts {
@@ -1591,6 +1596,9 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                         "would-merge" => format!(
                             "merges cleanly ({} file(s) changed on both sides)",
                             b.shared_files.len()
+                        ),
+                        "needs-vault" => format!(
+                            "needs the vault to merge, for what is private in it: {SET_VAULT}"
                         ),
                         _ => format!("WOULD CONFLICT in {}", b.conflicts.join(", ")),
                     };

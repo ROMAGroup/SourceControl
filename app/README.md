@@ -59,7 +59,14 @@ eight are kept in `app-recent.json` in the person's own SourceControl folder
 (`$SC_HOME`, else `~/.sc`). What was typed about the changes, a
 task for an agent and files that are not saved wait in their repository until
 the app closes. A repository is not started
-inside another one, nor in the home folder, where `sc` keeps its settings.
+inside another one, nor in the home folder, where `sc` keeps its settings, nor
+where that cannot be told: the folder cannot be read, or its disk does not
+answer in 3 seconds. Then the app says so, and asks again with Refresh.
+
+An `sc` that only reads is ended after 2 minutes without an answer. One that
+changes something is never ended half way: after 10 minutes (an hour for a
+commit or a merge, which may test the project first) the app stops waiting and
+says that it may still be running. An agent's run is waited for until it ends.
 
 What is chosen in a list opens beside it; in a window under 900 px it covers
 the list, and Back or Escape returns. F5 or Ctrl+R reads again; so does coming
@@ -77,7 +84,8 @@ has another last commit; making a branch when you are on another one; an
 update when it would bring something else than was shown. It then does nothing
 and says so.
 A second press within 0.7 seconds of a change to what is under it is ignored
-(event `ignored`). Opening or closing something is such a change, and so is
+(event `ignored`). So is a second press on the same row: a double click opens
+it, and does not close it again. Opening or closing something is such a change, and so is
 anything done or refused on Branches, and an update. Merge also waits that long
 after it comes on the screen. Wait, or look for the event.
 

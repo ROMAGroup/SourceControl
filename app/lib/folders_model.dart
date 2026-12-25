@@ -16,6 +16,16 @@ class Folder {
   final bool isRepo;
 }
 
+/// A disk that did not say in time what is in [folder].
+class NoAnswer implements Exception {
+  const NoAnswer(this.folder);
+  final String folder;
+
+  String get words =>
+      '$folder does not answer. Is its disk slow, or out of reach? Press '
+      'Refresh to try again.';
+}
+
 /// The folders of a computer.
 abstract interface class Disk {
   /// Those in [at], by name; with `''`, where to start from (the drives of a
@@ -24,9 +34,9 @@ abstract interface class Disk {
   Future<List<Folder>> inside(String at);
 
   /// Asking takes a while where a drive or a server is gone, so nothing
-  /// waits for it on screen.
-  Future<bool> isRepo(String path);
-  Future<bool> exists(String path);
+  /// waits for it on screen. Null: no answer in time, which is not a no.
+  Future<bool?> isRepo(String path);
+  Future<bool?> exists(String path);
 
   /// The one way to write where [path] is, links followed; [path] itself when
   /// it is not there.
@@ -44,12 +54,12 @@ class RealDisk implements Disk {
 
   /// `sc` keeps settings in `~/.sc` too, so the folder alone does not tell.
   @override
-  Future<bool> isRepo(String path) => _soon(
+  Future<bool?> isRepo(String path) => _soon(
     File([path, '.sc', 'config.json'].join(Platform.pathSeparator)).exists(),
   );
 
   @override
-  Future<bool> exists(String path) => _soon(Directory(path).exists());
+  Future<bool?> exists(String path) => _soon(Directory(path).exists());
 
   @override
   Future<String> real(String path) async {
@@ -65,9 +75,10 @@ class RealDisk implements Disk {
 
   static const _wait = Duration(seconds: 3);
 
-  /// What does not answer, or may not be looked at, is not there.
-  Future<bool> _soon(Future<bool> there) => there
-      .timeout(_wait, onTimeout: () => false)
+  /// What may not be looked at is not there.
+  Future<bool?> _soon(Future<bool> there) => there
+      .then<bool?>((yes) => yes)
+      .timeout(_wait, onTimeout: () => null)
       .onError<FileSystemException>((_, _) => false);
 
   @override
@@ -111,7 +122,8 @@ class RealDisk implements Disk {
     await for (final e in all) {
       any = true;
       if (e is! Directory || nameOf(e.path).startsWith('.')) continue;
-      found.add(Folder(e.path, isRepo: await isRepo(e.path)));
+      // (Asked again when it is gone into.)
+      found.add(Folder(e.path, isRepo: await isRepo(e.path) ?? false));
     }
     if (bad != null && !any) throw FileSystemException('$bad', at);
     String key(Folder f) => nameOf(f.path).toLowerCase();
@@ -123,17 +135,28 @@ class RealDisk implements Disk {
     final there = await Future.wait(drives.map(exists));
     return [
       for (final (i, d) in drives.indexed)
-        if (there[i]) Folder(d, isRepo: false),
+        if (there[i] ?? false) Folder(d, isRepo: false),
     ];
   }
 }
 
-/// The repository [folder] is, or is in.
+/// The repository [folder] is, or is in. [NoAnswer] when that cannot be told.
 Future<String?> repositoryOf(String folder, Disk disk) async {
   for (String? d = folder; d != null && d.isNotEmpty; d = disk.above(d)) {
-    if (await disk.isRepo(d)) return d;
+    if (await disk.isRepo(d) ?? (throw NoAnswer(d))) return d;
   }
   return null;
+}
+
+/// Whether [folder] is in a repository, for one that was asked for. Without
+/// an answer it is taken for one: `sc` waits longer for a slow disk, and says
+/// what is wrong.
+Future<bool> seemsInOne(String folder, Disk disk) async {
+  try {
+    return await repositoryOf(folder, disk) != null;
+  } on NoAnswer {
+    return true;
+  }
 }
 
 /// The repositories opened last, newest first. Kept in a small file in the
@@ -180,9 +203,11 @@ class Recent {
   }
 }
 
-/// What there is to know of a folder; [folders] is null when it cannot be read.
+/// What there is to know of a folder; [folders] is null when it cannot be
+/// read. [silent]: it did not say whether it is in a repository.
 typedef _Seen = ({
   List<Folder>? folders,
+  NoAnswer? silent,
   String? holder,
   bool isHere,
   bool isHome,
@@ -228,10 +253,12 @@ class FoldersModel extends ScreenModel {
   /// keep its history.
   bool isHome = false;
 
+  /// What is in [at] was read, and whether that is in a repository.
+  bool _known = false;
+
   /// A repository can be started in [at]: not inside another one, whose
   /// files these are.
-  bool get canMake =>
-      folders != null && at.isNotEmpty && holder == null && !isHome;
+  bool get canMake => _known && at.isNotEmpty && holder == null && !isHome;
 
   int _wish = 0;
 
@@ -256,9 +283,11 @@ class FoldersModel extends ScreenModel {
       isHere = got.isHere;
       isHome = got.isHome;
       folders = got.folders ?? const [];
+      _known = got.folders != null && got.silent == null;
       if (got.folders == null) {
         throw ScError('', 0, 'The folder $at cannot be read.');
       }
+      if (got.silent case final s?) throw ScError('', 0, s.words);
       return;
     }
   }
@@ -269,7 +298,13 @@ class FoldersModel extends ScreenModel {
 
   Future<_Seen?> _look(String here) async {
     final real = await disk.real(here);
-    final holder = await repositoryOf(real, disk);
+    String? holder;
+    NoAnswer? silent;
+    try {
+      holder = await repositoryOf(real, disk);
+    } on NoAnswer catch (e) {
+      silent = e;
+    }
     final isHome = here.isNotEmpty && real == await disk.real(disk.home);
     List<Folder>? folders;
     try {
@@ -279,6 +314,7 @@ class FoldersModel extends ScreenModel {
     }
     return (
       folders: folders,
+      silent: silent,
       holder: holder,
       isHere: holder == real,
       isHome: isHome,
@@ -290,7 +326,7 @@ class FoldersModel extends ScreenModel {
     final there = await Future.wait(all.map(disk.isRepo));
     known = [
       for (final (i, r) in all.indexed)
-        if (there[i]) r,
+        if (there[i] ?? false) r,
     ];
     changed();
   }
@@ -317,10 +353,12 @@ class FoldersModel extends ScreenModel {
     final still = wish();
     final there = await disk.exists(named);
     if (!still()) return;
+    if (there == null) return _silent(NoAnswer(named));
     if (!there) return missing(named);
     final to = await disk.real(named);
     final isRepo = await disk.isRepo(to);
     if (!still()) return;
+    if (isRepo == null) return _silent(NoAnswer(to));
     // What was typed meanwhile is for the next time.
     if (typed == said) typed = '';
     isRepo ? open(to) : await _to(to);
@@ -332,12 +370,17 @@ class FoldersModel extends ScreenModel {
     changed();
   }
 
+  void _silent(NoAnswer e) {
+    failed(ScError('folder', 0, e.words), Went.opening);
+    changed();
+  }
+
   /// From now on it is about [path]; what is in it is not read yet.
   void begin(String path) {
     wish();
     at = path;
     folders = holder = null;
-    isHere = isHome = false;
+    isHere = isHome = _known = false;
     over(Went.opening);
     // The rows are others now: the second press of a double click is not
     // for the one that came under it.
@@ -389,7 +432,23 @@ class FoldersModel extends ScreenModel {
   Future<void> makeHere() async {
     if (held || !canMake || tooSoon('make-here')) return;
     final here = at, still = wish();
-    if (await perform('make-here', () => make(here)) && still()) open(here);
+    final made = await perform('make-here', () async {
+      // It may have become one since, or be in one.
+      try {
+        final inOne = await repositoryOf(await disk.real(here), disk);
+        if (inOne != null) {
+          throw ScError(
+            'init',
+            0,
+            '$inOne is a repository by now, so nothing was started in $here.',
+          );
+        }
+      } on NoAnswer catch (e) {
+        throw ScError('init', 0, 'Nothing was started. ${e.words}');
+      }
+      await make(here);
+    });
+    if (made && still()) open(here);
   }
 
   @override

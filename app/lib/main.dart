@@ -94,11 +94,11 @@ class Options {
 /// else the last one opened that is still there, else nowhere: an app started
 /// from a menu starts in a folder that means nothing.
 Future<String?> startIn(String current, Disk disk, List<String> recent) async {
-  if (await repositoryOf(current, disk) != null) return current;
+  if (await seemsInOne(current, disk)) return current;
   final there = await Future.wait(recent.map(disk.isRepo));
   return [
     for (final (i, r) in recent.indexed)
-      if (there[i]) r,
+      if (there[i] ?? false) r,
   ].firstOrNull;
 }
 
