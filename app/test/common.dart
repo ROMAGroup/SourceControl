@@ -1,6 +1,7 @@
 // What the tests of every screen share: the app on fake data and a fixed
 // clock, and what is on screen by identifier.
 import 'package:flutter/semantics.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sc_app/agents_model.dart';
@@ -9,6 +10,8 @@ import 'package:sc_app/app_model.dart';
 import 'package:sc_app/branches_model.dart';
 import 'package:sc_app/code_model.dart';
 import 'package:sc_app/code_source.dart';
+import 'package:sc_app/editing.dart';
+import 'package:sc_app/editor.dart';
 import 'package:sc_app/env_model.dart';
 import 'package:sc_app/main.dart';
 import 'package:sc_app/model.dart';
@@ -62,10 +65,65 @@ Finder id(String s) => find.bySemanticsIdentifier(s);
 
 /// Types into the box with this identifier.
 Future<void> typeIn(WidgetTester tester, String box, String text) async {
+  if (box == 'editor') {
+    // Not a text box of Flutter's: written as a screen reader or an agent
+    // does, over all there is.
+    tester.semantics.setText(
+      find.semantics.byPredicate((n) => n.identifier == box),
+      text,
+    );
+    await tester.pumpAndSettle();
+    return;
+  }
   await tester.enterText(
     find.descendant(of: id(box), matching: find.byType(EditableText)),
     text,
   );
+  await tester.pumpAndSettle();
+}
+
+/// The text on screen in the editor, with its cursors.
+Buffer written(WidgetTester tester) =>
+    tester.widget<CodeEditor>(find.byType(CodeEditor)).buffer;
+
+bool editorHasFocus(WidgetTester tester) =>
+    tester.state<CodeEditorState>(find.byType(CodeEditor)).focus.hasFocus;
+
+/// Types [text] on the keyboard, letter by letter, as the system hands it to
+/// the editor.
+Future<void> write(WidgetTester tester, String text) async {
+  for (final c in text.split('')) {
+    final e = tester.state<CodeEditorState>(find.byType(CodeEditor));
+    final now = '${e.currentTextEditingValue.text}$c';
+    e.updateEditingValue(
+      TextEditingValue(
+        text: now,
+        selection: TextSelection.collapsed(offset: now.length),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 20));
+  }
+}
+
+Future<void> press(
+  WidgetTester tester,
+  LogicalKeyboardKey key, {
+  bool control = false,
+  bool shift = false,
+  bool alt = false,
+}) async {
+  final held = [
+    if (control) LogicalKeyboardKey.control,
+    if (shift) LogicalKeyboardKey.shift,
+    if (alt) LogicalKeyboardKey.alt,
+  ];
+  for (final k in held) {
+    await tester.sendKeyDownEvent(k);
+  }
+  await tester.sendKeyEvent(key);
+  for (final k in held.reversed) {
+    await tester.sendKeyUpEvent(k);
+  }
   await tester.pumpAndSettle();
 }
 

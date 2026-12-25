@@ -186,14 +186,20 @@ bool _hidden(int c) =>
 /// they only hide.
 bool _joins(int c) => c == 0x200D || (c >= 0xFE00 && c <= 0xFE0F);
 
+/// The name of [c], when nobody could see it after [before].
+String? unseen(int c, int before) =>
+    _hidden(c) || (_joins(c) && before < 0x0600)
+    ? '<U+${c.toRadixString(16).toUpperCase().padLeft(4, '0')}>'
+    : null;
+
 /// [text] on one line, with what cannot be seen named: `<U+202E>`.
 String plain(String text) {
   if (!text.runes.any((c) => _hidden(c) || _joins(c))) return text;
   final out = StringBuffer();
   var before = 0;
   for (final c in text.runes) {
-    if (_hidden(c) || (_joins(c) && before < 0x0600)) {
-      out.write('<U+${c.toRadixString(16).toUpperCase().padLeft(4, '0')}>');
+    if (unseen(c, before) case final name?) {
+      out.write(name);
     } else {
       out.writeCharCode(c);
     }

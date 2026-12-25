@@ -5,7 +5,6 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
-import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sc_app/app_model.dart';
 import 'package:sc_app/code_model.dart';
@@ -39,12 +38,7 @@ FakeCodeSource fake() => FakeCodeSource(
   },
 );
 
-String shown(WidgetTester tester) => tester
-    .widget<EditableText>(
-      find.descendant(of: id('editor'), matching: find.byType(EditableText)),
-    )
-    .controller
-    .text;
+String shown(WidgetTester tester) => written(tester).text;
 
 void main() {
   testWidgets('folders open and close; a file opens, changes and is saved', (
@@ -158,10 +152,7 @@ void main() {
     await tap(tester, 'search');
     await tap(tester, 'hit:docs/a.md:3');
     expect(m.dumpState()['line'], 3);
-    final e = tester.widget<EditableText>(
-      find.descendant(of: id('editor'), matching: find.byType(EditableText)),
-    );
-    expect(e.controller.selection.textInside(e.controller.text), 'two');
+    expect(written(tester).chosen, 'two');
     await tap(tester, 'clear-find');
     expect(m.dumpState()['find'], '');
     expect(id('folder:docs'), findsOneWidget);
@@ -276,34 +267,16 @@ void main() {
     await open(tester, m);
     await m.code.open('src/lib.rs', at: 2);
     await tester.pumpAndSettle();
-    final state = tester.state<EditableTextState>(
-      find.descendant(of: id('editor'), matching: find.byType(EditableText)),
-    );
-    void at(int n) => state.userUpdateTextEditingValue(
-      state.textEditingValue.copyWith(
-        selection: TextSelection.collapsed(offset: n),
-      ),
-      null,
-    );
     // After the 2 on the second line.
     final end = lib.indexOf('2\n}') + 1;
-    at(end);
-    state.updateEditingValue(
-      TextEditingValue(
-        text: lib.replaceRange(end, end, '\n'),
-        selection: TextSelection.collapsed(offset: end + 1),
-      ),
-    );
-    await tester.pumpAndSettle();
+    written(tester).placeAt(end);
+    await press(tester, LogicalKeyboardKey.enter);
     expect(shown(tester), lib.replaceRange(end, end, '\n    '));
-    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
-    await tester.pumpAndSettle();
+    await press(tester, LogicalKeyboardKey.tab);
     expect(shown(tester), lib.replaceRange(end, end, '\n        '));
-    await tester.sendKeyDownEvent(LogicalKeyboardKey.shift);
-    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
-    await tester.sendKeyUpEvent(LogicalKeyboardKey.shift);
-    await tester.pumpAndSettle();
-    expect(state.widget.focusNode.hasFocus, false);
+    expect(editorHasFocus(tester), true);
+    await press(tester, LogicalKeyboardKey.tab, shift: true);
+    expect(editorHasFocus(tester), false);
   });
 
   testWidgets('undo goes back to what was opened, even when typing at once', (
@@ -317,15 +290,9 @@ void main() {
     await tester.pump(const Duration(milliseconds: 600));
     await tester.tap(id('editor'));
     await tester.pump(const Duration(milliseconds: 50));
-    await tester.enterText(
-      find.descendant(of: id('editor'), matching: find.byType(EditableText)),
-      'gone\n',
-    );
-    await tester.pump(const Duration(seconds: 1));
-    await tester.sendKeyDownEvent(LogicalKeyboardKey.control);
-    await tester.sendKeyEvent(LogicalKeyboardKey.keyZ);
-    await tester.sendKeyUpEvent(LogicalKeyboardKey.control);
-    await tester.pumpAndSettle();
+    await write(tester, 'gone');
+    expect(shown(tester), contains('gone'));
+    await press(tester, LogicalKeyboardKey.keyZ, control: true);
     expect(shown(tester), lib);
   }, variant: TargetPlatformVariant.only(TargetPlatform.linux));
 

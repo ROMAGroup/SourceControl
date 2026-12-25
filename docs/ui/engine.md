@@ -92,6 +92,23 @@ does on a real graphics card has not been measured.
 
 First frame is about at its budget in this setup, and misses it on some runs.
 
+### Typing in the editor
+`app/tool/typing.dart` writes twelve letters in the middle of a made-up Rust
+file, release build, cloud Linux, 2026-12-25. Before, Flutter's own text box
+laid out the whole file at each key:
+| File | A key, before | after | Memory, before | after |
+|---|---|---|---|---|
+| 2 KB | 5.8 ms | 4.7 ms | 224 MB | 212 MB |
+| 60 KB | 21 ms | 4.0 ms | 253 MB | 211 MB |
+| 200 KB | 70 ms | 4.8 ms | 322 MB | 212 MB |
+| 1 MB | 329 ms | 11 ms | 637 MB | 217 MB |
+| 4 MB | 1,448 ms | 22 ms | 1,749 MB | 222 MB |
+| 200 KB in one line | not measured | 4.8 ms | not measured | 225 MB |
+| 1 MB in one line | not measured | 19 ms | not measured | 215 MB |
+| 4 MB in one line | not measured | 27 ms | not measured | 232 MB |
+
+The whole app with a file of 3.3 MB open and written in: 261 MB.
+
 ### Screen readers on Linux
 Flutter 3.50.3 asks itself over D-Bus where its view is on the screen, and
 waits 25 seconds for its own answer. Every screen reader asks that, so the
