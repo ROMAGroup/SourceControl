@@ -524,11 +524,19 @@ pub struct Fault {
 }
 
 impl Fault {
-    /// A fault without a waiting time.
+    /// A fault without a waiting time. One that names thousands of files is
+    /// cut: too long for a message, it would arrive as no reason at all.
     pub fn new(kind: FaultKind, message: impl Into<String>) -> Fault {
+        const LONGEST: usize = 8 << 10;
+        let mut message = message.into();
+        if message.len() > LONGEST {
+            let more = message.len() - LONGEST;
+            message.truncate(message.floor_char_boundary(LONGEST));
+            message += &format!("... ({more} more bytes)");
+        }
         Fault {
             kind,
-            message: message.into(),
+            message,
             retry_ms: None,
         }
     }

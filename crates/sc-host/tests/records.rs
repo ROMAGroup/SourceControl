@@ -806,6 +806,41 @@ fn t392_a_few_directories_that_are_millions_of_files_are_refused() {
     w.end();
 }
 
+/// A refusal may be about very many files: it still says why.
+#[test]
+fn t392_a_reason_that_names_very_many_files_arrives() {
+    let w = World::new();
+    let a = fresh(&w.work.join("a"), "check tests true\n");
+    w.far(&w.ada).push(&a, "main").unwrap();
+    let before = a.head().unwrap().unwrap();
+    let raw = years::Writer::new(a.root());
+    let rules = a.read_commit(&before).unwrap().tree;
+    let kept: serde_json::Value = {
+        let at = a.object_file(&rules).unwrap();
+        let text = std::fs::read_to_string(at).unwrap();
+        serde_json::from_str(text.strip_prefix("sc-tree\n").unwrap()).unwrap()
+    };
+    for branch in ["one", "two"] {
+        let file = raw.put("blob", branch.as_bytes());
+        let files: std::collections::BTreeMap<String, &str> = (0..8000)
+            .map(|n| (format!("{}-{n}.txt", "long".repeat(40)), file.as_str()))
+            .collect();
+        let many = serde_json::json!({ "files": files });
+        let mut top = kept.clone();
+        top["dirs"] = serde_json::json!({ "d": raw.put("tree", many.to_string().as_bytes()) });
+        let tree = raw.put("tree", top.to_string().as_bytes());
+        let new = raw.commit(&[&before], &tree, 1, "ada");
+        set_branch(&a, branch, &new);
+        w.far(&w.ada).push(&a, branch).unwrap();
+    }
+    w.far(&w.ada).land(&a, "one", "main").unwrap();
+    let e = w.far(&w.ada).land(&a, "two", "main").unwrap_err();
+    let e = e.to_string();
+    assert!(e.contains("both sides changed d/long"), "{e}");
+    assert!(e.len() < 10_000, "{e}");
+    w.end();
+}
+
 /// The log of locks grows for ever, and all of it is read for each part.
 #[test]
 fn t392_a_long_log_comes_in_few_parts() {

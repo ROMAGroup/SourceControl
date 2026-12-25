@@ -7545,6 +7545,9 @@ const WINDOWS_FORBIDDEN: [char; 6] = ['"', '<', '>', '|', '?', '*'];
 /// Namespaces"). [`bad_component`] knows only ASCII digits and also guards
 /// reading history, so these are refused in new data only.
 fn superscript_device(c: &str) -> bool {
+    if c.is_ascii() {
+        return false;
+    }
     let stem = c.split('.').next().unwrap_or("").to_ascii_lowercase();
     ["com", "lpt"].iter().any(|d| {
         ["\u{b9}", "\u{b2}", "\u{b3}"]
@@ -7565,6 +7568,10 @@ fn superscript_device(c: &str) -> bool {
 /// (`Ϊ́` lower-cases to `ϊ` plus an accent, which is `ΐ`, RV-9).
 pub(crate) fn fold_name(s: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
+    if s.is_ascii() {
+        // The same, for nearly every name there is.
+        return s.to_ascii_lowercase();
+    }
     s.nfc()
         .flat_map(char::to_uppercase)
         .flat_map(char::to_lowercase)
