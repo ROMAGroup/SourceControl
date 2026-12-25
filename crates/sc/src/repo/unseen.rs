@@ -536,7 +536,8 @@ mod tests {
         let all = fs::read_dir(src.join("repo")).unwrap();
         let all = all.map(|e| e.unwrap().path()).chain([src.join("repo.rs")]);
         for file in all {
-            let text = fs::read_to_string(&file).unwrap();
+            // (Git on Windows gives a checkout CRLF.)
+            let text = fs::read_to_string(&file).unwrap().replace("\r\n", "\n");
             let text = text.split("\n#[cfg(test)]\n").next().unwrap();
             for _ in 0..text.matches(" framed(\"commit\"").count() {
                 made.push(file.file_name().unwrap().to_owned());
