@@ -3,11 +3,11 @@
 //! line per step, so an agent can paste the result into a PR honestly.
 //!
 //!   cargo xtask check     fmt, clippy, all tests (run before every PR)
-//!   cargo xtask check core|found|unit|host|outside|outside-found|queue
+//!   cargo xtask check lint|core|found|unit|host|outside|outside-found|queue
 //!                         a part of it, for CI's jobs: `outside` runs the tests against a
 //!                         stand-in internet and GitHub, `queue` those of the landing queue,
-//!                         `core` format, lint and the other test files of `sc`. The files that
-//!                         reviews and red teams left are apart: `found`, `outside-found`
+//!                         `core` the other test files of `sc`, `lint` fmt and clippy. The files
+//!                         that reviews and red teams left are apart: `found`, `outside-found`
 //!   cargo xtask audit     dependency advisories and licences, secret scan of this repo, details
 //!                         of real machines in it, unsafe check
 //!   cargo xtask details [file...]
@@ -591,10 +591,16 @@ fn optional(name: &'static str, sub: &'static str, args: &[&str]) -> Step {
     run(name, "cargo", &a, &[])
 }
 
-fn check(part: Option<Part>) -> Vec<Step> {
-    if part.is_some_and(|p| p != Part::Core) {
-        return vec![all_tests(part)];
-    }
+/// The part of the check that is no tests.
+const LINT: &str = "lint";
+
+fn check() -> Vec<Step> {
+    let mut steps = lint();
+    steps.push(all_tests(None));
+    steps
+}
+
+fn lint() -> Vec<Step> {
     vec![
         run("format", "cargo", &["fmt", "--all", "--check"], &[]),
         run(
@@ -610,7 +616,6 @@ fn check(part: Option<Part>) -> Vec<Step> {
             ],
             &[],
         ),
-        all_tests(part),
     ]
 }
 
@@ -791,12 +796,13 @@ fn main() -> ExitCode {
     let task = std::env::args().nth(1).unwrap_or_default();
     let steps = match task.as_str() {
         "check" => match std::env::args().nth(2).as_deref() {
-            None => check(None),
+            None => check(),
+            Some(LINT) => lint(),
             Some(name) => match Part::ALL.iter().find(|(n, _)| *n == name) {
-                Some((_, part)) => check(Some(*part)),
+                Some((_, part)) => vec![all_tests(Some(*part))],
                 None => {
                     let names = Part::ALL.map(|(n, _)| n).join(", ");
-                    eprintln!("check takes {names} or nothing, not {name:?}");
+                    eprintln!("check takes {LINT}, {names} or nothing, not {name:?}");
                     return ExitCode::from(2);
                 }
             },
@@ -814,7 +820,7 @@ fn main() -> ExitCode {
             &[],
         )],
         "limits" => vec![limits(&std::env::args().nth(2).unwrap_or_default())],
-        "all" => [check(None), audit(), redteam()]
+        "all" => [check(), audit(), redteam()]
             .into_iter()
             .flatten()
             .collect(),
@@ -1018,7 +1024,8 @@ mod tests {
             needs.extend(list(line, "needs:").into_iter().flatten());
         }
         run.sort();
-        let mut parts = super::Part::ALL.map(|(name, _)| name);
+        let mut parts = super::Part::ALL.map(|(name, _)| name).to_vec();
+        parts.push(super::LINT);
         parts.sort_unstable();
         assert_eq!(run, parts);
         jobs.retain(|j| *j != "budget");
