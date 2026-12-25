@@ -46,6 +46,7 @@ mod lander;
 mod locks;
 mod moves;
 mod queue;
+mod spelling;
 mod stream;
 pub(crate) use git::Mirror;
 pub use git::{BridgedBranch, ExportResult, GitOrigin, ImportOpts, ImportResult, tidy};
@@ -54,6 +55,7 @@ pub use lander::{Lander, LanderOpts, Step};
 pub use locks::{FileLock, LockEvent};
 use moves::{Cleared, Pretend, Refs, Way};
 pub use queue::{Blocked, Entry as QueueEntry, QueueEvent, QueueState, QueueStatus, Why};
+use spelling::{Names, respell};
 use stream::{ChangedFile, Target, To, Was};
 
 /// Directory holding repository data, at the repository root.
@@ -3736,8 +3738,18 @@ impl Repo {
     ) -> Result<()> {
         // Two paths that differ only in case are one file on Windows and
         // macOS: refuse such a tree everywhere (RT-H12b).
-        let folded = case_folded(next)?;
+        refuse_same_but_case(next)?;
         let was = |p: &str, e| Was::Holds(e, seen_in(work, p));
+        // What goes, by its folded name: it may come back in another case.
+        let mut goes: HashMap<String, (&String, &Entry)> = HashMap::new();
+        for (p, e) in cur.iter().filter(|(p, _)| !next.contains_key(*p)) {
+            goes.insert(fold_name(p), (p, e));
+        }
+        let mut names = Names::new(&self.root);
+        // The one file such a disk has for both names: old name, new name.
+        let mut respelled: BTreeMap<&str, &str> = BTreeMap::new();
+        // Every old name that comes back in another case, on any disk.
+        let mut back: HashSet<&str> = HashSet::new();
         let mut targets: Vec<Target> = Vec::new();
         for (p, e) in next {
             check_stored_path(p)?;
@@ -3752,6 +3764,24 @@ impl Repo {
                 continue;
             }
             let abs = self.root.join(p);
+            let before = if goes.is_empty() {
+                None
+            } else {
+                goes.get(&fold_name(p))
+            };
+            back.extend(before.map(|(before, _)| before.as_str()));
+            if let Some((before, old)) = before
+                && fs::symlink_metadata(&abs).is_ok()
+                && !names.has(p)
+            {
+                // Windows and macOS: that is the tracked file, under the name
+                // it had. It is replaced as any other, never removed (RT-H12c).
+                respelled.insert(before, p);
+                if *old != e || text.is_some() {
+                    targets.push(Target::new(&self.root, p, to, was(before, old)));
+                }
+                continue;
+            }
             // (A directory there, not a link to one, is refused by `place`.)
             let dir = || fs::symlink_metadata(&abs).is_ok_and(|m| m.is_dir());
             if abs.exists() && !dir() {
@@ -3775,9 +3805,7 @@ impl Repo {
         }
         let writes = targets.len();
         for (p, e) in cur {
-            // A case-only rename: on Windows and macOS the new name is the
-            // same file, written by then, so do not delete it (RT-H12c).
-            if !next.contains_key(p) && !folded.contains(&p.to_lowercase()) {
+            if !next.contains_key(p) && !respelled.contains_key(p.as_str()) {
                 check_stored_path(p)?;
                 targets.push(Target::new(&self.root, p, To::Gone, was(p, e)));
             }
@@ -3789,12 +3817,15 @@ impl Repo {
         self.hold(
             Some(next),
             None,
-            &|p| next.contains_key(p) || gone.contains(&*self.root.join(p)),
+            // (What comes back in another case is held by its name: here the
+            // one name is private, there the other may be public.)
+            &|p| next.contains_key(p) || (gone.contains(&*self.root.join(p)) && !back.contains(p)),
             true,
             v,
         )?;
         self.place(&targets, v)?;
         let top = self.top()?;
+        respell(&self.root, &top, respelled.values().copied());
         for t in &targets[writes..] {
             top.prune(Path::new(t.path()).parent().unwrap_or(Path::new("")));
         }
@@ -7398,8 +7429,8 @@ pub(crate) fn fold_name(s: &str) -> String {
         .collect()
 }
 
-/// Lower-cased paths of a snapshot; an error if two paths collide.
-fn case_folded(s: &Snapshot) -> Result<HashSet<String>> {
+/// Two paths that differ only in case.
+fn refuse_same_but_case(s: &Snapshot) -> Result<()> {
     let mut seen = HashSet::new();
     for p in s.keys() {
         if !seen.insert(p.to_lowercase()) {
@@ -7408,7 +7439,7 @@ fn case_folded(s: &Snapshot) -> Result<HashSet<String>> {
             )));
         }
     }
-    Ok(seen)
+    Ok(())
 }
 
 /// Differences from `a` to `b`.

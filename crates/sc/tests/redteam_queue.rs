@@ -1261,6 +1261,30 @@ fn rv138_a_check_that_shuts_its_copy_does_not_stop_the_line() {
     assert_eq!(q.state(b.id), QueueState::Landed);
 }
 
+/// A name whose upper and lower case changes lands, and what comes after it.
+#[test]
+fn i141_a_name_in_another_case_does_not_stop_the_line() {
+    let mut q = Q::new(&rules());
+    let one = q.put("one", &[("Read.me", "1"), ("Docs/a", "1")]);
+    q.w.switch("two", None, true, &person("x")).unwrap();
+    fs::remove_file(q.w.root().join("Read.me")).unwrap();
+    fs::remove_dir_all(q.w.root().join("Docs")).unwrap();
+    q.more(
+        "two",
+        &[("read.me", "2"), ("docs/a", "1")],
+        &agent("claude"),
+    );
+    let two = q.add("two", &agent("claude"));
+    let three = q.put("three", &[("f", "x")]);
+    drain(&mut q.lander());
+    for id in [one.id, two.id, three.id] {
+        assert_eq!(q.state(id), QueueState::Landed, "{:?}", q.entry(id).why);
+        assert_eq!(q.entry(id).tries, 1);
+    }
+    assert!(q.has("read.me") && q.has("docs/a") && !q.has("Read.me"));
+    q.main_always_worked();
+}
+
 /// Nor does one that leaves something printing behind.
 #[test]
 fn rv114_what_a_check_left_printing_ends_with_it() {

@@ -320,6 +320,74 @@ fn rt_h12c_case_only_rename_deletes_the_file_on_switch() {
     );
 }
 
+/// #141: names that change only in case, with other contents too, one in a
+/// folder that changes with them. After a switch or a merge the files here are
+/// called as the commit says, on every system, and nothing is left over.
+#[test]
+fn i141_a_name_in_another_case_is_that_file_after_a_switch_and_a_merge() {
+    let e = env("public **\nprivate mine.md\n");
+    let x = person("p");
+    let spelled = |files: &[(&str, &str)]| {
+        let mut want: Vec<String> = files.iter().map(|(p, _)| p.to_string()).collect();
+        want.push(".sc-visibility".into());
+        want.sort();
+        let mut are: Vec<String> = all_files(&e.root)
+            .iter()
+            .map(|p| p.strip_prefix(&e.root).unwrap().to_str().unwrap())
+            .map(|p| p.replace('\\', "/"))
+            .filter(|p| !p.starts_with(".sc/"))
+            .collect();
+        are.sort();
+        assert_eq!(are, want);
+        for (p, text) in files {
+            assert_eq!(fs::read_to_string(e.root.join(p)).unwrap(), *text, "{p}");
+        }
+        assert_eq!(e.repo.status().unwrap().len(), 0);
+    };
+    let old = [
+        ("Read.me", "one\n"),
+        ("Same.txt", "same\n"),
+        ("Docs/In/A.md", "a\n"),
+        ("Docs/b.md", "b\n"),
+        ("Mine.md", "mine alone\n"),
+    ];
+    let new = [
+        ("read.me", "one\ntwo\n"),
+        ("same.txt", "same\n"),
+        ("docs/in/a.md", "a\nmore\n"),
+        ("docs/b.md", "b\n"),
+        ("mine.md", "mine alone\nstill\n"),
+    ];
+    for (p, t) in old {
+        put(&e, p, t);
+    }
+    commit(&e, "1", x.clone()).unwrap();
+    e.repo.switch("new", None, true, &x).unwrap();
+    for gone in ["Read.me", "Same.txt", "Mine.md"] {
+        fs::remove_file(e.root.join(gone)).unwrap();
+    }
+    fs::remove_dir_all(e.root.join("Docs")).unwrap();
+    for (p, t) in new {
+        put(&e, p, t);
+    }
+    commit(&e, "2", x.clone()).unwrap();
+    let v = Some(&e.vault);
+    for _ in 0..2 {
+        e.repo.switch("main", v, false, &x).unwrap();
+        spelled(&old);
+        e.repo.switch("new", v, false, &x).unwrap();
+        spelled(&new);
+    }
+    // A merge that takes the new names, with a commit on this side as well.
+    e.repo.switch("main", v, false, &x).unwrap();
+    put(&e, "z", "z\n");
+    commit(&e, "3", x.clone()).unwrap();
+    e.repo.merge("new", &x, v).unwrap();
+    let mut both = new.to_vec();
+    both.push(("z", "z\n"));
+    spelled(&both);
+}
+
 /// T24 says a person must confirm; an agent passes the flag itself.
 #[test]
 fn rt_h14_agent_can_confirm_its_own_exposure() {
