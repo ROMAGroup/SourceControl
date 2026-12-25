@@ -3,10 +3,11 @@
 //! line per step, so an agent can paste the result into a PR honestly.
 //!
 //!   cargo xtask check     fmt, clippy, all tests (run before every PR)
-//!   cargo xtask check core|outside|queue
-//!                         a part of it, for CI's three jobs: `outside` runs the tests against
-//!                         a stand-in internet and GitHub, `queue` those of the landing queue,
-//!                         `core` all the rest
+//!   cargo xtask check core|found|unit|host|outside|outside-found|queue
+//!                         a part of it, for CI's jobs: `outside` runs the tests against a
+//!                         stand-in internet and GitHub, `queue` those of the landing queue,
+//!                         `core` format, lint and the other test files of `sc`. The files that
+//!                         reviews and red teams left are apart: `found`, `outside-found`
 //!   cargo xtask audit     dependency advisories and licences, secret scan of this repo, details
 //!                         of real machines in it, unsafe check
 //!   cargo xtask details [file...]
@@ -274,6 +275,8 @@ fn part_of_the_tests(root: &Path, part: Part) -> std::io::Result<Vec<String>> {
 enum Part {
     /// The test files that are in no other part.
     Core,
+    /// Those of them that reviews and red teams left ([`is_finding`]).
+    Found,
     /// The unit tests of every package but the host's.
     Unit,
     /// The host's own package: its unit tests, and the test files that are in
@@ -281,6 +284,8 @@ enum Part {
     Host,
     /// Runs against the stand-in internet: the file says `mod common;`.
     Outside,
+    /// Those of them that reviews and red teams left.
+    OutsideFound,
     /// Runs a landing queue: the file says `mod queue_common;`, or starts one
     /// beside a host with `queue_run(`.
     Queue,
@@ -293,17 +298,39 @@ fn is_host(krate: &Path) -> bool {
     krate.file_name().is_some_and(|n| n == HOST)
 }
 
+/// Whether a test file is named after a review or a red team that found what
+/// it tests, as AGENTS.md says. They are about half of all, by files and by
+/// time, and a name keeps its file in one part whatever else is added.
+fn is_finding(file: &Path) -> bool {
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    let starts = ["redteam", "review", "rt", "rv", "rx"];
+    starts.iter().any(|s| name.starts_with(s))
+}
+
 impl Part {
+    /// All of them, by the name that `check` takes.
+    const ALL: [(&str, Part); 7] = [
+        ("core", Part::Core),
+        ("found", Part::Found),
+        ("unit", Part::Unit),
+        ("host", Part::Host),
+        ("outside", Part::Outside),
+        ("outside-found", Part::OutsideFound),
+        ("queue", Part::Queue),
+    ];
+
     /// The part a file of `krate`'s `tests` folder is in. One that cannot be
     /// read is where its package is, so it still runs.
     fn of_test_file(krate: &Path, file: &Path) -> Part {
         let text = std::fs::read_to_string(file).unwrap_or_default();
         let says = |what: &str| text.lines().any(|l| l.trim() == what);
         match (says("mod common;"), says("mod queue_common;")) {
+            (true, _) if is_finding(file) => Part::OutsideFound,
             (true, _) => Part::Outside,
             (_, true) => Part::Queue,
             _ if text.contains("queue_run(") => Part::Queue,
             _ if is_host(krate) => Part::Host,
+            _ if is_finding(file) => Part::Found,
             _ => Part::Core,
         }
     }
@@ -334,7 +361,7 @@ impl Part {
     /// The packages cargo looks in for one part, or for all tests.
     fn packages(part: Option<Part>) -> &'static [&'static str] {
         match part {
-            Some(Part::Core | Part::Unit) => &["--workspace", "--exclude", HOST],
+            Some(Part::Core | Part::Found | Part::Unit) => &["--workspace", "--exclude", HOST],
             Some(Part::Host) => &["--package", HOST],
             _ => &["--workspace"],
         }
@@ -565,7 +592,7 @@ fn optional(name: &'static str, sub: &'static str, args: &[&str]) -> Step {
 }
 
 fn check(part: Option<Part>) -> Vec<Step> {
-    if let Some(Part::Unit | Part::Host | Part::Outside | Part::Queue) = part {
+    if part.is_some_and(|p| p != Part::Core) {
         return vec![all_tests(part)];
     }
     vec![
@@ -765,15 +792,14 @@ fn main() -> ExitCode {
     let steps = match task.as_str() {
         "check" => match std::env::args().nth(2).as_deref() {
             None => check(None),
-            Some("core") => check(Some(Part::Core)),
-            Some("unit") => check(Some(Part::Unit)),
-            Some("host") => check(Some(Part::Host)),
-            Some("outside") => check(Some(Part::Outside)),
-            Some("queue") => check(Some(Part::Queue)),
-            Some(other) => {
-                eprintln!("check takes core, unit, host, outside, queue or nothing, not {other:?}");
-                return ExitCode::from(2);
-            }
+            Some(name) => match Part::ALL.iter().find(|(n, _)| *n == name) {
+                Some((_, part)) => check(Some(*part)),
+                None => {
+                    let names = Part::ALL.map(|(n, _)| n).join(", ");
+                    eprintln!("check takes {names} or nothing, not {name:?}");
+                    return ExitCode::from(2);
+                }
+            },
         },
         "audit" => audit(),
         "details" => vec![machine_details(
@@ -880,13 +906,18 @@ mod tests {
             let file = file(name, text);
             super::Part::of_test_file("/w/crates/sc".as_ref(), file.as_ref())
         };
-        use super::Part::{Core, Host, Outside, Queue};
+        use super::Part::{Core, Found, Host, Outside, OutsideFound, Queue};
         assert_eq!(part("a.rs", Some("#![cfg(unix)]\nmod common;\n")), Outside);
         assert_eq!(part("b.rs", Some("mod growth;\n// mod common;\n")), Core);
         assert_eq!(part("c.rs", Some("mod queue_common;\n")), Queue);
         let beside = "mod hosted;\npc.start(&queue_run(&[]));";
         assert_eq!(part("d.rs", Some(beside)), Queue);
         assert_eq!(part("gone.rs", None), Core);
+        // By their names, only where no other part has them.
+        assert_eq!(part("rv_1.rs", Some("mod common;\n")), OutsideFound);
+        assert_eq!(part("rt_1.rs", Some("mod queue_common;\n")), Queue);
+        assert_eq!(part("review_1.rs", Some("mod growth;\n")), Found);
+        assert_eq!(part("redteam_gone.rs", None), Found);
         // The same files in the host's package.
         let host = |name: &str| {
             super::Part::of_test_file("/w/crates/sc-host".as_ref(), d.join(name).as_ref())
@@ -894,6 +925,7 @@ mod tests {
         assert_eq!(host("a.rs"), Outside);
         assert_eq!(host("b.rs"), Host);
         assert_eq!(host("d.rs"), Queue);
+        assert_eq!(host("review_1.rs"), Host);
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -932,16 +964,16 @@ mod tests {
     #[test]
     fn the_parts_build_every_test_file() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        let part = |p| super::part_of_the_tests(&root, p).unwrap();
-        let core = part(super::Part::Core);
-        let host = part(super::Part::Host);
-        assert_eq!(part(super::Part::Unit), ["--lib", "--bins"]);
-        assert_eq!(host[..2], ["--lib", "--bins"]);
-        assert!(host.len() > 2);
-        let mut every = [&core[..], &host[2..]].concat();
-        every.extend(part(super::Part::Outside));
-        every.extend(part(super::Part::Queue));
-        every.retain(|a| a != "--test");
+        let mut every = vec![];
+        for (name, part) in super::Part::ALL {
+            let mut args = super::part_of_the_tests(&root, part).unwrap();
+            if part.has_unit_tests() {
+                let units: Vec<String> = args.drain(..2).collect();
+                assert_eq!(units, ["--lib", "--bins"], "{name}");
+            }
+            assert_eq!(args.is_empty(), part == super::Part::Unit, "{name}");
+            every.extend(args.into_iter().filter(|a| a != "--test"));
+        }
         every.sort();
         // What cargo itself finds.
         let out = std::process::Command::new(env!("CARGO"))
@@ -961,6 +993,36 @@ mod tests {
         all.sort();
         assert!(all.len() > 50, "{text}");
         assert_eq!(every, all);
+    }
+
+    /// A part that no job runs, or a job that `budget` does not wait for, could
+    /// fail without stopping a merge: of these jobs GitHub asks for `budget`.
+    #[test]
+    fn every_part_has_a_job_that_a_merge_waits_for() {
+        let ci = include_str!("../../.github/workflows/ci.yml");
+        let list = |line: &str, key: &str| -> Option<Vec<String>> {
+            let inside = line.trim().strip_prefix(key)?.trim();
+            let inside = inside.strip_prefix('[')?.strip_suffix(']')?;
+            Some(inside.split(',').map(|s| s.trim().to_string()).collect())
+        };
+        let mut run: Vec<String> = vec![];
+        let mut jobs: Vec<&str> = vec![];
+        let mut needs = vec![];
+        let (_, listed) = ci.split_once("\njobs:\n").unwrap();
+        for line in listed.lines() {
+            let name = line.strip_prefix("  ").and_then(|l| l.strip_suffix(':'));
+            jobs.extend(name.filter(|n| !n.starts_with([' ', '#'])));
+            run.extend(list(line, "part:").into_iter().flatten());
+            let one = line.trim().strip_prefix("- run: cargo xtask check ");
+            run.extend(one.filter(|p| !p.contains("${{")).map(String::from));
+            needs.extend(list(line, "needs:").into_iter().flatten());
+        }
+        run.sort();
+        let mut parts = super::Part::ALL.map(|(name, _)| name);
+        parts.sort_unstable();
+        assert_eq!(run, parts);
+        jobs.retain(|j| *j != "budget");
+        assert_eq!(jobs, needs);
     }
 
     /// Found in review (RV96-40): a step that could not run ended in success.

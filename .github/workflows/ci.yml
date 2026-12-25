@@ -24,6 +24,13 @@ jobs:
       - name: no Python files
         run: bash scripts/no-python.sh
   check:
+    # `core` is format, lint and half of the tests, `found` the other half:
+    # what reviews and red teams left. Together they took 261 of the 300
+    # seconds of one job on main (2026-12-25).
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [core, found]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -36,8 +43,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           # Its own key leaves out the profiles, so a changed one was never saved.
-          key: ${{ hashFiles('Cargo.toml') }}
-      - run: cargo xtask check core
+          # `core` also saves what lint builds, so each half has its own.
+          key: ${{ hashFiles('Cargo.toml') }}-${{ matrix.part }}
+      - run: cargo xtask check ${{ matrix.part }}
   unit:
     # Another part of `cargo xtask check`: the unit tests. One program has
     # nearly all of them, and `check` waited for it.
@@ -69,7 +77,12 @@ jobs:
   outside:
     # Another part of `cargo xtask check`: the tests against a stand-in
     # internet and GitHub, side by side with it so that all keep to the
-    # five minutes of one job (handbook: speed.md).
+    # five minutes of one job (handbook: speed.md). In two halves, as in
+    # `check`: with nothing saved one job took 314 seconds (2026-12-25).
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [outside, outside-found]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -100,7 +113,7 @@ jobs:
           command -v bwrap || (sudo apt-get update && sudo apt-get install -y bubblewrap)
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           bwrap --unshare-user --unshare-net --ro-bind / / true
-      - run: cargo xtask check outside
+      - run: cargo xtask check ${{ matrix.part }}
         env:
           SC_TEST_BOX: must
   queue:
