@@ -214,7 +214,8 @@ class LanguageBar extends StatelessWidget {
                   if (of.listed)
                     Btn('Turn off', id: 'language-off', onPressed: of.turnOff),
                 ],
-                if (of.canGoBack) Btn('Back', id: 'back', onPressed: of.goBack),
+                if (of.canGoBack)
+                  Btn('Back', id: 'go-back', onPressed: of.goBack),
                 if (words.isNotEmpty) ...[
                   text(words),
                   if (of.offered && of.installed || of.mayGoOut)

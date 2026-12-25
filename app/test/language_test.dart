@@ -256,7 +256,7 @@ void main() {
     expect(m.code.current, 'b.toy');
     expect(written(tester).main, const Cursor.on(4));
     expect(editorHasFocus(tester), isTrue);
-    await tap(tester, 'back');
+    await tap(tester, 'go-back');
     expect(m.code.current, 'a.toy');
     expect(written(tester).main, const Cursor.on(14));
     link.say(errors('a.toy', []));
@@ -548,7 +548,7 @@ void main() {
       isNot(contains('/lib/x.toy')),
     );
     sameAsDump(tester, m);
-    await tap(tester, 'back');
+    await tap(tester, 'go-back');
 
     places = [
       {

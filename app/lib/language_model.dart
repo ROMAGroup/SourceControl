@@ -641,7 +641,7 @@ class Languages extends ChangeNotifier {
 
   Future<void> goBack() async {
     if (_backs.isEmpty) return;
-    _did('back');
+    _did('go-back');
     final (path, at) = _backs.removeLast();
     if (path != _path) {
       _of.docs.containsKey(path) ? _of.show(path) : await _of.open(path);
@@ -962,7 +962,7 @@ class Languages extends ChangeNotifier {
         const Control('definition', 'button', 'Go to definition'),
         const Control('complete', 'button', 'Complete'),
       ],
-      if (canGoBack) const Control('back', 'button', 'Back'),
+      if (canGoBack) const Control('go-back', 'button', 'Back'),
       if (helps && listed) ...[
         for (final (i, x) in all.take(shownMost).indexed)
           Control('problem:$i', 'row', problemWords(x)),
