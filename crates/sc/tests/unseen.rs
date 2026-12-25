@@ -720,6 +720,43 @@ fn u21_the_note_ends_where_the_files_come() {
     }
 }
 
+/// In a copy from before the note, the first thing that somebody does with the
+/// key is a merge, a pull or a restore: it ends, and what it brought is here
+/// like any other.
+#[test]
+fn u22_the_key_comes_to_an_old_copy_with_a_merge() {
+    for conflict in [false, true] {
+        for changed in [false, true] {
+            let t = Two::new(&["x.bin", "y.bin"]);
+            t.ada().create_branch("side", None, &by(false)).unwrap();
+            t.ada_commits(&[(if conflict { "a.txt" } else { "b.txt" }, "main\n")]);
+            t.ada_on("side");
+            if changed {
+                put(&t.ada, "x.bin", "\0changed\n");
+            }
+            t.ada_commits(&[("a.txt", "side\n")]);
+            t.ada_on("main");
+            t.clone(None);
+            t.forget_the_note();
+            let (r, v) = (t.bob(), Some(&t.full));
+            let did = r.merge("side", &by(false), v).unwrap();
+            assert_eq!(did.outcome == "conflicts", conflict, "{}", did.outcome);
+            if conflict {
+                r.resolve_conflict("a.txt", Take::Ours, v).unwrap();
+                fs::remove_file(t.bob.join("y.bin")).unwrap();
+                let id = commit(&t.bob, v, false).unwrap();
+                assert_eq!(t.truth(&id), Some(set(&["x.bin"])));
+            }
+            let text = if changed {
+                b"\0changed\n" as &[u8]
+            } else {
+                b"\0x.bin\n"
+            };
+            assert_eq!(fs::read(t.bob.join("x.bin")).unwrap(), text);
+        }
+    }
+}
+
 /// A note that cannot be read says nothing. So nothing is taken for deleted.
 #[test]
 fn u19_a_note_that_cannot_be_read_deletes_nothing() {
@@ -829,7 +866,15 @@ fn u5_random_work_loses_no_private_file() {
                     }
                     commit(&t.bob, v, skip).map(|_| "settle")
                 }
-                _ => match r(3) {
+                _ => match r(4) {
+                    // A private file of bob's own, where there is none.
+                    3 => {
+                        let p = PRIVATE[r(3) as usize];
+                        if !before.contains_key(p) {
+                            put(&t.bob, p, &format!("\0bob {step}\n"));
+                        }
+                        Ok("own")
+                    }
                     // Somebody with the vault looks, in the same folder.
                     0 => {
                         let look = bob.read_file(&t.head(), "a.txt", Some(&t.full));
@@ -869,6 +914,11 @@ fn u5_random_work_loses_no_private_file() {
 
             // The folder. (What its new commit openly lacks was deleted.)
             let after = t.in_folder();
+            // A dropped merge takes away again what it brought with the key.
+            let v = match did {
+                Ok("abort") => v.or(Some(&t.full)),
+                _ => v,
+            };
             if did.is_ok() && !matches!(did, Ok("delete")) {
                 let bob = t.bob();
                 let blob = |text: &[u8]| {

@@ -2458,7 +2458,7 @@ impl Repo {
         let a = match from {
             // Private files that never came here are not among the working
             // files: they could not be read when this commit was checked out.
-            Some(f) if self.lacks_private() => {
+            Some(f) if self.lacks_private()? => {
                 (*self.public_snapshot(f, &self.read_commit(f)?)?).clone()
             }
             Some(f) => self.snapshot_visible(f, v)?,
@@ -2841,7 +2841,7 @@ impl Repo {
     /// The current commit's files as they stand in the folder: without the
     /// private ones that never came here, since they could not be read then.
     fn head_here(&self, v: Option<&Vault>) -> Result<Snapshot> {
-        match self.lacks_private() {
+        match self.lacks_private()? {
             true => self.head_public_only(),
             false => self.head_snapshot(v),
         }
@@ -4396,7 +4396,7 @@ impl Repo {
             )));
         }
         let unseen = (
-            self.lacks_private() || self.private_seen(&ours, v)?.is_none(),
+            self.lacks_private()? || self.private_seen(&ours, v)?.is_none(),
             self.private_seen(&theirs, v)?.is_none(),
         );
         // Write the merged tree.
@@ -4421,10 +4421,8 @@ impl Repo {
         };
         self.save_merge_state(&state)?;
         // (Those of this branch that could be read came with it.)
-        if let Some(token) = self.read_commit(&ours)?.private
-            && self.private_seen(&ours, v)?.is_some()
-        {
-            self.note_came(&token, true)?;
+        if self.private_seen(&ours, v)?.is_some() {
+            self.they_came(&ours, v)?;
         }
         self.landed(&plan.result)?;
         drop(_lock);

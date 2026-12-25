@@ -1394,3 +1394,32 @@ fn m34_the_hidden_branch_is_not_merged() {
     }
     assert!(state(&e) == before);
 }
+
+/// The same copy, where somebody made a private file of their own before the
+/// key came: another one, or one of the same name. Neither makes the others
+/// deleted, nor is it written over or put in the place of one never seen.
+#[test]
+fn n9_ones_own_private_file_does_not_hide_that_the_others_never_came() {
+    for own in ["new.bin", "x.bin"] {
+        let e = env("public **\nprivate *.bin\n");
+        w(&e, "a.txt", "one\n");
+        w(&e, "x.bin", "\0a secret\n");
+        w(&e, "y.bin", "\0another\n");
+        commit(&e, p()).unwrap();
+        let first = e.repo.head().unwrap().unwrap();
+        for f in ["x.bin", "y.bin"] {
+            fs::remove_file(e.root.join(f)).unwrap();
+        }
+        fs::remove_file(e.root.join(".sc/local/private").join(&first)).unwrap();
+        w(&e, own, "\0my own\n");
+        w(&e, "a.txt", "two\n");
+        let did = commit(&e, p());
+        assert_eq!(did.is_ok(), own == "new.bin", "{own}: {did:?}");
+        let head = e.repo.head().unwrap().unwrap();
+        for (f, text) in [("x.bin", "\0a secret\n"), ("y.bin", "\0another\n")] {
+            let kept = e.repo.read_file(&head, f, Some(&e.vault));
+            assert_eq!(kept.ok().as_deref(), Some(text.as_bytes()), "{own}: {f}");
+        }
+        assert_eq!(fs::read(e.root.join(own)).unwrap(), b"\0my own\n");
+    }
+}
