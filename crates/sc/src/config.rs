@@ -195,7 +195,7 @@ pub fn load_key(path: &Path) -> Result<Key, ConfigError> {
 /// Loads a key file. Refuses one that others on the computer can read, like
 /// ssh.
 pub fn load_key_kind(path: &Path, kind: KeyKind) -> Result<Key, ConfigError> {
-    let f = fs::File::open(path).map_err(|e| key_err(path, e.to_string()))?;
+    let f = open_itself(path)?;
     match open_to_others(path, &f)? {
         Some(how) => Err(ConfigError::KeyOpen {
             path: path.to_path_buf(),
@@ -203,6 +203,27 @@ pub fn load_key_kind(path: &Path, kind: KeyKind) -> Result<Key, ConfigError> {
         }),
         None => read_key(path, f, kind),
     }
+}
+
+/// Opens a key file, and never what a link in its place leads to: who planted
+/// one would have `sc` use a key of theirs, or change the rights of a file that
+/// is no key. Links on the way to it are followed, as everywhere.
+fn open_itself(path: &Path) -> Result<fs::File, ConfigError> {
+    #[cfg(windows)]
+    let f = sc_rights::open(path);
+    #[cfg(not(windows))]
+    let f = crate::policy::open_plain(path);
+    f.map_err(|e| {
+        let there = fs::symlink_metadata(path).map(|m| m.file_type());
+        key_err(
+            path,
+            match there {
+                Ok(t) if t.is_symlink() => "this is a link, and a key is read only from its own file, so that nobody can lead `sc` to another. Put the key file here instead of the link, or name the file that it leads to".into(),
+                Ok(t) if !t.is_file() => "not a plain file".into(),
+                _ => e.to_string(),
+            },
+        )
+    })
 }
 
 /// What to do when others on this computer can read or change the key file
@@ -260,29 +281,31 @@ fn read_key(path: &Path, f: fs::File, kind: KeyKind) -> Result<Key, ConfigError>
 /// and there it is read all the same: whoever needs it has nothing else.
 /// `true`: others can read it still.
 pub fn load_recovery_key(path: &Path) -> Result<(Key, bool), ConfigError> {
-    let loose = close_key(path)?;
-    let f = fs::File::open(path).map_err(|e| key_err(path, e.to_string()))?;
+    let f = open_itself(path)?;
+    let loose = close(path, &f)?;
     Ok((read_key(path, f, KeyKind::Recovery)?, loose))
 }
 
 /// Lets only this person open the key file, if others can. `true`: they can
 /// still, as on a disk without permissions.
 pub fn close_key(path: &Path) -> Result<bool, ConfigError> {
-    let loose = || {
-        let f = fs::File::open(path).map_err(|e| key_err(path, e.to_string()))?;
-        Ok(open_to_others(path, &f)?.is_some())
-    };
-    if !loose()? {
+    close(path, &open_itself(path)?)
+}
+
+/// [`close_key`] for the file that is open, whatever `path` is by now.
+fn close(path: &Path, f: &fs::File) -> Result<bool, ConfigError> {
+    if open_to_others(path, f)?.is_none() {
         return Ok(false);
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
     }
+    // It opens the file anew, for a right that reading needs not have.
     #[cfg(windows)]
     let _ = sc_rights::close_to_others(path);
-    loose()
+    Ok(open_to_others(path, f)?.is_some())
 }
 
 /// The everyday vault key from `SC_VAULT_KEY` (key text) or
@@ -376,6 +399,71 @@ mod tests {
         write_new_key(&p).unwrap();
         fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(load_key(&p).unwrap_err().to_string().contains("chmod 600"));
+    }
+
+    /// A link in the place of a key leads to no other key, and what it leads
+    /// to keeps its rights. The words say what to do: some link theirs.
+    #[test]
+    fn t446_a_link_in_the_place_of_a_key_is_not_followed() {
+        let d = tempfile::tempdir().unwrap();
+        let (theirs, at) = (d.path().join("theirs"), d.path().join("vault.key"));
+        for kind in [KeyKind::Vault, KeyKind::Recovery] {
+            let k = write_new_key_kind(&theirs, kind).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&theirs, fs::Permissions::from_mode(0o644)).unwrap();
+                std::os::unix::fs::symlink(&theirs, &at).unwrap();
+            }
+            #[cfg(windows)]
+            {
+                icacls(&theirs, &["/grant", "*S-1-1-0:R"]);
+                match std::os::windows::fs::symlink_file(&theirs, &at) {
+                    // Windows lets not everybody make one. CI may.
+                    Err(e)
+                        if e.raw_os_error() == Some(1314) && std::env::var_os("CI").is_none() =>
+                    {
+                        eprintln!("not tested: no right to make a link");
+                        return;
+                    }
+                    made => made.unwrap(),
+                }
+            }
+            let rights = || open_to_others(&theirs, &open_itself(&theirs).unwrap()).unwrap();
+            let before = rights();
+            assert!(before.is_some());
+            for said in [
+                load_key_kind(&at, kind).map(drop),
+                load_recovery_key(&at).map(drop),
+                close_key(&at).map(drop),
+            ] {
+                let said = said.unwrap_err().to_string();
+                assert!(
+                    said.contains("a link") && said.contains("name the file"),
+                    "{said}"
+                );
+                assert!(!said.contains(&crypto::hex(k.expose())));
+            }
+            assert_eq!(rights(), before);
+            // Nor is a new key written through one that leads nowhere yet.
+            fs::remove_file(&theirs).unwrap();
+            assert!(write_new_key_kind(&at, kind).is_err());
+            assert!(!theirs.exists());
+            fs::remove_file(&at).unwrap();
+        }
+        // The folder may be a link: it is the person's to choose.
+        #[cfg(unix)]
+        {
+            fs::create_dir(d.path().join("home")).unwrap();
+            std::os::unix::fs::symlink(d.path().join("home"), d.path().join("way")).unwrap();
+            let p = d.path().join("way/vault.key");
+            write_new_key(&p).unwrap();
+            load_key(&p).unwrap();
+        }
+        // A folder is no key either.
+        fs::create_dir(&at).unwrap();
+        let said = load_key(&at).unwrap_err().to_string();
+        assert!(said.contains("not a plain file"), "{said}");
     }
 
     /// `icacls` on the file `p`, as a person would run it.

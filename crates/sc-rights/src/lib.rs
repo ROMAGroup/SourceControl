@@ -10,7 +10,7 @@
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{close_to_others, create_new, who_else};
+pub use windows::{close_to_others, create_new, open, who_else};
 
 /// An account or group, by its number (`S-1-5-32-545`), or by the two letters
 /// that Windows has for a few when this has no number for them.

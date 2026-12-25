@@ -5,11 +5,13 @@ use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::ptr::null_mut;
-use windows_sys::Win32::Foundation::{GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
+use windows_sys::Win32::Foundation::{
+    GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -19,11 +21,16 @@ use windows_sys::Win32::Security::{
     GetTokenInformation, OWNER_SECURITY_INFORMATION, SECURITY_ATTRIBUTES, SetKernelObjectSecurity,
     TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
-use windows_sys::Win32::Storage::FileSystem::{CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL};
+use windows_sys::Win32::Storage::FileSystem::{
+    CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 const READ_CONTROL: u32 = 0x2_0000;
 const WRITE_DAC: u32 = 0x4_0000;
+/// Without the third, to rename or remove it.
+const READ_AND_WRITE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
 const WHAT: u32 =
     OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
 /// More than any list has (64 KiB), so a size that makes no sense is an error.
@@ -189,7 +196,8 @@ pub fn create_new(path: &Path) -> io::Result<File> {
             0,
             &how,
             CREATE_NEW,
-            FILE_ATTRIBUTE_NORMAL,
+            // A link that is there already is refused, not followed.
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
             null_mut(),
         )
     };
@@ -200,12 +208,41 @@ pub fn create_new(path: &Path) -> io::Result<File> {
     Ok(File::from(unsafe { OwnedHandle::from_raw_handle(h) }))
 }
 
-/// Lets only this person open the file that is there. An error on a disk
-/// without access lists, or where it is not theirs to say.
+/// Opens the plain file at `path` to read it. A link in its place is refused.
+pub fn open(path: &Path) -> io::Result<File> {
+    itself(path, GENERIC_READ)
+}
+
+fn itself(path: &Path, access: u32) -> io::Result<File> {
+    let how = |flags| {
+        let mut how = OpenOptions::new();
+        how.access_mode(access).custom_flags(flags);
+        how
+    };
+    let plain = |f: File| {
+        // A link that was opened as itself is no file.
+        if f.metadata()?.is_file() {
+            return Ok(f);
+        }
+        Err(io::Error::from(io::ErrorKind::InvalidInput))
+    };
+    let f = plain(how(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?)?;
+    if f.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return Ok(f);
+    }
+    // No link, but a file whose content some service keeps, as in OneDrive's
+    // folder: only an ordinary open brings that. What was looked at cannot be
+    // renamed or removed meanwhile, so it is that file which opens.
+    let mut hold = how(FILE_FLAG_OPEN_REPARSE_POINT);
+    let _held = plain(hold.share_mode(READ_AND_WRITE).open(path)?)?;
+    how(0).open(path)
+}
+
+/// Lets only this person open the file that is there, and not what a link
+/// leads to. An error on a disk without access lists, or where it is not
+/// theirs to say.
 pub fn close_to_others(path: &Path) -> io::Result<()> {
-    let f = OpenOptions::new()
-        .access_mode(READ_CONTROL | WRITE_DAC)
-        .open(path)?;
+    let f = itself(path, READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES)?;
     let sd = only_me()?;
     // SAFETY: `sd` has a whole descriptor until the end of this function.
     done(unsafe { SetKernelObjectSecurity(f.as_raw_handle(), DACL_SECURITY_INFORMATION, sd.0) })

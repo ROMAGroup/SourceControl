@@ -108,9 +108,12 @@ reads nothing; the recovery key alone opens nothing.
   alone wherever they are, and refuses an everyday key that others on the
   computer can read or change, as one that was copied by hand to a shared
   folder. `sc private close-key` closes yours to them; for a key elsewhere `sc`
-  prints the one line (`icacls ...`) that does. A
-  key in your own folder is not affected. The computer's
+  prints the one line (`icacls ...`) that does. A key
+  in your own folder is not affected. The computer's
   administrators can read every file, as on any system.
+- A key file must be the file itself. A link in its place is refused, since who
+  put it there would choose the key: name the file that it leads to. That goes
+  for the shell's `<(...)` too; `SC_VAULT_KEY` takes a key without a file.
 - Think a key was seen? Whoever had it and the vault has read what is in there:
   change the passwords among it. Then, if somebody else can read the files too,
   begin again with `setup --put-aside`, and have them share with you under your
