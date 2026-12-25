@@ -467,7 +467,10 @@ new key is stored. Copies already made elsewhere (server, backups) stay readable
                 );
             }
         }
-        VaultCmd::Put { name, .. } | VaultCmd::Rm { name } if name.starts_with(sc::ring::OWN) => {
+        // Among them are the person's own key and the keys of every repository.
+        VaultCmd::Put { name, .. } | VaultCmd::Get { name, .. } | VaultCmd::Rm { name }
+            if name.starts_with(sc::ring::OWN) =>
+        {
             return Err(format!(
                 "names that begin with {} are for what `sc` keeps in the vault itself, such as who can read the private files (`sc private`): take another one",
                 sc::ring::OWN
