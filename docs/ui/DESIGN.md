@@ -79,6 +79,12 @@ the thing to do there. Edges of buttons and text boxes have 3:1 contrast
 What would lose edits asks once more, right there. The harmless answer stands
 where the question was pressed, so that a second click or a held key loses
 nothing.
+### Questions (app)
+What changes who can read, or a key, says first what will happen, right under
+the button: by name, with an amber line at its left. Its yes says what it does
+("Take out bob, zoe"), or what the person knows ("bob told me this key"), never
+"OK". A key stands whole, in groups of four, to compare on a call. Typing anywhere
+takes the question back.
 ### Choices (app)
 One of a few: a row of boxes. The chosen one has a tick, bold words and the
 focus colour on its edge.

@@ -13,16 +13,26 @@ const uiSchema = 'roma.ui-state/1';
 
 /// A control the screen shows: what an agent can find and act on.
 class Control {
-  const Control(this.id, this.role, this.label, {this.enabled = true});
+  const Control(
+    this.id,
+    this.role,
+    this.label, {
+    this.enabled = true,
+    this.personOnly = false,
+  });
   final String id;
   final String role;
   final String label;
   final bool enabled;
+
+  /// A step that is a person's to take. For an agent it is off.
+  final bool personOnly;
   Map<String, Object?> toJson() => {
     'id': id,
     'role': role,
     'label': label,
     'enabled': enabled,
+    if (personOnly) 'person_only': true,
   };
 }
 

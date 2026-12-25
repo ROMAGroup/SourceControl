@@ -148,11 +148,15 @@ pub fn home_vault_paths() -> Option<(PathBuf, PathBuf)> {
     Some((home.join("vault"), home.join("vault.key")))
 }
 
+/// Whether the environment names a vault or a key for one.
+pub fn vault_is_named() -> bool {
+    let named = [VAULT_DIR, VAULT_KEY_FILE, VAULT_KEY];
+    named.iter().any(|k| std::env::var_os(k).is_some())
+}
+
 /// That vault and key, if they are there and the environment names no other.
 fn home_vault() -> Option<(PathBuf, PathBuf)> {
-    let named = [VAULT_DIR, VAULT_KEY_FILE, VAULT_KEY];
-    let named = named.iter().any(|k| std::env::var_os(k).is_some());
-    if named || FOR_AGENT.load(Relaxed) {
+    if vault_is_named() || FOR_AGENT.load(Relaxed) {
         return None;
     }
     home_vault_paths().filter(|(dir, key)| dir.join("vault.json").is_file() && key.is_file())
@@ -193,6 +197,10 @@ pub fn load_key_kind(path: &Path, kind: KeyKind) -> Result<Key, ConfigError> {
             ));
         }
     }
+    read_key(path, kind)
+}
+
+fn read_key(path: &Path, kind: KeyKind) -> Result<Key, ConfigError> {
     let mut raw = Vec::new();
     {
         use std::io::Read;
@@ -209,6 +217,26 @@ pub fn load_key_kind(path: &Path, kind: KeyKind) -> Result<Key, ConfigError> {
     };
     zeroize::Zeroize::zeroize(&mut raw);
     result
+}
+
+/// Loads a recovery key. Where others can read the file, it is made the
+/// owner's first; a disk without permissions (many USB sticks) cannot do that,
+/// and there it is read all the same: whoever needs it has nothing else.
+/// `true`: others can read it still.
+pub fn load_recovery_key(path: &Path) -> Result<(Key, bool), ConfigError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let loose = |p: &Path| {
+            let m = fs::metadata(p).map_err(|e| key_err(p, e.to_string()))?;
+            Ok::<_, ConfigError>(m.permissions().mode() & 0o077 != 0)
+        };
+        if loose(path)? {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+            return Ok((read_key(path, KeyKind::Recovery)?, loose(path)?));
+        }
+    }
+    Ok((read_key(path, KeyKind::Recovery)?, false))
 }
 
 /// The everyday vault key from `SC_VAULT_KEY` (key text) or

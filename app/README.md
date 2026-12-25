@@ -5,7 +5,7 @@ It shows what `sc` reports and asks `sc` to do every action; no version
 control logic lives here. Agents can read, parse, drive and watch every
 screen (handbook standards/agent-operable-ui.md).
 
-Six screens, with tabs between them (Ctrl+1 to Ctrl+6):
+Seven screens, with tabs between them (Ctrl+1 to Ctrl+7):
 - **Code**: the files, an editor, and the project's build, tests and other
   commands with what they print; places in files that the output names open
   with a press (`sc files`, `sc build`, `sc test`, `sc exec`, `sc jobs`).
@@ -32,6 +32,13 @@ Six screens, with tabs between them (Ctrl+1 to Ctrl+6):
   edited since, and what a person should look at before it ships. Look for
   newer files, and update one import at a time (`sc origins list`,
   `origins update`).
+- **Private files**: your key and vault, their backups, and who can read this
+  repository's private files: let somebody in, take somebody out, accept who let
+  you in (`sc private status`, `setup`, `recovery`, `backup`, `recover`, `share`,
+  `remove`, `accept`; [what they do](../docs/private-files.md#keys-and-backups)).
+  Each change first says what will happen, by name, and asks. The app never has a
+  secret key: `sc` puts it into a file. A box into which one is pasted is emptied.
+  Every change here is a person's: for an agent the buttons are off.
 
 A run started here has the settings of the Environment screen: every
 permission, in the sandbox, in its own copy of your last commit without
@@ -102,7 +109,9 @@ dart format --output=none --set-exit-if-changed lib test
 flutter analyze
 SC_BIN="$PWD/../target/debug/sc" flutter test   # headless, no GPU
 ```
-Without `SC_BIN` the test against a real `sc` is skipped; CI sets it.
+Without `SC_BIN` the tests against a real `sc` are skipped; CI sets it. With
+`sc-host` built beside it (`cargo build -p sc-host`), one also lets somebody in
+and takes them out on a real host.
 
 Not there yet:
 - An installer, and a macOS folder (macOS is paused).
@@ -128,15 +137,17 @@ one. `--screen branches` opens on another screen (it starts on Code).
 ## For agents
 | Need | How |
 |---|---|
-| Read a control | `Semantics.identifier`. Everywhere: `open-folder`, `branch`, `screen:<name>`, `refresh`, `error`, `notice`, `dismiss`, `back`, `file:<path>`, `diff`. Code: `find`, `search`, `clear-find`, `create`, `folder:<path>`, `hit:<path>:<line>`, `open:<path>`, `editor`, `save`, `revert`, `overwrite`, `close`, `delete`, `task:<name>`, `command`, `run`, `stop`, `job:<id>`, `place:<path>:<line>`. Changes: `change:<path>`, `message`, `commit`, `commit-public`, `filter`, `undo`, `commit:<first 12 of id>`, `older`, `take-ours`, `take-theirs`, `take-both`, `take-asks`, `take-yes`, `take-no`, `merge`, `abort-merge`, `abort-merge-yes`, `keep-merging`. Branches: `on:<branch>`, `new-branch`, `create-branch`, `switch`, `merge`. Agents: `task`, `harness:<name>`, `start`, `run:<id>`, `stop-run`, `merge`. Environment: `line:<line>`, `line`, `put-line`, `drop-line`, `var-name`, `var-value`, `set-var`, `use-var:<name>`, `remove-var:<name>`, `secret:<name>`, `secret-name`, `secret-value`, `set-secret`, `remove-secret:<name>`, `setting:<name>[:<value>]`, `save-setting:<name>`, `reset-setting:<name>`, `undo:<id>`. Imports: `look`, `import:<record>`, `update:<record>`. Folders: `recent:<path>`, `typed`, `go`, `up`, `folder:<path>`, `open-here`, `make-here`, `keep-folder`. |
+| Read a control | `Semantics.identifier`. Everywhere: `open-folder`, `branch`, `screen:<name>`, `refresh`, `error`, `notice`, `dismiss`, `back`, `file:<path>`, `diff`. Code: `find`, `search`, `clear-find`, `create`, `folder:<path>`, `hit:<path>:<line>`, `open:<path>`, `editor`, `save`, `revert`, `overwrite`, `close`, `delete`, `task:<name>`, `command`, `run`, `stop`, `job:<id>`, `place:<path>:<line>`. Changes: `change:<path>`, `message`, `commit`, `commit-public`, `filter`, `undo`, `commit:<first 12 of id>`, `older`, `take-ours`, `take-theirs`, `take-both`, `take-asks`, `take-yes`, `take-no`, `merge`, `abort-merge`, `abort-merge-yes`, `keep-merging`. Branches: `on:<branch>`, `new-branch`, `create-branch`, `switch`, `merge`. Agents: `task`, `harness:<name>`, `start`, `run:<id>`, `stop-run`, `merge`. Environment: `line:<line>`, `line`, `put-line`, `drop-line`, `var-name`, `var-value`, `set-var`, `use-var:<name>`, `remove-var:<name>`, `secret:<name>`, `secret-name`, `secret-value`, `set-secret`, `remove-secret:<name>`, `setting:<name>[:<value>]`, `save-setting:<name>`, `reset-setting:<name>`, `undo:<id>`. Imports: `look`, `import:<record>`, `update:<record>`. Private files: `copy-key`, `recovery-file`, `make-vault`, `recover-file`, `recover-from`, `recover`, `start-again`, `backup-folder`, `back-up`, `check-file`, `check-recovery`, `new-recovery`, `ask-host`, `remove:<name>`, `keep:<name>`, `share-name`, `share-key`, `let-in`, `accept-name`, `accept-key`, `accept`, `begin-list`, `yes`, `no`. Folders: `recent:<path>`, `typed`, `go`, `up`, `folder:<path>`, `open-here`, `make-here`, `keep-folder`. |
 | Parse the screen | `AppModel.dumpState()` (the screen showing; `--screen NAME` for another), schema `roma.ui-state/1`; in a running app the `ext.roma.state` service extension (with `--agent`), or `--dump-state` to print it once and exit. Each open file has `read`: the `sc` command that prints its lines. |
 | Find a row far down | Only rows near the screen exist as controls; the state dump lists all of them. Scroll to one before acting: `tester.scrollUntilVisible(row, 400, scrollable: find.descendant(of: find.byType(CustomScrollView).first, matching: find.byType(Scrollable)).first, maxScrolls: 10000)`; for a row above, make 400 negative. |
 | Act | Tap by identifier (`find.bySemanticsIdentifier`), or Tab and Enter. The same reads work without the app: `sc status --json`, `sc diff --json --patch --path=FILE`, `sc log --json`, `sc overlap --json`, `sc agent list --json`, `sc agent show RUN --json`, `sc origins list --json`, `sc files list --json`, `sc env show --json`, `sc jobs list --json`. |
 | Watch | `--agent` writes one JSON line per action, state change and error to stderr, `shown` once the first frame is on the screen, and `broken` when the app itself fails. |
 | Start an agent | Write in `task`, tap `harness:<name>` unless `harness` in the dump is the one you want, tap `start`. The new run is the first of `runs`; its `outcome` is `running` until it ends. Tap `run:<id>` to fill `reached` (or `unreached`, when that could not be read) and `work`, then `merge` takes it; `stop-run` ends one that is still working. |
 | Update an import | Tap `look`, read `newer`, `newer_conflicts` and `newer_warnings` of the import, then tap `update:<record>`. |
-| Simulate | `FakeScSource`, `FakeAgentsSource`, `FakeCodeSource`, a `Disk` of made-up folders and an injected clock (see `test/`). |
+| Know what is a person's | Controls with `"person_only": true` in the dump: every change on Private files. They are off when an agent watches or drives the app (`--agent`), or `sc` works for one (`person_can_act` is false). Who can read, what is missing and what waits is in the dump all the same. |
+| Simulate | `FakeScSource`, `FakeAgentsSource`, `FakeCodeSource`, `FakePrivateSource`, a `Disk` of made-up folders and an injected clock (see `test/`). |
 
 Rules: every tappable widget has an identifier that is also in the state
 dump (a test fails otherwise); the dump holds paths, messages, tasks,
-settings and what agents said, never file contents, output or secrets; only SDK packages, so a new package is named in the PR with why.
+settings and what agents said, never file contents, output or secrets, and of
+Private files only which boxes have something in them; only SDK packages, so a new package is named in the PR with why.

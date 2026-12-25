@@ -44,9 +44,13 @@ the list can delete from it, one file or all: anybody else's commit is refused
 where private files are missing from the folder, and `--skip-private` leaves them
 as they are.
 
+All of this is on the **Private files** screen of the app too
+([app/README.md](../app/README.md)).
+
 An agent uses the vault that `SC_VAULT_DIR` and the key named with it give it,
-never the one in your home directory, and it cannot share, accept or remove:
-the host takes no ring from an agent's token either. So a person sends a
+never the one in your home directory, and it cannot share, accept or remove,
+nor make, replace or copy a key or vault (`status`, `members` and `key` are open
+to it): the host takes no ring from an agent's token either. So a person sends a
 repository's first private file.
 
 **Names** of members are what a host takes as the name of an account: letters,
@@ -69,6 +73,50 @@ Run it again; whoever runs the host can keep them off it meanwhile
 
 If a file of your own stands where a private one belongs, nothing is
 overwritten: `sc` names it, and goes on once you moved it away.
+
+## Keys and backups
+Your vault is in `~/.sc/vault`, and its everyday key beside it in
+`~/.sc/vault.key` (`$SC_HOME` if you set it). The recovery key opens the vault
+as well. It is made once, into a file of its own, for you to store somewhere else.
+No command shows a secret key, and nobody needs yours: what others get is the
+line that begins with `sc-person-v1:`.
+
+**To come back after this computer is gone you need two things: the recovery key
+and a copy of the vault.** Keep them in different places. Who finds only the copy
+reads nothing; the recovery key alone opens nothing.
+
+| To | Do |
+|----|----|
+| see how your vault, key and backups stand | `sc private status` |
+| make a copy of the vault | `sc private backup --to /media/usb`. It is encrypted, and `sc` opens it once to see that it is whole. A copy has what was there that day, so make one again now and then |
+| see whether a recovery key works | `sc private recovery --check FILE`. Changes nothing |
+| get another recovery key | `sc private recovery --out FILE`. The one before opens only the vault of before, and copies of that |
+| come back when the everyday key is gone | `sc private recover --recovery-key FILE` |
+| come back when the vault is gone too | `sc private recover --recovery-key FILE --from COPY`, then `sc pull` in each repository before you commit there |
+| begin again when both keys are gone for good | `sc private setup --put-aside`. Look in backups of this computer for `vault.key` first: files that only you could open stay locked without it. Whoever can read the others lets you in again |
+
+- **There is no reset.** Without either key nobody opens the vault, also not
+  whoever runs the host.
+- `sc` deletes no vault or key: it renames what was there and says where it is.
+  A step that was cut off is finished by the next one.
+- A recovery key or copy goes neither beside the vault nor into a repository. On
+  the same disk it may, and `sc` says so: one broken disk takes both.
+- USB sticks often have no permissions, so whoever uses the computer can read a
+  recovery key there. `sc` says so. Make another one if somebody may have.
+- Think a key was seen? Whoever had it and the vault has read what is in there:
+  change the passwords among it. Then, if somebody else can read the files too,
+  begin again with `setup --put-aside`, and have them share with you under your
+  name with the new key, which takes the old one out. If you are alone, a new
+  recovery key at least keeps the old one from opening the vault as it goes on.
+- **An old copy brings an old list of who can read.** Nothing is sealed by it:
+  before `sc` sends anything private it asks the host for the newest list, and
+  sends nothing while the host does not answer.
+- Vaults that `SC_VAULT_DIR` names are yours to look after (`sc vault`): these
+  commands say so and change nothing.
+
+`share` and `remove` say with `--look` what would happen and do nothing, and with
+`--instead-of KEY` they work only if that name still has the key you looked at.
+`--json` gives all of these for programs. Nothing in it is a secret.
 
 ## A commit without its private files
 Whoever may push can make a commit that names private files and brings none:
@@ -249,5 +297,9 @@ after it left the first: copy its files onto a new branch and commit them there.
 - A computer that records everything today and breaks X25519 one day, with a
   quantum computer, reads the rings it recorded. TLS here has the same limit
   ([crypto.md](security/crypto.md), Decisions).
+- A program that runs as you, and does not say that it is an agent, is you: it can
+  press the app's buttons, run these commands and read the key's file (T56 in the
+  [threat model](security/threat-model.md)). Start agents with `sc agent run`,
+  which gives them neither.
 - `sc` checks that a key was typed whole, not whose it is. That is why the two
   lines go between people, and not through the host.

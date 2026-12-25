@@ -12,6 +12,7 @@ import 'folders_screen.dart';
 import 'frame.dart';
 import 'model.dart';
 import 'parts.dart';
+import 'private_screen.dart';
 import 'sc_source.dart';
 import 'theme.dart';
 
@@ -66,6 +67,7 @@ class AppScreens extends StatelessWidget {
                   Screen.agents => AgentsScreen(model: model.agents),
                   Screen.environment => EnvScreen(model: model.environment),
                   Screen.imports => ImportsScreen(model: model.imports),
+                  Screen.private => PrivateScreen(model: model.private),
                 },
         ),
       ),
@@ -79,6 +81,7 @@ class AppScreens extends StatelessWidget {
     LogicalKeyboardKey.digit4,
     LogicalKeyboardKey.digit5,
     LogicalKeyboardKey.digit6,
+    LogicalKeyboardKey.digit7,
   ];
 }
 
