@@ -14,7 +14,9 @@ import 'package:sc_app/app_model.dart';
 import 'package:sc_app/branches_model.dart';
 import 'package:sc_app/main.dart';
 import 'package:sc_app/model.dart';
+import 'package:sc_app/parts.dart';
 import 'package:sc_app/sc_source.dart';
+import 'package:sc_app/theme.dart';
 
 import 'helpers.dart';
 
@@ -329,13 +331,38 @@ void main() {
     await m.refresh();
     await m.branches.select('topic');
     expect(m.branches.canMerge, isFalse);
-    expect(m.branches.mergeWords, contains('SC_VAULT_DIR'));
+    for (final way in [
+      'sc private setup',
+      'SC_VAULT_DIR',
+      'sc private share',
+    ]) {
+      expect(m.branches.mergeWords, contains(way));
+    }
     expect(
       m.branches.controls().map((c) => c.label),
       contains('topic, needs the vault'),
     );
     await m.branches.merge();
     expect(repo.did, isEmpty);
+  });
+
+  testWidgets('and in the colour of what needs a look', (tester) async {
+    tester.view.physicalSize = const Size(1204, 760);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final repo = repoOf()
+      ..others = const [
+        Forecast(branch: 'topic', tip: 'bbbb', outcome: 'needs-vault'),
+      ];
+    final m = appOf(repo, screen: Screen.branches);
+    await tester.pumpWidget(ScApp.all(app: m));
+    await m.refresh();
+    await m.branches.select('topic');
+    await tester.pumpAndSettle();
+    final badge = find.widgetWithText(Badge, 'needs the vault');
+    expect(tester.widget<Badge>(badge).color, Tokens.light.review);
+    final words = tester.widget<Text>(find.text(m.branches.mergeWords));
+    expect(words.style!.color, Tokens.light.review);
   });
 
   test('an error about a file goes with the file', () async {

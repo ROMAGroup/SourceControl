@@ -716,7 +716,7 @@ fn m21_a_file_that_became_private_there_is_in_the_forecast() {
 /// A protected branch looks at the base, the tip and every agent's commit.
 #[test]
 fn m16_all_a_protected_branch_judges_is_in_the_forecast() {
-    for hidden in ["base", "middle"] {
+    for hidden in ["base", "middle", "before an agent's"] {
         let e = env("public **\nprivate *.bin\n");
         w(&e, "a.txt", "one\n");
         w(&e, ".sc-governance", "branch main\n");
@@ -726,12 +726,18 @@ fn m16_all_a_protected_branch_judges_is_in_the_forecast() {
         commit(&e, p()).unwrap();
         e.repo.create_branch("side", None, &p()).unwrap();
         sw(&e, "side");
-        if hidden == "middle" {
+        if hidden != "base" {
             w(&e, "x.bin", "\0a secret\n");
-            commit(&e, agent()).unwrap();
+            let by = if hidden == "middle" { agent() } else { p() };
+            commit(&e, by).unwrap();
         }
         fs::remove_file(e.root.join("x.bin")).unwrap();
-        commit(&e, p()).unwrap();
+        let by = if hidden == "before an agent's" {
+            agent()
+        } else {
+            p()
+        };
+        commit(&e, by).unwrap();
         sw(&e, "main");
         let _ = fs::remove_file(e.root.join("x.bin"));
         fs::remove_dir_all(e.root.join(".sc/local/private")).unwrap();
@@ -848,7 +854,43 @@ fn m19_a_merge_that_stops_before_its_commit_says_how_to_go_on() {
 /// then does.
 #[test]
 fn m20_random_forecasts_come_true() {
-    let mut s: u64 = 11;
+    let seen = random_forecasts(11, 80, None);
+    for (what, stopped) in [
+        ("needs-vault", true),
+        ("would-merge", false),
+        ("would-fast-forward", false),
+        ("would-conflict", false),
+    ] {
+        assert!(seen.contains_key(&(what, stopped)), "{seen:?}");
+    }
+}
+
+/// The same for somebody who was not let in to the private files yet: with no
+/// vault, with one that opens none of them, and with one that opens others.
+#[test]
+fn m27_random_forecasts_come_true_for_somebody_not_let_in_yet() {
+    for own in [Own::None, Own::Opens(false), Own::Opens(true)] {
+        let seen = random_forecasts(12, 40, Some(own));
+        for what in ["needs-vault", "would-merge", "would-fast-forward"] {
+            assert!(seen.keys().any(|k| k.0 == what), "{own:?}: {seen:?}");
+        }
+    }
+}
+
+/// The vault of somebody not let in: whether it opens other commits' files.
+#[derive(Debug, Clone, Copy)]
+enum Own {
+    None,
+    Opens(bool),
+}
+
+/// How often each forecast was given, and whether the merge then stopped.
+fn random_forecasts(
+    seed: u64,
+    cases: u64,
+    outside: Option<Own>,
+) -> std::collections::BTreeMap<(&'static str, bool), u32> {
+    let mut s: u64 = seed;
     let mut r = |n: u64| {
         s ^= s << 13;
         s ^= s >> 7;
@@ -857,7 +899,7 @@ fn m20_random_forecasts_come_true() {
     };
     let rules = [OWN, "public a*\n", "public **\nprivate *.bin\n"];
     let mut seen = std::collections::BTreeMap::new();
-    for case in 0..80 {
+    for case in 0..cases {
         let e = env(rules[r(3) as usize]);
         w(&e, "a.txt", "one\n");
         if r(3) == 0 {
@@ -899,9 +941,14 @@ fn m20_random_forecasts_come_true() {
         if !e.repo.status().unwrap().is_empty() || e.repo.current_branch().unwrap() != "main" {
             continue;
         }
+        let own = outside.map(|own| match own {
+            Own::None => (not_let_in(&e, false), false),
+            Own::Opens(others) => (not_let_in(&e, others), true),
+        });
+        let v = own.as_ref().filter(|o| o.1).map(|o| &o.0);
         // What this computer knows of the private files: all, not that side's,
         // or none.
-        let side = match r(3) {
+        let side = match if own.is_some() { 0 } else { r(3) } {
             0 => String::new(),
             1 => e.repo.resolve("side").unwrap(),
             _ => "nothing".into(),
@@ -922,11 +969,14 @@ fn m20_random_forecasts_come_true() {
             continue;
         }
         let before = state(&e);
-        let said = Repo::open(&e.root).unwrap().overlap(None).unwrap()[0].outcome;
-        let did = Repo::open(&e.root).unwrap().merge("side", &p(), None);
+        let said = Repo::open(&e.root).unwrap().overlap(v).unwrap()[0].outcome;
+        let did = Repo::open(&e.root).unwrap().merge("side", &p(), v);
         let stopped = matches!(
             did,
-            Err(RepoError::OnlyInVault | RepoError::PrivateDiffer(..))
+            Err(RepoError::OnlyInVault
+                | RepoError::PrivateDiffer(..)
+                | RepoError::NotShared(..)
+                | RepoError::MergesLocked(..))
         );
         let same = state(&e) == before;
         match said {
@@ -938,17 +988,22 @@ fn m20_random_forecasts_come_true() {
             ),
             _ => assert!(!stopped, "case {case}: {said}, but {did:?}"),
         }
+        // One that waits can be dropped, and the folder is as it was.
+        let r = Repo::open(&e.root).unwrap();
+        if r.merging().is_some() {
+            // (With the vault, where it deleted a private file from here.)
+            match r.merge_abort(v) {
+                Err(RepoError::OnlyInVault) if own.is_none() => {
+                    r.merge_abort(Some(&e.vault)).unwrap();
+                }
+                did => did.unwrap(),
+            }
+            assert!(state(&e) == before, "case {case}: {did:?}");
+        }
         *seen.entry((said, stopped)).or_insert(0) += 1;
     }
-    for (what, stopped) in [
-        ("needs-vault", true),
-        ("would-merge", false),
-        ("would-fast-forward", false),
-        ("would-conflict", false),
-    ] {
-        assert!(seen.contains_key(&(what, stopped)), "{seen:?}");
-    }
     eprintln!("{seen:?}");
+    seen
 }
 
 /// This computer never saw what is private on its own branch, and the folder
@@ -1007,4 +1062,278 @@ fn m23_private_files_that_never_came_here_are_none_in_the_forecast() {
             assert_eq!(did.unwrap().outcome, "fast-forward");
         }
     }
+}
+
+/// Leaves the folder as a clone by somebody who was not let in yet: the
+/// private files are shared by key, and none of them came here. Gives a vault
+/// of their own, which opens none. `others`: it opens some, of other commits.
+fn not_let_in(e: &Env, others: bool) -> Vault {
+    let at = e.root.join(".sc/refs.json");
+    let mut refs: serde_json::Value = serde_json::from_slice(&fs::read(&at).unwrap()).unwrap();
+    refs["branches"][sc::repo::SEALED] = refs["branches"]["main"].clone();
+    fs::write(&at, serde_json::to_vec(&refs).unwrap()).unwrap();
+    let known = e.root.join(".sc/local/private");
+    if known.exists() {
+        fs::remove_dir_all(&known).unwrap();
+        for f in fs::read_dir(&e.root).unwrap().map(|f| f.unwrap().path()) {
+            if f.extension().is_some_and(|x| x == "bin") {
+                fs::remove_file(f).unwrap();
+            }
+        }
+        fs::write(e.root.join(".sc/local/private-missing"), "").unwrap();
+    }
+    let own = Vault::init(
+        &e.root.parent().unwrap().join("own"),
+        &Key::generate().unwrap(),
+    )
+    .unwrap();
+    if others {
+        use sc::ring::{Kept, Me, Ring};
+        let (id, me) = (e.repo.id(), Me::in_vault(&own).unwrap());
+        let ring = Ring::first(id, "ann", &me).unwrap();
+        Kept::begin(ring, &me).keep(&own).unwrap();
+    }
+    own
+}
+
+/// `main` and `side` part after a commit with a private file.
+fn parted(rules: Option<&str>, theirs: &str, ours: &str) -> Env {
+    let e = env("public **\nprivate *.bin\n");
+    w(&e, "a.txt", "one\n");
+    w(&e, "x.bin", "\0a secret\n");
+    if let Some(r) = rules {
+        w(&e, ".sc-governance", r);
+    }
+    commit(&e, p()).unwrap();
+    e.repo.create_branch("side", None, &p()).unwrap();
+    sw(&e, "side");
+    w(&e, theirs, "theirs\n");
+    commit(&e, p()).unwrap();
+    sw(&e, "main");
+    w(&e, ours, "ours\n");
+    commit(&e, p()).unwrap();
+    e
+}
+
+/// The hidden branch that private files travel in is no branch to merge, and
+/// one that cannot be told leaves what is known of the others.
+#[test]
+fn m24_somebody_not_let_in_yet_gets_a_forecast_of_every_branch() {
+    let e = parted(None, "a.txt", "a.txt");
+    e.repo.create_branch("old", Some("main"), &p()).unwrap();
+    let own = not_let_in(&e, false);
+    for v in [None, Some(&own)] {
+        let r = Repo::open(&e.root).unwrap();
+        let f = r.overlap(v).unwrap();
+        let said: Vec<_> = f.iter().map(|f| (f.branch.as_str(), f.outcome)).collect();
+        assert_eq!(said, [("old", "up-to-date"), ("side", "needs-vault")]);
+        assert!(r.overlap_of(Some(sc::repo::SEALED), v).is_err());
+    }
+}
+
+/// Nor is it one for somebody who can read all of it.
+#[test]
+fn m25_the_hidden_branch_is_in_no_forecast() {
+    let e = parted(None, "a.txt", "ab.txt");
+    not_let_in(&e, false);
+    let f = Repo::open(&e.root).unwrap().overlap(Some(&e.vault));
+    let f = f.unwrap();
+    let said: Vec<_> = f.iter().map(|f| (f.branch.as_str(), f.outcome)).collect();
+    assert_eq!(said, [("side", "would-merge")]);
+}
+
+/// What a merge says that stopped before its commit works: to go on, and to
+/// drop it, also when private files of theirs came with it.
+#[test]
+fn m26_a_merge_by_somebody_not_let_in_yet_goes_on_or_back() {
+    for (with, go_on) in [(false, false), (false, true), (true, false), (true, true)] {
+        let e = parted(None, "a.txt", "ab.txt");
+        let own = not_let_in(&e, false);
+        let v = with.then_some(&own);
+        let r = Repo::open(&e.root).unwrap();
+        let before = state(&e);
+        assert_eq!(r.overlap(v).unwrap()[0].outcome, "would-merge");
+        let why = r.merge("side", &p(), v).unwrap_err();
+        assert!(matches!(why, RepoError::MergeNeedsVault), "{why}");
+        let why = why.to_string();
+        for way in [
+            "`sc commit --skip-private`",
+            "`sc merge --abort`",
+            "`sc private share`",
+        ] {
+            assert!(why.contains(way), "{why}");
+        }
+        assert_eq!(fs::read(e.root.join("a.txt")).unwrap(), b"theirs\n");
+        if go_on {
+            let opts = CommitOpts {
+                message: "merged".into(),
+                by: p(),
+                skip_private: true,
+                ..Default::default()
+            };
+            r.commit(&opts, v).unwrap();
+            assert_eq!(r.overlap(v).unwrap()[0].outcome, "up-to-date");
+        } else {
+            r.merge_abort(v).unwrap();
+            assert!(r.merging().is_none());
+            assert_eq!(state(&e).0, before.0);
+        }
+        // Once they are let in, what never came is still known to be missing.
+        assert_eq!(r.fill_private(&e.vault).unwrap(), 1);
+        assert!(r.status().unwrap().is_empty());
+    }
+}
+
+/// Theirs deleted the only private file there was: the merge does not bring it
+/// back, and dropping the merge does.
+#[test]
+fn m28_the_last_private_file_deleted_there_stays_deleted() {
+    for (clash, back) in [(false, false), (true, false), (true, true)] {
+        let e = env("public **\nprivate *.bin\n");
+        w(&e, "a.txt", "one\n");
+        w(&e, "x.bin", "\0a secret\n");
+        commit(&e, p()).unwrap();
+        e.repo.create_branch("side", None, &p()).unwrap();
+        sw(&e, "side");
+        fs::remove_file(e.root.join("x.bin")).unwrap();
+        w(&e, "a.txt", "theirs\n");
+        commit(&e, p()).unwrap();
+        sw(&e, "main");
+        w(&e, if clash { "a.txt" } else { "ab.txt" }, "ours\n");
+        commit(&e, p()).unwrap();
+        let before = state(&e);
+        let m = e.repo.merge("side", &p(), Some(&e.vault)).unwrap();
+        assert_eq!(m.outcome, if clash { "conflicts" } else { "merged" });
+        assert!(!e.root.join("x.bin").exists());
+        if back {
+            e.repo.merge_abort(Some(&e.vault)).unwrap();
+            assert!(state(&e) == before);
+            continue;
+        }
+        if clash {
+            w(&e, "a.txt", "both\n");
+            commit(&e, p()).unwrap();
+        }
+        assert!(!e.root.join("x.bin").exists());
+        assert!(
+            e.repo
+                .read_file(&e.repo.resolve("main").unwrap(), "x.bin", Some(&e.vault))
+                .is_err()
+        );
+        assert!(e.repo.status().unwrap().is_empty());
+    }
+}
+
+/// Somebody whose new vault was not let in yet, in the folder they had: a
+/// merge of private files that it cannot open does not delete those here.
+#[test]
+fn m29_a_new_vault_does_not_merge_private_files_away() {
+    for goes_on in [false, true] {
+        let e = env("public **\nprivate *.bin\n");
+        w(&e, "a.txt", "one\n");
+        w(&e, "x.bin", "\0a secret\n");
+        w(&e, "z.bin", "\0another\n");
+        commit(&e, p()).unwrap();
+        e.repo.create_branch("side", None, &p()).unwrap();
+        sw(&e, "side");
+        w(&e, "x.bin", "\0changed\n");
+        commit(&e, p()).unwrap();
+        sw(&e, "main");
+        if !goes_on {
+            w(&e, "ab.txt", "ours\n");
+            commit(&e, p()).unwrap();
+        }
+        let (known, aside) = (e.root.join(".sc/local/private"), e.root.join(".sc/aside"));
+        let side = e.repo.resolve("side").unwrap();
+        for f in all_files(&known) {
+            if f.to_string_lossy().contains(&side) {
+                fs::remove_file(f).unwrap();
+            }
+        }
+        fs::rename(&known, &aside).unwrap();
+        let own = not_let_in(&e, false);
+        fs::rename(&aside, &known).unwrap();
+        let before = state(&e);
+        let r = Repo::open(&e.root).unwrap();
+        if goes_on {
+            // Theirs is what comes out: nothing of it is missing there.
+            assert_eq!(
+                r.overlap(Some(&own)).unwrap()[0].outcome,
+                "would-fast-forward"
+            );
+            let did = r.merge("side", &p(), Some(&own)).unwrap();
+            assert_eq!(did.outcome, "fast-forward");
+            continue;
+        }
+        assert_eq!(r.overlap(Some(&own)).unwrap()[0].outcome, "needs-vault");
+        let why = r.merge("side", &p(), Some(&own)).unwrap_err();
+        assert!(
+            matches!(why, RepoError::MergesLocked(_, None, false)),
+            "{why}"
+        );
+        assert!(why.to_string().contains("`sc private share`"), "{why}");
+        assert!(state(&e) == before);
+    }
+}
+
+/// Private files that came with a merge leave when it is dropped, and are not
+/// left behind when nothing says any more which they are.
+#[test]
+fn m30_dropping_a_merge_leaves_no_private_file_behind() {
+    for (never_came, forgotten) in [(true, false), (false, true)] {
+        let e = env("public **\nprivate *.bin\n");
+        w(&e, "a.txt", "one\n");
+        w(&e, "x.bin", "\0a secret\n");
+        commit(&e, p()).unwrap();
+        e.repo.create_branch("side", None, &p()).unwrap();
+        sw(&e, "side");
+        w(&e, "a.txt", "theirs\n");
+        w(&e, "y.bin", "\0another\n");
+        let side = commit(&e, p()).unwrap();
+        sw(&e, "main");
+        w(&e, "a.txt", "ours\n");
+        commit(&e, p()).unwrap();
+        if never_came {
+            // Let in since, and not pulled yet.
+            fs::remove_file(e.root.join("x.bin")).unwrap();
+            fs::write(e.root.join(".sc/local/private-missing"), "").unwrap();
+        }
+        let before = state(&e);
+        let r = Repo::open(&e.root).unwrap();
+        let m = r.merge("side", &p(), Some(&e.vault)).unwrap();
+        assert_eq!(m.outcome, "conflicts");
+        assert!(e.root.join("y.bin").exists());
+        if forgotten {
+            for f in all_files(&e.root.join(".sc/local/private")) {
+                if f.to_string_lossy().contains(&side) {
+                    fs::remove_file(f).unwrap();
+                }
+            }
+            let why = r.merge_abort(None).unwrap_err();
+            assert!(matches!(why, RepoError::OnlyInVault), "{why}");
+        }
+        r.merge_abort(Some(&e.vault)).unwrap();
+        assert!(state(&e) == before);
+        let missing = usize::from(never_came);
+        assert_eq!(r.fill_private(&e.vault).unwrap(), missing);
+        assert!(r.status().unwrap().is_empty());
+    }
+}
+
+/// Cloned with no vault, `sc` does not know yet how private files are shared:
+/// a new vault that has none of them did not lose any.
+#[test]
+fn m31_a_vault_made_after_the_clone_lost_nothing() {
+    let e = parted(None, "a.txt", "ab.txt");
+    let own = not_let_in(&e, false);
+    let at = e.root.join(".sc/refs.json");
+    let mut refs: serde_json::Value = serde_json::from_slice(&fs::read(&at).unwrap()).unwrap();
+    let gone = refs["branches"].as_object_mut().unwrap();
+    gone.remove(sc::repo::SEALED).unwrap();
+    fs::write(&at, serde_json::to_vec(&refs).unwrap()).unwrap();
+    let r = Repo::open(&e.root).unwrap();
+    assert_eq!(r.overlap(Some(&own)).unwrap()[0].outcome, "would-merge");
+    let why = r.merge("side", &p(), Some(&own)).unwrap_err();
+    assert!(matches!(why, RepoError::MergeNeedsVault), "{why}");
+    r.merge_abort(Some(&own)).unwrap();
 }

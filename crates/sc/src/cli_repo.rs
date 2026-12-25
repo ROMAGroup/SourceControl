@@ -4,7 +4,7 @@
 
 use clap::Subcommand;
 use sc::remote::{Remote, RemoteError};
-use sc::repo::{By, CommitOpts, Listed, LooksSecret, MAX_IN_MEMORY, Repo, RepoError};
+use sc::repo::{By, CommitOpts, Listed, LooksSecret, MAX_IN_MEMORY, OPEN_VAULT, Repo, RepoError};
 use sc::{config, merge, policy, vault};
 use serde_json::json;
 use std::io::{BufRead, IsTerminal, Read, Write};
@@ -535,8 +535,6 @@ fn changes_text(changes: &[sc::repo::Change]) {
 }
 
 type Res = Result<ExitCode, Box<dyn std::error::Error>>;
-
-const SET_VAULT: &str = "set SC_VAULT_DIR and SC_VAULT_KEY_FILE (see README)";
 
 /// Runs one history command. Repository errors keep their exit code.
 pub fn run(cmd: RepoCmd, who: &Who) -> ExitCode {
@@ -1646,7 +1644,7 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                     "would-fast-forward" => println!("would fast-forward to {branch}"),
                     "would-merge" => println!("would merge {branch} cleanly"),
                     "needs-vault" => println!(
-                        "would need the vault, for what is private in {branch}: {SET_VAULT}"
+                        "cannot be told: merging {branch} needs private files that you cannot open here. To open them: {OPEN_VAULT}"
                     ),
                     "would-conflict" => {
                         println!("would conflict in {} file(s):", res.conflicts.len());
@@ -1694,15 +1692,19 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                             "merges cleanly ({} file(s) changed on both sides)",
                             b.shared_files.len()
                         ),
-                        "needs-vault" => format!(
-                            "needs the vault to merge, for what is private in it: {SET_VAULT}"
-                        ),
+                        "needs-vault" => {
+                            "cannot be told: it needs private files that you cannot open here"
+                                .to_string()
+                        }
                         _ => format!("WOULD CONFLICT in {}", b.conflicts.join(", ")),
                     };
                     println!("{:<24} {}  [{}]", b.branch, what, b.by);
                 }
             }
             let some = |what| f.iter().any(|b| b.outcome == what);
+            if !json && some("needs-vault") {
+                println!("To open private files: {OPEN_VAULT}");
+            }
             if some("would-conflict") {
                 return Ok(ExitCode::from(1));
             }

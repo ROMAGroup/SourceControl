@@ -56,14 +56,18 @@ files.
   it before starting work on a file, or a person before a release. `--json`
   also has each branch's `base`, where it left this one: `sc diff <base>
   <tip>` is what it brings.
-- Asked without the vault, both say `needs-vault` where the merge would refuse
-  without it and change nothing: when the branch has private files that this
-  computer cannot tell from its own, or that the merge would have to read. Set
-  `SC_VAULT_DIR` and `SC_VAULT_KEY_FILE` and ask again. Conflicts that can be
-  told without the vault are told first.
-- Where this side has private files and a merge makes a commit, the merge
-  without the vault stops before that commit, with the files merged. It says
-  how to go on: `sc commit` with the vault, or `sc commit --skip-private`.
+- Both say `needs-vault` where it cannot be told, because the merge would
+  refuse and change nothing without private files that you cannot open here:
+  the branch has some that this computer cannot tell from its own, or the merge
+  would have to read or judge them. `sc private setup` makes a vault, or set
+  `SC_VAULT_DIR` and `SC_VAULT_KEY_FILE`; if you were not let in yet, someone
+  who can read them runs `sc private share` for you
+  ([private-files.md](private-files.md)). Conflicts that can be told are told
+  first.
+- Where this side has private files that you cannot open and a merge makes a
+  commit, it stops before that commit, with the files merged. It says how to go
+  on: `sc commit --skip-private`, `sc commit` once you can open them, or back
+  with `sc merge --abort`.
 
 ## 5. Nothing lands that the rules refuse
 A merge into a protected branch needs approvals for protected paths and

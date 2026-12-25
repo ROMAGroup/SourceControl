@@ -3178,7 +3178,7 @@ mod tests {
             let Err(e) = r else { panic!("not refused") };
             assert!(e.to_string().contains("sc private restore"), "{e}");
             match e {
-                RepoError::MergesLocked(id, branch) => (id, branch),
+                RepoError::MergesLocked(id, branch, true) => (id, branch),
                 e => panic!("{e}"),
             }
         };
@@ -3212,7 +3212,11 @@ mod tests {
         ada.restores().unwrap();
         ada.goes_to("bad", false);
         assert!(!ada.at_path("p/a").exists());
+        let said = ada.r.overlap_of(Some("mend"), Some(&ada.v)).unwrap();
+        assert_eq!(said[0].outcome, "would-fast-forward");
         assert_eq!(ada.merges("mend").unwrap().outcome, "merged");
+        // The files that came are not taken for new ones.
+        assert!(ada.r.status().unwrap().is_empty());
         let one = vec!["p/a".to_string()];
         assert_eq!(ada.private_now(), (one.clone(), one));
         // Where only what was checked may go in, nothing is restored directly.

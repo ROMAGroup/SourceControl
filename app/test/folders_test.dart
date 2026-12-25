@@ -943,6 +943,10 @@ void main() {
       expect(await of(p('shut')), asRoot ? hasLength(1) : p('shut'));
       expect(await const RealDisk().exists(p('shut/in')), asRoot);
       expect(await const RealDisk().isRepo(p('shut/in')), isFalse);
+      // (Closed to an administrator in a container too.)
+      if (Platform.isLinux) {
+        expect(await const RealDisk().exists('/proc/1/root/x'), isFalse);
+      }
       final m = AppModel(
         modelsOf(repoAt(dir.path)),
         open: (folder) => modelsOf(repoAt(folder)),

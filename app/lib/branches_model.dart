@@ -224,9 +224,11 @@ mixin BranchWork on ScreenModel {
       null => 'Working out what a merge would do…',
       'up-to-date' => 'All of it is already in $into.',
       'needs-vault' =>
-        'It has private files that only the vault can open, so it cannot be '
-            'merged from here. Set SC_VAULT_DIR and SC_VAULT_KEY_FILE (see '
-            'README), then start this program again.',
+        'Merging it needs private files that you cannot open here. In a '
+            'terminal, `sc private setup` makes a vault (or set SC_VAULT_DIR '
+            'and SC_VAULT_KEY_FILE and start this program again). If you were '
+            'not let in yet, someone who can read them runs `sc private share` '
+            'for you, and you run `sc pull`.',
       'would-conflict' =>
         'Clashes with $into in '
             '${countOf(forecast!.conflicts.length, 'file', 'files')}. Merge '

@@ -1,4 +1,5 @@
-// How long the app waits for an `sc` that does not end.
+// How long the app waits for an `sc` that does not end, where the system can be
+// asked about processes as on a Unix. For every system: hangs_test.dart.
 @TestOn('!windows')
 library;
 
@@ -214,13 +215,5 @@ void main() {
     // The same number without one is a failure.
     final failed = that('echo "sc: no such thing" >&2; exit 2').forecasts();
     expect(await why(failed), contains('no such thing'));
-  });
-
-  test('without another word it is minutes', () {
-    final s = CliScSource(sc: 'sc', repo: '.');
-    expect(
-      (s.readLimit.inMinutes, s.workLimit.inMinutes, s.longLimit.inMinutes),
-      (2, 10, 60),
-    );
   });
 }

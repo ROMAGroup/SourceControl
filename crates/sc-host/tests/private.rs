@@ -230,6 +230,42 @@ fn t357_private_files_of_two_people_at_once_all_arrive() {
     assert_eq!(bob.read("design/bob2.txt"), "bob's 2");
 }
 
+/// Somebody whom nobody let in yet sees what merging each branch would do, can
+/// merge the public files, and gets back out of it.
+#[test]
+fn t355_somebody_not_let_in_yet_can_see_merges_coming_and_drop_one() {
+    let w = studio();
+    let ada = started(&w);
+    ada.sc(&["switch", "-c", "side"]);
+    ada.work("b.txt");
+    let bob = bob(&w, "bob-pc");
+    bob.sc(&["clone", "sc://studio/game", "game"]);
+    bob.write("c.txt", "his");
+    bob.sc(&["commit", "-m", "mine", "--skip-private"]);
+    let sees = || {
+        let said = bob.sc(&["overlap"]);
+        assert_eq!(said.lines().count(), 1, "{said}");
+        assert!(said.contains("merges cleanly"), "{said}");
+    };
+    sees();
+    let said = text(&bob.attempt(&["merge", "side"]));
+    for way in ["`sc merge --abort`", "`sc commit --skip-private`"] {
+        assert!(said.contains(way), "{said}");
+    }
+    assert!(bob.has("b.txt"));
+    bob.sc(&["merge", "--abort"]);
+    assert!(!bob.has("b.txt") && bob.has("c.txt"));
+    // A vault that opens none of them yet changes nothing.
+    bob.sc(&["private", "setup", "--no-recovery"]);
+    sees();
+    text(&bob.attempt(&["merge", "side"]));
+    bob.sc(&["commit", "-m", "merged", "--skip-private"]);
+    assert!(bob.sc(&["overlap"]).contains("already merged here"));
+    // The private files are still there for those who can read them.
+    let_in(&bob, &ada);
+    assert_eq!(bob.read("design/plan.txt"), PLAN);
+}
+
 /// Files that were here before the key are never written over.
 #[test]
 fn t355_a_file_in_the_way_of_a_private_one_is_kept() {
