@@ -34,7 +34,13 @@ client must notice (see [threat-model.md](threat-model.md)).
   where an agent can write, but in `~/.sc` (`$SC_HOME`): `merges/` (a hash of
   each merge in progress), `kept/` (Git's copies of the public repositories
   pulled from) and `tmp/` (passing copies, private files among them, removed
-  when a command ends and, after a crash, a week later).
+  when a command ends and, after a crash, a week later). The app keeps text there
+  that is typed and not saved yet (`app-unsaved/`), in the clear, as the file
+  itself will be: it can be of a private file. Only the person can open that
+  folder, as with the keys beside it. The sandbox of agents closes it to them;
+  one that was given the whole computer, or that the person runs without `sc`,
+  can read it like the file itself. The text goes away when it is saved, or
+  else when that folder is deleted.
 - Approver keys (`sc-approver-key-v1:`): client only, kept by one person.
   The scanner blocks them in public files.
 
