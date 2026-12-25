@@ -293,7 +293,7 @@ mod tests {
         let early = Command::new("icacls").arg(&own).output().unwrap();
         let early = String::from_utf8_lossy(&early.stdout).into_owned();
         assert!(
-            !early.contains("Everyone") && !early.contains("Users"),
+            !early.contains("Everyone:") && !early.contains("\\Users:"),
             "{early}"
         );
         f.write_all(b"key").unwrap();

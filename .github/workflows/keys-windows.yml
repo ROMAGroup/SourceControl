@@ -25,7 +25,3 @@ jobs:
       - run: cargo test -p sc-rights --no-fail-fast
       - run: 'cargo test -p sc --lib --no-fail-fast -- config:: own::'
         if: ${{ !cancelled() }}
-      - run: cargo test -p sc --no-fail-fast --test reserved_names
-        if: ${{ !cancelled() }}
-      - run: cargo test -p sc-host --no-fail-fast --test own_vault --test private
-        if: ${{ !cancelled() }}

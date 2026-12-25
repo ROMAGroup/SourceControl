@@ -506,7 +506,8 @@ mod tests {
         assert!(!others);
         load_key_kind(&p, KeyKind::Recovery).unwrap();
         // Where this person may not say who reads it, it is read, and said.
-        icacls(&p, &["/grant", "*S-1-1-0:R", "/deny", "*S-1-1-0:(WDAC)"]);
+        // An owner always may, but where the list has a line for owners.
+        icacls(&p, &["/grant", "*S-1-1-0:R", "/deny", "*S-1-3-4:(WDAC)"]);
         let (read, others) = load_recovery_key(&p).unwrap();
         assert_eq!(read.expose(), k.expose());
         assert!(others);
