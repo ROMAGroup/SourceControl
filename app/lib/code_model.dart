@@ -11,11 +11,19 @@ class Doc {
   Doc(this.path, this.hash, String text, {this.windows = false})
     : text = text,
       saved = text;
+
+  /// One that was not saved when the app ended. What is on disk is not known
+  /// before it is read.
+  Doc.back(this.path, this.hash, this.text, {this.windows = false})
+    : saved = null;
   final String path;
 
   /// The state of the file this started from; `new`: there is none yet.
   String hash;
-  String text, saved;
+  String text;
+
+  /// What is on disk, as far as was seen. Null: not read since the app ended.
+  String? saved;
 
   /// Its lines end the way Windows ends them, and will again when saved.
   bool windows;
@@ -116,8 +124,14 @@ class CodeModel extends ScreenModel {
   /// Something typed is on its way to disk.
   bool get saving => docs.values.any((d) => d.writes > 0);
 
+  /// Files with something typed in them that is not on disk.
+  Map<String, Doc> get unsaved => {
+    for (final d in docs.values)
+      if (d.dirty) d.path: d,
+  };
+
   /// Files with something unsaved in them, from before another repository was
-  /// open.
+  /// open, or the app ended.
   void takeBack(Map<String, Doc> unsaved, String? at) {
     docs.addAll(unsaved);
     current = docs.containsKey(at) ? at : docs.keys.firstOrNull;
@@ -167,7 +181,7 @@ class CodeModel extends ScreenModel {
   /// Takes over what happened to an open file on disk, unless something was
   /// typed into it.
   Future<void> _look(Doc d) async {
-    if (d.hash == 'new' || d.writes > 0) return;
+    if (d.hash == 'new' && d.saved != null || d.writes > 0) return;
     final at = d.at;
     final FileText? now;
     try {
@@ -176,14 +190,28 @@ class CodeModel extends ScreenModel {
       // Asked of the file itself: a long list of files is cut.
       if (!e.message.contains('there is no file')) rethrow;
       if (d.at != at || !docs.containsKey(d.path)) return;
-      if (d.dirty) {
+      if (d.hash == 'new') {
+        d.saved = '';
+      } else if (d.dirty) {
         d.moved = true;
       } else {
         _drop(d.path);
       }
       return;
     }
-    if (d.at != at || now.hash == d.hash) return;
+    if (d.at != at) return;
+    if (d.saved == null) {
+      // From before the app ended. It may be on disk by now.
+      final it = Doc(d.path, now.hash, '');
+      _take(it, now);
+      if (it.text == d.text || now.hash == d.hash) d.saved = it.text;
+      if (it.text == d.text) {
+        d
+          ..hash = now.hash
+          ..windows = it.windows;
+      }
+    }
+    if (now.hash == d.hash) return;
     if (d.dirty) {
       d.moved = true;
     } else {
@@ -456,7 +484,7 @@ class CodeModel extends ScreenModel {
   Future<void> runTask(String name) async {
     emit('action', {'id': taskId(name)});
     error = null;
-    if (await _saveAll()) await _start(() => source.startTask(name));
+    if (await saveAll()) await _start(() => source.startTask(name));
   }
 
   Future<void> runCommand() async {
@@ -465,19 +493,19 @@ class CodeModel extends ScreenModel {
     // The log says that a command ran, not which: it may hold a secret.
     emit('action', {'id': 'run'});
     error = null;
-    if (await _saveAll()) await _start(() => source.startCommand(c));
+    if (await saveAll()) await _start(() => source.startCommand(c));
   }
 
   /// False when something could not be saved; [error] says what. Running
   /// then would judge other files than those on screen.
-  Future<bool> _saveAll() async {
+  Future<bool> saveAll({String again = 'run it again'}) async {
     for (final d in docs.values.toList()) {
       if (!d.dirty) continue;
       if (!d.moved) await _save(d);
       if (d.moved) {
         error ??=
             '${d.path} was changed by someone else. Choose which '
-            'version to keep, then run it again.';
+            'version to keep, then $again.';
       }
       if (error != null) {
         changed();

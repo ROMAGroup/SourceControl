@@ -12,6 +12,7 @@ import 'folders_model.dart';
 import 'landing_model.dart';
 import 'model.dart';
 import 'sc_source.dart';
+import 'unsaved.dart';
 
 /// Which screen is showing.
 enum Screen {
@@ -39,14 +40,6 @@ typedef Models = ({
   ImportsModel imports,
 });
 
-/// What was typed in a repository and is nowhere else yet.
-typedef _Unsaved = ({
-  String message,
-  TaskDraft task,
-  Map<String, Doc> docs,
-  String? current,
-});
-
 /// All the screens: what the running app shows, and what an agent reads.
 class AppModel extends ChangeNotifier {
   /// [open] makes the screens of another repository; with it and [folders]
@@ -57,12 +50,16 @@ class AppModel extends ChangeNotifier {
     this.folders,
     this.open,
     this.asked,
+    this.keeper,
   }) : _models = models {
     _wire();
     folders?.onOpen = goTo;
   }
 
   final FoldersModel? folders;
+
+  /// Keeps what is typed until it is saved. Null: only as long as this runs.
+  final Keeper? keeper;
   final Models Function(String folder)? open;
   Models _models;
   Screen screen;
@@ -124,6 +121,9 @@ class AppModel extends ChangeNotifier {
         changes.moved();
         show(Screen.changes);
       };
+    for (final m in [code, changes, agents]) {
+      m.addListener(_typed);
+    }
     _seen();
   }
 
@@ -181,7 +181,153 @@ class AppModel extends ChangeNotifier {
   bool get _atWork => code.saving || agents.starting || _all.any((m) => m.busy);
 
   /// What was being typed in each, for when it is opened again.
-  final _drafts = <String, _Unsaved>{};
+  final _drafts = <String, Draft>{};
+
+  Draft get _draft => (
+    message: changes.draft,
+    task: agents.draft,
+    docs: code.unsaved,
+    current: code.current,
+  );
+
+  // ---- what is typed is kept, also when the app dies ----
+
+  /// The repository showing, as [keeper] knows it.
+  String? _kept;
+
+  /// The same for those in [_drafts].
+  final _keptAs = <String, String?>{};
+  Timer? _soon;
+
+  /// What was given to [keeper] last, and the repositories of which it could
+  /// not keep what was given.
+  String _given = '';
+  final _unkept = <String>{};
+
+  static String _mark(Draft d) => [
+    d.message,
+    d.task.task,
+    ...d.task.waiting,
+    '',
+    d.current,
+    for (final x in d.docs.values) ...[x.path, x.hash, x.at, x.text.length],
+  ].join('\n');
+
+  /// Something changed, maybe what is typed. At most a second of it is not
+  /// kept yet.
+  void _typed() {
+    if (_kept == null || _soon != null || _mark(_draft) == _given) return;
+    _soon = Timer(const Duration(seconds: 1), _keepNow);
+  }
+
+  /// False when what is typed is nowhere but here.
+  Future<bool> _keepNow() async {
+    _soon?.cancel();
+    _soon = null;
+    final d = _draft, to = _kept;
+    if (to == null) return d.isEmpty;
+    final mark = _mark(d);
+    if (mark == _given && !_unkept.contains(to)) return true;
+    _given = mark;
+    return _keep(to, d);
+  }
+
+  Future<bool> _keep(String folder, Draft d) async {
+    final did = await keeper!.keep(folder, d);
+    did ? _unkept.remove(folder) : _unkept.add(folder);
+    return did;
+  }
+
+  final _claimed = <String>{};
+
+  /// Takes the repository in [folder] from [keeper], with what was left there
+  /// when the app ended.
+  Future<void> _claim(String folder) async {
+    if (!_claimed.add(folder)) return;
+    if (await keeper?.claim(folder) case final d?) {
+      _drafts.putIfAbsent(folder, () => d);
+      if (d.docs.isNotEmpty) _back[folder] = d.docs.length;
+    }
+  }
+
+  /// How many files came back in each, until that was said.
+  final _back = <String, int>{};
+
+  void _takeBack(String folder) {
+    if (keeper != null) _kept = folder;
+    _given = '';
+    final d = _drafts.remove(folder);
+    if (d == null) return;
+    changes.message = d.message;
+    agents.draft = d.task;
+    code.takeBack(d.docs, d.current);
+    if (_back.remove(folder) case final n?) {
+      code
+        ..notice =
+            'The app ended with ${n == 1 ? 'a file' : '$n files'} not saved. '
+            'What you typed is back, and still not saved.'
+        ..look = true;
+    }
+  }
+
+  // ---- closing the app ----
+
+  /// The app was asked to close, and asks what to do with what is not saved.
+  Completer<bool>? _leaving;
+  bool get leaving => _leaving != null;
+
+  /// Files not saved here, and in repositories that were open before.
+  List<String> get unsavedHere => [...code.unsaved.keys];
+  Map<String, List<String>> get unsavedElsewhere => {
+    for (final MapEntry(key: f, value: d) in _drafts.entries)
+      if (d.docs.isNotEmpty) f: [...d.docs.keys],
+  };
+
+  /// All of it is kept until the app opens again.
+  bool get safe => _unkept.isEmpty && (_kept != null || _draft.isEmpty);
+
+  /// Whether the app may close now. Asks when something is not saved.
+  Future<bool> mayClose() async {
+    // A save under way ends first.
+    await Future.wait([for (final d in code.docs.values) d.writing]);
+    await _keepNow();
+    if (_leaving case final asked?) return asked.future;
+    if (safe && unsavedHere.isEmpty && unsavedElsewhere.isEmpty) return true;
+    final asked = _leaving = Completer<bool>();
+    changes.asks('leave', unsavedHere.length);
+    notifyListeners();
+    return asked.future;
+  }
+
+  void _leave({required bool go}) {
+    final asked = _leaving;
+    _leaving = null;
+    notifyListeners();
+    asked?.complete(go);
+  }
+
+  void stay() => _leave(go: false);
+
+  /// Closes the app. What is not saved is there when it opens again, if it is
+  /// [safe].
+  void leaveAnyway() => _leave(go: true);
+
+  /// A file here was changed by someone else too: that is settled first.
+  bool get canSaveAll =>
+      unsavedHere.isNotEmpty &&
+      !code.docs.values.any((d) => d.dirty && d.moved);
+
+  Future<void> saveAndLeave() async {
+    if (!canSaveAll || code.saving) return;
+    final did = await code.saveAll(again: 'close it again');
+    if (_leaving == null) return;
+    if (did && code.unsaved.isEmpty && await _keepNow())
+      return _leave(go: true);
+    choosing = false;
+    screen = Screen.code;
+    _seen();
+    _leave(go: false);
+  }
 
   /// A task of the repository in [folder] could not start after another one
   /// was opened: it waits there, or is given back at once when that one is
@@ -196,6 +342,7 @@ class AppModel extends ChangeNotifier {
         docs: d.docs,
         current: d.current,
       );
+      if (_keptAs[folder] case final k?) unawaited(_keep(k, _drafts[folder]!));
     }
   }
 
@@ -214,6 +361,11 @@ class AppModel extends ChangeNotifier {
       inOne = at != null && await seemsInOne(at, f.disk);
       // (One that does not answer is not said to be gone.)
       there = at == null || inOne || (await f.disk.exists(at) ?? true);
+      if (inOne) {
+        final here = asked ?? at;
+        await _claim(here);
+        _takeBack(here);
+      }
     } finally {
       _starting = false;
     }
@@ -256,18 +408,15 @@ class AppModel extends ChangeNotifier {
     final still = folders?.wish();
     final folder = await folders?.disk.real(named) ?? named;
     if (still != null && !still()) return;
+    await _claim(folder);
+    if (still != null && !still()) return;
     final old = _all;
     if (_atWork) return;
-    if (this.folder case final f?) {
-      _drafts[f] = (
-        message: changes.draft,
-        task: agents.draft,
-        docs: {
-          for (final d in code.docs.values)
-            if (d.dirty) d.path: d,
-        },
-        current: code.current,
-      );
+    unawaited(_keepNow());
+    final left = unsavedHere, from = this.folder;
+    if (from case final f?) {
+      _drafts[f] = _draft;
+      _keptAs[f] = _kept;
       agents.onLost = (task, why) => _lost(f, task, why);
     }
     for (final m in <BranchWork>[branches, agents]) {
@@ -281,10 +430,14 @@ class AppModel extends ChangeNotifier {
       ..onMoved = null
       ..onClash = null;
     _models = open!(folder);
-    if (_drafts[folder] case final d?) {
-      changes.message = d.message;
-      agents.draft = d.task;
-      code.takeBack(d.docs, d.current);
+    _takeBack(folder);
+    if (left.isNotEmpty && from != folder) {
+      final said =
+          '${_named(left)} ${left.length == 1 ? 'is' : 'are'} not saved in '
+          '${nameOf(from!)}. What you typed waits there.';
+      now
+        ..notice = [now.notice, said].nonNulls.join(' ')
+        ..look = true;
     }
     // A double click opens it, and is not also for what is under it there.
     for (final m in _all) {
@@ -300,16 +453,49 @@ class AppModel extends ChangeNotifier {
     await refresh();
   }
 
+  static String _named(List<String> files) =>
+      files.length > 3 ? '${files.length} files' : files.join(', ');
+
   @override
   void dispose() {
+    _soon?.cancel();
     for (final m in [..._all, ?folders]) {
       m.dispose();
     }
     super.dispose();
   }
 
+  /// What the question before closing can be answered with.
+  static const saveAndLeaveId = 'save-and-close', stayId = 'stay';
+  static const leaveAnywayId = 'close-anyway';
+  String get leaveAnywayWords =>
+      safe ? 'Close, save later' : 'Close and lose it';
+
   Map<String, Object?> dumpState() {
     final d = now.dumpState();
+    if (leaving) {
+      return {
+        ...d,
+        'folder': folder,
+        'branch': changes.status?.branch ?? d['branch'],
+        // Nothing else can be pressed meanwhile.
+        'leaving': {
+          'unsaved': unsavedHere,
+          'elsewhere': unsavedElsewhere,
+          'kept': safe,
+        },
+        'controls': [
+          Control(
+            saveAndLeaveId,
+            'button',
+            'Save and close',
+            enabled: canSaveAll,
+          ).toJson(),
+          Control(leaveAnywayId, 'button', leaveAnywayWords).toJson(),
+          const Control(stayId, 'button', 'Go back').toJson(),
+        ],
+      };
+    }
     return {
       ...d,
       'folder': folder,
