@@ -56,6 +56,25 @@ jobs:
           "$sc" origins update
           "$sc" commit -m "Bring in ROMA's own files"
           "$sc" github pull
+      # A real debugger for Rust and one for Python (docs/debug.md), as people
+      # have them: CodeLLDB is the VS Code extension, debugpy a package. The
+      # other tests use a stand-in.
+      - name: Real debuggers
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL -o codelldb.zip https://github.com/vadimcn/codelldb/releases/download/v1.12.3/codelldb-win32-x64.vsix
+          echo "a916e509308dac817732f63ca604a8b93ed29cd16f38a2fa9f0b64ed58e8f51a  codelldb.zip" | sha256sum -c -
+          mkdir codelldb
+          /c/Windows/System32/tar.exe -xf codelldb.zip -C codelldb
+          all="$(cygpath "$USERPROFILE")/.vscode/extensions"
+          mkdir -p "$all"
+          mv codelldb/extension "$all/vadimcn.vscode-lldb-1.12.3"
+          echo "debugpy==1.8.23 --hash=sha256:3de923cdca73124a59f380cef34fbfd7c04d1b9640128247551959f85a9c9813" > debugpy.txt
+          python -m pip install --disable-pip-version-check --require-hashes -r debugpy.txt
+          cd "$GITHUB_WORKSPACE"
+          cargo test -p sc --test debug -- --ignored
       # The UI engine's own workspace (docs/ui/engine.md); builds the window
       # shell with both backends on Windows (and macOS once it is back on).
       # Runs even when the step above failed: a failure there hid a broken UI

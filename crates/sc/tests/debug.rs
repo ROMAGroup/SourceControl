@@ -55,21 +55,26 @@ struct Desk {
 }
 
 impl Desk {
-    /// A project with a program `prog`, and the stand-in as the debugger.
-    fn new(rules: &str) -> Desk {
+    /// An empty project.
+    fn bare() -> Desk {
         let k = Desk {
             dir: tempfile::tempdir().unwrap(),
         };
         for d in [k.root(), k.home(), k.bin()] {
             fs::create_dir_all(d).unwrap();
         }
+        assert!(k.out(&["init", "."]).status.success());
+        k
+    }
+    /// A project with a program `prog`, and the stand-in as the debugger.
+    fn new(rules: &str) -> Desk {
+        let k = Desk::bare();
         let name = format!("lldb-dap{}", std::env::consts::EXE_SUFFIX);
         fs::copy(stand_in(), k.bin().join(name)).unwrap();
         k.write("a.c", "one\ntwo\nthree\n");
         k.write(&format!("prog{}", std::env::consts::EXE_SUFFIX), "");
         fs::write(k.dir.path().join("lib.c"), "a library\n").unwrap();
         k.rules(rules);
-        assert!(k.out(&["init", "."]).status.success());
         k.ok(&["settings", "set", "debugger", "lldb-dap"]);
         k
     }
@@ -638,4 +643,108 @@ fn a_build_comes_first() {
     let a = s.ask("start", json!({ "command": "./prog", "build": false }));
     assert!(a["error"].is_null());
     s.state("stopped");
+}
+
+/// A program under a real debugger: it stops at line 4 of a loop, does a
+/// step, stops where a condition holds, and ends. `sum` and `n` are as they
+/// are in the program by then.
+fn debugs(k: &Desk, command: &str, file: &str) {
+    let mut s = k.serve();
+    // Where it stopped: the line, and what `sum` and `n` are.
+    let stops = |s: &mut Serve| {
+        let v = s.wait(|v| v["event"] == "state" && (v["stop"].is_u64() || v["state"] == "ended"));
+        assert_eq!(v["state"], "stopped", "{v:#}\n{:#?}", s.seen);
+        let f = &v["frames"][v["frame"].as_u64().unwrap_or(0) as usize];
+        assert_eq!(f["path"], json!(file));
+        let at = json!({ "stop": v["stop"], "frame": f["id"] });
+        let all = s.ask("scopes", at)["scopes"].clone();
+        let of = json!({ "stop": v["stop"], "ref": all[0]["ref"] });
+        let all = s.ask("variables", of);
+        let is = |name: &str| {
+            let v = all["variables"].as_array().unwrap();
+            let v = v.iter().find(|v| v["name"] == name);
+            let v = v.and_then(|v| v["value"].as_str()).unwrap_or("none");
+            v.to_string()
+        };
+        (f["line"].as_u64().unwrap(), is("sum"), is("n"))
+    };
+    let at = |line, sum: &str, n: &str| (line, sum.to_string(), n.to_string());
+    let places = |s: &mut Serve, lines: Value| {
+        let a = s.ask("breakpoints", json!({ "path": file, "lines": lines }));
+        assert!(a["error"].is_null(), "{a}");
+    };
+    places(&mut s, json!([{ "line": 4 }]));
+    let a = s.ask("start", json!({ "command": command }));
+    assert!(a["error"].is_null(), "{a}");
+    // A build can come first, and a debugger's first start on a computer
+    // takes its time.
+    s.patience = Duration::from_secs(180);
+    assert_eq!(stops(&mut s), at(4, "0", "3"));
+    s.ask("over", json!({}));
+    let mut now = stops(&mut s);
+    if now.0 == 4 {
+        // GDB takes a line that keeps a result for two.
+        s.ask("over", json!({}));
+        now = stops(&mut s);
+    }
+    assert_eq!(now, at(5, "3", "3"));
+    places(&mut s, json!([{ "line": 5, "if": "n == 4" }]));
+    s.ask("go", json!({}));
+    assert_eq!(stops(&mut s), at(5, "7", "4"));
+    s.ask("go", json!({}));
+    let end = s.state("ended");
+    assert_eq!((&end["code"], &end["why"]), (&json!(0), &Value::Null));
+    let said: String = s
+        .seen
+        .iter()
+        .filter(|v| v["kind"] == "stdout")
+        .map(|v| v["text"].as_str().unwrap())
+        .collect();
+    let said = said.replace('\r', "");
+    // GDB says a word of its own before it.
+    assert!(said.ends_with("sum 3\nsum 7\n"), "{said}");
+}
+
+/// `SC_DEBUGGER` names one of those for Rust; without it the first is taken.
+#[test]
+#[ignore = "needs a debugger for Rust: .github/workflows/platforms.yml has one"]
+fn real_a_rust_program() {
+    let k = Desk::bare();
+    fs::create_dir_all(k.root().join("src")).unwrap();
+    let toml = "[package]\nname = \"sums\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+    k.write("Cargo.toml", toml);
+    k.write(
+        "src/main.rs",
+        "fn main() {
+    let mut sum = 0;
+    for n in [3, 4] {
+        sum = add(sum, n);
+        say(sum);
+    }
+}
+
+fn add(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+fn say(sum: i32) {
+    println!(\"sum {sum}\");
+}
+",
+    );
+    let name = std::env::var("SC_DEBUGGER").unwrap_or("auto".into());
+    k.ok(&["settings", "set", "debugger", &name]);
+    debugs(&k, "cargo run", "src/main.rs");
+}
+
+#[test]
+#[ignore = "needs Python with debugpy: .github/workflows/platforms.yml has them"]
+fn real_a_python_program() {
+    let k = Desk::bare();
+    // Line 4 is the same as in the other.
+    k.write(
+        "sums.py",
+        "sum = 0\n\nfor n in [3, 4]:\n    sum += n\n    print(\"sum\", sum)\n",
+    );
+    debugs(&k, "python sums.py", "sums.py");
 }

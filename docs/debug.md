@@ -95,6 +95,9 @@ a question about an older one is refused.
 - CodeLLDB sends all of a long list at once: 100,000 elements take seconds.
   Working out a list that long with `--show` takes lldb-dap as long; opening
   it among the variables does not.
+- gdb's own word on a new line to stop at stands among the program's output.
+- On Windows, CodeLLDB and debugpy are tried after each merge; the others were
+  not tried there yet.
 - gdb takes a line that is changed while the program runs when it stops next.
 - Processes that the program starts run on without the debugger.
 - Dart has no stop at the beginning.

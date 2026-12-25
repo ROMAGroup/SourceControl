@@ -34,8 +34,9 @@ output, the end.
 
 ## Not covered
 - Real Windows was not tried: the tests ran there under Wine, but not the two
-  of the relay, because Wine has no Unix sockets. CI runs all of them after the
-  push. No real debugger was tried on Windows.
+  of the relay, because Wine has no Unix sockets. CI runs all of them, and
+  starts CodeLLDB and debugpy for real there (`real_a_rust_program`,
+  `real_a_python_program`). No other debugger was tried on Windows.
 - An agent without a sandbox (`--whole-computer`) debugs as it runs commands:
   with all that its person can reach.
 - A `.venv` in the project holds the interpreter that Python's debugger runs

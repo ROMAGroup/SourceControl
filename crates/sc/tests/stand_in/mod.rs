@@ -40,6 +40,8 @@ pub struct Serve {
     from: Receiver<Value>,
     pub seen: Vec<Value>,
     n: u64,
+    /// How long it waits for anything.
+    pub patience: Duration,
 }
 
 impl Serve {
@@ -62,11 +64,12 @@ impl Serve {
             from,
             seen: vec![],
             n: 0,
+            patience: Duration::from_secs(30),
         }
     }
     /// Waits for what `is` right, from what was not looked at yet.
     pub fn wait(&mut self, is: impl Fn(&Value) -> bool) -> Value {
-        let until = Instant::now() + Duration::from_secs(30);
+        let until = Instant::now() + self.patience;
         loop {
             if let Some(i) = self.seen.iter().position(&is) {
                 return self.seen.remove(i);
