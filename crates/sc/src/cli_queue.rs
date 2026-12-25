@@ -216,6 +216,12 @@ enum QueueCmd {
         /// who can put a branch in line is trusted. People only.
         #[arg(long, conflicts_with_all = ["see", "write"])]
         whole_computer: bool,
+        /// Windows: hold them to writing in their own copy. They can still
+        /// read all that your account can, and send it anywhere. Only where
+        /// everyone who can put a branch in line may see that. One test at a
+        /// time. People only.
+        #[arg(long, conflicts_with_all = ["see", "write", "whole_computer"])]
+        writes_only: bool,
     },
 }
 
@@ -315,6 +321,7 @@ pub fn run(args: QueueArgs, who: &Who) -> Res {
             see,
             write,
             whole_computer,
+            writes_only,
         }) => {
             // The clone it is started in is no business of the tests either,
             // nor is one that cannot be opened.
@@ -351,11 +358,16 @@ pub fn run(args: QueueArgs, who: &Who) -> Res {
                 check_limit: Duration::from_secs(minutes.max(1).saturating_mul(60)),
                 retries,
                 whole_computer,
+                writes_only,
                 see: folders(&see)?,
                 write: folders(&write)?,
                 closed,
                 batch: batch.into(),
-                lanes: lanes.map_or_else(lanes_here, usize::from),
+                lanes: match lanes {
+                    Some(n) => n.into(),
+                    None if writes_only => 1,
+                    None => lanes_here(),
+                },
                 ..Default::default()
             };
             let place = |of: &Repo, onto: &str| {
@@ -389,6 +401,8 @@ pub fn run(args: QueueArgs, who: &Who) -> Res {
                 )?;
                 if whole_computer {
                     eprintln!("{TRUST_FAR}");
+                } else if writes_only {
+                    eprintln!("{HALF}");
                 }
                 return work(lander, once, json, FAR_POLL);
             };
@@ -405,6 +419,8 @@ pub fn run(args: QueueArgs, who: &Who) -> Res {
             )?;
             if whole_computer {
                 eprintln!("{TRUST}");
+            } else if writes_only {
+                eprintln!("{HALF}");
             }
             return work(lander, once, json, POLL);
         }
@@ -420,6 +436,9 @@ fn lanes_here() -> usize {
     let n = std::thread::available_parallelism().map_or(1, |n| n.get());
     (n / 8).clamp(1, 8)
 }
+
+/// Said at every start of one that holds only what is written.
+const HALF: &str = "note: the checks of every branch in line can change only their own copy, but they can read all that your account can, your keys and sign-ins too, and send it anywhere. Start a lander like this only where everyone who can put a branch in line may see that (docs/queue.md, \"On Windows\")";
 
 /// Works through the line until it is empty (`once`) or until stopped.
 fn work(mut lander: Lander, once: bool, json: bool, poll: Duration) -> Res {
@@ -633,6 +652,11 @@ fn print_status(s: &QueueStatus) {
     if s.whole_computer {
         println!(
             "tests run without a sandbox (--whole-computer), with all rights of whoever started the lander"
+        );
+    }
+    if s.writes_only {
+        println!(
+            "tests can change only their own copy (--writes-only), but can read all that whoever started the lander can, and send it anywhere"
         );
     }
     for t in &s.trying {

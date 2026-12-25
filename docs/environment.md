@@ -125,7 +125,8 @@ it). There `sc` starts no commands for an agent: no `run` or `task` tools, no
 `setup`, no judging, no merging by itself. The run says so, and its harness's
 own shell still works where that has a sandbox. `sc agent open` is refused.
 With `--whole-computer` all of it is back, with all that your account can
-reach.
+reach. Only the landing queue has something between the two on Windows: a
+sandbox that [stops writing and not reading](queue.md#on-windows).
 
 ### A tool that writes in its own folder
 Some tools keep a cache next to their programs and do not start without it:
