@@ -1261,6 +1261,30 @@ fn rv138_a_check_that_shuts_its_copy_does_not_stop_the_line() {
     assert_eq!(q.state(b.id), QueueState::Landed);
 }
 
+/// A name whose upper and lower case changes lands, and what comes after it.
+#[test]
+fn i141_a_name_in_another_case_does_not_stop_the_line() {
+    let mut q = Q::new(&rules());
+    let one = q.put("one", &[("Read.me", "1"), ("Docs/a", "1")]);
+    q.w.switch("two", None, true, &person("x")).unwrap();
+    fs::remove_file(q.w.root().join("Read.me")).unwrap();
+    fs::remove_dir_all(q.w.root().join("Docs")).unwrap();
+    q.more(
+        "two",
+        &[("read.me", "2"), ("docs/a", "1")],
+        &agent("claude"),
+    );
+    let two = q.add("two", &agent("claude"));
+    let three = q.put("three", &[("f", "x")]);
+    drain(&mut q.lander());
+    for id in [one.id, two.id, three.id] {
+        assert_eq!(q.state(id), QueueState::Landed, "{:?}", q.entry(id).why);
+        assert_eq!(q.entry(id).tries, 1);
+    }
+    assert!(q.has("read.me") && q.has("docs/a") && !q.has("Read.me"));
+    q.main_always_worked();
+}
+
 /// Nor does one that leaves something printing behind.
 #[test]
 fn rv114_what_a_check_left_printing_ends_with_it() {
@@ -1386,8 +1410,20 @@ fn rv114_a_missing_tool_is_nobodys_fault() {
 #[test]
 #[cfg(target_os = "linux")]
 fn rv114_a_check_that_cannot_start_is_nobodys_fault() {
+    a_line_that_cannot_start_is_nobodys_fault("check");
+}
+
+/// #142: nor is an audit's.
+#[test]
+#[cfg(target_os = "linux")]
+fn i142_an_audit_that_cannot_start_is_nobodys_fault() {
+    a_line_that_cannot_start_is_nobodys_fault("audit");
+}
+
+#[cfg(target_os = "linux")]
+fn a_line_that_cannot_start_is_nobodys_fault(kind: &str) {
     let long = "x".repeat(60_000);
-    let mut q = Q::new(&format!("branch main\ncheck t : {long}\n"));
+    let mut q = Q::new(&format!("branch main\n{kind} t : {long}\n"));
     let e = q.put("a", &[("f", "x")]);
     let run = |full: bool| {
         let mut c = std::process::Command::new("sh");

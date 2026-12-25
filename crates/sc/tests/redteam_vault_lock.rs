@@ -10,7 +10,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -445,37 +445,64 @@ fn rv_12_zero_wait_fails_fast_and_huge_wait_does_not_panic() {
 }
 
 /// RV-13: starvation. The lock is not fair: a waiter polls every 1 to 25
-/// ms while hot writers release and retake it. One waiter against six
-/// hot loops must still get in within a few seconds.
+/// ms while hot writers release and retake it. One waiter against six hot
+/// loops must still get in within 5 seconds, or, on a machine that is slow
+/// itself, before many of their writes (#144): there a few hundred can take
+/// longer, and on a fast one a thousand are over in a moment.
+///
+/// Of some 2,000 waits measured, the longest had 219 writes ahead of it.
 #[test]
 fn rv_13_a_waiter_is_not_starved_by_hot_writers() {
     let (_d, dir, k) = new_vault();
     let stop = Arc::new(AtomicBool::new(false));
+    let written = Arc::new(AtomicUsize::new(0));
     let mut hot = Vec::new();
     for i in 0..6 {
         let (dir, k, stop) = (dir.clone(), k.clone(), stop.clone());
+        let written = written.clone();
         hot.push(std::thread::spawn(move || {
             let v = Vault::open(&dir, &k).unwrap();
             let mut n = 0;
             while !stop.load(Ordering::Relaxed) {
                 v.put(&format!("h{i}-{}", n % 5), &b"x"[..]).unwrap();
+                written.fetch_add(1, Ordering::Relaxed);
                 n += 1;
             }
         }));
     }
-    std::thread::sleep(Duration::from_millis(300));
     let v = Vault::open(&dir, &k).unwrap();
-    let t0 = Instant::now();
-    let r = v.remove("a");
-    let took = t0.elapsed();
+    // Until `n` more are written: the others have the lock between them.
+    let more = |n: usize| {
+        let from = written.load(Ordering::Relaxed);
+        while written.load(Ordering::Relaxed) < from + n && !hot.iter().any(|h| h.is_finished()) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    more(60);
+    let mut ahead = Vec::new();
+    let mut waits = || -> Result<(), VaultError> {
+        for i in 0..20 {
+            let (from, t) = (written.load(Ordering::Relaxed), Instant::now());
+            match i % 2 {
+                0 => v.remove("a").map(drop)?,
+                _ => v.put("a", &b"x"[..]).map(drop)?,
+            }
+            ahead.push((written.load(Ordering::Relaxed) - from, t.elapsed()));
+            more(6);
+        }
+        Ok(())
+    };
+    let r = waits();
     stop.store(true, Ordering::Relaxed);
     for h in hot {
         h.join().unwrap();
     }
     r.unwrap();
     assert!(
-        took < Duration::from_secs(5),
-        "waited {took:?} behind hot writers"
+        !ahead
+            .iter()
+            .any(|(n, took)| *n > 600 && *took > Duration::from_secs(5)),
+        "writes that went ahead of each, and how long it waited: {ahead:?}"
     );
 }
 

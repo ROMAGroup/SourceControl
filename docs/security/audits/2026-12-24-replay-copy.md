@@ -24,6 +24,5 @@ the time limit is for each check by itself, so it needs no more room.
 - What tests write outside their copy (a build cache in the person's home, the
   system's temporary folder) is there for both runs, as long as checks run
   with the person's rights (T131, T210).
-- On Linux a file renamed only in case stays beside its new name after a
-  switch or a merge. The queue then sends such a change back, saying that two
-  names differ only in case. Nothing lands by it.
+- ~~On Linux a file renamed only in case stays beside its new name after a
+  switch or a merge.~~ Mended with #141.
