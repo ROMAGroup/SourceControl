@@ -91,8 +91,10 @@ fn answer(all: &HashMap<&'static str, Result<Value, String>>, f: &Frame) -> Fram
 fn plain(what: &str, said: &str) {
     let odd = |c: char| c != '\n' && sc::text::is_hidden(c);
     assert!(!said.contains(odd), "{what}: {said:?}");
+    // A backslash itself, as in a path on Windows, is written as two in JSON.
+    let json = said.replace(r"\\", "/");
     assert!(
-        !said.contains("\\u") && !said.contains("\\r"),
+        !json.contains("\\u") && !json.contains("\\r"),
         "{what}: {said:?}"
     );
     let own = |l: &str| !l.trim_start().starts_with("forged");
