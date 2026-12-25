@@ -9,21 +9,18 @@
 
 #[path = "../tests/hosted/mod.rs"]
 mod hosted;
+#[path = "../tests/hosted/years.rs"]
+mod years;
 
 use hosted::*;
-use sc::gov::{CheckRecord, CheckRun};
 use sc::remote::Remote;
 use sc::repo::{By, CommitOpts, Repo};
 use sc_host::accounts::{self, Permission::*};
 use sc_host::{backup, dir, whole};
-use serde_json::json;
 use std::collections::BTreeMap;
 use std::fmt::Debug;
-use std::path::PathBuf;
 use std::time::Instant;
-
-/// Files and directories in one directory.
-const WIDE: usize = 37;
+use years::*;
 
 fn by(person: &str) -> By {
     By {
@@ -32,172 +29,25 @@ fn by(person: &str) -> By {
     }
 }
 
-struct Tree {
-    files: BTreeMap<String, String>,
-    dirs: BTreeMap<String, String>,
-}
-
-struct Writer {
-    sc: PathBuf,
-}
-
-impl Writer {
-    fn put(&self, kind: &str, body: &[u8]) -> String {
-        let raw = [format!("sc-{kind}\n").as_bytes(), body].concat();
-        let id = blake3::hash(&raw).to_hex().to_string();
-        let shard = self.sc.join("objects").join(&id[..2]);
-        std::fs::create_dir_all(&shard).unwrap();
-        std::fs::write(shard.join(&id[2..]), raw).unwrap();
-        id
-    }
-
-    fn tree(&self, t: &Tree) -> String {
-        let v = match t.dirs.is_empty() {
-            true => json!({ "files": t.files }),
-            false => json!({ "files": t.files, "dirs": t.dirs }),
-        };
-        self.put("tree", v.to_string().as_bytes())
-    }
-
-    fn commit(&self, parents: &[&str], tree: &str, n: u64, who: &str) -> String {
-        let c = json!({
-            "format": sc::repo::FORMAT, "parents": parents, "tree": tree,
-            "message": format!("change {n}"), "by": { "person": who },
-            "time": 1_600_000_000 + n * 60,
-        });
-        self.put("commit", c.to_string().as_bytes())
-    }
-
-    /// The result of one check, as `sc verify` writes it.
-    fn checked(&self, repository: &str, commit: &str, base: &str, n: u64) {
-        let r = CheckRecord {
-            format: 1,
-            repository: repository.into(),
-            commit: commit.into(),
-            into: "main".into(),
-            base: Some(base.into()),
-            checks: ["tests", "lint"].map(run).into(),
-            replay: "not-needed".into(),
-            restored: vec![],
-            held_out: 0,
-            replay_checks: vec![],
-            audits: vec![],
-            time: 1_600_000_000 + n * 60 + 30,
-            runner: None,
-            key: None,
-            sig: None,
-        };
-        let at = self.sc.join("checks");
-        std::fs::create_dir_all(&at).unwrap();
-        let line = serde_json::to_string(&r).unwrap() + "\n";
-        std::fs::write(at.join(format!("{commit}.jsonl")), line).unwrap();
-    }
-}
-
-fn run(name: &str) -> CheckRun {
-    CheckRun {
-        name: name.into(),
-        command: format!("cargo xtask {name}"),
-        ok: true,
-        exit: Some(0),
-        ms: 61_000,
-        output_hash: String::new(),
-        tail: String::new(),
-    }
-}
-
-/// `files` files in directories two deep, `commits` commits that change one
-/// each, and `branches` branches with a commit of their own, all along the way.
-fn history(r: &Repo, commits: usize, branches: usize, files: usize, checked: bool) -> Vec<String> {
-    let w = Writer {
-        sc: r.root().join(".sc"),
-    };
-    let rules = w.put("blob", b"public **\n");
-    let checks = w.put("blob", b"check tests cargo xtask tests\n");
-    let mut leaves: Vec<Tree> = Vec::new();
-    for n in 0..files {
-        if n % WIDE == 0 {
-            leaves.push(Tree {
-                files: BTreeMap::new(),
-                dirs: BTreeMap::new(),
-            });
-        }
-        let id = w.put("blob", format!("file {n}\n").as_bytes());
-        let leaf = leaves.last_mut().unwrap();
-        leaf.files.insert(format!("f{:02}.rs", n % WIDE), id);
-    }
-    let mut mids: Vec<Tree> = Vec::new();
-    for (n, l) in leaves.iter().enumerate() {
-        if n % WIDE == 0 {
-            mids.push(Tree {
-                files: BTreeMap::new(),
-                dirs: BTreeMap::new(),
-            });
-        }
-        let mid = mids.last_mut().unwrap();
-        mid.dirs.insert(format!("d{:02}", n % WIDE), w.tree(l));
-    }
-    let mut root = Tree {
-        files: [
-            (".sc-visibility".to_string(), rules),
-            (".sc-governance".to_string(), checks),
-        ]
-        .into(),
-        dirs: BTreeMap::new(),
-    };
-    for (n, m) in mids.iter().enumerate() {
-        root.dirs.insert(format!("part{n:03}"), w.tree(m));
-    }
-    let mut main = vec![w.commit(&[], &w.tree(&root), 0, "ada")];
-    let mut refs = BTreeMap::new();
-    let every = commits.div_ceil(branches.max(1)).max(1);
-    let own = branches.div_ceil(commits.max(1)).max(1);
-    for n in 1..commits {
-        let f = n * 7919 % files;
-        let id = w.put("blob", format!("file {f}, change {n}\n").as_bytes());
-        let (leaf, mid) = (f / WIDE, f / WIDE / WIDE);
-        let name = format!("f{:02}.rs", f % WIDE);
-        leaves[leaf].files.insert(name, id);
-        let d = w.tree(&leaves[leaf]);
-        mids[mid].dirs.insert(format!("d{:02}", leaf % WIDE), d);
-        root.dirs
-            .insert(format!("part{mid:03}"), w.tree(&mids[mid]));
-        let tree = w.tree(&root);
-        let before = main.last().unwrap().clone();
-        let c = w.commit(&[&before], &tree, n as u64, "ada");
-        if checked {
-            w.checked(r.id(), &c, &before, n as u64);
-        }
-        if n % every == 0 {
-            for k in 0..own {
-                if refs.len() < branches {
-                    let b = w.commit(&[&c], &tree, (n * 10 + k) as u64, "bob");
-                    refs.insert(format!("agent/task-{n:06}-{k}"), b);
-                }
-            }
-        }
-        main.push(c);
-    }
-    refs.insert("main".into(), main.last().unwrap().clone());
-    set_refs(r, &refs);
-    main
-}
-
-fn set_refs(r: &Repo, new: &BTreeMap<String, String>) {
-    let p = r.root().join(".sc/refs.json");
-    let mut refs: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
-    refs["head"] = "main".into();
-    refs["branches"] = json!(new);
-    std::fs::write(&p, refs.to_string()).unwrap();
+/// The most memory both sides had at once since the last call, where the
+/// system tells (Linux).
+fn peak() -> String {
+    let of = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let kb = (of.lines().find_map(|l| l.strip_prefix("VmHWM:")))
+        .and_then(|l| l.trim().trim_end_matches(" kB").parse::<u64>().ok());
+    let _ = std::fs::write("/proc/self/clear_refs", "5");
+    kb.map(|kb| format!("{:>6} MB", kb / 1024))
+        .unwrap_or_default()
 }
 
 fn timed<T, E: Debug>(what: &str, f: impl FnOnce() -> Result<T, E>) -> Option<T> {
+    peak();
     let t = Instant::now();
     let done = f();
     let took = t.elapsed().as_secs_f64();
     match done {
         Ok(v) => {
-            println!("{what:<44} {took:>8.2} s");
+            println!("{what:<44} {took:>8.2} s {}", peak());
             Some(v)
         }
         Err(e) => {
@@ -254,6 +104,15 @@ fn main() {
             .try_for_each(|c| hosted.take_locks(c, "at work", &by("ada")).map(|_| ()))
     });
 
+    // What was locked and let go in all that time.
+    let some: Vec<String> = (0..1000).map(|n| format!("art/{n}.psd")).collect();
+    timed("lock and unlock 1000 files, many times", || {
+        (0..commits / 400).try_for_each(|_| {
+            hosted.take_locks(&some, "at work", &by("ada"))?;
+            hosted.unlock_files(&some, &by("ada"), None).map(|_| ())
+        })
+    });
+
     let c = timed("clone", || {
         far(&ada).clone_to(&url, &tmp.join("c"), &by("ada"), None)
     });
@@ -282,25 +141,8 @@ fn main() {
 
     // And someone who worked without a network.
     old.switch("offline", None, true, &by("bob")).unwrap();
-    let w = Writer {
-        sc: old.root().join(".sc"),
-    };
-    let mut at = old.head().unwrap().unwrap();
-    let tree = old.read_commit(&at).unwrap().tree;
     let many = (commits / 10).max(1);
-    for n in 0..many {
-        let new = w.commit(&[&at], &tree, 9_000_000 + n as u64, "bob");
-        if checked {
-            w.checked(old.id(), &new, &at, 9_000_000 + n as u64);
-        }
-        at = new;
-    }
-    let mut refs = old.branches().unwrap();
-    refs.insert("offline".into(), at);
-    let p = old.root().join(".sc/refs.json");
-    let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
-    v["branches"] = json!(refs);
-    std::fs::write(&p, v.to_string()).unwrap();
+    offline(&old, "offline", many, checked);
     let old = Repo::open(old.root()).unwrap();
     timed(&format!("push {many} commits made offline"), || {
         far(&bob).push(&old, "offline")
@@ -348,18 +190,4 @@ fn main() {
     timed("restore", || whole::restore(&back, &at, None, true));
     println!("(main was at {})", &last[..12]);
     rt.block_on(h.end());
-}
-
-/// Gives `to` what `tip` needs of `from`, as an old pull did.
-fn copy_history(from: &Repo, to: &Repo, tip: &str) {
-    for id in from.outgoing(&[tip.to_string()], &[]).unwrap().objects {
-        let at = to.root().join(".sc/objects").join(&id[..2]);
-        std::fs::create_dir_all(&at).unwrap();
-        std::fs::copy(from.object_file(&id).unwrap(), at.join(&id[2..])).unwrap();
-    }
-    set_refs(to, &[("main".to_string(), tip.to_string())].into());
-    // On no branch yet, so that a switch writes the files.
-    let p = to.root().join(".sc/refs.json");
-    let refs = std::fs::read_to_string(&p).unwrap();
-    std::fs::write(&p, refs.replace(r#""head":"main""#, r#""head":"none""#)).unwrap();
 }

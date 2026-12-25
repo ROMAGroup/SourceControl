@@ -262,9 +262,13 @@ pub enum Ask {
     /// each what it wants, and after an `End` from the host come the wanted
     /// ones ([`Kind::Part`], [`Kind::Records`]) and an answer.
     Fetch {
-        /// Only these branches; all if none is named.
+        /// Only these branches; if none is named, all but the one with the
+        /// encrypted private files.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         branches: Vec<String>,
+        /// That one too.
+        #[serde(default)]
+        sealed: bool,
         /// Which repository.
         repository: String,
         /// Commits the client has: its branches' tips.
@@ -396,6 +400,9 @@ pub struct Refs {
 
 /// Payload of an answer with a part of a list, about.
 pub const PAGE: usize = 256 << 10;
+
+/// The same for a log. All of it is read for each part, so there are few.
+pub const LOG: usize = 8 << 20;
 
 /// The answer to [`Ask::Locks`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

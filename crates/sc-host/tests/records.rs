@@ -1,14 +1,19 @@
-//! Approvals and check results over the network: as many as a history has,
-//! and a place for each true one whatever others send.
+//! What grows with a history, over the network. Approvals and check results:
+//! as many as there are, and a place for each true one whatever others send.
+//! And that no step takes longer than what there is explains.
 
+#[path = "../../sc/tests/growth/mod.rs"]
+mod growth;
 mod hosted;
+#[path = "hosted/years.rs"]
+mod years;
 
 use hosted::*;
 use sc::crypto::Key;
 use sc::gov::{Approval, CheckRecord, CheckRun, public_key_hex};
 use sc::packet::{Frame, Kind};
 use sc::remote::Remote;
-use sc::repo::{By, CommitOpts, Records, Repo};
+use sc::repo::{By, CommitOpts, Far, Records, Repo};
 use sc::sync::{Ask, Fault, FaultKind, Pushed, Upload};
 use sc_host::accounts::{self, Permission::*};
 use sc_host::uploads;
@@ -201,6 +206,17 @@ fn push_records(
     tip: &str,
     records: &[Records],
 ) -> Result<Pushed, Fault> {
+    push_announced(w, r, branch, tip, records, 64 << 20)
+}
+
+fn push_announced(
+    w: &World,
+    r: &Repo,
+    branch: &str,
+    tip: &str,
+    records: &[Records],
+    announced: u64,
+) -> Result<Pushed, Fault> {
     w.rt.block_on(async {
         let mut c = w.h.raw().await;
         c.set_idle_timeout(LONG);
@@ -218,11 +234,15 @@ fn push_records(
             tip: tip.into(),
             objects: 0,
             bytes: 0,
-            records: 64 << 20,
+            records: announced,
         };
         let ask = sc::sync::frame(Kind::Ask, 1, &ask).unwrap();
         c.send(&ask).await.unwrap();
-        let up: Upload = sc::sync::read(&c.recv().await.unwrap().unwrap()).unwrap();
+        let f = c.recv().await.unwrap().unwrap();
+        if f.kind != Kind::Answer {
+            return Err(sc::sync::read(&f).unwrap());
+        }
+        let up: Upload = sc::sync::read(&f).unwrap();
         for one in records {
             let one = serde_json::to_vec(&[one]).unwrap();
             let _ = c.send(&Frame::new(Kind::Records, 1, one).unwrap()).await;
@@ -323,9 +343,19 @@ fn t390_records_go_on_where_a_broken_connection_left_them() {
     let a = fresh(&w.work.join("a"), "check tests true\n");
     w.far(&w.ada).push(&a, "main").unwrap();
     // In few commits, so that the objects take next to nothing.
-    let all = offline(&a, 60, 60_000);
+    let all = offline(&a, 14, 60_000);
+    // So much that a message ends among those of one commit: these begin
+    // again, and what had come of them counts once.
+    for c in &all {
+        let more = (1..3).map(|k| {
+            let mut v = result(&a, c, now() - 60 + k);
+            v.checks[0].command = "y".repeat(59_000);
+            line(&v)
+        });
+        write(&a, "checks", c, &more.collect::<Vec<_>>());
+    }
     let broke = Arc::new(AtomicUsize::new(0));
-    let port = breaks_every(w.h.at.port, 1_300_000, broke.clone());
+    let port = breaks_every(w.h.at.port, 700_000, broke.clone());
     let few = || vec![Duration::from_millis(5); 2];
     let far = w.through(&w.ada, port).with_pauses(few());
     far.push(&a, "main").unwrap();
@@ -573,8 +603,9 @@ fn t391_a_newer_result_that_counts_finds_a_place() {
         };
         push_records(&w, &a, branch, &tip, &[all]).unwrap().no_place
     };
+    let start = now();
     let old = |k: u64| {
-        let mut r = result(&a, &tip, now() - 5000 + k);
+        let mut r = result(&a, &tip, start - 5000 + k);
         r.checks[0].ok = false;
         r
     };
@@ -610,7 +641,7 @@ fn t390_what_would_be_refused_now_stops_no_clone() {
     let tip = a.head().unwrap().unwrap();
     let mut forged = result(&a, &tip, now());
     forged.sign(&Key::generate().unwrap(), "ci").unwrap();
-    forged.checks[0].ms = 8;
+    forged.time += 1;
     let ok = result(&a, &tip, now());
     let mut lines = vec!["not even JSON".into(), "x".repeat(100_000), line(&forged)];
     lines.push(line(&ok));
@@ -628,6 +659,58 @@ fn t390_what_would_be_refused_now_stops_no_clone() {
     // Nothing went, but for the oldest where a newer one needed its place.
     assert_eq!(read(&w.hosted(), "checks", &tip)[..3], lines[..3]);
     assert_eq!(read(&w.hosted(), "checks", &new), [line(&mine)]);
+    w.end();
+}
+
+/// Records take the room of the repository and of who sent them, as objects
+/// do, and no more of them come than were announced.
+#[test]
+fn t390_records_count_like_objects() {
+    let w = World::new();
+    let a = fresh(&w.work.join("a"), "check tests true\n");
+    w.far(&w.ada).push(&a, "main").unwrap();
+    let used = || -> (u64, u64) {
+        let sql = "SELECT (SELECT used_bytes FROM repositories WHERE name = 'game'),
+                          (SELECT used_bytes FROM accounts WHERE name = 'ada')";
+        w.h.db
+            .read("used", |v| v.one(sql, [], |r| Ok((r.get(0)?, r.get(1)?))))
+            .unwrap()
+            .unwrap()
+    };
+    let before = used();
+    let c = w.clone("c");
+    let all = offline(&c, 20, 10_000);
+    w.far(&w.ada).push(&c, "main").unwrap();
+    let after = used();
+    let (all_of_it, hers) = (after.0 - before.0, after.1 - before.1);
+    assert!((200_000..500_000).contains(&hers), "{hers}");
+    assert_eq!(all_of_it, hers);
+
+    let tip = all.last().unwrap();
+    let mut large = result(&c, tip, now());
+    large.checks[0].command = "z".repeat(30_000);
+    let large = [Records {
+        commit: tip.clone(),
+        checks: vec![line(&large)],
+        ..Records::default()
+    }];
+    let e = push_announced(&w, &c, "main", tip, &large, 20_000).unwrap_err();
+    assert!(e.message.contains("more than was announced"), "{e:?}");
+    assert_eq!(used(), after);
+    push_announced(&w, &c, "main", tip, &large, 40_000).unwrap();
+    assert!(used().0 >= after.0 + 30_000);
+
+    // And none come where there is no room for them.
+    let full = "UPDATE repositories SET max_bytes = used_bytes + 20000 WHERE name = 'game'";
+    w.h.db
+        .write("full", LONG, move |tx| tx.run(full, []))
+        .unwrap();
+    let mut more = large;
+    let mut one = result(&c, tip, now() - 1);
+    one.checks[0].command = "w".repeat(30_000);
+    more[0].checks = vec![line(&one)];
+    let e = push_announced(&w, &c, "main", tip, &more, 40_000).unwrap_err();
+    assert!(e.message.contains("bytes left"), "{e:?}");
     w.end();
 }
 
@@ -651,6 +734,162 @@ fn t393_a_repository_has_as_many_branches_as_it_has() {
     std::fs::create_dir(&b).unwrap();
     let b = Repo::new_clone(&b, a.id(), "main", "sc://localhost/game").unwrap();
     let r = w.far(&w.bob).pull(&b, "main", false, &by("bob"), None);
-    assert_eq!(r.unwrap().tip, Some(new));
+    assert_eq!(r.unwrap().tip, Some(new.clone()));
+    // All of them, for a clone and for a lander.
+    let c = w.clone("c");
+    assert_eq!(c.branches().unwrap().len(), 12_001);
+    assert_eq!(c.head().unwrap(), Some(new));
+    let copy = Repo::lander_copy(&w.work.join("l"), a.id(), "sc://localhost/game").unwrap();
+    let landing = sc::remote::Landing::new(w.far(&w.ada), "l".into(), None);
+    landing.refresh(&copy).unwrap();
+    assert_eq!(copy.branches().unwrap(), w.hosted().branches().unwrap());
     w.end();
+}
+
+/// The current branch comes last: until it is there a clone goes on, and does
+/// not say that there is something in the way.
+#[test]
+fn t393_a_clone_that_stopped_after_the_other_branches_goes_on() {
+    let w = World::new();
+    let a = fresh(&w.work.join("a"), "check tests true\n");
+    w.far(&w.ada).push(&a, "main").unwrap();
+    a.switch("other", None, true, &by("ada")).unwrap();
+    commit(&a, "ada", "b.txt", "more");
+    w.far(&w.ada).push(&a, "other").unwrap();
+    let url = format!("sc://localhost:{}/game", w.h.at.port);
+    let b = w.clone("b");
+    let all = b.branches().unwrap();
+    assert_eq!(all.len(), 2);
+    // As it is when it was killed before its last step.
+    let p = b.root().join(".sc/refs.json");
+    let mut refs: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+    refs["branches"].as_object_mut().unwrap().remove("main");
+    std::fs::write(&p, refs.to_string()).unwrap();
+    for f in ["a.txt", ".sc-governance", ".sc-visibility"] {
+        let _ = std::fs::remove_file(b.root().join(f));
+    }
+    let far = w.far(&w.bob);
+    let b = far.clone_to(&url, b.root(), &by("bob"), None).unwrap().0;
+    assert_eq!(b.branches().unwrap(), all);
+    assert!(b.root().join(".sc-governance").exists());
+    // One that is whole is not touched.
+    let e = far.clone_to(&url, b.root(), &by("bob"), None);
+    assert!(e.is_err());
+    w.end();
+}
+
+/// A few directories, each twice in the next one, are millions of files:
+/// whoever may push would have the host read until its memory is full.
+#[test]
+fn t392_a_few_directories_that_are_millions_of_files_are_refused() {
+    let w = World::new();
+    let a = fresh(&w.work.join("a"), "check tests true\n");
+    w.far(&w.ada).push(&a, "main").unwrap();
+    let before = a.head().unwrap().unwrap();
+    let raw = years::Writer::new(a.root());
+    let file = raw.put("blob", b"x");
+    let mut tree = raw.put(
+        "tree",
+        format!(r#"{{"files":{{"a":"{file}"}}}}"#).as_bytes(),
+    );
+    for _ in 0..22 {
+        let two = format!(r#"{{"files":{{}},"dirs":{{"a":"{tree}","b":"{tree}"}}}}"#);
+        tree = raw.put("tree", two.as_bytes());
+    }
+    let new = raw.commit(&[&before], &tree, 1, "ada");
+    set_branch(&a, "main", &new);
+    let start = std::time::Instant::now();
+    let e = w.far(&w.ada).push(&a, "main").unwrap_err().to_string();
+    assert!(e.contains("files"), "{e}");
+    assert!(start.elapsed() < Duration::from_secs(20), "{e}");
+    assert_eq!(w.hosted().branches().unwrap()["main"], before);
+    w.end();
+}
+
+/// The log of locks grows for ever, and all of it is read for each part.
+#[test]
+fn t392_a_long_log_comes_in_few_parts() {
+    let w = World::new();
+    let a = fresh(&w.work.join("a"), "check tests true\n");
+    w.far(&w.ada).push(&a, "main").unwrap();
+    let hosted = w.hosted();
+    let paths: Vec<String> = (0..1000).map(|n| format!("art/{n}.psd")).collect();
+    let note = "x".repeat(500);
+    for _ in 0..6 {
+        hosted.take_locks(&paths, &note, &by("ada")).unwrap();
+        hosted.unlock_files(&paths, &by("ada"), None).unwrap();
+    }
+    let all = w.far(&w.bob).lock_log().unwrap();
+    assert_eq!(all.len(), 12_000);
+    assert_eq!(line(&all), line(&hosted.lock_events().unwrap()));
+    let parts = w.rt.block_on(async {
+        let mut c = w.h.sign_in(&w.bob).await.unwrap();
+        let (mut from, mut parts) = (0, 0);
+        loop {
+            let ask = Ask::LockLog {
+                repository: "game".into(),
+                from,
+            };
+            let part: sc::sync::LockLog = c.ask(&ask).await.unwrap();
+            from += part.events.len();
+            parts += 1;
+            if !part.more {
+                break parts;
+            }
+        }
+    });
+    let size = std::fs::metadata(hosted.root().join(".sc/locks.jsonl")).unwrap();
+    assert!(size.len() > 4 << 20, "{}", size.len());
+    assert!(parts <= 3, "{parts} parts");
+    w.end();
+}
+
+/// Four times the history, branches, files and locks take about four times as
+/// long, and not sixteen, whatever is done.
+#[test]
+fn t392_no_step_grows_faster_than_the_repository() {
+    let steps = [
+        "take locks",
+        "clone",
+        "pull nothing",
+        "push many commits",
+        "land them",
+        "a lander's copy",
+    ];
+    let run = |n: usize| {
+        let w = World::new();
+        let hosted = w.hosted();
+        years::history(&hosted, 10 * n, 4 * n, 20 * n, true);
+        let hosted = w.hosted();
+        let mut took = Vec::new();
+        let mut timed = |f: &mut dyn FnMut()| {
+            let start = std::time::Instant::now();
+            f();
+            took.push(start.elapsed());
+        };
+        let paths: Vec<String> = (0..4 * n).map(|k| format!("part000/{k}.bin")).collect();
+        timed(&mut || {
+            for some in paths.chunks(1000) {
+                hosted.take_locks(some, "", &by("ada")).unwrap();
+            }
+        });
+        timed(&mut || drop(w.clone("c")));
+        let c = Repo::open(&w.work.join("c")).unwrap();
+        let far = w.far(&w.bob);
+        timed(&mut || {
+            far.pull(&c, "main", false, &by("bob"), None).unwrap();
+        });
+        c.switch("offline", None, true, &by("bob")).unwrap();
+        years::offline(&c, "offline", 2 * n, true);
+        let c = Repo::open(c.root()).unwrap();
+        timed(&mut || drop(far.push(&c, "offline").unwrap()));
+        timed(&mut || drop(far.land(&c, "offline", "main").unwrap()));
+        let copy = Repo::lander_copy(&w.work.join("l"), c.id(), "sc://localhost/game").unwrap();
+        let landing = sc::remote::Landing::new(w.far(&w.bob), "l".into(), None);
+        timed(&mut || landing.refresh(&copy).unwrap());
+        w.end();
+        took
+    };
+    let most = Duration::from_secs(120);
+    growth::assert_linear_steps(&steps, most, || run(30), || run(30 * growth::STEP));
 }

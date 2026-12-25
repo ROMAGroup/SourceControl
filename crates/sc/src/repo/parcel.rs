@@ -362,25 +362,18 @@ impl Repo {
     /// too many (a file put back as it once was); the other side is asked
     /// which it really lacks.
     pub fn outgoing(&self, tips: &[String], have: &[String]) -> Result<Outgoing> {
-        let mut theirs: HashSet<String> = HashSet::new();
-        for h in have {
-            if self.has_object(h) && !theirs.contains(h) && self.read_commit(h).is_ok() {
-                theirs.extend(self.ancestors(h)?);
-            }
+        let known = |h: &&str| self.has_object(h) && self.read_commit(h).is_ok();
+        let theirs: Vec<&str> = have.iter().map(String::as_str).filter(known).collect();
+        let tips: Vec<&str> = tips.iter().map(String::as_str).collect();
+        let new = self.range_from(&theirs, &tips)?;
+        let news: HashSet<&String> = new.iter().collect();
+        let mut edge: BTreeSet<String> = BTreeSet::new();
+        for id in &new {
+            edge.extend(self.read_commit(id)?.parents);
         }
-        let mut commits = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut q: VecDeque<String> = tips.iter().cloned().collect();
-        let mut edge = BTreeSet::new();
-        while let Some(id) = q.pop_front() {
-            if theirs.contains(&id) {
-                edge.insert(id);
-            } else if seen.insert(id.clone()) {
-                q.extend(self.read_commit(&id)?.parents);
-                commits.push(id);
-            }
-        }
-        let commits = self.oldest_first(commits)?;
+        edge.extend(tips.iter().map(|t| t.to_string()));
+        edge.retain(|e| !news.contains(e));
+        let commits = self.oldest_first(new)?;
         // What the last commits both sides have hold does not travel.
         let mut nodes: HashSet<String> = HashSet::new();
         let mut skip = Vec::new();
@@ -406,7 +399,7 @@ impl Repo {
     }
 
     /// Orders commits so that each comes after its parents.
-    fn oldest_first(&self, commits: Vec<String>) -> Result<Vec<String>> {
+    pub(super) fn oldest_first(&self, commits: Vec<String>) -> Result<Vec<String>> {
         let all: HashSet<&String> = commits.iter().collect();
         let mut done: HashSet<String> = HashSet::new();
         let mut out = Vec::with_capacity(commits.len());
@@ -506,7 +499,7 @@ impl Repo {
             .get(branch)
             .cloned()
             .ok_or_else(|| RepoError::Usage(format!("no branch named {branch:?} here")))?;
-        let missing = self.missing_there(&there, &tip)?;
+        let missing = self.missing_there(&there, std::slice::from_ref(&tip))?;
         self.flush(&missing)?;
         let mut commits: Vec<String> = missing.commits.iter().map(|c| c.0.clone()).collect();
         let (n, private_skipped) = (
@@ -729,11 +722,45 @@ impl Repo {
         v: Option<&Vault>,
     ) -> Result<Vec<SyncResult>> {
         let refs = parcel.read_refs()?;
-        refs.branches
-            .keys()
-            .filter(|b| *b != SEALED)
-            .map(|b| self.pull_opened(parcel, b, false, by, v, None, false))
-            .collect()
+        let others = |b: &String| *b != SEALED && *b != refs.head;
+        let tips: BTreeMap<&String, &String> =
+            (refs.branches.iter()).filter(|(b, _)| others(b)).collect();
+        // All in one go: a repository has thousands of branches after a while,
+        // and writing the list of them for each would take longer than all
+        // the rest.
+        let all: Vec<String> = tips.values().map(|t| t.to_string()).collect();
+        let (commits, objects) = parcel.send_all_objects(self, &all)?;
+        parcel.send_records(self, &commits)?;
+        {
+            let _lock = self.lock()?;
+            let mut here = self.read_refs()?;
+            let new = tips
+                .iter()
+                .filter(|(b, _)| !here.branches.contains_key(**b));
+            let new = new.map(|(b, tip)| Cleared::clone(b, tip)).collect();
+            self.move_branches(&mut here, new, by)?;
+        }
+        let mut out: Vec<SyncResult> = tips
+            .into_iter()
+            .map(|(b, tip)| SyncResult {
+                branch: b.clone(),
+                outcome: "created",
+                tip: Some(tip.clone()),
+                commits: 0,
+                objects: 0,
+                private: 0,
+                private_skipped: 0,
+                no_place: 0,
+                locked: None,
+            })
+            .collect();
+        if let Some(first) = out.first_mut() {
+            (first.commits, first.objects) = (commits.len(), objects);
+        }
+        if refs.branches.contains_key(&refs.head) {
+            out.push(self.pull_opened(parcel, &refs.head, false, by, v, None, false)?);
+        }
+        Ok(out)
     }
 
     /// An empty working copy of repository `id` in the new directory `dst`,

@@ -1030,8 +1030,12 @@ impl Conn {
                 repository,
                 have,
                 branches,
+                sealed,
                 also,
-            } => self.fetch(s, &repository, have, branches, also).await,
+            } => {
+                self.fetch(s, &repository, have, (branches, sealed), also)
+                    .await
+            }
             Ask::Push {
                 repository,
                 id,

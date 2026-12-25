@@ -1300,6 +1300,7 @@ fn t333_a_repository_opens_only_for_who_may() {
         let ask = Ask::Fetch {
             also: vec![],
             branches: Vec::new(),
+            sealed: false,
             repository: "game".into(),
             have: vec![],
         };
@@ -1336,6 +1337,7 @@ fn t347_a_place_no_object_has_is_refused() {
             let ask = Ask::Fetch {
                 also: vec![],
                 branches: Vec::new(),
+                sealed: false,
                 repository: "game".into(),
                 have: vec![],
             };
@@ -1860,6 +1862,7 @@ fn t344_a_token_revoked_during_a_transfer_ends_it_there() {
         let ask = Ask::Fetch {
             also: vec![],
             branches: Vec::new(),
+            sealed: false,
             repository: name(),
             have: vec![],
         };
@@ -1989,6 +1992,7 @@ fn t369_a_pull_ends_with_its_token_while_it_is_asked_what_it_wants() {
         let mut c = raw_hello(&w, &bob).await;
         let ask = Ask::Fetch {
             branches: Vec::new(),
+            sealed: false,
             repository: "game".into(),
             have: Vec::new(),
             also: Vec::new(),
@@ -2943,6 +2947,7 @@ fn t364_only_what_waits_to_land_is_given_out_by_its_id() {
             let ask = Ask::Fetch {
                 also,
                 branches: vec!["main".into()],
+                sealed: false,
                 repository: "game".into(),
                 have: vec![],
             };

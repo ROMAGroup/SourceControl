@@ -13,8 +13,8 @@ use crate::server::{Bye, Conn, Host, WAIT};
 use crate::uploads::{self, Announced, HandOver, Upload};
 use sc::packet::{self, Frame, Kind, MAX_PAYLOAD, PIECE_HEADER, Piece};
 use sc::remote::take_in;
-use sc::repo::{By, Incoming, Named, Outbound, Outgoing, Records, Repo, RepoError};
-use sc::sync::{self, Ask, Fault, FaultKind, Fetched, OFFER, PAGE, PART, Refs, TELL};
+use sc::repo::{By, Incoming, Named, Outbound, Outgoing, Records, Repo, RepoError, SEALED};
+use sc::sync::{self, Ask, Fault, FaultKind, Fetched, LOG, OFFER, PAGE, PART, Refs, TELL};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -238,7 +238,7 @@ impl Conn {
         self.heavy(s, &w, &p)?;
         let (events, more) = self
             .work(s, move |h| {
-                Ok(places::open(&h.dir, p.id)?.lock_events_from(from, PAGE)?)
+                Ok(places::open(&h.dir, p.id)?.lock_events_from(from, LOG)?)
             })
             .await?;
         self.say(Kind::Answer, s, &sync::LockLog { events, more })
@@ -267,7 +267,7 @@ impl Conn {
         s: u32,
         repository: &str,
         have: Vec<String>,
-        only: Vec<String>,
+        (only, sealed): (Vec<String>, bool),
         also: Vec<String>,
     ) -> Result<(), Bye> {
         let (w, p) = self.may(s, repository, Permission::Read).await?;
@@ -280,6 +280,8 @@ impl Conn {
                 let mut refs = refs_of(&repo)?;
                 if !only.is_empty() {
                     refs.branches.retain(|b, _| only.contains(b));
+                } else if !sealed {
+                    refs.branches.remove(SEALED);
                 }
                 let mut tips: Vec<String> = refs.branches.values().cloned().collect();
                 // Only what waits to land: a commit no branch has any more is

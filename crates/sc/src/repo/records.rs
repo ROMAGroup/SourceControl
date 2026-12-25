@@ -613,7 +613,7 @@ impl Repo {
     }
 
     /// Whether the public file `path` is in `tree`, read only along the way.
-    fn tree_has(&self, tree: &str, path: &str) -> Result<bool> {
+    pub(super) fn tree_has(&self, tree: &str, path: &str) -> Result<bool> {
         let (mut node, mut rest) = (self.read_tree_node(tree)?, path);
         loop {
             if node.files.contains_key(rest) {
@@ -698,7 +698,7 @@ impl Repo {
     }
 
     /// The rules file `blob`, read once.
-    fn parsed_rules(&self, blob: &str) -> Result<Governance> {
+    pub(super) fn parsed_rules(&self, blob: &str) -> Result<Governance> {
         if let Some(g) = self.rules.lock().expect("rules cache").get(blob) {
             return Ok(g.clone());
         }

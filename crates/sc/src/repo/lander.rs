@@ -1714,13 +1714,10 @@ impl Repo {
     /// branches, and the commits `also`.
     pub(crate) fn mirror(&self, parcel: &Repo, also: &[String]) -> Result<()> {
         let theirs = parcel.read_refs()?;
-        for tip in theirs.branches.values().chain(also) {
-            let (mut commits, _) = parcel.send_objects(self, tip)?;
-            if also.contains(tip) && !commits.contains(tip) {
-                commits.push(tip.clone());
-            }
-            parcel.send_records(self, &commits)?;
-        }
+        let tips: Vec<String> = theirs.branches.values().chain(also).cloned().collect();
+        let (mut commits, _) = parcel.send_all_objects(self, &tips)?;
+        commits.extend(also.iter().cloned());
+        parcel.send_records(self, &commits)?;
         let _lock = self.lock()?;
         self.write_refs(&theirs)
     }

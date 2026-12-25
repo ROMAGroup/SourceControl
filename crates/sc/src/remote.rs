@@ -119,6 +119,18 @@ type Result<T> = std::result::Result<T, RemoteError>;
 /// Makes the new ring from the present one.
 type Change<'a> = &'a dyn Fn(&Ring) -> std::result::Result<Ring, ring::RingError>;
 
+/// Which branches a fetch brings.
+pub(super) enum Which {
+    /// These, those that are there.
+    Named(Vec<String>),
+    /// Every one; with the encrypted private files or without.
+    All { sealed: bool },
+}
+
+/// Commits a fetch names as here already. What others are here is offered
+/// again, and not taken.
+const HAVE: usize = 1000;
+
 /// How a [`Remote`] was named.
 #[derive(Clone)]
 enum Where {
@@ -455,7 +467,7 @@ impl Remote {
         // A host nothing was pushed to yet does not even know which repository
         // this is.
         if self.refs()?.branches.contains_key(SEALED) {
-            let parcel = self.fetch(repo, vec![SEALED.into()])?;
+            let parcel = self.fetch(repo, Which::Named(vec![SEALED.into()]))?;
             repo.take_sealed(Some(&parcel), by)?;
         } else {
             repo.take_sealed(None, by)?;
@@ -707,20 +719,31 @@ impl Remote {
         Ok(c.same(&finish).await?)
     }
 
-    /// Fetches what the host has on `only` (or all) of its branches and `into`
-    /// lacks into a parcel.
-    fn fetch(&self, into: &Repo, only: Vec<String>) -> Result<Repo> {
-        self.fetch_also(into, only, &[])
+    /// Fetches what the host has on some of its branches and `into` lacks into
+    /// a parcel.
+    fn fetch(&self, into: &Repo, which: Which) -> Result<Repo> {
+        self.fetch_also(into, which, &[])
     }
 
     /// The same with these commits of the landing queue.
-    fn fetch_also(&self, into: &Repo, only: Vec<String>, also: &[String]) -> Result<Repo> {
-        let have: Vec<String> = into.branches()?.into_values().take(1000).collect();
+    fn fetch_also(&self, into: &Repo, which: Which, also: &[String]) -> Result<Repo> {
+        let (only, sealed) = match which {
+            Which::Named(only) => (only, false),
+            Which::All { sealed } => (Vec::new(), sealed),
+        };
+        // First those that say most: what comes stands on them.
+        let mut here = into.branches()?;
+        let mut first = only.clone();
+        first.extend([into.current_branch()?, "main".into()]);
+        let mut have: Vec<String> = first.iter().filter_map(|b| here.remove(b)).collect();
+        have.extend(here.into_values());
+        have.truncate(HAVE);
         self.run(async |c: &mut Client| {
             let ask = Ask::Fetch {
                 repository: self.repository.clone(),
                 have: have.clone(),
                 branches: only.clone(),
+                sealed,
                 also: also.to_vec(),
             };
             let Fetched { refs, objects, bytes } = c.ask(&ask).await?;
@@ -772,7 +795,7 @@ impl Remote {
         // Without the vault the encrypted files are of no use here.
         let mut only = vec![branch.to_string()];
         only.extend(v.map(|_| SEALED.to_string()));
-        let parcel = self.fetch(repo, only)?;
+        let parcel = self.fetch(repo, Which::Named(only))?;
         if !parcel.branches()?.contains_key(branch) {
             return Err(
                 RepoError::Usage(format!("the host has no branch named {branch:?}")).into(),
@@ -799,7 +822,11 @@ impl Remote {
         v: Option<&Vault>,
     ) -> Result<(Repo, Vec<SyncResult>)> {
         let unfinished = Repo::open(dst).ok().filter(|r| {
-            r.host_remote().as_deref() == Some(url) && r.branches().is_ok_and(|b| b.is_empty())
+            // The current branch comes last.
+            let whole = r
+                .branches()
+                .and_then(|b| Ok(b.contains_key(&r.current_branch()?)));
+            r.host_remote().as_deref() == Some(url) && whole.is_ok_and(|w| !w)
         });
         let repo = match unfinished {
             Some(r) => r,
@@ -808,11 +835,8 @@ impl Remote {
                 Repo::new_clone(dst, &refs.id, &refs.head, url)?
             }
         };
-        let mut only = Vec::new();
-        if v.is_none() {
-            only.extend(self.refs()?.branches.into_keys().filter(|b| b != SEALED));
-        }
-        let parcel = self.fetch(&repo, only)?;
+        let sealed = v.is_some();
+        let parcel = self.fetch(&repo, Which::All { sealed })?;
         let locked = open_private(&repo, &parcel, by, v)?;
         let mut done = repo.clone_parcel(&parcel, by, v)?;
         if let Some(d) = done.first_mut() {

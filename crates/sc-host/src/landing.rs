@@ -9,7 +9,7 @@ use crate::transfer::Trouble;
 use sc::lockfile::Held;
 use sc::packet::Kind;
 use sc::repo::{By, Live, Repo, RepoError};
-use sc::sync::{Ask, LanderIs, PAGE, Pushed, QueueLog, QueuePart, Took};
+use sc::sync::{Ask, LOG, LanderIs, PAGE, Pushed, QueueLog, QueuePart, Took};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -165,8 +165,10 @@ impl Conn {
                     .await
             }
             Ask::QueueLog { repository, from } => {
+                let (w, p) = self.may(s, &repository, Read).await?;
+                self.heavy(s, &w, &p)?;
                 self.on(s, &repository, Read, move |r, _| {
-                    let (events, more) = r.queue_events_from(from, PAGE)?;
+                    let (events, more) = r.queue_events_from(from, LOG)?;
                     Ok(QueueLog { events, more })
                 })
                 .await

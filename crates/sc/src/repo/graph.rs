@@ -19,7 +19,7 @@
 
 use super::{Repo, Result};
 use crate::crypto;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 
@@ -311,11 +311,11 @@ impl Repo {
     /// when it is taken; stops once nothing reachable only from `theirs` is
     /// left to visit.
     pub(super) fn range_fast(&self, ours: &str, theirs: &str) -> Result<Vec<String>> {
-        self.range_from(&[ours], theirs)
+        self.range_from(&[ours], &[theirs])
     }
 
-    /// [`Repo::range_fast`], but from none of `ours`.
-    pub(super) fn range_from(&self, ours: &[&str], theirs: &str) -> Result<Vec<String>> {
+    /// [`Repo::range_fast`], but from none of `ours`, and from any of `theirs`.
+    pub(super) fn range_from(&self, ours: &[&str], theirs: &[&str]) -> Result<Vec<String>> {
         match self.try_range(ours, theirs)? {
             Ok(r) => Ok(r),
             Err(Inconsistent) => {
@@ -338,7 +338,7 @@ impl Repo {
         theirs: &str,
         fast: &[String],
     ) -> Result<Option<Vec<String>>> {
-        let exact = self.range_slow(&[ours], theirs)?;
+        let exact = self.range_slow(&[ours], &[theirs])?;
         if exact == fast {
             return Ok(None);
         }
@@ -349,7 +349,7 @@ impl Repo {
     fn try_range(
         &self,
         ours: &[&str],
-        theirs: &str,
+        theirs: &[&str],
     ) -> Result<std::result::Result<Vec<String>, Inconsistent>> {
         const OURS: u8 = 1;
         const THEIRS: u8 = 2;
@@ -359,7 +359,7 @@ impl Repo {
         // How many queued commits carry only THEIRS; the walk ends at zero.
         let mut only_theirs = 0usize;
         let ours = ours.iter().map(|id| (*id, OURS));
-        for (id, m) in ours.chain([(theirs, THEIRS)]) {
+        for (id, m) in ours.chain(theirs.iter().map(|id| (*id, THEIRS))) {
             let e = marks.entry(id.to_string()).or_insert(0);
             let before = *e;
             *e |= m;
@@ -367,9 +367,7 @@ impl Repo {
                 heap.push((self.generation(id)?, id.to_string()));
             }
         }
-        if marks[theirs] == THEIRS {
-            only_theirs += 1;
-        }
+        only_theirs += marks.values().filter(|m| **m == THEIRS).count();
         let mut out = Vec::new();
         while let Some((_, c)) = heap.pop() {
             if only_theirs == 0 {
@@ -500,18 +498,62 @@ impl Repo {
         Ok(self.ancestors(desc)?.contains(anc))
     }
 
-    fn range_slow(&self, ours: &[&str], theirs: &str) -> Result<Vec<String>> {
-        let mut have = HashSet::new();
-        for id in ours {
-            have.extend(self.ancestors(id)?);
-        }
-        let mut r: Vec<String> = self
-            .ancestors(theirs)?
-            .into_iter()
-            .filter(|c| !have.contains(c))
-            .collect();
+    fn range_slow(&self, ours: &[&str], theirs: &[&str]) -> Result<Vec<String>> {
+        let have = self.ancestors_but(ours, &HashSet::new())?;
+        let mut r: Vec<String> = self.ancestors_but(theirs, &have)?.into_iter().collect();
         r.sort();
         Ok(r)
+    }
+
+    /// `tips` and all their ancestors, but for those in `without` and what is
+    /// reached only through them. Each is read once, whatever the number of
+    /// tips.
+    pub(super) fn ancestors_but(
+        &self,
+        tips: &[&str],
+        without: &HashSet<String>,
+    ) -> Result<HashSet<String>> {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut q: Vec<String> = tips.iter().map(|t| t.to_string()).collect();
+        while let Some(id) = q.pop() {
+            if !without.contains(&id) && seen.insert(id.clone()) {
+                q.extend(self.read_commit(&id)?.parents);
+            }
+        }
+        Ok(seen)
+    }
+
+    /// Whether one of `tips` holds `id`, from the commits alone.
+    pub(super) fn is_on_any(&self, tips: &[&str], id: &str) -> Result<bool> {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut q: Vec<String> = tips.iter().map(|t| t.to_string()).collect();
+        while let Some(c) = q.pop() {
+            if c == id {
+                return Ok(true);
+            }
+            if seen.insert(c.clone()) {
+                q.extend(self.read_commit(&c)?.parents);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Where `tips` leave the history of `tip`: every commit of it that is one
+    /// of them, or that one of them stands on with nothing of it in between.
+    /// The best common ancestors are among these. One walk for all of them.
+    pub(super) fn leaves_at(&self, tip: &str, tips: &[&str]) -> Result<BTreeSet<String>> {
+        let of = self.ancestors_but(&[tip], &HashSet::new())?;
+        let mut out = BTreeSet::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut q: Vec<String> = tips.iter().map(|t| t.to_string()).collect();
+        while let Some(id) = q.pop() {
+            if of.contains(&id) {
+                out.insert(id);
+            } else if seen.insert(id.clone()) {
+                q.extend(self.read_commit(&id)?.parents);
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -519,7 +561,7 @@ impl Repo {
 mod tests {
     use super::super::{By, Commit, FORMAT, Repo, framed};
     use crate::crypto;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, HashSet};
 
     /// A small deterministic generator, so failures reproduce.
     struct Rng(u64);
@@ -611,7 +653,7 @@ mod tests {
                 );
                 assert_eq!(
                     r.range_fast(a, b).unwrap(),
-                    r.range_slow(&[a], b).unwrap(),
+                    r.range_slow(&[a], &[b]).unwrap(),
                     "seed {seed}: range({a}, {b})"
                 );
                 assert_eq!(
@@ -620,6 +662,74 @@ mod tests {
                     "seed {seed}: merge_base({a}, {b})"
                 );
             }
+        }
+    }
+
+    /// One walk for many branches says what one for each would.
+    #[test]
+    fn walks_from_many_branches_equal_one_from_each() {
+        for seed in 1..=8u64 {
+            let (_d, r) = repo();
+            let mut rng = Rng(seed.wrapping_mul(0xA24B_AED4_963E_E407));
+            let ids = history(&r, &mut rng, 60);
+            for _ in 0..60 {
+                let mut some = |most: usize| -> Vec<&str> {
+                    let n = rng.below(most + 1);
+                    (0..n).map(|_| ids[rng.below(60)].as_str()).collect()
+                };
+                let (ours, theirs) = (some(5), some(5));
+                let of = |tips: &[&str]| -> HashSet<String> {
+                    tips.iter().flat_map(|t| r.ancestors(t).unwrap()).collect()
+                };
+                let (a, b) = (of(&ours), of(&theirs));
+                let mut new: Vec<String> = b.difference(&a).cloned().collect();
+                new.sort();
+                assert_eq!(r.range_from(&ours, &theirs).unwrap(), new);
+                assert_eq!(r.range_slow(&ours, &theirs).unwrap(), new);
+                let c = &ids[rng.below(60)];
+                assert_eq!(r.is_on_any(&ours, c).unwrap(), a.contains(c));
+                // Where each leaves the history of `c`: all common ancestors
+                // that are no ancestor of another one only through it.
+                let own = r.ancestors(c).unwrap();
+                let at = r.leaves_at(c, &ours).unwrap();
+                assert!(at.iter().all(|x| own.contains(x) && a.contains(x)));
+                for o in &ours {
+                    let common: HashSet<String> = r
+                        .ancestors(o)
+                        .unwrap()
+                        .intersection(&own)
+                        .cloned()
+                        .collect();
+                    let at: Vec<&str> = at.iter().map(String::as_str).collect();
+                    assert!(common.is_subset(&of(&at)), "seed {seed}: {o} and {c}");
+                    let best = r.merge_base_slow(o, c).unwrap();
+                    assert!(best.is_none_or(|b| at.contains(&b.as_str())));
+                }
+            }
+        }
+    }
+
+    /// Whatever way the history branches and merges, a commit is written
+    /// after those it stands on: one that is there lacks nothing.
+    #[test]
+    fn t375_commits_are_written_after_those_they_stand_on() {
+        for seed in 1..=8u64 {
+            let (_d, r) = repo();
+            let mut rng = Rng(seed.wrapping_mul(0x9FB2_1C65_1E98_DF25));
+            let ids = history(&r, &mut rng, 60);
+            let (_e, to) = repo();
+            let tips: Vec<String> = (0..3).map(|_| ids[rng.below(60)].clone()).collect();
+            // Newest first, and written from the other end.
+            let missing = r.missing_there(&to, &tips).unwrap();
+            let mut there = HashSet::new();
+            for (id, _) in missing.commits.iter().rev() {
+                for p in r.read_commit(id).unwrap().parents {
+                    assert!(there.contains(&p), "seed {seed}: {id} before {p}");
+                }
+                there.insert(id.clone());
+            }
+            let all = r.ancestors_but(&[&tips[0], &tips[1], &tips[2]], &HashSet::new());
+            assert_eq!(there, all.unwrap());
         }
     }
 
@@ -643,7 +753,7 @@ mod tests {
                 let a = &ids[rng.below(ids.len())];
                 let b = &ids[rng.below(ids.len())];
                 let fresh = Repo::open(d.path()).unwrap();
-                let truth = r.range_slow(&[a], b).unwrap();
+                let truth = r.range_slow(&[a], &[b]).unwrap();
                 let got = fresh.range_fast(a, b).unwrap();
                 for c in &truth {
                     assert!(got.contains(c), "seed {seed}: range({a}, {b}) lost {c}");
@@ -726,7 +836,7 @@ mod tests {
                     );
                     let fresh = Repo::open(d.path()).unwrap();
                     let got = fresh.range_fast(a, b).unwrap();
-                    for c in r.range_slow(&[a], b).unwrap() {
+                    for c in r.range_slow(&[a], &[b]).unwrap() {
                         assert!(got.contains(&c), "seed {seed}: range({a}, {b}) lost {c}");
                     }
                     plant(d.path(), &text);

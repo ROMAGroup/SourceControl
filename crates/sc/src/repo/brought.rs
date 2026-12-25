@@ -207,7 +207,7 @@ impl Repo {
         }
         let near: Vec<&str> = near.iter().map(String::as_str).collect();
         let mut new = Vec::new();
-        for id in self.range_from(&near, tip)? {
+        for id in self.range_from(&near, &[tip])? {
             new.push((self.generation(&id)?, id));
         }
         new.sort();
@@ -239,10 +239,9 @@ impl Repo {
             // Before it refuses, to be exact: a damaged `commit-graph` takes
             // old commits for new ones.
             if to.has_object(id) {
-                for tip in refs.branches.values() {
-                    if to.is_ancestor(id, tip)? {
-                        continue 'next;
-                    }
+                let tips: Vec<&str> = refs.branches.values().map(String::as_str).collect();
+                if to.is_on_any(&tips, id)? {
+                    continue 'next;
                 }
             }
             return Ok(Some((path.clone(), id.clone())));
@@ -435,6 +434,51 @@ impl Repo {
             self.new_files(sub, &was, &format!("{at}{name}/"), depth + 1, out)?;
         }
         Ok(())
+    }
+
+    /// The files that are not the same in both trees, by path. Folders that
+    /// did not change are not read.
+    pub(super) fn tree_changes(&self, a: &str, b: &str) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        if self.read_tree_node(a)?.is_flat() != self.read_tree_node(b)?.is_flat() {
+            // Whole paths as names on one side, as `sc` wrote them at first.
+            let (mut a, b) = (self.read_tree(a)?, self.read_tree(b)?);
+            for (p, blob) in b {
+                if a.remove(&p) != Some(blob) {
+                    out.push(p);
+                }
+            }
+            out.extend(a.into_keys());
+            return Ok(out);
+        }
+        let mut look = vec![(Some(a.to_string()), Some(b.to_string()), String::new(), 0)];
+        while let Some((a, b, at, depth)) = look.pop() {
+            if a == b {
+                continue;
+            }
+            if depth > MAX_DEPTH {
+                return Err(RepoError::Corrupt(format!("tree {b:?}: nested too deeply")));
+            }
+            let read = |id: Option<String>| match id {
+                Some(id) => self.read_tree_node(&id),
+                None => Ok(Tree::default()),
+            };
+            let (mut a, b) = (read(a)?, read(b)?);
+            for (name, blob) in b.files {
+                if a.files.remove(&name) != Some(blob) {
+                    out.push(format!("{at}{name}"));
+                }
+            }
+            out.extend(a.files.into_keys().map(|n| format!("{at}{n}")));
+            for (name, sub) in b.dirs {
+                let was = a.dirs.remove(&name);
+                look.push((was, Some(sub), format!("{at}{name}/"), depth + 1));
+            }
+            for (name, was) in a.dirs {
+                look.push((Some(was), None, format!("{at}{name}/"), depth + 1));
+            }
+        }
+        Ok(out)
     }
 
     /// Which of these contents a commit would refuse, and for what. What was looked at once
