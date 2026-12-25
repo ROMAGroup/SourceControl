@@ -811,9 +811,12 @@ pub fn limits_in(root: &Path) -> Result<PathBuf> {
     Ok(f)
 }
 
+/// In the folder of a language server: what it may write.
+pub(crate) const HELP_KEEPS: &str = "kept";
+
 /// What a language server or a debugger may reach that works in the project
 /// `root` (T441): that project, the person's tools, the `program` itself, and
-/// `dir`, a folder of its own. No network, and none of what is closed to
+/// `kept` in `dir`, a folder of its own. No network, and none of what is closed to
 /// agents.
 pub(crate) fn limits_of_help(root: &Path, dir: &Path, program: &Path) -> Result<Reach> {
     let of = Of {
@@ -823,7 +826,10 @@ pub(crate) fn limits_of_help(root: &Path, dir: &Path, program: &Path) -> Result<
         access: &Access::load()?,
     };
     let mut to = Reach::new(None, of, dir, &[], &[])?;
-    to.write.push(dir.to_path_buf());
+    // Not `dir` itself: a program that could change what the box puts in
+    // place from there could have it lead anywhere the next time.
+    to.write.push(dir.join(HELP_KEEPS));
+    to.read.push(dir.join("empty"));
     to.show(program);
     Ok(to)
 }

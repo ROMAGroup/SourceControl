@@ -175,6 +175,7 @@ impl At {
         // Where servers start: nothing in it is taken for a program or a
         // module.
         env::private_dir(&d.join("empty"))?;
+        env::private_dir(&d.join(agent::HELP_KEEPS))?;
         Ok(d)
     }
 

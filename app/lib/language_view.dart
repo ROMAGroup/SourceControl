@@ -13,19 +13,27 @@ import 'language_model.dart';
 import 'parts.dart';
 import 'theme.dart';
 
-/// F8 goes to the next problem, F12 to a definition, Alt+Left back.
-Map<ShortcutActivator, VoidCallback> languageKeys(Languages of) => {
+/// F8 goes to the next problem, F12 to a definition, Alt+Left back. Those
+/// about the letter at the cursor, and those that a text box has a use for
+/// itself, only [inText]: while the keyboard is in no other one.
+Map<ShortcutActivator, VoidCallback> languageKeys(
+  Languages of, {
+  required bool inText,
+}) => {
   if (of.helps) ...{
     const SingleActivator(LogicalKeyboardKey.f8): of.next,
     const SingleActivator(LogicalKeyboardKey.f8, shift: true): () =>
         of.next(back: true),
-    const SingleActivator(LogicalKeyboardKey.f12): of.definition,
-    for (final mac in [false, true])
-      SingleActivator(LogicalKeyboardKey.keyI, control: !mac, meta: mac):
-          of.about,
-    const SingleActivator(LogicalKeyboardKey.space, control: true): of.complete,
+    if (inText) ...{
+      const SingleActivator(LogicalKeyboardKey.f12): of.definition,
+      for (final mac in [false, true])
+        SingleActivator(LogicalKeyboardKey.keyI, control: !mac, meta: mac):
+            of.about,
+      const SingleActivator(LogicalKeyboardKey.space, control: true):
+          of.complete,
+    },
   },
-  if (of.canGoBack)
+  if (of.canGoBack && inText)
     const SingleActivator(LogicalKeyboardKey.arrowLeft, alt: true): of.goBack,
 };
 
@@ -35,8 +43,11 @@ class LanguageHelp implements EditorHelp {
   final Languages of;
   final Buffer buffer;
 
-  /// The mouse is on what is shown: it stays.
-  bool held = false;
+  /// What the mouse is on: that stays. It may go without the mouse leaving.
+  Popup? held;
+
+  /// What is on the screen: what cannot be seen takes no keys.
+  Popup? drawn;
 
   /// What is shown came by the mouse, and goes with it.
   bool _mouse = false;
@@ -45,15 +56,16 @@ class LanguageHelp implements EditorHelp {
   @override
   List<(int, int, Bad)> get wrong => [
     for (final m in of.marksOf(buffer))
-      (
-        m.from,
-        m.to,
-        switch (m.problem.kind) {
-          'error' => Bad.error,
-          'warning' => Bad.warning,
-          _ => Bad.note,
-        },
-      ),
+      if (m.to > m.from)
+        (
+          m.from,
+          m.to,
+          switch (m.problem.kind) {
+            'error' => Bad.error,
+            'warning' => Bad.warning,
+            _ => Bad.note,
+          },
+        ),
   ];
 
   @override
@@ -67,9 +79,10 @@ class LanguageHelp implements EditorHelp {
 
   @override
   void moved() {
-    if (_writes || of.popup == null) return;
+    if (_writes) return;
     // It goes to a place and shows something there: that is the same move.
-    if (of.popup is About && of.popup!.at == buffer.wordAt(buffer.main.at).$1) {
+    if (of.popup case About(:final at)
+        when at == buffer.wordAt(buffer.main.at).$1) {
       return;
     }
     _mouse = false;
@@ -77,10 +90,21 @@ class LanguageHelp implements EditorHelp {
   }
 
   @override
+  void scrolled() {
+    // What is asked for with a key goes along with the text.
+    if (_mouse) of.close();
+    _mouse = false;
+  }
+
+  @override
   bool key(KeyEvent e) {
     final p = of.popup;
-    if (p == null) return false;
     final k = e.logicalKey;
+    if (p == null || !identical(p, drawn)) {
+      // Nor is what was asked for to come up after all.
+      if (k == LogicalKeyboardKey.escape) of.close();
+      return false;
+    }
     final plain =
         !HardwareKeyboard.instance.isShiftPressed &&
         !HardwareKeyboard.instance.isControlPressed &&
@@ -111,7 +135,8 @@ class LanguageHelp implements EditorHelp {
 
   @override
   void rest(int? at) {
-    if (held || of.popup != null && !_mouse) return;
+    final p = of.popup;
+    if (p != null && (identical(p, held) || !_mouse)) return;
     if (at == null) {
       if (_mouse) of.close();
       _mouse = false;
@@ -264,10 +289,10 @@ class _Problems extends StatelessWidget {
                 button: true,
                 label: Languages.problemWords(p),
                 excludeSemantics: true,
-                onTap: () => of.goTo(p),
+                onTap: () => of.goTo(i),
                 child: Pressable(
                   radius: 0,
-                  onPressed: () => of.goTo(p),
+                  onPressed: () => of.goTo(i),
                   child: Padding(
                     padding: const EdgeInsets.symmetric(
                       horizontal: 4,
@@ -311,7 +336,7 @@ Color _colour(String kind, Tokens t) => switch (kind) {
 };
 
 /// What is shown at a letter: over everything, where there is room.
-class LanguagePopup extends StatelessWidget {
+class LanguagePopup extends StatefulWidget {
   const LanguagePopup({
     super.key,
     required this.of,
@@ -323,18 +348,53 @@ class LanguagePopup extends StatelessWidget {
   final Rect? Function(int offset) placeOf;
 
   @override
+  State<LanguagePopup> createState() => _LanguagePopupState();
+}
+
+class _LanguagePopupState extends State<LanguagePopup> {
+  Languages get of => widget.of;
+  LanguageHelp get help => widget.help;
+
+  /// Where it was drawn. The text may move after this was built: it scrolls,
+  /// the window changes, a line goes above it. So it is looked up again after
+  /// each frame, which costs no frame when it is still there.
+  Rect? _at;
+
+  @override
+  void initState() {
+    super.initState();
+    _look();
+  }
+
+  void _look() => WidgetsBinding.instance.addPostFrameCallback((_) {
+    if (!mounted) return;
+    final p = of.popup;
+    if (p != null && widget.placeOf(p.at) != _at) setState(() {});
+    _look();
+  }, debugLabel: 'where the popup belongs');
+
+  @override
+  void dispose() {
+    help
+      ..drawn = null
+      ..held = null;
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: of,
     builder: (context, _) {
       final p = of.popup;
-      final at = p == null ? null : placeOf(p.at);
+      final at = _at = p == null ? null : widget.placeOf(p.at);
+      help.drawn = at == null ? null : p;
       if (p == null || at == null) return const SizedBox();
       final t = Tokens.of(context);
       return CustomSingleChildLayout(
         delegate: _Near(at),
         child: MouseRegion(
-          onEnter: (_) => help.held = true,
-          onExit: (_) => help.held = false,
+          onHover: (_) => help.held = p,
+          onExit: (_) => help.held = null,
           child: Container(
             decoration: BoxDecoration(
               color: t.panel,
@@ -378,10 +438,10 @@ class LanguagePopup extends StatelessWidget {
     button: true,
     excludeSemantics: true,
     onTap: press,
-    child: Listener(
+    child: GestureDetector(
       // Not the keyboard with it: that stays in the text.
       behavior: HitTestBehavior.opaque,
-      onPointerUp: (_) => press(),
+      onTap: press,
       child: Container(
         color: on ? t.focus.withValues(alpha: 0.18) : null,
         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),

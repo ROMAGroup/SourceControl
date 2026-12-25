@@ -48,6 +48,8 @@ class CliLanguageLink implements LanguageLink {
       return;
     }
     _ready.complete(p);
+    // Should it end first, its output says so.
+    p.stdin.done.ignore();
     if (_closed) _end(p);
     final said = p.stderr.transform(utf8.decoder).join();
     said.ignore();

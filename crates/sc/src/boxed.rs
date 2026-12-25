@@ -347,6 +347,25 @@ impl Limits {
         self
     }
 
+    /// Which of the person's own files a program in it can see, for who has
+    /// to judge what it says of one: the nearest place around `p` decides.
+    pub fn sees(&self) -> impl Fn(&Path) -> bool + use<> {
+        let mut at: Vec<(PathBuf, Is)> = vec![];
+        let mut add = |p: &Path, is| at.extend(p.canonicalize().ok().map(|p| (p, is)));
+        self.to.closed().for_each(|p| add(p, Is::Closed));
+        self.to.read.iter().for_each(|p| add(p, Is::Read));
+        self.to.write.iter().for_each(|p| add(p, Is::Write));
+        add(&self.to.work, Is::Write);
+        at.sort_by_key(|(p, is)| (p.components().count(), *is));
+        move |p| {
+            let Ok(p) = p.canonicalize() else {
+                return false;
+            };
+            let near = at.iter().rev().find(|(a, _)| p.starts_with(a));
+            near.is_none_or(|(_, is)| *is != Is::Closed)
+        }
+    }
+
     /// `command` in `folder` of the copy `work`, with `env`.
     pub fn command(
         &self,
@@ -517,6 +536,12 @@ impl Limits {
                     // A folder nobody but this program can swap for a link.
                     let on_disk = own.join("tmp");
                     std::fs::create_dir_all(&on_disk)?;
+                    if on_disk.symlink_metadata()?.is_symlink() {
+                        return Err(io::Error::other(format!(
+                            "{} is a link, and nothing here makes one: look where it leads, and delete it",
+                            on_disk.display()
+                        )));
+                    }
                     v.extend(["--bind".into(), on_disk.into(), p.into()]);
                 }
                 Is::Closed if p.is_dir() => v.extend(["--tmpfs".into(), p.into()]),

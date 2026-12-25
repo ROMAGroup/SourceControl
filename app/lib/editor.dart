@@ -33,8 +33,11 @@ abstract interface class EditorHelp {
   /// Something was typed, or taken back letter by letter.
   void wrote();
 
-  /// The text or the cursor changed in another way, or the screen moved.
+  /// The text or the cursor changed in another way.
   void moved();
+
+  /// The text is at another place on the screen.
+  void scrolled();
 
   /// A key, before the editor has it. True: it was for this.
   bool key(KeyEvent e);
@@ -691,9 +694,9 @@ class CodeEditorState extends State<CodeEditor> implements TextInputClient {
     });
   }
 
-  /// What is shown at a letter would stay behind.
+  /// The mouse is on another letter now.
   void _scrolledTo() => scheduleMicrotask(() {
-    if (mounted) widget.help?.moved();
+    if (mounted) widget.help?.scrolled();
   });
 
   void _left(PointerExitEvent e) {

@@ -46,6 +46,9 @@ class Problem {
   /// `error`, `warning`, `note` or `hint`.
   final String kind;
   final String text, source;
+
+  /// The same at another place.
+  Problem at(Spot from, Spot to) => Problem(path, from, to, kind, text, source);
 }
 
 /// Where a problem is in the text now.
@@ -81,7 +84,12 @@ class Choice {
 
 /// What is shown at a place in the text.
 sealed class Popup {
-  const Popup(this.at);
+  Popup(this.buffer, this.at) : given = buffer.given, version = buffer.version;
+
+  /// The text it is about, and which one of it.
+  final Buffer buffer;
+  final int given;
+  int version;
 
   /// The letter it is about.
   final int at;
@@ -90,6 +98,7 @@ sealed class Popup {
 /// What could be written, the best first.
 class Choices extends Popup {
   Choices(
+    super.buffer,
     super.at, {
     required this.server,
     required this.all,
@@ -111,7 +120,7 @@ class Choices extends Popup {
 
 /// What is known about a name, and what is wrong there.
 class About extends Popup {
-  const About(super.at, this.parts, this.problems);
+  About(super.buffer, super.at, this.parts, this.problems);
 
   /// Text, and whether it is code.
   final List<(String, bool)> parts;
@@ -135,7 +144,7 @@ class Target {
 
 /// Several of them.
 class Targets extends Popup {
-  Targets(super.at, this.all);
+  Targets(super.buffer, super.at, this.all);
   final List<Target> all;
   int on = 0;
 }
@@ -192,8 +201,9 @@ class Languages extends ChangeNotifier {
   /// Servers that a person does not want to hear about now.
   final _later = <String>{};
 
-  /// The question before a server starts is on the screen.
-  bool asking = false;
+  /// The question before a server starts is on the screen, for this one.
+  String? _asks;
+  bool get asking => _asks != null && _asks == server;
 
   /// The list of problems is open.
   bool listed = false;
@@ -224,9 +234,20 @@ class Languages extends ChangeNotifier {
 
   Timer? _due;
 
+  /// The file on screen, as it was seen last.
+  Buffer? _on;
+
   /// Tells what is open and what is written, a moment after it was.
   void follow() {
     if (_gone) return;
+    // Another file, or another text of it: what was asked was about the last.
+    final b = _of.editors.buffer;
+    final p = popup;
+    if (!identical(b, _on) ||
+        p != null && (p.buffer != b || p.given != p.buffer.given)) {
+      _on = b;
+      close();
+    }
     for (final p in _told.keys.toList()) {
       if (!_of.docs.containsKey(p)) {
         _forget(p);
@@ -265,8 +286,11 @@ class Languages extends ChangeNotifier {
         _told[d.path] = d.text;
         continue;
       }
-      // Not every file has a server, and that does not change by writing.
-      if (!fresh && _server[d.path] == null && _why[d.path] == null) {
+      // Not every file has a server, and that does not change by writing. One
+      // that is too long has none until it is shorter.
+      if (_server.containsKey(d.path) &&
+          _server[d.path] == null &&
+          (_why[d.path] == null || d.text.length > _most)) {
         _told[d.path] = d.text;
         continue;
       }
@@ -286,6 +310,10 @@ class Languages extends ChangeNotifier {
       }
     }
   }
+
+  /// `sc` gives no help with files over 1 MB, which have at least as many
+  /// bytes as letters.
+  static const _most = 1 << 20;
 
   int _number(String text) {
     _lately[++_tag] = text;
@@ -348,6 +376,7 @@ class Languages extends ChangeNotifier {
           v['why'] as String?,
           {for (final t in v['triggers'] as List<Object?>? ?? const []) '$t'},
         );
+        if (popup is Choices && !helps) close();
       case 'errors':
         final p = v['path']! as String;
         final all = [
@@ -365,7 +394,7 @@ class Languages extends ChangeNotifier {
         servers.clear();
         problems.clear();
         _marks.clear();
-        popup = null;
+        close();
         for (final p in _told.keys.toList()) {
           _forget(p);
         }
@@ -438,14 +467,14 @@ class Languages extends ChangeNotifier {
 
   void ask() {
     _did('language-ask');
-    asking = true;
+    _asks = server;
     unawaited(_look().then((_) => _changed()));
     _changed();
   }
 
   void later() {
     _did('language-later');
-    asking = false;
+    _asks = null;
     if (server case final s? when state?.state == 'off') _later.add(s);
     if (broken != null) broken = '';
     _changed();
@@ -456,7 +485,7 @@ class Languages extends ChangeNotifier {
     final name = server, path = offer?['path'];
     if (name == null || path == null) return;
     final outside = mayGoOut;
-    asking = false;
+    _asks = null;
     said = null;
     _changed();
     await _ask('on', {'name': name, 'seen': path, 'outside': outside}, true);
@@ -489,6 +518,24 @@ class Languages extends ChangeNotifier {
 
   // ---- what is wrong ----
 
+  /// Those in the file at [p], where they are in its text now.
+  List<Problem> _in(String p) {
+    final b = _of.editors.buffer;
+    if (b == null || b.path != p || !_based.containsKey(p)) return problems[p]!;
+    final marks = marksOf(b);
+    if (_seen case (final m, final v) when identical(m, marks)) return v;
+    Spot at(int i) {
+      final n = b.lineAt(i);
+      return (n + 1, i - b.startOf(n) + 1);
+    }
+
+    final v = [for (final m in marks) m.problem.at(at(m.from), at(m.to))];
+    _seen = (marks, v);
+    return v;
+  }
+
+  (List<Mark>, List<Problem>)? _seen;
+
   /// Of the file on screen first, then by path; the worst first.
   List<Problem> get all {
     const order = ['error', 'warning', 'note', 'hint'];
@@ -496,7 +543,7 @@ class Languages extends ChangeNotifier {
       ..sort((a, b) => a == _path ? -1 : (b == _path ? 1 : a.compareTo(b)));
     return [
       for (final p in paths)
-        ...[...problems[p]!]..sort((a, b) {
+        ...[..._in(p)]..sort((a, b) {
           final k = order.indexOf(a.kind) - order.indexOf(b.kind);
           if (k != 0) return k;
           return a.from.$1 != b.from.$1
@@ -506,9 +553,9 @@ class Languages extends ChangeNotifier {
     ];
   }
 
-  int count(String kind) => problems.values.fold(
+  int count(String kind) => problems.keys.fold(
     0,
-    (n, v) => n + v.where((p) => p.kind == kind).length,
+    (n, p) => n + _in(p).where((p) => p.kind == kind).length,
   );
 
   /// "2 errors, 1 warning"; empty: nothing is wrong.
@@ -542,7 +589,7 @@ class Languages extends ChangeNotifier {
       now = [
         for (final m in now)
           if ((e.moves(m.from), e.moves(m.to)) case (final x?, final y?)
-              when y > x)
+              when y > x || y == x && m.from == m.to)
             Mark(x, y, m.problem),
       ];
     }
@@ -571,7 +618,8 @@ class Languages extends ChangeNotifier {
         }
         if (to == from) from = math.max(0, from - 1);
       }
-      if (to > from) out.add(Mark(from, to, p));
+      // In an empty file there is nothing to mark.
+      out.add(Mark(from, math.max(from, to), p));
     }
     out.sort((x, y) => x.from != y.from ? x.from - y.from : x.to - y.to);
     return out;
@@ -596,16 +644,19 @@ class Languages extends ChangeNotifier {
       return;
     }
     final other = all.where((p) => p.kind == 'error').firstOrNull;
-    if (other != null) await goTo(other);
+    if (other != null) await _toProblem(other);
   }
 
-  /// Goes to where [p] is.
-  Future<void> goTo(Problem p) async {
-    emit('action', {'id': problemId(p)});
-    await _go(Target(p.path, p.from, p.from, outside: false));
+  /// Goes to the one at [i] of [all].
+  Future<void> goTo(int i) async {
+    final v = all;
+    if (i >= v.length) return;
+    _did('problem:$i');
+    await _toProblem(v[i]);
   }
 
-  String problemId(Problem p) => 'problem:${all.indexOf(p)}';
+  Future<void> _toProblem(Problem p) =>
+      _go(Target(p.path, p.from, p.from, outside: false));
 
   // ---- going there and back ----
 
@@ -679,11 +730,20 @@ class Languages extends ChangeNotifier {
     return _ask(what, _where(b, at), aloud);
   }
 
+  /// Nor is what was asked and not answered yet for anybody.
   void close() {
     _asked++;
+    _more = false;
     if (popup == null) return;
     popup = null;
     _changed();
+  }
+
+  /// The same while the screen goes, when nobody is to be told.
+  void drop() {
+    _asked++;
+    _more = false;
+    popup = null;
   }
 
   void _about(Buffer b, int at, List<(String, bool)> parts) {
@@ -694,7 +754,7 @@ class Languages extends ChangeNotifier {
     if (parts.isEmpty && here.isEmpty) {
       popup = null;
     } else {
-      popup = About(b.wordAt(at).$1, parts, here);
+      popup = About(b, b.wordAt(at).$1, parts, here);
     }
     _changed();
   }
@@ -703,7 +763,10 @@ class Languages extends ChangeNotifier {
   Future<void> about({int? at, bool pressed = true}) async {
     final b = _of.editors.buffer;
     if (b == null) return;
-    if (pressed) _did('about');
+    if (pressed) {
+      _did('about');
+      _of.editors.write();
+    }
     final to = at ?? b.main.at;
     final me = ++_asked;
     final a = await _question('hover', b, to, aloud: pressed);
@@ -727,8 +790,8 @@ class Languages extends ChangeNotifier {
     _did('definition');
     said = null;
     final to = at ?? b.main.at;
-    final me = ++_asked;
-    popup = null;
+    close();
+    final me = _asked;
     final a = await _question('definition', b, to, aloud: true);
     if (me != _asked || _gone || a == null) return;
     final all = [
@@ -737,7 +800,7 @@ class Languages extends ChangeNotifier {
     ];
     if (all.isEmpty) return _nothing('of where that is defined');
     if (all.length == 1) return _go(all.single);
-    popup = Targets(b.wordAt(to).$1, all);
+    popup = Targets(b, b.wordAt(to).$1, all);
     _changed();
   }
 
@@ -765,11 +828,12 @@ class Languages extends ChangeNotifier {
 
   /// Something was written at the cursor.
   void wrote(Buffer b) {
-    if (!helps || b.locked) return;
+    if (!helps || b.locked) return close();
     if (!b.main.isEmpty || b.main.at == 0) return close();
     final (from, word) = _word(b);
     if (popup case final Choices c when c.at == from) {
       if (_narrow(c, word)) {
+        c.version = b.version;
         if (!c.whole) unawaited(complete(pressed: false));
         return _changed();
       }
@@ -781,6 +845,7 @@ class Languages extends ChangeNotifier {
       unawaited(complete(pressed: false));
     } else {
       _asked++;
+      _more = false;
     }
     _changed();
   }
@@ -807,6 +872,9 @@ class Languages extends ChangeNotifier {
     if (pressed) {
       _did('complete');
       said = null;
+      // Where it is to be seen.
+      b.place(b.cursors, main: b.cursors.indexOf(b.main));
+      _of.editors.write();
     }
     // One question at a time: the next is about what is written by then.
     if (_busy) {
@@ -826,11 +894,17 @@ class Languages extends ChangeNotifier {
     final (from, word) = _word(b);
     final more = _more;
     _more = false;
-    if (me != _asked || !identical(_of.editors.buffer, b)) return;
+    if (!identical(_of.editors.buffer, b)) return;
+    if (me != _asked) {
+      // About something from before; there is a newer word by now.
+      if (more) await complete(pressed: false);
+      return;
+    }
     final line = b.lineAt(b.main.at);
     final wrote = b.startOf(line) + (a?['word'] as int? ?? 0) - 1;
     if (a != null && wrote == from) {
       final c = Choices(
+        b,
         from,
         server: a['server']! as String,
         all: [
@@ -902,27 +976,50 @@ class Languages extends ChangeNotifier {
     final x = c.shown[i];
     close();
     final line = b.lineAt(b.main.at);
-    if (line != c.line) return;
+    // Of another text its places mean nothing.
+    if (b != c.buffer || b.version != c.version || line != c.line) return;
     final from = b.startOf(line) + x.from - 1;
     final back = b.main.at - from;
     if (back < 0) return;
     final indent = RegExp(r'^[ \t]*').stringMatch(b.line(line))!;
-    final above = b.text.substring(0, b.startOf(line));
-    b.put(x.text.replaceAll('\n', '\n$indent'), back: back, on: x.after);
+    final before = Buffer(b.path, b.text);
+    final what = x.text.replaceAll('\n', '\n$indent');
+    b.put(what, back: back, on: x.after);
     _of.editors.write();
-    // Such as the import that it needs: in the text from before, so only
-    // what is above the line, and only while nobody changed that.
+    final then = b.text, end = b.main.at;
+    // Such as the import that it needs, with places in the text from before.
     final a = await _ask('pick', {'server': c.server, 'item': x.item});
-    if (_gone || !b.text.startsWith(above)) return;
+    final also = a?['also'] as List<Object?>? ?? const [];
+    if (_gone || also.isEmpty) return;
+    // Someone may have written on since, or taken it back.
+    final since = Edit.between(then, b.text);
+    final stays = since == null ? end : since.moves(end - what.length);
+    if (stays == null) return;
+    if (!b.text.startsWith(what, since == null ? end - what.length : stays)) {
+      return;
+    }
+    final all = Edit.between(before.text, b.text);
     final edits = <Edit>[];
-    for (final e in a?['also'] as List<Object?>? ?? const []) {
+    var last = 0;
+    for (final e in also) {
       final j = e! as Json;
-      final f = _spot(j['from']), t = _spot(j['to']);
-      if (t.$1 > line + 1 || t.$1 == line + 1 && t.$2 > 1) return;
-      final p = _offset(b, f), q = _offset(b, t);
+      final f = _offset(before, _spot(j['from']));
+      final t = _offset(before, _spot(j['to']));
+      final p = all?.moves(f), q = all?.moves(t);
+      if (p == null || q == null || p < last || q < p) {
+        edits.clear();
+        break;
+      }
+      last = q;
       edits.add(Edit(p, b.text.substring(p, q), j['text']! as String));
     }
-    if (edits.isNotEmpty) b.change(edits);
+    if (edits.isEmpty || !identical(_of.editors.buffer, b)) {
+      said =
+          '${x.label} is written. What it needs elsewhere in the file, such as '
+          'an import, is not: the text there changed.';
+      return _changed();
+    }
+    b.change(edits);
   }
 
   // ---- for agents ----
@@ -965,12 +1062,12 @@ class Languages extends ChangeNotifier {
       if (canGoBack) const Control('go-back', 'button', 'Back'),
       if (helps && listed) ...[
         for (final (i, x) in all.take(shownMost).indexed)
-          Control('problem:$i', 'row', problemWords(x)),
+          Control('problem:$i', 'row', _place(x)),
         const Control('language-off', 'button', 'Turn off'),
       ],
       if (p is Choices)
-        for (final (i, c) in p.shown.indexed)
-          Control('completion:$i', 'row', c.label),
+        for (var i = 0; i < p.shown.length; i++)
+          Control('completion:$i', 'row', 'Completion ${i + 1}'),
       if (p is Targets)
         for (final (i, t) in p.all.indexed)
           Control('definition:$i', 'row', '${t.path}, line ${t.from.$1}'),
@@ -981,8 +1078,11 @@ class Languages extends ChangeNotifier {
   static String problemWords(Problem p) =>
       '${p.kind}, ${p.path}, line ${p.from.$1}: ${p.text}';
 
+  static String _place(Problem p) => '${p.kind}, ${p.path}, line ${p.from.$1}';
+
   /// How it stands and where something is wrong. Not the words of a server,
-  /// which may hold some of the file: those are in the controls.
+  /// which may hold some of a private file: those are on the screen only, as
+  /// the labels of the controls.
   Map<String, Object?> dump() => {
     'server': server,
     'state': state?.state,

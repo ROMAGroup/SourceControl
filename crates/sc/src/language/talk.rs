@@ -7,7 +7,7 @@ use crate::boxed::{self, Boxed};
 use crate::env::{self, Local};
 use crate::hide::Hide;
 use crate::running::{Guard, Running};
-use crate::{files, jobs, repo, started};
+use crate::{agent, files, jobs, repo, started};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
@@ -23,7 +23,7 @@ pub const MARK: &str = "SC_LANGUAGE";
 /// Largest file that gets help.
 const TEXT_MAX: usize = 1 << 20;
 /// Messages of a server that wait to be read here; it waits then.
-const UNREAD: usize = 64;
+const UNREAD: usize = 8;
 /// Messages that wait for a server to read them.
 const UNSENT: usize = 256;
 const START_LIMIT: Duration = Duration::from_secs(60);
@@ -92,6 +92,8 @@ struct Session {
     /// Dropped before the box: it ends the programs.
     running: Running,
     held: Option<Boxed>,
+    /// Which files it can see: all without a sandbox.
+    sees: Box<dyn Fn(&Path) -> bool>,
     stderr: Arc<Mutex<Vec<u8>>>,
     settings: Value,
     pending: HashMap<i64, Pending>,
@@ -140,7 +142,11 @@ pub struct Help<'a> {
     starts: u64,
     /// Files outside the project that a server led to.
     led: BTreeSet<PathBuf>,
+    /// The errors as they stand now, by file.
     errors: BTreeMap<String, Value>,
+    /// Files whose text changed since their errors were said last: whoever
+    /// writes may have moved them otherwise.
+    unsaid: BTreeSet<String>,
     tx: SyncSender<Heard>,
     rx: Receiver<Heard>,
     out: Box<dyn FnMut(Value) + 'a>,
@@ -192,6 +198,7 @@ impl<'a> Help<'a> {
             starts: 0,
             led: BTreeSet::new(),
             errors: BTreeMap::new(),
+            unsaid: BTreeSet::new(),
             tx,
             rx,
             out: Box::new(out),
@@ -414,7 +421,11 @@ impl<'a> Help<'a> {
                             v.retain_mut(|e| to.moves(e));
                         }
                     }
-                    self.errors.insert(path.into(), s.errors_in(path));
+                    let now = s.errors_in(path);
+                    let was = self.errors.insert(path.into(), now);
+                    if was.is_some_and(|v| v != json!([])) {
+                        self.unsaid.insert(path.into());
+                    }
                 }
                 d.text = text.into();
                 d.at = Instant::now();
@@ -444,6 +455,10 @@ impl<'a> Help<'a> {
             if self.sessions.contains_key(&name) {
                 let to = self.opened(path);
                 self.tell(&name, "textDocument/didOpen", to);
+            }
+            // Those from before it was open, with the text they are about.
+            if let Some(v) = self.errors.get(path).filter(|v| **v != json!([])) {
+                (self.out)(json!({ "event": "errors", "path": path, "errors": v, "tag": tag }));
             }
         }
         self.ask_errors(&name, REST);
@@ -665,7 +680,7 @@ impl<'a> Help<'a> {
         let dirs = self.at.dirs();
         let keep = match self.at.run {
             Some(_) => None,
-            None => Some(self.at.own_folder()?),
+            None => Some(self.at.own_folder()?.join(agent::HELP_KEEPS)),
         };
         if self.disk.is_none() {
             // What it reads from now on is as it is now.
@@ -737,6 +752,7 @@ impl<'a> Help<'a> {
         let mut argv = vec![how.program.clone().into_os_string()];
         argv.extend(how.args.iter().map(OsString::from));
         let mut held = None;
+        let mut sees: Box<dyn Fn(&Path) -> bool> = Box::new(|_| true);
         let mut c = match way {
             Way::Boxed(limits) => {
                 let plain = |s: OsString| {
@@ -754,6 +770,7 @@ impl<'a> Help<'a> {
                     run: self.at.whose.run.clone(),
                     dir: &dir,
                 };
+                sees = Box::new(limits.sees());
                 let mut b = limits.program(argv, &self.at.work, &folder, vars, whose)?;
                 let c = std::mem::replace(&mut b.command, started::program(""));
                 held = Some(b);
@@ -830,6 +847,7 @@ impl<'a> Help<'a> {
             to: send,
             running,
             held,
+            sees,
             stderr,
             settings: how.settings,
             pending: HashMap::new(),
@@ -980,6 +998,7 @@ impl<'a> Help<'a> {
 
     fn forget_errors(&mut self, of: &BTreeSet<String>) {
         for p in of {
+            self.unsaid.remove(p);
             if self.errors.remove(p).is_some() {
                 (self.out)(json!({ "event": "errors", "path": p, "errors": [] }));
             }
@@ -1304,7 +1323,8 @@ impl<'a> Help<'a> {
         };
         let v = s.errors_in(path);
         let was = self.errors.get(path);
-        if was == Some(&v) || was.is_none() && v == json!([]) {
+        let same = was == Some(&v) || was.is_none() && v == json!([]);
+        if !self.unsaid.remove(path) && same {
             return;
         }
         self.errors.insert(path.into(), v.clone());
@@ -1351,6 +1371,11 @@ impl<'a> Help<'a> {
                     };
                     let (path, outside) = match self.place(uri) {
                         Some(Ok(p)) => (p, false),
+                        // It cannot have read that one, so it is no definition:
+                        // the project would have the person open it.
+                        Some(Err(p)) if !self.sessions.get(name).is_some_and(|s| (s.sees)(&p)) => {
+                            continue;
+                        }
                         Some(Err(p)) => {
                             let s = p.display().to_string();
                             self.led.insert(p);

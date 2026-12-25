@@ -5,18 +5,22 @@ import 'package:flutter/widgets.dart';
 import 'editor.dart';
 import 'editors.dart';
 import 'fields.dart';
+import 'language_model.dart';
 import 'language_view.dart';
 import 'parts.dart';
 import 'theme.dart';
 
 /// Ctrl+F finds and Ctrl+H replaces; F3 goes on, with Shift back.
-Map<ShortcutActivator, VoidCallback> _keys(Editors of) => {
+Map<ShortcutActivator, VoidCallback> _keys(
+  Editors of, {
+  required bool inText,
+}) => {
   for (final mac in [false, true]) ...{
     SingleActivator(LogicalKeyboardKey.keyF, control: !mac, meta: mac): of.open,
     SingleActivator(LogicalKeyboardKey.keyH, control: !mac, meta: mac): () =>
         of.open(replace: true),
   },
-  ...languageKeys(of.language),
+  ...languageKeys(of.language, inText: inText),
   const SingleActivator(LogicalKeyboardKey.f3): of.next,
   const SingleActivator(LogicalKeyboardKey.f3, shift: true): () =>
       of.next(back: true),
@@ -48,6 +52,14 @@ class _EditorBoxState extends State<EditorBox> {
     super.initState();
     HardwareKeyboard.instance.addHandler(_key);
     widget.of.language.addListener(_popup);
+    _editor.addListener(_left);
+  }
+
+  /// What is shown at a letter goes when the keyboard leaves the text.
+  void _left() {
+    if (!_editor.hasFocus && widget.of.language.popup is! About) {
+      widget.of.language.close();
+    }
   }
 
   /// What is shown at a letter needs a place over everything while there is
@@ -61,7 +73,13 @@ class _EditorBoxState extends State<EditorBox> {
   /// also when it is nowhere, as after a file was opened with the mouse.
   bool _key(KeyEvent e) {
     if (e is KeyUpEvent) return false;
-    for (final MapEntry(key: k, value: act) in _keys(widget.of).entries) {
+    for (final MapEntry(key: k, value: act) in _keys(
+      widget.of,
+      inText:
+          primaryFocus?.context
+              ?.findAncestorWidgetOfExactType<EditableText>() ==
+          null,
+    ).entries) {
       if (k.accepts(e, HardwareKeyboard.instance)) {
         act();
         return true;
@@ -73,7 +91,10 @@ class _EditorBoxState extends State<EditorBox> {
   @override
   void dispose() {
     HardwareKeyboard.instance.removeHandler(_key);
-    widget.of.language.removeListener(_popup);
+    // It would be there, unseen, when this is on the screen again.
+    widget.of.language
+      ..removeListener(_popup)
+      ..drop();
     if (widget.of.writing == _writing) {
       widget.of.writing = () => false;
       widget.of.write = () {};

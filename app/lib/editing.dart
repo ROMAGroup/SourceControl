@@ -747,12 +747,14 @@ class Buffer extends ChangeNotifier {
     _do([
       for (final x in _cursors)
         () {
-          var a = x.start, b = x.end;
-          if (_text.startsWith(before, math.max(last, a - back)) &&
-              a - back >= last) {
-            a -= back;
+          // What is chosen goes too, as with every letter written.
+          var a = math.max(last, x.start), b = math.max(a, x.end);
+          if (x.at - back >= last && _text.startsWith(before, x.at - back)) {
+            a = math.min(a, x.at - back);
           }
-          if (_text.startsWith(behind, b)) b += on;
+          if (x.at >= last && _text.startsWith(behind, x.at)) {
+            b = math.max(b, x.at + on);
+          }
           last = b;
           return Edit(a, _text.substring(a, b), what);
         }(),
@@ -900,6 +902,7 @@ class Buffer extends ChangeNotifier {
       _text = to;
       return;
     }
+    given++;
     _silent = true;
     try {
       setText(to);
@@ -907,6 +910,9 @@ class Buffer extends ChangeNotifier {
       _silent = false;
     }
   }
+
+  /// How often another text came in from outside.
+  int given = 0;
 
   bool _silent = false;
   @override

@@ -627,15 +627,17 @@ void main() {
     link.say({'event': 'said', 'server': 'toy', 'text': 'a-private-path'});
     await settle(tester);
     await tap(tester, 'about');
-    Map<String, Object?> without() =>
-        m.dumpState()..removeWhere((k, _) => k == 'controls');
-    expect('${without()}', isNot(contains('private')));
+    await tap(tester, 'problems');
+    expect('${m.dumpState()}', isNot(contains('private')));
+    tester.state<CodeEditorState>(find.byType(CodeEditor)).focus.requestFocus();
+    await tester.pumpAndSettle();
     await write(tester, 'a');
     await tester.pumpAndSettle();
     expect(m.code.language.popup, isA<Choices>());
+    expect('${m.dumpState()}', isNot(contains('private')));
     await press(tester, LogicalKeyboardKey.enter);
     await settle(tester);
-    expect('${without()}$log', isNot(contains('private')));
+    expect('${m.dumpState()['language']}$log', isNot(contains('private')));
   });
 
   testWidgets('in a small window the text keeps its place', (tester) async {

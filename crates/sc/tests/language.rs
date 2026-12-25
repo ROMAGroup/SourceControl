@@ -778,6 +778,134 @@ fn t441_a_server_works_in_the_sandbox() {
     assert!(o.status.success(), "{}", text(&o.stderr));
 }
 
+/// T441: what a server in the sandbox leaves behind does not open more to the
+/// next one, and it cannot name a file as a definition that it cannot see.
+#[test]
+#[cfg(unix)]
+fn t441_a_sandbox_is_not_made_of_what_its_server_left() {
+    if !boxed() {
+        return;
+    }
+    let k = Desk::new("");
+    fs::write(k.at("key"), "a private key\n").unwrap();
+    let place = |u: String| {
+        format!(
+            r#"{{"uri":"{u}","range":{{"start":{{"line":0,"character":0}},"end":{{"line":0,"character":1}}}}}}"#
+        )
+    };
+    let (key, own) = (uri(&k.at("key")), uri(Path::new("/etc/passwd")));
+    k.rules(&format!(
+        "{HELLO}when \"method\":\"textDocument/definition\"\nsay {{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":[{},{}]}}\n",
+        place(key), place(own),
+    ));
+    k.ok(&["language", "on", "toy", "--yes"]);
+    let mut c = k.sc(&["language", "serve"]);
+    c.env("HOME", k.at(""));
+    let mut s = Serve::start(c);
+    s.open();
+    let v = s.at("definition", 1, 1);
+    assert_eq!(v["places"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(v["places"][0]["path"], "/etc/passwd");
+    drop(s);
+
+    let mut own = vec![];
+    for e in fs::read_dir(k.home().join("env")).unwrap() {
+        own.push(e.unwrap().path().join("language"));
+    }
+    own.retain(|d| d.is_dir());
+    let own = own.pop().expect("its folder");
+    let tmp = own.join("tmp");
+    k.rules(&format!(
+        "start\nwrite {}\nwrite {}\nwrite {}\nwrite /var/tmp/x\n{HELLO}",
+        own.join("x").display(),
+        own.join("empty/x").display(),
+        own.join("kept/x").display(),
+    ));
+    let mut c = k.sc(&["language", "errors", "a.toy", "--seconds", "20"]);
+    c.env("HOME", k.at(""));
+    assert!(c.output().unwrap().status.success());
+    assert!(!own.join("x").exists() && !own.join("empty/x").exists());
+    assert!(own.join("kept/x").exists() && tmp.join("x").exists());
+
+    // And should there be a link one day, it is not followed.
+    fs::remove_dir_all(&tmp).unwrap();
+    fs::create_dir(k.at("out")).unwrap();
+    std::os::unix::fs::symlink(k.at("out"), &tmp).unwrap();
+    let mut c = k.sc(&["language", "errors", "a.toy", "--seconds", "20"]);
+    let o = c.env("HOME", k.at("")).output().unwrap();
+    assert!(!o.status.success());
+    assert!(text(&o.stderr).contains("is a link"), "{}", text(&o.stderr));
+    assert!(!k.at("out/x").exists());
+}
+
+fn wrong(line: u64) -> String {
+    format!(
+        r#"{{"range":{{"start":{{"line":{line},"character":6}},"end":{{"line":{line},"character":8}}}},"severity":1,"message":"bad"}}"#
+    )
+}
+
+fn finds(file: &str, version: u64, all: &str) -> String {
+    format!(
+        r#"say {{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{{"uri":"{file}","version":{version},"diagnostics":[{all}]}}}}"#
+    )
+}
+
+/// What a server finds after a change is said also when it is what the errors
+/// from before came to by themselves: an editor may have moved them otherwise.
+#[test]
+fn errors_are_said_again_after_a_change() {
+    for (text, now) in [
+        ("one two\n", None),
+        ("one two\nthree \n", None),
+        ("\n\n\none two\nthree fo\n", Some(4)),
+    ] {
+        let k = Desk::new("");
+        let a = uri(&k.at("p/a.toy"));
+        k.rules(&format!(
+            "{HELLO}when \"method\":\"textDocument/didOpen\"\n{}\nwhen \"method\":\"textDocument/didChange\"\n{}\n",
+            finds(&a, 1, &wrong(1)),
+            finds(&a, 2, &now.map(wrong).unwrap_or_default()),
+        ));
+        let k = k.on();
+        let mut s = k.serve();
+        s.open();
+        assert_eq!(s.errors()[0]["from"], json!([2, 7]));
+        s.ask("change", json!({ "path": "a.toy", "text": text, "tag": 7 }));
+        let v = s.wait(|v| v["event"] == "errors");
+        assert_eq!(v["tag"], 7);
+        let lines: Vec<u64> = v["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["from"][0].as_u64().unwrap())
+            .collect();
+        let want: Vec<u64> = now.map(|n| n + 1).into_iter().collect();
+        assert_eq!(lines, want, "{text:?}");
+    }
+}
+
+/// Errors in a file that is not open are said again once it is, with the text
+/// they are about.
+#[test]
+fn errors_from_before_a_file_was_open() {
+    let k = Desk::new("");
+    let t = "one two\nthree fo\n";
+    k.write("b.toy", t);
+    k.rules(&format!(
+        "{HELLO}when \"method\":\"textDocument/didOpen\"\n{}\n",
+        finds(&uri(&k.at("p/b.toy")), 1, &wrong(1))
+    ));
+    let k = k.on();
+    let mut s = k.serve();
+    s.open();
+    let v = s.wait(|v| v["event"] == "errors");
+    assert_eq!((&v["path"], &v["tag"]), (&json!("b.toy"), &Value::Null));
+    s.ask("open", json!({ "path": "b.toy", "text": t, "tag": 3 }));
+    let v = s.wait(|v| v["event"] == "errors");
+    assert_eq!((&v["path"], &v["tag"]), (&json!("b.toy"), &json!(3)));
+    assert_eq!(v["errors"].as_array().unwrap().len(), 1);
+}
+
 /// An agent's run has its language servers too, in its own copy and with its
 /// own limits, and hears of files that it changed.
 #[test]

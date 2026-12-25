@@ -8,7 +8,7 @@ use std::io::{self, BufRead, Read, Write};
 /// Longest header, and longest message.
 const HEAD_MAX: usize = 8 << 10;
 /// Longest message.
-pub const BODY_MAX: usize = 32 << 20;
+pub const BODY_MAX: usize = 16 << 20;
 
 /// Writes one message.
 pub fn write(to: &mut impl Write, v: &Value) -> io::Result<()> {
