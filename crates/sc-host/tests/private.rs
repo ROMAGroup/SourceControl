@@ -53,7 +53,7 @@ fn key(c: &Computer) -> String {
 
 #[test]
 fn t355_private_files_reach_who_may_read_them_and_nobody_else() {
-    let w = studio();
+    let mut w = studio();
     let ada = started(&w);
     // Her other computer has another key: to the files it is another person.
     let bob = bob(&w, "bob-pc");
@@ -104,6 +104,8 @@ fn t355_private_files_reach_who_may_read_them_and_nobody_else() {
     );
 
     // The host has none of it: not the text, not the names of the files.
+    // (Windows lets nobody read what a running host has locked.)
+    w.stop();
     for what in [
         PLAN,
         "a better plan",
@@ -114,6 +116,7 @@ fn t355_private_files_reach_who_may_read_them_and_nobody_else() {
         assert!(!holds(&w.root.join("data"), what.as_bytes()), "{what}");
     }
     assert!(holds(&w.root.join("data"), b"b.txt") || holds(&w.root.join("data"), b"c.txt"));
+    w.run();
     // A new clone has all of it at once.
     std::fs::rename(bob.home.join("game"), bob.home.join("old")).unwrap();
     bob.sc(&["clone", "sc://studio/game", "game"]);

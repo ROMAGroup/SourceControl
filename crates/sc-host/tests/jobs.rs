@@ -833,12 +833,12 @@ fn t338_kill_9_loses_no_job_and_doubles_none() {
         let (began, at_work) = std::sync::mpsc::channel();
         let reader = std::thread::spawn(move || {
             let mut out = String::new();
-            while !out.contains("asked ") && pipe.read_line(&mut out).unwrap() > 0 {}
+            while out.matches("asked ").count() < 10 && pipe.read_line(&mut out).unwrap() > 0 {}
             let _ = began.send(());
             pipe.read_to_string(&mut out).unwrap();
             out
         });
-        // The time counts from its first job: a slow computer starts late.
+        // The time counts from its tenth job, however slow this computer is.
         at_work.recv_timeout(LONG).unwrap();
         std::thread::sleep(Duration::from_millis(60 + (round * 7919) % 170));
         child.kill().unwrap();

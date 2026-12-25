@@ -160,7 +160,7 @@ fn holds(dir: &Path, what: &str) -> bool {
 
 #[test]
 fn t118_a_private_name_never_reaches_the_host() {
-    let (w, ada, _bob) = two();
+    let (mut w, ada, _bob) = two();
     ada.write("design/secret-boss.txt", "x");
     for args in [
         &["lock", "design/secret-boss.txt"][..],
@@ -177,7 +177,10 @@ fn t118_a_private_name_never_reaches_the_host() {
         ada.attempt(args);
     }
     assert!(locks(&ada).is_empty());
+    // Windows lets nobody read what a running host has locked.
+    w.stop();
     assert!(!holds(&w.root.join("data"), "secret-boss"));
+    w.run();
     // One that was locked before it became private can still be let go.
     ada.sc(&["lock", "art/hero.txt"]);
     ada.write(

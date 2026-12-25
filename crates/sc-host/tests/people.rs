@@ -111,6 +111,8 @@ fn t331_a_token_is_random_shown_once_and_kept_only_as_a_hash() {
     assert_eq!(format!("{:?}", Token::parse(&a).unwrap()), "Token(hidden)");
     db.close().unwrap();
     sc_host::backup::backup(&d, Default::default()).unwrap();
+    // Windows lets nobody read a file that is locked.
+    drop(d);
     let mut todo = vec![h.root.clone()];
     while let Some(p) = todo.pop() {
         if p.is_dir() {

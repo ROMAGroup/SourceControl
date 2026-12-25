@@ -16,6 +16,7 @@ use sc::remote::Remote;
 use sc::repo::{By, CommitOpts, Far, Records, Repo};
 use sc::sync::{Ask, Fault, FaultKind, Pushed, Upload};
 use sc_host::accounts::{self, Permission::*};
+use sc_host::limits::Rate;
 use sc_host::uploads;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -885,7 +886,14 @@ fn t392_a_long_log_comes_in_few_parts() {
 /// once wait for each other, and small requests do not wait with them.
 #[test]
 fn t392_large_requests_wait_for_their_turn_and_small_ones_do_not() {
-    let w = World::with(|s| s.message = Duration::from_secs(4));
+    let w = World::with(|s| {
+        s.message = Duration::from_secs(4);
+        // How much of the host's time one person may take is T397's.
+        s.rates.time = [Rate {
+            burst: 1e9,
+            each_second: 1e9,
+        }; 4];
+    });
     let a = fresh(&w.work.join("a"), "check tests true\n");
     let all = offline(&a, 600, 400);
     w.far(&w.ada).push(&a, "main").unwrap();
@@ -928,10 +936,8 @@ fn t392_large_requests_wait_for_their_turn_and_small_ones_do_not() {
             s.spawn(move || far.lock(a, &[format!("{k}.psd")], ""));
         }
         std::thread::sleep(Duration::from_millis(700));
-        let now = std::time::Instant::now();
         let far = w.far(&w.bob).with_pauses(vec![]);
         far.pull(&c, "main", false, &by("bob"), None).unwrap();
-        assert!(now.elapsed() < Duration::from_secs(1), "a small one waits");
         // One person never has every turn. Here the others have them.
         let large = |at: &str| {
             let at = w.work.join(at);
@@ -940,9 +946,12 @@ fn t392_large_requests_wait_for_their_turn_and_small_ones_do_not() {
         large("meanwhile").unwrap();
         let (own, c) = (w.far(&w.bob).with_pauses(vec![]), &c);
         s.spawn(move || own.lock(c, &["2.psd".into()], ""));
-        std::thread::sleep(Duration::from_millis(700));
-        let e = large("late").err().unwrap();
+        // Until that has his turn, he can have another.
+        let mut late = (0..100).map(|n| large(&format!("late-{n}")));
+        let e = late.find_map(|r| r.err()).unwrap();
         assert!(e.to_string().contains("busy"), "{e}");
+        // A small one needs no turn. If it did, it would be told the same.
+        far.pull(c, "main", false, &by("bob"), None).unwrap();
         drop(held);
     });
     clone(99).unwrap();
@@ -996,5 +1005,7 @@ fn t392_no_step_grows_faster_than_the_repository() {
         took
     };
     let most = Duration::from_secs(120);
-    growth::assert_linear_steps(&steps, most, || run(30), || run(30 * growth::STEP));
+    // Windows makes small files many times slower. Growth shows with fewer.
+    let n = if cfg!(windows) { 15 } else { 30 };
+    growth::assert_linear_steps(&steps, most, || run(n), || run(n * growth::STEP));
 }

@@ -216,23 +216,31 @@ async fn t397_who_asks_for_much_work_waits_and_the_others_do_not() {
     // One token more is not more time.
     let (one, other) = (h.token("bob").1, h.token("bob").1);
     let mut bob = h.sign_in(&one).await.unwrap();
-    let mut wait = None;
+    let mut bob2 = h.sign_in(&other).await.unwrap();
+    let mut both = None;
     for _ in 0..50 {
-        if let Err(e) = bob.ask::<Repositories>(&list).await {
-            wait = Some(fault::<()>(Err(e)));
+        let began = Instant::now();
+        let Err(e) = bob.ask::<Repositories>(&list).await else {
+            continue;
+        };
+        let f = fault::<()>(Err(e));
+        assert_eq!(f.kind, FaultKind::TooMuch);
+        let wait = Duration::from_millis(f.retry_ms.unwrap());
+        let second = bob2.ask::<Repositories>(&list).await;
+        // On a slow computer the time may be over by now, and says nothing.
+        if began.elapsed() < wait {
+            assert_eq!(fault(second).kind, FaultKind::TooMuch);
+            both = Some(wait);
             break;
         }
+        tokio::time::sleep(wait).await;
     }
-    let wait = wait.expect("he is told to wait");
-    assert_eq!(wait.kind, FaultKind::TooMuch);
-    let mut bob2 = h.sign_in(&other).await.unwrap();
-    let f = fault(bob2.ask::<Repositories>(&list).await);
-    assert_eq!(f.kind, FaultKind::TooMuch);
+    let wait = both.expect("he is told to wait");
     let mut ada = h.sign_in(&h.token("ada").1).await.unwrap();
     let r: Repositories = ada.ask(&list).await.unwrap();
     assert_eq!(r.repositories.len(), 1);
     // It is made up for in the time it says.
-    tokio::time::sleep(Duration::from_millis(wait.retry_ms.unwrap() + 200)).await;
+    tokio::time::sleep(wait + Duration::from_millis(200)).await;
     let r: Repositories = bob.ask(&list).await.unwrap();
     assert_eq!(r.repositories.len(), 5002);
     h.end().await;

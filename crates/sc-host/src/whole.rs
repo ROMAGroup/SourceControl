@@ -279,6 +279,16 @@ impl Drop for Unnamed {
     }
 }
 
+/// Whether it is the first file of a place that has not got its name yet. The
+/// first backup, killed just then, leaves that, and every one after it said
+/// that the place was not empty. [`Place::tidy`] removes it.
+fn is_cut_off(e: &fs::DirEntry) -> bool {
+    let name = e.file_name();
+    let ours = name.to_str().and_then(|n| n.strip_prefix(TMP));
+    ours.is_some_and(|n| n.len() == 16 && n.bytes().all(|b| b.is_ascii_hexdigit()))
+        && e.metadata().is_ok_and(|m| m.is_file() && m.len() < 1000)
+}
+
 /// Small files of a repository as they were at one moment, in one file on the
 /// host's own disk. Copying them to the backup's disk can take for ever, if
 /// that hangs, and must not happen while the repository is locked for them.
@@ -435,8 +445,9 @@ impl Place {
                 return Err(gone());
             }
             let foreign = fs::read_dir(&root)?.find_map(|e| {
-                let n = e.ok()?.file_name();
-                (n != "lost+found" && n != backup::LOCK).then_some(n)
+                let e = e.ok()?;
+                let n = e.file_name();
+                (n != "lost+found" && n != backup::LOCK && !is_cut_off(&e)).then_some(n)
             });
             if let Some(n) = foreign {
                 return Err(unsafe_(format!(
@@ -1536,7 +1547,14 @@ mod tests {
                     into(top, &p, all);
                 } else {
                     let name = p.strip_prefix(top).unwrap().to_string_lossy();
-                    let hash = blake3::hash(&fs::read(&p).unwrap()).to_hex().to_string();
+                    // Windows lets nobody read a file that is locked.
+                    let raw = if name.ends_with("lock") {
+                        assert_eq!(fs::metadata(&p).unwrap().len(), 0, "{name}");
+                        Vec::new()
+                    } else {
+                        fs::read(&p).unwrap()
+                    };
+                    let hash = blake3::hash(&raw).to_hex().to_string();
                     all.insert(name.replace('\\', "/"), hash);
                 }
             }
@@ -2253,6 +2271,29 @@ mod tests {
         let d = patient(&new, Use::Beside);
         let made = backup(&d, &w.to, Keep::default(), false).unwrap();
         assert!(made.problems.len() == 1 && made.problems[0].contains("repository 2"));
+    }
+
+    /// The very first backup, killed while it wrote the first file of its
+    /// place (found by the kills of `t359_backups_killed_...` on Windows).
+    #[test]
+    fn t379_a_first_backup_that_was_killed_is_followed_by_others() {
+        let w = World::new();
+        dir::private_dir(&w.to).unwrap();
+        let left = w.to.join(format!("{TMP}{}", random(8).unwrap()));
+        let no = || w.backup(LAST).unwrap_err().to_string();
+        // Only what is surely ours: not a folder, not much, no other name.
+        fs::create_dir(&left).unwrap();
+        assert!(no().contains("other things in it"));
+        fs::remove_dir(&left).unwrap();
+        fs::write(&left, [b'x'; 1000]).unwrap();
+        assert!(no().contains("other things in it"));
+        let other = w.to.join(".tmp-diary");
+        fs::rename(&left, &other).unwrap();
+        fs::write(&other, "{").unwrap();
+        assert!(no().contains("other things in it"));
+        fs::rename(&other, &left).unwrap();
+        w.backup(LAST).unwrap();
+        is_tidy(&w, "after a killed first one");
     }
 
     /// A rehearsal that was killed: whatever it had there goes with the next
