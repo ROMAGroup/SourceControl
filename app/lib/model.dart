@@ -103,6 +103,10 @@ abstract class ScreenModel extends ChangeNotifier {
   /// Something in the app itself failed, so the screen may be wrong.
   void broke(String what) => emit('broken', {'message': what});
 
+  /// The app waits for an answer about so many unsaved files.
+  void asks(String what, int files) =>
+      emit('asks', {'id': what, 'files': files});
+
   @protected
   void failed(ScError e, Went from) {
     _errorFrom = from;
