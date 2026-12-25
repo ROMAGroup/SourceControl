@@ -266,8 +266,9 @@ other is told that it is over.
 **Requests that need much memory** (a fetch of more than 500 commits, a
 landing, a lock, a change to the queue) run two at a time on the whole host.
 The others wait up to 30 seconds and then try again; a small pull never waits
-for them. The turns are not per repository: two landings or locks that wait for
-one busy repository keep large requests for all the others waiting meanwhile.
+for them. One person has one turn, so nobody keeps the others from theirs. The
+turns are not per repository: landings or locks of two people that wait for one
+busy repository keep large requests for all the others waiting meanwhile.
 
 **What it counts as.** Bytes on the wire count against the limits of the token,
 person, address and repository: 4 GB at once for a person, then 64 MB a
@@ -545,9 +546,9 @@ so many at once cannot pass a limit together.
   the repository's largest size if that is less, but not under 1 MB). So
   announcing a huge push takes little from the others, and one honest push can
   still fill an empty repository.
-- **Branches:** the names of all go out in one message at each clone, pull and
-  push, so a new one is refused when they would not fit (about 4,600 of the
-  longest names, 8,000 of usual ones). Nothing removes a branch yet.
+- **Branches:** the names of all go out at each clone, pull and push, so a new
+  one is refused when they would be over 8 MB (about 48,000 of the longest
+  names, 80,000 of usual ones). Nothing removes a branch yet.
 - **One person** can have 32 uploads under way, and promises for what has not
   arrived in at most a quarter of a repository, however often they announce.
   Then the host says to try again later. Several people together can still take
@@ -643,7 +644,7 @@ push one commit 1.2 s, clone 9 s. Nothing larger was tried.
 | Locks at the same time | the table may have 8 MB: more than 40,000 with short paths. Then the host says to unlock some |
 | Changes waiting in the queue | 1,000 ([queue.md](queue.md)) |
 | Directory with its names, in one object | 64 MB: about 700,000 names in one directory |
-| Branches | the list may have 64 MB: about 500,000. Computed, not tried |
+| Branches | the list may have 8 MB: about 48,000 of the longest names; 40,000 were tried |
 | Approvals and check results | none, but for the places of one commit above |
 
 **What grows with the whole and not with the change:** each push reads all

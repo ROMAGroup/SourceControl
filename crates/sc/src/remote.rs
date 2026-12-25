@@ -9,8 +9,8 @@ use crate::host::{Address, Client, HostError, Offered, PORT, Wanted};
 use crate::hosts::Known;
 use crate::packet::{self, Kind, PIECE_HEADER, Piece};
 use crate::repo::{
-    Absorbed, Accept, By, FileLock, Incoming, LockEvent, Named, Outbound, Outgoing, Repo, RepoError,
-    SEALED, SyncResult,
+    Absorbed, Accept, By, FileLock, Incoming, LockEvent, Named, Outbound, Outgoing, Repo,
+    RepoError, SEALED, SyncResult,
 };
 use crate::ring::{self, Choice, Kept, Me, Person, Ring};
 use crate::sync::{

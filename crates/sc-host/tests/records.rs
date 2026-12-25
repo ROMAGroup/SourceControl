@@ -932,15 +932,16 @@ fn t392_large_requests_wait_for_their_turn_and_small_ones_do_not() {
         let far = w.far(&w.bob).with_pauses(vec![]);
         far.pull(&c, "main", false, &by("bob"), None).unwrap();
         assert!(now.elapsed() < Duration::from_secs(1), "a small one waits");
-        let e = far
-            .clone_to(
-                "sc://localhost/game",
-                &w.work.join("late"),
-                &by("bob"),
-                None,
-            )
-            .err()
-            .unwrap();
+        // One person never has every turn. Here the others have them.
+        let large = |at: &str| {
+            let at = w.work.join(at);
+            far.clone_to("sc://localhost/game", &at, &by("bob"), None)
+        };
+        large("meanwhile").unwrap();
+        let (own, c) = (w.far(&w.bob).with_pauses(vec![]), &c);
+        s.spawn(move || own.lock(c, &["2.psd".into()], ""));
+        std::thread::sleep(Duration::from_millis(700));
+        let e = large("late").err().unwrap();
         assert!(e.to_string().contains("busy"), "{e}");
         drop(held);
     });

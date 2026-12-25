@@ -573,10 +573,10 @@ fn land(d: &DataDir, p: &Payload, handle: &Handle) -> Result<Option<Pushed>, Rep
 
 const UNFINISHED: &str = "this upload was not finished: push again";
 
-/// Room for the names and tips of all branches of a repository. Every clone,
-/// pull and push begins with a list of them, in one message: one more than fits
-/// and nobody could do any of these again.
-pub(crate) const BRANCHES: usize = MAX_PAYLOAD / 4 * 3;
+/// Room for the names and tips of all branches of a repository: 48,000 long
+/// ones. Every clone, pull and push begins with a list of them, and a client
+/// takes no more than 64 MB of it: nobody could do any of these again.
+const BRANCHES: usize = 8 * MAX_PAYLOAD;
 
 /// Whether the list of branches has room for `new`.
 fn room_for_branch(all: &BTreeMap<String, String>, new: &str) -> Result<(), RepoError> {

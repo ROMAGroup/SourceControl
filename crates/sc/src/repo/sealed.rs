@@ -37,6 +37,8 @@ const SEALED_CHUNK: u64 = (CHUNK_SIZE + SEAL_OVERHEAD) as u64;
 const PART: u64 = if cfg!(test) { 3 << 20 } else { 512 << 20 };
 /// Where [`Checked`] is.
 const CHECKED: &str = "local/private-checked";
+/// Most commits on the branch in one push.
+const MOST_AT_ONCE: usize = 64;
 /// So nothing in the branch is taken for private by its own rules.
 const VISIBILITY: &str = "public **\n";
 
@@ -1429,8 +1431,13 @@ impl Repo {
             }
             at = c.parents.into_iter().next();
             line.push(c.tree);
+            // `sc` sends one. Each is held against all that is there.
+            if line.len() > MOST_AT_ONCE {
+                return Err(no("takes a few commits at a time"));
+            }
         }
         let mut before = self.sealed_tree(old)?;
+        let mut blobs: HashSet<String> = before.values().cloned().collect();
         for tree in line.into_iter().rev() {
             let now = self.read_tree(&tree)?;
             if before.iter().any(|(p, b)| now.get(p) != Some(b)) {
@@ -1458,6 +1465,12 @@ impl Repo {
             }
             let mut packs: BTreeMap<&str, BTreeSet<(u64, u64)>> = BTreeMap::new();
             for (p, blob) in new() {
+                // What is encrypted is never twice the same. A directory that
+                // stands in many places would be a million files, the most a
+                // commit may have, in a push of nothing.
+                if !blobs.insert(blob.clone()) {
+                    return Err(no("holds no file twice"));
+                }
                 let (begins, sizes): (&[u8], _) = if let Some((token, n, part)) = pack_at(p) {
                     packs.entry(token).or_default().insert((n, part));
                     (PACK, PACK.len()..=usize::MAX)
@@ -1885,11 +1898,29 @@ mod tests {
         let pack = blob(&[PACK, &[1; 60]].concat());
         let sized = |n: usize| blob(&[RING, &vec![1; n - RING.len()]].concat());
         let (all, part) = (sized(ring::MIN_BODY), sized(ring::HEADER));
-        let put = |files: &[(&str, &str)]| {
+        // Nothing encrypted is twice the same, so each has an end of its own.
+        let own = |id: &str, n: usize| {
+            let (len, _) = r.object_piece(id, 0, 0).unwrap();
+            let from = BLOB_HEAD.len();
+            let mut raw = r.object_piece(id, from as u64, len as usize).unwrap().1;
+            let at = raw.len() - 8;
+            raw[at..].copy_from_slice(&n.to_be_bytes());
+            blob(&raw)
+        };
+        let twice = |files: &[(&str, &str)]| {
             make(
                 &|m| m.extend(files.iter().map(|(p, b)| (p.to_string(), b.to_string()))),
                 &|_| {},
             )
+        };
+        let put = |files: &[(&str, &str)]| {
+            let each: Vec<String> = (0..).zip(files).map(|(n, (_, b))| own(b, n)).collect();
+            let files: Vec<(&str, &str)> = files
+                .iter()
+                .zip(&each)
+                .map(|((p, _), b)| (*p, &b[..]))
+                .collect();
+            twice(&files)
         };
         // The two rings of ada and bob are there.
         let ring = |n: &str| [format!("r/{n}/all"), format!("r/{n}/{who}")];
@@ -1923,6 +1954,13 @@ mod tests {
             no(n, whole(n, &all, &part));
         }
         no("a ring without its list", put(&[(&w3, &part)]));
+        // One directory in many places would be a million files for nothing.
+        let one = (own(&all, 1), own(&all, 2), own(&part, 1));
+        let two = |last: &str| twice(&[(&a3, &one.0), (&w3, &one.2), (&a4, &one.1), (&w4, last)]);
+        two(&own(&part, 2)).unwrap();
+        no("the same for two", two(&one.2));
+        let there = &tree[&format!("r/1/{}", ada.me.public.short())];
+        no("one that is there", twice(&[(&a3, &one.0), (&w3, there)]));
         no("a ring for nobody", put(&[(&a3, &all)]));
         for (what, all, part) in [
             ("too short", sized(ring::MIN_BODY - 1), part.clone()),
@@ -2005,6 +2043,18 @@ mod tests {
         }
         r.write_in_order(&batch).unwrap();
         no("away and back", r.check_sealed(Some(&old), &last, by));
+        // Many commits at once, each of which is held against all there is.
+        let mut batch = Vec::new();
+        let (mut line, mut last) = (r.read_commit(&old).unwrap(), old.clone());
+        for n in 1..=MOST_AT_ONCE + 1 {
+            (line.parents, line.time) = (vec![last], line.time + 1);
+            let full = framed("commit", &serde_json::to_vec(&line).unwrap());
+            last = crypto::hex(&crypto::public_id(&full));
+            batch.push((last.clone(), full));
+            r.write_in_order(&batch).unwrap();
+            let got = r.check_sealed(Some(&old), &last, by);
+            assert_eq!(got.is_ok(), n <= MOST_AT_ONCE, "{n}: {got:?}");
+        }
     }
 
     /// A pack whose list says `files`, with these contents behind it.

@@ -9,7 +9,7 @@ use crate::jobs;
 use crate::limits::{Cost, Key, place_name, places as address_places};
 use crate::places;
 use crate::quota::NoRoom;
-use crate::server::{Bye, Conn, Host, WAIT};
+use crate::server::{Bye, Conn, Host, Turn, WAIT};
 use crate::uploads::{self, Announced, HandOver, Upload};
 use sc::packet::{self, Frame, Kind, MAX_PAYLOAD, PIECE_HEADER, Piece};
 use sc::remote::take_in;
@@ -379,10 +379,9 @@ impl Conn {
 
     /// Waits for a turn to do what may take much memory: not as long as the
     /// other side waits for an answer.
-    pub(crate) async fn a_turn(&self, s: u32) -> Result<OwnedSemaphorePermit, Bye> {
-        let turn = self.h.large.clone().acquire_owned();
-        match timeout(self.h.set.message / 2, turn).await {
-            Ok(Ok(turn)) => Ok(turn),
+    pub(crate) async fn a_turn(&self, s: u32) -> Result<Turn, Bye> {
+        match timeout(self.h.set.message / 2, self.h.turn()).await {
+            Ok(Some(turn)) => Ok(turn),
             _ => Self::no(s, FaultKind::Busy, "the host is busy; try again soon"),
         }
     }

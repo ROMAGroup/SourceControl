@@ -88,11 +88,9 @@ pub type Log = dyn Fn(&str) + Send + Sync;
 
 /// Addresses the limiter remembers.
 const ADDRESSES: usize = 100_000;
-/// Largest message before a sign-in, and largest request after it: a clone
-/// names every branch, as many as there may be ([`uploads::BRANCHES`]), and
-/// what waits in the queue.
+/// Largest message before a sign-in, and largest request after it.
 const GREETING: usize = 4 << 10;
-const REQUEST: usize = uploads::BRANCHES;
+const REQUEST: usize = 256 << 10;
 const NO_INVITE: &str =
     "this invite does not work: it was used, is too old or was taken back. Ask for a new one";
 /// Blocking work (database, disk) at once.
@@ -126,7 +124,7 @@ pub(crate) struct Host {
     floods: Floods,
     pub(crate) memory: Arc<Semaphore>,
     /// Turns for what may read all of a large repository.
-    pub(crate) large: Arc<Semaphore>,
+    large: Arc<Semaphore>,
     hands: Arc<Semaphore>,
     seats: Arc<Seats>,
     tls: RwLock<Arc<rustls::ServerConfig>>,
@@ -149,7 +147,7 @@ struct Seen {
 /// token's connections hear that it ended.
 #[derive(Default)]
 struct Seats {
-    persons: Mutex<HashMap<i64, Weak<Semaphore>>>,
+    persons: Mutex<HashMap<i64, Weak<Share>>>,
     tokens: Mutex<HashMap<i64, (usize, watch::Sender<bool>)>>,
 }
 
@@ -161,9 +159,21 @@ struct Seat {
     payer: Arc<Payer>,
 }
 
+/// See [`Host::turn`].
+pub(crate) struct Turn {
+    _all: (Option<OwnedSemaphorePermit>, OwnedSemaphorePermit),
+}
+
+/// What one person with all their agents has of the host at once.
+struct Share {
+    hands: Arc<Semaphore>,
+    /// One of the turns for what is large, so that nobody has them all.
+    large: Arc<Semaphore>,
+}
+
 /// On whose account the host works.
 struct Payer {
-    hands: Arc<Semaphore>,
+    share: Arc<Share>,
     keys: [Key; 2],
 }
 
@@ -175,10 +185,13 @@ tokio::task_local! {
 impl Seats {
     fn take(self: &Arc<Seats>, w: &Who) -> Seat {
         let mut persons = self.persons.lock().unwrap_or_else(PoisonError::into_inner);
-        let hands = persons.get(&w.person).and_then(Weak::upgrade);
-        let hands = hands.unwrap_or_else(|| {
+        let share = persons.get(&w.person).and_then(Weak::upgrade);
+        let share = share.unwrap_or_else(|| {
             persons.retain(|_, h| h.strong_count() > 0);
-            let new = Arc::new(Semaphore::new(HANDS_EACH));
+            let new = Arc::new(Share {
+                hands: Arc::new(Semaphore::new(HANDS_EACH)),
+                large: Arc::new(Semaphore::new(1)),
+            });
             persons.insert(w.person, Arc::downgrade(&new));
             new
         });
@@ -193,7 +206,7 @@ impl Seats {
             token: w.token,
             over: one.1.subscribe(),
             payer: Arc::new(Payer {
-                hands,
+                share,
                 keys: [Key::Token(w.token), Key::Person(w.person)],
             }),
         }
@@ -485,7 +498,7 @@ impl Host {
         let payer = PAYER.try_with(Clone::clone).ok().flatten();
         // Theirs first: who waits for it takes none from others.
         let own = match &payer {
-            Some(p) => Some(p.hands.clone().acquire_owned().await),
+            Some(p) => Some(p.share.hands.clone().acquire_owned().await),
             None => None,
         };
         let Ok(hand) = self.hands.clone().acquire_owned().await else {
@@ -505,6 +518,16 @@ impl Host {
         })
         .await
         .unwrap_or(Err(DbError::Crashed("a request")))
+    }
+
+    /// A turn for what may take much memory, of which each person has one.
+    pub(crate) async fn turn(&self) -> Option<Turn> {
+        let own = match PAYER.try_with(Clone::clone).ok().flatten() {
+            Some(p) => Some(p.share.large.clone().acquire_owned().await.ok()?),
+            None => None,
+        };
+        let one = self.large.clone().acquire_owned().await.ok()?;
+        Some(Turn { _all: (own, one) })
     }
 
     async fn act(

@@ -143,6 +143,7 @@ fn t396_who_runs_the_host_gets_a_turn_and_the_one_who_floods_it_is_out() {
                     tip: tip.clone(),
                     objects: 1,
                     bytes: 1000,
+                    records: 0,
                 };
                 asks_on(c, what, n.clone()).await;
             }
@@ -376,6 +377,7 @@ async fn t398_who_is_switched_off_is_out_at_once_whatever_they_do() {
                     tip: "1".repeat(64),
                     objects: 1,
                     bytes: 1000,
+                    records: 0,
                 };
                 c.send(&sc::sync::frame(Kind::Ask, 7, &ask).unwrap())
                     .await
@@ -450,8 +452,8 @@ async fn t398_who_ends_their_own_sign_in_hears_that_it_worked() {
     h.end().await;
 }
 
-/// T399: all branches go to everybody in one message, so whoever may push
-/// could have made so many that nobody clones, pulls or pushes again.
+/// T399: all branches go to everybody first, so whoever may push could make so
+/// many that no client takes the list, and nobody clones, pulls or pushes.
 #[test]
 fn t399_branches_have_an_end_before_nobody_can_be_told_of_them() {
     let w = studio();
@@ -467,7 +469,7 @@ fn t399_branches_have_an_end_before_nobody_can_be_told_of_them() {
     let mut refs: Value = serde_json::from_slice(&std::fs::read(&at).unwrap()).unwrap();
     let tip = refs["branches"]["main"].clone();
     let name = |n: usize| format!("{}-{n:05}", "b".repeat(94));
-    let fits = ((1 << 20) / 4 * 3 - 74) / 170;
+    let fits = ((8 << 20) - 74) / 170;
     for n in 1..fits {
         refs["branches"][name(n)] = tip.clone();
     }
@@ -486,7 +488,7 @@ fn t399_branches_have_an_end_before_nobody_can_be_told_of_them() {
     // The others go on, and what is there can be cloned.
     pc.sc(&["switch", &name(0)]);
     pc.work("fourth.txt");
-    // What a clone asks, with the names of all of them.
+    // What a clone asks.
     let known: Known = serde_json::from_value(pc.known()["studio"].clone()).unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
     let there: Fetched = rt.block_on(async {
@@ -499,7 +501,8 @@ fn t399_branches_have_an_end_before_nobody_can_be_told_of_them() {
         let ask = Ask::Fetch {
             repository,
             have: vec![tip.as_str().unwrap().into(); 1000],
-            branches: refs.branches.into_keys().collect(),
+            branches: vec![],
+            sealed: true,
             also: vec!["0".repeat(64); 1000],
         };
         c.ask(&ask).await.unwrap()
