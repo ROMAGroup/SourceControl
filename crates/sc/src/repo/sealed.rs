@@ -1108,7 +1108,7 @@ impl Repo {
     }
 
     pub(super) fn fill(&self, v: &Vault) -> Result<usize> {
-        if self.bare || !self.lacks_private()? {
+        if self.bare || !self.lacks_private()? || self.merged_without()? {
             return Ok(0);
         }
         let Some(id) = self.head()? else {
@@ -1438,9 +1438,7 @@ impl Repo {
             exposed: Vec::new(),
             git: None,
         };
-        let raw = serde_json::to_vec(&commit).map_err(|e| RepoError::Corrupt(e.to_string()))?;
-        let full = framed("commit", &raw);
-        let id = crypto::hex(&crypto::public_id(&full));
+        let (id, full) = self.new_commit(&commit, None, Whose::Merge, Some(v))?;
         batch.push((id.clone(), full));
         self.write_in_order(&batch)?;
         let _lock = self.lock()?;

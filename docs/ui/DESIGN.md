@@ -57,6 +57,9 @@ Deleting takes a second press on the same button, never a dialog.
 ### Editor (app)
 Numbered lines that do not wrap, 13px monospace on 20px lines. Tab writes;
 Shift+Tab leaves, so the keyboard is never stuck. "(not saved)" in words.
+What was found has a tint and an edge, so that it is told from what is chosen,
+which has only a tint. The Find bar stands over the text, never on it. A
+button that stays on has a tick.
 ### Badges (app)
 Longer than 200px, or a third of a narrow window, is cut with an ellipsis, so
 the path beside it stays. What it said is then whole in the text below it.
