@@ -250,6 +250,11 @@ pub enum RepoError {
     /// The remote has commits this side lacks.
     #[error("{0}")]
     Behind(String),
+    /// Private text was given out there since what is pushed was judged.
+    #[error(
+        "private text was given out in the shared repository meanwhile, so the merge has to be looked at again; no branch moved"
+    )]
+    GivenOut,
     /// The remote will not land this by itself; merge on your own side.
     #[error(
         "the remote cannot land this by itself: {0}. Merge on your side instead: `sc pull`, `sc merge <branch>`, `sc push`"
@@ -328,6 +333,7 @@ impl RepoError {
             | RepoError::Conflicts(_)
             | RepoError::Integrity(_)
             | RepoError::Behind(_)
+            | RepoError::GivenOut
             | RepoError::NeedsLocalMerge(_)
             | RepoError::Checks(_)
             | RepoError::Governance(_)
@@ -1307,6 +1313,10 @@ pub struct Repo {
     /// The repository this one merges for (the landing queue's bench): what
     /// is held there is held here too.
     merges_for: Option<PathBuf>,
+    /// What was known there of private text that was given out when those
+    /// merges were judged ([`Repo::held_name`]). A push stops at that side when
+    /// it is something else by the time the branch would move.
+    asked: Option<String>,
     /// Public blobs scanned in this process that hold no secret, and commits
     /// that brought none.
     clean: std::sync::Mutex<HashSet<String>>,
@@ -1465,6 +1475,7 @@ impl Repo {
             opened: Default::default(),
             yes_brought: Default::default(),
             merges_for: None,
+            asked: None,
             clean: Default::default(),
             let_through: Default::default(),
             let_in: Default::default(),
@@ -1563,6 +1574,7 @@ impl Repo {
             opened: Default::default(),
             yes_brought: Default::default(),
             merges_for: None,
+            asked: None,
             clean: Default::default(),
             let_through: Default::default(),
             let_in: Default::default(),
@@ -8622,8 +8634,18 @@ impl Repo {
             self.hold(Some(&next), None, &|_| false, false, v)?;
         }
         bring()?;
+        // Under the lock that whoever gives some out needs to note it.
+        self.nothing_given_out()?;
         self.move_branch(refs, to, by)?;
         Ok(if old.is_some() { "pushed" } else { "created" })
+    }
+
+    /// An error when private text was given out here since [`Repo::asked`].
+    fn nothing_given_out(&self) -> Result<()> {
+        match &self.asked {
+            Some(was) if *was != self.held_name()? => Err(RepoError::GivenOut),
+            _ => Ok(()),
+        }
     }
 
     /// What this side's rules, and the locks it keeps, say of a push.
@@ -9102,6 +9124,8 @@ impl Repo {
         to.exposure_ok = self.exposure_ok;
         to.opened = self.opened.clone();
         to.let_in = self.let_in.clone();
+        to.asked = self.asked.clone();
+        to.nothing_given_out()?;
         let tip = self
             .branches()?
             .get(branch)

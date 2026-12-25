@@ -969,6 +969,80 @@ fn t45_the_list_is_damaged_while_a_test_runs() {
     assert_eq!(q.state(id), QueueState::Waiting);
 }
 
+#[cfg(unix)]
+fn files_in(dir: &std::path::Path) -> usize {
+    let all = fs::read_dir(dir).into_iter().flatten().flatten();
+    let one = |e: fs::DirEntry| match e.path().is_dir() {
+        true => files_in(&e.path()),
+        false => 1,
+    };
+    all.map(one).sum()
+}
+
+/// What is given out while a test runs, or while what passed arrives in the
+/// shared repository, counts for what lands after it, on a protected branch and
+/// on another.
+#[test]
+#[cfg(unix)]
+fn t45_what_is_given_out_during_a_test_is_seen_before_it_lands() {
+    let by = person("ann");
+    let half = |a: &str, b: &str| format!("{a}\na\nb\nc\nd\n{b}\n");
+    let (one, two) = ("the first half", "the second half");
+    let rules = ["branch main\n", ""];
+    for (rule, late) in rules.into_iter().flat_map(|r| [(r, false), (r, true)]) {
+        let d = signals();
+        let (mark, go) = (d.path().join("mark"), d.path().join("go"));
+        let mut q = Q::new(&format!(
+            "{rule}check tests if test -e last; then : > '{}'; while ! test -e '{}'; do sleep 0.05; done; fi\n",
+            mark.display(),
+            go.display()
+        ));
+        q.branch("b0", &[("open", &half("x", "y"))], &by);
+        q.w.switch("main", None, false, &by).unwrap();
+        q.w.verify("b0", "main", None, &by, None).unwrap();
+        q.w.merge("b0", &by, None).unwrap();
+        q.branch("b1", &[("open", &half(one, "y"))], &by);
+        q.branch("b2", &[("open", &half("x", two)), ("last", "x")], &by);
+        q.w.switch("work", None, true, &by).unwrap();
+        fs::remove_file(q.w.root().join(".sc/local/remote")).unwrap();
+        q.hub = q.w.root().to_path_buf();
+        let add = |b: &str| q.w.queue_add(b, "main", "", &by, None, None).unwrap().id;
+        let ids = ["b1", "b2"].map(add);
+        let objects = q.w.root().join(".sc/objects");
+        let stored = || files_in(&objects);
+        let mut l = q.lander();
+        // Whether main had already moved: then the text was public first.
+        let after = std::thread::scope(|s| {
+            let work = s.spawn(|| drain(&mut l));
+            let t = Instant::now();
+            while !mark.exists() {
+                assert!(t.elapsed() < Duration::from_secs(60), "never tested");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let (tip, was) = (q.tip(), stored());
+            if late {
+                fs::write(&go, "").unwrap();
+                while stored() == was && t.elapsed() < Duration::from_secs(120) {}
+            }
+            q.w.shown_from_vault(None, half(one, two).as_bytes())
+                .unwrap();
+            let after = q.tip() != tip;
+            fs::write(&go, "").unwrap();
+            work.join().unwrap();
+            after
+        });
+        if after {
+            continue;
+        }
+        let open = q.hub().read_file(&q.tip(), "open", None).unwrap();
+        let open = String::from_utf8(open).unwrap();
+        let both = open.contains(one) && open.contains(two);
+        assert!(!both, "{rule:?}, late: {late}");
+        let states = ids.map(|id| q.state(id));
+        assert_eq!(states, [QueueState::Landed, QueueState::SentBack]);
+    }
+}
+
 /// Only its owner may read it, and the lander can run as somebody else.
 #[test]
 #[cfg(unix)]
