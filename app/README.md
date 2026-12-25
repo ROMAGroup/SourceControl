@@ -28,7 +28,8 @@ Six screens, with tabs between them (Ctrl+1 to Ctrl+6):
   `agent stop`, `agent list`, `agent show`, `overlap`, `merge`).
 - **Environment**: how the project is set up, built and tested, variables,
   secrets (which are set, never what they are), settings, and what was
-  changed, by whom, with undo (`sc env`, `sc settings`).
+  changed, by whom, with undo (`sc env`, `sc settings`). A setting is said in
+  words (`lib/env_words.dart`), with the name that `sc` has for it below.
 - **Imports**: what was brought in from elsewhere, its licence, what you
   edited since, and what a person should look at before it ships. Look for
   newer files, and update one import at a time (`sc origins list`,
@@ -64,18 +65,30 @@ answer in 3 seconds. Then the app says so, and asks again with Refresh.
 
 What was typed about the changes, a task for an agent and files that are not
 saved wait in their repository when another one is opened, and the app says so.
-They are also kept on this computer, a second after they were typed: in
+They are also kept on this computer, a second after they were typed (up to ten
+where the text is so long that writing it takes a while): in
 `app-unsaved/` in the same SourceControl folder, which only the person can
 read. So they are back when the app opens that repository again, also after a
-crash, still not saved. They go away there once they are saved; what waits for a repository
-that you no longer have is yours to delete. A file that
+crash, still not saved. They go away there once they are saved. A file that
 someone else changed meanwhile asks which version to keep. When two windows of
 one repository both ended with text for one file, the second text comes back as
 `<file>.unsaved-2`.
 
 Closing the window with files that are not saved asks first: save them and
 close, close and save later, or go back. Where the text could not be kept, the
-second one says "Close and lose it".
+second one says "Close and lose it". The app says so at once, too: when that
+folder cannot be written, the disk is full, or one repository has more than 64
+million letters that are not saved.
+
+At its start the app says what waits for other repositories, and the list of
+repositories (Ctrl+O) shows it: open one to go on, or delete what waits, also
+for a repository that is not there any more. Deleting asks first.
+
+`app-unsaved/` has the mark by which many backup programs leave a folder out
+(`CACHEDIR.TAG`; for example `--exclude-caches` in restic, Borg and tar). A
+program that does not know it, or that syncs your home folder, has to be told
+to leave out `app-unsaved` itself: its text is in the clear, also that of
+private files.
 
 An `sc` that only reads is ended after 2 minutes without an answer, or after an
 hour where it reads every changed file or tries every branch (`status`, `diff`,
@@ -118,6 +131,11 @@ SC_BIN="$PWD/../target/debug/sc" flutter test   # headless, no GPU
 ```
 Without `SC_BIN` the test against a real `sc` is skipped; CI sets it.
 
+To give the app another icon, put your picture in the place of
+[icon/icon.png](icon/icon.png) (square, 1024 x 1024) and run `icon/make.sh`: it
+makes the files for Windows and Linux. This one is an S out of the three
+colours of the strip that shows who sees what.
+
 Not there yet:
 - An installer, and a macOS folder (macOS is paused).
 - The scrolling budget in [docs/ui/engine.md](../docs/ui/engine.md) is not
@@ -139,7 +157,7 @@ one. `--screen branches` opens on another screen (it starts on Code).
 ## For agents
 | Need | How |
 |---|---|
-| Read a control | `Semantics.identifier`. Everywhere: `open-folder`, `branch`, `screen:<name>`, `refresh`, `error`, `notice`, `dismiss`, `back`, `file:<path>`, `diff`. Code: `find`, `search`, `clear-find`, `create`, `folder:<path>`, `hit:<path>:<line>`, `open:<path>`, `editor`, `save`, `revert`, `overwrite`, `close`, `delete`, `task:<name>`, `command`, `run`, `stop`, `job:<id>`, `place:<path>:<line>`. Changes: `change:<path>`, `message`, `commit`, `commit-public`, `filter`, `undo`, `commit:<first 12 of id>`, `older`, `take-ours`, `take-theirs`, `take-both`, `take-asks`, `take-yes`, `take-no`, `merge`, `abort-merge`, `abort-merge-yes`, `keep-merging`. Branches: `on:<branch>`, `new-branch`, `create-branch`, `switch`, `merge`. Agents: `task`, `harness:<name>`, `start`, `run:<id>`, `stop-run`, `merge`. Environment: `line:<line>`, `line`, `put-line`, `drop-line`, `var-name`, `var-value`, `set-var`, `use-var:<name>`, `remove-var:<name>`, `secret:<name>`, `secret-name`, `secret-value`, `set-secret`, `remove-secret:<name>`, `setting:<name>[:<value>]`, `save-setting:<name>`, `reset-setting:<name>`, `undo:<id>`. Imports: `look`, `import:<record>`, `update:<record>`. Folders: `recent:<path>`, `typed`, `go`, `up`, `folder:<path>`, `open-here`, `make-here`, `keep-folder`. While the app asks before closing, only `save-and-close`, `close-anyway` and `stay`; `leaving` in the dump says which files are not saved, and whether they are kept (`kept`). |
+| Read a control | `Semantics.identifier`. Everywhere: `open-folder`, `branch`, `screen:<name>`, `refresh`, `error`, `notice`, `dismiss`, `back`, `file:<path>`, `diff`. Code: `find`, `search`, `clear-find`, `create`, `folder:<path>`, `hit:<path>:<line>`, `open:<path>`, `editor`, `save`, `revert`, `overwrite`, `close`, `delete`, `task:<name>`, `command`, `run`, `stop`, `job:<id>`, `place:<path>:<line>`. Changes: `change:<path>`, `message`, `commit`, `commit-public`, `filter`, `undo`, `commit:<first 12 of id>`, `older`, `take-ours`, `take-theirs`, `take-both`, `take-asks`, `take-yes`, `take-no`, `merge`, `abort-merge`, `abort-merge-yes`, `keep-merging`. Branches: `on:<branch>`, `new-branch`, `create-branch`, `switch`, `merge`. Agents: `task`, `harness:<name>`, `start`, `run:<id>`, `stop-run`, `merge`. Environment: `line:<line>`, `part:<word of .sc-env>`, `line-name`, `line-value` (which of the two there are goes by the part), `put-line`, `drop-line` (takes out the chosen line), `var-name`, `var-value`, `set-var`, `use-var:<name>`, `remove-var:<name>`, `secret:<name>`, `secret-name`, `secret-value`, `set-secret`, `remove-secret:<name>`, `setting:<name>[:<value>]`, `save-setting:<name>`, `reset-setting:<name>`, `undo:<id>`. Imports: `look`, `import:<record>`, `update:<record>`. Folders: `kept:<path>`, `forget:<id>`, `forget-yes`, `forget-no`, `recent:<path>`, `typed`, `go`, `up`, `folder:<path>`, `open-here`, `make-here`, `keep-folder`. While the app asks before closing, only `save-and-close`, `close-anyway` and `stay`; `leaving` in the dump says which files are not saved, and whether they are kept (`kept`). |
 | Parse the screen | `AppModel.dumpState()` (the screen showing; `--screen NAME` for another), schema `roma.ui-state/1`; in a running app the `ext.roma.state` service extension (with `--agent`), or `--dump-state` to print it once and exit. Each open file has `read`: the `sc` command that prints its lines. |
 | Find a row far down | Only rows near the screen exist as controls; the state dump lists all of them. Scroll to one before acting: `tester.scrollUntilVisible(row, 400, scrollable: find.descendant(of: find.byType(CustomScrollView).first, matching: find.byType(Scrollable)).first, maxScrolls: 10000)`; for a row above, make 400 negative. |
 | Act | Tap by identifier (`find.bySemanticsIdentifier`), or Tab and Enter. The same reads work without the app: `sc status --json`, `sc diff --json --patch --path=FILE`, `sc log --json`, `sc overlap --json`, `sc agent list --json`, `sc agent show RUN --json`, `sc origins list --json`, `sc files list --json`, `sc env show --json`, `sc jobs list --json`. |

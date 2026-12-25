@@ -10,6 +10,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:sc_app/app_model.dart';
 import 'package:sc_app/code_model.dart';
 import 'package:sc_app/code_source.dart';
+import 'package:sc_app/env_words.dart';
 import 'package:sc_app/editor.dart';
 import 'package:sc_app/sc_source.dart';
 
@@ -386,7 +387,40 @@ void main() {
       final app = appOf(code: CliCodeSource(cli), changes: cli);
       final e = app.environment;
       await e.refresh();
-      e.typeLine('test $find');
+      // Every setting that sc has is said in words, with all its choices.
+      for (final s in e.env!.settings) {
+        expect(settingWords[s.name]?.choices.keys, s.choices, reason: s.name);
+      }
+      expect(e.env!.settings, isNotEmpty);
+      // It takes each kind of line as the boxes write it.
+      for (final l in [
+        const EnvLine(Part.setup, value: 'echo ready'),
+        const EnvLine(Part.build, value: 'echo built'),
+        const EnvLine(Part.task, name: 'say', value: 'echo a = b'),
+        EnvLine.command('build', 'off'),
+        EnvLine.command('say', 'off'),
+        const EnvLine(Part.variable, name: 'EMPTY'),
+        const EnvLine(Part.variable, name: 'TWO', value: 'a = b c'),
+        const EnvLine(Part.secret, name: 'KEY'),
+        const EnvLine(Part.path, value: 'bin'),
+        const EnvLine(Part.cache, value: 'out'),
+      ]) {
+        List<String> all() => [for (final x in e.lines) x.text];
+        e
+          ..choosePart(l.part)
+          ..typeLineName(l.name)
+          ..typeLineValue(l.value);
+        await e.putLine();
+        expect(e.error, isNull);
+        expect(all(), contains(l.text));
+        e.pickLine(e.lines.firstWhere((x) => x.text == l.text));
+        await e.dropLine();
+        expect(e.error, isNull);
+        expect(all(), isNot(contains(l.text)));
+      }
+      e
+        ..choosePart(Part.test)
+        ..typeLineValue(find);
       await e.putLine();
       e
         ..typeVarName('MODE')

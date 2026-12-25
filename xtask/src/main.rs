@@ -636,17 +636,96 @@ fn machine_details(files: &[String]) -> Step {
     }
 }
 
+/// `sc check` on a copy of the files that Git has or would add, as they lie in
+/// the folder. What building leaves is ignored, and holds words that look like
+/// secrets.
+fn secret_scan() -> Step {
+    const NAME: &str = "secret scan of this repo";
+    let to = std::env::temp_dir().join(format!("sc-scan-{}", std::process::id()));
+    let step = match copy_to_scan(Path::new("."), &to) {
+        Ok(files) => {
+            println!("\n==> {} files to scan", files.len());
+            let at = to.to_string_lossy().into_owned();
+            let check = ["run", "-q", "-p", "sc", "--", "check", &at];
+            let mut step = run(NAME, "cargo", &check, &[]);
+            if matches!(step.outcome, Outcome::Pass) {
+                let said = Command::new("cargo").args(check).arg("--json").output();
+                let said = said.map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+                let missed = not_scanned(&said.unwrap_or_default(), &files);
+                if !missed.is_empty() {
+                    println!("not looked at, so Git must not have them: {missed:?}");
+                    step.outcome = Outcome::Fail;
+                }
+            }
+            step
+        }
+        Err(e) => Step {
+            name: NAME,
+            outcome: Outcome::NotRun(format!("could not copy the files: {e}")),
+            secs: None,
+        },
+    };
+    let _ = std::fs::remove_dir_all(&to);
+    step
+}
+
+/// Those of `files` that `sc check --json` said nothing of (it passes over a
+/// `target/`), or that it never stores and so does not read (a `.env`).
+fn not_scanned<'a>(said: &str, files: &'a [String]) -> Vec<&'a str> {
+    let read: std::collections::HashSet<&str> = said
+        .split("{\"class\":\"")
+        .skip(1)
+        .filter(|f| !f.starts_with("never"))
+        .filter_map(|f| f.split_once("\"path\":\"")?.1.split_once("\",\"reason\""))
+        .map(|(path, _)| path)
+        .collect();
+    let mut missed: Vec<&str> = files.iter().map(|f| &**f).collect();
+    missed.retain(|f| !read.contains(f));
+    missed
+}
+
+/// Which. All of them count as public there, whatever this repository's
+/// own rules leave out: on GitHub they are.
+fn copy_to_scan(root: &Path, to: &Path) -> std::io::Result<Vec<String>> {
+    let had = Command::new("git")
+        .current_dir(root)
+        .args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ])
+        .output()?;
+    if !had.status.success() {
+        return Err(std::io::Error::other(String::from_utf8_lossy(&had.stderr)));
+    }
+    // (A name that is no text would be taken for a file that is gone.)
+    let files = String::from_utf8(had.stdout).map_err(std::io::Error::other)?;
+    std::fs::create_dir(to)?;
+    let mut copied = Vec::new();
+    for p in files.split('\0') {
+        // One that is deleted here has nothing to scan.
+        if p.is_empty() || !root.join(p).is_file() {
+            continue;
+        }
+        let at = to.join(p);
+        std::fs::create_dir_all(at.parent().unwrap_or(to))?;
+        std::fs::copy(root.join(p), at)?;
+        copied.push(p.to_string());
+    }
+    let rules = to.join(".sc-visibility");
+    let own = std::fs::read_to_string(&rules).unwrap_or_default();
+    std::fs::write(&rules, own + "\npublic **\n")?;
+    Ok(copied)
+}
+
 fn audit() -> Vec<Step> {
     let mut steps = vec![
         optional("advisories", "audit", &[]),
         optional("licences and bans", "deny", &["check"]),
         // Dogfood: the repo itself must pass its own secret scan.
-        run(
-            "secret scan of this repo",
-            "cargo",
-            &["run", "-q", "-p", "sc", "--", "check", "."],
-            &[],
-        ),
+        secret_scan(),
         machine_details(&[]),
     ];
     println!("\n==> unsafe code");
@@ -1131,6 +1210,45 @@ mod tests {
         );
         assert_eq!((failed, emptied), (3, 0));
         assert_eq!(run_binaries(vec![bin("true"), bin("true")], 3, 1), (0, 0));
+    }
+
+    /// What Git ignores is left out, unless Git has it all the same; what
+    /// the repository's own rules leave out is not.
+    #[test]
+    fn what_is_scanned_is_what_git_has_or_would_add() {
+        let at = std::env::temp_dir().join(format!("sc-scan-test-{}", std::process::id()));
+        let (root, to) = (at.join("root"), at.join("copy"));
+        std::fs::create_dir_all(root.join("build")).unwrap();
+        let git = |a: &[&str]| {
+            let c = std::process::Command::new("git")
+                .current_dir(&root)
+                .args(a)
+                .output();
+            assert!(c.unwrap().status.success(), "{a:?}");
+        };
+        git(&["init", "-q"]);
+        for f in ["a", "new", "gone", "build/made", "build/kept"] {
+            std::fs::write(root.join(f), f).unwrap();
+        }
+        std::fs::write(root.join(".gitignore"), "build/\n").unwrap();
+        std::fs::write(root.join(".sc-visibility"), "never build/**").unwrap();
+        git(&["add", "a", "gone", ".gitignore", ".sc-visibility"]);
+        git(&["add", "-f", "build/kept"]);
+        std::fs::remove_file(root.join("gone")).unwrap();
+        assert_eq!(super::copy_to_scan(&root, &to).unwrap().len(), 5);
+        assert!(to.join("a").is_file() && to.join("new").is_file());
+        assert!(to.join("build/kept").is_file() && !to.join("build/made").exists());
+        let rules = std::fs::read_to_string(to.join(".sc-visibility")).unwrap();
+        assert_eq!(rules, "never build/**\npublic **\n");
+        std::fs::remove_dir_all(&at).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_the_scan_passes_over_is_named() {
+        let said = r#"{"files":[{"class":"public","findings":[],"more":0,"path":"a","reason":"ok"},{"class":"never","findings":[],"more":0,"path":"b.env","reason":"never"}],"summary":{}}"#;
+        let files = ["a", "b.env", "target/c"].map(String::from);
+        assert_eq!(super::not_scanned(said, &files), ["b.env", "target/c"]);
+        assert_eq!(super::not_scanned("", &files).len(), 3);
     }
 
     use super::filtered_to_nothing;

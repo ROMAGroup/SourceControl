@@ -5,6 +5,7 @@ import 'package:flutter/widgets.dart';
 import 'code_source.dart';
 
 import 'env_model.dart';
+import 'env_words.dart';
 import 'fields.dart';
 import 'model.dart';
 import 'panels.dart';
@@ -57,28 +58,44 @@ class EnvScreen extends StatelessWidget {
       tokens: t,
       children: [
         Empty(
-          'Lines of .sc-env. It is part of the project: commit it and '
-          'everyone and every agent has them. Choose one to change it.',
+          'Kept in .sc-env, a file of the project: commit it, and everyone '
+          'and every agent has the same. Choose one to change it.',
           t,
         ),
-        for (final (l, guessed) in m.lines)
+        for (final l in m.lines)
           Semantics(
             identifier: EnvModel.lineId(l),
             button: true,
+            selected: m.picked?.text == l.text,
             child: Pressable(
               radius: 0,
               onPressed: () => m.pickLine(l),
               child: Padding(
                 padding: _pad,
                 child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Expanded(
+                    SizedBox(
+                      width: 136,
                       child: Text(
-                        l,
-                        style: TextStyle(fontFamily: mono, fontSize: 13),
+                        l.part.title,
+                        style: TextStyle(
+                          color: t.muted,
+                          fontWeight: m.picked?.text == l.text
+                              ? FontWeight.w600
+                              : null,
+                        ),
                       ),
                     ),
-                    if (guessed) ...[
+                    Expanded(
+                      child: Text(switch (l.part) {
+                        Part.task => '${l.name}: ${l.value}',
+                        Part.variable => '${l.name}=${l.value}',
+                        Part.secret => l.name,
+                        _ => l.value,
+                      }, style: TextStyle(fontFamily: mono, fontSize: 13)),
+                    ),
+                    if (l.guessed) ...[
                       const SizedBox(width: 12),
                       Text(
                         'worked out',
@@ -90,30 +107,61 @@ class EnvScreen extends StatelessWidget {
               ),
             ),
           ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+          child: Wrap(
+            spacing: 4,
+            runSpacing: 4,
+            children: [
+              for (final p in Part.values)
+                Btn(
+                  p.title,
+                  id: EnvModel.partId(p),
+                  radio: true,
+                  on: m.part == p,
+                  onPressed: () => m.choosePart(p),
+                ),
+            ],
+          ),
+        ),
+        if (m.endsGuess)
+          Empty(
+            'The steps above were worked out from the files. One that you add '
+            'takes their place: add those too that are still needed.',
+            t,
+          ),
         _form(
           [
-            Field(
-              id: 'line',
-              label:
-                  'A line: test cargo test, task lint cargo clippy, '
-                  'setup npm ci, var MODE=dev, secret API_KEY',
-              text: m.line,
-              code: true,
-              onChanged: m.typeLine,
-              onSubmit: m.putLine,
-            ),
+            if (m.part.name case final n?)
+              Field(
+                id: 'line-name',
+                label: n,
+                text: m.lineName,
+                code: true,
+                onChanged: m.typeLineName,
+                onSubmit: m.putLine,
+              ),
+            if (m.part.value case final v?)
+              Field(
+                id: 'line-value',
+                label: v,
+                text: m.lineValue,
+                code: true,
+                onChanged: m.typeLineValue,
+                onSubmit: m.putLine,
+              ),
           ],
           [
             Btn(
-              'Save line',
+              m.putWords,
               id: 'put-line',
               main: true,
-              onPressed: m.line.trim().isEmpty ? null : m.putLine,
+              onPressed: m.canPut ? m.putLine : null,
             ),
             Btn(
               'Take it out',
               id: 'drop-line',
-              onPressed: m.line.trim().isEmpty ? null : m.dropLine,
+              onPressed: m.canDrop ? m.dropLine : null,
             ),
           ],
         ),
@@ -294,17 +342,17 @@ class EnvScreen extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 Text(
-                  s.name,
+                  s.title,
                   style: const TextStyle(fontWeight: FontWeight.w600),
                 ),
                 Padding(
                   padding: const EdgeInsets.only(top: 2, bottom: 6),
-                  child: Text(s.about, style: TextStyle(color: t.muted)),
+                  child: Text(s.words, style: TextStyle(color: t.muted)),
                 ),
                 if (s.choices.isEmpty)
                   Field(
                     id: EnvModel.settingId(s.name),
-                    label: s.name,
+                    label: s.title,
                     showLabel: false,
                     hint: 'Not set',
                     text: m.textOf(s),
@@ -319,9 +367,9 @@ class EnvScreen extends StatelessWidget {
                   children: [
                     for (final c in s.choices)
                       Btn(
-                        c,
+                        s.choice(c),
                         id: EnvModel.choiceId(s.name, c),
-                        label: '${s.name}: $c',
+                        label: '${s.title}: ${s.choice(c)}',
                         radio: true,
                         on: s.value == c,
                         onPressed: () => m.choose(s.name, c),
@@ -330,7 +378,7 @@ class EnvScreen extends StatelessWidget {
                       Btn(
                         'Save',
                         id: EnvModel.saveId(s.name),
-                        label: 'Save ${s.name}',
+                        label: 'Save: ${s.title}',
                         onPressed: m.textOf(s) == s.value
                             ? null
                             : () => m.saveSetting(s.name),
@@ -339,11 +387,24 @@ class EnvScreen extends StatelessWidget {
                       Btn(
                         'Reset',
                         id: EnvModel.resetId(s.name),
-                        label: 'Reset ${s.name}',
+                        label: 'Reset: ${s.title}',
                         onPressed: () => m.resetSetting(s.name),
                       ),
                   ],
                 ),
+                if (s.title != s.name)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Text(
+                      s.name,
+                      semanticsLabel: 'sc calls it ${s.name}',
+                      style: TextStyle(
+                        color: t.muted,
+                        fontFamily: mono,
+                        fontSize: 12,
+                      ),
+                    ),
+                  ),
               ],
             ),
           ),
