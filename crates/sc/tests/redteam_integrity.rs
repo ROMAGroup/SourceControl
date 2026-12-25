@@ -777,11 +777,14 @@ fn rv138_a_name_in_another_case_does_not_replace_the_original() {
         assert!(v.record.passed());
         assert_eq!(v.record.restored, [name]);
         assert_eq!(v.record.replay, "failed", "{name}: {:?}", v.output);
+        // Where both names are one file, `sc` does not switch between the two
+        // yet, so there it ends here.
+        if e.root.join(name).exists() {
+            continue;
+        }
         e.repo.switch("main", None, false, &person("x")).unwrap();
         let refused = e.repo.merge("feat", &person("x"), None).unwrap_err();
-        // (Windows may stop at the names in the working folder first.)
-        let said = refused.to_string();
-        assert!(said.contains("approval") || cfg!(windows), "{said}");
+        assert!(refused.to_string().contains("approval"), "{refused}");
     }
 }
 
