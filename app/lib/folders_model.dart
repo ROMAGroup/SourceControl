@@ -6,6 +6,7 @@ import 'dart:io';
 
 import 'model.dart';
 import 'sc_source.dart';
+import 'unsaved.dart';
 
 /// A folder to go into or open.
 class Folder {
@@ -219,9 +220,90 @@ class FoldersModel extends ScreenModel {
     this.disk,
     this.recent, {
     required this.make,
+    this.keeper,
     super.clock,
     super.onEvent,
   }) : at = disk.home;
+
+  /// Has what was typed and not saved, also in repositories not open now.
+  final Keeper? keeper;
+
+  /// What waits there, and whether its repository still is where it was.
+  /// Null: that could not be told.
+  List<({Left what, bool? there})> kept = const [];
+
+  /// The one that the person was asked about: delete it?
+  String? sureForget;
+
+  static String keptId(Left l) => 'kept:${l.folder}';
+  static String forgetId(Left l) => 'forget:${l.id}';
+  static const forgetYes = 'forget-yes', forgetNo = 'forget-no';
+
+  /// What waits, in words.
+  static String waits(Left l) => switch (l.files) {
+    _ when l.folder == null => 'It cannot be read any more',
+    [] => 'A message or a task',
+    [final one] => one,
+    final f when f.length > 3 =>
+      '${f.take(3).join(', ')} and ${f.length - 3} more',
+    final f => f.join(', '),
+  };
+
+  Future<void> _readKept() async {
+    final all = await keeper?.left() ?? const <Left>[];
+    final there = await Future.wait([
+      for (final l in all)
+        l.folder == null ? Future.value(false) : disk.isRepo(l.folder!),
+    ]);
+    kept = [for (final (i, l) in all.indexed) (what: l, there: there[i])];
+    if (!all.any((l) => l.id == sureForget)) sureForget = null;
+    changed();
+  }
+
+  void openKept(Left l) {
+    if (l.folder case final f?) {
+      emit('action', {'id': keptId(l)});
+      open(f);
+    }
+  }
+
+  /// Asks first: what is deleted is nowhere else.
+  void askForget(Left l) {
+    if (held || tooSoon(forgetId(l))) return;
+    emit('action', {'id': forgetId(l)});
+    sureForget = l.id;
+    // Another button is where that one was.
+    moved();
+    changed();
+  }
+
+  void leaveForget() {
+    emit('action', {'id': forgetNo});
+    sureForget = null;
+    moved();
+    changed();
+  }
+
+  Future<void> forget() async {
+    final l = [
+      for (final k in kept)
+        if (k.what.id == sureForget) k.what,
+    ].firstOrNull;
+    if (l == null || held || tooSoon(forgetYes)) return;
+    await perform(forgetYes, () async {
+      if (!await keeper!.forget(l)) {
+        throw const ScError(
+          'forget',
+          0,
+          'It was not deleted: another window has it open or changed it, or '
+              'its file cannot be deleted.',
+        );
+      }
+    });
+    sureForget = null;
+    moved();
+    changed();
+  }
 
   final Disk disk;
   final Recent recent;
@@ -275,6 +357,7 @@ class FoldersModel extends ScreenModel {
   @override
   Future<void> read() async {
     unawaited(_readKnown());
+    unawaited(_readKept());
     while (true) {
       final left = _left = Completer();
       final got = await Future.any([_look(at), left.future]);
@@ -458,6 +541,20 @@ class FoldersModel extends ScreenModel {
   @override
   List<Control> controls() => [
     ...frameControls(),
+    for (final (:what, :there) in kept) ...[
+      if (there ?? true) Control(keptId(what), 'row', 'Open ${what.folder}'),
+      if (what.id != sureForget)
+        Control(
+          forgetId(what),
+          'button',
+          'Delete what waits for ${what.folder ?? 'nobody'}',
+          enabled: !held,
+        )
+      else ...[
+        Control(forgetYes, 'button', 'Delete for good', enabled: !held),
+        const Control(forgetNo, 'button', 'Keep it'),
+      ],
+    ],
     for (final r in known) Control(recentId(r), 'row', 'Open $r'),
     const Control('typed', 'textfield', typedLabel),
     Control('go', 'button', 'Go', enabled: typed.trim().isNotEmpty),
@@ -482,6 +579,15 @@ class FoldersModel extends ScreenModel {
     'repository': holder,
     'typed': typed,
     'recent': known,
+    'kept': [
+      for (final (:what, :there) in kept)
+        {
+          'id': what.id,
+          'repository': what.folder,
+          'files': what.files,
+          'there': there,
+        },
+    ],
     'folders': [
       for (final f in folders ?? const <Folder>[])
         {'id': folderId(f.path), 'path': f.path, 'is_repository': f.isRepo},

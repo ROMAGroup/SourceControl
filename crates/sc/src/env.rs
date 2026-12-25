@@ -74,6 +74,8 @@ pub struct Project {
     pub setup: Vec<String>,
     /// Named commands; `build` and `test` are the ones others look for.
     pub tasks: BTreeMap<String, String>,
+    /// Those that `.sc-env` switches off (`test off`).
+    pub off: Vec<String>,
     /// Folders of build output kept between agents' runs.
     pub cache: Vec<String>,
     /// Which of these were worked out from the files, not written down:
@@ -285,6 +287,10 @@ impl Project {
             }
         }
         // `test off` says there is none; no guess takes its place.
+        p.off = (p.tasks.iter())
+            .filter(|(_, c)| *c == "off")
+            .map(|(n, _)| n.clone())
+            .collect();
         p.tasks.retain(|_, c| c != "off");
         Ok(p)
     }
@@ -418,6 +424,10 @@ pub fn edit_file(root: &Path, word: &str, name: &str, value: Option<&str>) -> Re
             "an entry of {ENV_FILE} is one line; put more in a script and name that"
         ));
     }
+    let (word, name) = match (word, name) {
+        ("task", "build" | "test") => (name, ""),
+        _ => (word, name),
+    };
     let path = root.join(ENV_FILE);
     let _held = crate::files::hold(root)?;
     let old = read_text(&path, FILE_MAX)?.unwrap_or_default();
@@ -430,11 +440,15 @@ pub fn edit_file(root: &Path, word: &str, name: &str, value: Option<&str>) -> Re
     };
     // Entries for one system only are left alone.
     let same = |l: &str| {
-        let (w, rest) = l
-            .trim()
-            .split_once(char::is_whitespace)
-            .unwrap_or((l.trim(), ""));
-        let rest = rest.trim();
+        let cut = |l: &str| {
+            let (a, b) = l.split_once(char::is_whitespace).unwrap_or((l, ""));
+            (a.to_string(), b.trim().to_string())
+        };
+        let (mut w, mut rest) = cut(l.trim());
+        // `task build X` is another way to write `build X`.
+        if w == "task" && ["build", "test"].contains(&cut(&rest).0.as_str()) {
+            (w, rest) = cut(&rest);
+        }
         w == word
             && match word {
                 "var" => rest.split('=').next().map(str::trim) == Some(name),

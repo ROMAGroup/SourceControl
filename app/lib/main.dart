@@ -169,6 +169,8 @@ Future<void> main(List<String> args) async {
         disk,
         o.dumpState ? const [] : recent.all,
       );
+  // A single read leaves no trace.
+  final keeper = o.dumpState ? null : DiskKeeper.of(recent.file?.parent.path);
   final model = AppModel(
     open(repo ?? Directory.current.path),
     screen: o.screen,
@@ -176,13 +178,13 @@ Future<void> main(List<String> args) async {
         ? null
         : await repositoryOf(await disk.real(repo), disk),
     open: open,
-    // A single read leaves no trace.
-    keeper: o.dumpState ? null : DiskKeeper.of(recent.file?.parent.path),
+    keeper: keeper,
     folders: o.dumpState
         ? null
         : FoldersModel(
             disk,
             recent,
+            keeper: keeper,
             make: (folder) => sourceFor(o.sc, folder).init(),
             onEvent: onEvent,
           ),

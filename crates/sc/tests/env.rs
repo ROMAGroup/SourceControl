@@ -212,8 +212,20 @@ fn the_usual_commands_are_worked_out() {
     p.write(".sc-env", "test off\n");
     let v = p.json(&["env", "show", "--json"]);
     assert!(v["tasks"]["test"].is_null() && v["tasks"]["build"].is_string());
+    assert_eq!(v["off"], serde_json::json!(["test"]));
+    assert!(p.ok(&["env"]).contains("test     off"));
     let e = p.fails(&["test"]);
     assert!(e.contains("no test command"), "{e}");
+    // `task build X` is `build X`, whichever way it is said.
+    p.write(".sc-env", "task build one\n# mine\n");
+    p.ok(&["env", "put", "build two"]);
+    let text = || fs::read_to_string(p.root().join(".sc-env")).unwrap();
+    assert_eq!(text(), "build two\n# mine\n");
+    p.ok(&["env", "put", "task build three"]);
+    assert_eq!(text(), "build three\n# mine\n");
+    p.write(".sc-env", "task build one\n# mine\n");
+    p.ok(&["env", "drop", "build"]);
+    assert_eq!(text(), "# mine\n");
     fs::remove_file(p.root().join(".sc-env")).unwrap();
     p.ok(&["env", "init"]);
     let v = p.json(&["env", "show", "--json"]);

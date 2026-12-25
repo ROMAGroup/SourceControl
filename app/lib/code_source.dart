@@ -136,6 +136,7 @@ class Env {
   const Env({
     this.setup = const [],
     this.tasks = const {},
+    this.off = const [],
     this.guessed = const {},
     this.paths = const [],
     this.cache = const [],
@@ -160,6 +161,7 @@ class Env {
         for (final e in (j['tasks']! as Json).entries)
           e.key: e.value! as String,
       },
+      off: j['off'] == null ? const [] : words('off'),
       guessed: words('guessed').toSet(),
       paths: words('paths'),
       cache: words('cache'),
@@ -179,6 +181,9 @@ class Env {
 
   /// `build`, `test` and others, and their commands.
   final Map<String, String> tasks;
+
+  /// Those that `.sc-env` switches off.
+  final List<String> off;
 
   /// Which of them `sc` worked out from the files, not `.sc-env`.
   final Set<String> guessed;
