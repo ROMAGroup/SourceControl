@@ -197,7 +197,8 @@ through only the addresses that need it, or put it behind a VPN, and set
    fill the repository meanwhile, a large push can still be refused half way.
 2. The client offers ids, the host answers which it lacks, and those are sent
    in messages of up to 256 KB. Each object is checked against its id as it
-   arrives and gets its name only when all of it is there.
+   arrives and gets its name only when all of it is there. Approvals and
+   check results go the same way after them, named by commit and contents.
 3. The objects wait in a directory of their own (`uploads/<n>`), where no
    other request looks. When the client says it is done, a job lets the
    repository judge them by its own rules (docs/governance.md) where they lie,
@@ -244,7 +245,8 @@ the working copy's objects, checks every id again and hands it to the
 ordinary pull. A host that sends wrong objects changes nothing here. The host
 says first how many objects it has for you and their bytes; `sc` takes only
 objects it asked for, each once, and no more than that. It does not judge
-whether that is too much: a host can hold more than your disk.
+whether that is too much: a host can hold more than your disk. The current
+branch comes last, so a clone that was stopped goes on when it is run again.
 
 **When it breaks.** `sc` connects again, 7 times with growing pauses (two
 minutes in all), and the tries count anew whenever something arrived for good.
@@ -255,12 +257,46 @@ after its last bytes, or after 10 minutes if none came, and gives its room
 back. The same push from two connections at once: the later one goes on, the
 other is told that it is over.
 
+**Requests that need much memory** (a fetch of more than 500 commits, a
+landing, a lock, a change to the queue) run two at a time on the whole host.
+The others wait up to 30 seconds and then try again; a small pull never waits
+for them.
+
 **What it counts as.** Bytes on the wire count against the limits of the token,
 person, address and repository: 4 GB at once for a person, then 64 MB a
 second; a transfer that is over is slowed, not refused. Asking which of 16,384
 objects are there counts like a push, and fewer in proportion. Stored bytes count
 against both sizes, and each object 4096 bytes more, since the smallest file
-takes that on disk.
+takes that on disk. Each commit's approvals, and its check results, are a file
+too and count the same way.
+
+## Approvals and check results
+They belong to a commit and are stored beside it, one line each. There may be
+as many as there are commits; only what one commit has is bounded, or anybody
+who may push could fill the repository with them.
+
+**What is taken.** An approval has a real signature by the key it names, over
+this commit in this repository. A check result reads as one, and if it is
+signed the signature is real. Whoever sends one that is not, or more than 1 MB
+of a kind for one commit, has the push refused and nothing of it stored.
+Whether a record counts is judged where it is used
+([governance.md](governance.md)). A clone does not judge them: what a host has
+from before stops nobody.
+
+**Places for one commit.** Who is named in the rules on `main` has places that
+nobody else can take:
+
+| Records | Places for each commit |
+|---------|------------------------|
+| Approvals of a person whom `main`'s rules list, for one branch | 16, and 2 MB; the newest stay |
+| Results of a runner whom `main`'s rules list | 256, and 2 MB; the newest of each kind of check stay |
+| All others together, of each kind | 64, and 256 KB; those that count by the rules of their branch stay first, then the newest results and the first approvals |
+
+The rules of a branch that `main` protects count like `main`'s. A push says how
+many of its records found no place. **One gap:** an approver whom only the
+rules of a branch name that `main` does not protect shares the 64 places with
+everybody that branch's rules name. Whoever can change that branch can fill
+them. Protect the branch in `main`'s rules (`branch <name>`) and it has its own.
 
 ## The data directory
 One directory holds everything: `--data DIR` or `SC_HOST_DATA`, an absolute
@@ -546,6 +582,54 @@ sc-host jobs cancel 12
   person. More is refused with "try again later".
 - **Stopping** takes no new jobs, waits for the running ones for a set time and
   gives the rest back without counting the try.
+
+## How large a repository may get
+Measured with `cargo run --release -p sc-host --example years` on 2026-12-25
+(4 shared cores, one run each, host and `sc` in one program on this machine, no
+network between them). Every commit has a check result.
+
+| Step | 5,000 commits, 1,000 branches, 12,500 files, 1,500 locks | 20,000 commits, 5,000 branches, 50,000 files, 5,000 locks |
+|------|------:|------:|
+| Clone | 8.3 s | 59 s |
+| Pull after a long time (99 of 100 commits are new) | 6.6 s | 34 s |
+| Pull when nothing is new | 0.1 s | 0.2 s |
+| Push one commit | 0.4 s | 1.1 s |
+| Push a tenth of the commits, made without a network | 0.6 s | 1.7 s |
+| Land them | 0.1 s | 0.3 s |
+| The lander's first copy | 9.7 s | 46 s |
+| The lander, after one branch moved | 0.7 s | 3.3 s |
+| Take the locks | 0.1 s | 0.2 s |
+| `sc evidence` of the last 100 commits | 1.7 s | 21 s |
+| First backup | 6.4 s | 29 s |
+| Next backup | 0.5 s | 1.6 s |
+| Restore | 7.6 s | 30 s |
+
+With 40,000 branches and 40,000 locks (1,000 commits) each step also worked:
+push one commit 1.2 s, clone 9 s. Nothing larger was tried.
+
+**What still has an end:**
+
+| What | How many |
+|------|----------|
+| Files in one commit | 1,000,000. More are refused, or a few directories inside each other could be millions of millions. While the host judges a push it needs about 0.7 MB of memory for 1,000 of them (measured with 500,000: 350 MB, 2.3 s), for up to four pushes at a time |
+| Locks at the same time | the table may have 8 MB: more than 40,000 with short paths. Then the host says to unlock some |
+| Changes waiting in the queue | 1,000 ([queue.md](queue.md)) |
+| Directory with its names, in one object | 64 MB: about 700,000 names in one directory |
+| Branches | the list may have 64 MB: about 500,000. Computed, not tried |
+| Approvals and check results | none, but for the places of one commit above |
+
+**What grows with the whole and not with the change:** each push reads all
+names in its newest commit (about 4 ms for 1,000 files) and writes the list of
+branches anew; each lock writes the table of locks anew; `sc locks --log` and
+`sc queue log` read all of their log; `sc evidence` reads all files' names for
+each commit that it lists. None of these grows faster than the repository.
+
+**Memory of the host:** 200 MB while it works out a clone of 20,000 commits,
+which two do at a time, and about 25 MB for each clone that is being sent. Where
+it runs without the systemd unit, set `MALLOC_ARENA_MAX=2` on Linux: without it
+eight such clones at once left the program with 1.2 GB, with it 0.6 GB. Past
+about 100,000 commits give it more than the 4 GB of the unit; that is
+computed, not tried.
 
 ## Speed
 `cargo run --release -p sc-host --example bench`. Numbers are in the pull

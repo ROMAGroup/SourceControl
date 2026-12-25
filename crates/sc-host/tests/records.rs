@@ -21,7 +21,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering::SeqCst};
 use std::time::Duration;
 use tokio::runtime::Runtime;
 
@@ -306,7 +306,7 @@ fn t390_a_history_has_as_many_records_as_it_has() {
 
 /// Passes bytes on, and breaks every connection after `each` of them came from
 /// the host or went to it.
-fn breaks_every(port: u16, each: usize, broke: Arc<AtomicUsize>) -> u16 {
+fn breaks_every(port: u16, each: i64, broke: Arc<AtomicUsize>) -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let here = l.local_addr().unwrap().port();
     std::thread::spawn(move || {
@@ -314,15 +314,13 @@ fn breaks_every(port: u16, each: usize, broke: Arc<AtomicUsize>) -> u16 {
             let (Ok(a), Ok(b)) = (a, TcpStream::connect(("127.0.0.1", port))) else {
                 return;
             };
-            let left = Arc::new(AtomicUsize::new(each));
+            let left = Arc::new(AtomicI64::new(each));
             for (mut from, mut to) in [(a.try_clone().unwrap(), b.try_clone().unwrap()), (b, a)] {
                 let (left, broke) = (left.clone(), broke.clone());
                 std::thread::spawn(move || {
                     let mut buf = [0; 8192];
                     while let Ok(n @ 1..) = from.read(&mut buf) {
-                        let before =
-                            left.fetch_update(SeqCst, SeqCst, |l| Some(l.saturating_sub(n)));
-                        if before.unwrap() <= n {
+                        if left.fetch_sub(n as i64, SeqCst) <= n as i64 {
                             broke.fetch_add(1, SeqCst);
                             break;
                         }
@@ -617,7 +615,7 @@ fn t391_a_newer_result_that_counts_finds_a_place() {
     // Of other rules, or from the future: they count for nothing.
     let junk = |k: u64| {
         let mut r = result(&a, &tip, now() + 100_000 + k);
-        if k % 2 == 0 {
+        if k.is_multiple_of(2) {
             r.time = now();
             r.checks[0].ms = k;
             r.checks[0].command = "false".into();
