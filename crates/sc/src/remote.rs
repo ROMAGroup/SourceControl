@@ -9,8 +9,8 @@ use crate::host::{Address, Client, HostError, Offered, PORT, Wanted};
 use crate::hosts::Known;
 use crate::packet::{self, Kind, PIECE_HEADER, Piece};
 use crate::repo::{
-    Absorbed, Accept, By, FileLock, Incoming, LockEvent, Named, Outbound, Outgoing, Repo,
-    RepoError, SEALED, SyncResult,
+    Absorbed, Accept, By, Elsewhere, FileLock, Incoming, LockEvent, Named, Outbound, Outgoing,
+    Repo, RepoError, SEALED, SyncResult,
 };
 use crate::ring::{self, Choice, Kept, Me, Person, Ring};
 use crate::sync::{
@@ -22,6 +22,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+mod branches;
 mod landing;
 pub use landing::Landing;
 
@@ -68,6 +69,11 @@ pub enum RemoteError {
     /// A setting or address.
     #[error("{0}")]
     Setup(String),
+    /// Others changed the list each time first.
+    #[error(
+        "NOT done: others sent private files or a list of who can read them in between, {0} times one after the other. Nothing of yours is there, and nothing you wanted to change about who can read them counts. Run it again; if somebody does that on purpose, who runs the host can keep them off it (`sc-host account off`)"
+    )]
+    Overtaken(u32),
 }
 
 impl RemoteError {
@@ -83,6 +89,7 @@ impl RemoteError {
                 _ => 2,
             },
             RemoteError::PrivateFirst(_) => 2,
+            RemoteError::Overtaken(_) => 3,
             RemoteError::Host(e) if e.lasting() => 2,
             RemoteError::Host(
                 HostError::Unreachable(_) | HostError::Nowhere { .. } | HostError::Silent,
@@ -139,6 +146,11 @@ pub(super) enum Which {
     /// Every one; with the encrypted private files or without.
     All { sealed: bool },
 }
+
+/// Tries to send private files or a list of who can read them on top of what
+/// others sent meanwhile. Somebody can send lists without a pause, to keep who
+/// takes them out from being first; each try is a new chance.
+const TRIES: u32 = 20;
 
 /// Commits a fetch names as here already. What others are here is offered
 /// again, and not taken.
@@ -349,11 +361,11 @@ impl Remote {
     ) -> Result<SyncResult> {
         match self.push_branch(repo, branch, false) {
             Err(RemoteError::PrivateFirst(commits)) => {
-                let v = v.ok_or(RepoError::NeedVault(commits.len()))?;
+                let v = v.ok_or(RepoError::OnlyInVault)?;
                 let sent = self.send_private(repo, &commits, by, v, None, false)?;
                 let mut done = self.push_branch(repo, branch, true)?;
                 done.private = commits.len();
-                done.notes = sent.notes;
+                done.notes.splice(0..0, sent.notes);
                 Ok(done)
             }
             done => done,
@@ -418,7 +430,7 @@ impl Remote {
                 if part.more && part.events.is_empty() {
                     return Err(HostError::Strange("a log without an end").into());
                 }
-                all.extend(part.events.into_iter().map(LockEvent::cleaned));
+                all.extend(part.events);
                 if !part.more {
                     return Ok(all);
                 }
@@ -524,7 +536,7 @@ impl Remote {
             mine: Some(me.public),
             ..Done::default()
         };
-        let mut tries = 5;
+        let mut tries = 0;
         loop {
             let found = self.take_private(repo, by, v, None)?;
             out.notes.extend(self.said(repo, v, &found)?);
@@ -579,6 +591,19 @@ impl Remote {
                     "the host does not have the list of who can read the private files, and only a person sends it: `sc push` by a person first, with the vault".into(),
                 ));
             }
+            if let Some(k) = &had
+                && let Some(mut other) = repo.elsewhere(&me, k)?
+            {
+                let key = |r: &Ring, n: &String| r.members.get(n).map(|m| m.key);
+                (other.strange).retain(|n| key(&ring, n) == key(&k.ring, n));
+                // Their own key says that their list is meant for here.
+                if !begin && !other.strange.is_empty() {
+                    return Err(RemoteError::Setup(from_a_copy(&other, &me)));
+                }
+                if tries == 0 {
+                    out.notes.push(another_list(&other));
+                }
+            }
             if ring.too_many() {
                 ring.thin(&repo.used_keys()?).map_err(RepoError::from)?;
             }
@@ -627,14 +652,19 @@ impl Remote {
                 repo.note_sent(&sent)?;
                 return Ok(out);
             }
-            tries -= 1;
+            tries += 1;
             // Someone else's came first: ours goes on top of it.
             let moved = now != before || repo.sealed_parent()? != before;
-            if let Some(e) = e
-                && (tries == 0 || !moved)
-            {
-                return Err(e);
+            match e {
+                Some(e) if !moved => return Err(e),
+                _ if tries == TRIES => return Err(RemoteError::Overtaken(TRIES)),
+                _ => {}
             }
+            // Two who both begin again at once would meet again.
+            let mut rnd = [0u8; 1];
+            let _ = getrandom::fill(&mut rnd);
+            let longest = u64::from(tries.saturating_sub(2).min(8)) * 100;
+            std::thread::sleep(Duration::from_millis(longest * u64::from(rnd[0]) / 255));
         }
     }
 
@@ -761,7 +791,7 @@ impl Remote {
             private_skipped: 0,
             no_place: done.no_place,
             locked: None,
-            notes: Vec::new(),
+            notes: crate::repo::yes_notes(&done.yes_brought),
         })
     }
 
@@ -1037,6 +1067,36 @@ fn mended(repo: &Repo, branch: &str, v: &Vault, locked: &mut Option<String>) -> 
         ));
     }
     Ok(())
+}
+
+/// The list this person goes by is not from here, for them to see.
+fn another_list(other: &Elsewhere) -> String {
+    let mut said = Vec::new();
+    if !other.new.is_empty() {
+        said.push(format!("lets {} read as well", other.new.join(", ")));
+    }
+    if !other.gone.is_empty() {
+        said.push(format!("leaves out {}", other.gone.join(", ")));
+    }
+    format!(
+        "private files: this host had an older list of who can read them, and gets yours now, which {}. That is so after an older backup was put back. If it is wrong, `sc private members` shows yours",
+        said.join(" and ")
+    )
+}
+
+/// The same when somebody is on it on no word that counts here: nothing goes to
+/// them before the person has said so in this repository.
+fn from_a_copy(other: &Elsewhere, me: &Me) -> String {
+    let who = other.strange.join(", ");
+    let mut s = format!(
+        "nothing was sent: the list of who can read the private files that you go by lets {who} read, and nobody here let them in. Did you accept somebody in another copy of this repository? The two have the same id, so that counts here too. If {who} may read what is here: `sc private accept {}` (your own key) says so. If not: `sc private remove` for each of them",
+        me.public
+    );
+    if !other.gone.is_empty() {
+        let gone = other.gone.join(", ");
+        s += &format!(", then `sc private share` for {gone}, whom that list leaves out");
+    }
+    s
 }
 
 /// Why this person cannot read a repository's private files yet.

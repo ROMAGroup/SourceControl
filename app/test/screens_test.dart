@@ -8,10 +8,15 @@ import 'dart:ui' show Tristate;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:sc_app/agents_model.dart';
+import 'package:sc_app/agents_source.dart';
 import 'package:sc_app/app_model.dart';
 import 'package:sc_app/branches_model.dart';
 import 'package:sc_app/main.dart';
+import 'package:sc_app/model.dart';
+import 'package:sc_app/parts.dart';
 import 'package:sc_app/sc_source.dart';
+import 'package:sc_app/theme.dart';
 
 import 'helpers.dart';
 
@@ -212,6 +217,189 @@ void main() {
     await m.branches.go();
     expect(repo.did, isEmpty);
   });
+
+  testWidgets('in a wide window a double click on a row leaves it open', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    var now = fixedClock();
+    final seen = <String>[];
+    Future<void> check(
+      Screen screen,
+      FakeScSource repo,
+      String row,
+      String? Function(AppModel m) open,
+    ) async {
+      final m = AppModel(
+        modelsOf(
+          repo,
+          clock: () => now,
+          onEvent: seen.add,
+          agents: FakeAgentsSource(
+            runsValue: [
+              AgentRun.fromJson(const {
+                'id': 'r1',
+                'harness': 'claude',
+                'task': 'a task',
+                'outcome': 'done',
+                'branch': 'agent/r1',
+                'base': 'aaaa',
+                'private': false,
+                'started': 1766383200,
+              }),
+            ],
+          ),
+        ),
+        screen: screen,
+      );
+      await tester.pumpWidget(ScApp.all(key: UniqueKey(), app: m));
+      await m.refresh();
+      await tester.pumpAndSettle();
+      final where = tester.getRect(at(row)).center;
+      Future<void> press(int after) async {
+        now = now.add(Duration(milliseconds: after));
+        await tester.tapAt(where);
+        await tester.pumpAndSettle();
+      }
+
+      await press(5000);
+      expect(open(m), isNotNull, reason: row);
+      seen.clear();
+      await press(200);
+      expect(open(m), isNotNull, reason: '$row, twice');
+      expect(seen.single, allOf(contains('ignored'), contains(row)));
+      // A press of its own closes it, and twice there leaves it closed.
+      await press(1000);
+      expect(open(m), isNull, reason: '$row, later');
+      await press(200);
+      expect(open(m), isNull, reason: '$row, closed twice');
+    }
+
+    await check(
+      Screen.branches,
+      repoOf(),
+      'on:$theirs',
+      (m) => m.branches.selected,
+    );
+    await check(
+      Screen.agents,
+      repoOf(),
+      AgentsModel.runId('r1'),
+      (m) => m.agents.selected,
+    );
+    final first = Commit(
+      id: 'c' * 64,
+      message: 'First',
+      by: 'sam',
+      time: 1766383200,
+    );
+    final work = FakeScSource(
+      statusValue: const Status(
+        branch: 'main',
+        head: 'aaaa',
+        merging: null,
+        root: '/games/one',
+        changes: [
+          Change(path: 'a.txt', change: 'modified', visibility: 'public'),
+        ],
+      ),
+      commits: [first],
+      details: {first.id: CommitDetail(commit: first, changes: const [])},
+    );
+    await check(
+      Screen.changes,
+      work,
+      'change:a.txt',
+      (m) => m.changes.selected,
+    );
+    await check(
+      Screen.changes,
+      work,
+      ChangesModel.commitId(first.id),
+      (m) => m.changes.openCommit,
+    );
+  });
+
+  test('a branch that needs the vault says so, and is not merged', () async {
+    final repo = repoOf()
+      ..others = const [
+        Forecast(branch: 'topic', tip: 'bbbb', outcome: 'needs-vault'),
+      ];
+    final m = appOf(repo, screen: Screen.branches);
+    await m.refresh();
+    await m.branches.select('topic');
+    expect(m.branches.canMerge, isFalse);
+    for (final way in [
+      'sc private setup',
+      'SC_VAULT_DIR',
+      'sc private share',
+    ]) {
+      expect(m.branches.mergeWords, contains(way));
+    }
+    expect(
+      m.branches.controls().map((c) => c.label),
+      contains('topic, needs the vault'),
+    );
+    await m.branches.merge();
+    expect(repo.did, isEmpty);
+  });
+
+  test('two names that differ in case are to be told apart first', () async {
+    final repo = repoOf()
+      ..others = const [
+        Forecast(
+          branch: 'topic',
+          tip: 'bbbb',
+          outcome: 'same-name',
+          conflicts: ['New.txt', 'new.txt'],
+        ),
+      ];
+    final m = appOf(repo, screen: Screen.branches);
+    await m.refresh();
+    await m.branches.select('topic');
+    expect(m.branches.canMerge, isFalse);
+    expect(m.branches.mergeWords, contains('New.txt and new.txt'));
+    expect(m.branches.mergeWords, contains('Rename one of them'));
+    expect(
+      m.branches.controls().map((c) => c.label),
+      contains('topic, needs a new name'),
+    );
+    await m.branches.merge();
+    expect(repo.did, isEmpty);
+  });
+
+  for (final (outcome, badgeWords) in [
+    ('needs-vault', 'needs the vault'),
+    ('same-name', 'needs a new name'),
+  ]) {
+    testWidgets('$outcome is in the colour of what needs a look', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(1204, 760);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final repo = repoOf()
+        ..others = [
+          Forecast(
+            branch: 'topic',
+            tip: 'bbbb',
+            outcome: outcome,
+            conflicts: const ['A', 'a'],
+          ),
+        ];
+      final m = appOf(repo, screen: Screen.branches);
+      await tester.pumpWidget(ScApp.all(app: m));
+      await m.refresh();
+      await m.branches.select('topic');
+      await tester.pumpAndSettle();
+      final badge = find.widgetWithText(Badge, badgeWords);
+      expect(tester.widget<Badge>(badge).color, Tokens.light.review);
+      final words = tester.widget<Text>(find.text(m.branches.mergeWords));
+      expect(words.style!.color, Tokens.light.review);
+    });
+  }
 
   test('an error about a file goes with the file', () async {
     final repo = repoOf()..patches = _Broken();
@@ -921,7 +1109,6 @@ void main() {
   );
 }
 
-/// A repository whose rules refuse every merge.
 /// What it does takes three seconds, and may be refused.
 class _Long extends FakeScSource {
   _Long(this.refuse) : super(statusValue: repoOf().statusValue) {
@@ -954,6 +1141,7 @@ class _Long extends FakeScSource {
   }
 }
 
+/// A repository whose rules refuse every merge.
 class _Refuses extends FakeScSource {
   _Refuses() : super(statusValue: repoOf().statusValue) {
     others = repoOf().others;

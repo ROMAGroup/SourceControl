@@ -104,15 +104,23 @@ pub(super) fn same_holder(a: &By, b: &By) -> bool {
 
 pub(super) fn clean(s: &str, max: usize) -> String {
     s.chars()
-        .filter(|c| !c.is_control() && !crate::text::is_format_char(*c))
+        .filter(|c| !crate::text::is_hidden(*c))
         .take(max)
         .collect()
+}
+
+/// A file's name to show: as it is if a repository can have it.
+pub(super) fn clean_path(p: &str) -> String {
+    match check_stored_path(p) {
+        Ok(()) => p.into(),
+        Err(_) => clean(p, MAX_OBJECT_NAME),
+    }
 }
 
 impl LockEvent {
     /// Fit to be shown to someone who did not write it.
     pub(crate) fn cleaned(mut self) -> LockEvent {
-        self.path = clean(&self.path, MAX_OBJECT_NAME);
+        self.path = clean_path(&self.path);
         self.action = clean(&self.action, MAX_NAME);
         self.by = clean_by(&self.by);
         self.holder = self.holder.as_ref().map(clean_by);
@@ -127,9 +135,12 @@ fn clean_note(note: &str) -> String {
 }
 
 /// Names read back from the shared repository are shown to every reader,
-/// so they are cleaned like notes (RL-13).
+/// so they are cleaned (RL-13), of just what `sc` leaves out of a name it is
+/// told: they are compared, and whoever holds a lock must stay its holder.
 pub(super) fn clean_by(b: &By) -> By {
-    let f = |o: &Option<String>| o.as_ref().map(|s| clean(s, MAX_NAME));
+    let shown = |c: &char| !c.is_control() && !crate::text::is_format_char(*c);
+    let f = |s: &String| s.chars().filter(shown).take(MAX_NAME).collect();
+    let f = |o: &Option<String>| o.as_ref().map(f);
     By {
         person: f(&b.person),
         agent: f(&b.agent),

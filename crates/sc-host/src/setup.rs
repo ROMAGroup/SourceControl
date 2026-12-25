@@ -120,7 +120,7 @@ pub fn about(dir: &DataDir) -> Result<Option<About>> {
 pub fn set_up(dir: &DataDir, about: &About, now_ms: i64) -> Result<Files> {
     let bad = |e: sc::remote::RemoteError| AccountError::Bad(e.to_string());
     sc::hosts::check_name(&about.name).map_err(bad)?;
-    if about.at.is_empty() || about.at.len() > 8 {
+    if about.at.is_empty() || about.at.len() > sc::hosts::ADDRESSES {
         return Err(AccountError::Bad(
             "say where people reach this host, with --at, up to 8 times".into(),
         ));

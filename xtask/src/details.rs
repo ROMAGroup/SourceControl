@@ -49,8 +49,15 @@ const KNOWN: &[&str] = &[
     "8.8.4.17",
 ];
 
-/// The same for IPv6: public name servers, and a block set aside.
-const V6_KNOWN: &[&str] = &["2001:0:1::1", "2606:4700::1111", "2001:4860:4860::8888"];
+/// The same for IPv6: public name servers, a block set aside, and two that
+/// `net.rs` must refuse.
+const V6_KNOWN: &[&str] = &[
+    "2001:0:1::1",
+    "2606:4700::1111",
+    "2001:4860:4860::8888",
+    "fc00::1",
+    "fd12::1",
+];
 
 /// Names of users in examples, also before a host in an address that `sc`
 /// refuses.
@@ -119,24 +126,49 @@ fn own_address(word: &str) -> bool {
     if four {
         return !KNOWN.contains(&v4) && v4.parse().is_ok_and(|ip| !is_example(ip));
     }
-    // Of IPv6 only what a machine has: a global or a private one. Code is
-    // full of short things with two colons.
-    word.matches(':').count() >= 3
-        && word.parse::<std::net::Ipv6Addr>().is_ok_and(|a| {
-            let first = a.segments()[0];
-            (0x2000..0x3000).contains(&first) && !is_example(a.into())
-                || (0xfc00..0xfe00).contains(&first)
-        })
-        && !V6_KNOWN.contains(&word)
+    // Of IPv6 only what a machine has: a global or a private one, which begins
+    // with four digits. Code is full of short things with two colons (`a::b`),
+    // and none of them does.
+    word.parse::<std::net::Ipv6Addr>().is_ok_and(|a| {
+        let first = a.segments()[0];
+        (0x2000..0x3000).contains(&first) && !is_example(a.into())
+            || (0xfc00..0xfe00).contains(&first)
+    }) && !V6_KNOWN.contains(&word)
 }
 
-/// The user in a path to someone's own folder.
-fn user_in<'a>(line: &'a str, folder: &str) -> Option<&'a str> {
-    let rest = &line[line.find(folder)? + folder.len()..];
-    let end = rest
-        .find(|c: char| !(c.is_alphanumeric() || "._-".contains(c)))
-        .unwrap_or(rest.len());
-    (end > 0).then(|| &rest[..end])
+/// The users in all paths of a line to someone's own folder.
+fn users_in<'a>(line: &'a str, folder: &'a str) -> impl Iterator<Item = &'a str> {
+    line.split(folder).skip(1).filter_map(|rest| {
+        let end = rest
+            .find(|c: char| !(c.is_alphanumeric() || "._-".contains(c)))
+            .unwrap_or(rest.len());
+        (end > 0).then(|| &rest[..end])
+    })
+}
+
+/// The text of a file. Windows' own programs write UTF-16, where each letter
+/// has a zero beside it: without a mark in front it is known by that.
+fn text_of(bytes: &[u8]) -> String {
+    let zeros = |from: usize| {
+        bytes
+            .iter()
+            .skip(from)
+            .step_by(2)
+            .filter(|b| **b == 0)
+            .count()
+    };
+    let half = bytes.len() / 2;
+    let little = bytes.starts_with(&[0xff, 0xfe]) || half > 0 && zeros(1) * 10 >= half * 7;
+    let big = bytes.starts_with(&[0xfe, 0xff]) || half > 0 && zeros(0) * 10 >= half * 7;
+    if little == big {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let two = |b: &[u8; 2]| match little {
+        true => u16::from_le_bytes(*b),
+        false => u16::from_be_bytes(*b),
+    };
+    let all: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(two).collect();
+    String::from_utf16_lossy(&all)
 }
 
 /// What of a real machine or person is in `text`.
@@ -171,7 +203,7 @@ fn look(text: &str, own_words: &[String]) -> Vec<Found> {
             say("a name from someone's own network");
         }
         for folder in ["/home/", "/Users/", "\\Users\\", "\\\\Users\\\\"] {
-            if user_in(line, folder).is_some_and(|u| !USERS.contains(&u.to_lowercase().as_str())) {
+            if users_in(line, folder).any(|u| !USERS.contains(&u.to_lowercase().as_str())) {
                 say("a user's own folder");
                 break;
             }
@@ -221,8 +253,11 @@ pub fn check(files: &[String]) -> Result<bool, String> {
             .filter(|p| !p.is_empty())
         {
             let p = String::from_utf8_lossy(p).into_owned();
+            // Of a link Git keeps where it leads to, not what is there.
+            if let Ok(to) = std::fs::read_link(&p) {
+                texts.push((p, to.to_string_lossy().into_owned().into_bytes()));
             // One that is deleted here but not committed so has no text.
-            if Path::new(&p).is_file() {
+            } else if Path::new(&p).is_file() {
                 texts.push((p.clone(), read(&p)?));
             }
         }
@@ -238,7 +273,7 @@ pub fn check(files: &[String]) -> Result<bool, String> {
     }
     let mut clean = true;
     for (name, bytes) in &texts {
-        let mut found = look(&String::from_utf8_lossy(bytes), &own);
+        let mut found = look(&text_of(bytes), &own);
         // A path is public too.
         found.extend(look(name, &own).into_iter().map(|(_, what)| (0, what)));
         for (line, what) in found {
@@ -256,7 +291,7 @@ pub fn check(files: &[String]) -> Result<bool, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::look;
+    use super::{look, text_of};
 
     fn kinds(line: &str) -> usize {
         look(line, &[]).len()
@@ -273,10 +308,14 @@ mod tests {
             format!("listen 192.168.{}", "0.17"),
             format!("on 2a02:{}::4", "1:2:3"),
             format!("on fd12:3456:789a::{}", "1"),
+            format!("on 2a02:{}::4 or", "26f0"),
+            format!("on fd77::{}", "1"),
             format!("ssh tower.{}", "lan"),
             format!("https://nas.tail1234.ts.{}:7420", "net"),
             format!("cd /home/{}/work", "somebody"),
             format!("cd /Users/{}/work", "Somebody"),
+            format!("cp /home/example/x /home/{}/x", "somebody"),
+            format!("cp /home/{{user}}/x /home/ada/x /home/{}/x", "somebody"),
             format!(r"C:\Users\{}\work", "somebody"),
             format!(r"C:\\Users\\{}\\work", "somebody"),
         ] {
@@ -295,9 +334,27 @@ mod tests {
             "std::collections::hash_map::Entry at 12:30:45 a::b::c::d",
             "version 1.2.3 and 1.2.3.4.5, local, src/local/lan.rs, .sc/local/remote",
             "sc://token@host/game, `sc://...`, tools/setup.local, .env.local",
-            "sha 2001:abcz and dead:beef",
+            "sha 2001:abcz and dead:beef, fade::out, 2024::x, b::fd12",
         ] {
             assert_eq!(look(l, &[]), [], "{l}");
+        }
+    }
+
+    #[test]
+    fn a_file_in_utf_16_is_read_as_text() {
+        let line = format!("PATH=C:\\Users\\{}\\bin\r\nx", "somebody");
+        let little: Vec<u8> = line.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let big: Vec<u8> = line.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        for all in [
+            little.clone(),
+            big.clone(),
+            [&[0xff, 0xfe], &little[..]].concat(),
+            [&[0xfe, 0xff], &big[..]].concat(),
+        ] {
+            assert_eq!(look(&text_of(&all), &[]).len(), 1, "{all:?}");
+        }
+        for other in [&b""[..], b"a", b"\0", &[0; 40], "é 日本".as_bytes()] {
+            assert_eq!(text_of(other), String::from_utf8_lossy(other));
         }
     }
 

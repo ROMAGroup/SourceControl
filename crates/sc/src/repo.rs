@@ -41,18 +41,22 @@ mod git;
 pub(crate) use git::{for_git, git as git_command};
 mod graph;
 mod held;
+mod kept;
 mod known;
 mod lander;
 mod locks;
 mod moves;
 mod parcel;
 mod queue;
+mod readable;
 mod records;
+mod removed;
 mod restore;
 mod sealed;
 mod shape;
 mod spelling;
 mod stream;
+mod unseen;
 mod whole;
 pub(crate) use git::Mirror;
 pub use git::{BridgedBranch, ExportResult, GitOrigin, ImportOpts, ImportResult, tidy};
@@ -65,10 +69,12 @@ pub use queue::{
     Blocked, Clash, Entry as QueueEntry, Live, QueueEvent, QueueState, QueueStatus, Trying, Why,
 };
 pub use records::{Named, Outbound, Records};
+pub use removed::{Ended, Removed};
 pub use restore::Restored;
-pub use sealed::{Absorbed, Accept, SEALED, Sent};
+pub use sealed::{Absorbed, Accept, Elsewhere, SEALED, Sent};
 use spelling::{AnyCase, Folders, Names, respell, under_any_case};
 use stream::{ChangedFile, Target, To, Was};
+use unseen::Private;
 pub use whole::ids_in;
 
 /// Directory holding repository data, at the repository root.
@@ -156,7 +162,7 @@ pub enum RepoError {
     RulesOpen(Vec<String>),
     /// A branch would get rules that let everyone read what its rules kept
     /// closed, by another way than a commit here.
-    #[error("refused: this gives {branch} rules that make public {}, and no commit it brings says that a person agreed. {} {}", .opens.join(", "), if *.is_new { format!("There is no {branch} yet, and none was made.") } else { format!("{branch} stays as it is.") }, if *.served { "A host takes no flag for this, only what is in a commit: a person who agrees puts the rule back in one commit, makes the change again in the next with `sc commit --allow-exposure`, and pushes both" } else if *.agent { "A person has to run this, with --allow-exposure if they agree" } else { "If you agree, run it again with --allow-exposure" })]
+    #[error("refused: this gives {branch} rules that make public {}, and no commit it brings says that a person agreed, or that was taken back since. {} {}", .opens.join(", "), if *.is_new { format!("There is no {branch} yet, and none was made.") } else { format!("{branch} stays as it is.") }, if *.served { "A host takes no flag for this, only what is in a commit: a person who agrees puts the rule back in one commit, makes the change again in the next with `sc commit --allow-exposure`, and pushes both" } else if *.agent { "A person has to run this, with --allow-exposure if they agree" } else { "If you agree, run it again with --allow-exposure" })]
     RulesArrive {
         /// Which branch.
         branch: String,
@@ -186,23 +192,43 @@ pub enum RepoError {
         /// An agent asked.
         agent: bool,
     },
-    /// Private files exist but no vault is configured.
+    /// The commit has private files but no vault is configured. Only where
+    /// `--skip-private` is a way on; elsewhere [`RepoError::OnlyInVault`].
     #[error(
         "{0} private file(s) need the vault: `sc private setup` makes one (docs/private-files.md), or set SC_VAULT_DIR and SC_VAULT_KEY_FILE, or pass --skip-private to leave them out of this commit"
     )]
     NeedVault(usize),
+    /// The same for the commit that ends a merge, which has no such option.
+    #[error(
+        "the files are merged, but the commit needs private files that you cannot open here. Leave those as they are with `sc commit --skip-private`, or drop the merge with `sc merge --abort`. To open them: {OPEN_VAULT}. Then run `sc commit`"
+    )]
+    MergeNeedsVault,
+    /// What this has to read or write is only in the vault.
+    #[error("this needs private files that are only in the vault: {OPEN_VAULT}. Then run it again")]
+    OnlyInVault,
+    /// A commit to go to has other private files than the ones here (so
+    /// many), and without the vault nothing says which.
+    #[error(
+        "the private files of {0} differ from the {1} here, and only the vault tells how. Nothing was changed. To go on: {OPEN_VAULT}. Then run it again"
+    )]
+    PrivateDiffer(String, usize),
     /// This vault does not have the private files of a commit. `true`: this
     /// person can read others of the repository.
     #[error(
-        "the private files of commit {} are locked for you: {}. To commit public files next to them all the same: --skip-private", &.0[..12], if *.1 { CANNOT_OPEN } else { "`sc pull` once someone who can read them ran `sc private share` for you (docs/private-files.md)" }
+        "the private files of commit {} are locked for you: {}", &.0[..12], lets_in(*.1)
     )]
     NotShared(String, bool),
+    /// The same for a commit, where `--skip-private` is a way on.
+    #[error(
+        "the private files of commit {} are locked for you: {}. To commit public files next to them all the same: --skip-private", &.0[..12], lets_in(*.1)
+    )]
+    CommitLocked(String, bool),
     /// One side of a merge has private files that this person cannot open.
     /// Taken for deleted, they would go from the other side as well.
     #[error(
-        "the private files of commit {} are locked for you, so this merge would take yours away: {CANNOT_OPEN}. {}Nothing was changed", &.0[..12], .1.as_ref().map_or_else(String::new, |b| format!("That commit is on {b}: run it there (`sc switch {b}`), then merge again. "))
+        "the private files of commit {} are locked for you, so this merge would take yours away: {}. {}Nothing was changed", &.0[..12], lets_in(*.2), .1.as_ref().map_or_else(String::new, |b| format!("That commit is on {b}: run it there (`sc switch {b}`), then merge again. "))
     )]
-    MergesLocked(String, Option<String>),
+    MergesLocked(String, Option<String>, bool),
     /// Nothing changed.
     #[error("nothing to commit: the working tree matches {0}")]
     NothingToCommit(String),
@@ -246,6 +272,18 @@ pub enum RepoError {
     /// Told to end before it was done (`sc queue run`): it decided nothing.
     #[error("stopped before it was done; nothing was decided")]
     Stopped,
+}
+
+/// How somebody comes to read private files that they cannot open here.
+pub const OPEN_VAULT: &str = "`sc private setup` makes a vault, or set SC_VAULT_DIR and SC_VAULT_KEY_FILE; if you were not let in yet, someone who can read them runs `sc private share` for you, and you run `sc pull` (docs/private-files.md)";
+
+/// What gets a person the private files of a commit that their vault cannot
+/// open. `reads`: they can open others of the repository.
+fn lets_in(reads: bool) -> &'static str {
+    if reads {
+        return CANNOT_OPEN;
+    }
+    "`sc pull` once someone who can read them ran `sc private share` for you (docs/private-files.md)"
 }
 
 /// What a person who can read a repository's private files does about a commit
@@ -358,6 +396,11 @@ pub struct Commit {
     /// what it lists (`repo/sealed.rs`); random in commits of before.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub private: Option<String>,
+    /// Its maker says: every parent whose private files are not kept here had
+    /// some that they could read (`repo/kept.rs`). Commits of before, and those
+    /// that keep them, do not have it.
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub replaces_private: bool,
     /// Message.
     pub message: String,
     /// Who made it.
@@ -585,6 +628,10 @@ pub struct JournalEntry {
     /// in with this move: where each is, its kind and its contents' id.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secrets_allowed: Vec<String>,
+    /// Commits that somebody else than `by` made, came with this move, and
+    /// carry a yes to making something public: each with who said it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub yes_brought: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -610,6 +657,10 @@ struct LocalMerge {
     /// New files here that the merge gave other contents than theirs have.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     wrote: Snapshot,
+    /// Before the merge the private files of this branch were not in the
+    /// folder; and those of the merged one could not be read, so none came.
+    #[serde(default)]
+    unseen: (bool, bool),
     /// Where the merge leaves a folder in two spellings: the files in such
     /// folders, as it calls them ([`Folders`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -684,7 +735,8 @@ pub struct CommitResult {
 #[derive(Debug, Clone, Serialize)]
 pub struct MergeResult {
     /// `up-to-date`, `fast-forward`, `merged` or `conflicts`; a preview
-    /// says `would-fast-forward`, `would-merge` or `would-conflict`.
+    /// says `would-fast-forward`, `would-merge`, `would-conflict` or
+    /// `needs-vault` ([`Forecast::outcome`]).
     pub outcome: &'static str,
     /// Commit now at the branch, when the merge finished.
     pub commit: Option<String>,
@@ -717,7 +769,8 @@ pub struct Intent {
 pub struct Conflict {
     /// Path.
     pub path: String,
-    /// `text`, `binary`, `delete-vs-change` or `both-moved`.
+    /// `text`, `binary`, `delete-vs-change` or `both-moved`; in a forecast
+    /// also `same-name`: a merge refuses two such files.
     pub kind: String,
     /// For text: the merged file piece by piece (clean runs and conflicts).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -772,7 +825,11 @@ pub struct Forecast {
     /// Where it left this branch: `sc diff <base> <tip>` is what it brings.
     /// None when they share no history.
     pub base: Option<String>,
-    /// `up-to-date`, `would-fast-forward`, `would-merge` or `would-conflict`.
+    /// `up-to-date`, `would-fast-forward`, `would-merge`, `would-conflict`, or
+    /// `needs-vault`: asked without the vault, and the merge would refuse
+    /// without it before it changed anything. Conflicts that can be told all
+    /// the same are: then it is `would-conflict`. Or `same-name`: it would
+    /// refuse the two files in `conflicts`, one of which is to be renamed.
     pub outcome: &'static str,
     /// Files both branches changed since they split.
     pub shared_files: Vec<String>,
@@ -905,7 +962,7 @@ fn new_records(have: &str, text: &str) -> String {
     add
 }
 
-fn is_id(s: &str) -> bool {
+pub(crate) fn is_id(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
@@ -1249,6 +1306,8 @@ pub struct Repo {
     exposure_ok: bool,
     /// [`Repo::opened`]; the same for the repository that this one sends to.
     opened: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    /// [`JournalEntry::yes_brought`] of what this one took in last.
+    yes_brought: std::sync::Mutex<Vec<String>>,
     /// Limits on the checks this process runs here (the landing queue's).
     limits: Option<std::sync::Arc<CheckLimits>>,
     /// The repository this one merges for (the landing queue's bench): what
@@ -1414,6 +1473,7 @@ impl Repo {
             limits: None,
             exposure_ok: false,
             opened: Default::default(),
+            yes_brought: Default::default(),
             merges_for: None,
             asked: None,
             clean: Default::default(),
@@ -1512,6 +1572,7 @@ impl Repo {
             limits: None,
             exposure_ok: false,
             opened: Default::default(),
+            yes_brought: Default::default(),
             merges_for: None,
             asked: None,
             clean: Default::default(),
@@ -2204,8 +2265,9 @@ impl Repo {
 
     fn save_local_private(&self, commit: &str, m: &PrivateManifest) -> Result<()> {
         // A bare repository is the shared side: it never holds private
-        // names or hashes in plaintext, not even as a cache.
-        if self.bare {
+        // names or hashes in plaintext, not even as a cache. Nor does one
+        // that only judges what may be refused.
+        if self.bare || self.brought.is_some() {
             return Ok(());
         }
         let p = self.local_private_path(commit);
@@ -2241,12 +2303,12 @@ impl Repo {
             self.save_local_private(commit_id, &m)?;
             return Ok(m);
         }
-        let v = v.ok_or(RepoError::NeedVault(1))?;
+        let v = v.ok_or(RepoError::OnlyInVault)?;
         let mut raw = Vec::new();
         match v.get(&manifest_name(&self.id, token), &mut raw) {
             // Only where they are shared by key is that nothing to worry
             // about. Anywhere else the vault lost them (RB-1).
-            Err(VaultError::NotFound(_)) if !self.bare && self.branches()?.contains_key(SEALED) => {
+            Err(VaultError::NotFound(_)) if self.maybe_not_let_in()? => {
                 let reads = crate::ring::Kept::find(v, &self.id)?.is_some();
                 return Err(RepoError::NotShared(commit_id.into(), reads));
             }
@@ -2266,7 +2328,11 @@ impl Repo {
                 return Err(RepoError::Corrupt("private manifest: bad hash".into()));
             }
         }
-        self.save_local_private(commit_id, &m)?;
+        // (That it is not kept here can be all that says that the files never
+        // came.)
+        if !self.never_seen(commit_id)? {
+            self.save_local_private(commit_id, &m)?;
+        }
         Ok(m)
     }
 
@@ -2403,7 +2469,7 @@ impl Repo {
     /// change may land use [`Repo::snapshot`], which refuses instead.
     fn snapshot_visible(&self, commit: &str, v: Option<&Vault>) -> Result<Snapshot> {
         match self.snapshot(commit, v) {
-            Err(RepoError::NeedVault(_) | RepoError::NotShared(..)) => {
+            Err(RepoError::OnlyInVault | RepoError::NotShared(..)) => {
                 let c = self.read_commit(commit)?;
                 Ok((*self.public_snapshot(commit, &c)?).clone())
             }
@@ -2411,9 +2477,8 @@ impl Repo {
         }
     }
 
-    /// Two commits, to turn the working files of `from` into those of `to`.
-    /// Refuses when the private files of only `from` can be seen: they would
-    /// read as deleted in `to`, and be removed here.
+    /// Two commits, to turn the working files of `from`, the current one, into
+    /// those of `to`. Refuses what [`Repo::folder_keeps`] does.
     fn side_by_side(
         &self,
         from: Option<&str>,
@@ -2423,27 +2488,16 @@ impl Repo {
         let a = match from {
             // Private files that never came here are not among the working
             // files: they could not be read when this commit was checked out.
-            Some(f) if self.lacks_private() => {
+            Some(f) if self.lacks_private()? => {
                 (*self.public_snapshot(f, &self.read_commit(f)?)?).clone()
             }
             Some(f) => self.snapshot_visible(f, v)?,
             None => Snapshot::new(),
         };
-        let b = self.snapshot(to, v).or_else(|e| match e {
-            RepoError::NotShared(..) => self.snapshot_visible(to, v),
-            RepoError::NeedVault(_) if v.is_none() => {
-                let n = a.values().filter(|e| e.class == Class::Private).count();
-                if n > 0 {
-                    return Err(RepoError::Usage(format!(
-                        "the private files of {} differ from the {n} here, and only the vault tells how. Set SC_VAULT_DIR and SC_VAULT_KEY_FILE (see README) and run this again. Nothing was changed",
-                        &to[..12]
-                    )));
-                }
-                self.snapshot_visible(to, v)
-            }
-            e => Err(e),
-        })?;
-        Ok((a, b))
+        if let Some(f) = from {
+            self.folder_keeps(&self.private_here(f, v)?, to, v)?;
+        }
+        Ok((a, self.snapshot_visible(to, v)?))
     }
 
     fn head_snapshot(&self, v: Option<&Vault>) -> Result<Snapshot> {
@@ -2493,8 +2547,9 @@ impl Repo {
         match e.class {
             Class::Public => self.get_object("blob", &e.key),
             _ => {
-                let v = v.ok_or(RepoError::NeedVault(1))?;
-                let mut from = v.open_entry(&blob_name(&self.id, &e.key))?;
+                let v = v.ok_or(RepoError::OnlyInVault)?;
+                let from = v.open_entry(&blob_name(&self.id, &e.key));
+                let mut from = from.map_err(|e| self.not_in_vault(e))?;
                 let len = from.left();
                 if len > MAX_OBJECT {
                     return Err(RepoError::TooLarge("a private file".into(), len));
@@ -2760,7 +2815,7 @@ impl Repo {
     fn head_and_working(&self) -> Result<(Snapshot, Vec<WorkEntry>)> {
         let pol = Policy::load(&self.root)?;
         let head = self.head_here(None).or_else(|e| match e {
-            RepoError::NeedVault(_) => self.head_public_only(),
+            RepoError::OnlyInVault => self.head_public_only(),
             e => Err(e),
         })?;
         Ok((head, self.working_entries(&pol)?))
@@ -2816,7 +2871,7 @@ impl Repo {
     /// The current commit's files as they stand in the folder: without the
     /// private ones that never came here, since they could not be read then.
     fn head_here(&self, v: Option<&Vault>) -> Result<Snapshot> {
-        match self.lacks_private() {
+        match self.lacks_private()? {
             true => self.head_public_only(),
             false => self.head_snapshot(v),
         }
@@ -2825,7 +2880,7 @@ impl Repo {
     /// [`Repo::head_here`], as far as this side can see it.
     fn head_here_visible(&self, v: Option<&Vault>) -> Result<Snapshot> {
         match self.head_here(v) {
-            Err(RepoError::NeedVault(_) | RepoError::NotShared(..)) => self.head_public_only(),
+            Err(RepoError::OnlyInVault | RepoError::NotShared(..)) => self.head_public_only(),
             r => r,
         }
     }
@@ -2935,18 +2990,20 @@ impl Repo {
         // manifest. This is how an agent without the key works next to
         // private files, including hidden tests.
         // A vault that does not have them is as good as none.
+        if let Some(v) = v {
+            // Before the folder is read: what can come now, does.
+            self.fill(v)?;
+        }
         let locked = match &parent {
             Some(p) if opts.skip_private && v.is_some() => {
-                matches!(self.snapshot(p, v), Err(RepoError::NotShared(..)))
+                match self.commit_keeps(p, merge.as_ref(), v) {
+                    Err(RepoError::OnlyInVault | RepoError::NotShared(..)) => true,
+                    r => !r.and_then(|()| self.has_list(p, v))?,
+                }
             }
             _ => false,
         };
         let v = v.filter(|_| !locked);
-        if let Some(v) = v {
-            // Before the folder is read: else this commit would delete what
-            // never came here.
-            self.fill(v)?;
-        }
         let blind = v.is_none() && opts.skip_private;
         let pol = Policy::load(&self.root)?;
         let entries = self.entries_to_commit(&pol)?;
@@ -2994,6 +3051,16 @@ impl Repo {
         if entries.iter().any(|e| e.rel == gov::GOV_FILE) {
             self.own_rules(None, v)?;
         }
+        let n_private = entries.iter().filter(|e| e.class == Class::Private).count();
+        // (A blind commit asks for nothing that only the vault can tell.)
+        let or_skip = |e| match e {
+            RepoError::OnlyInVault => RepoError::NeedVault(n_private.max(1)),
+            RepoError::NotShared(c, reads) => RepoError::CommitLocked(c, reads),
+            e => e,
+        };
+        if let Some(p) = parent.as_deref().filter(|_| !blind) {
+            self.commit_keeps(p, merge.as_ref(), v).map_err(or_skip)?;
+        }
         let parent_commit = match &parent {
             Some(p) => Some(self.read_commit(p)?),
             None => None,
@@ -3010,7 +3077,7 @@ impl Repo {
                 {
                     self.snapshot_visible(p, v)?
                 }
-                s => s?,
+                s => s.map_err(or_skip)?,
             },
             _ => Snapshot::new(),
         };
@@ -3109,7 +3176,7 @@ impl Repo {
         // (A repository that came from Git may hold files of a kind never
         // stored here; that is not this change's doing.)
         if opts.by.agent.is_some() && parent.is_some() {
-            let changed = self.policy_text(&parent_snap, v)? != pol.text();
+            let changed = self.policy_text(&parent_snap, v).map_err(or_skip)? != pol.text();
             let hidden: Vec<String> = parent_snap
                 .iter()
                 .filter(|(p, e)| {
@@ -3146,7 +3213,7 @@ impl Repo {
             parent_snap: &parent_snap,
             merge: merge.as_ref(),
         };
-        let more = self.more_open(&before, &pol, &files, v)?;
+        let more = self.more_open(&before, &pol, &files, v).map_err(or_skip)?;
         if !dropped.is_empty()
             && (!(opts.allow_exposure || self.exposure_ok) || opts.by.agent.is_some())
         {
@@ -3228,9 +3295,15 @@ impl Repo {
             self.say_opened(stored.map(|p| format!("{p}, never stored before, to the vault")));
         }
 
-        let n_private = entries.iter().filter(|e| e.class == Class::Private).count();
         if n_private > 0 && v.is_none() && !opts.skip_private {
             return Err(RepoError::NeedVault(n_private));
+        }
+        if let Some(p) = parent.as_deref().filter(|_| !blind) {
+            let here: HashSet<&str> = entries.iter().map(|e| e.rel.as_str()).collect();
+            let gone = parent_snap
+                .iter()
+                .filter(|(p, e)| e.class == Class::Private && !here.contains(p.as_str()));
+            self.may_delete(p, gone.map(|(p, _)| p), merge.as_ref(), v)?;
         }
 
         // The new snapshot: unchanged files keep their key; changed files
@@ -3468,7 +3541,7 @@ impl Repo {
                     } else if parent_token == base {
                         theirs
                     } else {
-                        return Err(RepoError::NeedVault(1));
+                        return Err(RepoError::OnlyInVault);
                     }
                 }
             }
@@ -3504,6 +3577,7 @@ impl Repo {
         }
         let commit = Commit {
             format: FORMAT,
+            replaces_private: self.replaces_private(&parents, token.as_ref(), v)?,
             parents,
             tree: tree_id,
             private: token,
@@ -3539,6 +3613,7 @@ impl Repo {
             by: opts.by.clone(),
             prev: String::new(),
             secrets_allowed: self.note_let_in(),
+            yes_brought: vec![],
         };
         let (wrote, journaled) = std::thread::scope(|s| {
             let w = s.spawn(|| self.write_in_order(&batch));
@@ -3583,13 +3658,23 @@ impl Repo {
         }
         if !manifest.files.is_empty() {
             self.save_local_private(&id, &manifest)?;
-        } else if blind
-            && let (Some(p), Some(c)) = (&parent, &parent_commit)
-            && let Ok(m) = self.read_private(c, p, None)
-        {
-            // It carries the parent's private files, and which those are
+        } else if blind && let Some(token) = &commit.private {
+            // It carries the private files of a parent, and which those are
             // must stay known here.
-            self.save_local_private(&id, &m)?;
+            for p in &commit.parents {
+                let c = self.read_commit(p)?;
+                if c.private.as_ref() == Some(token)
+                    && let Ok(m) = self.read_private(&c, p, None)
+                {
+                    self.save_local_private(&id, &m)?;
+                    break;
+                }
+            }
+            // The other side's were out of sight when it was merged. (And so
+            // were this side's, if it had any: see `folder_keeps`.)
+            if merge.as_ref().is_some_and(|m| m.unseen.1) {
+                self.note_came(token, false)?;
+            }
         }
         self.hold_for_commit(&before, &new_snap, &more, v)?;
         let to = Cleared::commit(&refs, &id, &more);
@@ -4014,6 +4099,7 @@ impl Repo {
         // Without the vault, private files are left exactly as they are.
         let (cur, next) = self.side_by_side(self.head()?.as_deref(), &target, v)?;
         self.checkout(&cur, &next, &BTreeMap::new(), &work, v)?;
+        self.note_next(&target, &next)?;
         refs.head = name.to_string();
         self.write_refs(&refs)?;
         self.landed(&next)
@@ -4219,6 +4305,9 @@ impl Repo {
             .head()?
             .ok_or_else(|| RepoError::Usage("commit something first".into()))?;
         self.check_not_followed(&self.current_branch()?)?;
+        if branch == SEALED {
+            self.check_not_followed(branch)?;
+        }
         if self.read_merge_state().is_some() {
             return Err(RepoError::Usage(
                 "a merge is already in progress: commit or `sc merge --abort`".into(),
@@ -4244,23 +4333,11 @@ impl Repo {
         let (_, t) = self.side_by_side(Some(&ours), &theirs, v)?;
         let gov = self.branch_rules(&here, Some(&ours), v)?;
         let protected_branch = gov.is_protected_branch(&here);
-        // Private files that cannot be read would count as deleted there. (Where
-        // theirs goes on from ours, theirs is what comes out, and a branch may
-        // simply move there.)
         let goes_on = base.as_deref() == Some(ours.as_str());
-        let readable = |may_move: bool| {
-            let sides = [(&theirs, Some(branch), may_move), (&ours, None, true)];
-            for (id, b, not_if_on) in sides {
-                if v.is_some()
-                    && !(goes_on && not_if_on)
-                    && matches!(self.snapshot(id, v), Err(RepoError::NotShared(_, true)))
-                {
-                    return Err(RepoError::MergesLocked(id.clone(), b.map(String::from)));
-                }
-            }
-            Ok(())
-        };
-        readable(!protected_branch)?;
+        let had = self.private_here(&ours, v)?;
+        let keeps =
+            |may_move| self.merge_keeps((&ours, &theirs, branch), &had, (goes_on, may_move), v);
+        keeps(!protected_branch)?;
         // Agent rules and freezes apply to every branch; approvals of
         // protected paths only on protected ones (RT-H6, RT-H8).
         let (approved_paths, freeze_override) = self.check_merge(
@@ -4309,6 +4386,7 @@ impl Repo {
             self.still_at(&refs, &ours)?;
             let to = self.may_move(&refs, &refs.head, Some(&theirs), Way::FastForward, by, v)?;
             self.checkout(&found, &t, &BTreeMap::new(), &work, v)?;
+            self.note_next(&theirs, &t)?;
             self.move_branch(&mut refs, to, by)?;
             self.landed(&t)?;
             return Ok(MergeResult {
@@ -4319,7 +4397,7 @@ impl Repo {
                 auto: vec![],
             });
         }
-        readable(false)?;
+        keeps(false)?;
         let plan = self.plan_merge(&ours, &theirs, base.as_deref(), branch, v)?;
         let lines: Vec<String> = plan.conflicts.iter().map(conflict_line).collect();
         let _lock = self.lock()?;
@@ -4349,6 +4427,10 @@ impl Repo {
                 side(z)
             )));
         }
+        let unseen = (
+            self.lacks_private()? || self.private_seen(&ours, v)?.is_none(),
+            self.private_seen(&theirs, v)?.is_none(),
+        );
         // Write the merged tree.
         self.checkout(&found, &plan.result, &plan.contents, &work, v)?;
         let state = LocalMerge {
@@ -4359,6 +4441,7 @@ impl Repo {
             conflicts: plan.conflicts.clone(),
             from_private: plan.from_private.clone(),
             wrote,
+            unseen,
             in_mixed: Folders::new(plan.result.keys().map(String::as_str))
                 .map(|f| f.files().map(String::from).collect())
                 .unwrap_or_default(),
@@ -4369,6 +4452,10 @@ impl Repo {
                 && base.as_deref() != Some(ours.as_str()),
         };
         self.save_merge_state(&state)?;
+        // (Those of this branch that could be read came with it.)
+        if self.private_seen(&ours, v)?.is_some() {
+            self.they_came(&ours, v)?;
+        }
         self.landed(&plan.result)?;
         drop(_lock);
         if !plan.conflicts.is_empty() {
@@ -4390,7 +4477,14 @@ impl Repo {
             v,
             false,
             false,
-        )?;
+        );
+        let c = c.map_err(|e| match e {
+            RepoError::NeedVault(_)
+            | RepoError::OnlyInVault
+            | RepoError::NotShared(..)
+            | RepoError::CommitLocked(..) => RepoError::MergeNeedsVault,
+            e => e,
+        })?;
         Ok(MergeResult {
             outcome: "merged",
             commit: Some(c.id),
@@ -4711,6 +4805,9 @@ impl Repo {
         let ours = self
             .head()?
             .ok_or_else(|| RepoError::Usage("commit something first".into()))?;
+        if branch == SEALED {
+            self.check_not_followed(branch)?;
+        }
         let simple = |outcome| MergeResult {
             outcome,
             commit: None,
@@ -4722,21 +4819,153 @@ impl Repo {
             return Ok(simple("up-to-date"));
         }
         let base = self.merge_base(&ours, &theirs)?;
-        if base.as_deref() == Some(ours.as_str()) {
-            return Ok(simple("would-fast-forward"));
-        }
-        let plan = self.plan_merge(&ours, &theirs, base.as_deref(), branch, v)?;
+        let (outcome, plan) = self.foresee(
+            &ours,
+            &theirs,
+            base.as_deref(),
+            branch,
+            self.judged_here(&ours)?,
+            v,
+        )?;
+        let Some(plan) = plan else {
+            return Ok(simple(outcome));
+        };
         Ok(MergeResult {
-            outcome: if plan.conflicts.is_empty() {
-                "would-merge"
-            } else {
-                "would-conflict"
-            },
+            outcome,
             commit: None,
             conflicts: plan.conflicts.iter().map(conflict_line).collect(),
             details: plan.conflicts,
             auto: plan.auto,
         })
+    }
+
+    /// What merging `theirs`, which `ours` lacks, would come to, and the plan
+    /// where there is one. `judged`: [`Repo::judged_here`].
+    fn foresee(
+        &self,
+        ours: &str,
+        theirs: &str,
+        base: Option<&str>,
+        branch: &str,
+        judged: bool,
+        v: Option<&Vault>,
+    ) -> Result<(&'static str, Option<MergePlan>)> {
+        const NEEDS: &str = "needs-vault";
+        // Where the merge would stop for want of the vault, before anything
+        // here changes: what is private there cannot be told from what is
+        // here, or cannot be read. A vault opens all there is, except where
+        // private files are shared by key: there it may not be let in yet.
+        let goes_on = base == Some(ours);
+        let private = if v.is_some() && !self.maybe_not_let_in()? {
+            None
+        } else if judged && self.hidden_from_rules(ours, theirs, base, v)? {
+            return Ok((NEEDS, None));
+        } else {
+            let had = self.private_here(ours, v)?;
+            let sides = (ours, theirs, branch);
+            let keeps = self
+                .folder_keeps(&had, theirs, v)
+                .and_then(|()| self.merge_keeps(sides, &had, (goes_on, !judged), v));
+            match keeps {
+                Err(RepoError::PrivateDiffer(..) | RepoError::MergesLocked(..)) => {
+                    return Ok((NEEDS, None));
+                }
+                r => r?,
+            }
+            Some((had, self.private_seen(theirs, v)?.unwrap_or_default()))
+        };
+        if goes_on {
+            let stuck = match &private {
+                Some((had, t)) => {
+                    // Private rules are read, to see whether they open anything.
+                    let rules = t.get(policy::POLICY_FILE).filter(|_| !judged);
+                    !self.beyond(rules.into_iter(), v)?.is_empty()
+                        || self.writes_unread(ours, had, t.iter(), v)?
+                }
+                None => false,
+            };
+            return Ok((if stuck { NEEDS } else { "would-fast-forward" }, None));
+        }
+        let mut plan = match self.plan_merge(ours, theirs, base, branch, v) {
+            Err(RepoError::OnlyInVault | RepoError::NotShared(..)) => return Ok((NEEDS, None)),
+            r => r?,
+        };
+        // The merge refuses that too, and names both.
+        if let Some((a, z)) = same_but_case(&plan.result) {
+            plan.conflicts = [a, z].map(|p| same_name(p)).into();
+            return Ok(("same-name", Some(plan)));
+        }
+        let stored = plan
+            .result
+            .iter()
+            .filter(|(p, e)| e.class == Class::Private && !plan.contents.contains_key(*p));
+        let outcome = if !plan.conflicts.is_empty() {
+            "would-conflict"
+        } else if let Some((o, _)) = &private
+            && self.writes_unread(ours, o, stored.map(|(p, e)| (p, &e.key)), v)?
+        {
+            NEEDS
+        } else {
+            "would-merge"
+        };
+        Ok((outcome, Some(plan)))
+    }
+
+    /// The rules of the current branch, at `ours`, protect it, so they judge
+    /// every file a merge brings. Rules that cannot be read are the merge's
+    /// to tell.
+    fn judged_here(&self, ours: &str) -> Result<bool> {
+        let here = self.current_branch()?;
+        let rules = self.branch_rules(&here, Some(ours), None);
+        Ok(rules.is_ok_and(|g| g.is_protected_branch(&here)))
+    }
+
+    /// Whether some private files that [`Repo::check_merge`] judges are out of
+    /// sight.
+    fn hidden_from_rules(
+        &self,
+        ours: &str,
+        theirs: &str,
+        base: Option<&str>,
+        v: Option<&Vault>,
+    ) -> Result<bool> {
+        // (Those of the base count as new where this vault was not let in.)
+        let base = base.filter(|_| v.is_none());
+        let mut looks: Vec<String> = base.into_iter().chain([theirs]).map(Into::into).collect();
+        for id in self.range(ours, theirs)? {
+            let c = self.read_commit(&id)?;
+            if c.by.agent.is_some() {
+                looks.extend(c.parents.into_iter().take(1));
+                looks.push(id);
+            }
+        }
+        for c in looks {
+            if self.private_seen(&c, v)?.is_none() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether [`Repo::checkout`] of these private files, where `ours` with
+    /// its private files `had` is checked out, needs contents that `v` cannot
+    /// give.
+    fn writes_unread<'a>(
+        &self,
+        ours: &str,
+        had: &Private,
+        files: impl Iterator<Item = (&'a String, &'a String)>,
+        v: Option<&Vault>,
+    ) -> Result<bool> {
+        let public = self.public_snapshot(ours, &self.read_commit(ours)?)?;
+        // One that lies here untracked, the same, is left as it is.
+        let there = |p: &String, k: &String| {
+            !had.contains_key(p)
+                && !public.contains_key(p)
+                && hash_file(&self.root.join(p), false).is_ok_and(|h| h == *k)
+        };
+        let writes = files.filter(|(p, k)| had.get(*p) != Some(*k) && !there(p, k));
+        Ok(!self.beyond(writes.map(|f| f.1), v)?.is_empty())
     }
 
     /// Forecast: how every other branch would merge into the current one
@@ -4750,7 +4979,7 @@ impl Repo {
     pub fn overlap_of(&self, only: Option<&str>, v: Option<&Vault>) -> Result<Vec<Forecast>> {
         let refs = self.read_refs()?;
         if let Some(name) = only
-            && (name == refs.head || !refs.branches.contains_key(name))
+            && (name == refs.head || name == SEALED || !refs.branches.contains_key(name))
         {
             return Err(RepoError::Usage(format!("no other branch named {name:?}")));
         }
@@ -4758,9 +4987,10 @@ impl Repo {
             return Ok(vec![]);
         };
         let mine = self.ancestors(&ours)?;
+        let judged = self.judged_here(&ours)?;
         let mut out = Vec::new();
         for (name, tip) in &refs.branches {
-            if *name == refs.head || only.is_some_and(|o| o != name) {
+            if *name == refs.head || name == SEALED || only.is_some_and(|o| o != name) {
                 continue;
             }
             let by = self.read_commit(tip)?.by.display();
@@ -4776,15 +5006,9 @@ impl Repo {
             if !mine.contains(tip) {
                 let base = self.merge_base(&ours, tip)?;
                 f.base.clone_from(&base);
-                if base.as_deref() == Some(ours.as_str()) {
-                    f.outcome = "would-fast-forward";
-                } else {
-                    let plan = self.plan_merge(&ours, tip, base.as_deref(), name, v)?;
-                    f.outcome = if plan.conflicts.is_empty() {
-                        "would-merge"
-                    } else {
-                        "would-conflict"
-                    };
+                let (outcome, plan) = self.foresee(&ours, tip, base.as_deref(), name, judged, v)?;
+                f.outcome = outcome;
+                if let Some(plan) = plan {
                     f.conflicts = plan.conflicts.iter().map(|c| c.path.clone()).collect();
                     f.shared_files = plan.shared;
                 }
@@ -4928,8 +5152,18 @@ impl Repo {
         let state = self
             .read_merge_state()
             .ok_or_else(|| RepoError::Usage("no merge in progress".into()))?;
-        let head = self.head_snapshot(v)?;
-        let theirs = self.snapshot(&state.theirs, v)?;
+        // (Private files that were not in this folder before the merge are not
+        // to be put back, and those that nobody here could read did not come.)
+        let head = match state.unseen.0 {
+            true => self.head_public_only()?,
+            false => self.head_snapshot(v)?,
+        };
+        let theirs = match self.snapshot(&state.theirs, v) {
+            Err(RepoError::OnlyInVault | RepoError::NotShared(..)) if state.unseen.1 => {
+                self.snapshot_visible(&state.theirs, v)?
+            }
+            t => t?,
+        };
         // Conflict marks in the rules themselves: those of the commit that
         // this goes back to do.
         let pol = match Policy::load(&self.root) {
@@ -5000,6 +5234,14 @@ impl Repo {
         let moved: HashSet<&Path> = targets.iter().map(|t| t.abs.as_path()).collect();
         let leaves = |p: &str| moved.contains(self.root.join(p).as_path());
         self.hold(Some(&head), Some(&theirs), &leaves, false, v)?;
+        // Private files of ours that the merge brought go again. Noted first: a
+        // stop in between must not make them look deleted.
+        if state.unseen.0
+            && let Some(token) = self.head()?.map(|h| self.read_commit(&h)).transpose()?
+            && let Some(token) = token.private
+        {
+            self.note_came(&token, false)?;
+        }
         self.place(&targets, v)?;
         if Names::new(&self.root).are_one_here() {
             // Theirs may have given a folder another spelling around files that
@@ -5045,6 +5287,10 @@ impl Repo {
             .rev()
             .find(|e| e.branch == branch && e.new == current)
             .ok_or_else(|| RepoError::Usage(format!("nothing to undo on {branch}")))?;
+        let stays = match &last.old {
+            Some(old) if !self.bare => self.stays(current.as_deref(), old)?,
+            _ => None,
+        };
         if let Some(old) = &last.old {
             self.read_commit(old)?;
             self.check_rules_parse(&branch, old, v)?;
@@ -5068,6 +5314,9 @@ impl Repo {
             Some(id) if !self.bare => self.snapshot_visible(id, v)?,
             _ => Snapshot::new(),
         };
+        if let Some((token, came)) = stays {
+            self.note_came(&token, came)?;
+        }
         self.move_branch(&mut refs, cleared, by)?;
         if let Some(old) = last.old.as_ref().filter(|_| !self.bare) {
             self.call_folders(was.keys(), &self.snapshot_visible(old, v)?);
@@ -5117,7 +5366,7 @@ impl Repo {
             return Ok(None);
         };
         if e.class != Class::Public && v.is_none() {
-            return Err(RepoError::NeedVault(1));
+            return Err(RepoError::OnlyInVault);
         }
         if let Some(g) = self.rules.lock().expect("rules cache").get(&e.key) {
             return Ok(Some(g.clone()));
@@ -5871,6 +6120,7 @@ impl Repo {
             by: by.clone(),
             prev: String::new(),
             secrets_allowed: vec![],
+            yes_brought: vec![],
         })?;
         Ok(Verified {
             record: rec,
@@ -6722,6 +6972,7 @@ impl Repo {
             },
             prev: String::new(),
             secrets_allowed: vec![],
+            yes_brought: vec![],
         })?;
         Ok(a)
     }
@@ -7286,10 +7537,28 @@ pub struct SyncResult {
     /// Why this person cannot read some private files that came, if so.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub locked: Option<String>,
-    /// What people should know about the repository's private files: who can
-    /// read them now, and who did that.
+    /// What people should know: who can read the repository's private files
+    /// now, and who did that; whose yes to making files public a push brought.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+}
+
+/// How many commits with somebody else's yes a push names.
+pub(crate) const MOST_NAMED: usize = 20;
+
+/// What a push says of the commits that brought somebody else's yes
+/// ([`JournalEntry::yes_brought`]). A host may have sent these.
+pub(crate) fn yes_notes(all: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = (all.iter().take(MOST_NAMED))
+        .map(|one| {
+            let one = crate::access::clean_line(one);
+            format!("this brings another's yes to making files public: commit {one}")
+        })
+        .collect();
+    if all.len() > MOST_NAMED {
+        out.push("and more of those: `sc journal` there names them".into());
+    }
+    out
 }
 
 fn none(n: &usize) -> bool {
@@ -8058,6 +8327,18 @@ pub(crate) fn fold_name(s: &str) -> String {
         .collect()
 }
 
+/// One of two files that [`same_but_case`] found in what a merge would give.
+fn same_name(path: &str) -> Conflict {
+    Conflict {
+        path: path.into(),
+        kind: "same-name".into(),
+        pieces: vec![],
+        ours_by: vec![],
+        theirs_by: vec![],
+        hint: "one file with the other on Windows and macOS: rename one of them first".into(),
+    }
+}
+
 /// Two paths that differ only in case, if there are.
 fn same_but_case(s: &Snapshot) -> Option<(&String, &String)> {
     let mut seen: HashMap<String, &String> = HashMap::with_capacity(s.len());
@@ -8431,20 +8712,8 @@ impl Repo {
             self.move_branch(refs, to, by)?;
             return Ok(if old.is_some() { "pushed" } else { "created" });
         }
-        self.check_not_followed(branch)?;
-        self.check_received_rules(refs, branch, old.as_deref(), tip, v)?;
-        self.check_received_names(refs, old.as_deref(), tip)?;
-        if !self.bare && refs.head == branch && old.is_some() {
-            return Err(RepoError::Usage(format!(
-                "{} has a working tree on {branch}; pushing would leave its files behind. Push to a repository made with `sc init --bare`, or pull from that side instead",
-                self.root.display()
-            )));
-        }
-        // File locks live here: commits that change a file someone else
-        // has locked are refused on this side too, so a client that skips
-        // its own check cannot get around a lock (docs/locks.md).
-        self.check_received_locks(refs, old.as_deref(), tip)?;
-        self.check_brought(self, refs, branch, old.as_deref(), tip)?;
+        self.check_received(refs, branch, old.as_deref(), tip, v)?;
+        self.check_brought(self, refs, branch, old.as_deref(), tip, by)?;
         let to = self.may_move(refs, branch, Some(tip), Way::Push, by, v)?;
         if !self.bare && refs.head == branch {
             // The first commit here comes from outside, beside files that
@@ -8464,6 +8733,72 @@ impl Repo {
         match &self.asked {
             Some(was) if *was != self.held_name()? => Err(RepoError::GivenOut),
             _ => Ok(()),
+        }
+    }
+
+    /// What this side's rules, and the locks it keeps, say of a push.
+    fn check_received(
+        &self,
+        refs: &Refs,
+        branch: &str,
+        old: Option<&str>,
+        tip: &str,
+        v: Option<&Vault>,
+    ) -> Result<()> {
+        self.check_not_followed(branch)?;
+        self.check_received_rules(refs, branch, old, tip, v)?;
+        self.check_received_names(refs, old, tip)?;
+        if !self.bare && refs.head == branch && old.is_some() {
+            return Err(RepoError::Usage(format!(
+                "{} has a working tree on {branch}; pushing would leave its files behind. Push to a repository made with `sc init --bare`, or pull from that side instead",
+                self.root.display()
+            )));
+        }
+        // File locks live here: commits that change a file someone else
+        // has locked are refused on this side too, so a client that skips
+        // its own check cannot get around a lock (docs/locks.md).
+        self.check_received_locks(refs, old, tip)
+    }
+
+    /// Asks `to` the same before anything is sent there: what a refused push
+    /// left behind could be read, and nobody would remove it. `to` reads what
+    /// it judges from here ([`Repo::land_parcel`] does the same for a host),
+    /// and asks again under its lock when all is there.
+    fn judged_there(
+        &self,
+        to: &Repo,
+        branch: &str,
+        tip: &str,
+        v: Option<&Vault>,
+        to_vault: Option<&Vault>,
+    ) -> Result<()> {
+        let refs = to.read_refs()?;
+        let old = refs.branches.get(branch).map(String::as_str);
+        if branch == SEALED || old == Some(tip) {
+            return Ok(());
+        }
+        let mut judge = Repo::open(&to.root)?;
+        judge.also = Some(self.dir.join("objects"));
+        let mut new = Vec::new();
+        let mut seen = HashSet::new();
+        let mut todo = vec![tip.to_string()];
+        while let Some(id) = todo.pop() {
+            if !to.has_object(&id) && seen.insert(id.clone()) {
+                todo.extend(self.read_commit(&id)?.parents);
+                new.push(id);
+            }
+        }
+        if !new.iter().any(|id| id == tip) {
+            new.push(tip.to_string());
+        }
+        let places = judge.places_for(self, branch, tip, &new)?;
+        judge.brought = Some((self.dir.clone(), std::sync::Arc::new(places)));
+        // Private files that `to` will be able to read, this side can now.
+        let v = to_vault.and(v.or(to_vault));
+        match judge.check_received(&refs, branch, old, tip, v) {
+            // Not here, that is: it may be there once they are sent.
+            Err(RepoError::NeedVault(_) | RepoError::NotShared(..) | RepoError::Vault(_)) => Ok(()),
+            said => said,
         }
     }
 
@@ -8800,6 +9135,16 @@ impl Repo {
         if !both.is_empty() {
             return Err(local(format!("both sides changed {}", both.join(", "))));
         }
+        // On a branch since before this side looked for it. A merge by `sc`
+        // stores it as the rules say.
+        let brought = files
+            .iter()
+            .filter(|(p, b)| so.get(*p).is_none_or(|e| e.key != **b));
+        if let Some(p) = self.first_closed(&cur, brought.map(|f| f.0))? {
+            return Err(local(format!(
+                "everyone can read {p} on {from}, and the rules on {onto} keep it private"
+            )));
+        }
         check_tree_against("the landed tree", &files, &[&*so]).map_err(local)?;
         self.check_files_brought(onto, &so, &files)?;
         let mut batch = Vec::new();
@@ -8808,7 +9153,9 @@ impl Repo {
             format: FORMAT,
             parents: vec![cur.clone(), tip.to_string()],
             tree,
+            // (Theirs did not change since the two parted: see above.)
             private: co.private.clone(),
+            replaces_private: false,
             message: format!("Land {from} on {onto}"),
             by: by.clone(),
             time: now(),
@@ -8882,11 +9229,12 @@ impl Repo {
             _ => None,
         };
         if old != Some(tip.as_str()) || !self.let_through.is_empty() {
-            self.check_brought(&to, &refs, branch, old, &tip)?;
+            self.check_brought(&to, &refs, branch, old, &tip, by)?;
         }
         if old.is_some() || !refs.branches.contains_key(branch) {
             self.may_send(&to, &refs, branch, &tip, by, v)?;
         }
+        self.judged_there(&to, branch, &tip, v, remote_vault)?;
         let (commits, objects) = self.send_objects(&to, &tip)?;
         // Records for the tip too, even when the remote already has its
         // objects: an approval given after an earlier push (or after a
@@ -8908,7 +9256,7 @@ impl Repo {
             private_skipped,
             no_place: 0,
             locked: None,
-            notes: Vec::new(),
+            notes: yes_notes(&to.yes_brought()),
         })
     }
 
@@ -9017,7 +9365,17 @@ impl Repo {
         };
         if judge && (self.bare || self.remote().is_none()) {
             // Before any of it is here; the same is asked again below.
-            from.check_brought(self, &self.read_refs()?, branch, None, &tip)?;
+            let refs = self.read_refs()?;
+            from.check_brought(self, &refs, branch, None, &tip, by)?;
+            // One that does not go on from what is here is answered below.
+            let old = refs.branches.get(branch);
+            if self.bare
+                && old.is_none_or(|o| {
+                    from.has_object(o) && from.is_ancestor(o, &tip).unwrap_or(false)
+                })
+            {
+                from.judged_there(self, branch, &tip, remote_vault, v)?;
+            }
         }
         let (commits, objects) = from.send_objects(self, &tip)?;
         from.send_records(self, &commits)?;
@@ -9109,7 +9467,7 @@ impl Repo {
             self.check_received_names(&refs, old.as_deref(), &tip)?;
             // (A history that is replaced has nothing to do with the new.)
             let old = old.as_deref().filter(|_| backup.is_none());
-            self.check_brought(self, &refs, branch, old, &tip)?;
+            self.check_brought(self, &refs, branch, old, &tip, by)?;
         }
         let mut work = Vec::new();
         if current {
@@ -9134,6 +9492,7 @@ impl Repo {
         if current {
             let (cur, next) = self.side_by_side(old.as_deref(), &tip, v)?;
             self.checkout(&cur, &next, &BTreeMap::new(), &work, v)?;
+            self.note_next(&tip, &next)?;
             here = Some(next);
         }
         self.move_branch(&mut refs, to, by)?;
@@ -9141,6 +9500,7 @@ impl Repo {
             self.landed(&next)?;
         }
         res.outcome = if old.is_some() { "pulled" } else { "created" };
+        res.notes = yes_notes(&self.yes_brought());
         Ok(res)
     }
 

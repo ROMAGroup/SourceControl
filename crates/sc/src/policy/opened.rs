@@ -10,7 +10,9 @@ use super::{Agreed, Class, Merged, Policy, Rule, Step};
 use regex_automata::dfa::{Automaton, StartKind, dense};
 use regex_automata::nfa::thompson;
 use regex_automata::{Anchored, Input, MatchKind};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::rc::Rc;
 
 /// A path a commit can store, as far as it matters here: no empty part, no
 /// control character, `:` or `\`, and no part that ends in a dot or a space
@@ -95,12 +97,15 @@ impl<'a> Numbered<'a> {
     }
 }
 
+/// A [`Step`] by the numbers of its rules.
+type Numbers = (Vec<usize>, Option<usize>);
+
 /// [`opened`], each with a path that shows it. `None`: too much to compare.
-fn pairs(
-    old: &Policy,
-    merged: Option<&Merged>,
-    agreed: &[Agreed],
-    new: &Policy,
+fn pairs<'a>(
+    old: &'a Policy,
+    merged: Option<&'a Merged>,
+    agreed: &'a [Agreed],
+    new: &'a Policy,
 ) -> Option<BTreeMap<String, Vec<u8>>> {
     // A rules file is no question: rules have to be written somewhere, and
     // `public .sc-visibility` names it in every folder (and what is under a
@@ -114,28 +119,48 @@ fn pairs(
             patterns.len() - 1
         })
     };
-    let mut number = |p| -> Numbered {
-        let Policy { rules, .. }: &Policy = p;
-        Numbered(
-            rules,
-            rules.iter().map(|r| add(r.pattern.regex())).collect(),
-        )
+    let mut number = |p: &'a Policy| -> Numbered<'a> {
+        let of = |r: &Rule| add(r.pattern.regex());
+        Numbered(&p.rules, p.rules.iter().map(of).collect())
     };
     let news = number(new);
     let olds = number(old);
     let merges = merged.map(|m| (number(&m.theirs), m.base.as_ref().map(&mut number)));
-    let mut step = |s| {
-        let Step { from, to }: &Step = s;
-        let from: Vec<Numbered> = from.iter().map(&mut number).collect();
-        (from, to.as_ref().map(&mut number))
-    };
-    let agreed: Vec<_> = agreed
-        .iter()
-        .map(|a| {
-            let after: Vec<_> = a.closed_after.iter().map(&mut step).collect();
-            (step(&a.yes), after)
+    // What commits and branches share is numbered once: `all[i]`.
+    let (mut all, mut known) = (Vec::<Numbered>::new(), HashMap::new());
+    let mut shared = |p: &'a Rc<Policy>| -> usize {
+        *known.entry(Rc::as_ptr(p)).or_insert_with(|| {
+            all.push(number(p));
+            all.len() - 1
         })
-        .collect();
+    };
+    let mut steps: HashMap<*const Step, Rc<Numbers>> = HashMap::new();
+    let mut step = |s: &'a Rc<Step>| {
+        let is = steps.entry(Rc::as_ptr(s)).or_insert_with(|| {
+            let from = s.from.iter().map(&mut shared).collect();
+            Rc::new((from, s.to.as_ref().map(&mut shared)))
+        });
+        is.clone()
+    };
+    let mut said = Vec::new();
+    for a in agreed {
+        let yes = step(&a.yes);
+        let after: Vec<_> = a.closed_after.iter().map(&mut step).collect();
+        said.push((yes, after, &a.given_at));
+    }
+    let mut agreed = Vec::new();
+    for (yes, after, given_at) in said {
+        let mut there = Vec::new();
+        for branches in given_at {
+            let mut of = Vec::new();
+            for g in branches {
+                let opened = g.opened.as_ref().map(|(o, n)| (shared(o), shared(n)));
+                of.push((shared(&g.now), opened));
+            }
+            there.push(of);
+        }
+        agreed.push((yes, after, there));
+    }
 
     let mut out = BTreeMap::new();
     for (end, path) in ends(&patterns)? {
@@ -150,18 +175,31 @@ fn pairs(
         // does that still stand?
         // It was for what kept this closed then. A rule that closes it there
         // and was not there then is one they never saw.
+        let seen = RefCell::new(vec![None; all.len()]);
+        // The rule of `all[i]` that decides about this path.
+        let last = |i: usize| -> Option<&Rule> {
+            *seen.borrow_mut()[i].get_or_insert_with(|| all[i].last(&end))
+        };
+        let is_open = |i: &usize| last(*i).is_some_and(|r| r.class == Class::Public);
         let agreed = |closed: &Numbered| {
             let there = closed.words(&end);
-            let opens = |(from, to): &(Vec<Numbered>, Option<Numbered>)| {
-                to.as_ref().is_some_and(open)
-                    && from.iter().any(|f| !open(f) && f.words(&end) == there)
+            let opens = |(from, to): &Numbers| {
+                to.as_ref().is_some_and(is_open)
+                    && (from.iter())
+                        .any(|f| !is_open(f) && last(*f).map(|r| r.text.as_str()) == there)
             };
-            let closes = |(from, to): &(Vec<Numbered>, Option<Numbered>)| {
-                !to.as_ref().is_some_and(open) && from.iter().any(open)
+            let closes = |(from, to): &Numbers| {
+                !to.as_ref().is_some_and(is_open) && from.iter().any(is_open)
             };
-            agreed
-                .iter()
-                .any(|(yes, after)| opens(yes) && !after.iter().any(closes))
+            // Where it was given or taken in, some branch is still open by it.
+            let stands = |branches: &Vec<(usize, Option<(usize, usize)>)>| {
+                branches.iter().any(|(now, opened)| {
+                    is_open(now) && (opened.as_ref()).is_none_or(|(o, n)| !is_open(o) && is_open(n))
+                })
+            };
+            agreed.iter().any(|(yes, after, there)| {
+                opens(yes) && !after.iter().any(|a| closes(a)) && there.iter().all(stands)
+            })
         };
         // Closed here, or by the other side since the two parted. A yes to
         // one is none to the other.
@@ -302,12 +340,12 @@ mod tests {
     const OPEN: &str = "public **\n";
     const SHUT: &str = "public **\nprivate plans/**\n";
 
-    fn step(from: &[&str], to: &str) -> Step {
-        let p = |t: &&str| Policy::parse(t).unwrap();
-        Step {
+    fn step(from: &[&str], to: &str) -> Rc<Step> {
+        let p = |t: &&str| Rc::new(Policy::parse(t).unwrap());
+        Rc::new(Step {
             from: from.iter().map(p).collect(),
             to: Some(p(&to)),
-        }
+        })
     }
 
     #[test]
@@ -320,7 +358,7 @@ mod tests {
             };
             let agreed = yes.then(|| Agreed {
                 yes: step(&[SHUT], OPEN),
-                closed_after: vec![],
+                ..Default::default()
             });
             let agreed: Vec<_> = agreed.into_iter().collect();
             !super::opened(&p(ours), Some(&m), &agreed, &p(OPEN)).is_empty()
@@ -340,10 +378,14 @@ mod tests {
     fn a_yes_is_for_what_it_opened_and_until_that_is_closed_again() {
         let p = |t| Policy::parse(t).unwrap();
         let both = "public **\nprivate plans/**\nprivate art/**\n";
-        let asks = |old, new, agreed: Vec<(Step, Vec<Step>)>| {
+        let asks = |old, new, agreed: Vec<(Rc<Step>, Vec<Rc<Step>>)>| {
             let agreed: Vec<_> = agreed
                 .into_iter()
-                .map(|(yes, closed_after)| Agreed { yes, closed_after })
+                .map(|(yes, closed_after)| Agreed {
+                    yes,
+                    closed_after,
+                    ..Default::default()
+                })
                 .collect();
             !super::opened(&p(old), None, &agreed, &p(new)).is_empty()
         };

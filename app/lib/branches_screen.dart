@@ -109,7 +109,10 @@ class _List extends StatelessWidget {
       selected: on,
       child: Pressable(
         radius: 0,
-        onPressed: () => model.select(on ? null : f.branch),
+        onPressed: () => model.pressRow(
+          BranchesModel.branchId(f.branch),
+          () => model.select(on ? null : f.branch),
+        ),
         child: Container(
           color: on ? t.focus.withValues(alpha: 0.12) : null,
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 5),
@@ -140,7 +143,7 @@ class _List extends StatelessWidget {
               const SizedBox(width: 8),
               Badge(forecastWords(f), switch (f.outcome) {
                 'up-to-date' => t.muted,
-                'would-conflict' => t.review,
+                'would-conflict' || 'needs-vault' || 'same-name' => t.review,
                 _ => t.good,
               }),
             ],
