@@ -12,7 +12,7 @@ use hosted::*;
 use sc::crypto::Key;
 use sc::gov::{Approval, CheckRecord, CheckRun, public_key_hex};
 use sc::packet::{Frame, Kind};
-use sc::remote::Remote;
+use sc::remote::{Remote, RemoteError};
 use sc::repo::{By, CommitOpts, Far, Records, Repo};
 use sc::sync::{Ask, Fault, FaultKind, Pushed, Upload};
 use sc_host::accounts::{self, Permission::*};
@@ -897,21 +897,32 @@ fn t392_large_requests_wait_for_their_turn_and_small_ones_do_not() {
     let a = fresh(&w.work.join("a"), "check tests true\n");
     let all = offline(&a, 600, 400);
     w.far(&w.ada).push(&a, "main").unwrap();
-    let clone = |k: usize| {
-        let few = vec![Duration::from_millis(50); 20];
-        let far = w.far(&w.bob).with_pauses(few);
-        far.clone_to(
-            "sc://localhost/game",
-            &w.work.join(format!("c{k}")),
-            &by("bob"),
-            None,
-        )
+    // Does it again, but `busies` times at most when the answer was that every
+    // turn is taken. A slow computer gets others too: the host lets go of one
+    // that is silent for too long, and a moment later still counts it.
+    let again = |mut busies: usize, what: &dyn Fn() -> Result<(), RemoteError>| {
+        let until = std::time::Instant::now() + 10 * LONG;
+        while let Err(e) = what() {
+            let busy = usize::from(e.to_string().contains("busy"));
+            assert!(busy <= busies && std::time::Instant::now() < until, "{e:?}");
+            busies -= busy;
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let clone = |k: usize, busies: usize| {
+        let far = w.far(&w.bob).with_pauses(vec![]);
+        let at = w.work.join(format!("c{k}"));
+        again(busies, &|| {
+            let r = far.clone_to("sc://localhost/game", &at, &by("bob"), None);
+            r.map(drop)
+        });
+        Repo::open(&at).unwrap()
     };
     // All of them come through, however many there are.
     std::thread::scope(|s| {
-        let all: Vec<_> = (0..12).map(|k| s.spawn(move || clone(k))).collect();
+        let all: Vec<_> = (0..12).map(|k| s.spawn(move || clone(k, 1000))).collect();
         for c in all {
-            let c = c.join().unwrap().unwrap().0;
+            let c = c.join().unwrap();
             assert_eq!(c.head().unwrap(), a.head().unwrap());
         }
     });
@@ -936,17 +947,32 @@ fn t392_large_requests_wait_for_their_turn_and_small_ones_do_not() {
     // Two that take long, as somebody else has the repository.
     let at = w.hosted().root().join(".sc/lock");
     let held = sc::lockfile::lock(&at, LONG).unwrap().unwrap();
+    // One gives up after a minute, which is less than a slow computer needs
+    // for what follows. Then it asks again.
+    let lock = |far: Remote, repo: &Repo, name: &str| {
+        let until = std::time::Instant::now() + 10 * LONG;
+        while far.lock(repo, &[name.into()], "").is_err() {
+            assert!(std::time::Instant::now() < until);
+        }
+    };
+    // A small one needs no turn. If it did, it would be told that all are taken.
+    let small = |far: &Remote| {
+        again(0, &|| {
+            far.pull(&c, "main", false, &by("bob"), None).map(drop)
+        });
+    };
     std::thread::scope(|s| {
-        for k in 0..2 {
+        for name in ["0.psd", "1.psd"] {
             let far = w.far(&w.ada).with_pauses(vec![]);
             let a = &a;
-            s.spawn(move || far.lock(a, &[format!("{k}.psd")], ""));
+            s.spawn(move || lock(far, a, name));
         }
         std::thread::sleep(Duration::from_millis(700));
         let far = w.far(&w.bob).with_pauses(vec![]);
-        far.pull(&c, "main", false, &by("bob"), None).unwrap();
-        // One person never has every turn. Here the others have them.
-        clone(50).unwrap();
+        small(&far);
+        // One person never has every turn. If she had, he would be told so more
+        // often than this before hers end.
+        clone(50, 5);
         // (A slow computer may also be let go, as it is silent for too long.)
         let told_busy = |far: &Remote, who: &str| {
             (0..100).any(|n| {
@@ -956,16 +982,15 @@ fn t392_large_requests_wait_for_their_turn_and_small_ones_do_not() {
             })
         };
         let (own, c) = (w.far(&w.bob).with_pauses(vec![]), &c);
-        s.spawn(move || own.lock(c, &["2.psd".into()], ""));
+        s.spawn(move || lock(own, c, "2.psd"));
         // Until that has his turn, he can have another.
         assert!(told_busy(&far, "bob"));
         // Now the two of them have all there are, and nobody else has one.
         assert!(told_busy(&w.far(&cy).with_pauses(vec![]), "cy"));
-        // A small one needs no turn. If it did, it would be told the same.
-        far.pull(c, "main", false, &by("bob"), None).unwrap();
+        small(&far);
         drop(held);
     });
-    clone(99).unwrap();
+    clone(99, 1000);
     w.end();
 }
 
