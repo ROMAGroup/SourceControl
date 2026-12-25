@@ -280,13 +280,16 @@ impl Conn {
         let (w, place) = self.may(s, repository, p).await?;
         // Whoever waits for a landing asks every few seconds: only what
         // changes something counts as work.
+        let mut turn = None;
         if p != Permission::Read {
             self.heavy(s, &w, &place)?;
+            turn = Some(self.a_turn(s).await?);
         }
         let by = w.by();
         let done = self
             .work(s, move |h| Ok(f(&places::open(&h.dir, place.id)?, &by)?))
             .await?;
+        drop(turn);
         self.say(Kind::Answer, s, &done).await
     }
 }

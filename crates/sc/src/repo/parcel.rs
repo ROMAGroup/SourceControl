@@ -398,6 +398,23 @@ impl Repo {
         })
     }
 
+    /// Whether whoever has `have` may lack more than `few` commits of `tips`.
+    /// Looks at no more than about so many.
+    pub fn lacks_more_than(&self, few: usize, tips: &[String], have: &[String]) -> Result<bool> {
+        let mut seen: HashSet<String> = have.iter().cloned().collect();
+        let had = seen.len();
+        let mut q: Vec<String> = tips.to_vec();
+        while let Some(id) = q.pop() {
+            if seen.insert(id.clone()) {
+                if seen.len() - had > few {
+                    return Ok(true);
+                }
+                q.extend(self.read_commit(&id)?.parents);
+            }
+        }
+        Ok(false)
+    }
+
     /// Orders commits so that each comes after its parents.
     pub(super) fn oldest_first(&self, commits: Vec<String>) -> Result<Vec<String>> {
         let all: HashSet<&String> = commits.iter().collect();

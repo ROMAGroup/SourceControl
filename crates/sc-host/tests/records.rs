@@ -43,8 +43,12 @@ struct World {
 
 impl World {
     fn new() -> World {
+        World::with(|_| {})
+    }
+
+    fn with(change: impl FnOnce(&mut sc_host::server::Settings)) -> World {
         let rt = Runtime::new().unwrap();
-        let h = rt.block_on(start(|_| {}));
+        let h = rt.block_on(start(change));
         h.db.write("more", LONG, |tx| {
             accounts::set_grant(tx, "bob", "game", Some(Push))
         })
@@ -876,6 +880,73 @@ fn t392_a_long_log_comes_in_few_parts() {
     let size = std::fs::metadata(hosted.root().join(".sc/locks.jsonl")).unwrap();
     assert!(size.len() > 4 << 20, "{}", size.len());
     assert!(parts <= 3, "{parts} parts");
+    w.end();
+}
+
+/// Working out a clone of a long history takes memory for all of it. Many at
+/// once wait for each other, and small requests do not wait with them.
+#[test]
+fn t392_large_requests_wait_for_their_turn_and_small_ones_do_not() {
+    let w = World::with(|s| s.message = Duration::from_secs(4));
+    let a = fresh(&w.work.join("a"), "check tests true\n");
+    let all = offline(&a, 600, 400);
+    w.far(&w.ada).push(&a, "main").unwrap();
+    let clone = |k: usize| {
+        let few = vec![Duration::from_millis(50); 20];
+        let far = w.far(&w.bob).with_pauses(few);
+        far.clone_to(
+            "sc://localhost/game",
+            &w.work.join(format!("c{k}")),
+            &by("bob"),
+            None,
+        )
+    };
+    // All of them come through, however many there are.
+    std::thread::scope(|s| {
+        let all: Vec<_> = (0..12).map(|k| s.spawn(move || clone(k))).collect();
+        for c in all {
+            let c = c.join().unwrap().unwrap().0;
+            assert_eq!(c.head().unwrap(), a.head().unwrap());
+        }
+    });
+    let c = Repo::open(&w.work.join("c0")).unwrap();
+    let (more, few) = (a.lacks_more_than(500, &[], &[]), |have: &[String]| {
+        a.lacks_more_than(500, &[a.head().unwrap().unwrap()], have)
+            .unwrap()
+    });
+    assert!(!more.unwrap() && few(&[]));
+    assert!(!few(&[c.head().unwrap().unwrap()]));
+    commit(&a, "ada", "b.txt", "one more");
+    assert!(!few(&all));
+    w.far(&w.ada).push(&a, "main").unwrap();
+
+    // Two that take long, as somebody else has the repository.
+    let at = w.hosted().root().join(".sc/lock");
+    let held = sc::lockfile::lock(&at, LONG).unwrap().unwrap();
+    std::thread::scope(|s| {
+        for k in 0..2 {
+            let far = w.far(&w.ada).with_pauses(vec![]);
+            let a = &a;
+            s.spawn(move || far.lock(a, &[format!("{k}.psd")], ""));
+        }
+        std::thread::sleep(Duration::from_millis(700));
+        let now = std::time::Instant::now();
+        let far = w.far(&w.bob).with_pauses(vec![]);
+        far.pull(&c, "main", false, &by("bob"), None).unwrap();
+        assert!(now.elapsed() < Duration::from_secs(1), "a small one waits");
+        let e = far
+            .clone_to(
+                "sc://localhost/game",
+                &w.work.join("late"),
+                &by("bob"),
+                None,
+            )
+            .err()
+            .unwrap();
+        assert!(e.to_string().contains("busy"), "{e}");
+        drop(held);
+    });
+    clone(99).unwrap();
     w.end();
 }
 

@@ -23,6 +23,8 @@ use tokio::time::timeout;
 
 /// The largest message of a push or pull: a list of what is offered.
 const LIST: usize = MAX_PAYLOAD;
+/// A fetch of more commits than this waits for its turn.
+const FEW: usize = 500;
 
 /// Why a step with a repository did not work.
 pub(crate) enum Trouble {
@@ -255,6 +257,7 @@ impl Conn {
     ) -> Result<(), Bye> {
         let (w, p) = self.may(s, repository, Permission::Push).await?;
         self.heavy(s, &w, &p)?;
+        let _turn = self.a_turn(s).await?;
         let by = w.by();
         let paths = self
             .work(s, move |h| Ok(f(&places::open(&h.dir, p.id)?, &by)?))
@@ -273,8 +276,22 @@ impl Conn {
         let (w, p) = self.may(s, repository, Permission::Read).await?;
         self.heavy(s, &w, &p)?;
         let id = p.id;
+        let (all, had) = (only.clone(), have.clone());
+        let long = self
+            .work(s, move |h| {
+                let repo = places::open(&h.dir, id)?;
+                let mut tips = refs_of(&repo)?.branches;
+                tips.retain(|b, _| all.is_empty() || all.contains(b));
+                let tips: Vec<String> = tips.into_values().collect();
+                Ok(repo.lacks_more_than(FEW, &tips, &had)?)
+            })
+            .await?;
+        let turn = match long {
+            true => Some(self.a_turn(s).await?),
+            false => None,
+        };
         // One moment of the repository: what is offered belongs to these refs.
-        let (repo, refs, out, records) = self
+        let (refs, out, records) = self
             .work(s, move |h| {
                 let repo = places::open(&h.dir, id)?;
                 let mut refs = refs_of(&repo)?;
@@ -295,8 +312,14 @@ impl Conn {
                 let out: Outgoing = repo.outgoing(&tips, &have)?;
                 also.extend(out.commits.iter().cloned());
                 let records: Vec<Named> = repo.record_names(&also, false)?;
-                Ok((Arc::new(repo), refs, out, records))
+                Ok((refs, out, records))
             })
+            .await?;
+        drop(turn);
+        // Another one: what was read of the first is not kept until the last
+        // byte is out.
+        let repo = self
+            .work(s, move |h| Ok(Arc::new(places::open(&h.dir, id)?)))
             .await?;
         let first = Fetched {
             refs,
@@ -352,6 +375,16 @@ impl Conn {
         }
         self.say(Kind::Answer, s, &serde_json::json!({ "ok": true }))
             .await
+    }
+
+    /// Waits for a turn to do what may take much memory: not as long as the
+    /// other side waits for an answer.
+    pub(crate) async fn a_turn(&self, s: u32) -> Result<OwnedSemaphorePermit, Bye> {
+        let turn = self.h.large.clone().acquire_owned();
+        match timeout(self.h.set.message / 2, turn).await {
+            Ok(Ok(turn)) => Ok(turn),
+            _ => Self::no(s, FaultKind::Busy, "the host is busy; try again soon"),
+        }
     }
 
     /// Memory for one message with objects or records.
