@@ -534,6 +534,9 @@ pub struct Live {
     /// It runs the tests without a sandbox: a person said so.
     #[serde(default)]
     pub whole_computer: bool,
+    /// It holds only what they write (Windows): a person said so.
+    #[serde(default)]
+    pub writes_only: bool,
     /// Why it ended, when that was a fault of the computer it runs on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped: Option<String>,
@@ -586,6 +589,10 @@ pub struct QueueStatus {
     /// Whether that one runs the tests without a sandbox, with all rights of
     /// whoever started it.
     pub whole_computer: bool,
+    /// Whether its sandbox holds only what they write: they can read what
+    /// that person can, and reach the network.
+    #[serde(default)]
+    pub writes_only: bool,
     /// Why the last one ended, when its computer was at fault.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped: Option<String>,
@@ -1175,6 +1182,7 @@ impl Repo {
             paused: t.pause(onto).cloned(),
             running,
             whole_computer: running && live.whole_computer,
+            writes_only: running && live.writes_only,
             stopped: stopped.map(|w| clean(&w, MAX_NOTE)),
             trying,
             waiting: t.line(onto),
