@@ -157,6 +157,21 @@ the mouse rests on says what it is.
 
 A definition outside the project opens to read only.
 
+### Debugging
+With a debugger that you have ([docs/debug.md](../docs/debug.md)). Press
+beside the number of a line to stop there: a red disc. Write the command under
+the editor and press Debug instead of Run. At a stop the line has an arrow, and
+the panel below shows the variables, the calls and what was printed. A press
+on a value opens it, one on a call goes to it. A diamond stops only when what
+you wrote holds; a ring is a line where the program has nothing to stop at.
+
+| Keys | |
+|---|---|
+| F9 | Stop at this line, or no more |
+| F5, Shift+F5 | Go on, end it (only while a program is debugged) |
+| F10, F11, Shift+F11 | Step over, into, out |
+| F6 | Pause |
+
 ## Build and test
 ```sh
 cargo build -p sc                  # from the repo root
@@ -175,7 +190,6 @@ colours of the strip that shows who sees what.
 
 Not there yet:
 - An installer, and a macOS folder (macOS is paused).
-- In the editor: a debugger.
 - The scrolling budget in [docs/ui/engine.md](../docs/ui/engine.md) is not
   measured yet.
 
@@ -195,12 +209,13 @@ one. `--screen branches` opens on another screen (it starts on Code).
 ## For agents
 | Need | How |
 |---|---|
-| Read a control | `Semantics.identifier`. Everywhere: `open-folder`, `branch`, `screen:<name>`, `refresh`, `error`, `notice`, `dismiss`, `back`, `file:<path>`, `diff`. Code: `find`, `search`, `clear-find`, `create`, `folder:<path>`, `hit:<path>:<line>`, `open:<path>`, `editor`, `find-here`, `find-text`, `find-previous`, `find-next`, `find-cursors`, `find-case`, `find-words`, `find-pattern`, `find-replace`, `replace-text`, `replace`, `replace-all`, `find-close`, `problems`, `next-problem`, `about`, `definition`, `complete`, `go-back`, `language-on`, `language-ask`, `language-later`, `language-again`, `language-off`, `problem:<n>`, `completion:<n>`, `definition:<n>`, `about-text`, `save`, `revert`, `overwrite`, `close`, `delete`, `task:<name>`, `command`, `run`, `stop`, `job:<id>`, `place:<path>:<line>`. Changes: `change:<path>`, `message`, `commit`, `commit-public`, `filter`, `undo`, `commit:<first 12 of id>`, `older`, `take-ours`, `take-theirs`, `take-both`, `take-asks`, `take-yes`, `take-no`, `merge`, `abort-merge`, `abort-merge-yes`, `keep-merging`. Branches: `on:<branch>`, `new-branch`, `create-branch`, `switch`, `merge`. Agents: `task`, `harness:<name>`, `start`, `run:<id>`, `stop-run`, `merge`. Environment: `line:<line>`, `part:<word of .sc-env>`, `line-name`, `line-value` (which of the two there are goes by the part), `put-line`, `drop-line` (takes out the chosen line), `var-name`, `var-value`, `set-var`, `use-var:<name>`, `remove-var:<name>`, `secret:<name>`, `secret-name`, `secret-value`, `set-secret`, `remove-secret:<name>`, `setting:<name>[:<value>]`, `save-setting:<name>`, `reset-setting:<name>`, `undo:<id>`. Imports: `look`, `import:<record>`, `update:<record>`. Folders: `kept:<path>`, `forget:<id>`, `forget-yes`, `forget-no`, `recent:<path>`, `typed`, `go`, `up`, `folder:<path>`, `open-here`, `make-here`, `keep-folder`. While the app asks before closing, only `save-and-close`, `close-anyway` and `stay`; `leaving` in the dump says which files are not saved, and whether they are kept (`kept`). |
+| Read a control | `Semantics.identifier`. Everywhere: `open-folder`, `branch`, `screen:<name>`, `refresh`, `error`, `notice`, `dismiss`, `back`, `file:<path>`, `diff`. Code: `find`, `search`, `clear-find`, `create`, `folder:<path>`, `hit:<path>:<line>`, `open:<path>`, `editor`, `find-here`, `find-text`, `find-previous`, `find-next`, `find-cursors`, `find-case`, `find-words`, `find-pattern`, `find-replace`, `replace-text`, `replace`, `replace-all`, `find-close`, `problems`, `next-problem`, `about`, `definition`, `complete`, `go-back`, `language-on`, `language-ask`, `language-later`, `language-again`, `language-off`, `problem:<n>`, `completion:<n>`, `definition:<n>`, `about-text`, `debug`, `debugger`, `debug-this:<n>`, `debug-go`, `debug-over`, `debug-into`, `debug-out`, `debug-pause`, `debug-stop`, `stop-here`, `stop-if`, `stop:<path>:<line>`, `drop-stop:<path>:<line>`, `frame:<n>`, `thread:<id>`, `value:<n>[.<n>...]` (more of a list ends in `.+`), `watch`, `add-watch`, `drop-watch:<n>`, `save`, `revert`, `overwrite`, `close`, `delete`, `task:<name>`, `command`, `run`, `stop`, `job:<id>`, `place:<path>:<line>`. Changes: `change:<path>`, `message`, `commit`, `commit-public`, `filter`, `undo`, `commit:<first 12 of id>`, `older`, `take-ours`, `take-theirs`, `take-both`, `take-asks`, `take-yes`, `take-no`, `merge`, `abort-merge`, `abort-merge-yes`, `keep-merging`. Branches: `on:<branch>`, `new-branch`, `create-branch`, `switch`, `merge`. Agents: `task`, `harness:<name>`, `start`, `run:<id>`, `stop-run`, `merge`. Environment: `line:<line>`, `part:<word of .sc-env>`, `line-name`, `line-value` (which of the two there are goes by the part), `put-line`, `drop-line` (takes out the chosen line), `var-name`, `var-value`, `set-var`, `use-var:<name>`, `remove-var:<name>`, `secret:<name>`, `secret-name`, `secret-value`, `set-secret`, `remove-secret:<name>`, `setting:<name>[:<value>]`, `save-setting:<name>`, `reset-setting:<name>`, `undo:<id>`. Imports: `look`, `import:<record>`, `update:<record>`. Folders: `kept:<path>`, `forget:<id>`, `forget-yes`, `forget-no`, `recent:<path>`, `typed`, `go`, `up`, `folder:<path>`, `open-here`, `make-here`, `keep-folder`. While the app asks before closing, only `save-and-close`, `close-anyway` and `stay`; `leaving` in the dump says which files are not saved, and whether they are kept (`kept`). |
 | Parse the screen | `AppModel.dumpState()` (the screen showing; `--screen NAME` for another), schema `roma.ui-state/1`; in a running app the `ext.roma.state` service extension (with `--agent`), or `--dump-state` to print it once and exit. Each open file has `read`: the `sc` command that prints its lines. |
 | Find a row far down | Only rows near the screen exist as controls; the state dump lists all of them. Scroll to one before acting: `tester.scrollUntilVisible(row, 400, scrollable: find.descendant(of: find.byType(CustomScrollView).first, matching: find.byType(Scrollable)).first, maxScrolls: 10000)`; for a row above, make 400 negative. |
 | Act | Tap by identifier (`find.bySemanticsIdentifier`), or Tab and Enter. The same reads work without the app: `sc status --json`, `sc diff --json --patch --path=FILE`, `sc log --json`, `sc overlap --json`, `sc agent list --json`, `sc agent show RUN --json`, `sc origins list --json`, `sc files list --json`, `sc env show --json`, `sc jobs list --json`. |
 | Write in a file | `editor` is a text field: set its text or its selection (`tester.semantics.setText`, `setSelection`). Of a file over 60,000 letters its value is the lines in sight, or the part in sight of a line that is longer than that. `editor` in the dump has every cursor's line and column, from 1, and under `find` what is looked for and how many there are. |
 | Language help | `language` in the dump says how the server stands (`off`, `starting`, `ready`, `asleep`, `ended`), how many errors and warnings there are and where. Their words are not in the dump, since they can hold some of a private file: they are the labels of the `problem:<n>`, `completion:<n>` and `about-text` controls on the screen (tap `problems` for the first). `sc language errors FILE --json` says it without the app. Turning a server on is a person's to do: an agent's app is refused. |
+| Debug | `debug` in the dump says how it stands (`state`: `building`, `starting`, `running`, `stopped`, `ended`; `reason`), the calls with their files and lines, and the lines to stop at (`ok` false: no place for it). Names, values, output and commands are not in the dump, since they can hold something private: they are the labels of the `value:` and `frame:` controls on the screen (tap `debugger` first). `sc debug run --json` says it without the app. |
 | Watch | `--agent` writes one JSON line per action, state change and error to stderr, `shown` once the first frame is on the screen, `asks` when it waits for an answer before closing, and `broken` when the app itself fails. |
 | Start an agent | Write in `task`, tap `harness:<name>` unless `harness` in the dump is the one you want, tap `start`. The new run is the first of `runs`; its `outcome` is `running` until it ends. Tap `run:<id>` to fill `reached` (or `unreached`, when that could not be read) and `work`, then `merge` takes it; `stop-run` ends one that is still working. |
 | Update an import | Tap `look`, read `newer`, `newer_conflicts` and `newer_warnings` of the import, then tap `update:<record>`. |

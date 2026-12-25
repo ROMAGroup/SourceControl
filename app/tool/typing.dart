@@ -119,7 +119,7 @@ Future<void> main() async {
       child = CodeEditor(
         key: editor,
         buffer: buffer,
-        line: line ? null : (buffer.lines ~/ 2, 1),
+        line: line ? null : (line: buffer.lines ~/ 2, n: 1, whole: true),
       );
     }
     runApp(

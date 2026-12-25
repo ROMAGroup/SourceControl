@@ -1,5 +1,6 @@
-// Talks to `sc language serve`, which has the language servers: errors, what
-// a name is, where it is defined, what could come next (docs/language.md).
+// Talks to a `sc` that stays: `sc language serve`, which has the language
+// servers (docs/language.md), and `sc debug serve`, which has the debugger
+// (docs/debug.md).
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -8,8 +9,8 @@ import 'sc_source.dart';
 
 typedef Json = Map<String, Object?>;
 
-/// What knows about the code of one project. It starts nothing of the
-/// project before a person says yes to that.
+/// What knows about the code of one project, or debugs it. It starts nothing
+/// of the project before a person says so.
 abstract interface class LanguageLink {
   /// What it says by itself. Ends when it is gone.
   Stream<Json> get events;
@@ -20,10 +21,17 @@ abstract interface class LanguageLink {
 }
 
 class CliLanguageLink implements LanguageLink {
-  CliLanguageLink(this.sc) {
+  CliLanguageLink(
+    this.sc, {
+    this.command = 'language',
+    this.name = 'Help with languages',
+  }) {
     unawaited(_start());
   }
   final CliScSource sc;
+
+  /// Which of `sc`'s it is, and what people call it.
+  final String command, name;
   final _events = StreamController<Json>();
   final _waiting = <int, Completer<Json>>{};
   final _ready = Completer<Process?>();
@@ -38,7 +46,7 @@ class CliLanguageLink implements LanguageLink {
     try {
       p = await Process.start(
         sc.sc,
-        ['language', 'serve'],
+        [command, 'serve'],
         workingDirectory: sc.repo,
         environment: sc.environment,
       );
@@ -71,8 +79,8 @@ class CliLanguageLink implements LanguageLink {
     final why = await said.catchError((Object _) => '');
     _gone(
       why.contains('unrecognized subcommand')
-          ? 'This sc (${sc.sc}) is too old for help with languages.'
-          : 'Help with languages stopped. ${why.trim()}'.trim(),
+          ? 'This sc (${sc.sc}) has none of this: it is too old.'
+          : '$name stopped. ${why.trim()}'.trim(),
     );
   }
 
@@ -80,7 +88,7 @@ class CliLanguageLink implements LanguageLink {
     final all = [..._waiting.values];
     _waiting.clear();
     for (final c in all) {
-      c.completeError(ScError('language', 1, why));
+      c.completeError(ScError(command, 1, why));
     }
     if (!_closed) _events.add({'event': 'gone', 'why': why});
     _closed = true;
@@ -91,7 +99,7 @@ class CliLanguageLink implements LanguageLink {
   Future<Json> ask(String what, [Json about = const {}]) async {
     final p = await _ready.future;
     if (_closed || p == null) {
-      throw const ScError('language', 1, 'Help with languages stopped.');
+      throw ScError(command, 1, '$name stopped.');
     }
     final id = ++_n;
     final c = _waiting[id] = Completer<Json>();
@@ -103,7 +111,7 @@ class CliLanguageLink implements LanguageLink {
       // Its input is closed: it is on its way out, and says so.
     }
     final a = await c.future;
-    if (a['error'] case final String why) throw ScError('language', 1, why);
+    if (a['error'] case final String why) throw ScError(command, 1, why);
     return a;
   }
 

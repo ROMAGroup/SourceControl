@@ -1,10 +1,11 @@
-//! A stand-in language server or debug adapter: it knows nothing, and says
-//! what its rules say. `tests/language.rs` compiles it by itself, so it has
-//! only the standard library.
+//! A stand-in language server or debugger: it knows nothing, and says what
+//! its rules say. The tests compile it by itself, so it has only the standard
+//! library.
 //!
-//! `server RULES LOG`. RULES has `when TEXT` lines, each with `say JSON`
+//! `server RULES LOG`, or as a debugger, which gets arguments of its own, with
+//! the variable STAND_IN for the folder of `rules` and `log`. RULES has `when TEXT` lines, each with `say JSON`
 //! lines under it: for a message that holds TEXT, those are sent, with `$id`
-//! as that message's id. `start` instead of `when` is before any message.
+//! as that message's id, or its number (`seq`). `start` instead of `when` is before any message.
 //! `raw TEXT` is printed as it is, `read PATH` and `write PATH` try that and
 //! note how it went, `child` starts another one of itself that sleeps, `end`
 //! ends it. LOG gets how it was started and every message.
@@ -13,10 +14,14 @@ use std::io::{BufRead, Read, Write};
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
-    if a[0] == "sleep" {
+    if a.first().is_some_and(|a| a == "sleep") {
         std::thread::sleep(std::time::Duration::from_secs(120));
         return;
     }
+    let a = match std::env::var("STAND_IN") {
+        Ok(d) => vec![format!("{d}/rules"), format!("{d}/log")],
+        _ => a,
+    };
     let rules = std::fs::read_to_string(&a[0]).unwrap();
     let log = |s: &str| {
         let mut f = std::fs::OpenOptions::new();
@@ -24,6 +29,9 @@ fn main() {
         writeln!(f, "{s}").unwrap();
     };
     log(&format!("started {}", std::process::id()));
+    for x in std::env::args().skip(1) {
+        log(&format!("argument {x}"));
+    }
     log(&format!("folder {}", std::env::current_dir().unwrap().display()));
     for (k, v) in std::env::vars() {
         log(&format!("env {k}={v}"));
@@ -78,6 +86,7 @@ fn main() {
         log(&m);
         let id: String = m
             .split_once("\"id\":")
+            .or(m.split_once("\"seq\":"))
             .map(|(_, r)| r.chars().take_while(char::is_ascii_digit).collect())
             .unwrap_or_default();
         run(&|t| t != "\0" && m.contains(t), &id);

@@ -3,6 +3,8 @@
 import 'dart:async';
 
 import 'code_source.dart';
+import 'debug_model.dart';
+import 'editing.dart';
 import 'editors.dart';
 import 'language_model.dart';
 import 'model.dart';
@@ -105,7 +107,7 @@ class CodeModel extends ScreenModel {
   List<Hit>? hits;
 
   /// Where the editor is to go, and the how manieth such wish this is.
-  (int, int)? line;
+  Wish? line;
   int _wishes = 0;
 
   /// Pressed once; a second press deletes.
@@ -130,10 +132,14 @@ class CodeModel extends ScreenModel {
   /// Errors, and what names in the code are.
   late final language = Languages(this, source.language, emit: emit);
 
+  /// A program that stops where someone wants it to.
+  late final debug = Debugging(this, source.debugger, emit: emit);
+
   @override
   void changed() {
     super.changed();
     language.follow();
+    debug.follow();
   }
 
   static String fileId(String p) => 'file:$p';
@@ -172,6 +178,7 @@ class CodeModel extends ScreenModel {
   void dispose() {
     _gone = true;
     language.dispose();
+    debug.dispose();
     editors.dispose();
     super.dispose();
   }
@@ -337,7 +344,7 @@ class CodeModel extends ScreenModel {
   }
 
   /// Opens a file, or shows it when it is open.
-  Future<void> open(String path, {int? at}) async {
+  Future<void> open(String path, {int? at, bool whole = true}) async {
     emit('action', {'id': fileId(path)});
     sureDelete = false;
     await _try(() async {
@@ -355,7 +362,7 @@ class CodeModel extends ScreenModel {
         up = up.substring(0, up.lastIndexOf('/'));
         openFolders.add(up);
       }
-      line = at == null ? null : (at, ++_wishes);
+      line = _wish(at, whole);
     });
   }
 
@@ -368,6 +375,17 @@ class CodeModel extends ScreenModel {
     current = path;
     line = null;
     sureDelete = false;
+    changed();
+  }
+
+  Wish? _wish(int? at, bool whole) =>
+      at == null ? null : (line: at, n: ++_wishes, whole: whole);
+
+  /// Goes to a line of an open file.
+  void showLine(String path, int? at) {
+    if (!docs.containsKey(path)) return;
+    current = path;
+    line = _wish(at, false);
     changed();
   }
 
@@ -540,6 +558,13 @@ class CodeModel extends ScreenModel {
     if (await saveAll()) await _start(() => source.startCommand(c));
   }
 
+  bool get canDebug => command.trim().isNotEmpty && !debug.on;
+
+  /// The same command, under a debugger.
+  Future<void> debugCommand() async {
+    if (canDebug) await debug.start(command);
+  }
+
   /// False when something could not be saved; [error] says what. Running
   /// then would judge other files than those on screen.
   Future<bool> saveAll({String again = 'run it again'}) async {
@@ -581,6 +606,7 @@ class CodeModel extends ScreenModel {
   /// Shows what [j] prints until it ends or another is shown.
   Future<void> _follow(Job j) async {
     final me = ++_follower;
+    debug.hide();
     job = j;
     output = '';
     _next = 0;
@@ -716,11 +742,16 @@ class CodeModel extends ScreenModel {
       for (final t in buttons) Control(taskId(t), 'button', t),
       const Control('command', 'textfield', 'Command'),
       Control('run', 'button', 'Run', enabled: command.trim().isNotEmpty),
+      Control('debug', 'button', 'Debug', enabled: canDebug),
       if (running) const Control('stop', 'button', 'Stop'),
+      const Control('debugger', 'tab', 'Debugger'),
       for (final j in jobs)
         Control(jobId(j.id), 'tab', '${j.name}, ${jobWords(j.state)}'),
-      for (final p in places)
-        Control(p.id, 'button', '${p.path}, line ${p.line}'),
+      if (debug.showing)
+        ...debug.controls()
+      else
+        for (final p in places)
+          Control(p.id, 'button', '${p.path}, line ${p.line}'),
     ];
   }
 
@@ -743,9 +774,10 @@ class CodeModel extends ScreenModel {
         },
     ],
     'current': current,
-    'line': line?.$1,
+    'line': line?.line,
     'editor': editors.dump(),
     'language': language.dump(),
+    'debug': debug.dump(),
     'jobs': [
       for (final j in jobs)
         {
