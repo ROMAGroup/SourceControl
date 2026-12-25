@@ -950,3 +950,61 @@ fn m20_random_forecasts_come_true() {
     }
     eprintln!("{seen:?}");
 }
+
+/// This computer never saw what is private on its own branch, and the folder
+/// has none of it: public work merges all the same.
+#[test]
+fn m22_public_work_merges_where_nothing_is_known_of_private_files() {
+    let e = env("public **\nprivate *.bin\n");
+    w(&e, "a.txt", "one\n");
+    w(&e, "x.bin", "\0a secret\n");
+    commit(&e, p()).unwrap();
+    e.repo.create_branch("side", None, &p()).unwrap();
+    sw(&e, "side");
+    w(&e, "a.txt", "two\n");
+    commit(&e, p()).unwrap();
+    sw(&e, "main");
+    fs::remove_dir_all(e.root.join(".sc/local/private")).unwrap();
+    fs::remove_file(e.root.join("x.bin")).unwrap();
+    let r = Repo::open(&e.root).unwrap();
+    assert_eq!(r.overlap(None).unwrap()[0].outcome, "would-fast-forward");
+    let did = r.merge("side", &p(), None).unwrap();
+    assert_eq!(did.outcome, "fast-forward");
+}
+
+/// Private files that never came into this folder count as none here.
+#[test]
+fn m23_private_files_that_never_came_here_are_none_in_the_forecast() {
+    for theirs_known in [true, false] {
+        let e = env("public **\nprivate *.bin\n");
+        w(&e, "a.txt", "one\n");
+        w(&e, "x.bin", "\0a secret\n");
+        commit(&e, p()).unwrap();
+        e.repo.create_branch("side", None, &p()).unwrap();
+        sw(&e, "side");
+        w(&e, "x.bin", "\0a secret, changed\n");
+        commit(&e, p()).unwrap();
+        sw(&e, "main");
+        // As a pull leaves it whose private files nobody here could open.
+        fs::write(e.root.join(".sc/local/private-missing"), "").unwrap();
+        fs::remove_file(e.root.join("x.bin")).unwrap();
+        if !theirs_known {
+            let side = e.repo.resolve("side").unwrap();
+            for f in all_files(&e.root.join(".sc/local/private")) {
+                if f.to_string_lossy().contains(&side) {
+                    fs::remove_file(f).unwrap();
+                }
+            }
+        }
+        let r = Repo::open(&e.root).unwrap();
+        let said = r.overlap(None).unwrap()[0].outcome;
+        let did = r.merge("side", &p(), None);
+        if theirs_known {
+            assert_eq!(said, "needs-vault");
+            assert!(matches!(did, Err(RepoError::OnlyInVault)), "{did:?}");
+        } else {
+            assert_eq!(said, "would-fast-forward");
+            assert_eq!(did.unwrap().outcome, "fast-forward");
+        }
+    }
+}

@@ -5,7 +5,9 @@ mod cli_agent;
 mod cli_env;
 mod cli_files;
 mod cli_github;
+mod cli_host;
 mod cli_outside;
+mod cli_private;
 mod cli_queue;
 mod cli_repo;
 mod mcp;
@@ -50,6 +52,17 @@ enum Cmd {
     /// one that follows it.
     #[command(subcommand)]
     Github(cli_github::GithubCmd),
+    /// The hosts you joined (docs/host.md): join, test, devices.
+    Host {
+        #[command(subcommand)]
+        cmd: cli_host::HostCmd,
+        /// Print JSON instead of text.
+        #[arg(long, global = true)]
+        json: bool,
+    },
+    /// Who can read this repository's private files (docs/private-files.md).
+    #[command(subcommand)]
+    Private(cli_private::PrivateCmd),
     /// Files brought in from elsewhere: where from, which licence, updates.
     Origins {
         #[command(subcommand)]
@@ -236,6 +249,7 @@ fn main() -> ExitCode {
 
 fn run() -> ExitCode {
     let cli = Cli::parse();
+    config::for_agent(cli.who.by().agent.is_some());
     sc::started::acts_for(cli.who.by().agent);
     let r = match cli.cmd {
         Cmd::Repo(cmd) => return cli_repo::run(cmd, &cli.who),
@@ -246,6 +260,8 @@ fn run() -> ExitCode {
         Cmd::Origins { cmd } => {
             return cli_outside::finish(cli_github::origins(cmd, &cli.who), &cli.who);
         }
+        Cmd::Host { cmd, json } => return cli_host::run(cmd, json, cli.who.by().person.as_deref()),
+        Cmd::Private(cmd) => return cli_private::run(cmd, &cli.who.by()),
         Cmd::Env { cmd } => cli_env::env_cmd(cmd, &cli.who),
         Cmd::Settings { cmd } => cli_env::settings_cmd(cmd, &cli.who),
         Cmd::Setup { how } => cli_env::setup(&how, &cli.who),
@@ -287,7 +303,7 @@ fn key_new(path: &Path) -> Res {
 }
 
 fn open_vault(create: bool) -> Result<vault::Vault, Box<dyn std::error::Error>> {
-    let dir = config::path_var(config::VAULT_DIR)?;
+    let dir = config::vault_dir()?;
     let key = config::vault_key_from_env()?;
     Ok(config::remember(if create {
         vault::Vault::init(&dir, &key)?
@@ -357,7 +373,7 @@ fn vault_cmd(cmd: VaultCmd) -> Res {
             recovery_key,
             new_key_out,
         } => {
-            let dir = config::path_var(config::VAULT_DIR)?;
+            let dir = config::vault_dir()?;
             let rk = config::load_key_kind(&recovery_key, config::KeyKind::Recovery)?;
             let v = config::remember(vault::Vault::open(&dir, &rk)?)?;
             if v.opened_with() != vault::Slot::Recovery {
@@ -393,7 +409,7 @@ new key is stored. Copies already made elsewhere (server, backups) stay readable
             new_key_out,
             recovery_out,
         } => {
-            let dir = config::path_var(config::VAULT_DIR)?;
+            let dir = config::vault_dir()?;
             let key = match recovery_key {
                 Some(p) => config::load_key_kind(&p, config::KeyKind::Recovery)?,
                 None => config::vault_key_from_env()?,
@@ -450,6 +466,13 @@ new key is stored. Copies already made elsewhere (server, backups) stay readable
                     }
                 );
             }
+        }
+        VaultCmd::Put { name, .. } | VaultCmd::Rm { name } if name.starts_with(sc::ring::OWN) => {
+            return Err(format!(
+                "names that begin with {} are for what `sc` keeps in the vault itself, such as who can read the private files (`sc private`): take another one",
+                sc::ring::OWN
+            )
+            .into());
         }
         VaultCmd::Put { name, file } => {
             let v = open_vault(false)?;

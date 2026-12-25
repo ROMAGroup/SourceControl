@@ -3,6 +3,7 @@
 //! (secret, exposure, conflict, dirty tree, nothing to commit), 2 usage or setup.
 
 use clap::Subcommand;
+use sc::remote::{Remote, RemoteError};
 use sc::repo::{By, CommitOpts, Listed, LooksSecret, MAX_IN_MEMORY, Repo, RepoError};
 use sc::{config, merge, policy, vault};
 use serde_json::json;
@@ -104,9 +105,10 @@ pub enum RepoCmd {
         #[arg(long)]
         bare: bool,
     },
-    /// Make a working copy of the repository in directory SRC at DST.
+    /// Make a working copy of the repository at SRC (a directory, or
+    /// sc://host/name on a host you joined with `sc host join`) at DST.
     Clone { src: PathBuf, dst: PathBuf },
-    /// Show the remote directory, or set it.
+    /// Show the remote (a directory or sc://host/name), or set it.
     Remote { path: Option<PathBuf> },
     /// Send a branch to the remote. The remote applies its own rules.
     Push {
@@ -499,10 +501,10 @@ pub enum ApproverCmd {
 }
 
 pub fn vault_opt() -> Result<Option<vault::Vault>, Box<dyn std::error::Error>> {
-    if std::env::var_os(config::VAULT_DIR).is_none() {
+    if std::env::var_os(config::VAULT_DIR).is_none() && config::vault_dir().is_err() {
         return Ok(None);
     }
-    let dir = config::path_var(config::VAULT_DIR)?;
+    let dir = config::vault_dir()?;
     let key = config::vault_key_from_env()?;
     Ok(Some(config::remember(vault::Vault::open(&dir, &key)?)?))
 }
@@ -544,7 +546,9 @@ pub fn run(cmd: RepoCmd, who: &Who) -> ExitCode {
             eprintln!("sc: {e}");
             let code = e
                 .downcast_ref::<RepoError>()
-                .map_or(2, RepoError::exit_code);
+                .map(RepoError::exit_code)
+                .or_else(|| e.downcast_ref::<RemoteError>().map(RemoteError::exit_code))
+                .unwrap_or(2);
             ExitCode::from(code)
         }
     }
@@ -693,6 +697,22 @@ fn slash_join(p: &Path) -> String {
         .join("/")
 }
 
+/// A host cannot know that a person typed a flag. What it reads is a commit.
+const NOT_TO_A_HOST: &str = "nothing was sent: a host takes none of --allow-exposure, --allow-secret, --allow-secrets-in and --list-secrets. A person agrees to a change of .sc-visibility when they commit it (`sc commit --allow-exposure`), and the host reads that from the commit. What looks like a secret does not go to a host this way, whoever says that it is none (docs/host.md)";
+
+/// `p` as the address of a repository on a host, if it is one.
+fn host_url(p: &Path) -> Option<String> {
+    let s = p.to_string_lossy();
+    s.starts_with(sc::remote::SCHEME).then(|| s.into_owned())
+}
+
+/// The host that keeps this working copy's shared repository, if one does.
+pub(crate) fn host_of(r: &Repo) -> Result<Option<sc::remote::Remote>, sc::remote::RemoteError> {
+    r.host_remote()
+        .map(|u| sc::remote::Remote::open(&u))
+        .transpose()
+}
+
 fn here() -> Result<Repo, RepoError> {
     Repo::discover(Path::new("."))
 }
@@ -775,6 +795,13 @@ impl SecretArgs {
             }
         }
         Ok(all)
+    }
+
+    /// Whether anything was given.
+    fn any(&self) -> bool {
+        !self.allow_secret.is_empty()
+            || self.allow_secrets_in.is_some()
+            || self.list_secrets.is_some()
     }
 
     fn give(&self, r: &mut Repo, by: &By) -> Result<(), RepoError> {
@@ -940,6 +967,22 @@ fn here_with(allow_exposure: bool) -> Result<Repo, RepoError> {
 fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
     let by = who.by();
     match cmd {
+        RepoCmd::Clone { src, dst } if host_url(&src).is_some() => {
+            let url = src.to_string_lossy();
+            let v = vault_opt()?;
+            let host = Remote::open(&url)?;
+            let (r, res) = or_notes(&host, host.clone_to(&url, &dst, &by, v.as_ref()))?;
+            let objects: usize = res.iter().map(|x| x.objects).sum();
+            println!(
+                "cloned into {}: {} branch(es), {objects} object(s); on {}",
+                dst.display(),
+                res.len(),
+                r.current_branch()?
+            );
+            for why in res.iter().flat_map(|x| x.notes.iter().chain(&x.locked)) {
+                println!("  {why}");
+            }
+        }
         RepoCmd::Clone { src, dst } => {
             let v = vault_opt()?;
             let rv = remote_vault(&src, false)?;
@@ -956,7 +999,14 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             let r = here()?;
             match path {
                 Some(p) => {
-                    r.set_remote(&p)?;
+                    match host_url(&p) {
+                        // Read once, so a wrong address is seen now.
+                        Some(url) => {
+                            Remote::new(&url, PathBuf::new(), "")?;
+                            r.set_host_remote(&url)?;
+                        }
+                        None => r.set_remote(&p)?,
+                    }
                     println!("remote set to {}", p.display());
                 }
                 None => match r.remote() {
@@ -973,7 +1023,6 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             json,
         } => {
             let mut r = here_with(allow_exposure)?;
-            secrets.give(&mut r, &by)?;
             let remote = to
                 .or_else(|| r.remote())
                 .ok_or("no remote: pass --to <directory> or set one with `sc remote`")?;
@@ -981,6 +1030,17 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 Some(b) => b,
                 None => r.current_branch()?,
             };
+            if let Some(url) = host_url(&remote) {
+                if allow_exposure || secrets.any() {
+                    return Err(NOT_TO_A_HOST.into());
+                }
+                let v = vault_opt()?;
+                let host = Remote::open(&url)?;
+                let res = or_notes(&host, host.push_with(&r, &branch, &by, v.as_ref()))?;
+                sync_report(&res, json, "to")?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            secrets.give(&mut r, &by)?;
             let v = vault_opt()?;
             let rv = remote_vault(&remote, true)?;
             let res = r
@@ -1005,8 +1065,22 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 None => r.current_branch()?,
             };
             let v = vault_opt()?;
-            let rv = remote_vault(&remote, true)?;
-            let res = r.land(&remote, &branch, &onto, &by, v.as_ref(), rv.as_ref())?;
+            let res = match host_url(&remote) {
+                Some(url) => {
+                    if branch != onto {
+                        let host = Remote::open(&url)?;
+                        let res = or_notes(&host, host.push_with(&r, &branch, &by, v.as_ref()))?;
+                        for n in &res.notes {
+                            eprintln!("{n}");
+                        }
+                    }
+                    Remote::open(&url)?.land(&r, &branch, &onto)?
+                }
+                None => {
+                    let rv = remote_vault(&remote, true)?;
+                    r.land(&remote, &branch, &onto, &by, v.as_ref(), rv.as_ref())?
+                }
+            };
             if json {
                 println!("{}", serde_json::to_string(&res)?);
             } else {
@@ -1021,7 +1095,10 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
         RepoCmd::Lock { paths, note, json } => {
             let r = here()?;
             let paths: Vec<String> = paths.iter().map(|p| repo_path(&r, p)).collect();
-            let locks = r.lock_files(&paths, &note, &by)?;
+            let locks = match host_of(&r)? {
+                Some(h) => h.lock(&r, &paths, &note)?,
+                None => r.lock_files(&paths, &note, &by)?,
+            };
             if json {
                 println!("{}", serde_json::to_string(&locks)?);
             } else {
@@ -1042,7 +1119,10 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 return Err("--break needs --reason \"why\"".into());
             }
             let reason = if break_lock { reason } else { None };
-            let done = r.unlock_files(&paths, &by, reason.as_deref())?;
+            let done = match host_of(&r)? {
+                Some(h) => h.unlock(&r, &paths, reason.as_deref())?,
+                None => r.unlock_files(&paths, &by, reason.as_deref())?,
+            };
             if json {
                 println!("{}", json!({ "unlocked": done }));
             } else if done.is_empty() {
@@ -1056,7 +1136,10 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
         RepoCmd::Locks { log, json } => {
             let r = here()?;
             if log {
-                let ev = r.lock_events()?;
+                let ev = match host_of(&r)? {
+                    Some(h) => h.lock_log()?,
+                    None => r.lock_events()?,
+                };
                 if json {
                     println!("{}", serde_json::to_string(&ev)?);
                 } else {
@@ -1075,7 +1158,10 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                     }
                 }
             } else {
-                let locks = r.file_locks()?;
+                let locks = match host_of(&r)? {
+                    Some(h) => h.locks(&r)?,
+                    None => r.file_locks()?,
+                };
                 if json {
                     println!("{}", serde_json::to_string(&locks)?);
                 } else if locks.is_empty() {
@@ -1202,8 +1288,16 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 None => r.current_branch()?,
             };
             let v = vault_opt()?;
-            let rv = remote_vault(&remote, false)?;
-            let res = r.pull(&remote, &branch, take_remote, &by, v.as_ref(), rv.as_ref())?;
+            let res = match host_url(&remote) {
+                Some(url) => {
+                    let host = Remote::open(&url)?;
+                    or_notes(&host, host.pull(&r, &branch, take_remote, &by, v.as_ref()))?
+                }
+                None => {
+                    let rv = remote_vault(&remote, false)?;
+                    r.pull(&remote, &branch, take_remote, &by, v.as_ref(), rv.as_ref())?
+                }
+            };
             sync_report(&res, json, "from")?;
             say_opened(&r);
             if res.outcome == "diverged" {
@@ -1483,7 +1577,8 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 }
                 None => {
                     let cur = r.current_branch()?;
-                    let all = r.branches()?;
+                    let mut all = r.branches()?;
+                    all.remove(sc::repo::SEALED);
                     if json {
                         println!("{}", json!({ "current": cur, "branches": all }));
                     } else if all.is_empty() {
@@ -1889,12 +1984,12 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                     }
                     "passed" => println!(
                         "  replay: PASS. The original versions of {} edited test file(s) still pass on the new code.",
-                        rec.restored.len()
+                        res.restored.len()
                     ),
                     _ => {
                         println!(
                             "  replay: FAIL. With these test files put back as they were, the checks fail: {}",
-                            rec.restored.join(", ")
+                            res.restored.join(", ")
                         );
                         println!(
                             "  So the tests were changed to fit the code. If the behaviour was meant to change, a person approves it (`sc approve`)."
@@ -2513,7 +2608,7 @@ pub(crate) fn remote_vault(
     remote: &Path,
     create: bool,
 ) -> Result<Option<vault::Vault>, Box<dyn std::error::Error>> {
-    if std::env::var_os(config::VAULT_DIR).is_none() {
+    if std::env::var_os(config::VAULT_DIR).is_none() && config::vault_dir().is_err() {
         return Ok(None);
     }
     let key = config::vault_key_from_env()?;
@@ -2525,6 +2620,16 @@ pub(crate) fn remote_vault(
     } else {
         Ok(None)
     }
+}
+
+/// What came with something that failed and would not be said again.
+pub(crate) fn or_notes<T, E>(host: &Remote, done: Result<T, E>) -> Result<T, E> {
+    if done.is_err() {
+        for n in host.notes() {
+            eprintln!("{n}");
+        }
+    }
+    done
 }
 
 fn sync_report(
@@ -2548,9 +2653,18 @@ fn sync_report(
             res.branch, res.commits, res.objects
         ),
     }
+    for why in res.notes.iter().chain(&res.locked) {
+        println!("  {why}");
+    }
+    if res.no_place > 0 {
+        println!(
+            "  {} approval(s) or check result(s) were NOT kept there: no rules name whose they are, and the commit has too many of that kind already",
+            res.no_place
+        );
+    }
     if res.private > 0 {
         println!(
-            "  {} private item(s) copied between vaults (ciphertext only)",
+            "  {} private item(s) sent or taken over, encrypted all the way",
             res.private
         );
     }

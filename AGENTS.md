@@ -17,8 +17,8 @@ test integrity, a landing queue, sync between directories, and under them
 encryption, the vault, TLS transport and the public/private policy. It also
 reads the web and GitHub, runs agents in any harness, and is the environment
 they build and test in. `sc` only reads from GitHub: no feature that pushes
-there (studio lead, 2026-12-23). No network server yet
-([where it will run](docs/design.md#where-it-runs-direction)) and no review UI.
+there (studio lead, 2026-12-23). The network
+server is [the host](docs/host.md), which runs nowhere yet. There is no review UI.
 [docs/design.md](docs/design.md) says how it works, [BUILD.md](BUILD.md) what
 comes next.
 
@@ -33,7 +33,7 @@ reference: no new work there.
 ```sh
 cargo xtask check     # fmt --check, clippy -D warnings, all tests. Before every PR.
 cargo xtask redteam   # attack suite + parsers under 20,000 random inputs
-cargo xtask fuzz      # only those random inputs; CI runs check + fuzz so the suites run once
+cargo xtask fuzz      # only those random inputs
 cargo xtask audit     # cargo-audit, cargo-deny, secret scan of this repo, unsafe check
 cargo xtask bench     # speed numbers (release build); paste them with any speed claim
 cargo run -p sc -- --help
@@ -52,6 +52,7 @@ tested (paused)".
 |------|--------------|
 | `crates/sc/src/` | The library and the `sc` CLI, one module per concern. |
 | `crates/sc/tests/` | Attack tests are usually named after the threat they prove: `t<n>_...` for threat-model ids, `rt...`, `rv...` and `redteam_...` files for red-team and review findings. `common/` is a stand-in internet, GitHub and harness. `growth/` tests "is it linear?"; use it instead of a limit in seconds. |
+| `crates/sc-host/` | The host ([docs/host.md](docs/host.md)). Never edit its shipped `migrations/`. |
 | `xtask/` | Repo tooling for every platform. |
 | `docs/security/` | Threat model, crypto choices, audits, red-team reports. Long: search them for the threat or module you touch. |
 | `docs/<part>.md` | How each part works and what it doesn't cover: `governance`, `integrity`, `merge`, `locks`, `queue`, `outside` (web, GitHub, agent runs), `environment` (builds, tests, the sandbox), `audits`, `git-bridge`. |
@@ -71,13 +72,15 @@ tested (paused)".
   [docs/security/threat-model.md](docs/security/threat-model.md) in the same PR.
 - **Private by default.** A path no `.sc-visibility` rule matches is private.
   Never add code that publishes a file the policy did not mark `public`.
-- **`#![forbid(unsafe_code)]`** in `crates/sc`. Why: nothing here needs it.
+- **`#![forbid(unsafe_code)]`** in `crates/sc` and `crates/sc-host`: neither needs it.
 - **No Python files** (studio lead, 2026-12-18): CI's `no-python` job fails
   on them. Tests may still call `python3` to check other people's repos.
 - **Never lose data** (handbook, tools area): storage changes need crash and
   corruption tests and must keep old data readable.
 - **One way out**: every network request goes through `access::Outside` and
-  `net::Client`. Never open a connection another way.
+  `net::Client`, or `host::Client` to the host (studio lead, 2026-12-23). Never
+  open a connection another way.
+- **Any machine can be the host**: its details stay out (`cargo xtask details`).
 - **New crates**, Dart packages too: name them in the PR with why;
   `cargo xtask audit` must pass.
 - **Agents never approve.** Never create, hold or use an approver key

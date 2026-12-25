@@ -399,7 +399,7 @@ fn t210_the_network_is_closed_but_for_named_hosts() {
         &format!("curl -sS --noproxy '*' -m 5 http://127.0.0.1:{port}/"),
     );
     let far = attack(&mut q, "b", "curl -sS -m 20 https://not-open.example/");
-    let file = attack(&mut q, "c", "cat /home/nobody-here/tool.cfg");
+    let file = attack(&mut q, "c", "cat /home/example/tool.cfg");
     drain(&mut q.lander());
     assert!(l.accept().is_err(), "it was reached");
     sent_back(&q, near);

@@ -2,7 +2,7 @@
 //! optional mutual TLS so the server can tell which agent or person is
 //! connecting. TLS 1.2 and older are not offered. No custom handshake.
 
-use crate::packet::{self, Frame, HEADER_LEN, PacketError};
+use crate::packet::{self, Frame, HEADER_LEN, Header, PacketError};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::server::WebPkiClientVerifier;
@@ -30,6 +30,33 @@ pub enum TransportError {
     /// Peer sent nothing for longer than the idle timeout.
     #[error("peer idle for too long")]
     Timeout,
+}
+
+impl TransportError {
+    /// Whether a certificate is wrong, on either side, or a setting. Trying
+    /// again changes nothing about that.
+    pub fn lasting(&self) -> bool {
+        use rustls::AlertDescription as A;
+        let tls = match self {
+            TransportError::Tls(_) => return true,
+            TransportError::Io(e) => e.get_ref().and_then(|e| e.downcast_ref()),
+            _ => None,
+        };
+        match tls {
+            Some(rustls::Error::InvalidCertificate(_)) => true,
+            Some(rustls::Error::AlertReceived(a)) => matches!(
+                a,
+                A::BadCertificate
+                    | A::UnsupportedCertificate
+                    | A::CertificateRevoked
+                    | A::CertificateExpired
+                    | A::CertificateUnknown
+                    | A::UnknownCA
+                    | A::CertificateRequired
+            ),
+            _ => false,
+        }
+    }
 }
 
 fn tls_err(e: impl std::fmt::Display) -> TransportError {
@@ -190,6 +217,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Framed<S> {
     /// Receives the next frame. `Ok(None)` means the peer closed cleanly
     /// between frames.
     pub async fn recv(&mut self) -> Result<Option<Frame>, TransportError> {
+        match self.recv_header().await? {
+            Some(h) => Ok(Some(self.recv_payload(h).await?)),
+            None => Ok(None),
+        }
+    }
+
+    /// The first half of [`Framed::recv`]: the next frame's checked header.
+    /// Nothing is allocated for its payload yet, so a server can first see
+    /// whether it has room for one of this size.
+    pub async fn recv_header(&mut self) -> Result<Option<Header>, TransportError> {
         let mut h = [0u8; HEADER_LEN];
         // A clean close is EOF before the first header byte. EOF inside a
         // header or payload is an error: the peer cut a frame short.
@@ -206,7 +243,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Framed<S> {
                 r?;
             }
         }
-        let hdr = packet::parse_header(&h)?;
+        Ok(Some(packet::parse_header(&h)?))
+    }
+
+    /// The second half: the payload that belongs to the header just received.
+    pub async fn recv_payload(&mut self, hdr: Header) -> Result<Frame, TransportError> {
         let mut payload = vec![0u8; hdr.len];
         match tokio::time::timeout(self.idle, self.io.read_exact(&mut payload)).await {
             Err(_) => return Err(TransportError::Timeout),
@@ -214,11 +255,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Framed<S> {
                 r?;
             }
         }
-        Ok(Some(Frame {
+        Ok(Frame {
             kind: hdr.kind,
             stream: hdr.stream,
             payload,
-        }))
+        })
+    }
+
+    /// Sends bytes as they are, for tests that play a hostile peer.
+    #[doc(hidden)]
+    pub async fn send_raw_for_tests(&mut self, bytes: &[u8]) {
+        let _ = self.io.write_all(bytes).await;
+        let _ = self.io.flush().await;
     }
 
     /// Closes the write side.

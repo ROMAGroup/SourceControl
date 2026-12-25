@@ -219,7 +219,10 @@ fn t70_the_record_of_a_merged_result_leaves_the_output_out() {
         e.repo.merge(b, &person("p"), None).unwrap();
     }
     let merged = e.repo.head().unwrap().unwrap();
-    assert_eq!(e.repo.check_records(&merged).unwrap().len(), 1);
+    let rec = e.repo.check_records(&merged).unwrap();
+    assert_eq!(rec.len(), 1);
+    // Nor does it keep a hash of what they printed (T373).
+    assert!(rec[0].checks.iter().all(|c| c.output_hash.is_empty()));
     for f in fs::read_dir(e.root.join(".sc/checks")).unwrap() {
         for l in fs::read_to_string(f.unwrap().path()).unwrap().lines() {
             let r: Value = serde_json::from_str(l).unwrap();
@@ -506,5 +509,41 @@ fn t120_an_edited_table_or_a_linked_log_is_damage() {
         fs::rename(&log, &away).unwrap();
         std::os::unix::fs::symlink(&away, &log).unwrap();
         assert!(matches!(go(), Err(RepoError::Corrupt(_))));
+    }
+}
+
+/// Commands with a host as the remote that never get as far as a connection.
+#[test]
+fn a_host_as_the_remote_says_what_is_missing() {
+    let e = env("");
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_sc"))
+            .args(args)
+            .current_dir(&e.root)
+            .env("SC_PERSON", "p")
+            .env_remove("SC_HOST_CA")
+            .env_remove("SC_TOKEN")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.code().unwrap(), text)
+    };
+    // A password in the address would end up in a file.
+    let (code, text) = run(&["remote", concat!("sc://ada:", "secret@host.example/game")]);
+    assert!(
+        code == 2 && text.contains("sc://host[:port]/name"),
+        "{text}"
+    );
+    assert_eq!(run(&["remote", "sc://host.example/game"]).0, 0);
+    // `land` and `lock` too: a queue or lock kept only here would guard nothing.
+    for args in [&["push"][..], &["pull"], &["land"], &["lock", "a.txt"]] {
+        let (code, text) = run(args);
+        assert!(
+            code == 2 && text.contains("SC_HOST_CA is not set"),
+            "{text}"
+        );
+    }
+    for file in ["locks.json", "locks.jsonl", "queue"] {
+        assert!(!e.root.join(".sc").join(file).exists(), "{file}");
     }
 }

@@ -11,8 +11,8 @@
 //! Design and limits: `docs/queue.md`.
 
 use super::queue::{
-    Blocked, Broken, Entry as Queued, KILLED_KIND, Live, QueueState, Table, Trying, Why, all_shown,
-    clean_output, event, plain_event, some_names,
+    Blocked, Broken, Entry as Queued, KILLED_KIND, Live, QueueEvent, QueueState, Table, Trying,
+    Why, all_shown, clean_output, event, plain_event, some_names,
 };
 use super::*;
 use std::sync::Arc;
@@ -103,6 +103,82 @@ pub enum Step {
     },
 }
 
+/// A shared repository on a host, for a lander on another computer. The lander
+/// then works with a copy of it, which this keeps up to date. An error with exit
+/// code 1 is the host's rules saying no; [`RepoError::Away`] passes by itself.
+pub trait Far: Send + Sync {
+    /// Makes `copy` hold what the host has: branches, commits in line with
+    /// their approvals and results, locks and the line itself.
+    fn refresh(&self, copy: &Repo) -> Result<()>;
+    /// Hands over changes to the line for `onto` as it was at `last`
+    /// ([`Repo::queue_from_lander`]) and learns the new one, also when the
+    /// host's was another by then: `false`.
+    fn change(&self, copy: &Repo, onto: &str, last: &str, events: Vec<QueueEvent>) -> Result<bool>;
+    /// Pushes `branch` of the bench.
+    fn push(&self, bench: &Repo, branch: &str, by: &By) -> Result<()>;
+    /// Says that this lander is at work, and at what; `None`: it is leaving.
+    /// Returns under which name the host knows it. No other one can work there
+    /// until it left or was silent for a while.
+    fn beat(&self, live: Option<&Live>) -> Result<By>;
+}
+
+/// How often a lander says that it still works.
+const BEAT: Duration = Duration::from_secs(15);
+
+/// Tells whoever watches what the lander does.
+#[derive(Clone)]
+enum Teller {
+    /// The shared repository's own folder.
+    File(PathBuf),
+    /// `None`: it is leaving.
+    Host(std::sync::mpsc::Sender<Option<Live>>),
+}
+
+impl Teller {
+    /// Best effort: whoever watches sees it a little later.
+    fn tell(&self, l: &Live) {
+        match self {
+            Teller::File(hub) => write_live(hub, l),
+            Teller::Host(to) => {
+                let _ = to.send(Some(l.clone()));
+            }
+        }
+    }
+}
+
+/// Keeps saying to the host that the lander works, in a thread of its own: a
+/// check can take an hour.
+fn keep_beating(
+    far: Arc<dyn Far>,
+    said: std::sync::mpsc::Receiver<Option<Live>>,
+    limits: Arc<CheckLimits>,
+) -> std::thread::JoinHandle<()> {
+    use std::sync::mpsc::RecvTimeoutError::Timeout;
+    std::thread::spawn(move || {
+        let mut now = Live::default();
+        loop {
+            match said.recv_timeout(BEAT) {
+                Ok(l) => match said.try_iter().last().unwrap_or(l) {
+                    Some(l) => now = l,
+                    None => break,
+                },
+                Err(Timeout) => {}
+                Err(_) => break,
+            }
+            // Out of reach is no reason to end; that another one took over
+            // meanwhile is.
+            if let Err(RepoError::Host(_)) = far.beat(Some(&now)) {
+                limits.stop.store(true, Relaxed);
+            }
+        }
+        // Why it ended stays there, for who wonders why nothing lands.
+        if now.stopped.is_some() {
+            let _ = far.beat(Some(&now));
+        }
+        let _ = far.beat(None);
+    })
+}
+
 /// Whether an entry can be tried now.
 enum Ready {
     /// Yes; whether it needs (and has) a person's approval.
@@ -172,7 +248,11 @@ impl Hidden {
 /// A lander at work on one branch of a shared repository. While it exists,
 /// no other one can be made for the same repository.
 pub struct Lander {
+    /// The shared repository, or the copy of it that `far` keeps.
     hub: Repo,
+    far: Option<Arc<dyn Far>>,
+    teller: Teller,
+    beats: Option<std::thread::JoinHandle<()>>,
     bench: Repo,
     opts: LanderOpts,
     by: By,
@@ -218,28 +298,65 @@ impl Lander {
         v: Option<Vault>,
         hub_vault: Option<Vault>,
     ) -> Result<Lander> {
+        may_start(&opts, by, runner.is_some())?;
         let hub = Repo::open(hub)?;
         check_branch_name(&opts.onto)?;
         hub.queue_can_land(&opts.onto, hub_vault.as_ref())?;
-        if runner.is_some() && by.agent.is_some() {
-            return Err(RepoError::Governance(
-                "an agent cannot sign check results; the runner key belongs to CI or a person"
-                    .into(),
-            ));
+        let held = hub.only_lander(LOCK_WAIT)?;
+        Lander::begin(hub, held, None, bench, opts, by, runner, v, hub_vault)
+    }
+
+    /// Starts one for a shared repository on a host. `copy` is this lander's
+    /// own ([`Repo::lander_copy`]). What is merged and landed goes under the
+    /// name the host knows it by; `who` starts it here, perhaps an agent with a
+    /// person's sign-in.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_far(
+        copy: Repo,
+        far: Arc<dyn Far>,
+        bench: &Path,
+        opts: LanderOpts,
+        who: &By,
+        runner: Option<(String, crypto::Key)>,
+        v: Option<Vault>,
+        v2: Option<Vault>,
+    ) -> Result<Lander> {
+        // Before anybody hears of it.
+        may_start(&opts, who, runner.is_some())?;
+        check_branch_name(&opts.onto)?;
+        // First, because one that runs with this copy already is the same to
+        // the host.
+        let held = copy.only_lander(Duration::ZERO)?;
+        let by = far.beat(Some(&Live {
+            onto: opts.onto.clone(),
+            whole_computer: opts.whole_computer,
+            ..Default::default()
+        }))?;
+        let begun = may_start(&opts, &by, runner.is_some())
+            .and_then(|()| far.refresh(&copy))
+            .and_then(|()| copy.queue_can_land(&opts.onto, v2.as_ref()))
+            .and_then(|()| {
+                let far = Some(far.clone());
+                Lander::begin(copy, held, far, bench, opts, &by, runner, v, v2)
+            });
+        if begun.is_err() {
+            let _ = far.beat(None);
         }
-        let opened = opts.whole_computer || !opts.see.is_empty() || !opts.write.is_empty();
-        if opened && by.agent.is_some() {
-            return Err(RepoError::Governance(
-                "what the tests in the queue may reach on this computer is a person's to say, not an agent's"
-                    .into(),
-            ));
-        }
-        if let Some(why) = crate::boxed::cannot().filter(|_| !opts.whole_computer) {
-            return Err(RepoError::NoSandbox(why));
-        }
-        hub.inner()?.make("queue")?;
-        let held = crate::lockfile::lock(&hub.queue_path("lander.lock"), LOCK_WAIT)?
-            .ok_or_else(|| RepoError::Usage("a lander is already at work here".into()))?;
+        begun
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn begin(
+        hub: Repo,
+        held: crate::lockfile::Held,
+        far: Option<Arc<dyn Far>>,
+        bench: &Path,
+        opts: LanderOpts,
+        by: &By,
+        runner: Option<(String, crypto::Key)>,
+        v: Option<Vault>,
+        hub_vault: Option<Vault>,
+    ) -> Result<Lander> {
         let live = Arc::new(std::sync::Mutex::new(Live {
             onto: opts.onto.clone(),
             whole_computer: opts.whole_computer,
@@ -259,7 +376,12 @@ impl Lander {
         if !scratch.exists() {
             stream::private_dir().create(&scratch)?;
         }
-        let (shown, at) = (live.clone(), hub.dir.clone());
+        let (to_host, said) = std::sync::mpsc::channel();
+        let teller = match far {
+            Some(_) => Teller::Host(to_host),
+            None => Teller::File(hub.dir.clone()),
+        };
+        let (shown, tell) = (live.clone(), teller.clone());
         let limits = Arc::new(CheckLimits {
             each: opts.check_limit,
             stop: AtomicBool::new(false),
@@ -274,7 +396,7 @@ impl Lander {
                 for t in &mut l.trying {
                     (t.check, t.since) = (check.to_string(), now());
                 }
-                write_live(&at, &l);
+                tell.tell(&l);
             }),
             last: std::sync::Mutex::new(None),
         });
@@ -282,6 +404,9 @@ impl Lander {
             bench: open_bench(&hub, bench, false)?,
             bench_at,
             hub,
+            far,
+            teller,
+            beats: None,
             opts,
             by: by.clone(),
             runner,
@@ -299,6 +424,7 @@ impl Lander {
             _held: [held, bench_held],
         };
         l.bench.limits = Some(limits.clone());
+        l.beats = (l.far.clone()).map(|far| keep_beating(far, said, limits.clone()));
         // It runs none; should it ever, then no other way.
         l.hub.limits = Some(limits);
         l.show(None);
@@ -330,7 +456,7 @@ impl Lander {
         {
             let mut l = self.live.lock().expect("live");
             (l.trying, l.stopped) = (vec![], Some(why));
-            write_live(&self.hub.dir, &l);
+            self.teller.tell(&l);
         }
         r
     }
@@ -341,6 +467,7 @@ impl Lander {
         let onto = self.opts.onto.clone();
         // A lander that lived on under other files would test the past.
         self.hub = Repo::open(&self.hub.root)?;
+        self.refresh()?;
         let table = self.hub.read_queue()?;
         if let Some(p) = table.pause(&onto) {
             return Ok(idle(format!("stopped by {}: {}", p.by.display(), p.why)));
@@ -399,7 +526,7 @@ impl Lander {
             Ready::Not(b) => {
                 waits.get_or_insert(format!("{}: {}", e.name(), b.why));
                 if e.blocked.as_ref() != Some(&b) {
-                    self.update(e, "blocked", |e, _| e.blocked = Some(b))?;
+                    self.update(e, "blocked", |e, _| e.blocked = Some(b.clone()))?;
                 }
                 None
             }
@@ -490,14 +617,34 @@ impl Lander {
         }
         self.good.insert(self.state_of(tip)?);
         self.tried.clear();
-        let onto = &self.opts.onto;
-        self.hub.change_queue(&self.by, onto, |_, out| {
+        self.change(|_, out| {
             out.push(plain_event("works"));
             Ok(())
         })?;
+        let onto = &self.opts.onto;
         Ok(Some(Step::Again {
             what: format!("{onto} passes its checks again"),
         }))
+    }
+
+    /// Brings the copy of a host's repository up to date.
+    fn refresh(&self) -> Result<()> {
+        match &self.far {
+            Some(far) => self.shared(far.refresh(&self.hub)),
+            None => Ok(()),
+        }
+    }
+
+    /// Changes the line by what `f` says of it.
+    fn change<R>(&self, f: impl Fn(&Table, &mut Vec<QueueEvent>) -> Result<R>) -> Result<R> {
+        let (hub, onto) = (&self.hub, &self.opts.onto);
+        let r = match &self.far {
+            Some(far) => {
+                hub.change_host_queue(f, |last, events| far.change(hub, onto, last, events))
+            }
+            None => hub.change_queue(&self.by, onto, f),
+        };
+        self.shared(r)
     }
 
     // ---- the branch and the bench ----
@@ -539,8 +686,14 @@ impl Lander {
     fn can_judge(&self, tip: &str) -> Result<()> {
         let onto = &self.opts.onto;
         if self.v.is_none() && self.bench.read_commit(tip)?.private.is_some() {
+            let how = match self.far {
+                Some(_) => {
+                    "run `sc private setup` here, and have someone who reads them run `sc private share`"
+                }
+                None => "set SC_VAULT_DIR and SC_VAULT_KEY_FILE",
+            };
             return Err(RepoError::Usage(format!(
-                "{onto} has private files, so the lander needs a vault with their key: set SC_VAULT_DIR and SC_VAULT_KEY_FILE"
+                "{onto} has private files, so the lander needs a vault with their key: {how}"
             )));
         }
         let gov = self.bench.branch_rules(onto, Some(tip), self.v.as_ref())?;
@@ -614,9 +767,9 @@ impl Lander {
         &self,
         e: &Queued,
         action: &str,
-        f: impl FnOnce(&mut Queued, u64),
+        f: impl Fn(&mut Queued, u64),
     ) -> Result<Option<Queued>> {
-        let r = self.hub.change_queue(&self.by, &self.opts.onto, |t, out| {
+        self.change(|t, out| {
             Ok(match t.entry(e.id) {
                 Some(now) if now.state == QueueState::Waiting && now.commit == e.commit => {
                     let mut e = now.clone();
@@ -626,12 +779,12 @@ impl Lander {
                 }
                 _ => None,
             })
-        });
-        self.shared(r)
+        })
     }
 
     /// Whether `e` still waits as it is, and the line is not stopped.
     fn still_wanted(&self, e: &Queued) -> Result<bool> {
+        self.refresh()?;
         let t = self.shared(self.hub.read_queue())?;
         let same = |x: &Queued| x.state == QueueState::Waiting && x.commit == e.commit;
         Ok(t.pause(&self.opts.onto).is_none() && t.entry(e.id).is_some_and(same))
@@ -680,7 +833,7 @@ impl Lander {
                 let as_ = self.brought_by(&e.commit, tip)?;
                 let landed = |e: &mut Queued, _| {
                     e.finish(QueueState::Landed);
-                    e.landed_as = Some(as_);
+                    e.landed_as = Some(as_.clone());
                 };
                 if self.update(&e, "landed", landed)?.is_some() {
                     entries.push(e.id);
@@ -855,7 +1008,7 @@ impl Lander {
         if let Some(check) = self.failures.remove(&seen) {
             self.update(&e, "flaky", |e, _| {
                 if !e.flaky.contains(&check) {
-                    e.flaky.push(check);
+                    e.flaky.push(check.clone());
                 }
             })?;
         }
@@ -888,7 +1041,7 @@ impl Lander {
             own?;
             let what = what.into_iter().map(|p| clean_output(&p)).collect();
             let what = some_names(self.hidden_names(&e.commit).names(what));
-            self.update(&e, "blocked", |e, _| e.needs = what)?;
+            self.update(&e, "blocked", |e, _| e.needs = what.clone())?;
             return Ok(Step::Again {
                 what: format!("{} needs a person's approval", e.name()),
             });
@@ -1240,7 +1393,8 @@ impl Lander {
 
     fn say_broken(&mut self, tip: &str, check: String) -> Result<Step> {
         let onto = &self.opts.onto;
-        let r = self.hub.change_queue(&self.by, onto, |t, out| {
+        let looked = std::cell::Cell::new(false);
+        self.change(|t, out| {
             if t.broken(onto).is_none_or(|b| b.commit != tip) {
                 let mut e = plain_event("broken");
                 e.broken = Some(Broken {
@@ -1249,11 +1403,14 @@ impl Lander {
                     since: now(),
                 });
                 out.push(e);
-                self.looked = Some(std::time::Instant::now());
+                looked.set(true);
             }
             Ok(())
-        });
-        self.shared(r)?;
+        })?;
+        if looked.get() {
+            self.looked = Some(std::time::Instant::now());
+        }
+        let onto = &self.opts.onto;
         Ok(Step::Again {
             what: format!("{onto} fails {check} by itself; looking for a change that mends it"),
         })
@@ -1284,7 +1441,11 @@ impl Lander {
             )));
         }
         let (v, to) = (self.v.as_ref(), self.hub_vault.as_ref());
-        match self.bench.push(&self.hub.root, &onto, &self.by, v, to) {
+        let pushed = match &self.far {
+            Some(far) => far.push(&self.bench, &onto, &self.by),
+            None => (self.bench.push(&self.hub.root, &onto, &self.by, v, to)).map(|_| ()),
+        };
+        match pushed {
             Ok(_) => {}
             Err(RepoError::Behind(_)) => {
                 return Ok(Step::Again {
@@ -1296,7 +1457,13 @@ impl Lander {
             }
             // The shared repository could not be written: not the entry's
             // fault. Anything else may be.
-            Err(err @ (RepoError::Io(_) | RepoError::Locked(_) | RepoError::Vault(_))) => {
+            Err(
+                err @ (RepoError::Io(_)
+                | RepoError::Locked(_)
+                | RepoError::Vault(_)
+                | RepoError::Away(_)
+                | RepoError::Setup(_)),
+            ) => {
                 return self.shared(Err(err));
             }
             Err(err) => return Err(err),
@@ -1306,7 +1473,7 @@ impl Lander {
         // Someone may have replaced it in the instant of the push: then what
         // they put in line still waits.
         // (Should this fail, it is found on the branch at the next start.)
-        let this = self.hub.change_queue(&self.by, &onto, |t, out| {
+        let this = self.change(|t, out| {
             if t.broken(&onto).is_some() {
                 out.push(plain_event("works"));
             }
@@ -1319,8 +1486,7 @@ impl Lander {
             e.tested = true;
             out.push(event("landed", &e));
             Ok(true)
-        });
-        let this = self.shared(this)?;
+        })?;
         Ok(match this {
             true => Step::Landed {
                 entries: vec![e.id],
@@ -1461,7 +1627,7 @@ impl Lander {
         let day = (now() / 86_400) as i64;
         match self.judge_entry(e, tip, &self.opts.onto, day)? {
             Ready::Not(b) => {
-                self.update(e, "blocked", |e, _| e.blocked = Some(b))?;
+                self.update(e, "blocked", |e, _| e.blocked = Some(b.clone()))?;
                 Ok(changed_meanwhile(e))
             }
             _ => self.send_back(e, refused_by(&err)),
@@ -1471,6 +1637,7 @@ impl Lander {
     /// Whether the branch, or `main` with its rules, is no longer what it was
     /// tested with.
     fn moved(&self, tip: &str) -> Result<bool> {
+        self.refresh()?;
         let there = self.shared(self.hub.branches())?;
         let here = self.bench.branches()?;
         let main = self.opts.onto != "main" && there.get("main") != here.get("main");
@@ -1501,7 +1668,7 @@ impl Lander {
                 let mut l = self.live.lock().expect("live");
                 l.trying.clear();
                 l.stopped = None;
-                write_live(&self.hub.dir, &l);
+                self.teller.tell(&l);
             }
         }
     }
@@ -1513,12 +1680,17 @@ impl Lander {
             check: String::new(),
             since: now(),
         }];
-        write_live(&self.hub.dir, &l);
+        self.teller.tell(&l);
     }
 }
 
 impl Drop for Lander {
     fn drop(&mut self) {
+        if let (Teller::Host(to), Some(beats)) = (&self.teller, self.beats.take()) {
+            let _ = to.send(None);
+            let _ = beats.join();
+            return;
+        }
         // Why it ended stays, for who wonders why nothing lands.
         if self.live.lock().is_ok_and(|l| l.stopped.is_some()) {
             return;
@@ -1538,6 +1710,128 @@ impl Repo {
         let at = fs::canonicalize(&self.root)?;
         let which = content_hash(format!("{}\0{onto}", at.display()).as_bytes());
         Ok(format!("{}-{}", &self.id[..12], &which[..12]))
+    }
+
+    /// A lander's own copy, at `at`, of the repository `id` at `url` on a host.
+    /// Nothing is in it until a [`Far`] fills it.
+    pub fn lander_copy(at: &Path, id: &str, url: &str) -> Result<Repo> {
+        if let Ok(r) = Repo::open(at)
+            && r.id == id
+            && r.bare
+            && r.host_remote().as_deref() == Some(url)
+        {
+            return Ok(r.served());
+        }
+        if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(RepoError::Corrupt(
+                "the host sent a bad repository id".into(),
+            ));
+        }
+        let taken = fs::read_dir(at).is_ok_and(|mut d| d.next().is_some());
+        if taken {
+            return Err(RepoError::Usage(format!(
+                "{} is not this lander's copy of {url}; remove it, or name another with --bench",
+                at.display()
+            )));
+        }
+        fs::create_dir_all(at)?;
+        let r = Repo::init_bare(at, Some(id))?;
+        r.set_host_remote(url)?;
+        Ok(r.served())
+    }
+
+    /// Makes a lander's copy hold exactly what the sealed parcel has of its
+    /// branches, and the commits `also`.
+    pub(crate) fn mirror(&self, parcel: &Repo, also: &[String]) -> Result<()> {
+        let theirs = parcel.read_refs()?;
+        let tips: Vec<String> = theirs.branches.values().chain(also).cloned().collect();
+        let (mut commits, _) = parcel.send_all_objects(self, &tips)?;
+        commits.extend(also.iter().cloned());
+        parcel.send_records(self, &commits)?;
+        let _lock = self.lock()?;
+        self.write_refs(&theirs)
+    }
+
+    /// What the lander with this copy calls itself to the host: the same after
+    /// it was killed and started again, so that the host knows it as the one
+    /// that worked there.
+    pub fn lander_name(&self) -> Result<String> {
+        let at = self.dir.join("local").join("lander");
+        if let Ok(raw) = read_capped(&at, 64)
+            && raw.len() == 32
+            && let Ok(name) = String::from_utf8(raw)
+        {
+            return Ok(name);
+        }
+        let mut rnd = [0u8; 16];
+        getrandom::fill(&mut rnd).map_err(|_| RepoError::Io(io::Error::other("random failed")))?;
+        let name = crypto::hex(&rnd);
+        self.put(&at, name.as_bytes())?;
+        Ok(name)
+    }
+
+    /// For the host: keeps other landers away, those beside this repository too,
+    /// for as long as what it returns lives.
+    pub fn hold_lander(&self) -> Result<Option<crate::lockfile::Held>> {
+        self.lander_lock(Duration::ZERO)
+    }
+
+    fn lander_lock(&self, wait: Duration) -> Result<Option<crate::lockfile::Held>> {
+        self.inner()?.make("queue")?;
+        Ok(crate::lockfile::lock(
+            &self.queue_path("lander.lock"),
+            wait,
+        )?)
+    }
+
+    fn only_lander(&self, wait: Duration) -> Result<crate::lockfile::Held> {
+        self.lander_lock(wait)?
+            .ok_or_else(|| RepoError::Usage("a lander is already at work here".into()))
+    }
+
+    /// For the host: what a lander elsewhere says it does. `None`: nothing any
+    /// more, unless it said why it ended.
+    pub fn tell_live(&self, live: Option<&Live>) -> Result<()> {
+        let at = self.queue_path("live.json");
+        match live {
+            Some(l) => {
+                let raw = serde_json::to_vec(&l.clone().cleaned())
+                    .map_err(|e| RepoError::Corrupt(e.to_string()))?;
+                self.put(&at, &raw)?;
+            }
+            None => {
+                let l: Option<Live> = read_capped(&at, MAX_META)
+                    .ok()
+                    .and_then(|raw| serde_json::from_slice(&raw).ok());
+                if l.is_none_or(|l| l.stopped.is_none()) {
+                    let _ = self
+                        .inner()
+                        .and_then(|d| Ok(d.at("queue")?.remove_file("live.json")?));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether `by` may start a lander with these: some only a person says, and
+/// tests nobody has read run in a sandbox or not at all.
+fn may_start(opts: &LanderOpts, by: &By, signs: bool) -> Result<()> {
+    if signs && by.agent.is_some() {
+        return Err(RepoError::Governance(
+            "an agent cannot sign check results; the runner key belongs to CI or a person".into(),
+        ));
+    }
+    let opened = opts.whole_computer || !opts.see.is_empty() || !opts.write.is_empty();
+    if opened && by.agent.is_some() {
+        return Err(RepoError::Governance(
+            "what the tests in the queue may reach on this computer is a person's to say, not an agent's"
+                .into(),
+        ));
+    }
+    match crate::boxed::cannot().filter(|_| !opts.whole_computer) {
+        Some(why) => Err(RepoError::NoSandbox(why)),
+        None => Ok(()),
     }
 }
 
@@ -1671,7 +1965,7 @@ fn bench_of(hub: &Repo, at: &Path, anew: bool) -> Result<Repo> {
     if tree.exists() {
         fs::remove_dir_all(&tree)?;
     }
-    let b = Repo::init_copy_of(hub, &tree)?;
+    let b = Repo::init_clone(&tree, &hub.id, "main")?;
     if kept.exists() {
         fs::rename(&kept, &results)?;
     }

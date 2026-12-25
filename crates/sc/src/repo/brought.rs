@@ -155,7 +155,7 @@ impl Repo {
                 "--allow-secret {n}: {branch} is not refused for this, so there is nothing to allow"
             )));
         }
-        self.refuse(branch, found, true)?;
+        self.refuse(branch, found, true, to.served)?;
         // With all of it let in: `to` asks next, and not about this again.
         for blob in cleared {
             self.is_clean(to, &blob);
@@ -207,7 +207,7 @@ impl Repo {
         }
         let near: Vec<&str> = near.iter().map(String::as_str).collect();
         let mut new = Vec::new();
-        for id in self.range_from(&near, tip)? {
+        for id in self.range_from(&near, &[tip])? {
             new.push((self.generation(&id)?, id));
         }
         new.sort();
@@ -239,10 +239,9 @@ impl Repo {
             // Before it refuses, to be exact: a damaged `commit-graph` takes
             // old commits for new ones.
             if to.has_object(id) {
-                for tip in refs.branches.values() {
-                    if to.is_ancestor(id, tip)? {
-                        continue 'next;
-                    }
+                let tips: Vec<&str> = refs.branches.values().map(String::as_str).collect();
+                if to.is_on_any(&tips, id)? {
+                    continue 'next;
                 }
             }
             return Ok(Some((path.clone(), id.clone())));
@@ -396,7 +395,7 @@ impl Repo {
                 }
             }
         }
-        self.refuse(branch, found, false)
+        self.refuse(branch, found, false, self.served)
     }
 
     /// The files of `tree` that none of `before` has under the same name with
@@ -437,6 +436,51 @@ impl Repo {
         Ok(())
     }
 
+    /// The files that are not the same in both trees, by path. Folders that
+    /// did not change are not read.
+    pub(super) fn tree_changes(&self, a: &str, b: &str) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        if self.read_tree_node(a)?.is_flat() != self.read_tree_node(b)?.is_flat() {
+            // Whole paths as names on one side, as `sc` wrote them at first.
+            let (mut a, b) = (self.read_tree(a)?, self.read_tree(b)?);
+            for (p, blob) in b {
+                if a.remove(&p) != Some(blob) {
+                    out.push(p);
+                }
+            }
+            out.extend(a.into_keys());
+            return Ok(out);
+        }
+        let mut look = vec![(Some(a.to_string()), Some(b.to_string()), String::new(), 0)];
+        while let Some((a, b, at, depth)) = look.pop() {
+            if a == b {
+                continue;
+            }
+            if depth > MAX_DEPTH {
+                return Err(RepoError::Corrupt(format!("tree {b:?}: nested too deeply")));
+            }
+            let read = |id: Option<String>| match id {
+                Some(id) => self.read_tree_node(&id),
+                None => Ok(Tree::default()),
+            };
+            let (mut a, b) = (read(a)?, read(b)?);
+            for (name, blob) in b.files {
+                if a.files.remove(&name) != Some(blob) {
+                    out.push(format!("{at}{name}"));
+                }
+            }
+            out.extend(a.files.into_keys().map(|n| format!("{at}{n}")));
+            for (name, sub) in b.dirs {
+                let was = a.dirs.remove(&name);
+                look.push((was, Some(sub), format!("{at}{name}/"), depth + 1));
+            }
+            for (name, was) in a.dirs {
+                look.push((Some(was), None, format!("{at}{name}/"), depth + 1));
+            }
+        }
+        Ok(out)
+    }
+
     /// Which of these contents a commit would refuse, and for what. What was looked at once
     /// in this process is not read again, by `to` neither: the two sides of a
     /// push ask one after the other.
@@ -452,6 +496,7 @@ impl Repo {
                 .collect()
         };
         let hits = try_par_map(&todo, 2, |(blob, _)| {
+            self.go_on()?;
             Ok(Secrets::of(&self.scan_blob(blob)?))
         })?;
         let mut found = Vec::new();
@@ -462,6 +507,16 @@ impl Repo {
             }
         }
         Ok(found)
+    }
+
+    /// An error once whoever wanted this has gone.
+    pub(super) fn go_on(&self) -> Result<()> {
+        match &self.stop {
+            Some(s) if s.load(std::sync::atomic::Ordering::SeqCst) => Err(RepoError::Io(
+                io::Error::new(io::ErrorKind::Interrupted, "stopped while it was checked"),
+            )),
+            _ => Ok(()),
+        }
     }
 
     /// Scans a stored public file. Read piece by piece; what was found counts
@@ -489,14 +544,14 @@ struct Found {
 }
 
 impl Repo {
-    fn refuse(&self, branch: &str, mut found: Vec<Found>, push: bool) -> Result<()> {
+    fn refuse(&self, branch: &str, mut found: Vec<Found>, push: bool, served: bool) -> Result<()> {
         if found.is_empty() {
             return Ok(());
         }
         // Those of one file and version are together: each is read once.
         let mut alike = Alike::default();
         let mut read: Option<(String, Option<Text>)> = None;
-        for f in found.iter_mut().filter(|_| push) {
+        for f in found.iter_mut().filter(|_| push && !served) {
             let Some(name) = &f.looks.name else { continue };
             if read.as_ref().is_none_or(|(b, _)| *b != f.blob) {
                 // One too large to read is shown for itself.
@@ -524,6 +579,12 @@ impl Repo {
                 for_the_shell(name, cfg!(windows))
             ),
             None => String::new(),
+        };
+        let all_the_same = match served {
+            true => {
+                ". A host lets none through, whoever sends it. If one is none, write it so that it does not look like one, or see docs/host.md for made-up keys that have to stay".into()
+            }
+            false => all_the_same,
         };
         let text: Vec<String> = found.into_iter().map(|f| f.text).collect();
         Err(RepoError::Secrets(format!(
