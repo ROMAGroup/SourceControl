@@ -158,6 +158,7 @@ class Queue {
     this.waiting = const [],
     this.recent = const [],
     this.wholeComputer = false,
+    this.writesOnly = false,
     this.more = 0,
     this.raw = '',
   });
@@ -181,6 +182,7 @@ class Queue {
       waiting: list('waiting', Entry.fromJson),
       recent: list('recent', Entry.fromJson),
       wholeComputer: j['whole_computer'] as bool? ?? false,
+      writesOnly: j['writes_only'] as bool? ?? false,
       more: j['more'] as int? ?? 0,
       raw: jsonEncode(j),
     );
@@ -209,6 +211,9 @@ class Queue {
 
   /// The lander at work runs the tests without a sandbox.
   final bool wholeComputer;
+
+  /// Its sandbox stops writes, and neither reads nor the network (Windows).
+  final bool writesOnly;
 
   /// Entries left out of both, because a host's answer has an end.
   final int more;

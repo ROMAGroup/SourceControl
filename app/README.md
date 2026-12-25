@@ -32,7 +32,7 @@ Seven screens, with tabs between them (Ctrl+1 to Ctrl+7):
   (`sc queue`, `switch`, `pull`, `merge`). It follows the queue by itself while
   it shows: every 3 seconds while something moves, else every 12. Its tests are
   run by a lander, which a person starts with `sc queue run`; one without a
-  sandbox is said to be one.
+  sandbox is said to be one, and so is one whose sandbox stops only writes.
 - **Environment**: how the project is set up, built and tested, variables,
   secrets (which are set, never what they are), settings, and what was
   changed, by whom, with undo (`sc env`, `sc settings`).

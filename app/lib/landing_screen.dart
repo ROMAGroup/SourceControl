@@ -179,6 +179,13 @@ class _Branch extends StatelessWidget {
                     'owner can.',
                     style: TextStyle(fontWeight: FontWeight.w600),
                   ),
+                if (q.running && q.writesOnly)
+                  const Text(
+                    'Its sandbox stops writes, not reads: whoever can put a '
+                    'branch in line can read all on that computer that its '
+                    'owner can, keys too, and send it anywhere.',
+                    style: TextStyle(fontWeight: FontWeight.w600),
+                  ),
                 for (final x in q.trying)
                   Text(
                     'Testing '
