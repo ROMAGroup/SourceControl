@@ -206,6 +206,15 @@ impl Repo {
         }
     }
 
+    /// Names the list as it is, to tell later whether it changed.
+    pub(super) fn held_name(&self) -> Result<String> {
+        match fs::read(self.held_path()) {
+            Ok(b) => Ok(content_hash(&b)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+            Err(e) => Err(self.about_the_list(e)),
+        }
+    }
+
     /// `e` with the name of the list: it is its owner's alone, so one that
     /// another account made (`sudo sc ...`) stops every commit.
     fn about_the_list(&self, e: io::Error) -> RepoError {
