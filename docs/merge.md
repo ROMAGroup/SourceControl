@@ -81,7 +81,17 @@ files.
 - Where this side has private files that you cannot open and a merge makes a
   commit, it stops before that commit, with the files merged. It says how to go
   on: `sc commit --skip-private`, `sc commit` once you can open them, or back
-  with `sc merge --abort`.
+  with `sc merge --abort`. If the other side changed private files, `sc commit`
+  asks for a new merge, because this one was worked out without them.
+- Where you can open the private files of both sides, but not those of the
+  commit they both go on from, nothing tells a file that one side deleted from
+  one that the other added. That is a conflict (`delete-vs-change`): the file is
+  kept, and you delete it if it should go. One that came to its side in a later
+  commit, after another that you can read, is new, and no conflict.
+- Whatever makes a commit (commit, merge, landing, import, restore) goes through
+  one last check. It refuses to record fewer private files than the newest lists
+  that are known, unless somebody who can read them deleted those files: with
+  their key by hand, or on the other side of the merge.
 
 ## 5. Nothing lands that the rules refuse
 A merge into a protected branch needs approvals for protected paths and

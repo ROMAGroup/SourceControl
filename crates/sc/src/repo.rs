@@ -74,7 +74,7 @@ pub use restore::Restored;
 pub use sealed::{Absorbed, Accept, Elsewhere, SEALED, Sent};
 use spelling::{AnyCase, Folders, Names, respell, under_any_case};
 use stream::{ChangedFile, Target, To, Was};
-use unseen::Private;
+use unseen::{Private, Whose};
 pub use whole::ids_in;
 
 /// Directory holding repository data, at the repository root.
@@ -200,9 +200,20 @@ pub enum RepoError {
     NeedVault(usize),
     /// The same for the commit that ends a merge, which has no such option.
     #[error(
-        "the files are merged, but the commit needs private files that you cannot open here. Leave those as they are with `sc commit --skip-private`, or drop the merge with `sc merge --abort`. To open them: {OPEN_VAULT}. Then run `sc commit`"
+        "the files are merged, but the commit needs private files that you cannot open here. Leave those as they are with `sc commit --skip-private`, or drop the merge with `sc merge --abort`. To open them: {OPEN_VAULT}. Then run `sc commit`, or, if the other side changed some of them, drop the merge and merge again"
     )]
     MergeNeedsVault,
+    /// The merge in progress began when nobody here could read the private
+    /// files, so what comes out lacks what the other side did to them.
+    #[error(
+        "this merge began when the private files could not be read here, and the other side changed some of them. Run `sc merge --abort` and merge again: now it takes them in. Copy elsewhere what you settled by hand"
+    )]
+    MergeAgain,
+    /// The last look at a new commit ([`Repo::new_commit`]).
+    #[error(
+        "refused: this would take away private files of commit {}, and nothing says that somebody who can read them deleted them. No branch was changed. Leave them as they are with `sc commit --skip-private`; or, to delete them: {OPEN_VAULT}. Then run it again", &.0[..12]
+    )]
+    WouldLose(String),
     /// What this has to read or write is only in the vault.
     #[error("this needs private files that are only in the vault: {OPEN_VAULT}. Then run it again")]
     OnlyInVault,
@@ -2997,7 +3008,9 @@ impl Repo {
         let locked = match &parent {
             Some(p) if opts.skip_private && v.is_some() => {
                 match self.commit_keeps(p, merge.as_ref(), v) {
-                    Err(RepoError::OnlyInVault | RepoError::NotShared(..)) => true,
+                    Err(
+                        RepoError::OnlyInVault | RepoError::NotShared(..) | RepoError::MergeAgain,
+                    ) => true,
                     r => !r.and_then(|()| self.has_list(p, v))?,
                 }
             }
@@ -3592,9 +3605,11 @@ impl Repo {
             },
             git: None,
         };
-        let raw = serde_json::to_vec(&commit).map_err(|e| RepoError::Corrupt(e.to_string()))?;
-        let full = framed("commit", &raw);
-        let id = crypto::hex(&crypto::public_id(&full));
+        let whose = match asked {
+            true => Whose::Folder,
+            false => Whose::Merge,
+        };
+        let (id, full) = self.new_commit(&commit, (!blind).then_some(&manifest.files), whose, v)?;
         // The commit object goes last: wherever a commit object exists on
         // disk, everything beneath it does too (push and pull rely on it).
         batch.push((id.clone(), full.into()));
@@ -3658,6 +3673,11 @@ impl Repo {
         }
         if !manifest.files.is_empty() {
             self.save_local_private(&id, &manifest)?;
+            // They are from this folder. (An `sc` of before may have left a
+            // note there that takes any for missing.)
+            if let Some(token) = &commit.private {
+                self.note_came(token, true)?;
+            }
         } else if blind && let Some(token) = &commit.private {
             // It carries the private files of a parent, and which those are
             // must stay known here.
@@ -3670,9 +3690,9 @@ impl Repo {
                     break;
                 }
             }
-            // The other side's were out of sight when it was merged. (And so
-            // were this side's, if it had any: see `folder_keeps`.)
-            if merge.as_ref().is_some_and(|m| m.unseen.1) {
+            // The other side's were out of sight when it was merged, or this
+            // side's, so that the merge took theirs for deleted here.
+            if merge.as_ref().is_some_and(|m| m.unseen.1) || self.merged_without()? {
                 self.note_came(token, false)?;
             }
         }
@@ -4482,7 +4502,8 @@ impl Repo {
             RepoError::NeedVault(_)
             | RepoError::OnlyInVault
             | RepoError::NotShared(..)
-            | RepoError::CommitLocked(..) => RepoError::MergeNeedsVault,
+            | RepoError::CommitLocked(..)
+            | RepoError::WouldLose(_) => RepoError::MergeNeedsVault,
             e => e,
         })?;
         Ok(MergeResult {
@@ -4509,6 +4530,22 @@ impl Repo {
         let mut b = match base {
             Some(b) => self.snapshot_visible(b, v)?,
             None => Snapshot::new(),
+        };
+        // As much as is known of each, or it would count as deleted.
+        let ids: Vec<&str> = [ours, theirs].into_iter().chain(base).collect();
+        let known = self.lists(&ids, v)?;
+        for (s, files) in [&mut o, &mut t, &mut b].into_iter().zip(&known) {
+            let private = |(p, key): (&String, &String)| {
+                let (class, key) = (Class::Private, key.clone());
+                (p.clone(), Entry { class, key })
+            };
+            s.extend(files.iter().flatten().map(private));
+        }
+        let unsure = match (&known[..], base) {
+            ([Some(o), Some(t), None], Some(base)) => {
+                self.not_told(base, [(ours, o), (theirs, t)], v)?
+            }
+            _ => BTreeSet::new(),
         };
         let mixed = |s: &Snapshot| -> BTreeMap<String, [String; 2]> {
             let folders = Folders::new(s.keys().map(String::as_str));
@@ -4641,10 +4678,12 @@ impl Repo {
             if from.iter().flatten().any(|e| e.class == Class::Private) {
                 from_private.push(p.clone());
             }
-            if eo == et || eb == et {
+            // On one side only, and nothing tells whether the base had it.
+            let unsure = unsure.contains(p) && eo.is_none() != et.is_none();
+            if (eo == et || eb == et) && !unsure {
                 continue; // same on both sides, or only ours changed
             }
-            if eb == eo {
+            if eb == eo && !unsure {
                 // Only theirs changed: take theirs.
                 match et {
                     Some(e) => {
@@ -4721,6 +4760,11 @@ impl Repo {
                         _ => conflicts.push(conflict("binary", vec![], BINARY_CONFLICT.into())),
                     }
                 }
+                _ if unsure => conflicts.push(conflict(
+                    "delete-vs-change",
+                    vec![],
+                    "new on one side, or deleted on the other: the private files of the commit that both go on from cannot be opened here, so nothing tells which. It is kept; delete the file if it should go".into(),
+                )),
                 _ => conflicts.push(conflict(
                     "delete-vs-change",
                     vec![],
@@ -4748,8 +4792,9 @@ impl Repo {
         }
         // Say who touched each conflicting file on each side, and why.
         if !conflicts.is_empty() {
-            let ours_by = self.touched(theirs, ours, v)?;
-            let theirs_by = self.touched(ours, theirs, v)?;
+            let some = !unsure.is_empty();
+            let ours_by = self.touched(theirs, ours, some, v)?;
+            let theirs_by = self.touched(ours, theirs, some, v)?;
             for c in &mut conflicts {
                 c.ours_by = ours_by.get(&c.path).cloned().unwrap_or_default();
                 c.theirs_by = theirs_by.get(&c.path).cloned().unwrap_or_default();
@@ -4766,11 +4811,13 @@ impl Repo {
     }
 
     /// For each path, the commits `tip` has that `other` lacks which
-    /// changed it, newest first (at most five per path).
+    /// changed it, newest first (at most five per path). `unsure`: as far as
+    /// this person can see it ([`Repo::base_private`]).
     fn touched(
         &self,
         other: &str,
         tip: &str,
+        unsure: bool,
         v: Option<&Vault>,
     ) -> Result<BTreeMap<String, Vec<Intent>>> {
         let mut commits: Vec<(String, Commit)> = Vec::new();
@@ -4782,10 +4829,19 @@ impl Repo {
         let mut out: BTreeMap<String, Vec<Intent>> = BTreeMap::new();
         for (id, c) in commits {
             let before = match c.parents.first() {
-                Some(p) => self.snapshot(p, v)?,
-                None => Snapshot::new(),
+                Some(p) => self.snapshot(p, v),
+                None => Ok(Snapshot::new()),
             };
-            for ch in diff_snapshots(&before, &self.snapshot(&id, v)?) {
+            let changes = match before.and_then(|b| Ok(diff_snapshots(&b, &self.snapshot(&id, v)?)))
+            {
+                // Not for this person to know what it did to private files.
+                Err(RepoError::NotShared(..)) if unsure => match c.parents.first() {
+                    Some(p) => self.diff_public(p, &id)?,
+                    None => vec![],
+                },
+                r => r?,
+            };
+            for ch in changes {
                 let list = out.entry(ch.path).or_default();
                 if list.len() < 5 {
                     list.push(Intent {
@@ -9162,9 +9218,7 @@ impl Repo {
             exposed: vec![],
             git: None,
         };
-        let raw = serde_json::to_vec(&commit).map_err(|e| RepoError::Corrupt(e.to_string()))?;
-        let full = framed("commit", &raw);
-        let id = crypto::hex(&crypto::public_id(&full));
+        let (id, full) = self.new_commit(&commit, None, Whose::Merge, None)?;
         // The commit object goes last, after everything beneath it.
         batch.push((id.clone(), full));
         self.write_in_order(&batch)?;
