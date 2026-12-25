@@ -290,6 +290,26 @@ class PrivateScreen extends StatelessWidget {
               'in again, and what only you had is gone.',
             ),
           ],
+          VaultState.keyOpen => [
+            _words(
+              'Others who use this computer can read your key, so it is not '
+              'used.',
+              color: t.error,
+            ),
+            _words(
+              'Your vault and what is in it are as they were. The key is in '
+              '${s.keyFile}.',
+            ),
+            if (m.showsOpenKey)
+              _buttons([
+                _press(
+                  'Let only me read it',
+                  'close-key',
+                  m.closeKey,
+                  main: true,
+                ),
+              ]),
+          ],
           VaultState.closed => [
             _words(
               'Your vault does not open: ${s.why ?? 'no reason was given'}.',

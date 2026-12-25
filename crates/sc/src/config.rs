@@ -31,6 +31,14 @@ pub enum ConfigError {
         /// What is wrong.
         msg: String,
     },
+    /// Others on this computer can read or change the key file.
+    #[error("key file {path}: {how}")]
+    KeyOpen {
+        /// Key file path.
+        path: PathBuf,
+        /// That it is so, and what closes it to them.
+        how: String,
+    },
 }
 
 /// Where this client remembers each vault's highest index counter (T5).
@@ -184,28 +192,56 @@ pub fn load_key(path: &Path) -> Result<Key, ConfigError> {
     load_key_kind(path, KeyKind::Vault)
 }
 
-/// Loads a key file. On Unix, refuses a file other users can read, like ssh.
+/// Loads a key file. Refuses one that others on the computer can read, like
+/// ssh.
 pub fn load_key_kind(path: &Path, kind: KeyKind) -> Result<Key, ConfigError> {
+    let f = fs::File::open(path).map_err(|e| key_err(path, e.to_string()))?;
+    match open_to_others(path, &f)? {
+        Some(how) => Err(ConfigError::KeyOpen {
+            path: path.to_path_buf(),
+            how,
+        }),
+        None => read_key(path, f, kind),
+    }
+}
+
+/// What to do when others on this computer can read or change the key file
+/// `f`; `None` when nobody can. The system and its administrators don't count.
+fn open_to_others(path: &Path, f: &fs::File) -> Result<Option<String>, ConfigError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let meta = fs::metadata(path).map_err(|e| key_err(path, e.to_string()))?;
-        if meta.permissions().mode() & 0o077 != 0 {
-            return Err(key_err(
-                path,
-                "readable by other users; run `chmod 600` on it",
-            ));
-        }
+        let m = f.metadata().map_err(|e| key_err(path, e.to_string()))?;
+        let loose = m.permissions().mode() & 0o077 != 0;
+        Ok(loose.then(|| "readable by other users; run `chmod 600` on it".into()))
     }
-    read_key(path, kind)
+    #[cfg(windows)]
+    {
+        let (others, me) = sc_rights::who_else(f).map_err(|e| key_err(path, e.to_string()))?;
+        // Without the beginning that lets a path be long: `icacls` takes none.
+        let at = path.to_string_lossy();
+        let at = Path::new(at.strip_prefix(r"\\?\").unwrap_or(&at));
+        Ok((!others.is_empty()).then(|| {
+            format!(
+                "others who use this computer can read or change it ({}). This lets only you: {}",
+                others.join(", "),
+                sc_rights::how_to_close(at, &others, &me)
+            )
+        }))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, f);
+        Ok(None)
+    }
 }
 
-fn read_key(path: &Path, kind: KeyKind) -> Result<Key, ConfigError> {
+fn read_key(path: &Path, f: fs::File, kind: KeyKind) -> Result<Key, ConfigError> {
     let mut raw = Vec::new();
     {
         use std::io::Read;
-        fs::File::open(path)
-            .and_then(|f| f.take(MAX_KEY_FILE + 1).read_to_end(&mut raw))
+        f.take(MAX_KEY_FILE + 1)
+            .read_to_end(&mut raw)
             .map_err(|e| key_err(path, e.to_string()))?;
     }
     let result = if raw.len() as u64 > MAX_KEY_FILE {
@@ -224,19 +260,29 @@ fn read_key(path: &Path, kind: KeyKind) -> Result<Key, ConfigError> {
 /// and there it is read all the same: whoever needs it has nothing else.
 /// `true`: others can read it still.
 pub fn load_recovery_key(path: &Path) -> Result<(Key, bool), ConfigError> {
+    let loose = close_key(path)?;
+    let f = fs::File::open(path).map_err(|e| key_err(path, e.to_string()))?;
+    Ok((read_key(path, f, KeyKind::Recovery)?, loose))
+}
+
+/// Lets only this person open the key file, if others can. `true`: they can
+/// still, as on a disk without permissions.
+pub fn close_key(path: &Path) -> Result<bool, ConfigError> {
+    let loose = || {
+        let f = fs::File::open(path).map_err(|e| key_err(path, e.to_string()))?;
+        Ok(open_to_others(path, &f)?.is_some())
+    };
+    if !loose()? {
+        return Ok(false);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let loose = |p: &Path| {
-            let m = fs::metadata(p).map_err(|e| key_err(p, e.to_string()))?;
-            Ok::<_, ConfigError>(m.permissions().mode() & 0o077 != 0)
-        };
-        if loose(path)? {
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-            return Ok((read_key(path, KeyKind::Recovery)?, loose(path)?));
-        }
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
     }
-    Ok((read_key(path, KeyKind::Recovery)?, false))
+    #[cfg(windows)]
+    let _ = sc_rights::close_to_others(path);
+    loose()
 }
 
 /// The everyday vault key from `SC_VAULT_KEY` (key text) or
@@ -278,14 +324,8 @@ pub fn write_new_key(path: &Path) -> Result<Key, ConfigError> {
 /// overwrite an existing file.
 pub fn write_new_key_kind(path: &Path, kind: KeyKind) -> Result<Key, ConfigError> {
     let key = Key::generate().map_err(|e| key_err(path, e.to_string()))?;
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts.open(path).map_err(|e| key_err(path, e.to_string()))?;
+    let made = make_private(path);
+    let mut f = made.map_err(|e| key_err(path, e.to_string()))?;
     let mut body = crypto::hex(key.expose());
     let mut hex = format!("{}{}\n", kind.prefix(), body);
     zeroize::Zeroize::zeroize(&mut body);
@@ -293,6 +333,25 @@ pub fn write_new_key_kind(path: &Path, kind: KeyKind) -> Result<Key, ConfigError
     zeroize::Zeroize::zeroize(&mut hex);
     res.map_err(|e| key_err(path, e.to_string()))?;
     Ok(key)
+}
+
+/// A new file that only this person can open, where the disk can say so.
+#[cfg(windows)]
+fn make_private(path: &Path) -> std::io::Result<fs::File> {
+    sc_rights::create_new(path)
+}
+
+/// A new file that only this person can open, where the disk can say so.
+#[cfg(not(windows))]
+fn make_private(path: &Path) -> std::io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
 }
 
 #[cfg(test)]
@@ -317,6 +376,73 @@ mod tests {
         write_new_key(&p).unwrap();
         fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(load_key(&p).unwrap_err().to_string().contains("chmod 600"));
+    }
+
+    /// `icacls` on the file `p`, as a person would run it.
+    #[cfg(windows)]
+    fn icacls(p: &Path, args: &[&str]) {
+        let mut c = std::process::Command::new("icacls");
+        let o = c.arg(p).args(args).output().unwrap();
+        assert!(o.status.success(), "{o:?}");
+    }
+
+    /// On Windows a folder hands its access list to what is made in it. A key
+    /// does not take it, and one that did is refused with what puts it right.
+    #[cfg(windows)]
+    #[test]
+    fn t446_keys_on_windows_are_for_one_person() {
+        let d = tempfile::tempdir().unwrap();
+        icacls(d.path(), &["/grant", "*S-1-5-32-545:(OI)(CI)R"]);
+        for kind in [KeyKind::Vault, KeyKind::Approver, KeyKind::Runner] {
+            let p = d.path().join(kind.prefix().replace(':', ""));
+            let k = write_new_key_kind(&p, kind).unwrap();
+            assert_eq!(load_key_kind(&p, kind).unwrap().expose(), k.expose());
+            // Copied by hand, it is open to all users.
+            let copy = d.path().join("copy");
+            fs::write(&copy, fs::read(&p).unwrap()).unwrap();
+            let said = load_key_kind(&copy, kind).unwrap_err().to_string();
+            assert!(
+                said.contains("S-1-5-32-545") && said.contains("icacls"),
+                "{said}"
+            );
+            assert!(!said.contains(&crypto::hex(k.expose())));
+            fs::remove_file(&copy).unwrap();
+        }
+        // A recovery key is closed to others, and read.
+        let p = d.path().join("r");
+        let k = write_new_key_kind(&p, KeyKind::Recovery).unwrap();
+        assert!(!load_recovery_key(&p).unwrap().1);
+        icacls(&p, &["/grant", "*S-1-1-0:R"]);
+        let (read, others) = load_recovery_key(&p).unwrap();
+        assert_eq!(read.expose(), k.expose());
+        assert!(!others);
+        load_key_kind(&p, KeyKind::Recovery).unwrap();
+        // Where this person may not say who reads it, it is read, and said.
+        icacls(&p, &["/grant", "*S-1-1-0:R", "/deny", "*S-1-1-0:(WDAC)"]);
+        let (read, others) = load_recovery_key(&p).unwrap();
+        assert_eq!(read.expose(), k.expose());
+        assert!(others);
+    }
+
+    /// A FAT or exFAT stick keeps no permissions. A recovery key on one is
+    /// read, and that others can read it is said. `SC_TEST_FAT` names a folder
+    /// on such a disk; CI makes one on Windows (platforms.yml).
+    #[test]
+    fn t446_a_disk_without_permissions_is_noticed() {
+        let Some(disk) = std::env::var_os("SC_TEST_FAT") else {
+            eprintln!("not tested: SC_TEST_FAT names no disk");
+            return;
+        };
+        let d = tempfile::tempdir_in(disk).unwrap();
+        let p = d.path().join("recovery.key");
+        let k = write_new_key_kind(&p, KeyKind::Recovery).unwrap();
+        let (read, others) = load_recovery_key(&p).unwrap();
+        assert_eq!(read.expose(), k.expose());
+        assert!(others, "nobody was told");
+        // The everyday key has no business there.
+        let p = d.path().join("vault.key");
+        write_new_key(&p).unwrap();
+        assert!(load_key(&p).is_err());
     }
 
     #[test]

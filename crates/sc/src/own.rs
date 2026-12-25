@@ -52,6 +52,9 @@ pub enum State {
     KeyGone,
     /// The key is there and its vault is not.
     VaultGone,
+    /// Both are there, and others on this computer can read or change the key,
+    /// so it is not used ([`Own::close_key`]).
+    KeyOpen,
     /// Both are there, and the key does not open the vault.
     Closed,
 }
@@ -140,6 +143,7 @@ impl Own {
             (false, true) => (State::VaultGone, None),
             (true, true) => match self.open() {
                 Ok(_) => (State::Ready, None),
+                Err(OwnError::Key(ConfigError::KeyOpen { how, .. })) => (State::KeyOpen, Some(how)),
                 Err(e) => (State::Closed, Some(e.to_string())),
             },
         }
@@ -363,6 +367,11 @@ impl Own {
                 [Some(retired), old].into_iter().flatten().collect()
             }
             Some(from) => {
+                if self.state().0 == State::KeyOpen {
+                    return not(
+                        "your key opens your vault, and is not used because others can read it: `sc private close-key` puts that right. Nothing was changed",
+                    );
+                }
                 if self.state().0 == State::Ready {
                     return not(format!(
                         "your vault in {} opens with its key, and may have more than the copy: nothing was changed",
@@ -379,6 +388,19 @@ impl Own {
             kept,
             others_can_read,
         })
+    }
+
+    /// Lets only this person open the everyday key, which others can. What it
+    /// opens stays the same.
+    pub fn close_key(&self) -> Result<()> {
+        let _alone = self.alone()?;
+        if config::close_key(&self.key)? {
+            return not(format!(
+                "others can still read {}: its disk has no permissions, or the file is somebody else's. Move your SourceControl folder to another disk (SC_HOME)",
+                self.key.display()
+            ));
+        }
+        self.open().map(drop)
     }
 
     /// Copies the vault, encrypted as it is, into a new folder in `to`.
@@ -465,6 +487,7 @@ fn same_disk(a: &Path, b: &Path) -> bool {
 }
 
 /// The same by drive letter or share: `\\?\C:` at the front of a real path.
+/// Two letters on one disk (partitions) count as two disks here.
 #[cfg(not(unix))]
 fn same_disk(a: &Path, b: &Path) -> bool {
     a.components().next() == b.components().next()
@@ -546,6 +569,28 @@ mod tests {
         // Never over a file that is there.
         assert!(d.own.new_recovery(&rk).is_err());
         d.own.check_recovery(&second).unwrap();
+    }
+
+    #[test]
+    fn t443_folders_on_one_disk_are_known_from_those_on_two() {
+        let d = tempfile::tempdir().unwrap();
+        let real = |p: &Path| fs::canonicalize(p).unwrap();
+        let (a, b) = (d.path().join("a"), d.path().join("b"));
+        fs::create_dir(&a).unwrap();
+        fs::create_dir(&b).unwrap();
+        assert!(same_disk(&real(&a), &real(&b)));
+        // Another disk, where there is one to look at.
+        #[cfg(target_os = "linux")]
+        assert!(!same_disk(&real(&a), Path::new("/proc")));
+        #[cfg(windows)]
+        for letter in 'C'..='Z' {
+            let root = PathBuf::from(format!("{letter}:\\"));
+            // The front of a path has its letter behind `\\?\`.
+            if let Ok(other) = fs::canonicalize(&root) {
+                let own = real(&a).to_string_lossy().contains(&format!("{letter}:"));
+                assert_eq!(same_disk(&real(&a), &other), own, "{letter}");
+            }
+        }
     }
 
     #[test]
@@ -696,6 +741,49 @@ mod tests {
             config::load_key(&did.kept[1]).unwrap().expose(),
             key.expose()
         );
+    }
+
+    /// Lets everybody who uses this computer read `p`.
+    fn open_to_all(p: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(p, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let mut c = std::process::Command::new("icacls");
+            let o = c.arg(p).args(["/grant", "*S-1-5-32-545:R"]).output();
+            assert!(o.unwrap().status.success());
+        }
+    }
+
+    /// Whoever has such a key from before is not locked out: one step, and
+    /// nothing is lost or replaced.
+    #[test]
+    fn t446_a_key_that_others_can_read_is_closed_to_them_and_works_again() {
+        let d = desk();
+        let rk = d.begun();
+        let copy = d.own.backup(&d.stick("")).unwrap().folder;
+        open_to_all(&d.own.key);
+        let (state, why) = d.own.state();
+        assert_eq!(state, State::KeyOpen);
+        let how = why.unwrap();
+        let named = if cfg!(windows) { "icacls" } else { "chmod 600" };
+        assert!(how.contains(named), "{how}");
+        // The vault here has more than an old copy: that does not replace it.
+        let before = (d.names(), fs::read(&d.own.key).unwrap());
+        assert!(d.own.recover(&rk, Some(&copy)).is_err());
+        assert!(d.own.backup(&d.stick("")).is_err());
+        d.own.close_key().unwrap();
+        assert_eq!(d.own.state(), (State::Ready, None));
+        assert_eq!((d.names(), fs::read(&d.own.key).unwrap()), before);
+        assert_eq!(d.has("plan").unwrap(), b"mine");
+        // Also when there is nothing to do.
+        d.own.close_key().unwrap();
+        // A recovery key that lies open is closed and read.
+        open_to_all(&rk);
+        assert!(!d.own.check_recovery(&rk).unwrap());
     }
 
     /// Cut off after each step of [`Own::install`]: the next command goes on,

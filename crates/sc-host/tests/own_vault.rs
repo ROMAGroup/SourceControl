@@ -214,6 +214,7 @@ fn t441_an_agent_changes_no_key_and_nobody_who_can_read() {
             &["recovery", "--check", &rk],
             &["recover", "--recovery-key", &rk],
             &["backup", "--to", &to],
+            &["close-key"],
             &["share", "bob", his],
             &["share", "bob", his, "--look"],
             &["remove", "ada"],

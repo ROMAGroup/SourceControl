@@ -13,6 +13,9 @@ enum VaultState {
   ready,
   keyGone,
   vaultGone,
+
+  /// The key is right, and others on this computer can read it.
+  keyOpen,
   closed;
 
   static VaultState of(String s) => switch (s) {
@@ -20,6 +23,7 @@ enum VaultState {
     'ready' => ready,
     'key-gone' => keyGone,
     'vault-gone' => vaultGone,
+    'key-open' => keyOpen,
     _ => closed,
   };
 }
@@ -218,6 +222,9 @@ abstract interface class PrivateSource {
   /// Fails unless the file opens the vault. True: others can read the file.
   Future<bool> checkRecovery(String file);
   Future<VaultCopy> backup(String folder);
+
+  /// Lets only this person read the everyday key.
+  Future<void> closeKey();
   Future<VaultDid> recover(String file, {String? from});
 
   /// [key] null: what taking [name] out would do.
@@ -308,6 +315,9 @@ class CliPrivateSource implements PrivateSource {
   @override
   Future<VaultCopy> backup(String folder) async =>
       VaultCopy.fromJson(await _run(['backup', '--to=${_path(folder)}']));
+
+  @override
+  Future<void> closeKey() => _run(['close-key']);
 
   @override
   Future<VaultDid> recover(String file, {String? from}) async =>
@@ -442,6 +452,8 @@ class FakePrivateSource implements PrivateSource {
   @override
   Future<VaultCopy> backup(String folder) =>
       _do('backup $folder', VaultCopy('$folder/sourcecontrol-vault-1'));
+  @override
+  Future<void> closeKey() => _do('close-key', null);
   @override
   Future<VaultDid> recover(String file, {String? from}) =>
       _do('recover $file${from == null ? '' : ' from $from'}', vaultDid);

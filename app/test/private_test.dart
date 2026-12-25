@@ -322,6 +322,27 @@ void main() {
     expect(m.private.notice, contains('/old'));
   });
 
+  testWidgets('a key that others can read is closed to them, not replaced', (
+    tester,
+  ) async {
+    final source = FakePrivateSource(
+      const PrivateStatus(
+        vault: VaultState.keyOpen,
+        keyFile: '/home/ada/.sc/vault.key',
+        why: 'others who use this computer can read or change it',
+        host: true,
+      ),
+    )..then = ready();
+    final m = await show(tester, source);
+    expect(find.textContaining('are as they were'), findsOneWidget);
+    expect(id('recover'), findsNothing);
+    expect(id('start-again'), findsNothing);
+    await tap(tester, 'close-key');
+    expect(source.did, ['close-key']);
+    expect(m.private.notice, contains('Only you can read your key now'));
+    expect(m.private.isReady, isTrue);
+  });
+
   testWidgets('the host is away after a recovery, and that is said', (
     tester,
   ) async {
@@ -379,6 +400,7 @@ void main() {
       (none, true),
       (asked, false),
       (FakePrivateSource(const PrivateStatus(vault: VaultState.keyGone)), true),
+      (FakePrivateSource(const PrivateStatus(vault: VaultState.keyOpen)), true),
     ]) {
       final m = await show(tester, source, forAgent: watched);
       final p = m.private;
@@ -405,6 +427,7 @@ void main() {
       for (final step in [
         p.share,
         p.askHost,
+        p.closeKey,
         p.backup,
         p.checkRecovery,
         p.yes,
@@ -449,6 +472,7 @@ void main() {
     ('no recovery', ready(recovery: false)),
     ('key gone', const PrivateStatus(vault: VaultState.keyGone, host: true)),
     ('closed', const PrivateStatus(vault: VaultState.closed, why: 'wrong')),
+    ('key open', const PrivateStatus(vault: VaultState.keyOpen, host: true)),
     (
       'named',
       const PrivateStatus(vault: VaultState.none, named: true, host: true),
@@ -474,7 +498,7 @@ void main() {
         final first = m.private
             .controls()
             .where((c) => c.personOnly && c.enabled && c.role == 'button')
-            .where((c) => c.id != 'ask-host')
+            .where((c) => c.id != 'ask-host' && c.id != 'close-key')
             .firstOrNull;
         if (first != null) {
           await tap(tester, first.id);

@@ -91,6 +91,7 @@ reads nothing; the recovery key alone opens nothing.
 | make a copy of the vault | `sc private backup --to /media/usb`. It is encrypted, and `sc` opens it once to see that it is whole. A copy has what was there that day, so make one again now and then |
 | see whether a recovery key works | `sc private recovery --check FILE`. Changes nothing |
 | get another recovery key | `sc private recovery --out FILE`. The one before opens only the vault of before, and copies of that |
+| go on when `sc` says that others can read your key | `sc private close-key`: only you can read it from then on, and nothing else changes |
 | come back when the everyday key is gone | `sc private recover --recovery-key FILE` |
 | come back when the vault is gone too | `sc private recover --recovery-key FILE --from COPY`, then `sc pull` in each repository before you commit there |
 | begin again when both keys are gone for good | `sc private setup --put-aside`. Look in backups of this computer for `vault.key` first: files that only you could open stay locked without it. Whoever can read the others lets you in again |
@@ -103,6 +104,13 @@ reads nothing; the recovery key alone opens nothing.
   the same disk it may, and `sc` says so: one broken disk takes both.
 - USB sticks often have no permissions, so whoever uses the computer can read a
   recovery key there. `sc` says so. Make another one if somebody may have.
+- **Windows** gives a file the rights of its folder. `sc` makes key files for you
+  alone wherever they are, and refuses an everyday key that others on the
+  computer can read or change, as one that was copied by hand to a shared
+  folder. `sc private close-key` closes yours to them; for a key elsewhere `sc`
+  prints the one line (`icacls ...`) that does. A
+  key in your own folder is not affected. The computer's
+  administrators can read every file, as on any system.
 - Think a key was seen? Whoever had it and the vault has read what is in there:
   change the passwords among it. Then, if somebody else can read the files too,
   begin again with `setup --put-aside`, and have them share with you under your

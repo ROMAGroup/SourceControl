@@ -98,6 +98,16 @@ pub fn recovery(out: Option<PathBuf>, check: Option<PathBuf>, json: bool) -> Res
     Ok(())
 }
 
+pub fn close_key(json: bool) -> Res<()> {
+    let own = own()?;
+    own.close_key()?;
+    if json {
+        return print(&json!({ "closed": true }));
+    }
+    println!("only you can read {} now. {SEEN}", own.key.display());
+    Ok(())
+}
+
 pub fn backup(to: PathBuf, json: bool) -> Res<()> {
     let made = own()?.backup(&to)?;
     if json {
@@ -333,6 +343,10 @@ fn say_status(all: &Status) {
             (State::Ready, _) => "your vault opens. It has NO recovery key: if this computer is lost, so is what only you had. `sc private recovery --out FILE` makes one".into(),
             (State::KeyGone, _) => format!("your vault is here, and its key is gone. {LOST_KEY}"),
             (State::VaultGone, _) => "your vault is gone, and its key is here. `sc private recover --recovery-key FILE --from FOLDER` brings back a copy. Without a copy: `sc private setup --put-aside`, and somebody who can read the files lets you in again".into(),
+            (State::KeyOpen, _) => format!(
+                "your everyday key is not used: {}. `sc private close-key` does it too. {SEEN}",
+                vault.why.as_deref().unwrap_or_default()
+            ),
             (State::Closed, _) => format!(
                 "your vault does not open: {}. {LOST_KEY}",
                 vault.why.as_deref().unwrap_or_default()
@@ -368,3 +382,4 @@ fn say_status(all: &Status) {
 }
 
 const LOST_KEY: &str = "`sc private recover --recovery-key FILE` gets in with the recovery key. Without that nobody can, and there is no reset: `sc private setup --put-aside` begins anew, and somebody who can read the files lets you in again";
+const SEEN: &str = "If somebody may have read it, change the passwords among your private files (\"Think a key was seen?\" in docs/private-files.md)";

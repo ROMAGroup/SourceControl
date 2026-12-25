@@ -310,6 +310,21 @@ class PrivateModel extends ScreenModel {
     );
   });
 
+  /// Nobody loses anything by it, so nothing is asked first.
+  Future<void> closeKey() async {
+    if (!mayAct || busy) return;
+    asking = null;
+    await perform('close-key', () async {
+      await source.closeKey();
+      _say(
+        'Only you can read your key now. If somebody may have read it before, '
+        'change the passwords among your private files.',
+        lookAt: true,
+      );
+    });
+    changed();
+  }
+
   /// Does [act] with what is typed in [box], if a person may and it is there.
   Future<void> _do(
     String id,
@@ -582,6 +597,7 @@ class PrivateModel extends ScreenModel {
   bool get showsMake => isOwn && status?.vault == VaultState.none;
   bool get showsRecovery => isOwn && isReady;
   bool get showsLost => isOwn && isLost;
+  bool get showsOpenKey => isOwn && status?.vault == VaultState.keyOpen;
   bool get showsPeople => isReady && (status?.host ?? false);
   bool get canBegin =>
       showsPeople && status!.othersHaveSome && status!.readers.isEmpty;
@@ -619,6 +635,7 @@ class PrivateModel extends ScreenModel {
           press('make-vault', 'Make my key'),
           ...asked('make-vault'),
         ],
+        if (showsOpenKey) press('close-key', 'Let only me read it'),
         if (showsLost) ...[
           if (mayAct) ...[
             box(recoverFile, labels[recoverFile]!),

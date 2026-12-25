@@ -79,6 +79,13 @@ pub enum PrivateCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Let only you read your everyday key: for when others who use this computer
+    /// can, and `sc` refuses it
+    CloseKey {
+        /// Print JSON instead of text
+        #[arg(long)]
+        json: bool,
+    },
     /// Show your key, for others to share private files with you. It is no
     /// secret
     Key,
@@ -332,6 +339,7 @@ fn run_inner(cmd: PrivateCmd, by: &By) -> Res<ExitCode> {
             ..
         } => cli_own::setup(recovery_out, put_aside, json)?,
         PrivateCmd::Recovery { out, check, json } => cli_own::recovery(out, check, json)?,
+        PrivateCmd::CloseKey { json } => cli_own::close_key(json)?,
         PrivateCmd::Backup { to, json } => cli_own::backup(to, json)?,
         PrivateCmd::Recover {
             recovery_key,
