@@ -143,7 +143,7 @@ class _List extends StatelessWidget {
               const SizedBox(width: 8),
               Badge(forecastWords(f), switch (f.outcome) {
                 'up-to-date' => t.muted,
-                'would-conflict' || 'needs-vault' => t.review,
+                'would-conflict' || 'needs-vault' || 'same-name' => t.review,
                 _ => t.good,
               }),
             ],

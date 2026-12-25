@@ -1646,6 +1646,12 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                     "needs-vault" => println!(
                         "cannot be told: merging {branch} needs private files that you cannot open here. To open them: {OPEN_VAULT}"
                     ),
+                    "same-name" => {
+                        println!("would be refused: these names differ only in case");
+                        for c in &res.conflicts {
+                            println!("  {c}");
+                        }
+                    }
                     "would-conflict" => {
                         println!("would conflict in {} file(s):", res.conflicts.len());
                         for c in &res.conflicts {
@@ -1670,7 +1676,7 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 }
             }
             match res.outcome {
-                "conflicts" | "would-conflict" => return Ok(ExitCode::from(1)),
+                "conflicts" | "would-conflict" | "same-name" => return Ok(ExitCode::from(1)),
                 "needs-vault" => return Ok(ExitCode::from(2)),
                 _ => {}
             }
@@ -1696,6 +1702,10 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                             "cannot be told: it needs private files that you cannot open here"
                                 .to_string()
                         }
+                        "same-name" => format!(
+                            "WOULD BE REFUSED: rename one of {}, whose names differ only in case",
+                            b.conflicts.join(" and ")
+                        ),
                         _ => format!("WOULD CONFLICT in {}", b.conflicts.join(", ")),
                     };
                     println!("{:<24} {}  [{}]", b.branch, what, b.by);
@@ -1705,7 +1715,7 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             if !json && some("needs-vault") {
                 println!("To open private files: {OPEN_VAULT}");
             }
-            if some("would-conflict") {
+            if some("would-conflict") || some("same-name") {
                 return Ok(ExitCode::from(1));
             }
             if some("needs-vault") {

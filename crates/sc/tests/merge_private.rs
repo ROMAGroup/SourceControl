@@ -1225,7 +1225,10 @@ fn m28_the_last_private_file_deleted_there_stays_deleted() {
 }
 
 /// Somebody whose new vault was not let in yet, in the folder they had: a
-/// merge of private files that it cannot open does not delete those here.
+/// merge of private files that it cannot open does not delete those here. Nor
+/// where theirs only goes on from ours. This test once wanted that to go
+/// through, since nothing is lost in the branch then. But it took the files out
+/// of the folder, and that vault cannot bring them back.
 #[test]
 fn m29_a_new_vault_does_not_merge_private_files_away() {
     for goes_on in [false, true] {
@@ -1255,22 +1258,9 @@ fn m29_a_new_vault_does_not_merge_private_files_away() {
         fs::rename(&aside, &known).unwrap();
         let before = state(&e);
         let r = Repo::open(&e.root).unwrap();
-        if goes_on {
-            // Theirs is what comes out: nothing of it is missing there.
-            assert_eq!(
-                r.overlap(Some(&own)).unwrap()[0].outcome,
-                "would-fast-forward"
-            );
-            let did = r.merge("side", &p(), Some(&own)).unwrap();
-            assert_eq!(did.outcome, "fast-forward");
-            continue;
-        }
         assert_eq!(r.overlap(Some(&own)).unwrap()[0].outcome, "needs-vault");
         let why = r.merge("side", &p(), Some(&own)).unwrap_err();
-        assert!(
-            matches!(why, RepoError::MergesLocked(_, None, false)),
-            "{why}"
-        );
+        assert!(matches!(why, RepoError::PrivateDiffer(_, 2)), "{why}");
         assert!(why.to_string().contains("`sc private share`"), "{why}");
         assert!(state(&e) == before);
     }
@@ -1353,11 +1343,54 @@ fn m32_names_that_differ_in_case_are_in_the_forecast() {
     w(&e, "New.txt", "ours\n");
     commit(&e, p()).unwrap();
     let f = e.repo.overlap(None).unwrap();
-    assert_eq!(f[0].outcome, "would-conflict");
-    assert_eq!(f[0].conflicts, ["new.txt"]);
+    assert_eq!(f[0].outcome, "same-name");
+    assert_eq!(f[0].conflicts, ["New.txt", "new.txt"]);
     let seen = e.repo.merge_preview("side", None).unwrap();
-    assert!(seen.conflicts[0].contains("\"New.txt\""), "{seen:?}");
+    assert_eq!(seen.outcome, "same-name");
+    let (code, said) = sc(&e, &["overlap"]);
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains("rename one of New.txt and new.txt"), "{said}");
+    let (code, said) = sc(&e, &["merge", "side", "--preview"]);
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains("rename one of them first"), "{said}");
     let before = state(&e);
     e.repo.merge("side", &p(), None).unwrap_err();
     assert!(state(&e) == before && e.repo.merging().is_none());
+}
+
+/// Nothing here knows which private files this branch has, and none are in the
+/// folder: a merge can be dropped all the same.
+#[test]
+fn m33_a_merge_can_be_dropped_where_ours_are_not_known() {
+    let e = parted(None, "a.txt", "ab.txt");
+    fs::remove_dir_all(e.root.join(".sc/local/private")).unwrap();
+    fs::remove_file(e.root.join("x.bin")).unwrap();
+    let before = state(&e);
+    let r = Repo::open(&e.root).unwrap();
+    let why = r.merge("side", &p(), None).unwrap_err();
+    assert!(matches!(why, RepoError::MergeNeedsVault), "{why}");
+    r.merge_abort(None).unwrap();
+    assert!(state(&e) == before);
+    assert_eq!(r.fill_private(&e.vault).unwrap(), 1);
+}
+
+/// The hidden branch that private files travel in is nothing to merge.
+#[test]
+fn m34_the_hidden_branch_is_not_merged() {
+    let e = parted(None, "a.txt", "ab.txt");
+    not_let_in(&e, false);
+    let at = e.root.join(".sc/refs.json");
+    let mut refs: serde_json::Value = serde_json::from_slice(&fs::read(&at).unwrap()).unwrap();
+    refs["branches"][sc::repo::SEALED] = refs["branches"]["side"].clone();
+    fs::write(&at, serde_json::to_vec(&refs).unwrap()).unwrap();
+    let before = state(&e);
+    let r = Repo::open(&e.root).unwrap();
+    for no in [
+        r.merge(sc::repo::SEALED, &p(), Some(&e.vault)),
+        r.merge_preview(sc::repo::SEALED, Some(&e.vault)),
+    ] {
+        let no = no.unwrap_err().to_string();
+        assert!(no.contains("for `sc` alone"), "{no}");
+    }
+    assert!(state(&e) == before);
 }

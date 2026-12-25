@@ -788,7 +788,8 @@ impl Repo {
             out,
             hash: blake3::Hasher::new(),
         };
-        v.get(&blob_name(&self.id, &e.key), &mut to)?;
+        v.get(&blob_name(&self.id, &e.key), &mut to)
+            .map_err(|e| self.not_in_vault(e))?;
         if to.hash.finalize().to_hex().as_str() != e.key {
             return Err(RepoError::Corrupt(
                 "private blob does not match its hash".into(),
@@ -805,7 +806,8 @@ impl Repo {
             return Ok(len.saturating_sub(BLOB_HEAD.len() as u64));
         }
         let v = v.ok_or(RepoError::OnlyInVault)?;
-        Ok(v.len_of(&blob_name(&self.id, &e.key))?)
+        v.len_of(&blob_name(&self.id, &e.key))
+            .map_err(|e| self.not_in_vault(e))
     }
 
     /// Whether a merge treats a large stored file as binary: it holds a NUL

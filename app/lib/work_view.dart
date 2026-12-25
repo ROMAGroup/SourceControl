@@ -49,7 +49,7 @@ class MergeLine extends StatelessWidget {
           model.mergeWords,
           style: TextStyle(
             color: switch (model.forecast?.outcome) {
-              'would-conflict' || 'needs-vault' => tokens.review,
+              'would-conflict' || 'needs-vault' || 'same-name' => tokens.review,
               _ => tokens.muted,
             },
           ),

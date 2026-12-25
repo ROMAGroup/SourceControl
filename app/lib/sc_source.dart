@@ -292,7 +292,9 @@ class Forecast {
   final String branch, tip, by;
 
   /// `up-to-date`, `would-fast-forward`, `would-merge`, `would-conflict`, or
-  /// `needs-vault`: `sc` would refuse to merge it without the vault.
+  /// `needs-vault`: `sc` would refuse to merge it without the vault; or
+  /// `same-name`: it would refuse the two files in [conflicts], whose names
+  /// differ only in case.
   final String outcome;
 
   /// Where it left this branch; what it brings is counted from there.

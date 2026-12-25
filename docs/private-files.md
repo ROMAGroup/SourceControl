@@ -37,6 +37,11 @@ this repository alone; in another one you do it again.
 | go on after the host was put back from an older backup | nothing: the next push of a private file brings the host what it lost. Did you take someone out since that backup? Then do not wait for one: `sc private accept` with your own key sends the newer ring at once |
 | work without the key | nothing: public files come and go as always. To commit next to private files: `sc commit --skip-private`, which leaves them as they are |
 
+A private file that you cannot read never counts as deleted. A plain `sc commit`
+in a folder that they never came to is refused, with or without a vault, and a
+merge, pull or switch leaves those that you have. Only somebody who can read the
+list can delete one from it.
+
 An agent uses the vault that `SC_VAULT_DIR` and the key named with it give it,
 never the one in your home directory, and it cannot share, accept or remove:
 the host takes no ring from an agent's token either. So a person sends a

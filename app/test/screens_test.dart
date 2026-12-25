@@ -346,24 +346,60 @@ void main() {
     expect(repo.did, isEmpty);
   });
 
-  testWidgets('and in the colour of what needs a look', (tester) async {
-    tester.view.physicalSize = const Size(1204, 760);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.reset);
+  test('two names that differ in case are to be told apart first', () async {
     final repo = repoOf()
       ..others = const [
-        Forecast(branch: 'topic', tip: 'bbbb', outcome: 'needs-vault'),
+        Forecast(
+          branch: 'topic',
+          tip: 'bbbb',
+          outcome: 'same-name',
+          conflicts: ['New.txt', 'new.txt'],
+        ),
       ];
     final m = appOf(repo, screen: Screen.branches);
-    await tester.pumpWidget(ScApp.all(app: m));
     await m.refresh();
     await m.branches.select('topic');
-    await tester.pumpAndSettle();
-    final badge = find.widgetWithText(Badge, 'needs the vault');
-    expect(tester.widget<Badge>(badge).color, Tokens.light.review);
-    final words = tester.widget<Text>(find.text(m.branches.mergeWords));
-    expect(words.style!.color, Tokens.light.review);
+    expect(m.branches.canMerge, isFalse);
+    expect(m.branches.mergeWords, contains('New.txt and new.txt'));
+    expect(m.branches.mergeWords, contains('Rename one of them'));
+    expect(
+      m.branches.controls().map((c) => c.label),
+      contains('topic, needs a new name'),
+    );
+    await m.branches.merge();
+    expect(repo.did, isEmpty);
   });
+
+  for (final (outcome, badgeWords) in [
+    ('needs-vault', 'needs the vault'),
+    ('same-name', 'needs a new name'),
+  ]) {
+    testWidgets('$outcome is in the colour of what needs a look', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(1204, 760);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final repo = repoOf()
+        ..others = [
+          Forecast(
+            branch: 'topic',
+            tip: 'bbbb',
+            outcome: outcome,
+            conflicts: const ['A', 'a'],
+          ),
+        ];
+      final m = appOf(repo, screen: Screen.branches);
+      await tester.pumpWidget(ScApp.all(app: m));
+      await m.refresh();
+      await m.branches.select('topic');
+      await tester.pumpAndSettle();
+      final badge = find.widgetWithText(Badge, badgeWords);
+      expect(tester.widget<Badge>(badge).color, Tokens.light.review);
+      final words = tester.widget<Text>(find.text(m.branches.mergeWords));
+      expect(words.style!.color, Tokens.light.review);
+    });
+  }
 
   test('an error about a file goes with the file', () async {
     final repo = repoOf()..patches = _Broken();
