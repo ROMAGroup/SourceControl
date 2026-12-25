@@ -534,6 +534,8 @@ void main() {
       expect(kept(), hasLength(1));
       expect(await b.keep('/one', draft({})), isTrue);
       expect(kept(), isEmpty);
+      // Windows deletes no folder with a file in it that is open.
+      await b.close();
     });
 
     test('nobody else can read it', () async {
