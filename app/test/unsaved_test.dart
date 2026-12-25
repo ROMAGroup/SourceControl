@@ -26,6 +26,12 @@ class _Kept implements Keeper {
   bool works = true;
   int times = 0;
 
+  /// What a write waits for, and whether it did.
+  Completer<bool>? held;
+
+  /// How long writing takes, really.
+  Duration takes = Duration.zero;
+
   static Draft _copy(Draft d) => (
     message: d.message,
     task: d.task,
@@ -38,19 +44,52 @@ class _Kept implements Keeper {
 
   @override
   Future<Draft?> claim(String folder) async {
-    claimed.add(folder);
-    return switch (last[folder]) {
-      final d? => _copy(d),
-      null => null,
-    };
+    final left = claimed.add(folder) ? last[folder] : null;
+    if (ended.remove(folder) case final d?) {
+      meanwhile?.call();
+      final had = last[folder];
+      last[folder] = _copy(had == null ? d : both(had, d));
+      return _copy(d);
+    }
+    return left == null ? null : _copy(left);
   }
+
+  /// What a window left that ended while this one is there.
+  final Map<String, Draft> ended = {};
+  void Function()? meanwhile;
 
   @override
   Future<bool> keep(String folder, Draft draft) async {
     if (!claimed.contains(folder)) throw StateError('not claimed: $folder');
     times++;
+    sleep(takes);
     if (!works) return false;
     draft.isEmpty ? last.remove(folder) : last[folder] = _copy(draft);
+    return await held?.future ?? true;
+  }
+
+  /// Of windows that are gone.
+  List<Left> others = [];
+  bool forgets = true;
+
+  @override
+  Future<List<Left>> left() async => [
+    ...others,
+    for (final e in last.entries)
+      if (!claimed.contains(e.key))
+        (
+          id: 'x-${e.key}',
+          folder: e.key,
+          files: [...e.value.docs.keys],
+          seen: '',
+        ),
+  ];
+
+  @override
+  Future<bool> forget(Left what) async {
+    if (!forgets) return false;
+    others.remove(what);
+    last.remove(what.folder);
     return true;
   }
 
@@ -92,6 +131,7 @@ void main() {
   });
 
   AppModel make({void Function(String)? onEvent}) {
+    kept.claimed.clear();
     Models at(String folder) => modelsOf(
       FakeScSource(
         statusValue: Status(
@@ -114,6 +154,7 @@ void main() {
       folders: FoldersModel(
         _Disk(),
         Recent(null),
+        keeper: kept,
         clock: slowly(),
         make: (_) async {},
       ),
@@ -290,6 +331,306 @@ void main() {
     await tester.pump(const Duration(seconds: 2));
   });
 
+  group('what waits for other repositories', () {
+    Left left(String? folder, List<String> files) =>
+        (id: 'id-${folder ?? 'bad'}', folder: folder, files: files, seen: '');
+
+    testWidgets('is said once, and opened or deleted', (tester) async {
+      kept.others = [
+        left('/games/gone', ['x', 'y', 'z', 'w', 'v']),
+        left(null, []),
+      ];
+      await make().start('/games/two');
+      kept.last['/games/two'] = (
+        message: 'a thought',
+        task: (task: '', waiting: const [], why: null),
+        docs: const {},
+        current: null,
+      );
+      kept.claimed.clear();
+      final handle = tester.ensureSemantics();
+      kept.last['/games/one'] = (
+        message: '',
+        task: (task: '', waiting: const [], why: null),
+        docs: {'a.txt': Doc.back('a.txt', 'one\n', 'half')},
+        current: null,
+      );
+      final m = await start(tester);
+      expect(
+        m.now.notice,
+        allOf(
+          contains('What you typed is back'),
+          contains('waits for gone, one that cannot be told, two.'),
+        ),
+      );
+      m.now.dismiss();
+      await m.refresh();
+      expect(m.now.notice, isNull);
+
+      await tester.tap(at('open-folder'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('x, y, z and 2 more'), findsOneWidget);
+      expect(find.textContaining('A message or a task'), findsOneWidget);
+      expect(find.textContaining('not there any more'), findsOneWidget);
+      expect(at('kept:/games/gone'), findsNothing);
+      final ids = onScreen(tester);
+      expect(dumped(m), containsAll(ids.tappable));
+      expect(ids.all.difference({'branch', 'error'}), dumped(m));
+
+      // Deleting asks, and can be left.
+      await tester.tap(at('forget:id-/games/gone'));
+      await tester.pumpAndSettle();
+      await tester.tap(at('forget-no'));
+      await tester.pumpAndSettle();
+      expect(kept.others, hasLength(2));
+      await tester.tap(at('forget:id-/games/gone'));
+      await tester.pumpAndSettle();
+      kept.forgets = false;
+      kept.others[0] = left('/games/gone', ['newer']);
+      await tester.tap(at('forget-yes'));
+      await tester.pumpAndSettle();
+      expect(m.now.error, contains('It was not deleted'));
+      expect(find.textContaining('newer'), findsOneWidget);
+      kept.forgets = true;
+      await tester.tap(at('forget:id-/games/gone'));
+      await tester.pumpAndSettle();
+      await tester.tap(at('forget-yes'));
+      await tester.pumpAndSettle();
+      expect(kept.others.single.folder, isNull);
+      expect(find.textContaining('not there any more'), findsNothing);
+
+      await tester.tap(at('kept:/games/two'));
+      await tester.pumpAndSettle();
+      expect(m.folder, '/games/two');
+      expect(m.changes.message, 'a thought');
+      await tester.pump(const Duration(seconds: 2));
+      handle.dispose();
+    });
+
+    testWidgets('nothing is said when nothing does', (tester) async {
+      final m = await start(tester);
+      expect(m.now.notice, isNull);
+      await tester.pump(const Duration(seconds: 2));
+    });
+  });
+
+  testWidgets('it is said at once that nothing is kept, and that it is again', (
+    tester,
+  ) async {
+    final m = await start(tester);
+    kept.works = false;
+    await type(tester, m, 'a.txt', 'one');
+    expect(m.now.notice, contains('is not kept until you save it'));
+    expect(m.now.look, isTrue);
+    m.code.dismiss();
+    // Not said again for each letter.
+    m.code.type('two');
+    await tester.pump(const Duration(milliseconds: 1100));
+    expect(m.now.notice, isNull);
+    kept.works = true;
+    m.code.type('three');
+    await tester.pump(const Duration(milliseconds: 1100));
+    kept.works = false;
+    m.code.type('four');
+    await tester.pump(const Duration(milliseconds: 1100));
+    expect(m.now.notice, contains('is not kept until you save it'));
+    kept.works = true;
+    m.code.type('five');
+    await tester.pump(const Duration(milliseconds: 1100));
+    expect(m.now.notice, isNull);
+    // Another word that is there stays.
+    kept.works = false;
+    m.code.type('six');
+    await tester.pump(const Duration(milliseconds: 1100));
+    m.now.notice = 'Something else';
+    kept.works = true;
+    m.code.type('seven');
+    await tester.pump(const Duration(milliseconds: 1100));
+    expect(m.now.notice, 'Something else');
+  });
+
+  testWidgets('what takes long to write is written less often', (tester) async {
+    final m = await start(tester);
+    kept.takes = const Duration(milliseconds: 200);
+    await type(tester, m, 'a.txt', 'one');
+    m.code.type('two');
+    await tester.pump(const Duration(milliseconds: 1100));
+    expect(kept.texts('/games/one'), {'a.txt': 'one'});
+    kept.takes = Duration.zero;
+    await tester.pump(const Duration(seconds: 9));
+    expect(kept.texts('/games/one'), {'a.txt': 'two'});
+    await type(tester, m, 'a.txt', 'three');
+    expect(kept.texts('/games/one'), {'a.txt': 'three'});
+  });
+
+  testWidgets('it is not less often than every ten seconds', (tester) async {
+    final m = await start(tester);
+    kept.takes = const Duration(milliseconds: 1500);
+    await type(tester, m, 'a.txt', 'one');
+    kept.takes = Duration.zero;
+    m.code.type('two');
+    await tester.pump(const Duration(milliseconds: 10100));
+    expect(kept.texts('/games/one'), {'a.txt': 'two'});
+  });
+
+  testWidgets('that nothing is kept is taken back on the screen that said it', (
+    tester,
+  ) async {
+    final m = await start(tester);
+    kept.works = false;
+    await type(tester, m, 'a.txt', 'one');
+    expect(m.code.notice, contains('not kept'));
+    await m.show(Screen.changes);
+    kept.works = true;
+    m.changes.message = 'why';
+    m.code.type('two');
+    await tester.pump(const Duration(seconds: 2));
+    expect(kept.texts('/games/one'), {'a.txt': 'two'});
+    expect(m.code.notice, isNull);
+  });
+
+  testWidgets('what another window left meanwhile comes when it is opened', (
+    tester,
+  ) async {
+    Draft of(String path, String text) => (
+      message: '',
+      task: (task: '', waiting: const [], why: null),
+      docs: {path: Doc.back(path, 'one\n', text)},
+      current: path,
+    );
+    final m = await start(tester);
+    await type(tester, m, 'a.txt', 'mine');
+    // Of the repository that is showing.
+    kept.ended['/games/one'] = of('a.txt', 'theirs');
+    await m.goTo('/games/one');
+    await tester.pump(const Duration(seconds: 2));
+    const all = {'a.txt': 'mine', 'a.txt.unsaved-2': 'theirs'};
+    expect(m.code.unsaved.map((p, d) => MapEntry(p, d.text)), all);
+    expect(kept.texts('/games/one'), all);
+    expect(m.code.notice, contains('What you typed is back'));
+    // Of one that was open before.
+    await m.goTo('/games/two');
+    kept.ended['/games/one'] = of('b.txt', 'later');
+    await m.goTo('/games/one');
+    await tester.pump(const Duration(seconds: 2));
+    expect(m.code.unsaved.map((p, d) => MapEntry(p, d.text)), {
+      ...all,
+      'b.txt': 'later',
+    });
+    expect(kept.texts('/games/one'), {...all, 'b.txt': 'later'});
+  });
+
+  testWidgets('and is not written over when it is not opened after all', (
+    tester,
+  ) async {
+    final m = await start(tester);
+    await type(tester, m, 'a.txt', 'mine');
+    kept.ended['/games/one'] = (
+      message: 'theirs',
+      task: (task: '', waiting: const [], why: null),
+      docs: const {},
+      current: null,
+    );
+    kept.meanwhile = () => m.folders!.wish();
+    await m.goTo('/games/one');
+    // And one more window.
+    kept.ended['/games/one'] = (
+      message: '',
+      task: (task: 'build', waiting: const [], why: null),
+      docs: const {},
+      current: null,
+    );
+    await m.goTo('/games/one');
+    const why = ScError('agent', 1, 'no');
+    m.agents.draft = (task: 'test', waiting: const [], why: why);
+    m.code.type('more');
+    await tester.pump(const Duration(seconds: 2));
+    expect(kept.last['/games/one']!.message, 'theirs');
+    final t = kept.last['/games/one']!.task;
+    expect((t.task, t.waiting.join(), t.why), ('test', 'build', why));
+    expect(kept.texts('/games/one'), {'a.txt': 'more'});
+  });
+
+  test('what two windows left is all there, and nothing twice', () {
+    Draft of(String message, List<String> tasks, Map<String, String> files) => (
+      message: message,
+      task: (task: tasks.first, waiting: tasks.skip(1).toList(), why: null),
+      docs: files.map((p, t) => MapEntry(p, Doc.back(p, 'h', t))),
+      current: null,
+    );
+    final a = of('one\n', ['build'], {'a': 'mine'});
+    final b = of('two', ['test', ''], {'a': 'theirs', 'b': 'x'});
+    final all = both(a, b);
+    for (final d in [all, both(all, b), both(all, a), both(both(all, b), b)]) {
+      expect(d.message, 'one\n\n\ntwo');
+      expect([d.task.task, ...d.task.waiting], ['build', 'test']);
+      expect(d.docs.map((p, x) => MapEntry(p, x.text)), {
+        'a': 'mine',
+        'a.unsaved-2': 'theirs',
+        'b': 'x',
+      });
+    }
+    expect(
+      both(of('prefix', [''], {}), of('fix', [''], {})).message,
+      ['prefix', '', 'fix'].join('\n'),
+    );
+    final none = of(' ', [''], {});
+    expect(both(none, b).message, 'two');
+    expect(both(b, none).message, 'two');
+    expect(both(none, b).task.waiting, ['test']);
+  });
+
+  testWidgets('it is kept again, whatever was written meanwhile', (
+    tester,
+  ) async {
+    final m = await start(tester);
+    await type(tester, m, 'a.txt', 'mine');
+    final before = kept.last['/games/one']!;
+    Draft theirs(String message) => (
+      message: message,
+      task: (task: '', waiting: const [], why: null),
+      docs: const {},
+      current: null,
+    );
+    kept.ended['/games/one'] = theirs('first');
+    // Text from before it was known is written right after, and the
+    // repository is not opened after all.
+    void meanwhile() {
+      m.folders!.wish();
+      scheduleMicrotask(() => kept.last['/games/one'] = before);
+    }
+
+    kept.meanwhile = meanwhile;
+    await m.goTo('/games/one');
+    await tester.pump();
+    expect(kept.last['/games/one']!.message, 'first');
+    // Nor of one that was open before.
+    kept.meanwhile = null;
+    await m.goTo('/games/two');
+    kept.ended['/games/one'] = theirs('second');
+    kept.meanwhile = meanwhile;
+    await m.goTo('/games/one');
+    await tester.pump();
+    expect(kept.last['/games/one']!.message, 'first\n\nsecond');
+    await tester.pump(const Duration(seconds: 2));
+  });
+
+  test('a double click on Delete asks, and deletes nothing', () async {
+    final l = (id: 'x', folder: '/games/gone', files: const ['a'], seen: '');
+    kept.others = [l];
+    final f = FoldersModel(
+      _Disk(),
+      Recent(null),
+      keeper: kept,
+      clock: () => DateTime(2026),
+      make: (_) async {},
+    );
+    await f.refresh();
+    f.askForget(l);
+    await f.forget();
+    expect((f.sureForget, kept.others.single), ('x', l));
+  });
+
   group('closing', () {
     testWidgets('goes on when nothing is typed that is not saved', (
       tester,
@@ -300,6 +641,45 @@ void main() {
       m.changes.typeMessage('a thought');
       expect(await answerExit(m), AppExitResponse.exit);
       expect(kept.last['/games/one']!.message, 'a thought');
+    });
+
+    for (final did in [true, false]) {
+      testWidgets('waits for a text that is being written: $did', (
+        tester,
+      ) async {
+        final m = await start(tester);
+        final held = kept.held = Completer<bool>();
+        m.changes.typeMessage('why');
+        await tester.pump(const Duration(milliseconds: 1100));
+        bool? may;
+        unawaited(m.mayClose().then((x) => may = x));
+        await tester.pump();
+        expect((may, m.leaving), (null, false));
+        kept
+          ..held = null
+          ..works = did;
+        held.complete(did);
+        await tester.pumpAndSettle();
+        expect((may, m.leaving), did ? (true, false) : (null, true));
+        if (!did) m.stay();
+        await tester.pumpAndSettle();
+      });
+    }
+
+    testWidgets('waits for that of a repository open before', (tester) async {
+      final m = await start(tester);
+      m.changes.typeMessage('why');
+      final held = kept.held = Completer<bool>();
+      await m.goTo('/games/two');
+      await tester.pump();
+      kept.held = null;
+      bool? may;
+      unawaited(m.mayClose().then((x) => may = x));
+      await tester.pump(const Duration(seconds: 2));
+      expect(may, isNull);
+      held.complete(true);
+      await tester.pumpAndSettle();
+      expect(may, isTrue);
     });
 
     testWidgets('asks, and stays or goes as answered', (tester) async {
@@ -589,10 +969,250 @@ void main() {
       // As on a full disk: the new file cannot be made.
       final lock = Directory('${home.path}/sc/app-unsaved')
           .listSync()
-          .single
+          .firstWhere((f) => f.path.endsWith('.lock'))
           .path;
       Directory(lock.replaceFirst(RegExp(r'lock$'), 'json.new')).createSync();
       expect(await b.keep('/one', draft({'a': 'x'})), isFalse);
+      await b.close();
+    });
+
+    test('what waits for others is listed and deleted', () async {
+      final a = DiskKeeper.of(home.path)!;
+      for (final f in ['/one', '/two', '/three']) {
+        await a.claim(f);
+        await a.keep(f, draft({'in $f': 'x'}));
+      }
+      await a.close();
+      final dir = Directory('${home.path}/app-unsaved');
+      final broken = kept().firstWhere(
+        (f) => f.readAsStringSync().contains('/three'),
+      )..writeAsStringSync('{');
+      File('${broken.path}.1798231111111').writeAsStringSync('{"old');
+      File('${broken.path}.new').writeAsStringSync('half');
+      // A program that makes backups can leave the folder out.
+      expect(
+        File('${dir.path}/CACHEDIR.TAG').readAsStringSync(),
+        startsWith('Signature: 8a477f597d28d172789f06886806bc55\n'),
+      );
+
+      final b = DiskKeeper.of(home.path)!;
+      await b.claim('/one');
+      Future<List<String>> all() async =>
+          [for (final l in await b.left()) '${l.folder} ${l.files}']..sort();
+      expect(await all(), ['/two [in /two]', 'null []', 'null []']);
+      expect(File('${broken.path}.new').existsSync(), isFalse);
+      // Its own is not among them, and not to be deleted by it.
+      final own = kept().firstWhere(
+        (f) => f.readAsStringSync().contains('/one'),
+      );
+      final mine = (
+        id: own.uri.pathSegments.last,
+        folder: '/one',
+        files: const <String>[],
+        seen: '',
+      );
+      expect(await b.forget(mine), isFalse);
+      expect(own.existsSync(), isTrue);
+      for (final l in await b.left()) {
+        expect(await b.forget(l), isTrue);
+      }
+      expect(await all(), isEmpty);
+      expect(kept(), hasLength(1));
+      // Not even a lock beside what was put aside.
+      expect(dir.listSync().where((f) => f.path.contains('.json.')), isEmpty);
+      expect(await DiskKeeper.of('${home.path}/no')!.left(), isEmpty);
+      await b.close();
+    });
+
+    test('text that changed since it was shown is not deleted', () async {
+      final a = DiskKeeper.of(home.path)!;
+      await a.claim('/one');
+      await a.keep('/one', draft({'a': 'x'}));
+      await a.close();
+      final b = DiskKeeper.of(home.path)!;
+      final shown = (await b.left()).single;
+      final c = DiskKeeper.of(home.path)!;
+      final d = await c.claim('/one');
+      await c.keep('/one', both(d!, draft({'new': 'y'})));
+      await c.close();
+      expect(await b.forget(shown), isFalse);
+      final now = (await b.left()).single;
+      expect(now.files, ['a', 'new']);
+      // Nor where one died while it wrote.
+      final next = File('${kept().single.path}.new')..writeAsStringSync('{');
+      expect(await b.forget(now), isFalse);
+      next.deleteSync();
+      expect(await b.forget(now), isTrue);
+      expect(kept(), isEmpty);
+    });
+
+    test('an app that died while it wrote', () async {
+      final a = DiskKeeper.of(home.path)!;
+      await a.claim('/one');
+      await a.keep('/one', draft({'a': 'old'}));
+      await a.close();
+      final file = kept().single, next = File('${file.path}.new');
+      final old = file.readAsStringSync();
+      final whole = old.replaceFirst('"old"', '"newest"');
+      Future<List<List<String>>> listed() async {
+        final b = DiskKeeper.of(home.path)!;
+        final all = [
+          for (final l in await b.left()) ['${l.folder}', ...l.files],
+        ];
+        expect(next.existsSync(), isFalse);
+        return all;
+      }
+
+      Future<Map<String, String>?> found() async {
+        final b = DiskKeeper.of(home.path)!;
+        final d = await b.claim('/one');
+        await b.close();
+        expect(next.existsSync(), isFalse);
+        return texts(d);
+      }
+
+      for (final list in [true, false]) {
+        Future<void> look() async {
+          if (list) expect(await listed(), hasLength(1));
+        }
+
+        // Its first text, whole: there is no other.
+        file.deleteSync();
+        next.writeAsStringSync(whole);
+        await look();
+        expect(await found(), {'a': 'newest'});
+        // Whole, over an older one.
+        file.writeAsStringSync(old);
+        next.writeAsStringSync(whole);
+        await look();
+        expect(await found(), {'a': 'newest'});
+        // Not to its end.
+        file.writeAsStringSync(old);
+        next.writeAsStringSync(whole.substring(0, 20));
+        await look();
+        expect(await found(), {'a': 'old'});
+      }
+      // Not to its end, and the first: some of it can be read by a person.
+      file.deleteSync();
+      next.writeAsStringSync(whole.substring(0, 20));
+      expect(await listed(), [
+        ['null'],
+      ]);
+      expect(file.readAsStringSync(), whole.substring(0, 20));
+      file.deleteSync();
+      next.writeAsStringSync('');
+      expect(await listed(), isEmpty);
+      // What was saved since does not come back.
+      final c = DiskKeeper.of(home.path)!;
+      await c.claim('/one');
+      next.writeAsStringSync(whole);
+      expect(await c.keep('/one', draft({})), isTrue);
+      expect(next.existsSync(), isFalse);
+      await c.close();
+    });
+
+    test('what a window left that ended later comes too', () async {
+      final a = DiskKeeper.of(home.path)!;
+      await a.claim('/one');
+      await a.keep('/one', draft({'a': 'mine'}));
+      final first = kept().single.path;
+      final its = File(first.replaceFirst('-0.json', '-1.json'));
+      its.writeAsStringSync(
+        File(first).readAsStringSync().replaceFirst('"mine"', '"theirs"'),
+      );
+      expect(texts(await a.claim('/one')), {'a': 'theirs'});
+      expect(its.existsSync(), isFalse);
+      // Also when it died while it wrote for the first time.
+      final next = File('${its.path}.new')
+        ..writeAsStringSync(
+          File(first).readAsStringSync().replaceFirst('"theirs"', '"its last"'),
+        );
+      expect(texts(await a.claim('/one')), {
+        'a': 'mine',
+        'a.unsaved-2': 'its last',
+      });
+      expect(next.existsSync(), isFalse);
+      expect(await a.claim('/one'), isNull);
+      // Kept with the rest at once, and nothing of it is held any more.
+      final root = Platform.environment['FLUTTER_ROOT']!;
+      final other = await Process.start('$root/bin/cache/dart-sdk/bin/dart', [
+        'test/tools/hold_lock.dart',
+        first.replaceFirst('-0.json', '-1.lock'),
+      ]);
+      await other.stdin.close();
+      expect(
+        await other.stdout.transform(utf8.decoder).join(),
+        contains('held'),
+      );
+      await a.close();
+      final b = DiskKeeper.of(home.path)!;
+      expect(texts(await b.claim('/one')), {
+        'a': 'mine',
+        'a.unsaved-2': 'theirs',
+        'a.unsaved-2.unsaved-2': 'its last',
+      });
+      await b.close();
+    });
+
+    test('one that cannot be taken does not cost the others', () async {
+      final a = DiskKeeper.of(home.path)!;
+      await a.claim('/one');
+      await a.keep('/one', draft({'a': 'first'}));
+      await a.close();
+      final dir = '${home.path}/app-unsaved';
+      final first = kept().single.path;
+      String at(int n, String end) => first.replaceFirst('-0.json', '-$n.$end');
+      File(at(1, 'json')).writeAsStringSync('{}');
+      Directory(at(1, 'lock')).createSync();
+      File(at(2, 'json')).writeAsStringSync(
+        File(first).readAsStringSync().replaceFirst('"first"', '"third"'),
+      );
+      // Nor does the mark for backups.
+      File('$dir/CACHEDIR.TAG').deleteSync();
+      Directory('$dir/CACHEDIR.TAG').createSync();
+      final b = DiskKeeper.of(home.path)!;
+      expect(await b.left(), hasLength(2));
+      expect(texts(await b.claim('/one')), {
+        'a': 'first',
+        'a.unsaved-2': 'third',
+      });
+      await b.close();
+    });
+
+    test('one that is no text is listed, to be deleted', () async {
+      final a = DiskKeeper.of(home.path)!;
+      await a.claim('/one');
+      await a.keep('/one', draft({'a': 'x'}));
+      await a.close();
+      kept().single.writeAsBytesSync([0xff, 0xfe, 0x00]);
+      final b = DiskKeeper.of(home.path)!;
+      final l = (await b.left()).single;
+      expect(l.folder, isNull);
+      expect(await b.forget(l), isTrue);
+    });
+
+    test('long text is listed too', () async {
+      final a = DiskKeeper.of(home.path)!;
+      await a.claim('/one');
+      await a.keep('/one', draft({'a': 'x' * (1 << 19)}));
+      await a.close();
+      final l = (await DiskKeeper.of(home.path)!.left()).single;
+      expect((l.folder, l.files.join()), ('/one', 'a'));
+    });
+
+    test('very long text is kept whole, up to a limit', () async {
+      final a = DiskKeeper.of(home.path)!;
+      await a.claim('/one');
+      final long = 'ä\n' * (1 << 18);
+      expect(await a.keep('/one', draft({'a': long})), isTrue);
+      final part = 'x' * (DiskKeeper.mostText ~/ 2);
+      expect(
+        await a.keep('/one', draft({'a': part, 'b': '${part}x'})),
+        isFalse,
+      );
+      await a.close();
+      final b = DiskKeeper.of(home.path)!;
+      expect(texts(await b.claim('/one')), {'a': long});
       await b.close();
     });
 
@@ -614,6 +1234,15 @@ void main() {
       // That window is there: its text stays with it.
       final b = DiskKeeper.of(home.path)!;
       expect(await b.claim('/one'), isNull);
+      // Nor is it listed, or deleted.
+      expect(await b.left(), isEmpty);
+      final its = (
+        id: kept().single.uri.pathSegments.last,
+        folder: '/one',
+        files: const <String>[],
+        seen: '',
+      );
+      expect(await b.forget(its), isFalse);
       await b.keep(
         '/one',
         draft(

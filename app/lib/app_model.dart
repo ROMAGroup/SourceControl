@@ -167,12 +167,19 @@ class AppModel extends ChangeNotifier {
   /// What was being typed in each, for when it is opened again.
   final _drafts = <String, Draft>{};
 
-  Draft get _draft => (
-    message: changes.draft,
-    task: agents.draft,
-    docs: code.unsaved,
-    current: code.current,
-  );
+  Draft get _draft {
+    final d = (
+      message: changes.draft,
+      task: agents.draft,
+      docs: code.unsaved,
+      current: code.current,
+    );
+    return _came == null ? d : both(d, _came!);
+  }
+
+  /// What another window left of the repository showing, until that is opened
+  /// anew: no kept text takes its place meanwhile.
+  Draft? _came;
 
   // ---- what is typed is kept, also when the app dies ----
 
@@ -197,12 +204,16 @@ class AppModel extends ChangeNotifier {
     for (final x in d.docs.values) ...[x.path, x.hash, x.at, x.text.length],
   ].join('\n');
 
-  /// Something changed, maybe what is typed. At most a second of it is not
-  /// kept yet.
+  /// Something changed, maybe what is typed. Only what came in the last
+  /// [_pause] is not kept yet.
   void _typed() {
     if (_kept == null || _soon != null || _mark(_draft) == _given) return;
-    _soon = Timer(const Duration(seconds: 1), _keepNow);
+    _soon = Timer(_pause, _keepNow);
   }
+
+  /// A second, or ten times what the last one took, up to ten seconds: very
+  /// long text is written less often, so that typing in it stays quick.
+  Duration _pause = const Duration(seconds: 1);
 
   /// False when what is typed is nowhere but here.
   Future<bool> _keepNow() async {
@@ -216,22 +227,59 @@ class AppModel extends ChangeNotifier {
     return _keep(to, d);
   }
 
-  Future<bool> _keep(String folder, Draft d) async {
+  /// Done when all that was given to [keeper] so far is written, or is not.
+  Future<void> _written = Future.value();
+
+  Future<bool> _keep(String folder, Draft d) {
+    final write = _write(folder, d);
+    _written = Future.wait([_written, write]);
+    return write;
+  }
+
+  Future<bool> _write(String folder, Draft d) async {
+    final took = Stopwatch()..start();
     final did = await keeper!.keep(folder, d);
-    did ? _unkept.remove(folder) : _unkept.add(folder);
+    _pause = Duration(
+      milliseconds: (took.elapsedMilliseconds * 10).clamp(1000, 10000),
+    );
+    if (did ? _unkept.remove(folder) : _unkept.add(folder)) _sayKept(did);
     return did;
   }
 
-  final _claimed = <String>{};
+  static const _notKept =
+      'What you type is not kept until you save it: its folder cannot be '
+      'written, the disk is full, or it is over 64 million letters. Save '
+      'it, or it is gone when the app ends.';
+
+  /// Says at once that it is not kept, and takes that back when it is.
+  void _sayKept(bool did) {
+    // (Another screen may be showing by then.)
+    final m = did ? _saidIn : now;
+    _saidIn = did ? null : m;
+    if (m == null || did && m.notice != _notKept) return;
+    m
+      ..notice = did ? null : _notKept
+      ..look = !did;
+    notifyListeners();
+  }
+
+  ScreenModel? _saidIn;
 
   /// Takes the repository in [folder] from [keeper], with what was left there
   /// when the app ended.
   Future<void> _claim(String folder) async {
-    if (!_claimed.add(folder)) return;
-    if (await keeper?.claim(folder) case final d?) {
-      _drafts.putIfAbsent(folder, () => d);
-      if (d.docs.isNotEmpty) _back[folder] = d.docs.length;
+    final d = await keeper?.claim(folder);
+    if (d == null) return;
+    if (folder == _kept) {
+      _came = _came == null ? d : both(_came!, d);
+      // Text from before that may have been written over it meanwhile.
+      unawaited(_keepNow());
+    } else {
+      final had = _drafts[folder];
+      final all = _drafts[folder] = had == null ? d : both(had, d);
+      if (had != null) unawaited(_keep(folder, all));
     }
+    if (d.docs.isNotEmpty) _back[folder] = d.docs.length;
   }
 
   /// How many files came back in each, until that was said.
@@ -240,6 +288,7 @@ class AppModel extends ChangeNotifier {
   void _takeBack(String folder) {
     if (keeper != null) _kept = folder;
     _given = '';
+    _came = null;
     final d = _drafts.remove(folder);
     if (d == null) return;
     changes.message = d.message;
@@ -275,6 +324,7 @@ class AppModel extends ChangeNotifier {
     // A save under way ends first.
     await Future.wait([for (final d in code.docs.values) d.writing]);
     await _keepNow();
+    await _written;
     if (_leaving case final asked?) return asked.future;
     if (safe && unsavedHere.isEmpty && unsavedElsewhere.isEmpty) return true;
     final asked = _leaving = Completer<bool>();
@@ -353,11 +403,32 @@ class AppModel extends ChangeNotifier {
     } finally {
       _starting = false;
     }
-    if (inOne) return refresh();
+    if (inOne) {
+      unawaited(_sayLeft());
+      return refresh();
+    }
     // One that is no repository yet can become one.
     if (at != null && there) f.at = at;
     await chooseFolder();
     if (!there) f.missing(repo!);
+  }
+
+  /// Says once, as the app starts, what waits for other repositories.
+  Future<void> _sayLeft() async {
+    final all = await keeper?.left() ?? const <Left>[];
+    if (all.isEmpty) return;
+    final where = {
+      for (final l in all)
+        l.folder == null ? 'one that cannot be told' : nameOf(l.folder!),
+    };
+    now
+      ..notice = [
+        now.notice,
+        'What you typed and did not save waits for ${where.join(', ')}. '
+            'Press the name of the repository above to open or delete it.',
+      ].nonNulls.join(' ')
+      ..look = true;
+    notifyListeners();
   }
 
   /// Shows the folders, to go to another repository.

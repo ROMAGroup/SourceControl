@@ -232,7 +232,7 @@ pub fn env_json(at: &Place) -> Res<Value> {
         .collect();
     Ok(json!({
         "file": at.work.join(env::ENV_FILE).is_file(),
-        "setup": p.setup, "tasks": p.tasks, "guessed": p.guessed,
+        "setup": p.setup, "tasks": p.tasks, "off": p.off, "guessed": p.guessed,
         "paths": p.paths, "cache": p.cache,
         "vars": p.vars.iter().map(|(k, v)| json!({"name": k, "value": v})).collect::<Vec<_>>(),
         "here": l.vars.iter().map(|(k, v)| json!({
@@ -281,6 +281,9 @@ pub fn env_text(at: &Place) -> Res<String> {
     }
     for (n, c) in &p.tasks {
         s.push_str(&format!("{n:<8} {}{}\n", clean_line(c), guessed(n)));
+    }
+    for n in &p.off {
+        s.push_str(&format!("{n:<8} off\n"));
     }
     if p.tasks.is_empty() {
         s.push_str("There is no build or test command yet: `sc env put test COMMAND`\n");
