@@ -50,6 +50,9 @@ pub(crate) const FILLING: &str = "a whole backup is being put back";
 const MAX_LIST: u64 = 1 << 30;
 /// Copies at once. They wait for the disk most of the time.
 const HANDS: usize = 8;
+/// New files that are open at once. A system lets a program have about a
+/// thousand, and a repository has a file for each commit that was checked.
+const OPEN: usize = 256;
 /// Left free where a backup is written.
 const SPARE: u64 = 64 << 20;
 
@@ -630,8 +633,14 @@ impl Place {
         Ok((Kept { blake3, bytes }, new))
     }
 
-    /// Names what was kept.
+    /// Names what was kept, and makes the names last.
     fn name(&self, new: Vec<Unnamed>) -> Result<()> {
+        let dirs = self.only_name(new)?;
+        settle(&self.root, dirs)
+    }
+
+    /// Names what was kept. The directories with the names must be flushed.
+    fn only_name(&self, new: Vec<Unnamed>) -> Result<Vec<PathBuf>> {
         let dirs: Vec<PathBuf> = new.iter().map(|u| parent(&u.to)).collect();
         let new: Vec<std::sync::Mutex<Option<Unnamed>>> = new
             .into_iter()
@@ -646,7 +655,7 @@ impl Place {
         }) {
             done?;
         }
-        settle(&self.root, dirs)
+        Ok(dirs)
     }
 
     /// Copies what repository `n` has and this place does not. `before` is
@@ -663,6 +672,11 @@ impl Place {
         let repo = Repo::open(at).map_err(of_repo)?;
         let mut files = BTreeMap::new();
         let mut new = Vec::new();
+        let mut dirs = BTreeSet::new();
+        let size = |new: &[Unnamed]| -> u64 {
+            let of = |u: &Unnamed| fs::metadata(&u.tmp).map_or(0, |m| m.len());
+            new.iter().map(of).sum()
+        };
         let mut spool = Spool::new(d)?;
         repo.at_one_moment(|all| {
             all.iter().try_for_each(|(name, path)| {
@@ -680,6 +694,10 @@ impl Place {
             }
             new.extend(u.map(|u| u.1));
             files.insert(name, k);
+            if new.len() == OPEN {
+                made.bytes += size(&new);
+                dirs.extend(self.only_name(std::mem::take(&mut new))?);
+            }
         }
         step("read", at);
         let roots = repo.roots().map_err(of_repo)?;
@@ -764,10 +782,9 @@ impl Place {
         }
         let (list, u) = self.keep_bytes(&list)?;
         new.extend(u);
-        for u in &new {
-            made.bytes += fs::metadata(&u.tmp).map_or(0, |m| m.len());
-        }
-        self.name(new)?;
+        made.bytes += size(&new);
+        dirs.extend(self.only_name(new)?);
+        settle(&self.root, dirs)?;
         Ok(Repository {
             at: when,
             files,
