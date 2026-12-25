@@ -12,6 +12,7 @@ use sc_host::dir::{DataDir, Use};
 use sc_host::jobs::Limits;
 use sc_host::server::{Server, Settings, StartError};
 use sc_host::uploads;
+use std::net::{TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -19,6 +20,30 @@ use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 
 pub const LONG: Duration = Duration::from_secs(30);
+
+/// A port for a host that is still to start, and may stop and start again: its
+/// address is in its setup and its invitations before it listens. So it can't
+/// be one the system gives out (from 32768 up on Linux, 49152 on Windows and
+/// macOS): the next program that asked for any port could get it. Other tests
+/// see that it is taken by the UDP socket, which is held until this program
+/// ends and is in no TCP server's way.
+pub fn free_port() -> u16 {
+    static TAKEN: Mutex<Vec<UdpSocket>> = Mutex::new(Vec::new());
+    const PORTS: std::ops::Range<u16> = 20_000..30_000;
+    let mut taken = TAKEN.lock().unwrap();
+    let from = std::process::id() as usize * 101;
+    for i in 0..PORTS.len() {
+        let port = PORTS.start + ((from + i) % PORTS.len()) as u16;
+        let Ok(mine) = UdpSocket::bind(("127.0.0.1", port)) else {
+            continue;
+        };
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            taken.push(mine);
+            return port;
+        }
+    }
+    panic!("no free port in {PORTS:?}");
+}
 
 pub type Ca = CertifiedIssuer<'static, KeyPair>;
 

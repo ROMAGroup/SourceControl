@@ -16,6 +16,10 @@ follows five ideas. Background and sources:
   only in upper and lower case is a move whatever is in the file, because
   it is one file on Windows and macOS.) If one side moved a
   file and the other deleted it, that is a conflict for a person.
+  Files new in a folder whose name the other side changed in that way stay
+  where they are, under the name their rules were checked for. The merge
+  says that the folder now has two spellings (`folder-case`); that is no
+  change to see on Windows and macOS (T238).
 - **Words, not only lines.** When both sides edit the same lines, the merge
   retries word by word. Two edits to different words of one line merge;
   two edits to the same word are still a conflict. This is only tried for

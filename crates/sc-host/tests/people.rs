@@ -820,7 +820,7 @@ fn t336_a_promise_nobody_ends_runs_out() {
             quota::hold(tx, (1, 1), GB, (1 << 40, 0), life)
         })
     };
-    // Longer than a slow machine takes to ask for the next one.
+    // Long beside a slow machine's pauses: it must still stand for the next line.
     let short = Duration::from_secs(2);
     hold(short).unwrap();
     assert!(hold(LONG).is_err());
