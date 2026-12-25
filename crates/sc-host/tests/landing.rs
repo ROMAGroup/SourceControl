@@ -276,10 +276,12 @@ fn t363_a_lander_on_another_computer_tests_and_lands_what_waits() {
 fn t363_several_land_as_one_from_another_computer() {
     let (w, ada, bob) = two();
     let ci = ci(&w);
-    ada.write(
-        ".sc-governance",
-        "check tests ! test -e broken.txt && ! { test -e left.txt && test -e right.txt; }\n",
-    );
+    let check = if cfg!(windows) {
+        "if exist broken.txt (exit /b 1) else if exist left.txt if exist right.txt (exit /b 1)"
+    } else {
+        "! test -e broken.txt && ! { test -e left.txt && test -e right.txt; }"
+    };
+    ada.write(".sc-governance", &format!("check tests {check}\n"));
     ada.sc(&["commit", "-m", "what must not come together"]);
     ada.sc(&["push"]);
     bob.sc(&["pull"]);

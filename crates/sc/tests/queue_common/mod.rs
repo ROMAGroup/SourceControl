@@ -135,7 +135,12 @@ pub fn rules_here(rules: &str, at: &Path) -> String {
         fs::write(&script, format!("PATH=/usr/bin:$PATH\n{cmd}\n")).unwrap();
         let run = format!("@\"{}\" \"{}\"\r\n", sh.display(), script.display());
         fs::write(&start, run).unwrap();
-        format!("{kind} {name} {}", start.display())
+        // The rules protect the scripts that a line names, so it names them
+        // still. (Nothing reads these words.)
+        let named = |w: &&str| w.ends_with(".sh") && !w.contains(['"', '\'', '%', '&', ';']);
+        let named: Vec<&str> = cmd.split_whitespace().filter(named).collect();
+        let line = format!("{kind} {name} {} {}", start.display(), named.join(" "));
+        line.trim_end().to_string()
     };
     rules.lines().map(|l| line(l) + "\n").collect()
 }

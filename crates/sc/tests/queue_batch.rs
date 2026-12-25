@@ -108,10 +108,12 @@ fn status_says_why_nothing_can_land_here() {
     let why = said(&alone).unwrap();
     assert!(why.contains("sc init --bare"), "{why}");
     assert_eq!(said(&Q::new(&rules()).w), None);
-    // The shared one is gone: its folder is named.
+    // The shared one is gone: its folder is named, by its whole name (on
+    // Windows the temporary folder can come with a short one).
+    let hub = fs::canonicalize(&q.hub).unwrap();
     fs::rename(&q.hub, q.d.path().join("away")).unwrap();
     let e = q.w.queue_status("main").unwrap_err().to_string();
-    assert!(e.contains(&q.hub.display().to_string()), "{e}");
+    assert!(e.contains(&hub.display().to_string()), "{e}");
 }
 
 #[test]
