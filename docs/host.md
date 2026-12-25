@@ -260,7 +260,8 @@ other is told that it is over.
 **Requests that need much memory** (a fetch of more than 500 commits, a
 landing, a lock, a change to the queue) run two at a time on the whole host.
 The others wait up to 30 seconds and then try again; a small pull never waits
-for them.
+for them. The turns are not per repository: two landings or locks that wait for
+one busy repository keep large requests for all the others waiting meanwhile.
 
 **What it counts as.** Bytes on the wire count against the limits of the token,
 person, address and repository: 4 GB at once for a person, then 64 MB a
@@ -625,7 +626,8 @@ branches anew; each lock writes the table of locks anew; `sc locks --log` and
 each commit that it lists. None of these grows faster than the repository.
 
 **Memory of the host:** 200 MB while it works out a clone of 20,000 commits,
-which two do at a time, and about 25 MB for each clone that is being sent. Where
+which two do at a time. What a clone takes while it is being sent was not
+measured by itself. Where
 it runs without the systemd unit, set `MALLOC_ARENA_MAX=2` on Linux: without it
 eight such clones at once left the program with 1.2 GB, with it 0.6 GB. Past
 about 100,000 commits give it more than the 4 GB of the unit; that is
