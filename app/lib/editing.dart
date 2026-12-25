@@ -46,6 +46,35 @@ class Edit {
   final String removed, added;
   int get to => from + removed.length;
   int get grows => added.length - removed.length;
+
+  /// Where [at] is after this; null: it was in what is gone.
+  int? moves(int at) => at <= from
+      ? at
+      : at >= to
+      ? at + grows
+      : null;
+
+  /// The one place where [b] is not [a]; null: they are the same.
+  static Edit? between(String a, String b) {
+    if (identical(a, b)) return null;
+    final most = math.min(a.length, b.length);
+    var head = 0;
+    while (head < most && a.codeUnitAt(head) == b.codeUnitAt(head)) {
+      head++;
+    }
+    if (head == a.length && head == b.length) return null;
+    var tail = 0;
+    while (tail < most - head &&
+        a.codeUnitAt(a.length - 1 - tail) ==
+            b.codeUnitAt(b.length - 1 - tail)) {
+      tail++;
+    }
+    return Edit(
+      head,
+      a.substring(head, a.length - tail),
+      b.substring(head, b.length - tail),
+    );
+  }
 }
 
 /// Something that can be taken back as one.
@@ -82,9 +111,13 @@ class _Step {
 enum By { letter, word, line, lineEnd, page, all }
 
 class Buffer extends ChangeNotifier {
-  Buffer(this.path, String text, {Duration Function()? clock})
-    : _text = text,
-      _clock = clock ?? _sinceStart {
+  Buffer(
+    this.path,
+    String text, {
+    Duration Function()? clock,
+    this.locked = false,
+  }) : _text = text,
+       _clock = clock ?? _sinceStart {
     _index();
   }
 
@@ -92,6 +125,9 @@ class Buffer extends ChangeNotifier {
   static Duration _sinceStart() => _watch.elapsed;
 
   final String path;
+
+  /// Only to be read.
+  final bool locked;
   final Duration Function() _clock;
   String _text;
   String get text => _text;
@@ -104,6 +140,10 @@ class Buffer extends ChangeNotifier {
 
   /// Counts the wishes to see the cursor.
   int wish = 0;
+
+  /// The last of them that was followed: an editor that comes later follows
+  /// the others.
+  int seen = 0;
 
   /// The last such wish was to go somewhere else, not to write on.
   bool far = false;
@@ -604,6 +644,7 @@ class Buffer extends ChangeNotifier {
     bool typed = false,
     bool still = false,
   }) {
+    if (locked) return;
     if (after == null) {
       var by = 0;
       after = [];
@@ -691,6 +732,31 @@ class Buffer extends ChangeNotifier {
       typed: true,
       still: still,
     );
+  }
+
+  /// Writes [what] in place of the [back] letters before the cursor and the
+  /// [on] behind it, as one step; at other cursors only where the same
+  /// letters stand.
+  void put(String what, {required int back, int on = 0}) {
+    final c = main;
+    if (c.at - back < 0 || c.at + on > _text.length) return;
+    final before = _text.substring(c.at - back, c.at);
+    final behind = _text.substring(c.at, c.at + on);
+    var last = 0;
+    _wrote();
+    _do([
+      for (final x in _cursors)
+        () {
+          var a = x.start, b = x.end;
+          if (_text.startsWith(before, math.max(last, a - back)) &&
+              a - back >= last) {
+            a -= back;
+          }
+          if (_text.startsWith(behind, b)) b += on;
+          last = b;
+          return Edit(a, _text.substring(a, b), what);
+        }(),
+    ]);
   }
 
   /// A new line starts where the one before it did.
@@ -809,7 +875,7 @@ class Buffer extends ChangeNotifier {
   /// The whole text, from someone who has all of it: another program, a
   /// screen reader, an agent. Only what differs is changed.
   void setText(String to) {
-    final e = _between(_text, to);
+    final e = Edit.between(_text, to);
     if (e == null) return;
     int stays(int at) {
       if (at <= e.from) return at;
@@ -846,26 +912,6 @@ class Buffer extends ChangeNotifier {
   @override
   void notifyListeners() {
     if (!_silent) super.notifyListeners();
-  }
-
-  static Edit? _between(String a, String b) {
-    final most = math.min(a.length, b.length);
-    var head = 0;
-    while (head < most && a.codeUnitAt(head) == b.codeUnitAt(head)) {
-      head++;
-    }
-    if (head == a.length && head == b.length) return null;
-    var tail = 0;
-    while (tail < most - head &&
-        a.codeUnitAt(a.length - 1 - tail) ==
-            b.codeUnitAt(b.length - 1 - tail)) {
-      tail++;
-    }
-    return Edit(
-      head,
-      a.substring(head, a.length - tail),
-      b.substring(head, b.length - tail),
-    );
   }
 
   void undo() {

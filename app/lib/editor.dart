@@ -25,6 +25,29 @@ const readWhole = 60000;
 /// Places in the text that are marked: from, to.
 typedef Marks = List<(int, int)>;
 
+/// What else knows about the text, and hears of what is done in it.
+abstract interface class EditorHelp {
+  /// Places with something wrong, in order; how bad says how they look.
+  List<(int from, int to, Bad bad)> get wrong;
+
+  /// Something was typed, or taken back letter by letter.
+  void wrote();
+
+  /// The text or the cursor changed in another way, or the screen moved.
+  void moved();
+
+  /// A key, before the editor has it. True: it was for this.
+  bool key(KeyEvent e);
+
+  /// The mouse rests on a letter; null: on none any more.
+  void rest(int? at);
+
+  /// A press with Ctrl on a letter.
+  void follow(int at);
+}
+
+enum Bad { error, warning, note }
+
 class CodeEditor extends StatefulWidget {
   const CodeEditor({
     super.key,
@@ -32,8 +55,10 @@ class CodeEditor extends StatefulWidget {
     this.line,
     this.found = const [],
     this.focus,
+    this.help,
   });
   final Buffer buffer;
+  final EditorHelp? help;
 
   /// Go to this line (counted from 1); the number tells one wish from the
   /// next.
@@ -77,6 +102,7 @@ class CodeEditorState extends State<CodeEditor> implements TextInputClient {
         if (mounted && _input == null && focus.hasFocus) _focused();
       });
     }
+    _follow();
     _goto();
   }
 
@@ -125,6 +151,7 @@ class CodeEditorState extends State<CodeEditor> implements TextInputClient {
     _release(focus);
     _blink?.cancel();
     _pull?.cancel();
+    _rest?.cancel();
     _input?.close();
     _own.dispose();
     _down.dispose();
@@ -152,18 +179,29 @@ class CodeEditorState extends State<CodeEditor> implements TextInputClient {
     });
   }
 
-  int _seen = -1;
+  /// Where the letter at [offset] is on the screen; null: not in sight.
+  Rect? placeOf(int offset) {
+    final r = _render;
+    if (r == null || !r.hasSize || offset > buffer.text.length) return null;
+    final at = r.rectOf(offset);
+    if (!at.overlaps(Offset.zero & r.size)) return null;
+    return MatrixUtils.transformRect(r.getTransformTo(null), at);
+  }
 
   void _changed() {
     _version = buffer.version;
     if (!_typing) _restart();
     _beat();
     setState(() {});
-    if (buffer.wish != _seen) {
-      _seen = buffer.wish;
-      WidgetsBinding.instance.addPostFrameCallback((_) => _reveal());
-    }
+    _follow();
     _tellWhere();
+    if (!_typing) widget.help?.moved();
+  }
+
+  void _follow() {
+    if (buffer.wish == buffer.seen) return;
+    buffer.seen = buffer.wish;
+    WidgetsBinding.instance.addPostFrameCallback((_) => _reveal());
   }
 
   /// Brings the followed cursor into sight.
@@ -306,6 +344,7 @@ class CodeEditorState extends State<CodeEditor> implements TextInputClient {
     } finally {
       _typing = false;
     }
+    if (back > 0 || add.isNotEmpty) widget.help?.wrote();
     final c = v.composing;
     _making = c.isValid && !c.isCollapsed
         ? text.length - math.max(0, c.start - signed)
@@ -418,6 +457,7 @@ class CodeEditorState extends State<CodeEditor> implements TextInputClient {
     if (e is KeyUpEvent) return KeyEventResult.ignored;
     // The keys are the input method's while it makes something.
     if (composing) return KeyEventResult.skipRemainingHandlers;
+    if (widget.help?.key(e) ?? false) return KeyEventResult.handled;
     for (final MapEntry(key: k, value: act) in _keys.entries) {
       if (k.accepts(e, HardwareKeyboard.instance)) {
         return act() ? KeyEventResult.handled : KeyEventResult.ignored;
@@ -454,7 +494,16 @@ class CodeEditorState extends State<CodeEditor> implements TextInputClient {
     ScrollToDocumentBoundaryIntent: _on<ScrollToDocumentBoundaryIntent>(
       (i) => buffer.move(By.all, i.forward),
     ),
-    DeleteCharacterIntent: _takes<DeleteCharacterIntent>(By.letter),
+    DeleteCharacterIntent: _on<DeleteCharacterIntent>((i) {
+      _typing = true;
+      try {
+        buffer.remove(By.letter, i.forward);
+      } finally {
+        _typing = false;
+      }
+      _restart();
+      widget.help?.wrote();
+    }),
     DeleteToNextWordBoundaryIntent: _takes<DeleteToNextWordBoundaryIntent>(
       By.word,
     ),
@@ -538,6 +587,13 @@ class CodeEditorState extends State<CodeEditor> implements TextInputClient {
     });
     final at = r.offsetAt(e.localPosition);
     final keys = HardwareKeyboard.instance;
+    if ((keys.isControlPressed || keys.isMetaPressed) &&
+        _presses == 1 &&
+        widget.help != null) {
+      buffer.placeAt(at);
+      widget.help!.follow(at);
+      return;
+    }
     if (keys.isAltPressed && _presses == 1) {
       buffer.toggleAt(at);
       return;
@@ -618,6 +674,33 @@ class CodeEditorState extends State<CodeEditor> implements TextInputClient {
     }
   }
 
+  // ---- where the mouse rests ----
+
+  Timer? _rest;
+  static const _long = Duration(milliseconds: 400);
+
+  void _hover(PointerHoverEvent e) {
+    final help = widget.help;
+    if (help == null) return;
+    _rest?.cancel();
+    _rest = Timer(_long, () {
+      final r = _render;
+      if (!mounted || r == null) return;
+      final at = r.letterAt(e.localPosition);
+      help.rest(at);
+    });
+  }
+
+  /// What is shown at a letter would stay behind.
+  void _scrolledTo() => scheduleMicrotask(() {
+    if (mounted) widget.help?.moved();
+  });
+
+  void _left(PointerExitEvent e) {
+    _rest?.cancel();
+    _rest = Timer(_long, () => widget.help?.rest(null));
+  }
+
   // ---- how it looks ----
 
   @override
@@ -672,6 +755,8 @@ class CodeEditorState extends State<CodeEditor> implements TextInputClient {
                         excludeFromSemantics: true,
                         viewportBuilder: (context, down) => MouseRegion(
                           cursor: SystemMouseCursors.text,
+                          onHover: _hover,
+                          onExit: _left,
                           child: Listener(
                             onPointerDown: _pressAt,
                             onPointerMove: _moved,
@@ -685,6 +770,7 @@ class CodeEditorState extends State<CodeEditor> implements TextInputClient {
                                 cursors: buffer.cursors,
                                 main: buffer.main,
                                 found: widget.found,
+                                wrong: widget.help?.wrong ?? const [],
                                 down: down,
                                 across: across,
                                 style: style,
@@ -694,6 +780,7 @@ class CodeEditorState extends State<CodeEditor> implements TextInputClient {
                                 making: _making,
                                 shows: _shows,
                                 onFocus: focus.requestFocus,
+                                onScroll: _scrolledTo,
                               ),
                             ),
                           ),
@@ -720,6 +807,7 @@ class LinesOfCode extends LeafRenderObjectWidget {
     required this.cursors,
     required this.main,
     required this.found,
+    required this.wrong,
     required this.down,
     required this.across,
     required this.style,
@@ -729,19 +817,21 @@ class LinesOfCode extends LeafRenderObjectWidget {
     required this.making,
     required this.shows,
     required this.onFocus,
+    required this.onScroll,
   });
   final Buffer buffer;
   final int version, making;
   final List<Cursor> cursors;
   final Cursor main;
   final Marks found;
+  final List<(int, int, Bad)> wrong;
   final ViewportOffset down, across;
   final TextStyle style;
   final double high;
   final Tokens tokens;
   final bool focused;
   final ValueNotifier<bool> shows;
-  final VoidCallback onFocus;
+  final VoidCallback onFocus, onScroll;
 
   @override
   RenderObject createRenderObject(BuildContext context) => _CodeBox(this);
@@ -823,6 +913,7 @@ class _CodeBox extends RenderBox {
   }
 
   void _scrolled() {
+    _w.onScroll();
     _b
       ..down = _w.down.pixels
       ..across = _w.across.pixels;
@@ -1083,6 +1174,17 @@ class _CodeBox extends RenderBox {
     return _b.startOf(n) + _nearest(n, at.dx - _gutter - 4 + _w.across.pixels);
   }
 
+  /// The letter that is drawn at [at]; null: there is none.
+  int? letterAt(Offset at) {
+    final y = at.dy + _w.down.pixels;
+    if (y < 0 || y >= _b.lines * high || at.dx < _gutter) return null;
+    final n = y ~/ high, x = at.dx - _gutter - 4 + _w.across.pixels;
+    if (x < 0 || x > _widthOf(n)) return null;
+    final near = _b.startOf(n) + _nearest(n, x);
+    // The nearest place may be behind the letter.
+    return near > _b.startOf(n) && placeOf(near).dx > x ? near - 1 : near;
+  }
+
   @override
   bool hitTestSelf(Offset position) => true;
 
@@ -1171,6 +1273,7 @@ class _CodeBox extends RenderBox {
           left + textWidth,
         );
       }
+      _wrong(canvas, Offset(x0, o.dy - top), first, last);
       if (_w.making > 0) {
         final line = Paint()..color = t.ink;
         for (final c in _inSight(from, to)) {
@@ -1218,6 +1321,58 @@ class _CodeBox extends RenderBox {
       });
     }
     _tidy();
+  }
+
+  /// Lines under what is wrong, told apart without colour too: a wave for an
+  /// error, strokes for a warning, dots for a note.
+  void _wrong(Canvas canvas, Offset o, int first, int last) {
+    final from = _b.startOf(first), to = _b.endOf(last - 1);
+    final t = _w.tokens;
+    // They may lie in one another, so an early one can reach far.
+    for (final (a, b, bad) in _w.wrong) {
+      if (a > to) break;
+      if (b < from) continue;
+      final paint = Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = bad == Bad.error ? 1.4 : 1.2
+        ..color = switch (bad) {
+          Bad.error => t.error,
+          Bad.warning => t.review,
+          Bad.note => t.muted,
+        };
+      final z = math.min(last - 1, _b.lineAt(b));
+      for (var n = math.max(first, _b.lineAt(a)); n <= z; n++) {
+        final s = _b.startOf(n);
+        final (seen, unseen) = _seen(n);
+        final y = o.dy + (n + 1) * high - 1.5;
+        for (final (l, r) in _spans(
+          n,
+          math.max(a, seen) - s,
+          math.min(b, unseen) - s,
+        )) {
+          final path = Path();
+          final step = bad == Bad.error
+              ? 2.5
+              : (bad == Bad.warning ? 6.0 : 4.0);
+          final end = o.dx + math.max(r, l + _letter);
+          var x = o.dx + l, up = true;
+          path.moveTo(x, y);
+          while (x < end) {
+            final next = math.min(end, x + step);
+            if (bad == Bad.error) {
+              path.lineTo(next, up ? y - 2 : y + 0.5);
+              up = !up;
+            } else {
+              path
+                ..moveTo(x, y)
+                ..lineTo(math.min(end, x + (bad == Bad.warning ? 4 : 1.2)), y);
+            }
+            x = next;
+          }
+          canvas.drawPath(path, paint);
+        }
+      }
+    }
   }
 
   TextPainter _number(int n, {required bool here}) => TextPainter(

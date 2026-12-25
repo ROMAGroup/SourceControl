@@ -510,6 +510,9 @@ pub enum Kind {
     Secret,
     /// A setting.
     Setting,
+    /// A program that may work in this project, such as a language server:
+    /// where it is. Only a person says so.
+    Program,
 }
 
 impl Kind {
@@ -519,6 +522,7 @@ impl Kind {
             Kind::Var => "var",
             Kind::Secret => "secret",
             Kind::Setting => "setting",
+            Kind::Program => "program",
         }
     }
 }
@@ -589,6 +593,9 @@ pub struct Local {
     /// Settings that are not as they come.
     #[serde(default)]
     pub settings: BTreeMap<String, String>,
+    /// Programs that a person lets work in this project, each with its path.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub programs: BTreeMap<String, String>,
     /// Every change, oldest first.
     #[serde(default)]
     pub changes: Vec<Change>,
@@ -866,6 +873,7 @@ impl Local {
             Kind::Var => &mut self.vars,
             Kind::Secret => &mut self.secrets,
             Kind::Setting => &mut self.settings,
+            Kind::Program => &mut self.programs,
         }
     }
 }
@@ -875,6 +883,7 @@ fn m_value<'a>(l: &'a Local, k: Kind, name: &str) -> Option<&'a str> {
         Kind::Var => &l.vars,
         Kind::Secret => &l.secrets,
         Kind::Setting => &l.settings,
+        Kind::Program => &l.programs,
     };
     m.get(name).map(String::as_str)
 }
@@ -983,6 +992,16 @@ fn put(
     if kind == Kind::Setting {
         for_a_person(l, who, name, value.as_deref())?;
     }
+    // Whatever the program: it runs this project's code as the person (T440).
+    if kind == Kind::Program
+        && value.is_some()
+        && value != l.programs.get(name).cloned()
+        && (who.by.agent.is_some() || who.run.is_some())
+    {
+        return usage(format!(
+            "only a person lets a program work in this project: `sc language on {name}`"
+        ));
+    }
     let m = l.map(kind);
     let before = match &value {
         Some(v) => m.insert(name.into(), v.clone()),
@@ -1034,6 +1053,7 @@ pub fn set(
             None if SETTINGS.iter().any(|s| s.name == name) => {}
             None => check_setting(name, "")?,
         },
+        Kind::Program => {}
         _ => var_name(name).map_err(EnvError::Usage)?,
     }
     if let Some(v) = value {

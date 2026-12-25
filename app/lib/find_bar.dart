@@ -5,6 +5,7 @@ import 'package:flutter/widgets.dart';
 import 'editor.dart';
 import 'editors.dart';
 import 'fields.dart';
+import 'language_view.dart';
 import 'parts.dart';
 import 'theme.dart';
 
@@ -15,6 +16,7 @@ Map<ShortcutActivator, VoidCallback> _keys(Editors of) => {
     SingleActivator(LogicalKeyboardKey.keyH, control: !mac, meta: mac): () =>
         of.open(replace: true),
   },
+  ...languageKeys(of.language),
   const SingleActivator(LogicalKeyboardKey.f3): of.next,
   const SingleActivator(LogicalKeyboardKey.f3, shift: true): () =>
       of.next(back: true),
@@ -32,6 +34,8 @@ class EditorBox extends StatefulWidget {
 
 class _EditorBoxState extends State<EditorBox> {
   final _editor = FocusNode();
+  final _over = OverlayPortalController();
+  LanguageHelp? _help;
 
   /// Wishes to write in the Find bar from before this was on the screen were
   /// for another time.
@@ -43,6 +47,14 @@ class _EditorBoxState extends State<EditorBox> {
   void initState() {
     super.initState();
     HardwareKeyboard.instance.addHandler(_key);
+    widget.of.language.addListener(_popup);
+  }
+
+  /// What is shown at a letter needs a place over everything while there is
+  /// something.
+  void _popup() {
+    final some = widget.of.language.popup != null;
+    if (some != _over.isShowing) some ? _over.show() : _over.hide();
   }
 
   /// The keys above work wherever the keyboard is while a file is shown, and
@@ -61,6 +73,7 @@ class _EditorBoxState extends State<EditorBox> {
   @override
   void dispose() {
     HardwareKeyboard.instance.removeHandler(_key);
+    widget.of.language.removeListener(_popup);
     if (widget.of.writing == _writing) {
       widget.of.writing = () => false;
       widget.of.write = () {};
@@ -82,8 +95,12 @@ class _EditorBoxState extends State<EditorBox> {
     final old = _old;
     final b = of.buffer;
     if (b == null) return const SizedBox();
+    final help = _help?.buffer == b
+        ? _help!
+        : _help = LanguageHelp(of.language, b);
+    final text = GlobalObjectKey<CodeEditorState>(b);
     return ListenableBuilder(
-      listenable: of.finder,
+      listenable: Listenable.merge([of.finder, of.language]),
       builder: (context, _) => LayoutBuilder(
         builder: (context, box) => Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -100,6 +117,10 @@ class _EditorBoxState extends State<EditorBox> {
                   ),
                 ),
               ),
+            ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: box.maxHeight / 2),
+              child: SingleChildScrollView(child: LanguageBar(of: of.language)),
+            ),
             Expanded(
               child: CallbackShortcuts(
                 bindings: {
@@ -107,12 +128,21 @@ class _EditorBoxState extends State<EditorBox> {
                   if (of.finder.isOpen)
                     const SingleActivator(LogicalKeyboardKey.escape): _close,
                 },
-                child: CodeEditor(
-                  key: ObjectKey(b),
-                  buffer: b,
-                  line: widget.line,
-                  found: of.finder.found,
-                  focus: _editor,
+                child: OverlayPortal(
+                  controller: _over,
+                  overlayChildBuilder: (context) => LanguagePopup(
+                    of: of.language,
+                    help: help,
+                    placeOf: (at) => text.currentState?.placeOf(at),
+                  ),
+                  child: CodeEditor(
+                    key: text,
+                    buffer: b,
+                    line: widget.line,
+                    found: of.finder.found,
+                    focus: _editor,
+                    help: help,
+                  ),
                 ),
               ),
             ),

@@ -233,7 +233,7 @@ impl Harness {
 
 /// Finds a program on PATH: whole folders only, so a program lying in the
 /// current folder (a repository's, perhaps) is never picked up (T178).
-fn find_program(name: &str, path: Option<OsString>) -> Option<PathBuf> {
+pub(crate) fn find_program(name: &str, path: Option<OsString>) -> Option<PathBuf> {
     let exts: &[&str] = if cfg!(windows) {
         &["exe", "cmd", "bat"]
     } else {
@@ -809,6 +809,23 @@ pub fn limits_in(root: &Path) -> Result<PathBuf> {
     let f = dir.join("limits.json");
     env::write_private(&f, &serde_json::to_vec(&to).map_err(io::Error::other)?)?;
     Ok(f)
+}
+
+/// What a language server or a debugger may reach that works in the project
+/// `root` (T441): that project, the person's tools, the `program` itself, and
+/// `dir`, a folder of its own. No network, and none of what is closed to
+/// agents.
+pub(crate) fn limits_of_help(root: &Path, dir: &Path, program: &Path) -> Result<Reach> {
+    let of = Of {
+        work: root,
+        closed: &[],
+        full: false,
+        access: &Access::load()?,
+    };
+    let mut to = Reach::new(None, of, dir, &[], &[])?;
+    to.write.push(dir.to_path_buf());
+    to.show(program);
+    Ok(to)
 }
 
 /// What the owner of this computer and the person closed to agents by name,
