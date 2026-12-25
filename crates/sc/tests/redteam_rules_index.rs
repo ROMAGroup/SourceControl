@@ -2,11 +2,13 @@
 //! see docs/security/redteam/2026-12-12-rules-index.md. Each test asserts
 //! the secure behaviour, so a failing test is a confirmed finding.
 
+mod growth;
+
 use sc::crypto;
 use sc::repo::{By, CommitOpts, Repo, RepoError};
 use std::fs;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 struct W {
     _d: tempfile::TempDir,
@@ -405,28 +407,40 @@ fn rr_10_index_past_the_read_cap_stops_growing() {
 /// RR-11: loading cost. The index is read and parsed whole on every push of
 /// a new branch, and holds a line per tip ever seen, so a hub with 3
 /// branches and a long history of moves pays for the history, not the
-/// branches. 400,000 lines (26 MB, under the cap) must not make a push of a
-/// new branch much slower.
+/// branches. 400,000 lines (26 MB, under the cap then) must not make a push
+/// of a new branch much slower: the first one drops them.
 #[test]
 fn rr_11_a_large_index_slows_every_new_branch_push() {
-    let w = world("\n");
-    evader(&w, "warm").unwrap();
+    let (small, large) = (world("\n"), world("\n"));
+    for w in [&small, &large] {
+        evader(w, "warm").unwrap();
+    }
+    let dead: String = (0..400_000).map(|i| format!("{i:064x} -\n")).collect();
     let time = |w: &W, n: &str| {
-        let t = Instant::now();
+        let t = growth::Clock::start();
         evader(w, n).unwrap();
         t.elapsed()
     };
-    let base = (0..5).map(|i| time(&w, &format!("b{i}"))).min().unwrap();
-    let mut text = fs::read_to_string(index_path(&w)).unwrap_or_default();
-    for i in 0..400_000usize {
-        text.push_str(&format!("{i:064x} -\n"));
+    let (mut base, mut big) = (Duration::MAX, Duration::MAX);
+    // In turns, so that a machine that is busy for a while slows both. A cost
+    // that is really there is there in every round.
+    for round in 0..8 {
+        let live = fs::read_to_string(index_path(&large)).unwrap();
+        fs::write(index_path(&large), live + &dead).unwrap();
+        evader(&large, &format!("first{round}")).unwrap();
+        // However fast this machine reads them: they are not there to read.
+        let (lines, tips) = (index_lines(&large).len(), 3 + 5 * round);
+        assert!(lines <= tips, "{lines} lines are left for {tips} branches");
+        for i in 0..4 {
+            let n = format!("r{round}x{i}");
+            base = base.min(time(&small, &n));
+            big = big.min(time(&large, &n));
+        }
+        if round > 0 && big < base * 2 + Duration::from_millis(15) {
+            return;
+        }
     }
-    fs::write(index_path(&w), text).unwrap();
-    let big = (0..5).map(|i| time(&w, &format!("c{i}"))).min().unwrap();
-    assert!(
-        big < base * 2 + std::time::Duration::from_millis(15),
-        "push of a new branch: {base:?} with a small index, {big:?} with 400k lines"
-    );
+    panic!("push of a new branch: {base:?} with a small index, {big:?} with 400k lines");
 }
 
 fn timed_probe(w: &W, n: usize) -> std::time::Duration {
