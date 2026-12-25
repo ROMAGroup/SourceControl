@@ -69,7 +69,8 @@ hour where it reads every changed file or tries every branch (`status`, `diff`,
 ended half way: after 10 minutes (an hour for a commit or a merge, which may
 test the project first) the app stops waiting and says that it may still be
 running. An agent's run is waited for until it ends. Another repository can be
-opened while one reads.
+opened meanwhile, but not before something that was done, and the look after it,
+is over.
 
 What is chosen in a list opens beside it; in a window under 900 px it covers
 the list, and Back or Escape returns. F5 or Ctrl+R reads again; so does coming

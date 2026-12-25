@@ -20,7 +20,7 @@ void main() {
   /// An `sc` that writes down its process number and then runs [then].
   CliScSource that(
     String then, {
-    Duration limit = const Duration(milliseconds: 300),
+    Duration limit = const Duration(seconds: 2),
     Duration? long,
   }) {
     final sc = File('${dir.path}/sc')
@@ -55,7 +55,7 @@ void main() {
 
   test('one that only reads is ended, and the screen says so', () async {
     final source = that('exec sleep 30');
-    expect(await why(source.status()), contains('gave no answer in 0 seconds'));
+    expect(await why(source.status()), contains('gave no answer in 2 seconds'));
     await ended(pids().last);
     expect(runs(pids().last), isFalse);
     // The app goes on: it is no longer reading.
@@ -132,34 +132,53 @@ void main() {
   }
 
   test('only one that changes nothing is ended', () async {
-    final (reads, writes) = all(that('exec sleep 4'));
-    for (final MapEntry(key: name, value: ask) in reads.entries) {
-      expect(await why(ask()), contains('so it was ended'), reason: name);
-      await ended(pids().last);
-      expect(runs(pids().last), isFalse, reason: name);
+    final sc = that('exec sleep 20', limit: const Duration(seconds: 3));
+    final (reads, writes) = all(sc);
+    Future<List<String>> askAll(
+      Map<String, Future<Object?> Function()> what,
+      String said,
+    ) async {
+      final file = File('${dir.path}/pids');
+      if (file.existsSync()) file.deleteSync();
+      await Future.wait([
+        for (final MapEntry(key: name, value: ask) in what.entries)
+          () async {
+            expect(await why(ask()), contains(said), reason: name);
+          }(),
+      ]);
+      expect(pids(), hasLength(what.length));
+      return pids();
     }
-    for (final MapEntry(key: name, value: ask) in writes.entries) {
-      expect(await why(ask()), contains('may still be running'), reason: name);
-      expect(runs(pids().last), isTrue, reason: name);
+
+    for (final pid in await askAll(reads, 'so it was ended')) {
+      await ended(pid);
+      expect(runs(pid), isFalse);
+    }
+    for (final pid in await askAll(writes, 'may still be running')) {
+      expect(runs(pid), isTrue);
+      Process.killPid(int.parse(pid));
     }
   });
 
   test('what has much to read or to test may take longer', () async {
     final sc = that(
-      'exec sleep 4',
-      limit: const Duration(milliseconds: 100),
-      long: const Duration(milliseconds: 600),
+      'exec sleep 20',
+      limit: const Duration(seconds: 1),
+      long: const Duration(seconds: 6),
     );
     final (reads, writes) = all(sc);
     final slow = <String>{};
-    for (final MapEntry(key: name, value: ask) in {
-      ...reads,
-      ...writes,
-    }.entries) {
-      final t = Stopwatch()..start();
-      await why(ask());
-      if (t.elapsedMilliseconds >= 600) slow.add(name);
-    }
+    await Future.wait([
+      for (final MapEntry(key: name, value: ask) in {
+        ...reads,
+        ...writes,
+      }.entries)
+        () async {
+          final t = Stopwatch()..start();
+          await why(ask());
+          if (t.elapsed >= const Duration(seconds: 6)) slow.add(name);
+        }(),
+    ]);
     expect(slow, {
       ...{'status', 'patch', 'conflicts', 'forecasts', 'forecast'},
       ...{'between', 'patchBetween', 'search', 'commit', 'merge'},
@@ -188,6 +207,10 @@ void main() {
     ]);
     final all = await that("echo '$said'; exit 2").forecasts();
     expect(all.map((f) => f.outcome), ['needs-vault', 'would-merge']);
+    // Of one branch too: that is what choosing it asks.
+    final one = jsonEncode([(jsonDecode(said) as List<Object?>).first]);
+    final a = await that("echo '$one'; exit 2").forecast('a');
+    expect(a.outcome, 'needs-vault');
     // The same number without one is a failure.
     final failed = that('echo "sc: no such thing" >&2; exit 2').forecasts();
     expect(await why(failed), contains('no such thing'));
