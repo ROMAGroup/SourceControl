@@ -10,8 +10,8 @@ Six screens, with tabs between them (Ctrl+1 to Ctrl+6):
   commands with what they print; places in files that the output names open
   with a press (`sc files`, `sc build`, `sc test`, `sc exec`, `sc jobs`).
   Running a command saves what is open first, and Ctrl+S saves. A file that
-  someone else changed is never run over without asking. Files over 60,000
-  letters have no colours; over 4 MB they do not open.
+  someone else changed is never run over without asking. Finding, replacing
+  and several cursors: [The editor](#the-editor). Files over 4 MB do not open.
 - **Changes**: what changed here and who may see it, the lines of each file,
   commit, history, undo and redo, and settling a merge that clashes
   (`sc status`, `diff`, `commit`, `log`, `show`, `undo`, `conflicts`,
@@ -107,6 +107,28 @@ it, and does not close it again. Opening or closing something is such a change, 
 anything done or refused on Branches, and an update. Merge also waits that long
 after it comes on the screen. Wait, or look for the event.
 
+## The editor
+Only the lines in sight are drawn, so a file of 4 MB is written in as easily
+as a short one. Each file keeps its cursors, its place and its way back while
+it is open. Characters nobody can see are named, as `<U+202E>`.
+
+| Keys (Cmd for Ctrl on macOS) | |
+|---|---|
+| Ctrl+F, Ctrl+H | Find in this file, with what is chosen; Replace too |
+| Enter or F3, with Shift | The next place, the one before |
+| Ctrl+D | Choose the word, then the next place that holds it as well |
+| Ctrl+Shift+L | Choose every place that holds it |
+| Ctrl+Alt+Up or Down, Alt+click | One more cursor (a second Alt+click takes it away) |
+| Escape | Back to one cursor, then close Find; in the Find bar, back to the text |
+| Tab | Write an indent, or move the chosen lines; Shift+Tab leaves the editor |
+
+Everything typed, pasted or taken out happens at every cursor, and Ctrl+Z
+takes it back as one step. A paste of as many lines as there are cursors
+gives each its own. **A cursor at each** in the Find bar puts one at every
+place found. **Pattern** is a regular expression of Dart's; in Replace, `$1`
+and `$&` stand for what it found, `\n` and `\t` for a new line and a tab. One
+that takes over 3 seconds is given up.
+
 ## Build and test
 ```sh
 cargo build -p sc                  # from the repo root
@@ -120,6 +142,7 @@ Without `SC_BIN` the test against a real `sc` is skipped; CI sets it.
 
 Not there yet:
 - An installer, and a macOS folder (macOS is paused).
+- In the editor: language servers, a debugger.
 - The scrolling budget in [docs/ui/engine.md](../docs/ui/engine.md) is not
   measured yet.
 
@@ -139,10 +162,11 @@ one. `--screen branches` opens on another screen (it starts on Code).
 ## For agents
 | Need | How |
 |---|---|
-| Read a control | `Semantics.identifier`. Everywhere: `open-folder`, `branch`, `screen:<name>`, `refresh`, `error`, `notice`, `dismiss`, `back`, `file:<path>`, `diff`. Code: `find`, `search`, `clear-find`, `create`, `folder:<path>`, `hit:<path>:<line>`, `open:<path>`, `editor`, `save`, `revert`, `overwrite`, `close`, `delete`, `task:<name>`, `command`, `run`, `stop`, `job:<id>`, `place:<path>:<line>`. Changes: `change:<path>`, `message`, `commit`, `commit-public`, `filter`, `undo`, `commit:<first 12 of id>`, `older`, `take-ours`, `take-theirs`, `take-both`, `take-asks`, `take-yes`, `take-no`, `merge`, `abort-merge`, `abort-merge-yes`, `keep-merging`. Branches: `on:<branch>`, `new-branch`, `create-branch`, `switch`, `merge`. Agents: `task`, `harness:<name>`, `start`, `run:<id>`, `stop-run`, `merge`. Environment: `line:<line>`, `line`, `put-line`, `drop-line`, `var-name`, `var-value`, `set-var`, `use-var:<name>`, `remove-var:<name>`, `secret:<name>`, `secret-name`, `secret-value`, `set-secret`, `remove-secret:<name>`, `setting:<name>[:<value>]`, `save-setting:<name>`, `reset-setting:<name>`, `undo:<id>`. Imports: `look`, `import:<record>`, `update:<record>`. Folders: `recent:<path>`, `typed`, `go`, `up`, `folder:<path>`, `open-here`, `make-here`, `keep-folder`. While the app asks before closing, only `save-and-close`, `close-anyway` and `stay`; `leaving` in the dump says which files are not saved, and whether they are kept (`kept`). |
+| Read a control | `Semantics.identifier`. Everywhere: `open-folder`, `branch`, `screen:<name>`, `refresh`, `error`, `notice`, `dismiss`, `back`, `file:<path>`, `diff`. Code: `find`, `search`, `clear-find`, `create`, `folder:<path>`, `hit:<path>:<line>`, `open:<path>`, `editor`, `find-here`, `find-text`, `find-previous`, `find-next`, `find-cursors`, `find-case`, `find-words`, `find-pattern`, `find-replace`, `replace-text`, `replace`, `replace-all`, `find-close`, `save`, `revert`, `overwrite`, `close`, `delete`, `task:<name>`, `command`, `run`, `stop`, `job:<id>`, `place:<path>:<line>`. Changes: `change:<path>`, `message`, `commit`, `commit-public`, `filter`, `undo`, `commit:<first 12 of id>`, `older`, `take-ours`, `take-theirs`, `take-both`, `take-asks`, `take-yes`, `take-no`, `merge`, `abort-merge`, `abort-merge-yes`, `keep-merging`. Branches: `on:<branch>`, `new-branch`, `create-branch`, `switch`, `merge`. Agents: `task`, `harness:<name>`, `start`, `run:<id>`, `stop-run`, `merge`. Environment: `line:<line>`, `line`, `put-line`, `drop-line`, `var-name`, `var-value`, `set-var`, `use-var:<name>`, `remove-var:<name>`, `secret:<name>`, `secret-name`, `secret-value`, `set-secret`, `remove-secret:<name>`, `setting:<name>[:<value>]`, `save-setting:<name>`, `reset-setting:<name>`, `undo:<id>`. Imports: `look`, `import:<record>`, `update:<record>`. Folders: `recent:<path>`, `typed`, `go`, `up`, `folder:<path>`, `open-here`, `make-here`, `keep-folder`. While the app asks before closing, only `save-and-close`, `close-anyway` and `stay`; `leaving` in the dump says which files are not saved, and whether they are kept (`kept`). |
 | Parse the screen | `AppModel.dumpState()` (the screen showing; `--screen NAME` for another), schema `roma.ui-state/1`; in a running app the `ext.roma.state` service extension (with `--agent`), or `--dump-state` to print it once and exit. Each open file has `read`: the `sc` command that prints its lines. |
 | Find a row far down | Only rows near the screen exist as controls; the state dump lists all of them. Scroll to one before acting: `tester.scrollUntilVisible(row, 400, scrollable: find.descendant(of: find.byType(CustomScrollView).first, matching: find.byType(Scrollable)).first, maxScrolls: 10000)`; for a row above, make 400 negative. |
 | Act | Tap by identifier (`find.bySemanticsIdentifier`), or Tab and Enter. The same reads work without the app: `sc status --json`, `sc diff --json --patch --path=FILE`, `sc log --json`, `sc overlap --json`, `sc agent list --json`, `sc agent show RUN --json`, `sc origins list --json`, `sc files list --json`, `sc env show --json`, `sc jobs list --json`. |
+| Write in a file | `editor` is a text field: set its text or its selection (`tester.semantics.setText`, `setSelection`). Of a file over 60,000 letters its value is the lines in sight, or the part in sight of a line that is longer than that. `editor` in the dump has every cursor's line and column, from 1, and under `find` what is looked for and how many there are. |
 | Watch | `--agent` writes one JSON line per action, state change and error to stderr, `shown` once the first frame is on the screen, `asks` when it waits for an answer before closing, and `broken` when the app itself fails. |
 | Start an agent | Write in `task`, tap `harness:<name>` unless `harness` in the dump is the one you want, tap `start`. The new run is the first of `runs`; its `outcome` is `running` until it ends. Tap `run:<id>` to fill `reached` (or `unreached`, when that could not be read) and `work`, then `merge` takes it; `stop-run` ends one that is still working. |
 | Update an import | Tap `look`, read `newer`, `newer_conflicts` and `newer_warnings` of the import, then tap `update:<record>`. |

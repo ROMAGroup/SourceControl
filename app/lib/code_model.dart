@@ -3,6 +3,7 @@
 import 'dart:async';
 
 import 'code_source.dart';
+import 'editors.dart';
 import 'model.dart';
 import 'sc_source.dart';
 
@@ -94,6 +95,7 @@ class CodeModel extends ScreenModel {
 
   /// Where the editor is to go, and the how manieth such wish this is.
   (int, int)? line;
+  int _wishes = 0;
 
   /// Pressed once; a second press deletes.
   bool sureDelete = false;
@@ -110,6 +112,9 @@ class CodeModel extends ScreenModel {
   int _made = 0;
   String command = '';
   bool _gone = false;
+
+  /// Cursors, and finding in the file on screen.
+  late final editors = Editors(this, emit: emit);
 
   static String fileId(String p) => 'file:$p';
   static String folderId(String p) => 'folder:$p';
@@ -146,6 +151,7 @@ class CodeModel extends ScreenModel {
   @override
   void dispose() {
     _gone = true;
+    editors.dispose();
     super.dispose();
   }
 
@@ -216,6 +222,9 @@ class CodeModel extends ScreenModel {
       d.moved = true;
     } else {
       _take(d, now);
+      // At once: other files are still to be read, and until it is on the
+      // screen someone may write in the old text.
+      changed();
     }
   }
 
@@ -324,7 +333,7 @@ class CodeModel extends ScreenModel {
         up = up.substring(0, up.lastIndexOf('/'));
         openFolders.add(up);
       }
-      line = at == null ? null : (at, (line?.$2 ?? 0) + 1);
+      line = at == null ? null : (at, ++_wishes);
     });
   }
 
@@ -394,7 +403,7 @@ class CodeModel extends ScreenModel {
     try {
       d.hash = await source.write(
         d.path,
-        d.windows ? text.replaceAll('\n', '\r\n') : text,
+        d.windows ? text.replaceAll(RegExp(r'\r?\n'), '\r\n') : text,
         seen,
       );
     } on ScError catch (e) {
@@ -575,6 +584,19 @@ class CodeModel extends ScreenModel {
   /// Files of the project that the output names with a line, first ones
   /// first: where to look when a build fails.
   List<Place> get places {
+    // Asked for at each key that is typed.
+    if (_places case (final o, final f, final v)
+        when identical(o, output) && identical(f, files)) {
+      return v;
+    }
+    final v = _findPlaces();
+    _places = (output, files, v);
+    return v;
+  }
+
+  (String, List<ProjectFile>, List<Place>)? _places;
+
+  List<Place> _findPlaces() {
     final known = {for (final f in files) f.path};
     final seen = <String>{};
     final out = <Place>[];
@@ -650,6 +672,7 @@ class CodeModel extends ScreenModel {
           enabled: d.hash != 'new',
         ),
         Control('editor', 'textfield', 'Text of ${d.path}'),
+        ...editors.controls(),
       ],
       for (final t in buttons) Control(taskId(t), 'button', t),
       const Control('command', 'textfield', 'Command'),
@@ -682,6 +705,7 @@ class CodeModel extends ScreenModel {
     ],
     'current': current,
     'line': line?.$1,
+    'editor': editors.dump(),
     'jobs': [
       for (final j in jobs)
         {
