@@ -181,6 +181,7 @@ fn serve(spec: Spec) -> Res<()> {
         // Whoever reads it is gone: its input ends too, which ends this.
         let _ = writeln!(out, "{v}").and_then(|()| out.flush());
     })?;
+    sc::started::stand_aside()?;
     let door = debug.door();
     std::thread::spawn(move || {
         let mut from = std::io::stdin().lock();

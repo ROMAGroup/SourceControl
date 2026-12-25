@@ -362,6 +362,27 @@ say {"seq":52,"type":"request","command":"open","arguments":{"path":"/etc/passwd
     assert_eq!(hello["supportsStartDebuggingRequest"], false);
 }
 
+/// Windows refuses it while a program stands in the folder.
+#[test]
+fn a_project_can_be_moved_while_its_debugger_waits() {
+    let k = Desk::new(&format!("{RUNS}{STOPS}"));
+    let mut s = k.serve();
+    let away = k.dir.path().join("q");
+    let moves = |s: &mut Serve| {
+        s.ask("list", json!({}));
+        fs::rename(k.root(), &away).unwrap();
+        fs::rename(&away, k.root()).unwrap();
+    };
+    moves(&mut s);
+    // Also after a program was debugged, and that goes on working.
+    s.stops();
+    s.ask("go", json!({}));
+    s.state("ended");
+    moves(&mut s);
+    s.seen.clear();
+    s.stops();
+}
+
 /// T454: the debugger, and what it started, end with whoever asked: at a
 /// stop, when the input ends, and when `sc` is killed.
 #[test]
