@@ -67,7 +67,7 @@ pub use queue::{
 pub use records::{Named, Outbound, Records};
 pub use restore::Restored;
 pub use sealed::{Absorbed, Accept, SEALED, Sent};
-use spelling::{AnyCase, Names, respell, under_any_case};
+use spelling::{AnyCase, Folders, Names, respell, under_any_case};
 use stream::{ChangedFile, Target, To, Was};
 pub use whole::ids_in;
 
@@ -604,6 +604,10 @@ struct LocalMerge {
     /// New files here that the merge gave other contents than theirs have.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     wrote: Snapshot,
+    /// Where the merge leaves a folder in two spellings: the files in such
+    /// folders, as it calls them ([`Folders`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    in_mixed: Vec<String>,
 }
 
 /// One file in a snapshot.
@@ -2551,8 +2555,50 @@ impl Repo {
             }
             level = next;
         }
+        if Names::new(&self.root).are_one_here() {
+            self.call_as_known(&mut out)?;
+        }
         out.sort_by(|a, b| a.rel.cmp(&b.rel));
         Ok(out)
+    }
+
+    /// Where a commit, or the merge in progress, has a folder in two spellings
+    /// that are one folder here, the files in it keep the names they have
+    /// there ([`Folders`]). Any other name is as the disk has it, so a rename
+    /// in case is seen.
+    fn call_as_known(&self, files: &mut [WorkFile]) -> Result<()> {
+        let names: Vec<String> = match (self.read_merge_state(), self.head()?) {
+            (Some(merge), _) => merge.in_mixed,
+            (None, Some(id)) => self.snapshot_visible(&id, None)?.into_keys().collect(),
+            (None, None) => return Ok(()),
+        };
+        let Some(known) = Folders::new(names.iter().map(String::as_str)) else {
+            return Ok(());
+        };
+        for f in files {
+            if let Some(name) = known.name_of(&f.rel) {
+                f.rel = name.to_string();
+            }
+        }
+        Ok(())
+    }
+
+    /// After a commit or an undo, which leave the files as they are: a folder
+    /// that `was` had in two spellings gets the name it has in `now`, where the
+    /// disk has it under one of them. Only the folders: a file in another case
+    /// is a change to see. What cannot be renamed shows up in `sc status`.
+    fn call_folders<'a>(&self, was: impl Iterator<Item = &'a String> + Clone, now: &Snapshot) {
+        if self.bare || !Names::new(&self.root).are_one_here() {
+            return;
+        }
+        if let Some(mixed) = Folders::new(was.map(String::as_str))
+            && let Ok(top) = self.top()
+        {
+            let paths = now.keys().map(String::as_str).filter(|p| mixed.holds(p));
+            let folders: BTreeSet<&str> =
+                paths.filter_map(|p| Some(p.rsplit_once('/')?.0)).collect();
+            respell(&self.root, &top, folders.into_iter());
+        }
     }
 
     fn index_path(&self) -> PathBuf {
@@ -3540,6 +3586,10 @@ impl Repo {
         if merge.is_some() {
             let _ = self.drop_merge_state();
         }
+        match &merge {
+            Some(m) => self.call_folders(m.in_mixed.iter(), &new_snap),
+            None => self.call_folders(parent_snap.keys(), &new_snap),
+        }
         Ok(CommitResult {
             id,
             branch,
@@ -4028,8 +4078,8 @@ impl Repo {
             goes.insert(fold_name(p), (p, e));
         }
         let mut names = Names::new(&self.root);
-        // The one file such a disk has for both names: old name, new name.
-        let mut respelled: BTreeMap<&str, &str> = BTreeMap::new();
+        // Old names of files that such a disk has under their new one already.
+        let mut respelled: HashSet<&str> = HashSet::new();
         // Every old name that comes back in another case, on any disk.
         let mut back: HashSet<&str> = HashSet::new();
         let mut targets: Vec<Target> = Vec::new();
@@ -4053,11 +4103,11 @@ impl Repo {
             };
             back.extend(before.map(|(before, _)| before.as_str()));
             if let Some((before, old)) = before
-                && names.spelled_otherwise(p)
+                && names.are_one_file(before, p)
             {
                 // Windows and macOS: that is the tracked file, under the name
                 // it had. It is replaced as any other, never removed (RT-H12c).
-                respelled.insert(before, p);
+                respelled.insert(before);
                 if *old != e || text.is_some() {
                     targets.push(Target::new(&self.root, p, to, was(before, old)));
                 }
@@ -4086,7 +4136,7 @@ impl Repo {
         }
         let writes = targets.len();
         for (p, e) in cur {
-            if !next.contains_key(p) && !respelled.contains_key(p.as_str()) {
+            if !next.contains_key(p) && !respelled.contains(p.as_str()) {
                 check_stored_path(p)?;
                 targets.push(Target::new(&self.root, p, To::Gone, was(p, e)));
             }
@@ -4106,10 +4156,13 @@ impl Repo {
         )?;
         self.place(&targets, v)?;
         let top = self.top()?;
-        let one = names.are_one_here();
-        let new = targets[..writes].iter().map(Target::path);
-        let new = new.filter(|p| one && !cur.contains_key(*p));
-        respell(&self.root, &top, respelled.into_values().chain(new));
+        if names.are_one_here() {
+            // One that `cur` spells in two ways has either of them here, also
+            // around files that stay.
+            let mixed = Folders::new(cur.keys().map(String::as_str)).is_some();
+            let new = next.keys().filter(|p| mixed || !cur.contains_key(*p));
+            respell(&self.root, &top, new.map(String::as_str));
+        }
         for t in &targets[writes..] {
             top.prune(Path::new(t.path()).parent().unwrap_or(Path::new("")));
         }
@@ -4294,6 +4347,9 @@ impl Repo {
             conflicts: plan.conflicts.clone(),
             from_private: plan.from_private.clone(),
             wrote,
+            in_mixed: Folders::new(plan.result.keys().map(String::as_str))
+                .map(|f| f.files().map(String::from).collect())
+                .unwrap_or_default(),
             // Both sides brought changes: text that merges cleanly can
             // still break the build, so the result itself is checked.
             needs_checks: protected_branch
@@ -4348,6 +4404,13 @@ impl Repo {
             Some(b) => self.snapshot_visible(b, v)?,
             None => Snapshot::new(),
         };
+        let mixed = |s: &Snapshot| -> BTreeMap<String, [String; 2]> {
+            let folders = Folders::new(s.keys().map(String::as_str));
+            let mixed = folders.map(|f| f.mixed).unwrap_or_default();
+            let own = |(k, two): (String, [&str; 2])| (k, two.map(String::from));
+            mixed.into_iter().map(own).collect()
+        };
+        let had = [mixed(&o), mixed(&t)];
         let mut auto = Vec::new();
         let mut conflicts: Vec<Conflict> = Vec::new();
         // Moves: if one side moved a file and the other still has it at the
@@ -4562,6 +4625,19 @@ impl Repo {
                 && let Some(e) = et
             {
                 result.insert(p.clone(), e.clone());
+            }
+        }
+        // The files keep the names that the rules of each side were checked
+        // for (T238), so this only says so.
+        for (dir, [a, b]) in mixed(&result) {
+            if !had.iter().any(|h| h.contains_key(&dir)) {
+                auto.push(AutoNote {
+                    detail: format!(
+                        "{a}/ and {b}/ are both in the result, and one folder on Windows and macOS: all files are kept; give it one name when you can, on Linux"
+                    ),
+                    path: a,
+                    how: "folder-case".into(),
+                });
             }
         }
         // Say who touched each conflicting file on each side, and why.
@@ -4858,7 +4934,7 @@ impl Repo {
         let ours: HashMap<String, &String> = head.keys().map(|p| (fold_name(p), p)).collect();
         let mut one = |p: &str| {
             let ours = ours.get(&fold_name(p));
-            ours.is_some_and(|o| names.spelled_otherwise(o))
+            ours.is_some_and(|o| *o != p && names.are_one_file(o, p))
         };
         // What came from the other side goes. Compared by contents: the same
         // file is private there and can be public by the rules here, and one
@@ -4913,10 +4989,11 @@ impl Repo {
         let leaves = |p: &str| moved.contains(self.root.join(p).as_path());
         self.hold(Some(&head), Some(&theirs), &leaves, false, v)?;
         self.place(&targets, v)?;
-        let one = Names::new(&self.root).are_one_here();
-        let back = targets.iter().map(Target::path);
-        let back = back.filter(|p| one && head.contains_key(*p));
-        respell(&self.root, &self.top()?, back);
+        if Names::new(&self.root).are_one_here() {
+            // Theirs may have given a folder another spelling around files that
+            // stay.
+            respell(&self.root, &self.top()?, head.keys().map(String::as_str));
+        }
         self.drop_merge_state()
     }
 
@@ -4974,7 +5051,15 @@ impl Repo {
             self.unsay(current.as_deref(), last.old.as_deref())?;
             self.hold(to.as_ref(), None, &|_| false, false, v)?;
         }
+        // Before the move: the files as they are called now.
+        let was = match &current {
+            Some(id) if !self.bare => self.snapshot_visible(id, v)?,
+            _ => Snapshot::new(),
+        };
         self.move_branch(&mut refs, cleared, by)?;
+        if let Some(old) = last.old.as_ref().filter(|_| !self.bare) {
+            self.call_folders(was.keys(), &self.snapshot_visible(old, v)?);
+        }
         Ok(last)
     }
 }
