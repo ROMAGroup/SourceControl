@@ -695,6 +695,24 @@ fn m15_needs_vault_is_not_said_where_the_merge_goes_through() {
     assert_eq!(r.merge("side", &p(), None).unwrap().outcome, "fast-forward");
 }
 
+/// They made a file private that everyone may read here: the merge takes it
+/// from the vault, though its contents are the same.
+#[test]
+fn m21_a_file_that_became_private_there_is_in_the_forecast() {
+    let e = env("public **\n");
+    w(&e, "design.txt", LONG);
+    commit(&e, p()).unwrap();
+    e.repo.create_branch("side", None, &p()).unwrap();
+    sw(&e, "side");
+    w(&e, ".sc-visibility", "public **\nprivate /design.txt\n");
+    commit(&e, p()).unwrap();
+    sw(&e, "main");
+    let r = Repo::open(&e.root).unwrap();
+    assert_eq!(r.overlap(None).unwrap()[0].outcome, "needs-vault");
+    let did = r.merge("side", &p(), None);
+    assert!(matches!(did, Err(RepoError::OnlyInVault)), "{did:?}");
+}
+
 /// A protected branch looks at the base, the tip and every agent's commit.
 #[test]
 fn m16_all_a_protected_branch_judges_is_in_the_forecast() {
@@ -713,7 +731,7 @@ fn m16_all_a_protected_branch_judges_is_in_the_forecast() {
             commit(&e, agent()).unwrap();
         }
         fs::remove_file(e.root.join("x.bin")).unwrap();
-        commit(&e, agent()).unwrap();
+        commit(&e, p()).unwrap();
         sw(&e, "main");
         let _ = fs::remove_file(e.root.join("x.bin"));
         fs::remove_dir_all(e.root.join(".sc/local/private")).unwrap();
