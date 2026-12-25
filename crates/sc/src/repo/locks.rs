@@ -384,6 +384,18 @@ impl Repo {
                 Policy::parse(&String::from_utf8_lossy(&raw)).ok()
             }
         };
+        // Every directory once, not every file for every path.
+        let mut dirs: HashSet<&str> = HashSet::new();
+        for k in head.iter().flat_map(|s| s.keys()) {
+            let mut inside = k.as_str();
+            while let Some((dir, _)) = inside.rsplit_once('/') {
+                if !dirs.insert(dir) {
+                    break;
+                }
+                inside = dir;
+            }
+        }
+        let dirs: HashSet<String> = dirs.into_iter().map(fold_name).collect();
         for p in paths {
             check_stored_path(p)
                 .map_err(|_| RepoError::Usage(format!("{p:?} is not a path in this repository")))?;
@@ -397,11 +409,7 @@ impl Repo {
             {
                 return Err(private_lock(p, "not public by the rules on the main line"));
             }
-            let dir_prefix = format!("{}/", fold_name(p));
-            let is_dir = head
-                .as_ref()
-                .is_some_and(|s| s.keys().any(|k| fold_name(k).starts_with(&dir_prefix)));
-            if is_dir {
+            if dirs.contains(&fold_name(p)) {
                 return Err(not_a_directory(p));
             }
             let base = p.rsplit('/').next().unwrap_or(p);
@@ -720,77 +728,69 @@ impl Repo {
         }
         let locks: HashMap<String, &FileLock> =
             t.locks.values().map(|l| (fold_name(&l.path), l)).collect();
-        // A commit's versions (spelling and contents) of the locked files,
-        // by folded name.
-        let versions = |id: &str| -> Result<HashMap<String, String>> {
-            let c = self.read_commit(id)?;
-            Ok(self
-                .public_snapshot(id, &c)?
-                .iter()
-                .filter_map(|(p, e)| {
-                    let f = fold_name(p);
-                    // The spelling counts too: a case-only rename of a
-                    // locked file is a change to it.
-                    locks
-                        .contains_key(&f)
-                        .then(|| (f, format!("{p}\0{}", e.key)))
-                })
-                .collect())
+        let tips: Vec<&str> = match old {
+            Some(o) => vec![o],
+            None => refs.branches.values().map(String::as_str).collect(),
         };
-        let mut known = HashSet::new();
-        match old {
-            Some(o) => known = self.ancestors(o)?,
-            None => {
-                for b in refs.branches.values() {
-                    known.extend(self.ancestors(b)?);
-                }
-            }
-        }
+        let new: HashSet<String> = self.range_from(&tips, &[tip])?.into_iter().collect();
+        let tree = |id: &str| Ok::<_, RepoError>(self.read_commit(id)?.tree);
         let mut seen = HashSet::new();
         let mut q = VecDeque::from([tip.to_string()]);
         while let Some(id) = q.pop_front() {
-            if known.contains(&id) || !seen.insert(id.clone()) {
+            if !new.contains(&id) || !seen.insert(id.clone()) {
                 continue;
             }
             let c = self.read_commit(&id)?;
-            let mine = versions(&id)?;
-            let parents = c
-                .parents
-                .iter()
-                .map(|p| versions(p))
-                .collect::<Result<Vec<_>>>()?;
-            let mut base: Option<HashMap<String, String>> = None;
-            for (f, l) in &locks {
+            let parents = c.parents.iter().map(|p| tree(p));
+            let parents = parents.collect::<Result<Vec<String>>>()?;
+            // Only what differs from a parent at all: a history has as many
+            // trees as commits, and each may have as many files as locks.
+            let mut touched = BTreeSet::new();
+            for p in &parents {
+                touched.extend(self.tree_changes(p, &c.tree)?);
+            }
+            if parents.is_empty() {
+                touched.extend(self.read_tree(&c.tree)?.into_keys());
+            }
+            let touched: BTreeSet<String> = touched.iter().map(|p| fold_name(p)).collect();
+            let mut base: Option<Option<String>> = None;
+            for (f, l) in touched.iter().filter_map(|f| locks.get_key_value(f)) {
                 if same_holder(&l.by, &c.by) {
                     continue;
                 }
-                let now = mine.get(f);
-                let changed = match parents.as_slice() {
+                // Spelling and contents: a case-only rename of a locked file
+                // is a change to it.
+                let now = self.version_at(&c.tree, f)?;
+                let was = parents.iter().map(|p| self.version_at(p, f));
+                let was = was.collect::<Result<Vec<Option<String>>>>()?;
+                let changed = match was.as_slice() {
                     [] => now.is_some(),
-                    [p] => p.get(f) != now,
-                    [a, b] if a.get(f) == b.get(f) => a.get(f) != now,
+                    [p] => *p != now,
+                    [a, b] if a == b => *a != now,
                     [a, b] => {
                         if base.is_none() {
                             let mb = self.merge_base(&c.parents[0], &c.parents[1])?;
-                            base = Some(match mb {
-                                Some(m) => versions(&m)?,
-                                None => HashMap::new(),
-                            });
+                            base = Some(mb.map(|m| tree(&m)).transpose()?);
                         }
-                        let bv = base.as_ref().and_then(|m| m.get(f));
-                        let clean = if a.get(f) == bv {
-                            Some(b.get(f))
-                        } else if b.get(f) == bv {
-                            Some(a.get(f))
+                        let bv = match base.as_ref().and_then(|t| t.as_ref()) {
+                            Some(t) => self.version_at(t, f)?,
+                            None => None,
+                        };
+                        let clean = if *a == bv {
+                            Some(b)
+                        } else if *b == bv {
+                            Some(a)
                         } else {
                             None
                         };
                         // Both sides changed it: any result is a change.
-                        clean != Some(now)
+                        clean != Some(&now)
                     }
-                    many => many.iter().any(|p| p.get(f) != now),
+                    many => many.iter().any(|p| *p != now),
                 };
-                if changed {
+                // To be exact before it refuses: a damaged `commit-graph`
+                // takes old commits for new ones.
+                if changed && !self.is_on_any(&tips, &id)? {
                     return Err(RepoError::FileLocked(format!(
                         "the remote refuses commit {} by {}: it changes {}, which {} has locked since {}. Wait for `sc unlock`, then make the change again on top of theirs",
                         &id[..12.min(id.len())],
@@ -804,5 +804,28 @@ impl Repo {
             q.extend(c.parents.iter().cloned());
         }
         Ok(())
+    }
+
+    /// The spelling and contents of the file at `folded`, which is a path as
+    /// [`fold_name`] writes it, in `tree`.
+    pub(super) fn version_at(&self, tree: &str, folded: &str) -> Result<Option<String>> {
+        let mut found: Option<(String, String)> = None;
+        let mut look = vec![(tree.to_string(), String::new(), folded)];
+        while let Some((id, at, rest)) = look.pop() {
+            let t = self.read_tree_node(&id)?;
+            for (name, blob) in t.files {
+                if fold_name(&name) == rest {
+                    let one = (format!("{at}{name}"), blob);
+                    found = found.max(Some(one));
+                }
+            }
+            for (name, sub) in t.dirs {
+                let inside = rest.strip_prefix(&*fold_name(&name));
+                if let Some(inside) = inside.and_then(|r| r.strip_prefix('/')) {
+                    look.push((sub, format!("{at}{name}/"), inside));
+                }
+            }
+        }
+        Ok(found.map(|(p, blob)| format!("{p}\0{blob}")))
     }
 }

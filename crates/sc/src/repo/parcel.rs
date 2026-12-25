@@ -16,8 +16,6 @@ const HEAD: usize = 10;
 /// In a parcel: what its landing brings into the repository, with the sizes.
 /// Written before the first of it is there.
 const LANDED: &str = "landed";
-/// Lines of approvals and check results one push may bring, in bytes.
-const MAX_RECORDS: usize = 512 << 10;
 
 /// What one side has and the other lacks.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -28,18 +26,6 @@ pub struct Outgoing {
     pub objects: Vec<String>,
     /// Bytes of all of them.
     pub bytes: u64,
-}
-
-/// Approvals and check results that belong to one commit, as stored lines.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct Records {
-    /// The commit.
-    pub commit: String,
-    /// Lines of its approvals.
-    pub approvals: Vec<String>,
-    /// Lines of its check results.
-    pub checks: Vec<String>,
 }
 
 /// An object that comes in piece by piece. It gets its name only when all of
@@ -376,25 +362,18 @@ impl Repo {
     /// too many (a file put back as it once was); the other side is asked
     /// which it really lacks.
     pub fn outgoing(&self, tips: &[String], have: &[String]) -> Result<Outgoing> {
-        let mut theirs: HashSet<String> = HashSet::new();
-        for h in have {
-            if self.has_object(h) && !theirs.contains(h) && self.read_commit(h).is_ok() {
-                theirs.extend(self.ancestors(h)?);
-            }
+        let known = |h: &&str| self.has_object(h) && self.read_commit(h).is_ok();
+        let theirs: Vec<&str> = have.iter().map(String::as_str).filter(known).collect();
+        let tips: Vec<&str> = tips.iter().map(String::as_str).collect();
+        let new = self.range_from(&theirs, &tips)?;
+        let news: HashSet<&String> = new.iter().collect();
+        let mut edge: BTreeSet<String> = BTreeSet::new();
+        for id in &new {
+            edge.extend(self.read_commit(id)?.parents);
         }
-        let mut commits = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut q: VecDeque<String> = tips.iter().cloned().collect();
-        let mut edge = BTreeSet::new();
-        while let Some(id) = q.pop_front() {
-            if theirs.contains(&id) {
-                edge.insert(id);
-            } else if seen.insert(id.clone()) {
-                q.extend(self.read_commit(&id)?.parents);
-                commits.push(id);
-            }
-        }
-        let commits = self.oldest_first(commits)?;
+        edge.extend(tips.iter().map(|t| t.to_string()));
+        edge.retain(|e| !news.contains(e));
+        let commits = self.oldest_first(new)?;
         // What the last commits both sides have hold does not travel.
         let mut nodes: HashSet<String> = HashSet::new();
         let mut skip = Vec::new();
@@ -419,8 +398,25 @@ impl Repo {
         })
     }
 
+    /// Whether whoever has `have` may lack more than `few` commits of `tips`.
+    /// Looks at no more than about so many.
+    pub fn lacks_more_than(&self, few: usize, tips: &[String], have: &[String]) -> Result<bool> {
+        let mut seen: HashSet<String> = have.iter().cloned().collect();
+        let had = seen.len();
+        let mut q: Vec<String> = tips.to_vec();
+        while let Some(id) = q.pop() {
+            if seen.insert(id.clone()) {
+                if seen.len() - had > few {
+                    return Ok(true);
+                }
+                q.extend(self.read_commit(&id)?.parents);
+            }
+        }
+        Ok(false)
+    }
+
     /// Orders commits so that each comes after its parents.
-    fn oldest_first(&self, commits: Vec<String>) -> Result<Vec<String>> {
+    pub(super) fn oldest_first(&self, commits: Vec<String>) -> Result<Vec<String>> {
         let all: HashSet<&String> = commits.iter().collect();
         let mut done: HashSet<String> = HashSet::new();
         let mut out = Vec::with_capacity(commits.len());
@@ -476,97 +472,9 @@ impl Repo {
         Ok(())
     }
 
-    /// Approvals and check results of `commits` and of what they merged.
-    pub fn records_of(&self, commits: &[String]) -> Result<Vec<Records>> {
-        let mut ids: BTreeSet<String> = commits.iter().cloned().collect();
-        for c in commits {
-            ids.extend(self.read_commit(c)?.parents);
-        }
-        let mut out = Vec::new();
-        let mut size = 0;
-        for commit in ids {
-            let lines = |p: &Path| -> Result<Vec<String>> {
-                if !p.exists() {
-                    return Ok(Vec::new());
-                }
-                let raw = read_capped(p, MAX_META)?;
-                Ok(String::from_utf8_lossy(&raw)
-                    .lines()
-                    .filter(|l| l.len() <= MAX_RECORD)
-                    .map(str::to_string)
-                    .collect())
-            };
-            let approvals = lines(&self.approvals_path(&commit))?;
-            let mut checks = Vec::new();
-            for l in lines(&self.checks_path(&commit))? {
-                checks.extend(self.for_others(&commit, l)?);
-            }
-            if !approvals.is_empty() || !checks.is_empty() {
-                size += approvals
-                    .iter()
-                    .chain(&checks)
-                    .map(String::len)
-                    .sum::<usize>();
-                out.push(Records {
-                    commit,
-                    approvals,
-                    checks,
-                });
-            }
-        }
-        if size > MAX_RECORDS {
-            return Err(RepoError::Usage(format!(
-                "{size} bytes of approvals and check results are too many for one push: push fewer commits at a time"
-            )));
-        }
-        Ok(out)
-    }
-
-    /// The check result `line` of `commit` as others may read it. `sc` of
-    /// before wrote the names of private files into it and a plain hash of what
-    /// the checks printed. A signed one cannot be changed: it stays here.
-    fn for_others(&self, commit: &str, line: String) -> Result<Option<String>> {
-        let Ok(mut r) = serde_json::from_str::<gov::CheckRecord>(&line) else {
-            return Ok(Some(line));
-        };
-        let mut runs = r.checks.iter().chain(&r.replay_checks);
-        let hashed = runs.any(|c| !c.output_hash.is_empty());
-        if r.restored.is_empty() && !hashed {
-            return Ok(Some(line));
-        }
-        let base = r.base.as_ref().filter(|b| is_id(b) && self.has_object(b));
-        let mut public = HashSet::new();
-        let mut private = false;
-        for id in [Some(&commit.to_string()), base].into_iter().flatten() {
-            let c = self.read_commit(id)?;
-            private |= c.private.is_some();
-            public.extend(self.read_tree(&c.tree)?.into_keys());
-        }
-        let names = public_names(&r.restored, |p| public.contains(p));
-        if names == r.restored && !(hashed && private) {
-            return Ok(Some(line));
-        }
-        if r.sig.is_some() {
-            return Ok(None);
-        }
-        r.restored = names;
-        for c in r.checks.iter_mut().chain(&mut r.replay_checks) {
-            c.output_hash.clear();
-        }
-        serde_json::to_string(&r)
-            .map(Some)
-            .map_err(|e| RepoError::Corrupt(e.to_string()))
-    }
-
-    /// Puts what came with a push or pull into the parcel: its records, and
-    /// its branches at their tips. Records are only kept if they read as
-    /// such; what they are worth is judged where they are used.
-    pub fn seal_parcel(
-        &self,
-        head: &str,
-        branches: &BTreeMap<String, String>,
-        records: &[Records],
-    ) -> Result<()> {
+    /// Puts the branches that came with a push or pull into the parcel, at
+    /// their tips: all of it is here.
+    pub fn seal_parcel(&self, head: &str, branches: &BTreeMap<String, String>) -> Result<()> {
         let bad = |what: &str| RepoError::Usage(format!("the other side sent a bad {what}"));
         check_branch_name(head)?;
         for (b, tip) in branches {
@@ -575,27 +483,6 @@ impl Repo {
                 return Err(bad("commit id"));
             }
             self.read_commit(tip)?;
-        }
-        for r in records {
-            if !is_id(&r.commit) {
-                return Err(bad("record"));
-            }
-            for (at, lines) in [
-                (self.approvals_path(&r.commit), &r.approvals),
-                (self.checks_path(&r.commit), &r.checks),
-            ] {
-                if lines
-                    .iter()
-                    .any(|l| l.contains('\n') || l.len() > MAX_RECORD)
-                {
-                    return Err(bad("record"));
-                }
-                if !lines.is_empty() {
-                    let mut text = lines.join("\n");
-                    text.push('\n');
-                    self.put(&at, text.as_bytes())?;
-                }
-            }
         }
         self.write_refs(&Refs::carried(head, branches))
     }
@@ -620,7 +507,6 @@ impl Repo {
         let there = Repo::open(into)?;
         let mut judge = Repo::open(into)?;
         judge.also = Some(self.dir.join("objects"));
-        judge.brought = Some(self.dir.clone());
         judge.served = true;
         judge.stop = Some(stop);
         // As in `push`: one nothing was pushed to yet takes this one's id.
@@ -630,7 +516,7 @@ impl Repo {
             .get(branch)
             .cloned()
             .ok_or_else(|| RepoError::Usage(format!("no branch named {branch:?} here")))?;
-        let missing = self.missing_there(&there, &tip)?;
+        let missing = self.missing_there(&there, std::slice::from_ref(&tip))?;
         self.flush(&missing)?;
         let mut commits: Vec<String> = missing.commits.iter().map(|c| c.0.clone()).collect();
         let (n, private_skipped) = (
@@ -642,6 +528,8 @@ impl Repo {
         if !commits.contains(&tip) {
             commits.push(tip.clone());
         }
+        let places = std::sync::Arc::new(judge.places_for(self, branch, &tip, &commits)?);
+        judge.brought = Some((self.dir.clone(), places.clone()));
         // Reading every new file takes long, and nobody else should wait for
         // it. What was looked at is not read again under the lock.
         let refs = judge.read_refs()?;
@@ -659,17 +547,18 @@ impl Repo {
                 "the remote is a different repository; only clones of one repository sync".into(),
             ));
         }
-        let mut objects = 0;
+        let (mut objects, mut no_place) = (0, 0);
         let outcome = judge.receive_then(&mut refs, branch, &tip, by, None, || {
             if anew {
                 Repo::adopt(into, &self.id)?;
             }
             objects = self.name_there(&there, &missing)?;
-            self.send_records_locked(&there, &commits, true)
+            no_place = self.bring_records(&there, &commits, &places)?;
+            Ok(())
         })?;
         if outcome == "up-to-date" {
             // An approval given after an earlier push still has to get there.
-            self.send_records_locked(&there, &commits, true)?;
+            no_place = self.bring_records(&there, &commits, &places)?;
         }
         Ok(SyncResult {
             branch: branch.to_string(),
@@ -679,6 +568,7 @@ impl Repo {
             objects,
             private: 0,
             private_skipped,
+            no_place,
             locked: None,
             notes: Vec::new(),
         })
@@ -789,12 +679,14 @@ impl Repo {
             .collect())
     }
 
-    /// How many objects this parcel has brought into `into`, and their bytes:
-    /// all of them if it landed, some if that was stopped halfway.
+    /// How many files this parcel has brought into `into`, and their bytes, of
+    /// objects and of records: all of them if it landed, some if that was
+    /// stopped halfway.
     pub fn brought_into(&self, into: &Repo) -> Result<(u64, u64)> {
         let all = self.landing()?;
         let there = all.iter().filter(|(id, _)| into.object_path(id).is_file());
-        Ok(there.fold((0, 0), |(n, bytes), (_, b)| (n + 1, bytes + b)))
+        let records = self.records_brought(into)?;
+        Ok(there.fold(records, |(n, bytes), (_, b)| (n + 1, bytes + b)))
     }
 
     /// What a host checks in a parcel before the ordinary push judges it,
@@ -848,11 +740,46 @@ impl Repo {
         v: Option<&Vault>,
     ) -> Result<Vec<SyncResult>> {
         let refs = parcel.read_refs()?;
-        refs.branches
-            .keys()
-            .filter(|b| *b != SEALED)
-            .map(|b| self.pull_opened(parcel, b, false, by, v, None, false))
-            .collect()
+        let others = |b: &String| *b != SEALED && *b != refs.head;
+        let tips: BTreeMap<&String, &String> =
+            (refs.branches.iter()).filter(|(b, _)| others(b)).collect();
+        // All in one go: a repository has thousands of branches after a while,
+        // and writing the list of them for each would take longer than all
+        // the rest.
+        let all: Vec<String> = tips.values().map(|t| t.to_string()).collect();
+        let (commits, objects) = parcel.send_all_objects(self, &all)?;
+        parcel.send_records(self, &commits)?;
+        {
+            let _lock = self.lock()?;
+            let mut here = self.read_refs()?;
+            let new = tips
+                .iter()
+                .filter(|(b, _)| !here.branches.contains_key(**b));
+            let new = new.map(|(b, tip)| Cleared::clone(b, tip)).collect();
+            self.move_branches(&mut here, new, by)?;
+        }
+        let mut out: Vec<SyncResult> = tips
+            .into_iter()
+            .map(|(b, tip)| SyncResult {
+                branch: b.clone(),
+                outcome: "created",
+                tip: Some(tip.clone()),
+                commits: 0,
+                objects: 0,
+                private: 0,
+                private_skipped: 0,
+                no_place: 0,
+                locked: None,
+                notes: Vec::new(),
+            })
+            .collect();
+        if let Some(first) = out.first_mut() {
+            (first.commits, first.objects) = (commits.len(), objects);
+        }
+        if refs.branches.contains_key(&refs.head) {
+            out.push(self.pull_opened(parcel, &refs.head, false, by, v, None, false)?);
+        }
+        Ok(out)
     }
 
     /// An empty working copy of repository `id` in the new directory `dst`,
@@ -1128,7 +1055,7 @@ mod tests {
                     o.finish().unwrap();
                 }
                 let at = BTreeMap::from([("main".to_string(), tip.clone())]);
-                parcel.seal_parcel("main", &at, &[]).unwrap();
+                parcel.seal_parcel("main", &at).unwrap();
                 // One told to stop leaves nothing there either.
                 let told = std::sync::Arc::new(true.into());
                 let e = parcel.land_parcel(to.root(), "main", &by, told);

@@ -440,6 +440,18 @@ impl Governance {
         }
     }
 
+    /// Whether a file of these rules lists the approver `name` with this key.
+    pub fn lists_approver(&self, name: &str, key: &str) -> bool {
+        let has = |g: &Governance| g.approvers.get(name).is_some_and(|k| crypto::hex(k) == key);
+        self.files().iter().any(has)
+    }
+
+    /// The same for a runner.
+    pub fn lists_runner(&self, name: &str, key: &str) -> bool {
+        let has = |g: &Governance| g.runners.get(name).is_some_and(|k| crypto::hex(k) == key);
+        self.files().iter().any(has)
+    }
+
     /// Why results signed as `runner` (or not signed) do not count here, if
     /// they do not: the rules list runners, and this is not one of them.
     pub fn refuses_runner(&self, runner: Option<(&str, &crypto::Key)>) -> Option<String> {
@@ -655,6 +667,15 @@ impl Approval {
         Ok(a)
     }
 
+    /// Whether this is an approval of `commit` in `repository` at all: names
+    /// that can be some, and a signature by the key it names. Whether that
+    /// key counts is for the rules to say ([`Approval::verify`]).
+    pub fn genuine(&self, repository: &str, commit: &str) -> Result<(), String> {
+        for_this(&self.repository, &self.commit, repository, commit)?;
+        named(&self.branch, &self.name)?;
+        signed_by(&self.key, &self.sig, &self.signed_bytes())
+    }
+
     /// Checks the signature against the key `.sc-governance` lists for this
     /// approver, and that it approves `commit`. Returns why not, if not.
     /// In merged rules either file's list will do: which file's demands it
@@ -700,6 +721,34 @@ impl Approval {
             .verify(&self.signed_bytes(), &sig)
             .map_err(|_| "signature does not verify".to_string())
     }
+}
+
+fn for_this(repository: &str, commit: &str, of: &str, this: &str) -> Result<(), String> {
+    match repository == of && commit == this {
+        true => Ok(()),
+        false => Err("is for another commit or repository".into()),
+    }
+}
+
+fn named(branch: &str, person: &str) -> Result<(), String> {
+    match crate::repo::check_branch_name(branch).is_ok()
+        && (person.is_empty() || check_person_name(person))
+    {
+        true => Ok(()),
+        false => Err("names no branch or person there can be".into()),
+    }
+}
+
+/// Whether `sig` is `key`'s signature of `what`, both in the one spelling that
+/// `sc` writes.
+fn signed_by(key: &str, sig: &str, what: &[u8]) -> Result<(), String> {
+    let read = |s: &str| crypto::unhex(s).filter(|b| crypto::hex(b) == s);
+    let (Some(k), Some(s)) = (read(key), read(sig)) else {
+        return Err("has no key and signature that read".into());
+    };
+    UnparsedPublicKey::new(&ED25519, k)
+        .verify(what, &s)
+        .map_err(|_| "has a signature that does not verify".into())
 }
 
 /// The result of one check command.
@@ -881,6 +930,19 @@ impl CheckRecord {
             ))
         }
         .expect("tuple serializes")
+    }
+
+    /// As [`Approval::genuine`]; one that nobody signed says so.
+    pub fn genuine(&self, repository: &str, commit: &str) -> Result<(), String> {
+        for_this(&self.repository, &self.commit, repository, commit)?;
+        match (&self.runner, &self.key, &self.sig) {
+            (None, None, None) => named(&self.into, ""),
+            (Some(name), Some(key), Some(sig)) => {
+                named(&self.into, name)?;
+                signed_by(key, sig, &self.signed_bytes())
+            }
+            _ => Err("is half signed".into()),
+        }
     }
 
     /// Signs the record as `name`.

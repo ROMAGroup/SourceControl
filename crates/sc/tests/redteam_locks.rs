@@ -507,3 +507,90 @@ fn rl_21_log_edits_and_reordering_are_caught() {
     fs::write(&log, dropped).unwrap();
     assert!(matches!(e.repo.lock_events(), Err(RepoError::Corrupt(_))));
 }
+
+// ---------------------------------------------- only what changed is read
+
+/// T392: the shared side looks at the directories of its files once, and
+/// still lets nobody lock one, in any spelling.
+#[test]
+fn t392_a_directory_is_no_file_in_any_spelling() {
+    let e = started();
+    put(&e.root, "art/deep/Er/x.png", "x");
+    commit(&e.repo, "2", person("ann")).unwrap();
+    let (h, _, _b) = shared(&e);
+    let hub = Repo::open(&h).unwrap();
+    for p in ["art", "ART", "src", "art/deep", "art/deep/er"] {
+        let r = hub.take_locks(&paths(&[p]), "", &person("ann"));
+        assert!(r.is_err(), "{p}");
+    }
+    // A file there will be, and one that begins like a directory.
+    let ok = paths(&["art/new.png", "sr", "art/deep.png"]);
+    assert_eq!(hub.take_locks(&ok, "", &person("ann")).unwrap().len(), 3);
+}
+
+/// T392: a history that begins anew has no parent to compare with, so all of
+/// its files count as changed.
+#[test]
+fn t392_a_first_commit_does_not_carry_a_locked_file() {
+    let e = started();
+    let (h, b_root, b) = shared(&e);
+    lock_ann(&e.repo, "art/hero.png");
+    let tip = b.head().unwrap().unwrap();
+    let mut c = serde_json::to_value(b.read_commit(&tip).unwrap()).unwrap();
+    c["parents"] = serde_json::json!([]);
+    c["by"] = serde_json::json!({ "person": "bea" });
+    let raw = format!("sc-commit\n{c}");
+    let id = blake3::hash(raw.as_bytes()).to_hex().to_string();
+    fs::create_dir_all(b_root.join(".sc/objects").join(&id[..2])).unwrap();
+    fs::write(
+        b_root.join(".sc/objects").join(&id[..2]).join(&id[2..]),
+        raw,
+    )
+    .unwrap();
+    let refs = b_root.join(".sc/refs.json");
+    let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&refs).unwrap()).unwrap();
+    v["branches"]["anew"] = id.into();
+    fs::write(&refs, v.to_string()).unwrap();
+    let b = Repo::open(&b_root).unwrap();
+    let r = b.push(&h, "anew", &person("bea"), None, None);
+    assert!(is_locked(&r), "{:?}", r.map(|r| r.outcome));
+}
+
+/// T392: a damaged `commit-graph` on the shared side makes an old commit look
+/// new. One from before the lock is not held against who made it.
+#[test]
+fn t392_an_old_commit_is_not_judged_by_a_new_lock() {
+    let e = started();
+    let c1 = e.repo.head().unwrap().unwrap();
+    let r = &e.repo;
+    put(&e.root, "art/hero.png", "v2");
+    let x = commit(r, "x", person("bea")).unwrap();
+    r.switch("fb", None, true, &person("bea")).unwrap();
+    put(&e.root, "y", "1");
+    let q = commit(r, "q", person("bea")).unwrap();
+    r.switch("main", None, false, &person("ann")).unwrap();
+    put(&e.root, "src/a.rs", "fn b() {}\n");
+    let c = commit(r, "c", person("ann")).unwrap();
+    put(&e.root, "src/a.rs", "fn c() {}\n");
+    let d = commit(r, "d", person("ann")).unwrap();
+    let (h, _, _b) = shared(&e);
+    lock_ann(r, "art/hero.png");
+    r.switch("fb", None, false, &person("bea")).unwrap();
+    let m = r
+        .merge("main", &person("bea"), None)
+        .unwrap()
+        .commit
+        .unwrap();
+    // Right would be: c1 1, x 2, c 3, d 4, q 3, m 5.
+    let dir = h.join(".sc/local/commit-graph");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    for (id, g) in [(c1, 6), (x, 10), (c, 3), (d, 4), (q, 11), (m, 12)] {
+        let check = blake3::hash(format!("sc-gen\n{id} {g}").as_bytes()).to_hex();
+        let at = dir.join(&id[..2]);
+        let was = fs::read_to_string(&at).unwrap_or_default();
+        fs::write(at, format!("{was}{id} {g} {}\n", &check[..12])).unwrap();
+    }
+    let done = r.push(&h, "fb", &person("bea"), None, None).unwrap();
+    assert_eq!(done.outcome, "created");
+}

@@ -6,7 +6,7 @@
 //! [`Ask`] at a time and gets an answer or a [`Fault`], on the same stream id.
 
 use crate::packet::{Frame, Kind, PacketError};
-use crate::repo::{By, FileLock, Live, LockEvent, QueueEvent, Records};
+use crate::repo::{By, FileLock, Live, LockEvent, QueueEvent};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -14,6 +14,9 @@ use std::fmt;
 /// Ids in one offer at most: half a frame, so that the reply fits as well,
 /// with 8 bytes more for each.
 pub const OFFER: usize = 16 << 10;
+
+/// Commits in one [`Kind::Told`] at most, for the same reason.
+pub const TELL: usize = OFFER / 2;
 
 /// Payload of a message with objects at most. Far below what a frame could
 /// hold: a message counts only when all of it arrived, so on a bad connection
@@ -254,13 +257,18 @@ pub enum Ask {
         events: Vec<QueueEvent>,
     },
     /// What a repository holds that the client lacks. Answered with
-    /// [`Fetched`]; then the host offers objects, the client says which it wants after
-    /// each offer, and after an `End` from the host come the wanted ones and
-    /// a [`Vec<Records>`](Records) as an answer.
+    /// [`Fetched`]; then the host offers objects, and says of which commits it
+    /// has approvals and check results ([`Kind::Told`]). The client says after
+    /// each what it wants, and after an `End` from the host come the wanted
+    /// ones ([`Kind::Part`], [`Kind::Records`]) and an answer.
     Fetch {
-        /// Only these branches; all if none is named.
+        /// Only these branches; if none is named, all but the one with the
+        /// encrypted private files.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         branches: Vec<String>,
+        /// That one too.
+        #[serde(default)]
+        sealed: bool,
         /// Which repository.
         repository: String,
         /// Commits the client has: its branches' tips.
@@ -272,8 +280,9 @@ pub enum Ask {
     },
     /// Announces a push. Answered with [`Upload`]. Then the client offers
     /// objects, gets back which are wanted and from which byte on
-    /// ([`crate::packet::want_list`]), sends those, and ends with
-    /// [`Ask::Finish`] on the same stream.
+    /// ([`crate::packet::want_list`]), says in the same way of which commits
+    /// it has approvals and check results, sends what is wanted of both, and
+    /// ends with [`Ask::Finish`] on the same stream.
     Push {
         /// Which repository.
         repository: String,
@@ -288,6 +297,9 @@ pub enum Ask {
         objects: u64,
         /// See `objects`.
         bytes: u64,
+        /// Room for the approvals and check results that will be named.
+        #[serde(default)]
+        records: u64,
     },
     /// Everything was sent: judge it and move the branch. Answered with
     /// [`Pushed`].
@@ -297,8 +309,6 @@ pub enum Ask {
         /// Chosen by the client for this one `sc push`. The same one again,
         /// after a lost answer, is done once and gets the same answer.
         attempt: String,
-        /// Approvals and check results that go with the commits.
-        records: Vec<Records>,
     },
 }
 
@@ -357,6 +367,9 @@ pub struct Pushed {
     pub commits: usize,
     /// New objects there.
     pub objects: usize,
+    /// Approvals and check results that found no place there.
+    #[serde(default)]
+    pub no_place: usize,
 }
 
 /// The first answer to [`Ask::Fetch`].
@@ -387,6 +400,9 @@ pub struct Refs {
 
 /// Payload of an answer with a part of a list, about.
 pub const PAGE: usize = 256 << 10;
+
+/// The same for a log. All of it is read for each part, so there are few.
+pub const LOG: usize = 8 << 20;
 
 /// The answer to [`Ask::Locks`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -508,11 +524,19 @@ pub struct Fault {
 }
 
 impl Fault {
-    /// A fault without a waiting time.
+    /// A fault without a waiting time. One that names thousands of files is
+    /// cut: too long for a message, it would arrive as no reason at all.
     pub fn new(kind: FaultKind, message: impl Into<String>) -> Fault {
+        const LONGEST: usize = 8 << 10;
+        let mut message = message.into();
+        if message.len() > LONGEST {
+            let more = message.len() - LONGEST;
+            message.truncate(message.floor_char_boundary(LONGEST));
+            message += &format!("... ({more} more bytes)");
+        }
         Fault {
             kind,
-            message: message.into(),
+            message,
             retry_ms: None,
         }
     }

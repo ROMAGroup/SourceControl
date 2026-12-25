@@ -94,6 +94,10 @@ const NO_INVITE: &str =
     "this invite does not work: it was used, is too old or was taken back. Ask for a new one";
 /// Blocking work (database, disk) at once.
 const HANDS: usize = 64;
+/// Requests at once that may take memory for all of a repository: a clone of
+/// 20,000 commits takes 200 MB while it is worked out, and so does a landing
+/// where a commit has 500,000 files.
+const LARGE: usize = 2;
 /// A backlog older than this means the workers do not get on.
 const STUCK: i64 = 15 * 60_000;
 
@@ -108,6 +112,8 @@ pub(crate) struct Host {
     pub(crate) limiter: Limiter,
     floods: Floods,
     pub(crate) memory: Arc<Semaphore>,
+    /// Turns for what may read all of a large repository.
+    pub(crate) large: Arc<Semaphore>,
     hands: Arc<Semaphore>,
     tls: RwLock<Arc<rustls::ServerConfig>>,
     ready: Mutex<Option<(Instant, Ready)>>,
@@ -219,6 +225,7 @@ impl Server {
             limiter: Limiter::new(set.rates.clone(), ADDRESSES),
             floods: Floods::default(),
             memory: Arc::new(Semaphore::new(set.memory)),
+            large: Arc::new(Semaphore::new(LARGE)),
             hands: Arc::new(Semaphore::new(HANDS)),
             tls,
             ready: Mutex::new(None),
@@ -670,11 +677,22 @@ impl Conn {
         stream: u32,
         v: &T,
     ) -> Result<(), Bye> {
-        let f = sync::frame(kind, stream, v).map_err(|_| Bye::Silent)?;
-        match timeout(self.h.set.message, self.io.send(&f)).await {
-            Ok(Ok(())) => Ok(()),
-            _ => Err(Bye::Silent),
+        let all = serde_json::to_vec(v).map_err(|_| Bye::Silent)?;
+        let mut parts = all.chunks(sc::packet::MAX_PAYLOAD).peekable();
+        while let Some(part) = parts.next() {
+            // One too long for a frame goes in several.
+            let kind = if parts.peek().is_some() {
+                Kind::More
+            } else {
+                kind
+            };
+            let f = Frame::new(kind, stream, part.to_vec()).map_err(|_| Bye::Silent)?;
+            match timeout(self.h.set.message, self.io.send(&f)).await {
+                Ok(Ok(())) => {}
+                _ => return Err(Bye::Silent),
+            }
         }
+        Ok(())
     }
 
     async fn greet(&mut self) -> Result<(), Bye> {
@@ -1019,8 +1037,12 @@ impl Conn {
                 repository,
                 have,
                 branches,
+                sealed,
                 also,
-            } => self.fetch(s, &repository, have, branches, also).await,
+            } => {
+                self.fetch(s, &repository, have, (branches, sealed), also)
+                    .await
+            }
             Ask::Push {
                 repository,
                 id,
@@ -1028,6 +1050,7 @@ impl Conn {
                 tip,
                 objects,
                 bytes,
+                records,
             } => {
                 let a = Announced {
                     of: id,
@@ -1035,6 +1058,7 @@ impl Conn {
                     tip,
                     objects,
                     bytes,
+                    records,
                 };
                 self.push(s, &repository, a).await
             }

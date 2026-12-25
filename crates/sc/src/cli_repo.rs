@@ -2642,6 +2642,12 @@ fn sync_report(
     for why in res.notes.iter().chain(&res.locked) {
         println!("  {why}");
     }
+    if res.no_place > 0 {
+        println!(
+            "  {} approval(s) or check result(s) were NOT kept there: no rules name whose they are, and the commit has too many of that kind already",
+            res.no_place
+        );
+    }
     if res.private > 0 {
         println!(
             "  {} private item(s) sent or taken over, encrypted all the way",

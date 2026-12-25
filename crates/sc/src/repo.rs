@@ -47,8 +47,10 @@ mod locks;
 mod moves;
 mod parcel;
 mod queue;
+mod records;
 mod restore;
 mod sealed;
+mod shape;
 mod stream;
 mod whole;
 pub(crate) use git::Mirror;
@@ -57,10 +59,11 @@ use held::Before;
 pub use lander::{Far, Lander, LanderOpts, Step};
 pub use locks::{FileLock, LockEvent};
 use moves::{Cleared, Pretend, Refs, Way};
-pub use parcel::{Incoming, Outgoing, Records};
+pub use parcel::{Incoming, Outgoing};
 pub use queue::{
     Blocked, Entry as QueueEntry, Live, QueueEvent, QueueState, QueueStatus, Trying, Why,
 };
+pub use records::{Named, Outbound, Records};
 pub use restore::Restored;
 pub use sealed::{Absorbed, Accept, SEALED, Sent};
 use stream::{ChangedFile, Target, To, Was};
@@ -368,6 +371,13 @@ struct Tree {
     /// Directory name to tree id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     dirs: BTreeMap<String, String>,
+}
+
+impl Tree {
+    /// In format 1: whole paths as names.
+    fn is_flat(&self) -> bool {
+        self.dirs.is_empty() && self.files.keys().any(|n| n.contains('/'))
+    }
 }
 
 /// Deepest directory nesting read from a tree.
@@ -1195,13 +1205,15 @@ pub struct Repo {
     dir: PathBuf,
     id: String,
     /// Snapshots already read in this process, by commit id (public part).
-    trees: std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<Snapshot>>>,
+    trees: std::sync::Mutex<shape::Kept<Snapshot>>,
     /// Commits already read (and checked against their id) in this process.
     commits: std::sync::Mutex<std::collections::HashMap<String, Commit>>,
     /// No working tree: only pushed to and pulled from.
     bare: bool,
     /// Directory objects already read (and checked) in this process.
-    nodes: std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<Tree>>>,
+    nodes: std::sync::Mutex<shape::Kept<Tree>>,
+    /// What is known of whole directories (`repo/shape.rs`).
+    shapes: std::sync::Mutex<HashMap<String, shape::Shape>>,
     /// Commit generations (`repo/graph.rs`).
     graph: std::sync::Mutex<graph::Graph>,
     /// Rules files already parsed in this process, by content.
@@ -1211,7 +1223,7 @@ pub struct Repo {
     also: Option<PathBuf>,
     /// The `.sc` of a parcel whose approvals and check results count here
     /// while it is judged ([`Repo::land_parcel`]). Never stored.
-    brought: Option<PathBuf>,
+    brought: Option<(PathBuf, std::sync::Arc<records::Places>)>,
     /// A host's ([`Repo::served`]).
     served: bool,
     /// Set once nobody waits for a long scan any more ([`Repo::land_parcel`]).
@@ -1318,6 +1330,7 @@ impl Repo {
             commits: Default::default(),
             bare: false,
             nodes: Default::default(),
+            shapes: Default::default(),
             graph: Default::default(),
             rules: Default::default(),
             also: None,
@@ -1386,6 +1399,7 @@ impl Repo {
             commits: Default::default(),
             bare: cfg.bare,
             nodes: Default::default(),
+            shapes: Default::default(),
             graph: Default::default(),
             rules: Default::default(),
             also: None,
@@ -1540,14 +1554,25 @@ impl Repo {
     }
 
     fn journal(&self, e: &JournalEntry) -> Result<()> {
+        self.journal_all(std::slice::from_ref(e))
+    }
+
+    fn journal_all(&self, all: &[JournalEntry]) -> Result<()> {
+        if all.is_empty() {
+            return Ok(());
+        }
         let path = self.dir.join("journal.jsonl");
         let len = fs::metadata(&path).map_or(0, |m| m.len());
-        let (prev, ends_clean) = self.journal_tip(len)?;
-        let mut e = e.clone();
-        e.prev = prev;
-        let mut line = serde_json::to_vec(&e).map_err(|e| RepoError::Corrupt(e.to_string()))?;
-        line.push(b'\n');
-        let tip = content_hash(&line[..line.len() - 1]);
+        let (mut tip, ends_clean) = self.journal_tip(len)?;
+        let mut line = Vec::new();
+        for e in all {
+            let mut e = e.clone();
+            e.prev = tip;
+            let one = serde_json::to_vec(&e).map_err(|e| RepoError::Corrupt(e.to_string()))?;
+            tip = content_hash(&one);
+            line.extend(one);
+            line.push(b'\n');
+        }
         // After a crash mid-append the file may end without a newline:
         // start on a fresh line so the torn entry stays on its own.
         if !ends_clean {
@@ -1956,10 +1981,11 @@ impl Repo {
         if t.files.values().chain(t.dirs.values()).any(|b| !is_id(b)) {
             return Err(RepoError::Corrupt(format!("tree {id}: bad object id")));
         }
-        self.nodes
-            .lock()
-            .expect("cache lock")
-            .insert(id.to_string(), std::sync::Arc::new(t.clone()));
+        self.nodes.lock().expect("cache lock").insert(
+            id.to_string(),
+            std::sync::Arc::new(t.clone()),
+            t.files.len() + t.dirs.len(),
+        );
         Ok(t)
     }
 
@@ -2016,6 +2042,13 @@ impl Repo {
         files: &BTreeMap<String, String>,
         batch: &mut Vec<(String, B)>,
     ) -> Result<String> {
+        if files.len() as u64 > shape::MOST_FILES {
+            return Err(RepoError::Usage(format!(
+                "{} files are too many for one commit: {} is the most",
+                files.len(),
+                shape::MOST_FILES
+            )));
+        }
         fn build<B: From<Vec<u8>>>(
             batch: &mut Vec<(String, B)>,
             items: &[(&str, &String)],
@@ -2256,7 +2289,7 @@ impl Repo {
         self.trees
             .lock()
             .expect("cache lock")
-            .insert(commit.to_string(), s.clone());
+            .insert(commit.to_string(), s.clone(), s.len());
         Ok(s)
     }
 
@@ -3399,11 +3432,11 @@ impl Repo {
                 key: None,
                 sig: None,
             };
-            let path = self.checks_path(&id);
+            let path = self.records_path("checks", &id);
             let mut line =
                 serde_json::to_vec(&rec).map_err(|e| RepoError::Corrupt(e.to_string()))?;
             line.push(b'\n');
-            self.append(&path, &line)?;
+            self.append_lines(&path, &line)?;
         }
         if !manifest.files.is_empty() {
             self.save_local_private(&id, &manifest)?;
@@ -3441,10 +3474,24 @@ impl Repo {
     /// commit is never listed before one of its children, even when clocks
     /// disagree or commits share a second.
     pub fn log(&self, start: &str, limit: usize) -> Result<Vec<(String, Commit)>> {
+        self.log_but(start, limit, &HashSet::new())
+    }
+
+    /// [`Repo::log`] without the commits in `known`, which has all that its
+    /// own stand on.
+    fn log_but(
+        &self,
+        start: &str,
+        limit: usize,
+        known: &HashSet<String>,
+    ) -> Result<Vec<(String, Commit)>> {
+        if known.contains(start) {
+            return Ok(Vec::new());
+        }
         let mut all: BTreeMap<String, Commit> = BTreeMap::new();
         let mut q = VecDeque::from([start.to_string()]);
         while let Some(id) = q.pop_front() {
-            if all.contains_key(&id) {
+            if all.contains_key(&id) || known.contains(&id) {
                 continue;
             }
             let c = self.read_commit(&id)?;
@@ -3453,7 +3500,7 @@ impl Repo {
         }
         let mut children: BTreeMap<&str, usize> = all.keys().map(|k| (k.as_str(), 0)).collect();
         for c in all.values() {
-            for p in &c.parents {
+            for p in c.parents.iter().filter(|p| !known.contains(*p)) {
                 *children.get_mut(p.as_str()).expect("parent was read") += 1;
             }
         }
@@ -3467,7 +3514,7 @@ impl Repo {
             };
             let id = ready.swap_remove(i);
             let c = &all[id];
-            for p in &c.parents {
+            for p in c.parents.iter().filter(|p| !known.contains(*p)) {
                 let n = children.get_mut(p.as_str()).expect("parent was read");
                 *n -= 1;
                 if *n == 0 {
@@ -3602,12 +3649,27 @@ impl Repo {
         starts.sort();
         starts.dedup();
         let mut seen_commits = HashSet::new();
+        let mut seen_trees = HashSet::new();
         for s in starts {
-            for (id, c) in self.log(&s, usize::MAX)? {
-                if !seen_commits.insert(id.clone()) {
-                    continue;
+            for (id, c) in self.log_but(&s, usize::MAX, &seen_commits)? {
+                seen_commits.insert(id.clone());
+                // A directory that did not change has nothing new in it.
+                let mut files = Vec::new();
+                let mut new_trees = Vec::new();
+                let mut look = vec![(c.tree.clone(), String::new())];
+                while let Some((t, at)) = look.pop() {
+                    if seen_trees.contains(&t) {
+                        continue;
+                    }
+                    let node = self.read_tree_node(&t)?;
+                    files.extend(node.files.into_iter().map(|(n, b)| (format!("{at}{n}"), b)));
+                    let inner = node.dirs.into_iter();
+                    look.extend(inner.map(|(n, t)| (t, format!("{at}{n}/"))));
+                    new_trees.push(t);
                 }
-                for (path, blob) in self.read_tree(&c.tree)? {
+                seen_trees.extend(new_trees);
+                files.sort_unstable();
+                for (path, blob) in files {
                     if !seen_blobs.insert(blob.clone()) {
                         continue;
                     }
@@ -3725,7 +3787,7 @@ impl Repo {
                                 Err(e) => bad.push(format!("commit {}: {e}", &c[..12])),
                             }
                         }
-                        if let Err(e) = self.read_tree(&commit.tree) {
+                        if let Err(e) = self.check_tree(&commit.tree) {
                             bad.push(format!("commit {}: {e}", &c[..12]));
                         }
                         q.extend(commit.parents);
@@ -4788,7 +4850,16 @@ impl Repo {
         // The rules file is always public (a commit that would make it
         // private is refused), so everyone they bind can read them,
         // with or without the vault. An older commit that did store it
-        // privately still fails closed without the vault (RT-H1).
+        // privately still fails closed without the vault (RT-H1). Where that
+        // cannot be, one file is read and not the list of all.
+        let of = self.read_commit(c)?;
+        if of.private.is_none() || v.is_none() {
+            match self.read_tree_node(&of.tree)?.files.get(gov::GOV_FILE) {
+                Some(blob) => return self.parsed_rules(blob).map(Some),
+                None if of.private.is_none() => return Ok(None),
+                None => {}
+            }
+        }
         let snap = self.snapshot_visible(c, v)?;
         let Some(e) = snap.get(gov::GOV_FILE) else {
             return Ok(None);
@@ -5224,10 +5295,6 @@ impl Repo {
             .collect()
     }
 
-    fn checks_path(&self, commit: &str) -> PathBuf {
-        self.dir.join("checks").join(format!("{commit}.jsonl"))
-    }
-
     /// Check records stored for a commit, oldest first (not yet verified).
     pub fn check_records(&self, commit: &str) -> Result<Vec<CheckRecord>> {
         if !is_id(commit) {
@@ -5545,10 +5612,10 @@ impl Repo {
             rec.sign(seed, name).map_err(RepoError::Usage)?;
         }
         let _lock = self.lock()?;
-        let p = self.checks_path(&commit);
+        let p = self.records_path("checks", &commit);
         let mut line = serde_json::to_vec(&rec).map_err(|e| RepoError::Corrupt(e.to_string()))?;
         line.push(b'\n');
-        self.append(&p, &line)?;
+        self.append_lines(&p, &line)?;
         self.journal(&JournalEntry {
             time: rec.time,
             branch: String::new(),
@@ -6294,31 +6361,6 @@ impl Repo {
         Ok((None, frozen.is_some()))
     }
 
-    fn approvals_path(&self, commit: &str) -> PathBuf {
-        self.dir.join("approvals").join(format!("{commit}.jsonl"))
-    }
-
-    /// The lines of `kind` stored for a commit, and those that came with the
-    /// parcel under judgment, as they would be stored: each once.
-    fn stored_lines(&self, kind: &str, commit: &str) -> Result<String> {
-        let read = |dir: &Path| -> Result<String> {
-            let p = dir.join(kind).join(format!("{commit}.jsonl"));
-            if !p.exists() {
-                return Ok(String::new());
-            }
-            Ok(String::from_utf8_lossy(&read_capped(&p, MAX_META)?).into_owned())
-        };
-        let mut own = read(&self.dir)?;
-        if let Some(dir) = &self.brought {
-            let add = new_records(&own, &read(dir)?);
-            if !own.is_empty() && !own.ends_with('\n') {
-                own.push('\n');
-            }
-            own.push_str(&add);
-        }
-        Ok(own)
-    }
-
     /// Approvals recorded for a commit (signatures not yet checked).
     pub fn approvals(&self, commit: &str) -> Result<Vec<Approval>> {
         if !is_id(commit) {
@@ -6372,10 +6414,10 @@ impl Repo {
         )
         .map_err(RepoError::Usage)?;
         let _lock = self.lock()?;
-        let p = self.approvals_path(&commit);
+        let p = self.records_path("approvals", &commit);
         let mut line = serde_json::to_vec(&a).map_err(|e| RepoError::Corrupt(e.to_string()))?;
         line.push(b'\n');
-        self.append(&p, &line)?;
+        self.append_lines(&p, &line)?;
         self.journal(&JournalEntry {
             time: a.time,
             branch: String::new(),
@@ -6950,6 +6992,10 @@ pub struct SyncResult {
     pub private: usize,
     /// Commits whose private files could not be copied (no vault on one side).
     pub private_skipped: usize,
+    /// Approvals and check results that came along and found no place there:
+    /// a commit has so many for keys that no rules list.
+    #[serde(default, skip_serializing_if = "none")]
+    pub no_place: usize,
     /// Why this person cannot read some private files that came, if so.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub locked: Option<String>,
@@ -6957,6 +7003,10 @@ pub struct SyncResult {
     /// read them now, and who did that.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+}
+
+fn none(n: &usize) -> bool {
+    *n == 0
 }
 
 /// What [`Repo::verify`] returns.
@@ -7515,6 +7565,42 @@ fn check_tree_against<V, W>(
     Ok(())
 }
 
+/// Shows `f` all that [`check_tree_against`] would refuse in `new` if no older
+/// tree had it, until it fails: the path or the two paths, and how to say it.
+/// One tree that had both makes a clash an old one.
+fn each_clash<V>(
+    new: &BTreeMap<String, V>,
+    mut f: impl FnMut(&[&String], &dyn Fn(&str) -> String) -> Result<()>,
+) -> Result<()> {
+    let mut by_fold: HashMap<String, Vec<&String>> = HashMap::new();
+    for p in new.keys() {
+        if check_checkout_paths("", [p], true).is_err() {
+            f(&[p], &|what| {
+                check_checkout_paths(what, [p], true)
+                    .err()
+                    .unwrap_or_default()
+            })?;
+        }
+        by_fold.entry(fold_name(p)).or_default().push(p);
+    }
+    for p in new.keys() {
+        for t in by_fold[&fold_name(p)].iter().filter(|t| **t > p) {
+            f(&[p, t], &|what| {
+                format!("{what}: two paths differ only in case or Unicode form ({p:?})")
+            })?;
+        }
+        for (i, _) in p.match_indices('/') {
+            for file in by_fold.get(&fold_name(&p[..i])).into_iter().flatten() {
+                f(&[p, file], &|what| {
+                    let at = &p[..i];
+                    format!("{what}: {p:?} is inside {at:?}, which is also a file")
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Characters a Windows file name cannot contain, beyond those every stored
 /// path refuses (`\\`, `:`, controls). Refused in new commits, landings and
 /// imports, so a tree made on one OS checks out on every OS (design.md).
@@ -7525,6 +7611,9 @@ const WINDOWS_FORBIDDEN: [char; 6] = ['"', '<', '>', '|', '?', '*'];
 /// Namespaces"). [`bad_component`] knows only ASCII digits and also guards
 /// reading history, so these are refused in new data only.
 fn superscript_device(c: &str) -> bool {
+    if c.is_ascii() {
+        return false;
+    }
     let stem = c.split('.').next().unwrap_or("").to_ascii_lowercase();
     ["com", "lpt"].iter().any(|d| {
         ["\u{b9}", "\u{b2}", "\u{b3}"]
@@ -7545,6 +7634,10 @@ fn superscript_device(c: &str) -> bool {
 /// (`Ϊ́` lower-cases to `ϊ` plus an accent, which is `ΐ`, RV-9).
 pub(crate) fn fold_name(s: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
+    if s.is_ascii() {
+        // The same, for nearly every name there is.
+        return s.to_ascii_lowercase();
+    }
     s.nfc()
         .flat_map(char::to_uppercase)
         .flat_map(char::to_lowercase)
@@ -7687,11 +7780,16 @@ impl Repo {
     /// guarantee that), so the walk stops there. Returns the new commits
     /// (newest first) and the number of objects written.
     fn send_objects(&self, to: &Repo, tip: &str) -> Result<(Vec<String>, usize)> {
+        self.send_all_objects(to, &[tip.to_string()])
+    }
+
+    /// [`Repo::send_objects`] of many at once.
+    fn send_all_objects(&self, to: &Repo, tips: &[String]) -> Result<(Vec<String>, usize)> {
         let Missing {
             mut commits,
             trees,
             blobs,
-        } = self.missing_there(to, tip)?;
+        } = self.missing_there(to, tips)?;
         // Files first, streamed in parallel (each is checked against its id
         // as it is copied, so memory stays flat whatever their size), and
         // their directories flushed; then directories, each after what is in
@@ -7707,14 +7805,15 @@ impl Repo {
         Ok((commits.into_iter().map(|c| c.0).collect(), n))
     }
 
-    /// Every object `tip` needs that `to` lacks. A commit or directory `to`
+    /// Every object `tips` need that `to` lacks. A commit or directory `to`
     /// already has is taken as complete, so the walk stops there.
-    fn missing_there(&self, to: &Repo, tip: &str) -> Result<Missing> {
-        let mut new_commits: Vec<(String, Vec<u8>)> = Vec::new();
+    fn missing_there(&self, to: &Repo, tips: &[String]) -> Result<Missing> {
+        let mut new_commits: Vec<String> = Vec::new();
+        let mut raws: HashMap<String, Vec<u8>> = HashMap::new();
         let mut trees: Vec<(String, Vec<u8>)> = Vec::new();
         let mut blobs: Vec<String> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
-        let mut q = VecDeque::from([tip.to_string()]);
+        let mut q: VecDeque<String> = tips.iter().cloned().collect();
         while let Some(id) = q.pop_front() {
             if !seen.insert(id.clone()) || to.has_object(&id) {
                 continue;
@@ -7755,13 +7854,18 @@ impl Repo {
             }
             // The whole tree must be one that can be checked out, before
             // any of this commit is accepted (RT2-X01).
-            self.read_tree(&c.tree)?;
+            self.check_tree(&c.tree)?;
             q.extend(c.parents.iter().cloned());
-            new_commits.push((id, raw));
+            new_commits.push(id.clone());
+            raws.insert(id, raw);
         }
+        // A commit never comes before one it stands on, whatever way led to
+        // which first: what is there after a kill lacks nothing beneath it.
+        let commits = self.oldest_first(new_commits)?;
+        let whole = |id: String| raws.remove(&id).map(|raw| (id, raw));
         Ok(Missing {
             trees: self.leaves_first(trees)?,
-            commits: new_commits,
+            commits: commits.into_iter().rev().filter_map(whole).collect(),
             blobs,
         })
     }
@@ -7830,52 +7934,6 @@ impl Repo {
             }
         }
         Ok(named?)
-    }
-
-    /// Copies approvals and check results for `commits` (and the tips they
-    /// merged) that `to` does not have yet.
-    fn send_records(&self, to: &Repo, commits: &[String]) -> Result<()> {
-        self.send_records_of(to, commits, true)
-    }
-
-    /// [`Repo::send_records`]; without `results`, approvals only.
-    fn send_records_of(&self, to: &Repo, commits: &[String], results: bool) -> Result<()> {
-        // Read-check-append on the receiver's record files: under its lock,
-        // so two senders cannot interleave or duplicate lines (RA-20).
-        let _lock = to.lock()?;
-        self.send_records_locked(to, commits, results)
-    }
-
-    /// [`Repo::send_records_of`] for a caller that holds `to`'s lock.
-    fn send_records_locked(&self, to: &Repo, commits: &[String], results: bool) -> Result<()> {
-        let mut ids: BTreeSet<String> = commits.iter().cloned().collect();
-        for c in commits {
-            ids.extend(self.read_commit(c)?.parents);
-        }
-        for id in ids {
-            for (from, dest) in [
-                (self.approvals_path(&id), to.approvals_path(&id)),
-                (self.checks_path(&id), to.checks_path(&id)),
-            ]
-            .into_iter()
-            .take(1 + usize::from(results))
-            {
-                if !from.exists() {
-                    continue;
-                }
-                let have = if dest.exists() {
-                    String::from_utf8_lossy(&read_capped(&dest, MAX_META)?).into_owned()
-                } else {
-                    String::new()
-                };
-                let raw = read_capped(&from, MAX_META)?;
-                let add = new_records(&have, &String::from_utf8_lossy(&raw));
-                if !add.is_empty() {
-                    to.append(&dest, add.as_bytes())?;
-                }
-            }
-        }
-        Ok(())
     }
 
     /// Copies the private files of `commits` from one vault to another
@@ -8007,26 +8065,43 @@ impl Repo {
             self.public_snapshot(id, &c)
         };
         let new = snap(tip)?;
-        // A new branch (and `land`, which sends its branch as a new one
-        // first) is judged against every merge base it has with a branch
-        // here (reviews of #43): one base chosen in branch-name order made
-        // the verdict depend on the names.
-        let mut befores: Vec<std::sync::Arc<Snapshot>> = Vec::new();
-        match old {
-            Some(o) => befores.push(snap(o)?),
+        let what = "the remote refuses this tree";
+        // Most have no such name at all, and then nothing is compared.
+        let Err(why) = check_checkout_paths(what, new.keys(), true) else {
+            return Ok(());
+        };
+        let before = match old {
+            Some(o) => {
+                return check_tree_against(what, &new, &[&*snap(o)?]).map_err(RepoError::Usage);
+            }
+            // A new branch (and `land`, which sends its branch as a new one
+            // first) is judged against every commit where it left a branch
+            // here (reviews of #43): one chosen in branch-name order made the
+            // verdict depend on the names.
             None => {
-                let mut seen: HashSet<String> = HashSet::new();
-                for t in refs.branches.values() {
-                    if let Some(mb) = self.merge_base(t, tip)?
-                        && seen.insert(mb.clone())
-                    {
-                        befores.push(snap(&mb)?);
-                    }
+                let tips: Vec<&str> = refs.branches.values().map(String::as_str).collect();
+                self.leaves_at(tip, &tips)?
+            }
+        };
+        if before.is_empty() {
+            return Err(RepoError::Usage(why));
+        }
+        // There can be thousands of those, each with all its files: only the
+        // paths that clash are looked up, first where the last ones were.
+        let mut trees = Vec::new();
+        for id in &before {
+            trees.push(self.read_commit(id)?.tree);
+        }
+        each_clash(&new, |paths, why| {
+            for n in 0..trees.len() {
+                let has = paths.iter().map(|p| self.tree_has(&trees[n], p));
+                if has.collect::<Result<Vec<bool>>>()?.into_iter().all(|h| h) {
+                    trees.swap(0, n);
+                    return Ok(());
                 }
             }
-        }
-        let refs_: Vec<&Snapshot> = befores.iter().map(|b| &**b).collect();
-        check_tree_against("the remote refuses this tree", &new, &refs_).map_err(RepoError::Usage)
+            Err(RepoError::Usage(why(what)))
+        })
     }
 
     /// The rules of the receiving side for moving `branch` from `old` to
@@ -8092,9 +8167,8 @@ impl Repo {
                 // Only when frozen: whether the tip is already on a branch
                 // here walks every branch's history (issue #30).
                 let known = || {
-                    refs.branches.values().try_fold(false, |seen, b| {
-                        Ok::<bool, RepoError>(seen || self.is_ancestor(tip, b)?)
-                    })
+                    let tips: Vec<&str> = refs.branches.values().map(String::as_str).collect();
+                    self.is_on_any(&tips, tip)
                 };
                 if let Some(l) = freeze
                     && !known()?
@@ -8415,6 +8489,7 @@ impl Repo {
             objects,
             private,
             private_skipped,
+            no_place: 0,
             locked: None,
             notes: Vec::new(),
         })
@@ -8538,6 +8613,7 @@ impl Repo {
             objects,
             private,
             private_skipped,
+            no_place: 0,
             locked: None,
             notes: Vec::new(),
         };

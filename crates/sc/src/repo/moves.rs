@@ -338,10 +338,25 @@ impl Repo {
         left.sort_unstable();
         left.dedup();
         let mut newest: Vec<String> = here.into_iter().cloned().collect();
+        // A few are compared one by one. For many that would read the history
+        // for each pair, so all that is below those found is read once.
+        let mut below = (left.len() > 4).then(HashSet::new);
+        if let (Some(b), Some(own)) = (&mut below, here) {
+            b.extend(self.ancestors_but(&[own], &HashSet::new())?);
+        }
         'next: for (_, id) in left.into_iter().rev() {
-            for n in &newest {
-                if self.is_ancestor(&id, n)? {
-                    continue 'next;
+            match &mut below {
+                Some(b) if b.contains(&id) => continue,
+                Some(b) => {
+                    let more = self.ancestors_but(&[&id], b)?;
+                    b.extend(more);
+                }
+                None => {
+                    for n in &newest {
+                        if self.is_ancestor(&id, n)? {
+                            continue 'next;
+                        }
+                    }
                 }
             }
             newest.push(id);
@@ -364,7 +379,7 @@ impl Repo {
 
     /// Whether a merge is among the commits that `new` has and `old` has not.
     fn merges(&self, old: &str, new: &str) -> Result<bool> {
-        for id in self.range_from(&[old], new)? {
+        for id in self.range_from(&[old], &[new])? {
             if self.read_commit(&id)?.parents.len() > 1 {
                 return Ok(true);
             }
@@ -587,23 +602,41 @@ impl Repo {
     /// crash between the two, the journal names a move that did not happen,
     /// which `undo` handles; the other order could lose the old commit id.
     pub(super) fn move_branch(&self, refs: &mut Refs, to: Cleared, by: &By) -> Result<()> {
-        self.journal(&JournalEntry {
-            time: now(),
-            branch: to.branch.clone(),
-            old: to.old.clone(),
-            new: to.new.clone(),
-            action: to.way.word().to_string(),
-            by: by.clone(),
-            prev: String::new(),
-            secrets_allowed: self.note_let_in(),
-        })?;
+        self.move_branches(refs, vec![to], by)
+    }
+
+    /// [`Repo::move_branch`] of many in one write.
+    pub(super) fn move_branches(&self, refs: &mut Refs, to: Vec<Cleared>, by: &By) -> Result<()> {
+        let mut let_in = self.note_let_in();
+        let entries: Vec<JournalEntry> = to
+            .iter()
+            .map(|to| JournalEntry {
+                time: now(),
+                branch: to.branch.clone(),
+                old: to.old.clone(),
+                new: to.new.clone(),
+                action: to.way.word().to_string(),
+                by: by.clone(),
+                prev: String::new(),
+                secrets_allowed: std::mem::take(&mut let_in),
+            })
+            .collect();
+        self.journal_all(&entries)?;
         // Every caller holds the lock: remember the generations worked out.
         self.save_graph();
-        self.set_tip(refs, to)
+        for one in to {
+            Repo::set_one(refs, one)?;
+        }
+        self.write_refs(refs)
     }
 
     /// The same for one that is in the journal already.
     pub(super) fn set_tip(&self, refs: &mut Refs, to: Cleared) -> Result<()> {
+        Repo::set_one(refs, to)?;
+        self.write_refs(refs)
+    }
+
+    fn set_one(refs: &mut Refs, to: Cleared) -> Result<()> {
         if refs.branches.get(&to.branch) != to.old.as_ref() {
             return Err(RepoError::Usage(format!(
                 "{} moved meanwhile. Nothing was changed; run it again",
@@ -621,7 +654,7 @@ impl Repo {
                 }
             }
         }
-        self.write_refs(refs)
+        Ok(())
     }
 
     /// Writes which branch is current. (The tips in `refs` are those that
@@ -1417,8 +1450,11 @@ mod tests {
                 assert_eq!(code.matches("Cleared::own(").count(), 1, "only an undo");
             } else {
                 assert!(!text.contains("Cleared::own("), "{name}");
+                // The current branch, and in one go all the others of a clone
+                // from a host.
                 let clone = text.matches("Cleared::clone(").count();
-                assert_eq!(clone, usize::from(name == "repo.rs"), "{name}: a new clone");
+                let fills = name == "repo.rs" || name == "parcel.rs";
+                assert_eq!(clone, usize::from(fills), "{name}: a new clone");
                 commit += text.matches("Cleared::commit(").count();
             }
         }

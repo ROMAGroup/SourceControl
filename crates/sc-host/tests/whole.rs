@@ -118,6 +118,41 @@ fn t359_a_running_host_backs_itself_up() {
     assert_eq!(w.try_host(&["run"]).status.code(), Some(2));
 }
 
+/// A system gives a program a number of files that it may have open, often
+/// 1024, and a repository has a file for each commit that was checked.
+#[cfg(unix)]
+#[test]
+fn t394_a_repository_with_more_checked_commits_than_open_files_is_backed_up() {
+    let mut w = studio();
+    let _ada = started(&w);
+    let to = to(&w);
+    let checks = w.root.join("data/repositories/1/.sc/checks");
+    std::fs::create_dir_all(&checks).unwrap();
+    for n in 0..700 {
+        let commit = blake3::hash(format!("{n}").as_bytes()).to_hex();
+        std::fs::write(checks.join(format!("{commit}.jsonl")), format!("{n}\n")).unwrap();
+    }
+    let few = |args: &[&str]| {
+        let c = w.host_command();
+        let mut sh = std::process::Command::new("sh");
+        sh.args(["-c", "ulimit -n 400 && exec \"$@\"", "sh"]);
+        sh.arg(c.get_program()).args(c.get_args()).args(args);
+        for (k, v) in c.get_envs() {
+            match v {
+                Some(v) => sh.env(k, v),
+                None => sh.env_remove(k),
+            };
+        }
+        let o = sh.output().unwrap();
+        assert!(o.status.success(), "{}", text(&o));
+    };
+    few(&["backup", "--to", &to]);
+    few(&["restore", "--from", &to, "--check"]);
+    lost(&mut w);
+    w.host(&["restore", "--from", &to]);
+    assert_eq!(std::fs::read_dir(&checks).unwrap().count(), 700);
+}
+
 /// Rounds: a few in CI; `SC_HOST_KILLS=60` for a long run.
 #[test]
 fn t359_backups_killed_while_people_push_leave_only_good_ones() {

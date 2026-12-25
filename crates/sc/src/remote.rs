@@ -5,16 +5,16 @@
 //! that arrived are not sent twice, and a push whose answer was lost is asked
 //! about, not repeated.
 
-use crate::host::{Address, Client, HostError, PORT};
+use crate::host::{Address, Client, HostError, Offered, PORT, Wanted};
 use crate::hosts::Known;
 use crate::packet::{self, Kind, PIECE_HEADER, Piece};
 use crate::repo::{
-    Absorbed, Accept, By, FileLock, Incoming, LockEvent, Outgoing, Records, Repo, RepoError,
+    Absorbed, Accept, By, FileLock, Incoming, LockEvent, Named, Outbound, Outgoing, Repo, RepoError,
     SEALED, SyncResult,
 };
 use crate::ring::{self, Choice, Kept, Me, Person, Ring};
 use crate::sync::{
-    Ask, Changed, FaultKind, Fetched, LockLog, Locks, OFFER, PART, Pushed, Refs, Upload,
+    Ask, Changed, FaultKind, Fetched, LockLog, Locks, OFFER, PART, Pushed, Refs, TELL, Upload,
 };
 use crate::vault::Vault;
 use std::cell::{Cell, RefCell};
@@ -38,6 +38,9 @@ pub const CLIENT_KEY: &str = "SC_HOST_CLIENT_KEY";
 
 /// Bytes of a request that a host reads at most, less a little.
 const ASK: usize = 250 << 10;
+/// What a file takes on a host besides its bytes; the records of a commit are
+/// two at most.
+const FILE: u64 = 4096;
 
 /// Tries after a connection that broke, with these pauses.
 const PAUSES: [Duration; 7] = [
@@ -129,6 +132,18 @@ pub struct Done {
     pub doubts: Vec<(String, String)>,
 }
 
+/// Which branches a fetch brings.
+pub(super) enum Which {
+    /// These, those that are there.
+    Named(Vec<String>),
+    /// Every one; with the encrypted private files or without.
+    All { sealed: bool },
+}
+
+/// Commits a fetch names as here already. What others are here is offered
+/// again, and not taken.
+const HAVE: usize = 1000;
+
 /// How a [`Remote`] was named.
 #[derive(Clone)]
 enum Where {
@@ -148,8 +163,8 @@ pub struct Remote {
     /// Whether the connection before the one under way brought the work
     /// forward.
     moved: Cell<bool>,
-    /// How many objects were missing when this was asked last, and how many
-    /// bytes of them were there.
+    /// How many objects and commits' records were missing when this was asked
+    /// last, and how many bytes of the objects were there.
     last: Cell<Option<(usize, u64)>>,
     /// See [`Remote::notes`].
     notes: RefCell<Vec<String>>,
@@ -309,8 +324,9 @@ impl Remote {
     /// Compares what is still missing with what was missing on the last
     /// connection. Bytes that went out or came in do not count: they may be
     /// lost again with it, every time.
-    fn note(&self, missing: &[(String, u64)]) {
-        let now = (missing.len(), missing.iter().map(|m| m.1).sum::<u64>());
+    fn note(&self, missing: &[(String, u64)], records: usize) {
+        let there = missing.iter().map(|m| m.1).sum::<u64>();
+        let now = (missing.len() + records, there);
         let before = self.last.replace(Some(now));
         let nearer = |b: (usize, u64)| now.0 < b.0 || now.0 == b.0 && now.1 > b.1;
         self.moved.set(before.is_some_and(nearer));
@@ -474,7 +490,7 @@ impl Remote {
         // A host nothing was pushed to yet does not even know which repository
         // this is.
         if self.refs()?.branches.contains_key(SEALED) {
-            let parcel = self.fetch(repo, vec![SEALED.into()])?;
+            let parcel = self.fetch(repo, Which::Named(vec![SEALED.into()]))?;
             repo.take_sealed(Some(&parcel), by)?;
         } else {
             repo.take_sealed(None, by)?;
@@ -704,7 +720,7 @@ impl Remote {
                     return Err(RemoteError::PrivateFirst(private));
                 }
             }
-            let records = repo.records_of(&with_tip)?;
+            let records = repo.record_names(&with_tip, true)?;
             self.send(c, repo, branch, &tip, &mut out, &attempt, records)
                 .await
         })?;
@@ -720,6 +736,7 @@ impl Remote {
             objects: done.objects,
             private: 0,
             private_skipped: 0,
+            no_place: done.no_place,
             locked: None,
             notes: Vec::new(),
         })
@@ -734,7 +751,7 @@ impl Remote {
         tip: &str,
         out: &mut Outgoing,
         attempt: &str,
-        records: Vec<Records>,
+        records: Vec<Named>,
     ) -> Result<Pushed> {
         let ask = Ask::Push {
             repository: self.repository.clone(),
@@ -743,6 +760,7 @@ impl Remote {
             tip: tip.to_string(),
             objects: out.objects.len() as u64,
             bytes: out.bytes,
+            records: records.iter().map(|r| r.bytes + 2 * FILE).sum(),
         };
         let up: Upload = c.ask(&ask).await?;
         let mut wanted = Vec::new();
@@ -751,30 +769,54 @@ impl Remote {
             c.send(Kind::Offer, list).await?;
             wanted.extend(c.wants().await?);
         }
-        self.note(&wanted);
+        let mut told = Vec::new();
+        for part in records.chunks(TELL) {
+            let part: Vec<_> = part
+                .iter()
+                .map(|r| (r.commit.clone(), r.name.clone()))
+                .collect();
+            let list = packet::told_list(&part).ok_or(HostError::Strange("a bad id here"))?;
+            c.send(Kind::Told, list).await?;
+            told.extend(c.wants().await?.into_iter().map(|w| w.0));
+        }
+        self.note(&wanted, told.len());
         send_objects(c, repo, &wanted).await?;
+        let mut out = Outbound::new(told, true);
+        while let Some(message) = out.next(repo)? {
+            c.send(Kind::Records, message).await?;
+        }
         let finish = Ask::Finish {
             upload: up.upload,
             attempt: attempt.to_string(),
-            records,
         };
         Ok(c.same(&finish).await?)
     }
 
-    /// Fetches what the host has on `only` (or all) of its branches and `into`
-    /// lacks into a parcel.
-    fn fetch(&self, into: &Repo, only: Vec<String>) -> Result<Repo> {
-        self.fetch_also(into, only, &[])
+    /// Fetches what the host has on some of its branches and `into` lacks into
+    /// a parcel.
+    fn fetch(&self, into: &Repo, which: Which) -> Result<Repo> {
+        self.fetch_also(into, which, &[])
     }
 
     /// The same with these commits of the landing queue.
-    fn fetch_also(&self, into: &Repo, only: Vec<String>, also: &[String]) -> Result<Repo> {
-        let have: Vec<String> = into.branches()?.into_values().take(1000).collect();
+    fn fetch_also(&self, into: &Repo, which: Which, also: &[String]) -> Result<Repo> {
+        let (only, sealed) = match which {
+            Which::Named(only) => (only, false),
+            Which::All { sealed } => (Vec::new(), sealed),
+        };
+        // First those that say most: what comes stands on them.
+        let mut here = into.branches()?;
+        let mut first = only.clone();
+        first.extend([into.current_branch()?, "main".into()]);
+        let mut have: Vec<String> = first.iter().filter_map(|b| here.remove(b)).collect();
+        have.extend(here.into_values());
+        have.truncate(HAVE);
         self.run(async |c: &mut Client| {
             let ask = Ask::Fetch {
                 repository: self.repository.clone(),
                 have: have.clone(),
                 branches: only.clone(),
+                sealed,
                 also: also.to_vec(),
             };
             let Fetched { refs, objects, bytes } = c.ask(&ask).await?;
@@ -787,20 +829,28 @@ impl Remote {
             let parcel = into.parcel_here(&refs.id)?;
             let mut halves = parcel.halves()?;
             let mut missing = Vec::new();
-            let mut due = Due { left: objects, ids: HashSet::new(), bytes };
+            let mut due = Due { left: objects, ids: HashSet::new(), bytes, records: HashSet::new() };
             while let Some(offered) = c.offer().await? {
-                let lacking = parcel.lacking(&offered);
-                due.offered(offered.len(), &lacking)?;
-                let from = |id: &String| halves.get(id).map_or(0, Incoming::got);
-                let wants: Vec<_> = lacking.iter().map(|i| (i.clone(), from(i))).collect();
+                let wants: Vec<_> = match offered {
+                    Offered::Objects(ids) => {
+                        let lacking = parcel.lacking(&ids);
+                        due.offered(ids.len(), &lacking)?;
+                        let from = |id: &String| halves.get(id).map_or(0, Incoming::got);
+                        lacking.iter().map(|i| (i.clone(), from(i))).collect()
+                    }
+                    Offered::Records(all) => {
+                        let lacking = parcel.lacking_records(&all)?;
+                        due.told(all.len(), &lacking)?;
+                        lacking.into_iter().map(|c| (c, 0)).collect()
+                    }
+                };
                 let list = packet::want_list(&wants).ok_or(HostError::Strange("a bad id"))?;
                 c.send(Kind::Want, list).await?;
-                missing.extend(wants);
+                missing.extend(wants.into_iter().filter(|w| !due.records.contains(&w.0)));
             }
-            self.note(&missing);
-            let records: Vec<Records> =
-                receive_objects(c, &parcel, &mut halves, due).await?;
-            parcel.seal_parcel(&refs.head, &refs.branches, &records)?;
+            self.note(&missing, due.records.len());
+            receive_wanted(c, &parcel, &mut halves, due).await?;
+            parcel.seal_parcel(&refs.head, &refs.branches)?;
             self.refresh_locks(c, into, &refs.locks).await;
             Ok(parcel)
         })
@@ -818,7 +868,7 @@ impl Remote {
         // Without the vault the encrypted files are of no use here.
         let mut only = vec![branch.to_string()];
         only.extend(v.map(|_| SEALED.to_string()));
-        let parcel = self.fetch(repo, only)?;
+        let parcel = self.fetch(repo, Which::Named(only))?;
         if !parcel.branches()?.contains_key(branch) {
             return Err(
                 RepoError::Usage(format!("the host has no branch named {branch:?}")).into(),
@@ -850,7 +900,11 @@ impl Remote {
         v: Option<&Vault>,
     ) -> Result<(Repo, Vec<SyncResult>)> {
         let unfinished = Repo::open(dst).ok().filter(|r| {
-            r.host_remote().as_deref() == Some(url) && r.branches().is_ok_and(|b| b.is_empty())
+            // The current branch comes last.
+            let whole = r
+                .branches()
+                .and_then(|b| Ok(b.contains_key(&r.current_branch()?)));
+            r.host_remote().as_deref() == Some(url) && whole.is_ok_and(|w| !w)
         });
         let repo = match unfinished {
             Some(r) => r,
@@ -859,11 +913,8 @@ impl Remote {
                 Repo::new_clone(dst, &refs.id, &refs.head, url)?
             }
         };
-        let mut only = Vec::new();
-        if v.is_none() {
-            only.extend(self.refs()?.branches.into_keys().filter(|b| b != SEALED));
-        }
-        let parcel = self.fetch(&repo, only)?;
+        let sealed = v.is_some();
+        let parcel = self.fetch(&repo, Which::All { sealed })?;
         let (locked, notes) = self.open_private(&repo, &parcel, by, v)?;
         let mut done = repo.clone_parcel(&parcel, by, v)?;
         if let Some(d) = done.first_mut() {
@@ -1061,6 +1112,8 @@ struct Due {
     ids: HashSet<String>,
     /// Bytes they may have, by its own count.
     bytes: u64,
+    /// Commits whose records we asked for.
+    records: HashSet<String>,
 }
 
 impl Due {
@@ -1075,6 +1128,19 @@ impl Due {
             .ok_or_else(|| Self::bad("an offer it had not announced"))?;
         for id in lacking {
             if !self.ids.insert(id.clone()) {
+                return Err(Self::bad("the same offer twice"));
+            }
+        }
+        Ok(())
+    }
+
+    /// The same for the records of `n` commits.
+    fn told(&mut self, n: usize, lacking: &[String]) -> std::result::Result<(), RepoError> {
+        if n == 0 {
+            return Err(Self::bad("an offer it had not announced"));
+        }
+        for commit in lacking {
+            if !self.records.insert(commit.clone()) {
                 return Err(Self::bad("the same offer twice"));
             }
         }
@@ -1102,24 +1168,32 @@ impl Due {
     }
 }
 
-/// Receives objects until the host's last answer.
-async fn receive_objects(
+/// Receives what was wanted until the host's last answer.
+async fn receive_wanted(
     c: &mut Client,
     parcel: &Repo,
     halves: &mut HashMap<String, Incoming>,
     mut due: Due,
-) -> Result<Vec<Records>> {
+) -> Result<()> {
     let mut now = None;
     loop {
-        match c.part_or_answer().await? {
-            Ok(payload) => {
+        match c.wanted().await? {
+            Some(Wanted::Pieces(payload)) => {
                 due.arrives(&payload)?;
                 take_in(parcel, halves, &mut now, &payload)?;
             }
-            Err(_) if now.is_some() || !due.ids.is_empty() => {
+            Some(Wanted::Records(all)) => {
+                if let Some(r) = all.iter().find(|r| !due.records.contains(&r.commit)) {
+                    let c = r.commit.get(..12).unwrap_or_default();
+                    let what = format_args!("records of {c}, which it was not asked for");
+                    return Err(Due::bad(what).into());
+                }
+                parcel.take_records(&all, false)?;
+            }
+            None if now.is_some() || !due.ids.is_empty() => {
                 return Err(Due::bad("less than it had offered").into());
             }
-            Err(records) => return Ok(records),
+            None => return Ok(()),
         }
     }
 }
