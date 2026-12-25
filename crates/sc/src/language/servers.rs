@@ -330,11 +330,15 @@ pub fn tells(s: &Server, root: &Path) -> Vec<String> {
         }
         "dart" => {
             let f = "analysis_options.yaml";
-            let text = std::fs::read_to_string(root.join(f)).unwrap_or_default();
-            if text.lines().any(|l| l.trim_start().starts_with("plugins:")) {
-                v.push(format!(
+            let names = |t: &str| t.lines().any(|l| l.trim_start().starts_with("plugins:"));
+            match small(root, f) {
+                Some(t) if names(&t) => v.push(format!(
                     "This project's {f} names plugins, which Dart builds and runs."
-                ));
+                )),
+                None if has(f) => v.push(format!(
+                    "This project's {f} is a link or very large. It can name plugins, which Dart builds and runs."
+                )),
+                _ => {}
             }
         }
         _ => {}
@@ -616,10 +620,21 @@ fn value_of(text: &str, key: &str) -> Option<String> {
     })
 }
 
+/// The settings file `f` in the project, which can be anything: a link to a
+/// device, a pipe, or a very large one is none.
+fn small(root: &Path, f: &str) -> Option<String> {
+    let p = root.join(f);
+    let m = p.symlink_metadata().ok()?;
+    if !m.is_file() || m.len() > 1 << 20 {
+        return None;
+    }
+    std::fs::read_to_string(p).ok()
+}
+
 /// The toolchain that the project asks for, whatever it is.
 fn asked_toolchain(root: &Path) -> Option<String> {
     for f in ["rust-toolchain", "rust-toolchain.toml"] {
-        let Ok(t) = std::fs::read_to_string(root.join(f)) else {
+        let Some(t) = small(root, f) else {
             continue;
         };
         if let Some(p) = value_of(&t, "path") {
@@ -682,6 +697,19 @@ mod tests {
 
     fn named(n: &str) -> Server {
         all().unwrap().into_iter().find(|s| s.name == n).unwrap()
+    }
+
+    /// T442, T444: a settings file that never ends is not read.
+    #[test]
+    #[cfg(unix)]
+    fn t444_a_settings_file_is_a_small_file() {
+        let d = tempfile::tempdir().unwrap();
+        for f in ["rust-toolchain", "analysis_options.yaml"] {
+            std::os::unix::fs::symlink("/dev/zero", d.path().join(f)).unwrap();
+        }
+        assert_eq!(asked_toolchain(d.path()), None);
+        assert!(tells(&named("dart"), d.path())[0].contains("is a link"));
+        assert!(tells(&named("clangd"), d.path()).is_empty());
     }
 
     #[test]
