@@ -135,6 +135,37 @@ path that judges a change asks for the result (`Repo::branch_rules`).
      by its own unreviewed commit is not a source until a judged commit
      lands on it (T127).
 
+## A yes to making files public
+`.sc-visibility` that lets everyone read what was closed needs a person's yes
+(`sc commit --allow-exposure`). The commit carries it, so that nobody is asked
+again when the change is merged, pushed or pulled. **A yes lasts as long as what
+it opened stays open where it was given.** Closing the path again takes it back,
+also for whoever merges the older commit, which knows nothing of the closing.
+Where it was given is read from the journal of the repository that takes the
+commit in (and of the one that sends it, if it is a directory):
+- the branch on which the commit first got there, or one that the person who
+  said yes put it on themselves;
+- the main line (in a shared repository the branch it was set up with, else
+  `main`), if that was closed and took it in while the yes stood. So `main`
+  stays open when the branch it came from is closed, and what merges `main`
+  asks nobody.
+
+One of these has to be open at that path now. Another branch that took it in is
+none of them: it stays open itself, but once the yes is taken back where it was
+given, nobody brings it from there to `main` or to a third branch without a
+person who agrees. Nor is a branch that somebody else started from the old
+commit, one that was open before, or one that was removed (a new one of its name
+is another). What others close on branches of their own changes nothing. In
+doubt a person is asked once more: they merge, and say yes in that commit. A yes
+that is given again, in a new commit after the closing, counts like the first.
+A working copy that pulls goes by the commit alone, since the shared repository
+has judged it.
+
+Whoever brings somebody else's yes to a shared repository, by a push or a pull
+there, is told which commits carry one and whose it is, and the journal there
+keeps it: when the commits are new there, and when they change the rules of the
+branch.
+
 ## Checking it afterwards
 - `sc audit` checks the journal. Every branch move and approval is one line
   that carries the hash of the line before it, so an edit, deletion or
@@ -168,6 +199,10 @@ path that judges a change asks for the result (`Repo::branch_rules`).
 shared drive or server: `sc init --bare`). The receiving side applies **its
 own** rules to what arrives:
 - A branch only moves forward. A push that would drop commits is refused.
+- No branch is removed that is protected or frozen, or while a hold is on, and
+  no approval changes that: take the `branch` line out first, by the rules for
+  changing rules. For the others see
+  [design.md](design.md) ("Removing a branch").
 - On a protected branch, every change that would land is judged again:
   approvals, check results, freezes. A change that got onto someone's local
   `main` by editing `.sc` by hand is refused at the remote.
@@ -187,6 +222,17 @@ own** rules to what arrives:
   Only a person can let one in, by name or from a list they read
   ([git-bridge.md](git-bridge.md#keys-that-are-made-up)); the remote's journal
   says who and what. A host lets none in ([host.md](host.md)).
+- A file that everyone can read is refused where the rules in the same commit
+  say private or `never`, in any commit the remote does not have yet. `sc
+  commit` makes no such commit; a changed client can. What a branch there held
+  so before goes on, but gets onto no other branch. If a commit's own rules
+  cannot be read there (they are private, missing or make no sense), the last
+  ones before it that can are used, else those of the main line, but for files
+  that a person's yes in that commit names; with no rules at all it is taken,
+  since nobody there can tell. To a directory a person can let one in with
+  `--allow-exposure`; to a host nobody can. Not refused: a file
+  that a commit in the middle of a push shows under rules that were open then,
+  as on a branch from before they were closed.
 - `sc land` (the remote merges a branch by itself) refuses protected and
   held branches, and runs agent rules and freezes like any merge,
   fast-forwards included. For those, `sc queue` tests and lands branches in

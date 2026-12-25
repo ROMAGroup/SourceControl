@@ -150,6 +150,7 @@ impl Conn {
                         commits: 0,
                         objects: 0,
                         no_place: 0,
+                        yes_brought: vec![],
                     })
                 })
                 .await

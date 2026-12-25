@@ -250,6 +250,8 @@ pub const ACTS: &[&str] = &[
     "host.stop",
     "push",
     "pull",
+    "branch.remove",
+    "branch.restore",
 ];
 
 /// [`end`] for work that may be put back after it was given up: if the act

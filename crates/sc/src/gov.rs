@@ -542,6 +542,12 @@ impl Governance {
             .find(|f| f.branch == branch && (f.from_day..=f.to_day).contains(&day))
     }
 
+    /// The freezes that hold on `day`, of any branch.
+    pub fn freezes_on(&self, day: i64) -> impl Iterator<Item = &Freeze> {
+        let all = self.files().iter().flat_map(|g| &g.freezes);
+        all.filter(move |f| (f.from_day..=f.to_day).contains(&day))
+    }
+
     /// Whether `.sc-governance` names this path as a test file (`tests` lines).
     pub fn is_listed_test(&self, path: &str) -> bool {
         let mut globs = self.steering().iter().flat_map(|g| &g.tests);

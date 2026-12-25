@@ -121,6 +121,7 @@ fn forge_f(root: &Path, r: &Repo, base: &str, parents: &[String], n: u64) -> Str
         parents: parents.to_vec(),
         tree: tree_of(r, base),
         private: None,
+        replaces_private: false,
         message: format!("forged {n}"),
         by: By::default(),
         time: n,

@@ -5,6 +5,8 @@ mod hosted;
 mod programs;
 
 use programs::*;
+use sc::host::{Client, HostError};
+use sc::sync::{Ask, Changed, FaultKind};
 use serde_json::Value;
 use std::path::Path;
 
@@ -188,6 +190,83 @@ fn t118_a_private_name_never_reaches_the_host() {
         "public **\nprivate design/**\nprivate art/**\n",
     );
     assert!(ada.sc(&["unlock", "art/hero.txt"]).contains("unlocked"));
+}
+
+/// Asks the host as `c`, but without the checks that `sc` makes first.
+fn raw(c: &Computer, ask: &Ask) -> Result<Vec<String>, HostError> {
+    let known: sc::hosts::Known = serde_json::from_value(c.known()["studio"].clone()).unwrap();
+    let way = known.way().unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let mut c = Client::through(&way, Some(known.token.clone())).await?;
+        Ok(c.ask::<Changed>(ask).await?.paths)
+    })
+}
+
+/// A client of one's own does not ask the rules before it names a file. The
+/// host does, by those of its main line.
+#[test]
+fn t118_the_host_itself_takes_no_lock_on_a_private_path() {
+    let (mut w, ada, _bob) = two();
+    let lock = |paths: &[&str]| Ask::Lock {
+        repository: "game".into(),
+        paths: paths.iter().map(ToString::to_string).collect(),
+        note: String::new(),
+    };
+    for paths in [
+        &["design/secret-boss.txt"][..],
+        &["art/hero.txt", "design/secret-boss.txt"],
+        &["design"],
+    ] {
+        match raw(&ada, &lock(paths)) {
+            Err(HostError::Fault(f)) => {
+                assert_eq!(f.kind, FaultKind::Refused, "{f:?}");
+                assert!(f.message.contains("not public"), "{f:?}");
+            }
+            r => panic!("{paths:?}: {r:?}"),
+        }
+    }
+    assert!(locks(&ada).is_empty(), "all or nothing");
+    // The same way in works for what is public.
+    assert_eq!(
+        raw(&ada, &lock(&["art/hero.txt"])).unwrap(),
+        ["art/hero.txt"]
+    );
+    w.stop();
+    assert!(!holds(&w.root.join("data"), "secret-boss"));
+    w.run();
+}
+
+/// Somebody without the private files opens the rules, so the host's say
+/// nothing against the name any more. The file is still private in the commit
+/// that ada has, and only she can see that: her `sc` does not send the name.
+#[test]
+fn t118_a_file_that_is_still_private_is_not_named_after_the_rules_were_opened() {
+    let (mut w, ada, bob) = two();
+    ada.sc(&["private", "setup", "--no-recovery"]);
+    ada.write("design/secret-boss.txt", "x");
+    ada.work("b.txt");
+    bob.sc(&["pull"]);
+    bob.write(".sc-visibility", "public **\n");
+    bob.sc(&["commit", "-m", "open", "--skip-private", "--allow-exposure"]);
+    bob.sc(&["push"]);
+    ada.sc(&["pull"]);
+    assert_eq!(ada.read(".sc-visibility"), "public **\n");
+    for args in [
+        &["lock", "design/secret-boss.txt"][..],
+        &["lock", "art/hero.txt", "design/secret-boss.txt"],
+    ] {
+        let said = text(&ada.attempt(args));
+        assert!(said.contains("private in the current commit"), "{said}");
+    }
+    assert_eq!(
+        ada.sc(&["unlock", "design/secret-boss.txt"]).trim(),
+        "nothing was locked"
+    );
+    assert!(locks(&ada).is_empty());
+    w.stop();
+    assert!(!holds(&w.root.join("data"), "secret-boss"));
+    w.run();
 }
 
 #[test]

@@ -2,12 +2,12 @@
 //! sign in, ask. Used by `sc` for `sc://` remotes and by `sc-host` to look
 //! after a running host.
 
+use crate::heard::Answer;
 use crate::packet::{Frame, Kind};
 use crate::repo::Records;
 use crate::sync::{self, Ask, Fault, FaultKind, Hello, PROTOCOL, Welcome};
 use crate::transport::{self, Framed, TransportError};
 use rustls::pki_types::CertificateDer;
-use serde::de::DeserializeOwned;
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::time::timeout;
@@ -191,14 +191,15 @@ impl Client {
         Ok(c)
     }
 
-    /// Asks and waits for the answer.
-    pub async fn ask<T: DeserializeOwned>(&mut self, ask: &Ask) -> Result<T, HostError> {
+    /// Asks and waits for the answer, which is fit to be shown and used
+    /// ([`crate::heard`]).
+    pub async fn ask<T: Answer>(&mut self, ask: &Ask) -> Result<T, HostError> {
         self.stream = self.stream.wrapping_add(1).max(1);
         self.same(ask).await
     }
 
     /// Asks as part of the request under way.
-    pub(crate) async fn same<T: DeserializeOwned>(&mut self, ask: &Ask) -> Result<T, HostError> {
+    pub(crate) async fn same<T: Answer>(&mut self, ask: &Ask) -> Result<T, HostError> {
         self.exchange(Kind::Ask, Kind::Answer, self.stream, ask)
             .await
     }
@@ -259,7 +260,7 @@ impl Client {
         }
     }
 
-    async fn exchange<A: serde::Serialize, T: DeserializeOwned>(
+    async fn exchange<A: serde::Serialize, T: Answer>(
         &mut self,
         send: Kind,
         want: Kind,
@@ -267,6 +268,12 @@ impl Client {
         v: &A,
     ) -> Result<T, HostError> {
         let f = sync::frame(send, stream, v).map_err(TransportError::from)?;
+        // Nothing was asked: it can only say why it ends the connection, and
+        // that may be lost once it gets a request on one that it closed.
+        if self.io.arrived().await {
+            self.receive().await?;
+            return Err(HostError::Strange("an answer to nothing"));
+        }
         // A host that says no at once may close before all of it is sent; its
         // reason is still there to read.
         let sent = self.io.send(&f).await;
@@ -279,7 +286,10 @@ impl Client {
         if got.kind != want || got.stream != stream {
             return Err(HostError::Strange("an answer to something else"));
         }
-        sync::read(&got).ok_or(HostError::Strange("an answer that does not read"))
+        let got: Option<T> = sync::read(&got);
+        got.ok_or("an answer that does not read")
+            .and_then(T::heard)
+            .map_err(HostError::Strange)
     }
 
     /// The next message, a long answer whole; a fault from the host is an
@@ -322,7 +332,7 @@ fn printable(mut f: Fault) -> Fault {
     f.message = f
         .message
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !crate::text::is_hidden(*c))
         .take(1000)
         .collect();
     f
@@ -338,7 +348,7 @@ mod tests {
     fn t345_a_hosts_words_are_plain_text_and_not_many() {
         let says = |s: &str| printable(Fault::new(FaultKind::Refused, s)).message;
         assert_eq!(
-            says("no\u{1b}[2J\u{1b}]0;x\u{7} room\r\n\u{9b}1m\0\u{7f}é"),
+            says("no\u{1b}[2J\u{1b}]0;x\u{7} room\r\n\u{9b}1m\0\u{7f}\u{202e}\u{2028}\u{200b}é"),
             "no[2J]0;x room1mé"
         );
         assert_eq!(says(&"é".repeat(5000)), "é".repeat(1000));

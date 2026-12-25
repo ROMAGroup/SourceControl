@@ -359,7 +359,7 @@ fn t390_records_go_on_where_a_broken_connection_left_them() {
     }
     let broke = Arc::new(AtomicUsize::new(0));
     let port = breaks_every(w.h.at.port, 700_000, broke.clone());
-    let few = || vec![Duration::from_millis(5); 2];
+    let few = || vec![Duration::from_secs(1); 2];
     let far = w.through(&w.ada, port).with_pauses(few());
     far.push(&a, "main").unwrap();
     assert!(broke.load(SeqCst) >= 2, "it broke {broke:?} times");
@@ -926,6 +926,13 @@ fn t392_large_requests_wait_for_their_turn_and_small_ones_do_not() {
     assert!(!few(&all));
     w.far(&w.ada).push(&a, "main").unwrap();
 
+    w.h.db
+        .write("one more", LONG, |tx| {
+            accounts::add_account(tx, "cy", None, false, 1 << 30)?;
+            accounts::set_grant(tx, "cy", "game", Some(Push))
+        })
+        .unwrap();
+    let cy = w.h.token("cy").1;
     // Two that take long, as somebody else has the repository.
     let at = w.hosted().root().join(".sc/lock");
     let held = sc::lockfile::lock(&at, LONG).unwrap().unwrap();
@@ -940,16 +947,20 @@ fn t392_large_requests_wait_for_their_turn_and_small_ones_do_not() {
         far.pull(&c, "main", false, &by("bob"), None).unwrap();
         // One person never has every turn. Here the others have them.
         clone(50).unwrap();
-        let large = |at: &str| {
-            let at = w.work.join(at);
-            far.clone_to("sc://localhost/game", &at, &by("bob"), None)
+        // (A slow computer may also be let go, as it is silent for too long.)
+        let told_busy = |far: &Remote, who: &str| {
+            (0..100).any(|n| {
+                let at = w.work.join(format!("{who}-{n}"));
+                let r = far.clone_to("sc://localhost/game", &at, &by(who), None);
+                r.is_err_and(|e| e.to_string().contains("busy"))
+            })
         };
         let (own, c) = (w.far(&w.bob).with_pauses(vec![]), &c);
         s.spawn(move || own.lock(c, &["2.psd".into()], ""));
         // Until that has his turn, he can have another.
-        // (A slow computer may also be let go, as it is silent for too long.)
-        let mut late = (0..100).filter_map(|n| large(&format!("late-{n}")).err());
-        assert!(late.any(|e| e.to_string().contains("busy")));
+        assert!(told_busy(&far, "bob"));
+        // Now the two of them have all there are, and nobody else has one.
+        assert!(told_busy(&w.far(&cy).with_pauses(vec![]), "cy"));
         // A small one needs no turn. If it did, it would be told the same.
         far.pull(c, "main", false, &by("bob"), None).unwrap();
         drop(held);

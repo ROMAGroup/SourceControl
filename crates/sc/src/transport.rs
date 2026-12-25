@@ -8,7 +8,9 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -158,13 +160,37 @@ pub async fn connect(
     Ok(Framed::new(tls))
 }
 
-/// Accepts the TLS handshake on an incoming connection.
+/// How long, and how much, a peer that was refused is still heard.
+const HEARD_FOR: Duration = Duration::from_secs(1);
+const HEARD: u64 = 64 * 1024;
+
+/// Reads what a peer still sends, and forgets it, until it closes its side:
+/// `most` bytes at most. Whoever closes a connection with something unread
+/// resets it, and on Windows the peer then loses what was said to it last,
+/// such as why it is refused.
+async fn hear_out(io: impl AsyncRead + Unpin, most: u64) {
+    let _ = tokio::io::copy(&mut io.take(most), &mut tokio::io::sink()).await;
+}
+
+/// Accepts the TLS handshake on an incoming connection. One that is refused
+/// takes a second longer at most ([`hear_out`]).
 pub async fn accept(
     tcp: tokio::net::TcpStream,
     cfg: Arc<ServerConfig>,
 ) -> Result<Framed<tokio_rustls::server::TlsStream<tokio::net::TcpStream>>, TransportError> {
     tcp.set_nodelay(true)?;
-    let tls = tokio_rustls::TlsAcceptor::from(cfg).accept(tcp).await?;
+    let accept = tokio_rustls::TlsAcceptor::from(cfg).accept(tcp);
+    let tls = match accept.into_fallible().await {
+        Ok(tls) => tls,
+        Err((e, mut tcp)) => {
+            let gone = async {
+                let _ = tcp.shutdown().await;
+                hear_out(&mut tcp, HEARD).await;
+            };
+            let _ = tokio::time::timeout(HEARD_FOR, gone).await;
+            return Err(e.into());
+        }
+    };
     if tls.get_ref().1.alpn_protocol() != Some(ALPN) {
         return Err(tls_err("client did not offer protocol sc/1"));
     }
@@ -177,6 +203,8 @@ pub struct Framed<S> {
     io: S,
     idle: Duration,
     out: Vec<u8>,
+    /// The first byte of the next frame, when [`Framed::arrived`] found it.
+    early: Option<u8>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Framed<S> {
@@ -186,6 +214,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Framed<S> {
             io,
             idle: Duration::from_secs(60),
             out: Vec::new(),
+            early: None,
         }
     }
 
@@ -230,12 +259,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Framed<S> {
         let mut h = [0u8; HEADER_LEN];
         // A clean close is EOF before the first header byte. EOF inside a
         // header or payload is an error: the peer cut a frame short.
-        let first = match tokio::time::timeout(self.idle, self.io.read(&mut h[..1])).await {
-            Err(_) => return Err(TransportError::Timeout),
-            Ok(r) => r?,
-        };
-        if first == 0 {
-            return Ok(None);
+        if let Some(b) = self.early.take() {
+            h[0] = b;
+        } else {
+            let first = tokio::time::timeout(self.idle, self.io.read(&mut h[..1])).await;
+            if first.map_err(|_| TransportError::Timeout)?? == 0 {
+                return Ok(None);
+            }
         }
         match tokio::time::timeout(self.idle, self.io.read_exact(&mut h[1..])).await {
             Err(_) => return Err(TransportError::Timeout),
@@ -244,6 +274,38 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Framed<S> {
             }
         }
         Ok(Some(packet::parse_header(&h)?))
+    }
+
+    /// Whether the peer said something already, or closed: then
+    /// [`Framed::recv`] tells what, without waiting for it. Asked before
+    /// something is sent to a peer that closes a connection by itself: on
+    /// Windows, sending to one that did loses what it said last.
+    pub async fn arrived(&mut self) -> bool {
+        for again in [true, false] {
+            if self.early.is_some() {
+                return true;
+            }
+            let mut b = [0u8; 1];
+            let io = &mut self.io;
+            let got = std::future::poll_fn(|cx| {
+                let mut b = tokio::io::ReadBuf::new(&mut b);
+                Poll::Ready(match Pin::new(&mut *io).poll_read(cx, &mut b) {
+                    Poll::Ready(r) => Some(r.map(|()| b.filled().first().copied())),
+                    Poll::Pending => None,
+                })
+            })
+            .await;
+            match got {
+                Some(Ok(Some(b))) => self.early = Some(b),
+                // Closed, or broken: that is there to be read again.
+                Some(_) => return true,
+                // The runtime looks at the network only now and then; this
+                // makes it.
+                None if again => tokio::task::yield_now().await,
+                None => {}
+            }
+        }
+        self.early.is_some()
     }
 
     /// The second half: the payload that belongs to the header just received.
@@ -272,6 +334,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Framed<S> {
     /// Closes the write side.
     pub async fn shutdown(&mut self) -> Result<(), TransportError> {
         self.io.shutdown().await?;
+        Ok(())
+    }
+
+    /// Closes the write side after a last word, and hears the peer out, up to
+    /// `most` bytes, so that the word arrives. Until the peer closes its side:
+    /// the caller sets a limit in time.
+    pub async fn part(&mut self, most: u64) -> Result<(), TransportError> {
+        self.shutdown().await?;
+        hear_out(&mut self.io, most).await;
         Ok(())
     }
 }

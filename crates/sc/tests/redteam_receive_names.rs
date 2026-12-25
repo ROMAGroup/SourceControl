@@ -6,6 +6,8 @@
 //! A client that skips its local checks is forged by writing objects and
 //! editing `.sc/refs.json`, as `redteam_integrity::rv_10_*` does.
 
+mod legacy;
+
 use sc::repo::{By, CommitOpts, Repo};
 use std::collections::BTreeMap;
 use std::fs;
@@ -127,7 +129,7 @@ impl Lab {
     /// build from before the check accepted it ("legacy history").
     fn legacy_main(&self, id: &str) {
         set_ref(&self.root, "main", id);
-        let _ = self.repo.push(&self.hub, "main", &person("p"), None, None); // copies objects
+        legacy::objects(&self.root, &self.hub);
         set_ref(&self.hub, "main", id);
     }
 

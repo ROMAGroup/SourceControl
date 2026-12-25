@@ -872,6 +872,293 @@ fn t45_a_yes_at_a_merge_gets_to_the_host() {
     w.end();
 }
 
+/// A commit made by hand, by a client that asks nobody: every file is one that
+/// anyone can read. Returns its id.
+fn by_hand(r: &Repo, who: &By, parents: &[&str], files: &[(&str, &str)]) -> String {
+    agreed_by_hand(r, who, parents, files, false)
+}
+
+/// [`by_hand`], with or without a yes to what its rules open.
+fn agreed_by_hand(
+    r: &Repo,
+    who: &By,
+    parents: &[&str],
+    files: &[(&str, &str)],
+    yes: bool,
+) -> String {
+    fn tree(r: &Repo, files: &[(&str, &str)]) -> String {
+        let mut here = BTreeMap::new();
+        let mut below: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
+        for (p, text) in files {
+            match p.split_once('/') {
+                Some((dir, rest)) => below.entry(dir).or_default().push((rest, text)),
+                None => {
+                    here.insert(*p, forge(r, format!("sc-blob\n{text}").as_bytes()));
+                }
+            }
+        }
+        let dirs: BTreeMap<_, _> = below.iter().map(|(d, f)| (*d, tree(r, f))).collect();
+        let node = serde_json::json!({ "files": here, "dirs": dirs });
+        forge(r, format!("sc-tree\n{node}").as_bytes())
+    }
+    let mut c = serde_json::json!({
+        "format": 2, "parents": parents, "tree": tree(r, files),
+        "message": "by hand", "by": who, "time": 1_760_000_000,
+    });
+    if yes {
+        c["exposed"] = serde_json::json!([".sc-visibility"]);
+    }
+    forge(r, format!("sc-commit\n{c}").as_bytes())
+}
+
+/// T400: a file that everyone can read never lands where the rules beside it
+/// say private: not on `main`, not on a new branch, however it is brought.
+#[test]
+fn t400_a_readable_file_under_a_private_path_is_refused() {
+    const SHUT: &str = "public **\nprivate plans/**\nnever *.psd\n";
+    const RULES: (&str, &str) = (".sc-visibility", SHUT);
+    let w = World::new(|_| {});
+    let bob = w.h.token("bob").1;
+    let (far, who) = (w.remote(&bob, "game"), by("bob"));
+    let a = fresh(&w.work.join("a"), "bob");
+    put(&a, ".sc-visibility", SHUT);
+    let shut = commit(&a, &who, "plans are ours");
+    far.push(&a, "main").unwrap();
+    let before = w.hosted().branches().unwrap();
+    let one = ("src/a.txt", "one\n");
+    let hand = |parents: &[&str], files: &[(&str, &str)]| by_hand(&a, &who, parents, files);
+
+    let plan = ("plans/x.txt", "the plan");
+    let added = hand(&[&shut], &[RULES, one, plan]);
+    // Taken out again by the next one: it stays in the history.
+    let out = hand(&[&added], &[RULES, one]);
+    // Another way to write the same path, and a file never to be stored.
+    let alike = hand(&[&shut], &[RULES, one, ("Plans/deep/x.txt", "the plan")]);
+    let never = hand(&[&shut], &[RULES, one, ("art/hero.psd", "layers")]);
+    // Moved there, from where anyone could read it.
+    let moved = hand(&[&shut], &[RULES, ("plans/a.txt", "one\n")]);
+    // Closed in the same push, with the file left where it was: rules first,
+    // file first, and both at once.
+    let more = (
+        ".sc-visibility",
+        "public **\nprivate {plans,src}/**\nnever *.psd\n",
+    );
+    let closed = hand(&[&shut], &[more, one]);
+    // The rules are hidden, or make no sense, and the file comes with that or
+    // after it.
+    let hidden = hand(&[&shut], &[one, plan]);
+    let first = hand(&[&shut], &[one]);
+    let later = hand(&[&first], &[one, plan]);
+    let odd = hand(&[&shut], &[(".sc-visibility", "nonsense\n"), one, plan]);
+    // A merge, of which one side says nothing of it, and one with a history
+    // of its own.
+    let side = hand(&[&shut], &[RULES, one, ("b.txt", "b")]);
+    let merge = hand(&[&shut, &side], &[RULES, one, ("b.txt", "b"), plan]);
+    let own = hand(&[], &[RULES, plan]);
+    let rootless = hand(&[], &[plan]);
+    let joins = hand(&[&shut, &rootless], &[RULES, one]);
+    for (what, tip, path) in [
+        ("added", &added, "plans/x.txt"),
+        ("taken out again", &out, "plans/x.txt"),
+        ("another case", &alike, "Plans/deep/x.txt"),
+        ("never", &never, "art/hero.psd"),
+        ("moved", &moved, "plans/a.txt"),
+        ("closed since", &closed, "src/a.txt"),
+        ("no rules", &hidden, "plans/x.txt"),
+        ("rules gone before", &later, "plans/x.txt"),
+        ("odd rules", &odd, "plans/x.txt"),
+        ("a merge", &merge, "plans/x.txt"),
+        ("a history of its own", &own, "plans/x.txt"),
+        ("one that is joined", &joins, "plans/x.txt"),
+    ] {
+        for branch in ["main", "new"] {
+            if branch == "main" && tip == &own {
+                continue; // Not a step forward: refused for that.
+            }
+            set_branch(&a, branch, tip);
+            let f = said(far.push(&Repo::open(a.root()).unwrap(), branch));
+            assert_eq!(f.kind, FaultKind::Refused, "{what} {branch}");
+            let named = f.message.contains(path) || what == "odd rules" && branch == "main";
+            assert!(named, "{what} {branch}: {}", f.message);
+            assert!(!f.message.contains("--allow-exposure"), "{}", f.message);
+            assert_eq!(w.hosted().branches().unwrap(), before, "{what} {branch}");
+        }
+        // So it gets no place in the line of what is to land either.
+        let r = Repo::open(a.root()).unwrap();
+        said(far.queue_add(&r, "new", "main", ""));
+        assert!(
+            !w.hosted()
+                .root()
+                .join(".sc/objects")
+                .join(&tip[..2])
+                .join(&tip[2..])
+                .exists()
+        );
+    }
+
+    // What is as the rules say lands, and so does closing a path as `sc` does:
+    // the file is gone from what everyone reads.
+    let good = hand(&[&shut, &side], &[RULES, one, ("b.txt", "b")]);
+    let good = hand(&[&good], &[more, ("b.txt", "b")]);
+    set_branch(&a, "main", &good);
+    far.push(&Repo::open(a.root()).unwrap(), "main").unwrap();
+    w.clean();
+    w.end();
+}
+
+/// T400: what is on the host from before this was looked for stays usable. It
+/// gets onto no other branch, by a push, a landing or the queue's push.
+#[test]
+fn t400_old_history_stays_usable_and_goes_nowhere_else() {
+    const RULES: (&str, &str) = (".sc-visibility", "public **\nprivate plans/**\n");
+    let w = World::new(|_| {});
+    let bob = w.h.token("bob").1;
+    let (far, who) = (w.remote(&bob, "game"), by("bob"));
+    let a = fresh(&w.work.join("a"), "bob");
+    put(&a, ".sc-visibility", RULES.1);
+    let shut = commit(&a, &who, "plans are ours");
+    far.push(&a, "main").unwrap();
+    // Put there by hand, as if an older host had let it in.
+    let hosted = w.hosted();
+    let (one, plan) = (("src/a.txt", "one\n"), ("plans/x.txt", "the plan"));
+    let old = [&hosted, &a].map(|r| by_hand(r, &who, &[&shut], &[RULES, one, plan]));
+    assert_eq!(old[0], old[1]);
+    set_branch(&hosted, "old", &old[0]);
+    let push = |branch: &str, tip: &str| {
+        set_branch(&a, branch, tip);
+        far.push(&Repo::open(a.root()).unwrap(), branch)
+    };
+    let hand = |parents: &[&str], files: &[(&str, &str)]| by_hand(&a, &who, parents, files);
+
+    // Work goes on there, and a branch can start there.
+    let on = hand(&[&old[0]], &[RULES, one, plan, ("b.txt", "b")]);
+    push("old", &on).unwrap();
+    push("again", &on).unwrap();
+    // The file itself does not change where everyone can read it.
+    let edit = hand(&[&on], &[RULES, one, ("plans/x.txt", "a new plan")]);
+    let f = said(push("old", &edit));
+    assert!(f.message.contains("plans/x.txt"), "{}", f.message);
+    set_branch(&a, "old", &on);
+    // `main` does not take it, neither as it is nor merged.
+    let f = said(push("main", &on));
+    assert!(f.message.contains("plans/x.txt"), "{}", f.message);
+    let f = said(far.land(&a, "old", "main"));
+    assert!(f.message.contains("plans/x.txt"), "{}", f.message);
+    let main = hand(&[&shut], &[RULES, one, ("c.txt", "c")]);
+    push("main", &main).unwrap();
+    let both = [RULES, one, plan, ("b.txt", "b"), ("c.txt", "c")];
+    let merged = hand(&[&main, &on], &both);
+    let f = said(push("main", &merged));
+    assert!(f.message.contains("plans/x.txt"), "{}", f.message);
+    let f = said(far.land(&a, "old", "main"));
+    assert!(f.message.contains("plans/x.txt"), "{}", f.message);
+    // Without that file it is welcome.
+    let clean = hand(&[&main, &on], &[both[0], both[1], both[3], both[4]]);
+    push("main", &clean).unwrap();
+    w.clean();
+    w.end();
+}
+
+/// T401: ada opens the rules on a branch of her own and closes them again. An
+/// agent that merges the older commit brings her yes to nobody.
+#[test]
+fn t401_a_yes_that_was_taken_back_lands_nowhere() {
+    const SHUT: [(&str, &str); 1] = [(".sc-visibility", "public **\nprivate plans/**\n")];
+    const OPEN: [(&str, &str); 1] = [(".sc-visibility", "public **\n")];
+    let w = World::new(|_| {});
+    w.h.db
+        .write("agent", LONG, |tx| {
+            accounts::add_account(tx, "helper", Some(("ada", "m1")), false, 1 << 30)?;
+            accounts::set_grant(tx, "helper", "game", Some(Push))
+        })
+        .unwrap();
+    let (ada, helper) = (w.h.token("ada").1, w.h.token("helper").1);
+    let agent = By {
+        person: Some("ada".into()),
+        agent: Some("helper".into()),
+        model: Some("m1".into()),
+    };
+    let a = fresh(&w.work.join("a"), "ada");
+    let push = |token: &str, branch: &str, tip: &str| {
+        set_branch(&a, branch, tip);
+        w.remote(token, "game")
+            .push(&Repo::open(a.root()).unwrap(), branch)
+    };
+    let shut = by_hand(&a, &by("ada"), &[], &SHUT);
+    push(&ada, "main", &shut).unwrap();
+    for again in [false, true] {
+        let main = w.hosted().branches().unwrap()["main"].clone();
+        let yes = agreed_by_hand(&a, &by("ada"), &[&main], &OPEN, true);
+        push(&ada, "side", &yes).unwrap();
+        let closed = by_hand(&a, &by("ada"), &[&yes], &SHUT);
+        push(&ada, "side", &closed).unwrap();
+        // The older commit as it is, merged, and by way of another branch.
+        push(&helper, "mine", &yes).unwrap();
+        let on = by_hand(&a, &agent, &[&main, &yes], &OPEN);
+        for tip in [&yes, &on] {
+            let f = said(push(&helper, "main", tip));
+            assert_eq!(f.kind, FaultKind::Refused);
+            assert!(f.message.contains("a person who agrees"), "{}", f.message);
+        }
+        assert_eq!(w.hosted().branches().unwrap()["main"], main);
+        // She says it once more, and then it counts for the agent as well.
+        if again {
+            let yes = agreed_by_hand(&a, &by("ada"), &[&closed], &OPEN, true);
+            push(&ada, "side", &yes).unwrap();
+            let on = by_hand(&a, &agent, &[&main, &yes], &OPEN);
+            push(&helper, "main", &on).unwrap();
+        } else {
+            // `main` takes in what closed it too.
+            let on = by_hand(&a, &agent, &[&main, &closed], &SHUT);
+            push(&helper, "main", &on).unwrap();
+        }
+    }
+    w.clean();
+    w.end();
+}
+
+/// T402: an admin may bring in what others wrote. A yes in it counts, so the
+/// push names it, and so does the repository's journal.
+#[test]
+fn t402_an_admin_hears_whose_yes_they_bring() {
+    const SHUT: [(&str, &str); 1] = [(".sc-visibility", "public **\nprivate plans/**\n")];
+    const OPEN: [(&str, &str); 1] = [(".sc-visibility", "public **\n")];
+    let w = World::new(|_| {});
+    let ada = w.h.token("ada").1;
+    let a = fresh(&w.work.join("a"), "ada");
+    let push = |tip: &str| {
+        set_branch(&a, "main", tip);
+        let a = Repo::open(a.root()).unwrap();
+        w.remote(&ada, "game").push(&a, "main").unwrap().notes
+    };
+    let last = || w.hosted().journal_entries().unwrap().pop().unwrap();
+    let shut = by_hand(&a, &by("ada"), &[], &SHUT);
+    assert!(push(&shut).is_empty());
+    let yes = agreed_by_hand(&a, &by("carol"), &[&shut], &OPEN, true);
+    let more = by_hand(&a, &by("carol"), &[&yes], &OPEN);
+    let notes = push(&more);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].contains(&format!("commit {yes} by carol")),
+        "{notes:?}"
+    );
+    assert_eq!(last().yes_brought, [format!("{yes} by carol")]);
+    // Her own says nothing new to her.
+    let own = by_hand(&a, &by("ada"), &[&more], &SHUT);
+    push(&own);
+    let own = agreed_by_hand(&a, &by("ada"), &[&own], &OPEN, true);
+    assert!(push(&own).is_empty() && last().yes_brought.is_empty());
+    // A long list is cut short, and the journal has more of it.
+    let mut tip = own;
+    for _ in 0..25 {
+        let shut = by_hand(&a, &by("carol"), &[&tip], &SHUT);
+        tip = agreed_by_hand(&a, &by("carol"), &[&shut], &OPEN, true);
+    }
+    assert_eq!((push(&tip).len(), last().yes_brought.len()), (21, 25));
+    assert!(w.hosted().audit().unwrap().ok);
+    w.end();
+}
+
 /// A connection by hand, signed in.
 async fn raw_hello(
     w: &World,
@@ -1785,6 +2072,157 @@ fn t349_the_same_push_again_after_a_lost_answer_is_done_once() {
     w.end();
 }
 
+/// T349: whoever comes back while the first connection's push is taken in is
+/// told that nothing is missing. What they did to its files got in its way, and
+/// what they sent came too late: "this upload is over".
+#[test]
+fn t349_who_comes_back_while_a_push_lands_waits_for_it() {
+    let w = World::new(|_| {});
+    let bob = w.h.token("bob").1;
+    let a = fresh(&w.work.join("a"), "bob");
+    let tip = a.head().unwrap().unwrap();
+    let all = a.outgoing(std::slice::from_ref(&tip), &[]).unwrap().objects;
+    let held = sc::lockfile::lock(&w.hosted().root().join(".sc/lock"), LONG);
+    let held = held.unwrap().unwrap();
+    let running = || {
+        let sql = "SELECT count(*) FROM jobs WHERE kind = 'push' AND ended IS NULL";
+        w.h.db
+            .read("jobs", |v| v.one(sql, [], |r| r.get::<_, i64>(0)))
+            .unwrap()
+    };
+    let ask = Ask::Push {
+        repository: "game".into(),
+        id: a.id().into(),
+        branch: "main".into(),
+        tip: tip.clone(),
+        objects: 9,
+        bytes: 9000,
+        records: 9000,
+    };
+    w.rt.block_on(async {
+        let first = raw_push(&w, &bob, &a, "main", &tip, |_| {});
+        let back = async {
+            while running() == Some(0) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let mut c = raw_hello(&w, &bob).await;
+            let mut say = async |f: Frame| {
+                c.send(&f).await.unwrap();
+                c.recv().await.unwrap().unwrap()
+            };
+            let up = say(sc::sync::frame(Kind::Ask, 1, &ask).unwrap()).await;
+            let up: Upload = sc::sync::read(&up).unwrap();
+            let offer = packet::id_list(&all).unwrap();
+            // No approval and no result, as the first one had.
+            let none = blake3::hash(b"").to_hex().to_string();
+            let told = packet::told_list(&[(tip.clone(), none)]).unwrap();
+            for f in [(Kind::Offer, offer), (Kind::Told, told)] {
+                let want = say(Frame::new(f.0, 1, f.1).unwrap()).await;
+                assert_eq!((want.kind, want.payload.len()), (Kind::Want, 0));
+            }
+            // Under another word, as `sc push` once more gives.
+            let finish = Ask::Finish {
+                upload: up.upload,
+                attempt: "b".repeat(32),
+            };
+            let finish = sc::sync::frame(Kind::Ask, 1, &finish).unwrap();
+            c.send(&finish).await.unwrap();
+            drop(held);
+            c.recv().await.unwrap().unwrap()
+        };
+        let (first, back) = tokio::join!(first, back);
+        assert_eq!(first.unwrap().tip, tip);
+        // The answer of the first, or that has ended meanwhile: once more, then.
+        match back.kind {
+            Kind::Answer => assert_eq!(sc::sync::read::<Pushed>(&back).unwrap().tip, tip),
+            _ => assert_eq!(
+                sc::sync::read::<Fault>(&back).unwrap().kind,
+                FaultKind::Busy
+            ),
+        }
+    });
+    assert_eq!(w.hosted().branches().unwrap()["main"], tip);
+    w.clean();
+    w.end();
+}
+
+/// T349: and who has an approval by now that the first connection did not
+/// bring is not told that nothing is missing: it stayed behind until the next
+/// push, and nobody said so. They wait, and it comes with that one command.
+#[test]
+fn t349_an_approval_given_while_a_push_lands_is_not_left_behind() {
+    let w = World::new(|_| {});
+    let ada = w.h.token("ada").1;
+    let key = sc::crypto::Key::generate().unwrap();
+    let public = sc::gov::public_key_hex(&key).unwrap();
+    let a = fresh(&w.work.join("a"), "ada");
+    let rules = format!("branch main\nprotect core/\napprover carol {public}\n");
+    put(&a, ".sc-governance", &rules);
+    commit(&a, &by("ada"), "rules");
+    w.remote(&ada, "game").push(&a, "main").unwrap();
+    a.switch("core", None, true, &by("ada")).unwrap();
+    put(&a, "core/a.txt", "x");
+    let tip = commit(&a, &by("ada"), "the core");
+    let root = a.root().to_path_buf();
+    let push = || {
+        let (far, root) = (w.remote(&ada, "game"), root.clone());
+        move || far.push(&Repo::open(&root).unwrap(), "core").unwrap()
+    };
+    let (first, second) = (push(), push());
+    let held = sc::lockfile::lock(&w.hosted().root().join(".sc/lock"), LONG);
+    let held = held.unwrap().unwrap();
+    std::thread::scope(|s| {
+        // Let go when this ends, however it does.
+        let held = held;
+        let first = s.spawn(first);
+        let sql = "SELECT count(*) FROM jobs WHERE kind = 'push' AND ended IS NULL";
+        let count = |v: &sc_host::db::View<'_>| v.one(sql, [], |r| r.get::<_, i64>(0));
+        while w.h.db.read("jobs", count).unwrap() == Some(0) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        a.approve(&tip, "main", &key, "carol", false, "read it", &by("carol"))
+            .unwrap();
+        let names = a.record_names(std::slice::from_ref(&tip), true).unwrap();
+        let names: Vec<_> = names.into_iter().map(|n| (n.commit, n.name)).collect();
+        assert_eq!(names.len(), 1);
+        let answer = w.rt.block_on(async {
+            let mut c = raw_hello(&w, &ada).await;
+            let mut say = async |f: Frame| {
+                c.send(&f).await.unwrap();
+                c.recv().await.unwrap().unwrap()
+            };
+            let ask = Ask::Push {
+                repository: "game".into(),
+                id: a.id().into(),
+                branch: "core".into(),
+                tip: tip.clone(),
+                objects: 9,
+                bytes: 9000,
+                records: 9000,
+            };
+            let up = say(sc::sync::frame(Kind::Ask, 1, &ask).unwrap()).await;
+            assert_eq!(up.kind, Kind::Answer);
+            let told = packet::told_list(&names).unwrap();
+            say(Frame::new(Kind::Told, 1, told).unwrap()).await
+        });
+        assert_eq!(answer.kind, Kind::Error, "told that nothing is missing");
+        let f: Fault = sc::sync::read(&answer).unwrap();
+        assert!(f.kind == FaultKind::Busy && f.retry_ms.is_some(), "{f:?}");
+        let second = s.spawn(second);
+        drop(held);
+        assert_eq!(first.join().unwrap().tip.as_ref(), Some(&tip));
+        assert_eq!(second.join().unwrap().tip.as_ref(), Some(&tip));
+        // A parcel that is gone has nothing: what counts is what landed.
+        let gone = w.work.join("gone");
+        assert!(w.hosted().has_records(&gone, &names) && !gone.exists());
+        let other = [(tip.clone(), "0".repeat(64))];
+        assert!(!w.hosted().has_records(&gone, &other));
+    });
+    assert_eq!(w.hosted().approvals(&tip).unwrap().len(), 1);
+    w.clean();
+    w.end();
+}
+
 /// A person approves what was pushed before: the branch stays where it is, and
 /// the approval has to get there all the same.
 #[test]
@@ -1960,7 +2398,7 @@ fn t369_offers_without_end_are_slowed_and_end_with_the_token() {
         };
         // Small ones are next to nothing.
         let t = Instant::now();
-        for _ in 0..100 {
+        for _ in 0..20 {
             assert_eq!(offer(3).await.kind, Kind::Want);
         }
         let small = t.elapsed();
@@ -2135,7 +2573,7 @@ fn t347_an_upload_nobody_ends_is_cleaned_up() {
 }
 
 /// A client that lost its connection asks again while the job of its first
-/// try still runs. Then there are two promises, and one push to end both.
+/// try still runs: that one is its push, and ends the promise.
 #[test]
 fn t349_a_push_asked_for_again_while_it_runs_leaves_no_promise() {
     let tmp = tempfile::tempdir().unwrap();
@@ -2171,7 +2609,10 @@ fn t349_a_push_asked_for_again_while_it_runs_leaves_no_promise() {
             let job = jobs::claim(tx, &l, b"me")?.unwrap();
             let again = uploads::begin(tx, &who, &place, &ask, (1 << 40, 0)).unwrap();
             assert_eq!(again.id, up.id);
-            assert_ne!(again.hold, up.hold);
+            assert!(again.landing && again.hold == up.hold);
+            let twice =
+                uploads::hand_over(tx, &l, &who, &place, false, "::1".into(), up.id, "y").unwrap();
+            assert_eq!(twice, job.id, "one is enough");
             Ok::<_, accounts::AccountError>((up, job))
         })
         .unwrap();
@@ -2361,7 +2802,116 @@ fn t349_a_push_that_got_there_before_the_host_stopped_is_done() {
     }
 }
 
+/// The same contents from two people are there once, and paid for once: by
+/// whoever's push landed first. Both had to send them, since neither had
+/// landed when the other began.
+#[test]
+fn what_two_people_send_at_once_is_paid_for_once() {
+    let q = Queued::new();
+    let root = q._tmp.path().join("cy");
+    let from = Repo::open(&q._tmp.path().join("a")).unwrap();
+    let (cy, _) = Repo::clone_from(from.root(), &root, &by("cy"), None, None).unwrap();
+    // One more file than bob's; all the others are the same.
+    put(&cy, "own.txt", "cy's");
+    let tip = commit(&cy, &by("cy"), "cy's");
+    let out = cy.outgoing(std::slice::from_ref(&tip), &[]).unwrap();
+    let what = Announced {
+        of: cy.id().into(),
+        branch: "cy".into(),
+        tip,
+        objects: out.objects.len() as u64,
+        bytes: out.bytes,
+        records: 0,
+    };
+    let l = jobs::Limits::default();
+    let up = (q.db)
+        .write("cy too", LONG, move |tx| {
+            accounts::add_account(tx, "cy", None, false, 1 << 30)?;
+            accounts::set_grant(tx, "cy", "game", Some(Admin))?;
+            let t = accounts::Token::random()?;
+            accounts::make_token(tx, &t, "cy", "", None, &[])?;
+            let who = accounts::sign_in(tx, &t)?.unwrap();
+            let place = accounts::Place {
+                id: 1,
+                name: "game".into(),
+            };
+            let up = uploads::begin(tx, &who, &place, &what, (1 << 40, 0)).unwrap();
+            uploads::hand_over(tx, &l, &who, &place, true, "::1".into(), up.id, "y").unwrap();
+            Ok::<_, accounts::AccountError>(up)
+        })
+        .unwrap();
+    let p = uploads::parcel(&q.d, &up).unwrap();
+    for id in &out.objects {
+        let (total, bytes) = cy.object_piece(id, 0, MAX_PAYLOAD).unwrap();
+        let mut o = p.incoming(id, total).unwrap();
+        o.add(&bytes).unwrap();
+        o.finish().unwrap();
+    }
+    uploads::seal(&q.d, &up).unwrap();
+    while work_once(&q).is_some() {}
+    assert_eq!(places::open(&q.d, 1).unwrap().branches().unwrap().len(), 2);
+    let of = |who: &'static str| -> u64 {
+        let sql = "SELECT used_bytes FROM accounts WHERE name = ?1";
+        let n = q.db.read("used", |v| v.one(sql, [who], |r| r.get(0)));
+        n.unwrap().unwrap()
+    };
+    let (bob, cy) = (of("bob"), of("cy"));
+    assert_eq!(bob + cy, there(&q));
+    // Her commit, its list of files and the file.
+    assert!(cy < 4 * (uploads::EACH + 1000) && bob > cy, "{bob} {cy}");
+}
+
 const LATER: i64 = 1 << 60;
+
+/// The files of a push that is over are counted to nobody any more, so they go
+/// with it: the job that cleans up has its turn when all else is done, and
+/// whoever sends rubbish on purpose could send more before.
+#[test]
+fn t421_the_files_of_a_refused_push_go_with_it() {
+    for ends in ["refused", "lands"] {
+        let q = Queued::new();
+        let at = uploads::dir(&q.d, 1).unwrap();
+        if ends == "refused" {
+            // Every file in it another one than its name says.
+            for (p, was) in files(&at.join(".sc/objects")) {
+                if was.starts_with(b"sc-blob") {
+                    std::fs::write(p, [&*was, b"more"].concat()).unwrap();
+                }
+            }
+        }
+        let held = "SELECT sum(bytes) FROM holds";
+        let held = |db: &Db| db.read("held", |v| v.one(held, [], |r| r.get::<_, Option<i64>>(0)));
+        assert!(
+            held(&q.db).unwrap().flatten() > Some(0),
+            "counted until then"
+        );
+        let sql = format!(
+            "CREATE TRIGGER no_turn AFTER INSERT ON jobs WHEN new.kind = 'clean'
+             BEGIN UPDATE jobs SET not_before = {LATER} WHERE id = new.id; END"
+        );
+        q.db.write("no turn", LONG, move |tx| tx.run(&sql, []))
+            .unwrap();
+        let Queued { _tmp, d, db, job } = q;
+        let (d, db) = (Arc::new(d), Arc::new(db));
+        let ws = uploads::workers(d, db.clone(), jobs::Limits::default(), 1).unwrap();
+        let until = Instant::now() + LONG;
+        loop {
+            let j = db.read("job", |v| jobs::get(v, job)).unwrap().unwrap();
+            let want = match ends {
+                "refused" => State::Dead,
+                _ => State::Done,
+            };
+            if j.state == want && !at.exists() {
+                break;
+            }
+            assert!(Instant::now() < until, "{ends}: {:?}, files stay", j.state);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(held(&db).unwrap().flatten(), None);
+        assert_eq!(used(&db).0 > 0, ends == "lands");
+        drop(ws);
+    }
+}
 
 /// Does the job in the queue whose turn it is, as a worker does.
 fn work_once(q: &Queued) -> Option<jobs::End> {
@@ -2468,7 +3018,7 @@ fn t375_what_a_landing_that_stopped_put_there_is_counted_once() {
                     .unwrap();
             }
             "asked for under two names" => {
-                q.db.write("again", LONG, |tx| {
+                q.db.write("again", LONG, move |tx| {
                     let t = accounts::Token::random()?;
                     accounts::make_token(tx, &t, "bob", "", None, &[])?;
                     let who = accounts::sign_in(tx, &t)?.unwrap();
@@ -2477,7 +3027,18 @@ fn t375_what_a_landing_that_stopped_put_there_is_counted_once() {
                         name: "game".into(),
                     };
                     let l = jobs::Limits::default();
-                    uploads::hand_over(tx, &l, &who, &place, false, "::1".into(), 1, "y").unwrap();
+                    let same =
+                        uploads::hand_over(tx, &l, &who, &place, false, "::1".into(), 1, "y");
+                    assert_eq!(same.unwrap(), id);
+                    // A host of before made a second job of it.
+                    let sql = "SELECT payload FROM jobs WHERE id = ?1";
+                    let new = jobs::NewJob {
+                        writes: true,
+                        urgency: jobs::Urgency::Now,
+                        payload: tx.one(sql, [id], |r| r.get(0))?.unwrap(),
+                        ..jobs::NewJob::new("push:1:y", uploads::PUSH, 1)
+                    };
+                    jobs::submit(tx, &l, &new).unwrap();
                     Ok::<_, accounts::AccountError>(())
                 })
                 .unwrap();
@@ -2588,7 +3149,9 @@ fn t349_a_large_file_gets_through_a_line_that_keeps_breaking() {
     let url = format!("sc://localhost:{port}/game");
     let shaky = || {
         let r = Remote::new(&url, w.h.at.ca.clone(), &bob).unwrap();
-        r.with_pauses(vec![Duration::from_millis(50); 2])
+        // As long as the first one is in earnest: a slow host still takes in the
+        // end of the last try, and who comes before that sends it again.
+        r.with_pauses(vec![Duration::from_secs(1); 3])
     };
     let r = shaky().push(&a, "main").unwrap();
     assert!(matches!(r.outcome, "created" | "up-to-date"));

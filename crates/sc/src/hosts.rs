@@ -73,6 +73,22 @@ impl Known {
     }
 }
 
+/// Addresses one host may have. Each connection tries all of them, one after
+/// the other: with an invite that names thousands, a stranger could have a
+/// member's computer knock at as many doors, behind their firewall too.
+pub const ADDRESSES: usize = 8;
+
+/// Refuses more than that.
+pub fn check_many(at: &[String]) -> Result<()> {
+    if at.len() > ADDRESSES {
+        return Err(bad(format!(
+            "a host has {ADDRESSES} addresses at most, not {}",
+            at.len()
+        )));
+    }
+    Ok(())
+}
+
 /// Reads `name`, `name:port`, `192.0.2.1`, `[2001:db8::1]:port` or
 /// `2001:db8::1`.
 pub fn address(s: &str) -> Result<(String, u16)> {
@@ -151,6 +167,7 @@ impl Invite {
         if i.at.is_empty() {
             return Err(no());
         }
+        check_many(&i.at)?;
         Ok(i)
     }
 }
@@ -328,7 +345,7 @@ pub fn join(invite: &Invite, name: &str, label: Option<String>) -> Result<String
 }
 
 /// Asks the joined host `name` something.
-pub fn ask<T: serde::de::DeserializeOwned>(name: &str, ask: &Ask) -> Result<T> {
+pub fn ask<T: crate::heard::Answer>(name: &str, ask: &Ask) -> Result<T> {
     let k = find(name)?.ok_or_else(|| bad(format!("no host named {name:?} was joined here")))?;
     let way = k.way()?;
     block(async {
@@ -354,7 +371,7 @@ pub fn try_each(name: &str) -> Result<Vec<(String, std::result::Result<u128, Str
             out.push((
                 said.clone(),
                 got.map(|_| began.elapsed().as_millis())
-                    .map_err(|e| e.to_string()),
+                    .map_err(|e| crate::text::plain(&e.to_string(), 200)),
             ));
         }
         Ok(out)
@@ -479,6 +496,22 @@ mod tests {
             "me@a",
         ] {
             assert!(address(no).is_err(), "{no}");
+        }
+    }
+
+    #[test]
+    fn t414_an_invite_sends_nobody_to_very_many_addresses() {
+        let invite = |n: usize| Invite {
+            name: "studio".into(),
+            at: (0..n).map(|k| format!("192.0.2.{k}:{}", k + 1)).collect(),
+            tls_name: "sc-host".into(),
+            ca: "x".into(),
+            code: "sct_x".into(),
+        };
+        assert!(Invite::read(&invite(ADDRESSES).text()).is_ok());
+        for n in [ADDRESSES + 1, 200] {
+            let e = Invite::read(&invite(n).text()).err().unwrap();
+            assert!(e.to_string().contains("at most"), "{e}");
         }
     }
 
