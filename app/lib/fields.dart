@@ -100,8 +100,12 @@ class Field extends StatefulWidget {
     this.showLabel = true,
     this.hint,
     this.lines = 1,
+    this.wish = 0,
   });
   final String id, label, text;
+
+  /// Another number than before: write here now, over what it holds.
+  final int wish;
 
   /// How tall it grows. With more than one, Enter starts a new line and
   /// Ctrl+Enter submits.
@@ -140,7 +144,17 @@ class _FieldState extends State<Field> {
       if (_text.text != widget.text) widget.onChanged(_text.text);
     });
     _focus.addListener(() => setState(() {}));
+    if (widget.wish > 0) _write();
   }
+
+  void _write() => WidgetsBinding.instance.addPostFrameCallback((_) {
+    if (!mounted) return;
+    _focus.requestFocus();
+    _text.selection = TextSelection(
+      baseOffset: 0,
+      extentOffset: _text.text.length,
+    );
+  });
 
   @override
   void didUpdateWidget(Field old) {
@@ -157,6 +171,7 @@ class _FieldState extends State<Field> {
         }
       });
     }
+    if (old.wish != widget.wish) _write();
   }
 
   @override

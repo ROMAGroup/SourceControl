@@ -139,9 +139,7 @@ impl Repo {
             exposed: Vec::new(),
             git: None,
         };
-        let raw = serde_json::to_vec(&commit).map_err(|e| RepoError::Corrupt(e.to_string()))?;
-        let full = framed("commit", &raw);
-        let id = crypto::hex(&crypto::public_id(&full));
+        let (id, full) = self.new_commit(&commit, None, Whose::Restore, v)?;
         self.write_in_order(&[(id.clone(), full)])?;
         let to = self.may_move(&refs, &refs.head, Some(&id), moves::Way::Commit, by, v)?;
         // The folder first: a file in the way stops this before anything
