@@ -259,9 +259,14 @@ async fn t397_one_person_never_has_all_hands_of_the_host() {
             tx.run(old, (id, 50 * 24 * 3_600_000i64))
         })
         .unwrap();
+        // At once: one after the other takes Windows two minutes, and the host
+        // lets go of who says nothing for so long.
+        let mut all = tokio::task::JoinSet::new();
         for _ in 0..32 {
-            bobs.push(h.sign_in(&t).await.unwrap());
+            let (at, t) = (h.at.clone(), t.clone());
+            all.spawn(async move { Client::connect(&at, Some(t)).await });
         }
+        bobs.extend(all.join_all().await.into_iter().map(Result::unwrap));
     }
     let mut ada = h.sign_in(&h.token("ada").1).await.unwrap();
     // Whatever changes something waits for this.
