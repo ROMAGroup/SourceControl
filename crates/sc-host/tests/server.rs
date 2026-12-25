@@ -748,10 +748,7 @@ async fn the_program_runs_answers_and_stops_when_the_system_says_so() {
     let ca = ca();
     private(&tmp.path().join("ca.pem"), &ca.as_ref().pem());
     certificate(&ca, tmp.path());
-    let port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
+    let port = hosted::free_port();
     let exe = env!("CARGO_BIN_EXE_sc-host");
     let mut child = Command::new(exe)
         .arg("run")
