@@ -567,6 +567,14 @@ class Languages extends ChangeNotifier {
     ].join(', ');
   }
 
+  /// The same for the button. Before it has read everything, a server that
+  /// says nothing has not found nothing.
+  String get found => counted.isNotEmpty
+      ? counted
+      : state?.state == 'ready'
+      ? 'No errors'
+      : 'No errors yet';
+
   void list() {
     _did('problems');
     listed = !listed;
@@ -1048,7 +1056,7 @@ class Languages extends ChangeNotifier {
           const Control('language-later', 'button', 'Not now'),
       ],
       if (helps) ...[
-        Control('problems', 'toggle', counted.isEmpty ? 'No errors' : counted),
+        Control('problems', 'toggle', found),
         Control(
           'next-problem',
           'button',

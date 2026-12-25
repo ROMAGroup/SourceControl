@@ -218,7 +218,7 @@ class LanguageBar extends StatelessWidget {
                   Semantics(
                     toggled: of.listed,
                     child: Btn(
-                      bad.isEmpty ? 'No errors' : bad,
+                      of.found,
                       id: 'problems',
                       on: of.listed,
                       onPressed: of.list,
