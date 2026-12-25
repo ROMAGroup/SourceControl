@@ -187,6 +187,12 @@ fn serve(at: At) -> Res<()> {
         // Whoever reads it is gone: its input ends too, which ends this.
         let _ = writeln!(out, "{v}").and_then(|()| out.flush());
     })?;
+    // An editor has this running all day, and on Windows nobody can rename or
+    // delete the folder that a program stands in.
+    let own = std::env::current_exe()?;
+    if let Some(d) = own.parent() {
+        std::env::set_current_dir(d)?;
+    }
     let door = help.door();
     std::thread::spawn(move || {
         let mut from = std::io::stdin().lock();

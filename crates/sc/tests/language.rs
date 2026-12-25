@@ -713,6 +713,20 @@ fn t447_what_a_server_says_is_cleaned() {
     );
 }
 
+/// Windows refuses it while a program stands in the folder.
+#[test]
+fn a_project_can_be_moved_while_its_help_waits() {
+    let k = Desk::new(HELLO).on();
+    let mut s = k.serve();
+    s.ask("list", json!({}));
+    let away = k.dir.path().join("q");
+    fs::rename(k.root(), &away).unwrap();
+    fs::rename(&away, k.root()).unwrap();
+    // And it goes on as before.
+    s.open();
+    s.state("ready");
+}
+
 /// T448: no server outlives the editor, one that was stopped by force
 /// included, nor what a server started.
 #[test]

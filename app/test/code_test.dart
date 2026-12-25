@@ -415,6 +415,7 @@ void main() {
       expect(app.changes.error, isNull);
       expect(app.changes.commits.single.message, '-first');
       expect(app.changes.status!.changes, isEmpty);
+      app.dispose();
     },
     skip: Platform.environment['SC_BIN'] == null
         ? 'set SC_BIN to run against a real sc'
