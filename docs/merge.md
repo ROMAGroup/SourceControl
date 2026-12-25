@@ -19,7 +19,8 @@ follows five ideas. Background and sources:
   Files new in a folder whose name the other side changed in that way stay
   where they are, under the name their rules were checked for. The merge
   says that the folder now has two spellings (`folder-case`); that is no
-  change to see on Windows and macOS (T238).
+  change to see on Windows and macOS (T238). To give it one spelling, rename
+  it on Linux: the others cannot.
 - **Words, not only lines.** When both sides edit the same lines, the merge
   retries word by word. Two edits to different words of one line merge;
   two edits to the same word are still a conflict. This is only tried for

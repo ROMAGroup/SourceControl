@@ -233,10 +233,18 @@ fn t363_a_lander_on_another_computer_tests_and_lands_what_waits() {
     bob.sc(&["queue", "add", "one"]);
     ada.sc(&["queue", "add", "broken"]);
     ada.sc(&["queue", "add", "two"]);
-    let did = run(&ci);
+    let did = run_with(&ci, &["--batch", "1"]);
     assert_eq!(
         steps(&did),
-        ["landed", "again", "landed", "sent-back", "idle"],
+        [
+            "landed",
+            "again",
+            "landed",
+            "sent-back",
+            "again",
+            "again",
+            "idle"
+        ],
         "{did:?}"
     );
     assert_eq!(did[3]["why"]["check"], "tests");
@@ -260,6 +268,40 @@ fn t363_a_lander_on_another_computer_tests_and_lands_what_waits() {
     assert_eq!(steps(&run(&ci)), ["landed", "idle"]);
     // The host itself ran nothing: no bench, no check.
     assert!(!w.root.join("data").join("queue").exists());
+}
+
+/// Several are tested as one, in two lanes, and two that only fail together
+/// are told so: all of it through the host, which decides what landed.
+#[test]
+fn t363_several_land_as_one_from_another_computer() {
+    let (w, ada, bob) = two();
+    let ci = ci(&w);
+    ada.write(
+        ".sc-governance",
+        "check tests ! test -e broken.txt && ! { test -e left.txt && test -e right.txt; }\n",
+    );
+    ada.sc(&["commit", "-m", "what must not come together"]);
+    ada.sc(&["push"]);
+    bob.sc(&["pull"]);
+    for name in ["one", "left", "two", "broken", "right", "three"] {
+        branch(&bob, name, "main");
+        bob.sc(&["queue", "add", name]);
+    }
+    let did = run_with(&ci, &["--batch", "3", "--lanes", "2"]);
+    let s = json(&ada, &["queue", "--json"]);
+    assert!(is_empty(&s), "{did:?}");
+    ada.sc(&["pull"]);
+    for name in ["one", "left", "two", "three"] {
+        assert!(ada.has(&format!("{name}.txt")), "{name}: {s}");
+    }
+    assert!(!ada.has("broken.txt") && !ada.has("right.txt"));
+    // `one`, `left` and `two` landed as one.
+    let recent = s["recent"].as_array().unwrap();
+    let of = |name: &str| recent.iter().find(|e| e["branch"] == name).unwrap();
+    assert_eq!(of("one")["landed_as"], of("two")["landed_as"], "{s}");
+    assert_eq!(of("broken")["state"], "sent-back");
+    let with = &of("right")["why"]["clash"]["entries"];
+    assert_eq!(with[0], of("left")["id"], "{s}");
 }
 
 /// Waits until `c` says yes to `what` about the queue.
@@ -471,7 +513,8 @@ fn t363_private_files_land_with_a_lander_that_may_read_them_and_one_that_may_not
     ada.sc(&["queue", "add", "two"]);
     ada.sc(&["switch", "main"]);
     let did = run(&ci);
-    assert_eq!(steps(&did), ["landed", "landed", "idle"], "{did:?}");
+    assert_eq!(steps(&did), ["landed", "idle"], "{did:?}");
+    assert_eq!(did[0]["entries"].as_array().unwrap().len(), 2);
     ada.sc(&["pull"]);
     assert_eq!(ada.read("design/plan.txt"), "a better plan");
     assert_eq!(ada.read("design/other.txt"), "another plan");
@@ -598,7 +641,8 @@ fn t210_what_a_member_sends_to_be_landed_reaches_nothing_of_the_landers() {
         let ci = ci(&w);
         bobs_script(&w, &ada, &bob, &ci);
         let did = run(&ci);
-        assert_eq!(steps(&did), ["again", "sent-back", "idle"], "{did:?}");
+        // Once more, back to its author, and why.
+        assert_eq!(steps(&did), ["again", "sent-back", "again", "idle"]);
         let said = ada.sc(&["queue", "show", "1"]);
         assert!(said.contains("the end") && !said.contains("GOT"), "{said}");
     }

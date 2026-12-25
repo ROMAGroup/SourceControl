@@ -6,8 +6,8 @@ the merged files, and lands it when they pass. What breaks `main` is sent
 back with the reason. Nobody rebases, waits or watches.
 
 Code: `crates/sc/src/repo/queue.rs` (the line), `repo/lander.rs` (what works
-through it), `cli_queue.rs`. Tests: `crates/sc/tests/queue.rs`, attacks in
-`redteam_queue.rs` and `redteam_queue_box.rs`. Over the network: `remote/landing.rs`,
+through it), `cli_queue.rs`. Tests: `crates/sc/tests/queue.rs` and `queue_batch.rs`,
+attacks in `redteam_queue.rs`, `redteam_batch.rs` and `redteam_queue_box.rs`. Over the network: `remote/landing.rs`,
 `crates/sc-host/src/landing.rs`, tests in `crates/sc-host/tests/landing.rs`. Threats T200 to
 T214 and T363 to T365 in [security/threat-model.md](security/threat-model.md). Why this
 and not something else:
@@ -171,7 +171,10 @@ When a check fails, `main` is tested by itself, unless it passed here before:
   `check-killed`: it may need too much memory. Anyone, agents too, can put it in
   line again as it is.
 
-After 20 tries an entry is sent back whatever the reason. A newer commit of a
+After 20 tries by itself an entry is sent back whatever the reason. A test that was cut
+short is no try: not when the lander was told to stop, nor when it was killed.
+(Killed while it tested several, the next lander takes each of them alone;
+killed twice during the same change, it takes the others first.) A newer commit of a
 branch in line, put there by whoever added it or a person, takes its place, or
 goes to the back when the older one was tried already.
 
@@ -180,8 +183,60 @@ lander goes by its own. An agent whose branch fails six times without landing
 (a try, another and being sent back, three times over) has to ask a person to
 put it in line again, and has at most 100 branches in line.
 
+When it was sent back over a check and nothing else waits, the lander looks for
+what it clashes with: whether it fails by itself, or the first landing since it
+began with which it does, and of several that landed as one, which
+(`why.clash`, and in `sc queue show`).
+
 An approval covers one exact commit, so an approved change is tested as
 itself, merged into `main`, and tested again when others landed since.
+
+## Several at once
+Testing each change by itself makes the line as slow as the checks. So up to
+eight (`--batch`) are merged into a chain, each on top of the one before, and
+its end is tested once. When it passes, all of them land as one merge. When it
+fails, states in between are tested until one entry is left that breaks a good
+state; that one is treated as if it had failed alone, and the rest lands.
+
+`--lanes` tests that many states at the same time, each on a copy of its own
+(default: one for every 8 processors, since a build usually keeps several
+busy). Tests whose answer no longer matters are stopped, also when an entry in
+them is taken out or the line is stopped.
+
+Alone, and in its turn, goes what needs care: approved changes, changes to the
+rules or held-out tests, one that failed before or was replaced while it was
+tested, and those of anyone whose change was taken out during a test. So does
+one that edits or weakens a test which a change ahead of it brought.
+
+`sc verify` also runs the tests as they were before a change, so that a new
+helper cannot switch them off. Of several changes that all touch tests, the end
+is tested up to three times more, each time without what some of them changed
+there: of any two, the later one's helpers are gone at least once while the
+earlier one's tests run. Eight that each bring tests take 5 runs instead of 16.
+
+Checks and audits judge what lands together. So a change that only passes with
+its neighbour lands with it, as it would as one branch, where one by one it
+would come back. Otherwise the same things land
+(`queue_batch::batches_decide_the_same_as_one_by_one`), and `main` never stands
+at a state that did not pass: it moves only to exactly the files of a run that
+passed, and private text that is given out during a test is asked about again
+before anything lands (`redteam_batch::rb_h_21_*`, `rb_20_*`).
+
+32 changes from 32 agents at once, a check of 1 s, two of them clashing
+(`cargo run --release -p sc --example queue_bench`, 4 processors, 2026-12-25,
+the queue's checks in the sandbox):
+
+| | 1 in 16 broken: seconds | tests | 1 in 100 broken: seconds | tests |
+|---|---|---|---|---|
+| By hand, 32 computers | 32.9 | 442 | 35.8 | 508 |
+| Queue, one by one | 41.7 | 38 | 38.3 | 34 |
+| Queue, 8 as one | 24.1 | 21 | 11.7 | 10 |
+| Queue, one by one, 4 lanes | 17.4 | 40 | 12.8 | 35 |
+| Queue, 8 as one, 4 lanes | 17.4 | 32 | 7.9 | 15 |
+
+By hand (without the sandbox) every landing makes the others test again. One
+run each; the check only waits, so real builds that share processors gain less
+from lanes.
 
 ## No power of its own
 The lander only calls what a person can: merge, `sc verify`, push. The rules
@@ -233,9 +288,13 @@ The queue is as public as the shared repository, so:
   says what was private there.
 - A check that prints more than 64 MiB is stopped and has failed. What it left
   running can print nothing more once it ended.
-- One lander per shared repository, testing one change at a time: with slow
-  checks the line is as slow as they are. Testing several together comes
-  next.
+- One lander per shared repository.
+- Lanes share the computer: its memory, its processors, and every `--write`
+  folder. A build folder that all copies use can mix up two states' builds:
+  leave each copy its own. With `--whole-computer` one branch's tests can also
+  change another's copy while both run; `--lanes 1` rules that out.
+- When many changes are broken (more than about one in eight), testing them
+  together saves little: `--batch 1` is then as good.
 - Checks run in a fresh copy each time, so a build starts cold, and in the
   sandbox it downloads its packages anew. So does every edit of
   `builtin:mutants`.
