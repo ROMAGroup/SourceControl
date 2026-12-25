@@ -801,11 +801,11 @@ pub fn limits_in(root: &Path) -> Result<PathBuf> {
     env::private_dir(&dir)?;
     let of = Of {
         work: root,
-        repo: None,
+        closed: &[],
         full: true,
         access: &Access::load()?,
     };
-    let to = Reach::new(&remote("mcp")?, of, &dir, &[], &[])?;
+    let to = Reach::new(Some(&remote("mcp")?), of, &dir, &[], &[])?;
     let f = dir.join("limits.json");
     env::write_private(&f, &serde_json::to_vec(&to).map_err(io::Error::other)?)?;
     Ok(f)
@@ -840,7 +840,7 @@ impl Run {
     fn of(&self) -> Of<'_> {
         Of {
             work: &self.workspace,
-            repo: Some(&self.repo),
+            closed: std::slice::from_ref(&self.repo),
             full: self.shell,
             access: &self.access,
         }
@@ -1834,7 +1834,7 @@ fn begin(
         };
         let to = match &reach {
             Some(to) => to.clone(),
-            None => Reach::new(&ask.harness, r.of(), &dir, &ask.see, &ask.write)?,
+            None => Reach::new(Some(&ask.harness), r.of(), &dir, &ask.see, &ask.write)?,
         };
         env::write_private(&f, &serde_json::to_vec(&to).map_err(io::Error::other)?)?;
         Ok((reach, to.keys))
@@ -2765,7 +2765,7 @@ fn held_back(
             ask.harness.name()
         )));
     }
-    Reach::new(&ask.harness, r.of(), dir, &ask.see, &ask.write).map(Some)
+    Reach::new(Some(&ask.harness), r.of(), dir, &ask.see, &ask.write).map(Some)
 }
 
 /// `text`, or its beginning with a word about the rest.
@@ -2889,8 +2889,9 @@ fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Lets us into folders the agent closed, so they can be removed.
-fn open_up(p: &Path) {
+/// Lets us into folders that an agent or a test closed (Go closes those of
+/// its cache), so they can be removed.
+pub(crate) fn open_up(p: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

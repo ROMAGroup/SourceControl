@@ -36,6 +36,8 @@
 //! cannot say "clean" never counts as clean.
 //! Design and limits: `docs/audits.md`.
 
+use crate::boxed::{Boxed, Cell};
+use crate::repo::Scratch;
 use crate::{integrity, scan, started};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -292,14 +294,14 @@ pub struct ChangedPath {
 }
 
 /// Everything an audit is told about the change.
-pub struct AuditContext<'a> {
+pub(crate) struct AuditContext<'a> {
     /// Clean copy of the commit.
     pub dir: &'a Path,
     /// Clean copy of the target branch, where a command audit runs (`None`
     /// for a built-in, which needs none).
-    pub tools: Option<&'a Path>,
+    pub tools: Option<&'a Scratch>,
     /// A private directory outside the copy, for the change list and findings.
-    pub meta: &'a Path,
+    pub meta: &'a Scratch,
     /// The commit audited.
     pub commit: &'a str,
     /// The branch it is meant for.
@@ -317,14 +319,14 @@ pub struct AuditContext<'a> {
     /// settings and scripts): what a mutation red team never breaks.
     pub is_test_side: &'a dyn Fn(&str) -> bool,
     /// Makes a new copy for a red team that runs the checks: the change
-    /// with the target branch's held-out tests. The caller removes it.
-    pub fresh_copy: &'a dyn Fn() -> std::io::Result<std::path::PathBuf>,
+    /// with the target branch's held-out tests.
+    pub fresh_copy: &'a dyn Fn() -> std::io::Result<Scratch>,
     /// Set to end whatever runs. The result then means nothing.
     pub stop: &'a AtomicBool,
 }
 
 /// Runs one audit.
-pub fn run(rule: &AuditRule, ctx: &AuditContext) -> AuditRun {
+pub(crate) fn run(rule: &AuditRule, ctx: &AuditContext) -> AuditRun {
     let t = Instant::now();
     let (completed, exit, mut findings, output_hash, tail) = match &rule.kind {
         AuditKind::Builtin(Builtin::Secrets) => {
@@ -1025,12 +1027,12 @@ enum ChecksOutcome {
     NoStart(String),
 }
 
-/// The checks, in `dir`, with `HOME` and the temp directory pointed into
-/// `home` so the change's tests keep their files out of the user's
-/// (RT MU-9, partly).
+/// The checks, in `copy`. Without a sandbox, `HOME` and the temp directory
+/// are pointed into `home` so the change's tests keep their files out of the
+/// user's (RT MU-9, partly); in one, nothing they write there stays.
 fn checks_pass(
     ctx: &AuditContext,
-    dir: &Path,
+    copy: &Scratch,
     home: &Path,
     limit: Duration,
     out: &Path,
@@ -1038,11 +1040,13 @@ fn checks_pass(
     let deadline = Instant::now() + limit;
     let h = home.as_os_str();
     let envs = [("HOME", h), ("TMPDIR", h), ("TMP", h), ("TEMP", h)];
+    let envs = if copy.cell.is_some() { &[] } else { &envs[..] };
     for (name, cmd) in ctx.checks {
         let left = deadline.saturating_duration_since(Instant::now());
         // The project's own checks run in their usual environment; only an
         // audit's own command gets Python isolated.
-        match run_shell(cmd, dir, &envs, false, left, ctx.stop, u64::MAX, out) {
+        let run = run_shell(cmd, copy, envs, false, left, ctx.stop, u64::MAX, out);
+        match run.map(|e| e.status) {
             Ok(Some(s)) if s.success() => {}
             Ok(Some(_)) => return ChecksOutcome::Failed,
             Ok(None) => {
@@ -1202,27 +1206,23 @@ fn mutants(ctx: &AuditContext, timeout_secs: u64) -> (bool, Vec<AuditFinding>) {
         }
         return (true, out);
     }
-    let log = ctx.meta.join("mutants-output.txt");
-    let home = ctx.meta.join("home");
+    let log = ctx.meta.beside("mutants-output.txt");
+    let home = ctx.meta.at.join("home");
     // A new copy for every run, removed after it.
     let run_in_copy =
         |broken: Option<(&str, &MutationSite)>, limit: Duration| -> Result<ChecksOutcome, String> {
-            let dir = (ctx.fresh_copy)().map_err(|e| format!("could not make a copy: {e}"))?;
+            let copy = (ctx.fresh_copy)().map_err(|e| format!("could not make a copy: {e}"))?;
             let _ = fs::remove_dir_all(&home);
-            let result = (|| {
-                fs::create_dir_all(&home).map_err(|e| format!("could not make a home: {e}"))?;
-                if let Some((path, site)) = broken {
-                    let file = dir.join(path);
-                    let original = fs::read_to_string(&file)
-                        .map_err(|e| format!("could not read {path}: {e}"))?;
-                    let text = apply_mutation(&original, site)
-                        .ok_or_else(|| format!("{path} no longer has the site"))?;
-                    fs::write(&file, text).map_err(|e| format!("could not write {path}: {e}"))?;
-                }
-                Ok(checks_pass(ctx, &dir, &home, limit, &log))
-            })();
-            let _ = fs::remove_dir_all(&dir);
-            result
+            fs::create_dir_all(&home).map_err(|e| format!("could not make a home: {e}"))?;
+            if let Some((path, site)) = broken {
+                let file = copy.at.join(path);
+                let original =
+                    fs::read_to_string(&file).map_err(|e| format!("could not read {path}: {e}"))?;
+                let text = apply_mutation(&original, site)
+                    .ok_or_else(|| format!("{path} no longer has the site"))?;
+                fs::write(&file, text).map_err(|e| format!("could not write {path}: {e}"))?;
+            }
+            Ok(checks_pass(ctx, &copy, &home, limit, &log))
         };
     // The change as it is must pass, or no mutant says anything.
     let t = Instant::now();
@@ -1390,14 +1390,20 @@ const PYTHON_SETTINGS: [&str; 4] = [
 /// longer finds `name` and fails closed (T130, thirteenth review of #51).
 fn isolate_env(c: &mut std::process::Command) {
     for (k, _) in std::env::vars_os() {
-        if PYTHON_SETTINGS.contains(&k.to_string_lossy().to_ascii_uppercase().as_str()) {
+        if is_python_setting(&k.to_string_lossy()) {
             c.env_remove(k);
         }
     }
     for k in PYTHON_SETTINGS {
         c.env_remove(k);
     }
-    c.env("PYTHONSAFEPATH", "1");
+    c.env(PYTHON_SAFE.0, PYTHON_SAFE.1);
+}
+
+const PYTHON_SAFE: (&str, &str) = ("PYTHONSAFEPATH", "1");
+
+fn is_python_setting(name: &str) -> bool {
+    PYTHON_SETTINGS.contains(&name.to_ascii_uppercase().as_str())
 }
 
 /// A finding about the audit itself, not the change. Critical, so it
@@ -1413,9 +1419,9 @@ fn audit_failure(rule: &str, message: String) -> AuditFinding {
 }
 
 fn command(cmd: &str, timeout_secs: u64, ctx: &AuditContext) -> CommandOutcome {
-    let changed = ctx.meta.join("changed.txt");
-    let findings_path = ctx.meta.join("findings.jsonl");
-    let out_path = ctx.meta.join("output.txt");
+    let changed = ctx.meta.at.join("changed.txt");
+    let findings_path = ctx.meta.at.join("findings.jsonl");
+    let out_path = ctx.meta.beside("output.txt");
     let mut list = String::new();
     for c in ctx.changes {
         list.push_str(c.change);
@@ -1474,14 +1480,17 @@ fn command(cmd: &str, timeout_secs: u64, ctx: &AuditContext) -> CommandOutcome {
                 format!("could not start: {e}"),
             ));
         }
-        Ok(None) => {
+        Ok(Ended { status: None, .. }) => {
             completed = false;
             findings.push(audit_failure(
                 "audit-timeout",
                 format!("did not finish within {timeout_secs} s and was stopped"),
             ));
         }
-        Ok(Some(s)) => {
+        Ok(Ended {
+            status: Some(s),
+            missing,
+        }) => {
             exit = s.code();
             let (mut found, bad) = read_findings(&findings_path);
             if bad {
@@ -1501,7 +1510,10 @@ fn command(cmd: &str, timeout_secs: u64, ctx: &AuditContext) -> CommandOutcome {
                     completed = false;
                     found.push(audit_failure(
                         "audit-error",
-                        format!("exited {n}; only 0 (clean) and 1 (findings) are results"),
+                        format!(
+                            "exited {n}; only 0 (clean) and 1 (findings) are results{}",
+                            missing.iter().map(|m| format!(". {m}")).collect::<String>()
+                        ),
                     ));
                 }
                 None => {
@@ -1529,47 +1541,99 @@ fn command(cmd: &str, timeout_secs: u64, ctx: &AuditContext) -> CommandOutcome {
     (completed, exit, findings, output_hash, tail)
 }
 
-/// One of the rules' checks, in its usual environment, for at most
-/// `timeout` or until `stop` is set. What it prints goes to `out`.
+/// One of the rules' checks, in its usual environment or in the sandbox that
+/// `copy` has, for at most `timeout` or until `stop` is set. What it prints
+/// goes to `out`.
 pub(crate) fn run_check(
     cmd: &str,
-    cwd: &Path,
+    copy: &Scratch,
     timeout: Duration,
     stop: &AtomicBool,
     out: &Path,
-) -> std::io::Result<Option<std::process::ExitStatus>> {
-    run_shell(cmd, cwd, &[], false, timeout, stop, MOST_SAID, out)
+) -> std::io::Result<Ended> {
+    run_shell(cmd, copy, &[], false, timeout, stop, MOST_SAID, out)
 }
 
 /// Most that [`run_check`] lets a check print, so that one that never stops
 /// does not fill the disk others need.
 pub(crate) const MOST_SAID: u64 = 64 << 20;
 
-/// Runs a command through the shell in `cwd`, with no `SC_` settings but
+/// How a command ended.
+pub(crate) struct Ended {
+    /// `None`: it did not finish in time, printed too much, or was told to
+    /// stop, and it was stopped.
+    pub status: Option<std::process::ExitStatus>,
+    /// What it asked for in vain, when it failed in a sandbox.
+    pub missing: Vec<String>,
+}
+
+/// Starts `cmd` in the sandbox `cell`: with the person's variables but for
+/// credentials, and `envs`.
+fn boxed(
+    cell: &Cell,
+    cmd: &str,
+    envs: &[(&str, &std::ffi::OsStr)],
+    python_isolated: bool,
+) -> std::io::Result<Boxed> {
+    let text = |s: &std::ffi::OsStr| {
+        let none = || std::io::Error::other(format!("{s:?} is no plain text"));
+        s.to_str().map(String::from).ok_or_else(none)
+    };
+    let mut env: Vec<(String, String)> = crate::env::inherited("most", std::env::vars_os())
+        .0
+        .into_iter()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect();
+    let mut own = vec![];
+    if python_isolated {
+        env.retain(|(k, _)| !is_python_setting(k));
+        own.push((PYTHON_SAFE.0.into(), PYTHON_SAFE.1.into()));
+    }
+    for (k, v) in envs {
+        own.push((k.to_string(), text(v)?));
+    }
+    cell.command(cmd, env, own)
+}
+
+/// Runs a command through the shell in `copy`, in its sandbox if it has one,
+/// with no `SC_` settings but
 /// `envs` (and, for an audit command, Python isolated: `isolate_env`), no
-/// input, and everything it prints in `out`. `Ok(None)`: it did
-/// not finish in time, printed more than `most` bytes, or `stop` was set, and it was stopped. On Unix, everything it started is
+/// input, and everything it prints in `out`. It is stopped when it does not
+/// finish in time, prints more than `most` bytes, or `stop` is set. On Unix, everything it started is
 /// stopped when it ends, before the caller reads what it wrote (RT AU-8).
 #[allow(clippy::too_many_arguments)]
 fn run_shell(
     cmd: &str,
-    cwd: &Path,
+    copy: &Scratch,
     envs: &[(&str, &std::ffi::OsStr)],
     python_isolated: bool,
     timeout: Duration,
     stop: &AtomicBool,
     most: u64,
     out: &Path,
-) -> std::io::Result<Option<std::process::ExitStatus>> {
+) -> std::io::Result<Ended> {
     let file = fs::File::create(out)?;
-    let mut c = started::shell(cmd);
+    let mut held = None;
+    let mut c = if let Some(cell) = &copy.cell {
+        let mut b = boxed(cell, cmd, envs, python_isolated)?;
+        let c = std::mem::replace(&mut b.command, started::program(""));
+        held = Some(b);
+        c
+    } else {
+        let mut c = started::shell(cmd);
+        c.current_dir(&copy.at);
+        if python_isolated {
+            isolate_env(&mut c);
+        }
+        c.envs(envs.iter().copied());
+        c
+    };
     // Its own process group, so everything it starts can be stopped with it.
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         c.process_group(0);
     }
-    c.current_dir(cwd);
     // With a limit it goes through a pipe that is closed at the end: what a
     // check left running, which on Windows cannot always be found, then ends
     // at its next line instead of filling the disk.
@@ -1584,16 +1648,13 @@ fn run_shell(
             Some(Kept::new(from, file, most))
         }
     };
-    if python_isolated {
-        isolate_env(&mut c);
-    }
-    for (k, v) in envs {
-        c.env(k, v);
-    }
     let child = c.spawn();
     // Its ends of the pipe.
     drop(c);
     let mut child = child?;
+    if let Some(b) = &mut held {
+        b.tell()?;
+    }
     let group = child.id();
     // A limit too long to represent is none.
     let deadline = Instant::now().checked_add(timeout);
@@ -1618,10 +1679,34 @@ fn run_shell(
         }
     };
     stop_group(group);
-    match kept {
-        Some(k) => k.end().map(|over| status.filter(|_| !over)),
-        None => Ok(status),
-    }
+    let over = kept.map_or(Ok(false), Kept::end)?;
+    let status = status.filter(|_| !over);
+    let missing = match held {
+        Some(mut b) if status.is_none_or(|s| !s.success()) => {
+            if let Some(why) = b.not_started() {
+                return Err(std::io::Error::other(why));
+            }
+            // Its end: that is where a command says why it failed.
+            let said = read_end(out, 32 << 10)?;
+            let said = b.missing(&String::from_utf8_lossy(&said));
+            // Those words are for whoever started an agent.
+            let said = said.iter();
+            said.map(|m| m.replace("when the run is started", "when the lander is started"))
+                .collect()
+        }
+        _ => vec![],
+    };
+    Ok(Ended { status, missing })
+}
+
+fn read_end(p: &Path, most: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Seek;
+    let mut f = fs::File::open(p)?;
+    let len = f.metadata()?.len();
+    f.seek(std::io::SeekFrom::Start(len.saturating_sub(most)))?;
+    let mut v = Vec::new();
+    f.take(most).read_to_end(&mut v)?;
+    Ok(v)
 }
 
 /// What a command prints, on its way from a pipe to a file.

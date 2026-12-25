@@ -358,8 +358,9 @@ fn plain(s: &str) -> bool {
 pub(crate) struct Of<'a> {
     /// The folder they work in.
     pub work: &'a Path,
-    /// The person's project, where that is another folder.
-    pub repo: Option<&'a Path>,
+    /// Closed whatever else is open around it: the person's project, where
+    /// that is another folder.
+    pub closed: &'a [PathBuf],
     /// Every permission: package registries and listed hosts, and a cache.
     pub full: bool,
     pub access: &'a Access,
@@ -367,9 +368,10 @@ pub(crate) struct Of<'a> {
 
 impl Reach {
     /// `dir` is the run's folder; `see` what the person opens besides, and
-    /// `write` what may be changed too.
+    /// `write` what may be changed too. `h`: the harness that starts the
+    /// commands, if one does.
     pub fn new(
-        h: &Harness,
+        h: Option<&Harness>,
         r: Of,
         dir: &Path,
         see: &[PathBuf],
@@ -381,7 +383,7 @@ impl Reach {
         };
         let home = std::env::home_dir().filter(|h| h.is_absolute());
         to.deny.push(crate::access::home()?);
-        to.deny.extend(r.repo.map(Path::to_path_buf));
+        to.deny.extend(r.closed.iter().cloned());
         for (k, v) in std::env::vars_os() {
             let k = k.to_string_lossy().to_ascii_uppercase();
             // The vault, its key, and where the harness keeps its sign-in.
@@ -467,31 +469,14 @@ impl Reach {
             to.write.push(w);
         }
         if r.full {
-            let cache = dir.join("cache");
-            std::fs::create_dir_all(&cache)?;
-            for (k, name) in CACHES {
-                let to_ = cache.join(name).display().to_string();
-                to.env.push((k.to_string(), to_));
-            }
-            to.env.push((
-                "MAVEN_ARGS".into(),
-                format!("-Dmaven.repo.local={}", cache.join("maven").display()),
-            ));
-            to.write.push(cache);
-            if r.access.web != Web::Off {
-                to.hosts.extend(REGISTRIES.iter().map(|h| h.to_string()));
-                if r.access.github != Github::Off {
-                    to.hosts.extend(ON_GITHUB.iter().map(|h| h.to_string()));
-                }
-                to.hosts.extend(r.access.hosts.iter().cloned());
-                to.no_hosts = r.access.denied();
-            }
+            to.cache_in(dir)?;
+            to.open_hosts(r.access);
         }
         to.keys = std::env::vars()
             .map(|(k, _)| k)
             .filter(|k| {
                 let up = k.to_ascii_uppercase();
-                h.env_prefixes().iter().any(|p| up.starts_with(p))
+                h.is_some_and(|h| h.env_prefixes().iter().any(|p| up.starts_with(p)))
                     && ["KEY", "TOKEN", "SECRET", "AUTH", "HEADER", "CREDENTIAL"]
                         .iter()
                         .any(|s| up.contains(s))
@@ -509,6 +494,72 @@ impl Reach {
                 "the path {p:?} cannot be told to the harness, so its commands could not be kept out of it"
             )));
         }
+        Ok(to)
+    }
+
+    /// Has the package managers keep what they download in `dir`.
+    fn cache_in(&mut self, dir: &Path) -> std::io::Result<()> {
+        let cache = dir.join("cache");
+        std::fs::create_dir_all(&cache)?;
+        for (k, name) in CACHES {
+            let to = cache.join(name).display().to_string();
+            self.env.push((k.to_string(), to));
+        }
+        self.env.push((
+            "MAVEN_ARGS".into(),
+            format!("-Dmaven.repo.local={}", cache.join("maven").display()),
+        ));
+        self.write.push(cache);
+        Ok(())
+    }
+
+    /// Opens the package registries and the hosts the person listed.
+    fn open_hosts(&mut self, access: &Access) {
+        if access.web == Web::Off {
+            return;
+        }
+        self.hosts.extend(REGISTRIES.iter().map(|h| h.to_string()));
+        if access.github != Github::Off {
+            self.hosts.extend(ON_GITHUB.iter().map(|h| h.to_string()));
+        }
+        self.hosts.extend(access.hosts.iter().cloned());
+        self.no_hosts = access.denied();
+    }
+
+    /// For the checks of a queue, which have no harness: [`Reach::at`] says
+    /// where each one works.
+    pub fn of_checks(closed: &[PathBuf], see: &[PathBuf], write: &[PathBuf]) -> Result<Reach> {
+        // What is around it may be opened: then it stays shut in there.
+        let real = |p: &PathBuf| p.canonicalize().unwrap_or_else(|_| p.clone());
+        let shut: Vec<_> = closed.iter().map(real).collect();
+        if let Some(p) = see
+            .iter()
+            .find(|p| shut.iter().any(|c| real(p).starts_with(c)))
+        {
+            return Err(AgentError::Usage(format!(
+                "{} is, or is part of, what no test in the queue may see: the shared repository, the clone the lander is started in, its own folder and its key",
+                p.display()
+            )));
+        }
+        let access = Access::load()?;
+        let of = Of {
+            work: Path::new(""),
+            closed,
+            full: false,
+            access: &access,
+        };
+        let mut to = Reach::new(None, of, Path::new(""), see, write)?;
+        to.open_hosts(&access);
+        Ok(to)
+    }
+
+    /// The same for commands in the copy `work`, with a cache in `dir` that
+    /// nothing else uses and with `write` open too.
+    pub fn at(&self, dir: &Path, work: &Path, write: &[PathBuf]) -> std::io::Result<Reach> {
+        let mut to = self.clone();
+        to.work = work.to_path_buf();
+        to.write.extend_from_slice(write);
+        to.cache_in(dir)?;
         Ok(to)
     }
 

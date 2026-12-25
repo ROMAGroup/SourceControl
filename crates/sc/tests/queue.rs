@@ -85,7 +85,7 @@ fn a_conflict_is_sent_back_with_its_files_and_the_next_one_lands() {
 
 #[test]
 fn a_check_that_fails_by_chance_sends_nobody_back() {
-    let d = tempfile::tempdir().unwrap();
+    let d = signals();
     let seen = d.path().join("seen");
     let seen = seen.display();
     let flaky = if cfg!(windows) {
@@ -330,15 +330,7 @@ fn a_damaged_bench_is_made_again_and_nothing_else_is_cleared() {
     let mine = q.d.path().join("mine");
     fs::create_dir(&mine).unwrap();
     fs::write(mine.join("thesis"), "years of work").unwrap();
-    let r = Lander::start(
-        &q.hub,
-        &mine,
-        LanderOpts::default(),
-        &person("x"),
-        None,
-        None,
-        None,
-    );
+    let r = Lander::start(&q.hub, &mine, opts(), &person("x"), None, None, None);
     assert!(r.is_err());
     assert!(mine.join("thesis").exists());
 }
@@ -347,7 +339,7 @@ fn a_damaged_bench_is_made_again_and_nothing_else_is_cleared() {
 fn only_one_lander_works_at_a_time() {
     let q = Q::new(&rules());
     let l = q.lander();
-    let e = q.lander_with(LanderOpts::default(), None).err().unwrap();
+    let e = q.lander_with(opts(), None).err().unwrap();
     assert!(e.to_string().contains("already at work"), "{e}");
     drop(l);
     q.lander();
@@ -363,7 +355,7 @@ fn t204_results_are_signed_where_the_rules_ask() {
     let e = q.put("a", &[("f", "x")]);
     let wrong = Key::generate().unwrap();
     for runner in [None, Some(("ci".to_string(), wrong))] {
-        let r = q.lander_with(LanderOpts::default(), runner).unwrap().step();
+        let r = q.lander_with(opts(), runner).unwrap().step();
         assert!(matches!(r, Err(RepoError::Usage(_))), "{r:?}");
         assert_eq!(q.state(e.id), QueueState::Waiting);
     }
@@ -371,16 +363,15 @@ fn t204_results_are_signed_where_the_rules_ask() {
     let as_agent = Lander::start(
         &q.hub,
         &bench,
-        LanderOpts::default(),
+        opts_of(&agent("claude")),
         &agent("claude"),
         Some(("ci".into(), Key::generate().unwrap())),
         None,
         None,
     );
-    assert!(as_agent.is_err(), "an agent never signs");
-    let mut l = q
-        .lander_with(LanderOpts::default(), Some(("ci".into(), ci)))
-        .unwrap();
+    let why = as_agent.err().unwrap().to_string();
+    assert!(why.contains("cannot sign"), "an agent never signs: {why}");
+    let mut l = q.lander_with(opts(), Some(("ci".into(), ci))).unwrap();
     q.put("b", &[("g", "x")]);
     assert_eq!(drain(&mut l), None);
     assert!(q.has("f") && q.has("g"));
@@ -428,7 +419,7 @@ fn t205_private_files_are_tested_and_their_output_stays_away() {
     let mut l = Lander::start(
         &q.hub,
         &q.d.path().join("bench2"),
-        LanderOpts::default(),
+        opts(),
         &person("ops"),
         None,
         Some(bv),
@@ -486,7 +477,7 @@ fn t205_names_of_private_files_stay_away() {
     let mut l = Lander::start(
         &q.hub,
         &q.d.path().join("bench"),
-        LanderOpts::default(),
+        opts(),
         &person("ops"),
         None,
         Some(bv),
@@ -509,7 +500,7 @@ fn t205_names_of_private_files_stay_away() {
 /// T206: a check that prints a secret does not put it in the queue.
 #[test]
 fn t206_output_that_looks_like_a_secret_is_not_shared() {
-    let d = tempfile::tempdir().unwrap();
+    let d = signals();
     let token = format!("ghp_{}", &"a1B2c3D4e5F6g7H8i9J0".repeat(2)[..36]);
     assert!(!sc::scan::scan_text(&token).is_empty());
     let file = d.path().join("token");
@@ -591,7 +582,7 @@ fn t208_a_check_that_hangs_does_not_hold_the_line() {
     let opts = LanderOpts {
         check_limit: Duration::from_secs(1),
         retries: 0,
-        ..Default::default()
+        ..opts()
     };
     let t = Instant::now();
     drain(&mut q.lander_with(opts, None).unwrap());
@@ -702,7 +693,7 @@ fn what_cannot_land_is_refused_at_the_door() {
     q.branch("a", &[("f", "x")], &by);
     assert!(add(&q, "a", "main").contains("check"));
     // No shared repository.
-    let d = tempfile::tempdir().unwrap();
+    let d = signals();
     let alone = Repo::init(d.path()).unwrap();
     fs::write(d.path().join(".sc-visibility"), "public **\n").unwrap();
     fs::write(d.path().join(".sc-governance"), rules()).unwrap();
@@ -751,7 +742,7 @@ fn many_agents_at_once() {
     });
     let opts = LanderOpts {
         retries: 0,
-        ..Default::default()
+        ..opts()
     };
     assert_eq!(drain(&mut q.lander_with(opts, None).unwrap()), None);
     let done = q.w.queue_status("main").unwrap().recent;
@@ -800,7 +791,11 @@ fn the_commands_from_adding_to_landing() {
         out.contains("1 ahead of it") && out.contains("sc queue run"),
         "{out}"
     );
-    let (code, out) = go(&["queue", "run", "--once"]);
+    let more = run_args();
+    let run = ["queue", "run", "--once"].into_iter();
+    let (code, out) = go(&run
+        .chain(more.iter().map(String::as_str))
+        .collect::<Vec<_>>());
     assert_eq!(code, 0, "{out}");
     assert!(
         out.contains("landed #1") && out.contains("sent back #2"),
@@ -848,7 +843,7 @@ fn t209_nothing_lands_on_a_branch_that_follows_github() {
         let early = add("a").unwrap();
         let opts = || LanderOpts {
             onto: "github/main".into(),
-            ..Default::default()
+            ..opts()
         };
         // One that is at work already ends too, and blames nobody.
         let at_work = q.lander_with(opts(), None).unwrap();
@@ -940,11 +935,12 @@ fn t45_a_damaged_list_of_what_was_given_out_stops_the_queue() {
 #[test]
 #[cfg(unix)]
 fn t45_the_list_is_damaged_while_a_test_runs() {
-    let d = tempfile::tempdir().unwrap();
-    let list = d.path().join("list");
+    let d = signals();
+    let (mark, go) = (d.path().join("mark"), d.path().join("go"));
     let rules = format!(
-        "branch main\ncheck tests echo broken > \"$(cat {})\"\n",
-        list.display()
+        "branch main\ncheck tests : > '{}'; while ! test -e '{}'; do sleep 0.05; done\n",
+        mark.display(),
+        go.display()
     );
     let mut q = Q::new(&rules);
     let by = person("ann");
@@ -953,12 +949,19 @@ fn t45_the_list_is_damaged_while_a_test_runs() {
     fs::remove_file(q.w.root().join(".sc/local/remote")).unwrap();
     q.hub = q.w.root().to_path_buf();
     let held = q.hub.join(".sc/local/held.json");
-    fs::write(&list, held.display().to_string()).unwrap();
     let id = q.w.queue_add("b1", "main", "", &by, None, None).unwrap().id;
+    let meanwhile = std::thread::spawn(move || {
+        while !mark.exists() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        fs::write(held, "broken").unwrap();
+        fs::write(go, "").unwrap();
+    });
     let err = match q.lander().step() {
         Err(e) => e.to_string(),
         Ok(s) => panic!("{s:?}"),
     };
+    meanwhile.join().unwrap();
     assert!(err.contains("held.json is damaged"), "{err}");
     assert_eq!(q.state(id), QueueState::Waiting);
 }

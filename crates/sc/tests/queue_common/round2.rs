@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 fn try_start(q: &Q, by: &By, v: Option<Vault>, hv: Option<Vault>) -> Result<Lander, RepoError> {
     let bench = q.d.path().join("bench");
-    Lander::start(&q.hub, &bench, LanderOpts::default(), by, None, v, hv)
+    Lander::start(&q.hub, &bench, opts_of(by), by, None, v, hv)
 }
 fn start(q: &Q, by: &By, v: Option<Vault>, hv: Option<Vault>) -> Lander {
     try_start(q, by, v, hv).unwrap()
@@ -32,7 +32,7 @@ struct Vs {
 impl Vs {
     fn new() -> Vs {
         let s = Vs {
-            d: tempfile::tempdir().unwrap(),
+            d: signals(),
             key: Key::generate().unwrap(),
         };
         for n in ["v", "hv", "bv"] {
@@ -189,7 +189,7 @@ fn rq2_a_waiting_entry_does_not_grow_the_log_at_every_look() {
 /// "the same commit is not tried again", and it does not land by luck.
 #[test]
 fn rq2_taking_out_and_adding_again_gives_no_new_tries() {
-    let d = tempfile::tempdir().unwrap();
+    let d = signals();
     let count = d.path().join("n");
     fs::write(&count, "").unwrap();
     // The change fails 5 times of 6; main by itself always passes.
@@ -289,7 +289,7 @@ fn rq2_a_private_name_with_a_combining_mark_does_not_leak() {
 /// A token printed in colour, as `grep --color` and most test runners do.
 #[test]
 fn rq2_a_coloured_token_is_not_shared() {
-    let d = tempfile::tempdir().unwrap();
+    let d = signals();
     let token = format!("ghp_{}", &"a1B2c3D4e5F6g7H8i9J0".repeat(2)[..36]);
     let file = d.path().join("k");
     for (n, text) in [
@@ -389,7 +389,7 @@ fn rq2_a_failing_audit_binds_an_unprotected_main() {
 /// The queue for `release`; `main` gets a new check while a change is tested.
 #[test]
 fn rq2_new_rules_on_main_during_a_test_blame_nobody() {
-    let d = tempfile::tempdir().unwrap();
+    let d = signals();
     let (mark, go) = (d.path().join("mark"), d.path().join("go"));
     let r = |more: &str| {
         format!(
@@ -413,7 +413,7 @@ fn rq2_new_rules_on_main_during_a_test_blame_nobody() {
             .unwrap();
     let opts = LanderOpts {
         onto: "release".into(),
-        ..Default::default()
+        ..opts()
     };
     let mut l = q.lander_with(opts, None).unwrap();
     let t = std::thread::spawn(move || (l.step(), l));
@@ -440,7 +440,7 @@ fn rq2_new_rules_on_main_during_a_test_blame_nobody() {
 /// new check fails?
 #[test]
 fn rq2_new_rules_on_main_during_a_test_are_run_before_it_lands() {
-    let d = tempfile::tempdir().unwrap();
+    let d = signals();
     let (mark, go) = (d.path().join("mark"), d.path().join("go"));
     let r = |more: &str| {
         format!(
@@ -460,7 +460,7 @@ fn rq2_new_rules_on_main_during_a_test_are_run_before_it_lands() {
             .unwrap();
     let opts = LanderOpts {
         onto: "release".into(),
-        ..Default::default()
+        ..opts()
     };
     let mut l = q.lander_with(opts, None).unwrap();
     let t = std::thread::spawn(move || (l.step(), l));
@@ -484,6 +484,9 @@ fn rq2_new_rules_on_main_during_a_test_are_run_before_it_lands() {
 /// A lander an agent started, and two people's changes to the rules.
 #[test]
 fn rq2_an_agents_lander_does_not_blame_a_persons_change_to_the_rules() {
+    if !boxed() {
+        return; // An agent starts none without a sandbox.
+    }
     let base = format!("{}\n# 1\n# 2\n# 3\n# 4\n# 5\n# 6\n# 7\n", check());
     let mut q = Q::new(&base);
     q.branch(
@@ -538,7 +541,7 @@ fn rq2_an_audit_finding_is_approved_once() {
 /// the wait: that is no fault of the change.
 #[test]
 fn rq2_a_busy_shared_repository_blames_nobody() {
-    let d = tempfile::tempdir().unwrap();
+    let d = signals();
     let (mark, go) = (d.path().join("mark"), d.path().join("go"));
     let mut q = Q::new(&format!(
         "branch main\ncheck slow if test -e f; then : > '{}'; while ! test -e '{}'; do sleep 0.05; done; fi\n",
@@ -546,9 +549,10 @@ fn rq2_a_busy_shared_repository_blames_nobody() {
         go.display()
     ));
     let e = q.put("a", &[("f", "x")]);
-    let home = d.path().join("home");
+    let home = q.d.path().join("home");
     let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_sc"))
         .args(["queue", "run", "--once", "--retries", "0"])
+        .args(run_args())
         .current_dir(q.w.root())
         .env("SC_HOME", &home)
         .env("SC_LOCK_WAIT", "1")
@@ -614,9 +618,11 @@ fn rq2_the_queue_does_not_forget_what_was_sent_back() {
 /// What a check leaves running in a session of its own.
 #[test]
 #[cfg(unix)]
-#[ignore = "open: needs the sandbox of T131"]
 fn rq2_stopping_ends_what_the_check_started() {
-    let d = tempfile::tempdir().unwrap();
+    if !boxed() {
+        return; // Without the sandbox it goes on (docs/queue.md, "Limits").
+    }
+    let d = signals();
     let (mark, late) = (d.path().join("mark"), d.path().join("late"));
     let mut q = Q::new(&format!(
         "check tests if test -e f; then setsid sh -c 'sleep 2; echo > {1}' & : > '{0}'; sleep 5; fi\n",
@@ -671,9 +677,7 @@ fn rq2_an_approved_change_lands_after_another_where_results_are_signed() {
     q.w.approve("a", "main", &bob, "bob", false, "read", &person("bob"))
         .unwrap();
     q.w.push(&q.hub, "a", &person("bob"), None, None).unwrap();
-    let mut l = q
-        .lander_with(LanderOpts::default(), Some(("ci".into(), ci)))
-        .unwrap();
+    let mut l = q.lander_with(opts(), Some(("ci".into(), ci))).unwrap();
     drain(&mut l);
     let e = q.entry(e.id);
     assert_eq!(e.state, QueueState::Landed, "{:?}", e.why);
@@ -933,7 +937,7 @@ fn rq2_held_a_fault_of_the_computer_stops_the_lander() {
 /// `blame`: an outage that began after `main` was tested.
 #[test]
 fn rq2_held_an_outage_sends_nobody_back() {
-    let d = tempfile::tempdir().unwrap();
+    let d = signals();
     let down = d.path().join("down");
     let mut q = Q::new(&format!(
         "branch main\ncheck net ! test -e '{}'\n",
@@ -994,18 +998,8 @@ fn rq2_held_a_bench_is_one_landers() {
     assert!(ok.unwrap().success());
     let l = q.lander();
     let bench = q.d.path().join("bench");
-    let other = |hub: &Path| {
-        Lander::start(
-            hub,
-            &bench,
-            LanderOpts::default(),
-            &person("x"),
-            None,
-            None,
-            None,
-        )
-        .is_err()
-    };
+    let other =
+        |hub: &Path| Lander::start(hub, &bench, opts(), &person("x"), None, None, None).is_err();
     assert!(other(&copy));
     drop(l);
     assert!(other(&Q::new(&rules()).hub));
@@ -1046,7 +1040,7 @@ fn rq2_held_mains_new_rules_are_not_blamed_on_a_change_to_release() {
     }
     let opts = LanderOpts {
         onto: "release".into(),
-        ..Default::default()
+        ..opts()
     };
     let mut l = q.lander_with(opts, None).unwrap();
     l.step().unwrap();
