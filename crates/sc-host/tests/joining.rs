@@ -202,6 +202,55 @@ fn t353_a_token_that_is_used_does_not_end_while_someone_travels() {
     assert_eq!(token_of(&pc), new);
 }
 
+/// T367: until the new sign-in was used, whoever has a copy of the old one
+/// could put another in its place. So `sc` uses it at once, not only at the
+/// next command, which may come weeks later.
+#[test]
+fn t367_a_new_sign_in_is_used_as_soon_as_it_is_there() {
+    let w = studio();
+    let pc = began(&w, "ada-pc");
+    let old = token_of(&pc);
+    let who = older(&w, &old, 50.0);
+    // One connection, and the renewal is the last it does.
+    pc.sc(&["pull"]);
+    let new = token_of(&pc);
+    assert_ne!(new, old);
+    assert!(
+        (days(&w, &old) - 1.0).abs() < 0.1,
+        "a day from its first use"
+    );
+    let e = w.db(move |tx| {
+        let who = accounts::still(tx, who.token)?.unwrap();
+        Ok(accounts::renew(tx, &who, &Token::random()?, "there").unwrap_err())
+    });
+    assert!(e.to_string().contains("in use elsewhere"), "{e}");
+}
+
+/// T367: two programs that change the list of hosts at once would each write
+/// back what they read, and one lose the other's new token.
+#[test]
+fn t367_programs_change_the_list_of_hosts_one_after_the_other() {
+    let w = studio();
+    let pc = w.computer("ada-pc");
+    pc.joined(&w.invite("ada"));
+    // This test is the other program: it has the lock and has read the list.
+    let lock = std::fs::File::open(pc.home.join("settings/hosts.lock")).unwrap();
+    lock.lock().unwrap();
+    let mut known = pc.known();
+    let mut second = pc.start(&["host", "at", "studio", "host.example"], "at.txt");
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(second.try_wait().unwrap().is_none(), "it waits");
+    assert_eq!(pc.known(), known, "and wrote nothing");
+    let mine = Token::random().unwrap().reveal().to_string();
+    known["studio"]["next"] = mine.clone().into();
+    private(&pc.home.join("settings/hosts.json"), &known.to_string());
+    lock.unlock().unwrap();
+    assert!(second.wait().unwrap().success());
+    let known = pc.known();
+    assert_eq!(known["studio"]["next"], *mine);
+    assert_eq!(known["studio"]["at"], serde_json::json!(["host.example"]));
+}
+
 /// The first commit of the host's empty repository, from a new computer.
 fn began(w: &World, name: &str) -> Computer {
     let pc = w.computer(name);
@@ -722,6 +771,176 @@ fn t367_renewing_takes_no_place_and_a_lost_answer_costs_nothing() {
         assert!(works(tx, &next));
         let last = renewed(tx, &age(tx, next.token, 50.0));
         assert!(!works(tx, &one) && works(tx, &next) && works(tx, &last));
+        Ok(())
+    });
+}
+
+fn rows(tx: &Tx<'_>, line_of: i64) -> i64 {
+    let n = "SELECT count(*) FROM tokens WHERE line = (SELECT line FROM tokens WHERE id = ?1)";
+    tx.one(n, [line_of], |r| r.get(0)).unwrap().unwrap()
+}
+
+/// T395: an old sign-in can ask for a new one again and again, and each took
+/// a row, that the list of sign-ins then went through.
+#[test]
+fn t395_a_sign_in_that_is_renewed_without_end_takes_a_few_rows() {
+    let w = quiet();
+    w.db(|tx| {
+        let renew = |w: &Who, t: &Token| accounts::renew(tx, w, t, "here");
+        let (t, ten) = (Token::random()?, Duration::from_secs(10 * 24 * 3600));
+        accounts::make_token(tx, &t, "ada", "x", Some(ten), &[])?;
+        let first = accounts::sign_in(tx, &t)?.unwrap();
+        let mut now = age(tx, first.token, 6.0);
+        let mine = Token::random()?;
+        let kept = renew(&now, &mine)?;
+        for _ in 0..200 {
+            renew(&now, &Token::random()?)?;
+            assert_eq!(rows(tx, first.token), 2);
+        }
+        assert!(!works(tx, &kept), "each took the place of the one before");
+        // Whose answer was lost, and who heard nothing for as long as that
+        // went on, asks for the same one again and has it.
+        let again = renew(&now, &mine)?;
+        assert_eq!(renew(&now, &mine)?.token, again.token);
+        assert_eq!(rows(tx, first.token), 2);
+        accounts::used(tx, again.token)?;
+        assert!(renew(&now, &Token::random()?).is_err(), "it is in use");
+        now = again;
+
+        // Those that were used stay, so any number ends the line.
+        for i in 3..12 {
+            let old = age(tx, now.token, 6.0);
+            for _ in 0..5 {
+                renew(&old, &Token::random()?)?;
+            }
+            now = renewed(tx, &old);
+            assert_eq!(rows(tx, first.token), i);
+        }
+        // Also the numbers of what nobody noted as used but went on from.
+        let quiet = renew(&age(tx, now.token, 6.0), &Token::random()?)?;
+        let last = renew(&age(tx, quiet.token, 6.0), &Token::random()?)?;
+        let last = renew(&age(tx, last.token, 6.0), &Token::random()?)?;
+        assert!(works(tx, &last) && !works(tx, &quiet));
+        let (_, desk) = new(tx, "ada", &[]);
+        let ended = accounts::revoke(tx, quiet.token)?;
+        assert!(ended.contains(&last.token) && !works(tx, &last));
+        // The list still knows when it was used last, from one that is over.
+        tx.run("UPDATE tokens SET last_used = 7 WHERE id = ?1", [now.token])?;
+        tx.run(
+            "UPDATE tokens SET last_used = NULL WHERE line = ?1 AND id <> ?2",
+            (first.token, now.token),
+        )?;
+        accounts::tidy(tx, desk.account)?;
+        assert_eq!(rows(tx, last.token), 2);
+        let all = accounts::own_tokens(tx, &desk)?;
+        let it = all.iter().find(|t| t.id == last.token).unwrap();
+        assert_eq!((&*it.state, it.last_used), ("revoked", Some(7)));
+        Ok(())
+    });
+}
+
+/// T395: nor do those that are over pile up.
+#[test]
+fn t395_sign_ins_that_are_over_go_and_what_they_say_stays_as_long_as_it_counts() {
+    let w = quiet();
+    w.db(|tx| {
+        let count = || -> i64 {
+            tx.one("SELECT count(*) FROM tokens", (), |r| r.get(0))
+                .unwrap()
+                .unwrap()
+        };
+        let there = |id: i64| {
+            tx.one("SELECT 1 FROM tokens WHERE id = ?1", [id], |_| Ok(()))
+                .unwrap()
+                .is_some()
+        };
+        let many = || {
+            for _ in 0..250 {
+                let (_, t) = new(tx, "ada", &[("game".into(), Read)]);
+                accounts::revoke(tx, t.token).unwrap();
+            }
+        };
+        let game = [("game".to_string(), Push)];
+        let (_, limited) = new(tx, "ada", &game);
+        // An invite that was used gives the same answer again.
+        let (code, pc) = (invited(tx, "ada", &[]), Token::random()?);
+        let join = || accounts::join(tx, &code, &pc, None, "here");
+        let joined = join()?.unwrap();
+        // One that was replaced by hand, and what replaced it is over too.
+        let (_, old) = new(tx, "ada", &[]);
+        let old = age(tx, old.token, 50.0);
+        let copy = accounts::renew(tx, &old, &Token::random()?, "there")?;
+        let days = Duration::from_secs(60 * 24 * 3600);
+        let by_hand = accounts::rotate(tx, copy.token, &Token::random()?, days)?;
+        accounts::revoke(tx, by_hand)?;
+        // The builder's own are not touched by what ada does.
+        let (_, agent) = new(tx, "builder", &[]);
+        accounts::revoke(tx, agent.token)?;
+        many();
+        assert!(count() <= 200 + 10, "{}", count());
+        assert!(there(agent.token));
+        assert_eq!(join()?.unwrap().token, joined.token);
+        assert!(matches!(
+            accounts::allow(tx, limited.token, "game", Push)?,
+            accounts::Verdict::Yes { .. }
+        ));
+        for t in [&old, &copy] {
+            let t = age(tx, t.token, 1.0);
+            let e = accounts::renew(tx, &t, &Token::random()?, "there").unwrap_err();
+            assert!(e.to_string().contains("replaced"), "{e}");
+        }
+        // The newest are the ones that stay, in the list as well.
+        let all = accounts::own_tokens(tx, &limited)?;
+        assert!(all.iter().filter(|t| t.state == "revoked").count() >= 199);
+        assert!(there(all[5].id));
+
+        // After a month they go by themselves; what works does not.
+        assert_eq!(accounts::tidy(tx, agent.account)?, 0);
+        assert_eq!(accounts::untidy(tx)?.len(), 2);
+        tx.run(
+            "UPDATE tokens SET created = created - ?1, expires = expires - ?1 WHERE revoked IS NOT NULL",
+            [120 * DAY],
+        )?;
+        for a in accounts::untidy(tx)? {
+            accounts::tidy(tx, a)?;
+        }
+        assert!(!there(agent.token));
+        // The invite, what came of it, the limited one and the replaced line.
+        assert_eq!(count(), 6, "{:?}", accounts::tokens(tx)?);
+        assert!(works(tx, &joined) && works(tx, &limited) && works(tx, &old));
+        assert!(!there(9999) && tx.run("DELETE FROM tokens WHERE id = ?1", [old.token]).is_err());
+        Ok(())
+    });
+}
+
+/// T395: rows that are there already, however many, cost one pass.
+#[test]
+fn t395_a_list_of_sign_ins_costs_one_pass_over_them() {
+    let w = quiet();
+    w.db(|tx| {
+        let (_, desk) = new(tx, "ada", &[]);
+        let (_, builder) = new(tx, "builder", &[]);
+        // Half in one line, and half in lines of ten; every one is over.
+        tx.run(
+            "WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000)
+             INSERT INTO tokens (account, hash, label, limited, created, expires, revoked, last_used, line, life)
+             SELECT CASE i % 20 WHEN 11 THEN ?2 ELSE ?1 END, randomblob(32), 'old', 0, 5, 9, 7, CASE i WHEN 20000 THEN i END,
+                    CASE i % 2 WHEN 0 THEN ?3 ELSE 100000 + i / 20 END, 4 FROM n",
+            (desk.account, builder.account, desk.token),
+        )?;
+        let began = std::time::Instant::now();
+        let all = accounts::own_tokens(tx, &desk)?;
+        let took = began.elapsed();
+        assert!(took < Duration::from_secs(1), "{took:?}");
+        assert_eq!(all.len(), 2 + 200);
+        assert!(all.iter().any(|t| t.id == desk.token && t.this && t.last_used == Some(20000)));
+        // They go with the next few changes.
+        for _ in 0..6 {
+            new(tx, "ada", &[]);
+        }
+        let n = "SELECT count(*) FROM tokens WHERE account = ?1";
+        let n: i64 = tx.one(n, [desk.account], |r| r.get(0))?.unwrap();
+        assert!(n <= 1 + 1 + 6 + 200, "{n}");
         Ok(())
     });
 }

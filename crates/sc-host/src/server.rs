@@ -19,10 +19,11 @@ use sc::sync::{
 use sc::transport::{self, Framed, TransportError};
 use serde::Serialize;
 use serde_json::json;
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
@@ -87,9 +88,11 @@ pub type Log = dyn Fn(&str) + Send + Sync;
 
 /// Addresses the limiter remembers.
 const ADDRESSES: usize = 100_000;
-/// Largest message before a sign-in, and largest request after it.
+/// Largest message before a sign-in, and largest request after it: a clone
+/// names every branch, as many as there may be ([`uploads::BRANCHES`]), and
+/// what waits in the queue.
 const GREETING: usize = 4 << 10;
-const REQUEST: usize = 256 << 10;
+const REQUEST: usize = uploads::BRANCHES;
 const NO_INVITE: &str =
     "this invite does not work: it was used, is too old or was taken back. Ask for a new one";
 /// Blocking work (database, disk) at once.
@@ -98,6 +101,16 @@ const HANDS: usize = 64;
 /// 20,000 commits takes 200 MB while it is worked out, and so does a landing
 /// where a commit has 500,000 files.
 const LARGE: usize = 2;
+/// Of these, how many work for one person with all their agents.
+const HANDS_EACH: usize = 16;
+/// How often the host looks whether those who are signed in still may be.
+const LOOK: Duration = Duration::from_secs(1);
+/// A request under way when its token ended may still end well for so long:
+/// it may be the one that ended it.
+const LAST_WORD: Duration = Duration::from_secs(1);
+/// What a new sign-in in place of one costs, in pushes, besides asking for it:
+/// nobody needs it twice in a month, and each is written down for good.
+const RENEWED: f64 = 19.0;
 /// A backlog older than this means the workers do not get on.
 const STUCK: i64 = 15 * 60_000;
 
@@ -115,6 +128,7 @@ pub(crate) struct Host {
     /// Turns for what may read all of a large repository.
     pub(crate) large: Arc<Semaphore>,
     hands: Arc<Semaphore>,
+    seats: Arc<Seats>,
     tls: RwLock<Arc<rustls::ServerConfig>>,
     ready: Mutex<Option<(Instant, Ready)>>,
     pub(crate) stopping: watch::Receiver<bool>,
@@ -129,6 +143,100 @@ struct Seen {
     turned_away: AtomicU64,
     requests: AtomicU64,
     faults: AtomicU64,
+}
+
+/// Who is signed in: what the connections of one person share, and how each
+/// token's connections hear that it ended.
+#[derive(Default)]
+struct Seats {
+    persons: Mutex<HashMap<i64, Weak<Semaphore>>>,
+    tokens: Mutex<HashMap<i64, (usize, watch::Sender<bool>)>>,
+}
+
+/// One connection that is signed in.
+struct Seat {
+    all: Arc<Seats>,
+    token: i64,
+    over: watch::Receiver<bool>,
+    payer: Arc<Payer>,
+}
+
+/// On whose account the host works.
+struct Payer {
+    hands: Arc<Semaphore>,
+    keys: [Key; 2],
+}
+
+tokio::task_local! {
+    /// Who asked for the work that a task has done, if they are signed in.
+    static PAYER: Option<Arc<Payer>>;
+}
+
+impl Seats {
+    fn take(self: &Arc<Seats>, w: &Who) -> Seat {
+        let mut persons = self.persons.lock().unwrap_or_else(PoisonError::into_inner);
+        let hands = persons.get(&w.person).and_then(Weak::upgrade);
+        let hands = hands.unwrap_or_else(|| {
+            persons.retain(|_, h| h.strong_count() > 0);
+            let new = Arc::new(Semaphore::new(HANDS_EACH));
+            persons.insert(w.person, Arc::downgrade(&new));
+            new
+        });
+        drop(persons);
+        let mut tokens = self.tokens.lock().unwrap_or_else(PoisonError::into_inner);
+        let one = tokens
+            .entry(w.token)
+            .or_insert_with(|| (0, watch::channel(false).0));
+        one.0 += 1;
+        Seat {
+            all: self.clone(),
+            token: w.token,
+            over: one.1.subscribe(),
+            payer: Arc::new(Payer {
+                hands,
+                keys: [Key::Token(w.token), Key::Person(w.person)],
+            }),
+        }
+    }
+
+    /// The tokens somebody is signed in with.
+    fn tokens(&self) -> Vec<i64> {
+        let all = self.tokens.lock().unwrap_or_else(PoisonError::into_inner);
+        all.keys().copied().collect()
+    }
+
+    fn end(&self, token: i64) {
+        let all = self.tokens.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, over)) = all.get(&token) {
+            over.send_replace(true);
+        }
+    }
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        let mut all = self
+            .all
+            .tokens
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(one) = all.get_mut(&self.token) {
+            one.0 -= 1;
+            if one.0 == 0 {
+                all.remove(&self.token);
+            }
+        }
+    }
+}
+
+/// Ends when the token of `seat` did, if there is one.
+async fn ended(over: Option<watch::Receiver<bool>>) {
+    if let Some(mut over) = over
+        && over.wait_for(|o| *o).await.is_ok()
+    {
+        return;
+    }
+    std::future::pending().await
 }
 
 /// A running host.
@@ -227,6 +335,7 @@ impl Server {
             memory: Arc::new(Semaphore::new(set.memory)),
             large: Arc::new(Semaphore::new(LARGE)),
             hands: Arc::new(Semaphore::new(HANDS)),
+            seats: Arc::default(),
             tls,
             ready: Mutex::new(None),
             stopping,
@@ -259,6 +368,7 @@ impl Server {
         h.act("host.start", Outcome::Done, None).await?;
         (h.log)("ready");
         let care = tokio::spawn(h.clone().care());
+        let look = tokio::spawn(h.clone().look());
         let mut until = std::pin::pin!(until);
         let mut tasks = tokio::task::JoinSet::new();
         loop {
@@ -288,6 +398,7 @@ impl Server {
         }
         tasks.shutdown().await;
         care.abort();
+        look.abort();
         let left = h
             .set
             .drain
@@ -365,18 +476,32 @@ fn fault_of(e: &DbError) -> Fault {
 
 impl Host {
     /// Runs blocking work off the threads that serve the network, only so
-    /// much at once.
+    /// much at once, and less for one person. How long it takes counts
+    /// against whoever asked for it.
     pub(crate) async fn blocking<T: Send + 'static>(
         self: &Arc<Host>,
         f: impl FnOnce(&Host) -> Result<T, DbError> + Send + 'static,
     ) -> Result<T, DbError> {
+        let payer = PAYER.try_with(Clone::clone).ok().flatten();
+        // Theirs first: who waits for it takes none from others.
+        let own = match &payer {
+            Some(p) => Some(p.hands.clone().acquire_owned().await),
+            None => None,
+        };
         let Ok(hand) = self.hands.clone().acquire_owned().await else {
             return Err(DbError::Closed);
         };
         let h = self.clone();
         tokio::task::spawn_blocking(move || {
-            let _hand = hand;
-            f(&h)
+            let _hands = (own, hand);
+            let began = Instant::now();
+            let done = f(&h);
+            if let Some(p) = payer {
+                let took = began.elapsed().as_secs_f64();
+                let costs = p.keys.map(|k| (k, Cost::Time, took));
+                h.limiter.charge(Instant::now(), &costs);
+            }
+            done
         })
         .await
         .unwrap_or(Err(DbError::Crashed("a request")))
@@ -444,6 +569,7 @@ impl Host {
     async fn care(self: Arc<Host>) {
         let mut have = stamps(&self.set);
         let mut hung = 0;
+        let mut tidied: Option<Instant> = None;
         loop {
             tokio::time::sleep(self.set.reload).await;
             let before = std::mem::replace(&mut hung, self.workers.hung());
@@ -467,6 +593,10 @@ impl Host {
                 }
             }
             self.write_floods(false).await;
+            if tidied.is_none_or(|t| t.elapsed() >= Duration::from_secs(3600)) {
+                tidied = Some(Instant::now());
+                self.tidy().await;
+            }
             let swept = self.blocking(|h| {
                 let there = uploads::directories(&h.dir)?;
                 let l = h.jobs.clone();
@@ -476,6 +606,38 @@ impl Host {
             });
             if let Err(e) = swept.await {
                 (self.log)(&format!("cleaning up uploads failed: {e}"));
+            }
+        }
+    }
+
+    /// Removes sign-ins that are over for long, one account at a time.
+    async fn tidy(self: &Arc<Host>) {
+        let all = self.blocking(|h| h.db.read("untidy", accounts::untidy));
+        for a in all.await.unwrap_or_default() {
+            let done = self.blocking(move |h| {
+                h.db.write("tidy sign-ins", WAIT, move |tx| accounts::tidy(tx, a))
+            });
+            if let Err(e) = done.await {
+                (self.log)(&format!("cleaning up sign-ins failed: {e}"));
+                return;
+            }
+        }
+    }
+
+    /// Whoever was switched off or whose token was ended is out at once: also
+    /// one who asks for nothing, or for something that asks for no right.
+    async fn look(self: Arc<Host>) {
+        loop {
+            tokio::time::sleep(LOOK).await;
+            let all = self.seats.tokens();
+            if all.is_empty() {
+                continue;
+            }
+            let over = self.blocking(move |h| h.db.read("look", |v| accounts::over(v, &all)));
+            // If the database did not answer, the next look is soon; and each
+            // request asks for itself.
+            for t in over.await.unwrap_or_default() {
+                self.seats.end(t);
             }
         }
     }
@@ -504,6 +666,7 @@ impl Host {
                 ip,
                 pass,
                 who: None,
+                seat: None,
             };
             c.serve().await;
         })
@@ -595,6 +758,7 @@ pub(crate) struct Conn {
     pub(crate) ip: IpAddr,
     pass: Pass,
     who: Option<Who>,
+    seat: Option<Seat>,
 }
 
 impl Conn {
@@ -610,6 +774,11 @@ impl Conn {
 
     async fn talk(&mut self, stopping: &mut watch::Receiver<bool>) -> Result<(), Bye> {
         self.greet().await?;
+        let (over, payer) = self
+            .seat
+            .as_ref()
+            .map(|s| (s.over.clone(), s.payer.clone()))
+            .unzip();
         loop {
             self.io.set_idle_timeout(if self.who.is_some() {
                 self.h.set.idle
@@ -622,11 +791,23 @@ impl Conn {
                     let f = Fault::new(FaultKind::Stopping, "the host is stopping; try again in a minute");
                     return Err(Bye::Last(0, f));
                 }
+                () = ended(over.clone()) => return Err(self.out(0)),
                 h = self.io.recv_header() => h?,
             };
             let Some(head) = head else { return Ok(()) };
             let limit = self.h.set.request;
-            match timeout(limit, self.request(head)).await {
+            let done = {
+                let all = PAYER.scope(payer.clone(), timeout(limit, self.request(head)));
+                let mut all = std::pin::pin!(all);
+                tokio::select! {
+                    r = &mut all => Some(r),
+                    () = ended(over.clone()) => timeout(LAST_WORD, all).await.ok(),
+                }
+            };
+            let Some(done) = done else {
+                return Err(self.out(head.stream));
+            };
+            match done {
                 Ok(Err(Bye::No(stream, f))) if f.kind != FaultKind::SignIn => {
                     self.fault(stream, &f).await?;
                 }
@@ -774,6 +955,7 @@ impl Conn {
                 };
                 return Err(Bye::Last(0, f));
             }
+            self.seat = Some(self.h.seats.take(&w));
             self.who = Some(w);
             return Ok(());
         }
@@ -846,6 +1028,21 @@ impl Conn {
         }
     }
 
+    /// The sign-ins of whoever asks. Read, so that it never stands in the line
+    /// of those who change something.
+    async fn own_tokens(&self, s: u32) -> Result<Vec<sync::TokenLine>, Bye> {
+        let token = self.still(s, Who::for_themselves).await?.token;
+        let look = move |h: &Host| {
+            h.db.read("own tokens", |v| {
+                let w = accounts::still(v, token)?;
+                w.map(|w| accounts::own_tokens(v, &w)).transpose()
+            })
+        };
+        let all = self.h.blocking(look).await;
+        all.map_err(|e| self.failed(s, &e))?
+            .ok_or_else(|| self.over(s))
+    }
+
     /// Work on their own tokens, for a person who is signed in as such: not
     /// for an agent, and not with a token that was limited on purpose.
     async fn tokens<T: Send + 'static>(
@@ -877,6 +1074,14 @@ impl Conn {
     fn over(&self, s: u32) -> Bye {
         let f = Fault::new(FaultKind::SignIn, "this token does not work any more");
         Bye::No(s, f)
+    }
+
+    /// [`Conn::over`], when the client did not ask, or waits no longer.
+    fn out(&self, s: u32) -> Bye {
+        match self.over(s) {
+            Bye::No(s, f) => Bye::Last(s, f),
+            bye => bye,
+        }
     }
 
     /// Tells the log what failed inside, and the client only that it did.
@@ -931,6 +1136,7 @@ impl Conn {
         };
         let (f, _room) = self.message(head, most).await?;
         let s = f.stream;
+        self.limit(s).await?;
         if f.kind == Kind::Ping {
             let pong = Frame {
                 kind: Kind::Pong,
@@ -951,7 +1157,6 @@ impl Conn {
                 ),
             ));
         };
-        self.limit(s).await?;
         match ask {
             Ask::Health {} => self.say(Kind::Answer, s, &json!({ "ok": true })).await,
             Ask::Ready {} => {
@@ -976,11 +1181,13 @@ impl Conn {
                     let f = Fault::new(FaultKind::BadRequest, "this is no token");
                     return Err(Bye::No(s, f));
                 };
-                // Each is written down for good.
                 self.count(s, Cost::Heavy)?;
                 let w = self
                     .tokens(s, move |tx, w, from| accounts::renew(tx, w, &new, from))
                     .await?;
+                let costs = self.asking().map(|k| (k, Cost::Heavy, RENEWED));
+                let costs: Vec<_> = costs.collect();
+                self.h.limiter.charge(Instant::now(), &costs);
                 let done = Signed {
                     who: w.name,
                     expires: w.expires,
@@ -988,9 +1195,7 @@ impl Conn {
                 self.say(Kind::Answer, s, &done).await
             }
             Ask::Tokens {} => {
-                let l = self
-                    .tokens(s, |tx, w, _| Ok(accounts::own_tokens(tx, w)?))
-                    .await?;
+                let l = self.own_tokens(s).await?;
                 self.say(Kind::Answer, s, &l).await
             }
             Ask::Revoke { id } => {
@@ -1099,12 +1304,17 @@ impl Conn {
         Err(bye)
     }
 
+    fn asking(&self) -> impl Iterator<Item = Key> {
+        let who = self.seat.iter().flat_map(|s| s.payer.keys);
+        places(self.ip).into_iter().flatten().chain(who)
+    }
+
     fn count(&self, stream: u32, what: Cost) -> Result<(), Bye> {
-        let mut wants: Vec<_> = places(self.ip).into_iter().flatten().collect();
-        if let Some(w) = &self.who {
-            wants.extend([Key::Token(w.token), Key::Person(w.person)]);
-        }
-        let wants: Vec<_> = wants.into_iter().map(|k| (k, what, 1.0)).collect();
+        let mut wants: Vec<_> = self.asking().map(|k| (k, what, 1.0)).collect();
+        // Who had more of the host's time than their share waits until that
+        // is made up for.
+        let time = self.seat.iter().flat_map(|s| s.payer.keys);
+        wants.extend(time.map(|k| (k, Cost::Time, 0.0)));
         self.h.limiter.take(Instant::now(), &wants).map_err(|wait| {
             Bye::No(
                 stream,

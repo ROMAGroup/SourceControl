@@ -9,6 +9,8 @@
 //! - Reads see one moment in time and are stopped at their time limit.
 //! - Operations are named by a fixed text, never by their values, so what is
 //!   logged about them can hold nothing private.
+//! - A program beside the host (`sc-host account off ...`) goes first: see
+//!   [`Turn`].
 
 use crate::clock::{self, now_ms, ticks};
 use crate::dir::{self, DataDir};
@@ -19,6 +21,7 @@ use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Params, Row, ffi};
 use serde::{Serialize, de::DeserializeOwned};
 use std::collections::VecDeque;
+use std::fs::{File, TryLockError};
 use std::ops::Deref;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -88,6 +91,10 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// back at any moment.
 const ANSWER_SAFE: Duration = Duration::from_secs(3600);
 const SLOW_KEPT: usize = 50;
+/// How long the host stands back for one program beside it, and how long it
+/// then goes on without looking, if that one never ends.
+const STANDS_BACK: Duration = Duration::from_secs(2);
+const UNHEEDED: Duration = Duration::from_secs(30);
 /// Why nothing is written after a save that failed on its way to the disk.
 const DISK_FAILED: &str = "the disk failed while saving";
 /// A clock further behind the latest time seen is not corrected in silence.
@@ -230,6 +237,71 @@ impl Stopper {
 
     fn off(&self) {
         self.0.store(u64::MAX, SeqCst);
+    }
+}
+
+// ---- whose turn it is ----
+
+/// Who runs the host changes the database from programs of their own. SQLite
+/// lets one program write at a time and keeps no line: whoever looks at the
+/// right moment is next. A host with work without end takes the lock again as
+/// soon as it lets go, and `account off`, which would end that work, never
+/// got it.
+///
+/// So such a program locks a file first, and lets go once its change is
+/// saved. The host looks at that file before each save, holding nothing
+/// itself, and stands back while it is locked. The system lets go of the lock
+/// of a program that was killed, and one that hangs is not waited for again
+/// and again.
+struct Turn {
+    file: File,
+    /// This program is the one beside the host.
+    beside: bool,
+    /// Until then, the host does not look.
+    unheeded: Option<Instant>,
+}
+
+impl Turn {
+    /// Waits for this program's turn. A program beside the host has it until
+    /// [`Turn::over`].
+    fn wait(&mut self) {
+        let long = if self.beside {
+            BUSY_TIMEOUT
+        } else {
+            STANDS_BACK
+        };
+        if self.unheeded.is_some_and(|t| Instant::now() < t) {
+            return;
+        }
+        let until = Instant::now() + long;
+        loop {
+            let got = if self.beside {
+                self.file.try_lock()
+            } else {
+                self.file.try_lock_shared()
+            };
+            match got {
+                Ok(()) => break,
+                // The lock only says who goes first; what keeps two writers
+                // apart is SQLite's own.
+                Err(TryLockError::Error(_)) => return,
+                Err(TryLockError::WouldBlock) if Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(TryLockError::WouldBlock) => {
+                    self.unheeded = Some(Instant::now() + UNHEEDED);
+                    return;
+                }
+            }
+        }
+        self.unheeded = None;
+        if !self.beside {
+            self.over();
+        }
+    }
+
+    fn over(&self) {
+        let _ = self.file.unlock();
     }
 }
 
@@ -555,6 +627,11 @@ impl Db {
         let (tx, rx) = sync_channel(shared.set.queue.max(1));
         let s = shared.clone();
         let host = !dir.shared();
+        let turn = Turn {
+            file: dir.turn()?,
+            beside: !host,
+            unheeded: None,
+        };
         let writer = std::thread::Builder::new()
             .name("db-writer".into())
             .spawn(move || {
@@ -564,6 +641,7 @@ impl Db {
                     stop,
                     again: None,
                     host,
+                    turn,
                     time_kept: Instant::now(),
                 }
                 .work(&rx)
@@ -889,6 +967,7 @@ struct Writer {
     again: Option<Instant>,
     /// Not beside a running host, whose log is still in use.
     host: bool,
+    turn: Turn,
     /// When the time was last written down.
     time_kept: Instant,
 }
@@ -939,11 +1018,13 @@ impl Writer {
     }
 
     fn keep_time(&mut self) {
+        self.turn.wait();
         if self.s.broken.check().is_ok()
             && let Err(e) = keep_time(&self.conn)
         {
             self.s.broken.note_save(e);
         }
+        self.turn.over();
         self.time_kept = Instant::now();
     }
 
@@ -963,6 +1044,12 @@ impl Writer {
 
     /// Runs `first` and what waits behind it, saves them together, answers.
     fn save(&mut self, first: Item, rx: &Receiver<Item>) {
+        self.turn.wait();
+        self.save_now(first, rx);
+        self.turn.over();
+    }
+
+    fn save_now(&mut self, first: Item, rx: &Receiver<Item>) {
         let log_full = self.log_full();
         let began = Instant::now();
         let mut ran: Vec<Box<dyn Work>> = Vec::new();

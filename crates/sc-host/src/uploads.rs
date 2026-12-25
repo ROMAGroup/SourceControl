@@ -12,6 +12,7 @@ use crate::jobs::{Also, Did, End, Handle, Job, Limits, NewJob, State, Urgency, W
 use crate::places;
 use crate::quota::{self, NoRoom};
 use crate::record::{self, Line, Outcome};
+use sc::packet::MAX_PAYLOAD;
 use sc::repo::{By, Repo, RepoError};
 use sc::sync::Pushed;
 use serde::{Deserialize, Serialize};
@@ -572,6 +573,25 @@ fn land(d: &DataDir, p: &Payload, handle: &Handle) -> Result<Option<Pushed>, Rep
 
 const UNFINISHED: &str = "this upload was not finished: push again";
 
+/// Room for the names and tips of all branches of a repository. Every clone,
+/// pull and push begins with a list of them, in one message: one more than fits
+/// and nobody could do any of these again.
+pub(crate) const BRANCHES: usize = MAX_PAYLOAD / 4 * 3;
+
+/// Whether the list of branches has room for `new`.
+fn room_for_branch(all: &BTreeMap<String, String>, new: &str) -> Result<(), RepoError> {
+    // Quotes, a colon and a comma.
+    let size = |name: &str| name.len() + 64 + 6;
+    let has: usize = all.keys().map(|b| size(b)).sum();
+    if !all.contains_key(new) && has + size(new) > BRANCHES {
+        return Err(RepoError::Usage(format!(
+            "this repository has {} branches, and there is no room for the names of more: push to one that is there",
+            all.len()
+        )));
+    }
+    Ok(())
+}
+
 /// Judges what arrived at `at` and brings it into the repository.
 fn take_in(
     into: &Repo,
@@ -586,6 +606,7 @@ fn take_in(
     if parcel.branches()?.get(&p.branch) != Some(&p.tip) {
         return Err(RepoError::Usage(UNFINISHED.into()));
     }
+    room_for_branch(&into.branches()?, &p.branch)?;
     parcel.check_parcel(into, &p.tip, &p.by, p.others)?;
     // Judging can take long, and the job may be somebody else's by now.
     let r = match parcel.land_parcel(into.root(), &p.branch, &p.by, handle.flag()) {

@@ -308,6 +308,18 @@ fn t333_every_case_of_who_may_do_what() {
     for (t, r, need, want) in cases {
         assert_eq!(ask(&db, t, r, need), want, "token {t} in {r} for {need:?}");
     }
+    // The list of what one can see says the same for each.
+    for t in [ada, bob, agent, narrow, wishful, 9999] {
+        let mut want = Vec::new();
+        for r in ["game", "secret-plan", "tools"] {
+            let most = [Admin, Push, Read]
+                .into_iter()
+                .find(|p| ask(&db, t, r, *p) == "yes");
+            want.extend(most.map(|p| (r.to_string(), p)));
+        }
+        let seen = db.read("visible", |v| accounts::visible(v, t)).unwrap();
+        assert_eq!(seen, want, "token {t}");
+    }
     // Taken from the person, it is gone from the agent.
     act(&db, |tx| accounts::set_grant(tx, "ada", "game", None)).unwrap();
     assert_eq!(ask(&db, agent, "game", Read), "unknown");
@@ -618,6 +630,7 @@ fn small_rates() -> Rates {
         requests: [r; 4],
         bytes: [r; 4],
         heavy: [r; 4],
+        time: [r; 4],
         connections: [r; 4],
         arrivals: r,
         strangers: r,

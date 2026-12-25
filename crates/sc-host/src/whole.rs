@@ -1264,7 +1264,13 @@ pub fn restore(data: &Path, from: &Path, which: Option<&str>, keep_tokens: bool)
     } else {
         let there = fs::read_dir(d.root())?.find_map(|e| {
             let n = e.ok()?.file_name().to_string_lossy().into_owned();
-            let ours = ["lost+found", "host.lock", "use.lock", MARKING];
+            let ours = [
+                "lost+found",
+                "host.lock",
+                "use.lock",
+                crate::dir::TURN_LOCK,
+                MARKING,
+            ];
             (!ours.contains(&n.as_str())).then_some(n)
         });
         if let Some(n) = there {

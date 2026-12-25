@@ -790,3 +790,81 @@ fn t324_small_disk() {
         .ok();
     std::fs::remove_dir_all(&h.root).ok();
 }
+
+/// T396: SQLite keeps no line for the lock with which a program writes. A host
+/// that always has something to write took it again at once, and whoever ran a
+/// command beside it was told "busy", also by the one that ends such a flood.
+#[test]
+fn t396_a_command_beside_a_host_that_writes_all_the_time_gets_its_turn() {
+    let h = Host::new();
+    let (_d, db) = h.open(Settings::default());
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let mut worst = Duration::ZERO;
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| {
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    let _ = db.write("flood", LONG, |tx| {
+                        std::thread::sleep(Duration::from_millis(4));
+                        tx.run("INSERT INTO t (y) VALUES (zeroblob(100))", [])
+                    });
+                    let _ = db.read("flood", all);
+                }
+            });
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let done: Vec<_> = (1..=5)
+            .map(|x| {
+                let began = Instant::now();
+                let d = data(&h.root, Use::Beside);
+                let beside = Db::open(&d, Settings::default()).unwrap();
+                let done = add(&beside, -x);
+                let done = done.and(beside.close());
+                worst = worst.max(began.elapsed());
+                done
+            })
+            .collect();
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(done.iter().all(Result::is_ok), "{done:?}");
+    });
+    assert!(worst < Duration::from_secs(1), "{worst:?}");
+    assert_eq!(db.read("all", all).unwrap()[..5], [-5, -4, -3, -2, -1]);
+}
+
+/// T396: the turn of a program that hangs, or was stopped with Ctrl-Z, has an
+/// end, and that of one that was killed ends with it.
+#[test]
+fn t396_a_command_that_hangs_holds_the_host_up_once_and_not_for_long() {
+    let h = Host::new();
+    let (_d, db) = h.open(Settings::default());
+    let turn = std::fs::File::open(h.root.join("turn.lock")).unwrap();
+    turn.lock().unwrap();
+    let began = Instant::now();
+    add(&db, 1).unwrap();
+    let first = began.elapsed();
+    assert!(first >= Duration::from_secs(1), "it stood back: {first:?}");
+    for x in 2..30 {
+        add(&db, x).unwrap();
+    }
+    let all_of_them = began.elapsed();
+    assert!(all_of_them < Duration::from_secs(8), "{all_of_them:?}");
+    // Another command does not wait behind it for ever either.
+    let d = data(&h.root, Use::Beside);
+    let beside = Db::open(&d, Settings::default()).unwrap();
+    add(&beside, 30).unwrap();
+    beside.close().unwrap();
+    // What a killed program had is free, and heeded again.
+    drop(turn);
+    let (_d2, db) = {
+        db.close().unwrap();
+        drop((db, d, _d));
+        h.open(Settings::default())
+    };
+    // So is what one had that is done with its change and still open.
+    let d = data(&h.root, Use::Beside);
+    let beside = Db::open(&d, Settings::default()).unwrap();
+    add(&beside, 31).unwrap();
+    let began = Instant::now();
+    add(&db, 32).unwrap();
+    assert!(began.elapsed() < Duration::from_secs(1));
+}

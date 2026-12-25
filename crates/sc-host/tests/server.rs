@@ -244,13 +244,10 @@ async fn t366_a_token_ended_while_it_is_renewed_gives_no_other() {
     let (id, t) = old_token(&h);
     let (bobs, _) = h.token("bob");
     let mut asks = Vec::new();
-    for ask in [
-        Ask::Renew { token: a_token() },
-        Ask::Revoke { id: bobs },
-        Ask::Tokens {},
-    ] {
+    for ask in [Ask::Renew { token: a_token() }, Ask::Revoke { id: bobs }] {
         asks.push((h.sign_in(&t).await.unwrap(), ask));
     }
+    let mut list = h.sign_in(&t).await.unwrap();
     // Changes wait in line behind this one.
     let (go, wait) = std::sync::mpsc::channel::<()>();
     let db = h.db.clone();
@@ -272,12 +269,17 @@ async fn t366_a_token_ended_while_it_is_renewed_gives_no_other() {
         })
         .collect();
     tokio::time::sleep(Duration::from_millis(500)).await;
+    // The list changes nothing, so it does not wait for those who do (T396).
+    let mine: Vec<sc::sync::TokenLine> = list.ask(&Ask::Tokens {}).await.unwrap();
+    assert_eq!((mine[0].id, &*mine[0].state), (id, "works"));
     go.send(()).unwrap();
     slow.join().unwrap().unwrap();
     ends.join().unwrap().unwrap();
     for one in all {
         assert_eq!(one.await.unwrap(), FaultKind::SignIn);
     }
+    let f = fault(list.ask::<serde_json::Value>(&Ask::Tokens {}).await);
+    assert_eq!(f.kind, FaultKind::SignIn);
     h.end().await;
 }
 
