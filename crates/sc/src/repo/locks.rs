@@ -15,6 +15,9 @@ use std::collections::HashMap;
 const LOCKS_FILE: &str = "locks.json";
 /// Append-only record of every lock, unlock and break.
 const LOCKS_LOG: &str = "locks.jsonl";
+/// In a working copy whose shared repository is on a host: its locks, as this
+/// copy heard of them last (`.sc/local/`).
+const HOST_LOCKS: &str = "host-locks.json";
 /// Most paths one command may lock.
 const MAX_PATHS: usize = 1_000;
 /// Largest lock table written (well under the read cap, RL-9).
@@ -23,6 +26,8 @@ const MAX_TABLE: usize = 8 << 20;
 const MAX_NOTE: usize = 500;
 /// Longest name shown from a lock record.
 const MAX_NAME: usize = 200;
+/// Longest path shown from the log.
+const MAX_OBJECT_NAME: usize = 4096;
 /// Most remotes followed to find the shared repository.
 const MAX_HOPS: usize = 8;
 
@@ -47,6 +52,22 @@ struct LockTable {
     #[serde(default)]
     last: String,
     locks: BTreeMap<String, FileLock>,
+}
+
+impl LockTable {
+    /// What was read is shown to people and names files: neither may be more
+    /// than it seems.
+    fn cleaned(mut self, file: &str) -> Result<LockTable> {
+        for (k, l) in self.locks.iter_mut() {
+            if *k != l.path {
+                return Err(RepoError::Corrupt(format!("{file}: key {k:?}")));
+            }
+            check_stored_path(k)?;
+            l.by = clean_by(&l.by);
+            l.note = clean_note(&l.note);
+        }
+        Ok(self)
+    }
 }
 
 /// One line of the locks log.
@@ -88,6 +109,19 @@ pub(super) fn clean(s: &str, max: usize) -> String {
         .collect()
 }
 
+impl LockEvent {
+    /// Fit to be shown to someone who did not write it.
+    pub(crate) fn cleaned(mut self) -> LockEvent {
+        self.path = clean(&self.path, MAX_OBJECT_NAME);
+        self.action = clean(&self.action, MAX_NAME);
+        self.by = clean_by(&self.by);
+        self.holder = self.holder.as_ref().map(clean_by);
+        self.reason = clean_note(&self.reason);
+        self.note = clean_note(&self.note);
+        self
+    }
+}
+
 fn clean_note(note: &str) -> String {
     clean(note, MAX_NOTE)
 }
@@ -101,6 +135,30 @@ pub(super) fn clean_by(b: &By) -> By {
         agent: f(&b.agent),
         model: f(&b.model),
     }
+}
+
+fn private_lock(p: &str, how: &str) -> RepoError {
+    RepoError::Usage(format!(
+        "{p} is {how}: a lock names its file in the shared repository, so only public files can be locked for now (docs/locks.md)"
+    ))
+}
+
+fn not_a_directory(p: &str) -> RepoError {
+    RepoError::Usage(format!("{p} is a directory: lock the files in it"))
+}
+
+/// The first of `all`, one at least, that take `most` bytes together, and
+/// whether something is left.
+pub(super) fn page<T: Serialize>(all: impl Iterator<Item = T>, most: usize) -> (Vec<T>, bool) {
+    let (mut out, mut bytes) = (Vec::new(), 0);
+    for one in all {
+        bytes += serde_json::to_vec(&one).map_or(0, |v| v.len() + 1);
+        if bytes > most && !out.is_empty() {
+            return (out, true);
+        }
+        out.push(one);
+    }
+    (out, false)
 }
 
 impl Chained for LockEvent {
@@ -149,6 +207,11 @@ impl Repo {
             let Some(next) = next else {
                 return Ok(cur);
             };
+            if next.to_string_lossy().starts_with(crate::remote::SCHEME) {
+                // On a host: this copy, or the one it was cloned from, knows
+                // what the host said last.
+                return Ok(cur);
+            }
             let store = Repo::open(&next)?;
             if store.id != self.id {
                 return Err(RepoError::Usage(
@@ -191,7 +254,7 @@ impl Repo {
             Err(e) => return Err(e),
         };
         let (last, _) = chain::tail::<LockEvent>(&self.dir.join(LOCKS_LOG))?;
-        let mut t = match table {
+        let t = match table {
             Some(t) if t.last == last => t,
             table => {
                 let events = self.parsed_lock_log()?;
@@ -206,15 +269,7 @@ impl Repo {
                 replay(&events)
             }
         };
-        for (k, l) in t.locks.iter_mut() {
-            if *k != l.path {
-                return Err(RepoError::Corrupt(format!("{LOCKS_FILE}: key {k:?}")));
-            }
-            check_stored_path(k)?;
-            l.by = clean_by(&l.by);
-            l.note = clean_note(&l.note);
-        }
-        Ok(t)
+        t.cleaned(LOCKS_FILE)
     }
 
     /// Runs `f` on the lock table under the store's lock, then writes the
@@ -223,7 +278,7 @@ impl Repo {
         &self,
         f: impl FnOnce(&mut LockTable, &mut Vec<LockEvent>) -> Result<R>,
     ) -> Result<R> {
-        let store = self.lock_store()?;
+        let store = self.locks_in_reach()?;
         let s = store.as_ref().unwrap_or(self);
         let _lock = s.lock()?;
         let mut t = s.read_lock_table()?;
@@ -247,48 +302,115 @@ impl Repo {
         Ok(r)
     }
 
-    /// Checks paths before locking: stored-path rules; public files only,
-    /// never a directory or a private directory's name (a lock names its
-    /// path in the shared repository in plaintext); no rules files for an
-    /// agent (RL-20).
+    /// Refuses paths this working copy may not name in the shared repository:
+    /// a lock does that in plaintext, so only public files, and no private
+    /// directory, can have one. Asked before anything leaves this copy.
+    pub fn check_public(&self, paths: &[String]) -> Result<()> {
+        self.check_public_but(paths, &self.private_names()?)
+    }
+
+    /// The files of the current commit that are private, as far as this side
+    /// can see. The rules may have been opened since, by whoever may push.
+    fn private_names(&self) -> Result<HashSet<String>> {
+        let head = self.head_here_visible(None)?;
+        let private = head.iter().filter(|(_, e)| e.class != Class::Public);
+        Ok(private.map(|(p, _)| fold_name(p)).collect())
+    }
+
+    fn check_public_but(&self, paths: &[String], private: &HashSet<String>) -> Result<()> {
+        let pol = Policy::load(&self.root)?;
+        for p in paths {
+            check_stored_path(p)
+                .map_err(|_| RepoError::Usage(format!("{p:?} is not a path in this repository")))?;
+            for q in [p.clone(), format!("{p}/_")] {
+                match pol.classify(&q) {
+                    Class::Public if private.contains(&fold_name(p)) => {
+                        return Err(private_lock(p, "private in the current commit"));
+                    }
+                    Class::Public => {}
+                    c => {
+                        return Err(private_lock(
+                            p,
+                            if c == Class::Never {
+                                "never stored"
+                            } else {
+                                "private"
+                            },
+                        ));
+                    }
+                }
+            }
+            if self.root.join(p).is_dir() {
+                return Err(not_a_directory(p));
+            }
+        }
+        Ok(())
+    }
+
+    /// Those of `paths` whose names the shared repository may hear, or has as a
+    /// lock already.
+    pub fn may_name(&self, paths: &[String]) -> Result<Vec<String>> {
+        let known: HashSet<String> = (self.file_locks()?.iter())
+            .map(|l| fold_name(&l.path))
+            .collect();
+        let private = self.private_names()?;
+        let may = |p: &String| {
+            known.contains(&fold_name(p))
+                || self
+                    .check_public_but(std::slice::from_ref(p), &private)
+                    .is_ok()
+        };
+        Ok(paths.iter().filter(|p| may(p)).cloned().collect())
+    }
+
+    /// Checks paths before locking: stored-path rules, never a directory, no
+    /// rules files for an agent (RL-20).
     fn lockable(&self, paths: &[String], by: &By) -> Result<()> {
         if paths.is_empty() || paths.len() > MAX_PATHS {
             return Err(RepoError::Usage(format!(
                 "give between 1 and {MAX_PATHS} paths"
             )));
         }
-        let pol = Policy::load(&self.root)?;
         let head = match self.head()? {
             Some(h) => Some(self.public_snapshot(&h, &self.read_commit(&h)?)?),
             None => None,
         };
+        // Its own rules, where a client did not ask its own.
+        let rules = match head.as_ref().map(|s| s.get(policy::POLICY_FILE)) {
+            None => None,
+            Some(None) => Some(Policy::parse("")?),
+            Some(Some(e)) => {
+                let raw = self.get_object("blob", &e.key)?;
+                Policy::parse(&String::from_utf8_lossy(&raw)).ok()
+            }
+        };
+        // Every directory once, not every file for every path.
+        let mut dirs: HashSet<&str> = HashSet::new();
+        for k in head.iter().flat_map(|s| s.keys()) {
+            let mut inside = k.as_str();
+            while let Some((dir, _)) = inside.rsplit_once('/') {
+                if !dirs.insert(dir) {
+                    break;
+                }
+                inside = dir;
+            }
+        }
+        let dirs: HashSet<String> = dirs.into_iter().map(fold_name).collect();
         for p in paths {
             check_stored_path(p)
                 .map_err(|_| RepoError::Usage(format!("{p:?} is not a path in this repository")))?;
-            for q in [p.clone(), format!("{p}/_")] {
-                match pol.classify(&q) {
-                    Class::Public => {}
-                    c => {
-                        return Err(RepoError::Usage(format!(
-                            "{p} is {}: a lock names its file in the shared repository, so only public files can be locked for now (docs/locks.md)",
-                            if c == Class::Never {
-                                "never stored"
-                            } else {
-                                "private"
-                            }
-                        )));
-                    }
-                }
+            let closed = |r: &Policy| {
+                [p.clone(), format!("{p}/_")]
+                    .iter()
+                    .any(|q| r.classify(q) != Class::Public)
+            };
+            if rules.as_ref().is_some_and(closed)
+                && !head.as_ref().is_some_and(|s| s.contains_key(p))
+            {
+                return Err(private_lock(p, "not public by the rules on the main line"));
             }
-            let dir_prefix = format!("{}/", fold_name(p));
-            let is_dir = self.root.join(p).is_dir()
-                || head
-                    .as_ref()
-                    .is_some_and(|s| s.keys().any(|k| fold_name(k).starts_with(&dir_prefix)));
-            if is_dir {
-                return Err(RepoError::Usage(format!(
-                    "{p} is a directory: lock the files in it"
-                )));
+            if dirs.contains(&fold_name(p)) {
+                return Err(not_a_directory(p));
             }
             let base = p.rsplit('/').next().unwrap_or(p);
             if by.agent.is_some() && base.starts_with(".sc-") {
@@ -305,6 +427,15 @@ impl Repo {
     /// Windows or macOS (RL-3, RL-4, RL-5). Locking a file you already
     /// hold is fine.
     pub fn lock_files(&self, paths: &[String], note: &str, by: &By) -> Result<Vec<FileLock>> {
+        self.check_public(paths)?;
+        self.take_locks(paths, note, by)
+    }
+
+    /// [`Repo::lock_files`] in the shared repository itself, for someone who
+    /// asks from elsewhere. Which files are private is known only there:
+    /// whoever asks has checked it ([`Repo::check_public`]). Here the rules
+    /// can be asked, and are.
+    pub fn take_locks(&self, paths: &[String], note: &str, by: &By) -> Result<Vec<FileLock>> {
         self.lockable(paths, by)?;
         let note = clean_note(note);
         self.with_locks(|t, events| {
@@ -440,7 +571,8 @@ impl Repo {
         })
     }
 
-    /// Every held lock, by path.
+    /// Every held lock, by path. If they are on a host, as this copy heard of
+    /// them last.
     pub fn file_locks(&self) -> Result<Vec<FileLock>> {
         Ok(self.shared_lock_table()?.locks.into_values().collect())
     }
@@ -448,28 +580,103 @@ impl Repo {
     /// The locks log, oldest first, with its chain checked and names and
     /// notes cleaned for display.
     pub fn lock_events(&self) -> Result<Vec<LockEvent>> {
-        let store = self.lock_store()?;
+        let store = self.locks_in_reach()?;
         let s = store.as_ref().unwrap_or(self);
         let events = s.parsed_lock_log()?;
         // A log cut short at its end still chains: the table says where it
         // ended (RL-12).
         s.read_lock_table()?;
-        Ok(events
-            .into_iter()
-            .map(|(mut e, _)| {
-                e.by = clean_by(&e.by);
-                e.holder = e.holder.as_ref().map(clean_by);
-                e.reason = clean_note(&e.reason);
-                e.note = clean_note(&e.note);
-                e
-            })
-            .collect())
+        Ok(events.into_iter().map(|(e, _)| e.cleaned()).collect())
+    }
+
+    /// The repository that keeps the locks, if it is a directory. One on a
+    /// host is asked over the network ([`crate::remote::Remote::lock`]): a
+    /// lock kept only here would stop nobody.
+    fn locks_in_reach(&self) -> Result<Option<Repo>> {
+        self.store_in_reach("locks")
+    }
+
+    /// The shared repository, if it is a directory, for its `what`.
+    pub(super) fn store_in_reach(&self, what: &str) -> Result<Option<Repo>> {
+        let store = self.lock_store()?;
+        let s = store.as_ref().unwrap_or(self);
+        match s.host_remote() {
+            Some(url) => Err(RepoError::Usage(format!(
+                "the {what} is on {url}: run this in {}, which is connected to it",
+                s.root.display()
+            ))),
+            None => Ok(store),
+        }
     }
 
     /// The locks that bind a commit or a push here: the shared table.
     fn shared_lock_table(&self) -> Result<LockTable> {
         let store = self.lock_store()?;
-        store.as_ref().unwrap_or(self).read_lock_table()
+        let s = store.as_ref().unwrap_or(self);
+        if s.host_remote().is_some() {
+            return s.host_locks();
+        }
+        s.read_lock_table()
+    }
+
+    fn host_locks_path(&self) -> PathBuf {
+        self.dir.join("local").join(HOST_LOCKS)
+    }
+
+    /// The host's locks as it told this copy last; none before it did. The
+    /// host judges every push by its own.
+    fn host_locks(&self) -> Result<LockTable> {
+        match read_capped(&self.host_locks_path(), MAX_META) {
+            Ok(raw) => serde_json::from_slice::<LockTable>(&raw)
+                .map_err(|_| ())
+                .and_then(|t| t.cleaned(HOST_LOCKS).map_err(|_| ()))
+                .map_err(|()| {
+                    RepoError::Corrupt(format!(
+                        "{HOST_LOCKS} does not read: `sc locks` asks the host again"
+                    ))
+                }),
+            Err(RepoError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
+                Ok(LockTable::default())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Names the locks as they are now: the hash of the log's last line, ""
+    /// for no log. For whoever knows them already.
+    pub fn locks_tip(&self) -> Result<String> {
+        Ok(chain::tail::<LockEvent>(&self.dir.join(LOCKS_LOG))?.0)
+    }
+
+    /// The same for the locks this copy has from its host.
+    pub fn known_locks_tip(&self) -> Option<String> {
+        self.host_locks().ok().map(|t| t.last)
+    }
+
+    /// Keeps what the host said about its locks.
+    pub fn know_locks(&self, tip: &str, locks: Vec<FileLock>) -> Result<()> {
+        let t = LockTable {
+            format: 1,
+            last: tip.into(),
+            locks: locks.into_iter().map(|l| (l.path.clone(), l)).collect(),
+        }
+        .cleaned("the host's list of locks")?;
+        let raw = serde_json::to_vec(&t).map_err(|e| RepoError::Corrupt(e.to_string()))?;
+        self.put(self.host_locks_path(), &raw)
+    }
+
+    /// The locks after the path `after`, of about `most` bytes at most; the
+    /// name of this state of them; and whether there are more.
+    pub fn locks_after(&self, after: &str, most: usize) -> Result<(String, Vec<FileLock>, bool)> {
+        let t = self.read_lock_table()?;
+        let all = t.locks.into_values().filter(|l| l.path.as_str() > after);
+        let (page, more) = page(all, most);
+        Ok((t.last, page, more))
+    }
+
+    /// The same for the log, from line `from` on, oldest first.
+    pub fn lock_events_from(&self, from: usize, most: usize) -> Result<(Vec<LockEvent>, bool)> {
+        Ok(page(self.lock_events()?.into_iter().skip(from), most))
     }
 
     /// Changed paths that someone other than `by` has locked, in any
@@ -521,77 +728,69 @@ impl Repo {
         }
         let locks: HashMap<String, &FileLock> =
             t.locks.values().map(|l| (fold_name(&l.path), l)).collect();
-        // A commit's versions (spelling and contents) of the locked files,
-        // by folded name.
-        let versions = |id: &str| -> Result<HashMap<String, String>> {
-            let c = self.read_commit(id)?;
-            Ok(self
-                .public_snapshot(id, &c)?
-                .iter()
-                .filter_map(|(p, e)| {
-                    let f = fold_name(p);
-                    // The spelling counts too: a case-only rename of a
-                    // locked file is a change to it.
-                    locks
-                        .contains_key(&f)
-                        .then(|| (f, format!("{p}\0{}", e.key)))
-                })
-                .collect())
+        let tips: Vec<&str> = match old {
+            Some(o) => vec![o],
+            None => refs.branches.values().map(String::as_str).collect(),
         };
-        let mut known = HashSet::new();
-        match old {
-            Some(o) => known = self.ancestors(o)?,
-            None => {
-                for b in refs.branches.values() {
-                    known.extend(self.ancestors(b)?);
-                }
-            }
-        }
+        let new: HashSet<String> = self.range_from(&tips, &[tip])?.into_iter().collect();
+        let tree = |id: &str| Ok::<_, RepoError>(self.read_commit(id)?.tree);
         let mut seen = HashSet::new();
         let mut q = VecDeque::from([tip.to_string()]);
         while let Some(id) = q.pop_front() {
-            if known.contains(&id) || !seen.insert(id.clone()) {
+            if !new.contains(&id) || !seen.insert(id.clone()) {
                 continue;
             }
             let c = self.read_commit(&id)?;
-            let mine = versions(&id)?;
-            let parents = c
-                .parents
-                .iter()
-                .map(|p| versions(p))
-                .collect::<Result<Vec<_>>>()?;
-            let mut base: Option<HashMap<String, String>> = None;
-            for (f, l) in &locks {
+            let parents = c.parents.iter().map(|p| tree(p));
+            let parents = parents.collect::<Result<Vec<String>>>()?;
+            // Only what differs from a parent at all: a history has as many
+            // trees as commits, and each may have as many files as locks.
+            let mut touched = BTreeSet::new();
+            for p in &parents {
+                touched.extend(self.tree_changes(p, &c.tree)?);
+            }
+            if parents.is_empty() {
+                touched.extend(self.read_tree(&c.tree)?.into_keys());
+            }
+            let touched: BTreeSet<String> = touched.iter().map(|p| fold_name(p)).collect();
+            let mut base: Option<Option<String>> = None;
+            for (f, l) in touched.iter().filter_map(|f| locks.get_key_value(f)) {
                 if same_holder(&l.by, &c.by) {
                     continue;
                 }
-                let now = mine.get(f);
-                let changed = match parents.as_slice() {
+                // Spelling and contents: a case-only rename of a locked file
+                // is a change to it.
+                let now = self.version_at(&c.tree, f)?;
+                let was = parents.iter().map(|p| self.version_at(p, f));
+                let was = was.collect::<Result<Vec<Option<String>>>>()?;
+                let changed = match was.as_slice() {
                     [] => now.is_some(),
-                    [p] => p.get(f) != now,
-                    [a, b] if a.get(f) == b.get(f) => a.get(f) != now,
+                    [p] => *p != now,
+                    [a, b] if a == b => *a != now,
                     [a, b] => {
                         if base.is_none() {
                             let mb = self.merge_base(&c.parents[0], &c.parents[1])?;
-                            base = Some(match mb {
-                                Some(m) => versions(&m)?,
-                                None => HashMap::new(),
-                            });
+                            base = Some(mb.map(|m| tree(&m)).transpose()?);
                         }
-                        let bv = base.as_ref().and_then(|m| m.get(f));
-                        let clean = if a.get(f) == bv {
-                            Some(b.get(f))
-                        } else if b.get(f) == bv {
-                            Some(a.get(f))
+                        let bv = match base.as_ref().and_then(|t| t.as_ref()) {
+                            Some(t) => self.version_at(t, f)?,
+                            None => None,
+                        };
+                        let clean = if *a == bv {
+                            Some(b)
+                        } else if *b == bv {
+                            Some(a)
                         } else {
                             None
                         };
                         // Both sides changed it: any result is a change.
-                        clean != Some(now)
+                        clean != Some(&now)
                     }
-                    many => many.iter().any(|p| p.get(f) != now),
+                    many => many.iter().any(|p| *p != now),
                 };
-                if changed {
+                // To be exact before it refuses: a damaged `commit-graph`
+                // takes old commits for new ones.
+                if changed && !self.is_on_any(&tips, &id)? {
                     return Err(RepoError::FileLocked(format!(
                         "the remote refuses commit {} by {}: it changes {}, which {} has locked since {}. Wait for `sc unlock`, then make the change again on top of theirs",
                         &id[..12.min(id.len())],
@@ -605,5 +804,28 @@ impl Repo {
             q.extend(c.parents.iter().cloned());
         }
         Ok(())
+    }
+
+    /// The spelling and contents of the file at `folded`, which is a path as
+    /// [`fold_name`] writes it, in `tree`.
+    pub(super) fn version_at(&self, tree: &str, folded: &str) -> Result<Option<String>> {
+        let mut found: Option<(String, String)> = None;
+        let mut look = vec![(tree.to_string(), String::new(), folded)];
+        while let Some((id, at, rest)) = look.pop() {
+            let t = self.read_tree_node(&id)?;
+            for (name, blob) in t.files {
+                if fold_name(&name) == rest {
+                    let one = (format!("{at}{name}"), blob);
+                    found = found.max(Some(one));
+                }
+            }
+            for (name, sub) in t.dirs {
+                let inside = rest.strip_prefix(&*fold_name(&name));
+                if let Some(inside) = inside.and_then(|r| r.strip_prefix('/')) {
+                    look.push((sub, format!("{at}{name}/"), inside));
+                }
+            }
+        }
+        Ok(found.map(|(p, blob)| format!("{p}\0{blob}")))
     }
 }

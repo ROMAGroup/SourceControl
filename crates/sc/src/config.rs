@@ -6,6 +6,7 @@ use crate::crypto::{self, Key};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 /// Directory of the local vault.
 pub const VAULT_DIR: &str = "SC_VAULT_DIR";
@@ -47,6 +48,9 @@ pub fn vault_seen_file() -> Option<PathBuf> {
         let mut name = k.file_name()?.to_os_string();
         name.push(".seen");
         return Some(k.with_file_name(name));
+    }
+    if let Some((_, k)) = home_vault() {
+        return Some(k.with_extension("key.seen"));
     }
     std::env::home_dir().map(|h| h.join(".sc").join("vault-seen"))
 }
@@ -127,7 +131,36 @@ pub const VAULT_KEY: &str = "SC_VAULT_KEY";
 /// read what is private.
 pub fn vault_is_set() -> bool {
     let set = |k| std::env::var_os(k).is_some_and(|v| !v.is_empty());
-    set(VAULT_DIR) && (set(VAULT_KEY_FILE) || set(VAULT_KEY))
+    set(VAULT_DIR) && (set(VAULT_KEY_FILE) || set(VAULT_KEY)) || home_vault().is_some()
+}
+
+static FOR_AGENT: AtomicBool = AtomicBool::new(false);
+
+/// Says that this program runs for an agent. It then uses a vault only if one
+/// was set for it, never the person's own in their home directory.
+pub fn for_agent(yes: bool) {
+    FOR_AGENT.store(yes, Relaxed);
+}
+
+/// Where `sc private setup` puts a person's own vault and its key.
+pub fn home_vault_paths() -> Option<(PathBuf, PathBuf)> {
+    let home = crate::access::home().ok()?;
+    Some((home.join("vault"), home.join("vault.key")))
+}
+
+/// That vault and key, if they are there and the environment names no other.
+fn home_vault() -> Option<(PathBuf, PathBuf)> {
+    let named = [VAULT_DIR, VAULT_KEY_FILE, VAULT_KEY];
+    let named = named.iter().any(|k| std::env::var_os(k).is_some());
+    if named || FOR_AGENT.load(Relaxed) {
+        return None;
+    }
+    home_vault_paths().filter(|(dir, key)| dir.join("vault.json").is_file() && key.is_file())
+}
+
+/// The vault's directory: `SC_VAULT_DIR`, or the person's own.
+pub fn vault_dir() -> Result<PathBuf, ConfigError> {
+    path_var(VAULT_DIR).or_else(|e| home_vault().map(|v| v.0).ok_or(e))
 }
 
 /// Parses key text: prefix, then 64 hex characters.
@@ -201,7 +234,10 @@ pub fn vault_key_from_env() -> Result<Key, ConfigError> {
             r
         }
         (None, Some(f)) => load_key(Path::new(&f)),
-        (None, None) => Err(ConfigError::Missing(VAULT_KEY_FILE)),
+        (None, None) => match home_vault() {
+            Some((_, key)) => load_key(&key),
+            None => Err(ConfigError::Missing(VAULT_KEY_FILE)),
+        },
     }
 }
 

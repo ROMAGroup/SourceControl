@@ -33,7 +33,7 @@ pub enum Kind {
     Object = 3,
     /// Receiver confirms objects; payload is a list of 32-byte ids.
     Ack = 4,
-    /// Error report; payload is UTF-8 text.
+    /// Error report; payload is JSON ([`crate::sync::Fault`]).
     Error = 5,
     /// Liveness check; payload echoed back in [`Kind::Pong`].
     Ping = 6,
@@ -41,6 +41,25 @@ pub enum Kind {
     Pong = 7,
     /// Sender is done with this stream.
     End = 8,
+    /// A request; payload is JSON ([`crate::sync::Ask`]).
+    Ask = 9,
+    /// What a request is answered with; payload is JSON.
+    Answer = 10,
+    /// Objects the sender could send; payload is a list of 32-byte ids. The
+    /// other side replies with a [`Kind::Want`] of those it lacks.
+    Offer = 11,
+    /// Pieces of objects; see [`crate::sync::pieces`].
+    Part = 12,
+    /// Commits for which the sender has approvals or check results; see
+    /// [`told_list`]. The other side replies with a [`Kind::Want`] of those of
+    /// which it has others or none.
+    Told = 13,
+    /// Those of some commits; payload is JSON
+    /// (a list of [`crate::repo::Records`]).
+    Records = 14,
+    /// The beginning of an answer too long for one frame; the rest follows on
+    /// the same stream, and its last piece as a [`Kind::Answer`].
+    More = 15,
 }
 
 impl Kind {
@@ -54,6 +73,13 @@ impl Kind {
             6 => Kind::Ping,
             7 => Kind::Pong,
             8 => Kind::End,
+            9 => Kind::Ask,
+            10 => Kind::Answer,
+            11 => Kind::Offer,
+            12 => Kind::Part,
+            13 => Kind::Told,
+            14 => Kind::Records,
+            15 => Kind::More,
             _ => return None,
         })
     }
@@ -145,6 +171,131 @@ impl Frame {
         self.encode_into(&mut v);
         v
     }
+}
+
+/// Bytes in front of each piece in a [`Kind::Part`] frame.
+pub const PIECE_HEADER: usize = 32 + 8 + 8 + 4;
+
+/// Some of an object's stored bytes. One [`Kind::Part`] frame holds as many
+/// pieces as fit, so many small objects cost one frame.
+///
+/// ```text
+/// 32 id, 8 size of the whole object, 8 where this piece begins,
+/// 4 its length (all big endian), then its bytes
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Piece<'a> {
+    /// The object.
+    pub id: [u8; 32],
+    /// Size of all of it.
+    pub total: u64,
+    /// Where this piece begins.
+    pub from: u64,
+    /// Its bytes.
+    pub bytes: &'a [u8],
+}
+
+impl Piece<'_> {
+    /// Appends this piece to a payload.
+    pub fn put(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.id);
+        out.extend_from_slice(&self.total.to_be_bytes());
+        out.extend_from_slice(&self.from.to_be_bytes());
+        // A frame, and so a piece, is at most MAX_PAYLOAD long.
+        out.extend_from_slice(&(self.bytes.len() as u32).to_be_bytes());
+        out.extend_from_slice(self.bytes);
+    }
+}
+
+/// Reads the pieces of a [`Kind::Part`] payload. `None` if any of it does not
+/// read, or a piece reaches past the end of its object.
+pub fn pieces(mut p: &[u8]) -> Option<Vec<Piece<'_>>> {
+    let mut out = Vec::new();
+    while !p.is_empty() {
+        let (id, rest) = p.split_first_chunk::<32>()?;
+        let (total, rest) = rest.split_first_chunk::<8>()?;
+        let (from, rest) = rest.split_first_chunk::<8>()?;
+        let (len, rest) = rest.split_first_chunk::<4>()?;
+        let (total, from) = (u64::from_be_bytes(*total), u64::from_be_bytes(*from));
+        let len = u32::from_be_bytes(*len) as usize;
+        let (bytes, rest) = rest.split_at_checked(len)?;
+        // An empty piece would let a frame hold twenty thousand of them that
+        // bring nothing.
+        if bytes.is_empty() || from.checked_add(len as u64)? > total {
+            return None;
+        }
+        out.push(Piece {
+            id: *id,
+            total,
+            from,
+            bytes,
+        });
+        p = rest;
+    }
+    Some(out)
+}
+
+/// Reads a payload that is a list of ids, as hex.
+pub fn ids(p: &[u8]) -> Option<Vec<String>> {
+    let (all, []) = p.as_chunks::<32>() else {
+        return None;
+    };
+    Some(all.iter().map(|b| crate::crypto::hex(b)).collect())
+}
+
+/// A payload that lists `ids`; `None` if one is not an id.
+pub fn id_list(ids: &[String]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(ids.len() * 32);
+    for i in ids {
+        out.extend(crate::crypto::unhex(i).filter(|b| b.len() == 32)?);
+    }
+    Some(out)
+}
+
+/// A payload that lists commits, each with the name of its records; `None` if
+/// one of either is not an id.
+pub fn told_list(all: &[(String, String)]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(all.len() * 64);
+    for id in all.iter().flat_map(|(commit, name)| [commit, name]) {
+        out.extend(crate::crypto::unhex(id).filter(|b| b.len() == 32)?);
+    }
+    Some(out)
+}
+
+/// Reads a [`told_list`].
+pub fn told(p: &[u8]) -> Option<Vec<(String, String)>> {
+    let (all, []) = p.as_chunks::<64>() else {
+        return None;
+    };
+    let hex = crate::crypto::hex;
+    Some(all.iter().map(|b| (hex(&b[..32]), hex(&b[32..]))).collect())
+}
+
+/// A payload that says which objects are wanted, and from which byte on: more
+/// than 0 for one of which the receiver has the beginning. `None` if an id is
+/// none.
+pub fn want_list(wants: &[(String, u64)]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(wants.len() * 40);
+    for (id, from) in wants {
+        out.extend(crate::crypto::unhex(id).filter(|b| b.len() == 32)?);
+        out.extend(from.to_be_bytes());
+    }
+    Some(out)
+}
+
+/// Reads a [`want_list`].
+pub fn wants(p: &[u8]) -> Option<Vec<(String, u64)>> {
+    let (all, []) = p.as_chunks::<40>() else {
+        return None;
+    };
+    let one = |b: &[u8; 40]| {
+        let (id, from) = b.split_first_chunk::<32>()?;
+        Some((
+            crate::crypto::hex(id),
+            u64::from_be_bytes(from.try_into().ok()?),
+        ))
+    };
+    all.iter().map(one).collect()
 }
 
 /// Parsed header. Validated before any payload byte is buffered.
@@ -301,7 +452,31 @@ mod tests {
         }
 
         #[test]
-        fn any_valid_frame_round_trips(kind in 1u8..=8, stream: u32,
+        fn pieces_never_panic_and_never_reach_past_their_object(data in proptest::collection::vec(any::<u8>(), 0..4096)) {
+            for p in pieces(&data).unwrap_or_default() {
+                prop_assert!(!p.bytes.is_empty() && p.from + p.bytes.len() as u64 <= p.total);
+            }
+            let _ = ids(&data);
+        }
+
+        #[test]
+        fn pieces_round_trip(all in proptest::collection::vec(
+            (any::<[u8; 32]>(), 0u64..1 << 40, 0u64..1 << 40, proptest::collection::vec(any::<u8>(), 1..300)), 0..8),
+            cut in 0usize..40) {
+            let mut raw = Vec::new();
+            let all: Vec<Piece> = all.iter().map(|(id, from, more, bytes)| Piece {
+                id: *id, total: from + bytes.len() as u64 + more, from: *from, bytes,
+            }).collect();
+            all.iter().for_each(|p| p.put(&mut raw));
+            prop_assert_eq!(pieces(&raw), Some(all.clone()));
+            // Cut short anywhere inside the last one, it is refused whole.
+            if cut > 0 && !all.is_empty() {
+                prop_assert_eq!(pieces(&raw[..raw.len() - cut.min(all[all.len() - 1].bytes.len() + 40)]).is_some(), false);
+            }
+        }
+
+        #[test]
+        fn any_valid_frame_round_trips(kind in 1u8..=12, stream: u32,
                                        payload in proptest::collection::vec(any::<u8>(), 0..2048)) {
             let f = Frame::new(Kind::from_u8(kind).unwrap(), stream, payload).unwrap();
             prop_assert_eq!(decode_one(&f.encode()).unwrap(), Some(f));
