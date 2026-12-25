@@ -413,7 +413,7 @@ impl PrivateManifest {
     }
 }
 
-fn is_token(t: &str) -> bool {
+pub(super) fn is_token(t: &str) -> bool {
     let all = |ok: fn(&u8) -> bool| t.bytes().all(|b| b.is_ascii_digit() || ok(&b));
     t.len() == 32 && (all(|b| matches!(b, b'a'..=b'f')) || all(|b| matches!(b, b'A'..=b'F')))
 }

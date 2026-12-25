@@ -214,6 +214,16 @@ pub enum RepoError {
         "refused: this would take away private files of commit {}, and nothing says that somebody who can read them deleted them. No branch was changed. Leave them as they are with `sc commit --skip-private`; or, to delete them: {OPEN_VAULT}. Then run it again", &.0[..12]
     )]
     WouldLose(String),
+    /// The same for the commit of a merge, where a person can look first.
+    #[error(
+        "the files are merged, but not committed: what came out has fewer private files than commit {}, and nobody deleted those. Perhaps one side moved a file that the other made private. `sc status` names them. `sc commit` goes on with what is in the folder, `sc merge --abort` goes back", &.0[..12]
+    )]
+    MergeDrops(String),
+    /// The same in an import, for a commit of Git's.
+    #[error(
+        "refused: the commit {} of Git would take away private files here. It deleted them, or they were left out for want of the vault. No branch was changed. To go on: {OPEN_VAULT}. Then import again", &.0[..12]
+    )]
+    ImportWouldLose(String),
     /// What this has to read or write is only in the vault.
     #[error("this needs private files that are only in the vault: {OPEN_VAULT}. Then run it again")]
     OnlyInVault,
@@ -4447,10 +4457,15 @@ impl Repo {
                 side(z)
             )));
         }
-        let unseen = (
+        let mut unseen = (
             self.lacks_private()? || self.private_seen(&ours, v)?.is_none(),
             self.private_seen(&theirs, v)?.is_none(),
         );
+        let alike = self.alike_and_away(&ours, &theirs, base.as_deref(), v)?;
+        if alike {
+            // As if nobody had looked.
+            unseen = (true, true);
+        }
         // Write the merged tree.
         self.checkout(&found, &plan.result, &plan.contents, &work, v)?;
         let state = LocalMerge {
@@ -4473,7 +4488,7 @@ impl Repo {
         };
         self.save_merge_state(&state)?;
         // (Those of this branch that could be read came with it.)
-        if self.private_seen(&ours, v)?.is_some() {
+        if !alike && self.private_seen(&ours, v)?.is_some() {
             self.they_came(&ours, v)?;
         }
         self.landed(&plan.result)?;
@@ -4502,8 +4517,8 @@ impl Repo {
             RepoError::NeedVault(_)
             | RepoError::OnlyInVault
             | RepoError::NotShared(..)
-            | RepoError::CommitLocked(..)
-            | RepoError::WouldLose(_) => RepoError::MergeNeedsVault,
+            | RepoError::CommitLocked(..) => RepoError::MergeNeedsVault,
+            RepoError::WouldLose(c) => RepoError::MergeDrops(c),
             e => e,
         })?;
         Ok(MergeResult {
@@ -4540,6 +4555,11 @@ impl Repo {
                 (p.clone(), Entry { class, key })
             };
             s.extend(files.iter().flatten().map(private));
+        }
+        if self.alike_and_away(ours, theirs, base, v)? {
+            for s in [&mut o, &mut t, &mut b] {
+                s.retain(|_, e| e.class != Class::Private);
+            }
         }
         let unsure = match (&known[..], base) {
             ([Some(o), Some(t), None], Some(base)) => {

@@ -84,6 +84,32 @@ impl Repo {
         Ok(())
     }
 
+    /// Whether nobody changed a private file on either side of a merge, and
+    /// they never came to this folder, nor can `v` bring them all: then nothing
+    /// in it is about them, however many of their lists somebody with the key
+    /// left here.
+    pub(super) fn alike_and_away(
+        &self,
+        ours: &str,
+        theirs: &str,
+        base: Option<&str>,
+        v: Option<&Vault>,
+    ) -> Result<bool> {
+        let token = self.read_commit(ours)?.private;
+        for id in base.into_iter().chain([theirs]) {
+            if self.read_commit(id)?.private != token {
+                return Ok(false);
+            }
+        }
+        if !self.lacks_private()? {
+            return Ok(false);
+        }
+        Ok(match self.lists(&[ours, theirs], v)?.swap_remove(0) {
+            Some(files) => !self.beyond(files.values(), v)?.is_empty(),
+            None => true,
+        })
+    }
+
     /// In a merge where the private files of both `sides` are known, and those
     /// of `base`, where the two parted, are not: the files of which nothing
     /// tells whether one side deleted them or the other added them.
@@ -399,7 +425,8 @@ impl Repo {
         self.dir.join("local").join("private-missing")
     }
 
-    /// `None`: a note as `sc` made it before, of the current commit only.
+    /// `None`: a note as `sc` made it before, of the current commit only, or
+    /// one that is damaged.
     fn never_came(&self) -> Option<BTreeSet<String>> {
         let raw = match read_capped(&self.lacking_path(), MAX_META) {
             Ok(raw) if raw.is_empty() => return None,
@@ -408,8 +435,12 @@ impl Repo {
             // Taken for all of them: then nothing is.
             Err(_) => return None,
         };
-        let lines = String::from_utf8_lossy(&raw);
-        Some(lines.lines().map(String::from).collect())
+        // One that is not whole says nothing of what it lacks.
+        let text = String::from_utf8(raw).ok()?;
+        let lines = text.strip_suffix('\n')?.split('\n');
+        lines
+            .map(|t| sealed::is_token(t).then(|| t.to_string()))
+            .collect()
     }
 
     fn head_token(&self) -> Result<Option<String>> {
@@ -544,6 +575,31 @@ mod tests {
             }
         }
         assert_eq!(made, ["unseen.rs"]);
+    }
+
+    /// Of two notes, cut off anywhere or written over, only what is whole says
+    /// something. (Cut off between two of them it looks whole.)
+    #[test]
+    fn a_note_that_is_not_whole_says_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let r = Repo::init(d.path()).unwrap();
+        let [a, b] = ["a", "b"].map(|t| t.repeat(32));
+        let whole = format!("{a}\n{b}\n");
+        r.write_never_came(&[a.clone(), b.clone()].into()).unwrap();
+        let read = |text: &[u8]| {
+            fs::write(r.lacking_path(), text).unwrap();
+            r.never_came()
+        };
+        assert_eq!(fs::read(r.lacking_path()).unwrap(), whole.as_bytes());
+        for n in 0..whole.len() {
+            let has = (n == 33).then(|| BTreeSet::from([a.clone()]));
+            assert_eq!(read(&whole.as_bytes()[..n]), has, "{n}");
+        }
+        assert_eq!(read(&vec![0; whole.len()]), None);
+        assert_eq!(read(format!("{a}\n\0\0\n").as_bytes()), None);
+        assert_eq!(read(whole.as_bytes()), Some(BTreeSet::from([a, b])));
+        fs::remove_file(r.lacking_path()).unwrap();
+        assert_eq!(r.never_came(), Some(BTreeSet::new()));
     }
 
     /// base, ours and theirs, each with these private files, and what a merge

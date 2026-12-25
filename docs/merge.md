@@ -82,6 +82,8 @@ files.
   on: `sc commit --skip-private`, `sc commit` once you can open them, or back
   with `sc merge --abort`. If the other side changed private files, `sc commit`
   asks for a new merge, because this one was worked out without them.
+  Where neither side changed any, they stay out of the merge, also after somebody
+  with the key looked at some of them here.
 - Where you can open the private files of both sides, but not those of the
   commit they both go on from, nothing tells a file that one side deleted from
   one that the other added. That is a conflict (`delete-vs-change`): the file is
@@ -91,6 +93,9 @@ files.
   one last check. It refuses to record fewer private files than the newest lists
   that are known, unless somebody who can read them deleted those files: with
   their key by hand, or on the other side of the merge.
+  A merge that it stops waits with the files merged: a person or an agent who
+  can open them looks (`sc status`) and goes on with `sc commit`. That is so
+  where one side moved a file and the other made it private.
 
 ## 5. Nothing lands that the rules refuse
 A merge into a protected branch needs approvals for protected paths and
