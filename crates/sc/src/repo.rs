@@ -51,6 +51,7 @@ mod records;
 mod restore;
 mod sealed;
 mod shape;
+mod spelling;
 mod stream;
 mod whole;
 pub(crate) use git::Mirror;
@@ -66,6 +67,7 @@ pub use queue::{
 pub use records::{Named, Outbound, Records};
 pub use restore::Restored;
 pub use sealed::{Absorbed, Accept, SEALED, Sent};
+use spelling::{AnyCase, Names, respell, under_any_case};
 use stream::{ChangedFile, Target, To, Was};
 pub use whole::ids_in;
 
@@ -742,7 +744,8 @@ pub struct Intent {
 pub struct Conflict {
     /// Path.
     pub path: String,
-    /// `text`, `binary`, `delete-vs-change` or `both-moved`.
+    /// `text`, `binary`, `delete-vs-change` or `both-moved`; in a forecast
+    /// also `same-name`, which a merge refuses.
     pub kind: String,
     /// For text: the merged file piece by piece (clean runs and conflicts).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1336,6 +1339,18 @@ pub(crate) struct Scratch {
 }
 
 impl Scratch {
+    /// An empty copy in `top`, without a sandbox.
+    #[cfg(test)]
+    pub fn new(top: PathBuf) -> Scratch {
+        let at = top.join("copy");
+        fs::create_dir_all(&at).unwrap();
+        Scratch {
+            top,
+            at,
+            cell: None,
+        }
+    }
+
     /// A place for a file that the commands of a sandbox cannot change.
     pub fn beside(&self, name: &str) -> PathBuf {
         self.top.join(name)
@@ -1434,6 +1449,34 @@ impl Repo {
         };
         repo.write_refs(&Refs::new("main"))?;
         Ok(repo)
+    }
+
+    /// The folder of the repository containing `start`, also of one that is
+    /// damaged and cannot be opened. An error when there is no telling.
+    pub fn around(start: &Path) -> Result<Option<PathBuf>> {
+        let abs = fs::canonicalize(start)?;
+        for dir in abs.ancestors() {
+            // (A person's own `~/.sc` has none of them.)
+            for part in ["config.json", "refs.json", "objects"] {
+                let at = dir.join(DIR).join(part);
+                match fs::symlink_metadata(&at) {
+                    Ok(_) => return Ok(Some(dir.to_path_buf())),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                        ) => {}
+                    Err(e) => {
+                        return Err(RepoError::Setup(format!(
+                            "cannot tell whether {} is a repository: {}: {e}",
+                            dir.display(),
+                            at.display()
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Opens the repository containing `start` (it or any parent directory).
@@ -4017,8 +4060,22 @@ impl Repo {
     ) -> Result<()> {
         // Two paths that differ only in case are one file on Windows and
         // macOS: refuse such a tree everywhere (RT-H12b).
-        let folded = case_folded(next)?;
+        if let Some((_, p)) = same_but_case(next) {
+            return Err(RepoError::Corrupt(format!(
+                "two paths differ only in case ({p:?}); they would be one file on Windows and macOS"
+            )));
+        }
         let was = |p: &str, e| Was::Holds(e, seen_in(work, p));
+        // What goes, by its folded name: it may come back in another case.
+        let mut goes: HashMap<String, (&String, &Entry)> = HashMap::new();
+        for (p, e) in cur.iter().filter(|(p, _)| !next.contains_key(*p)) {
+            goes.insert(fold_name(p), (p, e));
+        }
+        let mut names = Names::new(&self.root);
+        // The one file such a disk has for both names: old name, new name.
+        let mut respelled: BTreeMap<&str, &str> = BTreeMap::new();
+        // Every old name that comes back in another case, on any disk.
+        let mut back: HashSet<&str> = HashSet::new();
         let mut targets: Vec<Target> = Vec::new();
         for (p, e) in next {
             check_stored_path(p)?;
@@ -4033,6 +4090,23 @@ impl Repo {
                 continue;
             }
             let abs = self.root.join(p);
+            let before = if goes.is_empty() {
+                None
+            } else {
+                goes.get(&fold_name(p))
+            };
+            back.extend(before.map(|(before, _)| before.as_str()));
+            if let Some((before, old)) = before
+                && names.spelled_otherwise(p)
+            {
+                // Windows and macOS: that is the tracked file, under the name
+                // it had. It is replaced as any other, never removed (RT-H12c).
+                respelled.insert(before, p);
+                if *old != e || text.is_some() {
+                    targets.push(Target::new(&self.root, p, to, was(before, old)));
+                }
+                continue;
+            }
             // (A directory there, not a link to one, is refused by `place`.)
             let dir = || fs::symlink_metadata(&abs).is_ok_and(|m| m.is_dir());
             if abs.exists() && !dir() {
@@ -4056,9 +4130,7 @@ impl Repo {
         }
         let writes = targets.len();
         for (p, e) in cur {
-            // A case-only rename: on Windows and macOS the new name is the
-            // same file, written by then, so do not delete it (RT-H12c).
-            if !next.contains_key(p) && !folded.contains(&p.to_lowercase()) {
+            if !next.contains_key(p) && !respelled.contains_key(p.as_str()) {
                 check_stored_path(p)?;
                 targets.push(Target::new(&self.root, p, To::Gone, was(p, e)));
             }
@@ -4070,12 +4142,18 @@ impl Repo {
         self.hold(
             Some(next),
             None,
-            &|p| next.contains_key(p) || gone.contains(&*self.root.join(p)),
+            // (What comes back in another case is held by its name: here the
+            // one name is private, there the other may be public.)
+            &|p| next.contains_key(p) || (gone.contains(&*self.root.join(p)) && !back.contains(p)),
             true,
             v,
         )?;
         self.place(&targets, v)?;
         let top = self.top()?;
+        let one = names.are_one_here();
+        let new = targets[..writes].iter().map(Target::path);
+        let new = new.filter(|p| one && !cur.contains_key(*p));
+        respell(&self.root, &top, respelled.into_values().chain(new));
         for t in &targets[writes..] {
             top.prune(Path::new(t.path()).parent().unwrap_or(Path::new("")));
         }
@@ -4249,6 +4327,14 @@ impl Repo {
                 wrote.insert(p.clone(), entry);
             }
         }
+        if let Some((a, z)) = same_but_case(&plan.result) {
+            let side = |p| if o.contains_key(p) { "here" } else { "there" };
+            return Err(RepoError::Usage(format!(
+                "{a:?} ({}) and {z:?} ({}) are two files whose names differ only in case; they would be one file on Windows and macOS. Rename one of them, then merge again. Nothing was changed",
+                side(a),
+                side(z)
+            )));
+        }
         let unseen = (
             self.lacks_private() || self.private_seen(&ours, v)?.is_none(),
             self.private_seen(&theirs, v)?.is_none(),
@@ -4370,6 +4456,16 @@ impl Repo {
         }
         for (from, to) in &moved_o {
             match moved_t.get(from) {
+                // One name, maybe spelled in two new ways: ours. Both sides'
+                // edits are to the file as it was.
+                Some(their_to) if fold_name(their_to) == fold_name(to) => {
+                    if let Some(e) = t.remove(their_to) {
+                        t.insert(to.clone(), e);
+                    }
+                    if let Some(e) = b.remove(from) {
+                        b.insert(to.clone(), e);
+                    }
+                }
                 Some(their_to) if their_to != to => conflicts.push(Conflict {
                     path: from.clone(),
                     kind: "both-moved".into(),
@@ -4679,10 +4775,24 @@ impl Repo {
             };
             return Ok((if stuck { NEEDS } else { "would-fast-forward" }, None));
         }
-        let plan = match self.plan_merge(ours, theirs, base, branch, v) {
+        let mut plan = match self.plan_merge(ours, theirs, base, branch, v) {
             Err(RepoError::OnlyInVault | RepoError::NotShared(..)) => return Ok((NEEDS, None)),
             r => r?,
         };
+        // The merge refuses that too, and names both.
+        if let Some((a, z)) = same_but_case(&plan.result) {
+            let hint = format!(
+                "the merge would have {a:?} and {z:?}, which are one file on Windows and macOS: rename one of them first"
+            );
+            plan.conflicts.push(Conflict {
+                path: z.clone(),
+                kind: "same-name".into(),
+                pieces: vec![],
+                ours_by: vec![],
+                theirs_by: vec![],
+                hint,
+            });
+        }
         let stored = plan
             .result
             .iter()
@@ -4842,6 +4952,8 @@ impl Repo {
                 sides.push((name, self.snapshot_visible(id, None)?));
             }
         }
+        let sides: Vec<(&str, AnyCase)> =
+            sides.iter().map(|(n, s)| (*n, AnyCase::new(s))).collect();
         let mut out = Vec::new();
         for c in state.conflicts {
             check_stored_path(&c.path)?;
@@ -4859,7 +4971,8 @@ impl Repo {
                 // Nothing is at the old path, whatever was decided.
                 "both-moved" => (false, false),
                 _ => {
-                    let mut known = sides.iter().filter_map(|s| s.1.get(&c.path)).peekable();
+                    let known = sides.iter().filter_map(|s| s.1.get(&c.path));
+                    let mut known = known.peekable();
                     let edited = known.peek().is_some()
                         && !known.any(|e| {
                             hash_file(&abs, e.class == Class::Public).is_ok_and(|h| h == e.key)
@@ -4868,7 +4981,7 @@ impl Repo {
                 }
             };
             // (Private on both sides, and no vault: that cannot be told.)
-            let mut without = sides.iter().filter(|s| !s.1.contains_key(&c.path));
+            let mut without = sides.iter().filter(|s| s.1.get(&c.path).is_none());
             let deleted_by = match (without.next(), without.next()) {
                 (Some(s), None) if c.kind == "delete-vs-change" => Some(s.0),
                 _ => None,
@@ -4927,7 +5040,7 @@ impl Repo {
                         ));
                     }
                 };
-                match side.get(&c.path) {
+                match under_any_case(&side, &c.path) {
                     Some(e) => {
                         let was = Was::now(&abs)?;
                         let t = Target::new(&self.root, &c.path, To::Stored(e), was);
@@ -4976,6 +5089,14 @@ impl Repo {
         let work = as_snapshot(listed.iter().cloned());
         let was = |p: &str, e| Was::Holds(e, seen_in(&listed, p));
         let mut targets = Vec::new();
+        // The one file that Windows and macOS have for a name of ours and the
+        // one it came back under: ours is written over it, so it stays.
+        let mut names = Names::new(&self.root);
+        let ours: HashMap<String, &String> = head.keys().map(|p| (fold_name(p), p)).collect();
+        let mut one = |p: &str| {
+            let ours = ours.get(&fold_name(p));
+            ours.is_some_and(|o| names.spelled_otherwise(o))
+        };
         // What came from the other side goes. Compared by contents: the same
         // file is private there and can be public by the rules here, and one
         // left behind would be in the next commit for anyone to read.
@@ -4996,7 +5117,9 @@ impl Repo {
                 })
             };
             if key == t.key || as_merged()? {
-                targets.push(Target::new(&self.root, p, To::Gone, was(p, now)));
+                if !one(p) {
+                    targets.push(Target::new(&self.root, p, To::Gone, was(p, now)));
+                }
             } else if t.class == Class::Private {
                 edited.push(p.as_str());
             }
@@ -5027,6 +5150,10 @@ impl Repo {
         let leaves = |p: &str| moved.contains(self.root.join(p).as_path());
         self.hold(Some(&head), Some(&theirs), &leaves, false, v)?;
         self.place(&targets, v)?;
+        let one = Names::new(&self.root).are_one_here();
+        let back = targets.iter().map(Target::path);
+        let back = back.filter(|p| one && head.contains_key(*p));
+        respell(&self.root, &self.top()?, back);
         self.note_lacking(&head)?;
         self.drop_merge_state()
     }
@@ -6219,6 +6346,7 @@ impl Repo {
             if let Some(t) = &tools {
                 self.export(job.tools_snap, &t.at, v)?;
             }
+            let broke = std::cell::RefCell::new(None);
             let ctx = audit::AuditContext {
                 base_file: job.base_file,
                 dir: &dir.at,
@@ -6232,11 +6360,22 @@ impl Repo {
                 is_test_side: job.is_test_side,
                 fresh_copy: job.fresh_copy,
                 stop,
+                not_started: &|what, e| {
+                    broke.borrow_mut().get_or_insert((what, e));
+                },
             };
             let run = audit::run(r, &ctx);
             drop((dir, meta, tools));
-            if let Some(l) = self.limits.as_ref().filter(|_| !run.completed) {
-                l.still_fit(&l.scratch)?;
+            // In the queue nobody is there to see that this says nothing
+            // about the change.
+            if let Some(l) = &self.limits {
+                let broke = broke.into_inner();
+                if !run.completed || broke.is_some() {
+                    l.still_fit(&l.scratch)?;
+                }
+                if let Some((what, e)) = broke {
+                    return Err(no_start(&format!("{what} (audit {})", r.name), e));
+                }
             }
             audits.push(run);
             if stop.load(Relaxed) {
@@ -7486,7 +7625,7 @@ fn put_over(snap: &mut Snapshot, files: Vec<(String, Entry)>) {
 /// Opens the folder of a copy again: the check before may have shut it.
 /// Where the next one then could not start, that would look like a fault of
 /// this computer, and stop the line for everybody.
-fn reopen(_dir: &Path) {
+pub(crate) fn reopen(_dir: &Path) {
     #[cfg(unix)]
     if fs::symlink_metadata(_dir).is_ok_and(|m| m.is_dir()) {
         use std::os::unix::fs::PermissionsExt;
@@ -7568,6 +7707,14 @@ fn out_of(e: &io::Error) -> Option<&'static str> {
     })
 }
 
+/// `what` could not be started, and what is tested is not the cause.
+fn no_start(what: &str, e: io::Error) -> RepoError {
+    match out_of(&e) {
+        Some(_) => e.into(),
+        None => RepoError::Computer(format!("{what} could not be started on this computer: {e}")),
+    }
+}
+
 /// An error when there is hardly any room left where checks work: in `dir`,
 /// or for temporary files.
 fn room_left(dir: &Path) -> Result<()> {
@@ -7631,12 +7778,7 @@ fn run_checks_within(
             ),
             // The one before it removed the folder.
             Err(e) if !copy.at.is_dir() => (None, Some(format!("could not start: {e}"))),
-            Err(e) if out_of(&e).is_some() => return Err(e.into()),
-            Err(e) => {
-                return Err(RepoError::Computer(format!(
-                    "the check {name} could not be started on this computer: {e}"
-                )));
-            }
+            Err(e) => return Err(no_start(&format!("the check {name}"), e)),
         };
         let passed = status.is_some_and(|s| s.success());
         // Then its failure says nothing about what it tested.
@@ -7708,26 +7850,40 @@ fn conflict_line(c: &Conflict) -> String {
 }
 
 /// Files `side` moved since `base`: a path that is gone whose exact
-/// contents now sit at one new path (and nowhere else new).
+/// contents now sit at one new path (and nowhere else new), or, whatever its
+/// contents, one that differs from it only in case or Unicode form.
 fn moves(
     base: &Snapshot,
     side: &Snapshot,
     weighty: &dyn Fn(&Entry) -> bool,
 ) -> BTreeMap<String, String> {
     let key = |e: &'_ Entry| -> (bool, String) { (e.class == Class::Public, e.key.clone()) };
+    let mut out = BTreeMap::new();
+    let mut folded: HashMap<String, &String> = HashMap::new();
+    if base.keys().any(|p| !side.contains_key(p)) {
+        let new = side.keys().filter(|p| !base.contains_key(*p));
+        folded.extend(new.map(|p| (fold_name(p), p)));
+    }
+    if !folded.is_empty() {
+        for p in base.keys().filter(|p| !side.contains_key(*p)) {
+            if let Some(to) = folded.get(&fold_name(p)) {
+                out.insert(p.clone(), (*to).clone());
+            }
+        }
+    }
+    let respelled: HashSet<&String> = out.values().collect();
     let mut gone: std::collections::HashMap<(bool, String), Vec<&String>> = Default::default();
     for (p, e) in base {
-        if !side.contains_key(p) && weighty(e) {
+        if !side.contains_key(p) && !out.contains_key(p) && weighty(e) {
             gone.entry(key(e)).or_default().push(p);
         }
     }
     let mut new: std::collections::HashMap<(bool, String), Vec<&String>> = Default::default();
     for (p, e) in side {
-        if !base.contains_key(p) {
+        if !base.contains_key(p) && !respelled.contains(p) {
             new.entry(key(e)).or_default().push(p);
         }
     }
-    let mut out = BTreeMap::new();
     for (e, from) in gone {
         if let (1, Some(to)) = (from.len(), new.get(&e))
             && to.len() == 1
@@ -7955,17 +8111,11 @@ pub(crate) fn fold_name(s: &str) -> String {
         .collect()
 }
 
-/// Lower-cased paths of a snapshot; an error if two paths collide.
-fn case_folded(s: &Snapshot) -> Result<HashSet<String>> {
-    let mut seen = HashSet::new();
-    for p in s.keys() {
-        if !seen.insert(p.to_lowercase()) {
-            return Err(RepoError::Corrupt(format!(
-                "two paths differ only in case ({p:?}); they would be one file on Windows and macOS"
-            )));
-        }
-    }
-    Ok(seen)
+/// Two paths that differ only in case, if there are.
+fn same_but_case(s: &Snapshot) -> Option<(&String, &String)> {
+    let mut seen: HashMap<String, &String> = HashMap::with_capacity(s.len());
+    s.keys()
+        .find_map(|p| Some((seen.insert(p.to_lowercase(), p)?, p)))
 }
 
 /// Differences from `a` to `b`.

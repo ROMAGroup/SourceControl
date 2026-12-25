@@ -314,7 +314,7 @@ fn hole_a_private_rules_file_becomes_public() {
 }
 
 /// `Notes.txt` on one branch, private `notes.txt` on the other. The switch
-/// leaves the old one behind, for Windows' sake, and does not hold it.
+/// did not hold the private one, which it left behind until #141.
 #[cfg(target_os = "linux")]
 #[test]
 fn hole_a_name_in_another_case_leaves_a_private_file_unheld() {
@@ -328,10 +328,11 @@ fn hole_a_name_in_another_case_leaves_a_private_file_unheld() {
     put(&d, ".sc-visibility", OPEN);
     w.ok(&d, true, &["commit", "-m", "b", "--allow-exposure"]);
     w.ok(&d, true, &["switch", "main"]);
-    fs::remove_file(d.join("Notes.txt")).unwrap();
+    // It used to stay behind here, for the person to take away.
+    assert!(!d.join("Notes.txt").exists());
     w.ok(&d, true, &["switch", "b"]);
     fs::remove_file(d.join("Notes.txt")).unwrap();
-    // Never moved, only edited where it is.
+    // As if it had never moved and was only edited where it is.
     put(&d, "notes.txt", &long("edited"));
     w.sc(&d, true, &BOT);
     w.shut(&d, SECRET);

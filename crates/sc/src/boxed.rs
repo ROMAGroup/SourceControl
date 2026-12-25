@@ -512,6 +512,11 @@ fn really(p: &Path, links: &mut Vec<(PathBuf, PathBuf)>) -> io::Result<PathBuf> 
     Ok(end)
 }
 
+/// What the program in the box says over its socket before it starts the
+/// command.
+#[cfg(unix)]
+const HERE: &[u8] = b"+";
+
 /// What to say when there is no box: why, and what a person can do.
 pub fn no_box(why: &str) -> String {
     format!(
@@ -538,20 +543,28 @@ impl Boxed {
     }
 
     /// Why the command itself did not start, once the box has ended: no
-    /// fault of what it would have done.
+    /// fault of what it would have done. `well`: the box ended as if all was
+    /// well, which counts only when [`inside`] said that it was there.
     #[cfg(unix)]
-    pub fn not_started(&mut self) -> Option<String> {
-        let mut why = String::new();
+    pub fn not_started(&mut self, well: bool) -> Option<String> {
+        let mut said = vec![];
         let wait = std::time::Duration::from_secs(1);
-        self.line.set_read_timeout(Some(wait)).ok()?;
+        let _ = self.line.set_read_timeout(Some(wait));
         // An error is what there is of it.
-        let _ = (&mut self.line).take(4096).read_to_string(&mut why);
-        (!why.is_empty()).then(|| clean_line(&why))
+        let _ = (&mut self.line).take(4096).read_to_end(&mut said);
+        let why = said.strip_prefix(HERE);
+        let why_not = String::from_utf8_lossy(why.unwrap_or(&said));
+        if !why_not.is_empty() {
+            return Some(clean_line(&why_not));
+        }
+        // One that failed on its way there says so by itself.
+        (well && why.is_none())
+            .then(|| "the sandbox ended without a word that the command was started in it".into())
     }
 
     /// There is no box here.
     #[cfg(not(unix))]
-    pub fn not_started(&mut self) -> Option<String> {
+    pub fn not_started(&mut self, _well: bool) -> Option<String> {
         None
     }
 
@@ -984,6 +997,9 @@ pub fn inside() -> io::Result<ExitCode> {
         use std::os::fd::AsFd;
         std::os::unix::net::UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?)
     };
+    // Before the command is there, which could end this program first.
+    #[cfg(unix)]
+    let _ = line.write_all(HERE);
     let child = c.spawn();
     let mut child = match child {
         Ok(c) => {

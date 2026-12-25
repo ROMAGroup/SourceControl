@@ -2006,8 +2006,9 @@ mod tests {
         let id = w.queue_add("a", "main", "", &by, None, None).unwrap().id;
         let opts = LanderOpts {
             retries: 0,
-            // It runs no test.
-            whole_computer: crate::boxed::cannot().is_some(),
+            // The check is `cd .`, and a box would need `sc` itself in it: this
+            // program is the tests, which start nothing there (#142).
+            whole_computer: true,
             ..Default::default()
         };
         let mut l = Lander::start(&hub, &d.path().join("b"), opts, &by, None, None, None).unwrap();

@@ -1337,3 +1337,27 @@ fn m31_a_vault_made_after_the_clone_lost_nothing() {
     assert!(matches!(why, RepoError::MergeNeedsVault), "{why}");
     r.merge_abort(Some(&own)).unwrap();
 }
+
+/// A merge refuses two files whose names differ only in case, so the forecast
+/// is no yes.
+#[test]
+fn m32_names_that_differ_in_case_are_in_the_forecast() {
+    let e = env("public **\n");
+    w(&e, "a.txt", "one\n");
+    commit(&e, p()).unwrap();
+    e.repo.create_branch("side", None, &p()).unwrap();
+    sw(&e, "side");
+    w(&e, "new.txt", "theirs\n");
+    commit(&e, p()).unwrap();
+    sw(&e, "main");
+    w(&e, "New.txt", "ours\n");
+    commit(&e, p()).unwrap();
+    let f = e.repo.overlap(None).unwrap();
+    assert_eq!(f[0].outcome, "would-conflict");
+    assert_eq!(f[0].conflicts, ["new.txt"]);
+    let seen = e.repo.merge_preview("side", None).unwrap();
+    assert!(seen.conflicts[0].contains("\"New.txt\""), "{seen:?}");
+    let before = state(&e);
+    e.repo.merge("side", &p(), None).unwrap_err();
+    assert!(state(&e) == before && e.repo.merging().is_none());
+}

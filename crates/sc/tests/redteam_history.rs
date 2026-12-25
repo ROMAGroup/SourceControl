@@ -5,9 +5,11 @@
 #![allow(dead_code)]
 
 mod addrules;
+mod growth;
 
 use sc::crypto::Key;
 use sc::gov;
+use sc::merge::Take;
 use sc::repo::{By, CommitOpts, Repo, RepoError};
 use sc::vault::Vault;
 use std::fs;
@@ -318,6 +320,237 @@ fn rt_h12c_case_only_rename_deletes_the_file_on_switch() {
         e.root.join("notes.txt").exists(),
         "notes.txt is in the branch but was deleted from disk"
     );
+}
+
+/// The files here are these, spelled so, and nothing is changed.
+fn spelled(e: &Env, files: &[(&str, &str)]) {
+    let mut want: Vec<String> = files.iter().map(|(p, _)| p.to_string()).collect();
+    want.push(".sc-visibility".into());
+    want.sort();
+    let mut are: Vec<String> = all_files(&e.root)
+        .iter()
+        .map(|p| p.strip_prefix(&e.root).unwrap().to_str().unwrap())
+        .map(|p| p.replace('\\', "/"))
+        .filter(|p| !p.starts_with(".sc/"))
+        .collect();
+    are.sort();
+    assert_eq!(are, want);
+    for (p, text) in files {
+        assert_eq!(fs::read_to_string(e.root.join(p)).unwrap(), *text, "{p}");
+    }
+    assert_eq!(e.repo.status().unwrap().len(), 0);
+}
+
+/// Everything here goes, and these files are committed.
+fn commit_only(e: &Env, files: &[(&str, &str)]) {
+    for f in fs::read_dir(&e.root).unwrap() {
+        let f = f.unwrap();
+        if f.file_name() == ".sc" || f.file_name() == ".sc-visibility" {
+            continue;
+        }
+        fs::remove_dir_all(f.path())
+            .or_else(|_| fs::remove_file(f.path()))
+            .unwrap();
+    }
+    for (p, t) in files {
+        put(e, p, t);
+    }
+    commit(e, "files", person("p")).unwrap();
+}
+
+/// #141: names that change only in case, with other contents too, one in a
+/// folder that changes with them. After a switch or a merge the files here are
+/// called as the commit says, on every system, and nothing is left over.
+#[test]
+fn i141_a_name_in_another_case_is_that_file_after_a_switch_and_a_merge() {
+    let e = env("public **\nprivate mine.md\n");
+    let x = person("p");
+    let old = [
+        ("Read.me", "one\n"),
+        ("Same.txt", "same\n"),
+        ("Docs/In/A.md", "a\n"),
+        ("Docs/b.md", "b\n"),
+        ("Mine.md", "mine alone\n"),
+    ];
+    let new = [
+        ("read.me", "one\ntwo\n"),
+        ("same.txt", "same\n"),
+        ("docs/in/a.md", "a\nmore\n"),
+        ("docs/b.md", "b\n"),
+        ("mine.md", "mine alone\nstill\n"),
+    ];
+    commit_only(&e, &old);
+    e.repo.switch("new", None, true, &x).unwrap();
+    commit_only(&e, &new);
+    let v = Some(&e.vault);
+    for _ in 0..2 {
+        e.repo.switch("main", v, false, &x).unwrap();
+        spelled(&e, &old);
+        e.repo.switch("new", v, false, &x).unwrap();
+        spelled(&e, &new);
+    }
+    // A merge that takes the new names, with a commit on this side as well.
+    e.repo.switch("main", v, false, &x).unwrap();
+    put(&e, "z", "z\n");
+    commit(&e, "3", x.clone()).unwrap();
+    e.repo.merge("new", &x, v).unwrap();
+    let mut both = new.to_vec();
+    both.push(("z", "z\n"));
+    spelled(&e, &both);
+}
+
+/// #141: a file that is new on the other branch, in a folder whose name
+/// changes only in case, also when none of the folder's files stay.
+#[test]
+fn i141_a_new_file_goes_in_the_folder_as_it_is_called_there() {
+    for old in [
+        &[("Docs/In/a.md", "a\n"), ("Docs/b.md", "b\n")][..],
+        &[("Docs/In/gone.md", "a\n")],
+        &[("Docs/In/gone.md", "a\n"), ("docs2/c", "c\n")],
+    ] {
+        let e = env("public **\n");
+        let x = person("p");
+        let new = [
+            ("docs/in/a.md", "a\n"),
+            ("docs/in/deep/new.md", "n\n"),
+            ("docs/new.md", "n\n"),
+            ("docs2/c", "other\n"),
+        ];
+        commit_only(&e, old);
+        e.repo.switch("new", None, true, &x).unwrap();
+        commit_only(&e, &new);
+        for _ in 0..2 {
+            e.repo.switch("main", None, false, &x).unwrap();
+            spelled(&e, old);
+            e.repo.switch("new", None, false, &x).unwrap();
+            spelled(&e, &new);
+        }
+    }
+}
+
+/// #146: one side changes a name only in case and the other edits the file:
+/// that is one file, whichever side does what, however little is in it.
+#[test]
+fn rv146_an_edit_follows_a_name_into_another_case() {
+    let lines = |a: &str, z: &str| format!("{a}\n1\n2\n3\n4\n5\n{z}\n");
+    let (base, first) = (lines("a", "z"), lines("ours", "z"));
+    let (last, both) = (lines("a", "theirs"), lines("ours", "theirs"));
+    for (ours, theirs, name) in [
+        (("Read.me", &first), ("read.me", &base), "read.me"),
+        (("read.me", &base), ("Read.me", &last), "read.me"),
+        (("Read.me", &first), ("read.me", &last), "read.me"),
+        (("READ.me", &first), ("read.me", &last), "READ.me"),
+        (("read.me", &first), ("read.me", &last), "read.me"),
+    ] {
+        let e = env("public **\n");
+        let x = person("p");
+        commit_only(&e, &[("Read.me", &base), ("t", "a\n"), ("Docs/x", "1\n")]);
+        e.repo.switch("b", None, true, &x).unwrap();
+        commit_only(&e, &[(theirs.0, theirs.1), ("T", "a\n"), ("docs/x", "1\n")]);
+        e.repo.switch("main", None, false, &x).unwrap();
+        commit_only(&e, &[(ours.0, ours.1), ("t", "b\n"), ("Docs/x", "2\n")]);
+        let m = e.repo.merge("b", &x, None).unwrap();
+        assert_eq!((m.outcome, m.conflicts.len()), ("merged", 0));
+        let text = match (ours.1 == &base, theirs.1 == &base) {
+            (false, false) => &both,
+            (true, _) => &last,
+            _ => &first,
+        };
+        spelled(&e, &[(name, text), ("T", "b\n"), ("docs/x", "2\n")]);
+    }
+}
+
+/// #146: the same where the edits cannot be joined. Either side can be taken,
+/// and giving up brings back what was here.
+#[test]
+fn rv146_a_conflict_under_a_name_in_another_case_can_be_settled() {
+    let x = person("p");
+    let ours = [("Data.bin", "\0ours"), ("Docs/a", "1\n")];
+    for take in [Some(Take::Ours), Some(Take::Theirs), None] {
+        let e = env("public **\n");
+        commit_only(&e, &[("Data.bin", "\0base"), ("Docs/a", "1\n")]);
+        e.repo.switch("b", None, true, &x).unwrap();
+        commit_only(&e, &[("data.bin", "\0theirs"), ("docs/a", "1\n")]);
+        e.repo.switch("main", None, false, &x).unwrap();
+        commit_only(&e, &ours);
+        let m = e.repo.merge("b", &x, None).unwrap();
+        assert_eq!((m.outcome, m.conflicts.len()), ("conflicts", 1));
+        let now = e.repo.conflicts_now().unwrap();
+        assert!(!now[0].edited && now[0].deleted_by.is_none(), "{now:?}");
+        let Some(take) = take else {
+            e.repo.merge_abort(None).unwrap();
+            spelled(&e, &ours);
+            continue;
+        };
+        let text = match take {
+            Take::Ours => "\0ours",
+            _ => "\0theirs",
+        };
+        assert_eq!(e.repo.resolve_conflict("data.bin", take, None).unwrap(), 0);
+        commit(&e, "settled", x.clone()).unwrap();
+        spelled(&e, &[("data.bin", text), ("docs/a", "1\n")]);
+    }
+}
+
+/// #146: the list of conflicts reads each side once, not once for each file
+/// that one side deleted and the other changed.
+#[test]
+fn rv146_many_conflicts_are_listed_in_linear_time() {
+    let merging = |n: usize| {
+        let e = env("public **\n");
+        let x = person("p");
+        let name = |i: usize| format!("Src/Part{}/File{i}.txt", i % 20);
+        for i in 0..n {
+            put(&e, &name(i), "as it was\n");
+        }
+        commit(&e, "base", x.clone()).unwrap();
+        e.repo.switch("b", None, true, &x).unwrap();
+        for i in 0..n / 5 {
+            put(&e, &name(i), "changed\n");
+        }
+        commit(&e, "changed", x.clone()).unwrap();
+        e.repo.switch("main", None, false, &x).unwrap();
+        for i in 0..n / 5 {
+            fs::remove_file(e.root.join(name(i))).unwrap();
+        }
+        commit(&e, "deleted", x.clone()).unwrap();
+        e.repo.merge("b", &x, None).unwrap();
+        e
+    };
+    let (small, large) = (merging(400), merging(400 * growth::STEP));
+    let list = |e: &Env| {
+        let c = e.repo.conflicts_now().unwrap();
+        assert!(c.iter().all(|c| c.deleted_by == Some("ours")));
+        c.len()
+    };
+    let most = std::time::Duration::from_secs(60);
+    let (a, b) = (
+        || assert_eq!(list(&small), 80),
+        || assert_eq!(list(&large), 320),
+    );
+    growth::assert_linear("sc conflicts", most, a, b);
+}
+
+/// #146: two new files whose names differ only in case are two files: a
+/// person renames one. The repository is not damaged, and nothing changes.
+#[test]
+fn rv146_two_new_files_that_differ_in_case_are_named() {
+    let e = env("public **\n");
+    let x = person("p");
+    commit_only(&e, &[("a", "a\n")]);
+    e.repo.switch("b", None, true, &x).unwrap();
+    commit_only(&e, &[("a", "a\n"), ("new.txt", "theirs\n")]);
+    e.repo.switch("main", None, false, &x).unwrap();
+    let ours = [("a", "a\n"), ("New.txt", "ours\n")];
+    commit_only(&e, &ours);
+    let r = e.repo.merge("b", &x, None).unwrap_err();
+    let said = r.to_string();
+    assert!(matches!(r, RepoError::Usage(_)), "{said}");
+    assert!(
+        said.contains("\"New.txt\" (here)") && said.contains("\"new.txt\" (there)"),
+        "{said}"
+    );
+    spelled(&e, &ours);
 }
 
 /// T24 says a person must confirm; an agent passes the flag itself.

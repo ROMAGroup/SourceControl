@@ -12,7 +12,9 @@ follows five ideas. Background and sources:
   at its old path, the edit lands in the moved file. A line merge would
   bring the old path back as a second copy. (Exact-content moves only: a
   file moved and edited by the same side is treated as delete plus add,
-  and empty or tiny files are never treated as moved.) If one side moved a
+  and empty or tiny files are never treated as moved. A name that changes
+  only in upper and lower case is a move whatever is in the file, because
+  it is one file on Windows and macOS.) If one side moved a
   file and the other deleted it, that is a conflict for a person.
 - **Words, not only lines.** When both sides edit the same lines, the merge
   retries word by word. Two edits to different words of one line merge;
