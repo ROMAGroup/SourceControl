@@ -1763,7 +1763,7 @@ pub fn scan_reader(mut r: impl io::Read, threads: usize) -> io::Result<ScanResul
 
 #[cfg(test)]
 #[path = "../tests/growth/mod.rs"]
-mod growth;
+pub(crate) mod growth;
 
 #[cfg(test)]
 mod tests {

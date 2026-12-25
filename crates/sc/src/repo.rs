@@ -41,13 +41,16 @@ mod git;
 pub(crate) use git::{for_git, git as git_command};
 mod graph;
 mod held;
+mod kept;
 mod known;
 mod lander;
 mod locks;
 mod moves;
 mod parcel;
 mod queue;
+mod readable;
 mod records;
+mod removed;
 mod restore;
 mod sealed;
 mod shape;
@@ -66,8 +69,9 @@ pub use queue::{
     Blocked, Entry as QueueEntry, Live, QueueEvent, QueueState, QueueStatus, Trying, Why,
 };
 pub use records::{Named, Outbound, Records};
+pub use removed::{Ended, Removed};
 pub use restore::Restored;
-pub use sealed::{Absorbed, Accept, SEALED, Sent};
+pub use sealed::{Absorbed, Accept, Elsewhere, SEALED, Sent};
 use spelling::{AnyCase, Folders, Names, respell, under_any_case};
 use stream::{ChangedFile, Target, To, Was};
 use unseen::Private;
@@ -158,7 +162,7 @@ pub enum RepoError {
     RulesOpen(Vec<String>),
     /// A branch would get rules that let everyone read what its rules kept
     /// closed, by another way than a commit here.
-    #[error("refused: this gives {branch} rules that make public {}, and no commit it brings says that a person agreed. {} {}", .opens.join(", "), if *.is_new { format!("There is no {branch} yet, and none was made.") } else { format!("{branch} stays as it is.") }, if *.served { "A host takes no flag for this, only what is in a commit: a person who agrees puts the rule back in one commit, makes the change again in the next with `sc commit --allow-exposure`, and pushes both" } else if *.agent { "A person has to run this, with --allow-exposure if they agree" } else { "If you agree, run it again with --allow-exposure" })]
+    #[error("refused: this gives {branch} rules that make public {}, and no commit it brings says that a person agreed, or that was taken back since. {} {}", .opens.join(", "), if *.is_new { format!("There is no {branch} yet, and none was made.") } else { format!("{branch} stays as it is.") }, if *.served { "A host takes no flag for this, only what is in a commit: a person who agrees puts the rule back in one commit, makes the change again in the next with `sc commit --allow-exposure`, and pushes both" } else if *.agent { "A person has to run this, with --allow-exposure if they agree" } else { "If you agree, run it again with --allow-exposure" })]
     RulesArrive {
         /// Which branch.
         branch: String,
@@ -386,6 +390,11 @@ pub struct Commit {
     /// what it lists (`repo/sealed.rs`); random in commits of before.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub private: Option<String>,
+    /// Its maker says: every parent whose private files are not kept here had
+    /// some that they could read (`repo/kept.rs`). Commits of before, and those
+    /// that keep them, do not have it.
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub replaces_private: bool,
     /// Message.
     pub message: String,
     /// Who made it.
@@ -613,6 +622,10 @@ pub struct JournalEntry {
     /// in with this move: where each is, its kind and its contents' id.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secrets_allowed: Vec<String>,
+    /// Commits that somebody else than `by` made, came with this move, and
+    /// carry a yes to making something public: each with who said it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub yes_brought: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -943,7 +956,7 @@ fn new_records(have: &str, text: &str) -> String {
     add
 }
 
-fn is_id(s: &str) -> bool {
+pub(crate) fn is_id(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
@@ -1287,6 +1300,8 @@ pub struct Repo {
     exposure_ok: bool,
     /// [`Repo::opened`]; the same for the repository that this one sends to.
     opened: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    /// [`JournalEntry::yes_brought`] of what this one took in last.
+    yes_brought: std::sync::Mutex<Vec<String>>,
     /// Limits on the checks this process runs here (the landing queue's).
     limits: Option<std::sync::Arc<CheckLimits>>,
     /// The repository this one merges for (the landing queue's bench): what
@@ -1448,6 +1463,7 @@ impl Repo {
             limits: None,
             exposure_ok: false,
             opened: Default::default(),
+            yes_brought: Default::default(),
             merges_for: None,
             clean: Default::default(),
             let_through: Default::default(),
@@ -1545,6 +1561,7 @@ impl Repo {
             limits: None,
             exposure_ok: false,
             opened: Default::default(),
+            yes_brought: Default::default(),
             merges_for: None,
             clean: Default::default(),
             let_through: Default::default(),
@@ -2236,8 +2253,9 @@ impl Repo {
 
     fn save_local_private(&self, commit: &str, m: &PrivateManifest) -> Result<()> {
         // A bare repository is the shared side: it never holds private
-        // names or hashes in plaintext, not even as a cache.
-        if self.bare {
+        // names or hashes in plaintext, not even as a cache. Nor does one
+        // that only judges what may be refused.
+        if self.bare || self.brought.is_some() {
             return Ok(());
         }
         let p = self.local_private_path(commit);
@@ -3547,6 +3565,7 @@ impl Repo {
         }
         let commit = Commit {
             format: FORMAT,
+            replaces_private: self.replaces_private(&parents, token.as_ref(), v)?,
             parents,
             tree: tree_id,
             private: token,
@@ -3582,6 +3601,7 @@ impl Repo {
             by: opts.by.clone(),
             prev: String::new(),
             secrets_allowed: self.note_let_in(),
+            yes_brought: vec![],
         };
         let (wrote, journaled) = std::thread::scope(|s| {
             let w = s.spawn(|| self.write_in_order(&batch));
@@ -6119,6 +6139,7 @@ impl Repo {
             by: by.clone(),
             prev: String::new(),
             secrets_allowed: vec![],
+            yes_brought: vec![],
         })?;
         Ok(Verified {
             record: rec,
@@ -6921,6 +6942,7 @@ impl Repo {
             },
             prev: String::new(),
             secrets_allowed: vec![],
+            yes_brought: vec![],
         })?;
         Ok(a)
     }
@@ -7485,10 +7507,28 @@ pub struct SyncResult {
     /// Why this person cannot read some private files that came, if so.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub locked: Option<String>,
-    /// What people should know about the repository's private files: who can
-    /// read them now, and who did that.
+    /// What people should know: who can read the repository's private files
+    /// now, and who did that; whose yes to making files public a push brought.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+}
+
+/// How many commits with somebody else's yes a push names.
+pub(crate) const MOST_NAMED: usize = 20;
+
+/// What a push says of the commits that brought somebody else's yes
+/// ([`JournalEntry::yes_brought`]). A host may have sent these.
+pub(crate) fn yes_notes(all: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = (all.iter().take(MOST_NAMED))
+        .map(|one| {
+            let one = crate::access::clean_line(one);
+            format!("this brings another's yes to making files public: commit {one}")
+        })
+        .collect();
+    if all.len() > MOST_NAMED {
+        out.push("and more of those: `sc journal` there names them".into());
+    }
+    out
 }
 
 fn none(n: &usize) -> bool {
@@ -8572,20 +8612,8 @@ impl Repo {
             self.move_branch(refs, to, by)?;
             return Ok(if old.is_some() { "pushed" } else { "created" });
         }
-        self.check_not_followed(branch)?;
-        self.check_received_rules(refs, branch, old.as_deref(), tip, v)?;
-        self.check_received_names(refs, old.as_deref(), tip)?;
-        if !self.bare && refs.head == branch && old.is_some() {
-            return Err(RepoError::Usage(format!(
-                "{} has a working tree on {branch}; pushing would leave its files behind. Push to a repository made with `sc init --bare`, or pull from that side instead",
-                self.root.display()
-            )));
-        }
-        // File locks live here: commits that change a file someone else
-        // has locked are refused on this side too, so a client that skips
-        // its own check cannot get around a lock (docs/locks.md).
-        self.check_received_locks(refs, old.as_deref(), tip)?;
-        self.check_brought(self, refs, branch, old.as_deref(), tip)?;
+        self.check_received(refs, branch, old.as_deref(), tip, v)?;
+        self.check_brought(self, refs, branch, old.as_deref(), tip, by)?;
         let to = self.may_move(refs, branch, Some(tip), Way::Push, by, v)?;
         if !self.bare && refs.head == branch {
             // The first commit here comes from outside, beside files that
@@ -8596,6 +8624,72 @@ impl Repo {
         bring()?;
         self.move_branch(refs, to, by)?;
         Ok(if old.is_some() { "pushed" } else { "created" })
+    }
+
+    /// What this side's rules, and the locks it keeps, say of a push.
+    fn check_received(
+        &self,
+        refs: &Refs,
+        branch: &str,
+        old: Option<&str>,
+        tip: &str,
+        v: Option<&Vault>,
+    ) -> Result<()> {
+        self.check_not_followed(branch)?;
+        self.check_received_rules(refs, branch, old, tip, v)?;
+        self.check_received_names(refs, old, tip)?;
+        if !self.bare && refs.head == branch && old.is_some() {
+            return Err(RepoError::Usage(format!(
+                "{} has a working tree on {branch}; pushing would leave its files behind. Push to a repository made with `sc init --bare`, or pull from that side instead",
+                self.root.display()
+            )));
+        }
+        // File locks live here: commits that change a file someone else
+        // has locked are refused on this side too, so a client that skips
+        // its own check cannot get around a lock (docs/locks.md).
+        self.check_received_locks(refs, old, tip)
+    }
+
+    /// Asks `to` the same before anything is sent there: what a refused push
+    /// left behind could be read, and nobody would remove it. `to` reads what
+    /// it judges from here ([`Repo::land_parcel`] does the same for a host),
+    /// and asks again under its lock when all is there.
+    fn judged_there(
+        &self,
+        to: &Repo,
+        branch: &str,
+        tip: &str,
+        v: Option<&Vault>,
+        to_vault: Option<&Vault>,
+    ) -> Result<()> {
+        let refs = to.read_refs()?;
+        let old = refs.branches.get(branch).map(String::as_str);
+        if branch == SEALED || old == Some(tip) {
+            return Ok(());
+        }
+        let mut judge = Repo::open(&to.root)?;
+        judge.also = Some(self.dir.join("objects"));
+        let mut new = Vec::new();
+        let mut seen = HashSet::new();
+        let mut todo = vec![tip.to_string()];
+        while let Some(id) = todo.pop() {
+            if !to.has_object(&id) && seen.insert(id.clone()) {
+                todo.extend(self.read_commit(&id)?.parents);
+                new.push(id);
+            }
+        }
+        if !new.iter().any(|id| id == tip) {
+            new.push(tip.to_string());
+        }
+        let places = judge.places_for(self, branch, tip, &new)?;
+        judge.brought = Some((self.dir.clone(), std::sync::Arc::new(places)));
+        // Private files that `to` will be able to read, this side can now.
+        let v = to_vault.and(v.or(to_vault));
+        match judge.check_received(&refs, branch, old, tip, v) {
+            // Not here, that is: it may be there once they are sent.
+            Err(RepoError::NeedVault(_) | RepoError::NotShared(..) | RepoError::Vault(_)) => Ok(()),
+            said => said,
+        }
     }
 
     /// Names in the tree a branch moves to must check out on every OS, as
@@ -8931,6 +9025,16 @@ impl Repo {
         if !both.is_empty() {
             return Err(local(format!("both sides changed {}", both.join(", "))));
         }
+        // On a branch since before this side looked for it. A merge by `sc`
+        // stores it as the rules say.
+        let brought = files
+            .iter()
+            .filter(|(p, b)| so.get(*p).is_none_or(|e| e.key != **b));
+        if let Some(p) = self.first_closed(&cur, brought.map(|f| f.0))? {
+            return Err(local(format!(
+                "everyone can read {p} on {from}, and the rules on {onto} keep it private"
+            )));
+        }
         check_tree_against("the landed tree", &files, &[&*so]).map_err(local)?;
         self.check_files_brought(onto, &so, &files)?;
         let mut batch = Vec::new();
@@ -8939,7 +9043,9 @@ impl Repo {
             format: FORMAT,
             parents: vec![cur.clone(), tip.to_string()],
             tree,
+            // (Theirs did not change since the two parted: see above.)
             private: co.private.clone(),
+            replaces_private: false,
             message: format!("Land {from} on {onto}"),
             by: by.clone(),
             time: now(),
@@ -9011,11 +9117,12 @@ impl Repo {
             _ => None,
         };
         if old != Some(tip.as_str()) || !self.let_through.is_empty() {
-            self.check_brought(&to, &refs, branch, old, &tip)?;
+            self.check_brought(&to, &refs, branch, old, &tip, by)?;
         }
         if old.is_some() || !refs.branches.contains_key(branch) {
             self.may_send(&to, &refs, branch, &tip, by, v)?;
         }
+        self.judged_there(&to, branch, &tip, v, remote_vault)?;
         let (commits, objects) = self.send_objects(&to, &tip)?;
         // Records for the tip too, even when the remote already has its
         // objects: an approval given after an earlier push (or after a
@@ -9037,7 +9144,7 @@ impl Repo {
             private_skipped,
             no_place: 0,
             locked: None,
-            notes: Vec::new(),
+            notes: yes_notes(&to.yes_brought()),
         })
     }
 
@@ -9146,7 +9253,17 @@ impl Repo {
         };
         if judge && (self.bare || self.remote().is_none()) {
             // Before any of it is here; the same is asked again below.
-            from.check_brought(self, &self.read_refs()?, branch, None, &tip)?;
+            let refs = self.read_refs()?;
+            from.check_brought(self, &refs, branch, None, &tip, by)?;
+            // One that does not go on from what is here is answered below.
+            let old = refs.branches.get(branch);
+            if self.bare
+                && old.is_none_or(|o| {
+                    from.has_object(o) && from.is_ancestor(o, &tip).unwrap_or(false)
+                })
+            {
+                from.judged_there(self, branch, &tip, remote_vault, v)?;
+            }
         }
         let (commits, objects) = from.send_objects(self, &tip)?;
         from.send_records(self, &commits)?;
@@ -9238,7 +9355,7 @@ impl Repo {
             self.check_received_names(&refs, old.as_deref(), &tip)?;
             // (A history that is replaced has nothing to do with the new.)
             let old = old.as_deref().filter(|_| backup.is_none());
-            self.check_brought(self, &refs, branch, old, &tip)?;
+            self.check_brought(self, &refs, branch, old, &tip, by)?;
         }
         let mut work = Vec::new();
         if current {
@@ -9271,6 +9388,7 @@ impl Repo {
             self.landed(&next)?;
         }
         res.outcome = if old.is_some() { "pulled" } else { "created" };
+        res.notes = yes_notes(&self.yes_brought());
         Ok(res)
     }
 

@@ -155,7 +155,7 @@ fn t396_who_runs_the_host_gets_a_turn_and_the_one_who_floods_it_is_out() {
         let began = Instant::now();
         w.host(args);
         let took = began.elapsed();
-        assert!(took < Duration::from_secs(4), "{args:?}: {took:?}");
+        assert!(took < LONG / 2, "{args:?}: {took:?}");
     };
     in_turn(&["grant", "ada", "game", "push"]);
     in_turn(&["invite", "ada"]);
@@ -172,13 +172,13 @@ fn t396_who_runs_the_host_gets_a_turn_and_the_one_who_floods_it_is_out() {
     };
     let began = Instant::now();
     let _: Refs = rt.block_on(ada.ask(&refs)).unwrap();
-    assert!(began.elapsed() < Duration::from_secs(4));
+    assert!(began.elapsed() < LONG / 2);
     in_turn(&["account", "off", "rita"]);
     let off = Instant::now();
     for r in ritas {
         let out = rt.block_on(r).unwrap();
         let took = out.saturating_duration_since(off);
-        assert!(took < Duration::from_secs(4), "{took:?}");
+        assert!(took < LONG / 2, "{took:?}");
     }
     let answered: Vec<u64> = answered.iter().map(|n| n.load(SeqCst)).collect();
     assert!(answered.iter().all(|n| *n > 0), "it was busy: {answered:?}");
@@ -281,14 +281,10 @@ async fn t397_one_person_never_has_all_hands_of_the_host() {
         })
         .collect();
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let began = Instant::now();
     let r: Repositories = ada.ask(&Ask::Repositories {}).await.unwrap();
     assert_eq!(r.repositories.len(), 1);
-    assert!(
-        began.elapsed() < Duration::from_secs(2),
-        "{:?}",
-        began.elapsed()
-    );
+    // With every hand she would wait until some of his give up.
+    assert!(bobs.iter().all(|b| !b.is_finished()), "after him");
     go.send(()).unwrap();
     slow.join().unwrap().unwrap();
     let mut done = 0;
@@ -435,12 +431,12 @@ async fn t398_who_is_switched_off_is_out_at_once_whatever_they_do() {
     for (all, whole) in [(one, false), (two, true)] {
         let at = beside(whole);
         for c in all {
-            tokio::time::timeout(Duration::from_secs(8), c)
+            tokio::time::timeout(LONG / 2, c)
                 .await
                 .expect("it stayed")
                 .unwrap();
         }
-        assert!(at.elapsed() < Duration::from_secs(5), "{:?}", at.elapsed());
+        assert!(at.elapsed() < LONG / 2, "{:?}", at.elapsed());
     }
     assert_eq!(said.lock().unwrap().len(), 4);
     let _: Repositories = stays.ask(&Ask::Repositories {}).await.unwrap();
@@ -493,6 +489,13 @@ fn t399_branches_have_an_end_before_nobody_can_be_told_of_them() {
     let o = pc.attempt(&["push"]);
     let said = programs::text(&o);
     assert!(!o.status.success() && said.contains("no room"), "{said}");
+    // Until one of the others is removed: that makes room for one, not two.
+    pc.sc(&["branch", "--remove", "--remote", &name(1)]);
+    pc.sc(&["push"]);
+    let o = pc.attempt(&["branch", "--restore", "--remote", &name(1)]);
+    assert!(!o.status.success() && programs::text(&o).contains("no room"));
+    pc.sc(&["branch", "--remove", "--remote", &name(fits)]);
+    pc.sc(&["branch", "--restore", "--remote", &name(1)]);
     // The others go on, and what is there can be cloned.
     pc.sc(&["switch", &name(0)]);
     pc.work("fourth.txt");

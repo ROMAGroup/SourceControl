@@ -458,16 +458,8 @@ impl Repo {
             if !is_id(commit) {
                 return Err(RepoError::Usage("the other side sent a bad record".into()));
             }
-            let mut lines = Vec::new();
-            for dir in [Some(self.dir.as_path()), there].into_iter().flatten() {
-                for kind in KINDS {
-                    let text = Repo::records_text(dir, kind, commit)?;
-                    let read = text.lines().filter_map(|l| Record::read(kind, l)?.line());
-                    lines.extend(read.map(|l| (kind, l)));
-                }
-            }
-            let mine = name_of(lines.iter().map(|(k, l)| (*k, l.as_str())).collect());
-            if mine == *name {
+            let dirs: Vec<&Path> = [Some(&*self.dir), there].into_iter().flatten().collect();
+            if Repo::name_in(&dirs, commit)? == *name {
                 return Ok(None);
             }
             for kind in KINDS {
@@ -479,6 +471,35 @@ impl Repo {
             Ok(Some(commit.clone()))
         })?;
         Ok(lacks.into_iter().flatten().collect())
+    }
+
+    /// The name of all records of `commit` in `dirs`.
+    fn name_in(dirs: &[&Path], commit: &str) -> Result<String> {
+        let mut lines = Vec::new();
+        for dir in dirs {
+            for kind in KINDS {
+                let text = Repo::records_text(dir, kind, commit)?;
+                let read = text.lines().filter_map(|l| Record::read(kind, l)?.line());
+                lines.extend(read.map(|l| (kind, l)));
+            }
+        }
+        Ok(name_of(
+            lines.iter().map(|(k, l)| (*k, l.as_str())).collect(),
+        ))
+    }
+
+    /// Whether the parcel at `parcel`, by itself or with what is here, has
+    /// just the records in `offered` ([`Repo::lacking_records`]). Only looks,
+    /// without a lock: a job may be taking that parcel in, and it may be gone
+    /// at any moment. What cannot be read then is not there.
+    pub fn has_records(&self, parcel: &Path, offered: &[(String, String)]) -> bool {
+        let parcel = parcel.join(DIR);
+        // By itself: the first connection sent all there were, and here are
+        // others too.
+        offered.iter().all(|(commit, name)| {
+            let is = |dirs: &[&Path]| Repo::name_in(dirs, commit).is_ok_and(|n| n == *name);
+            is_id(commit) && (is(&[&parcel, &self.dir]) || is(&[&parcel]))
+        })
     }
 
     /// Puts records that came in into this parcel. `strict`, as a host is: one

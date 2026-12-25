@@ -14,8 +14,7 @@ use std::time::Duration;
 
 impl Remote {
     fn entry(&self, ask: &Ask) -> Result<QueueEntry> {
-        let e: QueueEntry = self.run(async |c: &mut Client| Ok(c.ask(ask).await?))?;
-        Ok(e.cleaned()?)
+        self.run(async |c: &mut Client| Ok(c.ask(ask).await?))
     }
 
     /// The repository's id there.
@@ -84,8 +83,7 @@ impl Remote {
     }
 
     fn queue(&self, ask: &Ask) -> Result<QueueStatus> {
-        let s: QueueStatus = self.run(async |c: &mut Client| Ok(c.ask(ask).await?))?;
-        Ok(s.cleaned()?)
+        self.run(async |c: &mut Client| Ok(c.ask(ask).await?))
     }
 
     /// [`Repo::queue_entry`].
@@ -134,9 +132,7 @@ impl Remote {
                 if part.more && part.events.is_empty() {
                     return Err(HostError::Strange("a log without an end").into());
                 }
-                for e in part.events {
-                    all.push(e.cleaned()?);
-                }
+                all.extend(part.events);
                 if !part.more {
                     return Ok(all);
                 }

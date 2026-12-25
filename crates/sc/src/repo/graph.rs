@@ -603,6 +603,7 @@ mod tests {
                 parents,
                 tree: tree.clone(),
                 private: None,
+                replaces_private: false,
                 message: format!("c{i}"),
                 by: By::default(),
                 time: i as u64,

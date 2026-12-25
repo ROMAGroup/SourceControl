@@ -131,6 +131,8 @@ impl Repo {
             parents: vec![tip.clone()],
             tree: old.tree.clone(),
             private: source.private.clone(),
+            // Whoever runs this means to, also where they cannot be read.
+            replaces_private: old.private.is_some(),
             message: format!("Restore the private files of {}", &from[..12]),
             by: by.clone(),
             time: now(),

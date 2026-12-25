@@ -66,6 +66,18 @@ struct Head {
     blobs: Vec<(String, u64)>,
 }
 
+/// How a person's list of who can read differs from the one on a host that did
+/// not see it. Names.
+#[derive(Debug)]
+pub struct Elsewhere {
+    /// In theirs alone.
+    pub new: Vec<String>,
+    /// In the host's alone.
+    pub gone: Vec<String>,
+    /// Of the new ones, whom nobody let in whose word counts there.
+    pub strange: Vec<String>,
+}
+
 /// What [`Repo::open_sealed`] found.
 #[derive(Debug, Default)]
 pub struct Absorbed {
@@ -782,6 +794,26 @@ impl Repo {
         Ok(there.is_some_and(|(_, r)| r.same(&kept.ring)))
     }
 
+    /// How the list of `kept` differs from the newest one there, if it did not
+    /// come from there: the host was put back to an earlier day, or `kept` is
+    /// from another copy of this repository, which has the same id.
+    pub fn elsewhere(&self, me: &Me, kept: &Kept) -> Result<Option<Elsewhere>> {
+        let tree = self.sealed_tree(self.sealed_tip()?.as_deref())?;
+        if body_of(&tree, kept.at).map(String::as_str) == kept.newest_id() {
+            return Ok(None);
+        }
+        for p in places(&tree).into_iter().rev() {
+            if let Some((_, there)) = self.ring_there(&tree, p, me)? {
+                let gone = there.not_in(&kept.ring);
+                let new = kept.ring.not_in(&there);
+                let strange = kept.ring.on_no_word_of(&there);
+                let differs = !gone.is_empty() || !new.is_empty();
+                return Ok(differs.then_some(Elsewhere { new, gone, strange }));
+            }
+        }
+        Ok(None)
+    }
+
     /// Whether somebody there can open what is sealed with the newest key of
     /// `kept`: a ring for this person has it.
     pub fn has_newest(&self, me: &Me, kept: &Kept) -> Result<bool> {
@@ -1399,6 +1431,7 @@ impl Repo {
             parents: tip.iter().cloned().collect(),
             tree: self.write_tree(&tree, &mut batch)?,
             private: None,
+            replaces_private: false,
             message: "Private files, encrypted".into(),
             by: by.clone(),
             time: now(),
@@ -1619,6 +1652,7 @@ mod tests {
                 parents: tip.into_iter().collect(),
                 tree: self.r.write_tree(tree, &mut batch).unwrap(),
                 private: None,
+                replaces_private: false,
                 message: "x".into(),
                 by: self.by.clone(),
                 time: now(),

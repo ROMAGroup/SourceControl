@@ -3,6 +3,7 @@
 //! (secret, exposure, conflict, dirty tree, nothing to commit), 2 usage or setup.
 
 use clap::Subcommand;
+use sc::access::clean_line;
 use sc::remote::{Remote, RemoteError};
 use sc::repo::{By, CommitOpts, Listed, LooksSecret, MAX_IN_MEMORY, OPEN_VAULT, Repo, RepoError};
 use sc::{config, merge, policy, vault};
@@ -264,9 +265,28 @@ pub enum RepoCmd {
     },
     /// Print one file from a commit.
     Cat { rev: String, path: String },
-    /// List branches, or create one at the current commit.
+    /// List branches, create one at the current commit, or remove one.
+    ///
+    /// Removing takes the name away: the commits stay in the repository, the
+    /// journal says where the branch was, and --restore puts it back there.
+    /// `main`, the current branch and a protected, frozen or held one stay.
     Branch {
         name: Option<String>,
+        /// Remove it.
+        #[arg(long, requires = "name", conflicts_with = "restore")]
+        remove: bool,
+        /// Put a removed one back where it was the last time.
+        #[arg(long, requires = "name")]
+        restore: bool,
+        /// In the shared repository (`sc remote`), a directory or on a host,
+        /// and not in this copy.
+        #[arg(long)]
+        remote: bool,
+        /// With --remove: only if it is at this commit (12 characters or
+        /// more). With --remote needed when that commit is not here. With
+        /// --restore: to where it was when it was removed at this commit.
+        #[arg(long, value_name = "COMMIT", requires = "name")]
+        at: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -1076,7 +1096,11 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 }
                 None => {
                     let rv = remote_vault(&remote, true)?;
-                    r.land(&remote, &branch, &onto, &by, v.as_ref(), rv.as_ref())?
+                    let res = r.land(&remote, &branch, &onto, &by, v.as_ref(), rv.as_ref())?;
+                    for n in &res.notes {
+                        eprintln!("{n}");
+                    }
+                    res
                 }
             };
             if json {
@@ -1452,17 +1476,14 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             } else {
                 for (id, c) in log {
                     let merge = if c.parents.len() > 1 { " (merge)" } else { "" };
-                    println!(
-                        "{}  {}  {}{merge}",
-                        short(&id),
-                        time(c.time),
-                        c.by.display()
-                    );
-                    println!("    {}", c.message.lines().next().unwrap_or(""));
+                    println!("{}  {}  {}{merge}", short(&id), time(c.time), named(&c.by));
+                    println!("    {}", title(&c.message));
                     if !c.exposed.is_empty() {
                         match c.exposed == [crate::policy::POLICY_FILE] {
                             true => println!("    opened the rules for files to come"),
-                            false => println!("    made public: {}", c.exposed.join(", ")),
+                            false => {
+                                println!("    made public: {}", clean_line(&c.exposed.join(", ")))
+                            }
                         }
                     }
                 }
@@ -1486,7 +1507,7 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 println!("{}", json!({ "id": id, "commit": c, "changes": changes }));
             } else {
                 println!("commit {id}");
-                println!("by     {}", c.by.display());
+                println!("by     {}", named(&c.by));
                 println!("date   {}", time(c.time));
                 if c.parents.len() > 1 {
                     println!(
@@ -1498,7 +1519,8 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                             .join(" ")
                     );
                 }
-                println!("\n    {}\n", c.message.replace('\n', "\n    "));
+                let message = sc::web::clean_text(&c.message);
+                println!("\n    {}\n", message.replace('\n', "\n    "));
                 changes_text(&changes);
                 if patch {
                     print!(
@@ -1563,7 +1585,94 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
             use std::io::Write;
             std::io::stdout().lock().write_all(&data)?;
         }
-        RepoCmd::Branch { name, json } => {
+        RepoCmd::Branch {
+            name: Some(n),
+            remove,
+            restore,
+            remote,
+            at,
+            json,
+        } if remove || restore => {
+            let r = here()?;
+            let host = if remote { host_of(&r)? } else { None };
+            let at = at.as_deref();
+            let (done, ends) = match host {
+                Some(h) if remove => (h.remove_branch(&r, &n, at)?, vec![]),
+                Some(h) => h.restore_branch(&n, at)?,
+                None => {
+                    let to = match remote {
+                        true => Some(r.shared_directory()?),
+                        false => None,
+                    };
+                    let (to, v) = match &to {
+                        Some(to) => (to, remote_vault(to.root(), false)?),
+                        None => (&r, vault_opt()?),
+                    };
+                    if remove {
+                        let tip = to.branches()?.remove(&n);
+                        if let Some(tip) = &tip {
+                            r.knows_tip(&n, tip, at)?;
+                        }
+                        // A person decides; what an agent may is said there.
+                        let done = to.remove_branch(&n, tip.as_deref(), true, &by, v.as_ref())?;
+                        (done, vec![])
+                    } else {
+                        let done = to.restore_branch_at(&n, at, &by, v.as_ref())?;
+                        let ends = match at {
+                            None => to.other_ends(&n, &done.tip)?,
+                            Some(_) => vec![],
+                        };
+                        (done, ends)
+                    }
+                }
+            };
+            let (tip, there) = (short(&done.tip), if remote { " there" } else { "" });
+            let flag = if remote { " --remote" } else { "" };
+            if json {
+                let what = if remove { "removed" } else { "restored" };
+                let mut said = json!({ what: n, "tip": done.tip, "only_there": done.only_there });
+                if !ends.is_empty() {
+                    said["other_ends"] = json!(ends);
+                }
+                println!("{said}");
+            } else if restore {
+                println!("{n} is back{there}, at {tip}");
+                if !ends.is_empty() {
+                    println!("a branch of that name was also removed at:");
+                }
+                for e in &ends {
+                    println!("  {}  {}  by {}", short(&e.tip), time(e.time), e.by);
+                }
+                if let Some(e) = ends.first() {
+                    println!(
+                        "if you meant such a one: `sc branch --remove{flag} {n}`, then `sc branch --restore{flag} {n} --at {}`",
+                        short(&e.tip)
+                    );
+                }
+            } else {
+                println!("removed {n}{there}, which was at {tip}");
+                if done.only_there > 0 {
+                    println!(
+                        "{} commit(s) are on no branch{there} now, and stay in the repository",
+                        done.only_there
+                    );
+                }
+                println!("bring it back with `sc branch --restore{flag} {n}`");
+            }
+        }
+        RepoCmd::Branch {
+            name,
+            remote,
+            at,
+            json,
+            ..
+        } => {
+            if at.is_some() {
+                return Err("--at goes with --remove or --restore".into());
+            }
+            if remote {
+                return Err("--remote goes with --remove or --restore".into());
+            }
             let r = here()?;
             match name {
                 Some(n) => {
@@ -1744,8 +1853,8 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                             println!(
                                 "  {side}: {} by {}: {}",
                                 short(&i.commit),
-                                i.by,
-                                i.message.lines().next().unwrap_or("")
+                                clean_line(&i.by),
+                                title(&i.message)
                             );
                         }
                     }
@@ -1829,6 +1938,12 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                             note_shown(f)
                         );
                     }
+                    for y in &e.yes_brought {
+                        println!(
+                            "      brought another's yes to making files public: commit {}",
+                            sc::access::clean_line(y)
+                        );
+                    }
                 }
             }
         }
@@ -1884,8 +1999,8 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                         short(&id),
                         ch,
                         time(c.time),
-                        c.by.display(),
-                        c.message.lines().next().unwrap_or("")
+                        named(&c.by),
+                        title(&c.message)
                     );
                 }
             }
@@ -2174,9 +2289,9 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                 println!(
                     "approved {} ({}) as {name}",
                     short(&commit),
-                    c.message.lines().next().unwrap_or("")
+                    title(&c.message)
                 );
-                println!("by {}; last commit changes:", c.by.display());
+                println!("by {}; last commit changes:", named(&c.by));
                 changes_text(&changes);
                 if override_freeze {
                     println!("this approval lets it through a freeze window");
@@ -2642,6 +2757,17 @@ pub(crate) fn or_notes<T, E>(host: &Remote, done: Result<T, E>) -> Result<T, E> 
         }
     }
     done
+}
+
+/// The first line of a commit's message. Whoever made the commit wrote it, and
+/// whatever program they used: it must not act on the terminal of who reads it.
+fn title(message: &str) -> String {
+    clean_line(message.lines().next().unwrap_or(""))
+}
+
+/// Who made a commit, likewise.
+fn named(by: &By) -> String {
+    clean_line(&by.display())
 }
 
 fn sync_report(

@@ -19,6 +19,7 @@ pub mod env;
 pub mod files;
 pub mod github;
 pub mod gov;
+pub mod heard;
 pub mod hide;
 pub mod host;
 pub mod hosts;
