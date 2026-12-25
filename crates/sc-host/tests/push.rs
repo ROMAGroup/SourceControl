@@ -479,7 +479,7 @@ fn t347_private_files_and_the_repositorys_rules_stop_a_push_whole() {
     )
     .unwrap();
     match w.remote(&ada, "game").push(&c, "design") {
-        Err(RemoteError::Repo(RepoError::NeedVault(1))) => {}
+        Err(RemoteError::Repo(RepoError::OnlyInVault)) => {}
         other => panic!("{other:?}"),
     }
     let tip = c.head().unwrap().unwrap();

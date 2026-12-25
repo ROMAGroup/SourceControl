@@ -1117,15 +1117,14 @@ impl Repo {
                     policy_added: plan.policy_added,
                 }),
             };
-            let raw = serde_json::to_vec(&commit).map_err(|e| RepoError::Corrupt(e.to_string()))?;
-            let full = framed("commit", &raw);
-            let id = crypto::hex(&crypto::public_id(&full));
+            let whose = Whose::Git(&manifests);
+            let (id, full) = self.new_commit(&commit, Some(&manifest.files), whose, v)?;
             pending_bytes += full.len();
             pending.push((id.clone(), full));
             if token.is_some() {
                 pending_local.push((id.clone(), manifest.clone()));
-                manifests.insert(id.clone(), (token, manifest));
             }
+            manifests.insert(id.clone(), (token, manifest));
             map.insert(sha.to_string(), id);
             pl.res.commits += 1;
             if pending_bytes >= FLUSH_BYTES || pending.len() >= FLUSH_OBJECTS {
@@ -1289,6 +1288,7 @@ impl Repo {
                 };
                 let (cur, next) = self.side_by_side(old.as_deref(), &new, v)?;
                 self.checkout(&cur, &next, &BTreeMap::new(), &work, v)?;
+                self.note_next(&new, &next)?;
                 here = Some(next);
             }
             let mut outcome = match &old {
@@ -1377,6 +1377,7 @@ impl Repo {
             let (mut cur, next) = self.side_by_side(Some(&at), new, v)?;
             let work = self.clean_or_going_on(&mut cur, &next)?;
             self.checkout(&cur, &next, &BTreeMap::new(), &work, v)?;
+            self.note_next(new, &next)?;
             here = Some(next);
         }
         if over {

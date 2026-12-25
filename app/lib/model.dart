@@ -103,6 +103,10 @@ abstract class ScreenModel extends ChangeNotifier {
   /// Something in the app itself failed, so the screen may be wrong.
   void broke(String what) => emit('broken', {'message': what});
 
+  /// The app waits for an answer about so many unsaved files.
+  void asks(String what, int files) =>
+      emit('asks', {'id': what, 'files': files});
+
   @protected
   void failed(ScError e, Went from) {
     _errorFrom = from;
@@ -232,6 +236,19 @@ abstract class ScreenModel extends ChangeNotifier {
     if (!soon(_movedAt) && !soon(since)) return false;
     emit('ignored', {'id': id});
     return true;
+  }
+
+  /// The row that was pressed last, and when.
+  (String, DateTime)? _row;
+
+  /// A press on the row [id] of a list opens it, or closes the one that is
+  /// open. The second press of a double click does nothing: it would close
+  /// what the first one opened.
+  void pressRow(String id, void Function() act) {
+    final last = _row;
+    if (last != null && last.$1 == id && tooSoon(id, since: last.$2)) return;
+    _row = (id, now());
+    act();
   }
 
   void dismiss() {

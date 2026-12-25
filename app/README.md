@@ -10,7 +10,8 @@ Six screens, with tabs between them (Ctrl+1 to Ctrl+6):
   commands with what they print; places in files that the output names open
   with a press (`sc files`, `sc build`, `sc test`, `sc exec`, `sc jobs`).
   Running a command saves what is open first, and Ctrl+S saves. A file that
-  someone else changed is never run over without asking.
+  someone else changed is never run over without asking. Files over 60,000
+  letters have no colours; over 4 MB they do not open.
 - **Changes**: what changed here and who may see it, the lines of each file,
   commit, history, undo and redo, and settling a merge that clashes
   (`sc status`, `diff`, `commit`, `log`, `show`, `undo`, `conflicts`,
@@ -56,10 +57,34 @@ need you, and Changes shows all that came.
 The repository's name in the rail (Ctrl+O) leads to the ones opened before and
 to the folders of this computer, to open another or to start one. The last
 eight are kept in `app-recent.json` in the person's own SourceControl folder
-(`$SC_HOME`, else `~/.sc`). What was typed about the changes, a
-task for an agent and files that are not saved wait in their repository until
-the app closes. A repository is not started
-inside another one, nor in the home folder, where `sc` keeps its settings.
+(`$SC_HOME`, else `~/.sc`). A repository is not started
+inside another one, nor in the home folder, where `sc` keeps its settings, nor
+where that cannot be told: the folder cannot be read, or its disk does not
+answer in 3 seconds. Then the app says so, and asks again with Refresh.
+
+What was typed about the changes, a task for an agent and files that are not
+saved wait in their repository when another one is opened, and the app says so.
+They are also kept on this computer, a second after they were typed: in
+`app-unsaved/` in the same SourceControl folder, which only the person can
+read. So they are back when the app opens that repository again, also after a
+crash, still not saved. They go away there once they are saved; what waits for a repository
+that you no longer have is yours to delete. A file that
+someone else changed meanwhile asks which version to keep. When two windows of
+one repository both ended with text for one file, the second text comes back as
+`<file>.unsaved-2`.
+
+Closing the window with files that are not saved asks first: save them and
+close, close and save later, or go back. Where the text could not be kept, the
+second one says "Close and lose it".
+
+An `sc` that only reads is ended after 2 minutes without an answer, or after an
+hour where it reads every changed file or tries every branch (`status`, `diff`,
+`conflicts`, `overlap`, `files search`). One that changes something is never
+ended half way: after 10 minutes (an hour for a commit or a merge, which may
+test the project first) the app stops waiting and says that it may still be
+running. An agent's run is waited for until it ends. Another repository can be
+opened meanwhile, but not before something that was done, and the look after it,
+is over.
 
 What is chosen in a list opens beside it; in a window under 900 px it covers
 the list, and Back or Escape returns. F5 or Ctrl+R reads again; so does coming
@@ -77,7 +102,8 @@ has another last commit; making a branch when you are on another one; an
 update when it would bring something else than was shown. It then does nothing
 and says so.
 A second press within 0.7 seconds of a change to what is under it is ignored
-(event `ignored`). Opening or closing something is such a change, and so is
+(event `ignored`). So is a second press on the same row: a double click opens
+it, and does not close it again. Opening or closing something is such a change, and so is
 anything done or refused on Branches, and an update. Merge also waits that long
 after it comes on the screen. Wait, or look for the event.
 
@@ -94,9 +120,6 @@ Without `SC_BIN` the test against a real `sc` is skipped; CI sets it.
 
 Not there yet:
 - An installer, and a macOS folder (macOS is paused).
-- In the editor: finding in one file, several cursors, language servers, a
-  debugger. Files over 60,000 letters have no colours; over 4 MB they do not
-  open.
 - The scrolling budget in [docs/ui/engine.md](../docs/ui/engine.md) is not
   measured yet.
 
@@ -116,11 +139,11 @@ one. `--screen branches` opens on another screen (it starts on Code).
 ## For agents
 | Need | How |
 |---|---|
-| Read a control | `Semantics.identifier`. Everywhere: `open-folder`, `branch`, `screen:<name>`, `refresh`, `error`, `notice`, `dismiss`, `back`, `file:<path>`, `diff`. Code: `find`, `search`, `clear-find`, `create`, `folder:<path>`, `hit:<path>:<line>`, `open:<path>`, `editor`, `save`, `revert`, `overwrite`, `close`, `delete`, `task:<name>`, `command`, `run`, `stop`, `job:<id>`, `place:<path>:<line>`. Changes: `change:<path>`, `message`, `commit`, `commit-public`, `filter`, `undo`, `commit:<first 12 of id>`, `older`, `take-ours`, `take-theirs`, `take-both`, `take-asks`, `take-yes`, `take-no`, `merge`, `abort-merge`, `abort-merge-yes`, `keep-merging`. Branches: `on:<branch>`, `new-branch`, `create-branch`, `switch`, `merge`. Agents: `task`, `harness:<name>`, `start`, `run:<id>`, `stop-run`, `merge`. Environment: `line:<line>`, `line`, `put-line`, `drop-line`, `var-name`, `var-value`, `set-var`, `use-var:<name>`, `remove-var:<name>`, `secret:<name>`, `secret-name`, `secret-value`, `set-secret`, `remove-secret:<name>`, `setting:<name>[:<value>]`, `save-setting:<name>`, `reset-setting:<name>`, `undo:<id>`. Imports: `look`, `import:<record>`, `update:<record>`. Folders: `recent:<path>`, `typed`, `go`, `up`, `folder:<path>`, `open-here`, `make-here`, `keep-folder`. |
+| Read a control | `Semantics.identifier`. Everywhere: `open-folder`, `branch`, `screen:<name>`, `refresh`, `error`, `notice`, `dismiss`, `back`, `file:<path>`, `diff`. Code: `find`, `search`, `clear-find`, `create`, `folder:<path>`, `hit:<path>:<line>`, `open:<path>`, `editor`, `save`, `revert`, `overwrite`, `close`, `delete`, `task:<name>`, `command`, `run`, `stop`, `job:<id>`, `place:<path>:<line>`. Changes: `change:<path>`, `message`, `commit`, `commit-public`, `filter`, `undo`, `commit:<first 12 of id>`, `older`, `take-ours`, `take-theirs`, `take-both`, `take-asks`, `take-yes`, `take-no`, `merge`, `abort-merge`, `abort-merge-yes`, `keep-merging`. Branches: `on:<branch>`, `new-branch`, `create-branch`, `switch`, `merge`. Agents: `task`, `harness:<name>`, `start`, `run:<id>`, `stop-run`, `merge`. Environment: `line:<line>`, `line`, `put-line`, `drop-line`, `var-name`, `var-value`, `set-var`, `use-var:<name>`, `remove-var:<name>`, `secret:<name>`, `secret-name`, `secret-value`, `set-secret`, `remove-secret:<name>`, `setting:<name>[:<value>]`, `save-setting:<name>`, `reset-setting:<name>`, `undo:<id>`. Imports: `look`, `import:<record>`, `update:<record>`. Folders: `recent:<path>`, `typed`, `go`, `up`, `folder:<path>`, `open-here`, `make-here`, `keep-folder`. While the app asks before closing, only `save-and-close`, `close-anyway` and `stay`; `leaving` in the dump says which files are not saved, and whether they are kept (`kept`). |
 | Parse the screen | `AppModel.dumpState()` (the screen showing; `--screen NAME` for another), schema `roma.ui-state/1`; in a running app the `ext.roma.state` service extension (with `--agent`), or `--dump-state` to print it once and exit. Each open file has `read`: the `sc` command that prints its lines. |
 | Find a row far down | Only rows near the screen exist as controls; the state dump lists all of them. Scroll to one before acting: `tester.scrollUntilVisible(row, 400, scrollable: find.descendant(of: find.byType(CustomScrollView).first, matching: find.byType(Scrollable)).first, maxScrolls: 10000)`; for a row above, make 400 negative. |
 | Act | Tap by identifier (`find.bySemanticsIdentifier`), or Tab and Enter. The same reads work without the app: `sc status --json`, `sc diff --json --patch --path=FILE`, `sc log --json`, `sc overlap --json`, `sc agent list --json`, `sc agent show RUN --json`, `sc origins list --json`, `sc files list --json`, `sc env show --json`, `sc jobs list --json`. |
-| Watch | `--agent` writes one JSON line per action, state change and error to stderr, `shown` once the first frame is on the screen, and `broken` when the app itself fails. |
+| Watch | `--agent` writes one JSON line per action, state change and error to stderr, `shown` once the first frame is on the screen, `asks` when it waits for an answer before closing, and `broken` when the app itself fails. |
 | Start an agent | Write in `task`, tap `harness:<name>` unless `harness` in the dump is the one you want, tap `start`. The new run is the first of `runs`; its `outcome` is `running` until it ends. Tap `run:<id>` to fill `reached` (or `unreached`, when that could not be read) and `work`, then `merge` takes it; `stop-run` ends one that is still working. |
 | Update an import | Tap `look`, read `newer`, `newer_conflicts` and `newer_warnings` of the import, then tap `update:<record>`. |
 | Simulate | `FakeScSource`, `FakeAgentsSource`, `FakeCodeSource`, a `Disk` of made-up folders and an injected clock (see `test/`). |

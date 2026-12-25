@@ -206,6 +206,15 @@ impl Repo {
         }
     }
 
+    /// Names the list as it is, to tell later whether it changed.
+    pub(super) fn held_name(&self) -> Result<String> {
+        match fs::read(self.held_path()) {
+            Ok(b) => Ok(content_hash(&b)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+            Err(e) => Err(self.about_the_list(e)),
+        }
+    }
+
     /// `e` with the name of the list: it is its owner's alone, so one that
     /// another account made (`sudo sc ...`) stops every commit.
     fn about_the_list(&self, e: io::Error) -> RepoError {
@@ -346,7 +355,6 @@ impl Repo {
 
     /// The files of `next` stand here now, not the held ones of that name.
     pub(super) fn landed(&self, next: &Snapshot) -> Result<()> {
-        self.note_lacking(next)?;
         let was = self.read_held()?;
         let mut held = was.clone();
         for (p, h) in &was.now.files {

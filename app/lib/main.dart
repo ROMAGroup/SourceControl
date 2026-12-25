@@ -13,6 +13,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:developer' as developer;
 import 'dart:io';
+import 'dart:ui' show AppExitResponse;
 
 import 'package:flutter/widgets.dart';
 
@@ -28,6 +29,7 @@ import 'model.dart';
 import 'sc_source.dart';
 import 'screens.dart';
 import 'theme.dart';
+import 'unsaved.dart';
 
 class Options {
   const Options({
@@ -94,11 +96,11 @@ class Options {
 /// else the last one opened that is still there, else nowhere: an app started
 /// from a menu starts in a folder that means nothing.
 Future<String?> startIn(String current, Disk disk, List<String> recent) async {
-  if (await repositoryOf(current, disk) != null) return current;
+  if (await seemsInOne(current, disk)) return current;
   final there = await Future.wait(recent.map(disk.isRepo));
   return [
     for (final (i, r) in recent.indexed)
-      if (there[i]) r,
+      if (there[i] ?? false) r,
   ].firstOrNull;
 }
 
@@ -175,6 +177,7 @@ Future<void> main(List<String> args) async {
         : await repositoryOf(await disk.real(repo), disk),
     open: open,
     // A single read leaves no trace.
+    keeper: o.dumpState ? null : DiskKeeper.of(recent.file?.parent.path),
     folders: o.dumpState
         ? null
         : FoldersModel(
@@ -210,9 +213,16 @@ Future<void> main(List<String> args) async {
     ),
   );
   // Files change in other programs: read again when the person comes back.
-  AppLifecycleListener(onResume: model.refreshQuietly);
+  AppLifecycleListener(
+    onResume: model.refreshQuietly,
+    onExitRequested: () => answerExit(model),
+  );
   await model.start(repo);
 }
+
+/// The window is being closed, or the system asks the app to end.
+Future<AppExitResponse> answerExit(AppModel model) async =>
+    await model.mayClose() ? AppExitResponse.exit : AppExitResponse.cancel;
 
 class ScApp extends StatelessWidget {
   /// The Changes screen alone.
