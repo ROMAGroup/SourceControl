@@ -517,20 +517,17 @@ fn t340_a_panic_or_a_silent_answer_never_stops_the_workers() {
 fn t340_a_long_job_keeps_its_lease_and_a_cancelled_one_hears_of_it() {
     let (_h, _d, db) = host();
     let l = Limits {
-        lease: Duration::from_millis(200),
+        lease: Duration::from_secs(1), // renewed four times in that
         ..quick()
     };
+    let longer = l.lease * 5 / 2;
     let ws = Workers::start(
         db.clone(),
         l.clone(),
         1,
-        Box::new(|j, h| {
+        Box::new(move |j, h| {
             let t = Instant::now();
-            let long = if j.key == "long" {
-                Duration::from_millis(700)
-            } else {
-                LONG
-            };
+            let long = if j.key == "long" { longer } else { LONG };
             while t.elapsed() < long {
                 if h.stop() {
                     return End::NotNow("told to stop".into(), Duration::ZERO).into();
@@ -582,7 +579,9 @@ fn hanging(db: &Arc<Db>, l: &Limits, n: usize) -> (Workers, Arc<AtomicUsize>, im
 fn t340_jobs_that_hang_are_taken_away_and_others_go_on() {
     let (_h, _d, db) = host();
     let l = Limits {
-        lease: Duration::from_millis(80),
+        // Long beside a slow machine's pauses: what ends first here must be the
+        // time a job may take, not its lease.
+        lease: Duration::from_secs(2),
         longest_run: LONG,
         longest_runs: vec![("hangs", Duration::from_millis(40))],
         ..quick()
@@ -629,7 +628,7 @@ fn t340_jobs_that_hang_are_taken_away_and_others_go_on() {
 fn t340_only_so_many_threads_are_started_for_those_that_hang() {
     let (_h, _d, db) = host();
     let l = Limits {
-        lease: Duration::from_millis(80),
+        lease: Duration::from_secs(2), // as above
         longest_run: Duration::from_millis(40),
         spare: 1,
         ..quick()
@@ -643,7 +642,8 @@ fn t340_only_so_many_threads_are_started_for_those_that_hang() {
         .collect();
     wait_for("the spare one hangs too", || ws.hung() == 2);
     let begun = || ids.iter().filter(|i| state(&db, **i).1 > 0).count();
-    std::thread::sleep(l.lease * 3);
+    // It looks for hanging ones four times in a lease.
+    std::thread::sleep(l.lease);
     assert_eq!((ws.hung(), begun()), (2, 2), "no more threads than that");
     // A stop does not wait for them for ever.
     assert_eq!(ws.stop(Duration::from_millis(20)), 2);
