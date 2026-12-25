@@ -2,7 +2,8 @@
 name = "sc"
 version = "0.1.0"
 edition.workspace = true
-publish = false
+license-file.workspace = true
+publish.workspace = true
 description = "SourceControl: version control for AI agents first"
 
 [dependencies]
