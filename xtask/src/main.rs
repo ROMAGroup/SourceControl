@@ -1005,7 +1005,8 @@ mod tests {
     /// fail without stopping a merge: of these jobs GitHub asks for `budget`.
     #[test]
     fn every_part_has_a_job_that_a_merge_waits_for() {
-        let ci = include_str!("../../.github/workflows/ci.yml");
+        // A checkout on Windows can end its lines with \r\n.
+        let ci = include_str!("../../.github/workflows/ci.yml").replace("\r\n", "\n");
         let list = |line: &str, key: &str| -> Option<Vec<String>> {
             let inside = line.trim().strip_prefix(key)?.trim();
             let inside = inside.strip_prefix('[')?.strip_suffix(']')?;
