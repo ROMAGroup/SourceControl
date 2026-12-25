@@ -579,6 +579,7 @@ impl Lander {
             self.passed.clear();
             self.merges_for = (tip.clone(), held);
         }
+        self.bench.asked = Some(self.merges_for.1.clone());
         self.note_restless(&table, &line);
         if !broken {
             match self.together(&line, &tip, &mut waits) {
@@ -768,7 +769,9 @@ impl Lander {
 
     /// Makes the bench anew, empty.
     fn new_bench(&mut self) -> Result<()> {
+        let asked = self.bench.asked.take();
         self.bench = open_bench(&self.hub, &self.bench_at, true)?;
+        self.bench.asked = asked;
         self.bench.limits = Some(self.limits.clone());
         self.seen.clear();
         self.merges.clear();
@@ -1613,10 +1616,6 @@ impl Lander {
         if !self.all_wanted(entries)? || self.moved(tip)? {
             return changed();
         }
-        // Given out since it was merged: it is merged again, which asks.
-        if self.shared(self.hub.held_name())? != self.merges_for.1 {
-            return changed();
-        }
         if self.bench.branches()?.get(&onto) != Some(&landed) {
             return Err(RepoError::Corrupt(format!(
                 "something else changed the bench {}; nothing landed",
@@ -1630,6 +1629,15 @@ impl Lander {
         };
         match pushed {
             Ok(_) => {}
+            // It is merged again, which asks.
+            Err(RepoError::GivenOut) => {
+                return Ok(Ok(Step::Again {
+                    what: format!(
+                        "private text was given out while {} was being tested; it is looked at again",
+                        batch::names(entries)
+                    ),
+                }));
+            }
             Err(RepoError::Behind(_)) => {
                 return Ok(Ok(Step::Again {
                     what: format!("{onto} moved meanwhile; {} again", batch::names(entries)),
@@ -2307,6 +2315,60 @@ mod tests {
         };
         let (hub, bench) = (d.join("hub"), d.join("b"));
         Lander::start(&hub, &bench, opts, &ann(), None, None, None).unwrap()
+    }
+
+    /// What is given out while a merge is on its way still counts: the last
+    /// look is where the branch moves, with nobody able to note more.
+    #[test]
+    fn t45_what_is_given_out_during_a_push_is_seen_before_the_branch_moves() {
+        let d = tempfile::tempdir().unwrap();
+        let by = By {
+            person: Some("ann".into()),
+            ..Default::default()
+        };
+        let opts = CommitOpts {
+            message: "change".into(),
+            by: by.clone(),
+            ..Default::default()
+        };
+        // Not a bare one: only there can a commit store what was given out.
+        let root = d.path().join("shared");
+        fs::create_dir(&root).unwrap();
+        let shared = Repo::init(&root).unwrap();
+        fs::write(root.join(".sc-visibility"), "public **\n").unwrap();
+        fs::write(root.join(".sc-governance"), "check a cd .\n").unwrap();
+        shared.commit(&opts, None).unwrap();
+        shared.switch("work", None, true, &by).unwrap();
+
+        let whole = LanderOpts {
+            whole_computer: true,
+            ..Default::default()
+        };
+        let at = d.path().join("b");
+        let mut l = Lander::start(&root, &at, whole, &by, None, None, None).unwrap();
+        let old = l.follow().unwrap();
+        l.bench.switch("main", None, false, &by).unwrap();
+        fs::write(l.bench.root.join("open"), "a merge of two halves\n").unwrap();
+        l.bench.commit(&opts, None).unwrap();
+        let new = l.bench.branches().unwrap()["main"].clone();
+        assert_ne!(old, new);
+        l.bench.send_objects(&shared, &new).unwrap();
+
+        let mut to = Repo::open(&root).unwrap();
+        to.asked = Some(shared.held_name().unwrap());
+        l.bench.asked = to.asked.clone();
+        let secret = "private text, long enough to be known by its contents alone\n".repeat(4);
+        shared.shown_from_vault(None, secret.as_bytes()).unwrap();
+        let late = to.receive("main", &new, &by, None);
+        assert!(matches!(late, Err(RepoError::GivenOut)), "{late:?}");
+        let early = l.bench.push(&root, "main", &by, None, None);
+        assert!(matches!(early, Err(RepoError::GivenOut)));
+        assert_eq!(shared.branches().unwrap()["main"], old);
+
+        // Judged with it in mind, it goes in.
+        l.bench.asked = Some(shared.held_name().unwrap());
+        l.bench.push(&root, "main", &by, None, None).unwrap();
+        assert_eq!(shared.branches().unwrap()["main"], new);
     }
 
     /// What this computer has run out of is no change's fault, also when the

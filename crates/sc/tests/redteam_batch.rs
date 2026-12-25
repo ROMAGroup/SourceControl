@@ -1229,13 +1229,23 @@ fn rb_19_a_merge_from_before_is_judged_by_what_was_given_out_since() {
     assert_eq!(q.state(ids[1]), QueueState::SentBack);
 }
 
-/// The same while the test runs, for one by itself and for several.
+fn files_in(dir: &std::path::Path) -> usize {
+    let all = fs::read_dir(dir).into_iter().flatten().flatten();
+    let one = |e: fs::DirEntry| match e.path().is_dir() {
+        true => files_in(&e.path()),
+        false => 1,
+    };
+    all.map(one).sum()
+}
+
+/// The same while the test runs, and while what passed arrives in the shared
+/// repository, for one by itself and for several.
 #[test]
 fn rb_20_what_is_given_out_during_a_test_is_seen_before_it_lands() {
     let me = person("ann");
     let half = |a: &str, b: &str| format!("{a}\na\nb\nc\nd\n{b}\n");
     let (one, two) = ("the first half", "the second half");
-    for batch in [1, 8] {
+    for (batch, late) in [(1, false), (1, true), (8, false), (8, true)] {
         let n = Notes::new();
         let mut q = Q::new(&format!(
             "check tests if test -e last; then {}; fi\n",
@@ -1251,18 +1261,34 @@ fn rb_20_what_is_given_out_during_a_test_is_seen_before_it_lands() {
         q.hub = q.w.root().to_path_buf();
         let add = |b: &str| q.w.queue_add(b, "main", "", &me, None, None).unwrap().id;
         let ids = ["b1", "b2"].map(add);
+        let objects = q.w.root().join(".sc/objects");
         let mut l = q.lander_with(several(batch, 1), None).unwrap();
-        std::thread::scope(|s| {
+        // Whether main had already moved: then the text was public first.
+        let after = std::thread::scope(|s| {
             let work = s.spawn(|| drain(&mut l));
             wait_for(&n.at("mark"));
+            let (tip, was) = (q.tip(), files_in(&objects));
+            if late {
+                n.let_go();
+                let t = std::time::Instant::now();
+                while files_in(&objects) == was && t.elapsed().as_secs() < 60 {}
+            }
             q.w.shown_from_vault(None, half(one, two).as_bytes())
                 .unwrap();
+            let after = q.tip() != tip;
             n.let_go();
             work.join().unwrap();
+            after
         });
+        if after {
+            continue;
+        }
         let open = q.hub().read_file(&q.tip(), "open", None).unwrap();
         let open = String::from_utf8(open).unwrap();
-        assert!(!(open.contains(one) && open.contains(two)), "{batch}");
+        assert!(
+            !(open.contains(one) && open.contains(two)),
+            "{batch}, late: {late}"
+        );
         let states = ids.map(|id| q.state(id));
         assert_eq!(states, [QueueState::Landed, QueueState::SentBack]);
     }
