@@ -62,9 +62,30 @@ fn t327_a_directory_inside_a_repository_or_a_relative_one_is_refused() {
     for mark in [".git", ".sc"] {
         let repo = p.join(format!("work{mark}"));
         fs::create_dir_all(repo.join(mark)).unwrap();
+        // What makes a `.sc` a repository, by `sc`'s own rule.
+        fs::write(repo.join(mark).join("config.json"), "{}").unwrap();
         assert!(why(&repo.join("deep").join("data")).contains("inside the repository"));
     }
     assert!(why(Path::new("data")).contains("absolute"));
+}
+
+/// `sc` keeps a person's settings in `.sc` in their home directory. A host in
+/// there did not start once that person had used `sc`: 249 tests on Windows,
+/// whose temporary directory is in the home directory.
+#[test]
+fn t327_the_settings_of_sc_do_not_make_a_home_directory_a_repository() {
+    let (_t, home) = place();
+    let settings = || {
+        fs::create_dir_all(home.join(".sc").join("merges")).unwrap();
+        fs::write(home.join(".sc").join("vault-seen"), "").unwrap();
+    };
+    // `sc` was used after the host was set up, and before.
+    drop(start(&home.join("first")).unwrap());
+    settings();
+    drop(start(&home.join("first")).unwrap());
+    drop(start(&home.join("host").join("second")).unwrap());
+    fs::write(home.join(".sc").join("config.json"), "{}").unwrap();
+    assert!(why(&home.join("first")).contains("inside the repository"));
 }
 
 #[test]

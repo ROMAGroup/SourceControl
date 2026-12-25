@@ -287,17 +287,22 @@ fn taken(got: std::result::Result<(), TryLockError>, who: impl FnOnce() -> Strin
 
 /// A data directory inside a repository would one day be committed.
 fn refuse_repository(root: &Path) -> Result<()> {
-    for dir in root.ancestors() {
-        for mark in [".sc", ".git"] {
-            if dir.join(mark).exists() {
-                return Err(bad(format!(
-                    "the data directory is inside the repository {}: keep the host's data outside any repository",
-                    dir.display()
-                )));
-            }
-        }
+    match repository_around(root) {
+        Some(dir) => Err(bad(format!(
+            "the data directory is inside the repository {}: keep the host's data outside any repository",
+            dir.display()
+        ))),
+        None => Ok(()),
     }
-    Ok(())
+}
+
+/// The repository `path` is in, if any; `path` must be a real path. By `sc`'s
+/// own rule a repository has a `config.json` in its `.sc`. A `.sc` without one
+/// is where `sc` keeps a person's settings, in their home directory: a host in
+/// there would stop starting once its own user had run `sc`.
+pub(crate) fn repository_around(path: &Path) -> Option<&Path> {
+    path.ancestors()
+        .find(|d| d.join(".git").exists() || d.join(".sc").join("config.json").exists())
 }
 
 /// SQLite's write-ahead log and our locks need a disk of this computer: on a

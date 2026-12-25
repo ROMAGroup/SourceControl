@@ -813,7 +813,7 @@ fn victim() {
 /// Rounds: a few in CI; `SC_HOST_KILLS=200` for a long run.
 #[test]
 fn t338_kill_9_loses_no_job_and_doubles_none() {
-    use std::io::Read;
+    use std::io::{BufRead, BufReader, Read};
     let (h, d, db) = host();
     drop((db, d));
     let rounds: u64 = std::env::var("SC_HOST_KILLS")
@@ -829,12 +829,17 @@ fn t338_kill_9_loses_no_job_and_doubles_none() {
             .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap();
-        let mut pipe = child.stdout.take().unwrap();
+        let mut pipe = BufReader::new(child.stdout.take().unwrap());
+        let (began, at_work) = std::sync::mpsc::channel();
         let reader = std::thread::spawn(move || {
             let mut out = String::new();
+            while !out.contains("asked ") && pipe.read_line(&mut out).unwrap() > 0 {}
+            let _ = began.send(());
             pipe.read_to_string(&mut out).unwrap();
             out
         });
+        // The time counts from its first job: a slow computer starts late.
+        at_work.recv_timeout(LONG).unwrap();
         std::thread::sleep(Duration::from_millis(60 + (round * 7919) % 170));
         child.kill().unwrap();
         child.wait().unwrap();

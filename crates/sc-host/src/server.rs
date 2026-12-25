@@ -21,7 +21,7 @@ use serde::Serialize;
 use serde_json::json;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
@@ -300,10 +300,6 @@ fn stamps(s: &Settings) -> Vec<Option<SystemTime>> {
 }
 
 fn check(s: &Settings) -> Result<(), StartError> {
-    let inside = |p: &Path| {
-        p.ancestors()
-            .any(|a| a.join(".sc").exists() || a.join(".git").exists())
-    };
     let p = &s.places;
     let bad = if p.reserved >= p.all || p.each_stranger == 0 {
         Some("at least one connection must be open to strangers, or nobody new can sign in")
@@ -316,7 +312,7 @@ fn check(s: &Settings) -> Result<(), StartError> {
         .any(Duration::is_zero)
     {
         Some("a time limit of zero lets nobody in")
-    } else if inside(&std::fs::canonicalize(&s.key)?) {
+    } else if crate::dir::repository_around(&std::fs::canonicalize(&s.key)?).is_some() {
         Some(
             "the private key is inside a repository: move it out, and make a new one if it was ever committed",
         )

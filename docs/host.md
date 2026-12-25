@@ -322,7 +322,8 @@ host.lock use.lock who is using it; the system frees them when a program ends.
 replaced-<time>-*  what a restore put aside; delete it when you no longer need it
 ```
 It is refused when that is safer than going on: other users can open it or a
-file in it, a file is a link or has a second name, it is inside a repository
+file in it, a file is a link or has a second name, it is inside a repository (a
+`.sc` in your home directory, where `sc` keeps your settings, makes it none)
 or on a network drive, a directory above it belongs to anyone but root and the
 host's user or can be changed by others (its group too; `chmod go-w`), the
 database is missing but its log is there, or another host runs on it. On

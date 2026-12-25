@@ -636,11 +636,21 @@ async fn t346_unsafe_settings_keep_the_host_from_starting() {
     }
     for repository in [".git", ".sc"] {
         let e = try_start(|s| {
-            std::fs::create_dir(s.key.with_file_name(repository)).unwrap();
+            let mark = s.key.with_file_name(repository);
+            std::fs::create_dir(&mark).unwrap();
+            std::fs::write(mark.join("config.json"), "{}").unwrap();
         })
         .await;
         assert!(why(e).contains("inside a repository"), "{repository}");
     }
+    // Where `sc` keeps a person's settings is no repository.
+    let e = try_start(|s| {
+        let settings = s.key.with_file_name(".sc");
+        std::fs::create_dir(&settings).unwrap();
+        std::fs::write(settings.join("vault-seen"), "").unwrap();
+    })
+    .await;
+    assert!(e.is_ok());
     // A key of another certificate.
     let e = try_start(|s| private(&s.key, &KeyPair::generate().unwrap().serialize_pem())).await;
     assert!(why(e).contains("certificate"));
