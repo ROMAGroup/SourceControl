@@ -1000,6 +1000,31 @@ fn rb_h_13_changes_that_bring_tests_still_land_as_one() {
     assert_eq!(notes.runs(), 5);
 }
 
+/// Held-out tests come from `main` in each of those runs too: a check that
+/// needs one does not make neighbours look as if they broke each other.
+#[test]
+fn rb_h_13_held_out_tests_are_there_in_every_run() {
+    let notes = Notes::new();
+    let mut q = Q::new(&format!(
+        "check tests {}; sh kept/k.sh || exit 1; {CAN_SKIP}\n",
+        notes.count()
+    ));
+    let rules = q.hub().read_file(&q.tip(), ".sc-governance", None).unwrap();
+    let rules = format!("{}holdout kept/**\n", String::from_utf8(rules).unwrap());
+    let kept = ("kept/k.sh", "true\n");
+    fs::create_dir(q.w.root().join("kept")).unwrap();
+    by_hand(&mut q, &[(".sc-governance", &rules), kept], &[]);
+    for i in 0..4 {
+        q.put(&format!("c{i}"), &[(&format!("tests/t{i}.t"), "true\n")]);
+    }
+    let s = q.lander_with(several(4, 1), None).unwrap().step().unwrap();
+    assert!(
+        matches!(&s, Step::Landed { entries, .. } if entries.len() == 4),
+        "{s:?}"
+    );
+    assert_eq!(notes.runs(), 4);
+}
+
 /// `m` fails and writes into the lander's own copy: `f`, next, is not blamed.
 #[test]
 fn rb_14_what_a_failed_check_left_behind_is_not_the_next_ones_fault() {
