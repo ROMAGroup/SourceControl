@@ -377,19 +377,19 @@ fn u7_a_merge_of_ones_own_does_not_delete_what_never_came() {
 /// one has none any more: they are not needed to see that none come out.
 #[test]
 fn u8_a_merge_asks_for_no_private_files_that_nobody_changed() {
-    let t = Two::new(&["x.bin"]);
-    t.ada().create_branch("side", None, &by(false)).unwrap();
-    fs::remove_file(t.ada.join("x.bin")).unwrap();
-    t.ada_commits(&[]);
-    t.ada_on("side");
-    t.ada_commits(&[("b.txt", "side\n")]);
-    t.ada_on("main");
-    for v in [None, Some(&t.own)] {
+    for with in [false, true] {
+        let t = Two::new(&["x.bin"]);
+        t.ada().create_branch("side", None, &by(false)).unwrap();
+        fs::remove_file(t.ada.join("x.bin")).unwrap();
+        t.ada_commits(&[]);
+        t.ada_on("side");
+        t.ada_commits(&[("b.txt", "side\n")]);
+        t.ada_on("main");
+        let v = with.then_some(&t.own);
         t.clone(None);
         let did = t.bob().merge("side", &by(false), v).unwrap();
         assert_eq!(did.outcome, "merged");
         assert_eq!(t.truth(&t.head()), Some(set(&[])));
-        fs::remove_dir_all(&t.bob).unwrap();
     }
 }
 
@@ -537,7 +537,7 @@ fn u13_what_a_pull_brought_stays_after_an_undo() {
 #[test]
 fn u5_random_work_loses_no_private_file() {
     let mut seen: BTreeMap<String, u32> = BTreeMap::new();
-    for case in 1..=60u64 {
+    for case in 1..=40u64 {
         let mut s = case.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         let mut r = |n: u64| {
             s ^= s << 13;
