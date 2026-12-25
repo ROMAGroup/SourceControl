@@ -382,6 +382,8 @@ class FoldersModel extends ScreenModel {
     folders = holder = null;
     isHere = isHome = _known = false;
     over(Went.opening);
+    // Why nothing was started there is not about this one.
+    over(Went.doing);
     // The rows are others now: the second press of a double click is not
     // for the one that came under it.
     moved();
@@ -448,7 +450,9 @@ class FoldersModel extends ScreenModel {
       }
       await make(here);
     });
-    if (made && still()) open(here);
+    // Another button may be where that one was.
+    if (!made) return moved();
+    if (still()) open(here);
   }
 
   @override

@@ -57,9 +57,13 @@ files.
   also has each branch's `base`, where it left this one: `sc diff <base>
   <tip>` is what it brings.
 - Asked without the vault, both say `needs-vault` where the merge would refuse
-  without it: when the branch has private files that this computer cannot tell
-  from its own, or that it would have to write. Set `SC_VAULT_DIR` and
-  `SC_VAULT_KEY_FILE` and ask again.
+  without it and change nothing: when the branch has private files that this
+  computer cannot tell from its own, or that the merge would have to read. Set
+  `SC_VAULT_DIR` and `SC_VAULT_KEY_FILE` and ask again. Conflicts that can be
+  told without the vault are told first.
+- Where this side has private files and a merge makes a commit, the merge
+  without the vault stops before that commit, with the files merged. It says
+  how to go on: `sc commit` with the vault, or `sc commit --skip-private`.
 
 ## 5. Nothing lands that the rules refuse
 A merge into a protected branch needs approvals for protected paths and
@@ -83,8 +87,8 @@ a new branch, which is compared with where it left the others.
 | `sc resolve <path> --take ours\|theirs\|both` | Settles one file |
 | `sc merge --abort` | Restores the files |
 
-Exit code 1 means conflicts (or a would-be conflict); 0 means clean, or that
-the vault is needed to tell.
+Exit code 1 means conflicts (or a would-be conflict), 2 that something is wrong
+or that a branch needs the vault, and 0 clean.
 
 A merge in progress is yours, on this computer and in this folder: `sc commit`
 and `sc resolve` refuse one that something else wrote or changed, because the

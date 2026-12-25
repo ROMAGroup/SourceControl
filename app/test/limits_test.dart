@@ -2,6 +2,7 @@
 @TestOn('!windows')
 library;
 
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -17,7 +18,11 @@ void main() {
   tearDown(() => dir.deleteSync(recursive: true));
 
   /// An `sc` that writes down its process number and then runs [then].
-  CliScSource that(String then, {Duration limit = const Duration(seconds: 1)}) {
+  CliScSource that(
+    String then, {
+    Duration limit = const Duration(milliseconds: 300),
+    Duration? long,
+  }) {
     final sc = File('${dir.path}/sc')
       ..writeAsStringSync('#!/bin/sh\necho \$\$ >> pids\n$then\n');
     Process.runSync('chmod', ['755', sc.path]);
@@ -26,12 +31,18 @@ void main() {
       repo: dir.path,
       readLimit: limit,
       workLimit: limit,
-      checksLimit: limit,
+      longLimit: long ?? limit,
     );
   }
 
   bool runs(String pid) => Process.runSync('kill', ['-0', pid]).exitCode == 0;
   List<String> pids() => File('${dir.path}/pids').readAsLinesSync();
+
+  Future<void> ended(String pid) async {
+    for (var i = 0; i < 100 && runs(pid); i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+  }
 
   Future<String> why(Future<Object?> asked) async {
     try {
@@ -44,32 +55,115 @@ void main() {
 
   test('one that only reads is ended, and the screen says so', () async {
     final source = that('exec sleep 30');
-    expect(await why(source.status()), contains('gave no answer in 1 seconds'));
-    for (var i = 0; i < 40 && runs(pids().last); i++) {
-      await Future<void>.delayed(const Duration(milliseconds: 50));
-    }
+    expect(await why(source.status()), contains('gave no answer in 0 seconds'));
+    await ended(pids().last);
     expect(runs(pids().last), isFalse);
     // The app goes on: it is no longer reading.
     final m = appOf(that('exec sleep 30'));
     await m.refresh();
     expect((m.changes.loading, m.changes.held), (false, false));
     expect(m.error, contains('gave no answer'));
+    // `sc` was not asked once more what is wrong.
+    final before = pids().length;
+    await why(source.status());
+    expect(pids(), hasLength(before + 1));
   });
 
-  test('one that changes something is left to end by itself', () async {
-    final source = that('exec sleep 3');
-    for (final asked in [
-      source.commit('m'),
-      source.merge('topic'),
-      source.abortMerge(),
-      source.switchTo('topic'),
-      source.init(),
-      CliCodeSource(source).delete('a'),
-      CliAgentsSource(source).stop('run'),
-    ]) {
-      expect(await why(asked), contains('may still be running'));
-      expect(runs(pids().last), isTrue);
+  /// All the app asks `sc` to do, by whether it changes anything.
+  (
+    Map<String, Future<Object?> Function()>,
+    Map<String, Future<Object?> Function()>,
+  )
+  all(CliScSource sc) {
+    final code = CliCodeSource(sc), agents = CliAgentsSource(sc);
+    return (
+      {
+        'status': sc.status,
+        'log': sc.log,
+        'journal': sc.journal,
+        'patch': () => sc.patch('a'),
+        'show': () => sc.show('a'),
+        'patchIn': () => sc.patchIn('a', 'b'),
+        'conflicts': sc.conflicts,
+        'branches': sc.branches,
+        'forecasts': sc.forecasts,
+        'forecast': () => sc.forecast('a'),
+        'between': () => sc.between('a', 'b'),
+        'patchBetween': () => sc.patchBetween('a', 'b', 'c'),
+        'files': code.files,
+        'read': () => code.read('a'),
+        'search': () => code.search('a'),
+        'jobs': code.jobs,
+        'output': () => code.output('a', 0),
+        'env': code.env,
+        'envChanges': code.envChanges,
+        'runs': agents.runs,
+        'harnesses': agents.harnesses,
+        'reached': () => agents.reached('a'),
+        'imports': agents.imports,
+      },
+      {
+        'commit': () => sc.commit('m'),
+        'undo': sc.undo,
+        'resolve': () => sc.resolve('a', 'ours'),
+        'abortMerge': sc.abortMerge,
+        'merge': () => sc.merge('a'),
+        'switchTo': () => sc.switchTo('a'),
+        'init': sc.init,
+        'write': () => code.write('a', 'b', 'c'),
+        'delete': () => code.delete('a'),
+        'startTask': () => code.startTask('build'),
+        'startTask, own': () => code.startTask('mine'),
+        'startCommand': () => code.startCommand('a'),
+        'stopJob': () => code.stopJob('a'),
+        'putLine': () => code.putLine('a'),
+        'dropLine': () => code.dropLine('a'),
+        'setVar': () => code.setVar('a', 'b'),
+        'setVar, none': () => code.setVar('a', null),
+        'setSecret': () => code.setSecret('a', 'b'),
+        'setSetting': () => code.setSetting('a', 'b'),
+        'setSetting, none': () => code.setSetting('a', null),
+        'undo of a setting': () => code.undo(1),
+        'stop': () => agents.stop('a'),
+        'newer': agents.newer,
+        'update': () => agents.update('a'),
+      },
+    );
+  }
+
+  test('only one that changes nothing is ended', () async {
+    final (reads, writes) = all(that('exec sleep 4'));
+    for (final MapEntry(key: name, value: ask) in reads.entries) {
+      expect(await why(ask()), contains('so it was ended'), reason: name);
+      await ended(pids().last);
+      expect(runs(pids().last), isFalse, reason: name);
     }
+    for (final MapEntry(key: name, value: ask) in writes.entries) {
+      expect(await why(ask()), contains('may still be running'), reason: name);
+      expect(runs(pids().last), isTrue, reason: name);
+    }
+  });
+
+  test('what has much to read or to test may take longer', () async {
+    final sc = that(
+      'exec sleep 4',
+      limit: const Duration(milliseconds: 100),
+      long: const Duration(milliseconds: 600),
+    );
+    final (reads, writes) = all(sc);
+    final slow = <String>{};
+    for (final MapEntry(key: name, value: ask) in {
+      ...reads,
+      ...writes,
+    }.entries) {
+      final t = Stopwatch()..start();
+      await why(ask());
+      if (t.elapsedMilliseconds >= 600) slow.add(name);
+    }
+    expect(slow, {
+      ...{'status', 'patch', 'conflicts', 'forecasts', 'forecast'},
+      ...{'between', 'patchBetween', 'search', 'commit', 'merge'},
+    });
   });
 
   test('an agent works for as long as it wants', () async {
@@ -84,10 +178,25 @@ void main() {
     expect(await source.log(), isEmpty);
   });
 
+  test('that one branch needs the vault is an answer', () async {
+    final said = jsonEncode([
+      for (final (name, what) in [('a', 'needs-vault'), ('b', 'would-merge')])
+        {
+          ...{'branch': name, 'tip': 'aaaa', 'by': 'sam', 'base': null},
+          ...{'outcome': what, 'conflicts': <String>[]},
+        },
+    ]);
+    final all = await that("echo '$said'; exit 2").forecasts();
+    expect(all.map((f) => f.outcome), ['needs-vault', 'would-merge']);
+    // The same number without one is a failure.
+    final failed = that('echo "sc: no such thing" >&2; exit 2').forecasts();
+    expect(await why(failed), contains('no such thing'));
+  });
+
   test('without another word it is minutes', () {
     final s = CliScSource(sc: 'sc', repo: '.');
     expect(
-      (s.readLimit.inMinutes, s.workLimit.inMinutes, s.checksLimit.inMinutes),
+      (s.readLimit.inMinutes, s.workLimit.inMinutes, s.longLimit.inMinutes),
       (2, 10, 60),
     );
   });

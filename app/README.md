@@ -63,10 +63,13 @@ inside another one, nor in the home folder, where `sc` keeps its settings, nor
 where that cannot be told: the folder cannot be read, or its disk does not
 answer in 3 seconds. Then the app says so, and asks again with Refresh.
 
-An `sc` that only reads is ended after 2 minutes without an answer. One that
-changes something is never ended half way: after 10 minutes (an hour for a
-commit or a merge, which may test the project first) the app stops waiting and
-says that it may still be running. An agent's run is waited for until it ends.
+An `sc` that only reads is ended after 2 minutes without an answer, or after an
+hour where it reads every changed file or tries every branch (`status`, `diff`,
+`conflicts`, `overlap`, `files search`). One that changes something is never
+ended half way: after 10 minutes (an hour for a commit or a merge, which may
+test the project first) the app stops waiting and says that it may still be
+running. An agent's run is waited for until it ends. Another repository can be
+opened while one reads.
 
 What is chosen in a list opens beside it; in a window under 900 px it covers
 the list, and Back or Escape returns. F5 or Ctrl+R reads again; so does coming

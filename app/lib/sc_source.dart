@@ -361,6 +361,11 @@ class ScError implements Exception {
   String toString() => 'sc $command exited $exitCode: $message';
 }
 
+/// `sc` took longer than it may.
+class ScTooSlow extends ScError {
+  const ScTooSlow(String command, String message) : super(command, 0, message);
+}
+
 const _whereToPutIt =
     'Put it beside this program, or say where it is with --sc or SC_BIN, '
     'then start this program again.';
@@ -377,7 +382,7 @@ class CliScSource implements ScSource {
     this.environment = const {},
     this.readLimit = const Duration(minutes: 2),
     this.workLimit = const Duration(minutes: 10),
-    this.checksLimit = const Duration(hours: 1),
+    this.longLimit = const Duration(hours: 1),
   }) : sc = sc.contains(Platform.pathSeparator) || sc.contains('/')
            ? File(sc).absolute.path
            : sc;
@@ -385,13 +390,12 @@ class CliScSource implements ScSource {
   final String repo;
   final Map<String, String> environment;
 
-  /// How long an `sc` that only reads may take. Then it is ended.
-  final Duration readLimit;
-
-  /// How long to wait for one that changes something, and for one that may
-  /// build and test the project first. It is never ended half way, only no
-  /// longer waited for.
-  final Duration workLimit, checksLimit;
+  /// How long to wait for an `sc` that only reads what SourceControl keeps,
+  /// for one that changes something, and for one that has every changed file
+  /// to read, every branch to merge or the project to test. One that only
+  /// reads is ended then. Another is never ended half way, only no longer
+  /// waited for.
+  final Duration readLimit, workLimit, longLimit;
 
   /// Commands, and what comes after some of them, that change nothing.
   static const _reads = {
@@ -404,7 +408,7 @@ class CliScSource implements ScSource {
     'branch': null,
     'overlap': null,
     'files': {'list', 'read', 'search'},
-    'jobs': {'list', 'output'},
+    'jobs': {'list', 'show'},
     'env': {'show', 'changes'},
     'agent': {'list', 'show', 'harnesses'},
     'origins': {'list'},
@@ -417,23 +421,23 @@ class CliScSource implements ScSource {
   /// How long to wait for [args]; null is until it ends, as an agent's run
   /// has limits of its own.
   Duration? _limit(List<String> args) => switch (args) {
-    _ when _onlyReads(args) => readLimit,
     ['agent', 'run', ...] => null,
     ['merge', '--abort', ...] => workLimit,
-    ['commit' || 'merge', ...] => checksLimit,
-    _ => workLimit,
+    ['commit' || 'merge', ...] => longLimit,
+    ['status' || 'diff' || 'conflicts' || 'overlap', ...] => longLimit,
+    ['files', 'search', ...] => longLimit,
+    _ => _onlyReads(args) ? readLimit : workLimit,
   };
 
-  ScError _noAnswer(List<String> args, Duration after) {
+  ScTooSlow _tooSlow(List<String> args, Duration after) {
     final time = after.inMinutes < 1
         ? '${after.inSeconds} seconds'
         : '${after.inMinutes} minutes';
-    return ScError(
+    return ScTooSlow(
       args.first,
-      0,
       _onlyReads(args)
           ? 'sc ${args.first} gave no answer in $time, so it was ended. Is '
-                'the disk slow, or out of reach? Press Refresh to try again.'
+                'the disk slow, or out of reach? Refresh tries again.'
           : 'sc ${args.first} is not done after $time. It may still be '
                 'running, so look with Refresh before you do it again.',
     );
@@ -501,7 +505,7 @@ class CliScSource implements ScSource {
               limit,
               onTimeout: () {
                 if (_onlyReads(args)) p.kill();
-                throw _noAnswer(args, limit);
+                throw _tooSlow(args, limit);
               },
             );
     } on ProcessException catch (e) {
@@ -588,6 +592,8 @@ class CliScSource implements ScSource {
       s = await run([
         'status',
       ], (j) => Status.fromJson(j! as Map<String, Object?>));
+    } on ScTooSlow {
+      rethrow;
     } on ScError {
       if (await _rulesClash()) throw const ScError('status', 2, _settleRules);
       rethrow;
@@ -682,13 +688,17 @@ class CliScSource implements ScSource {
 
   @override
   Future<List<Forecast>> forecasts() =>
-      run(['overlap'], (j) => _all(j, Forecast.fromJson), okCodes: {0, 1});
+      run(['overlap'], (j) => _all(j, Forecast.fromJson), okCodes: _foretold);
+
+  /// 1: there would be conflicts. 2: one needs the vault; or it failed, and
+  /// then it printed no answer.
+  static const _foretold = {0, 1, 2};
 
   @override
   Future<Forecast> forecast(String branch) => run(
     ['overlap', '--json', '--', branch],
     (j) => _all(j, Forecast.fromJson).single,
-    okCodes: {0, 1},
+    okCodes: _foretold,
   );
 
   // 1 is an answer: there are conflicts.

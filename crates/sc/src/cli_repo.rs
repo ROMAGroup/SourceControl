@@ -1576,8 +1576,10 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                     );
                 }
             }
-            if res.outcome == "conflicts" || res.outcome == "would-conflict" {
-                return Ok(ExitCode::from(1));
+            match res.outcome {
+                "conflicts" | "would-conflict" => return Ok(ExitCode::from(1)),
+                "needs-vault" => return Ok(ExitCode::from(2)),
+                _ => {}
             }
         }
         RepoCmd::Overlap { branch, json } => {
@@ -1605,8 +1607,12 @@ fn run_inner(cmd: RepoCmd, who: &Who) -> Res {
                     println!("{:<24} {}  [{}]", b.branch, what, b.by);
                 }
             }
-            if f.iter().any(|b| b.outcome == "would-conflict") {
+            let some = |what| f.iter().any(|b| b.outcome == what);
+            if some("would-conflict") {
                 return Ok(ExitCode::from(1));
+            }
+            if some("needs-vault") {
+                return Ok(ExitCode::from(2));
             }
         }
         RepoCmd::Conflicts { json } => {

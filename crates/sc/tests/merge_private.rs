@@ -648,3 +648,287 @@ fn m13_only_a_commit_is_told_to_skip_private_files() {
     assert!(no.contains("or pass --skip-private"), "{no}");
     blind(&opts(true)).unwrap();
 }
+
+/// Private rules are read before a fast-forward, to see what they open.
+#[test]
+fn m14_private_rules_are_in_the_forecast() {
+    let public = |e: &Env| {
+        w(e, "a.txt", "two\n");
+        commit(e, p()).unwrap();
+        sw(e, "main");
+    };
+    foretold(
+        "public a*\n",
+        &public,
+        false,
+        "needs-vault",
+        "would-fast-forward",
+    );
+}
+
+/// What is out of sight stops only a merge that would look at it.
+#[test]
+fn m15_needs_vault_is_not_said_where_the_merge_goes_through() {
+    let e = env("public **\nprivate *.bin\n");
+    w(&e, "a.txt", "one\n");
+    commit(&e, p()).unwrap();
+    e.repo.create_branch("side", None, &p()).unwrap();
+    sw(&e, "side");
+    w(&e, "new.bin", "\0a secret\n");
+    commit(&e, p()).unwrap();
+    sw(&e, "main");
+    let said = || {
+        let r = Repo::open(&e.root).unwrap();
+        r.overlap(None).unwrap()[0].outcome
+    };
+    assert_eq!(said(), "needs-vault");
+    // The same file lies here, untracked: nothing to read.
+    w(&e, "new.bin", "\0a secret\n");
+    assert_eq!(said(), "would-fast-forward");
+    w(&e, "new.bin", "\0another\n");
+    assert_eq!(said(), "needs-vault");
+    fs::remove_file(e.root.join("new.bin")).unwrap();
+    // None is private here, and nothing protects this branch.
+    fs::remove_dir_all(e.root.join(".sc/local/private")).unwrap();
+    assert_eq!(said(), "would-fast-forward");
+    let r = Repo::open(&e.root).unwrap();
+    assert_eq!(r.merge("side", &p(), None).unwrap().outcome, "fast-forward");
+}
+
+/// A protected branch looks at the base, the tip and every agent's commit.
+#[test]
+fn m16_all_a_protected_branch_judges_is_in_the_forecast() {
+    for hidden in ["base", "middle"] {
+        let e = env("public **\nprivate *.bin\n");
+        w(&e, "a.txt", "one\n");
+        w(&e, ".sc-governance", "branch main\n");
+        if hidden == "base" {
+            w(&e, "x.bin", "\0a secret\n");
+        }
+        commit(&e, p()).unwrap();
+        e.repo.create_branch("side", None, &p()).unwrap();
+        sw(&e, "side");
+        if hidden == "middle" {
+            w(&e, "x.bin", "\0a secret\n");
+            commit(&e, agent()).unwrap();
+        }
+        fs::remove_file(e.root.join("x.bin")).unwrap();
+        commit(&e, agent()).unwrap();
+        sw(&e, "main");
+        let _ = fs::remove_file(e.root.join("x.bin"));
+        fs::remove_dir_all(e.root.join(".sc/local/private")).unwrap();
+        let r = Repo::open(&e.root).unwrap();
+        assert_eq!(
+            r.overlap(None).unwrap()[0].outcome,
+            "needs-vault",
+            "{hidden}"
+        );
+        let why = r.merge("side", &p(), None);
+        assert!(matches!(why, Err(RepoError::OnlyInVault)), "{why:?}");
+    }
+}
+
+/// Also where the rules themselves are private.
+#[test]
+fn m17_a_commit_under_private_rules_is_told_to_skip() {
+    for by in [p(), agent()] {
+        let e = env("public a*\n");
+        w(&e, "a.txt", "one\n");
+        commit(&e, p()).unwrap();
+        w(&e, "a.txt", "two\n");
+        let o = CommitOpts {
+            message: "m".into(),
+            by,
+            ..Default::default()
+        };
+        let why = e.repo.commit(&o, None).unwrap_err().to_string();
+        assert!(why.contains("or pass --skip-private"), "{why}");
+    }
+}
+
+/// `sc` in the repository, without a vault: its exit code and what it says.
+fn sc(e: &Env, args: &[&str]) -> (i32, String) {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_sc"))
+        .args(args)
+        .current_dir(&e.root)
+        .env_remove("SC_VAULT_DIR")
+        .env_remove("SC_VAULT_KEY_FILE")
+        .env("SC_PERSON", "p")
+        .env("SC_HOME", e.root.parent().unwrap().join("home"))
+        .output()
+        .unwrap();
+    let said = [out.stdout, out.stderr].concat();
+    (
+        out.status.code().unwrap(),
+        String::from_utf8_lossy(&said).into_owned(),
+    )
+}
+
+/// A script that asks first goes on only after a plain yes: a known conflict
+/// is told, vault or no vault, and one that needs the vault is no yes.
+#[test]
+fn m18_the_forecast_is_no_yes_without_the_vault() {
+    for clash in [true, false] {
+        let e = env(OWN);
+        w(&e, "a.txt", "one\n");
+        w(&e, "plan.bin", "\0the secret plan\n");
+        commit(&e, p()).unwrap();
+        e.repo.create_branch("side", None, &p()).unwrap();
+        sw(&e, "side");
+        w(&e, "a.txt", "theirs\n");
+        w(&e, "new.bin", "\0another secret\n");
+        commit(&e, p()).unwrap();
+        sw(&e, "main");
+        w(&e, if clash { "a.txt" } else { "ab.txt" }, "ours\n");
+        commit(&e, p()).unwrap();
+        for ask in [&["overlap"][..], &["merge", "side", "--preview"]] {
+            let (code, said) = sc(&e, ask);
+            if clash {
+                assert_eq!(code, 1, "{said}");
+                assert!(said.contains("a.txt"), "{said}");
+            } else {
+                assert_eq!(code, 2, "{said}");
+                assert!(said.contains("set SC_VAULT_DIR"), "{said}");
+            }
+            let json = sc(&e, &[ask, &["--json"]].concat());
+            assert_eq!(json.0, code);
+            let outcome = if clash {
+                "would-conflict"
+            } else {
+                "needs-vault"
+            };
+            assert!(json.1.contains(&format!("\"{outcome}\"")), "{}", json.1);
+        }
+    }
+}
+
+/// A merge that has its files but may not commit them says how to go on, and
+/// that works.
+#[test]
+fn m19_a_merge_that_stops_before_its_commit_says_how_to_go_on() {
+    let e = env(OWN);
+    w(&e, "a.txt", "one\n");
+    w(&e, "plan.bin", "\0the secret plan\n");
+    commit(&e, p()).unwrap();
+    e.repo.create_branch("side", None, &p()).unwrap();
+    sw(&e, "side");
+    w(&e, "a.txt", "two\n");
+    commit(&e, p()).unwrap();
+    sw(&e, "main");
+    w(&e, "ab.txt", "ours\n");
+    commit(&e, p()).unwrap();
+    let (code, said) = sc(&e, &["merge", "side"]);
+    assert_eq!(code, 2, "{said}");
+    assert!(said.contains("the files are merged"), "{said}");
+    assert!(said.contains("`sc commit --skip-private`"), "{said}");
+    let (code, said) = sc(&e, &["commit", "-m", "merged", "--skip-private"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(sc(&e, &["overlap"]).1.contains("already merged here"));
+}
+
+/// Random repositories: without the vault, the forecast is what the merge
+/// then does.
+#[test]
+fn m20_random_forecasts_come_true() {
+    let mut s: u64 = 11;
+    let mut r = |n: u64| {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        (s >> 8) % n
+    };
+    let rules = [OWN, "public a*\n", "public **\nprivate *.bin\n"];
+    let mut seen = std::collections::BTreeMap::new();
+    for case in 0..80 {
+        let e = env(rules[r(3) as usize]);
+        w(&e, "a.txt", "one\n");
+        if r(3) == 0 {
+            w(&e, ".sc-governance", "branch main\n");
+            let mut own = fs::read_to_string(e.root.join(".sc-visibility")).unwrap();
+            own.push_str("public .sc-governance\n");
+            w(&e, ".sc-visibility", &own);
+        }
+        if r(3) > 0 {
+            w(&e, "x.bin", "\0a secret\n");
+        }
+        commit(&e, p()).unwrap();
+        e.repo.create_branch("side", None, &p()).unwrap();
+        for (b, commits) in [("side", 1 + r(2)), ("main", r(2))] {
+            if commits > 0 {
+                sw(&e, b);
+            }
+            for n in 0..commits {
+                let f = ["a.txt", "ab.txt", "x.bin", "y.bin"][r(4) as usize];
+                if r(4) == 0 && f != "a.txt" && e.root.join(f).exists() {
+                    fs::remove_file(e.root.join(f)).unwrap();
+                } else {
+                    w(&e, f, &format!("\0{b} {case} {n}\n"));
+                }
+                let by = if b == "side" && r(2) == 0 {
+                    agent()
+                } else {
+                    p()
+                };
+                // (A protected `main` may want a person's approval.)
+                if commit(&e, by).is_err() {
+                    let _ = fs::remove_file(e.root.join("never"));
+                }
+            }
+        }
+        if e.repo.current_branch().unwrap() != "main" && e.repo.status().unwrap().is_empty() {
+            sw(&e, "main");
+        }
+        if !e.repo.status().unwrap().is_empty() || e.repo.current_branch().unwrap() != "main" {
+            continue;
+        }
+        // What this computer knows of the private files: all, not that side's,
+        // or none.
+        let side = match r(3) {
+            0 => String::new(),
+            1 => e.repo.resolve("side").unwrap(),
+            _ => "nothing".into(),
+        };
+        let known = e.root.join(".sc/local/private");
+        for f in known
+            .exists()
+            .then(|| all_files(&known))
+            .into_iter()
+            .flatten()
+        {
+            if f.to_string_lossy().contains(&side) {
+                fs::remove_file(f).unwrap();
+            }
+        }
+        // (Its own private files are changes to one that knows of none.)
+        if !Repo::open(&e.root).unwrap().status().unwrap().is_empty() {
+            continue;
+        }
+        let before = state(&e);
+        let said = Repo::open(&e.root).unwrap().overlap(None).unwrap()[0].outcome;
+        let did = Repo::open(&e.root).unwrap().merge("side", &p(), None);
+        let stopped = matches!(
+            did,
+            Err(RepoError::OnlyInVault | RepoError::PrivateDiffer(..))
+        );
+        let same = state(&e) == before;
+        match said {
+            "needs-vault" => assert!(stopped && same, "case {case}: {did:?}"),
+            // Told although the vault is missing too.
+            "would-conflict" => assert!(
+                stopped || did.as_ref().is_ok_and(|m| m.outcome == "conflicts"),
+                "case {case}: {did:?}"
+            ),
+            _ => assert!(!stopped, "case {case}: {said}, but {did:?}"),
+        }
+        *seen.entry((said, stopped)).or_insert(0) += 1;
+    }
+    for (what, stopped) in [
+        ("needs-vault", true),
+        ("would-merge", false),
+        ("would-fast-forward", false),
+        ("would-conflict", false),
+    ] {
+        assert!(seen.contains_key(&(what, stopped)), "{seen:?}");
+    }
+    eprintln!("{seen:?}");
+}

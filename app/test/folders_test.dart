@@ -37,7 +37,7 @@ class _Disk implements Disk {
   @override
   Future<bool?> isRepo(String path) async {
     await slow['isRepo $path']?.future;
-    if (silent.contains(path)) return null;
+    if (silent.contains(path) && !noRepo.contains(path)) return null;
     return repos.contains(path);
   }
 
@@ -71,6 +71,9 @@ class _Disk implements Disk {
 
   /// Those that do not say in time what they are, or whether they are there.
   final silent = <String>{};
+
+  /// Of those, the ones that do say that they are no repository.
+  final noRepo = <String>{};
 }
 
 FakeScSource repoAt(String folder) => FakeScSource(
@@ -621,6 +624,43 @@ void main() {
     }
   });
 
+  test('while a folder is read nothing can be started there', () async {
+    final disk = _Disk();
+    final f = chooser(disk);
+    await f.choose(const Folder('/games/new', isRepo: false));
+    expect(f.canMake, isTrue);
+    disk.slow['/games'] = Completer();
+    unawaited(f.choose(const Folder('/games', isRepo: false)));
+    await pumpEventQueue();
+    expect((f.at, f.canMake), ('/games', false));
+    disk.slow['/games']!.complete();
+    await pumpEventQueue();
+    expect(f.canMake, isTrue);
+  });
+
+  test('why nothing was started stays with that folder', () async {
+    final disk = _Disk();
+    var now = fixedClock();
+    final f = chooser(disk, clock: () => now);
+    final opened = <String>[];
+    f.onOpen = opened.add;
+    await f.choose(const Folder('/games/new', isRepo: false));
+    now = now.add(const Duration(seconds: 1));
+    disk.repos.add('/games');
+    await f.makeHere();
+    expect(f.error, contains('nothing was started'));
+    // Its button is now the one that opens the other repository: the second
+    // press of a double click is not for that.
+    expect(f.holder, '/games');
+    f.openHere();
+    expect(opened, isEmpty);
+    now = now.add(const Duration(seconds: 1));
+    f.openHere();
+    expect(opened, ['/games']);
+    await f.choose(const Folder('/games/one/src', isRepo: false));
+    expect(f.error, isNull);
+  });
+
   test('in a folder that cannot be read nothing can be started', () async {
     final disk = _Disk()..locked.add('/games/new');
     final f = chooser(disk);
@@ -647,6 +687,13 @@ void main() {
     );
     await m.start('/games/one');
     expect((m.choosing, m.changes.status?.branch), (false, 'main'));
+    // One that does not say whether it is there is not said to be gone.
+    disk.silent
+      ..clear()
+      ..add('/gone');
+    disk.noRepo.add('/gone');
+    await m.start('/gone');
+    expect((m.choosing, m.error), (true, null));
   });
 
   test('back from the folders, the repository is read again', () async {

@@ -8,6 +8,8 @@ import 'dart:ui' show Tristate;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:sc_app/agents_model.dart';
+import 'package:sc_app/agents_source.dart';
 import 'package:sc_app/app_model.dart';
 import 'package:sc_app/branches_model.dart';
 import 'package:sc_app/main.dart';
@@ -229,7 +231,25 @@ void main() {
       String? Function(AppModel m) open,
     ) async {
       final m = AppModel(
-        modelsOf(repo, clock: () => now, onEvent: seen.add),
+        modelsOf(
+          repo,
+          clock: () => now,
+          onEvent: seen.add,
+          agents: FakeAgentsSource(
+            runsValue: [
+              AgentRun.fromJson(const {
+                'id': 'r1',
+                'harness': 'claude',
+                'task': 'a task',
+                'outcome': 'done',
+                'branch': 'agent/r1',
+                'base': 'aaaa',
+                'private': false,
+                'started': 1766383200,
+              }),
+            ],
+          ),
+        ),
         screen: screen,
       );
       await tester.pumpWidget(ScApp.all(key: UniqueKey(), app: m));
@@ -260,6 +280,12 @@ void main() {
       repoOf(),
       'on:$theirs',
       (m) => m.branches.selected,
+    );
+    await check(
+      Screen.agents,
+      repoOf(),
+      AgentsModel.runId('r1'),
+      (m) => m.agents.selected,
     );
     final first = Commit(
       id: 'c' * 64,

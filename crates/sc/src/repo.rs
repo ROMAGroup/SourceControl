@@ -175,6 +175,11 @@ pub enum RepoError {
         "{0} private file(s) need the vault: set SC_VAULT_DIR and SC_VAULT_KEY_FILE (see README), or pass --skip-private to leave them out of this commit"
     )]
     NeedVault(usize),
+    /// The same for the commit that ends a merge, which has no such option.
+    #[error(
+        "the files are merged, but {0} private file(s) need the vault for the commit: set SC_VAULT_DIR and SC_VAULT_KEY_FILE (see README) and run `sc commit`. Or leave them as they are with `sc commit --skip-private`, or drop the merge with `sc merge --abort`"
+    )]
+    MergeNeedsVault(usize),
     /// What this has to read or write is only in the vault.
     #[error(
         "this needs private files that are only in the vault: set SC_VAULT_DIR and SC_VAULT_KEY_FILE (see README) and run it again"
@@ -723,8 +728,9 @@ pub struct Forecast {
     /// None when they share no history.
     pub base: Option<String>,
     /// `up-to-date`, `would-fast-forward`, `would-merge`, `would-conflict`, or
-    /// `needs-vault`: the merge would refuse without the vault, which this
-    /// was asked without. `conflicts` then holds those that can be told.
+    /// `needs-vault`: asked without the vault, and the merge would refuse
+    /// without it before it changed anything. Conflicts that can be told all
+    /// the same are: then it is `would-conflict`.
     pub outcome: &'static str,
     /// Files both branches changed since they split.
     pub shared_files: Vec<String>,
@@ -3998,7 +4004,11 @@ impl Repo {
             v,
             false,
             false,
-        )?;
+        );
+        let c = c.map_err(|e| match e {
+            RepoError::NeedVault(n) => RepoError::MergeNeedsVault(n),
+            e => e,
+        })?;
         Ok(MergeResult {
             outcome: "merged",
             commit: Some(c.id),
@@ -4300,7 +4310,14 @@ impl Repo {
             return Ok(simple("up-to-date"));
         }
         let base = self.merge_base(&ours, &theirs)?;
-        let (outcome, plan) = self.foresee(&ours, &theirs, base.as_deref(), branch, v)?;
+        let (outcome, plan) = self.foresee(
+            &ours,
+            &theirs,
+            base.as_deref(),
+            branch,
+            self.judged_here(&ours)?,
+            v,
+        )?;
         let Some(plan) = plan else {
             return Ok(simple(outcome));
         };
@@ -4314,85 +4331,112 @@ impl Repo {
     }
 
     /// What merging `theirs`, which `ours` lacks, would come to, and the plan
-    /// where there is one.
+    /// where there is one. `judged`: [`Repo::judged_here`].
     fn foresee(
         &self,
         ours: &str,
         theirs: &str,
         base: Option<&str>,
         branch: &str,
+        judged: bool,
         v: Option<&Vault>,
     ) -> Result<(&'static str, Option<MergePlan>)> {
         const NEEDS: &str = "needs-vault";
         // Where the merge would stop for want of the vault, before anything
         // here changes: what is private there cannot be told from what is
-        // here, or cannot be written.
-        let sides = if v.is_some() {
+        // here, or cannot be read.
+        let private = if v.is_some() {
             None
-        } else if self.rules_need_vault(ours, theirs, base)? {
+        } else if judged && self.hidden_from_rules(ours, theirs, base)? {
             return Ok((NEEDS, None));
         } else {
-            match self.side_by_side(Some(ours), theirs, v) {
-                Err(RepoError::PrivateDiffer(..)) => return Ok((NEEDS, None)),
-                r => Some(r?),
+            match (self.private_seen(ours)?, self.private_seen(theirs)?) {
+                (Some(o), None) if !o.is_empty() => return Ok((NEEDS, None)),
+                (o, t) => Some((o.unwrap_or_default(), t.unwrap_or_default())),
             }
         };
         if base == Some(ours) {
-            let stuck = sides
-                .as_ref()
-                .is_some_and(|(o, t)| self.writes_private(o, t, &BTreeMap::new()));
+            let stuck = match &private {
+                // Private rules are read, to see whether they open anything.
+                Some((_, t)) if !judged && t.contains_key(policy::POLICY_FILE) => true,
+                Some((o, t)) => self.writes_private(ours, o, t.iter())?,
+                None => false,
+            };
             return Ok((if stuck { NEEDS } else { "would-fast-forward" }, None));
         }
         let plan = match self.plan_merge(ours, theirs, base, branch, v) {
             Err(RepoError::OnlyInVault) if v.is_none() => return Ok((NEEDS, None)),
             r => r?,
         };
-        let stuck = sides
-            .as_ref()
-            .is_some_and(|(o, _)| self.writes_private(o, &plan.result, &plan.contents));
-        let outcome = if stuck {
-            NEEDS
-        } else if plan.conflicts.is_empty() {
-            "would-merge"
-        } else {
+        let stored = plan
+            .result
+            .iter()
+            .filter(|(p, e)| e.class == Class::Private && !plan.contents.contains_key(*p));
+        let outcome = if !plan.conflicts.is_empty() {
             "would-conflict"
+        } else if let Some((o, _)) = &private
+            && self.writes_private(ours, o, stored.map(|(p, e)| (p, &e.key)))?
+        {
+            NEEDS
+        } else {
+            "would-merge"
         };
         Ok((outcome, Some(plan)))
     }
 
-    /// A protected branch judges every file a merge brings, private ones too:
-    /// whether those are out of sight without the vault.
-    fn rules_need_vault(&self, ours: &str, theirs: &str, base: Option<&str>) -> Result<bool> {
+    /// The private files of a commit, each with its hash. `None`: only the
+    /// vault can tell.
+    fn private_seen(&self, commit: &str) -> Result<Option<BTreeMap<String, String>>> {
+        match self.read_private(&self.read_commit(commit)?, commit, None) {
+            Err(RepoError::OnlyInVault) => Ok(None),
+            r => Ok(Some(r?.files)),
+        }
+    }
+
+    /// The rules of the current branch, at `ours`, protect it, so they judge
+    /// every file a merge brings. Rules that cannot be read are the merge's
+    /// to tell.
+    fn judged_here(&self, ours: &str) -> Result<bool> {
         let here = self.current_branch()?;
-        // Rules that cannot be read are the merge's to tell.
-        let judged = self
-            .branch_rules(&here, Some(ours), None)
-            .is_ok_and(|g| g.is_protected_branch(&here));
-        for c in base.into_iter().chain([theirs]).filter(|_| judged) {
-            match self.snapshot(c, None) {
-                Err(RepoError::OnlyInVault) => return Ok(true),
-                r => r?,
-            };
+        let rules = self.branch_rules(&here, Some(ours), None);
+        Ok(rules.is_ok_and(|g| g.is_protected_branch(&here)))
+    }
+
+    /// Whether some private files that [`Repo::check_merge`] judges are out of
+    /// sight without the vault.
+    fn hidden_from_rules(&self, ours: &str, theirs: &str, base: Option<&str>) -> Result<bool> {
+        let mut looks: Vec<String> = base.into_iter().chain([theirs]).map(Into::into).collect();
+        for id in self.range(ours, theirs)? {
+            let c = self.read_commit(&id)?;
+            if c.by.agent.is_some() {
+                looks.extend(c.parents.into_iter().take(1));
+                looks.push(id);
+            }
+        }
+        for c in looks {
+            if self.private_seen(&c)?.is_none() {
+                return Ok(true);
+            }
         }
         Ok(false)
     }
 
-    /// Whether [`Repo::checkout`] from `cur` to `next` has private contents to
-    /// write that come from the vault.
-    fn writes_private(
+    /// Whether [`Repo::checkout`] of these private files, where `ours` with
+    /// its private files `had` is checked out, has to read the vault.
+    fn writes_private<'a>(
         &self,
-        cur: &Snapshot,
-        next: &Snapshot,
-        texts: &BTreeMap<String, Vec<u8>>,
-    ) -> bool {
-        next.iter().any(|(p, e)| {
-            e.class == Class::Private
-                && !texts.contains_key(p)
-                && cur.get(p) != Some(e)
-                // One that lies here untracked, the same, is left as it is.
-                && (cur.contains_key(p)
-                    || hash_file(&self.root.join(p), false).map_or(true, |h| h != e.key))
-        })
+        ours: &str,
+        had: &BTreeMap<String, String>,
+        mut files: impl Iterator<Item = (&'a String, &'a String)>,
+    ) -> Result<bool> {
+        let public = self.public_snapshot(ours, &self.read_commit(ours)?)?;
+        // One that lies here untracked, the same, is left as it is.
+        let there = |p: &String, k: &String| {
+            !had.contains_key(p)
+                && !public.contains_key(p)
+                && hash_file(&self.root.join(p), false).is_ok_and(|h| h == *k)
+        };
+        Ok(files.any(|(p, k)| had.get(p) != Some(k) && !there(p, k)))
     }
 
     /// Forecast: how every other branch would merge into the current one
@@ -4414,6 +4458,7 @@ impl Repo {
             return Ok(vec![]);
         };
         let mine = self.ancestors(&ours)?;
+        let judged = self.judged_here(&ours)?;
         let mut out = Vec::new();
         for (name, tip) in &refs.branches {
             if *name == refs.head || only.is_some_and(|o| o != name) {
@@ -4432,7 +4477,7 @@ impl Repo {
             if !mine.contains(tip) {
                 let base = self.merge_base(&ours, tip)?;
                 f.base.clone_from(&base);
-                let (outcome, plan) = self.foresee(&ours, tip, base.as_deref(), name, v)?;
+                let (outcome, plan) = self.foresee(&ours, tip, base.as_deref(), name, judged, v)?;
                 f.outcome = outcome;
                 if let Some(plan) = plan {
                     f.conflicts = plan.conflicts.iter().map(|c| c.path.clone()).collect();
