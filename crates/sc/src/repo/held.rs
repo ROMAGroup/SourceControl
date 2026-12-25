@@ -346,12 +346,6 @@ impl Repo {
 
     /// The files of `next` stand here now, not the held ones of that name.
     pub(super) fn landed(&self, next: &Snapshot) -> Result<()> {
-        self.note_lacking(next)?;
-        self.landed_here(next)
-    }
-
-    /// The same where the current commit stays, and its private files with it.
-    pub(super) fn landed_here(&self, next: &Snapshot) -> Result<()> {
         let was = self.read_held()?;
         let mut held = was.clone();
         for (p, h) in &was.now.files {

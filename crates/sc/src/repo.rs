@@ -2294,7 +2294,11 @@ impl Repo {
                 return Err(RepoError::Corrupt("private manifest: bad hash".into()));
             }
         }
-        self.save_local_private(commit_id, &m)?;
+        // (That it is not kept here can be all that says that the files never
+        // came.)
+        if !self.never_seen(commit_id)? {
+            self.save_local_private(commit_id, &m)?;
+        }
         Ok(m)
     }
 
@@ -2918,7 +2922,7 @@ impl Repo {
             Some(p) if opts.skip_private && v.is_some() => {
                 match self.commit_keeps(p, merge.as_ref(), v) {
                     Err(RepoError::OnlyInVault | RepoError::NotShared(..)) => true,
-                    r => r.map(|()| self.private_seen(p, v))??.is_none(),
+                    r => !r.and_then(|()| self.has_list(p, v))?,
                 }
             }
             _ => false,
@@ -3217,6 +3221,13 @@ impl Repo {
 
         if n_private > 0 && v.is_none() && !opts.skip_private {
             return Err(RepoError::NeedVault(n_private));
+        }
+        if let Some(p) = parent.as_deref().filter(|_| !blind) {
+            let here: HashSet<&str> = entries.iter().map(|e| e.rel.as_str()).collect();
+            let gone = parent_snap
+                .iter()
+                .filter(|(p, e)| e.class == Class::Private && !here.contains(p.as_str()));
+            self.may_delete(p, gone.map(|(p, _)| p), merge.as_ref(), v)?;
         }
 
         // The new snapshot: unchanged files keep their key; changed files
@@ -4006,6 +4017,7 @@ impl Repo {
         // Without the vault, private files are left exactly as they are.
         let (cur, next) = self.side_by_side(self.head()?.as_deref(), &target, v)?;
         self.checkout(&cur, &next, &BTreeMap::new(), &work, v)?;
+        self.note_next(&target, &next)?;
         refs.head = name.to_string();
         self.write_refs(&refs)?;
         self.landed(&next)
@@ -4289,6 +4301,7 @@ impl Repo {
             self.still_at(&refs, &ours)?;
             let to = self.may_move(&refs, &refs.head, Some(&theirs), Way::FastForward, by, v)?;
             self.checkout(&found, &t, &BTreeMap::new(), &work, v)?;
+            self.note_next(&theirs, &t)?;
             self.move_branch(&mut refs, to, by)?;
             self.landed(&t)?;
             return Ok(MergeResult {
@@ -4357,7 +4370,7 @@ impl Repo {
         {
             self.note_came(&token, true)?;
         }
-        self.landed_here(&plan.result)?;
+        self.landed(&plan.result)?;
         drop(_lock);
         if !plan.conflicts.is_empty() {
             return Ok(MergeResult {
@@ -5115,18 +5128,19 @@ impl Repo {
         let moved: HashSet<&Path> = targets.iter().map(|t| t.abs.as_path()).collect();
         let leaves = |p: &str| moved.contains(self.root.join(p).as_path());
         self.hold(Some(&head), Some(&theirs), &leaves, false, v)?;
-        self.place(&targets, v)?;
-        let one = Names::new(&self.root).are_one_here();
-        let back = targets.iter().map(Target::path);
-        let back = back.filter(|p| one && head.contains_key(*p));
-        respell(&self.root, &self.top()?, back);
-        // (Private files of ours that the merge brought are gone again.)
+        // Private files of ours that the merge brought go again. Noted first: a
+        // stop in between must not make them look deleted.
         if state.unseen.0
             && let Some(token) = self.head()?.map(|h| self.read_commit(&h)).transpose()?
             && let Some(token) = token.private
         {
             self.note_came(&token, false)?;
         }
+        self.place(&targets, v)?;
+        let one = Names::new(&self.root).are_one_here();
+        let back = targets.iter().map(Target::path);
+        let back = back.filter(|p| one && head.contains_key(*p));
+        respell(&self.root, &self.top()?, back);
         self.drop_merge_state()
     }
 
@@ -5166,6 +5180,10 @@ impl Repo {
             .rev()
             .find(|e| e.branch == branch && e.new == current)
             .ok_or_else(|| RepoError::Usage(format!("nothing to undo on {branch}")))?;
+        let stays = match &last.old {
+            Some(old) if !self.bare => self.stays(current.as_deref(), old)?,
+            _ => None,
+        };
         if let Some(old) = &last.old {
             self.read_commit(old)?;
             self.check_rules_parse(&branch, old, v)?;
@@ -5184,10 +5202,8 @@ impl Repo {
             self.unsay(current.as_deref(), last.old.as_deref())?;
             self.hold(to.as_ref(), None, &|_| false, false, v)?;
         }
-        if let (Some(id), Some(old)) = (&current, &last.old)
-            && !self.bare
-        {
-            self.note_stays(id, old)?;
+        if let Some((token, came)) = stays {
+            self.note_came(&token, came)?;
         }
         self.move_branch(&mut refs, cleared, by)?;
         Ok(last)
@@ -9164,6 +9180,7 @@ impl Repo {
         if current {
             let (cur, next) = self.side_by_side(old.as_deref(), &tip, v)?;
             self.checkout(&cur, &next, &BTreeMap::new(), &work, v)?;
+            self.note_next(&tip, &next)?;
             here = Some(next);
         }
         self.move_branch(&mut refs, to, by)?;

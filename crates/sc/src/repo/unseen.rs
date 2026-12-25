@@ -10,7 +10,8 @@
 //! below first, and so does what foretells it ([`Repo::foresee`]):
 //! - [`Repo::folder_keeps`]: the folder goes to another commit,
 //! - [`Repo::merge_keeps`]: two commits become one,
-//! - [`Repo::commit_keeps`]: the folder becomes a commit.
+//! - [`Repo::commit_keeps`]: the folder becomes a commit, and
+//!   [`Repo::may_delete`]: it lacks private files that this side knows of.
 //!
 //! A file that a readable list no longer names was deleted by somebody, and
 //! goes like any other.
@@ -104,6 +105,49 @@ impl Repo {
         Ok(())
     }
 
+    /// Before that commit, when the private files `gone` of `parent` are not in
+    /// the folder: whoever deletes one can read which there are, with their own
+    /// vault. Knowing the names is not enough: somebody else may have looked
+    /// here. But what theirs deleted in a merge, somebody who could did.
+    pub(super) fn may_delete<'a>(
+        &self,
+        parent: &str,
+        gone: impl Iterator<Item = &'a String>,
+        merge: Option<&LocalMerge>,
+        v: Option<&Vault>,
+    ) -> Result<()> {
+        let mut gone = gone.peekable();
+        if gone.peek().is_none() || self.has_list(parent, v)? {
+            return Ok(());
+        }
+        let (mut base, mut theirs) = (Private::new(), Private::new());
+        if let Some(m) = merge {
+            let seen = |id: &str| self.private_seen(id, v).map(Option::unwrap_or_default);
+            theirs = seen(&m.theirs)?;
+            if let Some(b) = self.merge_base(parent, &m.theirs)? {
+                base = seen(&b)?;
+            }
+        }
+        let left = gone.filter(|p| !base.contains_key(*p) || theirs.contains_key(*p));
+        match (left.count(), v) {
+            (0, _) => Ok(()),
+            (_, Some(v)) if self.maybe_not_let_in()? => {
+                let reads = crate::ring::Kept::find(v, &self.id)?.is_some();
+                Err(RepoError::CommitLocked(parent.into(), reads))
+            }
+            (n, _) => Err(RepoError::NeedVault(n)),
+        }
+    }
+
+    /// Whether `v` has the list of this commit's private files, or it has none.
+    pub(super) fn has_list(&self, commit: &str, v: Option<&Vault>) -> Result<bool> {
+        match (self.read_commit(commit)?.private, v) {
+            (None, _) => Ok(true),
+            (Some(token), Some(v)) => Ok(v.contains(&manifest_name(&self.id, &token))?),
+            (Some(_), None) => Ok(false),
+        }
+    }
+
     /// Those of these private contents that `v` cannot give: all, without one.
     pub(super) fn beyond<'a>(
         &self,
@@ -164,7 +208,8 @@ impl Repo {
     // ---- which private files never came to this folder ----
     //
     // By the token that a commit names them with, so it still holds when the
-    // branch goes back, or another commit has the same ones.
+    // branch goes back, or another commit has the same ones. An `sc` of before
+    // made no such note: see `never_seen`.
 
     fn lacking_path(&self) -> PathBuf {
         self.dir.join("local").join("private-missing")
@@ -190,41 +235,78 @@ impl Repo {
         })
     }
 
+    /// Whether `commit` is the current one, and its private files are not in the
+    /// folder for a reason that nothing says ([`Repo::no_word_of`]). Then they
+    /// never came, and its list is not kept here before they do.
+    pub(super) fn never_seen(&self, commit: &str) -> Result<bool> {
+        Ok(self.head()?.as_deref() == Some(commit) && self.no_word_of(commit)?)
+    }
+
+    /// Whether `commit` has private files, none is in the folder, and there is
+    /// neither a note of that nor a list of them. (Files that came left one.)
+    fn no_word_of(&self, commit: &str) -> Result<bool> {
+        if self.bare || self.local_private_path(commit).exists() {
+            return Ok(false);
+        }
+        let noted = |t: String| self.never_came().is_none_or(|all| all.contains(&t));
+        if self.read_commit(commit)?.private.is_none_or(noted) {
+            return Ok(false);
+        }
+        let rules = Policy::load(&self.root)?;
+        let mut files = self.walk()?.into_iter();
+        Ok(!files.any(|f| rules.classify(&f.rel) == Class::Private))
+    }
+
     /// True when the current commit has private files that are not in the
     /// folder: nobody here could read them when the folder came to it.
     pub(super) fn lacks_private(&self) -> bool {
-        match self.never_came() {
-            None => true,
-            Some(t) if t.is_empty() => false,
-            Some(t) => self
-                .head_token()
-                .map_or(true, |h| h.is_some_and(|h| t.contains(&h))),
-        }
+        let lacks = || {
+            let Some(head) = self.head()? else {
+                return Ok(false);
+            };
+            let Some(token) = self.read_commit(&head)?.private else {
+                return Ok(false);
+            };
+            let noted = self.never_came().is_none_or(|all| all.contains(&token));
+            Ok::<_, RepoError>(noted || self.never_seen(&head)?)
+        };
+        lacks().unwrap_or(true)
     }
 
-    /// Notes whether that is so, now that the folder has the files of `next`,
-    /// the current commit's as far as they can be seen.
-    pub(super) fn note_lacking(&self, next: &Snapshot) -> Result<()> {
-        let came = next.values().any(|e| e.class == Class::Private);
-        match self.head_token()? {
-            Some(token) => self.note_came(&token, came),
-            // (A note of before is of another commit.)
-            None if self.never_came().is_none() => self.write_never_came(&BTreeSet::new()),
+    /// Notes whether that will be so in `next`, before the branch moves there:
+    /// the folder has its files as far as they can be seen, `seen`. Also that
+    /// it is so in the commit that is left, if only the lack of a note says it.
+    pub(super) fn note_next(&self, next: &str, seen: &Snapshot) -> Result<()> {
+        if self.bare {
+            return Ok(());
+        }
+        if let Some(token) = self.head_token()?.filter(|_| self.lacks_private()) {
+            self.note_came(&token, false)?;
+        }
+        match self.read_commit(next)?.private {
+            Some(token) => self.note_came(&token, seen.values().any(|e| e.class == Class::Private)),
             None => Ok(()),
         }
     }
 
-    /// Notes the same where the branch goes from `head`, the current commit,
-    /// to `next` and the folder stays as it is. If the private files of `head`
-    /// never came, it has none of `next` either. If they did, what it lacks of
-    /// `next` was deleted by somebody who could read it.
-    pub(super) fn note_stays(&self, head: &str, next: &str) -> Result<()> {
-        let had = self.read_commit(head)?.private.is_some();
+    /// What to note where the branch goes from `head`, the current commit, to
+    /// `next` and the folder stays as it is: the token of `next`, and whether
+    /// its files came. If those of `head` never did, the folder has none of
+    /// `next` either. If they did, what it lacks of `next` was deleted by
+    /// somebody who could read it. Asked before anything reads `next`.
+    pub(super) fn stays(&self, head: Option<&str>, next: &str) -> Result<Option<(String, bool)>> {
+        let Some(token) = self.read_commit(next)?.private else {
+            return Ok(None);
+        };
+        let had = match head {
+            Some(head) => self.read_commit(head)?.private.is_some(),
+            None => false,
+        };
         let lacks = self.lacks_private();
-        match self.read_commit(next)?.private {
-            Some(token) if had || lacks => self.note_came(&token, !lacks),
-            _ => Ok(()),
-        }
+        Ok(match had || lacks || self.no_word_of(next)? {
+            true => Some((token, had && !lacks)),
+            false => None,
+        })
     }
 
     /// Notes whether the private files with this token are in the folder.

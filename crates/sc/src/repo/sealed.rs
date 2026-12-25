@@ -1093,7 +1093,10 @@ impl Repo {
         }
         let (cur, work) = self.head_and_working()?;
         self.checkout(&cur, &next, &BTreeMap::new(), &work, Some(v))?;
+        self.note_next(&id, &next)?;
         self.landed(&next)?;
+        // They came, so from now on the list is kept here (`never_seen`).
+        self.snapshot(&id, Some(v))?;
         Ok(next.len() - cur.len())
     }
 

@@ -39,8 +39,10 @@ this repository alone; in another one you do it again.
 
 A private file that you cannot read never counts as deleted. A plain `sc commit`
 in a folder that they never came to is refused, with or without a vault, and a
-merge, pull or switch leaves those that you have. Only somebody who can read the
-list can delete one from it.
+merge, pull or switch leaves those that you have. Only somebody whose vault has
+the list can delete from it, one file or all: anybody else's commit is refused
+where private files are missing from the folder, and `--skip-private` leaves them
+as they are.
 
 An agent uses the vault that `SC_VAULT_DIR` and the key named with it give it,
 never the one in your home directory, and it cannot share, accept or remove:

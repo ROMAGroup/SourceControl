@@ -133,6 +133,12 @@ impl Two {
         }
     }
 
+    /// As an `sc` from before the note left it: without the vault nothing said
+    /// that private files did not come.
+    fn forget_the_note(&self) {
+        let _ = fs::remove_file(self.bob.join(".sc/local/private-missing"));
+    }
+
     /// The private files that a commit has, by the truth: as whoever can read
     /// them sees it, without what bob's folder knows. `None`: nobody can.
     fn truth(&self, id: &str) -> Option<BTreeSet<&'static str>> {
@@ -140,32 +146,34 @@ impl Two {
         if r.log(id, 1).unwrap()[0].1.private.is_none() {
             return Some(BTreeSet::new());
         }
+        self.read_by(id, &self.full)
+            .or_else(|| self.read_by(id, &self.own))
+            .or_else(|| self.read_by(id, &self.hers))
+    }
+
+    /// The same with this vault alone. `None`: it cannot tell.
+    fn read_by(&self, id: &str, v: &Vault) -> Option<BTreeSet<&'static str>> {
+        let r = self.bob();
         let known = self.bob.join(".sc/local/private");
         let aside = self.bob.join(".sc/aside");
         let had = known.exists();
         if had {
             fs::rename(&known, &aside).unwrap();
         }
-        let of = |v: &Vault| {
-            let there = PRIVATE.map(|p| (p, r.read_file(id, p, Some(v))));
-            let named = |r: &Result<Vec<u8>, RepoError>| match r {
-                // Named, and its contents are in the other vault.
-                Ok(_) | Err(RepoError::OnlyInVault) => Some(true),
-                // There is no such file.
-                Err(RepoError::Usage(_)) => Some(false),
-                _ => None,
-            };
-            let named: Option<Vec<_>> = there.iter().map(|(p, r)| Some((*p, named(r)?))).collect();
-            Some(named?.into_iter().filter(|p| p.1).map(|p| p.0).collect())
-        };
-        let found = of(&self.full)
-            .or_else(|| of(&self.own))
-            .or_else(|| of(&self.hers));
+        let there = PRIVATE.map(|p| (p, r.read_file(id, p, Some(v))));
         let _ = fs::remove_dir_all(&known);
         if had {
             fs::rename(&aside, &known).unwrap();
         }
-        found
+        let named = |r: &Result<Vec<u8>, RepoError>| match r {
+            // Named, and its contents are in the other vault.
+            Ok(_) | Err(RepoError::OnlyInVault) => Some(true),
+            // There is no such file.
+            Err(RepoError::Usage(_)) => Some(false),
+            _ => None,
+        };
+        let named: Option<Vec<_>> = there.iter().map(|(p, r)| Some((*p, named(r)?))).collect();
+        Some(named?.into_iter().filter(|p| p.1).map(|p| p.0).collect())
     }
 
     fn head(&self) -> String {
@@ -530,6 +538,164 @@ fn u13_what_a_pull_brought_stays_after_an_undo() {
     assert_eq!(there, b"\0changed\n");
 }
 
+/// Which private files are deleted is for whoever reads the list with their own
+/// vault, one or all of them, also where it is known here because somebody else
+/// looked.
+#[test]
+fn u15_without_the_list_no_commit_deletes_private_files() {
+    for all in [false, true] {
+        let t = Two::new(&["x.bin", "y.bin"]);
+        t.clone(Some(&t.full));
+        fs::remove_file(t.bob.join("x.bin")).unwrap();
+        if all {
+            fs::remove_file(t.bob.join("y.bin")).unwrap();
+        }
+        let head = t.head();
+        let no = commit(&t.bob, None, false).unwrap_err();
+        assert!(matches!(no, RepoError::NeedVault(_)), "{no}");
+        let no = commit(&t.bob, Some(&t.own), false).unwrap_err();
+        assert!(matches!(no, RepoError::CommitLocked(..)), "{no}");
+        assert_eq!(t.head(), head);
+        // The way out that both name.
+        for v in [None, Some(&t.own)] {
+            put(
+                &t.bob,
+                "b.txt",
+                if v.is_some() { "own\n" } else { "none\n" },
+            );
+            let id = commit(&t.bob, v, true).unwrap();
+            assert_eq!(t.truth(&id), Some(set(&["x.bin", "y.bin"])));
+        }
+        let id = commit(&t.bob, Some(&t.full), false).unwrap();
+        let left: &[_] = if all { &[] } else { &["y.bin"] };
+        assert_eq!(t.truth(&id), Some(set(left)));
+    }
+}
+
+/// The same for the commit that ends a merge. What theirs deleted was deleted
+/// by somebody who could.
+#[test]
+fn u16_a_merge_deletes_what_theirs_did_and_no_more() {
+    for theirs in [false, true] {
+        for with in [false, true] {
+            let t = Two::new(&["x.bin"]);
+            t.ada().create_branch("side", None, &by(false)).unwrap();
+            t.ada_commits(&[("a.txt", "main\n")]);
+            t.ada_on("side");
+            if theirs {
+                fs::remove_file(t.ada.join("x.bin")).unwrap();
+            }
+            t.ada_commits(&[("a.txt", "side\n")]);
+            t.ada_on("main");
+            t.clone(Some(&t.full));
+            let r = t.bob();
+            // (So that both lists are known here.)
+            let side = r.resolve("side").unwrap();
+            let _ = r.read_file(&side, "x.bin", Some(&t.full));
+            let v = with.then_some(&t.own);
+            let did = r.merge("side", &by(false), v).unwrap();
+            assert_eq!(did.outcome, "conflicts");
+            assert_eq!(t.bob.join("x.bin").exists(), !theirs);
+            r.resolve_conflict("a.txt", Take::Ours, v).unwrap();
+            let _ = fs::remove_file(t.bob.join("x.bin"));
+            let did = commit(&t.bob, v, false);
+            assert_eq!(did.is_ok(), theirs, "{did:?}");
+            if let Ok(id) = did {
+                assert_eq!(t.truth(&id), Some(set(&[])));
+            }
+        }
+    }
+}
+
+/// A copy that an `sc` from before the note made without the vault. The key
+/// comes later: whatever looks first, the files come and none is deleted. From
+/// then on they are like any other.
+#[test]
+fn u17_a_copy_from_before_the_note_gets_its_files_with_the_key() {
+    for look in ["nothing", "a file", "a forecast"] {
+        let t = Two::new(&["x.bin", "y.bin"]);
+        t.ada().create_branch("side", None, &by(false)).unwrap();
+        t.clone(None);
+        t.forget_the_note();
+        let (r, v) = (t.bob(), Some(&t.full));
+        match look {
+            "a file" => drop(r.read_file(&t.head(), "x.bin", v).unwrap()),
+            "a forecast" => drop(r.overlap_of(Some("side"), v).unwrap()),
+            _ => {}
+        }
+        assert!(r.status().unwrap().is_empty(), "{look}");
+        put(&t.bob, "b.txt", "one\n");
+        commit(&t.bob, None, false).unwrap_err();
+        commit(&t.bob, Some(&t.own), false).unwrap_err();
+        let id = commit(&t.bob, v, false).unwrap();
+        assert_eq!(t.truth(&id), Some(set(&["x.bin", "y.bin"])), "{look}");
+        assert_eq!(t.in_folder().len(), 2);
+        for p in ["x.bin", "y.bin"] {
+            fs::remove_file(t.bob.join(p)).unwrap();
+        }
+        let id = commit(&t.bob, v, false).unwrap();
+        assert_eq!(t.truth(&id), Some(set(&[])), "{look}");
+    }
+}
+
+/// The same when the key only fills the folder, and all are deleted before
+/// there is another commit.
+#[test]
+fn u18_what_came_late_can_be_deleted_at_once() {
+    let t = Two::new(&["x.bin"]);
+    t.clone(None);
+    t.forget_the_note();
+    assert_eq!(t.bob().fill_private(&t.full).unwrap(), 1);
+    fs::remove_file(t.bob.join("x.bin")).unwrap();
+    let id = commit(&t.bob, Some(&t.full), false).unwrap();
+    assert_eq!(t.truth(&id), Some(set(&[])));
+}
+
+/// Such a copy goes on, and back by an undo, to where the files never came:
+/// from a commit without private files, and from before its first commit.
+/// Somebody with the key looks at all of it in between.
+#[test]
+fn u20_nor_does_an_undo_in_such_a_copy_lose_any() {
+    for first in [false, true] {
+        let t = Two::new(&["x.bin"]);
+        t.clone(None);
+        t.forget_the_note();
+        let (r, was) = (t.bob(), t.head());
+        if !first {
+            fs::remove_file(t.ada.join("x.bin")).unwrap();
+            t.ada_commits(&[]);
+            r.pull(&t.ada, "main", false, &by(false), None, None)
+                .unwrap();
+            r.read_file(&was, "x.bin", Some(&t.full)).unwrap();
+        }
+        r.undo(&by(false), None).unwrap();
+        if first {
+            r.undo(&by(false), Some(&t.full)).unwrap();
+        }
+        assert_eq!(t.head(), was);
+        put(&t.bob, "b.txt", "one\n");
+        let id = commit(&t.bob, Some(&t.full), false).unwrap();
+        assert_eq!(t.truth(&id), Some(set(&["x.bin"])));
+    }
+}
+
+/// A note that cannot be read says nothing. So nothing is taken for deleted.
+#[test]
+fn u19_a_note_that_cannot_be_read_deletes_nothing() {
+    let t = Two::new(&["x.bin"]);
+    t.clone(None);
+    let (r, v) = (t.bob(), Some(&t.full));
+    // Which there are is known here now.
+    r.read_file(&t.head(), "x.bin", v).unwrap();
+    let note = t.bob.join(".sc/local/private-missing");
+    fs::remove_file(&note).unwrap();
+    fs::create_dir(&note).unwrap();
+    put(&t.bob, "b.txt", "one\n");
+    let _ = commit(&t.bob, v, false);
+    assert_eq!(t.truth(&t.head()), Some(set(&["x.bin"])));
+    fs::remove_dir(&note).unwrap();
+}
+
 /// Whatever somebody does who cannot read the private files, or not always, in
 /// whatever order: no commit of theirs drops a private file that they did not
 /// delete, and none leaves the folder that they cannot have back, unless
@@ -572,6 +738,9 @@ fn u5_random_work_loses_no_private_file() {
         }
         let mut had_all = r(2) == 0;
         t.clone(had_all.then_some(&t.hers));
+        if !had_all && r(2) == 0 {
+            t.forget_the_note();
+        }
         let mut judged: BTreeSet<String> = BTreeSet::new();
         let mut by_hand: BTreeSet<&str> = BTreeSet::new();
         let mut log = vec![];
@@ -626,14 +795,16 @@ fn u5_random_work_loses_no_private_file() {
                         look.map(|_| "look")
                     }
                     1 => bob.restore_private(None, &who, &t.own).map(|_| "restore"),
-                    _ => match before.keys().next() {
-                        Some(p) => {
+                    _ if before.is_empty() => bob.fill_private(&t.own).map(|_| "fill"),
+                    _ => {
+                        // One, or all of them.
+                        let some = if r(2) == 0 { 1 } else { before.len() };
+                        for p in before.keys().take(some) {
                             fs::remove_file(t.bob.join(p)).unwrap();
                             by_hand.insert(p);
-                            Ok("delete")
                         }
-                        None => bob.fill_private(&t.own).map(|_| "fill"),
-                    },
+                        Ok("delete")
+                    }
                 },
             };
             let vault = v.map_or("no vault", |v| {
@@ -714,13 +885,16 @@ fn u5_random_work_loses_no_private_file() {
                         }
                         _ => continue,
                     };
+                    // Deleted by hand, and by somebody who reads the list.
+                    let reads = v.is_some_and(|v| t.read_by(&c.parents[0], v).is_some());
                     let lost: Vec<_> = must
                         .difference(&has)
-                        .filter(|p| !by_hand.contains(**p))
+                        .filter(|p| !reads || !by_hand.contains(**p))
                         .collect();
                     assert!(lost.is_empty(), "{lost:?} is gone from {id}: {}", log());
                 }
             }
+            by_hand.retain(|p| !after.contains_key(p));
         }
     }
     eprintln!("{seen:?}");

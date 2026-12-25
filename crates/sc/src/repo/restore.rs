@@ -151,6 +151,7 @@ impl Repo {
         };
         self.checkout(&before, &next, &BTreeMap::new(), &work, v)?;
         self.save_local_private(&id, &files)?;
+        self.note_next(&id, &next)?;
         self.move_branch(&mut refs, to, by)?;
         self.landed(&next)?;
 
