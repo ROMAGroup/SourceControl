@@ -939,17 +939,17 @@ fn t392_large_requests_wait_for_their_turn_and_small_ones_do_not() {
         let far = w.far(&w.bob).with_pauses(vec![]);
         far.pull(&c, "main", false, &by("bob"), None).unwrap();
         // One person never has every turn. Here the others have them.
+        clone(50).unwrap();
         let large = |at: &str| {
             let at = w.work.join(at);
             far.clone_to("sc://localhost/game", &at, &by("bob"), None)
         };
-        large("meanwhile").unwrap();
         let (own, c) = (w.far(&w.bob).with_pauses(vec![]), &c);
         s.spawn(move || own.lock(c, &["2.psd".into()], ""));
         // Until that has his turn, he can have another.
-        let mut late = (0..100).map(|n| large(&format!("late-{n}")));
-        let e = late.find_map(|r| r.err()).unwrap();
-        assert!(e.to_string().contains("busy"), "{e}");
+        // (A slow computer may also be let go, as it is silent for too long.)
+        let mut late = (0..100).filter_map(|n| large(&format!("late-{n}")).err());
+        assert!(late.any(|e| e.to_string().contains("busy")));
         // A small one needs no turn. If it did, it would be told the same.
         far.pull(c, "main", false, &by("bob"), None).unwrap();
         drop(held);

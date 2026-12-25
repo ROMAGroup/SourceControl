@@ -236,6 +236,18 @@ pub(crate) fn plain_file(p: &Path) -> Result<Option<fs::Metadata>> {
     Ok(Some(m))
 }
 
+/// What [`my_uid`] calls its file, before 16 random digits.
+pub(crate) const PROBE: &str = ".probe-";
+
+/// Whether it is surely a file that a killed program of ours left: `start` and
+/// 16 random digits, and at most `most` bytes.
+pub(crate) fn is_left(e: &fs::DirEntry, start: &str, most: u64) -> bool {
+    let name = e.file_name();
+    let ours = name.to_str().and_then(|n| n.strip_prefix(start));
+    ours.is_some_and(|n| n.len() == 16 && n.bytes().all(|b| b.is_ascii_hexdigit()))
+        && e.metadata().is_ok_and(|m| m.is_file() && m.len() <= most)
+}
+
 /// Creates a file only its owner can read. Fails if anything is there.
 pub(crate) fn new_private_file(p: &Path) -> io::Result<File> {
     let mut o = OpenOptions::new();
@@ -429,7 +441,9 @@ fn check_owner(_dir: &Path) -> Result<()> {
 }
 
 /// This program's user, read off a file it just made (std has no call for
-/// it). Also shows that the directory can be written.
+/// it). Also shows that the directory can be written. Such a file that a
+/// killed program left goes: a backup or restore into an empty place would
+/// refuse it.
 #[cfg(unix)]
 fn my_uid(dir: &Path) -> Result<u32> {
     use std::os::unix::fs::MetadataExt;
@@ -437,9 +451,15 @@ fn my_uid(dir: &Path) -> Result<u32> {
     if let Some(me) = tests::ME.get() {
         return Ok(me);
     }
+    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+        // (Of one in use right now only the name goes, which it is done with.)
+        if is_left(&e, PROBE, 0) {
+            let _ = fs::remove_file(e.path());
+        }
+    }
     let mut rnd = [0u8; 8];
     getrandom::fill(&mut rnd).map_err(|_| io::Error::other("random failed"))?;
-    let p = dir.join(format!(".probe-{}", sc::crypto::hex(&rnd)));
+    let p = dir.join(format!("{PROBE}{}", sc::crypto::hex(&rnd)));
     let uid = new_private_file(&p)
         .and_then(|f| f.metadata())
         .map(|m| m.uid());

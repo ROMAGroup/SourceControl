@@ -281,12 +281,10 @@ impl Drop for Unnamed {
 
 /// Whether it is the first file of a place that has not got its name yet. The
 /// first backup, killed just then, leaves that, and every one after it said
-/// that the place was not empty. [`Place::tidy`] removes it.
+/// that the place was not empty. [`Place::tidy`] removes it. Or the file of
+/// another backup that looks whose the place is, just now.
 fn is_cut_off(e: &fs::DirEntry) -> bool {
-    let name = e.file_name();
-    let ours = name.to_str().and_then(|n| n.strip_prefix(TMP));
-    ours.is_some_and(|n| n.len() == 16 && n.bytes().all(|b| b.is_ascii_hexdigit()))
-        && e.metadata().is_ok_and(|m| m.is_file() && m.len() < 1000)
+    dir::is_left(e, TMP, 999) || dir::is_left(e, dir::PROBE, 0)
 }
 
 /// Small files of a repository as they were at one moment, in one file on the
@@ -2294,6 +2292,31 @@ mod tests {
         fs::rename(&other, &left).unwrap();
         w.backup(LAST).unwrap();
         is_tidy(&w, "after a killed first one");
+    }
+
+    /// Killed one step earlier, while it looked whose the place is. A restore
+    /// into an empty data directory looks the same way.
+    #[cfg(unix)]
+    #[test]
+    fn t379_what_looks_whose_a_place_is_keeps_nothing_away_when_killed() {
+        let w = World::new();
+        let new = w.root.join("new");
+        for at in [&w.to, &new] {
+            dir::private_dir(at).unwrap();
+            fs::write(at.join(".probe-0123456789abcdef"), "").unwrap();
+        }
+        // Only what is surely ours.
+        for (name, what) in [(".probe-diary", ""), (".probe-0123456789abcdee", "x")] {
+            fs::write(w.to.join(name), what).unwrap();
+            let e = w.backup(LAST).unwrap_err().to_string();
+            assert!(e.contains(&format!("other things in it ({name})")), "{e}");
+            fs::remove_file(w.to.join(name)).unwrap();
+        }
+        w.backup(LAST).unwrap();
+        restore(&new, &w.to, None, true).unwrap();
+        for at in [&w.to, &new] {
+            assert!(tree(at).keys().all(|n| !n.contains(".probe-")));
+        }
     }
 
     /// A rehearsal that was killed: whatever it had there goes with the next

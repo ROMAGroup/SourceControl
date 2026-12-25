@@ -687,7 +687,7 @@ fn t331_the_time_is_written_down_while_the_host_runs() {
 /// Rounds: a few in CI; `SC_HOST_KILLS=300` for a long run.
 #[test]
 fn t326_kill_9_loses_no_answered_write_and_leaves_no_half() {
-    use std::io::Read;
+    use std::io::{BufRead, BufReader, Read};
     let h = Host::new();
     drop(h.open(Settings::default()));
     let rounds: u64 = std::env::var("SC_HOST_KILLS")
@@ -695,7 +695,13 @@ fn t326_kill_9_loses_no_answered_write_and_leaves_no_half() {
         .and_then(|n| n.parse().ok())
         .unwrap_or(8);
     let mut saved: Vec<i64> = Vec::new();
-    for round in 0..rounds {
+    for round in 0.. {
+        // A slow computer is still starting up in all of them: then more, that
+        // count from its fifth write.
+        let more = round >= rounds;
+        if more && saved.len() > rounds as usize {
+            break;
+        }
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "victim", "--ignored", "--nocapture"])
             .env("SC_HOST_VICTIM", &h.root)
@@ -703,18 +709,16 @@ fn t326_kill_9_loses_no_answered_write_and_leaves_no_half() {
             .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap();
+        let mut pipe = BufReader::new(child.stdout.take().unwrap());
+        let mut out = String::new();
+        while more && out.matches("saved ").count() < 5 && pipe.read_line(&mut out).unwrap() > 0 {}
         // Somewhere between starting up and the thick of it.
         std::thread::sleep(Duration::from_millis(40 + (round * 7919) % 160));
         child.kill().unwrap();
-        let mut out = String::new();
-        child
-            .stdout
-            .take()
-            .unwrap()
-            .read_to_string(&mut out)
-            .unwrap();
+        pipe.read_to_string(&mut out).unwrap();
         child.wait().unwrap();
         // The last line may be cut short; it then lacks its line end.
+        let before = saved.len();
         saved.extend(out.split_inclusive('\n').filter_map(|l| {
             l.strip_suffix('\n')?
                 .split("saved ")
@@ -722,6 +726,7 @@ fn t326_kill_9_loses_no_answered_write_and_leaves_no_half() {
                 .parse::<i64>()
                 .ok()
         }));
+        assert!(!more || saved.len() > before, "the victim does not write");
         let (d, db) = h.open(Settings::default());
         assert!(sc_host::backup::check_database(&d).unwrap().is_empty());
         let have: std::collections::BTreeSet<i64> =
@@ -740,11 +745,6 @@ fn t326_kill_9_loses_no_answered_write_and_leaves_no_half() {
             );
         }
     }
-    assert!(
-        saved.len() > rounds as usize,
-        "the victim hardly wrote: {}",
-        saved.len()
-    );
 }
 
 /// On a disk that is really full, so that the log cannot grow either:

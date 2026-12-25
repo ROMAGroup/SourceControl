@@ -192,7 +192,8 @@ impl Incoming {
         }
         // Not flushed: a parcel is thrown away after a power cut anyway, and
         // the push or pull that empties it checks and flushes every object.
-        drop(self.file.take());
+        // Locked until it has its name: `halves` would cut the end off.
+        let _locked = self.file.take();
         let done = (|| {
             let halves = self.inner.at(HALVES)?;
             let shard = self.inner.make(Path::new("objects").join(&self.id[..2]))?;
@@ -264,8 +265,11 @@ impl Repo {
             let better = out.get(&id).is_some_and(|o| o.got >= got);
             if !is_id(&id) || got < WORTH_KEEPING || better || self.has_object(&id) {
                 drop(file);
-                held.remove_file(&tmp)?;
-                continue;
+                match held.remove_file(&tmp) {
+                    // The other connection had it whole, or gave it up.
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+                    _ => continue,
+                }
             }
             let mut head = vec![0; HEAD];
             Place(&file, 0).read_exact(&mut head)?;
@@ -1007,6 +1011,56 @@ mod tests {
         assert!(e.unwrap_err().to_string().contains("does not match its id"));
         assert_eq!(halves(), 0);
         assert!(!p.has_object(&id));
+    }
+
+    /// T349: a client that comes back while the host still finishes with its
+    /// first connection was refused, or cut the end off a whole object.
+    #[test]
+    fn t349_who_comes_back_at_the_last_byte_neither_fails_nor_spoils_it() {
+        let d = tempfile::tempdir().unwrap();
+        let into = Repo::init(&d.path().join("into")).unwrap();
+        let p = Repo::parcel(&d.path().join("p"), into.id(), &into).unwrap();
+        // Four that look at once find the same leftovers.
+        let halves = p.dir.join(HALVES);
+        fs::create_dir_all(&halves).unwrap();
+        for n in 0..500 {
+            fs::write(halves.join(format!("{}-{n}", "a".repeat(64))), "x").unwrap();
+        }
+        std::thread::scope(|s| {
+            let look = || drop(p.halves().unwrap());
+            (0..4).for_each(|_| drop(s.spawn(look)));
+        });
+        assert_eq!(fs::read_dir(&halves).unwrap().count(), 0);
+        for n in 0..60u8 {
+            let mut all = BLOB_HEAD.to_vec();
+            all.resize(1_200_000, n);
+            let id = blob_id(&all[BLOB_HEAD.len()..]);
+            let mut o = p.incoming(&id, all.len() as u64).unwrap();
+            o.add(&all).unwrap();
+            let over = std::sync::atomic::AtomicBool::new(false);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    // Every other one is given up instead.
+                    o.wrong = n % 2 == 1;
+                    match o.wrong {
+                        true => drop(o),
+                        false => o.finish().unwrap(),
+                    }
+                    over.store(true, std::sync::atomic::Ordering::SeqCst);
+                });
+                let look = || {
+                    while !over.load(std::sync::atomic::Ordering::SeqCst) {
+                        drop(p.halves().unwrap());
+                    }
+                };
+                let more = [(); 3].map(|()| s.spawn(look));
+                look();
+                more.into_iter().for_each(|t| t.join().unwrap());
+            });
+            if n % 2 == 0 {
+                assert!(p.object_piece(&id, 0, all.len()).unwrap().1 == all, "{n}");
+            }
+        }
     }
 
     /// Whatever a landing or push is stopped at, a commit or directory that is
