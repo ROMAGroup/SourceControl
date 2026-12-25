@@ -3186,6 +3186,14 @@ mod tests {
         assert_eq!(ada.merges("bad").unwrap().outcome, "fast-forward");
         assert_eq!(ada.r.head().unwrap(), Some(junk));
         assert!(!ada.at_path("p/a").exists());
+        // Back again the folder still has none of them. So the next commit
+        // brings them, and does not take them for deleted.
+        ada.r.undo(&ada.by, Some(&ada.v)).unwrap();
+        ada.commit(&[("b.txt", b"b")]);
+        let one = vec!["p/a".to_string()];
+        assert_eq!(ada.private_now(), (one.clone(), one));
+        ada.goes_to("bad", false);
+        assert!(!ada.at_path("p/a").exists());
         assert_eq!(ada.restores().unwrap().files, 1);
         assert!(ada.at_path("p/a").exists());
     }

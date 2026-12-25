@@ -6,6 +6,7 @@ use sc::crypto::Key;
 use sc::merge::Take;
 use sc::repo::{By, CommitOpts, Repo, RepoError, SEALED};
 use sc::vault::Vault;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -21,6 +22,9 @@ struct Two {
     bob: PathBuf,
     full: Vault,
     own: Vault,
+    /// ada's own, and the lists in it that `full` never gets.
+    hers: Vault,
+    lost: RefCell<BTreeSet<String>>,
 }
 
 fn by(agent: bool) -> By {
@@ -52,7 +56,7 @@ impl Two {
     fn new(private: &[&str]) -> Two {
         let d = tempfile::tempdir().unwrap();
         let vault = |name| Vault::init(&d.path().join(name), &Key::generate().unwrap()).unwrap();
-        let (full, own) = (vault("full"), vault("own"));
+        let (full, own, hers) = (vault("full"), vault("own"), vault("hers"));
         let (ada, bob) = (d.path().join("ada"), d.path().join("bob"));
         fs::create_dir(&ada).unwrap();
         Repo::init(&ada).unwrap();
@@ -61,14 +65,17 @@ impl Two {
         for p in private {
             put(&ada, p, &format!("\0{p}\n"));
         }
-        commit(&ada, Some(&full), false).unwrap();
-        Two {
+        let t = Two {
             _d: d,
             ada,
             bob,
             full,
             own,
-        }
+            hers,
+            lost: Default::default(),
+        };
+        t.ada_commits(&[]);
+        t
     }
 
     fn ada(&self) -> Repo {
@@ -97,7 +104,7 @@ impl Two {
 
     fn ada_on(&self, branch: &str) {
         self.ada()
-            .switch(branch, Some(&self.full), false, &by(false))
+            .switch(branch, Some(&self.hers), false, &by(false))
             .unwrap();
     }
 
@@ -105,7 +112,25 @@ impl Two {
         for (name, text) in files {
             put(&self.ada, name, text);
         }
-        commit(&self.ada, Some(&self.full), false).unwrap()
+        let id = commit(&self.ada, Some(&self.hers), false).unwrap();
+        self.hand_over(true);
+        id
+    }
+
+    /// `full` gets what `hers` has: not the lists that came since the last
+    /// time, if they are to be lost.
+    fn hand_over(&self, lists: bool) {
+        let names = self.hers.list().unwrap().into_iter().map(|e| e.name);
+        for name in self.full.missing(names.collect()).unwrap() {
+            if name.contains("/snap/") && !lists {
+                self.lost.borrow_mut().insert(name.clone());
+            }
+            if !self.lost.borrow().contains(&name) {
+                let mut text = vec![];
+                self.hers.get(&name, &mut text).unwrap();
+                self.full.put(&name, &text[..]).unwrap();
+            }
+        }
     }
 
     /// The private files that a commit has, by the truth: as whoever can read
@@ -133,7 +158,9 @@ impl Two {
             let named: Option<Vec<_>> = there.iter().map(|(p, r)| Some((*p, named(r)?))).collect();
             Some(named?.into_iter().filter(|p| p.1).map(|p| p.0).collect())
         };
-        let found = of(&self.full).or_else(|| of(&self.own));
+        let found = of(&self.full)
+            .or_else(|| of(&self.own))
+            .or_else(|| of(&self.hers));
         let _ = fs::remove_dir_all(&known);
         if had {
             fs::rename(&aside, &known).unwrap();
@@ -336,6 +363,9 @@ fn u7_a_merge_of_ones_own_does_not_delete_what_never_came() {
     let no = r.merge("side", &by(false), v).unwrap_err();
     assert!(matches!(no, RepoError::MergeNeedsVault), "{no}");
     commit(&t.bob, v, false).unwrap_err();
+    // Also where which ones they are is known by now.
+    r.read_file(&t.head(), "x.bin", Some(&t.full)).unwrap();
+    commit(&t.bob, v, false).unwrap_err();
     // One commit has one list, and nobody here can write one with both.
     commit(&t.bob, v, true).unwrap_err();
     t.bob().merge_abort(v).unwrap();
@@ -425,6 +455,26 @@ fn u11_what_a_merge_brought_can_be_deleted() {
     assert_eq!(t.truth(&id), Some(set(&["y.bin"])));
 }
 
+/// The same before the merge is done: what is deleted while it waits for a
+/// conflict does not come back with the commit.
+#[test]
+fn u14_what_a_merge_brought_can_be_deleted_before_its_commit() {
+    let t = Two::new(&["x.bin"]);
+    t.ada().create_branch("side", None, &by(false)).unwrap();
+    t.ada_on("side");
+    t.ada_commits(&[("a.txt", "side\n")]);
+    t.ada_on("main");
+    t.ada_commits(&[("a.txt", "main\n")]);
+    t.clone(None);
+    let v = Some(&t.full);
+    let did = t.bob().merge("side", &by(false), v).unwrap();
+    assert_eq!(did.outcome, "conflicts");
+    fs::remove_file(t.bob.join("x.bin")).unwrap();
+    t.bob().resolve_conflict("a.txt", Take::Ours, v).unwrap();
+    let id = commit(&t.bob, v, false).unwrap();
+    assert_eq!(t.truth(&id), Some(set(&[])));
+}
+
 /// Which files there are is known here, and the vault has none of them: the
 /// forecast says so before a merge finds out, also for one that goes forward.
 #[test]
@@ -462,6 +512,24 @@ fn u12_a_forecast_asks_the_vault_for_what_the_merge_writes() {
     }
 }
 
+/// The private files came with a pull, which is taken back: the folder has them
+/// as they were there, and that is what the next commit has.
+#[test]
+fn u13_what_a_pull_brought_stays_after_an_undo() {
+    let t = Two::new(&["x.bin", "y.bin"]);
+    t.clone(None);
+    fs::remove_file(t.ada.join("y.bin")).unwrap();
+    t.ada_commits(&[("x.bin", "\0changed\n")]);
+    let (r, v) = (t.bob(), Some(&t.full));
+    r.pull(&t.ada, "main", false, &by(false), v, None).unwrap();
+    r.undo(&by(false), v).unwrap();
+    assert_eq!(t.truth(&t.head()), Some(set(&["x.bin", "y.bin"])));
+    let id = commit(&t.bob, v, false).unwrap();
+    assert_eq!(t.truth(&id), Some(set(&["x.bin"])));
+    let there = t.bob().read_file(&id, "x.bin", v).unwrap();
+    assert_eq!(there, b"\0changed\n");
+}
+
 /// Whatever somebody does who cannot read the private files, or not always, in
 /// whatever order: no commit of theirs drops a private file that they did not
 /// delete, and none leaves the folder that they cannot have back, unless
@@ -492,7 +560,9 @@ fn u5_random_work_loses_no_private_file() {
                     put(&t.ada, "b.txt", &format!("ada {n}\n"));
                 }
             }
-            commit(&t.ada, Some(&t.full), false).unwrap();
+            commit(&t.ada, Some(&t.hers), false).unwrap();
+            // Now and then with a list that nobody else can ever open.
+            t.hand_over(r(4) > 0);
         };
         t.ada().create_branch("side", None, &by(false)).unwrap();
         for branch in ["side", "side", "main"] {
@@ -501,7 +571,7 @@ fn u5_random_work_loses_no_private_file() {
             }
         }
         let mut had_all = r(2) == 0;
-        t.clone(had_all.then_some(&t.full));
+        t.clone(had_all.then_some(&t.hers));
         let mut judged: BTreeSet<String> = BTreeSet::new();
         let mut by_hand: BTreeSet<&str> = BTreeSet::new();
         let mut log = vec![];

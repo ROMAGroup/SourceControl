@@ -214,6 +214,19 @@ impl Repo {
         }
     }
 
+    /// Notes the same where the branch goes from `head`, the current commit,
+    /// to `next` and the folder stays as it is. If the private files of `head`
+    /// never came, it has none of `next` either. If they did, what it lacks of
+    /// `next` was deleted by somebody who could read it.
+    pub(super) fn note_stays(&self, head: &str, next: &str) -> Result<()> {
+        let had = self.read_commit(head)?.private.is_some();
+        let lacks = self.lacks_private();
+        match self.read_commit(next)?.private {
+            Some(token) if had || lacks => self.note_came(&token, !lacks),
+            _ => Ok(()),
+        }
+    }
+
     /// Notes whether the private files with this token are in the folder.
     pub(super) fn note_came(&self, token: &str, came: bool) -> Result<()> {
         let was = self.never_came();

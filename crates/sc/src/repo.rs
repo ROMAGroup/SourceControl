@@ -5184,6 +5184,11 @@ impl Repo {
             self.unsay(current.as_deref(), last.old.as_deref())?;
             self.hold(to.as_ref(), None, &|_| false, false, v)?;
         }
+        if let (Some(id), Some(old)) = (&current, &last.old)
+            && !self.bare
+        {
+            self.note_stays(id, old)?;
+        }
         self.move_branch(&mut refs, cleared, by)?;
         Ok(last)
     }
