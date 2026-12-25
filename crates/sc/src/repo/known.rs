@@ -96,6 +96,8 @@ impl Repo {
                 Err(RepoError::NeedVault(_)) if v.is_none() => continue,
                 // Another branch's files that never reached this vault.
                 Err(RepoError::Vault(VaultError::NotFound(_))) if !of_head => continue,
+                // Nobody here ever saw what is in them.
+                Err(RepoError::NotShared(..)) => continue,
                 Err(e) => return Err(e),
             };
             for (p, k) in private {

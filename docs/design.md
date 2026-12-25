@@ -24,6 +24,7 @@ How SourceControl works today and why. Security detail lives in
 | `jobs` | Commands with a record, their output kept, in the background or not | A watcher process per command outlives whoever started it and ends all of it. Output is masked before it reaches the disk. |
 | `hide` | Masks secrets in a stream | Holds back only as much as may be the start of a value, so output stays live. |
 | `files` | Files for an editor or a harness elsewhere | Paths stay inside the project, links included; a save names the state it was based on. |
+| `sc-host` (own crate) | The program on a machine of your own: database, backups, accounts, jobs, the server, push and pull | SQLite with one writing thread; repositories stay files changed only through `repo`. See [host.md](host.md). |
 | `report` | HTML report | Self-contained, CSP-locked, escapes everything. Design rules in [ui/DESIGN.md](ui/DESIGN.md). |
 
 ## History
@@ -282,7 +283,8 @@ machine. `sc clone`, `sc push`, `sc pull`.
   missing ones.
 - **Private files** travel vault to vault (`<remote>/vault`), as ciphertext
   the remote cannot read. The remote never holds private names in
-  plaintext.
+  plaintext. A host has no vault: there they are on a branch, encrypted for
+  its members ([private-files.md](private-files.md)).
 - **The receiver applies its own rules** (see governance.md): branches only
   move forward, and protected branches re-judge every change.
 - **No secret comes in with commits made elsewhere** (`repo/brought.rs`). The
@@ -322,16 +324,22 @@ machine. `sc clone`, `sc push`, `sc pull`.
 - **Both sides moved:** `sc pull` changes nothing and says so;
   `sc pull --take-remote` takes the remote's version and keeps yours on a
   `backup/...` branch.
-- **Not built yet:** sync over the network (the TLS transport and wire
-  framing exist but are not connected to this), and partial clones.
+- **Over the network** (`sc://host/name`): the sender finds out what is
+  missing, the objects wait apart until all are there and right, and then the
+  same push or pull as from a directory takes them. So there is one set of
+  rules, not two. How: [host.md](host.md), "Push and pull".
+- **Landing over the network:** the host keeps the line, a lander on another
+  computer tests: [queue.md](queue.md#on-a-host).
+- **Not built yet:** partial clones.
 
 ## Where it runs (direction)
 Decided by the studio lead, 2026-12-22: SourceControl's home is **a machine
 ROMA runs itself**, the studio's own "cloud". GitHub is only a place it reads
 from (repeated 2026-12-23): no project has its home there, and nothing is
 sent there. The agent program (harness) may run on another computer, and the
-host passes results back to it. The host is not built yet; what is built must
-not stand in its way.
+host passes results back to it. The host is `crates/sc-host`
+([host.md](host.md), [host-setup.md](host-setup.md)); what is built must not
+stand in its way.
 
 Rules for new work:
 - **Do not assume one computer.** The repository, the person, the GitHub
@@ -348,14 +356,14 @@ Rules for new work:
 How today's parts fit, and what is missing:
 | Part | Today | Missing for the host |
 |------|-------|----------------------|
-| Shared repository | `sc init --bare`; everyone clones, pushes, pulls and lands through a directory | the same over the network, with an identity for each person and agent (BUILD.md sections 2 and 10) |
+| Shared repository | `sc init --bare`; everyone clones, pushes, pulls and lands through a directory | nothing: all of it works over the network under the name of a token ([host.md](host.md)) |
 | GitHub | The shared repository can follow GitHub itself (`sc github connect`, `pull` in it); people then need no GitHub access (`github::a_shared_repository_follows_github_for_everyone`) | pulling on a schedule or when GitHub calls; new files from GitHub landing by themselves once `main` holds private files (their names cannot be read there). Nothing is sent to GitHub, and none of it is planned |
 | Imported files | Their record is a file in the repository, so it goes wherever the repository goes | nothing |
 | Limits and record of what agents reach | In the folder of the person who runs `sc` (`~/.sc`) | one set per person and agent on the host, set by an owner |
 | Agents' tools | A harness starts `sc` and talks to it over standard input and output, so the two can be joined by anything that carries bytes, SSH included | a network entrance with a sign-in of its own |
 | Agent runs | Harness and copy on one computer, or `sc agent open`: the copy, commands and secrets here and the harness elsewhere, working through `sc agent mcp --run ID` over anything that carries bytes ([environment.md](environment.md#a-harness-on-another-computer)) | starting such a run from the other computer without a shell account there |
 | Build and test environment | In the project (`.sc-env`) and on the computer that builds (`~/.sc/env`): secrets are used on the host and never sent to a harness | settings and secrets per person on one host |
-| Private files | Vault to vault, unreadable on the way | sharing keys between people |
+| Private files | Unreadable for the host, keys sealed for each member ([private-files.md](private-files.md)) | nothing |
 
 ## Vault rollback
 The server stores the vault, so it can serve an older copy that still

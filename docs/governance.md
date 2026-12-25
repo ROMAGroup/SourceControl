@@ -186,7 +186,7 @@ own** rules to what arrives:
   is a public file with a secret, in any commit the remote does not have yet.
   Only a person can let one in, by name or from a list they read
   ([git-bridge.md](git-bridge.md#keys-that-are-made-up)); the remote's journal
-  says who and what.
+  says who and what. A host lets none in ([host.md](host.md)).
 - `sc land` (the remote merges a branch by itself) refuses protected and
   held branches, and runs agent rules and freezes like any merge,
   fast-forwards included. For those, `sc queue` tests and lands branches in

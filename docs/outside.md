@@ -12,6 +12,11 @@ this feature. A shared repository can follow GitHub for everyone today.
 Threats: T150 to T189 in [security/threat-model.md](security/threat-model.md).
 Research: [security/research/outside.md](security/research/outside.md).
 
+**The host is not "outside".** `sc://` remotes go through `host::Client`, not
+the guarded client below: it speaks only `sc/1`, and only to a machine whose
+certificate the CA in `SC_HOST_CA` signed ([host.md](host.md)). An agent's
+limits here do not cover it; its token's permissions there do.
+
 ## Parts
 | Part | Gives you | State |
 |------|-----------|-------|

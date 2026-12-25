@@ -7,7 +7,9 @@ back with the reason. Nobody rebases, waits or watches.
 
 Code: `crates/sc/src/repo/queue.rs` (the line), `repo/lander.rs` (what works
 through it), `cli_queue.rs`. Tests: `crates/sc/tests/queue.rs`, attacks in
-`redteam_queue.rs` and `redteam_queue_box.rs`. Threats T200 to T214 in [security/threat-model.md](security/threat-model.md). Why this
+`redteam_queue.rs` and `redteam_queue_box.rs`. Over the network: `remote/landing.rs`,
+`crates/sc-host/src/landing.rs`, tests in `crates/sc-host/tests/landing.rs`. Threats T200 to
+T214 and T363 to T365 in [security/threat-model.md](security/threat-model.md). Why this
 and not something else:
 [security/research/landing-queue.md](security/research/landing-queue.md).
 
@@ -19,7 +21,7 @@ and only break together do not both land, though no line of theirs collides.
 
 ## Use it
 On the computer that holds the shared repository (or one that can reach its
-folder), once:
+folder; for one on a host, [below](#on-a-host)), once:
 ```sh
 sc queue run                 # keeps working; Ctrl-C ends it, nothing is lost
 ```
@@ -45,6 +47,49 @@ The queue needs a shared repository (`sc init --bare`) whose rules have at
 least one `check` or `audit` line: without one nothing would be proven.
 Where the rules list runners, start it as one of them:
 `sc queue run --as ci --runner-key <file>`. An agent cannot.
+
+## On a host
+Where the shared repository is on [a host](host.md), all of the above works
+from a clone in any network, with the same commands. `sc land` does too: it
+pushes the branch, and the host lands it by its own rules.
+
+The host keeps the line and never runs a check: it would be running other
+people's code beside everyone's work. A lander runs on another computer that
+has a clone:
+```sh
+sc-host account add ci && sc-host grant ci game push && sc-host invite ci   # on the host
+sc host join -                              # on the lander's computer, as its own user
+sc clone sc://studio/game game && cd game
+sc queue run                                # keeps working, also when the host is away
+```
+The checks of what waits run in [the sandbox](#the-sandbox) there too: they see
+neither its sign-in to the host nor its copy, and cannot reach the host. So it
+runs Linux with bubblewrap, or a person starts it with `--whole-computer`: then
+whoever puts a branch in line can do what its token may, and `sc queue` says so
+to everyone. **Either way, give it an account of its own, on that computer and
+on the host,** with `push` to this one repository and no more.
+
+- **It works with a copy**, beside its bench in `~/.sc/queue/`: branches, what
+  is in line with its approvals, and the line. It asks again before each
+  step. It merges and tests there, and lands with a push, which the host
+  judges like any other. `main` may have moved: then it starts again.
+- **Private files:** it needs to read them, or it could not test what others
+  work with. `sc private setup` there, then `sc private share` by someone who
+  reads them. `sc land` leaves a branch that changes private files to you,
+  because the host cannot merge what it cannot read.
+- **Who asks is who the token says,** whatever the client says. Reading the
+  line needs `read`, everything else `push`.
+- **What it says is checked.** A lander can say how its work on an entry went:
+  that something landed is looked up on the branch, and it cannot add, take out
+  or reorder entries, change whose they are, or stop the line. The host runs no
+  checks, so it has the lander's word for how they went: it can send a good
+  branch back, call something tested that was not, or hold the place and do
+  nothing. The log names its account; `sc-host grant ci game nothing` ends it.
+- **One at a time.** It says every 15 seconds that it works. One that was silent
+  for a minute has lost its place; the same one started again on the same
+  computer has it at once.
+- **Killed, or without the host,** it loses nothing: what waits stays in line
+  and nobody is blamed. It tries again by itself every few seconds.
 
 ## The sandbox
 A check runs what a branch brings, as whoever started the lander. So every

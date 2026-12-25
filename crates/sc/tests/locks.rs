@@ -210,6 +210,56 @@ fn t117_an_agent_cannot_break_or_commit_through_anothers_lock() {
         .unwrap();
 }
 
+/// The shared repository is asked by a client that did not look at the rules.
+#[test]
+fn t118_the_shared_repository_takes_no_lock_on_what_its_rules_say_is_private() {
+    let e = started();
+    let take = |p: &str| {
+        e.repo
+            .take_locks(&paths(&["src/a.rs", p]), "", &person("bea"))
+    };
+    for p in ["secret/boss.txt", "secret", "Secret/deep/boss.txt"] {
+        assert!(matches!(take(p), Err(RepoError::Usage(_))), "{p}");
+    }
+    assert!(e.repo.file_locks().unwrap().is_empty());
+    take("art/new.png").unwrap();
+    // What it was once told it can let go of.
+    let free = e
+        .repo
+        .unlock_files(&paths(&["art/new.png"]), &person("bea"), None);
+    assert_eq!(free.unwrap(), ["art/new.png"]);
+}
+
+/// Somebody who may push opens the rules: the file is private until a commit
+/// changes that, and so is its name.
+#[test]
+fn t118_open_rules_do_not_open_the_name_of_a_private_file() {
+    let e = env("public **
+private secret/**
+");
+    put(&e.root, "secret/boss.txt", "x");
+    let v = sc::vault::Vault::init(&e.d.path().join("v"), &sc::crypto::Key::generate().unwrap())
+        .unwrap();
+    let o = CommitOpts {
+        message: "1".into(),
+        by: person("ann"),
+        ..Default::default()
+    };
+    e.repo.commit(&o, Some(&v)).unwrap();
+    put(
+        &e.root,
+        ".sc-visibility",
+        "public **
+",
+    );
+    for p in ["secret/boss.txt", "SECRET/boss.txt"] {
+        let r = e.repo.lock_files(&paths(&[p]), "", &person("ann"));
+        assert!(matches!(r, Err(RepoError::Usage(_))), "{p}: {r:?}");
+        assert!(e.repo.may_name(&paths(&[p])).unwrap().is_empty(), "{p}");
+    }
+    assert!(e.repo.file_locks().unwrap().is_empty());
+}
+
 #[test]
 fn t118_private_and_never_paths_cannot_be_locked() {
     let e = env("public **\nprivate secret/**\nnever **/*.key\n");
@@ -641,4 +691,47 @@ fn rv_6b_a_branch_at_an_undone_commit_in_the_hub_is_checked_against_locks() {
         "a branch in the hub brought bea's change back over ann's lock"
     );
     assert!(!hub_repo.branches().unwrap().contains_key("again"));
+}
+
+/// What a host says of its locks names files and is shown to people.
+#[test]
+fn t362_a_hosts_list_of_locks_is_checked_before_it_is_kept() {
+    let t = tempfile::tempdir().unwrap();
+    let r = Repo::init(t.path()).unwrap();
+    std::fs::write(t.path().join(".sc/local/remote"), "sc://studio/game").unwrap();
+    let lock = |path: &str, note: &str| sc::repo::FileLock {
+        path: path.into(),
+        by: By {
+            person: Some("eve\u{1b}[2J".into()),
+            ..By::default()
+        },
+        since: 1,
+        note: note.into(),
+    };
+    assert!(r.file_locks().unwrap().is_empty());
+    for bad in ["../x", "/etc/passwd", ".sc/refs.json", "a\u{1b}[31m", ""] {
+        assert!(r.know_locks("t", vec![lock(bad, "")]).is_err(), "{bad:?}");
+    }
+    assert!(r.file_locks().unwrap().is_empty());
+    r.know_locks("t", vec![lock("a.txt", "x\u{1b}[31m\u{202e}y")])
+        .unwrap();
+    let all = r.file_locks().unwrap();
+    assert_eq!(
+        (&*all[0].note, all[0].by.person.as_deref()),
+        ("x[31my", Some("eve[2J"))
+    );
+    assert_eq!(r.known_locks_tip().as_deref(), Some("t"));
+    // The library locks nothing in this copy alone.
+    let by = By::default();
+    std::fs::write(t.path().join(".sc-visibility"), "public **\n").unwrap();
+    let names = ["b.txt", "A.txt", "design/x"].map(String::from);
+    let rules = "public **\nprivate design/**\nprivate a.txt\nprivate A.txt\n";
+    std::fs::write(t.path().join(".sc-visibility"), rules).unwrap();
+    // Private now, but its lock has named it already.
+    assert_eq!(r.may_name(&names).unwrap(), names[..2]);
+    let e = r
+        .lock_files(&["b.txt".into()], "", &by)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("sc://studio/game"), "{e}");
 }

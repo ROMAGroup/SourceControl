@@ -13,6 +13,7 @@ clap = { version = "4.6.10", features = ["derive"] }
 getrandom = "0.4.3"
 globset = "0.4.22"
 hkdf = "0.13.0"
+hpke = { version = "0.15.3", default-features = false, features = ["alloc", "chacha", "getrandom", "x25519"] }
 regex = "1.13.2"
 # Already in the tree, with these features (regex).
 regex-automata = { version = "0.4.18", default-features = false, features = ["std", "syntax", "dfa-build", "dfa-search"] }

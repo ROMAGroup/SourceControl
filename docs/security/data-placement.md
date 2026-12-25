@@ -20,9 +20,9 @@ client must notice (see [threat-model.md](threat-model.md)).
   and public file contents. Approvals hold names and public keys only.
 - Private file contents and their paths: in the vault (see "History" in
   [../design.md](../design.md)). A commit only names a random token.
-- `checks/`: public. Check results: commands, pass or fail, timings and a
-  hash of the output. What the checks printed is **not** stored, because it
-  can quote private files.
+- `checks/`: public. Check results: commands, pass or fail and timings. What
+  the checks printed is **not** stored, nor a hash of it, because it can quote
+  private files; private test files are not named.
 - A shared remote (`sc init --bare`) holds the same public parts, plus a
   vault of ciphertext beside it. It never holds `local/` data.
 - Runner keys (`sc-runner-key-v1:`): held by CI or one person, never by an
@@ -121,6 +121,7 @@ sensitive:
 - Where the upload came from (network address). Once uploads are tied to
   TLS client certificates (not built yet), also which agent or person sent it.
 Entry names are inside the encrypted index, not visible to the server.
+What a host learns: [../private-files.md](../private-files.md).
 
 ## Secrets that code needs
 Vault key files start with `sc-vault-key-v1:` so the scanner blocks a key

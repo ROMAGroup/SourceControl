@@ -238,6 +238,15 @@ impl Folder {
         Ok(f)
     }
 
+    /// Opens the plain file `rel`, which is there, to read it and write to it
+    /// at any place. For one that only `sc` writes and that nobody made a
+    /// second name of.
+    pub fn open_both(&self, rel: impl AsRef<Path>) -> io::Result<File> {
+        let (dir, name) = split(rel.as_ref())?;
+        let dir = self.at(dir)?;
+        dir.only_plain(name, dir.open_there(name)?)
+    }
+
     /// Opens the plain file `rel` to read it. A link or a pipe there is an
     /// error, and never waited for.
     pub fn open_file(&self, rel: impl AsRef<Path>) -> io::Result<File> {
@@ -357,6 +366,11 @@ mod sys {
                     Ok(Some(Kind::Link)) => refused(&self.path.join(name), "is a symlink"),
                     _ => e,
                 })
+        }
+
+        pub(super) fn open_there(&self, name: &str) -> io::Result<File> {
+            let how = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+            self.file(name, how, 0)
         }
 
         pub(super) fn open_read(&self, name: &std::ffi::OsStr) -> io::Result<File> {
@@ -535,6 +549,10 @@ mod sys {
 
         pub(super) fn open_append(&self, name: &str) -> io::Result<File> {
             self.open_plain(name, OpenOptions::new().create(true).append(true))
+        }
+
+        pub(super) fn open_there(&self, name: &str) -> io::Result<File> {
+            self.open_plain(name, OpenOptions::new().read(true).write(true))
         }
 
         fn open_plain(&self, name: &str, how: &mut OpenOptions) -> io::Result<File> {

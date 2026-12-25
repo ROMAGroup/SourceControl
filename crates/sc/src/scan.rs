@@ -82,6 +82,11 @@ fn rules() -> &'static [Rule] {
                 ASSIGNED_ENTROPY,
             ),
             r("sc-vault-key", Block, r"sc-(?:vault|recovery|approver|runner)-key-v1:[0-9a-fA-F]{64}", None, 0.0),
+            // A sign-in to the host (crates/sc-host, docs/host.md).
+            r("sc-host-token", Block, r"\bsct_[0-9a-f]{64}\b", None, 0.0),
+            // It has a code in it that works like one, once.
+            // A mail or chat may have cut it into lines: this much is on the first.
+            r("sc-host-invite", Block, r"sc-invite-v1:[0-9a-f]{8}", None, 0.0),
             r(
                 "aws-secret-key",
                 Block,
@@ -99,7 +104,7 @@ fn rules() -> &'static [Rule] {
 /// rule, in the order of [`rules`]. A line without any of these is not read
 /// further, so a trigger may be too broad but never too narrow
 /// (`triggers_miss_nothing`).
-const TRIGGERS: [(&str, &str); 15] = [
+const TRIGGERS: [(&str, &str); 17] = [
     ("private-key", "-----BEGIN "),
     ("aws-access-key", "AKIA|ASIA"),
     ("github-token", "gh[pousr]_|github_pat_"),
@@ -117,6 +122,8 @@ const TRIGGERS: [(&str, &str); 15] = [
         r"(?i:passw|pwd|secret|api[_-]?key|access[_-]?key|auth[_-]?token|access[_-]?token|private[_-]?key)|\xC5\xBF|\xE2\x84\xAA",
     ),
     ("sc-vault-key", "-key-v1:"),
+    ("sc-host-token", "sct_"),
+    ("sc-host-invite", "sc-invite-v1:"),
     ("aws-secret-key", r"(?i:aws)|\xC5\xBF"),
     // What `is_server_ipv6` wants: three groups with a `::` before, between
     // or after them, or eight (here: five). A time of day, which most lines
@@ -1805,6 +1812,15 @@ mod tests {
         assert_eq!(kinds(&fake("AKIA", 16)), ["aws-access-key"]);
         assert_eq!(kinds(&fake("ghp_", 36)), ["github-token"]);
         assert_eq!(kinds(&fake("sk-ant-", 30)), ["anthropic-key"]);
+        let host = format!("{}_{}", "sct", "0a1b2c3d".repeat(8));
+        for line in [
+            host.clone(),
+            format!("SC_TOKEN={host}"),
+            format!("  \"{host}\","),
+        ] {
+            assert_eq!(kinds(&line), ["sc-host-token"], "{line}");
+        }
+        assert!(kinds(&host[..60]).is_empty() && kinds(&format!("{host}ff")).is_empty());
         assert_eq!(
             kinds(&format!("x = {}", fake("AIza", 35))),
             ["google-api-key"]
@@ -2869,6 +2885,30 @@ mod tests {
             }
             out.sort_by_key(|f| (f.line, f.column));
             out
+        }
+    }
+
+    /// T351: a mail cuts it after 76 characters, some chats much earlier.
+    #[test]
+    fn t351_an_invite_is_found_however_it_was_cut_into_lines() {
+        let whole = format!("{}{}.", crate::hosts::INVITE, "0123456789abcdef".repeat(40));
+        for width in [24, 30, 60, 76, 78, whole.len()] {
+            for quote in ["", "> ", "    "] {
+                let lines: Vec<String> = whole
+                    .as_bytes()
+                    .chunks(width)
+                    .map(|l| format!("{quote}{}", String::from_utf8_lossy(l)))
+                    .collect();
+                let found = scan_text(&lines.join("\n"));
+                assert_eq!(
+                    found.first().map(|f| f.kind),
+                    Some("sc-host-invite"),
+                    "{width}"
+                );
+            }
+        }
+        for no in ["sc-invite-v1:", "`sc-invite-v1:<text>`"] {
+            assert!(scan_text(no).is_empty(), "{no}");
         }
     }
 

@@ -1234,6 +1234,32 @@ impl Vault {
         Ok(index.counter)
     }
 
+    /// Stores `data` under `name` unless there is an entry of that name
+    /// already, which then stays as it is.
+    pub fn put_new(&self, name: &str, data: &[u8]) -> Result<bool, VaultError> {
+        check_name(name)?;
+        self.ensure_current()?;
+        let mut made = Unplaced::default();
+        let mid = self.store(data, &mut made)?;
+        let _lock = self.lock_for_write()?;
+        let mut index = self.read_index()?;
+        if index.entries.contains_key(name) {
+            return Ok(false);
+        }
+        index.counter = next_counter(index.counter)?;
+        made.place()?;
+        index.entries.insert(name.to_string(), crypto::hex(&mid));
+        self.write_index(&index)?;
+        Ok(true)
+    }
+
+    /// Those of `names` that are no entry here, with one look at the index.
+    pub fn missing(&self, mut names: Vec<String>) -> Result<Vec<String>, VaultError> {
+        let index = self.read_index()?;
+        names.retain(|n| !index.entries.contains_key(n));
+        Ok(names)
+    }
+
     /// Whether an entry with this name exists.
     pub fn contains(&self, name: &str) -> Result<bool, VaultError> {
         Ok(self.read_index()?.entries.contains_key(name))
