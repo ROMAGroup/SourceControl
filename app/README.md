@@ -5,7 +5,7 @@ It shows what `sc` reports and asks `sc` to do every action; no version
 control logic lives here. Agents can read, parse, drive and watch every
 screen (handbook standards/agent-operable-ui.md).
 
-Six screens, with tabs between them (Ctrl+1 to Ctrl+6):
+Seven screens, with tabs between them (Ctrl+1 to Ctrl+7):
 - **Code**: the files, an editor, and the project's build, tests and other
   commands with what they print; places in files that the output names open
   with a press (`sc files`, `sc build`, `sc test`, `sc exec`, `sc jobs`).
@@ -25,6 +25,14 @@ Six screens, with tabs between them (Ctrl+1 to Ctrl+6):
   their lines, what is not on its branch, and what it reached outside. Merge
   its work from here too, or stop it (`sc agent harnesses`, `agent run`,
   `agent stop`, `agent list`, `agent show`, `overlap`, `merge`).
+- **Landing**: the line for `main` ([docs/queue.md](../docs/queue.md)): what
+  came back and why, what is being tested, who is next, and whether `main`
+  works. Put the branch you are on in line, open one that came back here with
+  the newest `main` in it, put one first or take one out, stop and go on
+  (`sc queue`, `switch`, `pull`, `merge`). It follows the queue by itself while
+  it shows: every 3 seconds while something moves, else every 12. Its tests are
+  run by a lander, which a person starts with `sc queue run`; one without a
+  sandbox is said to be one.
 - **Environment**: how the project is set up, built and tested, variables,
   secrets (which are set, never what they are), settings, and what was
   changed, by whom, with undo (`sc env`, `sc settings`).
@@ -128,14 +136,15 @@ one. `--screen branches` opens on another screen (it starts on Code).
 ## For agents
 | Need | How |
 |---|---|
-| Read a control | `Semantics.identifier`. Everywhere: `open-folder`, `branch`, `screen:<name>`, `refresh`, `error`, `notice`, `dismiss`, `back`, `file:<path>`, `diff`. Code: `find`, `search`, `clear-find`, `create`, `folder:<path>`, `hit:<path>:<line>`, `open:<path>`, `editor`, `save`, `revert`, `overwrite`, `close`, `delete`, `task:<name>`, `command`, `run`, `stop`, `job:<id>`, `place:<path>:<line>`. Changes: `change:<path>`, `message`, `commit`, `commit-public`, `filter`, `undo`, `commit:<first 12 of id>`, `older`, `take-ours`, `take-theirs`, `take-both`, `take-asks`, `take-yes`, `take-no`, `merge`, `abort-merge`, `abort-merge-yes`, `keep-merging`. Branches: `on:<branch>`, `new-branch`, `create-branch`, `switch`, `merge`. Agents: `task`, `harness:<name>`, `start`, `run:<id>`, `stop-run`, `merge`. Environment: `line:<line>`, `line`, `put-line`, `drop-line`, `var-name`, `var-value`, `set-var`, `use-var:<name>`, `remove-var:<name>`, `secret:<name>`, `secret-name`, `secret-value`, `set-secret`, `remove-secret:<name>`, `setting:<name>[:<value>]`, `save-setting:<name>`, `reset-setting:<name>`, `undo:<id>`. Imports: `look`, `import:<record>`, `update:<record>`. Folders: `recent:<path>`, `typed`, `go`, `up`, `folder:<path>`, `open-here`, `make-here`, `keep-folder`. |
+| Read a control | `Semantics.identifier`. Everywhere: `open-folder`, `branch`, `screen:<name>`, `refresh`, `error`, `notice`, `dismiss`, `back`, `file:<path>`, `diff`. Code: `find`, `search`, `clear-find`, `create`, `folder:<path>`, `hit:<path>:<line>`, `open:<path>`, `editor`, `save`, `revert`, `overwrite`, `close`, `delete`, `task:<name>`, `command`, `run`, `stop`, `job:<id>`, `place:<path>:<line>`. Changes: `change:<path>`, `message`, `commit`, `commit-public`, `filter`, `undo`, `commit:<first 12 of id>`, `older`, `take-ours`, `take-theirs`, `take-both`, `take-asks`, `take-yes`, `take-no`, `merge`, `abort-merge`, `abort-merge-yes`, `keep-merging`. Branches: `on:<branch>`, `new-branch`, `create-branch`, `switch`, `merge`. Agents: `task`, `harness:<name>`, `start`, `run:<id>`, `stop-run`, `merge`. Landing: `add`, `queue:<number>`, `bring`, `first`, `remove`, `remove-now`, `remove-cancel`, `stop`, `reason`, `stop-now`, `stop-cancel`, `resume`. Environment: `line:<line>`, `line`, `put-line`, `drop-line`, `var-name`, `var-value`, `set-var`, `use-var:<name>`, `remove-var:<name>`, `secret:<name>`, `secret-name`, `secret-value`, `set-secret`, `remove-secret:<name>`, `setting:<name>[:<value>]`, `save-setting:<name>`, `reset-setting:<name>`, `undo:<id>`. Imports: `look`, `import:<record>`, `update:<record>`. Folders: `recent:<path>`, `typed`, `go`, `up`, `folder:<path>`, `open-here`, `make-here`, `keep-folder`. |
 | Parse the screen | `AppModel.dumpState()` (the screen showing; `--screen NAME` for another), schema `roma.ui-state/1`; in a running app the `ext.roma.state` service extension (with `--agent`), or `--dump-state` to print it once and exit. Each open file has `read`: the `sc` command that prints its lines. |
 | Find a row far down | Only rows near the screen exist as controls; the state dump lists all of them. Scroll to one before acting: `tester.scrollUntilVisible(row, 400, scrollable: find.descendant(of: find.byType(CustomScrollView).first, matching: find.byType(Scrollable)).first, maxScrolls: 10000)`; for a row above, make 400 negative. |
-| Act | Tap by identifier (`find.bySemanticsIdentifier`), or Tab and Enter. The same reads work without the app: `sc status --json`, `sc diff --json --patch --path=FILE`, `sc log --json`, `sc overlap --json`, `sc agent list --json`, `sc agent show RUN --json`, `sc origins list --json`, `sc files list --json`, `sc env show --json`, `sc jobs list --json`. |
+| Act | Tap by identifier (`find.bySemanticsIdentifier`), or Tab and Enter. The same reads work without the app: `sc status --json`, `sc diff --json --patch --path=FILE`, `sc log --json`, `sc overlap --json`, `sc agent list --json`, `sc agent show RUN --json`, `sc origins list --json`, `sc files list --json`, `sc env show --json`, `sc jobs list --json`, `sc queue --json`. |
 | Watch | `--agent` writes one JSON line per action, state change and error to stderr, `shown` once the first frame is on the screen, and `broken` when the app itself fails. |
 | Start an agent | Write in `task`, tap `harness:<name>` unless `harness` in the dump is the one you want, tap `start`. The new run is the first of `runs`; its `outcome` is `running` until it ends. Tap `run:<id>` to fill `reached` (or `unreached`, when that could not be read) and `work`, then `merge` takes it; `stop-run` ends one that is still working. |
+| Land a branch | On that branch, tap `add`; read `came_back`, `waiting` and `done` (`stands`, `why`, `clash`). Tap `queue:<number>` of one that came back, then `bring`, mend it, commit, `add`. `first`, `stop` and `resume` are a person's and are not there when `SC_AGENT` is set. |
 | Update an import | Tap `look`, read `newer`, `newer_conflicts` and `newer_warnings` of the import, then tap `update:<record>`. |
-| Simulate | `FakeScSource`, `FakeAgentsSource`, `FakeCodeSource`, a `Disk` of made-up folders and an injected clock (see `test/`). |
+| Simulate | `FakeScSource`, `FakeAgentsSource`, `FakeCodeSource`, `FakeLandingSource`, a `Disk` of made-up folders and an injected clock (see `test/`). |
 
 Rules: every tappable widget has an identifier that is also in the state
 dump (a test fails otherwise); the dump holds paths, messages, tasks,

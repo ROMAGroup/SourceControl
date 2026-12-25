@@ -9,6 +9,7 @@ import 'branches_model.dart';
 import 'code_model.dart';
 import 'env_model.dart';
 import 'folders_model.dart';
+import 'landing_model.dart';
 import 'model.dart';
 import 'sc_source.dart';
 
@@ -18,6 +19,7 @@ enum Screen {
   changes('Changes'),
   branches('Branches'),
   agents('Agents'),
+  landing('Landing'),
   environment('Environment'),
   imports('Imports');
 
@@ -32,6 +34,7 @@ typedef Models = ({
   ChangesModel changes,
   BranchesModel branches,
   AgentsModel agents,
+  LandingModel landing,
   EnvModel environment,
   ImportsModel imports,
 });
@@ -78,6 +81,7 @@ class AppModel extends ChangeNotifier {
   BranchesModel get branches => _models.branches;
   CodeModel get code => _models.code;
   AgentsModel get agents => _models.agents;
+  LandingModel get landing => _models.landing;
   EnvModel get environment => _models.environment;
   ImportsModel get imports => _models.imports;
 
@@ -86,6 +90,7 @@ class AppModel extends ChangeNotifier {
     changes,
     branches,
     agents,
+    landing,
     environment,
     imports,
   ];
@@ -112,10 +117,20 @@ class AppModel extends ChangeNotifier {
       };
     }
     imports.onChanged = changes.readAgain;
+    landing
+      ..onMoved = changes.readAgain
+      // What is left to decide is decided there.
+      ..onClash = () {
+        changes.moved();
+        show(Screen.changes);
+      };
     _seen();
   }
 
-  void _seen() => agents.showing = !choosing && screen == Screen.agents;
+  void _seen() {
+    agents.showing = !choosing && screen == Screen.agents;
+    landing.showing = !choosing && screen == Screen.landing;
+  }
 
   ScreenModel get now => choosing
       ? folders!
@@ -124,6 +139,7 @@ class AppModel extends ChangeNotifier {
           Screen.changes => changes,
           Screen.branches => branches,
           Screen.agents => agents,
+          Screen.landing => landing,
           Screen.environment => environment,
           Screen.imports => imports,
         };
@@ -260,6 +276,10 @@ class AppModel extends ChangeNotifier {
         ..onRead = null;
     }
     imports.onChanged = null;
+    landing
+      ..showing = false
+      ..onMoved = null
+      ..onClash = null;
     _models = open!(folder);
     if (_drafts[folder] case final d?) {
       changes.message = d.message;

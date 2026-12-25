@@ -6,8 +6,8 @@
 //                  where `sc` is Windows' own Service Control)
 //   --agent        log events as JSON lines to stderr and register the
 //                  read-only `ext.roma.state` service extension
-//   --screen <s>   code (default), changes, branches, agents, environment
-//                  or imports
+//   --screen <s>   code (default), changes, branches, agents, landing,
+//                  environment or imports
 //   --dump-state   read the repository once, print the state dump, exit
 import 'dart:async';
 import 'dart:convert';
@@ -24,6 +24,8 @@ import 'code_model.dart';
 import 'code_source.dart';
 import 'env_model.dart';
 import 'folders_model.dart';
+import 'landing_model.dart';
+import 'landing_source.dart';
 import 'model.dart';
 import 'sc_source.dart';
 import 'screens.dart';
@@ -150,6 +152,11 @@ Future<void> main(List<String> args) async {
       changes: ChangesModel(sc, onEvent: onEvent),
       branches: BranchesModel(sc, onEvent: onEvent),
       agents: AgentsModel(runs, sc, onEvent: onEvent),
+      landing: LandingModel(
+        CliLandingSource(sc),
+        agent: (Platform.environment['SC_AGENT'] ?? '').isNotEmpty,
+        onEvent: onEvent,
+      ),
       environment: EnvModel(code, onEvent: onEvent),
       imports: ImportsModel(runs, onEvent: onEvent),
     );

@@ -10,6 +10,7 @@ import 'code_screen.dart';
 import 'env_screen.dart';
 import 'folders_screen.dart';
 import 'frame.dart';
+import 'landing_screen.dart';
 import 'model.dart';
 import 'parts.dart';
 import 'sc_source.dart';
@@ -64,6 +65,7 @@ class AppScreens extends StatelessWidget {
                   Screen.changes => ChangesScreen(model: model.changes),
                   Screen.branches => BranchesScreen(model: model.branches),
                   Screen.agents => AgentsScreen(model: model.agents),
+                  Screen.landing => LandingScreen(model: model.landing),
                   Screen.environment => EnvScreen(model: model.environment),
                   Screen.imports => ImportsScreen(model: model.imports),
                 },
@@ -79,6 +81,7 @@ class AppScreens extends StatelessWidget {
     LogicalKeyboardKey.digit4,
     LogicalKeyboardKey.digit5,
     LogicalKeyboardKey.digit6,
+    LogicalKeyboardKey.digit7,
   ];
 }
 
