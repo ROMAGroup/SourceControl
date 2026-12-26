@@ -57,8 +57,7 @@ pub(crate) fn hold(child: &Child) -> Option<win32job::Job> {
     hold_with(child, true)
 }
 
-/// The same, which nothing in it may leave unless `leave`. (Git Bash's `sh`
-/// starts what it starts outside of the job wherever it may.)
+/// The same, which nothing in it may leave unless `leave`.
 #[cfg(windows)]
 pub(crate) fn hold_with(child: &Child, leave: bool) -> Option<win32job::Job> {
     use std::os::windows::io::AsRawHandle;

@@ -11,7 +11,9 @@
 //! it goes on, until it is in a job that ends all of it: what one command
 //! leaves running could otherwise write in the copy of the next.
 //!
-//! Nothing is started from an administrator's prompt ([`ordinary`]).
+//! An administrator's program can have privileges that no level stops, such as
+//! the one to restore a backup, and what it starts has them too. So nothing is
+//! started from one ([`ordinary`]).
 //!
 //! What it does not hold is why a person has to choose it.
 

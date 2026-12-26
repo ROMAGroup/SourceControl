@@ -893,9 +893,10 @@ impl Boxed {
         if self.half {
             let said = said.to_ascii_lowercase();
             let no = ["access is denied", "os error 5)", "permission denied"];
-            // Git Bash's own programs share something that is closed here.
+            // Git Bash's programs share something with others of them that
+            // run, and it is closed here.
             if said.contains("fatal error - ntcreatedirectoryobject") {
-                return vec!["(The programs of Git Bash, `sh` and `test` among them, do not start with `--writes-only`. Give the check a command that Windows or the project has.)".into()];
+                return vec!["(The programs of Git Bash, `sh` and `test` among them, do not start with `--writes-only` while others of them run on this computer. Give the check a command that Windows or the project has.)".into()];
             }
             return match no.iter().any(|w| said.contains(w)) {
                 true => vec!["(It can change only its copy, its temporary folder and its caches here. When it needs more, a person starts the lander with `--whole-computer`.)".into()],

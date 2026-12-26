@@ -241,8 +241,8 @@ a guess at a private finding). Then:
   Started by `sc audits`, `sc verify` or `sc merge`, an audit can reach the
   network and the files of the user who runs it. What it leaves running is
   stopped when it ends (on Windows with a job object, on Unix with its process
-  group, which a process can leave). Put code you do not trust in the queue, or run its audits in a
-  container or VM.
+  group, which a process can leave). Put code you do not trust in the queue, or
+  run its audits in a container or VM.
 - The secret audit and the risky-code audit are patterns: they miss what
   has no recognisable shape. A clean result is not proof. The secret audit
   reads files of any size and names the first 1,000 findings of each
