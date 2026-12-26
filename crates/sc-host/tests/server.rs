@@ -927,13 +927,17 @@ async fn t346_a_new_certificate_is_used_without_a_restart_and_a_broken_one_is_no
     private(&cert, &good);
     let other = ca();
     certificate(&other, h.tmp.path());
-    logged("new certificate").await;
-    assert!(
-        Client::connect(&h.at, None).await.is_err(),
-        "still the old certificate"
-    );
+    // The log says "new certificate" for the good one that came back too, so
+    // what tells is who can connect.
+    let old = std::fs::read_to_string(&h.at.ca).unwrap();
     private(&h.at.ca, &other.as_ref().pem());
-    h.stranger().await;
+    let until = Instant::now() + LONG;
+    while let Err(e) = Client::connect(&h.at, None).await {
+        assert!(Instant::now() < until, "still the old certificate: {e}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    private(&h.at.ca, &old);
+    assert!(Client::connect(&h.at, None).await.is_err());
     // What was open goes on.
     let _: serde_json::Value = before.ask(&Ask::Health {}).await.unwrap();
     h.end().await;
