@@ -67,7 +67,7 @@ void main() {
       CliScSource apart(AppModel m) => CliScSource(
         sc: real!,
         repo: repo.path,
-        environment: {...scOf(m).environment, 'SC_HOME': '${dir.path}/home'},
+        environment: {...scOf(m).environment, 'SC_HOME': '${dir.path}/own'},
       );
 
       setUp(() async {
@@ -171,7 +171,7 @@ void main() {
 
       test('Agents: an agent starts no other', () async {
         // A harness that is not there, so that nothing could start.
-        File('${dir.path}/home/harnesses.json')
+        File('${dir.path}/own/harnesses.json')
           ..parent.createSync(recursive: true)
           ..writeAsStringSync(
             jsonEncode({
