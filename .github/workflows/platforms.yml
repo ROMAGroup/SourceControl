@@ -90,6 +90,57 @@ jobs:
             cargo xtask check "$part" || failed=1
           done
           exit $failed
+      # `sc queue run --writes-only` is for an ordinary account (T210), and a
+      # runner's is an administrator's, for which it only refuses: its tests
+      # run once more from an account made for them.
+      - name: Tests from an ordinary account
+        if: ${{ !cancelled() && runner.os == 'Windows' && startsWith(matrix.parts, 'unit') }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $made = @{}
+          foreach ($t in @(@('sc', '--test=queue_writes_only'), @('sc-host', '--test=landing'))) {
+            cargo test --locked -p $t[0] $t[1] --no-run --message-format=json | ConvertFrom-Json |
+              Where-Object { $_.profile.test -and $_.executable } | ForEach-Object { $made[$t[1]] = $_.executable }
+            if ($LASTEXITCODE) { exit 1 }
+          }
+          cargo build --locked -p sc --bin sc
+          if ($LASTEXITCODE) { exit 1 }
+          $word = [guid]::NewGuid().ToString() + 'aA1!'
+          echo "::add-mask::$word"
+          $word = ConvertTo-SecureString $word -AsPlainText -Force
+          New-LocalUser tester -Password $word | Out-Null
+          $as = [pscredential]::new("$env:COMPUTERNAME\tester", $word)
+          $own = "$env:RUNNER_TEMP\tester"
+          New-Item -ItemType Directory $own | Out-Null
+          icacls $own /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "tester:(OI)(CI)F" | Out-Null
+          if ($LASTEXITCODE) { exit 1 }
+          $rust = rustc --print sysroot
+          foreach ($d in $rust, $env:GITHUB_WORKSPACE) {
+            icacls $d /grant "tester:(OI)(CI)RX" | Out-Null
+            if ($LASTEXITCODE) { exit 1 }
+          }
+          @"
+          @echo off
+          set PATH=$rust\bin;%SystemRoot%\System32;%SystemRoot%;%SystemRoot%\System32\WindowsPowerShell\v1.0;C:\Program Files\Git\cmd
+          set TEMP=$own
+          set TMP=$own
+          set SC_TEST_FAT=$env:SC_TEST_FAT
+          set SC_TEST_ORDINARY=1
+          set SC_TEST_BUILT=1
+          cd /d $env:GITHUB_WORKSPACE\crates\sc
+          "$($made['--test=queue_writes_only'])"
+          if errorlevel 1 set failed=1
+          cd /d $env:GITHUB_WORKSPACE\crates\sc-host
+          "$($made['--test=landing'])" t210_held
+          if errorlevel 1 set failed=1
+          if not defined failed echo all well
+          "@ | Set-Content "$own\run.cmd"
+          $p = Start-Process cmd -ArgumentList "/c $own\run.cmd > $own\said.txt 2>&1" -Credential $as -LoadUserProfile -WorkingDirectory $own -PassThru
+          if (-not $p.WaitForExit(600000)) { echo 'it does not end' }
+          $said = @(Get-Content "$own\said.txt")
+          $said
+          if ($said[-1] -ne 'all well') { exit 1 }
       - run: cargo build --locked -p sc
         if: ${{ !cancelled() && startsWith(matrix.parts, 'unit') }}
       # The whole way to GitHub and back, on ROMA's own public repositories

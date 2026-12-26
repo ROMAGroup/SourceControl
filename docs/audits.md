@@ -124,8 +124,8 @@ audit   mutants  block=medium timeout=1800  builtin:mutants
 - Limits: a test suite that fails whenever any source file changes (by
   comparing hashes, say) catches every edit and so scores perfectly. It
   measures the tests, it does not prove them. The change's own copy of a
-  check script runs (RT MU-2), and a process the checks start in a new
-  session can outlive the audit (RT MU-10).
+  check script runs (RT MU-2), and on Unix a process the checks start in a
+  new session can outlive the audit (RT MU-10).
 
 ## Write your own
 Any command run through the system shell, from a clean copy of the target
@@ -239,10 +239,10 @@ a guess at a private finding). Then:
 - **Sandboxed in the queue only** ([queue.md](queue.md#the-sandbox)), on
   Linux: there it writes in its copies and its findings file and nowhere else.
   Started by `sc audits`, `sc verify` or `sc merge`, an audit can reach the
-  network and the files of the user who runs it, and on Windows a process it
-  starts in the background can outlive it (on Unix its process group is
-  stopped). Put code you do not trust in the queue, or run its audits in a
-  container or VM.
+  network and the files of the user who runs it. What it leaves running is
+  stopped when it ends (on Windows with a job object, on Unix with its process
+  group, which a process can leave). Put code you do not trust in the queue, or
+  run its audits in a container or VM.
 - The secret audit and the risky-code audit are patterns: they miss what
   has no recognisable shape. A clean result is not proof. The secret audit
   reads files of any size and names the first 1,000 findings of each

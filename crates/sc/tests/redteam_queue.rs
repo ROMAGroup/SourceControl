@@ -471,7 +471,7 @@ fn rt_q14_a_lander_started_by_an_agent_does_not_blame_a_persons_change() {
 }
 
 /// A check whose left-behind process goes on printing. (Unix: it finds its own
-/// output by `/proc`; on Windows a left-behind process is T131's.)
+/// output by `/proc`; the next test is for every system.)
 #[cfg(unix)]
 #[test]
 fn rt_q16_a_left_behind_writer_does_not_hold_the_lander() {
@@ -1303,6 +1303,37 @@ fn rv114_what_a_check_left_printing_ends_with_it() {
     fs::remove_file(&beat).unwrap();
     std::thread::sleep(Duration::from_millis(1500));
     assert!(!beat.exists(), "it still runs");
+}
+
+/// Nor does what it left running without a word, whether it passed, failed or
+/// was stopped (T131).
+#[test]
+fn t131_what_a_check_left_running_ends_with_it() {
+    let notes = signals();
+    let beat = notes.path().join("beat");
+    let left = format!("while :; do echo x > '{}'; sleep 0.1; done", beat.display());
+    for (end, state) in [
+        ("exit 0", QueueState::Landed),
+        ("exit 1", QueueState::SentBack),
+        ("sleep 60", QueueState::SentBack),
+    ] {
+        let mut q = Q::new(&format!(
+            "check tests if test -e left; then sh left </dev/null >/dev/null 2>&1 & sleep 1; {end}; fi\n"
+        ));
+        let e = q.put("a", &[("left", &left)]);
+        let how = LanderOpts {
+            check_limit: Duration::from_secs(4),
+            retries: 0,
+            ..opts()
+        };
+        drain(&mut q.lander_with(how, None).unwrap());
+        assert_eq!(q.state(e.id), state, "{end}");
+        assert!(beat.exists(), "{end}: it never ran");
+        std::thread::sleep(Duration::from_millis(500));
+        fs::remove_file(&beat).unwrap();
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(!beat.exists(), "{end}: it still runs");
+    }
 }
 
 /// A lander that was killed leaves the copy it tested, with what is private

@@ -672,6 +672,48 @@ fn t210_without_the_sandbox_it_reaches_all_and_everyone_is_told() {
     assert!(bob.sc(&["queue"]).contains("tests run without a sandbox"));
 }
 
+/// The same for one that holds only what they write (Windows): whoever starts
+/// it is told, and so is everyone who looks.
+#[cfg(windows)]
+#[test]
+fn t210_held_to_writing_it_lands_and_everyone_is_told() {
+    let system = std::env::var("SystemRoot").unwrap() + r"\System32\whoami.exe";
+    let o = std::process::Command::new(system).arg("/groups").output();
+    if !String::from_utf8_lossy(&o.unwrap().stdout).contains("S-1-16-8192") {
+        assert!(std::env::var_os("SC_TEST_ORDINARY").is_none());
+        eprintln!("not tested: it does not start from an administrator's prompt");
+        return;
+    }
+    let (w, ada, bob) = two();
+    let ci = ci(&w);
+    // Windows' own: the programs of Git Bash do not start there.
+    ada.write(".sc-governance", "check tests if exist broken exit 1\n");
+    ada.sc(&["commit", "-m", "a rule for Windows"]);
+    ada.sc(&["push"]);
+    bob.sc(&["pull"]);
+    branch(&bob, "one", "main");
+    bob.sc(&["queue", "add", "one"]);
+    let o = ci.attempt(&["queue", "run", "--once", "--writes-only"]);
+    let said = text(&o);
+    assert!(
+        o.status.success() && said.contains("They can read all that your account can"),
+        "{said}"
+    );
+    let shown = bob.sc(&["queue", "show", "1"]);
+    assert!(shown.contains("landed as"), "{shown}");
+    let _going = Going(ci.start(&["queue", "run", "--writes-only"], "held.log"));
+    let s = until(&bob, "it works", |s| s["running"] == true);
+    assert_eq!(
+        (&s["writes_only"], &s["whole_computer"]),
+        (&true.into(), &false.into()),
+        "{s}"
+    );
+    assert!(
+        bob.sc(&["queue"])
+            .contains("(--writes-only), but can read all")
+    );
+}
+
 /// An agent with a person's sign-in opens nothing: the host takes it for that
 /// person, but the computer it is on does not. Nobody hears of it either.
 #[test]

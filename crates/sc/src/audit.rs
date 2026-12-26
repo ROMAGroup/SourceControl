@@ -1219,7 +1219,7 @@ fn mutants(ctx: &AuditContext, timeout_secs: u64) -> (bool, Vec<AuditFinding>) {
         return (true, out);
     }
     let log = ctx.meta.beside("mutants-output.txt");
-    let home = ctx.meta.at.join("home");
+    let home = ctx.meta.beside("home");
     // A new copy for every run, removed after it.
     let run_in_copy =
         |broken: Option<(&str, &MutationSite)>, limit: Duration| -> Result<ChecksOutcome, String> {
@@ -1649,8 +1649,8 @@ fn run_shell(
         c.process_group(0);
     }
     // With a limit it goes through a pipe that is closed at the end: what a
-    // check left running, which on Windows cannot always be found, then ends
-    // at its next line instead of filling the disk.
+    // check left running and could not be ended then ends at its next line
+    // instead of filling the disk.
     let kept = match most {
         u64::MAX => {
             c.stdout(file.try_clone()?).stderr(file);
@@ -1666,8 +1666,14 @@ fn run_shell(
     // Its ends of the pipe.
     drop(c);
     let mut child = child?;
-    if let Some(b) = &mut held {
-        b.tell()?;
+    #[cfg(windows)]
+    let all = crate::running::hold_with(&child, false);
+    if let Some(b) = &mut held
+        && let Err(e) = b.go(&mut child)
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(e);
     }
     let group = child.id();
     // A limit too long to represent is none.
@@ -1693,6 +1699,12 @@ fn run_shell(
         }
     };
     stop_group(group);
+    // Closing it ends all that is left.
+    #[cfg(windows)]
+    drop(all);
+    if let Some(b) = &mut held {
+        b.end();
+    }
     let over = kept.map_or(Ok(false), Kept::end)?;
     let status = status.filter(|_| !over);
     let missing = match held {
@@ -1800,8 +1812,8 @@ fn stop_tree(_leader: u32) {
     }
 }
 
-/// Kills an audit's whole process group. Unix only: on Windows a process
-/// the audit started in the background can outlive it (T131).
+/// Kills an audit's whole process group. Unix only: Windows has a job object
+/// for it (T131).
 fn stop_group(_group: u32) {
     #[cfg(unix)]
     {
