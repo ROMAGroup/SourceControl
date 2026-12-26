@@ -41,6 +41,19 @@ jobs:
           workspaces: |
             .
             ui
+      # The tests write and flush many small files. The runner's D: is much
+      # faster at that than C:, where a person's temporary files are, but open to
+      # everyone who uses the computer: this folder is its user's alone, as a
+      # person's is, or the tests of key files (T456) rightly refuse it.
+      - name: Temporary files on the faster disk
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $own = "$env:RUNNER_TEMP\own"
+          New-Item -ItemType Directory $own | Out-Null
+          icacls $own /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "${env:USERNAME}:(OI)(CI)F"
+          if ($LASTEXITCODE) { exit 1 }
+          "TEMP=$own", "TMP=$own" >> $env:GITHUB_ENV
       # A disk without permissions, as most USB sticks are (threat T456).
       - name: A FAT disk
         if: matrix.os == 'windows-latest'
@@ -54,12 +67,10 @@ jobs:
           "SC_TEST_FAT=V:\" >> $env:GITHUB_ENV
       # Every test, red-team suites included; format and lint are the same
       # on every OS and already run on Linux before merge.
-      # One failing test file doesn't hide the others. The tests write and flush
-      # many small files, and the runner's own disk for that, D:, is faster.
+      # One failing test file doesn't hide the others.
       - name: cargo xtask check ${{ matrix.parts }}
         shell: bash
         run: |
-          export TEMP="$RUNNER_TEMP" TMP="$RUNNER_TEMP"
           failed=0
           for part in ${{ matrix.parts }}; do
             cargo xtask check "$part" || failed=1
