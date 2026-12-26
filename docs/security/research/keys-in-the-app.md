@@ -134,12 +134,12 @@ that the private files are there, that they stay, and who can let you in.
 ## New threats, each with a test
 | Id | Threat | Answer |
 |---|---|---|
-| T440 | A secret key shows in the app, its dump or events, or in what `sc private` prints | rule 1 |
-| T441 | An agent changes who can read, or makes or replaces keys, through the app or the new commands | rule 2 |
-| T442 | The person agrees to one change and another one happens | rule 3 |
-| T443 | A backup does not open when it is needed, or is stored beside what it protects | rule 4 |
-| T444 | Setup, recover or start again loses a vault or key, also when cut off half way | rule 5; new files first, renames last, a run cut off can be done again |
-| T445 | An old backup brings back an old list, and files are sealed for somebody taken out since | "After a recovery", below |
+| T450 | A secret key shows in the app, its dump or events, or in what `sc private` prints | rule 1 |
+| T451 | An agent changes who can read, or makes or replaces keys, through the app or the new commands | rule 2 |
+| T452 | The person agrees to one change and another one happens | rule 3 |
+| T453 | A backup does not open when it is needed, or is stored beside what it protects | rule 4 |
+| T454 | Setup, recover or start again loses a vault or key, also when cut off half way | rule 5; new files first, renames last, a run cut off can be done again |
+| T455 | An old backup brings back an old list, and files are sealed for somebody taken out since | "After a recovery", below |
 
 ## After a recovery from a copy
 `sc` seals for others in one place, `Remote::send_private`, which only `push`,

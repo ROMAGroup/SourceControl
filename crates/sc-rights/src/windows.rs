@@ -276,7 +276,7 @@ mod tests {
     }
 
     #[test]
-    fn t446_a_new_file_is_for_its_maker_alone_also_in_a_folder_open_to_all() {
+    fn t456_a_new_file_is_for_its_maker_alone_also_in_a_folder_open_to_all() {
         let d = tempfile::tempdir().unwrap();
         icacls(
             d.path(),
@@ -319,7 +319,7 @@ mod tests {
     }
 
     #[test]
-    fn t446_an_open_file_is_closed_by_sc_and_by_what_it_tells_the_person() {
+    fn t456_an_open_file_is_closed_by_sc_and_by_what_it_tells_the_person() {
         let d = tempfile::tempdir().unwrap();
         for by_hand in [false, true] {
             let p = d.path().join(format!("a key {by_hand}"));

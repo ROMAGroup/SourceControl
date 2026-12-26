@@ -1,4 +1,4 @@
-# Audit: keys and vaults in the app (T440 to T446, T387)
+# Audit: keys and vaults in the app (T450 to T456, T387)
 
 Date: 2026-12-25. Scope: `own.rs`, `cli_own.rs`, the new commands and options in
 `cli_private.rs`, what they needed in `config.rs`, `vault.rs`, `ring.rs` and
@@ -26,8 +26,8 @@ Its red team is a separate session, before it merges. Why it is built this way:
 | high | `sc vault get` wrote out what `sc` keeps in the vault for itself, a person's key among it. Fixed as a change of its own (T387); a test also looks whether a variable, a secret, a command or an agent's run gets such an entry by its name: it does not |
 | medium | Between the look at who would come or go and the step itself the list can change, and the step would then be about another key. Closed: `--instead-of` is checked inside the change, on the newest list, at each try |
 | medium | `sc vault recover` cannot help with the vault in `~/.sc`: without its key that vault was not found. Fixed: `sc private recover` |
-| high | From the review of the change: on Windows nothing looked at who can read a key file, and a new one took the rights of its folder. Documented since 2026-12-02 (RT-31), and harmless in a person's own folder. Fixed (T446) |
-| low | From the review of the change: a link in the place of a key file was followed, on every system, when the key was read or closed to others. Fixed (T446). New since: a key named through a link, or by the shell's `<(...)`, is refused, and the message says what to do |
+| high | From the review of the change: on Windows nothing looked at who can read a key file, and a new one took the rights of its folder. Documented since 2026-12-02 (RT-31), and harmless in a person's own folder. Fixed (T456) |
+| low | From the review of the change: a link in the place of a key file was followed, on every system, when the key was read or closed to others. Fixed (T456). New since: a key named through a link, or by the shell's `<(...)`, is refused, and the message says what to do |
 | medium | From the review of the design: a secret key with line breaks, spaces or a label in it got past the first check of the app's boxes. Fixed: the text is tidied first |
 | low | A secret key after a word that ends in `a` to `f` was not noticed in a box; and a person's own key, typed by hand, was taken for a secret one near its end. Both found while using the app. Fixed |
 | low | A recovery key on a disk without permissions, as most USB sticks are, was refused when it was needed. Fixed: it is read, and `sc` says that others may have read it |

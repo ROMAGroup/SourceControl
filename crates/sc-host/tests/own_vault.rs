@@ -87,7 +87,7 @@ fn names(v: &Value) -> Vec<&str> {
 }
 
 #[test]
-fn t440_t442_a_person_is_let_in_and_taken_out_and_no_key_is_ever_said() {
+fn t450_t452_a_person_is_let_in_and_taken_out_and_no_key_is_ever_said() {
     let w = studio();
     let mut h = Heard::default();
     let (ada, bob) = two(&w, &mut h);
@@ -196,7 +196,7 @@ fn t440_t442_a_person_is_let_in_and_taken_out_and_no_key_is_ever_said() {
 }
 
 #[test]
-fn t441_an_agent_changes_no_key_and_nobody_who_can_read() {
+fn t451_an_agent_changes_no_key_and_nobody_who_can_read() {
     let w = studio();
     let mut h = Heard::default();
     let (ada, bob) = two(&w, &mut h);
@@ -242,7 +242,7 @@ fn t441_an_agent_changes_no_key_and_nobody_who_can_read() {
 /// only by a push, which takes the newest list from the host before that and
 /// does nothing without its answer.
 #[test]
-fn t445_an_old_backup_does_not_bring_back_who_was_taken_out() {
+fn t455_an_old_backup_does_not_bring_back_who_was_taken_out() {
     let w = studio();
     let mut h = Heard::default();
     let (ada, bob) = two(&w, &mut h);

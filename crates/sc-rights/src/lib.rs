@@ -1,5 +1,5 @@
 //! Who can open a file on Windows, and how to make one that only its owner
-//! can (threat T446). Unix has this in the standard library; on Windows it
+//! can (threat T456). Unix has this in the standard library; on Windows it
 //! takes the system's own calls, which Rust knows only as `unsafe`. They are
 //! all in [`windows`], as thin as can be: they give and take the text form of
 //! an access list (SDDL). What the text means is decided here, in safe code
@@ -174,7 +174,7 @@ mod tests {
     }
 
     #[test]
-    fn t446_a_file_of_ones_own_is_open_to_nobody_else() {
+    fn t456_a_file_of_ones_own_is_open_to_nobody_else() {
         for own in [
             "P(A;;FA;;;S-1-5-21-1-2-3-1001)",
             // As in a person's own folder.
@@ -194,7 +194,7 @@ mod tests {
     }
 
     #[test]
-    fn t446_everybody_who_can_read_or_change_it_is_found() {
+    fn t456_everybody_who_can_read_or_change_it_is_found() {
         for (to, who) in [
             ("(A;;FR;;;WD)", "S-1-1-0"),
             ("(A;ID;0x1200a9;;;BU)", "S-1-5-32-545"),
@@ -220,7 +220,7 @@ mod tests {
     }
 
     #[test]
-    fn t446_what_is_not_understood_is_open_to_everyone() {
+    fn t456_what_is_not_understood_is_open_to_everyone() {
         let whole = format!("O:{ME}G:{ME}D:P(A;;FA;;;{ME})");
         assert!(others(&whole, ME).is_empty());
         for no in [

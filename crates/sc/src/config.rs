@@ -404,7 +404,7 @@ mod tests {
     /// A link in the place of a key leads to no other key, and what it leads
     /// to keeps its rights. The words say what to do: some link theirs.
     #[test]
-    fn t446_a_link_in_the_place_of_a_key_is_not_followed() {
+    fn t456_a_link_in_the_place_of_a_key_is_not_followed() {
         let d = tempfile::tempdir().unwrap();
         let (theirs, at) = (d.path().join("theirs"), d.path().join("vault.key"));
         for kind in [KeyKind::Vault, KeyKind::Recovery] {
@@ -478,7 +478,7 @@ mod tests {
     /// does not take it, and one that did is refused with what puts it right.
     #[cfg(windows)]
     #[test]
-    fn t446_keys_on_windows_are_for_one_person() {
+    fn t456_keys_on_windows_are_for_one_person() {
         let d = tempfile::tempdir().unwrap();
         icacls(d.path(), &["/grant", "*S-1-5-32-545:(OI)(CI)R"]);
         for kind in [KeyKind::Vault, KeyKind::Approver, KeyKind::Runner] {
@@ -517,7 +517,7 @@ mod tests {
     /// read, and that others can read it is said. `SC_TEST_FAT` names a folder
     /// on such a disk; CI makes one on Windows (platforms.yml).
     #[test]
-    fn t446_a_disk_without_permissions_is_noticed() {
+    fn t456_a_disk_without_permissions_is_noticed() {
         let Some(disk) = std::env::var_os("SC_TEST_FAT") else {
             eprintln!("not tested: SC_TEST_FAT names no disk");
             return;

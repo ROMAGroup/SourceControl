@@ -547,7 +547,7 @@ mod tests {
     }
 
     #[test]
-    fn t443_a_recovery_key_is_shown_to_work_before_it_is_called_one() {
+    fn t453_a_recovery_key_is_shown_to_work_before_it_is_called_one() {
         let d = desk();
         let rk = d.begun();
         assert_eq!(d.own.state().0, State::Ready);
@@ -572,7 +572,7 @@ mod tests {
     }
 
     #[test]
-    fn t443_folders_on_one_disk_are_known_from_those_on_two() {
+    fn t453_folders_on_one_disk_are_known_from_those_on_two() {
         let d = tempfile::tempdir().unwrap();
         let real = |p: &Path| fs::canonicalize(p).unwrap();
         let (a, b) = (d.path().join("a"), d.path().join("b"));
@@ -594,7 +594,7 @@ mod tests {
     }
 
     #[test]
-    fn t443_no_backup_goes_beside_what_it_is_for_or_into_a_repository() {
+    fn t453_no_backup_goes_beside_what_it_is_for_or_into_a_repository() {
         let d = desk();
         let home = d.own.key.parent().unwrap().to_path_buf();
         fs::create_dir_all(home.join("deep")).unwrap();
@@ -628,7 +628,7 @@ mod tests {
     }
 
     #[test]
-    fn t443_a_copy_and_the_recovery_key_bring_back_what_a_lost_computer_had() {
+    fn t453_a_copy_and_the_recovery_key_bring_back_what_a_lost_computer_had() {
         let d = desk();
         let rk = d.begun();
         // No piece like another, or it would be stored once.
@@ -669,7 +669,7 @@ mod tests {
     }
 
     #[test]
-    fn t443_a_copy_without_a_recovery_key_is_refused() {
+    fn t453_a_copy_without_a_recovery_key_is_refused() {
         let d = desk();
         d.own.setup(None, false).unwrap();
         let said = d.own.backup(&d.stick("")).unwrap_err().to_string();
@@ -679,7 +679,7 @@ mod tests {
     }
 
     #[test]
-    fn t443_a_damaged_vault_says_so_in_its_copy() {
+    fn t453_a_damaged_vault_says_so_in_its_copy() {
         let d = desk();
         d.begun();
         d.put("other", &[1; 5000]);
@@ -689,7 +689,7 @@ mod tests {
     }
 
     #[test]
-    fn t444_a_lost_key_is_replaced_and_nothing_is_deleted() {
+    fn t454_a_lost_key_is_replaced_and_nothing_is_deleted() {
         let d = desk();
         let rk = d.begun();
         let lost = d.stick("the-old-key");
@@ -725,7 +725,7 @@ mod tests {
     }
 
     #[test]
-    fn t444_beginning_anew_keeps_the_old_vault_and_key() {
+    fn t454_beginning_anew_keeps_the_old_vault_and_key() {
         let d = desk();
         d.begun();
         let key = config::load_key(&d.own.key).unwrap();
@@ -761,7 +761,7 @@ mod tests {
     /// Whoever has such a key from before is not locked out: one step, and
     /// nothing is lost or replaced.
     #[test]
-    fn t446_a_key_that_others_can_read_is_closed_to_them_and_works_again() {
+    fn t456_a_key_that_others_can_read_is_closed_to_them_and_works_again() {
         let d = desk();
         let rk = d.begun();
         let copy = d.own.backup(&d.stick("")).unwrap().folder;
@@ -789,7 +789,7 @@ mod tests {
     /// Cut off after each step of [`Own::install`]: the next command goes on,
     /// what was there is still there, and no key that opens anything is lost.
     #[test]
-    fn t444_cut_off_between_any_two_renames_it_goes_on() {
+    fn t454_cut_off_between_any_two_renames_it_goes_on() {
         for first in [true, false] {
             for cut in 0..=4 {
                 let d = desk();
