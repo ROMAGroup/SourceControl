@@ -35,17 +35,39 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-latest] # macos-latest paused, see the note at the top
+        # The parts that ci.yml runs on Linux (xtask), which together are every
+        # test. In one job, one test program after the other, they took 55 to
+        # 97 minutes (2026-12-25). Four jobs, because the organization has about
+        # 20 machines for everything. The one with `unit` also does what isn't a
+        # test of the workspace.
+        parts: [host, core outside-found, found queue, unit outside]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0 # as in ci.yml: faster to build, a panic still says where
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install --no-self-update # the version in rust-toolchain.toml
       - uses: Swatinem/rust-cache@v2
         with:
           # Its own key leaves out the profiles, so a changed one was never saved.
-          key: ${{ hashFiles('Cargo.toml') }}
+          key: ${{ hashFiles('Cargo.toml') }}-${{ matrix.parts }}
           workspaces: |
             .
             ui
+      # The tests write and flush many small files. The runner's D: is much
+      # faster at that than C:, where a person's temporary files are, but open to
+      # everyone who uses the computer: this folder is its user's alone, as a
+      # person's is, or the tests of key files (T456) rightly refuse it.
+      - name: Temporary files on the faster disk
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $own = "$env:RUNNER_TEMP\own"
+          New-Item -ItemType Directory $own | Out-Null
+          icacls $own /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "${env:USERNAME}:(OI)(CI)F"
+          if ($LASTEXITCODE) { exit 1 }
+          "TEMP=$own", "TMP=$own" >> $env:GITHUB_ENV
       # A disk without permissions, as most USB sticks are (threat T456).
       - name: A FAT disk
         if: matrix.os == 'windows-latest'
@@ -59,12 +81,21 @@ jobs:
           "SC_TEST_FAT=V:\" >> $env:GITHUB_ENV
       # Every test, red-team suites included; format and lint are the same
       # on every OS and already run on Linux before merge.
-      # --no-fail-fast: one failing test file must not hide the others.
-      - run: cargo test --workspace --no-fail-fast
+      # One failing test file doesn't hide the others.
+      - name: cargo xtask check ${{ matrix.parts }}
+        shell: bash
+        run: |
+          failed=0
+          for part in ${{ matrix.parts }}; do
+            cargo xtask check "$part" || failed=1
+          done
+          exit $failed
+      - run: cargo build --locked -p sc
+        if: ${{ !cancelled() && startsWith(matrix.parts, 'unit') }}
       # The whole way to GitHub and back, on ROMA's own public repositories
       # (the tests use a stand-in for GitHub). Reads only.
       - name: Bring in GitHub for real
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && startsWith(matrix.parts, 'unit') }}
         shell: bash
         run: |
           sc="$PWD/target/debug/sc"
@@ -85,7 +116,7 @@ jobs:
       # have them: CodeLLDB is the VS Code extension, debugpy a package. The
       # other tests use a stand-in.
       - name: Real debuggers
-        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        if: ${{ !cancelled() && runner.os == 'Windows' && startsWith(matrix.parts, 'unit') }}
         shell: bash
         working-directory: ${{ runner.temp }}
         run: |
@@ -105,7 +136,7 @@ jobs:
       # Runs even when the step above failed: a failure there hid a broken UI
       # test on 2026-12-22.
       - run: cargo test --manifest-path ui/Cargo.toml --no-fail-fast
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && startsWith(matrix.parts, 'unit') }}
   app:
     # The desktop program itself: build it, start it on a real repository and
     # read what it shows. Its tests run on every PR (ci.yml).
