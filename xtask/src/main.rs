@@ -774,9 +774,22 @@ fn audit() -> Vec<Step> {
         machine_details(&[]),
     ];
     println!("\n==> unsafe code");
-    let forbids =
-        |f: &str| std::fs::read_to_string(f).is_ok_and(|t| t.contains("#![forbid(unsafe_code)]"));
-    let all = ["sc/src/lib.rs", "sc-host/src/lib.rs", "sc-host/src/main.rs"];
+    let forbids = |f: &str| {
+        std::fs::read_to_string(f).is_ok_and(|t| {
+            let t = t.replace(
+                "cfg_attr(not(windows), forbid(unsafe_code))",
+                "forbid(unsafe_code)",
+            );
+            t.contains("#![forbid(unsafe_code)]")
+        })
+    };
+    // `sc-rights` needs it on Windows, in one file, and nowhere else.
+    let all = [
+        "sc/src/lib.rs",
+        "sc-host/src/lib.rs",
+        "sc-host/src/main.rs",
+        "sc-rights/src/lib.rs",
+    ];
     steps.push(Step {
         name: "unsafe code forbidden",
         outcome: if all.iter().all(|f| forbids(&format!("crates/{f}"))) {

@@ -710,6 +710,13 @@ impl Remote {
         self.send_private(repo, &[], by, v, Some(&without), false)
     }
 
+    /// Asks the host who can read now, as a pull does, and touches no branch.
+    pub fn look_private(&self, repo: &Repo, by: &By, v: &Vault) -> Result<(Absorbed, Vec<String>)> {
+        let found = self.take_private(repo, by, v, None)?;
+        let notes = self.said(repo, v, &found)?;
+        Ok((found, notes))
+    }
+
     /// Takes the ring that `who`, called `name`, sealed for this person. With
     /// their own key it is theirs that counts: they begin one if they have
     /// none, whoever put something there before, and send it again if the host

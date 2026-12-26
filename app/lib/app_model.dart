@@ -10,6 +10,7 @@ import 'code_model.dart';
 import 'env_model.dart';
 import 'folders_model.dart';
 import 'model.dart';
+import 'private_model.dart';
 import 'sc_source.dart';
 import 'unsaved.dart';
 
@@ -20,7 +21,8 @@ enum Screen {
   branches('Branches'),
   agents('Agents'),
   environment('Environment'),
-  imports('Imports');
+  imports('Imports'),
+  private('Private files');
 
   const Screen(this.title);
   final String title;
@@ -35,6 +37,7 @@ typedef Models = ({
   AgentsModel agents,
   EnvModel environment,
   ImportsModel imports,
+  PrivateModel private,
 });
 
 /// All the screens: what the running app shows, and what an agent reads.
@@ -77,6 +80,7 @@ class AppModel extends ChangeNotifier {
   AgentsModel get agents => _models.agents;
   EnvModel get environment => _models.environment;
   ImportsModel get imports => _models.imports;
+  PrivateModel get private => _models.private;
 
   List<ScreenModel> get _all => [
     code,
@@ -85,6 +89,7 @@ class AppModel extends ChangeNotifier {
     agents,
     environment,
     imports,
+    private,
   ];
 
   /// Everything that can change what is on screen.
@@ -126,6 +131,7 @@ class AppModel extends ChangeNotifier {
           Screen.agents => agents,
           Screen.environment => environment,
           Screen.imports => imports,
+          Screen.private => private,
         };
 
   /// Reads what is showing. The rail says which repository and branch on
