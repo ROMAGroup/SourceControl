@@ -9,6 +9,8 @@ import 'package:sc_app/branches_model.dart';
 import 'package:sc_app/code_model.dart';
 import 'package:sc_app/code_source.dart';
 import 'package:sc_app/env_model.dart';
+import 'package:sc_app/landing_model.dart';
+import 'package:sc_app/landing_source.dart';
 import 'package:sc_app/model.dart';
 import 'package:sc_app/private_model.dart';
 import 'package:sc_app/private_source.dart';
@@ -80,6 +82,7 @@ Models modelsOf(
   void Function(String)? onEvent,
   DateTime Function()? clock,
   CodeSource? code,
+  LandingSource? landing,
   PrivateSource? private,
 }) {
   final a = agents ?? FakeAgentsSource(), c = code ?? FakeCodeSource();
@@ -89,6 +92,11 @@ Models modelsOf(
     changes: ChangesModel(repo, clock: clock ?? slowly(), onEvent: onEvent),
     branches: BranchesModel(repo, clock: clock ?? slowly(), onEvent: onEvent),
     agents: AgentsModel(a, repo, clock: clock ?? slowly(), onEvent: onEvent),
+    landing: LandingModel(
+      landing ?? FakeLandingSource(),
+      clock: clock ?? slowly(),
+      onEvent: onEvent,
+    ),
     environment: EnvModel(c, clock: time, onEvent: onEvent),
     imports: ImportsModel(a, clock: clock ?? slowly(), onEvent: onEvent),
     private: PrivateModel(

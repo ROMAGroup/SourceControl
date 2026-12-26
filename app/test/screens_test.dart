@@ -97,6 +97,7 @@ void main() {
       LogicalKeyboardKey.digit5,
       LogicalKeyboardKey.digit6,
       LogicalKeyboardKey.digit7,
+      LogicalKeyboardKey.digit8,
     ];
     for (final (i, s) in Screen.values.indexed) {
       await tester.sendKeyDownEvent(LogicalKeyboardKey.control);
@@ -912,6 +913,8 @@ void main() {
     Size(500, 300),
     Size(899, 700),
     Size(1000, 420),
+    // The narrowest with the tabs in the first row.
+    Size(1760, 900),
     Size(1920, 1080),
   ]) {
     for (final text in [1.0, 2.0]) {

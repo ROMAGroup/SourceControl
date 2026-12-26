@@ -45,7 +45,7 @@ class Rail extends StatelessWidget {
     final width = MediaQuery.sizeOf(context).width;
     // One row when there is room, else the tabs go under it.
     final inline =
-        tabs != null && width >= MediaQuery.textScalerOf(context).scale(1500);
+        tabs != null && width >= MediaQuery.textScalerOf(context).scale(1760);
     final row = Row(
       children: [
         Expanded(
@@ -112,7 +112,18 @@ class Rail extends StatelessWidget {
             ? row
             : Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [row, const SizedBox(height: 8), tabs!],
+                children: [
+                  row,
+                  const SizedBox(height: 8),
+                  // In a very low window with large letters they scroll, or
+                  // they would leave no room for the screen itself.
+                  ConstrainedBox(
+                    constraints: BoxConstraints(
+                      maxHeight: MediaQuery.sizeOf(context).height * 0.4,
+                    ),
+                    child: SingleChildScrollView(child: tabs),
+                  ),
+                ],
               ),
       ),
     );

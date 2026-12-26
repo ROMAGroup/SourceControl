@@ -9,6 +9,7 @@ import 'package:sc_app/agents_source.dart';
 import 'package:sc_app/app_model.dart';
 import 'package:sc_app/code_source.dart';
 import 'package:sc_app/folders_model.dart';
+import 'package:sc_app/landing_source.dart';
 import 'package:sc_app/language_source.dart';
 import 'package:sc_app/main.dart';
 import 'package:sc_app/private_source.dart';
@@ -59,7 +60,7 @@ void main() {
         disk: const RealDisk(),
         recent: Recent(File('${dir.path}/recent.json')),
       );
-      CliScSource scOf(AppModel m) => m.changes.source as CliScSource;
+      CliScSource scOf(AppModel m) => (m.landing.source as CliLandingSource).sc;
 
       /// The same with a home of its own: should `sc` ever take one of these
       /// steps, it is not on the computer of whoever runs this test.
@@ -94,7 +95,9 @@ void main() {
           (agent, {'SC_AGENT': 'app'}),
         ]) {
           expect(scOf(m).environment, told);
+          expect(m.landing.agent, m == agent);
           for (final sc in [
+            m.changes.source,
             m.agents.repo,
             m.code.changesOf,
             m.branches.repo,
@@ -107,6 +110,26 @@ void main() {
             expect(sc, same(scOf(m)));
           }
         }
+      });
+
+      test('Landing: first, stop, resume, and what another put in', () async {
+        final a = CliLandingSource(apart(agent));
+        final p = CliLandingSource(apart(person));
+        await p.add('mine');
+        final id = (await p.queue()).waiting.single.id;
+        await expectLater(a.putFirst(id), refused('only a person'));
+        await expectLater(a.pause('demo'), refused('only a person'));
+        await expectLater(a.remove(id), refused('takes out only its own'));
+        expect((await p.queue()).pausedWhy, isNull);
+        await p.pause('demo');
+        await expectLater(a.resume(), refused('only a person'));
+        expect((await p.queue()).pausedWhy, 'demo');
+        await p.resume();
+        await p.putFirst(id);
+        await p.remove(id);
+        // What an agent may do has its name on it.
+        await a.add('mine');
+        expect((await p.queue()).waiting.single.by, startsWith('app'));
       });
 
       test('Changes: the rules, and tests made weaker', () async {
@@ -126,8 +149,7 @@ void main() {
         await run(['commit', '-m', 'more', '--person', 'tester']);
         await run(['push', 'other']);
         await run(['switch', 'mine']);
-        await run(['pull', 'other']);
-        await apart(agent).merge('other');
+        await CliLandingSource(apart(agent)).bring('other', 'mine');
         final made = (await apart(person).log(limit: 1)).single;
         expect(made.message, startsWith('Merge'));
         expect(made.by.split(', '), contains('app'));

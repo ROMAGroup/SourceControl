@@ -43,6 +43,8 @@ People only: `sc queue first 12`, `sc queue pause --reason "..."`,
 `sc queue resume`. `--json` works everywhere (`sc.queue/1`), `--onto` names
 another branch than `main`.
 
+In the app it is the Landing screen ([app/README.md](../app/README.md)).
+
 The queue needs a shared repository (`sc init --bare`) whose rules have at
 least one `check` or `audit` line: without one nothing would be proven.
 Where the rules list runners, start it as one of them:

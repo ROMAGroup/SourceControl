@@ -1925,12 +1925,14 @@ impl Repo {
     /// A lander's own copy, at `at`, of the repository `id` at `url` on a host.
     /// Nothing is in it until a [`Far`] fills it.
     pub fn lander_copy(at: &Path, id: &str, url: &str) -> Result<Repo> {
-        if let Ok(r) = Repo::open(at)
-            && r.id == id
-            && r.bare
-            && r.host_remote().as_deref() == Some(url)
-        {
-            return Ok(r.served());
+        let there = || {
+            Repo::open(at)
+                .ok()
+                .filter(|r| r.id == id && r.bare && r.host_remote().as_deref() == Some(url))
+                .map(Repo::served)
+        };
+        if let Some(r) = there() {
+            return Ok(r);
         }
         if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(RepoError::Corrupt(
@@ -1944,10 +1946,28 @@ impl Repo {
                 at.display()
             )));
         }
-        fs::create_dir_all(at)?;
-        let r = Repo::init_bare(at, Some(id))?;
-        r.set_host_remote(url)?;
-        Ok(r.served())
+        // Made beside it and then put there, so that one killed meanwhile
+        // leaves nothing in the way of the next.
+        let mut part = at.file_name().unwrap_or_default().to_os_string();
+        part.push(format!(".part-{}", random_hex(8)?));
+        let part = at.with_file_name(part);
+        fs::create_dir_all(&part)?;
+        let made = Repo::init_bare(&part, Some(id))
+            .and_then(|r| r.set_host_remote(url))
+            .and_then(|()| {
+                // Only an empty one goes.
+                let _ = fs::remove_dir(at);
+                Ok(vault::retry_io(|| fs::rename(&part, at))?)
+            });
+        if made.is_err() {
+            let _ = fs::remove_dir_all(&part);
+        }
+        // Another one may have been quicker.
+        match (there(), made) {
+            (Some(r), _) => Ok(r),
+            (None, Err(e)) => Err(e),
+            (None, Ok(())) => Ok(Repo::open(at)?.served()),
+        }
     }
 
     /// Makes a lander's copy hold exactly what the sealed parcel has of its
@@ -2158,6 +2178,18 @@ fn refused_by(err: &RepoError) -> Why {
     }
 }
 
+/// Whether `e` is all that a lander killed in its very first moments left in a
+/// bench: the start of the file that marks it, under the name such a file has
+/// until it is whole. It may stay, it is of no use to anybody.
+fn begun_bench(e: io::Result<fs::DirEntry>, id: &str) -> bool {
+    let Ok(e) = e else { return false };
+    let name = e.file_name();
+    let hex = name.to_str().and_then(|n| n.strip_prefix(".tmp-"));
+    hex.is_some_and(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        && e.file_type().is_ok_and(|t| t.is_file())
+        && read_capped(&e.path(), id.len() as u64).is_ok_and(|had| id.as_bytes().starts_with(&had))
+}
+
 /// Takes the directory `at` as this lander's bench, or says why it is not
 /// one: a mark says that it is ours to clear, and a lock that nobody else
 /// works in it.
@@ -2173,7 +2205,7 @@ fn own_bench(hub: &Repo, at: &Path) -> Result<crate::lockfile::Held> {
         }
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
         Err(_) => {
-            if fs::read_dir(at).is_ok_and(|mut d| d.next().is_some()) {
+            if fs::read_dir(at).is_ok_and(|mut d| d.any(|e| !begun_bench(e, &hub.id))) {
                 return Err(RepoError::Usage(format!(
                     "{} is not empty and not a bench of a queue; give another directory",
                     at.display()

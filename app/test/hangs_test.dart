@@ -2,6 +2,7 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:sc_app/landing_source.dart';
 import 'package:sc_app/sc_source.dart';
 
 void main() {
@@ -58,6 +59,10 @@ void main() {
     }
 
     expect(await why(source.log()), contains('so it was ended'));
+    expect(await writesOn(), isFalse);
+    // `queue` alone only reads; with a word after it, it does something.
+    final queue = CliLandingSource(source);
+    expect(await why(queue.queue()), contains('so it was ended'));
     expect(await writesOn(), isFalse);
     expect(await why(source.abortMerge()), contains('may still be running'));
     expect(await writesOn(), isTrue);

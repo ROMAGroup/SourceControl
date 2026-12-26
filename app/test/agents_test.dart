@@ -13,6 +13,7 @@ import 'package:sc_app/agents_source.dart';
 import 'package:sc_app/app_model.dart';
 import 'package:sc_app/diff.dart';
 import 'package:sc_app/folders_model.dart';
+import 'package:sc_app/landing_source.dart';
 import 'package:sc_app/main.dart';
 import 'package:sc_app/parts.dart';
 import 'package:sc_app/private_source.dart';
@@ -252,6 +253,7 @@ void main() {
         none,
         agents: CliAgentsSource(none),
         code: CliCodeSource(none),
+        landing: CliLandingSource(none),
         private: CliPrivateSource(none),
       ),
     );

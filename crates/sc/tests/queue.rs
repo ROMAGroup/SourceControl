@@ -381,6 +381,82 @@ fn t204_results_are_signed_where_the_rules_ask() {
     q.main_always_worked();
 }
 
+/// A lander killed while it marked its new bench leaves the start of that mark
+/// under another name. The next one goes on; anything else in the folder may
+/// be somebody's, and stays as it is.
+#[test]
+fn a_lander_killed_at_its_very_first_start_is_not_in_the_way() {
+    let mut q = Q::new(&rules());
+    let id = q.hub().id().to_string();
+    let bench = q.d.path().join("bench");
+    let begun = ".tmp-0123456789abcdef";
+    let more = format!("{id}0");
+    for (name, had) in [
+        (begun, "mine"),
+        (begun, &more),
+        (".tmp-0123456789abcde", &id),
+        (".tmp-mine", ""),
+        ("notes", &id),
+    ] {
+        fs::create_dir(&bench).unwrap();
+        fs::write(bench.join(name), had).unwrap();
+        // Beside a right one, too.
+        fs::write(bench.join(".tmp-ffffffffffffffff"), &id).unwrap();
+        let e = q.lander_with(opts(), None).err().expect(name).to_string();
+        assert!(e.contains("not a bench"), "{name}: {e}");
+        assert_eq!(fs::read_to_string(bench.join(name)).unwrap(), had);
+        fs::remove_dir_all(&bench).unwrap();
+    }
+    fs::create_dir_all(bench.join(begun)).unwrap();
+    assert!(q.lander_with(opts(), None).is_err(), "a folder");
+    fs::remove_dir_all(&bench).unwrap();
+    for had in ["", &id[..5], &id] {
+        fs::create_dir(&bench).unwrap();
+        fs::write(bench.join(begun), had).unwrap();
+        drop(q.lander_with(opts(), None).unwrap());
+        fs::remove_dir_all(&bench).unwrap();
+    }
+    fs::create_dir(&bench).unwrap();
+    fs::write(bench.join(begun), &id[..5]).unwrap();
+    let e = q.put("a", &[("f", "x")]);
+    drain(&mut q.lander_with(opts(), None).unwrap());
+    assert_eq!(q.state(e.id), QueueState::Landed);
+}
+
+/// A lander's copy of a host's repository is whole as soon as it is there:
+/// one that is killed meanwhile leaves nothing in the way of the next.
+#[test]
+fn a_landers_copy_is_there_whole_or_not_at_all() {
+    let d = tempfile::tempdir().unwrap();
+    let (id, url) = ("0123456789abcdef".repeat(2), "sc://localhost/game");
+    for i in 0..30 {
+        let at = d.path().join(format!("copy-{i}"));
+        // A folder of theirs that is empty will do.
+        if i % 2 == 0 {
+            fs::create_dir(&at).unwrap();
+        }
+        let looks = at.clone();
+        let seen = std::thread::spawn(move || {
+            while fs::read_dir(&looks).map_or(true, |mut d| d.next().is_none()) {
+                std::thread::sleep(Duration::from_micros(50));
+            }
+            Repo::open(&looks).unwrap().host_remote()
+        });
+        let made = Repo::lander_copy(&at, &id, url).unwrap();
+        assert_eq!(made.root(), Repo::open(&at).unwrap().root());
+        assert_eq!(seen.join().unwrap().as_deref(), Some(url));
+        assert_eq!(Repo::lander_copy(&at, &id, url).unwrap().id(), id);
+    }
+    // What is not one stays.
+    let mine = d.path().join("mine");
+    fs::create_dir(&mine).unwrap();
+    fs::write(mine.join("notes"), "mine").unwrap();
+    assert!(Repo::lander_copy(&mine, &id, url).is_err());
+    assert_eq!(fs::read_to_string(mine.join("notes")).unwrap(), "mine");
+    let left = fs::read_dir(d.path()).unwrap().count();
+    assert_eq!(left, 31, "nothing beside them is left");
+}
+
 /// T205: private files take part in the test, and what a check printed
 /// beside them is not put where everyone reads it. Without the key the
 /// lander says so and blames nobody.

@@ -13,6 +13,8 @@ import 'package:sc_app/code_source.dart';
 import 'package:sc_app/editing.dart';
 import 'package:sc_app/editor.dart';
 import 'package:sc_app/env_model.dart';
+import 'package:sc_app/landing_model.dart';
+import 'package:sc_app/landing_source.dart';
 import 'package:sc_app/main.dart';
 import 'package:sc_app/model.dart';
 import 'package:sc_app/private_model.dart';
@@ -53,6 +55,11 @@ AppModel appOf({
     changes: ChangesModel(s, clock: fixedClock, onEvent: onEvent),
     branches: BranchesModel(s, clock: fixedClock, onEvent: onEvent),
     agents: AgentsModel(a, s, clock: fixedClock, onEvent: onEvent),
+    landing: LandingModel(
+      FakeLandingSource(),
+      clock: fixedClock,
+      onEvent: onEvent,
+    ),
     environment: EnvModel(c, clock: fixedClock, onEvent: onEvent),
     imports: ImportsModel(a, clock: fixedClock, onEvent: onEvent),
     private: PrivateModel(

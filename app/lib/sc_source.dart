@@ -415,6 +415,8 @@ class CliScSource implements ScSource {
     'agent': {'list', 'show', 'harnesses'},
     'origins': {'list'},
     'private': {'status'},
+    // How it stands, alone; every other word after it does something.
+    'queue': {null, '--json'},
   };
 
   static bool _onlyReads(List<String> args) =>
