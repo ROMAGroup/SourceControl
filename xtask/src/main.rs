@@ -1168,6 +1168,40 @@ mod tests {
         assert_eq!(jobs, needs);
     }
 
+    /// The Windows run after a merge names the parts too. One left out would
+    /// be tested there by nobody, and the run would be green.
+    #[test]
+    fn the_windows_run_has_every_part_once() {
+        let text = include_str!("../../.github/workflows/platforms.yml").replace("\r\n", "\n");
+        let lists: Vec<&str> = text
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("parts: [")?.strip_suffix(']'))
+            .collect();
+        let [jobs] = lists[..] else {
+            panic!("one list of parts, not {lists:?}");
+        };
+        let mut run: Vec<&str> = jobs.split([',', ' ']).filter(|p| !p.is_empty()).collect();
+        run.sort_unstable();
+        let mut parts = super::Part::ALL.map(|(name, _)| name).to_vec();
+        parts.sort_unstable();
+        assert_eq!(run, parts);
+        // Every step after the parts isn't a test of the workspace, and runs in
+        // the job whose parts start with this one: #162 came with a step that
+        // would have run in all four.
+        let job = text.split_once("\n  test:\n").unwrap().1;
+        let job = job.split_once("\n  app:\n").unwrap().0;
+        let after = job.split_once("- name: cargo xtask check").unwrap().1;
+        let steps: Vec<&str> = after.split("\n      - ").skip(1).collect();
+        assert!(steps.len() >= 4, "{steps:?}");
+        for step in steps {
+            let asks = step.lines().find_map(|l| l.strip_prefix("        if: "));
+            let only = "&& startsWith(matrix.parts, 'unit') }}";
+            assert!(asks.is_some_and(|a| a.ends_with(only)), "{step}");
+        }
+        let first = jobs.split(',').filter(|j| j.trim().starts_with("unit"));
+        assert_eq!(first.count(), 1, "{jobs}");
+    }
+
     /// Found in review (RV96-40): a step that could not run ended in success.
     #[test]
     fn what_did_not_run_is_no_success() {
