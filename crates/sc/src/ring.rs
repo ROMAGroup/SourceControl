@@ -723,6 +723,59 @@ pub struct Choice {
     pub keep: Vec<String>,
     /// The rest of those go too.
     pub with_theirs: bool,
+    /// Only if the person named has this key now, or nobody has that name. What
+    /// someone agreed to was about that one.
+    pub instead_of: Option<Holder>,
+}
+
+/// Who has a name among those who can read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Holder {
+    /// Nobody.
+    Nobody,
+    /// Whoever has this key.
+    Key(Person),
+}
+
+impl std::str::FromStr for Holder {
+    type Err = RingError;
+    fn from_str(s: &str) -> Result<Holder> {
+        match s.trim() {
+            "nobody" => Ok(Holder::Nobody),
+            s => Person::read(s).map(Holder::Key),
+        }
+    }
+}
+
+impl Choice {
+    /// Refuses when `name` is not whom the person was asked about.
+    fn is_about(&self, ring: &Ring, name: &str) -> Result<()> {
+        let now = ring
+            .members
+            .get(name)
+            .map_or(Holder::Nobody, |m| Holder::Key(m.key));
+        match self.instead_of {
+            Some(h) if h != now => Err(bad(format!(
+                "nothing was changed: who can read the private files is another list by now, and {name} there is {}. Look at it again first",
+                match now {
+                    Holder::Nobody => "nobody".into(),
+                    Holder::Key(k) => format!("whoever has the key {k}"),
+                }
+            ))),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// What letting someone in or taking someone out would do.
+#[derive(Debug, Clone, Serialize)]
+pub struct Foreseen {
+    /// The key that has the name now.
+    pub had: Option<Person>,
+    /// It is there already: nothing would change.
+    pub same: bool,
+    /// Who would go along, each with their key and on whose word they are there.
+    pub along: BTreeMap<String, (Person, Vec<String>)>,
 }
 
 impl Kept {
@@ -958,6 +1011,7 @@ impl Kept {
     /// key for a name takes the place of the old one: that one may be lost, so
     /// whoever has it reads nothing new.
     pub fn with(&self, me: &Me, name: &str, who: Person, choice: &Choice) -> Result<Ring> {
+        choice.is_about(&self.ring, name)?;
         if let Some(other) = self.ring.name_of(who).filter(|n| *n != name) {
             return Err(bad(format!("{other} has that key here")));
         }
@@ -979,6 +1033,7 @@ impl Kept {
 
     /// The next ring without one of them, and with a new key for what follows.
     pub fn without(&self, me: &Me, name: &str, choice: &Choice) -> Result<Ring> {
+        choice.is_about(&self.ring, name)?;
         let Some(member) = self.ring.members.get(name) else {
             // Who has a second key can take the first out with it, and stay.
             let was = self.out.values().filter(|(n, _)| n == name);
@@ -1001,6 +1056,35 @@ impl Kept {
         let mut r = self.again()?;
         self.take_out(me, &mut r, gone, name, choice)?;
         Ok(r)
+    }
+
+    /// What [`Kept::with`] would do for `who`, or [`Kept::without`] for nobody.
+    /// The same code answers, with everybody going who would.
+    pub fn foresee(
+        &self,
+        me: &Me,
+        name: &str,
+        who: Option<Person>,
+        choice: &Choice,
+    ) -> Result<Foreseen> {
+        let all = Choice {
+            with_theirs: true,
+            ..choice.clone()
+        };
+        let then = match who {
+            Some(who) => self.with(me, name, who, &all)?,
+            None => self.without(me, name, &all)?,
+        };
+        let had = self.ring.members.get(name).map(|m| m.key);
+        let gone = self.ring.members.iter();
+        let gone = gone.filter(|(n, m)| *n != name && !then.has(m.key));
+        Ok(Foreseen {
+            had,
+            same: who.is_some() && had == who,
+            along: gone
+                .map(|(n, m)| (n.clone(), (m.key, self.ring.word(m))))
+                .collect(),
+        })
     }
 
     /// Takes the key `gone` out of `r`, and with it everybody who is there on
@@ -1152,12 +1236,14 @@ mod tests {
         Choice {
             keep: names.iter().map(|n| n.to_string()).collect(),
             with_theirs: false,
+            instead_of: None,
         }
     }
 
     const ALL: Choice = Choice {
         keep: Vec::new(),
         with_theirs: true,
+        instead_of: None,
     };
 
     /// Lets each of `more` in, one after the other: (who does it, name, whom).
@@ -1630,6 +1716,7 @@ mod tests {
         assert!(matches!(&r, RingError::Others(o) if o.len() == 1 && o[0].0 == "zoe"));
         let both = Choice {
             with_theirs: true,
+            instead_of: None,
             ..keep(&["cy"])
         };
         let r = after(&k, k.without(&bob, "mal", &both).unwrap(), &bob);

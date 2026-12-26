@@ -1199,6 +1199,7 @@ dependencies = [
  "rustix",
  "rustls",
  "rustls-native-certs",
+ "sc-rights",
  "serde",
  "serde_json",
  "sha2",
@@ -1237,6 +1238,14 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
+]
+
+[[package]]
+name = "sc-rights"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
