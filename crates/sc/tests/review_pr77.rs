@@ -2,9 +2,12 @@
 //! #77: a path that reaches the repository through a linked folder must name
 //! the private file even when the folder it ends in does not exist yet.
 
+#[cfg(unix)]
 use std::fs;
+#[cfg(unix)]
 use std::path::Path;
 
+#[cfg(unix)]
 fn sc(dir: &Path, args: &[&str]) -> String {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_sc"))
         .current_dir(dir)

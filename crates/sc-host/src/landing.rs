@@ -180,9 +180,10 @@ impl Conn {
                 commit,
                 onto,
                 note,
+                vouch,
             } => {
                 self.on(s, &repository, Push, move |r, by| {
-                    r.queue_put(&branch, &commit, &onto, &note, by)
+                    r.queue_put(&branch, &commit, &onto, &note, by, vouch)
                 })
                 .await
             }

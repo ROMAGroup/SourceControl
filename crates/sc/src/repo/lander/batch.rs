@@ -540,6 +540,13 @@ impl Lander {
             let Some(e) = table.entry(s.entry).filter(|e| e.why.is_some()) else {
                 continue;
             };
+            // It tests that again, on what is named there: only what whoever
+            // signed for may, on this branch's own past.
+            let ours = self.hub.is_ancestor(&s.failed_on, tip)?;
+            if !ours || self.not_allowed(e, tip)?.is_some() {
+                self.given_up.insert(e.id);
+                continue;
+            }
             // Written down before it runs: a search that takes the lander
             // with it is not begun again by the next one.
             if new {

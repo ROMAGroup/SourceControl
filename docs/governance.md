@@ -19,6 +19,7 @@ freeze     main  2026-12-20  2027-01-05   # nothing lands on main (UTC days, inc
 hold                               # legal hold: no branch may be rewound
 check      tests  cargo test --workspace   # must pass before anything lands on a protected branch
 runner     ci     <public key hex> # who may sign check results, from `sc runner keygen`
+queuer     claude <public key hex> # who may put branches in the landing queue, from `sc queue keygen`; without a line, or with `*`, everyone who can write there
 integrity  strict                  # strict (default), review or off: see integrity.md
 tests      qa/**                   # extra places that hold tests
 holdout    hidden-tests/**         # held-out tests: always run from the protected branch
@@ -28,7 +29,8 @@ audit      secrets builtin:secrets # an audit or red team: see audits.md
   private file is refused. Everyone the rules bind can then read them, with
   or without the vault key.
 - `check`, `runner`, `integrity`, `tests` and `holdout` are explained in
-  [integrity.md](integrity.md). `audit` is explained in [audits.md](audits.md).
+  [integrity.md](integrity.md). `audit` is explained in [audits.md](audits.md),
+  `queuer` in [queue.md](queue.md#who-may-put-a-branch-in-line).
 - Globs work as in `.sc-visibility` ([what they
   mean](security/data-placement.md#what-a-pattern-means)). They ignore case,
   so `Build/` cannot dodge a `build/` rule. `**` alone names every file. A
@@ -78,6 +80,7 @@ path that judges a change asks for the result (`Repo::branch_rules`).
 | `check` | All of both, `main`'s first. The same name with another command is another check, and both run. |
 | `audit` | The same. The same name and command runs once and blocks at the lower severity, with `main`'s timeout. |
 | `runner` | The signer must be in both lists, with the same key. On a branch `main` neither protects nor has frozen today, the branch's own list alone, if it has one. |
+| `queuer` | Every file that has such a line must name the key (or say `*`). |
 | `tests`, `holdout`, and the scripts `check` and `audit` lines name | Both add findings and protection. On a branch `main` protects, or has frozen today, only `main`'s decide what a replay puts back, what comes from the target branch and what audits skip: `tests src/**` in the other file would test the old code. |
 | Protected and frozen at once | The freeze decides what must match the approval: everything, not only the protected paths. So a push asks the approvers of every file that guards the branch about every changed path. |
 

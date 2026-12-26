@@ -5,6 +5,7 @@
 
 use sc::integrity::{FileChange, Level, analyze};
 use std::fs;
+#[cfg(unix)]
 use std::path::Path;
 
 const RS: &str = "#[test]\nfn total_adds() {\n    assert_eq!(total(&[1, 2]), 3);\n}\n";

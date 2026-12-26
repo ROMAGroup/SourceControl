@@ -230,7 +230,7 @@ const QUEUE: &str = "a landing queue that no repository can have";
 
 impl Answer for QueueEntry {
     fn heard(self) -> Result<Self, &'static str> {
-        let mut e = self.cleaned().map_err(|_| QUEUE)?;
+        let mut e = self.shown().map_err(|_| QUEUE)?;
         e.by = by(&e.by);
         Ok(e)
     }
@@ -360,6 +360,20 @@ mod tests {
 
     fn heard<T: Answer>(v: Value) -> Result<T, &'static str> {
         serde_json::from_value::<T>(v).unwrap().heard()
+    }
+
+    /// T600: who signed is a host's word, so it is a name or it is not said.
+    #[test]
+    fn t600_who_signed_is_a_name() {
+        let entry = |who: &str| {
+            json!({ "id": 1, "branch": "b", "commit": "a".repeat(64), "onto": "main",
+                "by": {}, "added": 1, "turn": 1, "state": "waiting", "signed_by": who })
+        };
+        let said = |who: &str| heard::<QueueEntry>(entry(who)).unwrap().signed_by;
+        assert_eq!(said("ann").as_deref(), Some("ann"));
+        for bad in ["\u{1b}[2Jann", "ann\nbob", "", "\u{202e}ann"] {
+            assert_eq!(said(bad), None, "{bad:?}");
+        }
     }
 
     /// T410: words lose what does harm and nothing else; data is refused, never

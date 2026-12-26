@@ -6,11 +6,15 @@
 //! Threat model: the attacker is the vault's storage (T5). It controls the
 //! vault directory and its `<vault>.*` siblings, not the client's own files.
 
+#[cfg(unix)]
 use sc::crypto::Key;
+#[cfg(unix)]
 use sc::vault::{Vault, VaultError};
 use std::fs;
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
 fn vault_with(data: &[u8]) -> (tempfile::TempDir, PathBuf, Key) {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path().join("v");
@@ -19,10 +23,12 @@ fn vault_with(data: &[u8]) -> (tempfile::TempDir, PathBuf, Key) {
     (d, dir, k)
 }
 
+#[cfg(unix)]
 fn rolled_back<T>(r: Result<T, VaultError>) -> bool {
     matches!(r, Err(VaultError::RolledBack { .. }))
 }
 
+#[cfg(unix)]
 fn copy_tree(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
     for e in fs::read_dir(from).unwrap() {
@@ -36,6 +42,7 @@ fn copy_tree(from: &Path, to: &Path) {
     }
 }
 
+#[cfg(unix)]
 fn setup_err<T>(r: Result<T, VaultError>) -> bool {
     matches!(r, Err(VaultError::Setup(_)))
 }

@@ -7,9 +7,10 @@ back with the reason. Nobody rebases, waits or watches.
 
 Code: `crates/sc/src/repo/queue.rs` (the line), `repo/lander.rs` (what works
 through it), `cli_queue.rs`. Tests: `crates/sc/tests/queue.rs` and `queue_batch.rs`,
-attacks in `redteam_queue.rs`, `redteam_batch.rs` and `redteam_queue_box.rs`. Over the network: `remote/landing.rs`,
+attacks in `redteam_queue.rs`, `redteam_batch.rs`, `redteam_queue_box.rs` and
+`redteam_who.rs`. Over the network: `remote/landing.rs`,
 `crates/sc-host/src/landing.rs`, tests in `crates/sc-host/tests/landing.rs`. Threats T200 to
-T214 and T363 to T365 in [security/threat-model.md](security/threat-model.md). Why this
+T214, T363 to T365 and T600 in [security/threat-model.md](security/threat-model.md). Why this
 and not something else:
 [security/research/landing-queue.md](security/research/landing-queue.md).
 
@@ -44,12 +45,49 @@ People only: `sc queue first 12`, `sc queue pause --reason "..."`,
 `sc queue resume`. `--json` works everywhere (`sc.queue/1`), `--onto` names
 another branch than `main`.
 
-In the app it is the Landing screen ([app/README.md](../app/README.md)).
+In the app it is the Landing screen ([app/README.md](../app/README.md)). (It
+signs with the key that `SC_QUEUER_KEY_FILE` names where it was started.)
 
 The queue needs a shared repository (`sc init --bare`) whose rules have at
 least one `check` or `audit` line: without one nothing would be proven.
 Where the rules list runners, start it as one of them:
 `sc queue run --as ci --runner-key <file>`. An agent cannot.
+
+## Who may put a branch in line
+Putting a branch in line makes another computer run its code. Usually whoever
+can write to the shared repository may do that (on a host: who has `push`).
+`queuer` lines in `main`'s `.sc-governance` leave it to the people and agents
+they name:
+```text
+queuer ann     <public key hex>    # a person or an agent, by key
+queuer claude  <public key hex>
+queuer *                           # or: everyone who can write there, as with no line
+```
+`sc queue keygen <file> --as <name>` makes a key and prints its line. Then
+`sc queue add --key <file>`, or `SC_QUEUER_KEY_FILE`, signs for that commit of
+that branch, onto that branch, in this repository, and for nothing else.
+
+- **The lander looks at the signature before all else,** by the rules on the
+  branch at that moment (`main`'s, and its own where it has some), never by
+  those of the branch in line: not at the name, nor at what the record says. So
+  does a host, before it takes anything into the line. An entry that nobody
+  named signed is sent back as `not-allowed`: none of its files come to the
+  lander's bench, and nothing of it is merged or run. Whoever may can put the
+  same commit in line.
+- **Who it was:** `sc queue` shows the name of the key that signed, or
+  `(not signed)`; in `--json` it is `signed_by`. `by` is what somebody said.
+- **An agent has a key of its own,** unlike a runner's or an approver's: it
+  only says "test this". What lands is decided by the checks, approvals and
+  other rules as before.
+- **Taking a line out ends that key's use,** for what waits too, also while it
+  is tested. Until then a signature holds: somebody who can write there can put
+  back what you took out of the line. Write the first line while nothing waits,
+  or put it in line again: what is there unsigned is sent back.
+- **It is as strong as what guards the rules.** Where `main` is not protected
+  (`branch main`), whoever may push to it can change these lines. And whoever
+  can change the shared folder's files by hand, past `sc`, can move `main`
+  itself to other rules ([T55](security/threat-model.md)): against them only a
+  host helps, where nobody has the folder.
 
 ## On a host
 Where the shared repository is on [a host](host.md), all of the above works
@@ -180,6 +218,14 @@ exit 1`, a `.cmd` file or a program of your own.
 A test can have Windows ask you for an administrator's rights, in a window of
 its own. Say no: with a yes it can do all.
 
+**Why there is no whole one yet.** Windows' own containers (AppContainer) do
+stop reading and the network, and an ordinary account can make one. But in one,
+with or without `LPAC`, nothing may open `NUL` (tried on Windows Server 2025,
+2026-12-26: even `echo x> nul` is refused). Cargo, Git and Rust's own
+`Command::output` open it, so none of them starts a program there, and a check
+could build nothing. What is left needs an administrator: an account of its own
+for the tests, with a firewall rule.
+
 ## What happens to an entry
 1. **Can it land at all?** Locks, freezes, `agent-deny` and approvals are
    looked at first, before any time is spent on tests. One that waits for a
@@ -265,9 +311,10 @@ one that edits or weakens a test which a change ahead of it brought.
 
 `sc verify` also runs the tests as they were before a change, so that a new
 helper cannot switch them off. Of several changes that all touch tests, the end
-is tested up to three times more, each time without what some of them changed
-there: of any two, the later one's helpers are gone at least once while the
-earlier one's tests run. Eight that each bring tests take 5 runs instead of 16.
+is tested again for each of them but the last, without what those behind it
+changed there: so each one's tests run once with no later helper about, not two
+that only together hide something either. Eight that each bring tests take 9 runs
+instead of 16; changes that touch no tests take none of these.
 
 Checks and audits judge what lands together. So a change that only passes with
 its neighbour lands with it, as it would as one branch, where one by one it
@@ -367,6 +414,7 @@ The queue is as public as the shared repository, so:
 - **Names are what people say they are** (T56): an agent that calls itself
   someone else, or uses another branch name, gets around the limits meant for
   agents. They keep honest agents from wasting the machine. What lands is
-  decided by the rules, not by these.
+  decided by the rules, not by these. Who may put a branch in line can be left
+  to [a key](#who-may-put-a-branch-in-line) instead.
 - Two merge commits per landing when `main` had moved: one that was tested,
   one that lands it.

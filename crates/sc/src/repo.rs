@@ -1333,6 +1333,8 @@ pub struct Repo {
     bare: bool,
     /// Directory objects already read (and checked) in this process.
     nodes: std::sync::Mutex<shape::Kept<Tree>>,
+    /// Scripts found in whole directories ([`Repo::named_below`]).
+    named: std::sync::Mutex<shape::Kept<Vec<(String, String)>>>,
     /// What is known of whole directories (`repo/shape.rs`).
     shapes: std::sync::Mutex<HashMap<String, shape::Shape>>,
     /// Commit generations (`repo/graph.rs`).
@@ -1421,7 +1423,7 @@ pub(crate) struct Scratch {
 
 impl Scratch {
     /// An empty copy in `top`, without a sandbox.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn new(top: PathBuf) -> Scratch {
         let at = top.join("copy");
         fs::create_dir_all(&at).unwrap();
@@ -1512,6 +1514,7 @@ impl Repo {
             commits: Default::default(),
             bare: false,
             nodes: Default::default(),
+            named: Default::default(),
             shapes: Default::default(),
             graph: Default::default(),
             rules: Default::default(),
@@ -1612,6 +1615,7 @@ impl Repo {
             commits: Default::default(),
             bare: cfg.bare,
             nodes: Default::default(),
+            named: Default::default(),
             shapes: Default::default(),
             graph: Default::default(),
             rules: Default::default(),
@@ -5502,26 +5506,52 @@ impl Repo {
     }
 
     /// The files of `tree` that `scripts` name, with their blobs. Folders that
-    /// can have none are not read: `sc evidence` asks this of each commit.
+    /// can have none are not read, and what was found in one is remembered:
+    /// `sc evidence` asks this of each commit, and most folders are the same.
+    /// (A name with a `\` that leads out of its folder again is a file of no
+    /// command: it can go unseen.)
     fn files_named(&self, tree: &str, scripts: &[String]) -> Result<Vec<(String, String)>> {
+        let mut out = self.named_below(tree, "", 0, scripts)?;
+        out.sort();
+        Ok(out)
+    }
+
+    /// Of those, the ones in the folder `at` ("" or ending in `/`), which is
+    /// `tree`, by their names from there.
+    fn named_below(
+        &self,
+        tree: &str,
+        at: &str,
+        depth: usize,
+        scripts: &[String],
+    ) -> Result<Vec<(String, String)>> {
+        if depth > MAX_DEPTH {
+            return Err(RepoError::Corrupt(format!(
+                "tree {tree}: nested too deeply"
+            )));
+        }
+        let of = Governance::place_for(scripts, at);
+        let key = format!("{tree} {of}\0{}", scripts.join("\0"));
+        if let Some(known) = self.named.lock().expect("cache lock").get(&key) {
+            return Ok((**known).clone());
+        }
+        let node = self.read_tree_node(tree)?;
         let mut out = Vec::new();
-        let mut left = vec![(String::new(), tree.to_string())];
-        while let Some((at, id)) = left.pop() {
-            let node = self.read_tree_node(&id)?;
-            for (name, blob) in node.files {
-                let p = format!("{at}{name}");
-                if Governance::is_one_of(scripts, &p) {
-                    out.push((p, blob));
-                }
-            }
-            for (name, id) in node.dirs {
-                let p = format!("{at}{name}");
-                if Governance::may_be_below(scripts, &p) {
-                    left.push((format!("{p}/"), id));
-                }
+        for (name, blob) in node.files {
+            if Governance::is_one_of(scripts, &format!("{at}{name}")) {
+                out.push((name, blob));
             }
         }
-        out.sort();
+        for (name, id) in node.dirs {
+            let p = format!("{at}{name}");
+            if Governance::may_be_below(scripts, &p) {
+                let all = self.named_below(&id, &format!("{p}/"), depth + 1, scripts)?;
+                out.extend(all.into_iter().map(|(f, b)| (format!("{name}/{f}"), b)));
+            }
+        }
+        let kept = std::sync::Arc::new(out.clone());
+        let mut cache = self.named.lock().expect("cache lock");
+        cache.insert(key, kept, out.len());
         Ok(out)
     }
 
@@ -6326,9 +6356,10 @@ impl Repo {
     /// alone. [`Repo::verify`] on its end runs the tests as they were before
     /// all of them; the tests that one brings, and that a later one can
     /// switch off with a helper or a script of its own, are not among those.
-    /// So the end is tested again without what some of them changed among
-    /// the tests: of any two, the later one at least once while the earlier
-    /// one's are there. `chain` begins with the state before the first.
+    /// So the end is tested again with the tests as each of them left them,
+    /// but for the last: without what any behind it changed there, since two
+    /// can hide together what neither hides alone. `chain` begins with the
+    /// state before the first.
     fn keeps_new_tests(&self, chain: &[String], into: &str, v: Option<&Vault>) -> Result<bool> {
         let tip = self.branches()?.get(into).cloned();
         let gov = self.branch_rules(into, tip.as_deref(), v)?;
@@ -6348,19 +6379,13 @@ impl Repo {
             .into_iter()
             .filter(|(p, _)| gov.is_holdout(p))
             .collect();
-        // Two numbers that differ, differ first (from the top) in a bit the
-        // larger one has.
-        let bits = usize::BITS - (changed.len() - 1).leading_zeros();
-        for bit in 0..bits {
-            let mut snap = end.clone();
-            snap.retain(|p, _| !gov.is_holdout(p));
-            // The last one's first: a file that two changed goes back to
-            // where it was before both.
-            for (i, files) in changed.iter().enumerate().rev() {
-                if i >> bit & 1 == 1 {
-                    turn_back(&mut snap, files.clone());
-                }
-            }
+        let mut less = end.clone();
+        less.retain(|p, _| !gov.is_holdout(p));
+        // The last one's first: a file that two changed goes back to where it
+        // was before both.
+        for files in changed.into_iter().skip(1).rev() {
+            turn_back(&mut less, files);
+            let mut snap = less.clone();
             put_over(&mut snap, held.clone());
             let copy = self.scratch("verify")?;
             self.export(&snap, &copy.at, v)?;
@@ -10101,6 +10126,78 @@ mod own_tests {
         );
         // It can be anywhere, so all is read.
         found(&["*/run.sh"]).unwrap_err();
+    }
+
+    /// Remembered or not, the scripts are those that the rules' own reading of
+    /// each path names: in trees made at random, whose folders are the same in
+    /// many places and have names that read as more than one.
+    #[test]
+    fn remembered_scripts_are_those_that_are_there() {
+        let d = tempfile::tempdir().unwrap();
+        let r = Repo::init(&d.path().join("r")).unwrap();
+        let mut n = 7u64;
+        let mut pick = |of: usize| {
+            n = n
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (n >> 33) as usize % of
+        };
+        // (None that leads out of the folder it is in: what is below such a
+        // one is no file that a command could run by a name of the rules.)
+        let names = ["a", "B", "tools", "x\\..", "a\\b"];
+        let files = ["run.sh", "RUN.sh", "a.sh", "x\\..\\run.sh", "tools\\a.sh"];
+        let rules = [
+            "run.sh",
+            "a/run.sh",
+            "tools/a/run.sh",
+            "a/b/run.sh",
+            "*/run.sh",
+            "*/a.sh",
+            "*/tools/a.sh",
+            "*/a/b/run.sh",
+            "a*/run.sh",
+            "b/a.sh",
+        ];
+        // Each folder with all paths below it.
+        let mut made: Vec<(String, Vec<String>)> = vec![];
+        for i in 0..60usize {
+            let mut t = Tree {
+                files: BTreeMap::new(),
+                dirs: BTreeMap::new(),
+            };
+            let mut paths = vec![];
+            for _ in 0..=pick(2) {
+                let f = files[pick(files.len())];
+                if t.files.insert(f.into(), "b".repeat(64)).is_none() {
+                    paths.push(f.to_string());
+                }
+            }
+            for _ in 0..if i < 5 { 0 } else { pick(4) } {
+                let (name, (id, below)) = (names[pick(names.len())], &made[pick(made.len())]);
+                if !t.dirs.contains_key(name) {
+                    t.dirs.insert(name.into(), id.clone());
+                    paths.extend(below.iter().map(|p| format!("{name}/{p}")));
+                }
+            }
+            let full = framed("tree", &serde_json::to_vec(&t).unwrap());
+            let id = crypto::hex(blake3::hash(&full).as_bytes());
+            r.write_in_order(&[(id.clone(), full)]).unwrap();
+            if paths.len() < 3000 {
+                made.push((id, paths));
+            }
+        }
+        for _ in 0..60 {
+            let some: Vec<String> = (0..=pick(3))
+                .map(|_| rules[pick(rules.len())].into())
+                .collect();
+            for (id, paths) in &made {
+                let all = r.files_named(id, &some).unwrap();
+                let all: BTreeSet<_> = all.into_iter().map(|(p, _)| p).collect();
+                let named = paths.iter().filter(|p| Governance::is_one_of(&some, p));
+                assert_eq!(all, named.cloned().collect(), "{some:?}");
+            }
+        }
+        assert!(!r.named.lock().unwrap().is_empty());
     }
 }
 

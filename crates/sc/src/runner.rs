@@ -522,8 +522,8 @@ impl Live {
             std::thread::sleep(Duration::from_millis(50));
         }
         if let Some(c) = locked(&self.child).as_mut() {
-            // The program is below the one that made its sandbox, and would go
-            // on without it. (Only while that one is there it is known which.)
+            // Only while the first program is there it is known what is below
+            // it ([`into`]).
             if matches!(c.try_wait(), Ok(None)) {
                 kill_below(c.id());
             }
@@ -547,7 +547,7 @@ impl Live {
     fn start(&self, step: &str, first: &Order) -> Result<impl BufRead + use<>> {
         let io = |e: io::Error| bad(e.to_string());
         let mut c = started::program(&self.apart.me);
-        // That one waits until it is in its group, and becomes the rest.
+        // That one waits until it is in its group, and stays above the rest.
         c.args(["agent", "runner", "into", "--"]);
         c.args(self.apart.line(&self.dir, step)?);
         self.apart.set(&mut c, &self.dir);
@@ -598,26 +598,59 @@ impl Live {
     }
 }
 
-/// Ends the programs that `pid` started itself.
+/// Ends the programs that `pid` started, those that they started, and so on,
+/// until there is none; for ten seconds at most.
 #[cfg(target_os = "linux")]
 fn kill_below(pid: u32) {
-    let up = pid.to_string();
+    use rustix::process::{Pid, Signal, kill_process};
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let all = below(pid);
+        if all.is_empty() || Instant::now() > until {
+            return;
+        }
+        for id in all {
+            let _ = Pid::from_raw(id).map(|id| kill_process(id, Signal::KILL));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The programs below `pid` that did not end yet.
+#[cfg(target_os = "linux")]
+fn below(pid: u32) -> Vec<i32> {
+    let mut by_parent: HashMap<i32, Vec<(i32, bool)>> = HashMap::new();
     for p in fs::read_dir("/proc").into_iter().flatten().flatten() {
         let Some(id) = p.file_name().to_str().and_then(|n| n.parse().ok()) else {
             continue;
         };
-        // `ID (NAME) STATE PARENT ...`, and a name may have anything in it.
         let stat = fs::read_to_string(p.path().join("stat")).unwrap_or_default();
-        let after = stat.rsplit_once(')').map_or("", |(_, after)| after);
-        if after.split_whitespace().nth(1) == Some(&up)
-            && let Some(id) = rustix::process::Pid::from_raw(id)
-        {
-            let _ = rustix::process::kill_process(id, rustix::process::Signal::KILL);
+        if let Some((up, over)) = parent_of(&stat) {
+            by_parent.entry(up).or_default().push((id, over));
         }
     }
+    let (mut all, mut todo) = (vec![], vec![pid as i32]);
+    while let Some(up) = todo.pop() {
+        for (id, over) in by_parent.remove(&up).unwrap_or_default() {
+            todo.push(id);
+            all.extend((!over).then_some(id));
+        }
+    }
+    all
 }
 #[cfg(not(target_os = "linux"))]
 fn kill_below(_pid: u32) {}
+
+/// Who started a program, and whether it is over, by its `/proc/ID/stat`:
+/// `ID (NAME) STATE PARENT ...`, and a name may have anything in it.
+#[cfg(target_os = "linux")]
+fn parent_of(stat: &str) -> Option<(i32, bool)> {
+    let words: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+    // One whose first thread has ended says `Z` as well, while others go on.
+    let threads = words.get(17).and_then(|n| n.parse().ok()).unwrap_or(0);
+    let over = matches!(words.first(), Some(&("Z" | "X"))) && threads < 2;
+    Some((words.get(1)?.parse().ok()?, over))
+}
 
 /// How this program starts another one for a run.
 #[derive(Clone)]
@@ -668,6 +701,10 @@ impl Apart {
     /// Ends the commands that a run in `dir` left; with `clear` also takes away
     /// what nobody wants of it ([`tidy`]). A minute at most.
     fn tidy(&self, dir: &Path, clear: bool) {
+        self.tidy_in(Duration::from_secs(60), dir, clear);
+    }
+
+    fn tidy_in(&self, most: Duration, dir: &Path, clear: bool) {
         let step = if clear { "clear" } else { "end" };
         let Ok(line) = self.line(dir, step) else {
             return;
@@ -679,7 +716,7 @@ impl Apart {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         let Ok(mut c) = c.spawn() else { return };
-        let until = Instant::now() + Duration::from_secs(60);
+        let until = Instant::now() + most;
         while matches!(c.try_wait(), Ok(None)) && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -713,24 +750,39 @@ fn clear_in(inside: &Path) {
 }
 
 /// The first thing that is started for a step of a run: hears that it is in
-/// its group, then becomes `command`.
-#[cfg(unix)]
-pub fn into(command: &[OsString]) -> io::Error {
+/// its group, then starts `command` and ends as that does. Whatever is left of
+/// it then ends too: Linux puts each program whose own starter is gone below
+/// this one, whatever it did to get away. That needs no control group, and no
+/// list that the run could have changed.
+#[cfg(target_os = "linux")]
+pub fn into(command: &[OsString]) -> io::Result<u8> {
+    use rustix::process::{Pid, WaitOptions, getpid, set_child_subreaper, wait};
     use std::os::fd::AsFd;
-    use std::os::unix::process::CommandExt;
     let Some((program, args)) = command.split_first() else {
-        return io::ErrorKind::InvalidInput.into();
+        return Err(io::ErrorKind::InvalidInput.into());
     };
     // One letter and no more: the rest is for what comes after.
     let mut b = [0u8];
-    let read = std::io::stdin()
-        .as_fd()
-        .try_clone_to_owned()
-        .and_then(|f| fs::File::from(f).read_exact(&mut b));
-    match read {
-        Ok(()) => started::program(program).args(args).exec(),
-        Err(e) => e,
-    }
+    let input = std::io::stdin().as_fd().try_clone_to_owned()?;
+    fs::File::from(input).read_exact(&mut b)?;
+    // (Any of its own would do; the number itself is not looked at.)
+    set_child_subreaper(Some(getpid()))?;
+    let its = started::program(program).args(args).spawn()?;
+    let first = Pid::from_child(&its);
+    let code = loop {
+        // Those that came here from below are waited for as well, or they
+        // would stay as numbers until the end.
+        match wait(WaitOptions::empty()) {
+            Ok(Some((p, s))) if p == first => {
+                let signal = s.terminating_signal().map(|n| 128 + n);
+                break s.exit_status().or(signal).unwrap_or(1);
+            }
+            Ok(_) | Err(rustix::io::Errno::INTR) => {}
+            Err(e) => return Err(e.into()),
+        }
+    };
+    kill_below(std::process::id());
+    Ok(u8::try_from(code).unwrap_or(1))
 }
 
 /// In a run's folder: all that its programs see of it. What is beside it is
@@ -1589,6 +1641,68 @@ mod tests {
         let long = format!("{}\nthe last\n", "x".repeat(100_000));
         fs::write(t.path().join(ERRORS), long).unwrap();
         assert!(live.last_words().to_string().contains("the last"));
+    }
+
+    /// The program that ends what a run left can itself be held up: it, and
+    /// what it started, are ended after a while, and the runner goes on.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn t468_a_clean_up_that_hangs_is_ended() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        fs::create_dir(t.path().join(IN)).unwrap();
+        let (me, ids) = (t.path().join("hangs"), t.path().join("ids"));
+        let script = format!(
+            // One that it started, and one that this one started.
+            "#!/bin/sh\nsetsid sh -c 'sleep 600 & echo $! > \"$0\"; wait' '{0}.below' &\n\
+             while ! [ -s '{0}.below' ]; do sleep 0.01; done\n\
+             echo $$ $! $(cat '{0}.below') $1 $2 $3 > '{0}'\nsleep 600\n",
+            ids.display()
+        );
+        fs::write(&me, script).unwrap();
+        fs::set_permissions(&me, fs::Permissions::from_mode(0o700)).unwrap();
+        let apart = Apart { me, hide: None };
+        let began = Instant::now();
+        // (Time enough to start it, on a slow computer too.)
+        apart.tidy_in(Duration::from_secs(3), t.path(), true);
+        let took = began.elapsed();
+        assert!(took >= Duration::from_secs(3), "it hangs: {took:?}");
+        assert!(took < Duration::from_secs(50), "{took:?}");
+        let said = fs::read_to_string(ids).unwrap();
+        let (ids, step) = said.trim().split_once(" agent ").unwrap();
+        assert_eq!((step, ids.split(' ').count()), ("runner clear", 3));
+        for id in ids.split(' ') {
+            let state = || fs::read_to_string(format!("/proc/{id}/stat")).unwrap_or_default();
+            let over = |s: String| s.is_empty() || s.contains(") Z ");
+            assert!(over(state()), "{}", state());
+        }
+    }
+
+    /// T468: a program goes on until its last thread has ended.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn t468_a_program_without_its_first_thread_goes_on() {
+        let stat = |state: &str, threads: u32| {
+            format!("7 (a) Z 1 (b)) {state} 5 7 7 0 -1 4 0 0 0 0 0 0 0 0 20 0 {threads} 0 9 0")
+        };
+        assert_eq!(parent_of(&stat("S", 1)), Some((5, false)));
+        assert_eq!(parent_of(&stat("Z", 1)), Some((5, true)));
+        assert_eq!(parent_of(&stat("X", 0)), Some((5, true)));
+        assert_eq!(parent_of(&stat("Z", 2)), Some((5, false)));
+        assert_eq!(parent_of(""), None);
+        // Where the system says how many: this test has a thread of its own.
+        let me = fs::read_to_string("/proc/self/stat").unwrap();
+        let n: u32 = me
+            .rsplit_once(')')
+            .unwrap()
+            .1
+            .split_whitespace()
+            .nth(17)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let all = fs::read_dir("/proc/self/task").unwrap().count();
+        assert!(n > 1 && n.abs_diff(all as u32) < 8, "{n} {all}");
     }
 
     /// What is kept goes after its days, and the oldest when there are many.

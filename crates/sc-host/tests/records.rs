@@ -11,6 +11,7 @@ mod years;
 use hosted::*;
 use sc::crypto::Key;
 use sc::gov::{Approval, CheckRecord, CheckRun, public_key_hex};
+use sc::host::HostError;
 use sc::packet::{Frame, Kind};
 use sc::remote::{Remote, RemoteError};
 use sc::repo::{By, CommitOpts, Far, Records, Repo};
@@ -897,14 +898,25 @@ fn t392_large_requests_wait_for_their_turn_and_small_ones_do_not() {
     let a = fresh(&w.work.join("a"), "check tests true\n");
     let all = offline(&a, 600, 400);
     w.far(&w.ada).push(&a, "main").unwrap();
-    // Does it again, but `busies` times at most when the answer was that every
-    // turn is taken. A slow computer gets others too: the host lets go of one
-    // that is silent for too long, and a moment later still counts it.
+    // What passes by itself on a slow computer: a line that broke, as the host
+    // lets go of one that is silent for too long, that it still counts that one
+    // a moment later, and that it is busy. Anything else is an answer.
+    let passes = |e: &RemoteError| match e {
+        RemoteError::Host(HostError::Fault(f)) => {
+            matches!(f.kind, FaultKind::Busy | FaultKind::TooMuch)
+        }
+        RemoteError::Host(HostError::Strange(why)) => *why == "it closed the connection",
+        RemoteError::Host(_) => true,
+        _ => false,
+    };
+    // Does it again then, but `busies` times at most when the answer was that
+    // every turn is taken.
     let again = |mut busies: usize, what: &dyn Fn() -> Result<(), RemoteError>| {
         let until = std::time::Instant::now() + 40 * LONG;
         while let Err(e) = what() {
             let busy = usize::from(e.to_string().contains("busy"));
-            assert!(busy <= busies && std::time::Instant::now() < until, "{e:?}");
+            assert!(passes(&e) && busy <= busies, "{e:?}");
+            assert!(std::time::Instant::now() < until, "{e:?}");
             busies -= busy;
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -951,8 +963,10 @@ fn t392_large_requests_wait_for_their_turn_and_small_ones_do_not() {
     // for what follows. Then it asks again.
     let lock = |far: Remote, repo: &Repo, name: &str| {
         let until = std::time::Instant::now() + 40 * LONG;
-        while far.lock(repo, &[name.into()], "").is_err() {
-            assert!(std::time::Instant::now() < until);
+        while let Err(e) = far.lock(repo, &[name.into()], "") {
+            let gave_up = e.to_string().contains("still changing the repository");
+            assert!(gave_up || passes(&e), "{e:?}");
+            assert!(std::time::Instant::now() < until, "{e:?}");
         }
     };
     // A small one needs no turn. If it did, it would be told that all are taken.

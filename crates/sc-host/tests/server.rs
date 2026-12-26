@@ -1,5 +1,6 @@
 //! The host on the network, with honest clients and hostile ones.
 
+#[cfg(unix)]
 #[path = "hosted/exe.rs"]
 mod exe;
 mod hosted;

@@ -108,6 +108,20 @@ void main() {
     expect(find.textContaining('memory runs out'), findsOneWidget);
   });
 
+  testWidgets('one that nobody put in line who may says so', (tester) async {
+    final source = queued();
+    leave(
+      parse((j) {
+        final back = (j['recent']! as List).first as Map<String, Object?>;
+        back['why'] = {'kind': 'not-allowed', 'summary': 'x'};
+      }),
+      source,
+    );
+    await open(tester, source);
+    await tap(tester, 'queue:6');
+    expect(find.textContaining('nothing of it was run'), findsOneWidget);
+  });
+
   testWidgets('a lander without a sandbox is said to be one, while it works', (
     tester,
   ) async {

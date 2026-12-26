@@ -18,6 +18,7 @@
 use super::chain::{self, Chained};
 use super::locks::{clean, clean_by, clean_path, page, same_holder};
 use super::*;
+use crate::gov::{Queueing, Vouch};
 
 /// The queue's folder in the shared repository's `.sc/`.
 const QUEUE_DIR: &str = "queue";
@@ -87,7 +88,8 @@ impl Blocked {
 /// Why an entry was sent back.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Why {
-    /// `check-failed`, `check-killed`, `conflict`, `needs-person` or `refused`.
+    /// `check-failed`, `check-killed`, `conflict`, `needs-person`,
+    /// `not-allowed` or `refused`.
     pub kind: String,
     /// In words, with what to do.
     pub summary: String,
@@ -135,8 +137,15 @@ pub struct Entry {
     pub commit: String,
     /// The branch it is for.
     pub onto: String,
-    /// Who added it.
+    /// Who added it, as they say. [`Entry::signed_by`] is who it was.
     pub by: By,
+    /// The key of who put it in line, and their signature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vouch: Option<Vouch>,
+    /// Who that is, by the `queuer` lines of today, the signature checked.
+    /// Only in what is shown: from the record itself it is never believed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_by: Option<String>,
     /// Seconds since the Unix epoch.
     pub added: u64,
     /// The first line of that commit's message.
@@ -247,11 +256,17 @@ impl Entry {
         if !is_id(&self.commit) || !self.landed_as.as_deref().is_none_or(is_id) {
             return Err(bad("bad commit id"));
         }
+        let failed_on = self.why.as_ref().and_then(|w| w.failed_on.as_deref());
+        if !failed_on.is_none_or(is_id) {
+            return Err(bad("bad commit id"));
+        }
         let clash = self.why.as_ref().and_then(|w| w.clash.as_ref());
         if !clash.is_none_or(|c| c.landed_as.as_deref().is_none_or(is_id)) {
             return Err(bad("bad commit id"));
         }
         self.by = clean_by(&self.by);
+        self.signed_by = None;
+        self.vouch.take_if(|v| !v.is_whole());
         self.title = clean(&self.title, MAX_TITLE);
         self.note = clean(&self.note, MAX_NOTE);
         for l in [&mut self.needs, &mut self.flaky] {
@@ -266,6 +281,32 @@ impl Entry {
             w.files.iter_mut().for_each(|f| *f = clean_path(f));
         }
         Ok(self)
+    }
+}
+
+impl Entry {
+    /// [`Entry::cleaned`] for one that a host shows, with its word for who
+    /// signed.
+    pub(crate) fn shown(mut self) -> Result<Entry> {
+        let signed_by = self.signed_by.take();
+        let mut e = self.cleaned()?;
+        e.signed_by = signed_by.filter(|n| gov::check_person_name(n));
+        Ok(e)
+    }
+
+    /// Why nothing of it may run, if so, by the rules `gov` of the branch it
+    /// is for. `repository` is the shared one's id.
+    pub(super) fn not_allowed(&self, gov: &gov::Governance, repository: &str) -> Option<String> {
+        gov.refuses_queuer(self.vouch.as_ref(), &self.queueing(repository))
+    }
+
+    fn queueing<'a>(&'a self, repository: &'a str) -> Queueing<'a> {
+        Queueing {
+            repository,
+            commit: &self.commit,
+            branch: &self.branch,
+            onto: &self.onto,
+        }
     }
 }
 
@@ -433,7 +474,7 @@ impl QueueStatus {
         for t in &mut self.trying {
             t.check = clean(&t.check, MAX_NOTE);
         }
-        let each = |l: Vec<Entry>| l.into_iter().map(Entry::cleaned).collect::<Result<_>>();
+        let each = |l: Vec<Entry>| l.into_iter().map(Entry::shown).collect::<Result<_>>();
         (self.waiting, self.recent) = (each(self.waiting)?, each(self.recent)?);
         Ok(self)
     }
@@ -507,6 +548,8 @@ impl Table {
         match e.action.as_str() {
             "landed" => drop(self.failures.remove(&key)),
             "added" | "updated" if e.by.agent.is_none() => drop(self.failures.remove(&key)),
+            // Whoever put it there without a right to says nothing of it.
+            "sent-back" if (entry.why.as_ref()).is_some_and(|w| w.kind == NOT_ALLOWED) => {}
             "failed" | "sent-back" => {
                 let f = self.failures.entry(key).or_default();
                 (f.count, f.time) = (f.count.saturating_add(1), e.time);
@@ -656,6 +699,10 @@ pub struct QueueStatus {
     /// Set while the line stands still.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused: Option<Pause>,
+    /// Whether the rules name who may put a branch in line (`queuer`): then
+    /// [`Entry::signed_by`] says who did, and nothing else does.
+    #[serde(default)]
+    pub queuers_named: bool,
     /// Whether a lander is at work.
     pub running: bool,
     /// Whether that one runs the tests without a sandbox, with all rights of
@@ -857,6 +904,7 @@ impl Repo {
             commit: old.commit.clone(),
             onto: old.onto.clone(),
             by: old.by.clone(),
+            vouch: old.vouch.clone(),
             added: old.added,
             title: old.title.clone(),
             note: old.note.clone(),
@@ -970,6 +1018,22 @@ impl Repo {
         v: Option<&Vault>,
         shared_vault: Option<&Vault>,
     ) -> Result<Entry> {
+        self.queue_add_as(branch, onto, note, by, None, v, shared_vault)
+    }
+
+    /// [`Repo::queue_add`], signed with a queuer's key, as the rules of `onto`
+    /// ask where they name who may.
+    #[allow(clippy::too_many_arguments)]
+    pub fn queue_add_as(
+        &self,
+        branch: &str,
+        onto: &str,
+        note: &str,
+        by: &By,
+        key: Option<&crypto::Key>,
+        v: Option<&Vault>,
+        shared_vault: Option<&Vault>,
+    ) -> Result<Entry> {
         if branch == onto {
             return Err(RepoError::Usage(format!(
                 "put a branch in line for another one: {branch:?} for itself lands nothing"
@@ -979,16 +1043,57 @@ impl Repo {
         self.check_not_followed(onto)?;
         let store = self.queue_store()?;
         let s = store.as_ref().unwrap_or(self);
-        s.queue_can_land(onto, shared_vault)?;
+        let gov = s.queue_can_land(onto, shared_vault)?;
         let commit = self
             .branches()?
             .get(branch)
             .cloned()
             .ok_or_else(|| RepoError::Usage(format!("no branch named {branch:?} here")))?;
+        let vouch = s.vouch(key, branch, &commit, onto)?;
+        s.may_queue(&gov, vouch.as_ref(), branch, &commit, onto)?;
         if let Some(s) = &store {
             self.push(&s.root, branch, by, v, shared_vault)?;
         }
-        s.put_in_line(branch, &commit, onto, note, by)
+        s.put_in_line(&gov, branch, &commit, onto, note, by, vouch)
+    }
+
+    /// Signs with a queuer's key that `commit` of `branch` is to go in line
+    /// for `onto` in this repository, the shared one or a clone of it.
+    pub(crate) fn vouch(
+        &self,
+        key: Option<&crypto::Key>,
+        branch: &str,
+        commit: &str,
+        onto: &str,
+    ) -> Result<Option<Vouch>> {
+        let what = Queueing {
+            repository: &self.id,
+            commit,
+            branch,
+            onto,
+        };
+        let v = key.map(|k| Vouch::sign(k, &what)).transpose();
+        v.map_err(RepoError::Usage)
+    }
+
+    fn may_queue(
+        &self,
+        gov: &gov::Governance,
+        vouch: Option<&Vouch>,
+        branch: &str,
+        commit: &str,
+        onto: &str,
+    ) -> Result<()> {
+        let what = Queueing {
+            repository: &self.id,
+            commit,
+            branch,
+            onto,
+        };
+        match gov.refuses_queuer(vouch, &what) {
+            Some(why) => Err(RepoError::Governance(why)),
+            None => Ok(()),
+        }
     }
 
     /// [`Repo::queue_add`] for the host of a shared repository, where the
@@ -1000,10 +1105,11 @@ impl Repo {
         onto: &str,
         note: &str,
         by: &By,
+        vouch: Option<Vouch>,
     ) -> Result<Entry> {
         self.check_pushed(branch, commit, onto)?;
-        self.queue_can_land(onto, None)?;
-        self.put_in_line(branch, commit, onto, note, by)
+        let gov = self.queue_can_land(onto, None)?;
+        self.put_in_line(&gov, branch, commit, onto, note, by, vouch)
     }
 
     /// Whether `branch` is at `commit` here and can go onto `onto` at all.
@@ -1026,15 +1132,20 @@ impl Repo {
         }
     }
 
-    /// Puts a commit this repository, the shared one, has in its line.
+    /// Puts a commit this repository, the shared one, has in its line, if
+    /// its rules let whoever signed.
+    #[allow(clippy::too_many_arguments)]
     fn put_in_line(
         &self,
+        gov: &gov::Governance,
         branch: &str,
         commit: &str,
         onto: &str,
         note: &str,
         by: &By,
+        vouch: Option<Vouch>,
     ) -> Result<Entry> {
+        self.may_queue(gov, vouch.as_ref(), branch, commit, onto)?;
         let (s, commit) = (self, commit.to_string());
         let title = s.read_commit(&commit)?.message;
         let title = title.lines().next().unwrap_or_default().to_string();
@@ -1049,6 +1160,8 @@ impl Repo {
                 commit: commit.clone(),
                 onto: onto.into(),
                 by: by.clone(),
+                vouch: vouch.clone(),
+                signed_by: None,
                 added: now(),
                 title: clean(&title, MAX_TITLE),
                 note: clean(note, MAX_NOTE),
@@ -1072,7 +1185,14 @@ impl Repo {
             let mut replaced = None;
             if let Some(old) = t.waiting.values().find(same) {
                 if old.commit == commit {
-                    return Ok(old.clone());
+                    let mut old = old.clone();
+                    // Put there by someone without a right to: now it is theirs
+                    // who have it.
+                    if old.not_allowed(gov, &s.id).is_some() {
+                        (old.vouch, old.by) = (vouch.clone(), by.clone());
+                        events.push(event("updated", &old));
+                    }
+                    return Ok(old);
                 }
                 if same_holder(&old.by, by) {
                     if by.agent.is_some() {
@@ -1131,7 +1251,7 @@ impl Repo {
     }
 
     /// Whether changes can land on `onto` here by a queue, or why not.
-    pub(super) fn queue_can_land(&self, onto: &str, v: Option<&Vault>) -> Result<()> {
+    pub(super) fn queue_can_land(&self, onto: &str, v: Option<&Vault>) -> Result<gov::Governance> {
         self.check_not_followed(onto)?;
         let refs = self.read_refs()?;
         let Some(tip) = refs.branches.get(onto) else {
@@ -1145,13 +1265,14 @@ impl Repo {
                 self.root.display()
             )));
         }
-        if !self.branch_rules(onto, Some(tip), v)?.needs_record() {
+        let gov = self.branch_rules(onto, Some(tip), v)?;
+        if !gov.needs_record() {
             return Err(RepoError::Usage(format!(
                 "{} on {onto} has no `check` line, so a queue has nothing to test. Add one (`check tests cargo test`), or use `sc land`",
                 gov::GOV_FILE
             )));
         }
-        Ok(())
+        Ok(gov)
     }
 
     /// Runs `f` on the entry `id` in the shared repository.
@@ -1232,10 +1353,27 @@ impl Repo {
         if table.entry(id).is_none() && id < table.next && !s.served {
             let last = |e: QueueEvent| e.entry.filter(|e| e.id == id);
             if let Some(e) = s.queue_events()?.into_iter().rev().find_map(last) {
-                return Ok(e);
+                let gov = s.queue_rules(&e.onto);
+                return Ok(s.with_signer(gov.as_ref(), e));
             }
         }
-        table.find(id)
+        let e = table.find(id)?;
+        let gov = s.queue_rules(&e.onto);
+        Ok(s.with_signer(gov.as_ref(), e))
+    }
+
+    /// The rules of `onto` as they are, for telling who may queue. `None`: there
+    /// is no such branch, or they cannot be read.
+    fn queue_rules(&self, onto: &str) -> Option<gov::Governance> {
+        let tip = self.branches().ok()?.remove(onto)?;
+        self.branch_rules(onto, Some(&tip), None).ok()
+    }
+
+    /// `e` for whoever looks: with who signed for it.
+    fn with_signer(&self, gov: Option<&gov::Governance>, mut e: Entry) -> Entry {
+        let who = gov.and_then(|g| g.queuer(e.vouch.as_ref(), &e.queueing(&self.id)));
+        e.signed_by = who.map(String::from);
+        e
     }
 
     /// Every change to the queue, oldest first, with the chain checked.
@@ -1258,21 +1396,40 @@ impl Repo {
     /// [`Repo::queue_status`] in about `most` bytes: of what waits the next
     /// ones, of what is done the latest.
     pub fn queue_status_within(&self, onto: &str, most: usize) -> Result<QueueStatus> {
-        let mut s = self.queue_status(onto)?;
+        let (store, gov, mut s) = self.queue_unsigned(onto)?;
         let all = s.waiting.len() + s.recent.len();
         // What is done says little when much waits, and the other way round.
         let (waiting, recent) = (
             std::mem::take(&mut s.waiting),
             std::mem::take(&mut s.recent),
         );
-        s.waiting = page(waiting.into_iter(), most * 3 / 4).0;
-        s.recent = page(recent.into_iter(), most / 4).0;
+        // (Checked for what is shown only.)
+        let store = store.as_ref().unwrap_or(self);
+        let who = |e| store.with_signer(gov.as_ref(), e);
+        s.waiting = page(waiting.into_iter().map(who), most * 3 / 4).0;
+        s.recent = page(recent.into_iter().map(who), most / 4).0;
         s.more = all - s.waiting.len() - s.recent.len();
         Ok(s)
     }
 
     /// The queue for `onto`: what waits, what is being tested, what landed.
     pub fn queue_status(&self, onto: &str) -> Result<QueueStatus> {
+        let (store, gov, mut s) = self.queue_unsigned(onto)?;
+        let store = store.as_ref().unwrap_or(self);
+        for l in [&mut s.waiting, &mut s.recent] {
+            let all = std::mem::take(l).into_iter();
+            *l = all.map(|e| store.with_signer(gov.as_ref(), e)).collect();
+        }
+        Ok(s)
+    }
+
+    /// [`Repo::queue_status`] without who signed, with the repository that
+    /// holds the queue (`None`: this one) and its rules.
+    #[allow(clippy::type_complexity)]
+    fn queue_unsigned(
+        &self,
+        onto: &str,
+    ) -> Result<(Option<Repo>, Option<gov::Governance>, QueueStatus)> {
         check_branch_name(onto)?;
         let store = self.queue_store()?;
         let s = store.as_ref().unwrap_or(self);
@@ -1295,7 +1452,8 @@ impl Repo {
             .done
             .iter()
             .any(|d| d.tested && d.landed_as.is_some() && d.landed_as == tip);
-        Ok(QueueStatus {
+        let gov = s.queue_rules(onto);
+        let status = QueueStatus {
             schema: QUEUE_SCHEMA.into(),
             onto: onto.into(),
             health: match (broken, tested) {
@@ -1312,6 +1470,7 @@ impl Repo {
             },
             broken: broken.cloned(),
             paused: t.pause(onto).cloned(),
+            queuers_named: gov.as_ref().is_some_and(|g| g.limits_queuers()),
             running,
             whole_computer: running && live.whole_computer,
             writes_only: running && live.writes_only,
@@ -1320,7 +1479,8 @@ impl Repo {
             waiting: t.line(onto),
             recent: t.done.iter().filter(|e| e.onto == onto).cloned().collect(),
             more: 0,
-        })
+        };
+        Ok((store, gov, status))
     }
 
     fn lander_at_work(&self) -> Result<bool> {
@@ -1331,6 +1491,9 @@ impl Repo {
 
 /// [`Why::kind`] of a change whose check was killed.
 pub(super) const KILLED_KIND: &str = "check-killed";
+
+/// [`Why::kind`] of one that nobody put in line who may.
+pub(super) const NOT_ALLOWED: &str = "not-allowed";
 
 /// Keeps one agent from filling the line.
 fn agent_may_add(t: &Table, e: &Entry) -> Result<()> {

@@ -306,6 +306,37 @@ fn t363_several_land_as_one_from_another_computer() {
     assert_eq!(with[0], of("left")["id"], "{s}");
 }
 
+/// Where the rules name who may put a branch in line, the host asks for their
+/// signature, and shows whose it is; so does the lander, by its own copy.
+#[test]
+fn t600_over_the_network_only_who_is_named_puts_a_branch_in_line() {
+    let (w, ada, bob) = two();
+    let ci = ci(&w);
+    let key = bob.home.join("queue.key").display().to_string();
+    let made = json(&bob, &["queue", "keygen", &key, "--as", "bot", "--json"]);
+    let line = made["line"].as_str().unwrap();
+    ada.write(".sc-governance", &format!("{RULES}{line}\n"));
+    ada.sc(&["commit", "-m", "who may"]);
+    ada.sc(&["push"]);
+    branch(&ada, "hers", "main");
+    let said = refused(&ada, &["queue", "add", "hers"]);
+    assert!(said.contains("queuer"), "{said}");
+    let other = ada.home.join("own.key").display().to_string();
+    ada.sc(&["queue", "keygen", &other, "--as", "bot"]);
+    let said = refused(&ada, &["queue", "add", "hers", "--key", &other]);
+    assert!(said.contains("does not name this key"), "{said}");
+    let s = json(&ada, &["queue", "--json"]);
+    assert!(is_empty(&s) && s["queuers_named"] == true, "{s}");
+    bob.sc(&["pull"]);
+    branch(&bob, "his", "main");
+    let e = json(&bob, &["queue", "add", "his", "--key", &key, "--json"]);
+    let s = json(&ada, &["queue", "--json"]);
+    assert_eq!(s["waiting"][0]["signed_by"], "bot", "{s}");
+    let one = json(&ada, &["queue", "show", &e["id"].to_string(), "--json"]);
+    assert_eq!(one["signed_by"], "bot", "{one}");
+    assert_eq!(steps(&run(&ci)), ["landed", "idle"]);
+}
+
 /// Waits until `c` says yes to `what` about the queue.
 fn until(c: &Computer, what: &str, yes: impl Fn(&Value) -> bool) -> Value {
     let end = std::time::Instant::now() + std::time::Duration::from_secs(90);

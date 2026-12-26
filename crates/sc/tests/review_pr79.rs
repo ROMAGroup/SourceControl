@@ -3,10 +3,14 @@
 //! included, and that a path outside the repository is refused. These hold
 //! `sc why` and `sc rules` to both.
 
+#[cfg(unix)]
 use std::fs;
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Output;
 
+#[cfg(unix)]
 fn sc(dir: &Path, args: &[&str]) -> Output {
     std::process::Command::new(env!("CARGO_BIN_EXE_sc"))
         .current_dir(dir)
@@ -20,6 +24,7 @@ fn sc(dir: &Path, args: &[&str]) -> Output {
 
 /// A repository in `<tmp>/repo` where everything is public except
 /// `secret/`, which holds `plan.txt` and an empty `inner/` folder.
+#[cfg(unix)]
 fn repo() -> (tempfile::TempDir, PathBuf) {
     let d = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(d.path()).unwrap().join("repo");

@@ -3,6 +3,7 @@
 //! own rules; the name on everything is the token's.
 
 use super::{Remote, RemoteError, Result, Which};
+use crate::crypto::Key;
 use crate::host::{Client, HostError};
 use crate::repo::{
     By, Far, Live, QueueEntry, QueueEvent, QueueStatus, Repo, RepoError, SEALED, SyncResult,
@@ -65,10 +66,24 @@ impl Remote {
         onto: &str,
         note: &str,
     ) -> Result<QueueEntry> {
+        self.queue_add_as(repo, branch, onto, note, None)
+    }
+
+    /// [`Repo::queue_add_as`]. The key stays here.
+    pub fn queue_add_as(
+        &self,
+        repo: &Repo,
+        branch: &str,
+        onto: &str,
+        note: &str,
+        key: Option<&Key>,
+    ) -> Result<QueueEntry> {
+        let commit = Remote::tip_of(repo, branch)?;
         self.entry(&Ask::QueueAdd {
             repository: self.repository.clone(),
             branch: branch.into(),
-            commit: Remote::tip_of(repo, branch)?,
+            vouch: repo.vouch(key, branch, &commit, onto)?,
+            commit,
             onto: onto.into(),
             note: note.into(),
         })

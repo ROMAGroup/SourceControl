@@ -24,6 +24,9 @@ IOWeight=50
 # It makes sandboxes, so user namespaces must stay possible here, unlike in the
 # host's service. What the sandbox leaves out, this does too.
 NoNewPrivileges=yes
+# bubblewrap under a name that only this service has, for AppArmor (Ubuntu):
+# sc-runner.apparmor lets this one make a sandbox in a sandbox, and no other.
+BindReadOnlyPaths=-/usr/bin/bwrap:/usr/local/libexec/sc-runner/bwrap
 ProtectSystem=strict
 ReadWritePaths=/var/lib/sc-runner
 PrivateTmp=yes

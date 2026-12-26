@@ -122,13 +122,30 @@ fn java(was: &str, port: u16) -> String {
 fn program() -> Option<PathBuf> {
     let own = crate::access::home().ok();
     let path = std::env::var_os("PATH").unwrap_or_default();
-    ["/usr/bin", "/bin", "/usr/local/bin"]
+    [RUNNERS, "/usr/bin", "/bin", "/usr/local/bin"]
         .iter()
         .map(PathBuf::from)
         .chain(std::env::split_paths(&path))
         .filter(|d| d.is_absolute() && own.as_ref().is_none_or(|o| !d.starts_with(o)))
         .map(|d| d.join("bwrap"))
-        .find(|p| p.is_file())
+        .find(|p| is_program(p))
+}
+
+/// Where the runner's service has it under a name of its own, which Ubuntu can
+/// be told to let do more (docs/runs.md). The service puts it there for itself:
+/// everybody else finds an empty file there, or none.
+const RUNNERS: &str = "/usr/local/libexec/sc-runner";
+
+fn is_program(p: &Path) -> bool {
+    #[cfg(unix)]
+    let may_start = |m: &std::fs::Metadata| {
+        use std::os::unix::fs::PermissionsExt;
+        m.permissions().mode() & 0o111 != 0
+    };
+    #[cfg(not(unix))]
+    let may_start = |_: &std::fs::Metadata| true;
+    p.metadata()
+        .is_ok_and(|m| m.is_file() && m.len() > 0 && may_start(&m))
 }
 
 /// Arguments that every box has, before those about files.
@@ -1293,10 +1310,29 @@ impl Drop for Net {
     }
 }
 
+/// Has the system end this program, and what it starts, before the programs of
+/// `sc` around the box when memory runs out. It ends the largest first, and of
+/// many small ones that is `sc`, with all else that it does. Done in here,
+/// before anything starts: from outside, what the box had started by then would
+/// keep its place. (And before nobody may look at this program any more, or
+/// the file is not ours.)
+#[cfg(target_os = "linux")]
+fn first_to_go() {
+    let at = "/proc/self/oom_score_adj";
+    let now = std::fs::read_to_string(at)
+        .ok()
+        .and_then(|t| t.trim().parse().ok());
+    if now.is_some_and(|n: i32| n < 500) {
+        let _ = std::fs::write(at, "500");
+    }
+}
+
 /// What the `sc` in the box does: starts the command that comes over its
 /// input, passes its connections on to the socket, and ends as it ends.
 /// What is left running then ends with the box.
 pub fn inside() -> io::Result<ExitCode> {
+    #[cfg(target_os = "linux")]
+    first_to_go();
     // The command, which is of the same user, must not reach the socket in
     // here and say that it did not start.
     #[cfg(target_os = "linux")]
@@ -1435,6 +1471,40 @@ fn pass(a: std::net::TcpStream) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the runner's service leaves where it has `bwrap` for itself is no
+    /// `bwrap` for others.
+    #[cfg(unix)]
+    #[test]
+    fn an_empty_place_is_no_program() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("bwrap");
+        for (text, mode, is) in [("", 0o755, false), ("x", 0o444, false), ("x", 0o555, true)] {
+            let _ = std::fs::remove_file(&p);
+            std::fs::write(&p, text).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(is_program(&p), is, "{text:?} {mode:o}");
+        }
+        assert!(!is_program(d.path()) && !is_program(&d.path().join("none")));
+    }
+
+    /// Where the service puts it, where Ubuntu's setting expects it, and where
+    /// it is looked for are one place.
+    #[test]
+    fn the_runners_own_program_has_one_place() {
+        for (what, text) in [
+            ("service", include_str!("../deploy/sc-runner@.service")),
+            ("runner's", include_str!("../deploy/sc-runner.apparmor")),
+            ("both", include_str!("../deploy/bwrap.apparmor")),
+        ] {
+            let mut lines = text.lines().filter(|l| !l.trim_start().starts_with('#'));
+            let its = lines.find(|l| l.contains("sc-runner/bwrap")).unwrap();
+            let at = format!("{RUNNERS}/bwrap");
+            let place = its.split([' ', ':']).any(|w| w == at);
+            assert!(place, "{what}: {its}");
+        }
+    }
 
     /// A name in `/etc/hosts` needs no looking up, so the words are others.
     /// T467: what is closed to a run is closed to its commands as well.

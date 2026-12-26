@@ -32,7 +32,7 @@ reference: no new work there.
 ## Build and test
 ```sh
 cargo xtask check     # fmt --check, clippy -D warnings, all tests. Before every PR.
-cargo xtask redteam   # attack suite + parsers under 20,000 random inputs
+cargo xtask redteam   # every attack test, by its file's name + parsers under 20,000 random inputs
 cargo xtask fuzz      # only those random inputs
 cargo xtask audit     # cargo-audit, cargo-deny, secret scan of this repo, unsafe check
 cargo xtask bench     # speed numbers (release build); paste them with any speed claim

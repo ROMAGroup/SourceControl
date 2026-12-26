@@ -81,6 +81,22 @@ fn passed(s: &str) -> bool {
     s.starts_with("run passed")
 }
 
+/// When memory runs out, the system ends what a command started before the
+/// `sc` that watches it: many small ones would leave `sc` as the largest.
+#[test]
+fn commands_are_the_first_to_go_when_memory_runs_out() {
+    if !boxed() {
+        return;
+    }
+    let k = Desk::new("test true\n");
+    let (id, _) = k.open(&[]);
+    let s = k.tells(&id, "echo at $(sh -c 'cat /proc/self/oom_score_adj').");
+    assert!(passed(&s), "{s}");
+    let own = fs::read_to_string("/proc/self/oom_score_adj").unwrap();
+    let at = own.trim().parse::<i32>().unwrap().max(500);
+    assert!(s.contains(&format!("at {at}.")), "{s}");
+}
+
 /// T233: it reads the system and the installed tools, not the person's files,
 /// SourceControl's own or the project it was copied from.
 #[test]
@@ -700,4 +716,39 @@ fn without_a_sandbox_commands_need_the_persons_word() {
     // With it, all of that is there.
     let r = run(&k.hub, &k.d, "robot", &[], 0);
     assert_eq!(r["checks"][0]["passed"], true, "{r}");
+}
+
+/// T468: the first program of a step of a run says how the step ended, as the
+/// step says it itself: the runner takes that for whether the work got home.
+/// And it leaves nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_step_of_a_run_ends_as_its_program_does() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let into = |line: &str| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_sc"))
+            .args(["agent", "runner", "into", "--", "sh", "-c", line])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        c.stdin.take().unwrap().write_all(b"\n").unwrap();
+        // Ends when nobody holds it open any more: what is left would.
+        let o = c.wait_with_output().unwrap();
+        (o.status.code(), String::from_utf8(o.stdout).unwrap())
+    };
+    let began = Instant::now();
+    assert_eq!(into("echo well"), (Some(0), "well\n".into()));
+    assert_eq!(into("exit 7").0, Some(7));
+    assert_eq!(into("kill -9 $$").0, Some(137));
+    // One that ends before it, with another code, is not it.
+    assert_eq!(into("(sh -c 'exit 3' &); sleep 0.3; exit 5").0, Some(5));
+    // One step further down, and in a session of its own.
+    let left = "setsid sh -c 'sleep 600 & wait' & sleep 0.3; exit 4";
+    assert_eq!(into(left).0, Some(4));
+    assert!(
+        began.elapsed() < Duration::from_secs(60),
+        "something went on"
+    );
 }

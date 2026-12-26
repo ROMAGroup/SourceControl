@@ -980,8 +980,42 @@ fn rb_13_no_change_switches_off_the_new_test_of_any_ahead_of_it() {
     }
 }
 
+/// Two that each bring a helper, of which one is enough to switch off the new
+/// test of a third, ahead of them, that one of the two breaks.
+#[test]
+fn rb_23_two_helpers_together_do_not_hide_what_one_of_them_breaks() {
+    let check = CAN_SKIP.replace(
+        "! test -e \"tests/skip-$n\"",
+        "(set -- tests/skip-$n-*; ! test -e \"$1\")",
+    );
+    for (first, breaks, other) in [(0, 1, 2), (0, 2, 1), (1, 2, 3), (0, 3, 4), (2, 4, 3)] {
+        let landed = [1, 8].map(|batch| {
+            let mut q = Q::new(&format!("branch main\ncheck tests {check}\n"));
+            for i in 0..5 {
+                let (t, says) = (format!("tests/t{i}.t"), format!("! test -e breaks-{i}\n"));
+                let skip = format!("tests/skip-t{first}-{i}");
+                let broken = format!("breaks-{first}");
+                let mut files = vec![(t.as_str(), says.as_str())];
+                if i == breaks || i == other {
+                    files.push((skip.as_str(), ""));
+                }
+                if i == breaks {
+                    files.push((broken.as_str(), ""));
+                }
+                q.put(&format!("c{i}"), &files);
+            }
+            drain(&mut q.lander_with(several(batch, 1), None).unwrap());
+            [1, 2, 3, 4, 5].map(|id| q.state(id) == QueueState::Landed)
+        });
+        assert_eq!(landed[0], landed[1], "{first} {breaks} {other}");
+        // (A helper that is on the branch already is the branch's own.)
+        assert_eq!(landed[1][breaks], other < breaks);
+    }
+}
+
 /// What that costs: eight that each bring a test land as one, tested once,
-/// once with the tests from before, and three times without some of theirs.
+/// once with the tests from before, and seven times without those of the
+/// ones behind.
 #[test]
 fn rb_h_13_changes_that_bring_tests_still_land_as_one() {
     let notes = Notes::new();
@@ -997,7 +1031,7 @@ fn rb_h_13_changes_that_bring_tests_still_land_as_one() {
         matches!(&s, Step::Landed { entries, .. } if entries.len() == 8),
         "{s:?}"
     );
-    assert_eq!(notes.runs(), 5);
+    assert_eq!(notes.runs(), 9);
 }
 
 /// Held-out tests come from `main` in each of those runs too: a check that
@@ -1022,7 +1056,7 @@ fn rb_h_13_held_out_tests_are_there_in_every_run() {
         matches!(&s, Step::Landed { entries, .. } if entries.len() == 4),
         "{s:?}"
     );
-    assert_eq!(notes.runs(), 4);
+    assert_eq!(notes.runs(), 5);
 }
 
 /// `m` fails and writes into the lander's own copy: `f`, next, is not blamed.

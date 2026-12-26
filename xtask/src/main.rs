@@ -12,7 +12,8 @@
 //!                         of real machines in it, unsafe check
 //!   cargo xtask details [file...]
 //!                         only the search for such details, or in the text of a pull request
-//!   cargo xtask redteam   red-team, transport and history suites, then parsers under 20,000 random inputs each
+//!   cargo xtask redteam   every test file that a review or a red team left, by its name, and the
+//!                         other suites of attacks, then parsers under 20,000 random inputs each
 //!   cargo xtask fuzz      only the parsers under random inputs (CI runs this after `check`,
 //!                         which already ran the suites, so they don't run twice)
 //!   cargo xtask bench     speed benchmark with numbers (release build)
@@ -1066,91 +1067,53 @@ fn audit() -> Vec<Step> {
     steps
 }
 
+/// Suites of attacks that are not named after a review or a red team.
+const ATTACKED: [&str; 8] = [
+    "agents",
+    "audits",
+    "history",
+    "integrity",
+    "mutants",
+    "rules_then",
+    "transport",
+    "verify_audits",
+];
+
+/// The test files that `redteam` runs: those, and by their names all that
+/// reviews and red teams left ([`is_finding`]), so that none has to be
+/// remembered here (issue 103). `root` is the workspace.
+fn attack_files(root: &Path) -> std::io::Result<Vec<String>> {
+    let mut all: Vec<String> = ATTACKED.map(String::from).to_vec();
+    for krate in std::fs::read_dir(root.join("crates"))? {
+        let Ok(files) = std::fs::read_dir(krate?.path().join("tests")) else {
+            continue;
+        };
+        for f in files {
+            let f = f?.path();
+            if f.extension().is_some_and(|e| e == "rs") && is_finding(&f) {
+                all.extend(f.file_stem().map(|n| n.to_string_lossy().into_owned()));
+            }
+        }
+    }
+    all.sort();
+    Ok(all)
+}
+
 fn suites() -> Step {
-    run(
-        "red-team suite",
-        "cargo",
-        &[
-            "test",
-            "-p",
-            "sc",
-            "--test",
-            "redteam",
-            "--test",
-            "transport",
-            "--test",
-            "history",
-            "--test",
-            "redteam_history",
-            "--test",
-            "integrity",
-            "--test",
-            "redteam_integrity",
-            "--test",
-            "audits",
-            "--test",
-            "redteam_audits",
-            "--test",
-            "redteam_mutants",
-            "--test",
-            "mutants",
-            "--test",
-            "verify_audits",
-            "--test",
-            "redteam_verify_audits",
-            "--test",
-            "agents",
-            "--test",
-            "redteam_agents",
-            "--test",
-            "redteam_freeze",
-            "--test",
-            "redteam_vault_lock",
-            "--test",
-            "redteam_import_order",
-            "--test",
-            "redteam_rules_index",
-            "--test",
-            "redteam_commit_graph",
-            "--test",
-            "redteam_vault_rollback",
-            "--test",
-            "redteam_vault_review_notes",
-            "--test",
-            "redteam_rules_follow_main",
-            "--test",
-            "review_pr45_rules_follow_main",
-            "--test",
-            "review2_pr45_rules_follow_main",
-            "--test",
-            "review3_pr45_rules_follow_main",
-            "--test",
-            "review4_pr45_rules_follow_main",
-            "--test",
-            "rules_then",
-            "--test",
-            "review5_pr45_rules_follow_main",
-            "--test",
-            "review6_pr45_rules_follow_main",
-            "--test",
-            "redteam_receive_names",
-            "--test",
-            "redteam_hub_pull",
-            "--test",
-            "review_pr43",
-            "--test",
-            "review2_pr43",
-            "--test",
-            "review3_pr43",
-            "--test",
-            "review4_pr43",
-            "--test",
-            "redteam_push_protect",
-            "--test",
-            "redteam_t127",
-        ],
-        &[],
-    )
+    let name = "red-team suite";
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    match attack_files(&root) {
+        Ok(files) => {
+            let mut args = vec!["test", "--workspace"];
+            args.extend(files.iter().flat_map(|f| ["--test", f]));
+            run(name, "cargo", &args, &[])
+        }
+        Err(e) => Step {
+            name,
+            outcome: Outcome::NotRun(format!("could not list the tests: {e}")),
+            secs: None,
+        },
+    }
 }
 
 fn fuzz() -> Step {
@@ -1273,9 +1236,19 @@ mod tests {
         c
     }
 
+    /// Where the sleeper hears that it is no longer needed: it would hold the
+    /// output of whoever runs these tests open.
+    const ENOUGH: &str = "XTASK_TEST_ENOUGH";
+
     #[test]
     fn is_started_by_others() {
-        let wait = || std::thread::sleep(std::time::Duration::from_secs(40));
+        let enough = std::env::var_os(ENOUGH).map(std::path::PathBuf::from);
+        let wait = || {
+            let began = std::time::Instant::now();
+            while began.elapsed().as_secs() < 40 && !enough.as_ref().is_some_and(|p| p.exists()) {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
         match std::env::var("XTASK_TEST_DOES").as_deref() {
             Ok("hang") => {
                 println!("this one hangs");
@@ -1303,9 +1276,19 @@ mod tests {
         assert!(r.wrong.is_none() && !r.left);
         assert!(String::from_utf8_lossy(&r.out).contains("1 passed"));
         // It ends itself, but what it started holds its output open.
-        let r = run("leave");
-        assert!(began.elapsed().as_secs() < 50);
+        let enough = std::env::temp_dir().join(format!("xtask-enough-{}", std::process::id()));
+        let mut leave = myself("leave");
+        leave.env(ENOUGH, &enough);
+        let r = super::run_limited(&mut leave, limit, limit).unwrap();
+        assert!(began.elapsed().as_secs() < 60);
         assert!(r.wrong.is_none() && r.left);
+        std::fs::write(&enough, "").unwrap();
+        // The next to look at it finds it over, and not only after 40 seconds.
+        let mut leave = myself("leave");
+        leave.env(ENOUGH, &enough);
+        let r = super::run_limited(&mut leave, limit, limit).unwrap();
+        assert!(!r.left, "it goes on");
+        std::fs::remove_file(&enough).unwrap();
     }
 
     #[test]
@@ -1637,6 +1620,33 @@ mod tests {
         assert_eq!(super::those_to_run(bins(), None, &[]).unwrap().len(), 3);
         assert!(super::those_to_run(vec![], None, &[]).is_err());
         assert!(super::those_to_run(vec![], Some(super::Part::Outside), &[]).is_err());
+    }
+
+    /// Issue 103: a file that a red team left was missing in a list here.
+    #[test]
+    fn an_attack_file_is_found_by_its_name() {
+        let d = std::env::temp_dir().join(format!("xtask-attacks-{}", std::process::id()));
+        for (krate, file) in [
+            ("sc", "rv_new.rs"),
+            ("sc", "locks.rs"),
+            ("sc", "rt_notes.txt"),
+            ("sc-host", "redteam_new.rs"),
+        ] {
+            let tests = d.join("crates").join(krate).join("tests");
+            std::fs::create_dir_all(&tests).unwrap();
+            std::fs::write(tests.join(file), "").unwrap();
+        }
+        std::fs::create_dir_all(d.join("crates/no-tests")).unwrap();
+        let mut found = super::attack_files(&d).unwrap();
+        std::fs::remove_dir_all(&d).unwrap();
+        found.retain(|f| !super::ATTACKED.contains(&f.as_str()));
+        assert_eq!(found, ["redteam_new", "rv_new"]);
+        // Every one of the others is there, or cargo refuses them all.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        for f in super::attack_files(&root).unwrap() {
+            let at = |krate: &str| root.join(format!("crates/{krate}/tests/{f}.rs"));
+            assert!(at("sc").is_file() || at("sc-host").is_file(), "{f}");
+        }
     }
 
     #[test]
