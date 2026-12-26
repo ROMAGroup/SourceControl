@@ -148,6 +148,10 @@ sc vault list
 ```
 
 ## Keys
+This is for a vault that you name yourself, as above. For your own in `~/.sc`, with
+private files that others read too, see "Keys and backups" in
+[docs/private-files.md](docs/private-files.md#keys-and-backups), or the app.
+
 Keep the everyday key in a password manager (it is one line of text; set
 `SC_VAULT_KEY` to it instead of using a file if you like). Keep the recovery
 key somewhere else. Lost the everyday key: `sc vault recover`. Think a key
