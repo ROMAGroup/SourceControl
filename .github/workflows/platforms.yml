@@ -53,6 +53,6 @@ jobs:
           cargo test -p sc --lib -- prints codes_for || bad=1
           cargo test -p sc --test debug || bad=1
           for i in 1 2 3; do cargo test -p sc --test debug -- --ignored || bad=1; done
-          ls "/c/Program Files/LLVM/bin/" | grep -i dap || true
+          "/c/Program Files/LLVM/bin/lldb-dap.exe" --version; echo "it ended with $?"
           SC_DEBUGGER=lldb-dap cargo test -p sc --test debug real_a_rust -- --ignored || echo "lldb-dap: no"
           exit ${bad:-0}
