@@ -192,26 +192,6 @@ fn all_tests(part: Option<Part>) -> Step {
             secs: Some(started.elapsed().as_secs()),
         };
     }
-    // The host's tests also use the program `sc`. Together with the host's own,
-    // cargo builds it from what is built; each of these tests by itself had it
-    // compiled anew, two minutes on Windows.
-    let all = [
-        "build",
-        "-q",
-        "--package",
-        "sc",
-        "--package",
-        HOST,
-        "--bins",
-    ];
-    let with_host = !Part::packages(part).contains(&"--exclude");
-    if with_host && !matches!(Command::new("cargo").args(all).status(), Ok(s) if s.success()) {
-        return Step {
-            name,
-            outcome: Outcome::Fail,
-            secs: Some(started.elapsed().as_secs()),
-        };
-    }
     let bins = test_binaries(&String::from_utf8_lossy(&built.stdout));
     if bins.is_empty() {
         return Step {
@@ -230,6 +210,24 @@ fn all_tests(part: Option<Part>) -> Step {
             };
         }
     };
+    // The host's tests also use the program `sc`. With the same packages in the
+    // command cargo builds it from what is there; each of these tests by itself
+    // had it compiled anew, two minutes on Windows.
+    if bins.iter().any(|b| is_host(&b.dir)) {
+        let mut sc = Command::new("cargo");
+        sc.args(["build", "-q", "--bins"])
+            .args(Part::packages(part));
+        if part == Some(Part::Host) || part == Some(Part::Runs) {
+            sc.args(["--package", "sc"]);
+        }
+        if !sc.status().is_ok_and(|s| s.success()) {
+            return Step {
+                name,
+                outcome: Outcome::Fail,
+                secs: Some(started.elapsed().as_secs()),
+            };
+        }
+    }
     let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
     let ran = run_each(&bins, cores);
     let mut outcome = ran.outcome();
