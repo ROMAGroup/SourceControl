@@ -3,8 +3,8 @@ import 'package:flutter/widgets.dart';
 
 import 'code_model.dart';
 import 'code_source.dart';
-import 'editor.dart';
 import 'fields.dart';
+import 'find_bar.dart';
 import 'frame.dart';
 import 'parts.dart';
 import 'theme.dart';
@@ -21,7 +21,7 @@ class CodeScreen extends StatelessWidget {
       final files = _Files(model: model, tokens: t);
       final editor = _Editor(model: model, tokens: t);
       final output = _Output(model: model, tokens: t);
-      return LayoutBuilder(
+      final screen = LayoutBuilder(
         builder: (context, box) {
           final gap = box.maxWidth < 640 ? 12.0 : 16.0;
           if (box.maxWidth < twoColumns) {
@@ -58,6 +58,7 @@ class CodeScreen extends StatelessWidget {
           );
         },
       );
+      return screen;
     },
   );
 }
@@ -344,25 +345,34 @@ class _Editor extends StatelessWidget {
                     ),
                   ),
                 ),
-                Btn(
-                  'Save',
-                  id: 'save',
-                  main: true,
-                  onPressed: d.dirty && !d.moved ? m.save : null,
-                ),
-                Btn(
-                  'Undo all',
-                  id: 'revert',
-                  onPressed: d.dirty || d.moved ? m.revert : null,
-                ),
+                if (d.outside)
+                  Text(
+                    'Not a file of this project: only to read.',
+                    style: TextStyle(color: t.muted, fontSize: 13),
+                  ),
+                if (!d.outside)
+                  Btn(
+                    'Save',
+                    id: 'save',
+                    main: true,
+                    onPressed: d.dirty && !d.moved ? m.save : null,
+                  ),
+                if (!d.outside)
+                  Btn(
+                    'Undo all',
+                    id: 'revert',
+                    onPressed: d.dirty || d.moved ? m.revert : null,
+                  ),
                 if (d.moved)
                   Btn('Save anyway', id: 'overwrite', onPressed: m.overwrite),
+                Btn('Find', id: 'find-here', onPressed: m.editors.open),
                 Btn('Close', id: 'close', onPressed: d.dirty ? null : m.close),
-                Btn(
-                  m.sureDelete ? 'Press again to delete' : 'Delete',
-                  id: 'delete',
-                  onPressed: d.hash == 'new' ? null : m.delete,
-                ),
+                if (!d.outside)
+                  Btn(
+                    m.sureDelete ? 'Press again to delete' : 'Delete',
+                    id: 'delete',
+                    onPressed: d.hash == 'new' ? null : m.delete,
+                  ),
               ],
             ),
           ),
@@ -376,11 +386,10 @@ class _Editor extends StatelessWidget {
               ),
             ),
           Expanded(
-            child: CodeEditor(
-              key: ValueKey(d.path),
-              path: d.path,
-              text: d.text,
-              onChanged: m.type,
+            child: EditorBox(
+              // The same one when the window gets narrow.
+              key: GlobalObjectKey(m.editors),
+              of: m.editors,
               line: m.line,
             ),
           ),

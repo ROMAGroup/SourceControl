@@ -1,6 +1,7 @@
 // State and actions of the Environment screen: the project's commands and
 // variables, this computer's secrets and settings, and what was changed.
 import 'code_source.dart';
+import 'env_words.dart';
 import 'model.dart';
 
 class EnvModel extends ScreenModel {
@@ -10,12 +11,38 @@ class EnvModel extends ScreenModel {
   Env? env;
   List<EnvChange> changes = const [];
 
-  /// What is being typed: a line of `.sc-env`; a variable; a secret; and
-  /// settings that take any word.
-  String line = '', varName = '', varValue = '', secretName = '', secret = '';
+  /// What is being typed: a line of `.sc-env`, by its parts; a variable; a
+  /// secret; and settings that take any word.
+  Part part = Part.test;
+  String lineName = '', lineValue = '';
+  String varName = '', varValue = '', secretName = '', secret = '';
   final typed = <String, String>{};
 
-  static String lineId(String l) => 'line:$l';
+  /// The line that was chosen, to change it or take it out.
+  EnvLine? picked;
+
+  /// What the boxes say.
+  EnvLine get line {
+    final (name, value) = (lineName.trim(), lineValue.trim());
+    return part == Part.task
+        ? EnvLine.command(name, value)
+        : EnvLine(part, name: name, value: value);
+  }
+
+  /// One that was worked out can be written down as it is.
+  bool get canPut =>
+      line.whole && (line.text != picked?.text || picked!.guessed);
+
+  /// What was worked out stands in no file that it could be taken out of.
+  bool get canDrop => picked != null && !picked!.guessed;
+
+  /// Some were worked out from the files, and one that is written down takes
+  /// the place of all of them.
+  bool get endsGuess =>
+      part == Part.setup && lines.any((l) => l.part == Part.setup && l.guessed);
+
+  static String lineId(EnvLine l) => 'line:${l.text}';
+  static String partId(Part p) => 'part:${p.word}';
   static String varId(String n) => 'remove-var:$n';
   static String keepId(String n) => 'use-var:$n';
   static String secretId(String n) => 'secret:$n';
@@ -26,25 +53,23 @@ class EnvModel extends ScreenModel {
   static String resetId(String s) => 'reset-setting:$s';
   static String undoId(int n) => 'undo:$n';
 
-  /// Every line that `.sc-env` has or could have, and whether `sc` worked it
-  /// out from the files.
-  List<(String, bool)> get lines {
+  /// Every line that `.sc-env` has or could have.
+  List<EnvLine> get lines {
     final e = env;
     if (e == null) return const [];
     return [
-      for (final c in e.setup) ('setup $c', e.guessed.contains('setup')),
-      for (final t in e.tasks.entries)
-        (
-          const {'build', 'test'}.contains(t.key)
-              ? '${t.key} ${t.value}'
-              : 'task ${t.key} ${t.value}',
-          e.guessed.contains(t.key),
-        ),
-      for (final v in e.vars.entries) ('var ${v.key}=${v.value}', false),
+      for (final c in e.setup)
+        EnvLine(Part.setup, value: c, guessed: e.guessed.contains('setup')),
+      for (final MapEntry(key: n, value: c) in e.tasks.entries)
+        EnvLine.command(n, c, guessed: e.guessed.contains(n)),
+      for (final n in e.off) EnvLine.command(n, 'off'),
+      for (final MapEntry(key: n, value: v) in e.vars.entries)
+        EnvLine(Part.variable, name: n, value: v),
       for (final s in e.secrets)
-        if (s.needed) ('secret ${s.name}', false),
-      for (final p in e.paths) ('path $p', false),
-      for (final c in e.cache) ('cache $c', e.guessed.contains('cache $c')),
+        if (s.needed) EnvLine(Part.secret, name: s.name),
+      for (final p in e.paths) EnvLine(Part.path, value: p),
+      for (final c in e.cache)
+        EnvLine(Part.cache, value: c, guessed: e.guessed.contains('cache $c')),
     ];
   }
 
@@ -64,7 +89,8 @@ class EnvModel extends ScreenModel {
     changes = c;
   }
 
-  void typeLine(String s) => _type(() => line = s);
+  void typeLineName(String s) => _type(() => lineName = s);
+  void typeLineValue(String s) => _type(() => lineValue = s);
   void typeVarName(String s) => _type(() => varName = s);
   void typeVarValue(String s) => _type(() => varValue = s);
   void typeSecretName(String s) => _type(() => secretName = s);
@@ -75,10 +101,21 @@ class EnvModel extends ScreenModel {
     changed();
   }
 
-  /// Puts a line in the box, to change it or take it out.
-  void pickLine(String l) {
+  /// Another kind of line. What was typed stays, for a wrong press.
+  void choosePart(Part p) {
+    emit('action', {'id': partId(p)});
+    if (p != part) picked = null;
+    part = p;
+    changed();
+  }
+
+  /// Puts a line in the boxes, to change it or take it out.
+  void pickLine(EnvLine l) {
     emit('action', {'id': lineId(l)});
-    line = l;
+    picked = l;
+    part = l.part;
+    lineName = l.name;
+    lineValue = l.value;
     changed();
   }
 
@@ -89,24 +126,33 @@ class EnvModel extends ScreenModel {
   }
 
   Future<void> putLine() => _do('put-line', () async {
-    if (line.trim().isEmpty) return;
+    if (!canPut) return;
     final l = line;
-    await source.putLine(l.trim());
-    // What was typed meanwhile stays; so below.
-    if (line == l) line = '';
+    await source.putLine(l.text);
+    if (line.text == l.text) return _emptyLine();
+    // What was typed meanwhile stays, and changes the line that is there now.
+    if (picked != null) picked = l;
   });
 
   Future<void> dropLine() => _do('drop-line', () async {
-    if (line.trim().isEmpty) return;
-    final l = line;
-    await source.dropLine(l.trim());
-    if (line == l) line = '';
+    final gone = picked;
+    if (gone == null || !canDrop) return;
+    await source.dropLine(gone.text);
+    if (picked != gone) return;
+    // A new text for it stays, to be saved in its place.
+    line.text == gone.text ? _emptyLine() : picked = null;
   });
+
+  void _emptyLine() {
+    lineName = lineValue = '';
+    picked = null;
+  }
 
   Future<void> setVar() => _do('set-var', () async {
     if (!canSetVar) return;
     final (n, v) = (varName, varValue);
     await source.setVar(n.trim(), v);
+    // What was typed meanwhile stays; so below.
     if ((varName, varValue) == (n, v)) varName = varValue = '';
   });
 
@@ -159,21 +205,17 @@ class EnvModel extends ScreenModel {
     return [
       ...frameControls(),
       if (e != null) ...[
-        for (final (l, guessed) in lines)
-          Control(lineId(l), 'row', guessed ? '$l, worked out' : l),
-        const Control('line', 'textfield', 'A line of .sc-env'),
-        Control(
-          'put-line',
-          'button',
-          'Save line',
-          enabled: line.trim().isNotEmpty,
-        ),
-        Control(
-          'drop-line',
-          'button',
-          'Take it out',
-          enabled: line.trim().isNotEmpty,
-        ),
+        for (final l in lines)
+          Control(
+            lineId(l),
+            'row',
+            '${l.part.title}: ${l.text}${l.guessed ? ', worked out' : ''}',
+          ),
+        for (final p in Part.values) Control(partId(p), 'radio', p.title),
+        if (part.name case final n?) Control('line-name', 'textfield', n),
+        if (part.value case final v?) Control('line-value', 'textfield', v),
+        Control('put-line', 'button', putWords, enabled: canPut),
+        Control('drop-line', 'button', 'Take it out', enabled: canDrop),
         for (final v in e.here.keys) ...[
           if (e.byAgents.contains(v))
             Control(keepId(v), 'button', 'Use $v for your own commands too'),
@@ -196,17 +238,22 @@ class EnvModel extends ScreenModel {
         Control('set-secret', 'button', 'Keep', enabled: canSetSecret),
         for (final s in e.settings) ...[
           if (s.choices.isEmpty) ...[
-            Control(settingId(s.name), 'textfield', s.name),
+            Control(settingId(s.name), 'textfield', s.title),
             Control(
               saveId(s.name),
               'button',
-              'Save ${s.name}',
+              'Save: ${s.title}',
               enabled: textOf(s) != s.value,
             ),
           ] else
             for (final c in s.choices)
-              Control(choiceId(s.name, c), 'radio', '${s.name}: $c'),
-          if (s.changed) Control(resetId(s.name), 'button', 'Reset ${s.name}'),
+              Control(
+                choiceId(s.name, c),
+                'radio',
+                '${s.title}: ${s.choice(c)}',
+              ),
+          if (s.changed)
+            Control(resetId(s.name), 'button', 'Reset: ${s.title}'),
         ],
         for (final c in changes)
           if (canUndo(c)) Control(undoId(c.id), 'button', 'Undo: ${words(c)}'),
@@ -214,17 +261,21 @@ class EnvModel extends ScreenModel {
     ];
   }
 
+  /// One that several can stand beside takes no other's place.
+  String get putWords => part.many ? 'Add' : 'Save';
+
   /// A change in words.
   static String words(EnvChange c) {
+    final known = c.kind == 'setting' ? settingWords[c.name] : null;
     final what = switch (c.kind) {
       'secret' => 'secret ${c.name}',
-      _ => c.name,
+      _ => known == null ? c.name : '\u201c${known.title}\u201d',
     };
     final done = c.after == null
-        ? 'removed $what'
+        ? '${known == null ? 'removed' : 'reset'} $what'
         : c.kind == 'secret'
         ? 'set $what'
-        : 'set $what to ${c.after}';
+        : 'set $what to ${known?.choices[c.after] ?? c.after}';
     return c.undid == null ? done : '$done (took back ${c.undid})';
   }
 
@@ -234,10 +285,13 @@ class EnvModel extends ScreenModel {
     final e = env;
     return {
       ...common('environment'),
-      'line': line,
+      'part': part.word,
+      'line': lineName.isEmpty && lineValue.isEmpty ? '' : line.text,
+      'can_save': canPut,
+      'picked': picked?.text,
       'cores': e?.cores,
       'lines': [
-        for (final (l, guessed) in lines) {'line': l, 'guessed': guessed},
+        for (final l in lines) {'line': l.text, 'guessed': l.guessed},
       ],
       'here': e?.here,
       'by_agents': e?.byAgents.toList(),

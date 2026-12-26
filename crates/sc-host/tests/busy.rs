@@ -7,7 +7,7 @@ mod programs;
 
 use hosted::*;
 use programs::studio;
-use sc::host::{Client, HostError};
+use sc::host::{Address, Client, HostError};
 use sc::hosts::Known;
 use sc::packet::{Frame, Kind};
 use sc::sync::{Ask, Fault, FaultKind, Fetched, Hello, Refs, Repositories, Upload};
@@ -31,6 +31,39 @@ fn fault<T>(r: Result<T, HostError>) -> Fault {
 
 fn a_token() -> String {
     Token::random().unwrap().reveal().into()
+}
+
+/// Whether to ask once more, after a moment: the answer was that too many read
+/// the database at once, as on a slow computer. (Who waited in vain to change
+/// something is told to wait longer.)
+async fn many_read<T>(r: &Result<T, HostError>, since: Instant) -> bool {
+    let busy = matches!(r, Err(HostError::Fault(f)) if f.kind == FaultKind::Busy && f.retry_ms == Some(500));
+    if busy {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    busy && since.elapsed() < LONG
+}
+
+/// [`Client::connect`], again as long as [`many_read`].
+async fn comes(at: Address, token: String) -> Client {
+    let since = Instant::now();
+    loop {
+        let c = Client::connect(&at, Some(token.clone())).await;
+        if !many_read(&c, since).await {
+            return c.unwrap();
+        }
+    }
+}
+
+/// [`Client::ask`], again as long as [`many_read`].
+async fn asks(mut c: Client, ask: Ask) -> Result<Value, HostError> {
+    let since = Instant::now();
+    loop {
+        let r = c.ask(&ask).await;
+        if !many_read(&r, since).await {
+            return r;
+        }
+    }
 }
 
 /// Asks for one thing after the other until it is turned out; waits as long
@@ -263,38 +296,37 @@ async fn t397_one_person_never_has_all_hands_of_the_host() {
         // lets go of who says nothing for so long.
         let mut all = tokio::task::JoinSet::new();
         for _ in 0..32 {
-            let (at, t) = (h.at.clone(), t.clone());
-            all.spawn(async move { Client::connect(&at, Some(t)).await });
+            all.spawn(comes(h.at.clone(), t.clone()));
         }
-        bobs.extend(all.join_all().await.into_iter().map(Result::unwrap));
+        bobs.extend(all.join_all().await);
     }
-    let mut ada = h.sign_in(&h.token("ada").1).await.unwrap();
+    let ada = comes(h.at.clone(), h.token("ada").1).await;
     // Whatever changes something waits for this.
     let (go, wait) = std::sync::mpsc::channel::<()>();
+    let (began, begun) = std::sync::mpsc::channel::<()>();
     let db = h.db.clone();
     let slow = std::thread::spawn(move || {
         db.write("slow", LONG, move |_| {
+            let _ = began.send(());
             let _ = wait.recv_timeout(LONG);
             Ok::<_, sc_host::DbError>(())
         })
     });
+    begun.recv_timeout(LONG).unwrap();
     let bobs: Vec<_> = bobs
         .into_iter()
-        .map(|mut c| {
-            let ask = Ask::Renew { token: a_token() };
-            tokio::spawn(async move { c.ask::<Value>(&ask).await.is_ok() })
-        })
+        .map(|c| tokio::spawn(asks(c, Ask::Renew { token: a_token() })))
         .collect();
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let r: Repositories = ada.ask(&Ask::Repositories {}).await.unwrap();
-    assert_eq!(r.repositories.len(), 1);
+    let r = asks(ada, Ask::Repositories {}).await.unwrap();
+    assert_eq!(r["repositories"].as_array().unwrap().len(), 1);
     // With every hand she would wait until some of his give up.
     assert!(bobs.iter().all(|b| !b.is_finished()), "after him");
     go.send(()).unwrap();
     slow.join().unwrap().unwrap();
     let mut done = 0;
     for b in bobs {
-        done += usize::from(b.await.unwrap());
+        done += usize::from(b.await.unwrap().is_ok());
     }
     assert!(done > 0);
     h.end().await;

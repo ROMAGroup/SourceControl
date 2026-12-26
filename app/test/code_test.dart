@@ -5,11 +5,11 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
-import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sc_app/app_model.dart';
 import 'package:sc_app/code_model.dart';
 import 'package:sc_app/code_source.dart';
+import 'package:sc_app/env_words.dart';
 import 'package:sc_app/editor.dart';
 import 'package:sc_app/sc_source.dart';
 
@@ -38,12 +38,7 @@ FakeCodeSource fake() => FakeCodeSource(
   },
 );
 
-String shown(WidgetTester tester) => tester
-    .widget<EditableText>(
-      find.descendant(of: id('editor'), matching: find.byType(EditableText)),
-    )
-    .controller
-    .text;
+String shown(WidgetTester tester) => written(tester).text;
 
 void main() {
   testWidgets('folders open and close; a file opens, changes and is saved', (
@@ -157,10 +152,7 @@ void main() {
     await tap(tester, 'search');
     await tap(tester, 'hit:docs/a.md:3');
     expect(m.dumpState()['line'], 3);
-    final e = tester.widget<EditableText>(
-      find.descendant(of: id('editor'), matching: find.byType(EditableText)),
-    );
-    expect(e.controller.selection.textInside(e.controller.text), 'two');
+    expect(written(tester).chosen, 'two');
     await tap(tester, 'clear-find');
     expect(m.dumpState()['find'], '');
     expect(id('folder:docs'), findsOneWidget);
@@ -275,34 +267,16 @@ void main() {
     await open(tester, m);
     await m.code.open('src/lib.rs', at: 2);
     await tester.pumpAndSettle();
-    final state = tester.state<EditableTextState>(
-      find.descendant(of: id('editor'), matching: find.byType(EditableText)),
-    );
-    void at(int n) => state.userUpdateTextEditingValue(
-      state.textEditingValue.copyWith(
-        selection: TextSelection.collapsed(offset: n),
-      ),
-      null,
-    );
     // After the 2 on the second line.
     final end = lib.indexOf('2\n}') + 1;
-    at(end);
-    state.updateEditingValue(
-      TextEditingValue(
-        text: lib.replaceRange(end, end, '\n'),
-        selection: TextSelection.collapsed(offset: end + 1),
-      ),
-    );
-    await tester.pumpAndSettle();
+    written(tester).placeAt(end);
+    await press(tester, LogicalKeyboardKey.enter);
     expect(shown(tester), lib.replaceRange(end, end, '\n    '));
-    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
-    await tester.pumpAndSettle();
+    await press(tester, LogicalKeyboardKey.tab);
     expect(shown(tester), lib.replaceRange(end, end, '\n        '));
-    await tester.sendKeyDownEvent(LogicalKeyboardKey.shift);
-    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
-    await tester.sendKeyUpEvent(LogicalKeyboardKey.shift);
-    await tester.pumpAndSettle();
-    expect(state.widget.focusNode.hasFocus, false);
+    expect(editorHasFocus(tester), true);
+    await press(tester, LogicalKeyboardKey.tab, shift: true);
+    expect(editorHasFocus(tester), false);
   });
 
   testWidgets('undo goes back to what was opened, even when typing at once', (
@@ -316,15 +290,9 @@ void main() {
     await tester.pump(const Duration(milliseconds: 600));
     await tester.tap(id('editor'));
     await tester.pump(const Duration(milliseconds: 50));
-    await tester.enterText(
-      find.descendant(of: id('editor'), matching: find.byType(EditableText)),
-      'gone\n',
-    );
-    await tester.pump(const Duration(seconds: 1));
-    await tester.sendKeyDownEvent(LogicalKeyboardKey.control);
-    await tester.sendKeyEvent(LogicalKeyboardKey.keyZ);
-    await tester.sendKeyUpEvent(LogicalKeyboardKey.control);
-    await tester.pumpAndSettle();
+    await write(tester, 'gone');
+    expect(shown(tester), contains('gone'));
+    await press(tester, LogicalKeyboardKey.keyZ, control: true);
     expect(shown(tester), lib);
   }, variant: TargetPlatformVariant.only(TargetPlatform.linux));
 
@@ -386,7 +354,40 @@ void main() {
       final app = appOf(code: CliCodeSource(cli), changes: cli);
       final e = app.environment;
       await e.refresh();
-      e.typeLine('test $find');
+      // Every setting that sc has is said in words, with all its choices.
+      for (final s in e.env!.settings) {
+        expect(settingWords[s.name]?.choices.keys, s.choices, reason: s.name);
+      }
+      expect(e.env!.settings, isNotEmpty);
+      // It takes each kind of line as the boxes write it.
+      for (final l in [
+        const EnvLine(Part.setup, value: 'echo ready'),
+        const EnvLine(Part.build, value: 'echo built'),
+        const EnvLine(Part.task, name: 'say', value: 'echo a = b'),
+        EnvLine.command('build', 'off'),
+        EnvLine.command('say', 'off'),
+        const EnvLine(Part.variable, name: 'EMPTY'),
+        const EnvLine(Part.variable, name: 'TWO', value: 'a = b c'),
+        const EnvLine(Part.secret, name: 'KEY'),
+        const EnvLine(Part.path, value: 'bin'),
+        const EnvLine(Part.cache, value: 'out'),
+      ]) {
+        List<String> all() => [for (final x in e.lines) x.text];
+        e
+          ..choosePart(l.part)
+          ..typeLineName(l.name)
+          ..typeLineValue(l.value);
+        await e.putLine();
+        expect(e.error, isNull);
+        expect(all(), contains(l.text));
+        e.pickLine(e.lines.firstWhere((x) => x.text == l.text));
+        await e.dropLine();
+        expect(e.error, isNull);
+        expect(all(), isNot(contains(l.text)));
+      }
+      e
+        ..choosePart(Part.test)
+        ..typeLineValue(find);
       await e.putLine();
       e
         ..typeVarName('MODE')
@@ -448,6 +449,7 @@ void main() {
       expect(app.changes.error, isNull);
       expect(app.changes.commits.single.message, '-first');
       expect(app.changes.status!.changes, isEmpty);
+      app.dispose();
     },
     skip: Platform.environment['SC_BIN'] == null
         ? 'set SC_BIN to run against a real sc'
