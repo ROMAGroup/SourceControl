@@ -2,6 +2,8 @@
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
+import 'debug_view.dart';
+import 'editing.dart';
 import 'editor.dart';
 import 'editors.dart';
 import 'fields.dart';
@@ -21,6 +23,7 @@ Map<ShortcutActivator, VoidCallback> _keys(
         of.open(replace: true),
   },
   ...languageKeys(of.language, inText: inText),
+  ...debugKeys(of.debug, inText: inText),
   const SingleActivator(LogicalKeyboardKey.f3): of.next,
   const SingleActivator(LogicalKeyboardKey.f3, shift: true): () =>
       of.next(back: true),
@@ -30,7 +33,7 @@ Map<ShortcutActivator, VoidCallback> _keys(
 class EditorBox extends StatefulWidget {
   const EditorBox({super.key, required this.of, this.line});
   final Editors of;
-  final (int line, int wish)? line;
+  final Wish? line;
 
   @override
   State<EditorBox> createState() => _EditorBoxState();
@@ -121,7 +124,7 @@ class _EditorBoxState extends State<EditorBox> {
         : _help = LanguageHelp(of.language, b);
     final text = GlobalObjectKey<CodeEditorState>(b);
     return ListenableBuilder(
-      listenable: Listenable.merge([of.finder, of.language]),
+      listenable: Listenable.merge([of.finder, of.language, of.debug]),
       builder: (context, _) => LayoutBuilder(
         builder: (context, box) => Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -163,6 +166,7 @@ class _EditorBoxState extends State<EditorBox> {
                     found: of.finder.found,
                     focus: _editor,
                     help: help,
+                    beside: besideOf(of.debug, b.path, locked: b.locked),
                   ),
                 ),
               ),

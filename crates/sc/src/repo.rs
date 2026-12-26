@@ -917,7 +917,7 @@ pub fn utc_time(t: u64) -> String {
     )
 }
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
@@ -1315,6 +1315,11 @@ struct Missing {
 /// [`crate::lockfile`]).
 type RepoLock = crate::lockfile::Held;
 
+/// The last word on a push: called under the repository's lock with what moves
+/// the branch, once everything else was judged. It does that, or says why not.
+pub type Last =
+    std::sync::Arc<dyn Fn(&mut dyn FnMut()) -> std::result::Result<(), RepoError> + Send + Sync>;
+
 /// An open repository.
 pub struct Repo {
     root: PathBuf,
@@ -1344,6 +1349,8 @@ pub struct Repo {
     served: bool,
     /// Set once nobody waits for a long scan any more ([`Repo::land_parcel`]).
     stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Asked where a push would move a branch, see [`Last`].
+    last: Option<Last>,
     /// [`Repo::confirm_exposure`] was called.
     exposure_ok: bool,
     /// [`Repo::opened`]; the same for the repository that this one sends to.
@@ -1512,6 +1519,7 @@ impl Repo {
             brought: None,
             served: false,
             stop: None,
+            last: None,
             limits: None,
             exposure_ok: false,
             opened: Default::default(),
@@ -1611,6 +1619,7 @@ impl Repo {
             brought: None,
             served: false,
             stop: None,
+            last: None,
             limits: None,
             exposure_ok: false,
             opened: Default::default(),
@@ -8793,6 +8802,18 @@ impl Repo {
         self.receive_then(refs, branch, tip, by, v, || Ok(()))
     }
 
+    /// `f`, which moves a branch, as [`Last`] allows it.
+    fn at_last(&self, f: impl FnOnce() -> Result<()>) -> Result<()> {
+        let Some(last) = &self.last else { return f() };
+        let (mut f, mut done) = (Some(f), Ok(()));
+        last(&mut || {
+            if let Some(f) = f.take() {
+                done = f();
+            }
+        })?;
+        done
+    }
+
     /// [`Repo::receive_locked`], which calls `bring` once every rule has said
     /// yes and before the branch moves: until then nothing of it need be here.
     fn receive_then(
@@ -8827,7 +8848,7 @@ impl Repo {
         bring()?;
         // Under the lock that whoever gives some out needs to note it.
         self.nothing_given_out()?;
-        self.move_branch(refs, to, by)?;
+        self.at_last(|| self.move_branch(refs, to, by).map(drop))?;
         Ok(if old.is_some() { "pushed" } else { "created" })
     }
 

@@ -1647,11 +1647,13 @@ void main() {
       final win = Platform.isWindows;
       final sc = File('${home.path}/${win ? 'sc.bat' : 'sc'}')
         ..writeAsStringSync(
-          win ? '@echo %*>>asked\r\n' : '#!/bin/sh\necho "\$*" >> asked\n',
+          win
+              ? '@echo %SC_AGENT% %*>>asked\r\n'
+              : '#!/bin/sh\necho "\$SC_AGENT \$*" >> asked\n',
         );
       if (!win) Process.runSync('chmod', ['755', sc.path]);
       final m = appFor(
-        Options.parse(['--sc', sc.path], const {}, windows: win),
+        Options.parse(['--sc', sc.path, '--agent'], const {}, windows: win),
         started: '/games/one',
         disk: _Disk(),
         recent: Recent(File('${home.path}/app-recent.json')),
@@ -1661,7 +1663,8 @@ void main() {
       await k.claim('/one');
       expect(
         File('${home.path}/asked').readAsStringSync().trim(),
-        'private close-unsaved',
+        // As every other `sc` of the app, it hears who that works for.
+        '${Platform.environment['SC_AGENT'] ?? 'app'} private close-unsaved',
       );
       await k.close();
     });

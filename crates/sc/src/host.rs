@@ -74,7 +74,7 @@ impl Address {
             at: vec![(self.name.clone(), self.port)],
             tls_name: self.name.clone(),
             cas: transport::load_certs(&self.ca)?,
-            identity: identity.cloned(),
+            identity: identity.cloned().map(Identity::from),
         })
     }
 }
@@ -90,9 +90,34 @@ pub struct Way {
     pub tls_name: String,
     /// The CAs one of which signed that certificate. No other is trusted.
     pub cas: Vec<CertificateDer<'static>>,
-    /// Files with a certificate and key for this client, for a host that
-    /// asks for one (`SC_HOST_CLIENT_CA`).
-    pub identity: Option<(PathBuf, PathBuf)>,
+    /// A certificate and key for this client, for a host that asks for one
+    /// (`SC_HOST_CLIENT_CA`).
+    pub identity: Option<Identity>,
+}
+
+/// A certificate and its key, PEM.
+#[derive(Clone)]
+pub enum Identity {
+    /// In these files.
+    Files(PathBuf, PathBuf),
+    /// Read already.
+    Text(String, String),
+}
+
+impl From<(PathBuf, PathBuf)> for Identity {
+    fn from((cert, key): (PathBuf, PathBuf)) -> Identity {
+        Identity::Files(cert, key)
+    }
+}
+
+// Never the key.
+impl std::fmt::Debug for Identity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Identity::Files(cert, _) => write!(f, "Identity({})", cert.display()),
+            Identity::Text(..) => f.write_str("Identity(..)"),
+        }
+    }
 }
 
 /// What a host has and the client may lack.
@@ -139,7 +164,12 @@ impl Client {
     /// host's address at home may be somebody else's computer.
     pub async fn through(way: &Way, token: Option<String>) -> Result<Client, HostError> {
         let identity = match &way.identity {
-            Some((cert, key)) => Some((transport::load_certs(cert)?, transport::load_key(key)?)),
+            Some(Identity::Files(cert, key)) => {
+                Some((transport::load_certs(cert)?, transport::load_key(key)?))
+            }
+            Some(Identity::Text(cert, key)) => {
+                Some((transport::read_certs(cert)?, transport::read_key(key)?))
+            }
             None => None,
         };
         let cfg = transport::client_config(transport::roots(&way.cas)?, identity)?;

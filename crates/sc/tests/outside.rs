@@ -248,6 +248,19 @@ fn t154_an_agent_is_held_to_the_access_file_and_recorded() {
     assert_eq!(out.lines().count(), 1);
 }
 
+/// T467: `deny-ip` closes an address, also where it is written another way.
+#[test]
+fn t154_a_closed_address_is_closed_whatever_it_is_called() {
+    let net = site();
+    let d = net.dir.path();
+    net.access("web open\ndeny-ip 8.8.4.4\n");
+    for url in ["https://8.8.4.4/", "https://[::ffff:8.8.4.4]/"] {
+        let err = fails(net.sc(d).args(["--agent", "bot", "web", "fetch", url]), 1);
+        assert!(err.contains("deny-ip"), "{err}");
+    }
+    assert!(net.connected().is_empty(), "{:?}", net.connected());
+}
+
 #[test]
 fn t155_an_agent_next_to_private_files_opens_only_listed_hosts() {
     let net = site();

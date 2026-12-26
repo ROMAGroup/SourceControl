@@ -137,9 +137,27 @@ String? scBeside(String program, {required bool windows}) {
   return f.existsSync() ? f.path : null;
 }
 
-/// What the screens read from, for the repository in [repo].
-CliScSource sourceFor(String? sc, String repo) =>
-    sc == null ? NoScSource(repo: repo) : CliScSource(sc: sc, repo: repo);
+/// Whether [env] names an agent that this app was started by. `sc` hears that
+/// by itself.
+bool namesAgent(Map<String, String> env) =>
+    (env['SC_AGENT'] ?? '').trim().isNotEmpty;
+
+/// What the screens read from, for the repository in [repo]. All of them go
+/// through it, so here `sc` is told once that an agent watches or drives this
+/// app ([forAgent]): it then refuses what is a person's, and no history says
+/// that a person did the rest. [env] is the app's own.
+CliScSource sourceFor(
+  String? sc,
+  String repo, {
+  bool forAgent = false,
+  Map<String, String> env = const {},
+}) => sc == null
+    ? NoScSource(repo: repo)
+    : CliScSource(
+        sc: sc,
+        repo: repo,
+        environment: {if (forAgent && !namesAgent(env)) 'SC_AGENT': 'app'},
+      );
 
 /// An agent hears of an exception while a screen is built, which otherwise is
 /// only words on stderr (and a grey box).
@@ -162,8 +180,11 @@ AppModel appFor(
   bool? windows,
 }) {
   final onEvent = o.agent ? stderr.writeln : null;
+  final env = Platform.environment;
+  CliScSource from(String repo) =>
+      sourceFor(o.sc, repo, forAgent: o.agent, env: env);
   Models open(String repo) {
-    final sc = sourceFor(o.sc, repo);
+    final sc = from(repo);
     final runs = CliAgentsSource(sc), code = CliCodeSource(sc);
     return (
       code: CodeModel(code, sc, onEvent: onEvent),
@@ -173,11 +194,7 @@ AppModel appFor(
       environment: EnvModel(code, onEvent: onEvent),
       imports: ImportsModel(runs, onEvent: onEvent),
       private: PrivateModel(
-        CliPrivateSource(
-          sc,
-          forAgent: o.agent,
-          home: RealDisk.homeIn(Platform.environment),
-        ),
+        CliPrivateSource(sc, home: RealDisk.homeIn(env)),
         forAgent: o.agent,
         onEvent: onEvent,
       ),
@@ -191,7 +208,7 @@ AppModel appFor(
       : DiskKeeper.of(
           home,
           shut: windows ?? Platform.isWindows
-              ? () => sourceFor(o.sc, home).say(['private', 'close-unsaved'])
+              ? () => from(home).say(['private', 'close-unsaved'])
               : null,
         );
   return AppModel(
@@ -206,7 +223,7 @@ AppModel appFor(
             disk,
             recent,
             keeper: keeper,
-            make: (folder) => sourceFor(o.sc, folder).init(),
+            make: (folder) => from(folder).init(),
             onEvent: onEvent,
           ),
   );

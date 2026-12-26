@@ -13,6 +13,7 @@
 //! - **Limits** on size, time and redirects; the size counts after
 //!   decompression, so a small reply cannot unpack into a huge one.
 
+use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
@@ -275,20 +276,10 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
                 || o >= 224)
         }
         IpAddr::V6(a) => {
+            if let Some(a) = inner_ip(a) {
+                return is_public_ip(IpAddr::V4(a));
+            }
             let s = a.segments();
-            let low = |hi: u16, lo: u16| {
-                let ([a, b], [c, d]) = (hi.to_be_bytes(), lo.to_be_bytes());
-                IpAddr::V4(Ipv4Addr::new(a, b, c, d))
-            };
-            if s[..5] == [0; 5] && s[5] == 0xffff {
-                return is_public_ip(low(s[6], s[7])); // ::ffff:a.b.c.d
-            }
-            if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
-                return is_public_ip(low(s[6], s[7])); // NAT64
-            }
-            if s[0] == 0x2002 {
-                return is_public_ip(low(s[1], s[2])); // 6to4
-            }
             // Global unicast is 2000::/3; the rest is local, multicast or
             // unassigned. Inside it: 2001::/23 (Teredo and other special
             // uses), 2001:db8::/32 and 3fff::/20 (documentation).
@@ -300,11 +291,95 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
     }
 }
 
-/// Resolves names and refuses any that lead to an address that is not
-/// public. The configured proxy itself is exempt: the user chose it.
+/// The IPv4 address that `a` is a form of, if it is one.
+fn inner_ip(a: Ipv6Addr) -> Option<Ipv4Addr> {
+    let s = a.segments();
+    let low = |hi: u16, lo: u16| {
+        let ([a, b], [c, d]) = (hi.to_be_bytes(), lo.to_be_bytes());
+        Some(Ipv4Addr::new(a, b, c, d))
+    };
+    let mapped = s[..5] == [0; 5] && s[5] == 0xffff; // ::ffff:a.b.c.d
+    if mapped || s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+        low(s[6], s[7]) // NAT64
+    } else if s[0] == 0x2002 {
+        low(s[1], s[2]) // 6to4
+    } else {
+        None
+    }
+}
+
+/// The addresses of this computer, by what the system says of its networks.
+fn own_addresses() -> Vec<IpAddr> {
+    let read = |f: &str| fs::read_to_string(f).unwrap_or_default();
+    let v4 = read("/proc/net/fib_trie");
+    addresses(&v4, &read("/proc/net/if_inet6"))
+}
+
+/// Whether it says so at all: every computer has this one.
+pub(crate) fn knows_own() -> bool {
+    own_addresses().contains(&Ipv4Addr::LOCALHOST.into())
+}
+
+fn addresses(v4: &str, v6: &str) -> Vec<IpAddr> {
+    let mut all = Vec::new();
+    let mut last = None;
+    for l in v4.lines().map(str::trim) {
+        if let Some(a) = l.strip_prefix("|-- ") {
+            last = a.parse().ok();
+        } else if l == "/32 host LOCAL" {
+            all.extend(last.map(IpAddr::V4));
+        }
+    }
+    all.extend(v6.lines().filter_map(|l| {
+        let n = u128::from_str_radix(l.split_whitespace().next()?, 16).ok()?;
+        Some(IpAddr::V6(n.into()))
+    }));
+    all.sort();
+    all.dedup();
+    all
+}
+
+/// The addresses that are closed: all that are not public, and these.
+#[derive(Debug, Clone, Default)]
+pub struct Closed {
+    /// Each of them.
+    pub ips: Vec<IpAddr>,
+    /// Those that this computer has at that moment, too: it can get another
+    /// one at any time.
+    pub own: bool,
+}
+
+impl Closed {
+    /// Why `ip` is, if it is.
+    fn why(&self, ip: IpAddr) -> Option<&'static str> {
+        self.why_here(ip, &if self.own { own_addresses() } else { vec![] })
+    }
+
+    /// The same on a computer that has the addresses `own`.
+    fn why_here(&self, ip: IpAddr, own: &[IpAddr]) -> Option<&'static str> {
+        if !is_public_ip(ip) {
+            return Some("which is not on the public internet");
+        }
+        // However an IPv6 address carries it.
+        let plain = |ip| match ip {
+            IpAddr::V6(a) => inner_ip(a).map_or(ip, IpAddr::V4),
+            _ => ip,
+        };
+        let is = |all: &[IpAddr]| all.iter().any(|c| plain(*c) == plain(ip));
+        (is(&self.ips) || is(own)).then_some("which is closed to agents here (`deny-ip`)")
+    }
+
+    fn any(&self, all: &[SocketAddr]) -> Option<(IpAddr, &'static str)> {
+        all.iter().find_map(|a| Some((a.ip(), self.why(a.ip())?)))
+    }
+}
+
+/// Resolves names and refuses any that lead to an address that is closed.
+/// The configured proxy itself is exempt: the user chose it.
 #[derive(Debug)]
 struct Guarded {
     inner: DefaultResolver,
+    closed: Closed,
     proxy: Option<(String, u16)>,
 }
 
@@ -322,8 +397,9 @@ impl Resolver for Guarded {
             .proxy
             .as_ref()
             .is_some_and(|(h, p)| uri.host() == Some(h) && uri.port_u16().is_none_or(|u| u == *p));
-        if !is_proxy && let Some(a) = addrs.iter().find(|a| !is_public_ip(a.ip())) {
-            return Err(internal(uri.host().unwrap_or(""), a.ip()));
+        if !is_proxy && let Some(a) = self.closed.any(&addrs) {
+            let e = Internal(uri.host().unwrap_or("").into(), a.0, a.1);
+            return Err(ureq::Error::Io(std::io::Error::other(e)));
         }
         Ok(addrs)
     }
@@ -332,12 +408,8 @@ impl Resolver for Guarded {
 /// A name that leads inside, found while connecting: nothing was sent. A type
 /// of its own, so no words a site sends can pass for it.
 #[derive(Debug, thiserror::Error)]
-#[error("{0} leads to {1}, which is not on the public internet")]
-struct Internal(String, IpAddr);
-
-fn internal(host: &str, ip: IpAddr) -> ureq::Error {
-    ureq::Error::Io(std::io::Error::other(Internal(host.into(), ip)))
-}
+#[error("{0} leads to {1}, {2}")]
+struct Internal(String, IpAddr, &'static str);
 
 /// The first lines of a message up to the empty one, and nothing after it.
 pub(crate) fn head(from: &mut impl Read) -> io::Result<String> {
@@ -417,6 +489,7 @@ pub enum Step<'a> {
 #[derive(Debug, Clone)]
 pub struct Client {
     agent: ureq::Agent,
+    closed: Closed,
     proxied: bool,
     proxy: Option<ureq::Proxy>,
 }
@@ -425,10 +498,15 @@ impl Client {
     /// Trusts the operating system's certificate roots and uses the proxy
     /// in `HTTPS_PROXY`, if one is set.
     pub fn new() -> Result<Client> {
-        Client::through(ureq::Proxy::try_from_env())
+        Client::without(Closed::default())
     }
 
-    fn through(proxy: Option<ureq::Proxy>) -> Result<Client> {
+    /// The same, and never to one of these addresses.
+    pub fn without(closed: Closed) -> Result<Client> {
+        Client::through(ureq::Proxy::try_from_env(), closed)
+    }
+
+    fn through(proxy: Option<ureq::Proxy>, closed: Closed) -> Result<Client> {
         let certs = rustls_native_certs::load_native_certs();
         if certs.certs.is_empty() {
             return Err(NetError::Failed(
@@ -460,10 +538,12 @@ impl Client {
             .build();
         let guard = Guarded {
             inner: DefaultResolver::default(),
+            closed: closed.clone(),
             proxy: proxy.as_ref().map(|p| (p.host().to_string(), p.port())),
         };
         Ok(Client {
             agent: ureq::Agent::with_parts(config, DefaultConnector::default(), guard),
+            closed,
             proxied: proxy.is_some(),
             proxy,
         })
@@ -476,7 +556,7 @@ impl Client {
         let wait = Duration::from_secs(20);
         let site = u.site();
         let fail = |e: io::Error| NetError::Failed(format!("{site}: {e}"));
-        check_address(u, self.proxied, &mut |host, port| {
+        check_address(u, &self.closed, self.proxied, &mut |host, port| {
             Ok((host, port).to_socket_addrs()?.collect())
         })?;
         let uri = u.to_string().parse::<ureq::http::Uri>();
@@ -496,8 +576,10 @@ impl Client {
             let host = u.host.trim_matches(['[', ']']);
             let to: Vec<_> = (host, u.port).to_socket_addrs().map_err(fail)?.collect();
             // Looked up once more, so checked once more.
-            if let Some(a) = to.iter().find(|a| !is_public_ip(a.ip())) {
-                return Err(NetError::Refused(Internal(host.into(), a.ip()).to_string()));
+            if let Some(a) = self.closed.any(&to) {
+                return Err(NetError::Refused(
+                    Internal(host.into(), a.0, a.1).to_string(),
+                ));
             }
             return connect(to).map_err(fail);
         };
@@ -549,7 +631,7 @@ impl Client {
         let mut strayed = false;
         for hop in 0..=MAX_HOPS {
             step(Step::Ask(&at)).map_err(NetError::NotAllowed)?;
-            check_address(&at, self.proxied, &mut |host, port| {
+            check_address(&at, &self.closed, self.proxied, &mut |host, port| {
                 Ok((host, port).to_socket_addrs()?.collect())
             })?;
             step(Step::Send(&at)).map_err(NetError::NotAllowed)?;
@@ -655,21 +737,23 @@ impl Client {
     }
 }
 
-/// Refuses an address that is not on the public internet. Without a
+/// Refuses an address that is closed. Without a
 /// proxy the resolver checks again what it connects to; through one, the
 /// proxy does the connecting, so this is the check: a name this computer
 /// cannot resolve is left to the proxy.
 fn check_address(
     u: &Url,
+    closed: &Closed,
     proxied: bool,
     look_up: &mut dyn FnMut(&str, u16) -> std::io::Result<Vec<SocketAddr>>,
 ) -> Result<()> {
     let bare = u.host.trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = bare.parse::<IpAddr>() {
-        if !is_public_ip(ip) {
+        if let Some(why) = closed.why(ip) {
             return Err(NetError::Refused(format!(
-                "{} is not on the public internet",
-                u.site()
+                "{} {}",
+                u.site(),
+                why.trim_start_matches("which ")
             )));
         }
         return Ok(());
@@ -682,13 +766,11 @@ fn check_address(
     }
     if proxied
         && let Ok(addrs) = look_up(&u.host, u.port)
-        && let Some(a) = addrs.iter().find(|a| !is_public_ip(a.ip()))
+        && let Some(a) = closed.any(&addrs)
     {
-        return Err(NetError::Refused(format!(
-            "{} leads to {}, which is not on the public internet",
-            u.host,
-            a.ip()
-        )));
+        return Err(NetError::Refused(
+            Internal(u.host.clone(), a.0, a.1).to_string(),
+        ));
     }
     Ok(())
 }
@@ -713,6 +795,23 @@ fn inside(e: &std::io::Error) -> Option<&Internal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn t466_the_addresses_of_this_computer_are_found() {
+        let v4 = "Main:\n  +-- 0.0.0.0/0 3 0 5\n     |-- 0.0.0.0\n        /0 universe UNICAST\n     +-- 192.0.2.0/24 2 0 2\n        |-- 192.0.2.0\n           /24 link UNICAST\n        |-- 192.0.2.7\n           /32 host LOCAL\n        |-- 192.0.2.255\n           /32 link BROADCAST\nLocal:\n        |-- 192.0.2.7\n           /32 host LOCAL\n";
+        let v6 = "20010db8000000000000000000000007 02 40 00 80 eth0\n";
+        let all: Vec<String> = addresses(v4, v6).iter().map(ToString::to_string).collect();
+        assert_eq!(all, ["192.0.2.7", "2001:db8::7"]);
+        // A public one of its own is closed, however it is written.
+        let own = ["8.8.4.4".parse().unwrap()];
+        let closed = Closed::default();
+        for ip in ["8.8.4.4", "::ffff:8.8.4.4"] {
+            assert!(closed.why_here(ip.parse().unwrap(), &own).is_some());
+        }
+        assert!(closed.why_here("1.1.1.1".parse().unwrap(), &own).is_none());
+        // Asked for anew each time.
+        assert!(cfg!(not(target_os = "linux")) || knows_own());
+    }
 
     #[test]
     fn t150_addresses_two_programs_could_read_differently_are_refused() {
@@ -809,10 +908,22 @@ mod tests {
         let to = |ip: &str| {
             let a: SocketAddr = format!("{ip}:443").parse().unwrap();
             let out = "93.184.215.14:443".parse().unwrap();
-            check_address(&u, true, &mut |_, _| Ok(vec![out, a]))
+            check_address(
+                &u,
+                &Closed {
+                    ips: vec!["8.8.4.4".parse().unwrap()],
+                    own: false,
+                },
+                true,
+                &mut |_, _| Ok(vec![out, a]),
+            )
         };
         assert!(to("93.184.215.15").is_ok());
-        for ip in ["127.0.0.1", "10.0.0.8", "169.254.169.254"] {
+        let closed = ["8.8.4.4", "[::ffff:8.8.4.4]"];
+        for ip in ["127.0.0.1", "10.0.0.8", "169.254.169.254"]
+            .iter()
+            .chain(&closed)
+        {
             assert!(matches!(to(ip), Err(NetError::Refused(_))), "{ip}");
         }
     }
@@ -829,7 +940,7 @@ mod tests {
 
     #[test]
     fn t150_a_name_that_leads_inside_is_refused() {
-        let c = Client::through(None).unwrap();
+        let c = Client::through(None, Closed::default()).unwrap();
         // The address check stops `localhost` by name; this asks the layer
         // below it, which sees only what the name resolves to.
         let e = c.agent.get("https://localhost:9/").call().unwrap_err();

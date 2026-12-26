@@ -227,16 +227,22 @@ fn save(j: &Job) -> Result<()> {
     Ok(())
 }
 
-fn load(id: &str) -> Result<Job> {
-    let p = dir_of(id)?.join("job.json");
+/// A record's text. In a run's folder anything may be in its place, and a pipe
+/// would never end.
+fn record(p: &Path) -> io::Result<Vec<u8>> {
     let mut v = vec![];
-    let r = fs::File::open(&p).and_then(|f| f.take(RECORD_MAX).read_to_end(&mut v));
-    match r {
+    let f = crate::policy::open_plain(p)?;
+    f.take(RECORD_MAX).read_to_end(&mut v)?;
+    Ok(v)
+}
+
+fn load(id: &str) -> Result<Job> {
+    match record(&dir_of(id)?.join("job.json")) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             usage(format!("there is no job called {id}"))
         }
         Err(e) => Err(e.into()),
-        Ok(_) => serde_json::from_slice(&v)
+        Ok(v) => serde_json::from_slice(&v)
             .or_else(|e| usage(format!("the record of job {id} is damaged: {e}"))),
     }
 }
@@ -250,7 +256,7 @@ pub fn read(id: &str) -> Result<Job> {
         |j: &Job| d.join("extra.json").exists() && now_ms().saturating_sub(j.started) < STARTS_MS;
     if j.state == State::Running
         && !starting(&j)
-        && let Ok(f) = fs::File::open(d.join("lock"))
+        && let Ok(f) = crate::policy::open_plain(&d.join("lock"))
         && f.try_lock_shared().is_ok()
     {
         // It may have ended between the two.
@@ -505,6 +511,35 @@ impl Base {
     }
 }
 
+/// What the variables of a command are made from, and what they come to: for
+/// one in `work`, of the project `root`, in the agent's `run`, which starts
+/// from the file `base` and is held to `limits` or not.
+pub(crate) fn variables(
+    root: &Path,
+    work: &Path,
+    run: Option<&str>,
+    base: Option<&Path>,
+    limits: bool,
+) -> Result<(Vec<(OsString, OsString)>, Vars)> {
+    let p = Project::load(work)?;
+    let l = Local::load(root)?;
+    let (base, handed) = match base {
+        Some(b) => {
+            let b = Base::read(b)?;
+            (b.all(), b.secret())
+        }
+        // A person in an agent's copy: what the agent wrote does not get the
+        // person's own.
+        None if limits => (env::inherited("basic", std::env::vars_os()).0, vec![]),
+        None => (std::env::vars_os().collect(), vec![]),
+    };
+    let used = l.for_run(run, limits);
+    let mut v = env::vars(&p, &used, work, base.clone());
+    v.secrets.extend(handed);
+    v.secrets.extend(env::hidden(&l, &[]));
+    Ok((base, v))
+}
+
 type Show<'a> = (bool, &'a mut dyn FnMut(&[u8]));
 
 fn watch(j: &mut Job, mut show: Option<Show>, typed: bool) -> Result<()> {
@@ -518,24 +553,14 @@ fn watch(j: &mut Job, mut show: Option<Show>, typed: bool) -> Result<()> {
         serde_json::from_slice(&fs::read(d.join("extra.json"))?).map_err(io::Error::other)?;
     fs::remove_file(d.join("extra.json"))?;
     let r = (|| -> Result<()> {
-        let p = Project::load(&j.work)?;
-        let l = Local::load(&j.root)?;
-        let (base, handed) = match &extra.base {
-            Some(b) => {
-                let b = Base::read(b)?;
-                (b.all(), b.secret())
-            }
-            // A person in an agent's copy: what the agent wrote does not get
-            // the person's own.
-            None if extra.limits.is_some() => {
-                (env::inherited("basic", std::env::vars_os()).0, vec![])
-            }
-            None => (std::env::vars_os().collect(), vec![]),
-        };
-        let used = l.for_run(j.run.as_deref(), extra.limits.is_some());
-        let mut v = env::vars(&p, &used, &j.work, base);
-        v.secrets.extend(handed);
-        v.secrets.extend(env::hidden(&l, &[]));
+        let limits = extra.limits.is_some();
+        let (_, v) = variables(
+            &j.root,
+            &j.work,
+            j.run.as_deref(),
+            extra.base.as_deref(),
+            limits,
+        )?;
         go(j, &d, &v, &extra, (&mut show, typed))
     })();
     if let Err(e) = &r {
@@ -827,10 +852,19 @@ pub fn stop(id: &str) -> Result<Job> {
 
 /// Ends every job of an agent's run.
 pub fn stop_run(run: &str) -> Result<()> {
+    stop_those(|j| j.run.as_deref() == Some(run))
+}
+
+/// Ends every job there is.
+pub(crate) fn stop_all() -> Result<()> {
+    stop_those(|_| true)
+}
+
+fn stop_those(which: impl Fn(&Job) -> bool) -> Result<()> {
     let of: Vec<String> = ids()?
         .into_iter()
         .filter_map(|(_, id)| load(&id).ok())
-        .filter(|j| j.state == State::Running && j.run.as_deref() == Some(run))
+        .filter(|j| j.state == State::Running && which(j))
         .map(|j| j.id)
         .collect();
     for id in &of {
@@ -965,7 +999,8 @@ pub fn plain(s: &str) -> String {
     }
     let mut lines = vec![];
     for l in out.split('\n') {
-        let l = l.strip_suffix('\r').unwrap_or(l);
+        // More than one: a terminal writes its own before each line's end.
+        let l = l.trim_end_matches('\r');
         lines.push(l.rsplit('\r').next().unwrap_or(l));
     }
     lines.join("\n")
@@ -999,10 +1034,23 @@ mod tests {
     fn codes_for_a_terminal_are_left_out() {
         assert_eq!(
             plain(
-                "\u{1b}[1m\u{1b}[31merror\u{1b}[0m: x\r\n 1%\r 50%\r100%\ny\u{1b}]8;;http://a\u{1b}\\z\u{7}"
+                "\u{1b}[1m\u{1b}[31merror\u{1b}[0m: x\r\r\n 1%\r 50%\r100%\ny\u{1b}]8;;http://a\u{1b}\\z\u{7}"
             ),
             "error: x\n100%\nyz"
         );
+    }
+
+    /// T468: a pipe where a record was does not hold up the end of a run.
+    #[cfg(unix)]
+    #[test]
+    fn t468_a_record_that_is_no_file_is_not_waited_for() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("job.json");
+        let made = started::program("mkfifo").arg(&p).status().unwrap();
+        assert!(made.success());
+        let (to, from) = std::sync::mpsc::channel();
+        std::thread::spawn(move || to.send(record(&p).is_err()));
+        assert_eq!(from.recv_timeout(Duration::from_secs(20)), Ok(true));
     }
 
     #[test]

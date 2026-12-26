@@ -53,11 +53,12 @@ tested (paused)".
 | `crates/sc/src/` | The library and the `sc` CLI, one module per concern. |
 | `crates/sc/tests/` | Attack tests are usually named after the threat they prove: `t<n>_...` for threat-model ids, `rt...`, `rv...` and `redteam_...` files for red-team and review findings. `common/` is a stand-in internet, GitHub and harness. `growth/` tests "is it linear?"; use it instead of a limit in seconds. |
 | `crates/sc-host/` | The host ([docs/host.md](docs/host.md)). Never edit its shipped `migrations/`. |
+| `crates/sc/src/runner.rs`, `cli_runner.rs`, `cli_runs.rs` | Agent runs that people start through a host ([docs/runs.md](docs/runs.md)): the computer that does them, and the way there. |
 | `crates/sc-rights/` | Who else can open a key file on Windows. |
 | `xtask/` | Repo tooling for every platform. |
 | `packaging/` | The installers for Windows and Linux ([README](packaging/README.md)). They delete only files they put there; no change may weaken that. |
 | `docs/security/` | Threat model, crypto choices, audits, red-team reports. Long: search them for the threat or module you touch. |
-| `docs/<part>.md` | How each part works and what it doesn't cover: `governance`, `integrity`, `merge`, `locks`, `queue`, `outside` (web, GitHub, agent runs), `environment` (builds, tests, the sandbox), `language` (language servers), `audits`, `git-bridge`. |
+| `docs/<part>.md` | How each part works and what it doesn't cover: `governance`, `integrity`, `merge`, `locks`, `queue`, `outside` (web, GitHub, agent runs), `environment` (builds, tests, the sandbox), `language` (language servers), `debug`, `audits`, `git-bridge`. |
 
 ## Repo-specific rules
 - **Security work follows [docs/agents/workflow.md](docs/agents/workflow.md)**,

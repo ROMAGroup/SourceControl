@@ -1,8 +1,11 @@
 // The Code screen: files, the editor, and what the project's commands print.
+import 'dart:math' as math;
+
 import 'package:flutter/widgets.dart';
 
 import 'code_model.dart';
 import 'code_source.dart';
+import 'debug_view.dart';
 import 'fields.dart';
 import 'find_bar.dart';
 import 'frame.dart';
@@ -442,7 +445,21 @@ class _OutputState extends State<_Output> {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: widget.model.debug,
+    builder: (context, _) => LayoutBuilder(
+      builder: (context, box) => SingleChildScrollView(
+        primary: false,
+        // In a very low window it scrolls as a whole.
+        child: SizedBox(
+          height: math.max(box.maxHeight, 200),
+          child: _panel(context),
+        ),
+      ),
+    ),
+  );
+
+  Widget _panel(BuildContext context) {
     _take();
     final t = widget.tokens;
     final m = widget.model;
@@ -482,84 +499,117 @@ class _OutputState extends State<_Output> {
                 id: 'run',
                 onPressed: m.command.trim().isEmpty ? null : m.runCommand,
               ),
+              Btn(
+                'Debug',
+                id: 'debug',
+                onPressed: m.canDebug ? m.debugCommand : null,
+              ),
               if (m.running) Btn('Stop', id: 'stop', onPressed: m.stop),
             ],
           ),
         ),
-        if (m.jobs.isNotEmpty)
-          SizedBox(
-            height: 30,
-            child: ListView(
-              scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.symmetric(horizontal: 8),
-              children: [for (final x in m.jobs) _job(x, t, j?.id == x.id)],
+        SizedBox(
+          height: 30,
+          child: ListView(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+            children: [
+              _debugger(t),
+              for (final x in m.jobs)
+                _job(x, t, !m.debug.showing && j?.id == x.id),
+            ],
+          ),
+        ),
+        if (m.debug.showing)
+          Expanded(child: DebugView(code: m))
+        else ...[
+          if (j != null)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 6, 12, 6),
+              child: Text(
+                '\$ ${j.command}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontFamily: mono, fontSize: 13),
+              ),
             ),
-          ),
-        if (j != null)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 6, 12, 6),
-            child: Text(
-              '\$ ${j.command}',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(fontFamily: mono, fontSize: 13),
+          for (final w in [?j?.why, ...?j?.missing])
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
+              child: Text(w, style: const TextStyle(fontSize: 13)),
             ),
-          ),
-        for (final w in [?j?.why, ...?j?.missing])
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
-            child: Text(w, style: const TextStyle(fontSize: 13)),
-          ),
-        if (places.isNotEmpty)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(8, 0, 8, 6),
-            child: Wrap(
-              spacing: 4,
-              runSpacing: 4,
-              children: [
-                for (final p in places)
-                  Btn(
-                    '${p.path.split('/').last}:${p.line}',
-                    id: p.id,
-                    label: '${p.path}, line ${p.line}',
-                    onPressed: () => m.open(p.path, at: p.line),
-                  ),
-              ],
+          if (places.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(8, 0, 8, 6),
+              child: Wrap(
+                spacing: 4,
+                runSpacing: 4,
+                children: [
+                  for (final p in places)
+                    Btn(
+                      '${p.path.split('/').last}:${p.line}',
+                      id: p.id,
+                      label: '${p.path}, line ${p.line}',
+                      onPressed: () => m.open(p.path, at: p.line),
+                    ),
+                ],
+              ),
             ),
-          ),
-        Expanded(
-          child: j == null
-              ? Empty(
-                  m.buttons.isEmpty
-                      ? 'Run a command here, or say on Environment how this '
-                            'project is built and tested.'
-                      : 'Build or test the project, or run a command.',
-                  t,
-                )
-              : _lines.isEmpty
-              ? Empty(
-                  j.running ? 'It printed nothing yet.' : 'It printed nothing.',
-                  t,
-                )
-              : RawScrollbar(
-                  controller: _scroll,
-                  thumbColor: t.muted.withValues(alpha: 0.5),
-                  child: ListView.builder(
+          Expanded(
+            child: j == null
+                ? Empty(
+                    m.buttons.isEmpty
+                        ? 'Run a command here, or say on Environment how this '
+                              'project is built and tested.'
+                        : 'Build or test the project, or run a command.',
+                    t,
+                  )
+                : _lines.isEmpty
+                ? Empty(
+                    j.running
+                        ? 'It printed nothing yet.'
+                        : 'It printed nothing.',
+                    t,
+                  )
+                : RawScrollbar(
                     controller: _scroll,
-                    padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-                    itemCount: _lines.length,
-                    itemBuilder: (context, i) => Text(
-                      _lines[i],
-                      style: TextStyle(
-                        fontFamily: mono,
-                        fontSize: 13,
-                        height: 1.4,
+                    thumbColor: t.muted.withValues(alpha: 0.5),
+                    child: ListView.builder(
+                      controller: _scroll,
+                      padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+                      itemCount: _lines.length,
+                      itemBuilder: (context, i) => Text(
+                        _lines[i],
+                        style: TextStyle(
+                          fontFamily: mono,
+                          fontSize: 13,
+                          height: 1.4,
+                        ),
                       ),
                     ),
                   ),
-                ),
-        ),
+          ),
+        ],
       ],
+    );
+  }
+
+  Widget _debugger(Tokens t) {
+    final d = widget.model.debug;
+    return _tab(
+      'debugger',
+      d.showing,
+      d.show,
+      TextSpan(
+        children: [
+          const TextSpan(text: 'Debugger'),
+          if (d.state case final s?)
+            TextSpan(
+              text: ' $s',
+              style: TextStyle(color: t.muted),
+            ),
+        ],
+      ),
     );
   }
 
@@ -572,40 +622,46 @@ class _OutputState extends State<_Output> {
 
   Widget _job(Job x, Tokens t, bool on) {
     final bad = const {'failed', 'timed-out'}.contains(x.state);
-    return Semantics(
-      identifier: CodeModel.jobId(x.id),
-      button: true,
-      selected: on,
-      child: Pressable(
-        onPressed: () => widget.model.showJob(x),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-          child: Text.rich(
-            TextSpan(
-              children: [
-                TextSpan(
-                  text: '${x.agent == null ? '' : '${x.agent}: '}${x.name} ',
-                ),
-                TextSpan(
-                  text: jobWords(x.state),
-                  style: TextStyle(
-                    color: bad
-                        ? t.error
-                        : x.state == 'passed'
-                        ? t.good
-                        : t.muted,
-                  ),
-                ),
-              ],
-            ),
+    return _tab(
+      CodeModel.jobId(x.id),
+      on,
+      () => widget.model.showJob(x),
+      TextSpan(
+        children: [
+          TextSpan(text: '${x.agent == null ? '' : '${x.agent}: '}${x.name} '),
+          TextSpan(
+            text: jobWords(x.state),
             style: TextStyle(
-              fontSize: 13,
-              fontWeight: on ? FontWeight.w700 : null,
-              decoration: on ? TextDecoration.underline : null,
+              color: bad
+                  ? t.error
+                  : x.state == 'passed'
+                  ? t.good
+                  : t.muted,
             ),
           ),
-        ),
+        ],
       ),
     );
   }
+
+  Widget _tab(String id, bool on, VoidCallback press, TextSpan words) =>
+      Semantics(
+        identifier: id,
+        button: true,
+        selected: on,
+        child: Pressable(
+          onPressed: press,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+            child: Text.rich(
+              words,
+              style: TextStyle(
+                fontSize: 13,
+                fontWeight: on ? FontWeight.w700 : null,
+                decoration: on ? TextDecoration.underline : null,
+              ),
+            ),
+          ),
+        ),
+      );
 }

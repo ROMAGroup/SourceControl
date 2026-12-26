@@ -399,6 +399,7 @@ pub fn ask_here(what: Question, data: &Path) -> Result<Answer, AccountError> {
         token: String::new(),
         next: None,
         client: None,
+        certificate: None,
     }
     .way()
     .map_err(|e| AccountError::Bad(e.to_string()))?;

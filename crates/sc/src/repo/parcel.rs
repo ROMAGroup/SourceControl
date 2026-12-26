@@ -505,6 +505,7 @@ impl Repo {
         branch: &str,
         by: &By,
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        last: Option<super::Last>,
     ) -> Result<SyncResult> {
         check_branch_name(branch)?;
         // `there` sees what the repository has, `judge` also what came.
@@ -513,6 +514,7 @@ impl Repo {
         judge.also = Some(self.dir.join("objects"));
         judge.served = true;
         judge.stop = Some(stop);
+        judge.last = last;
         // As in `push`: one nothing was pushed to yet takes this one's id.
         judge.id = self.id.clone();
         let tip = self
@@ -1118,14 +1120,14 @@ mod tests {
                 parcel.seal_parcel("main", &at).unwrap();
                 // One told to stop leaves nothing there either.
                 let told = std::sync::Arc::new(true.into());
-                let e = parcel.land_parcel(to.root(), "main", &by, told);
+                let e = parcel.land_parcel(to.root(), "main", &by, told, None);
                 let RepoError::Io(e) = e.unwrap_err() else {
                     panic!("something else")
                 };
                 assert_eq!(e.kind(), io::ErrorKind::Interrupted);
                 assert!(all.iter().all(|i| !to.object_path(i).is_file()));
                 let go = || match net {
-                    true => parcel.land_parcel(to.root(), "main", &by, Default::default()),
+                    true => parcel.land_parcel(to.root(), "main", &by, Default::default(), None),
                     false => from.push(to.root(), "main", &by, None, None),
                 };
                 fs::create_dir_all(to.object_path(stop).join("x")).unwrap();

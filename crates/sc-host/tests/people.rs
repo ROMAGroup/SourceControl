@@ -1,5 +1,8 @@
 //! Who may do what: tokens, permissions, quotas, limits and the record.
 
+#[path = "hosted/exe.rs"]
+mod exe;
+
 use sc_host::DbError;
 use sc_host::accounts::{self, AccountError, Permission::*, Token, Verdict, Who};
 use sc_host::db::{Db, Settings, Tx};
@@ -328,7 +331,7 @@ fn t333_every_case_of_who_may_do_what() {
 }
 
 fn sc_host(root: &Path, args: &[&str]) -> (i32, serde_json::Value) {
-    let o = Command::new(env!("CARGO_BIN_EXE_sc-host"))
+    let o = Command::new(exe::host_exe())
         .arg("--data")
         .arg(root)
         .arg("--json")
@@ -589,7 +592,7 @@ fn t331_an_expired_token_stays_expired_when_the_clock_is_set_back() {
         .unwrap();
     };
     let list = || {
-        let o = Command::new(env!("CARGO_BIN_EXE_sc-host"))
+        let o = Command::new(exe::host_exe())
             .args(["token", "list", "--data"])
             .arg(&h.root)
             .output()

@@ -87,6 +87,16 @@ enum Command {
         repository: String,
         may: people::May,
     },
+    /// Runners: computers that run agents for people (docs/runs.md)
+    Runner {
+        #[command(subcommand)]
+        what: people::RunnerCommand,
+    },
+    /// Who may start agent runs, and which go on
+    Runs {
+        #[command(subcommand)]
+        what: people::RunsCommand,
+    },
     /// What accounts sign in with
     Token {
         #[command(subcommand)]
@@ -250,6 +260,8 @@ fn main() -> ExitCode {
                 may,
             },
         ) => people::grant(&d, account, repository, may),
+        (Some(d), Command::Runner { what }) => people::runner(&d, what),
+        (Some(d), Command::Runs { what }) => people::runs(&d, what),
         (Some(d), Command::Token { what }) => people::token(&d, what),
         (Some(d), Command::Log { what }) => people::log(&d, what),
         (Some(d), Command::Jobs { what }) => people::jobs(&d, what),

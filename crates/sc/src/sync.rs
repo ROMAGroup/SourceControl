@@ -333,6 +333,255 @@ pub enum Ask {
         /// after a lost answer, is done once and gets the same answer.
         attempt: String,
     },
+    /// Starts an agent run on one of the host's runners (docs/runs.md).
+    /// Answered with [`RunIs`].
+    RunStart {
+        /// Which repository.
+        repository: String,
+        /// Chosen by the client; the same one again is the same run.
+        attempt: String,
+        /// What it is to do and may reach.
+        wish: RunWish,
+    },
+    /// How a run is. Answered with [`RunIs`].
+    RunLook {
+        /// Its number.
+        run: i64,
+    },
+    /// The newest runs of the person who asks. Answered with a list of
+    /// [`RunIs`].
+    Runs {},
+    /// Ends a run: what it did goes to its branch. Answered with [`RunIs`].
+    RunStop {
+        /// Its number.
+        run: i64,
+        /// Throw its work away, at once.
+        #[serde(default)]
+        discard: bool,
+    },
+    /// A message of the harness to the run's tools. Answered with [`RunSaid`];
+    /// without a text, ask the same again.
+    RunAsk {
+        /// Its number.
+        run: i64,
+        /// 1, 2, 3 and so on. The same one again is the same message.
+        n: u64,
+        /// One line of JSON-RPC.
+        text: String,
+    },
+    /// "I am here", from a runner, all the time. Answered with [`RunOrders`],
+    /// after a while if there are none.
+    RunTake {
+        /// Chosen when the runner was started. While one is there, another
+        /// with the same sign-in gets nothing.
+        here: String,
+        /// The one before it on that computer, which is over: this one takes
+        /// its place at once.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<String>,
+        /// How many more runs it takes now.
+        room: u32,
+        /// How long one may last there, in minutes.
+        minutes: u32,
+        /// Those it has.
+        have: Vec<i64>,
+    },
+    /// From the runner that has it: the run is ready. Answered with nothing.
+    RunBegan {
+        /// As in [`Ask::RunTake`]: a copy of the sign-in is not enough.
+        here: String,
+        /// Its number.
+        run: i64,
+        /// What the agent should know of the project there: its words, not
+        /// ours.
+        facts: String,
+    },
+    /// From the runner: what the tools said last, and what is next? Answered
+    /// with [`RunNext`], after a while without one.
+    RunWork {
+        /// As in [`Ask::RunTake`].
+        here: String,
+        /// Its number.
+        run: i64,
+        /// The number of the last message it answered; 0 for none.
+        done: u64,
+        /// That answer.
+        text: String,
+    },
+    /// From the runner: it is over. Answered with nothing.
+    RunOver {
+        /// As in [`Ask::RunTake`].
+        here: String,
+        /// Its number.
+        run: i64,
+        /// How it ended.
+        end: RunEnd,
+    },
+}
+
+/// Longest message to a run's tools, and longest answer: with what JSON puts
+/// around its quotes, both fit in a frame.
+pub const SAID: usize = 400 << 10;
+
+/// What an agent run is to do, and how much of what its runner allows it is to
+/// get: these only take away.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RunWish {
+    /// The task, in words.
+    pub task: String,
+    /// What the agent is called, and in its commits.
+    pub agent: String,
+    /// Its model, for the history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The branch to start from; the main one if none is named.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// Files only: no commands.
+    #[serde(default)]
+    pub confined: bool,
+    /// `off`, `listed` or `open`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web: Option<String>,
+    /// `off`, `public` or `account`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github: Option<String>,
+    /// Only these hosts on the web.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<String>,
+    /// Longest it may last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minutes: Option<u32>,
+}
+
+/// An agent run, for the person it works for.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunIs {
+    /// Its number on this host.
+    pub run: i64,
+    /// Which repository.
+    pub repository: String,
+    /// The branch its work goes to.
+    pub branch: String,
+    /// `waiting` for a runner, `starting`, `working`, `ending` or `over`.
+    pub state: String,
+    /// The runner that has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner: Option<String>,
+    /// When it was asked for, in ms since 1970.
+    pub asked: i64,
+    /// When its time is up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<i64>,
+    /// It has no commands: files only.
+    #[serde(default)]
+    pub confined: bool,
+    /// What it was to get of the web and of GitHub, as in [`RunWish`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web: Option<String>,
+    /// See `web`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github: Option<String>,
+    /// What its runner says of the project, once it works.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facts: Option<String>,
+    /// The number of the last message to its tools. None until its runner told
+    /// the host, which may have been started anew.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said: Option<u64>,
+    /// Why it ends or ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    /// How it ended, by the runner's word.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<RunEnd>,
+}
+
+/// How a run ended.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RunEnd {
+    /// `done`, `no changes`, `failed`, `refused`, `stopped` or `timed out`.
+    pub outcome: String,
+    /// The agent's closing words, or why it failed.
+    pub words: String,
+    /// The commit with its work, on its branch here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+}
+
+/// The answer to [`Ask::RunAsk`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunSaid {
+    /// What the tools say; "" to a message that has no answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+/// The answer to [`Ask::RunTake`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunOrders {
+    /// A run to begin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub take: Option<RunOrder>,
+    /// Those to end, each with why: their work goes to their branch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub end: Vec<(i64, String)>,
+    /// Those that are over: end them now, nothing of them is taken any more.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub over: Vec<RunGone>,
+}
+
+/// A run that is over while its runner still had it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunGone {
+    /// Its number.
+    pub run: i64,
+    /// Whoever started it threw its work away. Otherwise the runner keeps what
+    /// was done, for its owner alone.
+    #[serde(default)]
+    pub discard: bool,
+}
+
+/// A run for a runner to begin.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunOrder {
+    /// Its number.
+    pub run: i64,
+    /// Which repository.
+    pub repository: String,
+    /// What to sign in with for this run: good for reading that repository
+    /// and moving `branch`, until the run is over. The host keeps its hash.
+    pub pass: String,
+    /// Who it works for.
+    pub person: String,
+    /// The branch to start from.
+    pub from: String,
+    /// The branch its work goes to.
+    pub branch: String,
+    /// When its time is up, counted from now, in ms.
+    pub left: i64,
+    /// What was asked for.
+    pub wish: RunWish,
+}
+
+impl fmt::Debug for RunOrder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RunOrder")
+            .field("run", &self.run)
+            .field("repository", &self.repository)
+            .field("branch", &self.branch)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The answer to [`Ask::RunWork`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunNext {
+    /// The next message and its number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<(u64, String)>,
 }
 
 impl fmt::Debug for Ask {

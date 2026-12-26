@@ -49,6 +49,10 @@ pub(crate) const STEPS: &[Step] = &[
         name: "forget",
         sql: include_str!("migrations/0008_forget.sql"),
     },
+    Step {
+        name: "runs",
+        sql: include_str!("migrations/0009_runs.sql"),
+    },
 ];
 
 /// What identifies a step's text, whatever line endings a checkout gave it.

@@ -213,6 +213,9 @@ fn all_tests(part: Option<Part>) -> Step {
     // One file has nearly all the unit tests: by itself, with every core.
     let (jobs, each) = match part {
         Some(Part::Unit) => (1, cores),
+        // Two files, whose tests mostly wait for what a run does. One by one
+        // they took 194 seconds (2026-12-26).
+        Some(Part::Runs) => (cores, cores),
         _ => (cores, 1),
     };
     let (failed, emptied) = run_binaries(bins, jobs, each);
@@ -280,8 +283,10 @@ enum Part {
     /// The unit tests of every package but the host's.
     Unit,
     /// The host's own package: its unit tests, and the test files that are in
-    /// neither part below.
+    /// no part below.
     Host,
+    /// The host's test files about agent runs ([`is_of_runs`]).
+    Runs,
     /// Runs against the stand-in internet: the file says `mod common;`.
     Outside,
     /// Those of them that reviews and red teams left.
@@ -298,6 +303,14 @@ fn is_host(krate: &Path) -> bool {
     krate.file_name().is_some_and(|n| n == HOST)
 }
 
+/// Whether one of the host's test files is about agent runs, by its name: they
+/// wait for real runs, and the host's other tests take nearly all of the five
+/// minutes that a job has.
+fn is_of_runs(file: &Path) -> bool {
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    name.starts_with("run")
+}
+
 /// Whether a test file is named after a review or a red team that found what
 /// it tests, as AGENTS.md says. They are about half of all, by files and by
 /// time, and a name keeps its file in one part whatever else is added.
@@ -309,11 +322,12 @@ fn is_finding(file: &Path) -> bool {
 
 impl Part {
     /// All of them, by the name that `check` takes.
-    const ALL: [(&str, Part); 7] = [
+    const ALL: [(&str, Part); 8] = [
         ("core", Part::Core),
         ("found", Part::Found),
         ("unit", Part::Unit),
         ("host", Part::Host),
+        ("runs", Part::Runs),
         ("outside", Part::Outside),
         ("outside-found", Part::OutsideFound),
         ("queue", Part::Queue),
@@ -329,6 +343,7 @@ impl Part {
             (true, _) => Part::Outside,
             (_, true) => Part::Queue,
             _ if text.contains("queue_run(") => Part::Queue,
+            _ if is_host(krate) && is_of_runs(file) => Part::Runs,
             _ if is_host(krate) => Part::Host,
             _ if is_finding(file) => Part::Found,
             _ => Part::Core,
@@ -362,7 +377,7 @@ impl Part {
     fn packages(part: Option<Part>) -> &'static [&'static str] {
         match part {
             Some(Part::Core | Part::Found | Part::Unit) => &["--workspace", "--exclude", HOST],
-            Some(Part::Host) => &["--package", HOST],
+            Some(Part::Host | Part::Runs) => &["--package", HOST],
             _ => &["--workspace"],
         }
     }
@@ -890,6 +905,7 @@ fn fuzz() -> Step {
             "--",
             "packet::",
             "language::",
+            "debug::",
         ],
         &[("PROPTEST_CASES", "20000")],
     )
@@ -1046,7 +1062,7 @@ mod tests {
             let file = file(name, text);
             super::Part::of_test_file("/w/crates/sc".as_ref(), file.as_ref())
         };
-        use super::Part::{Core, Found, Host, Outside, OutsideFound, Queue};
+        use super::Part::{Core, Found, Host, Outside, OutsideFound, Queue, Runs};
         assert_eq!(part("a.rs", Some("#![cfg(unix)]\nmod common;\n")), Outside);
         assert_eq!(part("b.rs", Some("mod growth;\n// mod common;\n")), Core);
         assert_eq!(part("c.rs", Some("mod queue_common;\n")), Queue);
@@ -1066,6 +1082,8 @@ mod tests {
         assert_eq!(host("b.rs"), Host);
         assert_eq!(host("d.rs"), Queue);
         assert_eq!(host("review_1.rs"), Host);
+        assert_eq!(host("runner.rs"), Runs);
+        assert_eq!(part("runner.rs", None), Core);
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -1165,6 +1183,40 @@ mod tests {
         assert_eq!(run, parts);
         jobs.retain(|j| *j != "budget");
         assert_eq!(jobs, needs);
+    }
+
+    /// The Windows run after a merge names the parts too. One left out would
+    /// be tested there by nobody, and the run would be green.
+    #[test]
+    fn the_windows_run_has_every_part_once() {
+        let text = include_str!("../../.github/workflows/platforms.yml").replace("\r\n", "\n");
+        let lists: Vec<&str> = text
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("parts: [")?.strip_suffix(']'))
+            .collect();
+        let [jobs] = lists[..] else {
+            panic!("one list of parts, not {lists:?}");
+        };
+        let mut run: Vec<&str> = jobs.split([',', ' ']).filter(|p| !p.is_empty()).collect();
+        run.sort_unstable();
+        let mut parts = super::Part::ALL.map(|(name, _)| name).to_vec();
+        parts.sort_unstable();
+        assert_eq!(run, parts);
+        // Every step after the parts isn't a test of the workspace, and runs in
+        // the job whose parts start with this one: #162 came with a step that
+        // would have run in all four.
+        let job = text.split_once("\n  test:\n").unwrap().1;
+        let job = job.split_once("\n  app:\n").unwrap().0;
+        let after = job.split_once("- name: cargo xtask check").unwrap().1;
+        let steps: Vec<&str> = after.split("\n      - ").skip(1).collect();
+        assert!(steps.len() >= 4, "{steps:?}");
+        for step in steps {
+            let asks = step.lines().find_map(|l| l.strip_prefix("        if: "));
+            let only = "&& startsWith(matrix.parts, 'unit') }}";
+            assert!(asks.is_some_and(|a| a.ends_with(only)), "{step}");
+        }
+        let first = jobs.split(',').filter(|j| j.trim().starts_with("unit"));
+        assert_eq!(first.count(), 1, "{jobs}");
     }
 
     /// Found in review (RV96-40): a step that could not run ended in success.
