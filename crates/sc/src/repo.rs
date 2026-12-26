@@ -126,9 +126,9 @@ pub enum RepoError {
     Computer(String),
     /// A lander that would run what nobody read without a sandbox (T210).
     #[error(
-        "no lander is started: the tests of every branch in line would run with all that your account may do, the shared repository included, because {0}. A person can start it with --whole-computer to allow that, where everyone who can put a branch in line is trusted (docs/queue.md, \"Limits\")"
+        "no lander is started: the tests of every branch in line would run with all that your account may do, the shared repository included, because {0}. A person can start it with --whole-computer to allow that, where everyone who can put a branch in line is trusted (docs/queue.md, \"Limits\"){1}"
     )]
-    NoSandbox(String),
+    NoSandbox(String, &'static str),
     /// Not inside a repository, or one already exists.
     #[error("{0}")]
     Setup(String),
@@ -923,7 +923,7 @@ pub(crate) fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-fn random_hex(n: usize) -> Result<String> {
+pub(crate) fn random_hex(n: usize) -> Result<String> {
     let mut b = vec![0u8; n];
     getrandom::fill(&mut b).map_err(|_| io::Error::other("random failed"))?;
     Ok(crypto::hex(&b))
@@ -1401,7 +1401,7 @@ impl CheckLimits {
     /// sandbox any more: then a check that failed in `dir` says nothing.
     fn still_fit(&self, dir: &Path) -> Result<()> {
         room_left(dir)?;
-        match self.walls.as_ref().and_then(|_| crate::boxed::no_longer()) {
+        match self.walls.as_ref().and_then(|w| w.no_longer()) {
             Some(why) => Err(RepoError::Computer(format!(
                 "the sandbox for the checks cannot be made any more: {why}"
             ))),

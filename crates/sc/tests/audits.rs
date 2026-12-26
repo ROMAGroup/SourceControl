@@ -444,7 +444,6 @@ fn rt_au8_findings_file_must_stay_a_plain_file() {
 
 /// T131 (part): what an audit leaves running in the background is stopped
 /// with it, before its findings are read.
-#[cfg(unix)]
 #[test]
 fn t131_background_processes_are_stopped_with_the_audit() {
     let m = tempfile::tempdir().unwrap();

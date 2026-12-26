@@ -1,0 +1,90 @@
+# Temporary: a few tests on Windows, while they are mended.
+name: probe
+on:
+  push:
+    branches: [claude/sc-major-feature-ubcj96]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ hashFiles('Cargo.toml') }}-host
+          workspaces: |
+            .
+            ui
+      - name: Temporary files on the faster disk
+        shell: pwsh
+        run: |
+          $own = "$env:RUNNER_TEMP\own"
+          New-Item -ItemType Directory $own | Out-Null
+          icacls $own /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "${env:USERNAME}:(OI)(CI)F"
+          if ($LASTEXITCODE) { exit 1 }
+          "TEMP=$own", "TMP=$own" >> $env:GITHUB_ENV
+      - name: A FAT disk
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $file = "$env:RUNNER_TEMP\fat.vhd"
+          "create vdisk file=`"$file`" maximum=64 type=expandable","select vdisk file=`"$file`"","attach vdisk","create partition primary","format fs=fat32 quick label=STICK","assign letter=V" | Set-Content "$env:RUNNER_TEMP\fat.txt"
+          diskpart /s "$env:RUNNER_TEMP\fat.txt"
+          if ((Get-Volume V).FileSystem -ne 'FAT32') { throw 'no FAT disk' }
+          "SC_TEST_FAT=V:\" >> $env:GITHUB_ENV
+      # Most of T210's tests on Windows are about an ordinary account, and a
+      # runner's is an administrator's.
+      - name: Tests from an ordinary account
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $made = @{}
+          foreach ($t in @(@('sc', '--lib'), @('sc', '--test=queue_writes_only'), @('sc-host', '--test=landing'))) {
+            cargo test -p $t[0] $t[1] --no-run --message-format=json | ConvertFrom-Json |
+              Where-Object { $_.profile.test -and $_.executable } | ForEach-Object { $made[$t[1]] = $_.executable }
+            if ($LASTEXITCODE) { exit 1 }
+          }
+          $word = [guid]::NewGuid().ToString() + 'aA1!'
+          echo "::add-mask::$word"
+          $word = ConvertTo-SecureString $word -AsPlainText -Force
+          New-LocalUser tester -Password $word | Out-Null
+          $as = [pscredential]::new("$env:COMPUTERNAME\tester", $word)
+          $own = "$env:RUNNER_TEMP\tester"
+          New-Item -ItemType Directory $own | Out-Null
+          icacls $own /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "tester:(OI)(CI)F" | Out-Null
+          $rust = rustc --print sysroot
+          foreach ($d in $rust, $env:GITHUB_WORKSPACE) { icacls $d /grant "tester:(OI)(CI)RX" | Out-Null; if ($LASTEXITCODE) { exit 1 } }
+          @"
+          @echo off
+          set PATH=$rust\bin;%SystemRoot%\System32;%SystemRoot%;%SystemRoot%\System32\WindowsPowerShell\v1.0;C:\Program Files\Git\cmd
+          set TEMP=$own
+          set TMP=$own
+          set SC_TEST_FAT=V:\
+          set SC_TEST_ORDINARY=1
+          whoami /groups | findstr Label
+          echo on
+          cd /d $env:GITHUB_WORKSPACE\crates\sc
+          "$($made['--lib'])" low::probe --nocapture
+          "$($made['--test=queue_writes_only'])"
+          if errorlevel 1 set failed=1
+          cd /d $env:GITHUB_WORKSPACE\crates\sc-host
+          "$($made['--test=landing'])" t210_held
+          if errorlevel 1 set failed=1
+          if not defined failed echo all well
+          "@ | Set-Content "$own\run.cmd"
+          $p = Start-Process cmd -ArgumentList "/c $own\run.cmd > $own\said.txt 2>&1" -Credential $as -LoadUserProfile -WorkingDirectory $own -PassThru
+          if (-not $p.WaitForExit(600000)) { echo 'it does not end' }
+          $said = Get-Content "$own\said.txt"
+          $said
+          if ($said[-1] -ne 'all well') { exit 1 }
+      - shell: bash
+        if: ${{ !cancelled() }}
+        run: cargo test -p sc --test queue_writes_only
+      - shell: bash
+        if: ${{ !cancelled() }}
+        run: cargo test -p sc --test redteam_queue --test audits t131
