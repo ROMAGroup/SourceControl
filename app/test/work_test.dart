@@ -142,6 +142,12 @@ void sameControls(WidgetTester tester, ChangesModel m) {
   }
 }
 
+/// Why two tests cannot run here. Null, and not false, where they can: false
+/// would run them also where their whole group is skipped.
+final _vault = Platform.environment['SC_VAULT_DIR'] == null
+    ? null
+    : 'SC_VAULT_DIR is set, and they need a computer without a vault';
+
 void main() {
   testWidgets('a changed file opens to its lines', (tester) async {
     final handle = tester.ensureSemantics();
@@ -633,6 +639,13 @@ void main() {
     }
   });
 
+  test('where the tests run by themselves, those with a real sc do too', () {
+    // Skipped there, nobody would see that they are.
+    if (Platform.environment['CI'] == null) return;
+    final sc = Platform.environment['SC_BIN'] ?? '';
+    expect(File(sc).existsSync(), isTrue, reason: 'SC_BIN names no sc: "$sc"');
+  });
+
   // The same jobs with a real `sc`, when SC_BIN points at one.
   group('with a real sc', () {
     final sc = Platform.environment['SC_BIN'] ?? '';
@@ -748,7 +761,7 @@ void main() {
       put('src/a.txt', 'changed again\n');
       await m.refreshQuietly();
       expect(m.canSkipPrivate, isFalse);
-    }, skip: Platform.environment['SC_VAULT_DIR'] != null);
+    }, skip: _vault);
 
     test('a merge that clashes, settled and left', () async {
       run(['switch', '-c', 'topic']);
@@ -1123,7 +1136,7 @@ void main() {
       expect(m.canSkipPrivate, isTrue, reason: m.error);
       await m.commit(skipPrivate: true);
       expect((m.error, m.notice), (null, 'Committed 1 file.'));
-    }, skip: Platform.environment['SC_VAULT_DIR'] != null);
+    }, skip: _vault);
 
     test('undo waits for a merge that is new', () async {
       run(['switch', '-c', 'topic']);

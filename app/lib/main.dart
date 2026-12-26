@@ -172,6 +172,7 @@ void listenForBreaks(ScreenModel model) {
 }
 
 /// The app with all its screens, for the repository in [repo], if any.
+/// [windows] and [environment] are this computer's, unless a test says so.
 AppModel appFor(
   Options o, {
   String? repo,
@@ -180,9 +181,10 @@ AppModel appFor(
   required Disk disk,
   required Recent recent,
   bool? windows,
+  Map<String, String>? environment,
 }) {
   final onEvent = o.agent ? stderr.writeln : null;
-  final env = Platform.environment;
+  final env = environment ?? Platform.environment;
   CliScSource from(String repo) =>
       sourceFor(o.sc, repo, forAgent: o.agent, env: env);
   Models open(String repo) {
@@ -236,6 +238,22 @@ AppModel appFor(
   );
 }
 
+/// What [args] ask for, counted from where the app was started, and from then
+/// on it is in [own], its program's folder. Where it was started can be a
+/// repository that is deleted while the app is open: nothing apart from the
+/// screen could be worked out then (Isolate.spawn needs the folder), and
+/// Windows would not let it go at all.
+Options setOut(List<String> args, Map<String, String> env, Directory own) {
+  final o = Options.parse(
+    args,
+    env,
+    windows: Platform.isWindows,
+    beside: scBeside(Platform.resolvedExecutable, windows: Platform.isWindows),
+  ).fromHere();
+  Directory.current = own;
+  return o;
+}
+
 Future<void> main(List<String> args) async {
   final own = File(Platform.resolvedExecutable).parent;
   var started = own.path;
@@ -246,23 +264,11 @@ Future<void> main(List<String> args) async {
   }
   final Options o;
   try {
-    o = Options.parse(
-      args,
-      Platform.environment,
-      windows: Platform.isWindows,
-      beside: scBeside(
-        Platform.resolvedExecutable,
-        windows: Platform.isWindows,
-      ),
-    ).fromHere();
+    o = setOut(args, Platform.environment, own);
   } on FormatException catch (e) {
     stderr.writeln(e.message);
     exit(2);
   }
-  // Not where it was started: that can be a repository that is deleted while
-  // the app is open. Nothing apart from the screen could be worked out then
-  // (Isolate.spawn needs the folder), and Windows would not let it go at all.
-  Directory.current = own;
   const disk = RealDisk();
   final recent = Recent.of(
     Platform.environment,

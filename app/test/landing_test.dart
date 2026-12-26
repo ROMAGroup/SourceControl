@@ -354,6 +354,22 @@ void main() {
     expect(at('queue:6').hitTestable(), findsOneWidget);
   });
 
+  testWidgets('letters that nobody sees are named, in names and output', (
+    tester,
+  ) async {
+    final source = queued()
+      ..queueValue = parse((j) {
+        final e = (j['recent']! as List).first as Map<String, Object?>;
+        e['branch'] = 'bot\u202egap';
+        (e['why']! as Map)['output'] = 'one\nex\u200bit\n';
+      });
+    await open(tester, source);
+    expect(find.text('bot<U+202E>gap'), findsOneWidget);
+    await tap(tester, 'queue:6');
+    expect(find.text('#6 bot<U+202E>gap'), findsOneWidget);
+    expect(find.text('one\nex<U+200B>it'), findsOneWidget);
+  });
+
   testWidgets('output that sc keeps back is said to be kept back', (
     tester,
   ) async {
@@ -770,6 +786,17 @@ void main() {
       expect(landed.existsSync(), isFalse);
       expect(await CliLandingSource(sc).bring('main', 'two'), isTrue);
       expect(landed.existsSync(), isTrue);
+
+      // A branch of somebody else, which is only in the shared one, is
+      // brought here before it is shown.
+      final other = Directory('${dir.path}/other');
+      final theirs = CliScSource(sc: sc.sc, repo: other.path);
+      await run(['clone', hub, other.path]);
+      await run(['push', 'two']);
+      expect((await theirs.branches()).tips, isNot(contains('two')));
+      expect(await CliLandingSource(theirs).bring('main', 'two'), isTrue);
+      expect((await theirs.status()).branch, 'two');
+      expect(File('${other.path}/two.txt').existsSync(), isTrue);
     },
     skip: Platform.environment['SC_BIN'] == null
         ? 'set SC_BIN to run against a real sc'
