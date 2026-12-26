@@ -7,6 +7,7 @@ import 'dart:isolate';
 
 import 'agents_model.dart';
 import 'code_model.dart';
+import 'sc_source.dart';
 
 /// What was typed in one repository: the message of a commit, tasks for
 /// agents, and files that are not saved, with the one on screen.
@@ -121,14 +122,22 @@ typedef _Head = ({String folder, List<String> files, bool message, int tasks});
 /// a lock beside it; the system lets go of that however the app ends. What an
 /// app that is gone left goes to the next one that opens the repository.
 class DiskKeeper implements Keeper {
-  DiskKeeper(this.dir);
+  DiskKeeper(this.dir, {this.shut});
 
   /// In [home], the person's own folder. Null: there is none.
-  static DiskKeeper? of(String? home) => home == null
+  static DiskKeeper? of(String? home, {Future<void> Function()? shut}) =>
+      home == null
       ? null
-      : DiskKeeper(Directory('$home${Platform.pathSeparator}app-unsaved'));
+      : DiskKeeper(
+          Directory('$home${Platform.pathSeparator}app-unsaved'),
+          shut: shut,
+        );
 
   final Directory dir;
+
+  /// Closes [dir] to others where only `sc` knows how, as on Windows. Fails
+  /// with an [ScError] when it cannot; then nothing is kept.
+  final Future<void> Function()? shut;
   final _mine = <String, ({File file, RandomAccessFile lock})>{};
   Future<void> _turn = Future.value();
   static const _most = 16;
@@ -389,7 +398,13 @@ class DiskKeeper implements Keeper {
 
   Future<void> _makeDir() async {
     await dir.create(recursive: true);
-    // The person's profile is theirs alone, as it is for the keys in there.
+    if (shut case final shut?) {
+      try {
+        return await shut();
+      } on ScError catch (e) {
+        throw FileSystemException(e.message, dir.path);
+      }
+    }
     if (Platform.isWindows || await _closed()) return;
     await Process.run('/bin/chmod', ['700', dir.path]);
     if (!await _closed()) {

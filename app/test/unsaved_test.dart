@@ -1419,6 +1419,71 @@ void main() {
       await b.close();
     }, testOn: '!windows');
 
+    test('`sc` closes it to others before anything is in it', () async {
+      final dir = Directory('${home.path}/app-unsaved');
+      var asked = 0;
+      final a = DiskKeeper.of(
+        home.path,
+        shut: () async {
+          asked++;
+          expect(dir.listSync(), isEmpty);
+        },
+      )!;
+      await a.claim('/one');
+      expect(asked, 1);
+      expect(await a.keep('/one', draft({'a': 'x'})), isTrue);
+      await a.close();
+      // Where that does not work nothing is kept, and it is said. What is
+      // there from before is not lost.
+      final b = DiskKeeper.of(
+        home.path,
+        shut: () async => throw const ScError('private', 2, 'no'),
+      )!;
+      expect(await b.claim('/two'), isNull);
+      expect(await b.keep('/two', draft({'b': 'y'})), isFalse);
+      expect((await b.left()).single.files, ['a']);
+      await b.close();
+    });
+
+    test('`sc` itself closes it, for one person', () async {
+      final sc = CliScSource(
+        sc: Platform.environment['SC_BIN']!,
+        repo: home.path,
+        environment: {'SC_HOME': home.path},
+      );
+      final win = Platform.isWindows;
+      final dir = Directory('${home.path}/app-unsaved')..createSync();
+      final old = File('${dir.path}/old')..writeAsStringSync('');
+      void open(String path, String to) {
+        final r = win
+            ? Process.runSync('icacls', [path, '/grant', '*S-1-1-0:$to'])
+            : Process.runSync('chmod', ['755', path]);
+        expect(r.exitCode, 0, reason: '${r.stdout}${r.stderr}');
+      }
+
+      open(dir.path, '(OI)(CI)F');
+      open(old.path, 'F');
+      final a = DiskKeeper.of(
+        home.path,
+        shut: () => sc.say(['private', 'close-unsaved']),
+      )!;
+      await a.claim('/one');
+      expect(await a.keep('/one', draft({'a': 'x'})), isTrue);
+      if (win) {
+        for (final f in [dir, ...dir.listSync()]) {
+          final r = Process.runSync('icacls', [f.path]);
+          // One person, and no group of them.
+          expect(RegExp(r':\(').allMatches(r.stdout as String), hasLength(1));
+        }
+      } else {
+        expect(dir.statSync().mode & 0x3f, 0);
+      }
+      await a.close();
+      final b = DiskKeeper.of(home.path)!;
+      expect(texts(await b.claim('/one')), {'a': 'x'});
+      await b.close();
+    }, skip: Platform.environment['SC_BIN'] == null ? 'needs SC_BIN' : null);
+
     test('what is damaged is put aside, not written over', () async {
       final a = DiskKeeper.of(home.path)!;
       await a.claim('/one');
@@ -1571,6 +1636,8 @@ void main() {
       final m = of(const []);
       expect(m.keeper, isA<DiskKeeper>());
       expect(m.folders!.keeper, same(m.keeper));
+      // Windows has no `chmod`.
+      expect((m.keeper! as DiskKeeper).shut != null, Platform.isWindows);
       // A single read leaves no trace.
       final one = of(const ['--dump-state']);
       expect((one.keeper, one.folders), (null, null));

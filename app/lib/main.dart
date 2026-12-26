@@ -184,7 +184,15 @@ AppModel appFor(
   }
 
   // A single read leaves no trace.
-  final keeper = o.dumpState ? null : DiskKeeper.of(recent.file?.parent.path);
+  final home = recent.file?.parent.path;
+  final keeper = o.dumpState || home == null
+      ? null
+      : DiskKeeper.of(
+          home,
+          shut: Platform.isWindows
+              ? () => sourceFor(o.sc, home).say(['private', 'close-unsaved'])
+              : null,
+        );
   return AppModel(
     open(repo ?? started),
     screen: o.screen,
