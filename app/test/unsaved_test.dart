@@ -509,7 +509,10 @@ void main() {
       expect(ids.all.difference({'branch', 'error', 'notice'}), dumped(m));
       final parts =
           (m.dumpState()['reading']! as Map)['parts']! as List<Object?>;
-      expect(parts.last, {'name': 'A task', 'text': 'and that', 'letters': 8});
+      expect(parts.last, {'name': 'A task', 'letters': 8});
+      // None of a file's text is in the dump, though it is on the screen.
+      expect(jsonEncode(m.dumpState()), isNot(contains('half')));
+      expect(jsonEncode(m.dumpState()), isNot(contains('xxx')));
 
       await tester.tap(at('copy:0'));
       await tester.tap(at('copy:1'));
