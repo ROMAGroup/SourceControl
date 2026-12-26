@@ -525,7 +525,7 @@ void main() {
         final ends = '\n'.allMatches(b.text).length;
         switch (r.nextInt(6)) {
           case 0:
-            b.goto((r.nextInt(b.lines) + 1, i));
+            b.goto((line: r.nextInt(b.lines) + 1, n: i, whole: r.nextBool()));
           case 1:
             final (x, y) = b.wordAt(r.nextInt(b.text.length + 1));
             b.place([Cursor(x, y)]);

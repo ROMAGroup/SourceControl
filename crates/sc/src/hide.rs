@@ -409,16 +409,16 @@ impl Hide {
 
 /// Hides values in a stream that comes in pieces, also one cut in two.
 #[derive(Debug)]
-pub struct Stream<'a> {
-    hide: &'a Hide,
+pub struct Stream<H: std::ops::Deref<Target = Hide>> {
+    hide: H,
     held: Vec<u8>,
     /// How many were hidden.
     pub hidden: u64,
 }
 
-impl<'a> Stream<'a> {
+impl<H: std::ops::Deref<Target = Hide>> Stream<H> {
     /// A stream that hides what `hide` says.
-    pub fn new(hide: &'a Hide) -> Stream<'a> {
+    pub fn new(hide: H) -> Stream<H> {
         Stream {
             hide,
             held: vec![],

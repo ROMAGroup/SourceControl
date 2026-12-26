@@ -412,7 +412,7 @@ enum Is {
 
 impl Limits {
     /// Limits that nothing else uses, for what works in the folder `dir`.
-    pub fn new(to: Reach, dir: &Path) -> io::Result<Limits> {
+    pub(crate) fn new(to: Reach, dir: &Path) -> io::Result<Limits> {
         Ok(Limits {
             to,
             dir: dir.to_path_buf(),
@@ -424,6 +424,13 @@ impl Limits {
     pub fn offline(mut self, program: &Path) -> Limits {
         self.to.hosts.clear();
         self.to.show(program);
+        self
+    }
+
+    /// The same with `program` and the folders `more` shown to it.
+    pub(crate) fn showing(mut self, program: &Path, more: &[PathBuf]) -> Limits {
+        self.to.show(program);
+        more.iter().for_each(|p| self.to.show(p));
         self
     }
 

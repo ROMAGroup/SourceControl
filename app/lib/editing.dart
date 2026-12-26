@@ -110,6 +110,10 @@ class _Step {
 /// What [Buffer.move] goes by.
 enum By { letter, word, line, lineEnd, page, all }
 
+/// To go to [line], counted from 1. Each [n] is another wish. [whole]: the
+/// line is chosen, not only gone to.
+typedef Wish = ({int line, int n, bool whole});
+
 class Buffer extends ChangeNotifier {
   Buffer(
     this.path,
@@ -149,7 +153,7 @@ class Buffer extends ChangeNotifier {
   bool far = false;
 
   /// The last wish of [goto] that was followed.
-  (int, int)? went;
+  Wish? went;
 
   /// Where the screen was: down and across.
   double down = 0, across = 0;
@@ -476,10 +480,18 @@ class Buffer extends ChangeNotifier {
       place([Cursor(startOf(n), endOf(n))], show: true, far: true);
 
   /// Line [n], counted from 1, when [wished] is another wish than before.
-  void goto((int line, int wish)? wished) {
+  void goto(Wish? wished) {
     if (wished == null || wished == went) return;
     went = wished;
-    chooseLine((wished.$1 - 1).clamp(0, lines - 1));
+    final n = (wished.line - 1).clamp(0, lines - 1);
+    if (wished.whole) return chooseLine(n);
+    // Past what is in front of its words.
+    final at = startOf(n);
+    var to = at;
+    while (to < endOf(n) && ' \t'.contains(text[to])) {
+      to++;
+    }
+    place([Cursor.on(to)], show: true, far: true);
   }
 
   /// Leaves one cursor. False when there was nothing to leave.

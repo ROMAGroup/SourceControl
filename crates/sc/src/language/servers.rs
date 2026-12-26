@@ -191,6 +191,16 @@ pub fn path_apart(root: &Path, path: Option<&OsStr>) -> Vec<PathBuf> {
         .collect()
 }
 
+/// The folders of this program's PATH apart from the project `root` and from
+/// `work`, an agent's copy of it.
+pub(crate) fn dirs_apart(root: &Path, work: &Path) -> Vec<PathBuf> {
+    let path = std::env::var_os("PATH");
+    let real = root.canonicalize().unwrap_or_else(|_| root.into());
+    let mut v = path_apart(work, path.as_deref());
+    v.retain(|d| apart(&real, root, d));
+    v
+}
+
 /// Whether `p` is not in the project, whose real place is `real`, by its
 /// name or by where it leads.
 fn apart(real: &Path, root: &Path, p: &Path) -> bool {
@@ -459,34 +469,9 @@ impl Start {
             return;
         }
         let Some(dir) = toolchains() else { return };
-        let mut there: Vec<String> = std::fs::read_dir(&dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| e.file_name().into_string().ok())
-            .collect();
-        there.sort();
-        let default = std::fs::read_to_string(dir.with_file_name("settings.toml"))
-            .ok()
-            .and_then(|t| value_of(&t, "default_toolchain"))
-            .filter(|d| there.contains(d));
-        let asked = asked_toolchain(root);
-        let wants = asked
-            .as_deref()
-            .and_then(plain_channel)
-            .and_then(|c| there.iter().find(|t| is_of(t, c)).cloned());
-        if let Some(a) = &asked
-            && wants.is_none()
-        {
-            self.said.push(format!(
-                "This project asks for the Rust toolchain {:?}, which is not one of the released ones installed here, so another is used.",
-                access::clean_line(a)
-            ));
-        }
-        let use_ = wants
-            .clone()
-            .or(default)
-            .or_else(|| there.iter().find(|t| t.starts_with("stable-")).cloned());
+        let there = installed(&dir);
+        let (use_, said) = toolchain(root, &dir, &there);
+        self.said.extend(said);
         let Some(use_) = use_ else { return };
         // rustup's stand-in for a program that this toolchain may lack.
         let name = if cfg!(windows) {
@@ -602,6 +587,46 @@ fn same_file(a: &Path, b: &Path) -> bool {
     size(a).is_some() && size(a) == size(b)
 }
 
+fn installed(toolchains: &Path) -> Vec<String> {
+    let mut there: Vec<String> = std::fs::read_dir(toolchains)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    there.sort();
+    there
+}
+
+/// Which of the toolchains `there` in `dir` works on the project in `root`,
+/// and what to say when it is not the one that it asks for.
+fn toolchain(root: &Path, dir: &Path, there: &[String]) -> (Option<String>, Option<String>) {
+    let default = std::fs::read_to_string(dir.with_file_name("settings.toml"))
+        .ok()
+        .and_then(|t| value_of(&t, "default_toolchain"))
+        .filter(|d| there.contains(d));
+    let asked = asked_toolchain(root);
+    let wants = asked
+        .as_deref()
+        .and_then(plain_channel)
+        .and_then(|c| there.iter().find(|t| is_of(t, c)).cloned());
+    let said = asked.filter(|_| wants.is_none()).map(|a| {
+        format!(
+            "This project asks for the Rust toolchain {:?}, which is not one of the released ones installed here, so another is used.",
+            access::clean_line(&a)
+        )
+    });
+    let any = || there.iter().find(|t| t.starts_with("stable-")).cloned();
+    (wants.or(default).or_else(any), said)
+}
+
+/// Where that toolchain keeps what shows debuggers Rust's own types.
+pub(crate) fn rust_views(root: &Path) -> Option<PathBuf> {
+    let dir = toolchains()?;
+    let (t, _) = toolchain(root, &dir, &installed(&dir));
+    Some(dir.join(t?).join("lib/rustlib/etc")).filter(|d| d.is_dir())
+}
+
 /// Where rustup keeps toolchains.
 fn toolchains() -> Option<PathBuf> {
     let home = std::env::var_os("RUSTUP_HOME")
@@ -612,7 +637,7 @@ fn toolchains() -> Option<PathBuf> {
 }
 
 /// `key = "value"` in a small settings file.
-fn value_of(text: &str, key: &str) -> Option<String> {
+pub(crate) fn value_of(text: &str, key: &str) -> Option<String> {
     text.lines().find_map(|l| {
         let (k, v) = l.split_once('=')?;
         let v = v.split('#').next()?.trim();

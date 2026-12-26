@@ -272,6 +272,9 @@ abstract interface class CodeSource {
 
   /// What knows about the code itself; null: nothing does.
   LanguageLink? language();
+
+  /// What starts and stops programs to look into them; null: nothing does.
+  LanguageLink? debugger();
 }
 
 class CliCodeSource implements CodeSource {
@@ -384,6 +387,9 @@ class CliCodeSource implements CodeSource {
   Future<void> undo(int change) => sc.say(['env', 'undo', '$change']);
   @override
   LanguageLink? language() => CliLanguageLink(sc);
+  @override
+  LanguageLink? debugger() =>
+      CliLanguageLink(sc, command: 'debug', name: 'The debugger');
 }
 
 /// A project in memory, for tests and demos. Set [error] to make every call
@@ -553,4 +559,7 @@ class FakeCodeSource implements CodeSource {
   LanguageLink? link;
   @override
   LanguageLink? language() => link;
+  LanguageLink? debugLink;
+  @override
+  LanguageLink? debugger() => debugLink;
 }
