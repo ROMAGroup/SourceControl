@@ -23,7 +23,8 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -140,9 +141,10 @@ fn list(f: &File) -> io::Result<String> {
 }
 
 /// A list with only this person in it, which takes nothing from a folder. With
-/// it goes the memory that it is in.
-fn only_me() -> io::Result<Local> {
-    let sddl = wide(format!("D:P(A;;FA;;;{})", me()?).as_ref())?;
+/// it goes the memory that it is in. `hands_on`: what a folder with it gives
+/// to the files and folders that are made in it, `OICI` for the same list.
+fn only_me(hands_on: &str) -> io::Result<Local> {
+    let sddl = wide(format!("D:P(A;{hands_on};FA;;;{})", me()?).as_ref())?;
     let mut sd = null_mut();
     // SAFETY: `sddl` ends with a zero. The size is not asked for.
     done(unsafe {
@@ -181,7 +183,7 @@ pub fn create_new(path: &Path) -> io::Result<File> {
         dir
     };
     let at = wide(std::fs::canonicalize(dir)?.join(name).as_os_str())?;
-    let sd = only_me()?;
+    let sd = only_me("")?;
     let how = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: sd.0,
@@ -242,10 +244,61 @@ fn itself(path: &Path, access: u32) -> io::Result<File> {
 /// leads to. An error on a disk without access lists, or where it is not
 /// theirs to say.
 pub fn close_to_others(path: &Path) -> io::Result<()> {
-    let f = itself(path, READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES)?;
-    let sd = only_me()?;
-    // SAFETY: `sd` has a whole descriptor until the end of this function.
+    let f = itself(path, TO_CLOSE)?;
+    set(&f, &only_me("")?)
+}
+
+const TO_CLOSE: u32 = READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES;
+
+/// Gives an open file or folder the access list in `sd`.
+fn set(f: &File, sd: &Local) -> io::Result<()> {
+    // SAFETY: `sd` has a whole descriptor for as long as it is borrowed.
     done(unsafe { SetKernelObjectSecurity(f.as_raw_handle(), DACL_SECURITY_INFORMATION, sd.0) })
+}
+
+/// Lets only this person open the folder that is there, the files in it, and
+/// what is made in it from now on. A link in its place or in it is refused:
+/// what is written to one ends up elsewhere. An error where others can open one
+/// of them still, as on a disk without access lists. Folders in it are left.
+pub fn close_folder(path: &Path) -> io::Result<()> {
+    let f = OpenOptions::new()
+        .access_mode(TO_CLOSE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    if !f.metadata()?.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    set(&f, &only_me("OICI")?)?;
+    alone(&f)?;
+    // A file has a list of its own, from the time when it was made.
+    for e in std::fs::read_dir(path)? {
+        let e = e?;
+        if e.file_type()?.is_dir() {
+            continue;
+        }
+        // (An error for a link, also one to a folder.)
+        let closed = itself(&e.path(), TO_CLOSE).and_then(|f| {
+            set(&f, &only_me("")?)?;
+            alone(&f)
+        });
+        match closed {
+            // Gone meanwhile.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            r => r?,
+        }
+    }
+    Ok(())
+}
+
+/// An error when others can read or change `f`.
+fn alone(f: &File) -> io::Result<()> {
+    match &who_else(f)?.0[..] {
+        [] => Ok(()),
+        others => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("others can still open it ({})", others.join(", ")),
+        )),
+    }
 }
 
 /// Who else can read or change an open file, and this person's own number for
@@ -316,6 +369,80 @@ mod tests {
         let mut s = String::new();
         File::open(&own).unwrap().read_to_string(&mut s).unwrap();
         assert_eq!(s, "key");
+    }
+
+    #[test]
+    fn t456_a_folder_is_closed_with_what_is_in_it_and_comes_into_it() {
+        let d = tempfile::tempdir().unwrap();
+        let all = ["/grant", "*S-1-1-0:(OI)(CI)F", "*S-1-5-32-545:(OI)(CI)R"];
+        icacls(d.path(), &all);
+        let own = d.path().join("own");
+        std::fs::create_dir(&own).unwrap();
+        let [before, after] = ["before", "after"].map(|n| own.join(n));
+        std::fs::write(&before, "x").unwrap();
+        assert_eq!(open_to(&before).len(), 2);
+        let folder = || {
+            let mut how = OpenOptions::new();
+            how.access_mode(READ_CONTROL)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+            who_else(&how.open(&own).unwrap()).unwrap().0
+        };
+        assert_eq!(folder().len(), 2);
+        // Also with a file in it that a program has open.
+        let held = File::open(&before).unwrap();
+        close_folder(&own).unwrap();
+        drop(held);
+        // What the folder around it allows later does not reach it either.
+        icacls(d.path(), &["/grant", "*S-1-5-11:(OI)(CI)F"]);
+        std::fs::write(&after, "y").unwrap();
+        for p in [&before, &after] {
+            assert_eq!(open_to(p), Vec::<Sid>::new(), "{p:?}");
+        }
+        assert_eq!(folder(), Vec::<Sid>::new());
+        assert_eq!(std::fs::read(&before).unwrap(), b"x");
+        // Once more, and after somebody opened one of them.
+        icacls(&after, &["/grant", "*S-1-1-0:R"]);
+        close_folder(&own).unwrap();
+        assert_eq!(open_to(&after), Vec::<Sid>::new());
+        // Neither a file nor what is not there is a folder.
+        assert!(close_folder(&before).is_err());
+        assert!(close_folder(&d.path().join("none")).is_err());
+        // Nor is what a link leads to closed. (`mklink /J` needs no rights.)
+        let (link, there) = (d.path().join("link"), d.path().join("there"));
+        std::fs::create_dir(&there).unwrap();
+        std::fs::write(there.join("f"), "z").unwrap();
+        let o = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([&link, &there])
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+        assert!(close_folder(&link).is_err());
+        // Nor is one with a link in it taken for closed. A folder is no link.
+        std::fs::create_dir(own.join("folder")).unwrap();
+        close_folder(&own).unwrap();
+        std::fs::rename(&link, own.join("link")).unwrap();
+        assert!(close_folder(&own).is_err());
+        std::fs::remove_dir(own.join("link")).unwrap();
+        close_folder(&own).unwrap();
+        // One to a file, where this person may make such.
+        if std::os::windows::fs::symlink_file(there.join("f"), own.join("f")).is_ok() {
+            assert!(close_folder(&own).is_err());
+        } else {
+            assert!(std::env::var_os("CI").is_none(), "no link was made");
+        }
+        assert_eq!(open_to(&there.join("f")).len(), 3);
+    }
+
+    /// `SC_TEST_FAT` names a folder on a disk that keeps no access lists.
+    #[test]
+    fn t456_a_folder_that_cannot_be_closed_is_an_error() {
+        let Some(disk) = std::env::var_os("SC_TEST_FAT") else {
+            eprintln!("not tested: SC_TEST_FAT names no disk");
+            return;
+        };
+        let d = tempfile::tempdir_in(disk).unwrap();
+        assert!(close_folder(d.path()).is_err());
     }
 
     #[test]

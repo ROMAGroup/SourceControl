@@ -8,6 +8,7 @@
 //! and the sign-in in the environment, never on the command line.
 
 use super::{GithubError, Hub, RepoName, Result};
+use crate::lockfile;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -221,6 +222,8 @@ pub struct Kept {
     seal: PathBuf,
     /// The project it is for.
     of: PathBuf,
+    /// One pull at a time, and none while the git of a killed one still writes.
+    _alone: lockfile::Held,
 }
 
 /// More packs than this and git gets slow: time to start again with one.
@@ -228,7 +231,9 @@ const MAX_PACKS: usize = 60;
 
 impl Kept {
     /// Opens the copy of GitHub's `name` for the project at `project`, or
-    /// makes it. `None` when the person's own folder is not known.
+    /// makes it. `None` when the person's own folder is not known, or another
+    /// pull, or the git that a killed one left, goes on using it: this one then
+    /// brings all of it anew.
     pub fn open(project: &Path, name: &RepoName) -> Result<Option<Kept>> {
         let Ok(home) = crate::access::home() else {
             return Ok(None);
@@ -238,17 +243,24 @@ impl Kept {
         let id = blake3::hash(format!("{}\0{name}", of.display()).as_bytes()).to_hex();
         std::fs::create_dir_all(&all)?;
         sweep_kept(&all);
+        let id = &id[..32];
+        let local = of.join(".sc").join("local");
+        let alone = lockfile::lock(&local.join("github.lock"), lockfile::wait()?)?;
+        let Some(alone) = alone else {
+            return Ok(None);
+        };
         // Where it was before.
-        let old = of.join(".sc").join("local").join("github.git");
+        let old = local.join("github.git");
         match std::fs::symlink_metadata(&old) {
             Ok(m) if m.is_dir() => remove_dir(&old)?,
             Ok(_) => std::fs::remove_file(&old)?,
             Err(_) => {}
         }
         let k = Kept {
-            dir: all.join(format!("{}.git", &id[..32])),
-            seal: all.join(format!("{}.json", &id[..32])),
+            dir: all.join(format!("{id}.git")),
+            seal: all.join(format!("{id}.json")),
             of,
+            _alone: alone.with_children()?,
         };
         k.open_sound()?;
         Ok(Some(k))
@@ -894,6 +906,9 @@ fn watched(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(spawn_err)?;
+    // It ends with this program, also when that is killed.
+    #[cfg(windows)]
+    let _held = crate::running::hold(&child);
     if let Some(i) = input {
         let mut to = child.stdin.take().expect("piped");
         let i = i.to_vec();
@@ -1241,6 +1256,9 @@ mod tests {
             dir: g.clone(),
             seal: d.path().join("seal"),
             of: d.path().to_path_buf(),
+            _alone: lockfile::lock(&d.path().join("lock"), Duration::ZERO)
+                .unwrap()
+                .unwrap(),
         };
         let fill = || {
             init_bare(&g).unwrap();

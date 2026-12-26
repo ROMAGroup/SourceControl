@@ -37,7 +37,8 @@ client must notice (see [threat-model.md](threat-model.md)).
   when a command ends and, after a crash, a week later). The app keeps text there
   that is typed and not saved yet (`app-unsaved/`), in the clear, as the file
   itself will be: it can be of a private file. Only the person can open that
-  folder, as with the keys beside it. The sandbox of agents closes it to them;
+  folder, as with the keys beside it; where it cannot be closed to others,
+  nothing is kept there, and the app says so. The sandbox of agents closes it to them;
   one that was given the whole computer, or that the person runs without `sc`,
   can read it like the file itself. The text goes away when it is saved or
   when the person deletes it in the app's list of repositories. The folder has

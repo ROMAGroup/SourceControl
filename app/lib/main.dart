@@ -177,6 +177,7 @@ AppModel appFor(
   required String started,
   required Disk disk,
   required Recent recent,
+  bool? windows,
 }) {
   final onEvent = o.agent ? stderr.writeln : null;
   final env = Platform.environment;
@@ -201,7 +202,15 @@ AppModel appFor(
   }
 
   // A single read leaves no trace.
-  final keeper = o.dumpState ? null : DiskKeeper.of(recent.file?.parent.path);
+  final home = recent.file?.parent.path;
+  final keeper = o.dumpState || home == null
+      ? null
+      : DiskKeeper.of(
+          home,
+          shut: windows ?? Platform.isWindows
+              ? () => from(home).say(['private', 'close-unsaved'])
+              : null,
+        );
   return AppModel(
     open(repo ?? started),
     screen: o.screen,

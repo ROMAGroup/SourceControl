@@ -308,6 +308,48 @@ fn close(path: &Path, f: &fs::File) -> Result<bool, ConfigError> {
     Ok(open_to_others(path, f)?.is_some())
 }
 
+/// Makes the folder where the app keeps text that is not saved yet
+/// (`app-unsaved` in the person's own SourceControl folder), if it is not
+/// there, and lets only this person open it and the files in it: the text can
+/// be of a private file. An error where others can still, or where a link is in
+/// it, which would take the text elsewhere. Gives the folder.
+pub fn close_unsaved() -> std::io::Result<PathBuf> {
+    let home = crate::access::home().map_err(std::io::Error::other)?;
+    let dir = home.join("app-unsaved");
+    close_folder(&dir).map_err(|e| {
+        let what = format!("{} cannot be closed to others: {e}", dir.display());
+        std::io::Error::new(e.kind(), what)
+    })?;
+    Ok(dir)
+}
+
+fn close_folder(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    #[cfg(windows)]
+    sc_rights::close_folder(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let what = fs::symlink_metadata(dir)?;
+        if !what.is_dir() {
+            return Err(std::io::ErrorKind::NotADirectory.into());
+        }
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        if fs::symlink_metadata(dir)?.permissions().mode() & 0o077 != 0 {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        // From here on nobody else puts one there.
+        for e in fs::read_dir(dir)? {
+            let e = e?;
+            if e.file_type()?.is_symlink() {
+                let what = format!("{} is a link", e.path().display());
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, what));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The everyday vault key from `SC_VAULT_KEY` (key text) or
 /// `SC_VAULT_KEY_FILE` (path). Setting both is an error, so it is always
 /// clear which key is in use.
@@ -511,6 +553,67 @@ mod tests {
         let (read, others) = load_recovery_key(&p).unwrap();
         assert_eq!(read.expose(), k.expose());
         assert!(others);
+    }
+
+    /// What lies there and what comes is for one person, also where the folder
+    /// was open to all.
+    #[test]
+    fn t456_the_folder_of_unsaved_text_is_closed() {
+        let d = tempfile::tempdir().unwrap();
+        #[cfg(windows)]
+        icacls(d.path(), &["/grant", "*S-1-5-32-545:(OI)(CI)R"]);
+        let dir = d.path().join("home").join("app-unsaved");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.json"), "x").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        close_folder(&dir).unwrap();
+        fs::write(dir.join("b.json"), "y").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        #[cfg(windows)]
+        for f in ["a.json", "b.json"] {
+            let f = fs::File::open(dir.join(f)).unwrap();
+            assert_eq!(sc_rights::who_else(&f).unwrap().0, Vec::<String>::new());
+        }
+        // It is made where there is none, and nothing else is taken for it.
+        close_folder(&d.path().join("new").join("app-unsaved")).unwrap();
+        assert!(d.path().join("new").join("app-unsaved").is_dir());
+        assert!(close_folder(&dir.join("a.json")).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let there = d.path().join("there");
+            fs::create_dir(&there).unwrap();
+            fs::set_permissions(&there, fs::Permissions::from_mode(0o755)).unwrap();
+            std::os::unix::fs::symlink(&there, d.path().join("link")).unwrap();
+            assert!(close_folder(&d.path().join("link")).is_err());
+            assert_eq!(
+                fs::metadata(&there).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+            // Nor is it closed with a link in it, wherever that leads. A
+            // folder is no link.
+            fs::create_dir(dir.join("folder")).unwrap();
+            close_folder(&dir).unwrap();
+            for to in ["there", "none"] {
+                let link = dir.join("c.json.new");
+                std::os::unix::fs::symlink(d.path().join(to), &link).unwrap();
+                let e = close_folder(&dir).unwrap_err().to_string();
+                assert!(e.contains("c.json.new is a link"), "{e}");
+                fs::remove_file(link).unwrap();
+            }
+            close_folder(&dir).unwrap();
+        }
     }
 
     /// A FAT or exFAT stick keeps no permissions. A recovery key on one is

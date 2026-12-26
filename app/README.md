@@ -204,11 +204,13 @@ makes the files for Windows and Linux. This one is an S out of the three
 colours of the strip that shows who sees what.
 
 Not there yet:
-- An installer, and a macOS folder (macOS is paused).
+- A macOS folder (macOS is paused).
 - The scrolling budget in [docs/ui/engine.md](../docs/ui/engine.md) is not
   measured yet.
 
 ## The program
+Installers for Windows and Linux put the app and `sc` on a computer:
+[packaging/README.md](../packaging/README.md). By hand:
 ```sh
 flutter build windows --release    # or linux; needs that system's C++ tools
                                    # (Linux: ninja, GTK 3's development files)

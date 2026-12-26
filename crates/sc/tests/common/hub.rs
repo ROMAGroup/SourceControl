@@ -24,6 +24,8 @@ pub const TOKEN: &str = "stand-in-sign-in-for-tests-only";
 pub struct Extra {
     /// Answers for `host/path`, before anything else.
     pub answers: BTreeMap<String, Answer>,
+    /// The answer to git when it asks for commits and files.
+    pub fetch: Option<Answer>,
 }
 
 pub struct Hub {
@@ -187,6 +189,10 @@ impl Hub {
             let _ = &keep; // the folder lives as long as the server
             let key = format!("{}{}", a.host, a.path);
             if let Some(x) = e.lock().unwrap().answers.get(&key) {
+                return x.clone();
+            }
+            let fetch = a.body.windows(13).any(|w| w == b"command=fetch");
+            if let (true, Some(x)) = (fetch, &e.lock().unwrap().fetch) {
                 return x.clone();
             }
             match a.host.as_str() {

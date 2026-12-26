@@ -53,7 +53,7 @@ pub struct Running {
 /// A job object that ends what is in it when it is closed, with `child` in
 /// it. `None` where Windows refuses: `taskkill` is then all there is.
 #[cfg(windows)]
-fn hold(child: &Child) -> Option<win32job::Job> {
+pub(crate) fn hold(child: &Child) -> Option<win32job::Job> {
     use std::os::windows::io::AsRawHandle;
     let mut limits = win32job::ExtendedLimitInfo::new();
     limits.limit_kill_on_job_close().limit_breakaway_ok();

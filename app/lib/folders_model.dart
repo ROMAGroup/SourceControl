@@ -711,9 +711,9 @@ class FoldersModel extends ScreenModel {
     if (reading case final r?)
       'reading': {
         'id': r.what.id,
+        // What was typed is on the screen, never here: it may be private.
         'parts': [
-          for (final (i, p) in r.parts.indexed)
-            {'name': p.name, 'text': r.starts[i], 'letters': p.text.length},
+          for (final p in r.parts) {'name': p.name, 'letters': p.text.length},
         ],
       },
     'folders': [
