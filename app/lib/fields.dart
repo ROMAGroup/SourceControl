@@ -100,9 +100,13 @@ class Field extends StatefulWidget {
     this.showLabel = true,
     this.hint,
     this.lines = 1,
+    this.formatters = const [],
     this.wish = 0,
   });
   final String id, label, text;
+
+  /// What may come into it at all.
+  final List<TextInputFormatter> formatters;
 
   /// Another number than before: write here now, over what it holds.
   final int wish;
@@ -254,6 +258,7 @@ class _FieldState extends State<Field> {
                           minLines: 1,
                           obscure: widget.obscure,
                           onSubmit: widget.lines > 1 ? null : widget.onSubmit,
+                          formatters: widget.formatters,
                           style: TextStyle(
                             color: t.ink,
                             fontSize: widget.code ? 13 : 14,
