@@ -94,7 +94,7 @@ jobs:
       # runner's is an administrator's, for which it only refuses: its tests
       # run once more from an account made for them.
       - name: Tests from an ordinary account
-        if: ${{ !cancelled() && runner.os == 'Windows' && startsWith(matrix.parts, 'found') }}
+        if: ${{ !cancelled() && runner.os == 'Windows' && startsWith(matrix.parts, 'unit') }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
