@@ -717,20 +717,15 @@ fn the_log_of_a_build_can_be_read() {
         let a = s.ask("start", json!({ "command": "cargo run" }));
         assert!(a["error"].is_null(), "{a}");
         let job = s.state("building")["job"].as_str().unwrap().to_string();
-        let mut follows = k.sc(&["jobs", "show", &job, "--follow"]);
-        let follows = follows.stdout(Stdio::piped()).spawn().unwrap();
         s.state(ends);
         let log = k.home().join("jobs").join(&job).join("output.log");
         let log = fs::read_to_string(log).unwrap();
         assert!(log.contains(says), "{log}");
         assert!(!log.contains("\"reason\""), "{log}");
-        // Whoever follows it reads the same.
-        let read = text(&follows.wait_with_output().unwrap().stdout);
-        assert!(
-            read.contains(log.trim()),
-            "{read}
-{log}"
-        );
+        // It never was: whoever reads on in it does so from a place in it.
+        let made = k.home().join("jobs").join(&job).join("made.json");
+        let made = fs::read_to_string(made).unwrap();
+        assert!(made.contains("\"build-finished\""), "{made}");
         if ends == "stopped" {
             s.ask("stop", json!({}));
             s.state("ended");
@@ -1100,38 +1095,52 @@ fn a_dart_program_without_lines_stops_at_its_beginning() {
 }
 
 /// GDB says a word too on a file that the program does not have, and on a line
-/// whose condition it then refuses: its answer names no number.
+/// whose condition it then refuses: its answer names no number, and comes
+/// before or after.
 #[test]
 fn what_gdb_says_of_a_line_that_it_refuses_is_its_own() {
-    let k = gdb(&format!(
-        "{GDB}{}",
-        r#"when "command":"configurationDone"
-say {"type":"response","request_seq":$id,"success":true}
-when "command":"setBreakpoints"
-say {"type":"response","request_seq":$id,"success":true,"body":{"breakpoints":[{"verified":false,"message":"no"}]}}
-say {"type":"event","event":"output","body":{"category":"stdout","output":"No source file named $ROOT/a.c.\n"}}
-say {"type":"event","event":"output","body":{"category":"stdout","output":"Breakpoint 2 at 0x12: file a.c, line 3.\n"}}
-say {"type":"event","event":"output","body":{"category":"stdout","output":"No source file named mine.\n"}}
-say {"type":"event","event":"output","body":{"category":"stdout","output":"Breakpoint 3 at 0x12: mine\n"}}
-say {"type":"event","event":"exited","body":{"exitCode":0}}
-say {"type":"event","event":"terminated"}
-"#
-    ));
-    let mut s = k.serve();
-    s.starts();
-    s.state("running");
-    s.ask(
-        "breakpoints",
-        json!({ "path": "a.c", "lines": [{ "line": 3 }] }),
-    );
-    s.state("ended");
-    let of = |kind: &str| -> String {
-        let of = s.seen.iter().filter(|v| v["kind"] == kind);
-        of.map(|v| v["text"].as_str().unwrap()).collect()
+    let answer = r#"say {"type":"response","request_seq":$id,"success":true,"body":{"breakpoints":[{"verified":false,"message":"no"}]}}"#;
+    let prints = |t: &str| {
+        let b = json!({ "category": "stdout", "output": t });
+        let e = json!({ "type": "event", "event": "output", "body": b });
+        format!("say {e}")
     };
-    assert_eq!(of("debugger").lines().count(), 2, "{:#?}", s.seen);
-    assert_eq!(
-        of("stdout"),
-        "No source file named mine.\nBreakpoint 3 at 0x12: mine\n"
-    );
+    let word = "Breakpoint 2 at 0x12: file a.c, line 3.\n";
+    let mine = "No source file named mine.\nBreakpoint 3 at 0x12: file a.c, line 3.\n";
+    for order in [[answer, &prints(word)], [&prints(word), answer]] {
+        let [first, second] = order;
+        let k = gdb("");
+        let file = k.real().join("p").join("a.c");
+        let file = format!("No source file named {}.\n", file.display());
+        let mut rules = format!(
+            r#"{GDB}when "command":"configurationDone"
+say {{"type":"response","request_seq":$id,"success":true}}
+when "command":"setBreakpoints"
+{first}
+{second}
+{}
+"#,
+            prints(&file)
+        );
+        for l in mine.split_inclusive('\n') {
+            rules += &prints(l);
+            rules += "\n";
+        }
+        rules += r#"say {"type":"event","event":"exited","body":{"exitCode":0}}
+say {"type":"event","event":"terminated"}
+"#;
+        k.rules(&rules);
+        let mut s = k.serve();
+        s.starts();
+        s.state("running");
+        let a = json!({ "path": "a.c", "lines": [{ "line": 3 }] });
+        s.ask("breakpoints", a);
+        s.state("ended");
+        let of = |kind: &str| -> String {
+            let of = s.seen.iter().filter(|v| v["kind"] == kind);
+            of.map(|v| v["text"].as_str().unwrap()).collect()
+        };
+        assert_eq!(of("debugger"), format!("{word}{file}"));
+        assert_eq!(of("stdout"), mine);
+    }
 }

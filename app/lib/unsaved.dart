@@ -282,19 +282,20 @@ class DiskKeeper implements Keeper {
     }
   });
 
-  /// How long the lines of a repository that is gone are kept: it can be on a
-  /// drive that is not plugged in.
+  /// How long the lines of a repository that is gone are kept since the app
+  /// saw it last: it can be on a drive that is not plugged in.
   static const _gone = Duration(days: 30);
 
   /// Deletes the lines to stop at in [f] when nobody needs them any more.
   Future<void> _drop(File f) async {
     try {
-      if (DateTime.now().difference(await f.lastModified()) < _gone) return;
       final j = jsonDecode(await f.readAsString());
       if (j case {'folder': final String folder}
           when await Directory(folder).exists()) {
+        await f.setLastModified(DateTime.now());
         return;
       }
+      if (DateTime.now().difference(await f.lastModified()) < _gone) return;
     } on FormatException {
       // Damaged: nobody reads it.
     } on FileSystemException {

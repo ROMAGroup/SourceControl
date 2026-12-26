@@ -793,13 +793,15 @@ fn past_no_code(c: &[char], mut i: usize) -> usize {
     i.min(c.len())
 }
 
-/// The line with the name `main` in a Dart program: its debugger has no stop
-/// at the beginning, and stops before all of `main` there. A line in `main`
-/// can hold a function that runs later.
+/// Where a Dart program can be stopped before all of its `main`, as its
+/// debugger has no stop at the beginning: on the line of the last parameter, or
+/// of the name when it has none. A line in `main` can hold a function that runs
+/// later.
 pub fn main_of_dart(text: &str) -> Option<u64> {
     let c: Vec<char> = text.chars().collect();
     let word = |x: char| x.is_alphanumeric() || x == '_' || x == '$';
     let (mut i, mut deep, mut found, mut before) = (0, 0i64, None, ' ');
+    let mut given = false;
     while i < c.len() {
         let on = past_no_code(&c, i);
         if on > i {
@@ -819,6 +821,13 @@ pub fn main_of_dart(text: &str) -> Option<u64> {
                 let next = c[i + 4..].iter().find(|x| !x.is_whitespace());
                 let whole = c.get(i + 4).is_none_or(|x| !word(*x));
                 found = (whole && next == Some(&'(')).then_some(i);
+            }
+        }
+        if deep > 0 && found.is_some() {
+            // What a parameter is when it is not given names none.
+            given = x == '=' || given && x != ',';
+            if !given && word(x) {
+                found = Some(i);
             }
         }
         match x {
@@ -898,6 +907,12 @@ mod tests {
                 "var s = '${b ? '{' : \"${c['}']}\"}';\nvoid main() {}",
                 Some(2),
             ),
+            ("var s = '${b ? '{' : '-'}';\nvoid main() {}", Some(2)),
+            (
+                "void main(\n  List<String> a, [\n  int? b =\n  five,\n]) {}",
+                Some(3),
+            ),
+            ("void main(\n) {}", Some(1)),
             (
                 "class A {\n  main() {\n    a();\n  }\n}\nvoid domain() {\n}\nvoid main2() {}\n",
                 None,

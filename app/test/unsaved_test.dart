@@ -1542,6 +1542,11 @@ void main() {
         await b.left();
         expect(files(), hasLength(1));
         expect(await b.stops(here), 'x');
+        // It was seen now, which the next time counts from.
+        final age = DateTime.now().difference(
+          files().single.lastModifiedSync(),
+        );
+        expect(age.inHours, 0);
         await b.close();
       },
     );

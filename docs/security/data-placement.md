@@ -38,8 +38,8 @@ client must notice (see [threat-model.md](threat-model.md)).
   that is typed and not saved yet (`app-unsaved/`), in the clear, as the file
   itself will be: it can be of a private file. So can the conditions of the lines
   where a debugged program stops, which are there too, one file for each
-  repository, until the person takes them away or the repository is gone for a
-  month. Only the person can open that
+  repository, until the person takes them away or the app has not seen the
+  repository for a month. Only the person can open that
   folder, as with the keys beside it; where it cannot be closed to others,
   nothing is kept there, and the app says so. The sandbox of agents closes it to them;
   one that was given the whole computer, or that the person runs without `sc`,

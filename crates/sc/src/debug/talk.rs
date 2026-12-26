@@ -159,6 +159,8 @@ struct Session {
     /// How many lines GDB refused after it made a number for them, which its
     /// answer does not say; and the files it was told of.
     refused: usize,
+    /// The numbers that came with a word before the answer.
+    early: Vec<i64>,
     told_of: BTreeSet<String>,
     /// Files whose lines it is to hear of again when it stands still.
     again: BTreeSet<String>,
@@ -1021,7 +1023,12 @@ impl<'a> Debug<'a> {
             (Ask::Lines(path), Ok(b)) => {
                 let all: Vec<&Value> = list(&b["breakpoints"]).collect();
                 if let Some(s) = &mut self.session {
-                    s.refused += all.iter().filter(|v| v["id"].is_null()).count();
+                    // (Its word on one may have come before.)
+                    let known = |n: &i64| all.iter().any(|v| v["id"] == *n);
+                    let came = std::mem::take(&mut s.early);
+                    let came = came.iter().filter(|n| !known(n)).count();
+                    let none = all.iter().filter(|v| v["id"].is_null()).count();
+                    s.refused += none.saturating_sub(came);
                 }
                 for (i, l) in self.lines.get_mut(&path).into_iter().flatten().enumerate() {
                     l.forget();
@@ -1636,7 +1643,10 @@ impl Session {
         let asked = self.pending.values().any(|(a, _)| asked(a));
         match self.words.get_mut(&n) {
             Some(said) => !std::mem::replace(said, true),
-            None if asked => self.words.insert(n, true).is_none(),
+            None if asked => {
+                self.early.push(n);
+                self.words.insert(n, true).is_none()
+            }
             None if self.refused > 0 => {
                 self.refused -= 1;
                 self.words.insert(n, true).is_none()
@@ -1666,6 +1676,7 @@ impl Session {
             passing: None,
             words: BTreeMap::new(),
             refused: 0,
+            early: vec![],
             told_of: BTreeSet::new(),
             again: BTreeSet::new(),
             entry: false,
