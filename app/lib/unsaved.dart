@@ -271,13 +271,41 @@ class DiskKeeper implements Keeper {
           file,
           () async => jsonEncode({'folder': folder, 'stops': stops}),
         );
-      } else if (await file.exists()) {
-        await file.delete();
+      } else {
+        // (And what an app that ended meanwhile did not finish.)
+        for (final f in [_next(file), file]) {
+          if (await f.exists()) await f.delete();
+        }
       }
     } on FileSystemException {
       // Text that is kept matters more, and says so itself.
     }
   });
+
+  /// How long the lines of a repository that is gone are kept: it can be on a
+  /// drive that is not plugged in.
+  static const _gone = Duration(days: 30);
+
+  /// Deletes the lines to stop at in [f] when nobody needs them any more.
+  Future<void> _drop(File f) async {
+    try {
+      if (DateTime.now().difference(await f.lastModified()) < _gone) return;
+      final j = jsonDecode(await f.readAsString());
+      if (j case {'folder': final String folder}
+          when await Directory(folder).exists()) {
+        return;
+      }
+    } on FormatException {
+      // Damaged: nobody reads it.
+    } on FileSystemException {
+      return;
+    }
+    try {
+      await f.delete();
+    } on FileSystemException {
+      // The next time, then.
+    }
+  }
 
   @override
   Future<List<Left>> left() => _inTurn(() async {
@@ -311,6 +339,7 @@ class DiskKeeper implements Keeper {
           ));
         }
         final path = f.path.replaceFirst(RegExp(r'\.new$'), '');
+        if (path.endsWith('.stops')) await _drop(f);
         if (!path.endsWith('.json') || !seen.add(path)) continue;
         final file = File(path);
         try {

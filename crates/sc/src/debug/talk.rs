@@ -156,6 +156,10 @@ struct Session {
     /// The numbers of the lines it knows, and whether GDB said its word on
     /// each or will not: it says another on those from before the program.
     words: BTreeMap<i64, bool>,
+    /// How many lines GDB refused after it made a number for them, which its
+    /// answer does not say; and the files it was told of.
+    refused: usize,
+    told_of: BTreeSet<String>,
     /// Files whose lines it is to hear of again when it stands still.
     again: BTreeSet<String>,
     entry: bool,
@@ -188,19 +192,8 @@ struct Building {
     folder: PathBuf,
     entry: bool,
     read: u64,
-    /// The end of the log that is no whole line yet, and Cargo's own words
-    /// for this program.
+    /// The end of the log that is no whole line yet.
     rest: String,
-    made: String,
-}
-
-impl Building {
-    /// Leaves in the log of a build that is over what is for people.
-    fn tidy(&self) {
-        if self.plan.build.is_some() {
-            let _ = jobs::leave_out(&self.job, for_programs);
-        }
-    }
 }
 
 /// The debugger of one project: one program at a time.
@@ -234,12 +227,6 @@ fn same(a: &OsString, b: &OsString) -> bool {
     } else {
         a == b
     }
-}
-
-/// Whether a line is Cargo's own word for a program: people get what it
-/// renders.
-fn for_programs(line: &[u8]) -> bool {
-    line.starts_with(b"{\"reason\"")
 }
 
 /// The number of the line to stop at that `text` is GDB's word on. GDB says it
@@ -347,7 +334,6 @@ impl<'a> Debug<'a> {
     pub fn end(&mut self) {
         if let Some(b) = self.building.take() {
             let _ = jobs::stop(&b.job);
-            b.tidy();
             self.state("ended", json!({ "stopped": true }));
         }
         if self.session.is_some() {
@@ -610,8 +596,12 @@ impl<'a> Debug<'a> {
             to.push(json!({ "line": line }));
         }
         let name = path.rsplit('/').next();
+        let at = at.display().to_string();
+        if let Some(s) = &mut self.session {
+            s.told_of.insert(at.clone());
+        }
         let a = json!({
-            "source": { "path": at.display().to_string(), "name": name },
+            "source": { "path": at, "name": name },
             "breakpoints": &to,
             "lines": to.iter().map(|b| b["line"].clone()).collect::<Vec<_>>(),
         });
@@ -687,6 +677,7 @@ impl<'a> Debug<'a> {
             },
             command: command.clone(),
             typed: false,
+            cargo: plan.build.is_some(),
             ..self.spec.clone()
         })?;
         self.state("building", json!({ "command": command, "job": j.id }));
@@ -697,7 +688,6 @@ impl<'a> Debug<'a> {
             entry,
             read: 0,
             rest: String::new(),
-            made: String::new(),
         });
         Ok(())
     }
@@ -715,23 +705,12 @@ impl<'a> Debug<'a> {
             }
             b.read = p.next;
             b.rest += &p.text;
-            while let Some(i) = b.rest.find('\n') {
-                let l: String = b.rest.drain(..=i).collect();
-                // Cargo's messages for programs; people get what it renders.
-                if b.plan.build.is_some() && for_programs(l.as_bytes()) {
-                    if l.contains("\"executable\":\"") {
-                        b.made += &l;
-                    }
-                } else {
-                    said += &l;
-                }
+            if let Some(i) = b.rest.rfind('\n') {
+                said.extend(b.rest.drain(..=i));
             }
         }
         if !said.is_empty() {
             (self.out)(json!({ "event": "output", "kind": "build", "text": said }));
-        }
-        if !matches!(done, Ok(None)) {
-            b.tidy();
         }
         let r = match done {
             Ok(None) => {
@@ -739,7 +718,10 @@ impl<'a> Debug<'a> {
                 return;
             }
             Ok(Some(j)) if j.state == JobState::Passed => match &b.plan.build {
-                Some(_) => adapters::built(&b.made).map(Some),
+                Some(_) => jobs::made_path(&b.job)
+                    .and_then(|p| Ok(String::from_utf8_lossy(&std::fs::read(p)?).into_owned()))
+                    .map_err(DebugError::from)
+                    .and_then(|made| adapters::built(&made).map(Some)),
                 None => Ok(None),
             }
             .and_then(|made| self.launch(&b.plan, &b.folder, made, b.entry)),
@@ -1038,6 +1020,9 @@ impl<'a> Debug<'a> {
             (Ask::Configured, _) => self.going(true, false),
             (Ask::Lines(path), Ok(b)) => {
                 let all: Vec<&Value> = list(&b["breakpoints"]).collect();
+                if let Some(s) = &mut self.session {
+                    s.refused += all.iter().filter(|v| v["id"].is_null()).count();
+                }
                 for (i, l) in self.lines.get_mut(&path).into_iter().flatten().enumerate() {
                     l.forget();
                     if let Some(v) = all.get(i) {
@@ -1637,8 +1622,12 @@ impl Session {
     /// was told. That comes once for each, before or after the answer that
     /// has its number, and even after the program went on.
     fn own_word(&mut self, text: &str) -> bool {
-        if self.launch_last && words_before(text) {
-            return true;
+        if self.launch_last {
+            let file = text.trim_end().strip_prefix("No source file named ");
+            let file = file.and_then(|f| f.strip_suffix('.'));
+            if words_before(text) || file.is_some_and(|f| self.told_of.contains(f)) {
+                return true;
+            }
         }
         let Some(n) = word_of_gdb(text) else {
             return false;
@@ -1648,6 +1637,10 @@ impl Session {
         match self.words.get_mut(&n) {
             Some(said) => !std::mem::replace(said, true),
             None if asked => self.words.insert(n, true).is_none(),
+            None if self.refused > 0 => {
+                self.refused -= 1;
+                self.words.insert(n, true).is_none()
+            }
             None => false,
         }
     }
@@ -1672,6 +1665,8 @@ impl Session {
             over: None,
             passing: None,
             words: BTreeMap::new(),
+            refused: 0,
+            told_of: BTreeSet::new(),
             again: BTreeSet::new(),
             entry: false,
             seeks: false,

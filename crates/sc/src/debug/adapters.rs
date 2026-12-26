@@ -724,83 +724,106 @@ pub fn start(a: &Adapter, found: &Path, look: &Look, p: &Program) -> Result<Star
     Ok(to)
 }
 
-/// The line on which the first word in `main` of a Dart program stands: its
-/// debugger has no stop at the beginning. Comments and texts are passed over.
+/// Past the comment or the text that begins at `i`, or `i`.
+fn past_no_code(c: &[char], mut i: usize) -> usize {
+    let starts = |i: usize, w: &str| w.chars().enumerate().all(|(n, x)| c.get(i + n) == Some(&x));
+    if starts(i, "//") {
+        while i < c.len() && c[i] != '\n' {
+            i += 1;
+        }
+    } else if starts(i, "/*") {
+        // They can stand in one another.
+        let mut deep = 0;
+        while i < c.len() {
+            let (n, d) = match () {
+                () if starts(i, "/*") => (2, 1),
+                () if starts(i, "*/") => (2, -1),
+                () => (1, 0),
+            };
+            (i, deep) = (i + n, deep + d);
+            if deep == 0 {
+                break;
+            }
+        }
+    } else if let Some(q @ ('"' | '\'')) = c.get(i) {
+        let raw = i > 0 && c[i - 1] == 'r';
+        let three = q.to_string().repeat(3);
+        let end = if starts(i, &three) {
+            three
+        } else {
+            q.to_string()
+        };
+        i += end.len();
+        // How deep in code that stands in the text, for each text around.
+        let mut around: Vec<(String, bool, usize)> = vec![(end, raw, 0)];
+        while i < c.len()
+            && let Some((end, raw, deep)) = around.last_mut()
+        {
+            if *deep == 0 {
+                if starts(i, end) {
+                    i += end.len();
+                    around.pop();
+                } else if !*raw && starts(i, "${") {
+                    (i, *deep) = (i + 2, 1);
+                } else {
+                    i += if c[i] == '\\' && !*raw { 2 } else { 1 };
+                }
+                continue;
+            }
+            match c[i] {
+                '{' => *deep += 1,
+                '}' => *deep -= 1,
+                q @ ('"' | '\'') => {
+                    let three = q.to_string().repeat(3);
+                    let end = if starts(i, &three) {
+                        three
+                    } else {
+                        q.to_string()
+                    };
+                    i += end.len();
+                    let raw = c[i - end.len() - 1] == 'r';
+                    around.push((end, raw, 0));
+                    continue;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+    i.min(c.len())
+}
+
+/// The line with the name `main` in a Dart program: its debugger has no stop
+/// at the beginning, and stops before all of `main` there. A line in `main`
+/// can hold a function that runs later.
 pub fn main_of_dart(text: &str) -> Option<u64> {
     let c: Vec<char> = text.chars().collect();
-    let starts = |i: usize, w: &str| w.chars().enumerate().all(|(n, x)| c.get(i + n) == Some(&x));
-    // Past what is not code at `i`, or `i` itself.
-    let past = |mut i: usize| -> usize {
-        if starts(i, "//") {
-            while i < c.len() && c[i] != '\n' {
-                i += 1;
-            }
-        } else if starts(i, "/*") {
-            // They can stand in one another.
-            let mut deep = 0;
-            while i < c.len() {
-                let (n, d) = match () {
-                    () if starts(i, "/*") => (2, 1),
-                    () if starts(i, "*/") => (2, -1),
-                    () => (1, 0),
-                };
-                (i, deep) = (i + n, deep + d);
-                if deep == 0 {
-                    break;
-                }
-            }
-        } else if let Some(q @ ('"' | '\'')) = c.get(i) {
-            let raw = i > 0 && c[i - 1] == 'r';
-            let three = q.to_string().repeat(3);
-            let end = if starts(i, &three) {
-                three
-            } else {
-                q.to_string()
-            };
-            i += end.len();
-            while i < c.len() && !starts(i, &end) {
-                i += if c[i] == '\\' && !raw { 2 } else { 1 };
-            }
-            i += end.len();
-        }
-        i.min(c.len())
-    };
     let word = |x: char| x.is_alphanumeric() || x == '_' || x == '$';
-    let (mut i, mut deep, mut found, mut before) = (0, 0i64, false, ' ');
+    let (mut i, mut deep, mut found, mut before) = (0, 0i64, None, ' ');
     while i < c.len() {
-        let on = past(i);
+        let on = past_no_code(&c, i);
         if on > i {
             before = ' ';
             i = on;
             continue;
         }
         let x = c[i];
-        if found && deep == 0 && (x == '{' || starts(i, "=>")) {
-            i += if x == '{' { 1 } else { 2 };
-            loop {
-                let on = past(i);
-                // A text is a word of the program, a comment is not.
-                if on > i && c[i] == '/' {
-                    i = on;
-                } else if c.get(i)?.is_whitespace() {
-                    i += 1;
-                } else {
-                    return Some(1 + c[..i].iter().filter(|x| **x == '\n').count() as u64);
+        if deep == 0 {
+            if x == '{' || x == '=' && c.get(i + 1) == Some(&'>') {
+                if let Some(at) = found {
+                    return Some(1 + c[..at].iter().filter(|x| **x == '\n').count() as u64);
                 }
+            } else if x == ';' {
+                found = None;
+            } else if !word(before) && c[i..].starts_with(&['m', 'a', 'i', 'n']) {
+                let next = c[i + 4..].iter().find(|x| !x.is_whitespace());
+                let whole = c.get(i + 4).is_none_or(|x| !word(*x));
+                found = (whole && next == Some(&'(')).then_some(i);
             }
-        }
-        if deep == 0
-            && !word(before)
-            && starts(i, "main")
-            && !c.get(i + 4).is_some_and(|x| word(*x))
-        {
-            let next = c[i + 4..].iter().find(|x| !x.is_whitespace());
-            found = next == Some(&'(');
         }
         match x {
             '{' | '(' | '[' => deep += 1,
             '}' | ')' | ']' => deep -= 1,
-            ';' if deep == 0 => found = false,
             _ => {}
         }
         before = x;
@@ -860,16 +883,20 @@ mod tests {
     #[test]
     fn where_main_of_a_dart_program_begins() {
         for (text, line) in [
-            ("void main() {\n  print(1);\n}\n", Some(2)),
-            ("main() => print(1);", Some(1)),
+            ("void main() {\n  print(1);\n}\n", Some(1)),
+            ("\nmain() => print(1);", Some(2)),
             (
-                "Future<void> main(List<String> a) async {\n\n  // a {\n  /* b /* c */\n */ x();\n}",
-                Some(5),
+                "// main() {\nFuture<void>\nmain(List<String> a) async {\n}",
+                Some(3),
             ),
-            ("void main() {\n}\n", Some(2)),
+            ("/* a /* main() { */\n */ main() {}", Some(2)),
             (
-                "// void main() {\nvar s = 'main() {';\nvar t = r'\\';\nvar u = \"\"\"\nmain() {\n\"\"\";\nvoid main({int a = 1}) {\n  'x';\n}",
-                Some(8),
+                "var s = 'main() {';\nvar t = r'\\';\nvar u = \"\"\"\nmain() {\n\"\"\";\nvoid main({int a = 1}) {}",
+                Some(6),
+            ),
+            (
+                "var s = '${b ? '{' : \"${c['}']}\"}';\nvoid main() {}",
+                Some(2),
             ),
             (
                 "class A {\n  main() {\n    a();\n  }\n}\nvoid domain() {\n}\nvoid main2() {}\n",
@@ -877,9 +904,11 @@ mod tests {
             ),
             ("export 'src/a.dart' show main;", None),
             ("external void main();\nvoid other() {\n  a();\n}", None),
-            ("main() {", None),
+            ("main(", None),
             ("'", None),
-            ("main() { /*", None),
+            ("'${", None),
+            ("'${'", None),
+            ("main() /*", None),
         ] {
             assert_eq!(main_of_dart(text), line, "{text}");
         }

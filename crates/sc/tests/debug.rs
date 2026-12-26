@@ -699,8 +699,7 @@ fn a_build_comes_first() {
     s.state("stopped");
 }
 
-/// The log of a build is for people: what Cargo says for `sc` goes out of it
-/// once the build is over, however that ends.
+/// The log of a build is for people: what Cargo says for `sc` is not in it.
 #[test]
 fn the_log_of_a_build_can_be_read() {
     let k = Desk::new(&format!("{RUNS}{STOPS}"));
@@ -709,20 +708,29 @@ fn the_log_of_a_build_can_be_read() {
     k.write("Cargo.toml", toml);
     let mut s = k.serve();
     s.patience = Duration::from_secs(180);
-    for (text, says, ends) in [
+    for (code, says, ends) in [
         ("fn main() {}\n", "Finished", "stopped"),
         ("fn main() { no }\n", "cannot find", "ended"),
     ] {
-        k.write("src/main.rs", text);
+        k.write("src/main.rs", code);
         s.seen.clear();
         let a = s.ask("start", json!({ "command": "cargo run" }));
         assert!(a["error"].is_null(), "{a}");
         let job = s.state("building")["job"].as_str().unwrap().to_string();
+        let mut follows = k.sc(&["jobs", "show", &job, "--follow"]);
+        let follows = follows.stdout(Stdio::piped()).spawn().unwrap();
         s.state(ends);
-        let log = k.home().join("jobs").join(job).join("output.log");
+        let log = k.home().join("jobs").join(&job).join("output.log");
         let log = fs::read_to_string(log).unwrap();
         assert!(log.contains(says), "{log}");
         assert!(!log.contains("\"reason\""), "{log}");
+        // Whoever follows it reads the same.
+        let read = text(&follows.wait_with_output().unwrap().stdout);
+        assert!(
+            read.contains(log.trim()),
+            "{read}
+{log}"
+        );
         if ends == "stopped" {
             s.ask("stop", json!({}));
             s.state("ended");
@@ -825,7 +833,7 @@ say {"type":"event","event":"output","body":{"category":"stdout","output":"last 
 }
 
 /// Dart's debugger has no stop at the beginning: `main` is looked for, and its
-/// first line is one to stop at, once. Lines of one's own keep their answers.
+/// line is one to stop at, once. Lines of one's own keep their answers.
 #[test]
 fn a_dart_program_stops_at_its_beginning() {
     for entry in [true, false] {
@@ -855,7 +863,7 @@ fn a_dart_program_stops_at_its_beginning() {
             .map(|l| &l[..=l.find(']').unwrap()])
             .collect();
         let own = r#""breakpoints":[{"line":3}]"#;
-        let both = r#""breakpoints":[{"line":3},{"line":2}]"#;
+        let both = r#""breakpoints":[{"line":3},{"line":1}]"#;
         assert_eq!(told, if entry { vec![both, own] } else { vec![own] });
     }
 }
@@ -975,13 +983,19 @@ fn forged() -> i32 {
 #[test]
 #[ignore = "needs Dart"]
 fn real_a_dart_program_from_its_beginning() {
+    let there = Command::new("dart").arg("--version").output();
+    if !there.is_ok_and(|o| o.status.success()) {
+        eprintln!("NOT RUN: there is no Dart here");
+        return;
+    }
     let k = Desk::bare();
     k.write(
         "sums.dart",
         "int add(int a, int b) => a + b;\n\nvoid main() {\n  // First.\n  var sum = add(1, 2);\n  print(sum);\n}\n",
     );
     let mut s = k.serve();
-    s.patience = Duration::from_secs(20);
+    // Its first start on a computer can take long.
+    s.patience = Duration::from_secs(180);
     let a = s.ask(
         "breakpoints",
         json!({ "path": "sums.dart", "lines": [{ "line": 6 }] }),
@@ -992,7 +1006,7 @@ fn real_a_dart_program_from_its_beginning() {
         json!({ "command": "dart run sums.dart", "entry": true }),
     );
     assert!(a["error"].is_null(), "{a}");
-    for (reason, line) in [("entry", 5), ("breakpoint", 6)] {
+    for (reason, line) in [("entry", 3), ("breakpoint", 6)] {
         let v = s.state("stopped");
         let f = &v["frames"][v["frame"].as_u64().unwrap() as usize];
         assert_eq!(
@@ -1016,4 +1030,108 @@ fn real_a_python_program() {
             .replace("FORGED", &format!("{FORGED:?}")),
     );
     debugs(&k, "python sums.py", "sums.py");
+}
+
+/// GDB as the rules have it, with no more than it needs.
+const GDB: &str = r#"when "command":"initialize"
+say {"type":"response","request_seq":$id,"success":true,"body":{"supportsConfigurationDoneRequest":true}}
+say {"type":"event","event":"initialized"}
+when "command":"setExceptionBreakpoints"
+say {"type":"response","request_seq":$id,"success":true}
+when "command":"launch"
+say {"type":"event","event":"process","body":{"name":"prog"}}
+say {"type":"response","request_seq":$id,"success":true}
+"#;
+
+fn gdb(rules: &str) -> Desk {
+    let k = Desk::new(rules);
+    let name = format!("gdb{}", std::env::consts::EXE_SUFFIX);
+    fs::copy(stand_in(), k.bin().join(name)).unwrap();
+    k.ok(&["settings", "set", "debugger", "gdb"]);
+    k
+}
+
+/// A stop is told once the lines that changed meanwhile were answered for: a
+/// program that goes on before that runs past them.
+#[test]
+fn a_stop_waits_for_its_lines() {
+    // The lines are the fifth thing that it is asked.
+    let k = gdb(&format!(
+        "{GDB}{}",
+        r#"when "command":"configurationDone"
+say {"type":"response","request_seq":$id,"success":true}
+when "command":"setBreakpoints"
+say {"type":"event","event":"stopped","body":{"reason":"breakpoint","threadId":1}}
+when "command":"threads"
+say {"type":"response","request_seq":$id,"success":true,"body":{"threads":[{"id":1,"name":"main"}]}}
+when "command":"stackTrace"
+say {"type":"response","request_seq":$id,"success":true,"body":{"stackFrames":[]}}
+say {"type":"response","request_seq":5,"success":true,"body":{"breakpoints":[{"id":1,"verified":true,"line":3}]}}
+"#
+    ));
+    let mut s = k.serve();
+    s.starts();
+    s.state("running");
+    s.ask(
+        "breakpoints",
+        json!({ "path": "a.c", "lines": [{ "line": 3 }] }),
+    );
+    s.state("stopped");
+    let known = |v: &Value| v["event"] == "breakpoints" && v["lines"][0]["ok"] == true;
+    assert!(s.seen.iter().any(known), "{:#?}", s.seen);
+}
+
+/// With no line of one's own, the beginning is told all the same.
+#[test]
+fn a_dart_program_without_lines_stops_at_its_beginning() {
+    let k = Desk::new(&format!("{RUNS}{STOPS}").replace("$ROOT/a.c", "$ROOT/a.dart"));
+    let name = format!("dart{}", std::env::consts::EXE_SUFFIX);
+    fs::copy(stand_in(), k.bin().join(name)).unwrap();
+    k.write("a.dart", "void main() {\n  a();\n}\n");
+    let mut s = k.serve();
+    let a = s.ask(
+        "start",
+        json!({ "command": "dart run a.dart", "entry": true }),
+    );
+    assert!(a["error"].is_null(), "{a}");
+    assert_eq!(s.state("stopped")["reason"], "entry");
+    let told = &k.asked("setBreakpoints")[0]["arguments"]["breakpoints"];
+    assert_eq!(*told, json!([{ "line": 1 }]));
+}
+
+/// GDB says a word too on a file that the program does not have, and on a line
+/// whose condition it then refuses: its answer names no number.
+#[test]
+fn what_gdb_says_of_a_line_that_it_refuses_is_its_own() {
+    let k = gdb(&format!(
+        "{GDB}{}",
+        r#"when "command":"configurationDone"
+say {"type":"response","request_seq":$id,"success":true}
+when "command":"setBreakpoints"
+say {"type":"response","request_seq":$id,"success":true,"body":{"breakpoints":[{"verified":false,"message":"no"}]}}
+say {"type":"event","event":"output","body":{"category":"stdout","output":"No source file named $ROOT/a.c.\n"}}
+say {"type":"event","event":"output","body":{"category":"stdout","output":"Breakpoint 2 at 0x12: file a.c, line 3.\n"}}
+say {"type":"event","event":"output","body":{"category":"stdout","output":"No source file named mine.\n"}}
+say {"type":"event","event":"output","body":{"category":"stdout","output":"Breakpoint 3 at 0x12: mine\n"}}
+say {"type":"event","event":"exited","body":{"exitCode":0}}
+say {"type":"event","event":"terminated"}
+"#
+    ));
+    let mut s = k.serve();
+    s.starts();
+    s.state("running");
+    s.ask(
+        "breakpoints",
+        json!({ "path": "a.c", "lines": [{ "line": 3 }] }),
+    );
+    s.state("ended");
+    let of = |kind: &str| -> String {
+        let of = s.seen.iter().filter(|v| v["kind"] == kind);
+        of.map(|v| v["text"].as_str().unwrap()).collect()
+    };
+    assert_eq!(of("debugger").lines().count(), 2, "{:#?}", s.seen);
+    assert_eq!(
+        of("stdout"),
+        "No source file named mine.\nBreakpoint 3 at 0x12: mine\n"
+    );
 }

@@ -1522,8 +1522,26 @@ void main() {
           f.writeAsStringSync(bad);
           expect(await b.stops('/one'), '');
         }
+        // An app that was killed while it wrote left another.
+        files().single.copySync('${files().single.path}.new');
         await b.keepStops('/one', '');
-        expect(files(), isEmpty);
+        expect(dir.listSync().where((f) => f.path.contains('.stops')), isEmpty);
+        // Those of a repository that is gone go with time.
+        final here = home.path;
+        for (final of in ['/one', here]) {
+          await b.claim(of);
+          await b.keepStops(of, 'x');
+        }
+        await b.left();
+        expect(files(), hasLength(2));
+        for (final f in files()) {
+          f.setLastModifiedSync(
+            DateTime.now().subtract(const Duration(days: 31)),
+          );
+        }
+        await b.left();
+        expect(files(), hasLength(1));
+        expect(await b.stops(here), 'x');
         await b.close();
       },
     );
