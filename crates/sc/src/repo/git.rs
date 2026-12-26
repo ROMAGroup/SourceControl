@@ -1118,7 +1118,12 @@ impl Repo {
                 }),
             };
             let whose = Whose::Git(&manifests);
-            let (id, full) = self.new_commit(&commit, Some(&manifest.files), whose, v)?;
+            let (id, full) = self
+                .new_commit(&commit, Some(&manifest.files), whose, v)
+                .map_err(|e| match e {
+                    RepoError::WouldLose(_) => RepoError::ImportWouldLose(sha.to_string()),
+                    e => e,
+                })?;
             pending_bytes += full.len();
             pending.push((id.clone(), full));
             if token.is_some() {
