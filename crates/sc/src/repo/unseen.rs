@@ -592,22 +592,39 @@ mod tests {
     use super::*;
     use crate::crypto::Key;
 
+    /// The files at `at`, and in the folders below it, that make a commit:
+    /// once for each place in them.
+    fn makers(at: &Path) -> Vec<String> {
+        if at.is_dir() {
+            let all = fs::read_dir(at).unwrap();
+            return all.flat_map(|e| makers(&e.unwrap().path())).collect();
+        }
+        // (Git on Windows gives a checkout CRLF.)
+        let text = fs::read_to_string(at).unwrap().replace("\r\n", "\n");
+        let text = text.split("\n#[cfg(test)]\n").next().unwrap();
+        let name = at.file_name().unwrap().to_str().unwrap();
+        vec![name.to_owned(); text.matches(" framed(\"commit\"").count()]
+    }
+
     /// Every commit is made by [`Repo::new_commit`], or nothing asks.
     #[test]
     fn a_commit_is_made_in_one_place() {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut made = Vec::new();
-        let all = fs::read_dir(src.join("repo")).unwrap();
-        let all = all.map(|e| e.unwrap().path()).chain([src.join("repo.rs")]);
-        for file in all {
-            // (Git on Windows gives a checkout CRLF.)
-            let text = fs::read_to_string(&file).unwrap().replace("\r\n", "\n");
-            let text = text.split("\n#[cfg(test)]\n").next().unwrap();
-            for _ in 0..text.matches(" framed(\"commit\"").count() {
-                made.push(file.file_name().unwrap().to_owned());
-            }
-        }
+        let made = [src.join("repo"), src.join("repo.rs")];
+        let made: Vec<_> = made.iter().flat_map(|p| makers(p)).collect();
         assert_eq!(made, ["unseen.rs"]);
+
+        // A second one is seen, also in a folder of its own.
+        let d = tempfile::tempdir().unwrap();
+        let below = d.path().join("lander/deeper");
+        fs::create_dir_all(&below).unwrap();
+        let made = "let c = framed(\"commit\", &raw);\n";
+        fs::write(d.path().join("one.rs"), made).unwrap();
+        fs::write(below.join("two.rs"), made).unwrap();
+        fs::write(below.join("no.rs"), format!("\n#[cfg(test)]\n{made}")).unwrap();
+        let mut made = makers(d.path());
+        made.sort();
+        assert_eq!(made, ["one.rs", "two.rs"]);
     }
 
     /// Of two notes, cut off anywhere or written over, only what is whole says

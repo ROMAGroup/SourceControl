@@ -20,7 +20,7 @@ fn good_changes_land_in_order_and_everyones_work_is_there() {
         .map(|i| q.put(&format!("b{i}"), &[(&format!("f{i}"), "x\n")]).id)
         .collect();
     assert_eq!(ids, [1, 2, 3, 4]);
-    let mut l = q.lander();
+    let mut l = q.one_by_one();
     let mut landed = Vec::new();
     while let Step::Landed { entries, commit } = l.step().unwrap() {
         assert_eq!(commit, q.tip());
@@ -564,7 +564,7 @@ fn a_person_can_put_one_first() {
     let a = q.put("a", &[("f", "x")]);
     let b = q.put("b", &[("g", "x")]);
     q.w.queue_first(b.id, &person("ann")).unwrap();
-    let mut l = q.lander();
+    let mut l = q.one_by_one();
     for id in [b.id, a.id] {
         assert!(matches!(l.step().unwrap(), Step::Landed { entries, .. } if entries == [id]));
     }
@@ -795,7 +795,7 @@ fn the_commands_from_adding_to_landing() {
         "{out}"
     );
     let more = run_args();
-    let run = ["queue", "run", "--once"].into_iter();
+    let run = ["queue", "run", "--once", "--batch", "1"].into_iter();
     let (code, out) = go(&run
         .chain(more.iter().map(String::as_str))
         .collect::<Vec<_>>());
@@ -818,8 +818,9 @@ fn the_commands_from_adding_to_landing() {
     assert_eq!(s["recent"][0]["title"], "b");
     let (_, out) = go(&["queue"]);
     assert!(out.contains("works") && out.contains("no lander"), "{out}");
-    // Added and tried twice each, landed, failed once and sent back.
-    assert_eq!(go(&["queue", "log"]).1.lines().count(), 8);
+    // Both added; one tried and landed; one tried, failed, tried again, sent
+    // back, looked into and explained.
+    assert_eq!(go(&["queue", "log"]).1.lines().count(), 10);
     assert_eq!(go(&["queue", "pause", "--reason", "demo"]).0, 0);
     assert!(go(&["queue"]).1.contains("STOPPED"));
     let (_, out) = go(&["queue", "resume", "--json"]);
@@ -890,7 +891,7 @@ fn given_out() -> (Q, u64) {
     q.hub = q.w.root().to_path_buf();
     let add = |b: &str| q.w.queue_add(b, "main", "", &by, None, None).unwrap().id;
     let (first, second) = (add("b1"), add("b2"));
-    let mut l = q.lander();
+    let mut l = q.one_by_one();
     assert!(matches!(l.step().unwrap(), Step::Landed { .. }));
     assert_eq!(q.state(first), QueueState::Landed);
     drop(l);
@@ -909,6 +910,26 @@ fn t45_the_queue_knows_what_was_given_out_in_the_shared_repository() {
     let why = q.entry(id).why.unwrap().summary;
     assert!(why.contains("open") && why.contains("public"), "{why}");
     assert_eq!(q.tip(), tip);
+}
+
+/// The same in the middle of several that are tested as one: the others land.
+#[test]
+fn t45_what_was_given_out_is_known_among_several() {
+    let (mut q, id) = given_out();
+    let by = person("ann");
+    let mut others = vec![];
+    for b in ["b3", "b4"] {
+        q.branch(b, &[(b, "new")], &by);
+        others.push(q.w.queue_add(b, "main", "", &by, None, None).unwrap().id);
+    }
+    q.w.queue_first(others[0], &by).unwrap();
+    drain(&mut q.lander());
+    assert_eq!(q.state(id), QueueState::SentBack);
+    for o in others {
+        assert_eq!(q.state(o), QueueState::Landed);
+    }
+    let open = q.hub().read_file(&q.tip(), "open", None).unwrap();
+    assert!(!String::from_utf8(open).unwrap().contains("the second half"));
 }
 
 /// When that list is damaged, nobody can say, for one that only moves `main`
