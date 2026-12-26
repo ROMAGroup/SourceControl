@@ -34,6 +34,14 @@ session that built it. The red team is another session's.
   folder is remembered by its content, so `sc evidence` over 51 commits of 4,000
   files takes 300 ms where it took 940 (debug builds, one machine).
 
+- **Ubuntu's AppArmor:** the setting that let a runner make a sandbox in a
+  sandbox was for every user of its computer. Now the service has `bubblewrap`
+  under a name that is there for no one else, and the profile is for that name.
+  Tried on Ubuntu 24.04 and 26.04: whole runs work, other users are refused as
+  before (also at that name, and with a sandbox that makes it), and with the
+  profile taken away the runner says that it is not ready. systemd's own
+  `AppArmorProfile=` does it on 24.04 only.
+
 ## Not covered
 - Who can change the shared folder's files past `sc` can change the rules too
   (T55).
