@@ -32,6 +32,51 @@ void main() {
     expect(told(true, const {'SC_AGENT': 'robot'}), isEmpty);
   });
 
+  AppModel made(
+    List<String> args, {
+    Directory? home,
+    Map<String, String> environment = const {},
+  }) => appFor(
+    Options.parse(args, const {}, windows: Platform.isWindows),
+    started: '.',
+    disk: const RealDisk(),
+    recent: Recent(home == null ? null : File('${home.path}/recent.json')),
+    environment: environment,
+  );
+
+  test(
+    'Landing offers an agent nothing of a person\'s, however it is told',
+    () {
+      expect(made(const []).landing.agent, isFalse);
+      expect(made(const ['--agent']).landing.agent, isTrue);
+      const robot = {'SC_AGENT': 'robot'};
+      expect(made(const [], environment: robot).landing.agent, isTrue);
+    },
+  );
+
+  test(
+    'a repository started from the folders is started in its name',
+    () async {
+      final dir = Directory.systemTemp.createTempSync('sc-app-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final win = Platform.isWindows;
+      final sc = File('${dir.path}/${win ? 'sc.bat' : 'sc'}')
+        ..writeAsStringSync(
+          win
+              ? '@echo %SC_AGENT% %*>>asked\r\n'
+              : '#!/bin/sh\necho "\$SC_AGENT \$*" >> asked\n',
+        );
+      if (!win) Process.runSync('chmod', ['755', sc.path]);
+      final m = made(['--sc', sc.path, '--agent'], home: dir);
+      final folder = Directory('${dir.path}/new')..createSync();
+      await m.folders!.make(folder.path);
+      expect(
+        File('${folder.path}/asked').readAsStringSync().trim(),
+        'app init',
+      );
+    },
+  );
+
   group(
     'with a real sc',
     skip: real == null ? 'set SC_BIN to run against a real sc' : false,

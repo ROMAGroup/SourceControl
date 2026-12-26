@@ -121,7 +121,8 @@ class PrivateModel extends ScreenModel {
   bool get isReady => status?.vault == VaultState.ready;
   bool get isOwn => !(status?.named ?? true);
   bool get isLost => switch (status?.vault) {
-    VaultState.keyGone || VaultState.vaultGone || VaultState.closed => true,
+    VaultState.keyGone || VaultState.vaultGone => true,
+    VaultState.closed => !status!.keyIsLink,
     _ => false,
   };
 
@@ -711,6 +712,7 @@ class PrivateModel extends ScreenModel {
       'person_can_act': mayAct,
       'vault': s?.vault.name,
       'why': s?.why,
+      'key_is_link': s?.keyIsLink,
       'recovery': s?.recovery,
       'named_by_environment': s?.named,
       'key': s?.key,

@@ -2,6 +2,7 @@
 // variables hold, and what was said about it. Apart from widgets. The
 // debuggers are `sc`'s: see `sc debug serve` in docs/debug.md.
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 
@@ -165,6 +166,36 @@ class Debugging extends ChangeNotifier {
     for (final p in stops.keys.toList()..sort())
       for (final s in stops[p]!) (p, s),
   ];
+
+  /// All of them and what they stop for, to be kept until the app opens
+  /// again. Empty when there is none.
+  String get kept => stops.isEmpty
+      ? ''
+      : jsonEncode({
+          for (final MapEntry(key: p, value: v) in stops.entries)
+            p: [
+              for (final s in v) {'line': s.line, 'if': s.when},
+            ],
+        });
+
+  /// Those that were [kept]. Nothing starts, and no debugger hears of them.
+  void takeBack(String kept) {
+    if (kept.isEmpty) return;
+    try {
+      final all = {
+        for (final MapEntry(key: p, value: v)
+            in (jsonDecode(kept) as Map<String, Object?>).entries)
+          p: [
+            for (final s in (v! as List).cast<Map<String, Object?>>())
+              Stopper(s['line']! as int, s['if']! as String),
+          ],
+      };
+      stops.addAll(all);
+    } on Object {
+      // Damaged: they are set again in a moment.
+    }
+    _changed();
+  }
 
   /// The line with the cursor, in a file where it could stop.
   (String path, int line)? get here {

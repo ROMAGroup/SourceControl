@@ -11,7 +11,7 @@ use serde_json::Value;
 use std::ffi::OsString;
 use std::io::{self, BufReader, Read, Write};
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -166,6 +166,19 @@ impl Speaker {
             held,
             stderr,
         })
+    }
+
+    /// How it ended, if it has or does so in a moment.
+    pub fn ended(&mut self) -> Option<ExitStatus> {
+        let until = Instant::now() + Duration::from_millis(500);
+        loop {
+            match self.running.child.try_wait() {
+                Ok(None) if Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                s => return s.ok().flatten(),
+            }
+        }
     }
 
     /// Ends it, and gives what it printed last or why its sandbox did not

@@ -36,14 +36,21 @@ client must notice (see [threat-model.md](threat-model.md)).
   pulled from) and `tmp/` (passing copies, private files among them, removed
   when a command ends and, after a crash, a week later). The app keeps text there
   that is typed and not saved yet (`app-unsaved/`), in the clear, as the file
-  itself will be: it can be of a private file. Only the person can open that
+  itself will be: it can be of a private file. So can the conditions of the lines
+  where a debugged program stops, which are there too, one file for each
+  repository, until the person takes them away or the app has not seen the
+  repository for a month. Only the person can open that
   folder, as with the keys beside it; where it cannot be closed to others,
   nothing is kept there, and the app says so. The sandbox of agents closes it to them;
   one that was given the whole computer, or that the person runs without `sc`,
   can read it like the file itself. The text goes away when it is saved or
   when the person deletes it in the app's list of repositories. The folder has
   a `CACHEDIR.TAG`, so that a backup can leave it out; whoever backs up or syncs
-  `~/.sc` without that has the text in the clear in there.
+  `~/.sc` without that has the text in the clear in there
+  ([how to leave it out](../private-files.md#keys-and-backups)). On Windows an
+  older app did not close the folder itself: only the person's own folder around
+  it kept others out, which an `SC_HOME` elsewhere may not. The app closes what
+  such a one left when it lists what is kept or opens a repository.
 - Approver keys (`sc-approver-key-v1:`): client only, kept by one person.
   The scanner blocks them in public files.
 
