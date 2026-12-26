@@ -18,6 +18,11 @@ typedef Draft = ({
 });
 
 extension DraftWords on Draft {
+  List<String> get tasks => [
+    for (final t in [task.task, ...task.waiting])
+      if (t.trim().isNotEmpty) t,
+  ];
+
   bool get isEmpty =>
       docs.isEmpty &&
       message.trim().isEmpty &&
@@ -26,9 +31,26 @@ extension DraftWords on Draft {
 }
 
 /// What an app that is gone left of one repository. [folder] is null where
-/// that cannot be read any more; [files] are those that were not saved;
-/// [seen] is what tells whether it is still the same.
-typedef Left = ({String id, String? folder, List<String> files, String seen});
+/// that cannot be read any more; [files] are those that were not saved, beside
+/// a message and [tasks] for agents; [seen] is what tells whether it is still
+/// the same.
+typedef Left = ({
+  String id,
+  String? folder,
+  List<String> files,
+  bool message,
+  int tasks,
+  String seen,
+});
+
+/// One text of what was typed, and what it is: a file, the message, a task.
+typedef Part = ({String name, String text});
+
+List<Part> partsOf(Draft d) => [
+  for (final x in d.docs.values) (name: x.path, text: x.text),
+  if (d.message.trim().isNotEmpty) (name: 'The message', text: d.message),
+  for (final t in d.tasks) (name: 'A task', text: t),
+];
 
 /// What two windows left. Where both had typed into one file, the second
 /// text is a new file beside it; a second message is under the first. What is
@@ -80,10 +102,17 @@ abstract interface class Keeper {
   /// another window.
   Future<List<Left>> left();
 
+  /// What was typed, to read it here: its repository may be gone. As it lies
+  /// there when that is not known any more. Null when a window has it by now,
+  /// it is not what was [Left.seen] any more, or it cannot be read.
+  Future<List<Part>?> read(Left what);
+
   /// Deletes it for good. False when a window has it by now, it is not what
   /// was [Left.seen] any more, or it cannot be.
   Future<bool> forget(Left what);
 }
+
+typedef _Head = ({String folder, List<String> files, bool message, int tasks});
 
 /// Files in the person's own SourceControl folder, that nobody else can read:
 /// what is typed can be from a private file.
@@ -206,6 +235,8 @@ class DiskKeeper implements Keeper {
             id: _id(f),
             folder: null,
             files: const [],
+            message: false,
+            tasks: 0,
             seen: await _seen(f),
           ));
         }
@@ -221,6 +252,8 @@ class DiskKeeper implements Keeper {
               id: _id(file),
               folder: head?.folder,
               files: head?.files ?? const [],
+              message: head?.message ?? false,
+              tasks: head?.tasks ?? 0,
               seen: now,
             ));
           });
@@ -235,22 +268,49 @@ class DiskKeeper implements Keeper {
   });
 
   @override
-  Future<bool> forget(Left what) => _inTurn(() async {
-    final f = File('${dir.path}${Platform.pathSeparator}${what.id}');
-    var did = false;
-    Future<void> delete() async {
-      if (await _next(f).exists() || await _seen(f) != what.seen) return;
-      await f.delete();
-      did = true;
-    }
+  Future<List<Part>?> read(Left what) async {
+    List<Part>? parts;
+    await _ifSame(what, (f) async {
+      final path = f.path;
+      parts = await Isolate.run(() => _partsIn(path));
+    });
+    return parts;
+  }
 
+  static List<Part> _partsIn(String path) {
+    final text = utf8.decode(
+      File(path).readAsBytesSync(),
+      allowMalformed: true,
+    );
     try {
-      _aside.hasMatch(f.path) ? await delete() : await _ifFree(f, delete);
-    } on FileSystemException {
-      // Not deleted.
+      return partsOf(_fromJson(jsonDecode(text) as Map<String, Object?>));
+    } on Object {
+      return [(name: 'What is left of it', text: text)];
     }
-    return did;
-  });
+  }
+
+  @override
+  Future<bool> forget(Left what) => _ifSame(what, (f) => f.delete());
+
+  /// Does [act] with the file of [what], if no window has that and it is the
+  /// same as it was. False when not.
+  Future<bool> _ifSame(Left what, Future<void> Function(File f) act) =>
+      _inTurn(() async {
+        final f = File('${dir.path}${Platform.pathSeparator}${what.id}');
+        var did = false;
+        Future<void> go() async {
+          if (await _next(f).exists() || await _seen(f) != what.seen) return;
+          await act(f);
+          did = true;
+        }
+
+        try {
+          _aside.hasMatch(f.path) ? await go() : await _ifFree(f, go);
+        } on FileSystemException {
+          // Not done.
+        }
+        return did;
+      });
 
   static Future<String> _seen(File f) async {
     final s = await f.stat();
@@ -275,20 +335,23 @@ class DiskKeeper implements Keeper {
 
   /// What [f] is about. Null when it cannot be told. Long text does not hold
   /// up the screen.
-  static Future<({String folder, List<String> files})?> _head(File f) async {
+  static Future<_Head?> _head(File f) async {
     final path = f.path;
     return await f.length() < 1 << 18
         ? _headOf(path)
         : Isolate.run(() => _headOf(path));
   }
 
-  static ({String folder, List<String> files})? _headOf(String path) {
+  static _Head? _headOf(String path) {
     final bytes = File(path).readAsBytesSync();
     try {
       final j = jsonDecode(utf8.decode(bytes)) as Map<String, Object?>;
+      final d = _fromJson(j);
       return (
         folder: j['folder']! as String,
-        files: [..._fromJson(j).docs.keys],
+        files: [...d.docs.keys],
+        message: d.message.trim().isNotEmpty,
+        tasks: d.tasks.length,
       );
     } on Object {
       return null;

@@ -612,32 +612,32 @@ void main() {
       answers: {
         'hover': (_) => {
           'parts': [
-            {'code': true, 'text': 'a-private-type'},
+            {'code': true, 'text': 'a-hushed-type'},
           ],
         },
         'complete': (_) => {
           'server': 'toy',
           'word': 1,
           'all': true,
-          'items': [item(0, 'a_private_name')],
+          'items': [item(0, 'a_hushed_name')],
         },
       },
     );
-    link.say(errors('a.toy', [problem(1, 1, 4, 'a-private-word')]));
-    link.say({'event': 'said', 'server': 'toy', 'text': 'a-private-path'});
+    link.say(errors('a.toy', [problem(1, 1, 4, 'a-hushed-word')]));
+    link.say({'event': 'said', 'server': 'toy', 'text': 'a-hushed-path'});
     await settle(tester);
     await tap(tester, 'about');
     await tap(tester, 'problems');
-    expect('${m.dumpState()}', isNot(contains('private')));
+    expect('${m.dumpState()}', isNot(contains('hushed')));
     tester.state<CodeEditorState>(find.byType(CodeEditor)).focus.requestFocus();
     await tester.pumpAndSettle();
     await write(tester, 'a');
     await tester.pumpAndSettle();
     expect(m.code.language.popup, isA<Choices>());
-    expect('${m.dumpState()}', isNot(contains('private')));
+    expect('${m.dumpState()}', isNot(contains('hushed')));
     await press(tester, LogicalKeyboardKey.enter);
     await settle(tester);
-    expect('${m.dumpState()['language']}$log', isNot(contains('private')));
+    expect('${m.dumpState()['language']}$log', isNot(contains('hushed')));
   });
 
   testWidgets('in a small window the text keeps its place', (tester) async {

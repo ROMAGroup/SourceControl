@@ -53,6 +53,7 @@ tested (paused)".
 | `crates/sc/src/` | The library and the `sc` CLI, one module per concern. |
 | `crates/sc/tests/` | Attack tests are usually named after the threat they prove: `t<n>_...` for threat-model ids, `rt...`, `rv...` and `redteam_...` files for red-team and review findings. `common/` is a stand-in internet, GitHub and harness. `growth/` tests "is it linear?"; use it instead of a limit in seconds. |
 | `crates/sc-host/` | The host ([docs/host.md](docs/host.md)). Never edit its shipped `migrations/`. |
+| `crates/sc-rights/` | Who else can open a key file on Windows. |
 | `xtask/` | Repo tooling for every platform. |
 | `packaging/` | The installers for Windows and Linux ([README](packaging/README.md)). They delete only files they put there; no change may weaken that. |
 | `docs/security/` | Threat model, crypto choices, audits, red-team reports. Long: search them for the threat or module you touch. |
@@ -74,6 +75,7 @@ tested (paused)".
 - **Private by default.** A path no `.sc-visibility` rule matches is private.
   Never add code that publishes a file the policy did not mark `public`.
 - **`#![forbid(unsafe_code)]`** in `crates/sc` and `crates/sc-host`: neither needs it.
+  `crates/sc-rights` has the only unsafe code, Windows' calls for a file's rights.
 - **No Python files** (studio lead, 2026-12-18): CI's `no-python` job fails
   on them. Tests may still call `python3` to check other people's repos.
 - **Never lose data** (handbook, tools area): storage changes need crash and

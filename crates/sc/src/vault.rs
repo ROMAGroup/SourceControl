@@ -789,6 +789,81 @@ impl Vault {
         Ok(new)
     }
 
+    /// Makes a new vault in `dir` with every entry of this one, opened by
+    /// `primary` and by the key this one was opened with, its recovery key.
+    /// This one is only read: it may be a copy on a disk that lets nobody write.
+    pub fn restore_to(&self, dir: &Path, primary: &Key) -> Result<Vault, VaultError> {
+        if self.opened_with != Slot::Recovery {
+            return Err(VaultError::Setup(
+                "open the copy with its recovery key".into(),
+            ));
+        }
+        self.copy_into(dir, primary, Some(&self.user))
+    }
+
+    /// Copies what is stored, encrypted as it is, to `dst`, which must not be
+    /// there yet. No writer changes the vault meanwhile. `dst` has its name only
+    /// once it is whole. Returns the bytes copied.
+    pub fn copy_to(&self, dst: &Path) -> Result<u64, VaultError> {
+        let mut part = dst.file_name().unwrap_or_default().to_os_string();
+        part.push(".part");
+        let part = dst.with_file_name(part);
+        for p in [dst, part.as_path()] {
+            if fs::symlink_metadata(p).is_ok() {
+                return Err(VaultError::Setup(format!(
+                    "{} is there already",
+                    p.display()
+                )));
+            }
+        }
+        let _lock = self.lock()?;
+        self.ensure_current()?;
+        let done = self.copy_files(&part).and_then(|n| {
+            retry_io(|| fs::rename(&part, dst))?;
+            Ok(n)
+        });
+        if done.is_err() {
+            let _ = fs::remove_dir_all(&part);
+        }
+        done
+    }
+
+    fn copy_files(&self, to: &Path) -> Result<u64, VaultError> {
+        fs::create_dir(to)?;
+        let copy = |from: &Path, to: &Path| -> Result<u64, VaultError> {
+            // Only what `sc` puts there: a link could lead anywhere.
+            if !fs::symlink_metadata(from)?.file_type().is_file() {
+                return Err(VaultError::Corrupt(format!(
+                    "{} is no plain file",
+                    from.display()
+                )));
+            }
+            let mut out = OpenOptions::new().write(true).create_new(true).open(to)?;
+            let n = io::copy(&mut File::open(from)?, &mut out)?;
+            out.sync_all()?;
+            Ok(n)
+        };
+        let mut bytes = copy(&self.dir.join("vault.json"), &to.join("vault.json"))?;
+        bytes += copy(&self.dir.join("index"), &to.join("index"))?;
+        fs::create_dir(to.join("objects"))?;
+        for shard in fs::read_dir(self.dir.join("objects"))? {
+            let shard = shard?;
+            if !shard.file_type()?.is_dir() {
+                continue;
+            }
+            let into = to.join("objects").join(shard.file_name());
+            fs::create_dir(&into)?;
+            for o in fs::read_dir(shard.path())? {
+                let o = o?;
+                // Not yet, or never, an object.
+                if !o.file_name().to_string_lossy().starts_with(".tmp-") {
+                    bytes += copy(&o.path(), &into.join(o.file_name()))?;
+                }
+            }
+        }
+        Ok(bytes)
+    }
+
     fn from_parts(dir: &Path, user: Key, data: Key, opened_with: Slot, legacy: bool) -> Vault {
         Vault {
             dir: dir.to_path_buf(),
