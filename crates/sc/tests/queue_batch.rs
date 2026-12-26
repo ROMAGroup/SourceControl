@@ -277,7 +277,7 @@ fn t203_one_of_a_batch_changes_during_the_test() {
         let t = std::thread::spawn(move || (l.step().unwrap(), l));
         let from = Instant::now();
         while q.w.queue_status("main").unwrap().trying.is_empty() {
-            assert!(from.elapsed() < Duration::from_secs(120));
+            assert!(from.elapsed() < Duration::from_secs(20));
             std::thread::sleep(Duration::from_millis(10));
         }
         let me = agent("claude");
@@ -362,12 +362,12 @@ fn stopping_ends_every_lane() {
     let t = std::thread::spawn(move || l.step().is_err());
     let from = Instant::now();
     while q.w.queue_status("main").unwrap().trying.len() < 3 {
-        assert!(from.elapsed() < Duration::from_secs(120));
+        assert!(from.elapsed() < Duration::from_secs(20));
         std::thread::sleep(Duration::from_millis(10));
     }
     stop();
     assert!(t.join().unwrap());
-    assert!(from.elapsed() < Duration::from_secs(120));
+    assert!(from.elapsed() < Duration::from_secs(20));
     for e in all {
         assert_eq!(
             (q.state(e.id), q.entry(e.id).failed),
