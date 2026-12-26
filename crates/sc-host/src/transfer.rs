@@ -585,6 +585,13 @@ impl Conn {
                     };
                     self.offered(&w, &p, all.len(), f.payload.len()).await;
                     self.may(s, repository, Permission::Push).await?;
+                    // Approvals and check results are none of a run's to
+                    // bring, whoever gave them.
+                    if w.run.is_some() {
+                        let none = packet::want_list(&[]).ok_or(Bye::Silent)?;
+                        self.frame(Kind::Want, s, none).await?;
+                        continue;
+                    }
                     let (st, id) = (store.clone(), up.id);
                     let wants = self
                         .work(s, move |h| {
@@ -602,6 +609,10 @@ impl Conn {
                     let wants: Vec<_> = wants.into_iter().map(|c| (c, 0)).collect();
                     let list = packet::want_list(&wants).ok_or(Bye::Silent)?;
                     self.frame(Kind::Want, s, list).await?;
+                }
+                Kind::Records if w.run.is_some() => {
+                    let why = "a run brings files and commits, and nothing else";
+                    return Err(Bye::Last(s, Fault::new(FaultKind::NotAllowed, why)));
                 }
                 Kind::Part | Kind::Records => {
                     self.bytes(&w, &p, f.payload.len()).await;

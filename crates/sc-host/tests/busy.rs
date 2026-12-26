@@ -123,6 +123,7 @@ fn t396_who_runs_the_host_gets_a_turn_and_the_one_who_floods_it_is_out() {
         token: String::new(),
         next: None,
         client: None,
+        certificate: None,
     }
     .way()
     .unwrap();

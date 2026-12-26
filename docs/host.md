@@ -18,6 +18,7 @@ against: threats T320 on in [security/threat-model.md](security/threat-model.md)
 | Private files, which the host cannot read | [private-files.md](private-files.md) |
 | File locks | built: [locks.md](locks.md) |
 | `sc land` and the landing queue | built: [queue.md](queue.md#on-a-host); the host runs no checks |
+| Agent runs started from anywhere | built: [runs.md](runs.md); a runner does them, never the host |
 
 ## Using a host
 Whoever runs the host makes an invite (`sc-host invite ada`) and sends it to

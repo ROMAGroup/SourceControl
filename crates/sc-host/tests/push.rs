@@ -1674,7 +1674,7 @@ fn t336_a_push_that_does_not_fit_is_refused_before_it_is_sent() {
 /// Two people who may push to one repository of `cap` bytes, on a large disk.
 struct Shared {
     _tmp: tempfile::TempDir,
-    db: Db,
+    db: Arc<Db>,
     who: Vec<accounts::Who>,
 }
 
@@ -1685,7 +1685,7 @@ impl Shared {
         let tmp = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(tmp.path()).unwrap();
         let d = DataDir::open(&root.join("data"), Use::Host).unwrap();
-        let db = Db::open(&d, db::Settings::default()).unwrap();
+        let db = Arc::new(Db::open(&d, db::Settings::default()).unwrap());
         let who = db.write("people", LONG, move |tx| {
             accounts::add_repository(tx, "game", cap)?;
             ["mal", "vic"]
@@ -2579,7 +2579,7 @@ fn t349_a_push_asked_for_again_while_it_runs_leaves_no_promise() {
     let tmp = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(tmp.path()).unwrap();
     let d = DataDir::open(&root.join("data"), Use::Host).unwrap();
-    let db = Db::open(&d, db::Settings::default()).unwrap();
+    let db = Arc::new(Db::open(&d, db::Settings::default()).unwrap());
     let a = fresh(&root.join("a"), "bob");
     let tip = a.head().unwrap().unwrap();
     let what = Announced {
@@ -2627,7 +2627,7 @@ fn t349_a_push_asked_for_again_while_it_runs_leaves_no_promise() {
         o.finish().unwrap();
     }
     uploads::seal(&d, &up).unwrap();
-    let did = uploads::push(&d, &limits, &job, &Handle::new(false));
+    let did = uploads::push(&d, &db, &limits, &job, &Handle::new(false));
     assert!(matches!(did.end, jobs::End::Done(_)), "{:?}", did.end);
     let l = limits.clone();
     let left = db
@@ -2645,7 +2645,7 @@ fn t349_a_push_asked_for_again_while_it_runs_leaves_no_promise() {
 struct Queued {
     _tmp: tempfile::TempDir,
     d: DataDir,
-    db: Db,
+    db: Arc<Db>,
     job: i64,
 }
 
@@ -2654,7 +2654,7 @@ impl Queued {
         let tmp = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(tmp.path()).unwrap();
         let d = DataDir::open(&root.join("data"), Use::Host).unwrap();
-        let db = Db::open(&d, db::Settings::default()).unwrap();
+        let db = Arc::new(Db::open(&d, db::Settings::default()).unwrap());
         let a = fresh(&root.join("a"), "bob");
         let tip = a.head().unwrap().unwrap();
         let what = Announced {
@@ -2762,7 +2762,13 @@ fn t336_a_push_that_is_cancelled_or_given_up_leaves_nothing_open() {
             Ok::<_, sc_host::DbError>(j)
         })
         .unwrap();
-    let did = uploads::push(&q.d, &jobs::Limits::default(), &job, &Handle::new(true));
+    let did = uploads::push(
+        &q.d,
+        &q.db,
+        &jobs::Limits::default(),
+        &job,
+        &Handle::new(true),
+    );
     assert!(matches!(did.end, jobs::End::NotNow(..)), "{:?}", did.end);
     let into = places::open(&q.d, 1).unwrap();
     assert!(
@@ -2783,7 +2789,7 @@ fn t349_a_push_that_got_there_before_the_host_stopped_is_done() {
             q.db.write("take", LONG, move |tx| jobs::claim(tx, &l(), b"me"))
                 .unwrap()
                 .unwrap();
-        let again = || match uploads::push(&q.d, &l(), &job, &Handle::new(false)).end {
+        let again = || match uploads::push(&q.d, &q.db, &l(), &job, &Handle::new(false)).end {
             jobs::End::Done(said) => serde_json::from_str::<Pushed>(&said).unwrap().outcome,
             other => panic!("{state}: {other:?}"),
         };
@@ -2892,7 +2898,7 @@ fn t421_the_files_of_a_refused_push_go_with_it() {
         q.db.write("no turn", LONG, move |tx| tx.run(&sql, []))
             .unwrap();
         let Queued { _tmp, d, db, job } = q;
-        let (d, db) = (Arc::new(d), Arc::new(db));
+        let (d, db) = (Arc::new(d), db);
         let ws = uploads::workers(d, db.clone(), jobs::Limits::default(), 1).unwrap();
         let until = Instant::now() + LONG;
         loop {
@@ -2927,7 +2933,7 @@ fn work_once(q: &Queued) -> Option<jobs::End> {
         })
         .unwrap()?;
     let did = match job.kind.as_str() {
-        uploads::PUSH => uploads::push(&q.d, &l, &job, &Handle::new(false)),
+        uploads::PUSH => uploads::push(&q.d, &q.db, &l, &job, &Handle::new(false)),
         _ => uploads::clean(&q.d, &l, &job),
     };
     let end = did.end.clone();
@@ -2953,7 +2959,13 @@ fn t375_a_push_that_lands_takes_its_room_once() {
         q.db.write("take", LONG, move |tx| jobs::claim(tx, &l, b"me"))
             .unwrap()
             .unwrap();
-    uploads::push(&q.d, &jobs::Limits::default(), &job, &Handle::new(false));
+    uploads::push(
+        &q.d,
+        &q.db,
+        &jobs::Limits::default(),
+        &job,
+        &Handle::new(false),
+    );
     let into = places::open(&q.d, 1).unwrap();
     let parcel = uploads::dir(&q.d, 1).unwrap().join(".sc/objects");
     let ids = into.object_ids().unwrap();
@@ -3058,7 +3070,13 @@ fn t375_what_a_landing_that_stopped_put_there_is_counted_once() {
                 let first =
                     q.db.write("take", LONG, move |tx| jobs::claim(tx, &l, b"me"));
                 let job = first.unwrap().unwrap();
-                uploads::push(&q.d, &jobs::Limits::default(), &job, &Handle::new(false));
+                uploads::push(
+                    &q.d,
+                    &q.db,
+                    &jobs::Limits::default(),
+                    &job,
+                    &Handle::new(false),
+                );
                 let l = jobs::Limits::default();
                 q.db.write("start again", LONG, move |tx| jobs::recover(tx, &l))
                     .unwrap();

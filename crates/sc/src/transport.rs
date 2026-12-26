@@ -90,6 +90,20 @@ pub fn load_key(path: &Path) -> Result<PrivateKeyDer<'static>, TransportError> {
     PrivateKeyDer::from_pem_file(path).map_err(tls_err)
 }
 
+/// Like [`load_certs`], from the text itself.
+pub(crate) fn read_certs(pem: &str) -> Result<Vec<CertificateDer<'static>>, TransportError> {
+    let certs: Result<Vec<_>, _> = CertificateDer::pem_slice_iter(pem.as_bytes()).collect();
+    match certs.map_err(tls_err)? {
+        none if none.is_empty() => Err(tls_err("no certificate in what was given")),
+        certs => Ok(certs),
+    }
+}
+
+/// Like [`load_key`], from the text itself.
+pub(crate) fn read_key(pem: &str) -> Result<PrivateKeyDer<'static>, TransportError> {
+    PrivateKeyDer::from_pem_slice(pem.as_bytes()).map_err(tls_err)
+}
+
 /// Builds a root store from CA certificates.
 pub fn roots(cas: &[CertificateDer<'static>]) -> Result<RootCertStore, TransportError> {
     let mut r = RootCertStore::empty();
@@ -344,5 +358,68 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Framed<S> {
         self.shutdown().await?;
         hear_out(&mut self.io, most).await;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::packet::Kind;
+    use std::io;
+    use std::task::Context;
+
+    /// Says that nothing is there as often as `not_yet`, as a network does that
+    /// the runtime did not look at yet; then all of `has`.
+    struct Slow {
+        not_yet: u32,
+        has: Vec<u8>,
+    }
+
+    impl AsyncRead for Slow {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            b: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if self.not_yet > 0 {
+                self.not_yet -= 1;
+                return Poll::Pending;
+            }
+            let n = b.remaining().min(self.has.len());
+            b.put_slice(&self.has.drain(..n).collect::<Vec<_>>());
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for Slow {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            b: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(b.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// T354: what arrived is seen though the first look finds nothing yet, and
+    /// nothing of it is lost by looking.
+    #[tokio::test]
+    async fn t354_a_last_word_is_looked_for_twice() {
+        let f = Frame::new(Kind::Pong, 3, b"last".to_vec()).unwrap();
+        for (not_yet, there) in [(0, true), (1, true), (9, false)] {
+            let has = f.encode();
+            let mut c = Framed::new(Slow { not_yet, has });
+            assert_eq!(c.arrived().await, there, "{not_yet}");
+            if there {
+                assert!(c.arrived().await, "still");
+                assert_eq!(c.recv().await.unwrap().unwrap(), f);
+            }
+        }
     }
 }

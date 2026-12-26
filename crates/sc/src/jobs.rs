@@ -227,16 +227,22 @@ fn save(j: &Job) -> Result<()> {
     Ok(())
 }
 
-fn load(id: &str) -> Result<Job> {
-    let p = dir_of(id)?.join("job.json");
+/// A record's text. In a run's folder anything may be in its place, and a pipe
+/// would never end.
+fn record(p: &Path) -> io::Result<Vec<u8>> {
     let mut v = vec![];
-    let r = fs::File::open(&p).and_then(|f| f.take(RECORD_MAX).read_to_end(&mut v));
-    match r {
+    let f = crate::policy::open_plain(p)?;
+    f.take(RECORD_MAX).read_to_end(&mut v)?;
+    Ok(v)
+}
+
+fn load(id: &str) -> Result<Job> {
+    match record(&dir_of(id)?.join("job.json")) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             usage(format!("there is no job called {id}"))
         }
         Err(e) => Err(e.into()),
-        Ok(_) => serde_json::from_slice(&v)
+        Ok(v) => serde_json::from_slice(&v)
             .or_else(|e| usage(format!("the record of job {id} is damaged: {e}"))),
     }
 }
@@ -250,7 +256,7 @@ pub fn read(id: &str) -> Result<Job> {
         |j: &Job| d.join("extra.json").exists() && now_ms().saturating_sub(j.started) < STARTS_MS;
     if j.state == State::Running
         && !starting(&j)
-        && let Ok(f) = fs::File::open(d.join("lock"))
+        && let Ok(f) = crate::policy::open_plain(&d.join("lock"))
         && f.try_lock_shared().is_ok()
     {
         // It may have ended between the two.
@@ -827,10 +833,19 @@ pub fn stop(id: &str) -> Result<Job> {
 
 /// Ends every job of an agent's run.
 pub fn stop_run(run: &str) -> Result<()> {
+    stop_those(|j| j.run.as_deref() == Some(run))
+}
+
+/// Ends every job there is.
+pub(crate) fn stop_all() -> Result<()> {
+    stop_those(|_| true)
+}
+
+fn stop_those(which: impl Fn(&Job) -> bool) -> Result<()> {
     let of: Vec<String> = ids()?
         .into_iter()
         .filter_map(|(_, id)| load(&id).ok())
-        .filter(|j| j.state == State::Running && j.run.as_deref() == Some(run))
+        .filter(|j| j.state == State::Running && which(j))
         .map(|j| j.id)
         .collect();
     for id in &of {
@@ -1003,6 +1018,19 @@ mod tests {
             ),
             "error: x\n100%\nyz"
         );
+    }
+
+    /// T468: a pipe where a record was does not hold up the end of a run.
+    #[cfg(unix)]
+    #[test]
+    fn t468_a_record_that_is_no_file_is_not_waited_for() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("job.json");
+        let made = started::program("mkfifo").arg(&p).status().unwrap();
+        assert!(made.success());
+        let (to, from) = std::sync::mpsc::channel();
+        std::thread::spawn(move || to.send(record(&p).is_err()));
+        assert_eq!(from.recv_timeout(Duration::from_secs(20)), Ok(true));
     }
 
     #[test]

@@ -74,6 +74,56 @@ jobs:
         with:
           key: ${{ hashFiles('Cargo.toml') }}
       - run: cargo xtask check host
+  runs:
+    # Agent runs on a runner of the host (docs/runs.md), which are waited for.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install --no-self-update # the version in rust-toolchain.toml
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ hashFiles('Cargo.toml') }}
+      # In bubblewrap, as in `outside`, and each with limits in a control group.
+      - name: bubblewrap and control groups work
+        run: |
+          command -v bwrap || (sudo apt-get update && sudo apt-get install -y bubblewrap)
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          bwrap --unshare-user --unshare-net --ro-bind / / true
+          sudo loginctl enable-linger "$USER"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          for i in $(seq 50); do systemd-run --user --scope --quiet -p Delegate=yes true && break; sleep 0.2; done
+          systemd-run --user --scope --quiet -p Delegate=yes cat /proc/self/cgroup
+      - run: cargo xtask check runs
+        env:
+          SC_TEST_BOX: must
+          SC_TEST_GROUP: systemd-run --user --scope --quiet -p Delegate=yes
+      # With all that the service forbids it, a runner still has to be able to
+      # make its sandboxes and groups. Its user and folder are those of the docs.
+      - name: the service can run runs
+        run: |
+          sudo install -m 755 target/debug/sc /usr/local/bin/sc
+          sudo useradd --system --create-home --home-dir /var/lib/sc-runner --shell /usr/sbin/nologin sc-runner
+          mapfile -t with < <(sed -n '/^\[Service\]/,/^\[Install\]/p' crates/sc/deploy/sc-runner@.service |
+            grep '^[A-Z]' | grep -vE '^(ExecStart|Restart|RestartSec)=' | sed 's/^/--property=/')
+          test "${#with[@]}" -gt 10
+          sudo systemd-run --quiet --wait --pipe "${with[@]}" /usr/local/bin/sc agent runner check
+          # Root is told no.
+          sudo env HOME=/root /usr/local/bin/sc agent runner check | grep "the system's root user"
+          # And whole runs, one that takes too much too. The tests are in this
+          # checkout, which is all that the service sees of /home. They would
+          # build `sc` first; it is built, and there `true` is in cargo's place.
+          tests=$(cargo test -q -p sc-host --test runner --no-run --message-format=json |
+            jq -r 'select(.target.name == "runner" and .executable).executable')
+          sudo systemd-run --quiet --wait --pipe "${with[@]}" \
+            --property=ProtectHome=tmpfs --property=BindReadOnlyPaths="$PWD" \
+            --property=BindReadOnlyPaths="/usr/bin/true:$(rustup which cargo)" \
+            --working-directory="$PWD/crates/sc-host" --setenv=SC_TEST_BOX=must \
+            /bin/sh "$PWD/scripts/in-service.sh" "$tests" an_agent_works t467_one_run |
+            tee /dev/stderr | grep '^test result: ok. 2 passed'
   outside:
     # Another part of `cargo xtask check`: the tests against a stand-in
     # internet and GitHub, side by side with it so that all keep to the
@@ -225,7 +275,7 @@ jobs:
           SC_BIN: ${{ github.workspace }}/target/debug/sc
   budget:
     # Fails a run that breaks the time budgets (handbook: speed.md).
-    needs: [repo-standard, no-python, check, unit, host, outside, queue, audit, ui, app]
+    needs: [repo-standard, no-python, check, unit, host, runs, outside, queue, audit, ui, app]
     if: ${{ !cancelled() }}
     permissions:
       actions: read

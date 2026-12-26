@@ -114,7 +114,7 @@ impl Token {
     /// What is stored. A plain hash is enough: there is nothing to guess in
     /// 256 random bits, and looking one up tells a stranger nothing about
     /// how close a guess was.
-    fn hash(&self) -> [u8; 32] {
+    pub(crate) fn hash(&self) -> [u8; 32] {
         blake3::derive_key("sc-host token v1", self.0.as_bytes())
     }
 }
@@ -145,17 +145,58 @@ pub struct Who {
     /// May see the host's own numbers.
     pub host_admin: bool,
     #[serde(skip)]
-    limited: bool,
+    pub(crate) limited: bool,
     #[serde(skip)]
-    last_used: Option<i64>,
+    pub(crate) last_used: Option<i64>,
     /// The token works until.
     #[serde(skip)]
     pub expires: i64,
     #[serde(skip)]
-    life: i64,
+    pub(crate) life: i64,
+    /// It is a runner's: good for taking runs, and nothing else.
+    #[serde(skip)]
+    pub runner: bool,
+    /// The run whose pass this is. Everything above is then about who started
+    /// it.
+    #[serde(skip)]
+    pub run: Option<RunOf>,
+}
+
+/// A run, as what it does is judged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunOf {
+    /// Its number.
+    pub id: i64,
+    /// The one branch it can move.
+    pub branch: String,
+    /// Its repository.
+    pub repository: i64,
+}
+
+/// What a connection signed in with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SignedIn {
+    /// The token of this number.
+    Token(i64),
+    /// The pass of this run ([`crate::runs`]).
+    Run(i64),
+}
+
+impl From<i64> for SignedIn {
+    fn from(token: i64) -> SignedIn {
+        SignedIn::Token(token)
+    }
 }
 
 impl Who {
+    /// To ask about them again.
+    pub fn signed_in(&self) -> SignedIn {
+        match &self.run {
+            Some(r) => SignedIn::Run(r.id),
+            None => SignedIn::Token(self.token),
+        }
+    }
+
     /// The name for commits, locks and the journal.
     pub fn by(&self) -> sc::repo::By {
         let agent = self.kind == Kind::Agent;
@@ -168,7 +209,13 @@ impl Who {
 
     /// A person with all they may do, not an agent or a limited token.
     pub fn for_themselves(&self) -> bool {
-        self.kind == Kind::Person && !self.limited
+        self.kind == Kind::Person && self.whole()
+    }
+
+    /// With all that the account may do: the token was not limited, and no
+    /// runner has it for a run.
+    pub fn whole(&self) -> bool {
+        !self.limited && self.run.is_none()
     }
 
     /// From when on [`renew`] replaces the token, if ever: in the last half
@@ -185,7 +232,8 @@ impl Who {
 }
 
 const WHO: &str =
-    "SELECT t.id, a.id, a.kind, a.name, p.id, p.name, a.model, a.host_admin, t.limited, t.last_used, t.expires, t.life
+    "SELECT t.id, a.id, a.kind, a.name, p.id, p.name, a.model, a.host_admin, t.limited, t.last_used, t.expires, t.life,
+            EXISTS (SELECT 1 FROM runners WHERE account = a.id)
      FROM tokens AS t JOIN accounts AS a ON a.id = t.account
      JOIN accounts AS p ON p.id = coalesce(a.person, a.id)
      WHERE t.revoked IS NULL AND t.expires > ?2 AND t.invite = 0 AND a.active = 1 AND p.active = 1";
@@ -204,6 +252,8 @@ fn who(r: &Row<'_>) -> rusqlite::Result<Who> {
         last_used: r.get(9)?,
         expires: r.get(10)?,
         life: r.get(11)?,
+        runner: r.get(12)?,
+        run: None,
     })
 }
 
@@ -217,9 +267,13 @@ pub fn sign_in(v: &View<'_>, token: &Token) -> std::result::Result<Option<Who>, 
     )
 }
 
-/// Who token number `token` belongs to, if it still works.
-pub fn still(v: &View<'_>, token: i64) -> std::result::Result<Option<Who>, DbError> {
-    v.one(&format!("{WHO} AND t.id = ?1"), (token, now_ms()), who)
+/// Whose name what is asked goes under, if the token still works or the run
+/// still may go on.
+pub fn still(v: &View<'_>, s: impl Into<SignedIn>) -> std::result::Result<Option<Who>, DbError> {
+    match s.into() {
+        SignedIn::Token(t) => v.one(&format!("{WHO} AND t.id = ?1"), (t, now_ms()), who),
+        SignedIn::Run(run) => crate::runs::works(v, run),
+    }
 }
 
 /// What a request may do.
@@ -260,11 +314,11 @@ fn least(r: &Row<'_>, w: &Who) -> rusqlite::Result<Option<Permission>> {
 /// for, and a limited token never more than its limits.
 pub fn allow(
     v: &View<'_>,
-    token: i64,
+    signed_in: impl Into<SignedIn>,
     repository: &str,
     need: Permission,
 ) -> std::result::Result<Verdict, DbError> {
-    let Some(w) = still(v, token)? else {
+    let Some(w) = still(v, signed_in)? else {
         return Ok(Verdict::SignInAgain);
     };
     let found = v.one(
@@ -284,6 +338,13 @@ pub fn allow(
             ))
         },
     )?;
+    // A run has its own repository, and never more than to push there.
+    let found = match &w.run {
+        Some(run) => found
+            .filter(|(p, _)| p.id == run.repository)
+            .map(|(p, may)| (p, may.min(Some(Permission::Push)))),
+        None => found,
+    };
     Ok(match found {
         Some((place, Some(may))) if may >= need => Verdict::Yes(w, place),
         Some((_, Some(_))) => Verdict::No(w),
@@ -296,9 +357,9 @@ pub fn allow(
 /// account was given.
 pub fn visible(
     v: &View<'_>,
-    token: i64,
+    signed_in: impl Into<SignedIn>,
 ) -> std::result::Result<Vec<(String, Permission)>, DbError> {
-    let Some(w) = still(v, token)? else {
+    let Some(w) = still(v, signed_in)? else {
         return Ok(Vec::new());
     };
     let all = v.all(
@@ -313,8 +374,8 @@ pub fn visible(
     Ok(all.into_iter().filter_map(|(n, p)| Some((n, p?))).collect())
 }
 
-/// Those of `tokens` that do not work any more.
-pub fn over(v: &View<'_>, tokens: &[i64]) -> std::result::Result<Vec<i64>, DbError> {
+/// Those of `tokens`, each with its run, that do not work any more.
+pub fn over(v: &View<'_>, tokens: &[SignedIn]) -> std::result::Result<Vec<SignedIn>, DbError> {
     let mut out = Vec::new();
     for t in tokens {
         if still(v, *t)?.is_none() {
@@ -346,7 +407,12 @@ pub fn used(tx: &Tx<'_>, token: i64) -> std::result::Result<(), DbError> {
 /// The name the record gives to whoever can run commands on this machine.
 pub const OPERATOR: &str = "(this machine)";
 
-fn note(tx: &Tx<'_>, what: &'static str, repository: Option<&str>, more: String) -> Result<()> {
+pub(crate) fn note(
+    tx: &Tx<'_>,
+    what: &'static str,
+    repository: Option<&str>,
+    more: String,
+) -> Result<()> {
     let l = Line {
         what,
         who: OPERATOR.into(),
@@ -369,7 +435,7 @@ fn check_name(what: &str, s: &str) -> Result<()> {
     Ok(())
 }
 
-fn account_id(v: &View<'_>, name: &str) -> Result<(i64, Kind)> {
+pub(crate) fn account_id(v: &View<'_>, name: &str) -> Result<(i64, Kind)> {
     v.one(
         "SELECT id, kind FROM accounts WHERE name = ?1",
         [name],
@@ -378,7 +444,7 @@ fn account_id(v: &View<'_>, name: &str) -> Result<(i64, Kind)> {
     .ok_or_else(|| AccountError::Missing(format!("account named {name}")))
 }
 
-fn repository_id(v: &View<'_>, name: &str) -> Result<i64> {
+pub(crate) fn repository_id(v: &View<'_>, name: &str) -> Result<i64> {
     v.one("SELECT id FROM repositories WHERE name = ?1", [name], |r| {
         r.get(0)
     })?
@@ -780,6 +846,9 @@ fn end_line(tx: &Tx<'_>, id: i64, person: Option<i64>) -> Result<Vec<i64>> {
         &format!("UPDATE tokens SET revoked = ?3 WHERE {of}"),
         (id, person, now_ms()),
     )?;
+    if !all.is_empty() {
+        crate::runs::cut(tx, id)?;
+    }
     Ok(all)
 }
 
@@ -1126,16 +1195,33 @@ pub(crate) fn carry_over(
              DELETE FROM main.grants WHERE NOT EXISTS
                  (SELECT 1 FROM was.grants AS o WHERE o.account = main.grants.account
                   AND o.repository = main.grants.repository AND o.permission = main.grants.permission);
-             COMMIT;
-             DETACH DATABASE was;",
+             COMMIT;",
         )?;
+        // One that was not used since an update does not have this table: then
+        // nobody might start any.
+        new.execute_batch(match new.table_exists(Some("was"), "run_starters")? {
+            true => {
+                "DELETE FROM main.run_starters WHERE NOT EXISTS
+                 (SELECT 1 FROM was.run_starters AS o WHERE o.account = main.run_starters.account
+                  AND o.repository = main.run_starters.repository AND o.most >= main.run_starters.most)"
+            }
+            false => "DELETE FROM run_starters",
+        })?;
+        new.execute_batch("DETACH DATABASE was")?;
     } else if !keep_all {
         new.execute(
             "UPDATE tokens SET revoked = ?1 WHERE revoked IS NULL",
             [now_ms()],
         )?;
-        new.execute_batch("UPDATE accounts SET active = 0; DELETE FROM grants;")?;
+        new.execute_batch(
+            "UPDATE accounts SET active = 0; DELETE FROM grants; DELETE FROM run_starters;",
+        )?;
     }
+    // Their runners may have gone on, or are long done.
+    new.execute(
+        "UPDATE runs SET over = ?1, wish = NULL, why = 'the host was restored from a backup', pass = NULL WHERE over IS NULL",
+        [now_ms()],
+    )?;
     Ok(new.query_row(
         "SELECT count(*) FROM tokens WHERE revoked IS NULL AND expires > ?1",
         [now_ms()],

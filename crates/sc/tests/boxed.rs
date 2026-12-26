@@ -442,6 +442,10 @@ fn t235_a_command_reaches_named_hosts_only() {
     let (id, _) = k.open(&[]);
     let s = k.tells(&id, "curl -fsS -m 20 https://crates.io/");
     assert!(!passed(&s) && s.contains("deny-host"), "{s}");
+    k.hub.net.access("web listed\ndeny-ip 8.8.4.4\n");
+    let (id, _) = k.open(&["--host", "8.8.4.4"]);
+    let s = k.tells(&id, "curl -fsS -m 20 https://8.8.4.4/");
+    assert!(!passed(&s) && s.contains("deny-ip"), "{s}");
     k.hub.net.access("web off\n");
     let (id, _) = k.open(&[]);
     let s = k.tells(&id, "curl -fsS -m 5 https://api.github.com/");

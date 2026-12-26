@@ -13,7 +13,7 @@ use crate::places;
 use crate::quota::{self, NoRoom};
 use crate::record::{self, Line, Outcome};
 use sc::packet::MAX_PAYLOAD;
-use sc::repo::{By, Repo, RepoError};
+use sc::repo::{By, Last, Repo, RepoError};
 use sc::sync::Pushed;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -286,6 +286,9 @@ struct Payload {
     by: By,
     others: bool,
     line: i64,
+    /// The run it is the work of: its branch moves only while that may go on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    run: Option<i64>,
 }
 
 /// Hands a finished upload to the workers. `attempt` is the client's own word
@@ -348,6 +351,7 @@ pub fn hand_over(
         by: who.by(),
         others,
         line,
+        run: who.run.as_ref().map(|r| r.id),
     };
     let payload =
         serde_json::to_string(&payload).map_err(|_| DbError::Crashed("handing over a push"))?;
@@ -478,11 +482,11 @@ fn brought(d: &DataDir, upload: i64, repository: i64) -> Result<u64, RepoError> 
 }
 
 /// Does one push job.
-pub fn push(d: &DataDir, l: &Limits, job: &Job, handle: &Handle) -> Did {
+pub fn push(d: &DataDir, db: &Arc<Db>, l: &Limits, job: &Job, handle: &Handle) -> Did {
     let Ok(p) = serde_json::from_str::<Payload>(&job.payload) else {
         return End::Never("its payload does not read".into()).into();
     };
-    let done = match land(d, &p, handle) {
+    let done = match land(d, db, &p, handle) {
         Ok(Some(done)) => Ok(done),
         Ok(None) => return End::NotNow("told to stop".into(), Duration::ZERO).into(),
         Err(e) => Err(e),
@@ -577,18 +581,23 @@ fn judge(e: &RepoError) -> Judged {
 /// The push itself. Safe to do again from the start: objects that are there
 /// stay, and a branch that is at the commit already stays. `None`: it was
 /// told to stop before it changed anything.
-fn land(d: &DataDir, p: &Payload, handle: &Handle) -> Result<Option<Pushed>, RepoError> {
+fn land(
+    d: &DataDir,
+    db: &Arc<Db>,
+    p: &Payload,
+    handle: &Handle,
+) -> Result<Option<Pushed>, RepoError> {
     let into = places::open(d, p.repository)?;
     let at = dir(d, p.upload).map_err(|e| RepoError::Setup(e.to_string()))?;
     let is_there = into.id() == p.of && into.branches()?.get(&p.branch) == Some(&p.tip);
     if !is_there {
-        return take_in(&into, &at, p, handle);
+        return take_in(&into, &at, db, p, handle);
     }
     // Done before, then, but what came may bring an approval. If the host
     // stopped after the branch moved, the client asks again, has nothing left
     // to send, and its upload begins anew and empty, maybe while this reads it.
     let whole = at.join(".sc").join("refs.json").is_file();
-    match whole.then(|| take_in(&into, &at, p, handle)) {
+    match whole.then(|| take_in(&into, &at, db, p, handle)) {
         None => {}
         Some(Err(RepoError::Io(e))) if e.kind() == std::io::ErrorKind::NotFound => {}
         Some(Err(RepoError::Usage(e))) if e == UNFINISHED => {}
@@ -630,6 +639,7 @@ pub(crate) fn room_for_branch(all: &BTreeMap<String, String>, new: &str) -> Resu
 fn take_in(
     into: &Repo,
     at: &Path,
+    db: &Arc<Db>,
     p: &Payload,
     handle: &Handle,
 ) -> Result<Option<Pushed>, RepoError> {
@@ -643,7 +653,8 @@ fn take_in(
     room_for_branch(&into.branches()?, &p.branch)?;
     parcel.check_parcel(into, &p.tip, &p.by, p.others)?;
     // Judging can take long, and the job may be somebody else's by now.
-    let r = match parcel.land_parcel(into.root(), &p.branch, &p.by, handle.flag()) {
+    let last = p.run.map(|run| at_last(db.clone(), run));
+    let r = match parcel.land_parcel(into.root(), &p.branch, &p.by, handle.flag(), last) {
         Err(RepoError::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted => return Ok(None),
         r => r?,
     };
@@ -655,6 +666,18 @@ fn take_in(
         no_place: r.no_place,
         yes_brought: r.notes,
     }))
+}
+
+/// Asks for a run's push, where its branch moves, whether the run may still go
+/// on: hours can have passed since it began to send.
+fn at_last(db: Arc<Db>, run: i64) -> Last {
+    Arc::new(move |f| match crate::runs::while_it_may(&db, run, f) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(RepoError::Usage(
+            "this run is over, or the right to it was taken away: its branch stays as it is".into(),
+        )),
+        Err(e) => Err(RepoError::Setup(e.to_string())),
+    })
 }
 
 /// Room the objects in an `objects/` directory take.
@@ -757,9 +780,9 @@ pub fn answer(j: &Job) -> Option<Result<Pushed, String>> {
 /// Starts the threads that do this module's jobs.
 pub fn workers(d: Arc<DataDir>, db: Arc<Db>, mut l: Limits, n: usize) -> Result<Workers, DbError> {
     l.longest_runs.push((PUSH, LONGEST_PUSH));
-    let limits = l.clone();
+    let (limits, its) = (l.clone(), db.clone());
     let work = move |j: &Job, h: &Handle| match j.kind.as_str() {
-        PUSH => push(&d, &limits, j, h),
+        PUSH => push(&d, &its, &limits, j, h),
         CLEAN => clean(&d, &limits, j),
         _ => End::Never("this version has no such work".into()).into(),
     };

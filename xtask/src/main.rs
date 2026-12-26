@@ -280,8 +280,10 @@ enum Part {
     /// The unit tests of every package but the host's.
     Unit,
     /// The host's own package: its unit tests, and the test files that are in
-    /// neither part below.
+    /// no part below.
     Host,
+    /// The host's test files about agent runs ([`is_of_runs`]).
+    Runs,
     /// Runs against the stand-in internet: the file says `mod common;`.
     Outside,
     /// Those of them that reviews and red teams left.
@@ -298,6 +300,14 @@ fn is_host(krate: &Path) -> bool {
     krate.file_name().is_some_and(|n| n == HOST)
 }
 
+/// Whether one of the host's test files is about agent runs, by its name: they
+/// wait for real runs, and the host's other tests take nearly all of the five
+/// minutes that a job has.
+fn is_of_runs(file: &Path) -> bool {
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    name.starts_with("run")
+}
+
 /// Whether a test file is named after a review or a red team that found what
 /// it tests, as AGENTS.md says. They are about half of all, by files and by
 /// time, and a name keeps its file in one part whatever else is added.
@@ -309,11 +319,12 @@ fn is_finding(file: &Path) -> bool {
 
 impl Part {
     /// All of them, by the name that `check` takes.
-    const ALL: [(&str, Part); 7] = [
+    const ALL: [(&str, Part); 8] = [
         ("core", Part::Core),
         ("found", Part::Found),
         ("unit", Part::Unit),
         ("host", Part::Host),
+        ("runs", Part::Runs),
         ("outside", Part::Outside),
         ("outside-found", Part::OutsideFound),
         ("queue", Part::Queue),
@@ -329,6 +340,7 @@ impl Part {
             (true, _) => Part::Outside,
             (_, true) => Part::Queue,
             _ if text.contains("queue_run(") => Part::Queue,
+            _ if is_host(krate) && is_of_runs(file) => Part::Runs,
             _ if is_host(krate) => Part::Host,
             _ if is_finding(file) => Part::Found,
             _ => Part::Core,
@@ -362,7 +374,7 @@ impl Part {
     fn packages(part: Option<Part>) -> &'static [&'static str] {
         match part {
             Some(Part::Core | Part::Found | Part::Unit) => &["--workspace", "--exclude", HOST],
-            Some(Part::Host) => &["--package", HOST],
+            Some(Part::Host | Part::Runs) => &["--package", HOST],
             _ => &["--workspace"],
         }
     }
@@ -1033,7 +1045,7 @@ mod tests {
             let file = file(name, text);
             super::Part::of_test_file("/w/crates/sc".as_ref(), file.as_ref())
         };
-        use super::Part::{Core, Found, Host, Outside, OutsideFound, Queue};
+        use super::Part::{Core, Found, Host, Outside, OutsideFound, Queue, Runs};
         assert_eq!(part("a.rs", Some("#![cfg(unix)]\nmod common;\n")), Outside);
         assert_eq!(part("b.rs", Some("mod growth;\n// mod common;\n")), Core);
         assert_eq!(part("c.rs", Some("mod queue_common;\n")), Queue);
@@ -1053,6 +1065,8 @@ mod tests {
         assert_eq!(host("b.rs"), Host);
         assert_eq!(host("d.rs"), Queue);
         assert_eq!(host("review_1.rs"), Host);
+        assert_eq!(host("runner.rs"), Runs);
+        assert_eq!(part("runner.rs", None), Core);
         std::fs::remove_dir_all(&d).unwrap();
     }
 
