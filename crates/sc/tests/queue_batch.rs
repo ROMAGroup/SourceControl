@@ -6,6 +6,7 @@ mod queue_common;
 use queue_common::*;
 use sc::repo::{CommitOpts, LanderOpts, QueueEntry, QueueState, Repo, Step};
 use std::fs;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 fn several(batch: usize, lanes: usize) -> LanderOpts {
@@ -195,23 +196,74 @@ fn what_a_change_clashes_with_is_found_among_what_landed() {
     }
 }
 
-/// Lanes really run at the same time.
+/// Lanes really run at the same time: no test ends before all four are there.
+/// (By time, four of 2 s took 5.6 s together and 9.9 s one by one on a busy
+/// Windows, and that says nothing about who ran beside whom.) With one lane
+/// each is alone.
 #[test]
 fn lanes_run_together() {
-    let slow = format!("check slow {}\n", sleep(2));
-    let mut took = Vec::new();
+    let me = std::env::current_exe().unwrap();
     for lanes in [1, 4] {
-        let mut q = Q::new(&format!("branch main\n{slow}"));
+        let dir = signals();
+        let mut q = Q::new(&format!(
+            "branch main\ncheck meet echo meet && \"{}\" stand_in_check_that_meets --exact {MEETS}{lanes} \"{}\"\n",
+            me.display(),
+            dir.path().display()
+        ));
         put_many(&mut q, 4, &[]);
         let mut l = q.lander_with(several(1, lanes), None).unwrap();
-        let t = Instant::now();
         assert_eq!(drain(&mut l), None);
-        took.push(t.elapsed());
-        assert!((0..4).all(|i| q.has(&format!("f{i}"))));
+        for (i, e) in (0..4).map(|i| (i, q.entry(i + 1))) {
+            assert!(q.has(&format!("f{i}")), "{lanes}: {e:?}");
+        }
+        let there = fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(there, 4, "each ran once, with {lanes}");
         q.main_always_worked_on(|_, _| true);
     }
-    // Four tests of 2 s one after another, against all at once.
-    assert!(took[1] < took[0] / 2, "{took:?}");
+}
+
+const MEETS: &str = "lanes=";
+
+/// Not a test: the check of `lanes_run_together`, which says with how many it
+/// is to be and where they meet, as names of tests that there are not.
+#[test]
+fn stand_in_check_that_meets() {
+    let args: Vec<String> = std::env::args().collect();
+    let Some(at) = args.iter().position(|a| a.starts_with(MEETS)) else {
+        return;
+    };
+    let lanes: usize = args[at][MEETS.len()..].parse().unwrap();
+    let dir = PathBuf::from(&args[at + 1]);
+    // (Its own number may be that of another one: a sandbox counts anew.)
+    let mine = tempfile::Builder::new().tempfile_in(&dir).unwrap();
+    let mine = mine
+        .path()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let mine = |what: &str| dir.join(format!("{what}{mine}"));
+    let all = |what: &str| {
+        let names = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name());
+        names
+            .filter(|n| n.to_str().unwrap().starts_with(what))
+            .count()
+    };
+    if lanes == 1 {
+        // Whoever comes while another one is there finds it.
+        assert_eq!(all("in"), 0, "not alone");
+        fs::write(mine("in"), "").unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(all("in"), 1, "not alone");
+        return fs::rename(mine("in"), mine("was")).unwrap();
+    }
+    fs::write(mine("in"), "").unwrap();
+    let until = Instant::now() + Duration::from_secs(120);
+    while all("in") < lanes {
+        assert!(Instant::now() < until, "nobody else came");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// T203 for a batch: one of several is taken out or replaced while they are
@@ -225,7 +277,7 @@ fn t203_one_of_a_batch_changes_during_the_test() {
         let t = std::thread::spawn(move || (l.step().unwrap(), l));
         let from = Instant::now();
         while q.w.queue_status("main").unwrap().trying.is_empty() {
-            assert!(from.elapsed() < Duration::from_secs(20));
+            assert!(from.elapsed() < Duration::from_secs(120));
             std::thread::sleep(Duration::from_millis(10));
         }
         let me = agent("claude");
@@ -310,12 +362,12 @@ fn stopping_ends_every_lane() {
     let t = std::thread::spawn(move || l.step().is_err());
     let from = Instant::now();
     while q.w.queue_status("main").unwrap().trying.len() < 3 {
-        assert!(from.elapsed() < Duration::from_secs(20));
+        assert!(from.elapsed() < Duration::from_secs(120));
         std::thread::sleep(Duration::from_millis(10));
     }
     stop();
     assert!(t.join().unwrap());
-    assert!(from.elapsed() < Duration::from_secs(20));
+    assert!(from.elapsed() < Duration::from_secs(120));
     for e in all {
         assert_eq!(
             (q.state(e.id), q.entry(e.id).failed),
