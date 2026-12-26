@@ -343,7 +343,7 @@ fn with_tools<T>(
     let (mut t, r) = Tools::of(on, run)?;
     let run = t.run;
     let mut far = Far {
-        shape: Shape::there(r.confined, r.web.as_deref(), r.github.as_deref()),
+        shape: Shape::there(r.confined, r.web.as_deref(), r.github.as_deref(), &r.more),
         said: r.said.unwrap_or(0),
         mark,
         call: &mut |n, text| t.say(n, text),

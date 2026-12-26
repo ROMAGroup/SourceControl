@@ -15,3 +15,6 @@ WHEN NOT EXISTS (SELECT 1 FROM runs WHERE id = new.run AND over IS NULL)
 BEGIN
     SELECT raise(ABORT, 'a run that is over gets no more notes');
 END;
+
+-- Tools that a run has besides those of every run, as JSON, by its runner's word.
+ALTER TABLE runs ADD COLUMN more TEXT;

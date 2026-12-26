@@ -29,6 +29,8 @@ struct Studio {
     runner: Option<Child>,
     /// What the runner is started with, before its own name.
     under: Vec<String>,
+    /// Programs of its own.
+    bin: Option<tempfile::TempDir>,
 }
 
 impl Drop for Studio {
@@ -88,6 +90,7 @@ impl Studio {
             box1,
             runner: None,
             under,
+            bin: None,
         }
     }
 
@@ -1063,4 +1066,121 @@ fn t612_a_transcript_is_read_during_the_run_and_after_it() {
         .ada
         .sc(&["agent", "show", "--on", "studio", &n, "--transcript"]);
     assert!(said.contains("finish\n  words: Nothing to do."), "{said}");
+}
+
+/// Speaks as a language server does. As an error at the top of each file it says
+/// what it can reach. It leaves a program that goes on changing `late.txt`.
+const SERVER: &str = r#"#!/usr/bin/perl
+use strict; use IO::Socket::INET;
+sub answer { my $m = shift; syswrite STDOUT, sprintf("Content-Length: %d\r\n\r\n%s", length $m, $m) }
+open my $f, ">", "ran-NAME"; close $f;
+if (!fork) {
+    open STDIN, "<", "/dev/null"; open STDOUT, ">", "/dev/null"; open STDERR, ">", "/dev/null";
+    while (1) { open my $f, ">>", "late.txt"; print $f "more\n"; close $f; select undef, undef, undef, 0.01 }
+}
+while (1) {
+    my $n;
+    while (my $l = <STDIN>) { $l =~ s/\r?\n//; last if $l eq ""; $n = $1 if $l =~ /^Content-Length: (\d+)/i }
+    last unless $n;
+    read STDIN, my $b, $n;
+    my ($id) = $b =~ /"id":(\d+)/;
+    if ($b =~ /"method":"initialize"/) {
+        answer(qq({"jsonrpc":"2.0","id":$id,"result":{"capabilities":{"diagnosticProvider":{}}}}));
+    } elsif ($b =~ m{textDocument/diagnostic}) {
+        my $sees = -e "HOSTS" ? "its sign-in" : "nothing";
+        my $net = IO::Socket::INET->new(PeerAddr => "127.0.0.1", PeerPort => PORT, Timeout => 2) ? "the host" : "nobody";
+        my $secret = $ENV{WORD} // "none";
+        answer(qq({"jsonrpc":"2.0","id":$id,"result":{"kind":"full","items":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"message":"NAME sees $sees, reaches $net, has $secret"}]}}));
+    }
+}
+"#;
+
+impl Studio {
+    /// A runner with these programs first on its PATH.
+    fn with(limits: &str, programs: &[(&str, &str)]) -> Studio {
+        let mut s = Studio::ready(studio(), limits, vec![], |w| w.computer("box1"));
+        // Not in `/tmp`: a run has one of its own.
+        let bin = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        for (name, text) in programs {
+            let at = bin.path().join(name);
+            let hosts = s.box1.home.join("settings/hosts.json");
+            let text = text
+                .replace("NAME", name)
+                .replace("HOSTS", hosts.to_str().unwrap())
+                .replace("PORT", &s.w.port.to_string());
+            std::fs::write(&at, text).unwrap();
+            std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = std::env::var("PATH").unwrap();
+        s.under = vec![
+            "env".into(),
+            format!("PATH={}:{path}", bin.path().display()),
+        ];
+        s.bin = Some(bin);
+        s.start();
+        s
+    }
+
+    /// What `run` says that there is to use, for the harness and there.
+    fn tools(&self, run: i64) -> (String, String) {
+        let n = run.to_string();
+        let here = self
+            .ada
+            .sc(&["agent", "tool", "--on", "studio", "--run", &n]);
+        (here, self.past(run, "tools/list", json!({})))
+    }
+}
+
+/// T614, T616: a run starts the language servers that the runner's owner named
+/// and no other, in its sandbox, and they end before its work is judged.
+#[test]
+fn t614_a_run_starts_only_the_language_servers_its_runners_owner_named() {
+    if no_box() {
+        return;
+    }
+    const ASK: &str = "What the language server of a file knows";
+    let more = format!("{LIMITS}language gopls\n");
+    let s = Studio::with(&more, &[("gopls", SERVER), ("clangd", SERVER)]);
+    let run = s.open(&[]);
+    for t in <[String; 2]>::from(s.tools(run)) {
+        assert!(t.contains(ASK) && !t.contains("Run a program under"), "{t}");
+    }
+    for f in ["a.go", "a.c"] {
+        s.tool(run, "file_write", json!({ "path": f, "text": "x\n" }));
+    }
+    let (ok, said) = s.tool(run, "language", json!({ "path": "a.c" }));
+    assert!(!ok && said.contains("`language clangd`"), "{said}");
+    let (ok, said) = s.tool(run, "language", json!({ "path": "a.go" }));
+    let what = "gopls sees nothing, reaches nobody, has none";
+    assert!(ok && said.contains(what), "{said}");
+    let said = s.sh(run, "ls");
+    assert!(
+        said.contains("ran-gopls") && !said.contains("ran-clangd"),
+        "{said}"
+    );
+    assert!(said.contains("late.txt"), "{said}");
+    let (ok, said) = s.tool(run, "finish", json!({ "words": "Asked." }));
+    assert!(ok && said.contains("late.txt"), "{said}\n{}", s.said());
+    s.until_over(run);
+    // Stopped, it is the same.
+    let run = s.open(&[]);
+    s.tool(run, "file_write", json!({ "path": "a.go", "text": "x\n" }));
+    assert!(s.tool(run, "language", json!({ "path": "a.go" })).0);
+    let n = run.to_string();
+    let said = s.ada.sc(&["agent", "stop", "--on", "studio", &n]);
+    assert!(
+        said.contains("late.txt") && !said.contains("still changed"),
+        "{said}"
+    );
+    // One that wants files only has none, whatever its runner gives.
+    let run = s.open(&["--confined"]);
+    for t in <[String; 2]>::from(s.tools(run)) {
+        assert!(!t.contains(ASK) && t.contains("file_read"), "{t}");
+    }
+    // Taken back, it is gone from the next run on.
+    std::fs::write(s.box1.home.join("settings/runner"), LIMITS).unwrap();
+    let run = s.open(&[]);
+    for t in <[String; 2]>::from(s.tools(run)) {
+        assert!(!t.contains(ASK) && t.contains("file_read"), "{t}");
+    }
 }

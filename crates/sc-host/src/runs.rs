@@ -273,7 +273,7 @@ fn whose(w: &Who) -> (i64, i64) {
 
 const IS: &str = "SELECT r.id, p.name, r.branch, r.asked, r.until, r.facts, r.why, r.end,
         r.over IS NOT NULL, r.closing IS NOT NULL, r.taken IS NOT NULL,
-        (SELECT name FROM accounts WHERE id = r.runner), r.wish
+        (SELECT name FROM accounts WHERE id = r.runner), r.wish, r.more
      FROM runs AS r JOIN repositories AS p ON p.id = r.repository
      JOIN accounts AS a ON a.id = r.account";
 
@@ -288,7 +288,7 @@ fn is(r: &Row<'_>) -> rusqlite::Result<RunIs> {
         (.., false) => "starting",
         _ => "working",
     };
-    let end: Option<String> = r.get(7)?;
+    let (end, more): (Option<String>, Option<String>) = (r.get(7)?, r.get(13)?);
     Ok(RunIs {
         run: r.get(0)?,
         repository: r.get(1)?,
@@ -301,6 +301,9 @@ fn is(r: &Row<'_>) -> rusqlite::Result<RunIs> {
         web: wish.as_ref().and_then(|w| w.web.clone()),
         github: wish.and_then(|w| w.github),
         facts,
+        more: more
+            .and_then(|m| serde_json::from_str(&m).ok())
+            .unwrap_or_default(),
         said: None,
         why: r.get(6)?,
         end: end.and_then(|e| serde_json::from_str(&e).ok()),
@@ -351,11 +354,11 @@ pub fn open(v: &View<'_>) -> std::result::Result<Vec<(String, RunIs)>, DbError> 
     v.all(
         "SELECT r.id, p.name, r.branch, r.asked, r.until, r.facts, r.why, r.end,
                 0, r.closing IS NOT NULL, r.taken IS NOT NULL,
-                (SELECT name FROM accounts WHERE id = r.runner), r.wish, a.name
+                (SELECT name FROM accounts WHERE id = r.runner), r.wish, r.more, a.name
          FROM runs AS r JOIN repositories AS p ON p.id = r.repository
          JOIN accounts AS a ON a.id = r.account WHERE r.over IS NULL ORDER BY r.id",
         (),
-        |r| Ok((r.get(13)?, is(r)?)),
+        |r| Ok((r.get(14)?, is(r)?)),
     )
 }
 
@@ -1128,16 +1131,25 @@ impl Conn {
                     .await?;
                 self.say(Packet::Answer, s, &o).await
             }
-            Ask::RunBegan { here, run, facts } => {
+            Ask::RunBegan {
+                here,
+                run,
+                facts,
+                more,
+            } => {
                 let w = self.runner(s, &here, None).await?;
                 if facts.len() > 2 * TASK {
                     return Self::refuse(s, "this is too long");
                 }
+                if more.len() > 10 || !more.iter().all(|m| sc::ring::is_name(m)) {
+                    return Self::refuse(s, "these are no names of tools");
+                }
+                let more = json!(more).to_string();
                 self.work(s, move |h| {
                     Ok(h.db.write("run began", Duration::from_secs(10), move |tx| {
                         tx.run(
-                            "UPDATE runs SET facts = ?3 WHERE id = ?1 AND runner = ?2 AND over IS NULL",
-                            (run, w.account, facts),
+                            "UPDATE runs SET facts = ?3, more = ?4 WHERE id = ?1 AND runner = ?2 AND over IS NULL",
+                            (run, w.account, facts, more),
                         )
                     })?)
                 })

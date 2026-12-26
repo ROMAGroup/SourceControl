@@ -64,6 +64,24 @@ fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// The file in `~/.sc` in which the owner of a runner sets its limits.
 pub const FILE: &str = "runner";
 
+/// What its owner gives the runs there besides. Nothing, unless they say so, and
+/// nobody else has a say in it: neither the host nor whoever starts a run.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Given {
+    /// Language servers that they may start (T614).
+    pub language: Vec<String>,
+}
+
+impl Given {
+    /// The tools that a run has for that.
+    fn tools(&self) -> Vec<String> {
+        let all = [("language", !self.language.is_empty())];
+        let on = all.into_iter().filter(|(_, on)| *on);
+        on.map(|(n, _)| n.to_string()).collect()
+    }
+}
+
 /// What each run may take of this computer, by the word of its owner.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Settings {
@@ -91,6 +109,8 @@ pub struct Settings {
     /// A host runs on this computer too, and all of its data, copies and keys
     /// are in these places: its owner says so.
     pub beside_host: Vec<PathBuf>,
+    /// What its runs get besides.
+    pub given: Given,
 }
 
 impl Default for Settings {
@@ -107,6 +127,7 @@ impl Default for Settings {
             sees_sign_in: false,
             keep_days: 7,
             beside_host: vec![],
+            given: Given::default(),
         }
     }
 }
@@ -145,6 +166,20 @@ impl Settings {
                 "beside-host" if value.starts_with('/') => s.beside_host.push(value.into()),
                 "beside-host" => {
                     return Err(format!("line {}: {name} takes a whole path", i + 1));
+                }
+                "language" => {
+                    let known = crate::language::servers::known();
+                    for n in value.split_whitespace() {
+                        if !known.iter().any(|s| s.name == n) {
+                            let all: Vec<_> = known.iter().map(|s| &s.name[..]).collect();
+                            return Err(format!(
+                                "line {}: {name} takes names of language servers: {}",
+                                i + 1,
+                                all.join(", ")
+                            ));
+                        }
+                        s.given.language.push(n.into());
+                    }
                 }
                 _ => return Err(format!("line {}: there is no {name:?}", i + 1)),
             }
@@ -438,6 +473,9 @@ pub struct Order {
     pub id: String,
     /// What the host said.
     pub order: RunOrder,
+    /// What the runner's owner gives it.
+    #[serde(default)]
+    pub given: Given,
 }
 
 /// What it is told later, a line each.
@@ -1203,9 +1241,9 @@ fn one(
     };
     locked(&all.runs).insert(o.run, Some(live.clone()));
     let mut opened = false;
-    let r = begin(name, o, &live).and_then(|from| {
+    let r = begin(name, o, &live).and_then(|(from, more)| {
         opened = true;
-        speak((name, here), o, &live, &from)
+        speak((name, here), o, &live, &from, more)
     });
     // Nothing of it goes on, however this ended.
     live.clear();
@@ -1348,6 +1386,7 @@ fn told_first(name: &str, o: &RunOrder, pass: bool) -> Result<Order> {
             pass: String::new(),
             ..o.clone()
         },
+        given: Given::default(),
     })
 }
 
@@ -1365,9 +1404,13 @@ fn step(what: &str, name: &str, o: &RunOrder, live: &Live) -> Result<()> {
 
 /// Brings the repository, and starts the program that has the run's tools.
 /// Both in its group: what is in a repository is somebody else's as well.
-fn begin(name: &str, o: &RunOrder, live: &Live) -> Result<mpsc::Receiver<Told>> {
+fn begin(name: &str, o: &RunOrder, live: &Live) -> Result<(mpsc::Receiver<Told>, Vec<String>)> {
     step("copy", name, o, live)?;
-    let first = told_first(name, o, false)?;
+    let mut first = told_first(name, o, false)?;
+    // As it is written now: what its owner takes back is gone from the next
+    // run on.
+    first.given = Settings::load()?.given;
+    let more = first.given.tools();
     let mut from = live.start("one", &first)?;
     // Told before it was there.
     if let Some((_, why)) = locked(&live.ending).clone() {
@@ -1390,7 +1433,7 @@ fn begin(name: &str, o: &RunOrder, live: &Live) -> Result<mpsc::Receiver<Told>> 
             }
         }
     });
-    Ok(rx)
+    Ok((rx, more))
 }
 
 /// In [`IN`]: the repository as the run got it. Its agent works in another copy.
@@ -1446,6 +1489,7 @@ fn speak(
     o: &RunOrder,
     live: &Live,
     from: &mpsc::Receiver<Told>,
+    more: Vec<String>,
 ) -> Result<RunEnd> {
     let gone = || live.last_words();
     let facts = match from.recv().map_err(|_| gone())? {
@@ -1461,6 +1505,7 @@ fn speak(
             here: here.into(),
             run,
             facts,
+            more,
         },
         on,
     )?;
@@ -1569,6 +1614,23 @@ mod tests {
         assert!(not_root(&s("sees-sign-in yes\nwithout-limits yes"), true).is_some());
         assert!(not_root(&s("as-root yes"), true).is_none());
         assert!(not_root(&s(""), false).is_none());
+    }
+
+    /// T614: only servers that `sc` knows, each by its name, and none at first.
+    #[test]
+    fn t614_language_servers_are_named_one_by_one() {
+        let of = |t: &str| Settings::parse(t).map(|s| s.given.language);
+        assert_eq!(of("").unwrap(), [""; 0]);
+        let two = of("language gopls\nlanguage rust-analyzer clangd").unwrap();
+        assert_eq!(two, ["gopls", "rust-analyzer", "clangd"]);
+        for bad in [
+            "language all",
+            "language *",
+            "language gopls zls",
+            "language /bin/sh",
+        ] {
+            assert!(of(bad).unwrap_err().contains("line 1"), "{bad}");
+        }
     }
 
     #[test]

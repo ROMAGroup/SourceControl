@@ -406,6 +406,10 @@ pub enum Ask {
         /// What the agent should know of the project there: its words, not
         /// ours.
         facts: String,
+        /// Tools it has there besides those of every run, by the word of the
+        /// runner's owner.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        more: Vec<String>,
     },
     /// From the runner: what the tools said last, and what is next? Answered
     /// with [`RunNext`], after a while without one.
@@ -512,6 +516,9 @@ pub struct RunIs {
     /// What its runner says of the project, once it works.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub facts: Option<String>,
+    /// Tools it has besides those of every run, as its runner says.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub more: Vec<String>,
     /// The number of the last message to its tools. None until its runner told
     /// the host, which may have been started anew.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -308,6 +308,7 @@ impl Answer for RunIs {
         self.state = account(&self.state);
         self.runner = self.runner.map(|r| account(&r));
         self.facts = self.facts.map(|b| lines(&b));
+        self.more.retain(|m| crate::ring::is_name(m));
         self.web = self.web.map(|w| account(&w));
         self.github = self.github.map(|g| account(&g));
         self.why = self.why.map(|w| plain(&w, NOTE));

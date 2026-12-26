@@ -104,6 +104,13 @@ sc-host runs list
   the runner's address changes meanwhile. GitHub
   is seen as a stranger sees it.
 - **A fresh copy and folders of its own**, gone when it ends.
+- **Language servers** ([language.md](language.md)) that the runner's owner
+  named, with `language rust-analyzer` in `~/.sc/runner`; at first none. A
+  server runs parts of the project, and here nobody is there to say yes to one:
+  that line is the yes, for the runs of every repository. It works in the run's
+  sandbox, takes from the same memory and processes, has no network, and ends
+  before the work is built, tested and committed. The program is the one on the
+  runner's PATH, never one of the project's.
 
 **What your agent hears** from there is what tools answered, marked as others'
 words. What tools there are and what it is told first comes from the `sc` on
@@ -121,6 +128,7 @@ only ask for less time (`--minutes`).
 | `disk-gb` | 10 | its folder, looked at every 15 seconds; a file counts as 4 KB at least |
 | `free-gb` | 5 | what stays free on the disk; looked at every second |
 | `keep-days` | 7 | how long work stays that is on no branch (below) |
+| `language NAME...` | none | language servers that runs may start; counts from the next run on, the lines above from the runner's next start |
 | `without-limits yes` | | go on where memory and processes can't be limited. What a run started still ends with it |
 | `as-root yes` | | go on as root, to try it in a container with nothing else in it: a program that gets out of its sandbox could then get at the runner's sign-in |
 | `sees-sign-in yes` | | go on where a sandbox can't be made in another one: then the programs that handle a repository could read the runner's sign-in |
@@ -220,6 +228,5 @@ these places, so that no run can fill the host's disk.
 - Secrets and private files for a run. A secret would need its owner to name it,
   the repository on that host, and the people.
 - Runners on macOS and Windows: there is no sandbox there.
-- Language servers ([language.md](language.md)): nobody is there to say yes to one.
 - The tool `debug` ([debug.md](debug.md)).
 - Build output kept between runs: each starts cold.
