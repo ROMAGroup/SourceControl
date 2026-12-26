@@ -48,8 +48,8 @@ the shared repository merges under an OS lock that crashed commands cannot
 leave held. 100 agents land at once with nothing lost (`agents::hundred_*`,
 numbers in docs/design.md "Speed"). Work for a branch with checks goes
 through the landing queue (`sc queue`, docs/queue.md), whose tests run in a
-sandbox on Linux. Left: that sandbox on Windows and macOS; the queue tests
-one change at a time; workspaces that share one object store instead of full
+sandbox on Linux, several at once. Left: that sandbox on Windows and macOS;
+workspaces that share one object store instead of full
 clones; landing time grows with history (threat T92: needs a commit-graph
 index). The vault's lock waits and survives crashes like the repository's.
 - **Need:** dozens to hundreds of agents (and people) working on their own

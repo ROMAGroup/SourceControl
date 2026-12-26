@@ -803,7 +803,7 @@ fn rq2_the_first_one_goes_to_the_back_when_it_fails() {
     let g = q.put("g", &[("f", "x")]);
     let a = q.put("a", &[("bad", "x")]);
     q.w.queue_first(a.id, &person("ann")).unwrap();
-    let mut l = q.lander();
+    let mut l = q.one_by_one();
     l.step().unwrap();
     assert_eq!(q.entry(a.id).failed, 1);
     let s = l.step().unwrap();
@@ -945,7 +945,7 @@ fn rq2_held_an_outage_sends_nobody_back() {
     ));
     q.put("o", &[("o", "x")]);
     let a = q.put("a", &[("f", "x")]);
-    let mut l = q.lander();
+    let mut l = q.one_by_one();
     l.step().unwrap();
     fs::write(&down, "").unwrap();
     drain(&mut l);
@@ -975,7 +975,7 @@ fn rq2_held_a_failed_one_goes_to_the_back() {
     let mut q = Q::new(&rules());
     q.put("a", &[("bad", "x")]);
     let b = q.put("b", &[("f", "x")]);
-    let mut l = q.lander();
+    let mut l = q.one_by_one();
     l.step().unwrap();
     let s = l.step().unwrap();
     assert!(
@@ -1040,6 +1040,7 @@ fn rq2_held_mains_new_rules_are_not_blamed_on_a_change_to_release() {
     }
     let opts = LanderOpts {
         onto: "release".into(),
+        batch: 1,
         ..opts()
     };
     let mut l = q.lander_with(opts, None).unwrap();
