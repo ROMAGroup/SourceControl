@@ -1185,12 +1185,19 @@ mod tests {
         let mut parts = super::Part::ALL.map(|(name, _)| name).to_vec();
         parts.sort_unstable();
         assert_eq!(run, parts);
-        // The steps that aren't tests of the workspace run in the job whose
-        // parts start with this one: in none, or in two, if that changes.
-        let only = "startsWith(matrix.parts, 'unit')";
-        let asks = text.matches("matrix.parts,").count();
-        assert!(asks > 0);
-        assert_eq!(text.matches(only).count(), asks);
+        // Every step after the parts isn't a test of the workspace, and runs in
+        // the job whose parts start with this one: #162 came with a step that
+        // would have run in all four.
+        let job = text.split_once("\n  test:\n").unwrap().1;
+        let job = job.split_once("\n  app:\n").unwrap().0;
+        let after = job.split_once("- name: cargo xtask check").unwrap().1;
+        let steps: Vec<&str> = after.split("\n      - ").skip(1).collect();
+        assert!(steps.len() >= 4, "{steps:?}");
+        for step in steps {
+            let asks = step.lines().find_map(|l| l.strip_prefix("        if: "));
+            let only = "&& startsWith(matrix.parts, 'unit') }}";
+            assert!(asks.is_some_and(|a| a.ends_with(only)), "{step}");
+        }
         let first = jobs.split(',').filter(|j| j.trim().starts_with("unit"));
         assert_eq!(first.count(), 1, "{jobs}");
     }
