@@ -1,6 +1,7 @@
 //! The one way SourceControl locks shared state: an OS lock on a file that
-//! is never deleted. Used by the repository (`.sc/lock`) and the vault
-//! (`<vault>.lock`, next to the vault). Design: docs/design.md ("Lock").
+//! is never deleted. Used by the repository (`.sc/lock`), the vault
+//! (`<vault>.lock`, next to the vault) and a pull from GitHub
+//! (`.sc/local/github.lock`). Design: docs/design.md ("Lock").
 //!
 //! - The OS drops the lock when its holder exits or crashes, so a stopped
 //!   command can never leave anything locked.
@@ -47,6 +48,18 @@ pub fn wait() -> io::Result<Duration> {
 /// A held lock. Dropping it releases the lock; the file stays.
 #[derive(Debug)]
 pub struct Held(File);
+
+impl Held {
+    /// Has the programs that are started from now on hold it too, so when this
+    /// one is killed it is locked until the last of them ended. Dropping it
+    /// releases it for all of them. On Windows a lock is not passed on: there a
+    /// job object ends them ([`crate::running::hold`]).
+    pub fn with_children(self) -> io::Result<Held> {
+        #[cfg(unix)]
+        rustix::io::fcntl_setfd(&self.0, rustix::io::FdFlags::empty())?;
+        Ok(self)
+    }
+}
 
 impl Drop for Held {
     fn drop(&mut self) {

@@ -133,8 +133,10 @@ jobs:
           # And whole runs, one that takes too much too. The tests are in this
           # checkout, which is all that the service sees of /home. They would
           # build `sc` first; it is built, and there `true` is in cargo's place.
-          tests=$(cargo test -q -p sc-host --test runner --no-run --message-format=json |
-            jq -r 'select(.target.name == "runner" and .executable).executable')
+          # Found, not asked for: `cargo xtask` sets variables that `ring` looks
+          # at, so cargo without them builds it, and all that needs it, again.
+          tests=$(find "$PWD/target/debug" -name 'runner-*' -type f -executable -printf '%T@ %p\n' |
+            sort -rn | head -n 1 | cut -d' ' -f2-)
           sudo systemd-run --quiet --wait --pipe "${with[@]}" \
             --property=ProtectHome=tmpfs --property=BindReadOnlyPaths="$PWD" \
             --property=BindReadOnlyPaths="/usr/bin/true:$(rustup which cargo)" \

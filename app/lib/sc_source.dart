@@ -431,6 +431,7 @@ class CliScSource implements ScSource {
     ['commit' || 'merge', ...] => longLimit,
     ['status' || 'diff' || 'conflicts' || 'overlap', ...] => longLimit,
     ['files', 'search', ...] => longLimit,
+    ['private', 'close-unsaved'] => readLimit,
     // It may read a whole vault, or take in all of a history.
     ['private', ...] => longLimit,
     _ => _onlyReads(args) ? readLimit : workLimit,

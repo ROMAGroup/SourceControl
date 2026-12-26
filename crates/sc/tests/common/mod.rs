@@ -72,6 +72,7 @@ pub struct Net {
     pub port: u16,
     asked: Arc<Mutex<Vec<Asked>>>,
     connected: Arc<Mutex<Vec<String>>>,
+    left: Arc<Mutex<usize>>,
 }
 
 fn read_head(s: &mut impl Read) -> Option<String> {
@@ -127,21 +128,24 @@ impl Net {
         let port = listener.local_addr().unwrap().port();
         let asked: Arc<Mutex<Vec<Asked>>> = Arc::default();
         let connected: Arc<Mutex<Vec<String>>> = Arc::default();
-        let (a, c, handler) = (
+        let left: Arc<Mutex<usize>> = Arc::default();
+        let (a, c, l, handler) = (
             asked.clone(),
             connected.clone(),
+            left.clone(),
             Arc::new(handler) as Arc<Handler>,
         );
         std::thread::spawn(move || {
             for s in listener.incoming().flatten() {
-                let (a, c, h, cfg, names) = (
+                let (a, c, l, h, cfg, names) = (
                     a.clone(),
                     c.clone(),
+                    l.clone(),
                     handler.clone(),
                     cfg.clone(),
                     names.clone(),
                 );
-                std::thread::spawn(move || serve(s, &names, cfg, &*h, &a, &c));
+                std::thread::spawn(move || serve(s, &names, cfg, &*h, (&a, &c, &l)));
             }
         });
         Net {
@@ -150,7 +154,13 @@ impl Net {
             port,
             asked,
             connected,
+            left,
         }
+    }
+
+    /// How many no longer listen to an answer without end.
+    pub fn left(&self) -> usize {
+        *self.left.lock().unwrap()
     }
 
     /// Every request so far.
@@ -242,8 +252,7 @@ fn serve(
     names: &[String],
     cfg: Arc<rustls::ServerConfig>,
     handler: &Handler,
-    asked: &Mutex<Vec<Asked>>,
-    connected: &Mutex<Vec<String>>,
+    (asked, connected, left): (&Mutex<Vec<Asked>>, &Mutex<Vec<String>>, &Mutex<usize>),
 ) {
     let Some(head) = read_head(&mut s) else {
         return;
@@ -317,6 +326,7 @@ fn serve(
                 ok = tls.write_all(again).is_ok() && tls.flush().is_ok();
                 std::thread::sleep(*pause);
             }
+            *left.lock().unwrap() += 1;
             return;
         }
         out.push_str(&format!("content-length: {}\r\n\r\n", r.body.len()));

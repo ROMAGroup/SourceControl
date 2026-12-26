@@ -7,6 +7,7 @@ import 'dart:isolate';
 
 import 'agents_model.dart';
 import 'code_model.dart';
+import 'sc_source.dart';
 
 /// What was typed in one repository: the message of a commit, tasks for
 /// agents, and files that are not saved, with the one on screen.
@@ -121,14 +122,22 @@ typedef _Head = ({String folder, List<String> files, bool message, int tasks});
 /// a lock beside it; the system lets go of that however the app ends. What an
 /// app that is gone left goes to the next one that opens the repository.
 class DiskKeeper implements Keeper {
-  DiskKeeper(this.dir);
+  DiskKeeper(this.dir, {this.shut});
 
   /// In [home], the person's own folder. Null: there is none.
-  static DiskKeeper? of(String? home) => home == null
+  static DiskKeeper? of(String? home, {Future<void> Function()? shut}) =>
+      home == null
       ? null
-      : DiskKeeper(Directory('$home${Platform.pathSeparator}app-unsaved'));
+      : DiskKeeper(
+          Directory('$home${Platform.pathSeparator}app-unsaved'),
+          shut: shut,
+        );
 
   final Directory dir;
+
+  /// Closes [dir] to others where only `sc` knows how, as on Windows. Fails
+  /// with an [ScError] when it cannot; then nothing is kept.
+  final Future<void> Function()? shut;
   final _mine = <String, ({File file, RandomAccessFile lock})>{};
   Future<void> _turn = Future.value();
   static const _most = 16;
@@ -205,8 +214,12 @@ class DiskKeeper implements Keeper {
       final size = draft.docs.values.fold(0, (n, d) => n + d.text.length);
       if (size > mostText) return false;
       final j = _toJson(folder, draft);
+      if (shut == null && !Platform.isWindows && !await _closed()) return false;
       // Whole or not at all. Long text does not hold up the screen.
       final next = _next(file);
+      // Never into one that is there: it can be open, or be, elsewhere too.
+      if (await next.exists()) await next.delete();
+      await next.create(exclusive: true);
       await next.writeAsString(
         size < 1 << 18 ? jsonEncode(j) : await _encoded(j),
         flush: true,
@@ -389,11 +402,29 @@ class DiskKeeper implements Keeper {
 
   Future<void> _makeDir() async {
     await dir.create(recursive: true);
-    // The person's profile is theirs alone, as it is for the keys in there.
-    if (Platform.isWindows || await _closed()) return;
-    await Process.run('/bin/chmod', ['700', dir.path]);
-    if (!await _closed()) {
-      throw FileSystemException('cannot be closed to others', dir.path);
+    await _noLink(dir.path);
+    if (shut case final shut?) {
+      try {
+        await shut();
+      } on ScError catch (e) {
+        throw FileSystemException(e.message, dir.path);
+      }
+    } else if (!Platform.isWindows && !await _closed()) {
+      await Process.run('/bin/chmod', ['700', dir.path]);
+      if (!await _closed()) {
+        throw FileSystemException('cannot be closed to others', dir.path);
+      }
+    }
+    // From here on nobody else puts one there.
+    await for (final e in dir.list(followLinks: false)) {
+      await _noLink(e.path);
+    }
+  }
+
+  /// What is written to a link ends up elsewhere, where others may read it.
+  static Future<void> _noLink(String path) async {
+    if (await FileSystemEntity.isLink(path)) {
+      throw FileSystemException('is a link', path);
     }
   }
 
@@ -412,7 +443,9 @@ class DiskKeeper implements Keeper {
     }
   }
 
-  Future<bool> _closed() async => (await dir.stat()).mode & 0x3f == 0;
+  Future<bool> _closed() async =>
+      !await FileSystemEntity.isLink(dir.path) &&
+      (await dir.stat()).mode & 0x3f == 0;
 
   static Future<RandomAccessFile?> _lock(File f) async {
     final open = await f.open(mode: FileMode.append);

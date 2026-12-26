@@ -86,6 +86,13 @@ pub enum PrivateCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Let only you open the folder where the app keeps text that is not saved
+    /// yet. The app does this itself
+    CloseUnsaved {
+        /// Print JSON instead of text
+        #[arg(long)]
+        json: bool,
+    },
     /// Show your key, for others to share private files with you. It is no
     /// secret
     Key,
@@ -323,7 +330,11 @@ fn run_inner(cmd: PrivateCmd, by: &By) -> Res<ExitCode> {
     // Who can read what is a person's decision, as approvals are.
     let reads = matches!(
         cmd,
-        PrivateCmd::Members { .. } | PrivateCmd::Key | PrivateCmd::Status { .. }
+        PrivateCmd::Members { .. }
+            | PrivateCmd::Key
+            | PrivateCmd::Status { .. }
+            // An agent's app keeps text there too, and it lets nobody in.
+            | PrivateCmd::CloseUnsaved { .. }
     );
     if by.agent.is_some() && !reads {
         return Err(
@@ -340,6 +351,14 @@ fn run_inner(cmd: PrivateCmd, by: &By) -> Res<ExitCode> {
         } => cli_own::setup(recovery_out, put_aside, json)?,
         PrivateCmd::Recovery { out, check, json } => cli_own::recovery(out, check, json)?,
         PrivateCmd::CloseKey { json } => cli_own::close_key(json)?,
+        PrivateCmd::CloseUnsaved { json } => {
+            let dir = sc::config::close_unsaved()?;
+            if json {
+                cli_own::print(&json!({ "closed": true }))?;
+            } else {
+                println!("only you can open {}", dir.display());
+            }
+        }
         PrivateCmd::Backup { to, json } => cli_own::backup(to, json)?,
         PrivateCmd::Recover {
             recovery_key,

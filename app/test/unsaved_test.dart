@@ -509,7 +509,10 @@ void main() {
       expect(ids.all.difference({'branch', 'error', 'notice'}), dumped(m));
       final parts =
           (m.dumpState()['reading']! as Map)['parts']! as List<Object?>;
-      expect(parts.last, {'name': 'A task', 'text': 'and that', 'letters': 8});
+      expect(parts.last, {'name': 'A task', 'letters': 8});
+      // None of a file's text is in the dump, though it is on the screen.
+      expect(jsonEncode(m.dumpState()), isNot(contains('half')));
+      expect(jsonEncode(m.dumpState()), isNot(contains('xxx')));
 
       await tester.tap(at('copy:0'));
       await tester.tap(at('copy:1'));
@@ -1416,6 +1419,71 @@ void main() {
       await b.close();
     }, testOn: '!windows');
 
+    test('`sc` closes it to others before anything is in it', () async {
+      final dir = Directory('${home.path}/app-unsaved');
+      var asked = 0;
+      final a = DiskKeeper.of(
+        home.path,
+        shut: () async {
+          asked++;
+          expect(dir.listSync(), isEmpty);
+        },
+      )!;
+      await a.claim('/one');
+      expect(asked, 1);
+      expect(await a.keep('/one', draft({'a': 'x'})), isTrue);
+      await a.close();
+      // Where that does not work nothing is kept, and it is said. What is
+      // there from before is not lost.
+      final b = DiskKeeper.of(
+        home.path,
+        shut: () async => throw const ScError('private', 2, 'no'),
+      )!;
+      expect(await b.claim('/two'), isNull);
+      expect(await b.keep('/two', draft({'b': 'y'})), isFalse);
+      expect((await b.left()).single.files, ['a']);
+      await b.close();
+    });
+
+    test('`sc` itself closes it, for one person', () async {
+      final sc = CliScSource(
+        sc: Platform.environment['SC_BIN']!,
+        repo: home.path,
+        environment: {'SC_HOME': home.path},
+      );
+      final win = Platform.isWindows;
+      final dir = Directory('${home.path}/app-unsaved')..createSync();
+      final old = File('${dir.path}/old')..writeAsStringSync('');
+      void open(String path, String to) {
+        final r = win
+            ? Process.runSync('icacls', [path, '/grant', '*S-1-1-0:$to'])
+            : Process.runSync('chmod', ['755', path]);
+        expect(r.exitCode, 0, reason: '${r.stdout}${r.stderr}');
+      }
+
+      open(dir.path, '(OI)(CI)F');
+      open(old.path, 'F');
+      final a = DiskKeeper.of(
+        home.path,
+        shut: () => sc.say(['private', 'close-unsaved']),
+      )!;
+      await a.claim('/one');
+      expect(await a.keep('/one', draft({'a': 'x'})), isTrue);
+      if (win) {
+        for (final f in [dir, ...dir.listSync()]) {
+          final r = Process.runSync('icacls', [f.path]);
+          // One person, and no group of them.
+          expect(RegExp(r':\(').allMatches(r.stdout as String), hasLength(1));
+        }
+      } else {
+        expect(dir.statSync().mode & 0x3f, 0);
+      }
+      await a.close();
+      final b = DiskKeeper.of(home.path)!;
+      expect(texts(await b.claim('/one')), {'a': 'x'});
+      await b.close();
+    }, skip: Platform.environment['SC_BIN'] == null ? 'needs SC_BIN' : null);
+
     test('what is damaged is put aside, not written over', () async {
       final a = DiskKeeper.of(home.path)!;
       await a.claim('/one');
@@ -1568,10 +1636,94 @@ void main() {
       final m = of(const []);
       expect(m.keeper, isA<DiskKeeper>());
       expect(m.folders!.keeper, same(m.keeper));
+      // Windows has no `chmod`; what is asked of `sc` there is the next test.
+      expect((m.keeper! as DiskKeeper).shut != null, Platform.isWindows);
       // A single read leaves no trace.
       final one = of(const ['--dump-state']);
       expect((one.keeper, one.folders), (null, null));
     });
+
+    test('on Windows the app has `sc` close the folder', () async {
+      final win = Platform.isWindows;
+      final sc = File('${home.path}/${win ? 'sc.bat' : 'sc'}')
+        ..writeAsStringSync(
+          win
+              ? '@echo %SC_AGENT% %*>>asked\r\n'
+              : '#!/bin/sh\necho "\$SC_AGENT \$*" >> asked\n',
+        );
+      if (!win) Process.runSync('chmod', ['755', sc.path]);
+      final m = appFor(
+        Options.parse(['--sc', sc.path, '--agent'], const {}, windows: win),
+        started: '/games/one',
+        disk: _Disk(),
+        recent: Recent(File('${home.path}/app-recent.json')),
+        windows: true,
+      );
+      final k = m.keeper! as DiskKeeper;
+      await k.claim('/one');
+      expect(
+        File('${home.path}/asked').readAsStringSync().trim(),
+        // As every other `sc` of the app, it hears who that works for.
+        '${Platform.environment['SC_AGENT'] ?? 'app'} private close-unsaved',
+      );
+      await k.close();
+    });
+
+    test('nothing is written where a link leads', () async {
+      final dir = Directory('${home.path}/app-unsaved')..createSync();
+      final seen = File('${home.path}/seen');
+      final a = DiskKeeper.of(home.path)!;
+      await a.claim('/one');
+      await a.close();
+      final lock = dir.listSync().firstWhere((f) => f.path.endsWith('.lock'));
+      final next = lock.path.replaceFirst(RegExp(r'lock$'), 'json.new');
+      final tag = File('${dir.path}/CACHEDIR.TAG')..deleteSync();
+      for (final path in [next, tag.path]) {
+        final link = Link(path)..createSync(seen.path);
+        for (final shut in [null, () async {}]) {
+          final b = DiskKeeper.of(home.path, shut: shut)!;
+          expect(await b.claim('/one'), isNull);
+          expect(await b.keep('/one', draft({'a': 'x'})), isFalse);
+          expect(seen.existsSync(), isFalse);
+          await b.close();
+        }
+        link.deleteSync();
+      }
+      // The folder itself is none either, before and after it was looked at.
+      final c = DiskKeeper.of(home.path)!;
+      await c.claim('/one');
+      expect(await c.keep('/one', draft({'a': 'x'})), isTrue);
+      dir.renameSync('${home.path}/away');
+      final other = Directory('${home.path}/other')..createSync();
+      void mode(String m) => Process.runSync('chmod', [m, other.path]);
+      mode('700');
+      Link(dir.path).createSync(other.path);
+      expect(await c.keep('/one', draft({'a': 'y'})), isFalse);
+      await c.close();
+      mode('755');
+      final d = DiskKeeper.of(home.path)!;
+      await d.claim('/one');
+      expect(await d.keep('/one', draft({'a': 'z'})), isFalse);
+      expect(other.statSync().mode & 0x3f, isNot(0));
+      expect(seen.existsSync(), isFalse);
+      expect(other.listSync(), isEmpty);
+    }, testOn: '!windows');
+
+    test('nor into a file that somebody has open', () async {
+      final a = DiskKeeper.of(home.path)!;
+      await a.claim('/one');
+      await a.keep('/one', draft({'a': 'x'}));
+      final next = File('${kept().single.path}.new')..writeAsStringSync('');
+      final open = next.openSync();
+      expect(await a.keep('/one', draft({'a': 'yy'})), isTrue);
+      expect(open.lengthSync(), 0);
+      open.closeSync();
+      expect(next.existsSync(), isFalse);
+      await a.close();
+      final b = DiskKeeper.of(home.path)!;
+      expect(texts(await b.claim('/one')), {'a': 'yy'});
+      await b.close();
+    }, testOn: '!windows');
 
     test('text that changed since it was shown is not deleted', () async {
       final a = DiskKeeper.of(home.path)!;
