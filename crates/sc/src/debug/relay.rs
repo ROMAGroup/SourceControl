@@ -1,6 +1,6 @@
 //! Between `sc` and a debugger that speaks only over a socket (Go's): it is
 //! given one that nobody else can reach, in a folder of the person's own or
-//! in the sandbox's, and no port (T453).
+//! in the sandbox's, and no port (T463).
 
 use super::{Result, usage};
 use crate::{env, started};
@@ -121,7 +121,7 @@ mod tests {
     }
 
     #[test]
-    fn t453_a_debugger_with_a_socket_is_spoken_to() {
+    fn t463_a_debugger_with_a_socket_is_spoken_to() {
         let d = tempfile::tempdir().unwrap();
         let at = d.path().join("s");
         let door = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
@@ -138,7 +138,7 @@ mod tests {
     }
 
     #[test]
-    fn t453_one_that_never_calls_back_or_is_not_there_is_an_error() {
+    fn t463_one_that_never_calls_back_or_is_not_there_is_an_error() {
         let d = tempfile::tempdir().unwrap();
         let dir = d.path().join("own");
         let e = relay(&dir, &["sc-no-such-program".into()]).unwrap_err();

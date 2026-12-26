@@ -1,5 +1,5 @@
 //! Which debuggers there are, and how each is started for a command that
-//! someone typed. The project chooses none of them (T451): `sc` starts only
+//! someone typed. The project chooses none of them (T461): `sc` starts only
 //! what is named here, from the person's own PATH or the folder where their
 //! VS Code keeps the extensions they installed.
 
@@ -843,7 +843,7 @@ mod tests {
     proptest! {
         /// A command that anybody wrote, and a log that any build printed.
         #[test]
-        fn t456_no_command_and_no_log_breaks_it(
+        fn t466_no_command_and_no_log_breaks_it(
             words in proptest::collection::vec(
                 "(cargo|go|run|test|dart|python|-m|--|-p|--bin|\\+x|a\\.py|\\.|'[a\\\\ ]*'|\\PC{0,6})", 0..8),
             raw in "\\PC{0,80}",

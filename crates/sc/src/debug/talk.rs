@@ -547,11 +547,14 @@ impl<'a> Debug<'a> {
             .into_iter()
             .flatten()
             .map(|b| {
-                let why = b.why.as_ref().map(|w| match &hide {
-                    Some(h) => words(&h.text(w), NAME_MAX),
-                    None => words(w, NAME_MAX),
-                });
-                json!({ "line": b.line, "if": b.when, "ok": b.ok, "at": b.at, "why": why })
+                // The condition too: whoever wrote it may have put one in it.
+                let told = |s: &String, max| match &hide {
+                    Some(h) => words(&h.text(s), max),
+                    None => words(s, max),
+                };
+                let when = b.when.as_ref().map(|w| told(w, VALUE_MAX));
+                let why = b.why.as_ref().map(|w| told(w, NAME_MAX));
+                json!({ "line": b.line, "if": when, "ok": b.ok, "at": b.at, "why": why })
             })
             .collect();
         (self.out)(json!({ "event": "breakpoints", "path": path, "lines": v }));
@@ -1616,7 +1619,7 @@ mod tests {
         /// question gets one answer at most, and no file is opened that is
         /// none of its business.
         #[test]
-        fn t456_any_message_at_any_time(
+        fn t466_any_message_at_any_time(
             all in proptest::collection::vec(
                 prop_oneof![4 => any_message().prop_map(Ok), 1 => any_request().prop_map(Err)],
                 0..24,

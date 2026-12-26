@@ -270,10 +270,10 @@ fn what_is_asked_belongs_to_a_stop() {
     assert!(a["error"].is_string(), "{a}");
 }
 
-/// T450: looking which debuggers there are, and what could be debugged,
+/// T460: looking which debuggers there are, and what could be debugged,
 /// starts nothing, also not what the project offers.
 #[test]
-fn t450_nothing_starts_by_itself() {
+fn t460_nothing_starts_by_itself() {
     let k = Desk::new(RUNS);
     k.write(".sc-env", "task debug ./prog 'x y'\nbuild echo no\n");
     fs::create_dir_all(k.root().join(".vscode")).unwrap();
@@ -298,10 +298,10 @@ fn t450_nothing_starts_by_itself() {
     assert!(k.ok(&["jobs", "list"]).starts_with("nothing was run"));
 }
 
-/// T451: a debugger that the project brings is none, wherever PATH says it
+/// T461: a debugger that the project brings is none, wherever PATH says it
 /// is, and the project's files choose nothing about the one that starts.
 #[test]
-fn t451_the_project_chooses_no_debugger() {
+fn t461_the_project_chooses_no_debugger() {
     let k = Desk::new(&format!("{RUNS}{STOPS}"));
     let name = format!("lldb-dap{}", std::env::consts::EXE_SUFFIX);
     let own = k.root().join("tools");
@@ -345,9 +345,9 @@ fn t451_the_project_chooses_no_debugger() {
     );
 }
 
-/// T452: it gets no terminal, no second program and no other session.
+/// T462: it gets no terminal, no second program and no other session.
 #[test]
-fn t452_a_debugger_gets_nothing_done() {
+fn t462_a_debugger_gets_nothing_done() {
     let more = r#"when "command":"threads"
 say {"seq":50,"type":"request","command":"runInTerminal","arguments":{"cwd":"/","args":["touch","MARK"]}}
 say {"seq":51,"type":"request","command":"startDebugging","arguments":{"request":"launch","configuration":{"program":"x"}}}
@@ -388,10 +388,10 @@ fn a_project_can_be_moved_while_its_debugger_waits() {
     s.stops();
 }
 
-/// T454: the debugger, and what it started, end with whoever asked: at a
+/// T464: the debugger, and what it started, end with whoever asked: at a
 /// stop, when the input ends, and when `sc` is killed.
 #[test]
-fn t454_all_of_it_ends() {
+fn t464_all_of_it_ends() {
     let more = "when \"command\":\"threads\"\nchild\n";
     let k = Desk::new(&format!("{RUNS}{STOPS}{more}"));
     for how in ["stop", "close", "kill"] {
@@ -413,10 +413,10 @@ fn t454_all_of_it_ends() {
     }
 }
 
-/// T455: the value of a secret is hidden in whatever comes back, also when
+/// T465: the value of a secret is hidden in whatever comes back, also when
 /// it comes in two parts.
 #[test]
-fn t455_secrets_are_hidden() {
+fn t465_secrets_are_hidden() {
     let more = r#"when "command":"configurationDone"
 say {"type":"event","event":"output","body":{"category":"stdout","output":"key hunter2-"}}
 say {"type":"event","event":"output","body":{"category":"stdout","output":"hunter3\n"}}
@@ -438,7 +438,11 @@ say {"type":"response","request_seq":$id,"success":false,"body":{"error":{"id":1
     std::io::Write::write_all(&mut c.stdin.take().unwrap(), b"hunter2-hunter3\n").unwrap();
     assert!(c.wait().unwrap().success());
     let mut s = k.serve();
+    let own = json!([{ "line": 2, "if": "key == \"hunter2-hunter3\"" }]);
+    s.ask("breakpoints", json!({ "path": "a.c", "lines": own }));
     s.stops();
+    let l = s.wait(|v| v["event"] == "breakpoints");
+    assert!(!l.to_string().contains("hunter2-"), "{l}");
     s.ask("scopes", json!({}));
     let v = s.ask("variables", json!({ "ref": 101 }));
     let e = s.ask("evaluate", json!({ "text": "fail" }));
@@ -462,10 +466,10 @@ say {"type":"response","request_seq":$id,"success":false,"body":{"error":{"id":1
     assert!(env.contains("API_KEY=hunter2-hunter3"));
 }
 
-/// T456: one that talks rubbish, ends at once or sends too much is no more
+/// T466: one that talks rubbish, ends at once or sends too much is no more
 /// than a session that ends or a list with an end.
 #[test]
-fn t456_what_a_debugger_says_has_limits() {
+fn t466_what_a_debugger_says_has_limits() {
     let k = Desk::new("start\nraw Hello, I am a debugger\n");
     let mut s = k.serve();
     let why = |s: &mut Serve| {
@@ -517,10 +521,10 @@ fn t456_what_a_debugger_says_has_limits() {
     assert!(v["variables"][0]["value"].as_str().unwrap().chars().count() <= 4001);
 }
 
-/// T457: a debugger that names a file has it shown only when it is a plain
+/// T467: a debugger that names a file has it shown only when it is a plain
 /// one outside the project; what `sc` keeps for itself is none.
 #[test]
-fn t457_where_a_debugger_leads() {
+fn t467_where_a_debugger_leads() {
     let frames = r#"when "command":"stackTrace"
 say {"type":"response","request_seq":$id,"success":true,"body":{"stackFrames":[{"id":1,"name":"a","line":1,"source":{"path":"$ROOT/.sc/HEAD"}},{"id":2,"name":"b","line":1,"source":{"path":"$ROOT/../p/a.c"}},{"id":3,"name":"c","line":1,"source":{"path":"a.c"}},{"id":4,"name":"d","line":1,"source":{"path":"\\\\server\\share\\a.c"}},{"id":5,"name":"e","line":1,"source":{"path":"$OUT/nowhere.c"}},{"id":6,"name":"f","line":1,"source":{"path":"$OUT"}}]}}
 "#;
@@ -540,10 +544,10 @@ say {"type":"response","request_seq":$id,"success":true,"body":{"stackFrames":[{
     assert!(a["error"].is_string(), "{a}");
 }
 
-/// T458: an agent's debugger works in the agent's sandbox: it writes in its
+/// T468: an agent's debugger works in the agent's sandbox: it writes in its
 /// copy, reads none of the person's own files, and is not started without.
 #[test]
-fn t458_an_agent_debugs_in_its_sandbox() {
+fn t468_an_agent_debugs_in_its_sandbox() {
     let k = Desk::new("");
     fs::write(k.dir.path().join("own.txt"), "private").unwrap();
     let real = k.real();

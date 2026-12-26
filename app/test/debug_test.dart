@@ -119,7 +119,7 @@ Future<(AppModel, FakeLanguageLink, Debugging)> debugged(
 List<String> asked(FakeLanguageLink l) => [for (final a in l.asked) a.$1];
 
 void main() {
-  testWidgets('t450 nothing starts but on a press', (tester) async {
+  testWidgets('t460 nothing starts but on a press', (tester) async {
     final (m, link, d) = await debugged(tester);
     // Not at an open folder, not with a line to stop at.
     expect(link.asked, isEmpty);
@@ -338,7 +338,7 @@ void main() {
     expect(d.values[0].$3.name, 'fine');
   });
 
-  testWidgets('t455 no value and no command reaches the dump or the log', (
+  testWidgets('t465 no value and no command reaches the dump or the log', (
     tester,
   ) async {
     final log = <String>[];

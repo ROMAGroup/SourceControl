@@ -1,4 +1,4 @@
-//! Debugging (docs/debug.md, threats T450 to T458): a program stops where
+//! Debugging (docs/debug.md, threats T460 to T468): a program stops where
 //! someone wants it to, goes on step by step, and shows what its variables
 //! hold, with the debuggers the person already has.
 //!

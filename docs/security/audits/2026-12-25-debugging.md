@@ -3,7 +3,7 @@
 2026-12-25. Covers `sc debug`, the agents' tool `debug` and the app's
 debugger: `debug.rs`, `debug/`, `cli_debug.rs`, `speaker.rs` (which language
 servers now use as well), the additions to `boxed.rs`, `env.rs`, `jobs.rs` and
-`mcp.rs`, and `app/lib/debug_*.dart`. Threats T450 to T458; how it works:
+`mcp.rs`, and `app/lib/debug_*.dart`. Threats T460 to T468; how it works:
 [debug.md](../../debug.md). Written by the session that built it. The red team
 by another one is a file of its own.
 
@@ -20,9 +20,9 @@ PASS     unsafe code forbidden
 |---|---|
 | Only the libraries of crypto.md, keys, nonces, sealed objects | n/a: none is used. Random marks and the name of the relay's socket come from `getrandom` |
 | Every read of untrusted input has a cap before it takes room | Yes: a header of 8 KB and a message of 64 MB, 2 waiting. That is more than for language servers, because CodeLLDB sends every element of a long list at once. Build logs are read in pieces of 64 KB |
-| No `unwrap` or `expect` on untrusted input | Yes: those left are on the program's own pipes and maps. 20,000 random orders of messages and requests are part of `cargo xtask fuzz` (`t456_any_message_at_any_time`) |
-| Secrets | The program gets those of the project, as with `sc exec`; the debugger does not get them among its own variables. All that comes back is searched for them (T455) |
-| Nothing private in a public view | The app's state dump and log hold no names, values, output or commands (T455) |
+| No `unwrap` or `expect` on untrusted input | Yes: those left are on the program's own pipes and maps. 20,000 random orders of messages and requests are part of `cargo xtask fuzz` (`t466_any_message_at_any_time`) |
+| Secrets | The program gets those of the project, as with `sc exec`; the debugger does not get them among its own variables. All that comes back is searched for them (T465) |
+| Nothing private in a public view | The app's state dump and log hold no names, values, output or commands (T465) |
 | New dependencies | `socket2`, for Unix sockets on Windows, which the standard library lacks. It was in the tree already, by way of `tokio` |
 | Each threat marked mitigated has a test | Yes, named in its row |
 
