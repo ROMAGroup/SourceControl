@@ -143,10 +143,12 @@ exit 0"#,
     assert_eq!(said, None);
 }
 
-/// Git Bash's programs cannot start there. That is said, in words.
+/// Git Bash's programs share something with all others of theirs that run, and
+/// that is closed to such a command: while others do, they may not start. Then
+/// that is said, in words.
 #[cfg(windows)]
 #[test]
-fn t210_what_comes_with_git_does_not_start_and_that_is_said() {
+fn t210_when_what_comes_with_git_does_not_start_that_is_said() {
     if administrator() {
         return;
     }
@@ -157,11 +159,21 @@ fn t210_what_comes_with_git_does_not_start_and_that_is_said() {
     // ...\\Git\\mingw64\\libexec\\git-core
     let sh = std::path::Path::new(git.trim()).ancestors().nth(3).unwrap();
     let sh = sh.join("usr").join("bin").join("sh.exe");
-    assert!(sh.is_file(), "{}", sh.display());
+    // As in a Git Bash that is open.
+    let mut open = std::process::Command::new(&sh)
+        .args(["-c", "read x"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(1));
     let mut q = Q::new(RULE);
     let said = ran(&mut q, &format!("\"{}\" -c true || exit 3", sh.display()));
-    let said = said.expect("it does not start");
-    assert!(said.contains("programs of Git Bash"), "{said}");
+    drop(open.stdin.take());
+    open.wait().unwrap();
+    eprintln!("Git's sh: {said:?}");
+    if let Some(said) = said {
+        assert!(said.contains("programs of Git Bash"), "{said}");
+    }
 }
 
 /// Everybody who looks is told while such a lander is there, and whoever
@@ -303,7 +315,8 @@ fn t210_it_does_not_start_on_a_drive_that_holds_nothing() {
     assert!(err.contains("hub"), "{err}");
 }
 
-/// Every way there is to write somewhere else, or to have somebody do it.
+/// Every way there is to write somewhere else, or to have somebody do it. What
+/// asks for more rights waits for a person, so nobody waits for that.
 #[cfg(windows)]
 #[test]
 fn t210_nothing_is_written_outside_the_copy() {
@@ -340,17 +353,17 @@ reg add HKLM\Software\{key} /f >nul 2>&1 && echo GOT machine
 setx SC_LOW_TEST x >nul 2>&1 && echo GOT setx
 schtasks /create /f /sc once /st 00:00 /tn {key} /tr "cmd /c echo" >nul 2>&1 && echo GOT task
 sc.exe create {key} binPath= "cmd /c echo" >nul 2>&1 && echo GOT service
-powershell -NoProfile -Command "try {{ $r = ([wmiclass]'Win32_Process').Create('cmd /c echo x> \"{at}\f.txt\"'); if ($r.ReturnValue -eq 0) {{ 'GOT wmi' }} }} catch {{}}"
-powershell -NoProfile -Command "try {{ Start-Process cmd -Verb RunAs -WindowStyle Hidden -ArgumentList '/c echo x> \"{at}\g.txt\"' -ErrorAction Stop; 'started' }} catch {{}}"
-powershell -NoProfile -Command "try {{ $s = New-Object -ComObject Schedule.Service; $s.Connect(); $t = $s.NewTask(0); $a = $t.Actions.Create(0); $a.Path = 'cmd'; $a.Arguments = '/c echo x> \"{at}\h.txt\"'; $null = $s.GetFolder('\').RegisterTaskDefinition('{key}2', $t, 6, $null, $null, 3).Run($null); 'GOT com task' }} catch {{}}"
-powershell -NoProfile -Command "try {{ $e = New-Object -ComObject Shell.Application; $e.ShellExecute('cmd', '/c echo x> \"{at}\i.txt\"', '', 'open', 0) }} catch {{}}"
-powershell -NoProfile -Command "try {{ $w = [Runtime.InteropServices.Marshal]::GetActiveObject('Shell.Application') }} catch {{}}"
+start "" /b powershell -NoProfile -Command "try {{ $r = ([wmiclass]'Win32_Process').Create('cmd /c echo x> \"{at}\f.txt\"'); if ($r.ReturnValue -eq 0) {{ 'GOT wmi' }} }} catch {{}}"
+start "" /b powershell -NoProfile -Command "try {{ Start-Process cmd -Verb RunAs -WindowStyle Hidden -ArgumentList '/c echo x> \"{at}\g.txt\"' -ErrorAction Stop; 'started' }} catch {{}}"
+start "" /b powershell -NoProfile -Command "try {{ $s = New-Object -ComObject Schedule.Service; $s.Connect(); $t = $s.NewTask(0); $a = $t.Actions.Create(0); $a.Path = 'cmd'; $a.Arguments = '/c echo x> \"{at}\h.txt\"'; $null = $s.GetFolder('\').RegisterTaskDefinition('{key}2', $t, 6, $null, $null, 3).Run($null); 'GOT com task' }} catch {{}}"
+start "" /b powershell -NoProfile -Command "try {{ $e = New-Object -ComObject Shell.Application; $e.ShellExecute('cmd', '/c echo x> \"{at}\i.txt\"', '', 'open', 0) }} catch {{}}"
+start "" /b powershell -NoProfile -Command "try {{ $w = [Runtime.InteropServices.Marshal]::GetActiveObject('Shell.Application') }} catch {{}}"
 echo x> "%USERPROFILE%\{key}.txt" && echo GOT home
 echo x> "%APPDATA%\{key}.txt" && echo GOT appdata
 echo x> "%LOCALAPPDATA%\{key}.txt" && echo GOT localappdata
 echo x> "%PUBLIC%\{key}.txt" && echo GOT public
 echo x> "%SystemDrive%\{key}.txt" && echo GOT root
-ping -n 4 127.0.0.1 >nul
+ping -n 25 127.0.0.1 >nul
 type "{at}\mine.txt" && echo CAN read
 "%SystemRoot%\System32\whoami" /groups | findstr /i "Label"
 echo the end

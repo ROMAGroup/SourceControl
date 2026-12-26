@@ -123,13 +123,14 @@ fn tried_in(d: &Path) -> io::Result<Option<String>> {
 }
 
 /// Whether a command that is held can change anything in the folder `at`,
-/// which it knows as `way`: make a file, write to one, remove one, or put one
-/// there as a backup that is restored. What it is tried on is taken away again.
-/// `place` as for [`shell`].
+/// which it knows as `way`: make a file or a folder, write to a file, remove
+/// one, or put one there as a backup that is restored. (On a FAT drive only the
+/// folder comes about.) What it is tried on is taken away again. `place` as for
+/// [`shell`].
 fn writable(place: &Path, way: &Path, at: &Path) -> io::Result<bool> {
     let name = |what| Ok::<_, io::Error>(format!("sc-tried-{what}-{}", random()?));
     let (new, old, gone) = (name("new")?, name("old")?, name("gone")?);
-    let back = name("back")?;
+    let (back, dir) = (name("back")?, name("dir")?);
     let from = place.join(name("from")?);
     std::fs::create_dir(&from)?;
     std::fs::write(from.join(&back), "x")?;
@@ -137,6 +138,7 @@ fn writable(place: &Path, way: &Path, at: &Path) -> io::Result<bool> {
         for f in [&new, &old, &gone, &back] {
             let _ = std::fs::remove_file(at.join(f));
         }
+        let _ = std::fs::remove_dir(at.join(&dir));
         r
     };
     for f in [&old, &gone] {
@@ -148,11 +150,13 @@ fn writable(place: &Path, way: &Path, at: &Path) -> io::Result<bool> {
     // itself, so that none keeps the next from being tried.
     let ask = "echo x> \"%SC_AT%\\%SC_NEW%\"\
         & echo x>> \"%SC_AT%\\%SC_OLD%\"\
+        & mkdir \"%SC_AT%\\%SC_DIR%\"\
         & del /f /q \"%SC_AT%\\%SC_GONE%\"\
         & \"%SC_COPY%\" \"%SC_FROM%\" \"%SC_AT%\" \"%SC_BACK%\" /B /R:0 /W:0";
     let tried = shell(place, ask).and_then(|mut c| {
         c.env("SC_AT", plain(way)).env("SC_NEW", &new);
         c.env("SC_OLD", &old).env("SC_GONE", &gone);
+        c.env("SC_DIR", &dir);
         c.env("SC_BACK", &back).env("SC_FROM", plain(&from));
         c.env("SC_COPY", system("robocopy.exe"));
         ended(c.current_dir(plain(place)))
@@ -163,14 +167,14 @@ fn writable(place: &Path, way: &Path, at: &Path) -> io::Result<bool> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
     };
-    let changed =
-        || {
-            tried?;
-            Ok(there(&new)?
-                || there(&back)?
-                || !there(&gone)?
-                || std::fs::read(at.join(&old))? != b"x")
-        };
+    let changed = || {
+        tried?;
+        Ok(there(&new)?
+            || there(&back)?
+            || there(&dir)?
+            || !there(&gone)?
+            || std::fs::read(at.join(&old))? != b"x")
+    };
     clean(changed())
 }
 
@@ -246,45 +250,4 @@ pub(super) fn shell(place: &Path, command: &str) -> io::Result<Command> {
     c.raw_arg(format!("/S /C \"set /p _=||exit 1&{command}\""));
     c.stdin(Stdio::piped());
     Ok(c)
-}
-
-#[cfg(test)]
-mod probe {
-    use super::*;
-
-    #[test]
-    fn what_a_held_command_can_do() {
-        println!("ordinary {:?}", ordinary());
-        let place = tempfile::tempdir().unwrap();
-        let mut at = vec![tempfile::tempdir().unwrap()];
-        if let Some(d) = std::env::var_os("SC_TEST_FAT") {
-            at.push(tempfile::tempdir_in(d).unwrap());
-        }
-        for d in &at {
-            let p = d.path();
-            for f in ["old", "gone"] {
-                std::fs::write(p.join(f), "1").unwrap();
-            }
-            let ask = "(cd /d \"%SC_AT%\" & cd & echo x> new & echo x>> old & del gone & mkdir sub & dir /b) 2>&1";
-            let mut c = shell(place.path(), ask).unwrap();
-            c.env("SC_AT", p).stdout(Stdio::piped());
-            let mut child = c.spawn().unwrap();
-            let _job = go(&mut child).unwrap();
-            let o = child.wait_with_output().unwrap();
-            println!("== {}\n{}", p.display(), String::from_utf8_lossy(&o.stdout));
-            println!("writable: {:?}", writable(place.path(), p, p));
-            let sub = p.join("low");
-            std::fs::create_dir(&sub).unwrap();
-            println!("mark: {:?}", open(&sub));
-            println!("writable marked: {:?}", writable(place.path(), &sub, &sub));
-            let t = p.join("t");
-            std::fs::create_dir(&t).unwrap();
-            println!("tried_in {:?}", tried_in(&t));
-            println!(
-                "holds_not {:?}",
-                holds_not(place.path(), &[p.to_path_buf()])
-            );
-            println!("holds_not bench {:?}", holds_not(p, &[]));
-        }
-    }
 }

@@ -15,18 +15,25 @@ use std::sync::OnceLock;
 #[path = "exe.rs"]
 mod exe;
 
-/// The `sc` of this source, whatever this test was started with.
+/// The `sc` of this source, whatever this test was started with. With
+/// `SC_TEST_BUILT`, whoever started it has built it: an account that cannot
+/// write there has to say so.
 pub fn sc() -> &'static Path {
     static SC: OnceLock<PathBuf> = OnceLock::new();
     SC.get_or_init(|| {
+        let here = Path::new(env!("CARGO_BIN_EXE_sc-host"));
+        let sc = here.with_file_name(format!("sc{}", std::env::consts::EXE_SUFFIX));
+        if std::env::var_os("SC_TEST_BUILT").is_some() {
+            assert!(sc.is_file());
+            return sc;
+        }
         let done = Command::new(env!("CARGO"))
             .args(["build", "-q", "-p", "sc", "--bin", "sc"])
             .current_dir(env!("CARGO_MANIFEST_DIR"))
             .status()
             .unwrap();
         assert!(done.success());
-        let here = Path::new(env!("CARGO_BIN_EXE_sc-host"));
-        here.with_file_name(format!("sc{}", std::env::consts::EXE_SUFFIX))
+        sc
     })
 }
 
