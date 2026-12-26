@@ -111,6 +111,11 @@ sc-host runs list
   sandbox, takes from the same memory and processes, has no network, and ends
   before the work is built, tested and committed. The program is the one on the
   runner's PATH, never one of the project's.
+- **Debugging** ([debug.md](debug.md)), where the runner's owner wrote
+  `debug yes`; at first it is off. The debugger, the one on the runner, and the
+  program are held as the run's commands are, and end with them. A debugger is
+  shown the folders around it as well, so this and `sees-sign-in` do not go
+  together.
 
 **What your agent hears** from there is what tools answered, marked as others'
 words. What tools there are and what it is told first comes from the `sc` on
@@ -129,6 +134,7 @@ only ask for less time (`--minutes`).
 | `free-gb` | 5 | what stays free on the disk; looked at every second |
 | `keep-days` | 7 | how long work stays that is on no branch (below) |
 | `language NAME...` | none | language servers that runs may start; counts from the next run on, the lines above from the runner's next start |
+| `debug yes` | no | runs may debug programs; counts from the next run on |
 | `without-limits yes` | | go on where memory and processes can't be limited. What a run started still ends with it |
 | `as-root yes` | | go on as root, to try it in a container with nothing else in it: a program that gets out of its sandbox could then get at the runner's sign-in |
 | `sees-sign-in yes` | | go on where a sandbox can't be made in another one: then the programs that handle a repository could read the runner's sign-in |
@@ -228,5 +234,4 @@ these places, so that no run can fill the host's disk.
 - Secrets and private files for a run. A secret would need its owner to name it,
   the repository on that host, and the people.
 - Runners on macOS and Windows: there is no sandbox there.
-- The tool `debug` ([debug.md](debug.md)).
 - Build output kept between runs: each starts cold.

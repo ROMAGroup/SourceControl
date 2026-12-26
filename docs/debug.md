@@ -56,7 +56,9 @@ Debugging runs the project's code, as running it does, so:
   the project's own interpreter runs the debugger and the program.
 - **An agent's program runs in the agent's
   [sandbox](environment.md#the-sandbox)**, with its debugger. Yours runs as
-  your own commands do, without one.
+  your own commands do, without one. In a run on a
+  [host's runner](runs.md#what-a-run-gets) it is there when the runner's owner
+  turned it on.
 - **No port is opened.** Delve, which speaks only over a connection, gets a
   socket that only your account can open.
 - **What the program prints is never taken for its debugger's word.** On

@@ -80,6 +80,9 @@ pub fn runner(cmd: RunnerCmd, who: &Who) -> Res<ExitCode> {
                 return Ok(ExitCode::from(1));
             }
             println!("this computer can be a runner");
+            if s.given.debug {
+                println!("runs may debug programs");
+            }
             if !s.given.language.is_empty() {
                 println!(
                     "runs may start these language servers: {}",

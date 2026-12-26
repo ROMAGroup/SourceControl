@@ -71,12 +71,17 @@ pub const FILE: &str = "runner";
 pub struct Given {
     /// Language servers that they may start (T614).
     pub language: Vec<String>,
+    /// They may debug programs (T615).
+    pub debug: bool,
 }
 
 impl Given {
     /// The tools that a run has for that.
     fn tools(&self) -> Vec<String> {
-        let all = [("language", !self.language.is_empty())];
+        let all = [
+            ("language", !self.language.is_empty()),
+            ("debug", self.debug),
+        ];
         let on = all.into_iter().filter(|(_, on)| *on);
         on.map(|(n, _)| n.to_string()).collect()
     }
@@ -167,6 +172,7 @@ impl Settings {
                 "beside-host" => {
                     return Err(format!("line {}: {name} takes a whole path", i + 1));
                 }
+                "debug" => s.given.debug = yes()?,
                 "language" => {
                     let known = crate::language::servers::known();
                     for n in value.split_whitespace() {
@@ -211,6 +217,7 @@ pub fn missing(s: &Settings) -> Vec<String> {
         ));
     }
     why.extend(not_root(s, is_root()));
+    why.extend(not_seen(s));
     if cfg!(target_os = "linux") && !crate::net::knows_own() {
         why.push("this system does not say which addresses it has (/proc/net/fib_trie), so they cannot be closed to a run".into());
     }
@@ -237,6 +244,14 @@ pub fn missing(s: &Settings) -> Vec<String> {
 fn not_root(s: &Settings, root: bool) -> Option<String> {
     (root && !s.as_root).then(|| format!(
         "this is the system's root user, and nothing can be hidden from that one for sure, this runner's sign-in neither: run it as a user of its own, who can read nothing else (docs/runs.md). To try it in a container that has nothing else in it, `as-root yes` in ~/.sc/{FILE} goes on with that"
+    ))
+}
+
+/// Why it does not start where a run gets more, and nothing of the runner's is
+/// hidden from it: a debugger is shown the folders around it.
+fn not_seen(s: &Settings) -> Option<String> {
+    (s.sees_sign_in && s.given.debug).then(|| format!(
+        "`sees-sign-in yes` and `debug yes` in ~/.sc/{FILE} do not go together: a debugger is shown the folders around it, and this runner's sign-in could be there"
     ))
 }
 
@@ -1614,6 +1629,18 @@ mod tests {
         assert!(not_root(&s("sees-sign-in yes\nwithout-limits yes"), true).is_some());
         assert!(not_root(&s("as-root yes"), true).is_none());
         assert!(not_root(&s(""), false).is_none());
+    }
+
+    /// T615: off unless its owner turns it on, and never where the runner's
+    /// sign-in could be seen.
+    #[test]
+    fn t615_debugging_is_off_until_the_owner_turns_it_on() {
+        let s = |t: &str| Settings::parse(t).unwrap();
+        assert!(!s("").given.debug && s("debug yes").given.debug);
+        assert!(Settings::parse("debug").is_err());
+        assert!(not_seen(&s("debug yes\nsees-sign-in yes")).is_some());
+        assert!(not_seen(&s("debug yes")).is_none());
+        assert!(not_seen(&s("sees-sign-in yes")).is_none());
     }
 
     /// T614: only servers that `sc` knows, each by its name, and none at first.

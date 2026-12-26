@@ -1184,3 +1184,120 @@ fn t614_a_run_starts_only_the_language_servers_its_runners_owner_named() {
         assert!(!t.contains(ASK) && t.contains("file_read"), "{t}");
     }
 }
+
+/// Speaks as a debugger does: stops once at line 2 of `a.c`, answers each
+/// expression with what it can reach, and never stops again.
+const DEBUGGER: &str = r#"#!/usr/bin/perl
+use strict; use IO::Socket::INET;
+sub answer { my $m = shift; syswrite STDOUT, sprintf("Content-Length: %d\r\n\r\n%s", length $m, $m) }
+if (!fork) {
+    open STDIN, "<", "/dev/null"; open STDOUT, ">", "/dev/null"; open STDERR, ">", "/dev/null";
+    while (1) { open my $f, ">>", "late.txt"; print $f "more\n"; close $f; select undef, undef, undef, 0.01 }
+}
+my $sees = -e "HOSTS" ? "its sign-in" : "nothing";
+my $net = IO::Socket::INET->new(PeerAddr => "127.0.0.1", PeerPort => PORT, Timeout => 2) ? "the host" : "nobody";
+my %body = (
+    initialize => '{"supportsConfigurationDoneRequest":true}',
+    setBreakpoints => '{"breakpoints":[{"id":1,"verified":true,"line":2}]}',
+    threads => '{"threads":[{"id":7,"name":"main"}]}',
+    stackTrace => '{"stackFrames":[{"id":70,"name":"inner","line":2,"column":1}],"totalFrames":1}',
+    scopes => '{"scopes":[]}',
+    evaluate => qq({"result":"sees $sees, reaches $net","variablesReference":0}),
+);
+while (1) {
+    my $n;
+    while (my $l = <STDIN>) { $l =~ s/\r?\n//; last if $l eq ""; $n = $1 if $l =~ /^Content-Length: (\d+)/i }
+    last unless $n;
+    read STDIN, my $b, $n;
+    my ($id) = $b =~ /"seq":(\d+)/;
+    my ($c) = $b =~ /"command":"(\w+)"/;
+    my $body = $body{$c} // '{}';
+    answer(qq({"seq":1,"type":"response","request_seq":$id,"success":true,"command":"$c","body":$body}));
+    answer('{"seq":1,"type":"event","event":"initialized"}') if $c eq "launch";
+    answer('{"seq":1,"type":"event","event":"stopped","body":{"reason":"breakpoint","threadId":7}}') if $c eq "configurationDone";
+}
+"#;
+
+/// T615, T616: a run debugs where the runner's owner said so, in its sandbox,
+/// and what it debugs ends with it and before its work is judged.
+#[test]
+fn t615_a_run_debugs_in_its_sandbox_where_its_runners_owner_says_so() {
+    if no_box() {
+        return;
+    }
+    let s = Studio::with(&format!("{LIMITS}debug yes\n"), &[("lldb-dap", DEBUGGER)]);
+    let run = s.open(&[]);
+    for t in <[String; 2]>::from(s.tools(run)) {
+        assert!(t.contains("Run a program under a debugger"), "{t}");
+        assert!(!t.contains("What the language server"), "{t}");
+    }
+    let begin = |run: i64| {
+        s.sh(
+            run,
+            "printf 'one\\ntwo\\n' > a.c; printf '#!/bin/sh\\n' > prog; chmod +x prog",
+        );
+        let q = json!({ "do": "start", "command": "./prog", "stop_at": ["a.c:2"], "show": ["x"] });
+        let (ok, said) = s.tool(run, "debug", q);
+        assert!(
+            ok && said.contains("stopped: breakpoint"),
+            "{said}\n{}",
+            s.said()
+        );
+        assert!(said.contains("sees nothing, reaches nobody"), "{said}");
+    };
+    begin(run);
+    let (ok, said) = s.tool(run, "finish", json!({ "words": "Looked." }));
+    assert!(ok && said.contains("late.txt"), "{said}\n{}", s.said());
+    s.until_over(run);
+    // Whoever stops it doesn't wait for a tool that waits.
+    let run = s.open(&[]);
+    begin(run);
+    let n = run.to_string();
+    std::thread::scope(|t| {
+        let waits = t.spawn(|| s.tool(run, "debug", json!({ "do": "go", "wait": 600 })));
+        while s.show(run)["said"].as_u64() < Some(3) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let since = Instant::now();
+        let said = s.ada.sc(&["agent", "stop", "--on", "studio", &n]);
+        assert!(
+            said.contains("late.txt") && !said.contains("still changed"),
+            "{said}"
+        );
+        assert!(since.elapsed() < LONG, "{:?}", since.elapsed());
+        waits.join().unwrap();
+    });
+}
+
+/// T615: the same with a debugger that people have, where there is one.
+#[test]
+fn t615_a_real_debugger_works_in_a_run() {
+    let new = |o: std::process::Output| {
+        let said = String::from_utf8_lossy(&o.stdout).into_owned();
+        let first = said.lines().next().unwrap_or_default();
+        let v = first
+            .rsplit(' ')
+            .next()
+            .and_then(|v| v.split('.').next()?.parse::<u32>().ok());
+        v.is_some_and(|v| v >= 14)
+    };
+    let has = |p: &str| std::process::Command::new(p).arg("--version").output().ok();
+    if no_box() || !has("gdb").is_some_and(new) || has("cc").is_none() {
+        eprintln!("NOT RUN: it needs a sandbox, gdb 14 or later, and a C compiler");
+        return;
+    }
+    let s = Studio::new(&format!("{LIMITS}debug yes\n"));
+    let run = s.open(&[]);
+    let c = "#include <stdio.h>\nint main(void) {\n  int n = 41;\n  n++;\n  printf(\"%d\\n\", n);\n  return n;\n}\n";
+    s.tool(run, "file_write", json!({ "path": "a.c", "text": c }));
+    let said = s.sh(run, "cc -g -O0 -o prog a.c && echo built");
+    assert!(said.contains("built"), "{said}");
+    let q = json!({ "do": "start", "command": "./prog", "stop_at": ["a.c:5"], "show": ["n + 1"] });
+    let (ok, said) = s.tool(run, "debug", q);
+    assert!(
+        ok && said.contains("n: int = 42") && said.contains("= 43"),
+        "{said}"
+    );
+    let (ok, said) = s.tool(run, "debug", json!({ "do": "go" }));
+    assert!(ok && said.contains("ended with 42"), "{said}");
+}

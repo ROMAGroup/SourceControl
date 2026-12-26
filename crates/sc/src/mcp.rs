@@ -753,7 +753,7 @@ impl Server {
             // No person is there who could say yes to one: the runner's owner
             // did before, or there is none (T614).
             language: self.away.as_ref().is_none_or(|g| !g.language.is_empty()),
-            debug: self.away.is_none(),
+            debug: self.away.as_ref().is_none_or(|g| g.debug),
             files: self.files,
             web: a.web != Web::Off,
             github: a.github != Github::Off,
@@ -926,7 +926,7 @@ impl Server {
                         if self.run.is_none() {
                             s.limits = self.limits.clone();
                         }
-                        none.insert(Hand::new(s)?)
+                        none.insert(Hand::new(s, self.ending.clone())?)
                     }
                 };
                 if a.get("stop_at").is_some() {
