@@ -10009,6 +10009,41 @@ pub(super) mod stream_tests {
 }
 
 #[cfg(test)]
+mod copy_tests {
+    use super::*;
+
+    /// A copy to test has each file of the commit, or is an error: of two that
+    /// are one file on this disk, only the last would be there.
+    #[test]
+    fn no_file_of_a_copy_is_written_over_another() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("r");
+        fs::create_dir(&root).unwrap();
+        let r = Repo::init(&root).unwrap();
+        let entry = |text: &[u8]| {
+            let full = framed("blob", text);
+            let key = blob_id(text);
+            r.write_in_order(&[(key.clone(), full)]).unwrap();
+            let class = Class::Public;
+            Entry { class, key }
+        };
+        let files = |names: [&str; 2]| -> Snapshot {
+            let both = names.map(|n| (n.to_string(), entry(n.as_bytes())));
+            both.into_iter().collect()
+        };
+        let to = |n: &str| d.path().join(n);
+        r.export(&files(["a", "b"]), &to("1"), None).unwrap();
+        assert_eq!(fs::read(to("1").join("a")).unwrap(), b"a");
+        // As it is where a disk takes both names for one.
+        let again = r.export(&files(["a", "c"]), &to("1"), None);
+        assert!(matches!(again, Err(RepoError::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists));
+        let cases = r.export(&files(["A", "a"]), &to("2"), None);
+        let one = fs::read_dir(to("2")).unwrap().count() == 1;
+        assert_eq!(cases.is_err(), one);
+    }
+}
+
+#[cfg(test)]
 mod checkout_paths_tests {
     use super::check_checkout_paths;
 

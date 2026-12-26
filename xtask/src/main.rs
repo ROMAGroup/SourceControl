@@ -1520,6 +1520,52 @@ mod tests {
         std::fs::remove_dir_all(&at).unwrap();
     }
 
+    /// A file that is there and cannot be read, or not even looked at, is not
+    /// one that is gone: nothing would say that it was not scanned.
+    #[test]
+    fn a_file_that_cannot_be_read_stops_the_scan() {
+        let at = std::env::temp_dir().join(format!("sc-scan-read-{}", std::process::id()));
+        let root = at.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let git = |a: &[&str]| {
+            let c = std::process::Command::new("git")
+                .current_dir(&root)
+                .args(a)
+                .status();
+            assert!(c.unwrap().success(), "{a:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(root.join("a"), "a").unwrap();
+        std::fs::write(root.join("held"), "").unwrap();
+        git(&["add", "."]);
+        assert_eq!(super::copy_to_scan(&root, &at.join("1")).unwrap().len(), 2);
+        // (Permissions do not stop root, who may run this.)
+        std::fs::remove_file(root.join("held")).unwrap();
+        #[cfg(unix)]
+        let held = std::os::unix::net::UnixListener::bind(root.join("held")).unwrap();
+        #[cfg(windows)]
+        let held = std::os::windows::fs::OpenOptionsExt::share_mode(
+            std::fs::OpenOptions::new().write(true).create_new(true),
+            0,
+        )
+        .open(root.join("held"))
+        .unwrap();
+        super::copy_to_scan(&root, &at.join("2")).unwrap_err();
+        drop(held);
+        // A name that this computer cannot look up stops it too.
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(root.join("held")).unwrap();
+            assert_eq!(super::copy_to_scan(&root, &at.join("3")).unwrap().len(), 1);
+            let long = "n".repeat(300);
+            let empty = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+            let entry = format!("100644,{empty},{long}");
+            git(&["update-index", "--add", "--cacheinfo", &entry]);
+            super::copy_to_scan(&root, &at.join("4")).unwrap_err();
+        }
+        std::fs::remove_dir_all(&at).unwrap();
+    }
+
     #[test]
     fn a_file_that_the_scan_passes_over_is_named() {
         let said = r#"{"files":[{"class":"public","findings":[],"more":0,"path":"a","reason":"ok"},{"class":"never","findings":[],"more":0,"path":"b.env","reason":"never"}],"summary":{}}"#;

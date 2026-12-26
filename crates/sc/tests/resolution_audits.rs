@@ -541,6 +541,35 @@ fn t141_a_command_audit_sees_only_what_the_resolution_wrote() {
     assert_eq!(fs::read_to_string(out.join("base")).unwrap(), parent);
 }
 
+/// A red team on a conflict resolution runs the checks with the branch's
+/// held-out tests.
+#[cfg(unix)]
+#[test]
+fn t134_a_red_team_on_a_resolution_has_the_held_out_tests() {
+    let e = repo_with(
+        "check hidden python3 hidden/check.py\nholdout hidden/**\naudit mutants block=medium builtin:mutants\n",
+    );
+    let app = |sum: &str| format!("def add(a, b):\n    return {sum}\n");
+    e.repo.switch("start", None, true, &person("x")).unwrap();
+    let test = "import sys\nsys.path.insert(0, '.')\nfrom app import add\nassert add(2, 3) == 5\n";
+    put(&e.root, "hidden/check.py", test);
+    put(&e.root, "app.py", &app("sum([a, b])"));
+    let start = commit(&e, "start", person("bob")).unwrap();
+    move_main(&e, &start);
+    e.repo.switch("main", None, false, &person("x")).unwrap();
+    let feat = branch(&e, "feat", "app.py", &app("b + a"));
+    let ours = branch(&e, "ours", "app.py", &app("(a + b)"));
+    for tip in [&ours, &feat] {
+        let v = e.repo.verify(tip, "main", None, &person("ci"), None);
+        assert_eq!(v.unwrap().audits.unwrap().blocking, 0);
+    }
+    e.repo.merge("ours", &agent(), None).unwrap();
+    let m = e.repo.merge("feat", &agent(), None).unwrap();
+    assert_eq!(m.outcome, "conflicts");
+    put(&e.root, "app.py", &app("a + b"));
+    commit(&e, "merge feat", agent()).unwrap();
+}
+
 /// The copy an audit of a resolution runs on keeps each unchanged file's
 /// permissions, so a script in it still runs.
 #[cfg(unix)]

@@ -805,6 +805,39 @@ fn rv138_a_held_out_test_is_there_whatever_is_in_its_place() {
     assert_eq!(v.record.held_out, 1);
 }
 
+/// The same in the second run: an original that goes back where a held-out test
+/// is by now does not take its place.
+#[test]
+fn rv138_a_held_out_test_is_there_when_the_originals_are_back() {
+    let t = "assert open('src/value.txt').read() == open('tests/h/value').read()\n";
+    let was = [
+        ("tools/look.py", t),
+        ("src/value.txt", "3"),
+        ("tests/h", "a file"),
+    ];
+    let (e, _bob) = governed("python tools/look.py", &was);
+    let tip = without(&e, &["tests/h"], &[]);
+    // Since then the branch it goes into holds a test out below that name.
+    e.repo.switch("main", None, false, &person("x")).unwrap();
+    e.repo.switch("next", None, true, &person("x")).unwrap();
+    let rules = fs::read_to_string(e.root.join(".sc-governance")).unwrap();
+    fs::remove_file(e.root.join("tests/h")).unwrap();
+    put(&e.root, "tests/h/value", "3");
+    put(
+        &e.root,
+        ".sc-governance",
+        &format!("{rules}holdout tests/h/**\n"),
+    );
+    commit(&e, "next", person("bob")).unwrap();
+    let v = e
+        .repo
+        .verify(&tip, "next", None, &person("ci"), None)
+        .unwrap();
+    assert!(v.record.passed(), "{:?}", v.output);
+    assert_eq!(v.record.restored, ["tests/h"]);
+    assert_eq!(v.record.replay, "passed", "{:?}", v.output);
+}
+
 /// T48/T67: the remote accepts a merge commit whose protected contents
 /// nobody approved, on the strength of an approval given to an earlier,
 /// already merged commit.
