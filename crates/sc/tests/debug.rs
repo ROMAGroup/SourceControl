@@ -113,6 +113,9 @@ impl Desk {
             .env("SC_HOME", self.home())
             .env("SC_PERSON", "ada")
             .env("STAND_IN", self.root())
+            // CI builds the tests without what a debugger reads. A program
+            // that is debugged here is built as anyone's is.
+            .env_remove("CARGO_PROFILE_DEV_DEBUG")
             .stdin(Stdio::null());
         c
     }
