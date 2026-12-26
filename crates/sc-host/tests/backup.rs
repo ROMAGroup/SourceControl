@@ -1,5 +1,8 @@
 //! Backups that can be trusted, and putting one back.
 
+#[path = "hosted/exe.rs"]
+mod exe;
+
 use sc_host::DbError;
 use sc_host::backup::{self, BACKUPS, Keep};
 use sc_host::db::{Db, Settings};
@@ -64,7 +67,7 @@ fn rows(file: &Path) -> Vec<Row> {
 }
 
 fn sc_host(data: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_sc-host"))
+    Command::new(exe::host_exe())
         .arg("--data")
         .arg(data)
         .args(args)
@@ -258,7 +261,7 @@ fn t330_a_backup_killed_at_any_point_leaves_only_whole_ones() {
     })
     .unwrap();
     for round in 0..8u64 {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_sc-host"))
+        let mut child = Command::new(exe::host_exe())
             .arg("--data")
             .arg(&p)
             .args(["db", "backup"])
@@ -344,7 +347,7 @@ fn t330_never_two_backups_at_once() {
     let dir = d.sub(BACKUPS).unwrap();
     let held = sc::lockfile::lock(&dir.join("backup.lock"), LONG).unwrap();
     let second = |wait: &str| {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_sc-host"));
+        let mut c = Command::new(exe::host_exe());
         c.arg("--data").arg(&p).args(["db", "backup"]);
         c.env("SC_LOCK_WAIT", wait).stderr(Stdio::piped());
         c.stdout(Stdio::null()).spawn().unwrap()

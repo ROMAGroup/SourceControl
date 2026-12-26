@@ -2,7 +2,7 @@
 //! else. Every connection has a place, a time limit at every step and a share
 //! of a fixed amount of memory; every request passes [`Conn::may`].
 
-use crate::accounts::{self, AccountError, Permission, Token, Verdict, Who};
+use crate::accounts::{self, AccountError, Permission, SignedIn, Token, Verdict, Who};
 use crate::clock;
 use crate::db::Db;
 use crate::dir::{DataDir, free_space};
@@ -60,6 +60,8 @@ pub struct Settings {
     pub drain: Duration,
     /// How often the certificate files are looked at for a change.
     pub reload: Duration,
+    /// When an agent run is given up.
+    pub runs: crate::runs::Waits,
 }
 
 impl Settings {
@@ -79,6 +81,7 @@ impl Settings {
             floor: 2 << 30,
             drain: Duration::from_secs(30),
             reload: Duration::from_secs(30),
+            runs: crate::runs::Waits::default(),
         }
     }
 }
@@ -91,7 +94,9 @@ pub type Log = dyn Fn(&str) + Send + Sync;
 const ADDRESSES: usize = 100_000;
 /// Largest message before a sign-in, and largest request after it.
 const GREETING: usize = 4 << 10;
-const REQUEST: usize = 256 << 10;
+/// (A message to an agent run's tools, `sync::SAID`, with a backslash before
+/// each letter of it.)
+const REQUEST: usize = 900 << 10;
 const NO_INVITE: &str =
     "this invite does not work: it was used, is too old or was taken back. Ask for a new one";
 /// Blocking work (database, disk) at once.
@@ -132,6 +137,7 @@ pub(crate) struct Host {
     ready: Mutex<Option<(Instant, Ready)>>,
     pub(crate) stopping: watch::Receiver<bool>,
     pub(crate) landers: crate::landing::Landers,
+    pub(crate) runs: crate::runs::Runs,
     began: Instant,
     seen: Seen,
 }
@@ -149,13 +155,13 @@ struct Seen {
 #[derive(Default)]
 struct Seats {
     persons: Mutex<HashMap<i64, Weak<Share>>>,
-    tokens: Mutex<HashMap<i64, (usize, watch::Sender<bool>)>>,
+    tokens: Mutex<HashMap<SignedIn, (usize, watch::Sender<bool>)>>,
 }
 
 /// One connection that is signed in.
 struct Seat {
     all: Arc<Seats>,
-    token: i64,
+    token: SignedIn,
     over: watch::Receiver<bool>,
     payer: Arc<Payer>,
 }
@@ -199,12 +205,12 @@ impl Seats {
         drop(persons);
         let mut tokens = self.tokens.lock().unwrap_or_else(PoisonError::into_inner);
         let one = tokens
-            .entry(w.token)
+            .entry(w.signed_in())
             .or_insert_with(|| (0, watch::channel(false).0));
         one.0 += 1;
         Seat {
             all: self.clone(),
-            token: w.token,
+            token: w.signed_in(),
             over: one.1.subscribe(),
             payer: Arc::new(Payer {
                 share,
@@ -214,12 +220,12 @@ impl Seats {
     }
 
     /// The tokens somebody is signed in with.
-    fn tokens(&self) -> Vec<i64> {
+    fn tokens(&self) -> Vec<SignedIn> {
         let all = self.tokens.lock().unwrap_or_else(PoisonError::into_inner);
         all.keys().copied().collect()
     }
 
-    fn end(&self, token: i64) {
+    fn end(&self, token: SignedIn) {
         let all = self.tokens.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((_, over)) = all.get(&token) {
             over.send_replace(true);
@@ -358,6 +364,7 @@ impl Server {
             ready: Mutex::new(None),
             stopping,
             landers: Default::default(),
+            runs: Default::default(),
             began: Instant::now(),
             seen: Seen::default(),
             dir,
@@ -657,6 +664,9 @@ impl Host {
     async fn look(self: Arc<Host>) {
         loop {
             tokio::time::sleep(LOOK).await;
+            if let Err(e) = self.blocking(Host::end_runs).await {
+                (self.log)(&format!("looking after the agent runs failed: {e}"));
+            }
             let all = self.seats.tokens();
             if all.is_empty() {
                 continue;
@@ -975,7 +985,10 @@ impl Conn {
             Some(t) => self
                 .h
                 .blocking(move |h| {
-                    let who = h.db.read("sign in", |v| accounts::sign_in(v, &t))?;
+                    let who = h.db.read("sign in", |v| match accounts::sign_in(v, &t)? {
+                        Some(w) => Ok(Some(w)),
+                        None => crate::runs::by_pass(v, &t),
+                    })?;
                     if let Some(w) = who.as_ref().filter(|w| w.due()) {
                         let id = w.token;
                         // Only for people to look at; a full queue skips it.
@@ -1148,7 +1161,7 @@ impl Conn {
         let Some(w) = &self.who else {
             return no(FaultKind::SignIn, "sign in first");
         };
-        let (token, name) = (w.token, repository.to_string());
+        let (token, name) = (w.signed_in(), repository.to_string());
         let v = self
             .h
             .blocking(move |h| h.db.read("may", |v| accounts::allow(v, token, &name, need)))
@@ -1201,6 +1214,7 @@ impl Conn {
                 ),
             ));
         };
+        self.in_bounds(s, &ask)?;
         match ask {
             Ask::Health {} => self.say(Kind::Answer, s, &json!({ "ok": true })).await,
             Ask::Ready {} => {
@@ -1329,6 +1343,15 @@ impl Conn {
                 };
                 self.push(s, &repository, a).await
             }
+            ask @ (Ask::RunStart { .. }
+            | Ask::RunLook { .. }
+            | Ask::Runs {}
+            | Ask::RunStop { .. }
+            | Ask::RunAsk { .. }
+            | Ask::RunTake { .. }
+            | Ask::RunBegan { .. }
+            | Ask::RunWork { .. }
+            | Ask::RunOver { .. }) => self.runs(s, ask).await,
             Ask::Finish { .. } => {
                 let f = Fault::new(
                     FaultKind::BadRequest,
@@ -1340,7 +1363,9 @@ impl Conn {
                 let w = self.still(s, |_| true).await?;
                 let r = self
                     .h
-                    .blocking(move |h| h.db.read("repositories", |v| accounts::visible(v, w.token)))
+                    .blocking(move |h| {
+                        h.db.read("repositories", |v| accounts::visible(v, w.signed_in()))
+                    })
                     .await
                     .map_err(|e| self.failed(s, &e))?;
                 let repositories = r
@@ -1351,6 +1376,44 @@ impl Conn {
                     .await
             }
         }
+    }
+
+    /// A runner can take runs, and the pass of a run is good for fetching its
+    /// repository and pushing its branch. Everything else is refused here,
+    /// what is added later too, before anything looks at whose rights it has.
+    fn in_bounds(&self, s: u32, ask: &Ask) -> Result<(), Bye> {
+        let Some(w) = &self.who else { return Ok(()) };
+        let fine = match (&w.run, w.runner) {
+            (Some(_), _) => match ask {
+                Ask::Health {} | Ask::Ready {} | Ask::Refs { .. } => true,
+                Ask::Fetch { sealed, .. } => !sealed,
+                Ask::Push { branch, .. } => w.run.as_ref().is_some_and(|r| r.branch == *branch),
+                _ => false,
+            },
+            (None, true) => matches!(
+                ask,
+                Ask::Health {}
+                    | Ask::Ready {}
+                    | Ask::Renew { .. }
+                    | Ask::Tokens {}
+                    | Ask::Revoke { .. }
+                    | Ask::RunTake { .. }
+                    | Ask::RunBegan { .. }
+                    | Ask::RunWork { .. }
+                    | Ask::RunOver { .. }
+            ),
+            (None, false) => true,
+        };
+        if fine {
+            return Ok(());
+        }
+        let why = "a runner's sign-in is good for taking runs, and a run's for its own branch: nothing else";
+        Err(Bye::No(s, Fault::new(FaultKind::NotAllowed, why)))
+    }
+
+    /// Where the client is, for the record.
+    pub(crate) fn from(&self) -> String {
+        place_name(self.ip)
     }
 
     /// Counts one request against everyone it belongs to.
@@ -1389,12 +1452,12 @@ impl Conn {
     }
 
     /// The account, if its token still works and `also` holds.
-    async fn still(&self, stream: u32, also: impl Fn(&Who) -> bool) -> Result<Who, Bye> {
+    pub(crate) async fn still(&self, stream: u32, also: impl Fn(&Who) -> bool) -> Result<Who, Bye> {
         let fault = |k, t: &str| Bye::No(stream, Fault::new(k, t));
         let Some(w) = &self.who else {
             return Err(fault(FaultKind::SignIn, "sign in first"));
         };
-        let token = w.token;
+        let token = w.signed_in();
         let w = self
             .h
             .blocking(move |h| h.db.read("still", |v| accounts::still(v, token)))

@@ -169,6 +169,9 @@ agents, not for people: `--whole-computer` goes around it, so what an account
 must not read needs the file's own rights too.
 
 ## A harness on another computer
+With a host, no SSH is needed and no account on the computer that does the
+work: [runs.md](runs.md). Without one:
+
 A host that runs the projects ([design.md](design.md#where-it-runs-direction))
 is not where the agent program runs. `sc agent open "TASK"` makes the same
 copy and waits. The harness reaches it with `sc agent mcp --run ID`, joined

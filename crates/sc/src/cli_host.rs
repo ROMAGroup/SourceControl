@@ -204,6 +204,7 @@ fn run_inner(cmd: HostCmd, json: bool, person: Option<&str>) -> Res<ExitCode> {
                 token: token.trim().into(),
                 next: None,
                 client: None,
+                certificate: None,
             };
             k.way()?;
             hosts::change(|all| {

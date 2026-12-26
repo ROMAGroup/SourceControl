@@ -275,6 +275,8 @@ A person is not limited. An agent (`--agent`, `SC_AGENT`, or one started by
 web open                 # off, listed or open
 host docs.rs             # opened by `web listed`; *.example.com for subdomains
 deny-host ads.example    # never opened
+deny-ip 203.0.113.7      # nor any name that leads to this address
+deny-ip own              # nor to one that this computer has at that moment
 github public            # off, public, or account (also what your sign-in sees)
 github-repo ROMAGroup/*  # with `account`: the only repositories it is used for
 ```

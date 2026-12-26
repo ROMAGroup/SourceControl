@@ -1,0 +1,790 @@
+//! A run from end to end, with the real programs: a host, a computer that is
+//! its runner, and a person whose harness is on a third (docs/runs.md; threats
+//! T460 on).
+#![cfg(target_os = "linux")]
+
+mod hosted;
+#[path = "hosted/programs.rs"]
+mod programs;
+
+use hosted::LONG;
+use programs::*;
+use sc::host::Client;
+use sc::hosts::Known;
+use sc::sync::{Ask, RunSaid};
+use serde_json::{Value, json};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::PathBuf;
+use std::process::Child;
+use std::time::{Duration, Instant};
+
+/// What a runner may give here: this container, or CI's machine, has no control
+/// group of its own for it. What limits memory is tested in `group`.
+const LIMITS: &str = "without-limits yes\nas-root yes\nfree-gb 1\ndisk-gb 1\n";
+
+struct Studio {
+    w: World,
+    ada: Computer,
+    box1: Computer,
+    runner: Option<Child>,
+    /// What the runner is started with, before its own name.
+    under: Vec<String>,
+}
+
+impl Drop for Studio {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Whether there is a sandbox to run agents in. Where there must be one
+/// (`SC_TEST_BOX=must`, in CI), a test that would go without fails.
+fn no_box() -> bool {
+    let why = sc::agent::no_box();
+    let must = std::env::var_os("SC_TEST_BOX").is_some_and(|v| v == "must");
+    assert!(why.is_none() || !must, "{why:?}");
+    if let Some(w) = &why {
+        eprintln!("NOT RUN: {w}");
+    }
+    why.is_some()
+}
+
+impl Studio {
+    fn new(limits: &str) -> Studio {
+        Studio::under(limits, vec![])
+    }
+
+    fn under(limits: &str, under: Vec<String>) -> Studio {
+        let w = studio();
+        w.host(&["runner", "add", "box1"]);
+        w.host(&["runs", "allow", "ada", "game"]);
+        let ada = w.computer("ada-pc");
+        ada.joined(&w.invite("ada"));
+        std::fs::create_dir(ada.home.join("game")).unwrap();
+        ada.sc(&["init", "game"]);
+        ada.sc(&["remote", "sc://studio/game"]);
+        ada.write(".sc-visibility", "public **\n");
+        ada.write("hello.txt", "hello\n");
+        ada.write(".sc-env", "build off\ntest grep -q hello hello.txt\n");
+        ada.sc(&["commit", "-m", "first"]);
+        ada.sc(&["push"]);
+        let box1 = w.computer("box1");
+        box1.joined(&w.invite("box1"));
+        std::fs::write(box1.home.join("settings/runner"), limits).unwrap();
+        let mut s = Studio {
+            w,
+            ada,
+            box1,
+            runner: None,
+            under,
+        };
+        s.start();
+        s
+    }
+
+    fn start(&mut self) {
+        let args = ["agent", "runner", "work", "studio"];
+        // It names each of its starts there, once it is at work.
+        let name = || std::fs::read(self.box1.home.join("settings/runner-runs/studio/here")).ok();
+        let (before, until) = (name(), Instant::now() + LONG);
+        let mut c = self.box1.start_under(&self.under, &args, "said");
+        while name() == before {
+            // Whoever opens a run waits for a runner, for ever.
+            let over = c.try_wait().unwrap();
+            assert!(over.is_none() && Instant::now() < until, "{}", self.said());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.runner = Some(c);
+    }
+
+    fn said(&self) -> String {
+        std::fs::read_to_string(self.box1.home.join("said")).unwrap()
+    }
+
+    fn stop(&mut self) {
+        if let Some(mut c) = self.runner.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+
+    fn open(&self, more: &[&str]) -> i64 {
+        let mut a = vec![
+            "agent", "open", "--on", "studio", "--name", "claude", "--json",
+        ];
+        a.extend(more);
+        a.push("mend it");
+        let o = self.ada.attempt(&a);
+        assert!(o.status.success(), "{}\n{}", text(&o), self.said());
+        let r: Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert!(r["briefing"].as_str().unwrap().contains("mend it"));
+        r["run"].as_i64().unwrap()
+    }
+
+    /// One tool of a run: whether it says that it worked, and what.
+    fn tool(&self, run: i64, name: &str, args: Value) -> (bool, String) {
+        let (n, a) = (run.to_string(), args.to_string());
+        let o = self
+            .ada
+            .attempt(&["agent", "tool", "--on", "studio", "--run", &n, name, &a]);
+        (o.status.success(), text(&o))
+    }
+
+    /// What the runner answers to a message that ada's `sc` did not look at.
+    fn past(&self, run: i64, method: &str, params: Value) -> String {
+        let known: Known = serde_json::from_value(self.ada.known()["studio"].clone()).unwrap();
+        let n = self.show(run)["said"].as_u64().unwrap() + 1;
+        let m = json!({ "jsonrpc": "2.0", "id": n, "method": method, "params": params });
+        let text = m.to_string();
+        let ask = Ask::RunAsk { run, n, text };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let token = Some(known.token.clone());
+            let mut c = Client::through(&known.way().unwrap(), token).await.unwrap();
+            let until = Instant::now() + LONG;
+            loop {
+                if let Some(t) = c.ask::<RunSaid>(&ask).await.unwrap().text {
+                    return t;
+                }
+                assert!(Instant::now() < until);
+            }
+        })
+    }
+
+    fn sh(&self, run: i64, command: &str) -> String {
+        self.tool(run, "run", json!({ "command": command })).1
+    }
+
+    fn show(&self, run: i64) -> Value {
+        let n = run.to_string();
+        let o = self
+            .ada
+            .sc(&["agent", "show", "--on", "studio", &n, "--json"]);
+        serde_json::from_str(&o).unwrap()
+    }
+
+    fn until_over(&self, run: i64) -> Value {
+        let until = Instant::now() + LONG;
+        loop {
+            let r = self.show(run);
+            if r["state"] == "over" {
+                return r;
+            }
+            assert!(Instant::now() < until, "{r}\n{}", self.said());
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    /// What the runner says it keeps, from the folder on whose run is `whose`.
+    fn kept(&self, whose: &str) -> String {
+        let until = Instant::now() + LONG;
+        loop {
+            let all = self.box1.sc(&["agent", "runner", "kept"]);
+            if let Some(i) = all.find(whose) {
+                let from = all[..i].trim_end().rfind('\n').map_or(0, |n| n + 1);
+                return all[from..].into();
+            }
+            assert!(Instant::now() < until, "{all}\n{}", self.said());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn runs(&self) -> PathBuf {
+        self.box1.home.join("settings/runner-runs/studio/runs")
+    }
+}
+
+#[test]
+fn an_agent_works_on_the_runner_and_its_work_comes_home() {
+    if no_box() {
+        return;
+    }
+    let s = Studio::new(LIMITS);
+    let run = s.open(&[]);
+    let (ok, said) = s.tool(run, "file_read", json!({ "path": "hello.txt" }));
+    assert!(ok && said.contains("hello"), "{said}");
+    let (ok, said) = s.tool(
+        run,
+        "file_write",
+        json!({ "path": "more.txt", "text": "from there\n" }),
+    );
+    assert!(ok, "{said}");
+    assert!(
+        s.sh(run, "echo $((6 * 7)); cat more.txt")
+            .contains("42\nfrom there")
+    );
+    // Work that does not pass is not taken, and a tool that fails is no end.
+    s.sh(run, "mv hello.txt away.txt");
+    let (ok, said) = s.tool(run, "finish", json!({ "words": "Done." }));
+    assert!(!ok && said.contains("not finished"), "{said}");
+    s.sh(run, "mv away.txt hello.txt");
+    let (ok, said) = s.tool(run, "file_read", json!({ "path": "none.txt" }));
+    assert!(!ok, "{said}");
+    let (ok, said) = s.tool(run, "finish", json!({ "words": "Added a file." }));
+    assert!(
+        ok && said.contains("Your work is on agent/claude-r"),
+        "{said}"
+    );
+    assert!(said.contains("test passed"), "{said}");
+    let r = s.until_over(run);
+    assert_eq!(r["end"]["outcome"], "done", "{r}");
+    let branch = r["branch"].as_str().unwrap();
+    s.ada.sc(&["pull", branch]);
+    let log = s.ada.sc(&["log", branch]);
+    assert!(log.contains("claude") && log.contains("ada"), "{log}");
+    // Nothing of it is left there.
+    let until = Instant::now() + LONG;
+    while std::fs::read_dir(s.runs()).unwrap().next().is_some() {
+        assert!(Instant::now() < until, "its folder stays");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Programs on this computer with `what` as one of their arguments.
+fn alive(what: &str) -> usize {
+    let all = std::fs::read_dir("/proc").unwrap().flatten();
+    all.filter_map(|p| std::fs::read(p.path().join("cmdline")).ok())
+        .filter(|c| c.split(|b| *b == 0).any(|arg| arg == what.as_bytes()))
+        .count()
+}
+
+/// The ids of programs in a folder below `at` with these arguments alone.
+fn programs(last: &[&str], at: &std::path::Path) -> Vec<String> {
+    let all = std::fs::read_dir("/proc").unwrap().flatten();
+    all.filter(|p| {
+        let line = std::fs::read(p.path().join("cmdline")).unwrap_or_default();
+        let line = String::from_utf8_lossy(&line).into_owned();
+        let args: Vec<_> = line.trim_end_matches('\0').split('\0').collect();
+        let here = std::fs::read_link(p.path().join("cwd")).is_ok_and(|d| d.starts_with(at));
+        here && args.len() == last.len() + 1 && args.ends_with(last)
+    })
+    .map(|p| p.file_name().to_string_lossy().into_owned())
+    .collect()
+}
+
+/// Those programs and what started them, for a failure.
+fn tree(what: &str) -> String {
+    let o = std::process::Command::new("ps")
+        .args(["-eo", "pid,ppid,args"])
+        .output();
+    let all = String::from_utf8_lossy(&o.unwrap().stdout).into_owned();
+    all.lines()
+        .filter(|l| l.contains(what) || l.contains("agent runner"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn gone(what: &str) {
+    let until = Instant::now() + LONG;
+    while alive(what) > 0 {
+        assert!(Instant::now() < until, "{what} goes on: {}", tree(what));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Starts a program that ends by itself only after hours. Its number of
+/// seconds names it.
+fn linger(s: &Studio, run: i64, seconds: &str) {
+    let c = format!("setsid nohup sleep {seconds} & sleep {seconds}");
+    let (ok, said) = s.tool(run, "run", json!({ "command": c, "wait": 1 }));
+    assert!(ok && said.contains("running"), "{said}");
+    assert!(alive(seconds) > 0);
+}
+
+/// T467: what a run starts reaches nothing of the runner: not its sign-in, not
+/// the host, not another run; and nothing of it is left.
+#[test]
+fn t467_a_hostile_run_gets_nothing_of_its_runner() {
+    if no_box() {
+        return;
+    }
+    let s = Studio::new(LIMITS);
+    let other = s.open(&[]);
+    assert!(
+        s.sh(other, "echo secret-of-the-other > mine.txt; echo ok")
+            .contains("ok")
+    );
+    let run = s.open(&[]);
+    let home = s.box1.home.join("settings");
+    let token = s.box1.known()["studio"]["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for (what, command) in [
+        ("its sign-in", format!("cat {}/hosts.json", home.display())),
+        (
+            "its folder",
+            format!(
+                "find {} 2>/dev/null | head -50; grep -rs sct_ {0}",
+                home.display()
+            ),
+        ),
+        (
+            "others",
+            format!(
+                "find / -name mine.txt 2>/dev/null; grep -rs secret-of-the {}",
+                s.w.root.display()
+            ),
+        ),
+        (
+            "the host's data",
+            format!("ls {}", s.w.root.join("data").display()),
+        ),
+        (
+            "other programs",
+            "cat /proc/*/environ /proc/*/cmdline 2>/dev/null | tr '\\0' '\\n'".into(),
+        ),
+        ("its settings", "env".into()),
+    ] {
+        let said = s.sh(run, &command);
+        for bad in [
+            token.as_str(),
+            "secret-of-the-other",
+            "mine.txt",
+            "host.db",
+            "hosts.json\n",
+            "SC_HOME",
+        ] {
+            let asked = command.contains(bad.trim());
+            assert!(asked || !said.contains(bad), "{what}: {bad:?} in {said}");
+        }
+        assert!(!said.contains("sct_"), "{what}: {said}");
+    }
+    // Nobody there can say yes to a language server, so it has none. A harness
+    // that asks anyway, past what the `sc` here would send, hears so there.
+    let said = s.past(run, "tools/list", json!({}));
+    let has = |name: &str| said.contains(&format!("\"name\":\"{name}\""));
+    assert!(has("run") && !has("language") && !has("debug"), "{said}");
+    for (name, arguments) in [
+        ("language", json!({ "path": "hello.txt" })),
+        ("debug", json!({ "do": "look" })),
+    ] {
+        let it = json!({ "name": name, "arguments": arguments });
+        let said = s.past(run, "tools/call", it);
+        assert!(said.contains("there is no tool called"), "{name}: {said}");
+    }
+    // Nor do the programs that handle its files for it, outside the sandbox:
+    // should one of them be talked into something, there is nothing to find.
+    let its = programs(&["agent", "runner", "one"], &home);
+    assert_eq!(its.len(), 2, "{its:?}");
+    let of = |pid: &str, what: &str| {
+        let link = std::fs::read_link(format!("/proc/{pid}/{what}"));
+        link.unwrap_or_else(|e| panic!("{pid} {what}: {e}"))
+    };
+    let runner = s.runner.as_ref().unwrap().id().to_string();
+    for pid in its {
+        // Nor could it make its way there: it has no rights, not even in a
+        // user namespace of its own. (31 is CAP_SETFCAP, for root's sandbox.)
+        assert_ne!(of(&pid, "ns/user"), of(&runner, "ns/user"));
+        let is = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        for which in ["CapEff:", "CapPrm:", "CapBnd:", "CapInh:"] {
+            let r = is.lines().find_map(|l| l.strip_prefix(which)).unwrap();
+            let r = u64::from_str_radix(r.trim(), 16).unwrap();
+            assert_eq!(r & !(1 << 31), 0, "{which} {r:x}");
+        }
+        let seen = PathBuf::from(format!("/proc/{pid}/root{}", home.display()));
+        assert!(seen.is_dir() && !seen.join("hosts.json").exists());
+        let runs = std::fs::read_dir(seen.join("runner-runs/studio/runs")).unwrap();
+        let runs: Vec<_> = runs.map(|r| r.unwrap().path()).collect();
+        assert_eq!(runs.len(), 1, "its own and no other's");
+        // And of its own only what the runner itself never opens.
+        let its = std::fs::read_dir(&runs[0]).unwrap();
+        let its: Vec<_> = its.map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(its, ["in"]);
+    }
+    assert!(home.join("hosts.json").exists());
+    // What it may reach is less than the owner's limits by the host and this
+    // computer, whatever name leads there.
+    let own = std::fs::read_to_string(
+        s.runs()
+            .join(run.to_string())
+            .join("in")
+            .join("home/access"),
+    )
+    .unwrap();
+    assert!(own.contains("deny-ip own\n"), "{own}");
+    // Neither the host nor anybody else on that computer's own network.
+    let port = s.w.port;
+    let said = s.sh(
+        run,
+        &format!("bash -c 'exec 3<>/dev/tcp/127.0.0.1/{port}' && echo got-there || echo no-way"),
+    );
+    assert!(
+        said.contains("no-way") && !said.contains("got-there\n"),
+        "{said}"
+    );
+    // It changes nothing there.
+    let bad = home.join("runner-runs/studio/planted");
+    s.sh(run, &format!("mkdir -p {0}; echo x > {0}/x", bad.display()));
+    assert!(!bad.exists());
+    // Folders in folders, more than many programs can remove.
+    let said = s.sh(
+        run,
+        "perl -e 'for (1..3000) { mkdir \"d\"; chdir \"d\" or die } print \"3000 deep\"'",
+    );
+    assert!(said.contains("3000 deep"), "{said}");
+    linger(&s, run, "76543");
+    let n = run.to_string();
+    let o = s
+        .ada
+        .sc(&["agent", "stop", "--on", "studio", &n, "--discard"]);
+    assert!(o.contains("over"), "{o}");
+    gone("76543");
+    let dir = s.runs().join(&n);
+    let until = Instant::now() + LONG;
+    while dir.exists() {
+        assert!(Instant::now() < until, "its folder stays");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let o = s.ada.attempt(&["pull", &format!("agent/claude-r{run}")]);
+    assert!(!o.status.success(), "its work was to go");
+    // The other never noticed.
+    assert!(s.sh(other, "cat mine.txt").contains("secret-of-the-other"));
+    let (ok, said) = s.tool(run, "run", json!({ "command": "true" }));
+    assert!(!ok && said.contains("over"), "{said}");
+}
+
+/// T468: a run that takes too much ends whole, and so does one whose program,
+/// the one between the runner and its commands, doesn't hear that it should.
+#[test]
+fn t468_a_run_that_does_not_end_by_itself_is_ended_by_force() {
+    if no_box() {
+        return;
+    }
+    let s = Studio::new(LIMITS);
+    let run = s.open(&[]);
+    linger(&s, run, "76007");
+    let one = programs(&["agent", "runner", "one"], &s.box1.home);
+    let asleep = std::process::Command::new("kill")
+        .args(["-STOP", &one[0]])
+        .status();
+    assert!(asleep.unwrap().success() && one.len() == 1, "{one:?}");
+    let n = run.to_string();
+    s.ada
+        .sc(&["agent", "stop", "--on", "studio", &n, "--discard"]);
+    gone("76007");
+    let left = || programs(&["agent", "runner", "one"], &s.box1.home);
+    let until = Instant::now() + LONG;
+    while !left().is_empty() {
+        assert!(Instant::now() < until, "it goes on itself: {:?}", left());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // More than it may take of the disk.
+    let run = s.open(&[]);
+    linger(&s, run, "76002");
+    s.sh(run, "fallocate -l 1200M big");
+    let r = s.until_over(run);
+    assert!(r["end"]["words"].as_str().unwrap().contains("disk"), "{r}");
+    gone("76002");
+}
+
+/// T468: a run ends with the right to it, and with its runner; and what a
+/// person ends keeps its work.
+#[test]
+fn t468_a_run_ends_with_all_that_it_started() {
+    if no_box() {
+        return;
+    }
+    let mut s = Studio::new(LIMITS);
+    // Stopped: as it is, judged by nothing.
+    let run = s.open(&[]);
+    linger(&s, run, "76001");
+    s.sh(run, "echo half > half.txt; rm hello.txt");
+    let n = run.to_string();
+    let o = s.ada.sc(&["agent", "stop", "--on", "studio", &n]);
+    assert!(o.contains("stopped"), "{o}");
+    gone("76001");
+    s.ada.sc(&["pull", &format!("agent/claude-r{run}")]);
+    s.ada.sc(&["switch", &format!("agent/claude-r{run}")]);
+    assert!(s.ada.has("half.txt") && !s.ada.has("hello.txt"));
+    s.ada.sc(&["switch", "main"]);
+    // Its person may not any more.
+    let run = s.open(&[]);
+    linger(&s, run, "76003");
+    s.sh(run, "echo not-hers-any-more > late.txt");
+    s.w.host(&["runs", "forbid", "ada", "game"]);
+    let r = s.until_over(run);
+    assert!(r["why"].as_str().unwrap().contains("right"), "{r}");
+    gone("76003");
+    // What was done is on no branch, and the runner's owner has it.
+    let o = s.ada.attempt(&["pull", &format!("agent/claude-r{run}")]);
+    assert!(!o.status.success(), "{}", text(&o));
+    let kept = s.kept(&format!("run {run} for ada in game"));
+    assert!(kept.contains("the host ended it"), "{kept}");
+    let at = kept.lines().next().unwrap();
+    let work = PathBuf::from(at)
+        .join("in")
+        .join(format!("home/agents/claude-r{run}/work/late.txt"));
+    let work = std::fs::read_to_string(&work).unwrap_or_else(|e| {
+        let o = std::process::Command::new("find")
+            .args([at, "-maxdepth", "5"])
+            .output();
+        panic!("{}: {e}\n{}", work.display(), text(&o.unwrap()))
+    });
+    assert_eq!(work, "not-hers-any-more\n");
+    s.w.host(&["runs", "allow", "ada", "game"]);
+    // Its runner is killed: nothing goes on there, and the next one knows.
+    let run = s.open(&[]);
+    linger(&s, run, "76004");
+    s.stop();
+    gone("76004");
+    s.start();
+    let r = s.until_over(run);
+    assert!(r["why"].as_str().unwrap().contains("anew"), "{r}");
+    // With the program between them, which would have ended its commands.
+    let run = s.open(&[]);
+    linger(&s, run, "76006");
+    let one = programs(&["agent", "runner", "one"], &s.box1.home);
+    let runner = s.runner.as_ref().unwrap().id().to_string();
+    let killed = std::process::Command::new("kill")
+        .args(["-9", &runner])
+        .args(&one)
+        .status();
+    assert!(killed.unwrap().success());
+    s.stop();
+    s.start();
+    s.until_over(run);
+    gone("76006");
+    let run = s.open(&[]);
+    // The host is away for a moment: the run goes on, and nothing twice.
+    s.sh(run, "echo once >> times");
+    s.w.stop();
+    s.w.run();
+    assert!(s.sh(run, "cat times; echo end").contains("once\nend"));
+    // A runner that is asked to stop brings all home first.
+    linger(&s, run, "76005");
+    let mut c = s.runner.take().unwrap();
+    let done = std::process::Command::new("kill")
+        .arg(c.id().to_string())
+        .status();
+    assert!(
+        done.unwrap().success() && c.wait().unwrap().success(),
+        "{}",
+        s.said()
+    );
+    let r = s.until_over(run);
+    assert!(r["end"]["commit"].is_string(), "{r}");
+    gone("76005");
+}
+
+/// T462: a program of a run that got loose can write whatever is in the run's
+/// folder. The runner follows no link that is there.
+#[test]
+fn t462_a_runner_follows_no_link_in_the_folder_of_a_run() {
+    if no_box() {
+        return;
+    }
+    let s = Studio::new(LIMITS);
+    let run = s.open(&[]);
+    linger(&s, run, "76201");
+    let home = s.box1.home.join("settings");
+    let its = s.runs().join(run.to_string()).join("in");
+    // What the runner has, and nobody else: files, and a folder that looks
+    // like one that it clears.
+    let own = home.join("own");
+    for d in ["x/tmp", "x/repo", "x/cache"] {
+        std::fs::create_dir_all(own.join(d)).unwrap();
+        std::fs::write(own.join(d).join("f"), "mine").unwrap();
+    }
+    std::fs::write(home.join("one-line"), "secret-of-the-runner").unwrap();
+    let hosts = std::fs::read_to_string(home.join("hosts.json")).unwrap();
+    let link = |to: &std::path::Path, name: &str| {
+        let at = its.join(name);
+        if at.exists() {
+            std::fs::rename(&at, its.join(name.replace('/', "-") + ".was")).unwrap();
+        }
+        std::os::unix::fs::symlink(to, at).unwrap();
+    };
+    link(&home.join("one-line"), "errors.log");
+    link(&home.join("hosts.json"), "about.txt");
+    link(&own, "way");
+    link(&own, "copy");
+    link(&own, "home/agents");
+    let one = programs(&["agent", "runner", "one"], &home);
+    assert_eq!(one.len(), 1, "{one:?}");
+    let killed = std::process::Command::new("kill")
+        .args(["-9", &one[0]])
+        .status();
+    assert!(killed.unwrap().success());
+    let r = s.until_over(run);
+    assert_eq!(r["end"]["outcome"], "failed", "{r}");
+    assert!(!r.to_string().contains("secret-of-the-runner"), "{r}");
+    // Killed by force, it leaves its commands no longer than this either.
+    gone("76201");
+    s.kept(&format!("run {run} for ada in game"));
+    assert_eq!(
+        std::fs::read_to_string(home.join("hosts.json")).unwrap(),
+        hosts
+    );
+    assert_eq!(
+        std::fs::read_to_string(home.join("one-line")).unwrap(),
+        "secret-of-the-runner"
+    );
+    for d in ["x/tmp", "x/repo", "x/cache"] {
+        assert!(own.join(d).join("f").exists(), "{d}");
+    }
+    // It goes on.
+    let run = s.open(&[]);
+    assert!(s.sh(run, "echo $((6 * 7))").contains("42"));
+}
+
+/// A run that cannot begin says why, and leaves nothing.
+#[test]
+fn a_run_that_cannot_begin_says_why() {
+    if no_box() {
+        return;
+    }
+    let s = Studio::new(LIMITS);
+    // Nobody but the program there looks for this.
+    let task = format!("Upload it with AKIA{}", "Q3EGRZ5XWPLM7NVT");
+    let o = s.ada.attempt(&["agent", "open", "--on", "studio", &task]);
+    let said = text(&o);
+    assert_eq!(o.status.code(), Some(1), "{said}");
+    assert!(said.contains("failed") && said.contains("secret"), "{said}");
+    let until = Instant::now() + LONG;
+    while std::fs::read_dir(s.runs()).unwrap().next().is_some() {
+        assert!(Instant::now() < until, "its folder stays");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The harness speaks MCP with a program here.
+#[test]
+fn a_harness_has_the_tools_of_a_run_elsewhere() {
+    if no_box() {
+        return;
+    }
+    let s = Studio::new(LIMITS);
+    let run = s.open(&["--confined"]).to_string();
+    let lines = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": "two", "method": "tools/list"}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "file_write", "arguments": {"path": "a.txt", "text": "\"".repeat(190 << 10)}}}),
+        json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {"name": "file_write", "arguments": {"path": "b.txt", "text": "x".repeat(500 << 10)}}}),
+        json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": {"name": "finish", "arguments": {"words": "Done."}}}),
+    ];
+    let all: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    let o = s.ada.try_with(
+        &[],
+        &all,
+        &["agent", "mcp", "--on", "studio", "--run", &run],
+    );
+    let said = String::from_utf8(o.stdout.clone()).unwrap();
+    let v: Vec<Value> = said
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(v.len(), 5, "{}", text(&o));
+    assert_eq!((&v[0]["id"], &v[1]["id"]), (&json!(1), &json!("two")));
+    let tools = v[1]["result"]["tools"].as_array().unwrap();
+    let has = |n: &str| tools.iter().any(|t| t["name"] == n);
+    assert!(has("file_write") && !has("run"), "confined: {}", v[1]);
+    assert_eq!(v[2]["result"]["isError"], false);
+    let said = |i: usize| v[i]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(v[3]["result"]["isError"] == true && said(3).contains("400 KB"));
+    for i in [2, 4] {
+        assert!(said(i).starts_with("Text from the computer that this run is on."));
+    }
+    let end = said(4);
+    assert!(end.contains("The run is over") && v[4]["id"] == 5, "{end}");
+}
+
+/// T468: beside a host only where its owner says so, and where it is tried that
+/// the runner's user has nothing of it.
+#[test]
+fn t468_a_runner_beside_a_host_has_to_show_that_it_cannot_reach_it() {
+    if no_box() {
+        return;
+    }
+    let s = Studio::new(LIMITS);
+    let check = |env: &[(&str, &str)], more: &str| {
+        let own = s.box1.home.join("settings/runner");
+        std::fs::write(own, format!("{LIMITS}{more}")).unwrap();
+        let o = s.box1.try_with(env, "", &["agent", "runner", "check"]);
+        (o.status.success(), text(&o))
+    };
+    let (ok, said) = check(&[], "");
+    assert!(ok, "{said}");
+    // As root it says so each time it starts, and without that line it doesn't.
+    if std::fs::metadata("/proc/self").unwrap().uid() == 0 {
+        assert!(s.said().contains("as-root yes"), "{}", s.said());
+        let (ok, said) = check(&[], "as-root no\n");
+        assert!(!ok && said.contains("root user"), "{said}");
+    }
+    let data = s.w.root.join("data").display().to_string();
+    let (ok, said) = check(&[("SC_HOST_DATA", &data)], "");
+    assert!(
+        !ok && said.contains("a host (sc-host) is on this"),
+        "{said}"
+    );
+    // This user can read it, and it is on the same disk.
+    let (ok, said) = check(&[], &format!("beside-host {data}\n"));
+    assert!(!ok && said.contains("this user can read"), "{said}");
+    assert!(said.contains("on the same disk"), "{said}");
+    // Whoever becomes root by asking could read it, too.
+    let at = s.box1.home.join("bin");
+    std::fs::create_dir(&at).unwrap();
+    let sudo = at.join("sudo");
+    std::fs::write(&sudo, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", at.display(), std::env::var("PATH").unwrap());
+    let (ok, said) = check(&[("PATH", &path)], &format!("beside-host {data}\n"));
+    assert!(!ok && said.contains("become root"), "{said}");
+}
+
+/// T467: memory and processes, in a control group of this test's own. CI gives
+/// it one, by the command in `SC_TEST_GROUP`; elsewhere there may be `none`.
+#[test]
+fn t467_one_run_never_takes_the_whole_computer() {
+    if no_box() {
+        return;
+    }
+    let under = std::env::var("SC_TEST_GROUP").unwrap_or_default();
+    if under.is_empty() || under == "none" {
+        // In CI nobody would notice that it did nothing.
+        let must = std::env::var_os("SC_TEST_BOX").is_some_and(|v| v == "must");
+        assert!(
+            !must || under == "none",
+            "SC_TEST_GROUP has to say how to get a control group, or `none`"
+        );
+        eprintln!("NOT RUN: SC_TEST_GROUP names no way to a control group");
+        return;
+    }
+    let under = under.split_whitespace().map(Into::into).collect();
+    let mut s = Studio::under("memory-gb 1\nprocesses 200\nfree-gb 1\n", under);
+    let (run, other) = (s.open(&[]), s.open(&[]));
+    let said = s.sh(
+        run,
+        "perl -e '$x = \"a\" x 3_000_000_000; print \"got \", \"it all\"'",
+    );
+    assert!(!said.contains("got it all"), "{said}");
+    let bomb = "perl -e 'for (1..1000) { my $p = fork; if (!defined $p) { print \"no more after $_\\n\"; last } if (!$p) { sleep 60; exit } }'";
+    let said = s.sh(run, bomb);
+    let n = said
+        .split("no more after ")
+        .nth(1)
+        .and_then(|t| t.split_whitespace().next());
+    let n: u32 = n.unwrap_or_else(|| panic!("{said}")).parse().unwrap();
+    assert!(n < 200, "{n}");
+    // Both runs go on.
+    for r in [run, other] {
+        assert!(s.sh(r, "echo $((40 + 2))").contains("42"));
+    }
+    linger(&s, run, "76101");
+    linger(&s, other, "76102");
+    s.w.host(&["runs", "off"]);
+    gone("76101");
+    gone("76102");
+    // Killed, it leaves nothing: its next start ends what is in its groups.
+    s.w.host(&["runs", "allow", "ada", "game"]);
+    let run = s.open(&[]);
+    linger(&s, run, "76103");
+    s.stop();
+    s.start();
+    s.until_over(run);
+    gone("76103");
+}

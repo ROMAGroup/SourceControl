@@ -5,11 +5,13 @@
 
 use crate::cli_outside::describe;
 use crate::cli_repo::{Who, vault_opt};
+use crate::{cli_runner, cli_runs};
 use clap::{Subcommand, ValueEnum};
 use sc::access::{self, Access, Github, Web, clean_line};
-use sc::agent::{self, Ask, Closed, Outcome, Run};
+use sc::agent::{self, Ask, Closed, Ending, Outcome, Run};
 use sc::env::Local;
 use sc::repo::{Repo, utc_time};
+use sc::sync::RunWish;
 use serde_json::json;
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -76,7 +78,7 @@ pub struct HowArgs {
     env: Vec<String>,
 }
 
-fn read_task(task: Option<&str>) -> std::io::Result<String> {
+pub(crate) fn read_task(task: Option<&str>) -> std::io::Result<String> {
     match task {
         Some("-") | None => {
             let mut t = String::new();
@@ -105,6 +107,7 @@ fn ask_of(
     let l = Local::load(repo.root())?;
     let model = Some(l.setting("agent.model").to_string()).filter(|m| !m.is_empty());
     Ok(Ask {
+        id: None,
         harness,
         task,
         model: who.by().model.or(model),
@@ -125,6 +128,53 @@ fn ask_of(
         limit: Duration::from_secs_f64(l.setting("agent.minutes").parse::<f64>()? * 60.0),
         env: how.env,
         project_settings: false,
+    })
+}
+
+/// What to ask a host for. What is about this computer means nothing there.
+fn wish_of(
+    agent: String,
+    task: String,
+    how: HowArgs,
+    minutes: Option<u32>,
+    who: &Who,
+) -> Result<RunWish, String> {
+    let own = [
+        (how.whole_computer, "--whole-computer"),
+        (!how.see.is_empty(), "--see"),
+        (!how.write.is_empty(), "--write"),
+        (how.with_private, "--with-private"),
+        (!how.env.is_empty(), "--env"),
+    ];
+    if let Some((_, n)) = own.iter().find(|(is, _)| *is) {
+        return Err(format!(
+            "{n} is for runs on this computer: a run on a host's runner never gets it (docs/runs.md)"
+        ));
+    }
+    Ok(RunWish {
+        task,
+        agent,
+        model: who.by().model,
+        from: how.from,
+        confined: how.confined,
+        web: how.web.map(|w| {
+            match w {
+                WebArg::Off => "off",
+                WebArg::Listed => "listed",
+                WebArg::Open => "open",
+            }
+            .into()
+        }),
+        github: how.github.map(|g| {
+            match g {
+                GithubArg::Off => "off",
+                GithubArg::Public => "public",
+                GithubArg::Account => "account",
+            }
+            .into()
+        }),
+        hosts: how.hosts,
+        minutes,
     })
 }
 
@@ -173,6 +223,14 @@ pub enum AgentCmd {
         /// What to call the agent.
         #[arg(long, default_value = "remote")]
         name: String,
+        /// Not on this computer but on a runner of a host you joined, through
+        /// your sign-in to it (docs/runs.md). The repository: the one that
+        /// this folder is a copy of, or HOST/NAME.
+        #[arg(long, value_name = "HOST")]
+        on: Option<String>,
+        /// With --on: end it after so many minutes.
+        #[arg(long, requires = "on")]
+        minutes: Option<u32>,
         #[command(flatten)]
         how: HowArgs,
         #[arg(long)]
@@ -196,6 +254,12 @@ pub enum AgentCmd {
     /// Stop a run now. What it had done so far is brought to its branch.
     Stop {
         run: String,
+        /// The run is on a runner of this joined host (docs/runs.md).
+        #[arg(long, value_name = "HOST")]
+        on: Option<String>,
+        /// With --on: throw its work away.
+        #[arg(long, requires = "on")]
+        discard: bool,
         #[arg(long)]
         json: bool,
     },
@@ -205,6 +269,9 @@ pub enum AgentCmd {
     Tool {
         #[arg(long)]
         run: Option<String>,
+        /// The run is on a runner of this joined host (docs/runs.md).
+        #[arg(long, value_name = "HOST")]
+        on: Option<String>,
         name: Option<String>,
         #[arg(default_value = "{}")]
         args: String,
@@ -214,12 +281,18 @@ pub enum AgentCmd {
         /// Those of every repository.
         #[arg(long)]
         all: bool,
+        /// Yours on the runners of this joined host (docs/runs.md).
+        #[arg(long, value_name = "HOST")]
+        on: Option<String>,
         #[arg(long)]
         json: bool,
     },
     /// One run: what was asked, what it did, what it reached.
     Show {
         run: String,
+        /// The run is on a runner of this joined host (docs/runs.md).
+        #[arg(long, value_name = "HOST")]
+        on: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -251,6 +324,10 @@ pub enum AgentCmd {
         #[arg(long)]
         print: bool,
     },
+    /// Let this computer run agents that people start through a host's
+    /// sign-in, from wherever they are (docs/runs.md). Linux only.
+    #[command(subcommand)]
+    Runner(cli_runner::RunnerCmd),
     /// Waits for the `sc` that runs an agent, to end the agent's programs
     /// should that one be stopped. `sc agent run` starts this itself.
     #[command(hide = true)]
@@ -263,6 +340,9 @@ pub enum AgentCmd {
     Mcp {
         #[arg(long)]
         run: Option<String>,
+        /// The run is on a runner of this joined host (docs/runs.md).
+        #[arg(long, value_name = "HOST")]
+        on: Option<String>,
         /// Also tools for files, for a harness on another computer.
         #[arg(long)]
         files: bool,
@@ -277,7 +357,7 @@ pub enum AgentCmd {
 
 /// Progress, for whoever watches. Nobody watching (`| head -1`, a closed
 /// terminal) is no reason to stop, as `eprintln!` would.
-fn note(s: &str) {
+pub(crate) fn note(s: &str) {
     let _ = writeln!(std::io::stderr(), "{s}");
 }
 
@@ -286,13 +366,13 @@ fn say(s: &str) {
     let _ = writeln!(std::io::stdout(), "{s}");
 }
 
-type Res = Result<ExitCode, Box<dyn std::error::Error>>;
+pub(crate) type Res = Result<ExitCode, Box<dyn std::error::Error>>;
 
 fn here() -> Result<Repo, Box<dyn std::error::Error>> {
     Ok(Repo::discover(&std::env::current_dir()?)?)
 }
 
-fn asked_access(
+pub(crate) fn asked_access(
     web: Option<WebArg>,
     hosts: &[String],
     github: Option<GithubArg>,
@@ -319,7 +399,7 @@ fn asked_access(
     Ok(a)
 }
 
-fn outcome_text(o: Outcome) -> &'static str {
+pub(crate) fn outcome_text(o: Outcome) -> &'static str {
     match o {
         Outcome::Running => "running",
         Outcome::Done => "done",
@@ -498,6 +578,19 @@ pub fn agent(cmd: AgentCmd, who: &Who) -> Res {
             name,
             how,
             json,
+            on: Some(on),
+            minutes,
+        } => {
+            let wish = wish_of(name, read_task(task.as_deref())?, how, minutes, who)?;
+            return cli_runs::open(&on, wish, json);
+        }
+        AgentCmd::Open {
+            task,
+            name,
+            how,
+            json,
+            on: None,
+            minutes: _,
         } => {
             let repo = here()?;
             let v = if how.with_private { vault_opt()? } else { None };
@@ -508,7 +601,11 @@ pub fn agent(cmd: AgentCmd, who: &Who) -> Res {
                 how,
                 who,
             )?;
-            let (r, words) = agent::open(&repo, &ask, &who.by(), v.as_ref(), &mut |s| {
+            let agent::Opened {
+                run: r,
+                briefing: words,
+                ..
+            } = agent::open(&repo, &ask, &who.by(), v.as_ref(), &mut |s| {
                 note(&format!("  {s}"));
             })?;
             if json {
@@ -530,7 +627,12 @@ pub fn agent(cmd: AgentCmd, who: &Who) -> Res {
             let was = agent::read(&run)?;
             let v = if was.private { vault_opt()? } else { None };
             let repo = Repo::open(&was.repo)?;
-            let c = agent::close(&repo, &run, &words, v.as_ref(), anyway, discard, &mut |s| {
+            let how = match (anyway, discard) {
+                (_, true) => Ending::Discard,
+                (true, _) => Ending::Anyway,
+                _ => Ending::Judged,
+            };
+            let c = agent::close(&repo, &run, &words, v.as_ref(), &how, &mut |s| {
                 note(&format!("  {s}"));
             })?;
             match c {
@@ -542,7 +644,13 @@ pub fn agent(cmd: AgentCmd, who: &Who) -> Res {
                 }
             }
         }
-        AgentCmd::Stop { run, json } => {
+        AgentCmd::Stop {
+            run,
+            on: Some(on),
+            discard,
+            json,
+        } => return cli_runs::stop(&on, &run, discard, json),
+        AgentCmd::Stop { run, json, .. } => {
             let r = agent::stop(&run)?;
             if json {
                 println!("{}", serde_json::to_string(&r)?);
@@ -550,10 +658,21 @@ pub fn agent(cmd: AgentCmd, who: &Who) -> Res {
                 println!("{}", report(&r));
             }
         }
-        AgentCmd::Tool { run, name, args } => {
+        AgentCmd::Tool {
+            run,
+            on: Some(on),
+            name,
+            args,
+        } => return cli_runs::one(&on, run.as_deref(), name.as_deref(), &args),
+        AgentCmd::Tool {
+            run, name, args, ..
+        } => {
             return crate::mcp::one(run.as_deref(), name.as_deref(), &args, who);
         }
-        AgentCmd::List { all, json } => {
+        AgentCmd::List {
+            on: Some(on), json, ..
+        } => return cli_runs::list(&on, json),
+        AgentCmd::List { all, json, .. } => {
             let root = if all {
                 None
             } else {
@@ -581,7 +700,12 @@ pub fn agent(cmd: AgentCmd, who: &Who) -> Res {
                 }
             }
         }
-        AgentCmd::Show { run, json } => {
+        AgentCmd::Show {
+            run,
+            on: Some(on),
+            json,
+        } => return cli_runs::show(&on, &run, json),
+        AgentCmd::Show { run, json, .. } => {
             let r = agent::read(&run)?;
             let reached = access::records(Some(&r.id), 1000)?;
             if json {
@@ -719,12 +843,17 @@ pub fn agent(cmd: AgentCmd, who: &Who) -> Res {
                 h.name()
             );
         }
+        AgentCmd::Runner(cmd) => return cli_runner::runner(cmd, who),
         AgentCmd::Guard { run } => agent::stand_guard(&run)?,
+        AgentCmd::Mcp {
+            run, on: Some(on), ..
+        } => return cli_runs::serve(&on, run.as_deref()),
         AgentCmd::Mcp {
             run,
             files,
             commands,
             whole_computer,
+            ..
         } => {
             let commands = commands.then_some(whole_computer);
             crate::mcp::serve(run.as_deref(), files, commands, who)?;

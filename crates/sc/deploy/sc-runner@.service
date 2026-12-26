@@ -1,0 +1,35 @@
+# Runs agents that people start through the host `%i` (docs/runs.md).
+# Setup: docs/runs.md, "Set up a runner".
+[Unit]
+Description=SourceControl agent runner for %i
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=sc-runner
+Group=sc-runner
+Environment=HOME=/var/lib/sc-runner
+ExecStart=/usr/local/bin/sc agent runner work %i
+Restart=always
+RestartSec=10
+# Its runs bring their work home first.
+KillMode=mixed
+TimeoutStopSec=600
+# Its part of the control groups is its own: each run gets its limits there.
+Delegate=yes
+# All its runs together leave something for the rest of the computer.
+MemoryMax=80%
+CPUWeight=50
+IOWeight=50
+# It makes sandboxes, so user namespaces must stay possible here, unlike in the
+# host's service. What the sandbox leaves out, this does too.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/sc-runner
+PrivateTmp=yes
+ProtectHome=yes
+UMask=0077
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

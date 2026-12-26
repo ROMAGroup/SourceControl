@@ -1,5 +1,7 @@
 //! The host on the network, with honest clients and hostile ones.
 
+#[path = "hosted/exe.rs"]
+mod exe;
 mod hosted;
 
 use hosted::*;
@@ -182,6 +184,14 @@ async fn t354_the_last_word_arrives_while_something_is_on_its_way() {
     h.end().await;
 }
 
+/// What a host does before anything was asked.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Ends {
+    SaysWhy,
+    Closes,
+    Answers,
+}
+
 /// T354: a host ends a connection by itself, says why, and closes. Whoever
 /// asks something on it after that hears it, and sends nothing any more: on
 /// Windows the answer to that, a reset, throws away what had arrived.
@@ -210,19 +220,31 @@ fn t354_the_last_word_is_heard_before_anything_is_asked() {
             l.set_nonblocking(true).unwrap();
             let l = tokio::net::TcpListener::from_std(l).unwrap();
             let mut sent = vec![];
-            for why in [Some(FaultKind::SignIn), None] {
+            for what in [Ends::SaysWhy, Ends::Closes, Ends::Answers] {
                 let tcp = l.accept().await.unwrap().0;
                 let mut c = transport::accept(tcp, tls.clone()).await.unwrap();
                 c.recv().await.unwrap().unwrap();
                 let hello = serde_json::json!({ "protocol": 1 });
                 let hello = sc::sync::frame(Kind::Hello, 0, &hello).unwrap();
                 c.send(&hello).await.unwrap();
-                if let Some(why) = why {
-                    let f = Fault::new(why, "sign in again");
-                    let f = sc::sync::frame(Kind::Error, 0, &f).unwrap();
+                let last = match what {
+                    Ends::SaysWhy => {
+                        let f = Fault::new(FaultKind::SignIn, "sign in again");
+                        Some(sc::sync::frame(Kind::Error, 0, &f).unwrap())
+                    }
+                    Ends::Closes => None,
+                    // To the question that comes next, before it is asked.
+                    Ends::Answers => {
+                        let list = serde_json::json!({ "repositories": [] });
+                        Some(sc::sync::frame(Kind::Answer, 1, &list).unwrap())
+                    }
+                };
+                if let Some(f) = last {
                     c.send(&f).await.unwrap();
                 }
-                c.shutdown().await.unwrap();
+                if what != Ends::Answers {
+                    c.shutdown().await.unwrap();
+                }
                 said.send(()).unwrap();
                 while let Ok(Some(f)) = c.recv().await {
                     sent.push(f.kind);
@@ -236,14 +258,18 @@ fn t354_the_last_word_is_heard_before_anything_is_asked() {
         .enable_all()
         .build()
         .unwrap();
-    for why in [Some(FaultKind::SignIn), None] {
+    for what in [Ends::SaysWhy, Ends::Closes, Ends::Answers] {
         let mut c = rt.block_on(Client::connect(&at, None)).unwrap();
         heard.recv_timeout(LONG).unwrap();
         std::thread::sleep(Duration::from_millis(300));
         let r = rt.block_on(c.ask::<Repositories>(&Ask::Repositories {}));
-        match why {
-            Some(why) => assert_eq!(fault(r).kind, why),
-            None => assert!(matches!(r, Err(HostError::Strange(_))), "{r:?}"),
+        match what {
+            Ends::SaysWhy => assert_eq!(fault(r).kind, FaultKind::SignIn),
+            Ends::Closes => assert!(matches!(r, Err(HostError::Strange(_))), "{r:?}"),
+            Ends::Answers => assert!(
+                matches!(r, Err(HostError::Strange(why)) if why.contains("nothing")),
+                "{r:?}"
+            ),
         }
     }
     assert_eq!(host.join().unwrap(), [], "something was asked");
@@ -643,6 +669,45 @@ async fn t342_slow_and_silent_clients_are_let_go() {
     h.end().await;
 }
 
+/// T342: what waits for a client that asks and never reads takes memory.
+#[tokio::test(flavor = "multi_thread")]
+async fn t342_a_client_that_never_reads_is_let_go() {
+    let h = start(|s| s.message = Duration::from_secs(1)).await;
+    h.db.write("many", LONG, |tx| {
+        tx.run(
+            "WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000)
+             INSERT INTO repositories (name, max_bytes, created) SELECT 'other-' || i, 5, 5 FROM n",
+            [],
+        )?;
+        tx.run(
+            "INSERT OR IGNORE INTO grants SELECT a.id, r.id, 'repositories.read'
+             FROM accounts AS a, repositories AS r WHERE a.name = 'bob'",
+            [],
+        )
+    })
+    .unwrap();
+    let mut ada = h.sign_in(&h.token("ada").1).await.unwrap();
+    let mut c = h.raw().await;
+    c.send(&hello(Some(&h.token("bob").1))).await.unwrap();
+    // Answers of a hundred times what a line between the two holds.
+    for n in 1..2000 {
+        let f = sc::sync::frame(Kind::Ask, n, &Ask::Repositories {}).unwrap();
+        if c.send(&f).await.is_err() {
+            break;
+        }
+    }
+    let until = Instant::now() + LONG;
+    loop {
+        let n: serde_json::Value = ada.ask(&Ask::Numbers {}).await.unwrap();
+        if n["connections"] == 1 {
+            break;
+        }
+        assert!(Instant::now() < until, "it stays");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    h.end().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn t343_lying_lengths_and_nonsense_end_the_connection_and_only_that() {
     let h = start(|_| {}).await;
@@ -862,13 +927,17 @@ async fn t346_a_new_certificate_is_used_without_a_restart_and_a_broken_one_is_no
     private(&cert, &good);
     let other = ca();
     certificate(&other, h.tmp.path());
-    logged("new certificate").await;
-    assert!(
-        Client::connect(&h.at, None).await.is_err(),
-        "still the old certificate"
-    );
+    // The log says "new certificate" for the good one that came back too, so
+    // what tells is who can connect.
+    let old = std::fs::read_to_string(&h.at.ca).unwrap();
     private(&h.at.ca, &other.as_ref().pem());
-    h.stranger().await;
+    let until = Instant::now() + LONG;
+    while let Err(e) = Client::connect(&h.at, None).await {
+        assert!(Instant::now() < until, "still the old certificate: {e}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    private(&h.at.ca, &old);
+    assert!(Client::connect(&h.at, None).await.is_err());
     // What was open goes on.
     let _: serde_json::Value = before.ask(&Ask::Health {}).await.unwrap();
     h.end().await;
@@ -924,8 +993,8 @@ async fn the_program_runs_answers_and_stops_when_the_system_says_so() {
     private(&tmp.path().join("ca.pem"), &ca.as_ref().pem());
     certificate(&ca, tmp.path());
     let port = hosted::free_port();
-    let exe = env!("CARGO_BIN_EXE_sc-host");
-    let mut child = Command::new(exe)
+    let exe = exe::host_exe();
+    let mut child = Command::new(&exe)
         .arg("run")
         .env("SC_HOST_DATA", data(&tmp))
         .env("SC_HOST_LISTEN", format!("127.0.0.1:{port}"))
@@ -937,7 +1006,7 @@ async fn the_program_runs_answers_and_stops_when_the_system_says_so() {
         .spawn()
         .unwrap();
     let ask = |what: &str| {
-        Command::new(exe)
+        Command::new(&exe)
             .args(["ask", what, "--host", &format!("localhost:{port}"), "--ca"])
             .arg(tmp.path().join("ca.pem"))
             .stderr(Stdio::null())
@@ -974,7 +1043,8 @@ fn t341_too_few_open_files_are_said_at_the_start() {
     let first_words = |limit: &str| {
         let mut child = Command::new("sh")
             .args(["-c", "ulimit -Sn $1 && exec $0 run"])
-            .args([env!("CARGO_BIN_EXE_sc-host"), limit])
+            .arg(exe::host_exe())
+            .arg(limit)
             .env("SC_HOST_DATA", data(&tmp))
             .env("SC_HOST_LISTEN", "127.0.0.1:0")
             .env("SC_HOST_CERT", tmp.path().join("cert.pem"))

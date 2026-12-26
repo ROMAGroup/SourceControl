@@ -9,7 +9,7 @@
 
 use crate::access;
 use crate::crypto;
-use crate::host::{Client, HostError, PORT, Way};
+use crate::host::{Client, HostError, Identity, PORT, Way};
 use crate::remote::RemoteError;
 use crate::sync::{Ask, FaultKind, Signed};
 use rustls::pki_types::{CertificateDer, pem::PemObject};
@@ -53,6 +53,10 @@ pub struct Known {
     /// Files with a certificate and key for this client.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client: Option<(PathBuf, PathBuf)>,
+    /// The same as text, for a program that cannot see those files. Never
+    /// stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<(String, String)>,
 }
 
 impl Known {
@@ -68,7 +72,10 @@ impl Known {
             at,
             tls_name: self.tls_name.clone(),
             cas,
-            identity: self.client.clone(),
+            identity: match &self.certificate {
+                Some((cert, key)) => Some(Identity::Text(cert.clone(), key.clone())),
+                None => self.client.clone().map(Identity::from),
+            },
         })
     }
 }
@@ -311,6 +318,7 @@ pub fn join(invite: &Invite, name: &str, label: Option<String>) -> Result<String
         token: token.clone(),
         next: None,
         client: None,
+        certificate: None,
     };
     let way = k.way()?;
     let ask = Ask::Join {

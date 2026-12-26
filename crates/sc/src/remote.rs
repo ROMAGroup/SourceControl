@@ -100,7 +100,7 @@ impl RemoteError {
 
     /// Whether the same request may work on a new connection, and after
     /// which pause at least.
-    fn again(&self) -> Option<Duration> {
+    pub(crate) fn again(&self) -> Option<Duration> {
         match self {
             RemoteError::Host(HostError::Fault(f)) => {
                 let soon = matches!(
@@ -222,6 +222,16 @@ async fn sign_in(name: &str, k: Known) -> Result<(Client, String)> {
         }
         (c, _) => Ok((c?, k.token)),
     }
+}
+
+/// A connection to the joined host `name`, as the person who joined it.
+pub(crate) async fn signed_in(name: &str) -> Result<Client> {
+    let k = crate::hosts::find(name)?.ok_or_else(|| {
+        RemoteError::Setup(format!("no host {name:?} was joined here (`sc host list`)"))
+    })?;
+    let (mut c, token) = sign_in(name, k).await?;
+    crate::hosts::keep_signed_in(name, &token, &mut c).await;
+    Ok(c)
 }
 
 impl Remote {
@@ -948,6 +958,18 @@ impl Remote {
         // Everything in it is in the repository now, or not wanted.
         let _ = repo.drop_parcel();
         Ok(done)
+    }
+
+    /// A new working copy of the branch `branch` alone, without private files.
+    pub fn clone_branch(&self, url: &str, dst: &Path, branch: &str, by: &By) -> Result<Repo> {
+        let repo = Repo::new_clone(dst, &self.refs()?.id, branch, url)?;
+        let parcel = self.fetch(&repo, Which::Named(vec![branch.into()]))?;
+        repo.clone_parcel(&parcel, by, None)?;
+        if repo.head()?.is_none() {
+            return Err(RepoError::Usage(format!("the host has no branch {branch:?}")).into());
+        }
+        let _ = repo.drop_parcel();
+        Ok(repo)
     }
 
     /// [`Repo::clone_from`] a host. If it is cut off, run it again: what

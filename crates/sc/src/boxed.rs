@@ -25,9 +25,10 @@
 #[cfg(windows)]
 mod low;
 
+use crate::access::Access;
 use crate::access::clean_line;
 #[cfg(unix)]
-use crate::access::{Access, Outside, host_matches};
+use crate::access::{Outside, host_matches};
 use crate::agent::Reach;
 use crate::repo::By;
 use crate::started;
@@ -400,6 +401,105 @@ impl Cell {
         };
         l.command(command, &l.to.work, &l.to.work, env, whose)
     }
+}
+
+/// The start of a command line for a program of ours that handles somebody
+/// else's files, and that has boxes of its own to make: this computer to read,
+/// but in the folder `hide` nothing except `keep`. It writes there, and in a
+/// `/tmp` of its own. In a user namespace of its own, so that it cannot look
+/// into programs outside either; and without rights in that one, or as root it
+/// could take off what hides the folder. The one it keeps is what root's boxes
+/// in it need to begin. Root itself stays root in `/proc/sys`, and could have
+/// the system start something from there: nothing is hidden from it for sure,
+/// and a cover on it would leave no room for boxes in this one.
+/// It has to end by itself when its input does: killed with us
+/// (`--die-with-parent`), it could not end what it started.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn apart(hide: &Path, keep: &Path) -> Result<Vec<std::ffi::OsString>, String> {
+    let way = maker()?;
+    let mut v: Vec<std::ffi::OsString> = vec![way[0].clone().into()];
+    v.extend(["--unshare-user", "--cap-drop", "ALL"].map(Into::into));
+    if is_root() {
+        v.extend(["--cap-add", SETFCAP].map(Into::into));
+    }
+    v.extend(["--ro-bind", "/", "/", "--dev", "/dev"].map(Into::into));
+    v.extend(["--dev-bind", "/proc", "/proc", "--tmpfs", "/tmp"].map(Into::into));
+    // Or it would be gone from there.
+    if let Ok(me) = std::env::current_exe()
+        && me.starts_with("/tmp")
+    {
+        v.extend(["--ro-bind".into(), me.clone().into(), me.into()]);
+    }
+    v.push("--tmpfs".into());
+    v.push(hide.into());
+    v.extend(["--bind".into(), keep.into(), keep.into(), "--".into()]);
+    Ok(v)
+}
+
+/// Without it nobody may map root into a new user namespace.
+const SETFCAP: &str = "CAP_SETFCAP";
+
+#[cfg(unix)]
+fn is_root() -> bool {
+    rustix::process::geteuid().is_root()
+}
+#[cfg(not(unix))]
+fn is_root() -> bool {
+    false
+}
+
+/// Tries what `$1` hides, from inside: says which rights there are, and then
+/// what is seen there once somebody tried to take the cover off.
+const TRY: &str = r#"umount -l "$1" 2>/dev/null
+while read -r name is; do
+    case $name in CapEff:) echo "$is" ;; esac
+done < /proc/self/status
+cd "$1" && for f in * .[!.]*; do [ -e "$f" ] && echo "$f"; done; :"#;
+
+/// Whether [`TRY`] said that the cover stays on, with `keep` below it.
+fn covered(said: &str, hide: &Path, keep: &Path) -> bool {
+    let mut lines = said.lines();
+    let rights = lines.next().and_then(|r| u64::from_str_radix(r, 16).ok());
+    let first = keep.strip_prefix(hide).ok().and_then(|p| p.iter().next());
+    // 31 is CAP_SETFCAP.
+    rights.is_some_and(|r| r & !(1 << 31) == 0) && lines.eq(first.and_then(|f| f.to_str()))
+}
+
+/// Why a box cannot be made inside [`apart`], or why that hides nothing.
+pub(crate) fn not_apart(hide: &Path, keep: &Path) -> Option<String> {
+    let (v, way) = match (apart(hide, keep), maker()) {
+        (Ok(v), Ok(way)) => (v, way),
+        (Err(why), _) | (_, Err(why)) => return Some(why),
+    };
+    // With what the programs of a run find their own tools.
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let run = |c: &mut std::process::Command| {
+        let c = c.env_clear().env("PATH", &path).stdin(Stdio::null());
+        let o = c.output();
+        let o = o.map_err(|e| e.to_string())?;
+        match o.status.success() {
+            true => Ok(String::from_utf8_lossy(&o.stdout).into_owned()),
+            false => Err(clean_line(String::from_utf8_lossy(&o.stderr).trim())),
+        }
+    };
+    let apart = || {
+        let mut c = started::program(&v[0]);
+        c.args(&v[1..]);
+        c
+    };
+    let mut inner = apart();
+    inner.args(&way).args(APART);
+    if let Err(why) = run(inner.args(["--", "/bin/sh", "-c", ":"])) {
+        return Some(format!(
+            "a sandbox cannot be made in another one here: {why}"
+        ));
+    }
+    let said = match run(apart().args(["/bin/sh", "-c", TRY, "sh"]).arg(hide)) {
+        Ok(said) => said,
+        Err(why) => return Some(why),
+    };
+    let stays = covered(&said, hide, keep);
+    (!stays).then(|| "what hides it can be taken off from inside".into())
 }
 
 /// One place in the box.
@@ -1094,16 +1194,25 @@ impl Shared {
     }
 }
 
+/// The rule for hosts is the run's own list; this makes the requests count as
+/// an agent's, which are all on record, and says which addresses are closed.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn limits_of(to: &Reach) -> Access {
+    Access {
+        deny_ips: to.no_ips.clone(),
+        deny_own: to.no_own,
+        ..Access::default()
+    }
+}
+
 impl Net {
     #[cfg(unix)]
     fn open(to: &Reach, whose: For) -> io::Result<Net> {
         use std::os::fd::AsRawFd;
         use std::os::unix::net::UnixListener;
         use std::sync::atomic::Ordering::SeqCst;
-        // The rule here is the run's own list; this makes the requests count
-        // as an agent's, which are all on record.
-        let out = Outside::new(&whose.by, Some(Access::default()), whose.run, true)
-            .map_err(io::Error::other)?;
+        let access = Some(limits_of(to));
+        let out = Outside::new(&whose.by, access, whose.run, true).map_err(io::Error::other)?;
         let path = whose.dir.join("net");
         // A socket's address holds about a hundred letters, and a home
         // folder may be longer.
@@ -1323,6 +1432,67 @@ mod tests {
     use super::*;
 
     /// A name in `/etc/hosts` needs no looking up, so the words are others.
+    /// T467: what is closed to a run is closed to its commands as well.
+    #[test]
+    fn t467_closed_addresses_are_closed_to_commands() {
+        let rules = Access::parse("web listed\ndeny-ip own\ndeny-ip 8.8.4.4\n").unwrap();
+        let mut to = Reach::default();
+        assert!(!limits_of(&to).deny_own);
+        to.open_hosts(&rules);
+        let l = limits_of(&to);
+        assert!(l.deny_own);
+        assert_eq!(l.deny_ips, rules.deny_ips);
+    }
+
+    /// T462: what hides a folder stays on, for root as well, and a box can be
+    /// made there. Taken off, it is noticed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn t462_what_hides_a_folder_cannot_be_taken_off_from_inside() {
+        let t = tempfile::tempdir().unwrap();
+        let hide = t.path().canonicalize().unwrap();
+        let keep = hide.join("runs/7/in");
+        std::fs::create_dir_all(&keep).unwrap();
+        std::fs::write(hide.join("sign-in"), "x").unwrap();
+        for (said, ok) in [
+            ("0000000000000000\nruns\n", true),
+            ("0000000080000000\nruns\n", true),
+            ("0000000000200000\nruns\n", false),
+            ("0000000000000000\nruns\nsign-in\n", false),
+            ("0000000000000000\n", false),
+            ("runs\n", false),
+            ("", false),
+        ] {
+            assert_eq!(covered(said, &hide, &keep), ok, "{said:?}");
+        }
+        // Some systems allow no box, or none in another one; CI's does.
+        let why = cannot().or_else(|| not_apart(&hide, &keep));
+        let must = std::env::var_os("SC_TEST_BOX").is_some_and(|v| v == "must");
+        if let Some(why) = why {
+            assert!(!must && !why.contains("taken off"), "{why}");
+            eprintln!("NOT RUN: {why}");
+            return;
+        }
+        // It can write there and nowhere else, where others would find it:
+        // not even another `bwrap` for the next one.
+        let v = apart(&hide, &keep).unwrap();
+        let outside = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let name = outside.path().file_name().unwrap();
+        let writes = |at: &Path| {
+            let to = at.join(name).join("x");
+            let make = "mkdir -p \"${1%/x}\" && : > \"$1\"";
+            let mut c = started::program(&v[0]);
+            let c = c.args(&v[1..]).args(["sh", "-c", make, "sh"]).arg(&to);
+            let ok = c.stderr(Stdio::null()).status().unwrap().success();
+            (ok, to.exists())
+        };
+        assert_eq!(writes(&keep), (true, true));
+        for at in ["/usr/bin", "/dev", "/tmp"].map(Path::new) {
+            assert!(!writes(at).1, "{}", at.display());
+        }
+        assert_eq!(writes(outside.path()), (false, false));
+    }
+
     #[test]
     fn t235_a_closed_network_is_named_however_it_is_met() {
         let curl = |host: &str, said: &str| {
