@@ -1,0 +1,9 @@
+[package]
+name = "sock"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+socket2 = { version = "0.6", features = ["all"] }
+[target.'cfg(windows)'.dependencies]
+filedescriptor = "0.8.3"
+[workspace]
