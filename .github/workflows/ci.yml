@@ -45,6 +45,14 @@ jobs:
           # Its own key leaves out the profiles, so a changed one was never saved.
           # What `lint` builds is no use to the tests, so each part has its own.
           key: ${{ hashFiles('Cargo.toml') }}-${{ matrix.part }}
+      # The tests write many small files and flush each. `main` runs them on the
+      # disk, a pull request in memory: what it waits for is then the tests.
+      - name: Temporary files in memory
+        if: github.event_name == 'pull_request'
+        run: |
+          sudo mkdir /mnt/memory
+          sudo mount -t tmpfs -o mode=1777,size=9G tmpfs /mnt/memory
+          echo TMPDIR=/mnt/memory >> "$GITHUB_ENV"
       - run: cargo xtask check ${{ matrix.part }}
   unit:
     # Another part of `cargo xtask check`: the unit tests. One program has
@@ -69,6 +77,13 @@ jobs:
           sudo install -m 644 crates/sc/deploy/bwrap.apparmor /etc/apparmor.d/sc-bwrap
           sudo apparmor_parser -r /etc/apparmor.d/sc-bwrap
           bwrap --unshare-user --dev-bind / / bwrap --unshare-user --unshare-net --ro-bind / / true
+      # As in `check`.
+      - name: Temporary files in memory
+        if: github.event_name == 'pull_request'
+        run: |
+          sudo mkdir /mnt/memory
+          sudo mount -t tmpfs -o mode=1777,size=9G tmpfs /mnt/memory
+          echo TMPDIR=/mnt/memory >> "$GITHUB_ENV"
       - run: cargo xtask check unit
         env:
           SC_TEST_BOX: must
@@ -85,6 +100,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ hashFiles('Cargo.toml') }}
+      # As in `check`.
+      - name: Temporary files in memory
+        if: github.event_name == 'pull_request'
+        run: |
+          sudo mkdir /mnt/memory
+          sudo mount -t tmpfs -o mode=1777,size=9G tmpfs /mnt/memory
+          echo TMPDIR=/mnt/memory >> "$GITHUB_ENV"
       - run: cargo xtask check host
   runs:
     # Agent runs on a runner of the host (docs/runs.md), which are waited for.
@@ -114,6 +136,13 @@ jobs:
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           for i in $(seq 50); do systemd-run --user --scope --quiet -p Delegate=yes true && break; sleep 0.2; done
           systemd-run --user --scope --quiet -p Delegate=yes cat /proc/self/cgroup
+      # As in `check`.
+      - name: Temporary files in memory
+        if: github.event_name == 'pull_request'
+        run: |
+          sudo mkdir /mnt/memory
+          sudo mount -t tmpfs -o mode=1777,size=9G tmpfs /mnt/memory
+          echo TMPDIR=/mnt/memory >> "$GITHUB_ENV"
       - run: cargo xtask check runs
         env:
           SC_TEST_BOX: must
@@ -182,6 +211,13 @@ jobs:
           command -v bwrap || (sudo apt-get update && sudo apt-get install -y bubblewrap)
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           bwrap --unshare-user --unshare-net --ro-bind / / true
+      # As in `check`.
+      - name: Temporary files in memory
+        if: github.event_name == 'pull_request'
+        run: |
+          sudo mkdir /mnt/memory
+          sudo mount -t tmpfs -o mode=1777,size=9G tmpfs /mnt/memory
+          echo TMPDIR=/mnt/memory >> "$GITHUB_ENV"
       - run: cargo xtask check ${{ matrix.part }}
         env:
           SC_TEST_BOX: must
@@ -203,6 +239,13 @@ jobs:
           command -v bwrap || (sudo apt-get update && sudo apt-get install -y bubblewrap)
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           bwrap --unshare-user --unshare-net --ro-bind / / true
+      # As in `check`.
+      - name: Temporary files in memory
+        if: github.event_name == 'pull_request'
+        run: |
+          sudo mkdir /mnt/memory
+          sudo mount -t tmpfs -o mode=1777,size=9G tmpfs /mnt/memory
+          echo TMPDIR=/mnt/memory >> "$GITHUB_ENV"
       - run: cargo xtask check queue
         env:
           SC_TEST_BOX: must
