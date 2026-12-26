@@ -59,6 +59,9 @@ Debugging runs the project's code, as running it does, so:
   your own commands do, without one.
 - **No port is opened.** Delve, which speaks only over a connection, gets a
   socket that only your account can open.
+- **What the program prints is never taken for its debugger's word.** On
+  Windows LLDB would mix the two, so there the program prints into two pipes
+  of its own.
 - What a debugger says is taken as the program's word: sizes and times have
   limits, text is cleaned, and it gets no terminal, no window and no second
   program. The project's secrets are hidden in values and output.

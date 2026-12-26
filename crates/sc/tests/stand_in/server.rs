@@ -6,6 +6,8 @@
 //! the variable STAND_IN for the folder of `rules` and `log`. RULES has `when TEXT` lines, each with `say JSON`
 //! lines under it: for a message that holds TEXT, those are sent, with `$id`
 //! as that message's id, or its number (`seq`). `start` instead of `when` is before any message.
+//! `print TEXT` is what a program under LLDB prints: into what the last
+//! message named as its output, or told as the debugger's `output`.
 //! `raw TEXT` is printed as it is, `read PATH` and `write PATH` try that and
 //! note how it went, `child` starts another one of itself that sleeps, `end`
 //! ends it. LOG gets how it was started and every message.
@@ -36,18 +38,32 @@ fn main() {
     for (k, v) in std::env::vars() {
         log(&format!("env {k}={v}"));
     }
-    let run = |of: &dyn Fn(&str) -> bool, id: &str| {
+    let say = |s: &str| {
+        print!("Content-Length: {}\r\n\r\n{s}", s.len());
+        std::io::stdout().flush().unwrap();
+    };
+    let run = |of: &dyn Fn(&str) -> bool, id: &str, m: &str| {
         let mut on = false;
         for l in rules.lines() {
             let (what, x) = l.trim().split_once(' ').unwrap_or((l.trim(), ""));
             match what {
                 "when" | "start" => on = of(if what == "when" { x } else { "\0" }),
                 _ if !on => {}
-                "say" => {
-                    let s = x.replace("$id", id);
-                    print!("Content-Length: {}\r\n\r\n{s}", s.len());
-                    std::io::stdout().flush().unwrap();
-                }
+                "say" => say(&x.replace("$id", id)),
+                "print" => match m.split_once("target.output-path ") {
+                    Some((_, r)) => {
+                        let to = r.split('"').next().unwrap().replace("\\\\", "\\");
+                        let mut to = std::fs::OpenOptions::new().write(true).open(to).unwrap();
+                        to.write_all(x.replace("\\n", "\n").as_bytes()).unwrap();
+                    }
+                    None => {
+                        let x = x.replace('"', "\\\"");
+                        let b = format!(r#"{{"category":"stdout","output":"{x}"}}"#);
+                        say(&format!(
+                            r#"{{"type":"event","event":"output","body":{b}}}"#
+                        ));
+                    }
+                },
                 "raw" => {
                     println!("{x}");
                     std::io::stdout().flush().unwrap();
@@ -64,7 +80,7 @@ fn main() {
             }
         }
     };
-    run(&|t| t == "\0", "");
+    run(&|t| t == "\0", "", "");
     let mut from = std::io::stdin().lock();
     loop {
         let mut n = 0;
@@ -89,6 +105,6 @@ fn main() {
             .or(m.split_once("\"seq\":"))
             .map(|(_, r)| r.chars().take_while(char::is_ascii_digit).collect())
             .unwrap_or_default();
-        run(&|t| t != "\0" && m.contains(t), &id);
+        run(&|t| t != "\0" && m.contains(t), &id, &m);
     }
 }

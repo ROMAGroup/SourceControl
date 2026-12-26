@@ -1,6 +1,7 @@
 //! One program that is debugged, and what is asked of its debugger.
 
 use super::adapters::{self, Adapter, Built, Kind, Look, Plan, Program, Start};
+use super::prints::{self, Prints};
 use super::{DebugError, Result, usage};
 use crate::access::clean_line;
 use crate::env::{self, Local, Project};
@@ -42,6 +43,10 @@ const WHY_MAX: usize = 4000;
 /// Output that is told at once, and longest that it waits for more.
 const PIECE: usize = 32 << 10;
 const GATHER: Duration = Duration::from_millis(50);
+/// Pieces of what a program printed, at a time, and how long the last of it
+/// may take.
+const PIECES: usize = 64;
+const REST: Duration = Duration::from_secs(1);
 /// Of a build's log, read at a time.
 const LOG_PIECE: usize = 64 << 10;
 
@@ -156,6 +161,8 @@ struct Session {
     since: Instant,
     /// Which files it can see: all without a sandbox.
     sees: Box<dyn Fn(&Path) -> bool>,
+    /// What the program prints, when that comes on lines of its own.
+    prints: Option<Prints>,
 }
 
 struct Building {
@@ -252,8 +259,11 @@ impl<'a> Debug<'a> {
 
     /// Takes in what comes within `wait`. False: whoever asks is gone.
     fn step(&mut self, wait: Duration) -> bool {
-        let busy =
-            self.building.is_some() || self.session.as_ref().is_some_and(|s| !s.said.is_empty());
+        let busy = self.building.is_some()
+            || self
+                .session
+                .as_ref()
+                .is_some_and(|s| !s.said.is_empty() || s.prints.is_some() && s.running);
         let wait = if busy { wait.min(GATHER) } else { wait };
         match self.rx.recv_timeout(wait) {
             Ok(Heard::Asked(v)) => self.asked(&v),
@@ -769,6 +779,10 @@ impl<'a> Debug<'a> {
         for d in [&dir, &empty, &scratch] {
             env::private_dir(d)?;
         }
+        let prints = match plan.kind {
+            Kind::Native if adapter.name != "gdb" => prints::open()?,
+            _ => None,
+        };
         let program = Program {
             plan,
             path: &path,
@@ -779,6 +793,7 @@ impl<'a> Debug<'a> {
                 Some(_) => Path::new("/var/tmp"),
                 None => &scratch,
             },
+            prints: prints.as_ref().map(|p| &p.paths),
         };
         let Start {
             mut argv,
@@ -839,6 +854,7 @@ impl<'a> Debug<'a> {
         s.launch = Some(launch);
         s.launch_last = launch_last;
         s.functions = functions;
+        s.prints = prints;
         s.entry = entry;
         s.seeks = entry && matches!(plan.kind, Kind::Native | Kind::Go);
         if let Some(l) = limits {
@@ -1122,6 +1138,8 @@ impl<'a> Debug<'a> {
                 s.passing = Some((Instant::now(), b.clone()));
             }
             "stopped" => {
+                self.printed(None);
+                let Some(s) = &mut self.session else { return };
                 s.passing = None;
                 self.stops += 1;
                 let n = self.stops;
@@ -1196,8 +1214,7 @@ impl<'a> Debug<'a> {
                         return self.flush(false);
                     }
                 };
-                let raw = s.out[kind].feed(text_of(&b["output"]).as_bytes());
-                s.gather(["stdout", "stderr"][kind], &String::from_utf8_lossy(&raw));
+                s.prints(kind, text_of(&b["output"]).as_bytes());
                 self.flush(false);
             }
             "breakpoint" => {
@@ -1359,6 +1376,7 @@ impl<'a> Debug<'a> {
 
     fn tick(&mut self) {
         self.build();
+        self.printed(None);
         self.flush(false);
         self.tell_stop();
         let Some(s) = &mut self.session else { return };
@@ -1392,6 +1410,20 @@ impl<'a> Debug<'a> {
                     self.told();
                 }
             }
+        }
+    }
+
+    /// Takes in what the program printed on lines of its own: what is there,
+    /// or all until `wait`.
+    fn printed(&mut self, wait: Option<Instant>) {
+        // Not for ever: one that never stops printing is asked to stop, too.
+        for _ in 0..PIECES {
+            let Some(s) = &mut self.session else { return };
+            let Some((kind, raw)) = s.prints.as_mut().and_then(|p| p.next(wait)) else {
+                return;
+            };
+            s.prints(kind, &raw);
+            self.flush(false);
         }
     }
 
@@ -1433,6 +1465,9 @@ impl<'a> Debug<'a> {
     }
 
     fn close(&mut self, v: Value) {
+        // One that ended has printed all it will.
+        let ended = self.session.as_ref().is_some_and(|s| s.code.is_some());
+        self.printed(ended.then(|| Instant::now() + REST));
         if let Some(s) = &mut self.session {
             for i in 0..2 {
                 let raw = s.out[i].end();
@@ -1495,7 +1530,14 @@ impl Session {
             said: vec![],
             since: Instant::now(),
             sees: Box::new(|_| true),
+            prints: None,
         }
+    }
+
+    /// What the program printed, on its output or with its errors.
+    fn prints(&mut self, kind: usize, raw: &[u8]) {
+        let raw = self.out[kind].feed(raw);
+        self.gather(["stdout", "stderr"][kind], &String::from_utf8_lossy(&raw));
     }
 
     /// Keeps output that is to be told.
@@ -1619,7 +1661,7 @@ mod tests {
         /// question gets one answer at most, and no file is opened that is
         /// none of its business.
         #[test]
-        fn t466_any_message_at_any_time(
+        fn t476_any_message_at_any_time(
             all in proptest::collection::vec(
                 prop_oneof![4 => any_message().prop_map(Ok), 1 => any_request().prop_map(Err)],
                 0..24,

@@ -1,5 +1,5 @@
 //! Which debuggers there are, and how each is started for a command that
-//! someone typed. The project chooses none of them (T461): `sc` starts only
+//! someone typed. The project chooses none of them (T471): `sc` starts only
 //! what is named here, from the person's own PATH or the folder where their
 //! VS Code keeps the extensions they installed.
 
@@ -521,12 +521,14 @@ pub struct Program<'a> {
     pub entry: bool,
     /// A folder for what a debugger builds.
     pub scratch: &'a Path,
+    /// Where LLDB has what it prints go, if not where LLDB would.
+    pub prints: Option<&'a [String; 2]>,
 }
 
 /// Has LLDB read nothing that lies in the project, or beside the program,
 /// as commands; gives the program an empty input, or it would wait for a
 /// terminal that is not there; and shows it Rust's own types.
-fn lldb_first(views: Option<&Path>) -> Vec<String> {
+fn lldb_first(views: Option<&Path>, prints: Option<&[String; 2]>) -> Vec<String> {
     let mut v = vec![
         "settings set target.load-cwd-lldbinit false".to_string(),
         "settings set target.load-script-from-symbol-file false".into(),
@@ -535,6 +537,10 @@ fn lldb_first(views: Option<&Path>) -> Vec<String> {
             if cfg!(windows) { "NUL" } else { "/dev/null" }
         ),
     ];
+    if let Some([out, err]) = prints {
+        v.push(format!("settings set target.output-path {out}"));
+        v.push(format!("settings set target.error-path {err}"));
+    }
     if let Some(d) = views {
         let d = d.display();
         // Rust's own scripts want a later LLDB for these alone.
@@ -576,7 +582,7 @@ pub fn start(a: &Adapter, found: &Path, look: &Look, p: &Program) -> Result<Star
     match a.name {
         "lldb-dap" => {
             launch["type"] = "lldb".into();
-            launch["initCommands"] = json!(lldb_first(views.as_deref()));
+            launch["initCommands"] = json!(lldb_first(views.as_deref(), p.prints));
             // Its version 18 takes these only so; later ones do too.
             launch["env"] = p.vars.iter().map(|(k, v)| format!("{k}={v}")).collect();
             if rust {
@@ -585,7 +591,7 @@ pub fn start(a: &Adapter, found: &Path, look: &Look, p: &Program) -> Result<Star
         }
         "codelldb" => {
             // It knows Rust's types and panics itself.
-            launch["initCommands"] = json!(lldb_first(None));
+            launch["initCommands"] = json!(lldb_first(None, p.prints));
             launch["terminal"] = "console".into();
             if rust {
                 launch["sourceLanguages"] = json!(["rust"]);
@@ -843,7 +849,7 @@ mod tests {
     proptest! {
         /// A command that anybody wrote, and a log that any build printed.
         #[test]
-        fn t466_no_command_and_no_log_breaks_it(
+        fn t476_no_command_and_no_log_breaks_it(
             words in proptest::collection::vec(
                 "(cargo|go|run|test|dart|python|-m|--|-p|--bin|\\+x|a\\.py|\\.|'[a\\\\ ]*'|\\PC{0,6})", 0..8),
             raw in "\\PC{0,80}",

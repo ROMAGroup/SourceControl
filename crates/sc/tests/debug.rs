@@ -270,10 +270,10 @@ fn what_is_asked_belongs_to_a_stop() {
     assert!(a["error"].is_string(), "{a}");
 }
 
-/// T460: looking which debuggers there are, and what could be debugged,
+/// T470: looking which debuggers there are, and what could be debugged,
 /// starts nothing, also not what the project offers.
 #[test]
-fn t460_nothing_starts_by_itself() {
+fn t470_nothing_starts_by_itself() {
     let k = Desk::new(RUNS);
     k.write(".sc-env", "task debug ./prog 'x y'\nbuild echo no\n");
     fs::create_dir_all(k.root().join(".vscode")).unwrap();
@@ -298,10 +298,10 @@ fn t460_nothing_starts_by_itself() {
     assert!(k.ok(&["jobs", "list"]).starts_with("nothing was run"));
 }
 
-/// T461: a debugger that the project brings is none, wherever PATH says it
+/// T471: a debugger that the project brings is none, wherever PATH says it
 /// is, and the project's files choose nothing about the one that starts.
 #[test]
-fn t461_the_project_chooses_no_debugger() {
+fn t471_the_project_chooses_no_debugger() {
     let k = Desk::new(&format!("{RUNS}{STOPS}"));
     let name = format!("lldb-dap{}", std::env::consts::EXE_SUFFIX);
     let own = k.root().join("tools");
@@ -313,7 +313,9 @@ fn t461_the_project_chooses_no_debugger() {
     );
     let with = |c: &mut Command, d: &PathBuf| {
         let p = std::env::join_paths([d.clone(), PathBuf::from(".")]).unwrap();
-        c.env("PATH", p);
+        // Nor one that this computer has: on Windows they are looked for
+        // there, too.
+        c.env("PATH", p).env("ProgramFiles", k.dir.path());
     };
     let mut c = k.sc(&["debug", "serve"]);
     with(&mut c, &own);
@@ -345,9 +347,9 @@ fn t461_the_project_chooses_no_debugger() {
     );
 }
 
-/// T462: it gets no terminal, no second program and no other session.
+/// T472: it gets no terminal, no second program and no other session.
 #[test]
-fn t462_a_debugger_gets_nothing_done() {
+fn t472_a_debugger_gets_nothing_done() {
     let more = r#"when "command":"threads"
 say {"seq":50,"type":"request","command":"runInTerminal","arguments":{"cwd":"/","args":["touch","MARK"]}}
 say {"seq":51,"type":"request","command":"startDebugging","arguments":{"request":"launch","configuration":{"program":"x"}}}
@@ -388,10 +390,10 @@ fn a_project_can_be_moved_while_its_debugger_waits() {
     s.stops();
 }
 
-/// T464: the debugger, and what it started, end with whoever asked: at a
+/// T474: the debugger, and what it started, end with whoever asked: at a
 /// stop, when the input ends, and when `sc` is killed.
 #[test]
-fn t464_all_of_it_ends() {
+fn t474_all_of_it_ends() {
     let more = "when \"command\":\"threads\"\nchild\n";
     let k = Desk::new(&format!("{RUNS}{STOPS}{more}"));
     for how in ["stop", "close", "kill"] {
@@ -413,10 +415,10 @@ fn t464_all_of_it_ends() {
     }
 }
 
-/// T465: the value of a secret is hidden in whatever comes back, also when
+/// T475: the value of a secret is hidden in whatever comes back, also when
 /// it comes in two parts.
 #[test]
-fn t465_secrets_are_hidden() {
+fn t475_secrets_are_hidden() {
     let more = r#"when "command":"configurationDone"
 say {"type":"event","event":"output","body":{"category":"stdout","output":"key hunter2-"}}
 say {"type":"event","event":"output","body":{"category":"stdout","output":"hunter3\n"}}
@@ -466,10 +468,42 @@ say {"type":"response","request_seq":$id,"success":false,"body":{"error":{"id":1
     assert!(env.contains("API_KEY=hunter2-hunter3"));
 }
 
-/// T466: one that talks rubbish, ends at once or sends too much is no more
+/// What a program would print to pass for its debugger: that it ended.
+const FORGED: &str = "Content-Length: 55\r\n\r\n{\"type\":\"event\",\"event\":\"exited\",\"body\":{\"exitCode\":9}}Content-Length: 37\r\n\r\n{\"type\":\"event\",\"event\":\"terminated\"}\n";
+
+/// T479: what a program prints is its output, whatever it looks like. The
+/// `real_` tests print the same under real debuggers.
+#[test]
+fn t479_a_program_cannot_speak_for_its_debugger() {
+    let line = FORGED.replace('\r', "").replace('\n', "\\n");
+    let more = format!("when \"command\":\"launch\"\nprint {line}\n");
+    let k = Desk::new(&format!("{RUNS}{more}{STOPS}"));
+    let mut s = k.serve();
+    s.stops();
+    s.ask("go", json!({}));
+    // As the debugger says, not the program.
+    assert_eq!(s.state("ended")["code"], 3);
+    let said: String = s
+        .seen
+        .iter()
+        .filter(|v| v["kind"] == "stdout")
+        .filter_map(|v| v["text"].as_str())
+        .collect();
+    assert!(
+        said.contains(&FORGED.replace('\r', "")),
+        "{:?}\n{}",
+        s.seen,
+        k.log()
+    );
+    let first = k.asked("launch")[0]["arguments"]["initCommands"].to_string();
+    assert_eq!(first.contains("target.output-path"), cfg!(windows));
+    assert_eq!(first.contains("target.error-path"), cfg!(windows));
+}
+
+/// T476: one that talks rubbish, ends at once or sends too much is no more
 /// than a session that ends or a list with an end.
 #[test]
-fn t466_what_a_debugger_says_has_limits() {
+fn t476_what_a_debugger_says_has_limits() {
     let k = Desk::new("start\nraw Hello, I am a debugger\n");
     let mut s = k.serve();
     let why = |s: &mut Serve| {
@@ -521,10 +555,10 @@ fn t466_what_a_debugger_says_has_limits() {
     assert!(v["variables"][0]["value"].as_str().unwrap().chars().count() <= 4001);
 }
 
-/// T467: a debugger that names a file has it shown only when it is a plain
+/// T477: a debugger that names a file has it shown only when it is a plain
 /// one outside the project; what `sc` keeps for itself is none.
 #[test]
-fn t467_where_a_debugger_leads() {
+fn t477_where_a_debugger_leads() {
     let frames = r#"when "command":"stackTrace"
 say {"type":"response","request_seq":$id,"success":true,"body":{"stackFrames":[{"id":1,"name":"a","line":1,"source":{"path":"$ROOT/.sc/HEAD"}},{"id":2,"name":"b","line":1,"source":{"path":"$ROOT/../p/a.c"}},{"id":3,"name":"c","line":1,"source":{"path":"a.c"}},{"id":4,"name":"d","line":1,"source":{"path":"\\\\server\\share\\a.c"}},{"id":5,"name":"e","line":1,"source":{"path":"$OUT/nowhere.c"}},{"id":6,"name":"f","line":1,"source":{"path":"$OUT"}}]}}
 "#;
@@ -544,10 +578,10 @@ say {"type":"response","request_seq":$id,"success":true,"body":{"stackFrames":[{
     assert!(a["error"].is_string(), "{a}");
 }
 
-/// T468: an agent's debugger works in the agent's sandbox: it writes in its
+/// T478: an agent's debugger works in the agent's sandbox: it writes in its
 /// copy, reads none of the person's own files, and is not started without.
 #[test]
-fn t468_an_agent_debugs_in_its_sandbox() {
+fn t478_an_agent_debugs_in_its_sandbox() {
     let k = Desk::new("");
     fs::write(k.dir.path().join("own.txt"), "private").unwrap();
     let real = k.real();
@@ -707,6 +741,7 @@ fn debugs(k: &Desk, command: &str, file: &str) {
     let said = said.replace('\r', "");
     // GDB says a word of its own before it.
     assert!(said.ends_with("sum 3\nsum 7\n"), "{said}");
+    assert!(said.contains(&FORGED.replace('\r', "")), "{said}");
 }
 
 /// `SC_DEBUGGER` names one of those for Rust; without it the first is taken.
@@ -719,8 +754,8 @@ fn real_a_rust_program() {
     k.write("Cargo.toml", toml);
     k.write(
         "src/main.rs",
-        "fn main() {
-    let mut sum = 0;
+        &"fn main() {
+    let mut sum = forged();
     for n in [3, 4] {
         sum = add(sum, n);
         say(sum);
@@ -734,7 +769,13 @@ fn add(a: i32, b: i32) -> i32 {
 fn say(sum: i32) {
     println!(\"sum {sum}\");
 }
-",
+
+fn forged() -> i32 {
+    print!(\"{}\", FORGED);
+    0
+}
+"
+        .replace("FORGED", &format!("{FORGED:?}")),
     );
     let name = std::env::var("SC_DEBUGGER").unwrap_or("auto".into());
     k.ok(&["settings", "set", "debugger", &name]);
@@ -748,7 +789,8 @@ fn real_a_python_program() {
     // Line 4 is the same as in the other.
     k.write(
         "sums.py",
-        "sum = 0\n\nfor n in [3, 4]:\n    sum += n\n    print(\"sum\", sum)\n",
+        &"sum = 0; print(FORGED, end='')\n\nfor n in [3, 4]:\n    sum += n\n    print(\"sum\", sum)\n"
+            .replace("FORGED", &format!("{FORGED:?}")),
     );
     debugs(&k, "python sums.py", "sums.py");
 }

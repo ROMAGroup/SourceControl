@@ -984,7 +984,8 @@ pub fn plain(s: &str) -> String {
     }
     let mut lines = vec![];
     for l in out.split('\n') {
-        let l = l.strip_suffix('\r').unwrap_or(l);
+        // More than one: a terminal writes its own before each line's end.
+        let l = l.trim_end_matches('\r');
         lines.push(l.rsplit('\r').next().unwrap_or(l));
     }
     lines.join("\n")
@@ -1018,7 +1019,7 @@ mod tests {
     fn codes_for_a_terminal_are_left_out() {
         assert_eq!(
             plain(
-                "\u{1b}[1m\u{1b}[31merror\u{1b}[0m: x\r\n 1%\r 50%\r100%\ny\u{1b}]8;;http://a\u{1b}\\z\u{7}"
+                "\u{1b}[1m\u{1b}[31merror\u{1b}[0m: x\r\r\n 1%\r 50%\r100%\ny\u{1b}]8;;http://a\u{1b}\\z\u{7}"
             ),
             "error: x\n100%\nyz"
         );
