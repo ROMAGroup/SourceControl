@@ -8,7 +8,7 @@
 //! and the sign-in in the environment, never on the command line.
 
 use super::{GithubError, Hub, RepoName, Result};
-use crate::lockfile;
+use crate::{lockfile, running};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -455,16 +455,14 @@ fn spawn_err(e: std::io::Error) -> GithubError {
 
 /// Runs a local git command, with `input` on its standard input.
 fn run(c: &mut Command, what: &str, input: Option<&[u8]>) -> Result<Vec<u8>> {
-    let mut child = c
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(spawn_err)?;
+    c.stdin(if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let (mut child, _held) = running::start(c).map_err(spawn_err)?;
     let feed = input.map(|i| {
         let mut to = child.stdin.take().expect("piped");
         let i = i.to_vec();
@@ -492,14 +490,15 @@ fn run(c: &mut Command, what: &str, input: Option<&[u8]>) -> Result<Vec<u8>> {
 }
 
 fn setting(dir: &Path, key: &str) -> Option<String> {
-    let out = crate::started::program("git")
-        .current_dir(dir)
+    let mut c = crate::started::program("git");
+    c.current_dir(dir)
         .args(["config", "--get", key])
         .env("GIT_DIR", dir)
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let (child, _held) = running::start(&mut c).ok()?;
+    let out = child.wait_with_output().ok()?;
     let v = String::from_utf8(out.stdout).ok()?.trim().to_string();
     (out.status.success() && !v.is_empty()).then_some(v)
 }
@@ -896,19 +895,14 @@ fn watched(
     time: Duration,
 ) -> Result<Vec<u8>> {
     let end = Instant::now() + time;
-    let mut child = c
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(spawn_err)?;
-    // It ends with this program, also when that is killed.
-    #[cfg(windows)]
-    let _held = crate::running::hold(&child);
+    c.stdin(if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let (mut child, _held) = running::start(c).map_err(spawn_err)?;
     if let Some(i) = input {
         let mut to = child.stdin.take().expect("piped");
         let i = i.to_vec();
@@ -1034,12 +1028,10 @@ fn stop(child: &mut Child) {
 
 /// Runs a git command that lists files, up to [`MAX_LISTING`].
 fn listing(c: &mut Command) -> Result<Vec<u8>> {
-    let mut child = c
-        .stdin(Stdio::null())
+    c.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(spawn_err)?;
+        .stderr(Stdio::null());
+    let (mut child, _held) = running::start(c).map_err(spawn_err)?;
     let mut raw = Vec::new();
     let r = child
         .stdout
@@ -1138,13 +1130,11 @@ pub fn contents(
         return Ok(());
     }
     let mut c = crate::repo::git_command(dir);
-    let mut child = c
-        .args(["cat-file", "--batch"])
+    c.args(["cat-file", "--batch"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(spawn_err)?;
+        .stderr(Stdio::null());
+    let (mut child, _held) = running::start(&mut c).map_err(spawn_err)?;
     let mut to = child.stdin.take().expect("piped");
     let list = ids.join("\n") + "\n";
     let feed = std::thread::spawn(move || {

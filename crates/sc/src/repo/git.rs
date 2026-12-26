@@ -9,6 +9,7 @@
 
 use super::known::Known;
 use super::*;
+use crate::running;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, BufWriter};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -211,7 +212,11 @@ fn spawn_err(e: io::Error) -> RepoError {
 
 /// Runs a git command and returns its standard output.
 fn run(c: &mut Command, what: &str) -> Result<Vec<u8>> {
-    let out = c.stdin(Stdio::null()).output().map_err(spawn_err)?;
+    c.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let (child, _held) = running::start(c).map_err(spawn_err)?;
+    let out = child.wait_with_output()?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(RepoError::Usage(format!(
@@ -231,23 +236,24 @@ fn is_hex_id(s: &str, len: usize) -> bool {
 /// A long-running `git cat-file --batch`.
 struct CatFile {
     child: Child,
+    _held: running::Held,
     input: Option<BufWriter<ChildStdin>>,
     output: BufReader<ChildStdout>,
 }
 
 impl CatFile {
     fn new(dir: &Path) -> Result<CatFile> {
-        let mut child = git(dir)
-            .args(["cat-file", "--batch"])
+        let mut c = git(dir);
+        c.args(["cat-file", "--batch"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(spawn_err)?;
+            .stderr(Stdio::null());
+        let (mut child, held) = running::start(&mut c).map_err(spawn_err)?;
         let input = Some(BufWriter::new(child.stdin.take().expect("piped")));
         let output = BufReader::new(child.stdout.take().expect("piped"));
         Ok(CatFile {
             child,
+            _held: held,
             input,
             output,
         })
@@ -1611,16 +1617,15 @@ impl Repo {
         }
 
         let marks_file = scratch_dir("git-export")?.join("marks");
-        let mut child = git(dst)
-            .arg("fast-import")
+        let mut c = git(dst);
+        c.arg("fast-import")
             .arg("--quiet")
             .arg("--done")
             .arg(format!("--export-marks={}", marks_file.display()))
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(spawn_err)?;
+            .stderr(Stdio::piped());
+        let (mut child, _held) = running::start(&mut c).map_err(spawn_err)?;
         let mut stderr = child.stderr.take().expect("piped");
         let err_reader = std::thread::spawn(move || {
             let mut s = String::new();

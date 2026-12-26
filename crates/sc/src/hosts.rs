@@ -188,6 +188,7 @@ fn path() -> Result<PathBuf> {
 
 fn read(path: &Path) -> Result<All> {
     let trouble = |e: io::Error| bad(format!("{}: {e}", path.display()));
+    crate::config::close_secret(path).map_err(trouble)?;
     let f = match fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(All::new()),
@@ -224,21 +225,17 @@ pub fn find(name: &str) -> Result<Option<Known>> {
     Ok(all()?.remove(name))
 }
 
-fn owner_only() -> fs::OpenOptions {
-    let mut o = fs::OpenOptions::new();
-    o.write(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    o
-}
-
 /// Changes the list, one program at a time.
 pub fn change<T>(f: impl FnOnce(&mut All) -> Result<T>) -> Result<T> {
     let path = path()?;
     let trouble = |e: io::Error| bad(format!("{}: {e}", path.display()));
     let dir = path.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(dir).map_err(trouble)?;
-    let lock = owner_only()
+    let mut lock = fs::OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut lock, 0o600);
+    let lock = lock
+        .write(true)
         .create(true)
         .truncate(false)
         .open(dir.join("hosts.lock"))
@@ -255,9 +252,7 @@ pub fn change<T>(f: impl FnOnce(&mut All) -> Result<T>) -> Result<T> {
 fn put(path: &Path, text: &[u8]) -> Result<()> {
     let tmp = path.with_extension("json.tmp");
     let _ = fs::remove_file(&tmp);
-    let done = owner_only()
-        .create_new(true)
-        .open(&tmp)
+    let done = crate::config::make_private(&tmp)
         .and_then(|mut f| f.write_all(text).and_then(|()| f.sync_all()))
         .and_then(|()| fs::rename(&tmp, path));
     if done.is_err() {
@@ -485,6 +480,39 @@ fn say_once(text: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The sign-ins do not take the rights of their folder, and a list that an
+    /// `sc` before this one left open is closed when it is read.
+    #[cfg(windows)]
+    #[test]
+    fn t195_sign_ins_are_for_one_person_on_windows() {
+        let icacls = |p: &Path, to: &str| {
+            let mut c = std::process::Command::new("icacls");
+            let o = c.arg(p).args(["/grant", to]).output().unwrap();
+            assert!(o.status.success(), "{o:?}");
+        };
+        let d = tempfile::tempdir().unwrap();
+        icacls(d.path(), "*S-1-5-32-545:(OI)(CI)R");
+        let at = d.path().join(FILE);
+        let others = || {
+            sc_rights::who_else(&fs::File::open(&at).unwrap())
+                .unwrap()
+                .0
+        };
+        put(&at, b"{}").unwrap();
+        assert_eq!(others(), Vec::<String>::new());
+        icacls(&at, "*S-1-1-0:R");
+        assert_eq!(others(), ["S-1-1-0"]);
+        assert!(read(&at).unwrap().is_empty());
+        assert_eq!(others(), Vec::<String>::new());
+        // Where that cannot be done, nothing in it is used.
+        icacls(&at, "*S-1-1-0:R");
+        let mut c = std::process::Command::new("icacls");
+        c.arg(&at).args(["/deny", "*S-1-3-4:(WDAC)"]);
+        assert!(c.output().unwrap().status.success());
+        let no = read(&at).map(drop).unwrap_err().to_string();
+        assert!(no.contains("others who use this computer"), "{no}");
+    }
 
     #[test]
     fn addresses_are_read_as_people_write_them() {

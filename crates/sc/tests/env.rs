@@ -566,6 +566,47 @@ fn t195_what_is_kept_is_for_its_owner_only() {
     }
 }
 
+/// The same on Windows, where a file takes the rights of its folder: also where
+/// that is open to all, and for one that an `sc` before this one left so.
+#[cfg(windows)]
+#[test]
+fn t195_what_is_kept_is_for_its_owner_only_on_windows() {
+    let icacls = |p: &Path, to: &str| {
+        let mut c = std::process::Command::new("icacls");
+        let o = c.arg(p).args(["/grant", to]).output().unwrap();
+        assert!(o.status.success(), "{o:?}");
+    };
+    fn state(d: &Path) -> Option<PathBuf> {
+        fs::read_dir(d)
+            .unwrap()
+            .flatten()
+            .find_map(|e| match e.path() {
+                p if p.is_dir() => state(&p),
+                p => p.ends_with("state.json").then_some(p),
+            })
+    }
+    let others = |p: &Path| {
+        let f = fs::File::open(p).unwrap();
+        sc_rights::who_else(&f).unwrap().0
+    };
+    let p = Project::new();
+    fs::create_dir_all(p.home()).unwrap();
+    icacls(&p.home(), "*S-1-5-32-545:(OI)(CI)R");
+    p.secret("API_KEY", KEY, None);
+    let at = state(&p.home()).unwrap();
+    assert_eq!(others(&at), Vec::<String>::new());
+    icacls(&at, "*S-1-1-0:R");
+    assert_eq!(others(&at), ["S-1-1-0"]);
+    let o = p.sc(&["exec", "echo x"]).output().unwrap();
+    let said = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(
+        o.status.success() && said.contains("others who use"),
+        "{said}"
+    );
+    assert!(!said.contains(KEY));
+    assert_eq!(others(&at), Vec::<String>::new());
+}
+
 #[test]
 fn t196_sourcecontrols_own_keys_stay_out_of_commands() {
     let p = Project::new();
