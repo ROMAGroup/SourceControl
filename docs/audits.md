@@ -40,10 +40,15 @@ audit  style    block=never timeout=60  python tools/style_audit.py
   tools/runner.py`, `pypy3 ...`, or `./tools/runner` with a Python
   shebang), gets its whole directory's Python files
   protected, since Python looks there first for every `import` the script
-  makes. A launcher (`uv run`, `uvx`, `pipx run`, `poetry run`) is read
+  makes. So does a script with another language's ending whose first line on
+  that branch names Python (`./tools/run.sh`), unless the script is private.
+  `python tools/audit` runs a folder's `__main__.py`, and that folder is
+  protected in the same way. Of `python -c 'import tools.runner'` the modules
+  that the code names are, and the Python files beside the command. A launcher (`uv run`, `uvx`, `pipx run`, `poetry run`) is read
   through, and its config and lock files are protected. Under `python -m`, only standard-library
-  names are protected beside the module, not the module's other imports:
-  run an audit script by path to cover its helpers too.
+  names are protected beside the module, not the module's other imports, and
+  `python -c` leaves out what its modules import from folders below: run an
+  audit script by path to cover its helpers too.
   As a second guard, every audit runs with `PYTHONSAFEPATH=1` and without
   `PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP` or `PYTHONUSERBASE`, so
   Python 3.11 and later never looks in the script's own directory or the
@@ -52,7 +57,8 @@ audit  style    block=never timeout=60  python tools/style_audit.py
   finding and blocks as a broken audit: run audit scripts by path. A
   script that imports a helper of its own from beside it must add its
   directory itself (`sys.path.insert(0, os.path.dirname(__file__))`); the
-  files there are protected as above. An older Python ignores the setting.
+  files there are protected as above. An older Python ignores the setting, and
+  so does one that is started with `-E`: there that protection is all there is.
   Where the command changes directory, the script is protected in every
   directory it could run in; where that place cannot be worked out (`cd
   $DIR`, `cd ~/x`, a loop, a script run in the same shell such as

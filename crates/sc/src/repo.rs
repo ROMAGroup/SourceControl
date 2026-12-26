@@ -5475,6 +5475,36 @@ impl Repo {
 
     /// [`Repo::governance_at`], or `None` when there is no rules file.
     fn own_rules(&self, commit: Option<&str>, v: Option<&Vault>) -> Result<Option<Governance>> {
+        let Some(mut g) = self.rules_file(commit, v)? else {
+            return Ok(None);
+        };
+        let Some(c) = commit else {
+            return Ok(Some(g));
+        };
+        let scripts = g.scripts_by_other_names();
+        if scripts.is_empty() {
+            return Ok(Some(g));
+        }
+        // Which of them are Python's is in the files. (A private one is not
+        // looked at: whoever has no key could not judge by it.)
+        if let Some(g) = self.rules.lock().expect("rules cache").get(c) {
+            return Ok(Some(g.clone()));
+        }
+        for (p, e) in self.public_snapshot(c, &self.read_commit(c)?)?.iter() {
+            if Governance::is_one_of(&scripts, p)
+                // One that cannot be read may be.
+                && self.get_object("blob", &e.key).map_or(true, |t| gov::first_line_is_python(&t))
+            {
+                g.runs_as_python(p);
+            }
+        }
+        let mut cache = self.rules.lock().expect("rules cache");
+        cache.insert(c.to_string(), g.clone());
+        Ok(Some(g))
+    }
+
+    /// What the rules file says by itself.
+    fn rules_file(&self, commit: Option<&str>, v: Option<&Vault>) -> Result<Option<Governance>> {
         let parse = |t: &[u8]| {
             Governance::parse(&String::from_utf8_lossy(t))
                 .map_err(|e| RepoError::Usage(e.to_string()))

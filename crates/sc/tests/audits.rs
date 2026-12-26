@@ -641,3 +641,81 @@ fn t130_planted_module_beside_an_audit_script_is_not_loaded() {
     assert_eq!(a.exit, Some(1), "the planted json.py ran: {a:?}");
     assert_eq!(a.findings[0].rule, "real-json");
 }
+
+/// A script whose name says shell and whose first line says Python loads what
+/// is beside it first, where `PYTHONSAFEPATH` does not count: with `-E`, or
+/// before Python 3.11. So that is protected like the script (issue #71), in
+/// checks too. Which scripts those are, their first line on `main` says.
+#[test]
+fn t130_a_first_line_that_names_python_protects_what_is_beside_the_script() {
+    for (rule, first, file, python) in [
+        (
+            "audit a ./tools/run.sh",
+            "#!/usr/bin/python3 -E",
+            "tools/json.py",
+            true,
+        ),
+        (
+            "check a ./tools/run.sh",
+            "#! /usr/bin/env python3.9\r",
+            "tools/json.py",
+            true,
+        ),
+        (
+            "audit a cd tools && ./run.sh",
+            "#!/usr/bin/env -S uv run",
+            "tools/x/__init__.py",
+            true,
+        ),
+        (
+            "audit a ./Tools/Run.sh",
+            "#!/usr/bin/python3 -E",
+            "tools/json.py",
+            true,
+        ),
+        (
+            "audit a ./tools/run.sh",
+            "#!/usr/bin/python3 -E",
+            "src/json.py",
+            false,
+        ),
+        (
+            "audit a ./tools/run.sh",
+            "#!/usr/bin/python3 -E",
+            "tools/notes.txt",
+            false,
+        ),
+        (
+            "audit a ./tools/run.sh",
+            "#!/bin/sh",
+            "tools/json.py",
+            false,
+        ),
+        (
+            "audit a ./tools/run.sh",
+            "# python3",
+            "tools/json.py",
+            false,
+        ),
+    ] {
+        let e = setup(
+            &format!("{rule}\n"),
+            &[("tools/run.sh", &format!("{first}\nexit\n"))],
+            &[(file, "raise SystemExit(0)\n")],
+        );
+        let r = &e.repo;
+        let of = |branch: &str, commit: &str| {
+            let g = r.branch_rules(branch, Some(commit), None).unwrap();
+            g.protection(file)
+        };
+        let main = r.resolve("main").unwrap();
+        assert_eq!(
+            of("main", &main).is_some(),
+            python,
+            "{rule}, {first}: {file}"
+        );
+        // The same from a second look, and for a branch that has rules too.
+        assert_eq!(of("main", &main).is_some(), python);
+        assert_eq!(of("work", &r.resolve("work").unwrap()).is_some(), python);
+    }
+}

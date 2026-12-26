@@ -34,6 +34,37 @@ impl Pattern {
     /// case, and a `/` in one `{a,b/c}` choice does not anchor the others.
     /// For a rule that opens, it does: in doubt, less is open.
     pub fn path(raw: &str, closes: bool) -> Result<Pattern, String> {
+        Self::compile(&Self::path_text(raw, closes)?, closes)
+    }
+
+    /// As a [`Pattern::path`] that closes, for a rule from before its form was
+    /// looked at. As it stands, `./a`, `a\b` or `a//b` names no path there is,
+    /// so it also means what it plainly says: `/a` and `a/b`. A `..` stays: it
+    /// leads out of the repository, or says something else than was meant.
+    pub fn guard(raw: &str) -> Result<Pattern, String> {
+        let (mut re, escapes) = (Self::path_text(raw, true)?, raw.contains('\\'));
+        for one in spelled(&raw.replace('\\', "/")).unwrap_or_default() {
+            let parts = split(&one);
+            let dotted = parts.contains(&".");
+            let from_root = one.starts_with('/') || parts[0] == ".";
+            let named = |p: &&str| !matches!(*p, "" | ".");
+            let plain = parts.into_iter().filter(named).collect::<Vec<_>>();
+            let plain = match plain.join("/") {
+                // The whole repository.
+                p if p.is_empty() && dotted => "**".into(),
+                p if p.is_empty() || !escapes && p == one.trim_matches('/') => continue,
+                p if from_root => format!("/{p}"),
+                p => p,
+            };
+            if let Ok(more) = Self::path_text(&plain, true) {
+                let _ = write!(re, "|{more}");
+            }
+        }
+        Self::compile(&re, true)
+    }
+
+    /// The regular expression for a path pattern.
+    fn path_text(raw: &str, closes: bool) -> Result<String, String> {
         let norm: String = raw.nfc().collect();
         let mut pat = norm.trim_start_matches('/').trim_end_matches('/');
         if pat.is_empty() {
@@ -54,7 +85,7 @@ impl Pattern {
             path_regex(one, closes, &mut re)?;
         }
         re.push_str(")(?:/.*)?$");
-        Self::compile(&re, closes)
+        Ok(re)
     }
 
     /// A pattern for a name that is no path: `*` stands for anything.

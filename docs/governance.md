@@ -32,8 +32,10 @@ audit      secrets builtin:secrets # an audit or red team: see audits.md
 - Globs work as in `.sc-visibility` ([what they
   mean](security/data-placement.md#what-a-pattern-means)). They ignore case,
   so `Build/` cannot dodge a `build/` rule. `**` alone names every file. A
-  commit that writes one which could match nothing is refused; one that is in
-  a commit already binds as well as it can be read.
+  commit that writes one which could match nothing is refused. One that is in
+  a commit already binds what it plainly means: `./build/` is `/build/`, and
+  `build\x` and `build//x` are `build/x`. Only one with `..` in it still
+  matches nothing: write the path from the root.
 - A space ends a glob, so write `?` for a space in a name:
   `protect My?Game/**`. Two words there are two globs, and `sc` cannot know
   that one was meant. A comment needs a space in front of its `#`.
