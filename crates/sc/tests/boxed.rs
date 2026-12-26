@@ -81,6 +81,22 @@ fn passed(s: &str) -> bool {
     s.starts_with("run passed")
 }
 
+/// When memory runs out, the system ends what a command started before the
+/// `sc` that watches it: many small ones would leave `sc` as the largest.
+#[test]
+fn commands_are_the_first_to_go_when_memory_runs_out() {
+    if !boxed() {
+        return;
+    }
+    let k = Desk::new("test true\n");
+    let (id, _) = k.open(&[]);
+    let s = k.tells(&id, "echo at $(sh -c 'cat /proc/self/oom_score_adj').");
+    assert!(passed(&s), "{s}");
+    let own = fs::read_to_string("/proc/self/oom_score_adj").unwrap();
+    let at = own.trim().parse::<i32>().unwrap().max(500);
+    assert!(s.contains(&format!("at {at}.")), "{s}");
+}
+
 /// T233: it reads the system and the installed tools, not the person's files,
 /// SourceControl's own or the project it was copied from.
 #[test]

@@ -674,6 +674,7 @@ fn go(
     // Our own ends of the pipe, or its end would never come.
     drop(c);
     if let Some(b) = &mut held {
+        first_to_go(run.child.id());
         b.tell()?;
     }
     let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(64);
@@ -780,6 +781,19 @@ fn code(s: std::process::ExitStatus) -> i32 {
         }
     }
     s.code().unwrap_or(-1)
+}
+
+/// Has the system end `pid`, and what it starts, before the programs of `sc`
+/// around it when memory runs out. It ends the largest first, and of many small
+/// ones that is `sc`, with all else that it does. Only Linux asks.
+fn first_to_go(pid: u32) {
+    let at = format!("/proc/{pid}/oom_score_adj");
+    let now = fs::read_to_string(&at)
+        .ok()
+        .and_then(|t| t.trim().parse().ok());
+    if now.is_some_and(|n: i32| n < 500) {
+        let _ = fs::write(at, "500");
+    }
 }
 
 /// A log with its start and its end, however much comes between.
