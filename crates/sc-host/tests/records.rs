@@ -901,7 +901,7 @@ fn t392_large_requests_wait_for_their_turn_and_small_ones_do_not() {
     // turn is taken. A slow computer gets others too: the host lets go of one
     // that is silent for too long, and a moment later still counts it.
     let again = |mut busies: usize, what: &dyn Fn() -> Result<(), RemoteError>| {
-        let until = std::time::Instant::now() + 10 * LONG;
+        let until = std::time::Instant::now() + 40 * LONG;
         while let Err(e) = what() {
             let busy = usize::from(e.to_string().contains("busy"));
             assert!(busy <= busies && std::time::Instant::now() < until, "{e:?}");
@@ -950,7 +950,7 @@ fn t392_large_requests_wait_for_their_turn_and_small_ones_do_not() {
     // One gives up after a minute, which is less than a slow computer needs
     // for what follows. Then it asks again.
     let lock = |far: Remote, repo: &Repo, name: &str| {
-        let until = std::time::Instant::now() + 10 * LONG;
+        let until = std::time::Instant::now() + 40 * LONG;
         while far.lock(repo, &[name.into()], "").is_err() {
             assert!(std::time::Instant::now() < until);
         }
