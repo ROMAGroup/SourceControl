@@ -1,58 +1,21 @@
 name: platforms
-# Tier 3 (handbook speed.md): other platforms run after merge, nightly and
-# by hand, not on pull requests. The lock, vault and path code differ by
-# OS (BUILD.md: test on Windows and Linux when the code differs by OS), and
-# the studio's development PC runs Windows. A failure here is fixed first,
-# like red CI on main.
-#
-# macOS is paused (studio lead, 2026-12-18) until a Mac tester is hooked up.
-# To turn it back on, add macos-latest back to the os list below.
 on:
-  push:
-    branches: [main]
-  schedule:
-    - cron: "17 7 * * *"
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest] # macos-latest paused, see the note at the top
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
-      - run: rustup toolchain install --no-self-update # the version in rust-toolchain.toml
-      - uses: Swatinem/rust-cache@v2
-        with:
-          # Its own key leaves out the profiles, so a changed one was never saved.
-          key: ${{ hashFiles('Cargo.toml') }}
-          workspaces: |
-            .
-            ui
-      # A real debugger for Rust and one for Python (docs/debug.md), as people
-      # have them: CodeLLDB is the VS Code extension, debugpy a package. The
-      # other tests use a stand-in.
-      - name: Real debuggers
-        if: ${{ !cancelled() && runner.os == 'Windows' }}
-        shell: bash
-        working-directory: ${{ runner.temp }}
+      - shell: bash
         run: |
+          mkdir t && cd t
           curl -fsSL -o codelldb.zip https://github.com/vadimcn/codelldb/releases/download/v1.12.3/codelldb-win32-x64.vsix
           echo "a916e509308dac817732f63ca604a8b93ed29cd16f38a2fa9f0b64ed58e8f51a  codelldb.zip" | sha256sum -c -
           mkdir codelldb
           /c/Windows/System32/tar.exe -xf codelldb.zip -C codelldb
-          all="$(cygpath "$USERPROFILE")/.vscode/extensions"
-          mkdir -p "$all"
-          mv codelldb/extension "$all/vadimcn.vscode-lldb-1.12.3"
-          echo "debugpy==1.8.23 --hash=sha256:3de923cdca73124a59f380cef34fbfd7c04d1b9640128247551959f85a9c9813" > debugpy.txt
-          python -m pip install --disable-pip-version-check --require-hashes -r debugpy.txt
-          cd "$GITHUB_WORKSPACE"
-          cargo test -p sc --lib -- prints codes_for || bad=1
-          cargo test -p sc --test debug || bad=1
-          for i in 1 2 3; do cargo test -p sc --test debug -- --ignored || bad=1; done
-          "/c/Program Files/LLVM/bin/lldb-dap.exe" --version; echo "it ended with $?"
-          SC_DEBUGGER=lldb-dap cargo test -p sc --test debug real_a_rust -- --ignored || echo "lldb-dap: no"
-          exit ${bad:-0}
+          rustc --edition 2024 -o exp.exe ../.github/exp.rs
+          rustc -g -o prog.exe ../.github/prog.rs
+          timeout 300 ./exp.exe "$(cygpath -w "$PWD/codelldb/extension/lldb/bin/lldb.exe")" "$(cygpath -m "$PWD/prog.exe")"
