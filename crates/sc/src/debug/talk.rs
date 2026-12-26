@@ -129,6 +129,8 @@ struct Session {
     next: i64,
     launch: Option<Value>,
     launch_last: bool,
+    /// It said something of the program that it started.
+    begun: bool,
     functions: Vec<&'static str>,
     /// What the debugger can do.
     can: Value,
@@ -145,6 +147,9 @@ struct Session {
     /// A stop that nobody asked for: Dart makes some at the beginning and
     /// the end of a thread, and goes on by itself.
     passing: Option<(Instant, Value)>,
+    /// The numbers of the lines it knows, and whether GDB said its word on
+    /// each or will not: it says another on those from before the program.
+    words: BTreeMap<i64, bool>,
     /// Files whose lines it is to hear of again when it stands still.
     again: BTreeSet<String>,
     entry: bool,
@@ -180,6 +185,15 @@ struct Building {
     made: String,
 }
 
+impl Building {
+    /// Leaves in the log of a build that is over what is for people.
+    fn tidy(&self) {
+        if self.plan.build.is_some() {
+            let _ = jobs::leave_out(&self.job, for_programs);
+        }
+    }
+}
+
 /// The debugger of one project: one program at a time.
 pub struct Debug<'a> {
     spec: Spec,
@@ -210,6 +224,31 @@ fn same(a: &OsString, b: &OsString) -> bool {
         a.eq_ignore_ascii_case(b)
     } else {
         a == b
+    }
+}
+
+/// Whether a line is Cargo's own word for a program: people get what it
+/// renders.
+fn for_programs(line: &[u8]) -> bool {
+    line.starts_with(b"{\"reason\"")
+}
+
+/// The number of the line to stop at that `text` is GDB's word on. GDB says it
+/// where the program's output comes.
+fn word_of_gdb(text: &str) -> Option<i64> {
+    let (n, at) = text.strip_prefix("Breakpoint ")?.split_once(' ')?;
+    let one = at.starts_with("at 0x") && at.trim_end().lines().count() == 1;
+    n.parse().ok().filter(|_| one)
+}
+
+/// Why a debugger may have ended without a word.
+fn cause(code: Option<i32>) -> &'static str {
+    match code {
+        // STATUS_DLL_NOT_FOUND
+        Some(c) if c as u32 == 0xC000_0135 => {
+            ". A library (DLL) that it needs is not on this computer. LLVM's lldb-dap usually needs the Python that its LLVM was made with"
+        }
+        _ => ". Start it yourself in a terminal to see whether it works",
     }
 }
 
@@ -286,6 +325,7 @@ impl<'a> Debug<'a> {
     pub fn end(&mut self) {
         if let Some(b) = self.building.take() {
             let _ = jobs::stop(&b.job);
+            b.tidy();
             self.state("ended", json!({ "stopped": true }));
         }
         if self.session.is_some() {
@@ -641,7 +681,7 @@ impl<'a> Debug<'a> {
             while let Some(i) = b.rest.find('\n') {
                 let l: String = b.rest.drain(..=i).collect();
                 // Cargo's messages for programs; people get what it renders.
-                if b.plan.build.is_some() && l.starts_with("{\"reason\"") {
+                if b.plan.build.is_some() && for_programs(l.as_bytes()) {
                     if l.contains("\"executable\":\"") {
                         b.made += &l;
                     }
@@ -652,6 +692,9 @@ impl<'a> Debug<'a> {
         }
         if !said.is_empty() {
             (self.out)(json!({ "event": "output", "kind": "build", "text": said }));
+        }
+        if !matches!(done, Ok(None)) {
+            b.tidy();
         }
         let r = match done {
             Ok(None) => {
@@ -959,6 +1002,9 @@ impl<'a> Debug<'a> {
                     if let Some(v) = all.get(i) {
                         learn(l, v);
                     }
+                    if let (Some(id), Some(s)) = (l.id, &mut self.session) {
+                        s.words.entry(id).or_insert(!s.begun);
+                    }
                 }
                 self.show_lines(&path);
             }
@@ -1107,6 +1153,7 @@ impl<'a> Debug<'a> {
 
     fn event(&mut self, name: &str, b: &Value) {
         let Some(s) = &mut self.session else { return };
+        s.begun |= ["process", "thread", "stopped"].contains(&name);
         match name {
             // CodeLLDB knows panics only once it knows the language.
             "capabilities" => {
@@ -1215,8 +1262,8 @@ impl<'a> Debug<'a> {
                 let kind = match text_of(&b["category"]) {
                     "telemetry" => return,
                     // Before that there is no program that could have said it.
-                    "stdout" if s.launch.is_none() => 0,
-                    "stderr" if s.launch.is_none() => 1,
+                    "stdout" if s.has_begun() && !s.own_word(text_of(&b["output"])) => 0,
+                    "stderr" if s.has_begun() => 1,
                     _ => {
                         let t = s.hide.text(text_of(&b["output"]));
                         s.gather("debugger", &t);
@@ -1455,12 +1502,19 @@ impl<'a> Debug<'a> {
         let well = s.code.is_some() || s.launched && why.is_none();
         let mut v = json!({ "code": s.code });
         if !well {
+            let ended = why.is_none().then(|| s.speaker.ended()).flatten();
             let last = s.speaker.last_words();
             let last = last.trim();
             let why = match (why, last) {
                 (Some(w), "") => w,
                 (Some(w), l) => format!("{w}\n{l}"),
-                (None, "") => "the debugger ended".into(),
+                (None, "") => match ended {
+                    Some(s) => format!(
+                        "the debugger ended and said nothing ({s}){}",
+                        cause(s.code())
+                    ),
+                    None => "the debugger ended".into(),
+                },
                 (None, l) => l.into(),
             };
             let why = if why.contains("No module named 'debugpy'") {
@@ -1509,6 +1563,30 @@ impl<'a> Debug<'a> {
 }
 
 impl Session {
+    /// Whether there is a program that could have printed something. GDB is
+    /// told to start it last, and says a word on each line before that; it
+    /// may come after its answers.
+    fn has_begun(&self) -> bool {
+        self.launch.is_none()
+            && (!self.launch_last || self.begun || self.launched || self.configured)
+    }
+
+    /// Whether `text` is not the program's but GDB's word on a line that it
+    /// was told. That comes once for each, before or after the answer that
+    /// has its number, and even after the program went on.
+    fn own_word(&mut self, text: &str) -> bool {
+        let Some(n) = word_of_gdb(text) else {
+            return false;
+        };
+        let asked = |a: &Ask| matches!(a, Ask::Lines(_));
+        let asked = self.pending.values().any(|(a, _)| asked(a));
+        match self.words.get_mut(&n) {
+            Some(said) => !std::mem::replace(said, true),
+            None if asked => self.words.insert(n, true).is_none(),
+            None => false,
+        }
+    }
+
     fn new(speaker: Speaker, hide: Arc<Hide>) -> Session {
         Session {
             speaker,
@@ -1516,6 +1594,7 @@ impl Session {
             next: 1,
             launch: None,
             launch_last: false,
+            begun: false,
             functions: vec![],
             can: Value::Null,
             open: false,
@@ -1526,6 +1605,7 @@ impl Session {
             pausing: false,
             stop: None,
             passing: None,
+            words: BTreeMap::new(),
             again: BTreeSet::new(),
             entry: false,
             seeks: false,
@@ -1608,6 +1688,25 @@ fn value(s: &mut Session, x: &Value, key: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn why_a_debugger_is_silent() {
+        // As Windows' own number comes in Rust.
+        assert!(cause(Some(-1_073_741_515)).contains("DLL"));
+        for c in [Some(3), None] {
+            assert!(!cause(c).contains("DLL"));
+        }
+    }
+
+    #[test]
+    fn what_gdb_says_of_a_line() {
+        let word = "Breakpoint 5 at 0x12: file a.c, line 3.\n";
+        assert_eq!(word_of_gdb(word), Some(5));
+        for other in ["", "Breakpoint 5\n", "Breakpoint x at 0x12: a\n"] {
+            assert_eq!(word_of_gdb(other), None, "{other}");
+        }
+        assert_eq!(word_of_gdb(&format!("{word}mine\n")), None);
+    }
     use proptest::prelude::*;
     use std::cell::RefCell;
     use std::rc::Rc;

@@ -699,6 +699,139 @@ fn a_build_comes_first() {
     s.state("stopped");
 }
 
+/// The log of a build is for people: what Cargo says for `sc` goes out of it
+/// once the build is over, however that ends.
+#[test]
+fn the_log_of_a_build_can_be_read() {
+    let k = Desk::new(&format!("{RUNS}{STOPS}"));
+    fs::create_dir_all(k.root().join("src")).unwrap();
+    let toml = "[package]\nname = \"sums\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+    k.write("Cargo.toml", toml);
+    let mut s = k.serve();
+    s.patience = Duration::from_secs(180);
+    for (text, says, ends) in [
+        ("fn main() {}\n", "Finished", "stopped"),
+        ("fn main() { no }\n", "cannot find", "ended"),
+    ] {
+        k.write("src/main.rs", text);
+        s.seen.clear();
+        let a = s.ask("start", json!({ "command": "cargo run" }));
+        assert!(a["error"].is_null(), "{a}");
+        let job = s.state("building")["job"].as_str().unwrap().to_string();
+        s.state(ends);
+        let log = k.home().join("jobs").join(job).join("output.log");
+        let log = fs::read_to_string(log).unwrap();
+        assert!(log.contains(says), "{log}");
+        assert!(!log.contains("\"reason\""), "{log}");
+        if ends == "stopped" {
+            s.ask("stop", json!({}));
+            s.state("ended");
+        }
+    }
+}
+
+/// GDB says a word on a new line to stop at, where the program's output
+/// comes: before or after its answer, or when the program has gone on. The
+/// program can print the same.
+#[test]
+fn what_gdb_says_of_a_line_is_not_the_programs() {
+    let prints = |t: &str| {
+        let b = json!({ "category": "stdout", "output": t });
+        format!(
+            "say {}\n",
+            json!({ "type": "event", "event": "output", "body": b })
+        )
+    };
+    let line = "Breakpoint 5 at 0x12: file a.c, line 3.\n";
+    let word = prints(line);
+    let answer = r#"say {"type":"response","request_seq":$id,"success":true,"body":{"breakpoints":[{"id":5,"verified":true,"line":3}]}}"#;
+    let runs = RUNS.replace(r#""command":"setBreakpoints""#, "never");
+    for (when, before, after, late) in [
+        ("before its answer", word.as_str(), "", ""),
+        ("after its answer", "", word.as_str(), ""),
+        ("after going on", "", "", word.as_str()),
+    ] {
+        // Then the program prints one, too.
+        let same = "Breakpoint 5 at 0x99: mine\n";
+        let done = prints(same);
+        let last = STOPS.replace(
+            r#"say {"type":"event","event":"output","body":{"category":"stdout","output":"done\n"}}"#,
+            &format!("{late}{done}"),
+        );
+        assert_ne!(last, STOPS);
+        let k = Desk::new(&format!(
+            "{runs}when \"line\":3\n{before}{answer}\n{after}{last}"
+        ));
+        let mut s = k.serve();
+        s.stops();
+        s.ask(
+            "breakpoints",
+            json!({ "path": "a.c", "lines": [{ "line": 3 }] }),
+        );
+        s.ask("go", json!({}));
+        s.state("ended");
+        let said = |kind: &str| -> String {
+            let of = s.seen.iter().filter(|v| v["kind"] == kind);
+            of.map(|v| v["text"].as_str().unwrap()).collect()
+        };
+        assert_eq!(said("debugger"), line, "{when}");
+        assert_eq!(said("stdout"), same, "{when}");
+    }
+}
+
+/// Before GDB has started the program, what comes is GDB's own, also when it
+/// comes after the answer that it belongs to.
+#[test]
+fn what_gdb_says_before_the_program_starts_is_its_own() {
+    let k = Desk::new(
+        r#"when "command":"initialize"
+say {"type":"response","request_seq":$id,"success":true,"body":{"supportsConfigurationDoneRequest":true}}
+say {"type":"event","event":"initialized"}
+when "command":"setBreakpoints"
+say {"type":"response","request_seq":$id,"success":true,"body":{"breakpoints":[{"id":1,"verified":false}]}}
+when "command":"setExceptionBreakpoints"
+say {"type":"response","request_seq":$id,"success":true}
+say {"type":"event","event":"output","body":{"category":"stdout","output":"No symbol table is loaded.\n"}}
+when "command":"launch"
+say {"type":"event","event":"process","body":{"name":"prog"}}
+say {"type":"event","event":"output","body":{"category":"stdout","output":"Breakpoint 1 at 0x99: mine\n"}}
+say {"type":"response","request_seq":$id,"success":true}
+when "command":"configurationDone"
+say {"type":"response","request_seq":$id,"success":true}
+say {"type":"event","event":"exited","body":{"exitCode":0}}
+say {"type":"event","event":"terminated"}
+"#,
+    );
+    let name = |n: &str| format!("{n}{}", std::env::consts::EXE_SUFFIX);
+    fs::copy(stand_in(), k.bin().join(name("gdb"))).unwrap();
+    k.ok(&["settings", "set", "debugger", "gdb"]);
+    let mut s = k.serve();
+    s.ask(
+        "breakpoints",
+        json!({ "path": "a.c", "lines": [{ "line": 3 }] }),
+    );
+    s.starts();
+    assert_eq!(s.state("ended")["code"], 0);
+    let said = |kind: &str| -> String {
+        let of = s.seen.iter().filter(|v| v["kind"] == kind);
+        of.map(|v| v["text"].as_str().unwrap()).collect()
+    };
+    assert_eq!(said("debugger"), "No symbol table is loaded.\n");
+    assert_eq!(said("stdout"), "Breakpoint 1 at 0x99: mine\n");
+}
+
+/// One that cannot start may say nothing at all, as LLVM's on Windows
+/// without the Python that it needs.
+#[test]
+fn a_debugger_that_ends_without_a_word_is_told_by_how_it_ended() {
+    let k = Desk::new("start\nend\n");
+    let mut s = k.serve();
+    s.starts();
+    let why = s.state("ended")["why"].to_string();
+    assert!(why.contains("said nothing"), "{why}");
+    assert!(why.contains(": 3)"), "{why}");
+}
+
 /// A program under a real debugger: it stops at line 4 of a loop, does a
 /// step, stops where a condition holds, and ends. `sum` and `n` are as they
 /// are in the program by then.
@@ -755,7 +888,8 @@ fn debugs(k: &Desk, command: &str, file: &str) {
         .map(|v| v["text"].as_str().unwrap())
         .collect();
     let said = said.replace('\r', "");
-    // GDB says a word of its own before it.
+    // (GDB's word on the second line to stop at is not among it.)
+    assert!(!said.contains("Breakpoint "), "{said}");
     assert!(said.ends_with("sum 3\nsum 7\n"), "{said}");
     assert!(said.contains(&FORGED.replace('\r', "")), "{said}");
 }

@@ -943,6 +943,29 @@ pub fn log(id: &str, from: Option<u64>, max: usize) -> Result<Piece> {
     })
 }
 
+/// Takes the lines that `which` names out of the log of a job that is over:
+/// they were for a program. It stays the same file.
+pub(crate) fn leave_out(id: &str, which: impl Fn(&[u8]) -> bool) -> Result<()> {
+    if read(id)?.state == State::Running {
+        return Ok(());
+    }
+    let p = log_path(id)?;
+    let had = fs::read(&p)?;
+    let kept: Vec<&[u8]> = had
+        .split_inclusive(|b| *b == b'\n')
+        .filter(|l| !which(l))
+        .collect();
+    let kept = kept.concat();
+    if kept.len() < had.len() {
+        fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&p)?
+            .write_all(&kept)?;
+    }
+    Ok(())
+}
+
 /// What a failed job printed, for whoever has to mend it: its end, and
 /// before that the lines above it that speak of errors.
 pub fn failure_text(id: &str, max: usize) -> Result<String> {
