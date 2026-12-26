@@ -71,6 +71,24 @@ pub(crate) fn hold_with(child: &Child, leave: bool) -> Option<win32job::Job> {
     Some(job)
 }
 
+/// What keeps a program from outliving this one on Windows, while it is there.
+pub(crate) struct Held {
+    #[cfg(windows)]
+    _job: Option<win32job::Job>,
+}
+
+/// Starts a program that ends with this one on Windows, also when this one is
+/// stopped by force. Elsewhere it notices its closed pipes, and who must wait
+/// for it has a lock ([`crate::lockfile::Held::with_children`]).
+pub(crate) fn start(c: &mut Command) -> io::Result<(Child, Held)> {
+    let child = c.spawn()?;
+    let held = Held {
+        #[cfg(windows)]
+        _job: hold(&child),
+    };
+    Ok((child, held))
+}
+
 /// Makes `c` start apart from this program's own group, so Ctrl-C in a
 /// terminal reaches this program only.
 fn apart(c: &mut Command) {
@@ -388,4 +406,35 @@ fn marked(want: &str) -> Vec<i32> {
         })
         .filter(|p| stat(*p).is_some_and(|(s, _)| !matches!(s, 'Z' | 'X')))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    /// No git of a pull goes on after `sc` was stopped: each is started by
+    /// [`super::start`], wherever git is called.
+    #[test]
+    fn t177_every_git_is_started_so_that_it_ends_with_sc() {
+        for text in [include_str!("github/fetch.rs"), include_str!("repo/git.rs")] {
+            let ours = text.split("mod tests {").next().unwrap();
+            assert!(ours.contains("running::start("));
+            for other in [".spawn()", ".output()"] {
+                assert!(!ours.contains(other), "{other}");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn t177_what_is_started_so_ends_when_nobody_holds_it() {
+        let mut c = crate::started::program("ping");
+        c.args(["-n", "60", "127.0.0.1"])
+            .stdout(std::process::Stdio::null());
+        let (mut child, held) = super::start(&mut c).unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+        // As when this program is gone: its handles are closed.
+        drop(held);
+        let t = std::time::Instant::now();
+        child.wait().unwrap();
+        assert!(t.elapsed().as_secs() < 30);
+    }
 }

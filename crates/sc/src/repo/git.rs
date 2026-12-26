@@ -9,6 +9,7 @@
 
 use super::known::Known;
 use super::*;
+use crate::running;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, BufWriter};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -211,7 +212,11 @@ fn spawn_err(e: io::Error) -> RepoError {
 
 /// Runs a git command and returns its standard output.
 fn run(c: &mut Command, what: &str) -> Result<Vec<u8>> {
-    let out = c.stdin(Stdio::null()).output().map_err(spawn_err)?;
+    c.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let (child, _held) = running::start(c).map_err(spawn_err)?;
+    let out = child.wait_with_output()?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(RepoError::Usage(format!(
@@ -231,23 +236,24 @@ fn is_hex_id(s: &str, len: usize) -> bool {
 /// A long-running `git cat-file --batch`.
 struct CatFile {
     child: Child,
+    _held: running::Held,
     input: Option<BufWriter<ChildStdin>>,
     output: BufReader<ChildStdout>,
 }
 
 impl CatFile {
     fn new(dir: &Path) -> Result<CatFile> {
-        let mut child = git(dir)
-            .args(["cat-file", "--batch"])
+        let mut c = git(dir);
+        c.args(["cat-file", "--batch"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(spawn_err)?;
+            .stderr(Stdio::null());
+        let (mut child, held) = running::start(&mut c).map_err(spawn_err)?;
         let input = Some(BufWriter::new(child.stdin.take().expect("piped")));
         let output = BufReader::new(child.stdout.take().expect("piped"));
         Ok(CatFile {
             child,
+            _held: held,
             input,
             output,
         })
@@ -1005,7 +1011,7 @@ impl Repo {
             self.write_in_order(pending)?;
             pending.clear();
             for (id, m) in local.drain(..) {
-                self.save_local_private(&id, &m)?;
+                self.save_local_private(&id, &m, false)?;
             }
             Ok(())
         };
@@ -1611,16 +1617,15 @@ impl Repo {
         }
 
         let marks_file = scratch_dir("git-export")?.join("marks");
-        let mut child = git(dst)
-            .arg("fast-import")
+        let mut c = git(dst);
+        c.arg("fast-import")
             .arg("--quiet")
             .arg("--done")
             .arg(format!("--export-marks={}", marks_file.display()))
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(spawn_err)?;
+            .stderr(Stdio::piped());
+        let (mut child, _held) = running::start(&mut c).map_err(spawn_err)?;
         let mut stderr = child.stderr.take().expect("piped");
         let err_reader = std::thread::spawn(move || {
             let mut s = String::new();
@@ -2031,6 +2036,45 @@ mod tests {
         assert!(!repo.same_rules(&a, &b, None).unwrap());
         assert!(repo.same_rules(&b, &c, None).unwrap());
         assert!(repo.same_rules(&a, &b, Some(&v)).unwrap());
+    }
+
+    /// Private files that an import brings are in the folder only where its
+    /// branch is open. Of any other the list says that they never came.
+    #[test]
+    fn t177_the_list_of_an_import_says_whether_the_files_came() {
+        let d = tempfile::tempdir().unwrap();
+        let v = Vault::init(&d.path().join("v"), &crypto::Key::generate().unwrap()).unwrap();
+        let src = d.path().join("g");
+        fs::create_dir_all(&src).unwrap();
+        let g = |args: &[&str]| {
+            let mut c = git(&src);
+            c.args(["-c", "user.name=t", "-c", "user.email=t@studio.example"]);
+            assert!(c.args(args).output().unwrap().status.success(), "{args:?}");
+        };
+        g(&["init", "-q", "-b", "main"]);
+        for branch in ["main", "side"] {
+            if branch == "side" {
+                g(&["checkout", "-q", "-b", branch]);
+            }
+            fs::write(src.join(policy::POLICY_FILE), "public **\nprivate *.bin\n").unwrap();
+            fs::write(src.join("x.bin"), branch).unwrap();
+            g(&["add", "-A"]);
+            g(&["commit", "-qm", branch]);
+        }
+        g(&["checkout", "-q", "main"]);
+        let mut repo = Repo::init(&d.path().join("r")).unwrap();
+        repo.confirm_exposure();
+        let by = By {
+            person: Some("t".into()),
+            ..Default::default()
+        };
+        repo.import_git(&src, &ImportOpts::default(), &by, Some(&v))
+            .unwrap();
+        assert_eq!(fs::read(repo.root().join("x.bin")).unwrap(), b"main");
+        for (branch, came) in [("main", true), ("side", false)] {
+            let id = repo.resolve(branch).unwrap();
+            assert_eq!(repo.list_here(&id).unwrap().1, came, "{branch}");
+        }
     }
 
     /// Git gives out what an object file holds without checking its id, so

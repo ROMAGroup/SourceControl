@@ -195,6 +195,29 @@ fn review72_gap_target_holdouts_actually_run() {
     );
 }
 
+/// The same where the change has a file for the folder they are in, as
+/// `redteam_integrity::rv138_a_held_out_*` has it for `sc verify`.
+#[test]
+fn rv138_held_out_tests_are_in_the_audits_copy_whatever_is_in_their_place() {
+    let hidden =
+        "import sys\nsys.path.insert(0, '.')\nfrom app import add\nassert add(2, 3) == 5\n";
+    let e = setup(
+        "check hidden python3 hidden/check.py\nholdout hidden/**\naudit mutants builtin:mutants\n",
+        &[("hidden/check.py", hidden)],
+        &[("app.py", "def add(a, b):\n    return a + b\n")],
+    );
+    fs::remove_dir_all(e.root.join("hidden")).unwrap();
+    put(&e.root, "hidden", "a file\n");
+    commit(&e, "in its place");
+    let a = run(&e);
+    assert!(
+        a.findings
+            .iter()
+            .any(|f| f.rule == "mutants:score" && f.message.starts_with("1 of 1")),
+        "{a:?}"
+    );
+}
+
 /// RT MU-9 (part fixed): the checks get a private `HOME` and temp
 /// directory, not the user's.
 #[test]

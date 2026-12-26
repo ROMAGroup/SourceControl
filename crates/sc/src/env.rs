@@ -817,6 +817,7 @@ impl Local {
     /// This computer's half of the project at `root`.
     pub fn load(root: &Path) -> Result<Local> {
         let p = dir_of(root)?.join(STATE);
+        crate::config::close_secret(&p)?;
         match read_text(&p, STATE_MAX)? {
             None => Ok(Local::default()),
             Some(t) => serde_json::from_str(&t).or_else(|e| {
@@ -934,15 +935,8 @@ pub(crate) fn write_private(p: &Path, data: &[u8]) -> io::Result<()> {
     let mut salt = [0u8; 8];
     getrandom::fill(&mut salt).map_err(|e| io::Error::other(e.to_string()))?;
     let tmp = p.with_file_name(format!(".new-{}", crate::crypto::hex(&salt)));
-    let mut o = fs::OpenOptions::new();
-    o.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        o.mode(0o600);
-    }
     let r = (|| {
-        let mut f = o.open(&tmp)?;
+        let mut f = crate::config::make_private(&tmp)?;
         f.write_all(data)?;
         f.sync_all()?;
         drop(f);

@@ -695,6 +695,33 @@ fn holding(dir: &Path, what: &str) -> Vec<String> {
     out
 }
 
+/// On Windows a file takes the rights of its folder. The sign-in does not, and
+/// one that an `sc` before this one left so is closed when it is read.
+#[cfg(windows)]
+#[test]
+fn t195_the_sign_in_is_for_one_person_on_windows() {
+    let icacls = |p: &Path, to: &str| {
+        let mut c = std::process::Command::new("icacls");
+        let o = c.arg(p).args(["/grant", to]).output().unwrap();
+        assert!(o.status.success(), "{o:?}");
+    };
+    let hub = Hub::start();
+    let d = hub.sc_repo("game");
+    fs::create_dir_all(hub.net.home()).unwrap();
+    icacls(&hub.net.home(), "*S-1-5-32-545:(OI)(CI)R");
+    sign_in(&hub);
+    let file = hub.net.home().join("github.json");
+    let others = || {
+        let f = fs::File::open(&file).unwrap();
+        sc_rights::who_else(&f).unwrap().0
+    };
+    assert_eq!(others(), Vec::<String>::new());
+    icacls(&file, "*S-1-1-0:R");
+    assert_eq!(others(), ["S-1-1-0"]);
+    assert!(ok(hub.net.sc(&d).args(["github", "status"])).contains("signed in as ann"));
+    assert_eq!(others(), Vec::<String>::new());
+}
+
 #[test]
 fn t161_a_private_repository_needs_the_sign_in_and_it_stays_put() {
     let hub = Hub::start();

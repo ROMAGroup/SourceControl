@@ -491,8 +491,10 @@ impl Repo {
     }
 
     /// Whether `commit` has private files, and there is neither a note that they
-    /// never came nor a list of them. (Files that came left one. A private file
-    /// in the folder says nothing: it can be somebody's own.)
+    /// never came nor a list of them. (Files that came left one, and one that is
+    /// here since somebody looked is kept apart. So where the note is gone, they
+    /// count as never come. A private file in the folder says nothing: it can be
+    /// somebody's own.)
     fn no_word_of(&self, commit: &str) -> Result<bool> {
         if self.bare || self.local_private_path(commit).exists() {
             return Ok(false);
@@ -524,8 +526,23 @@ impl Repo {
             self.note_came(&token, false)?;
         }
         match self.read_commit(next)?.private {
-            Some(token) => self.note_came(&token, seen.values().any(|e| e.class == Class::Private)),
+            Some(token) => {
+                let came = seen.values().any(|e| e.class == Class::Private);
+                if came {
+                    self.list_came(next)?;
+                }
+                self.note_came(&token, came)
+            }
             None => Ok(()),
+        }
+    }
+
+    /// The list of `commit`, if it is here, says from now on that its files
+    /// came.
+    pub(super) fn list_came(&self, commit: &str) -> Result<()> {
+        match self.list_here(commit) {
+            Some((m, false)) => self.save_local_private(commit, &m, true),
+            _ => Ok(()),
         }
     }
 
@@ -554,7 +571,7 @@ impl Repo {
     pub(super) fn they_came(&self, commit: &str, v: Option<&Vault>) -> Result<()> {
         let c = self.read_commit(commit)?;
         if let Some(token) = &c.private {
-            self.save_local_private(commit, &self.read_private(&c, commit, v)?)?;
+            self.save_local_private(commit, &self.read_private(&c, commit, v)?, true)?;
             self.note_came(token, true)?;
         }
         Ok(())

@@ -54,14 +54,114 @@ fn review51l_shell_scripts_stay_precise() {
     assert!(!protects("bash tools/run.sh", "tools/json.py"));
 }
 
-/// Separate, older gap (suggested as an issue, not blocking this PR):
-/// `python DIR` runs `DIR/__main__.py` with `DIR` first on the path, and
-/// neither is protected today.
+/// `python DIR` runs `DIR/__main__.py` with `DIR` first on the path (issue
+/// #66).
 #[test]
-#[ignore = "separate gap: python run on a directory or zip; file as an issue"]
 fn review51l_python_run_on_a_directory() {
     assert!(protects("python tools/audit", "tools/audit/__main__.py"));
     assert!(protects("python tools/audit", "tools/audit/json.py"));
+}
+
+/// The same however it is written, compiled, or as a zip file; and no more.
+#[test]
+fn t130_python_run_on_a_directory_however_it_is_written() {
+    for c in [
+        "python3.12 -B tools/audit",
+        "python tools/audit/ --fast",
+        "python -W error tools\\audit",
+        "cd tools && python audit",
+        "uv run tools/audit",
+        "env python ./tools/audit",
+    ] {
+        for f in [
+            "tools/audit/__main__.py",
+            "tools/audit/__main__.pyc",
+            "tools/audit/__pycache__/__main__.cpython-313.pyc",
+            "tools/audit/json/__init__.py",
+            "tools/audit",
+        ] {
+            assert!(protects(c, f), "{c} -> {f}");
+        }
+        assert!(!protects(c, "src/app.py"), "{c}");
+        assert!(!protects(c, "tools/audit/notes.txt"), "{c}");
+    }
+    assert!(protects("python .", "__main__.py"));
+    assert!(protects("python tools/audit.pyz", "tools/audit.pyz"));
+    assert!(!protects("python tools/x.py", "tools/x.py/json.py"));
+}
+
+/// `python -c` runs what its code imports (issue #67).
+#[test]
+fn t130_python_code_on_the_command_line() {
+    for (c, f) in [
+        ("python -c 'import tools.runner'", "tools/runner.py"),
+        ("python -c 'import tools.runner'", "tools/__init__.py"),
+        (
+            "python -c 'import tools.runner'",
+            "tools/runner.cpython-313.so",
+        ),
+        ("python -c 'import tools.runner'", "json.py"),
+        ("python -c 'import tools.runner'", "json/__init__.py"),
+        ("python -c'import tools.runner'", "tools/runner.py"),
+        ("python -Bc 'import tools.runner'", "tools/runner.py"),
+        (
+            "python -W error -c 'import tools.runner'",
+            "tools/runner.py",
+        ),
+        (
+            "python -c \"import os, tools.runner as r; r.main()\"",
+            "tools/runner.py",
+        ),
+        (
+            "python -c 'from tools import a, runner as r'",
+            "tools/runner.py",
+        ),
+        (
+            "python -c 'from tools.runner import main'",
+            "tools/runner.py",
+        ),
+        (
+            "python -c 'from tools import (a,\u{a0}runner)'",
+            "tools/runner.py",
+        ),
+        ("python -c 'x = 1; import tools.runner'", "tools/runner.py"),
+        (
+            "python -c '__import__(\"tools.runner\")'",
+            "tools/runner.py",
+        ),
+        (
+            "python -c 'import importlib; importlib.import_module(\"tools.runner\")'",
+            "tools/runner.py",
+        ),
+        (
+            "python -c 'import runpy; runpy.run_path(\"tools/x.py\")'",
+            "tools/x.py",
+        ),
+        (
+            "python -c 'exec(open(\"tools/x.py\").read())'",
+            "tools/x.py",
+        ),
+        (
+            "python -c 'import sys; sys.path.insert(0,\"tools\"); import runner'",
+            "tools/runner.py",
+        ),
+        (
+            "python -c 'import os; os.chdir(\"tools\"); import runner'",
+            "tools/runner.py",
+        ),
+        ("cd tools && python -c 'import runner'", "tools/runner.py"),
+        ("uv run python -c 'import tools.runner'", "tools/runner.py"),
+        (
+            "sh -c \"python -c 'import tools.runner'\"",
+            "tools/runner.py",
+        ),
+    ] {
+        assert!(protects(c, f), "{c} -> {f}");
+    }
+    let c = "python -c 'import tools.runner; tools.runner.main()'";
+    for f in ["tools/other.py", "src/runner.py", "src/json.py", "main.rs"] {
+        assert!(!protects(c, f), "{c} -> {f}");
+    }
 }
 
 // Author's guards for the twelfth fix.

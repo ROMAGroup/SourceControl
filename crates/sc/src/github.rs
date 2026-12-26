@@ -336,15 +336,7 @@ fn save(s: &Stored) -> Result<PathBuf> {
         serde_json::to_vec(s).map_err(|e| GithubError::Io(io::Error::other(e.to_string())))?;
     let tmp = dir.join(format!("{TOKEN_FILE}.{}.tmp", std::process::id()));
     let _ = fs::remove_file(&tmp);
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let r = opts
-        .open(&tmp)
+    let r = crate::config::make_private(&tmp)
         .and_then(|mut f| f.write_all(&raw).and_then(|()| f.sync_all()))
         .and_then(|()| fs::rename(&tmp, &path));
     zeroize::Zeroize::zeroize(&mut raw);
@@ -357,6 +349,7 @@ fn save(s: &Stored) -> Result<PathBuf> {
 
 fn load() -> Result<Option<Stored>> {
     let path = token_path()?;
+    crate::config::close_secret(&path)?;
     let mut f = match fs::File::open(&path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),

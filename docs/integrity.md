@@ -113,7 +113,8 @@ the edited test files then need approval like a protected path.
 ### 3. Signed results
 - A branch whose rules have `check` lines takes **no direct commits**: every
   change comes through a merge whose tip has a passing result.
-- The script a check command runs (`python tools/check.py`), and
+- The script a check command runs (`python tools/check.py`), with what
+  Python would load from beside it ([audits.md](audits.md)), and
   `Makefile` or `package.json` for `make` and `npm`, are protected paths:
   changing what the check does needs a person.
 - When both sides of a merge brought changes, the merge commit needs **its
@@ -186,7 +187,9 @@ sc switch main && sc merge fix-total
   holds tests blocks too, and needs a person. Neither layer
   catches a test in a source file that is deleted and replaced by a weaker
   one, or commented out without its `#[test]` line and reworded: review
-  does. Not read at all: shell or PHP heredocs, and Swift's `func testX` /
+  does. Nor one that keeps its name and checks something weaker, which is why
+  a new name with a weaker check is not blocked either: it would stop honest
+  work and nobody who means to get past it. Not read at all: shell or PHP heredocs, and Swift's `func testX` /
   `XCTAssert`.
 - **Layer 1 is pattern matching.** It has false positives (a test removed
   for a good reason needs a person) and can be dodged by a trick it has no
