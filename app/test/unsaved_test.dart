@@ -1542,7 +1542,14 @@ void main() {
         await b.left();
         expect(files(), hasLength(1));
         expect(await b.stops(here), 'x');
-        // It was seen now, which the next time counts from.
+        // It was seen now, which the next time counts from. One that is
+        // being written in another window stays.
+        final half = File('${files().single.path}.new')..writeAsStringSync('{');
+        files().single.setLastModifiedSync(
+          DateTime.now().subtract(const Duration(days: 29)),
+        );
+        await b.left();
+        expect(half.existsSync(), isTrue);
         final age = DateTime.now().difference(
           files().single.lastModifiedSync(),
         );

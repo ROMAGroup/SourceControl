@@ -801,7 +801,7 @@ pub fn main_of_dart(text: &str) -> Option<u64> {
     let c: Vec<char> = text.chars().collect();
     let word = |x: char| x.is_alphanumeric() || x == '_' || x == '$';
     let (mut i, mut deep, mut found, mut before) = (0, 0i64, None, ' ');
-    let mut given = false;
+    let mut given = None;
     while i < c.len() {
         let on = past_no_code(&c, i);
         if on > i {
@@ -825,8 +825,12 @@ pub fn main_of_dart(text: &str) -> Option<u64> {
         }
         if deep > 0 && found.is_some() {
             // What a parameter is when it is not given names none.
-            given = x == '=' || given && x != ',';
-            if !given && word(x) {
+            match given {
+                None if x == '=' => given = Some(deep),
+                Some(at) if deep < at || deep == at && x == ',' => given = None,
+                _ => {}
+            }
+            if given.is_none() && word(x) {
                 found = Some(i);
             }
         }
@@ -913,6 +917,11 @@ mod tests {
                 Some(3),
             ),
             ("void main(\n) {}", Some(1)),
+            (
+                "main([\n  List<Object> a = const [\n    1,\n    f(2, 3),\n  ],\n]) {}",
+                Some(2),
+            ),
+            ("main({\n  int a = 1,\n  int b = 2\n}) {}", Some(3)),
             (
                 "class A {\n  main() {\n    a();\n  }\n}\nvoid domain() {\n}\nvoid main2() {}\n",
                 None,

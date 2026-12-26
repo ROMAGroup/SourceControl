@@ -295,14 +295,14 @@ class DiskKeeper implements Keeper {
         await f.setLastModified(DateTime.now());
         return;
       }
-      if (DateTime.now().difference(await f.lastModified()) < _gone) return;
     } on FormatException {
-      // Damaged: nobody reads it.
+      // Damaged, or another window is writing it.
     } on FileSystemException {
       return;
     }
     try {
-      await f.delete();
+      final age = DateTime.now().difference(await f.lastModified());
+      if (age > _gone) await f.delete();
     } on FileSystemException {
       // The next time, then.
     }

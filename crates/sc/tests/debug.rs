@@ -1107,8 +1107,15 @@ fn what_gdb_says_of_a_line_that_it_refuses_is_its_own() {
     };
     let word = "Breakpoint 2 at 0x12: file a.c, line 3.\n";
     let mine = "No source file named mine.\nBreakpoint 3 at 0x12: file a.c, line 3.\n";
-    for order in [[answer, &prints(word)], [&prints(word), answer]] {
-        let [first, second] = order;
+    // Of two lines, the word on the one that it takes may come first.
+    let taken = r#"{"id":1,"verified":true,"line":2},{"verified":false"#;
+    let both = answer.replace(r#"{"verified":false"#, taken);
+    let one = "Breakpoint 1 at 0x9: file a.c, line 2.\n";
+    for (before, first, second) in [
+        ("", answer, prints(word)),
+        ("", &prints(word), answer.into()),
+        (one, &format!("{}\n{both}", prints(one)), prints(word)),
+    ] {
         let k = gdb("");
         let file = k.real().join("p").join("a.c");
         let file = format!("No source file named {}.\n", file.display());
@@ -1140,7 +1147,7 @@ say {"type":"event","event":"terminated"}
             let of = s.seen.iter().filter(|v| v["kind"] == kind);
             of.map(|v| v["text"].as_str().unwrap()).collect()
         };
-        assert_eq!(of("debugger"), format!("{word}{file}"));
+        assert_eq!(of("debugger"), format!("{before}{word}{file}"));
         assert_eq!(of("stdout"), mine);
     }
 }
