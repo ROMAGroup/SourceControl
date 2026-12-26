@@ -3,7 +3,10 @@
 //! `Net` is a proxy on this computer that answers for the hosts a test
 //! names, over real TLS with a throwaway certificate authority. The real
 //! `sc` program is run with `HTTPS_PROXY` and `SSL_CERT_FILE` pointing at
-//! it, so nothing in the product is switched off or replaced for a test.
+//! it. Nothing else in the product is switched off or replaced for a test,
+//! but that it does not ask this computer for the addresses of those hosts
+//! (`SC_TEST_NAMES`, which a release build does not have): on some networks
+//! `api.github.com` leads inside, and is refused.
 #![allow(dead_code)]
 
 pub mod hub;
@@ -70,6 +73,8 @@ pub struct Net {
     /// is held to listed hosts.
     ca: tempfile::TempDir,
     pub port: u16,
+    /// The hosts it answers for, for `SC_TEST_NAMES`.
+    pub names: String,
     asked: Arc<Mutex<Vec<Asked>>>,
     connected: Arc<Mutex<Vec<String>>>,
     left: Arc<Mutex<usize>>,
@@ -152,6 +157,7 @@ impl Net {
             dir,
             ca: ca_dir,
             port,
+            names: hosts.join(" "),
             asked,
             connected,
             left,
@@ -195,7 +201,8 @@ impl Net {
             .env("SC_HOME", self.home())
             .env("SC_PERSON", "tester")
             .env("HTTPS_PROXY", format!("http://127.0.0.1:{}", self.port))
-            .env("SSL_CERT_FILE", self.ca());
+            .env("SSL_CERT_FILE", self.ca())
+            .env("SC_TEST_NAMES", &self.names);
         c
     }
 }

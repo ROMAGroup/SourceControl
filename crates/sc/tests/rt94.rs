@@ -291,6 +291,7 @@ fn inside(net: &Net, name: &str) {
         .env_remove("SSL_CERT_DIR")
         .env("HTTPS_PROXY", format!("http://127.0.0.1:{}", net.port))
         .env("SSL_CERT_FILE", net.ca())
+        .env("SC_TEST_NAMES", &net.names)
         .env("RV94_INSIDE", "1")
         .output()
         .unwrap();
@@ -447,7 +448,8 @@ fn rv94_7_guards_nothing_tested() {
         .to_socket_addrs()
         .is_ok_and(|mut a| a.any(|a| a.ip().is_loopback()))
     {
-        fails(&mut bot(&net, "https://localtest.me/"), 1);
+        let mut c = bot(&net, "https://localtest.me/");
+        fails(c.env_remove("SC_TEST_NAMES"), 1);
         assert!(net.connected().is_empty());
     }
 

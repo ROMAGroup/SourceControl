@@ -124,7 +124,9 @@ Like `.gitignore`, and the same for every rule in `.sc-visibility` and
   choices to the root: in doubt, less is open.
 - Rules and paths are compared in Unicode NFC.
 - A pattern that could match no file (`./x`, `a//b`, `..`), that uses `\`, or
-  that cannot be read is refused with its line, never skipped.
+  that cannot be read is refused with its line, never skipped. In a
+  `.sc-governance` from before that was checked, `./x`, `a//b` and `a\b` are
+  read as what they plainly mean.
 
 `tests` in `crates/sc/src/pattern.rs` compare this with a second, simpler
 reader on thousands of made-up patterns.

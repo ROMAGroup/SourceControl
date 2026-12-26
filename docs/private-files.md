@@ -47,11 +47,14 @@ as they are.
 All of this is on the **Private files** screen of the app too
 ([app/README.md](../app/README.md)).
 
-One limit: that private files never came to a folder is noted in
-`.sc/local/private-missing`. If someone deletes that note, or a damaged disk
-cuts it off between two lines, and somebody with the key has looked at the
-current commit there, their next commit deletes the files. `sc status` lists them
-as deleted before it, and `sc undo` brings them back.
+That private files never came to a folder is noted in
+`.sc/local/private-missing`. Where that note is gone or damaged, `sc` goes by
+whether it ever put the files there itself: if not, they count as never come, and
+the next commit of somebody with the key brings them instead of deleting them.
+One limit: if an `sc` from before this kept a list of the current commit there,
+because somebody with the key had only looked at it, that list says as much as
+files that came. Then, without the note, their next commit deletes the files.
+`sc status` lists them as deleted before it, and `sc undo` brings them back.
 
 An agent uses the vault that `SC_VAULT_DIR` and the key named with it give it,
 never the one in your home directory, and it cannot share, accept or remove,

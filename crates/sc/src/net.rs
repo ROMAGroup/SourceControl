@@ -556,9 +556,7 @@ impl Client {
         let wait = Duration::from_secs(20);
         let site = u.site();
         let fail = |e: io::Error| NetError::Failed(format!("{site}: {e}"));
-        check_address(u, &self.closed, self.proxied, &mut |host, port| {
-            Ok((host, port).to_socket_addrs()?.collect())
-        })?;
+        check_address(u, &self.closed, self.proxied, &mut look_up)?;
         let uri = u.to_string().parse::<ureq::http::Uri>();
         let by = self.proxy.as_ref();
         let by = by.filter(|p| !uri.is_ok_and(|u| p.is_no_proxy(&u)));
@@ -631,9 +629,7 @@ impl Client {
         let mut strayed = false;
         for hop in 0..=MAX_HOPS {
             step(Step::Ask(&at)).map_err(NetError::NotAllowed)?;
-            check_address(&at, &self.closed, self.proxied, &mut |host, port| {
-                Ok((host, port).to_socket_addrs()?.collect())
-            })?;
+            check_address(&at, &self.closed, self.proxied, &mut look_up)?;
             step(Step::Send(&at)).map_err(NetError::NotAllowed)?;
             // Once another host was involved, headers never go out again,
             // not even back to the first one.
@@ -735,6 +731,21 @@ impl Client {
             url.site()
         )))
     }
+}
+
+/// What this computer says a name's addresses are.
+///
+/// The tests' stand-in for the internet is a proxy with names that exist, such
+/// as `api.github.com`, and some networks have those lead inside. A test says
+/// which it answers for, and those are not looked up. Only a build for
+/// developers has this, never one that is given out, and what is connected to
+/// without a proxy is looked up and checked in either (issue #121).
+fn look_up(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+    #[cfg(debug_assertions)]
+    if std::env::var("SC_TEST_NAMES").is_ok_and(|all| all.split(' ').any(|n| n == host)) {
+        return Err(std::io::ErrorKind::NotFound.into());
+    }
+    Ok((host, port).to_socket_addrs()?.collect())
 }
 
 /// Refuses an address that is closed. Without a

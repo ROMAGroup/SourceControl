@@ -32,6 +32,7 @@ fn inside(net: &Net, name: &str) {
         .args(["--exact", name, "--nocapture"])
         .env("HTTPS_PROXY", format!("http://127.0.0.1:{}", net.port))
         .env("SSL_CERT_FILE", net.ca())
+        .env("SC_TEST_NAMES", &net.names)
         .env("GUARDS_INSIDE", "1")
         .output()
         .unwrap();

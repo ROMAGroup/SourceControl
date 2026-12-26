@@ -400,15 +400,48 @@ pub fn write_new_key_kind(path: &Path, kind: KeyKind) -> Result<Key, ConfigError
     Ok(key)
 }
 
+/// Before a file is read that has a secret in it and is no key (a sign-in, a
+/// project's secrets): where others on this Windows computer can read or
+/// change it, as one that took its rights from its folder, it is closed to them
+/// and the person told. An error if they can still. Elsewhere whoever reads it
+/// looks at its permissions.
+pub(crate) fn close_secret(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        let f = match fs::File::open(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            f => f?,
+        };
+        let others = || open_to_others(path, &f).map_err(std::io::Error::other);
+        if others()?.is_none() {
+            return Ok(());
+        }
+        let _ = sc_rights::close_to_others(path);
+        if let Some(how) = others()? {
+            let what = format!("{}: {how}", path.display());
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                what,
+            ));
+        }
+        eprintln!(
+            "note: others who use this computer could read or change {} until now. Only you can from here on. If one of them may have, replace what is in it: sign in again, or give the secret a new value",
+            path.display()
+        );
+    }
+    let _ = path;
+    Ok(())
+}
+
 /// A new file that only this person can open, where the disk can say so.
 #[cfg(windows)]
-fn make_private(path: &Path) -> std::io::Result<fs::File> {
+pub(crate) fn make_private(path: &Path) -> std::io::Result<fs::File> {
     sc_rights::create_new(path)
 }
 
 /// A new file that only this person can open, where the disk can say so.
 #[cfg(not(windows))]
-fn make_private(path: &Path) -> std::io::Result<fs::File> {
+pub(crate) fn make_private(path: &Path) -> std::io::Result<fs::File> {
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]

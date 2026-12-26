@@ -2314,18 +2314,43 @@ impl Repo {
         self.dir.join("local").join("private").join(commit)
     }
 
-    fn save_local_private(&self, commit: &str, m: &PrivateManifest) -> Result<()> {
+    /// The list of a commit that somebody with the key only looked at here. It
+    /// says nothing of whether its files came (`repo/unseen.rs`).
+    fn looked_at_path(&self, commit: &str) -> PathBuf {
+        self.local_private_path(&format!("{commit}.looked"))
+    }
+
+    /// The private files of `commit` as far as this folder knows them, and
+    /// whether they came to it.
+    fn list_here(&self, commit: &str) -> Option<(PrivateManifest, bool)> {
+        let read = |p: PathBuf| serde_json::from_slice(&read_capped(&p, MAX_META).ok()?).ok();
+        let came = read(self.local_private_path(commit)).map(|m| (m, true));
+        came.or_else(|| read(self.looked_at_path(commit)).map(|m| (m, false)))
+    }
+
+    /// Keeps the list of `commit` here. `came`: its files are, or were, in the
+    /// folder.
+    fn save_local_private(&self, commit: &str, m: &PrivateManifest, came: bool) -> Result<()> {
         // A bare repository is the shared side: it never holds private
         // names or hashes in plaintext, not even as a cache. Nor does one
         // that only judges what may be refused.
         if self.bare || self.brought.is_some() {
             return Ok(());
         }
-        let p = self.local_private_path(commit);
+        let looked = self.looked_at_path(commit);
+        let p = match came {
+            true => self.local_private_path(commit),
+            false => looked.clone(),
+        };
         let data = serde_json::to_vec(m).map_err(|e| RepoError::Corrupt(e.to_string()))?;
         // A cache of what the vault holds: written whole then renamed, but
         // not flushed (after a crash it is read from the vault again).
-        Ok(self.inner()?.put_as(self.below(&p), &data, false, false)?)
+        self.inner()?.put_as(self.below(&p), &data, false, false)?;
+        if came && looked.exists() {
+            let dir = self.inner()?.at("local/private")?;
+            let _ = dir.remove_file(&format!("{commit}.looked"));
+        }
+        Ok(())
     }
 
     fn read_private(
@@ -2337,9 +2362,7 @@ impl Repo {
         let Some(token) = &c.private else {
             return Ok(PrivateManifest::default());
         };
-        if let Ok(raw) = read_capped(&self.local_private_path(commit_id), MAX_META)
-            && let Ok(m) = serde_json::from_slice::<PrivateManifest>(&raw)
-        {
+        if let Some((m, _)) = self.list_here(commit_id) {
             return Ok(m);
         }
         // The same token names the same private files: a commit made without
@@ -2348,10 +2371,9 @@ impl Repo {
         if let Some(h) = self.head()?
             && h != commit_id
             && self.read_commit(&h)?.private.as_ref() == Some(token)
-            && let Ok(raw) = read_capped(&self.local_private_path(&h), MAX_META)
-            && let Ok(m) = serde_json::from_slice::<PrivateManifest>(&raw)
+            && let Some((m, came)) = self.list_here(&h)
         {
-            self.save_local_private(commit_id, &m)?;
+            self.save_local_private(commit_id, &m, came)?;
             return Ok(m);
         }
         let v = v.ok_or(RepoError::OnlyInVault)?;
@@ -2382,7 +2404,7 @@ impl Repo {
         // (That it is not kept here can be all that says that the files never
         // came.)
         if !self.never_seen(commit_id)? {
-            self.save_local_private(commit_id, &m)?;
+            self.save_local_private(commit_id, &m, false)?;
         }
         Ok(m)
     }
@@ -3712,27 +3734,30 @@ impl Repo {
             self.append_lines(&path, &line)?;
         }
         if !manifest.files.is_empty() {
-            self.save_local_private(&id, &manifest)?;
+            self.save_local_private(&id, &manifest, true)?;
             // They are from this folder. (An `sc` of before may have left a
             // note there that takes any for missing.)
             if let Some(token) = &commit.private {
                 self.note_came(token, true)?;
             }
         } else if blind && let Some(token) = &commit.private {
+            // The other side's were out of sight when it was merged, or this
+            // side's, so that the merge took theirs for deleted here.
+            let away = merge.as_ref().is_some_and(|m| m.unseen.1) || self.merged_without()?;
             // It carries the private files of a parent, and which those are
             // must stay known here.
             for p in &commit.parents {
                 let c = self.read_commit(p)?;
                 if c.private.as_ref() == Some(token)
-                    && let Ok(m) = self.read_private(&c, p, None)
+                    && let Some((m, _)) = self.list_here(p)
                 {
-                    self.save_local_private(&id, &m)?;
+                    let ours = parent.as_ref() == Some(p);
+                    let came = !away && !(ours && self.lacks_private()?);
+                    self.save_local_private(&id, &m, came)?;
                     break;
                 }
             }
-            // The other side's were out of sight when it was merged, or this
-            // side's, so that the merge took theirs for deleted here.
-            if merge.as_ref().is_some_and(|m| m.unseen.1) || self.merged_without()? {
+            if away {
                 self.note_came(token, false)?;
             }
         }
@@ -5428,6 +5453,9 @@ impl Repo {
         };
         if let Some((token, came)) = stays {
             self.note_came(&token, came)?;
+            if came && let Some(old) = &last.old {
+                self.list_came(old)?;
+            }
         }
         self.move_branch(&mut refs, cleared, by)?;
         if let Some(old) = last.old.as_ref().filter(|_| !self.bare) {
@@ -5447,6 +5475,58 @@ impl Repo {
 
     /// [`Repo::governance_at`], or `None` when there is no rules file.
     fn own_rules(&self, commit: Option<&str>, v: Option<&Vault>) -> Result<Option<Governance>> {
+        let Some(mut g) = self.rules_file(commit, v)? else {
+            return Ok(None);
+        };
+        let Some(c) = commit else {
+            return Ok(Some(g));
+        };
+        let scripts = g.scripts_by_other_names();
+        if scripts.is_empty() {
+            return Ok(Some(g));
+        }
+        // Which of them are Python's is in the files. (A private one is not
+        // looked at: whoever has no key could not judge by it.)
+        if let Some(g) = self.rules.lock().expect("rules cache").get(c) {
+            return Ok(Some(g.clone()));
+        }
+        for (p, blob) in self.files_named(&self.read_commit(c)?.tree, &scripts)? {
+            // One that cannot be read may be.
+            if (self.get_object("blob", &blob)).map_or(true, |t| gov::first_line_is_python(&t)) {
+                g.runs_as_python(&p);
+            }
+        }
+        let mut cache = self.rules.lock().expect("rules cache");
+        cache.insert(c.to_string(), g.clone());
+        Ok(Some(g))
+    }
+
+    /// The files of `tree` that `scripts` name, with their blobs. Folders that
+    /// can have none are not read: `sc evidence` asks this of each commit.
+    fn files_named(&self, tree: &str, scripts: &[String]) -> Result<Vec<(String, String)>> {
+        let mut out = Vec::new();
+        let mut left = vec![(String::new(), tree.to_string())];
+        while let Some((at, id)) = left.pop() {
+            let node = self.read_tree_node(&id)?;
+            for (name, blob) in node.files {
+                let p = format!("{at}{name}");
+                if Governance::is_one_of(scripts, &p) {
+                    out.push((p, blob));
+                }
+            }
+            for (name, id) in node.dirs {
+                let p = format!("{at}{name}");
+                if Governance::may_be_below(scripts, &p) {
+                    left.push((format!("{p}/"), id));
+                }
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    /// What the rules file says by itself.
+    fn rules_file(&self, commit: Option<&str>, v: Option<&Vault>) -> Result<Option<Governance>> {
         let parse = |t: &[u8]| {
             Governance::parse(&String::from_utf8_lossy(t))
                 .map_err(|e| RepoError::Usage(e.to_string()))
@@ -5650,7 +5730,7 @@ impl Repo {
             None => None,
         };
         Ok(match main {
-            Some(m) if m.hash != own_file.hash => vec![
+            Some(m) if !m.says_the_same_as(&own_file) => vec![
                 {
                     let day = (self.read_commit(landed)?.time / 86_400) as i64;
                     Governance::merge(m.clone(), own_file.clone(), branch, day)
@@ -9947,6 +10027,80 @@ pub(super) mod stream_tests {
             let e = b.copy_object_from(&a, "blob", &tid).unwrap_err();
             assert!(e.to_string().contains("not a plain file"), "{e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod own_tests {
+    use super::*;
+
+    /// A copy to test has each file of the commit, or is an error: of two that
+    /// are one file on this disk, only the last would be there.
+    #[test]
+    fn no_file_of_a_copy_is_written_over_another() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("r");
+        fs::create_dir(&root).unwrap();
+        let r = Repo::init(&root).unwrap();
+        let entry = |text: &[u8]| {
+            let full = framed("blob", text);
+            let key = blob_id(text);
+            r.write_in_order(&[(key.clone(), full)]).unwrap();
+            let class = Class::Public;
+            Entry { class, key }
+        };
+        let files = |names: [&str; 2]| -> Snapshot {
+            let both = names.map(|n| (n.to_string(), entry(n.as_bytes())));
+            both.into_iter().collect()
+        };
+        let to = |n: &str| d.path().join(n);
+        r.export(&files(["a", "b"]), &to("1"), None).unwrap();
+        assert_eq!(fs::read(to("1").join("a")).unwrap(), b"a");
+        // As it is where a disk takes both names for one.
+        let again = r.export(&files(["a", "c"]), &to("1"), None);
+        assert!(matches!(again, Err(RepoError::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists));
+        let cases = r.export(&files(["A", "a"]), &to("2"), None);
+        let one = fs::read_dir(to("2")).unwrap().count() == 1;
+        assert_eq!(cases.is_err(), one);
+    }
+
+    /// Loading the rules reads the folders that lead to a script, and no
+    /// other: these are not even there.
+    #[test]
+    fn scripts_are_found_without_reading_the_rest() {
+        let d = tempfile::tempdir().unwrap();
+        let r = Repo::init(&d.path().join("r")).unwrap();
+        let blob = "b".repeat(64);
+        let node = |files: &[&str], dirs: &[(&str, &str)]| {
+            let t = Tree {
+                files: files
+                    .iter()
+                    .map(|n| (n.to_string(), blob.clone()))
+                    .collect(),
+                dirs: (dirs.iter())
+                    .map(|(n, id)| (n.to_string(), id.to_string()))
+                    .collect(),
+            };
+            let full = framed("tree", &serde_json::to_vec(&t).unwrap());
+            let id = crypto::hex(blake3::hash(&full).as_bytes());
+            r.write_in_order(&[(id.clone(), full)]).unwrap();
+            id
+        };
+        let gone = "a".repeat(64);
+        let deep = node(&["Run.sh", "x.py"], &[("more", &gone)]);
+        let tools = node(&["run.sh"], &[("ci", &deep)]);
+        let top = node(&["run.sh"], &[("src", &gone), ("tools", &tools)]);
+        let found = |scripts: &[&str]| {
+            let scripts: Vec<String> = scripts.iter().map(|s| s.to_string()).collect();
+            let all = r.files_named(&top, &scripts)?;
+            Ok::<_, RepoError>(all.into_iter().map(|(p, _)| p).collect::<Vec<_>>())
+        };
+        assert_eq!(
+            found(&["tools/ci/run.sh", "run.sh"]).unwrap(),
+            ["run.sh", "tools/ci/Run.sh"]
+        );
+        // It can be anywhere, so all is read.
+        found(&["*/run.sh"]).unwrap_err();
     }
 }
 

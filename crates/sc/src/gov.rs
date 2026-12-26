@@ -45,9 +45,11 @@ pub struct GovError {
 
 /// Matches the paths a rule names, and what is under them. Case-insensitive:
 /// Windows and macOS treat Build/ and build/ as one folder, so a rule must
-/// not be dodged by changing case.
+/// not be dodged by changing case. A form that no path has is refused in a
+/// new file ([`Governance::check_new`]); in one that is there already it binds
+/// what it plainly means ([`Pattern::guard`]).
 fn path_glob(raw: &str) -> Result<Pattern, String> {
-    Pattern::path(raw, true).or_else(|e| match Glob::new(raw) {
+    Pattern::guard(raw).or_else(|e| match Glob::new(raw) {
         // An `sc` before this one took it, so it can be in a commit already,
         // where an error would lock the branch. What it names is not known:
         // everything.
@@ -111,6 +113,9 @@ pub struct Governance {
     /// Audits and red teams (`audit` lines), in file order. See `docs/audits.md`.
     pub audits: Vec<crate::audit::AuditRule>,
     runners: BTreeMap<String, [u8; 32]>,
+    /// What Python loads first for scripts whose name says another language
+    /// and whose first line says Python ([`Governance::runs_as_python`]).
+    beside_scripts: Vec<String>,
     tests: Vec<Pattern>,
     holdout: Vec<Pattern>,
     /// Two files merged ([`Governance::merge`]): `main`'s, then the
@@ -371,7 +376,7 @@ impl Governance {
     /// `day` is the day the answer is for: a freeze of `main`'s guards only
     /// while it lasts, and its line stays in the file afterwards.
     pub fn merge(mut main: Governance, mut own: Governance, branch: &str, day: i64) -> Governance {
-        if main.hash == own.hash {
+        if main.says_the_same_as(&own) {
             return main;
         }
         // A freeze guards as `branch` does: the shared repository asks for
@@ -381,7 +386,11 @@ impl Governance {
             branches: [&main.branches[..], &own.branches[..]].concat(),
             min_approvals: main.min_approvals.max(own.min_approvals),
             hold: main.hold || own.hold,
-            hash: format!("{}+{}", main.hash, own.hash),
+            hash: if main.hash == own.hash {
+                main.hash.clone()
+            } else {
+                format!("{}+{}", main.hash, own.hash)
+            },
             integrity: main.integrity.min(own.integrity),
             main_steers: guards,
             ..Governance::default()
@@ -417,6 +426,13 @@ impl Governance {
         }
         g.files = vec![main, own];
         g
+    }
+
+    /// Whether the two protect the same. The same text is not enough: each
+    /// also has what Python loads for the scripts of its own commit
+    /// ([`Governance::runs_as_python`]).
+    pub(crate) fn says_the_same_as(&self, other: &Governance) -> bool {
+        self.hash == other.hash && self.beside_scripts == other.beside_scripts
     }
 
     /// The files these rules come from: `main`'s and the branch's own when
@@ -565,17 +581,66 @@ impl Governance {
         let p = normalize_script_path(&path.to_ascii_lowercase());
         // An audit's script decides what the audit finds, exactly as a
         // check's decides whether it passes.
-        let audit_cmd = |a: &crate::audit::AuditRule| match &a.kind {
-            crate::audit::AuditKind::Command(c) => Some(c.clone()),
+        self.steering().iter().any(|g| {
+            let named = g.commands().flat_map(command_scripts);
+            let mut all = named.chain(g.beside_scripts.iter().cloned());
+            all.any(|s| script_matches(&s, &p))
+        })
+    }
+
+    /// The commands of the checks and audits of this one file.
+    fn commands(&self) -> impl Iterator<Item = &str> {
+        let audits = self.audits.iter().filter_map(|a| match &a.kind {
+            crate::audit::AuditKind::Command(c) => Some(c.as_str()),
             crate::audit::AuditKind::Builtin(_) => None,
-        };
-        self.steering()
-            .iter()
-            .flat_map(|g| {
-                let checks = g.checks.iter().map(|(_, c)| c.clone());
-                checks.chain(g.audits.iter().filter_map(audit_cmd))
-            })
-            .any(|cmd| command_scripts(&cmd).iter().any(|s| script_matches(s, &p)))
+        });
+        self.checks.iter().map(|(_, c)| c.as_str()).chain(audits)
+    }
+
+    /// The scripts those run by a name with another language's ending
+    /// (`./tools/run.sh`), as [`command_scripts`] gives them: their first line
+    /// can name Python all the same.
+    pub(crate) fn scripts_by_other_names(&self) -> Vec<String> {
+        let mut all: Vec<String> = self.commands().flat_map(command_scripts).collect();
+        all.retain(|s| {
+            let ending = s.rsplit_once('.').map_or("", |(_, e)| e);
+            ending != "py" && SCRIPT_EXTENSIONS.contains(&ending)
+        });
+        all.sort();
+        all.dedup();
+        all
+    }
+
+    /// Whether one of `scripts` is the file at `path`.
+    pub(crate) fn is_one_of(scripts: &[String], path: &str) -> bool {
+        let p = normalize_script_path(path);
+        scripts.iter().any(|s| script_matches(s, &p))
+    }
+
+    /// Whether one of `scripts` can be somewhere below the folder `dir`.
+    pub(crate) fn may_be_below(scripts: &[String], dir: &str) -> bool {
+        // A name that this reads as more than one part: look.
+        if dir.contains('\\') {
+            return true;
+        }
+        let dir = normalize_script_path(dir);
+        let depth = dir.split('/').count();
+        scripts.iter().any(|s| {
+            let mut parts = s.splitn(depth + 1, '/');
+            let start: Vec<&str> = parts.by_ref().take(depth).collect();
+            s.starts_with("*/") || parts.next().is_some() && tail_matches(&start.join("/"), &dir)
+        })
+    }
+
+    /// The script at `path` starts with a line that hands it to Python: then
+    /// what Python loads first for it, from its own folder, is protected like
+    /// the script (issue #71). `PYTHONSAFEPATH` does not see to that before
+    /// Python 3.11, nor where that line has `-E`.
+    pub(crate) fn runs_as_python(&mut self, path: &str) {
+        let mut r = Reading::default();
+        python_script_dir(path, &mut r);
+        let names = r.names.iter().filter_map(|n| resolve("", n));
+        self.beside_scripts.extend(names);
     }
 
     /// Whether a path is a held-out test: always taken from the protected
@@ -1536,6 +1601,18 @@ fn scripts_in_words(words: &[String], r: &mut Reading, depth: usize) {
         if is_python(&tool) && a.starts_with('-') && !a.starts_with("--") {
             let letters = &a[1..];
             match letters.find(['m', 'c', 'W', 'X']) {
+                // `-c CODE`, joined or grouped as well (issue #67).
+                Some(i) if letters[i..].starts_with('c') => {
+                    let joined = &letters[i + 1..];
+                    let code = if joined.is_empty() {
+                        args.next().map_or("", String::as_str)
+                    } else {
+                        joined
+                    };
+                    python_code(code, r);
+                    given_a_script(args.as_slice(), r, depth);
+                    return;
+                }
                 Some(i) if letters[i..].starts_with('m') => {
                     let joined = &letters[i + 1..];
                     let m = if joined.is_empty() {
@@ -1549,7 +1626,7 @@ fn scripts_in_words(words: &[String], r: &mut Reading, depth: usize) {
                     given_a_script(args.as_slice(), r, depth);
                     return;
                 }
-                Some(i) if letters[i + 1..].is_empty() && !letters[i..].starts_with('c') => {
+                Some(i) if letters[i + 1..].is_empty() => {
                     // `-W arg`, `-X opt`: the value is not a script.
                     args.next();
                     continue;
@@ -1563,9 +1640,81 @@ fn scripts_in_words(words: &[String], r: &mut Reading, depth: usize) {
         r.name(a);
         if is_python(&tool) {
             python_script_dir(a, r);
+            python_folder(a, r);
         }
         given_a_script(args.as_slice(), r, depth);
         return;
+    }
+}
+
+/// `python tools/audit` runs `tools/audit/__main__.py` where that is a folder,
+/// which Python then puts first on its search path (issue #66). Of a zip file
+/// the name is all there is, and it counts already.
+fn python_folder(a: &str, r: &mut Reading) {
+    let lower = a.to_ascii_lowercase();
+    if !lower.ends_with(".py") && !lower.ends_with(".pyw") {
+        python_script_dir(&format!("{a}/__main__.py"), r);
+    }
+}
+
+/// What `python -c CODE` loads (issue #67): the modules that CODE imports, and
+/// anything beside the command, which Python looks at first for each of them.
+/// Read without telling code from text, so more counts than would run. As for
+/// `python -m`, what those modules import from a folder below does not.
+fn python_code(code: &str, r: &mut Reading) {
+    python_script_dir("", r);
+    // Other places to load from.
+    if ["sys.path", "chdir", "addsitedir"]
+        .iter()
+        .any(|w| code.contains(w))
+    {
+        r.unknown = true;
+    }
+    let part = |c: char| c.is_alphanumeric() || c == '_' || c == '.';
+    for w in code.split(|c: char| !part(c) && !matches!(c, '/' | '\\' | '-')) {
+        if looks_like_script_path(w) {
+            r.name(w);
+        }
+    }
+    // A name that is worked out while it runs: any word can be one.
+    let any = ["__import__", "import_module", "runpy", "find_spec"]
+        .iter()
+        .any(|w| code.contains(w));
+    // `from BASE import NAME, NAME`, or `import NAME, NAME`.
+    let (mut base, mut from, mut import, mut round) = (None, false, false, 0);
+    let mut rest = code;
+    while let Some(c) = rest.chars().next() {
+        let len = rest.find(|c| !part(c)).unwrap_or(rest.len());
+        if len == 0 {
+            match c {
+                '(' => round += 1,
+                ')' => round -= 1,
+                ';' | ':' => (base, from, import) = (None, false, false),
+                '\n' if round < 1 => (base, from, import) = (None, false, false),
+                _ => {}
+            }
+            rest = &rest[c.len_utf8()..];
+            continue;
+        }
+        let w = rest[..len].trim_matches('.');
+        rest = &rest[len..];
+        match w {
+            "" => {}
+            "from" => (base, from, import) = (None, true, false),
+            "import" => (from, import) = (false, true),
+            _ if from => {
+                python_module_files(w, r);
+                base = Some(w);
+                from = false;
+            }
+            _ if import || any => {
+                python_module_files(w, r);
+                if let Some(b) = base.filter(|_| import) {
+                    python_module_files(&format!("{b}.{w}"), r);
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -1585,6 +1734,44 @@ fn python_script_dir(script: &str, r: &mut Reading) {
     }
     r.name_only(&format!("{dir}__pycache__/*"));
     r.name_only(&format!("{dir}*/__pycache__/__init__.*"));
+}
+
+/// Whether a script's first line hands it to Python (`#!/usr/bin/python3 -E`,
+/// `#!/usr/bin/env -S uv run --script`). When it cannot be told, it does.
+pub(crate) fn first_line_is_python(script: &[u8]) -> bool {
+    let line = script.split(|b| *b == b'\n').next().unwrap_or_default();
+    let Some(line) = line.strip_prefix(b"#!") else {
+        return false;
+    };
+    let line = String::from_utf8_lossy(line);
+    // `env -S` puts variables in.
+    if line.contains("${") {
+        return true;
+    }
+    // It also takes quotes and backslashes out, and some of those stand for a
+    // space. In a path of Windows they are what they look like.
+    let mut read = String::new();
+    let mut chars = line.chars().filter(|c| !matches!(c, '"' | '\''));
+    while let Some(c) = chars.next() {
+        read.push(match c {
+            '\\' => match chars.next() {
+                Some('_' | 'f' | 'n' | 'r' | 't' | 'v') | None => ' ',
+                Some(c) => c,
+            },
+            c => c,
+        });
+    }
+    let starts_it = |w: &str| {
+        let w = program_name(w);
+        is_python(&w) || PYTHON_LAUNCHERS.contains(&w.as_str())
+    };
+    let plain = line.replace(['"', '\''], "");
+    let mut words = plain.split_whitespace().chain(read.split_whitespace());
+    words.any(|w| {
+        // `-Spython3`, `-vSpython3`, `--split-string=python3`.
+        let joined = w.starts_with('-');
+        starts_it(w) || joined && w.char_indices().any(|(i, _)| starts_it(&w[i..]))
+    })
 }
 
 /// Endings Python imports a module from (`.pyw` on Windows; `.so` and
@@ -1671,7 +1858,13 @@ fn python_launcher(w: &[String], r: &mut Reading, depth: usize) -> bool {
         .iter()
         .position(|a| !a.starts_with('-') && is_command_word(a))
     {
-        Some(i) => scripts_in_words(&rest[i..], r, depth + 1),
+        Some(i) => {
+            // `uv run DIR` is `python DIR`.
+            if rest[i].contains(['/', '\\']) {
+                python_folder(&rest[i], r);
+            }
+            scripts_in_words(&rest[i..], r, depth + 1);
+        }
         None => {
             for a in rest {
                 if names_a_script(a, depth) {
@@ -1699,6 +1892,23 @@ fn given_a_script(rest: &[String], r: &mut Reading, depth: usize) {
 /// does its compiled copy in `__pycache__`, which Python can load without
 /// reading the source (eighth and ninth reviews of #51).
 fn python_module(m: &str, r: &mut Reading) {
+    python_module_files(m, r);
+    // `-m` puts the command's directory first on the search path before
+    // Python's module runner imports its own helpers, so a standard-library
+    // name planted there runs first: protect each of them, as a module, a
+    // package and a compiled copy (tenth review of #51).
+    for n in crate::python_stdlib::NAMES
+        .iter()
+        .chain(crate::python_stdlib::NEWER)
+    {
+        r.name(&format!("{n}.*"));
+        r.name(&format!("{n}/*"));
+        r.name(&format!("{n}/__pycache__/*"));
+        r.name(&format!("__pycache__/{n}.*"));
+    }
+}
+
+fn python_module_files(m: &str, r: &mut Reading) {
     let path = m.replace('.', "/");
     let mut stems = vec![
         path.clone(),
@@ -1717,19 +1927,6 @@ fn python_module(m: &str, r: &mut Reading) {
         r.name_only(&format!("{stem}.py"));
         r.name(&format!("{stem}.*"));
         r.name(&format!("{dir}__pycache__/{file}.*"));
-    }
-    // `-m` puts the command's directory first on the search path before
-    // Python's module runner imports its own helpers, so a standard-library
-    // name planted there runs first: protect each of them, as a module, a
-    // package and a compiled copy (tenth review of #51).
-    for n in crate::python_stdlib::NAMES
-        .iter()
-        .chain(crate::python_stdlib::NEWER)
-    {
-        r.name(&format!("{n}.*"));
-        r.name(&format!("{n}/*"));
-        r.name(&format!("{n}/__pycache__/*"));
-        r.name(&format!("__pycache__/{n}.*"));
     }
 }
 
@@ -2071,8 +2268,10 @@ fn is_python(tool: &str) -> bool {
         return true;
     }
     // PyPy (`pypy`, `pypy3`, `pypy3.10`) puts the script's directory first too.
+    // The letters are other builds of the same (`python3.13t`, `python3.13d`).
     tool.strip_prefix("python")
         .or_else(|| tool.strip_prefix("pypy"))
+        .map(|v| v.trim_end_matches(['t', 'd', 'm']))
         .is_some_and(|v| v.chars().all(|c| c.is_ascii_digit() || c == '.'))
 }
 
@@ -2271,6 +2470,43 @@ mod tests {
     fn every_way_to_name_a_path_covers_it() {
         let all = ["main.txt", "a/b", "a/b/c.rs", ".hidden", "a/.x/y"];
         for (glob, yes, no) in [
+            // Refused in a new file; these are for files that are there.
+            ("./a", &["a", "a/b"][..], &["x/a", "x/a/b"][..]),
+            ("./a/", &["a/b"], &["x/a/b", "ab"]),
+            (".\\a\\b", &["a/b", "a/b/c.rs"], &["x/a/b", "a/c"]),
+            ("a\\b", &["a/b", "a/b/c.rs"], &["x/a/b", "a/c"]),
+            ("a//b", &["a/b"], &["x/a/b"]),
+            ("a/./b", &["a/b"], &["x/a/b"]),
+            ("a/.", &["a/b"], &["b"]),
+            (
+                "{./a,z//}/c.rs",
+                &["a/c.rs", "z/c.rs"],
+                &["c.rs", "x/a/c.rs"],
+            ),
+            ("{a/,b/}/c.rs", &["a/c.rs", "b/c.rs"], &["c.rs"]),
+            (".", &all[..], &[]),
+            ("./", &all[..], &[]),
+            // The character itself, as Unix read it, or a folder.
+            ("a\\[b]", &["a[b]", "a/b"], &["ab"]),
+            ("a\\*", &["a*", "a/b"], &["ab"]),
+            // Out of the repository: no file here.
+            ("../a", &[], &["a", "x/a"]),
+            ("a/../b", &[], &["b", "a/b"]),
+            // `**` as one of the choices.
+            ("{**/**,a}", &all[..], &[]),
+            ("{/**,a}", &all[..], &[]),
+            ("{a,**}/b", &["b", "a/b", "x/y/b"], &["ab"]),
+            // Capitals in every alphabet, and letters written in two.
+            (
+                "\u{c9}t/",
+                &["\u{e9}t/k", "\u{c9}T/k", "e\u{301}t/k"],
+                &["et/k"],
+            ),
+            (
+                "e\u{301}t/",
+                &["\u{e9}t/k", "\u{c9}t/k", "E\u{301}t/k"],
+                &["et/k"],
+            ),
             ("**", &all[..], &[][..]),
             ("/**", &all[..], &[]),
             ("**/", &all[..], &[]),
@@ -2306,6 +2542,64 @@ mod tests {
             for p in yes {
                 assert!(g.is_listed_test(p) && g.is_holdout(p), "{glob}: {p}");
             }
+        }
+    }
+
+    /// By what the kernel and `env -S` make of the line, quotes and joined
+    /// flags included.
+    #[test]
+    fn t130_a_first_line_names_python_however_it_is_written() {
+        for (line, python) in [
+            ("#!/usr/bin/python3 -E", true),
+            ("#! /usr/bin/env python3.9\r", true),
+            ("#!/usr/bin/env python3.13t", true),
+            ("#!/usr/bin/env -Spython3 -E", true),
+            ("#!/usr/bin/env -vSpython3 -E", true),
+            ("#!/usr/bin/env -S/opt/x/python3 -E", true),
+            ("#!/usr/bin/env --split-string=python3 -E", true),
+            ("#!/usr/bin/env -S 'python3' -E", true),
+            ("#!/usr/bin/env -S \"py\"thon3 -E", true),
+            ("#!/usr/bin/env -S pyth\\on3", true),
+            ("#!/usr/bin/env -S -i\\_python3\\_-E", true),
+            ("#!/usr/bin/env -S ${PY} -E", true),
+            ("#!/usr/bin/env -S A=1 uv run --script", true),
+            ("#!/usr/bin/env -Suv run --script", true),
+            ("#!C:\\Python313\\python.exe", true),
+            ("#!\"C:\\Program Files\\Python313\\python.exe\" -E", true),
+            ("#!/bin/sh", false),
+            ("#!/bin/bash -eu", false),
+            ("#!/usr/bin/env -S bash -eu", false),
+            ("#!/usr/bin/env node", false),
+            ("#!/usr/bin/perl -w", false),
+            ("# python3", false),
+            ("", false),
+        ] {
+            let script = format!("{line}\necho python3\n");
+            assert_eq!(first_line_is_python(script.as_bytes()), python, "{line}");
+        }
+    }
+
+    /// No folder is passed over that can have a script in it.
+    #[test]
+    fn t130_only_folders_without_a_script_are_passed_over() {
+        let below = |s: &str, dir| Governance::may_be_below(&[s.to_string()], dir);
+        for (script, dir, there) in [
+            ("tools/run.sh", "tools", true),
+            ("tools/run.sh", "Tools", true),
+            ("a/b/run.sh", "a", true),
+            ("a/b/run.sh", "a/B", true),
+            ("a/b/run.sh", "a/c", false),
+            ("a/b/run.sh", "b", false),
+            ("a/b/run.sh", "a/b/c", false),
+            ("run.sh", "run.sh", false),
+            ("tools/run.sh", "src", false),
+            ("*/run.sh", "src/deep", true),
+            ("a*/run.sh", "abc", true),
+            ("a*/run.sh", "bc", false),
+            // One folder, on Unix.
+            ("a/b/run.sh", "a\\b", true),
+        ] {
+            assert_eq!(below(script, dir), there, "{script} in {dir}");
         }
     }
 }
