@@ -116,7 +116,7 @@ jobs:
       # have them: CodeLLDB is the VS Code extension, debugpy a package. The
       # other tests use a stand-in.
       - name: Real debuggers
-        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        if: ${{ !cancelled() && runner.os == 'Windows' && startsWith(matrix.parts, 'unit') }}
         shell: bash
         working-directory: ${{ runner.temp }}
         run: |
