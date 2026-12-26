@@ -231,7 +231,14 @@ these places, so that no run can fill the host's disk.
 | restart the runner's computer | it takes runs again by itself |
 
 ## Not done yet
-- Secrets and private files for a run. A secret would need its owner to name it,
-  the repository on that host, and the people.
+- Secrets for a run. Its owner would name the secret, the host, the repository
+  and the people. But the runner has only the host's word for who started a run,
+  and gets every command of it through the host; and the code is the branch's,
+  whose `setup` runs before anybody looked at it. So whoever runs the host, and
+  whoever can push to the branch that a named person starts from, could have the
+  secret as well, and nothing on the runner can keep it from them. It takes
+  commands that the person's own computer signs, or a runner that uses the
+  secret itself and never gives it to the run.
+- Private files for a run.
 - Runners on macOS and Windows: there is no sandbox there.
 - Build output kept between runs: each starts cold.
