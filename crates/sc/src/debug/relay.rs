@@ -9,6 +9,8 @@ use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::path::Path;
 use std::process::{Child, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 /// Longest it may take to call back.
@@ -66,8 +68,9 @@ fn ready(line: &Socket) -> io::Result<bool> {
 }
 
 /// Passes on what `child` says until it closes its line, or has ended and
-/// the line stays open for no reason.
-fn hear(line: &Socket, child: &mut Child, mut out: impl Write) -> Result<()> {
+/// the line stays open for no reason, or nobody speaks to it any more
+/// (`left`): Windows may not say then that the line was shut here.
+fn hear(line: &Socket, child: &mut Child, left: &AtomicBool, mut out: impl Write) -> Result<()> {
     let mut buf = vec![0u8; 64 << 10];
     let mut ended: Option<Instant> = None;
     // A line that breaks has ended, too.
@@ -79,6 +82,8 @@ fn hear(line: &Socket, child: &mut Child, mut out: impl Write) -> Result<()> {
             if out.write_all(&buf[..n]).and_then(|()| out.flush()).is_err() {
                 break;
             }
+        } else if left.load(Relaxed) {
+            break;
         } else if let Some(s) = child.try_wait()?
             && ended.get_or_insert_with(Instant::now).elapsed() > STAYS
         {
@@ -148,12 +153,15 @@ fn through(
     let _ = std::fs::remove_file(at);
     line.set_nonblocking(false)?;
     let to = line.try_clone()?;
+    let left = Arc::new(AtomicBool::new(false));
+    let leaves = left.clone();
     std::thread::spawn(move || {
         let _ = copy(from, &to);
         // It ends when nobody speaks to it any more.
         let _ = to.shutdown(Shutdown::Both);
+        leaves.store(true, Relaxed);
     });
-    let heard = hear(&line, &mut child, out);
+    let heard = hear(&line, &mut child, &left, out);
     let until = Instant::now() + Duration::from_secs(2);
     while child.try_wait()?.is_none() && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(10));
@@ -217,13 +225,14 @@ mod tests {
         let mut child = c.stdout(Stdio::null()).spawn().unwrap();
         let mut out = vec![];
         let t = Instant::now();
-        let e = hear(&line, &mut child, &mut out).unwrap_err();
+        let left = AtomicBool::new(false);
+        let e = hear(&line, &mut child, &left, &mut out).unwrap_err();
         assert!(e.to_string().contains("kept its connection open"), "{e}");
         assert!(t.elapsed() >= STAYS);
         assert_eq!(out, b"last words");
         // And closed, it is no error.
         drop(other);
-        hear(&line, &mut child, &mut out).unwrap();
+        hear(&line, &mut child, &left, &mut out).unwrap();
     }
 
     /// Not tests of their own, as `calls_back`.
@@ -248,6 +257,48 @@ mod tests {
         {
             std::thread::sleep(Duration::from_secs(1));
         }
+    }
+
+    /// Longer than any limit here, and not for ever.
+    const LONG: Duration = Duration::from_secs(40);
+
+    #[test]
+    fn calls_back_and_goes_on() {
+        let to = std::env::args().next_back().unwrap_or_default();
+        let Some(at) = to.strip_prefix("unix:") else {
+            return;
+        };
+        let line = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+        line.connect(&SockAddr::unix(at).unwrap()).unwrap();
+        std::thread::sleep(LONG);
+    }
+
+    #[test]
+    fn t474_a_debugger_that_nobody_speaks_to_is_not_waited_for() {
+        let d = tempfile::tempdir().unwrap();
+        let at = d.path().join("s");
+        let door = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+        door.bind(&SockAddr::unix(&at).unwrap()).unwrap();
+        let me = std::env::current_exe().unwrap().display().to_string();
+        let args = ["--exact", "debug::relay::tests::calls_back_and_goes_on"].map(String::from);
+        let t = Instant::now();
+        through(&door, &at, &me, &args, io::empty(), vec![]).unwrap();
+        assert!(t.elapsed() < LONG / 2, "{:?}", t.elapsed());
+
+        // And where the system does not say that the line was shut.
+        let at = d.path().join("t");
+        let door = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+        door.bind(&SockAddr::unix(&at).unwrap()).unwrap();
+        door.listen(1).unwrap();
+        let mut c = started::program(me);
+        c.args(args).arg(format!("unix:{}", at.display()));
+        let mut child = c.stdout(Stdio::null()).spawn().unwrap();
+        let line = door.accept().unwrap().0;
+        let t = Instant::now();
+        hear(&line, &mut child, &AtomicBool::new(true), vec![]).unwrap();
+        assert!(t.elapsed() < LONG / 2, "{:?}", t.elapsed());
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 
     #[test]
@@ -297,7 +348,7 @@ mod tests {
         c.args(["--exact", "no test has this name"]);
         let mut child = c.stdout(Stdio::null()).spawn().unwrap();
         let mut out = vec![];
-        hear(&line, &mut child, &mut out).unwrap();
+        hear(&line, &mut child, &AtomicBool::new(false), &mut out).unwrap();
         child.wait().unwrap();
         assert_eq!(out, b"last words");
     }

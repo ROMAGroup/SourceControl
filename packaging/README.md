@@ -74,8 +74,13 @@ Windows cannot say who made the file:
 - **The browser** may say it is not commonly downloaded: keep it.
 - **SmartScreen** shows "Windows protected your PC" with an unknown publisher.
   **More info**, then **Run anyway**. Only for a file whose SHA-256 is right.
-- **Smart App Control**, on in some new Windows 11 installations, blocks it with no
-  way past. Only a signature helps.
+- **Smart App Control**, on in some new Windows 11 installations, asks Microsoft's
+  service about each program. One that the service takes for safe runs, signed or
+  not. Of one it cannot judge, the signature decides, and without a valid one it is
+  blocked. A new build of ours is unknown there, so expect that. Windows has no
+  exception for a single program: a signature helps, or turning Smart App Control
+  off for all programs, which we do not advise
+  ([Microsoft's answers](https://support.microsoft.com/en-us/windows/security/threat-malware-protection/smart-app-control-frequently-asked-questions)).
 
 To sign, set `SC_SIGN` to a command that signs the file it is given last, for
 example `signtool sign /fd sha256 /tr <time server> /td sha256 /a`. `build.sh` runs

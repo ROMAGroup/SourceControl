@@ -131,6 +131,8 @@ if command -v xvfb-run >/dev/null && grep 'needs GTK 3' said; then fail "it find
 check "it is there, with sc and sctl" installed "$before"
 check "the repository and the vault open" opens "$HOME/work/game" "$HOME/.sc/vault" "$HOME/.sc/vault.key"
 if command -v desktop-file-validate >/dev/null; then check "the menu entry is right" desktop-file-validate "$menu"; fi
+pictured() { [ "$(sed -n 's/^Icon=//p' "$menu")" = "$app/data/icon.png" ] && cmp "$files/data/icon.png" "$app/data/icon.png"; }
+check "the menu entry has the app's picture" pictured
 if command -v xvfb-run >/dev/null; then
   # As the menu starts it: the command in the entry, from the home folder.
   start=$(sed -n 's/^Exec=//p' "$menu" | tr -d '"')

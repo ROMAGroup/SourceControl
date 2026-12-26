@@ -170,6 +170,9 @@ struct VaultIs {
     state: State,
     /// Why it does not open.
     why: Option<String>,
+    /// The key file is only a link, and that is why. Nothing is lost, and `why`
+    /// says what to do.
+    key_is_link: bool,
     /// `SC_VAULT_DIR` and the like name another than the person's own.
     named_by_environment: bool,
     folder: Option<PathBuf>,
@@ -248,9 +251,15 @@ fn vault_is(agent: bool) -> Res<(VaultIs, Option<Vault>)> {
     if v.is_some() {
         state = State::Ready;
     }
+    let key = match &own {
+        Some(o) => Some(o.key.clone()),
+        None => std::env::var_os(config::VAULT_KEY_FILE).map(PathBuf::from),
+    };
+    let link = key.and_then(|k| std::fs::symlink_metadata(k).ok());
     let is = VaultIs {
         state,
         why,
+        key_is_link: state == State::Closed && link.is_some_and(|m| m.is_symlink()),
         named_by_environment: named,
         folder: own.as_ref().map(|o| o.vault.clone()),
         key_file: own.as_ref().map(|o| o.key.clone()),
@@ -345,6 +354,10 @@ fn say_status(all: &Status) {
             (State::VaultGone, _) => "your vault is gone, and its key is here. `sc private recover --recovery-key FILE --from FOLDER` brings back a copy. Without a copy: `sc private setup --put-aside`, and somebody who can read the files lets you in again".into(),
             (State::KeyOpen, _) => format!(
                 "your everyday key is not used: {}. `sc private close-key` does it too. {SEEN}",
+                vault.why.as_deref().unwrap_or_default()
+            ),
+            (State::Closed, _) if vault.key_is_link => format!(
+                "your vault does not open: {}",
                 vault.why.as_deref().unwrap_or_default()
             ),
             (State::Closed, _) => format!(

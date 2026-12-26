@@ -654,6 +654,25 @@ void main() {
       expect((d.dumpState, d.screen), (false, Screen.agents));
       expect(o(['--dump-state']).dumpState, isTrue);
     });
+    test('the app leaves the folder it was started in, and knows the way', () {
+      final before = Directory.current;
+      final dir = Directory.systemTemp.createTempSync('sc-app-');
+      final own = Directory('${dir.path}/own')..createSync();
+      final from = Directory('${dir.path}/from')..createSync();
+      addTearDown(() {
+        Directory.current = before;
+        dir.deleteSync(recursive: true);
+      });
+      Directory.current = from;
+      final o = setOut(['--repo', 'r', '--sc', './sc'], const {}, own);
+      String real(String path) => Directory(path).resolveSymbolicLinksSync();
+      expect(real(Directory.current.path), real(own.path));
+      // Windows deletes no folder that a program is in.
+      from.deleteSync();
+      for (final way in [o.repo!, o.sc!]) {
+        expect(way, matches(RegExp(r'[/\\]from[/\\]')));
+      }
+    });
     test('a missing value or an unknown option is refused', () {
       expect(() => parse(['--repo']), refused);
       expect(() => parse(['--repo', '--agent']), refused);

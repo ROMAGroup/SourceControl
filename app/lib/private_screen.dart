@@ -315,7 +315,7 @@ class PrivateScreen extends StatelessWidget {
               'Your vault does not open: ${s.why ?? 'no reason was given'}.',
               color: t.error,
             ),
-            if (!s.named)
+            if (!s.named && !s.keyIsLink)
               _words(
                 'If its key was changed or damaged, your recovery key opens it. '
                 'So does a copy of the right key file, put back at '

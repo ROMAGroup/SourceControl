@@ -98,14 +98,17 @@ a question about an older one is refused.
 - CodeLLDB sends all of a long list at once: 100,000 elements take seconds.
   Working out a list that long with `--show` takes lldb-dap as long; opening
   it among the variables does not.
-- gdb's own word on a new line to stop at stands among the program's output.
 - On Windows, CodeLLDB and debugpy are tried after each merge; the others were
   not tried there yet.
 - gdb takes a line that is changed while the program runs when it stops next.
 - Processes that the program starts run on without the debugger.
-- Dart has no stop at the beginning.
-- The app keeps the lines to stop at while the project is open in it, not
-  longer.
+- Dart's debugger has no stop at the beginning, so `--entry` looks for `main` in
+  the file that is started and stops there. A `main` that the file
+  takes from another one is not found: then the program runs.
+- The app keeps the lines to stop at for each repository, on this computer. It
+  knows them by their number: a file that another program changes while it is not
+  open in the app may have them at other lines then. Of two windows with one
+  repository, the last one's are kept.
 - Not built: changing a variable by hand, stopping when a value changes,
   JavaScript and TypeScript, a program on another computer.
 - macOS: not tested.

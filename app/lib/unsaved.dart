@@ -99,6 +99,13 @@ abstract interface class Keeper {
   /// Keeps [draft] instead of what was kept before. False when it could not.
   Future<bool> keep(String folder, Draft draft);
 
+  /// The lines to stop at that were kept for [folder]. They are no text that
+  /// waits, so [left] does not name them. Empty: none.
+  Future<String> stops(String folder);
+
+  /// Keeps those instead, once [folder] was [claim]ed.
+  Future<void> keepStops(String folder, String stops);
+
   /// What waits for repositories that nobody [claim]ed yet, here or in
   /// another window.
   Future<List<Left>> left();
@@ -214,20 +221,90 @@ class DiskKeeper implements Keeper {
       final size = draft.docs.values.fold(0, (n, d) => n + d.text.length);
       if (size > mostText) return false;
       final j = _toJson(folder, draft);
-      if (shut == null && !Platform.isWindows && !await _closed()) return false;
-      // Whole or not at all. Long text does not hold up the screen.
-      final next = _next(file);
-      // Never into one that is there: it can be open, or be, elsewhere too.
-      if (await next.exists()) await next.delete();
-      await next.create(exclusive: true);
-      await next.writeAsString(
-        size < 1 << 18 ? jsonEncode(j) : await _encoded(j),
-        flush: true,
+      // Long text does not hold up the screen.
+      return await _put(
+        file,
+        () async => size < 1 << 18 ? jsonEncode(j) : await _encoded(j),
       );
-      await next.rename(file.path);
-      return true;
     } on FileSystemException {
       return false;
+    }
+  }
+
+  /// Writes [file], whole or not at all. False where others could read it.
+  Future<bool> _put(File file, Future<String> Function() text) async {
+    if (shut == null && !Platform.isWindows && !await _closed()) return false;
+    final next = _next(file);
+    // Never into one that is there: it can be open, or be, elsewhere too.
+    if (await next.exists()) await next.delete();
+    await next.create(exclusive: true);
+    await next.writeAsString(await text(), flush: true);
+    await next.rename(file.path);
+    return true;
+  }
+
+  File _stopsOf(String folder) =>
+      File('${dir.path}${Platform.pathSeparator}${_nameFor(folder)}.stops');
+
+  @override
+  Future<String> stops(String folder) => _inTurn(() async {
+    try {
+      final file = _stopsOf(folder);
+      if (!await file.exists()) return '';
+      final j = jsonDecode(await file.readAsString()) as Map<String, Object?>;
+      return j['folder'] == folder ? j['stops']! as String : '';
+    } on Object {
+      // Damaged: they are set again in a moment.
+      return '';
+    }
+  });
+
+  @override
+  Future<void> keepStops(String folder, String stops) => _inTurn(() async {
+    // Not where the folder could not be closed: a condition can hold
+    // something of a private file.
+    if (_mine[folder] == null) return;
+    try {
+      final file = _stopsOf(folder);
+      if (stops.isNotEmpty) {
+        await _put(
+          file,
+          () async => jsonEncode({'folder': folder, 'stops': stops}),
+        );
+      } else {
+        // (And what an app that ended meanwhile did not finish.)
+        for (final f in [_next(file), file]) {
+          if (await f.exists()) await f.delete();
+        }
+      }
+    } on FileSystemException {
+      // Text that is kept matters more, and says so itself.
+    }
+  });
+
+  /// How long the lines of a repository that is gone are kept since the app
+  /// saw it last: it can be on a drive that is not plugged in.
+  static const _gone = Duration(days: 30);
+
+  /// Deletes the lines to stop at in [f] when nobody needs them any more.
+  Future<void> _drop(File f) async {
+    try {
+      final j = jsonDecode(await f.readAsString());
+      if (j case {'folder': final String folder}
+          when await Directory(folder).exists()) {
+        await f.setLastModified(DateTime.now());
+        return;
+      }
+    } on FormatException {
+      // Damaged, or another window is writing it.
+    } on FileSystemException {
+      return;
+    }
+    try {
+      final age = DateTime.now().difference(await f.lastModified());
+      if (age > _gone) await f.delete();
+    } on FileSystemException {
+      // The next time, then.
     }
   }
 
@@ -236,6 +313,15 @@ class DiskKeeper implements Keeper {
     final all = <Left>[];
     try {
       if (!await dir.exists()) return all;
+      // An older version may have left it open to others. (With a repository
+      // open here, that closed it.)
+      if (_mine.isEmpty) {
+        try {
+          await _makeDir();
+        } on FileSystemException {
+          // It is listed all the same.
+        }
+      }
       final files = [
         await for (final f in dir.list())
           if (f is File) f,
@@ -254,6 +340,7 @@ class DiskKeeper implements Keeper {
           ));
         }
         final path = f.path.replaceFirst(RegExp(r'\.new$'), '');
+        if (path.endsWith('.stops')) await _drop(f);
         if (!path.endsWith('.json') || !seen.add(path)) continue;
         final file = File(path);
         try {
