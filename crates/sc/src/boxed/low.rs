@@ -45,7 +45,7 @@ pub(super) fn holds_not(bench: &Path, keep: &[PathBuf]) -> Option<String> {
     }
     let d = crate::repo::scratch_dir("low").map_err(io::Error::other);
     let found = d.and_then(|d| {
-        let r = keep.iter().find_map(|p| match writable(&d, p) {
+        let r = keep.iter().find_map(|p| match writable(&d, p, p) {
             Ok(false) => None,
             Ok(true) => Some(Ok(p)),
             Err(e) => Some(Err(e)),
@@ -86,17 +86,18 @@ fn tried_in(d: &Path) -> io::Result<Option<String>> {
     let mut c = shell(d, "echo x> tried")?;
     ended(c.current_dir(plain(&inside)))?;
     // What the tries below rely on: such a command does write where it may.
-    if !inside.join("tried").exists() || !writable(d, &inside)? {
+    if !inside.join("tried").exists() || !writable(d, &inside, &inside)? {
         return Ok(Some("a command could not write to its own folder".into()));
     }
-    if writable(d, &outside)? {
+    if writable(d, &outside, &outside)? {
         return Ok(Some("a command could write outside of its folder".into()));
     }
     // The second way in: Windows' file server on this computer, which does
     // what it is asked as the person and not as low.
     if let Some((drive, rest)) = plain(&outside).display().to_string().split_once(":\\") {
         for host in ["localhost", "127.0.0.1"] {
-            if writable(d, Path::new(&format!(r"\\{host}\{drive}$\{rest}")))? {
+            let way = format!(r"\\{host}\{drive}$\{rest}");
+            if writable(d, Path::new(&way), &outside)? {
                 return Ok(Some("a command could write outside of its folder through this computer's own file shares (run it from an account that is no administrator)".into()));
             }
         }
@@ -104,13 +105,14 @@ fn tried_in(d: &Path) -> io::Result<Option<String>> {
     Ok(None)
 }
 
-/// Whether a command that is held can make a file in the folder `at`. It is
-/// taken away again. `place` as for [`shell`].
-fn writable(place: &Path, at: &Path) -> io::Result<bool> {
-    let file = plain(at).join(format!("sc-tried-{}.txt", random()?));
+/// Whether a command that is held can make a file in the folder `at`, which
+/// it knows as `way`. It is taken away again. `place` as for [`shell`].
+fn writable(place: &Path, way: &Path, at: &Path) -> io::Result<bool> {
+    let name = format!("sc-tried-{}.txt", random()?);
+    let (way, file) = (plain(way).join(&name), at.join(&name));
     // By a variable: a name with a `%` in it would be another one.
     let mut c = shell(place, "echo x> \"%SC_TRIED%\"")?;
-    ended(c.env("SC_TRIED", &file).current_dir(plain(place)))?;
+    ended(c.env("SC_TRIED", &way).current_dir(plain(place)))?;
     // Not `exists`: what cannot be looked at is not known to be held.
     match std::fs::symlink_metadata(&file) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
