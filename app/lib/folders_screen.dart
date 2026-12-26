@@ -18,6 +18,7 @@ class FoldersScreen extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = Tokens.of(context);
     final m = model;
+    if (m.reading != null) return _reading(context, t);
     final known = m.known;
     final folders = m.folders ?? const <Folder>[];
     const opened = 'Opened before';
@@ -144,7 +145,88 @@ class FoldersScreen extends StatelessWidget {
     );
   }
 
-  /// Something typed that waits for a repository, to open or delete.
+  /// What was typed for a repository, to read and copy it.
+  Widget _reading(BuildContext context, Tokens t) {
+    final r = model.reading!, l = r.what;
+    final starts = r.starts, rows = r.rows;
+    Widget row(int n) {
+      final (part: i, :line) = rows[n];
+      if (line != null) {
+        return Text(
+          plain(line),
+          style: TextStyle(fontFamily: mono, fontSize: 13),
+        );
+      }
+      final p = r.parts[i];
+      if (n > 0 && rows[n - 1].part == i) {
+        final why = starts[i].isEmpty
+            ? 'Not shown, as there is so much before it'
+            : 'Only its start is shown';
+        return Text(
+          '$why. Copy gives all ${p.text.length} letters.',
+          style: TextStyle(color: t.muted, fontSize: 13),
+        );
+      }
+      return Padding(
+        padding: EdgeInsets.only(top: i == 0 ? 0 : 16, bottom: 4),
+        child: Row(
+          children: [
+            Expanded(
+              child: PathText(
+                p.name,
+                style: const TextStyle(fontWeight: FontWeight.w700),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Btn(
+              'Copy',
+              id: FoldersModel.copyId(i),
+              label: 'Copy ${p.name}',
+              onPressed: () => model.copyPart(i),
+            ),
+          ],
+        ),
+      );
+    }
+
+    final whose = l.folder == null ? 'a repository' : nameOf(l.folder!);
+    final title = 'Typed for ${plain(whose)} and not saved';
+    return Padding(
+      padding: EdgeInsets.all(
+        MediaQuery.sizeOf(context).width < 640 ? 12.0 : 16.0,
+      ),
+      child: Box(
+        tokens: t,
+        title: title,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: Btn(
+                'Close this text',
+                id: FoldersModel.readClose,
+                onPressed: model.closeReading,
+              ),
+            ),
+          ),
+          Expanded(
+            child: Reading(
+              label: title,
+              builder: (scroll) => ListView.builder(
+                controller: scroll,
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                itemCount: rows.length,
+                itemBuilder: (context, i) => row(i),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Something typed that waits for a repository, to open, read or delete.
   Widget _kept(({Left what, bool? there}) k, Tokens t) {
     final m = model, l = k.what;
     final sure = m.sureForget == l.id;
@@ -181,6 +263,12 @@ class FoldersScreen extends StatelessWidget {
               Wrap(
                 spacing: 4,
                 children: [
+                  Btn(
+                    'Read it',
+                    id: FoldersModel.readId(l),
+                    label: 'Read what waits for ${l.folder ?? 'nobody'}',
+                    onPressed: m.held ? null : () => m.readLeft(l),
+                  ),
                   if (!sure)
                     Btn(
                       'Delete this text',

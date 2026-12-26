@@ -24,6 +24,9 @@ class _Kept implements Keeper {
   final Map<String, Draft> last = {};
   final claimed = <String>{};
   bool works = true;
+
+  /// Repositories of which it can keep nothing.
+  final full = <String>{};
   int times = 0;
 
   /// What a write waits for, and whether it did.
@@ -63,7 +66,7 @@ class _Kept implements Keeper {
     if (!claimed.contains(folder)) throw StateError('not claimed: $folder');
     times++;
     sleep(takes);
-    if (!works) return false;
+    if (!works || full.contains(folder)) return false;
     draft.isEmpty ? last.remove(folder) : last[folder] = _copy(draft);
     return await held?.future ?? true;
   }
@@ -81,9 +84,21 @@ class _Kept implements Keeper {
           id: 'x-${e.key}',
           folder: e.key,
           files: [...e.value.docs.keys],
-          seen: '',
+          message: e.value.message.isNotEmpty,
+          tasks: e.value.tasks.length,
+          seen: mark,
         ),
   ];
+
+  @override
+  Future<List<Part>?> read(Left what) async => reads
+      ? switch (last[what.folder]) {
+          final d? => partsOf(d),
+          null => [(name: 'What is left of it', text: 'scraps')],
+        }
+      : null;
+  bool reads = true;
+  String mark = '';
 
   @override
   Future<bool> forget(Left what) async {
@@ -122,7 +137,9 @@ class _Disk implements Disk {
 void main() {
   late _Kept kept;
   late Map<String, FakeCodeSource> files;
+  DateTime Function()? clock;
   setUp(() {
+    clock = null;
     kept = _Kept();
     files = {
       for (final f in ['/games/one', '/games/two'])
@@ -130,7 +147,7 @@ void main() {
     };
   });
 
-  AppModel make({void Function(String)? onEvent}) {
+  AppModel make({void Function(String)? onEvent, bool keeps = true}) {
     kept.claimed.clear();
     Models at(String folder) => modelsOf(
       FakeScSource(
@@ -143,13 +160,14 @@ void main() {
         ),
       ),
       code: files[folder],
+      clock: clock,
       onEvent: onEvent,
     );
     return AppModel(
       at('/games/one'),
       asked: '/games/one',
       screen: Screen.code,
-      keeper: kept,
+      keeper: keeps ? kept : null,
       open: at,
       folders: FoldersModel(
         _Disk(),
@@ -332,8 +350,14 @@ void main() {
   });
 
   group('what waits for other repositories', () {
-    Left left(String? folder, List<String> files) =>
-        (id: 'id-${folder ?? 'bad'}', folder: folder, files: files, seen: '');
+    Left left(String? folder, List<String> files) => (
+      id: 'id-${folder ?? 'bad'}',
+      folder: folder,
+      files: files,
+      message: false,
+      tasks: 0,
+      seen: '',
+    );
 
     testWidgets('is said once, and opened or deleted', (tester) async {
       kept.others = [
@@ -370,7 +394,7 @@ void main() {
       await tester.tap(at('open-folder'));
       await tester.pumpAndSettle();
       expect(find.textContaining('x, y, z and 2 more'), findsOneWidget);
-      expect(find.textContaining('A message or a task'), findsOneWidget);
+      expect(find.text('Not saved: a message'), findsOneWidget);
       expect(find.textContaining('not there any more'), findsOneWidget);
       expect(at('kept:/games/gone'), findsNothing);
       final ids = onScreen(tester);
@@ -405,6 +429,161 @@ void main() {
       expect(m.changes.message, 'a thought');
       await tester.pump(const Duration(seconds: 2));
       handle.dispose();
+    });
+
+    test('all that Delete takes is named', () {
+      String said(List<String> files, bool message, int tasks) =>
+          FoldersModel.waits((
+            id: 'x',
+            folder: '/f',
+            files: files,
+            message: message,
+            tasks: tasks,
+            seen: '',
+          ));
+      expect(said(['a'], false, 0), 'a');
+      expect(said(['a'], true, 0), 'a and a message');
+      expect(said([], false, 1), 'a task');
+      expect(
+        said(['a', 'b', 'c', 'd', 'e'], true, 2),
+        'a, b, c, 2 more files, a message and 2 tasks',
+      );
+      expect(said([], false, 0), 'only spaces');
+      expect(FoldersModel.waits(left(null, [])), contains('damaged'));
+    });
+
+    testWidgets('can be read and copied where its repository is gone', (
+      tester,
+    ) async {
+      final copied = <String>[];
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async {
+          if (call.method == 'Clipboard.setData') {
+            copied.add((call.arguments as Map)['text'] as String);
+          }
+          return null;
+        },
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          SystemChannels.platform,
+          null,
+        ),
+      );
+      kept.last['/games/gone'] = (
+        message: 'why it is so',
+        task: (task: 'look at it', waiting: const ['and that'], why: null),
+        docs: {
+          'a.txt': Doc.back('a.txt', 'one\n', 'half\n\u202eof it'),
+          'long': Doc.back('long', 'one\n', '${'x' * 19999}\u{1f600}end'),
+        },
+        current: null,
+      );
+      final handle = tester.ensureSemantics();
+      final m = await start(tester, size: const Size(1204, 5200));
+      await tester.tap(at('open-folder'));
+      await tester.pumpAndSettle();
+      expect(
+        find.text('Not saved: a.txt, long, a message and 2 tasks'),
+        findsOneWidget,
+      );
+      kept.reads = false;
+      await tester.tap(at('read:x-/games/gone'));
+      await tester.pumpAndSettle();
+      expect(m.now.error, contains('It cannot be read'));
+      expect(at('read-close'), findsNothing);
+      kept.reads = true;
+      await tester.tap(at('read:x-/games/gone'));
+      await tester.pumpAndSettle();
+      expect(m.now.error, isNull);
+      for (final t in ['half', 'why it is so', 'look at it', 'and that']) {
+        expect(find.text(t), findsOneWidget);
+      }
+      // What would turn the line around is shown, not done.
+      expect(find.textContaining('\u202e'), findsNothing);
+      expect(find.text('x' * 19999), findsOneWidget);
+      expect(find.textContaining('Copy gives all 20004'), findsOneWidget);
+      final ids = onScreen(tester);
+      expect(ids.tappable, containsAll(['read-close', 'copy:0', 'copy:4']));
+      expect(ids.all.difference({'branch', 'error', 'notice'}), dumped(m));
+      final parts =
+          (m.dumpState()['reading']! as Map)['parts']! as List<Object?>;
+      expect(parts.last, {'name': 'A task', 'text': 'and that', 'letters': 8});
+
+      await tester.tap(at('copy:0'));
+      await tester.tap(at('copy:1'));
+      await tester.pumpAndSettle();
+      expect(copied, ['half\n\u202eof it', '${'x' * 19999}\u{1f600}end']);
+      expect(m.now.notice, 'Copied: long.');
+      await tester.tap(at('read-close'));
+      await tester.pumpAndSettle();
+      expect(at('read:x-/games/gone'), findsOneWidget);
+
+      // It is not shown any longer than it is there, and as it was.
+      await tester.tap(at('read:x-/games/gone'));
+      await tester.pumpAndSettle();
+      kept.mark = 'another text';
+      await m.refresh();
+      await tester.pumpAndSettle();
+      expect(at('read-close'), findsNothing);
+      await tester.tap(at('read:x-/games/gone'));
+      await tester.pumpAndSettle();
+      kept.last.remove('/games/gone');
+      await m.refresh();
+      await tester.pumpAndSettle();
+      expect(at('read-close'), findsNothing);
+      handle.dispose();
+    });
+
+    testWidgets('is put away with the list, and very much is not all shown', (
+      tester,
+    ) async {
+      kept.last['/games/gone'] = (
+        message: 'why',
+        task: (task: '', waiting: const [], why: null),
+        docs: {
+          for (var i = 0; i < 5; i++)
+            'f$i': Doc.back('f$i', 'x', '${'y' * 199}\n' * 90),
+        },
+        current: null,
+      );
+      final m = await start(tester);
+      await m.chooseFolder();
+      final f = m.folders!;
+      await f.readLeft(f.kept.single.what);
+      await tester.pumpAndSettle();
+      expect(f.reading!.starts.join().length, 60000);
+      expect(f.reading!.starts.last, '');
+      await tester.drag(find.text('f0'), const Offset(0, -5e4));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Not shown, as there is'), findsWidgets);
+      expect(at('copy:5'), findsOneWidget);
+      m.keepFolder();
+      await m.chooseFolder();
+      await tester.pumpAndSettle();
+      expect(f.reading, isNull);
+      expect(at('read:x-/games/gone'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 2));
+    });
+
+    testWidgets('fits a narrow window while it is read', (tester) async {
+      kept.last['/games/gone'] = (
+        message: 'why ' * 90,
+        task: (task: '', waiting: const [], why: null),
+        docs: {
+          for (var i = 0; i < 40; i++)
+            'a/long/way/to/a/file-$i': Doc.back('f$i', 'x', 'y' * 300),
+        },
+        current: null,
+      );
+      final m = await start(tester, size: const Size(330, 500));
+      await m.chooseFolder();
+      await m.folders!.readLeft(m.folders!.kept.single.what);
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(at('read-close'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 2));
     });
 
     testWidgets('nothing is said when nothing does', (tester) async {
@@ -551,6 +730,23 @@ void main() {
     expect(kept.texts('/games/one'), {'a.txt': 'more'});
   });
 
+  testWidgets('what came for one that is not opened after all is kept', (
+    tester,
+  ) async {
+    final m = await start(tester);
+    kept.ended['/games/two'] = (
+      message: 'theirs',
+      task: (task: '', waiting: const [], why: null),
+      docs: const {},
+      current: null,
+    );
+    kept.meanwhile = () => m.folders!.wish();
+    await m.goTo('/games/two');
+    expect((m.folder, m.safe), ('/games/one', true));
+    expect(await answerExit(m), AppExitResponse.exit);
+    expect(kept.last['/games/two']!.message, 'theirs');
+  });
+
   test('what two windows left is all there, and nothing twice', () {
     Draft of(String message, List<String> tasks, Map<String, String> files) => (
       message: message,
@@ -616,7 +812,14 @@ void main() {
   });
 
   test('a double click on Delete asks, and deletes nothing', () async {
-    final l = (id: 'x', folder: '/games/gone', files: const ['a'], seen: '');
+    final l = (
+      id: 'x',
+      folder: '/games/gone',
+      files: const ['a'],
+      message: false,
+      tasks: 0,
+      seen: '',
+    );
     kept.others = [l];
     final f = FoldersModel(
       _Disk(),
@@ -629,6 +832,33 @@ void main() {
     f.askForget(l);
     await f.forget();
     expect((f.sureForget, kept.others.single), ('x', l));
+    // Nor does it read what is under it then.
+    await f.readLeft(l);
+    expect(f.reading, isNull);
+  });
+
+  test('a double click on Read does not close it again', () async {
+    var time = DateTime(2026);
+    final f = FoldersModel(
+      _Disk(),
+      Recent(null),
+      keeper: kept,
+      clock: () => time,
+      make: (_) async {},
+    );
+    kept.last['/games/gone'] = (
+      message: 'why',
+      task: (task: '', waiting: const [], why: null),
+      docs: const {},
+      current: null,
+    );
+    await f.refresh();
+    await f.readLeft(f.kept.single.what);
+    f.closeReading();
+    expect(f.reading!.parts.single.text, 'why');
+    time = time.add(const Duration(seconds: 1));
+    f.closeReading();
+    expect(f.reading, isNull);
   });
 
   group('closing', () {
@@ -665,6 +895,250 @@ void main() {
         await tester.pumpAndSettle();
       });
     }
+
+    testWidgets('keeps what is typed while it waits for that', (tester) async {
+      final m = await start(tester);
+      m.changes.typeMessage('first');
+      await tester.pump(const Duration(milliseconds: 1100));
+      final held = kept.held = Completer<bool>();
+      m.changes.typeMessage('first second');
+      bool? may;
+      unawaited(m.mayClose().then((x) => may = x));
+      await tester.pump(const Duration(milliseconds: 50));
+      m.changes.typeMessage('first second third');
+      kept.held = null;
+      held.complete(true);
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(may, isTrue);
+      expect(kept.last['/games/one']!.message, 'first second third');
+    });
+
+    for (final later in [true, false]) {
+      testWidgets('saves nothing away that another could not keep: $later', (
+        tester,
+      ) async {
+        final m = await start(tester);
+        kept.full.add('/games/one');
+        await type(tester, m, 'a.txt', 'only here');
+        await m.goTo('/games/two');
+        await tester.pumpAndSettle();
+        await type(tester, m, 'b.txt', 'two too');
+        bool? may;
+        unawaited(m.mayClose().then((x) => may = x));
+        await tester.pumpAndSettle();
+        expect(find.text('Close and lose it'), findsOneWidget);
+        // The disk has room again, or not.
+        if (later) kept.full.clear();
+        await tester.tap(at('save-and-close'));
+        await tester.pumpAndSettle();
+        expect(files['/games/two']!.texts['b.txt'], 'two too');
+        if (later) {
+          expect(may, isTrue);
+          expect(kept.texts('/games/one'), {'a.txt': 'only here'});
+          return;
+        }
+        expect((may, m.leaving, m.safe), (null, true, false));
+        expect(find.text('a.txt, in one'), findsOneWidget);
+        expect(find.text('Close and lose it'), findsOneWidget);
+        m.stay();
+        await tester.pumpAndSettle();
+        expect(may, isFalse);
+      });
+    }
+
+    testWidgets('asks again when it cannot be kept any more', (tester) async {
+      var time = DateTime(2026);
+      clock = () => time;
+      final m = await start(tester);
+      await type(tester, m, 'a.txt', 'half');
+      bool? may;
+      unawaited(m.mayClose().then((x) => may = x));
+      await tester.pumpAndSettle();
+      expect(find.text('Close, save later'), findsOneWidget);
+      // A task that could not start comes back meanwhile.
+      kept.works = false;
+      unawaited(m.agents.giveBack('look', const ScError('', 0, 'no')));
+      await tester.tap(at('close-anyway'));
+      await tester.pumpAndSettle();
+      expect((may, m.leaving), (null, true));
+      expect(find.text('Close and lose it'), findsOneWidget);
+      // The second press of a double click was on the other words.
+      await tester.tap(at('close-anyway'));
+      await tester.pumpAndSettle();
+      expect((may, m.leaving), (null, true));
+      time = time.add(const Duration(seconds: 1));
+      await tester.tap(at('close-anyway'));
+      await tester.pumpAndSettle();
+      expect(may, isTrue);
+    });
+
+    for (final safe in [true, false]) {
+      testWidgets('does not wait for ever for a disk: kept before $safe', (
+        tester,
+      ) async {
+        var time = DateTime(2026);
+        clock = () => time;
+        final m = await start(tester);
+        if (safe) await type(tester, m, 'a.txt', 'half');
+        final held = Completer<bool>();
+        bool? may;
+        if (safe) {
+          unawaited(m.mayClose().then((x) => may = x));
+          await tester.pumpAndSettle();
+          expect(find.text('Close, save later'), findsOneWidget);
+          kept.held = held;
+          m.code.type('more');
+          await tester.tap(at('close-anyway'));
+        } else {
+          kept.held = held;
+          m.changes.typeMessage('why');
+          unawaited(m.mayClose().then((x) => may = x));
+        }
+        await tester.pump(const Duration(seconds: 4));
+        expect((may, m.leaving), (null, safe));
+        await tester.pump(const Duration(seconds: 2));
+        await tester.pump();
+        expect((may, m.leaving, m.safe), (null, true, false));
+        expect(find.text('Close and lose it'), findsOneWidget);
+        if (safe) {
+          unawaited(m.leaveAnyway());
+          await tester.pump();
+          expect(may, isNull, reason: 'pressed for the other words');
+          time = time.add(const Duration(seconds: 1));
+          // At once: there is nothing to wait for.
+          unawaited(m.leaveAnyway());
+          await tester.pump();
+          expect(may, isTrue);
+          held.complete(true);
+          kept.held = null;
+          await tester.pumpAndSettle();
+          return;
+        }
+        // It answers after all.
+        kept.held = null;
+        held.complete(true);
+        await tester.pumpAndSettle();
+        expect((may, m.leaving, m.safe), (null, true, true));
+        expect(find.text('What you typed is kept now'), findsOneWidget);
+        await tester.tap(at('close-anyway'));
+        await tester.pumpAndSettle();
+        expect(may, isTrue);
+      });
+    }
+
+    testWidgets('a press for words that changed by themselves is none', (
+      tester,
+    ) async {
+      var time = DateTime(2026);
+      clock = () => time;
+      final m = await start(tester);
+      final before = m.agents;
+      await m.goTo('/games/two');
+      await type(tester, m, 'a.txt', 'half');
+      bool? may;
+      unawaited(m.mayClose().then((x) => may = x));
+      await tester.pumpAndSettle();
+      expect(m.safe, isTrue);
+      time = time.add(const Duration(seconds: 1));
+      kept.works = false;
+      before.onLost!('and that', const ScError('agent', 1, 'no'));
+      await tester.pumpAndSettle();
+      expect(find.text('Close and lose it'), findsOneWidget);
+      await tester.tap(at('close-anyway'));
+      await tester.pumpAndSettle();
+      expect((may, m.leaving), (null, true));
+      m.stay();
+      await tester.pumpAndSettle();
+    });
+
+    testWidgets('nor for a save that does not end', (tester) async {
+      final m = await start(tester);
+      await m.code.open('a.txt');
+      m.code.type('half');
+      final wait = files['/games/one']!.late['write'] = Completer<void>();
+      unawaited(m.code.save());
+      bool? may;
+      unawaited(m.mayClose().then((x) => may = x));
+      await tester.pump(const Duration(seconds: 6));
+      await tester.pump();
+      expect((may, m.leaving, m.safe), (null, true, true));
+      await tester.tap(at('close-anyway'));
+      await tester.pump();
+      expect(may, isTrue);
+      expect(kept.texts('/games/one'), {'a.txt': 'half'});
+      wait.complete();
+      await tester.pump(const Duration(seconds: 2));
+    });
+
+    testWidgets('keeps what is typed where it goes back to meanwhile', (
+      tester,
+    ) async {
+      final m = await start(tester);
+      kept.full.addAll(['/games/one', '/games/two']);
+      await type(tester, m, 'a.txt', 'one');
+      await m.goTo('/games/two');
+      await tester.pumpAndSettle();
+      await type(tester, m, 'b.txt', 'old');
+      await m.goTo('/games');
+      await tester.pumpAndSettle();
+      // One can be written now, which takes a while.
+      kept.full.remove('/games/one');
+      final held = kept.held = Completer<bool>();
+      bool? may;
+      unawaited(m.mayClose().then((x) => may = x));
+      await tester.pump(const Duration(milliseconds: 10));
+      kept.held = null;
+      await m.goTo('/games/two');
+      m.code.type('old and new');
+      await tester.pump(const Duration(milliseconds: 1100));
+      kept.full.clear();
+      held.complete(true);
+      await tester.pumpAndSettle();
+      expect(may, isNull, reason: 'files are not saved');
+      expect(kept.texts('/games/two'), {'b.txt': 'old and new'});
+      m.stay();
+      await tester.pump(const Duration(seconds: 2));
+    });
+
+    testWidgets('waits for what came back while it waited', (tester) async {
+      final m = await start(tester);
+      m.agents.draft = (task: 'look', waiting: const [], why: null);
+      final before = m.agents;
+      await m.goTo('/games/two');
+      await tester.pumpAndSettle();
+      final first = kept.held = Completer<bool>();
+      m.changes.typeMessage('why');
+      await tester.pump(const Duration(milliseconds: 1100));
+      bool? may;
+      unawaited(m.mayClose().then((x) => may = x));
+      await tester.pump(const Duration(milliseconds: 10));
+      final second = kept.held = Completer<bool>();
+      before.onLost!('and that', const ScError('agent', 1, 'no'));
+      first.complete(true);
+      await tester.pump(const Duration(milliseconds: 10));
+      expect(may, isNull);
+      kept.held = null;
+      second.complete(true);
+      await tester.pumpAndSettle();
+      expect(may, isTrue);
+      expect(
+        kept.last['/games/one']!.tasks,
+        unorderedEquals(['look', 'and that']),
+      );
+    });
+
+    testWidgets('is not told that text is kept where nothing is', (
+      tester,
+    ) async {
+      final m = make(keeps: false);
+      await m.start('/games/one');
+      m.changes.typeMessage('a thought');
+      await m.goTo('/games/two');
+      unawaited(m.mayClose());
+      await tester.pump();
+      expect((m.leaving, m.safe), (true, false));
+      m.stay();
+    });
 
     testWidgets('waits for that of a repository open before', (tester) async {
       final m = await start(tester);
@@ -775,7 +1249,7 @@ void main() {
       expect(find.textContaining('choose which version'), findsOneWidget);
       await m.saveAndLeave();
       expect(m.leaving, isTrue);
-      m.leaveAnyway();
+      unawaited(m.leaveAnyway());
       expect(await answer, AppExitResponse.exit);
       expect(kept.texts('/games/one'), {'a.txt': 'mine'});
     });
@@ -786,14 +1260,17 @@ void main() {
       final m = await start(tester);
       await type(tester, m, 'a.txt', 'here');
       await m.goTo('/games/two');
+      final times = kept.times;
       final answer = answerExit(m);
       await tester.pumpAndSettle();
+      // What is kept there is not written once more.
+      expect(kept.times, lessThanOrEqualTo(times + 1));
       expect(find.text('a.txt, in one'), findsOneWidget);
       expect(m.canSaveAll, isFalse);
       expect((m.dumpState()['leaving']! as Map)['elsewhere'], {
         '/games/one': ['a.txt'],
       });
-      m.leaveAnyway();
+      unawaited(m.leaveAnyway());
       expect(await answer, AppExitResponse.exit);
     });
 
@@ -869,6 +1346,12 @@ void main() {
     late Directory home;
     setUp(() => home = Directory.systemTemp.createTempSync('sc-unsaved'));
     tearDown(() => home.deleteSync(recursive: true));
+
+    /// As the keeper tells one text from another.
+    String seen(File f) {
+      final s = f.statSync();
+      return '${s.size} ${s.modified.microsecondsSinceEpoch}';
+    }
 
     Draft draft(
       Map<String, String> files, {
@@ -1009,8 +1492,11 @@ void main() {
         id: own.uri.pathSegments.last,
         folder: '/one',
         files: const <String>[],
-        seen: '',
+        message: false,
+        tasks: 0,
+        seen: seen(own),
       );
+      expect(await b.read(mine), isNull);
       expect(await b.forget(mine), isFalse);
       expect(own.existsSync(), isTrue);
       for (final l in await b.left()) {
@@ -1024,6 +1510,69 @@ void main() {
       await b.close();
     });
 
+    test('it is read as it was, and as it lies there when damaged', () async {
+      final a = DiskKeeper.of(home.path)!;
+      await a.claim('/one');
+      await a.keep(
+        '/one',
+        draft({'a': 'x\n'}, message: 'why', tasks: ['one', ' ']),
+      );
+      await a.close();
+      final b = DiskKeeper.of(home.path)!;
+      final l = (await b.left()).single;
+      expect((l.files.single, l.message, l.tasks), ('a', true, 1));
+      expect(await b.read(l), [
+        (name: 'a', text: 'x\n'),
+        (name: 'The message', text: 'why'),
+        (name: 'A task', text: 'one'),
+      ]);
+      kept().single.writeAsBytesSync([...'{"text":"some'.codeUnits, 0xff]);
+      expect(await b.read(l), isNull);
+      final broken = (await b.left()).single;
+      expect((broken.folder, broken.message, broken.tasks), (null, false, 0));
+      expect((await b.read(broken))!.single.text, '{"text":"some\ufffd');
+      // Reading it takes nothing away.
+      expect((await b.left()).single.seen, broken.seen);
+      await b.close();
+    });
+
+    test(
+      'what a window left stays when it does not fit with the rest',
+      () async {
+        final a = DiskKeeper.of(home.path)!;
+        await a.claim('/one');
+        final half = 'x' * (DiskKeeper.mostText ~/ 2 + 1);
+        await a.keep('/one', draft({'a': half}));
+        final its = File(kept().single.path.replaceFirst('-0.json', '-1.json'))
+          ..writeAsStringSync(
+            jsonEncode({
+              ...jsonDecode(kept().single.readAsStringSync()) as Map,
+              'files': [
+                {'path': 'b', 'from': 'new', 'windows': false, 'text': half},
+              ],
+            }),
+          );
+        expect((await a.claim('/one'))!.docs.keys, ['b']);
+        expect(its.existsSync(), isTrue);
+        await a.close();
+      },
+    );
+
+    test('the app and its list of folders ask the same keeper', () {
+      AppModel of(List<String> args) => appFor(
+        Options.parse(args, const {}, windows: false),
+        started: '/games/one',
+        disk: _Disk(),
+        recent: Recent(File('${home.path}/app-recent.json')),
+      );
+      final m = of(const []);
+      expect(m.keeper, isA<DiskKeeper>());
+      expect(m.folders!.keeper, same(m.keeper));
+      // A single read leaves no trace.
+      final one = of(const ['--dump-state']);
+      expect((one.keeper, one.folders), (null, null));
+    });
+
     test('text that changed since it was shown is not deleted', () async {
       final a = DiskKeeper.of(home.path)!;
       await a.claim('/one');
@@ -1035,6 +1584,7 @@ void main() {
       final d = await c.claim('/one');
       await c.keep('/one', both(d!, draft({'new': 'y'})));
       await c.close();
+      expect(await b.read(shown), isNull);
       expect(await b.forget(shown), isFalse);
       final now = (await b.left()).single;
       expect(now.files, ['a', 'new']);
@@ -1240,8 +1790,11 @@ void main() {
         id: kept().single.uri.pathSegments.last,
         folder: '/one',
         files: const <String>[],
-        seen: '',
+        message: false,
+        tasks: 0,
+        seen: seen(kept().single),
       );
+      expect(await b.read(its), isNull);
       expect(await b.forget(its), isFalse);
       await b.keep(
         '/one',

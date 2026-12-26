@@ -61,7 +61,8 @@ eight are kept in `app-recent.json` in the person's own SourceControl folder
 (`$SC_HOME`, else `~/.sc`). A repository is not started
 inside another one, nor in the home folder, where `sc` keeps its settings, nor
 where that cannot be told: the folder cannot be read, or its disk does not
-answer in 3 seconds. Then the app says so, and asks again with Refresh.
+answer in 3 seconds. Then the app says so, and asks again with Refresh. A part
+of a way that is typed counts from the folder that is shown.
 
 What was typed about the changes, a task for an agent and files that are not
 saved wait in their repository when another one is opened, and the app says so.
@@ -78,11 +79,16 @@ Closing the window with files that are not saved asks first: save them and
 close, close and save later, or go back. Where the text could not be kept, the
 second one says "Close and lose it". The app says so at once, too: when that
 folder cannot be written, the disk is full, or one repository has more than 64
-million letters that are not saved.
+million letters that are not saved. "Save and close" saves the files of the
+repository that is open, and closes only when what was typed in the others is
+kept. Closing waits up to 5 seconds for a save, and as long for a disk that does
+not answer; then it asks too.
 
 At its start the app says what waits for other repositories, and the list of
-repositories (Ctrl+O) shows it: open one to go on, or delete what waits, also
-for a repository that is not there any more. Deleting asks first.
+repositories (Ctrl+O) shows it, files, message and tasks: open one to go on,
+read what waits and copy it, or delete it, also for a repository that is not
+there any more. Deleting asks first. What is damaged can be read as it lies
+there.
 
 `app-unsaved/` has the mark by which many backup programs leave a folder out
 (`CACHEDIR.TAG`; for example `--exclude-caches` in restic, Borg and tar). A
@@ -195,7 +201,7 @@ one. `--screen branches` opens on another screen (it starts on Code).
 ## For agents
 | Need | How |
 |---|---|
-| Read a control | `Semantics.identifier`. Everywhere: `open-folder`, `branch`, `screen:<name>`, `refresh`, `error`, `notice`, `dismiss`, `back`, `file:<path>`, `diff`. Code: `find`, `search`, `clear-find`, `create`, `folder:<path>`, `hit:<path>:<line>`, `open:<path>`, `editor`, `find-here`, `find-text`, `find-previous`, `find-next`, `find-cursors`, `find-case`, `find-words`, `find-pattern`, `find-replace`, `replace-text`, `replace`, `replace-all`, `find-close`, `problems`, `next-problem`, `about`, `definition`, `complete`, `go-back`, `language-on`, `language-ask`, `language-later`, `language-again`, `language-off`, `problem:<n>`, `completion:<n>`, `definition:<n>`, `about-text`, `save`, `revert`, `overwrite`, `close`, `delete`, `task:<name>`, `command`, `run`, `stop`, `job:<id>`, `place:<path>:<line>`. Changes: `change:<path>`, `message`, `commit`, `commit-public`, `filter`, `undo`, `commit:<first 12 of id>`, `older`, `take-ours`, `take-theirs`, `take-both`, `take-asks`, `take-yes`, `take-no`, `merge`, `abort-merge`, `abort-merge-yes`, `keep-merging`. Branches: `on:<branch>`, `new-branch`, `create-branch`, `switch`, `merge`. Agents: `task`, `harness:<name>`, `start`, `run:<id>`, `stop-run`, `merge`. Environment: `line:<line>`, `part:<word of .sc-env>`, `line-name`, `line-value` (which of the two there are goes by the part), `put-line`, `drop-line` (takes out the chosen line), `var-name`, `var-value`, `set-var`, `use-var:<name>`, `remove-var:<name>`, `secret:<name>`, `secret-name`, `secret-value`, `set-secret`, `remove-secret:<name>`, `setting:<name>[:<value>]`, `save-setting:<name>`, `reset-setting:<name>`, `undo:<id>`. Imports: `look`, `import:<record>`, `update:<record>`. Folders: `kept:<path>`, `forget:<id>`, `forget-yes`, `forget-no`, `recent:<path>`, `typed`, `go`, `up`, `folder:<path>`, `open-here`, `make-here`, `keep-folder`. While the app asks before closing, only `save-and-close`, `close-anyway` and `stay`; `leaving` in the dump says which files are not saved, and whether they are kept (`kept`). |
+| Read a control | `Semantics.identifier`. Everywhere: `open-folder`, `branch`, `screen:<name>`, `refresh`, `error`, `notice`, `dismiss`, `back`, `file:<path>`, `diff`. Code: `find`, `search`, `clear-find`, `create`, `folder:<path>`, `hit:<path>:<line>`, `open:<path>`, `editor`, `find-here`, `find-text`, `find-previous`, `find-next`, `find-cursors`, `find-case`, `find-words`, `find-pattern`, `find-replace`, `replace-text`, `replace`, `replace-all`, `find-close`, `problems`, `next-problem`, `about`, `definition`, `complete`, `go-back`, `language-on`, `language-ask`, `language-later`, `language-again`, `language-off`, `problem:<n>`, `completion:<n>`, `definition:<n>`, `about-text`, `save`, `revert`, `overwrite`, `close`, `delete`, `task:<name>`, `command`, `run`, `stop`, `job:<id>`, `place:<path>:<line>`. Changes: `change:<path>`, `message`, `commit`, `commit-public`, `filter`, `undo`, `commit:<first 12 of id>`, `older`, `take-ours`, `take-theirs`, `take-both`, `take-asks`, `take-yes`, `take-no`, `merge`, `abort-merge`, `abort-merge-yes`, `keep-merging`. Branches: `on:<branch>`, `new-branch`, `create-branch`, `switch`, `merge`. Agents: `task`, `harness:<name>`, `start`, `run:<id>`, `stop-run`, `merge`. Environment: `line:<line>`, `part:<word of .sc-env>`, `line-name`, `line-value` (which of the two there are goes by the part), `put-line`, `drop-line` (takes out the chosen line), `var-name`, `var-value`, `set-var`, `use-var:<name>`, `remove-var:<name>`, `secret:<name>`, `secret-name`, `secret-value`, `set-secret`, `remove-secret:<name>`, `setting:<name>[:<value>]`, `save-setting:<name>`, `reset-setting:<name>`, `undo:<id>`. Imports: `look`, `import:<record>`, `update:<record>`. Folders: `kept:<path>`, `read:<id>`, `copy:<n>` and `read-close` (while something is read, only these), `forget:<id>`, `forget-yes`, `forget-no`, `recent:<path>`, `typed`, `go`, `up`, `folder:<path>`, `open-here`, `make-here`, `keep-folder`. While the app asks before closing, only `save-and-close`, `close-anyway` and `stay`; `leaving` in the dump says which files are not saved, and whether they are kept (`kept`). |
 | Parse the screen | `AppModel.dumpState()` (the screen showing; `--screen NAME` for another), schema `roma.ui-state/1`; in a running app the `ext.roma.state` service extension (with `--agent`), or `--dump-state` to print it once and exit. Each open file has `read`: the `sc` command that prints its lines. |
 | Find a row far down | Only rows near the screen exist as controls; the state dump lists all of them. Scroll to one before acting: `tester.scrollUntilVisible(row, 400, scrollable: find.descendant(of: find.byType(CustomScrollView).first, matching: find.byType(Scrollable)).first, maxScrolls: 10000)`; for a row above, make 400 negative. |
 | Act | Tap by identifier (`find.bySemanticsIdentifier`), or Tab and Enter. The same reads work without the app: `sc status --json`, `sc diff --json --patch --path=FILE`, `sc log --json`, `sc overlap --json`, `sc agent list --json`, `sc agent show RUN --json`, `sc origins list --json`, `sc files list --json`, `sc env show --json`, `sc jobs list --json`. |
