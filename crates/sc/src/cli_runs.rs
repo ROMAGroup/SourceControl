@@ -8,7 +8,8 @@ use sc::host::HostError;
 use sc::remote::{RemoteError, SCHEME};
 use sc::repo::{Repo, utc_time};
 use sc::runner::{self, Line};
-use sc::sync::{Ask, FaultKind, RunIs, RunSaid, RunWish, SAID};
+use sc::sync::{Ask, FaultKind, NOTED, RunIs, RunNotes, RunSaid, RunWish, SAID};
+use sc::web;
 use serde_json::{Value, json};
 use std::io::{BufRead, IsTerminal, Read, Write};
 use std::process::ExitCode;
@@ -158,6 +159,103 @@ pub fn show(on: &str, run: &str, json: bool) -> Res {
     let run = number(run)?;
     let r = ask(&mut Line::to(only_host(on))?, &Ask::RunLook { run })?;
     show_one(&r, json)
+}
+
+/// All of a run's transcript that there is now.
+fn read(l: &mut Line, run: i64) -> Result<String, RemoteError> {
+    let mut all = String::new();
+    let mut again = 0;
+    loop {
+        let from = all.len() as u64;
+        match ask::<RunNotes>(l, &Ask::RunRead { run, from }) {
+            Ok(n) => {
+                all += &n.text;
+                let done = all.len() as u64 >= n.total || all.len() > NOTED;
+                if done || n.text.is_empty() {
+                    return Ok(all);
+                }
+            }
+            // Something in it was hidden since the piece before.
+            Err(RemoteError::Host(HostError::Fault(f)))
+                if f.kind == FaultKind::Refused && from > 0 && again < 10 =>
+            {
+                (again, all) = (again + 1, String::new());
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Takes what acts on a terminal out of every text in `v`.
+fn clean(v: &mut Value) {
+    match v {
+        Value::String(s) => *s = web::clean_text(s),
+        Value::Array(a) => a.iter_mut().for_each(clean),
+        Value::Object(o) => {
+            let all = std::mem::take(o).into_iter();
+            *o = all
+                .map(|(k, mut x)| {
+                    clean(&mut x);
+                    (clean_line(&k), x)
+                })
+                .collect();
+        }
+        _ => {}
+    }
+}
+
+/// One line of a transcript for reading: when, which tool, what it was asked
+/// and what it answered.
+fn noted(v: &Value) -> String {
+    if v["cut"] == true {
+        return "[it is longer: the rest was not kept]\n".into();
+    }
+    let word = |k: &str| clean_line(v[k].as_str().unwrap_or_default());
+    let in_ = |t: &str| t.trim_end().replace('\n', "\n    ");
+    let mut s = format!(
+        "{}  {}{}\n",
+        utc_time(v["time"].as_u64().unwrap_or(0)),
+        word("tool"),
+        if v["ok"] == false { "  FAILED" } else { "" }
+    );
+    match &v["asked"] {
+        Value::Object(o) => {
+            for (k, x) in o {
+                let x = x.as_str().map_or_else(|| x.to_string(), String::from);
+                s += &format!("  {}: {}\n", k, in_(&x));
+            }
+        }
+        Value::Null => {}
+        x => s += &format!("  {}\n", in_(x.as_str().unwrap_or(&x.to_string()))),
+    }
+    s + &format!("  ->  {}\n", in_(v["answer"].as_str().unwrap_or_default()))
+}
+
+/// Prints the transcript of a run: what others wrote, as its tools' answers
+/// are (T469).
+pub fn transcript(on: &str, run: &str, json: bool) -> Res {
+    let run = number(run)?;
+    let all = read(&mut Line::to(only_host(on))?, run)?;
+    let lines = all.lines().filter_map(|l| serde_json::from_str(l).ok());
+    let mut lines: Vec<Value> = lines.filter(Value::is_object).collect();
+    lines.iter_mut().for_each(clean);
+    if json {
+        lines.iter().for_each(|v| println!("{v}"));
+        return Ok(ExitCode::SUCCESS);
+    }
+    let text = match lines.is_empty() {
+        true => "nothing was asked of its tools, or it is no longer kept\n".into(),
+        false => lines.iter().map(noted).collect::<Vec<_>>().join("\n"),
+    };
+    match std::io::stdout().is_terminal() {
+        true => print!("{text}"),
+        // Whoever reads this may be an agent.
+        false => println!(
+            "{}",
+            web::for_agent("the computer that this run is on", &text)
+        ),
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Ends a run, and waits until its work is home.
@@ -323,4 +421,33 @@ pub fn one(on: &str, run: Option<&str>, name: Option<&str>, args: &str) -> Res {
         println!("{text}");
         Ok(ExitCode::from(u8::from(bad)))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// T613: a transcript is what a stranger's computer says: nothing in it acts
+    /// on a terminal or makes a line that looks like ours, whatever its fields.
+    #[test]
+    fn t613_a_transcript_shows_text_and_nothing_else() {
+        let evil = "a\u{1b}[2Jb\u{9b}1m\u{202e}\n2026-01-01 00:00 UTC  run\nx";
+        let v = json!({
+            "time": 1, "tool": evil, "ok": true, "answer": evil,
+            "asked": { "command": evil, evil: [evil] },
+        });
+        for v in [v, json!({ "asked": evil }), json!({ "asked": [evil] })] {
+            let mut v = v;
+            clean(&mut v);
+            let (text, json) = (noted(&v), v.to_string());
+            for bad in ['\u{1b}', '\u{9b}', '\u{202e}'] {
+                assert!(!text.contains(bad) && !json.contains(bad), "{text:?}");
+            }
+            let own = text.lines().filter(|l| !l.starts_with(' ')).count();
+            assert_eq!(own, 1, "{text}");
+        }
+        assert!(noted(&json!({ "cut": true })).contains("not kept"));
+        // Not what it should be, and still no reason to stop.
+        noted(&json!({ "time": "x", "tool": 1, "asked": 1, "answer": [] }));
+    }
 }

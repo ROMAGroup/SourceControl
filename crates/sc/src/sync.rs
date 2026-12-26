@@ -372,6 +372,14 @@ pub enum Ask {
         /// One line of JSON-RPC.
         text: String,
     },
+    /// The transcript of a run from byte `from` on: what its tools were asked
+    /// and answered. Answered with [`RunNotes`].
+    RunRead {
+        /// Its number.
+        run: i64,
+        /// 0, or where the last piece ended.
+        from: u64,
+    },
     /// "I am here", from a runner, all the time. Answered with [`RunOrders`],
     /// after a while if there are none.
     RunTake {
@@ -411,6 +419,18 @@ pub enum Ask {
         /// That answer.
         text: String,
     },
+    /// From the runner: from byte `at` on, the run's transcript is `text`, and
+    /// what was there is gone. Answered with nothing.
+    RunNoted {
+        /// As in [`Ask::RunTake`].
+        here: String,
+        /// Its number.
+        run: i64,
+        /// Its end until now, or 0 when it was rewritten: to hide something.
+        at: u64,
+        /// Whole lines, each one JSON.
+        text: String,
+    },
     /// From the runner: it is over. Answered with nothing.
     RunOver {
         /// As in [`Ask::RunTake`].
@@ -425,6 +445,9 @@ pub enum Ask {
 /// Longest message to a run's tools, and longest answer: with what JSON puts
 /// around its quotes, both fit in a frame.
 pub const SAID: usize = 400 << 10;
+
+/// Longest transcript of a run that a host keeps, in bytes.
+pub const NOTED: usize = 1 << 20;
 
 /// What an agent run is to do, and how much of what its runner allows it is to
 /// get: these only take away.
@@ -520,6 +543,15 @@ pub struct RunSaid {
     /// What the tools say; "" to a message that has no answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+}
+
+/// The answer to [`Ask::RunRead`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunNotes {
+    /// A piece of it: whole lines.
+    pub text: String,
+    /// How long all of it is now.
+    pub total: u64,
 }
 
 /// The answer to [`Ask::RunTake`].

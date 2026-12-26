@@ -10,8 +10,8 @@ use sc::packet::{Frame, Kind};
 use sc::remote::{Remote, RemoteError};
 use sc::repo::{By, CommitOpts, Repo};
 use sc::sync::{
-    Ask, Fault, FaultKind, Hello, Refs, RunEnd, RunGone, RunIs, RunNext, RunOrder, RunOrders,
-    RunSaid, RunWish, frame,
+    Ask, Fault, FaultKind, Hello, Refs, RunEnd, RunGone, RunIs, RunNext, RunNotes, RunOrder,
+    RunOrders, RunSaid, RunWish, SAID, frame,
 };
 use sc_host::accounts::{self, Permission::*};
 use sc_host::record::{self, Outcome};
@@ -196,6 +196,19 @@ fn work(run: i64, done: u64, text: &str) -> Ask {
         here: HERE.into(),
         run,
         done,
+        text: text.into(),
+    }
+}
+
+fn read(run: i64, from: u64) -> Ask {
+    Ask::RunRead { run, from }
+}
+
+fn note(run: i64, at: u64, text: &str) -> Ask {
+    Ask::RunNoted {
+        here: HERE.into(),
+        run,
+        at,
         text: text.into(),
     }
 }
@@ -476,6 +489,8 @@ fn every_kind(branch: &str) -> Vec<Ask> {
             discard: true,
         },
         say(1, 1, "{}"),
+        read(1, 0),
+        note(99, 0, ""),
         take(0, &[]),
         began(99),
         work(99, 0, ""),
@@ -499,7 +514,8 @@ fn kind(a: &Ask) -> &'static str {
     names!(Health Ready Numbers Join Renew Tokens Revoke Repositories Refs Locks LockLog Lock
         Unlock RemoveBranch RestoreBranch Land Queue QueueEntry QueueAdd QueueRemove QueueFirst
         QueuePause QueueLog QueueTable LanderBeat LanderChange Fetch Push Finish RunStart RunLook
-        Runs RunStop RunAsk RunTake RunBegan RunWork RunOver)
+        Runs RunStop RunAsk RunTake RunBegan RunWork RunRead RunNoted
+        RunOver)
 }
 
 /// Whoever `c` is signed in as is refused every kind of request but those named
@@ -507,7 +523,7 @@ fn kind(a: &Ask) -> &'static str {
 async fn only(c: &mut Client, may: &[&str], branch: &str) {
     let all = every_kind(branch);
     let kinds: std::collections::HashSet<_> = all.iter().map(kind).collect();
-    assert_eq!((all.len(), kinds.len()), (38, 38));
+    assert_eq!((all.len(), kinds.len()), (40, 40));
     for ask in all {
         let name = kind(&ask);
         // One that is allowed may begin something; this only tries the others.
@@ -552,7 +568,8 @@ async fn t461_a_runner_can_do_nothing_but_take_runs() {
     }
     let mut c = w.sign_in(&w.box1).await;
     let own = [
-        "Health", "Ready", "Renew", "Tokens", "Revoke", "RunTake", "RunBegan", "RunWork", "RunOver",
+        "Health", "Ready", "Renew", "Tokens", "Revoke", "RunTake", "RunBegan", "RunWork",
+        "RunNoted", "RunOver",
     ];
     only(&mut c, &own, "main").await;
     // And people take no runs.
@@ -1279,4 +1296,158 @@ fn t466_a_restore_brings_back_no_run() {
         })
         .unwrap();
     assert_eq!(may, [1]);
+}
+
+/// T610: the transcript of a run is for whoever may see the run, as long as
+/// they may, and only the runner that has it writes it, until it is over.
+#[tokio::test(flavor = "multi_thread")]
+async fn t610_a_transcript_is_for_who_may_see_the_run() {
+    let w = World::new(|_| {}).await;
+    let o = w.working("one").await;
+    let mut runner = w.sign_in(&w.box1).await;
+    let mut other = w.sign_in(&w.h.token("box2").1).await;
+    let (_, why) = no(other.ask::<Value>(&note(o.run, 0, "{\"evil\":1}\n")).await);
+    assert!(why.contains("no such run"), "{why}");
+    let _: Value = runner.ask(&note(o.run, 0, "{\"a\":1}\n")).await.unwrap();
+    let mut ada = w.sign_in(&w.ada.1).await;
+    let n: RunNotes = ada.ask(&read(o.run, 0)).await.unwrap();
+    assert_eq!((n.text.as_str(), n.total), ("{\"a\":1}\n", 8));
+    // Somebody else who may do as much in the repository, and the two that
+    // work for the run.
+    w.h.db
+        .write("bob", LONG, |tx| {
+            accounts::set_grant(tx, "bob", "game", Some(Push))?;
+            runs::set_starter(tx, "bob", "game", 1)
+        })
+        .unwrap();
+    let mut bob = w.sign_in(&w.h.token("bob").1).await;
+    let (k, why) = no(bob.ask::<Value>(&read(o.run, 0)).await);
+    assert!(
+        k == FaultKind::Unknown && why.contains("not yours"),
+        "{why}"
+    );
+    for c in [&mut runner, &mut w.sign_in(&o.pass).await] {
+        let (k, _) = no(c.ask::<Value>(&read(o.run, 0)).await);
+        assert_eq!(k, FaultKind::NotAllowed);
+    }
+    // After it as well, and then nobody changes it.
+    let end = RunEnd {
+        outcome: "done".into(),
+        words: "x".into(),
+        commit: None,
+    };
+    let _: Value = runner.ask(&is_over(o.run, &end)).await.unwrap();
+    let (_, why) = no(runner.ask::<Value>(&note(o.run, 8, "{}\n")).await);
+    assert!(why.contains("no such run"), "{why}");
+    let n: RunNotes = ada.ask(&read(o.run, 0)).await.unwrap();
+    assert_eq!(n.total, 8);
+    // Who may not read the repository any more doesn't read that either.
+    w.h.db
+        .write("away", LONG, |tx| {
+            accounts::set_grant(tx, "ada", "game", None)
+        })
+        .unwrap();
+    let (k, _) = no(ada.ask::<Value>(&read(o.run, 0)).await);
+    assert_eq!(k, FaultKind::Unknown);
+}
+
+/// T611: transcripts take no more than their room, and go after a while.
+#[tokio::test(flavor = "multi_thread")]
+async fn t611_transcripts_have_a_size_and_an_end() {
+    let w = World::new(|_| {}).await;
+    let o = w.working("one").await;
+    let mut runner = w.sign_in(&w.box1).await;
+    let piece = format!("{}\n", "x".repeat(SAID - 1));
+    let mut ada = w.sign_in(&w.ada.1).await;
+    let mut put = async |at: usize, t: &str| runner.ask::<Value>(&note(o.run, at as u64, t)).await;
+    // A gap, in the middle of a piece, and more than fits.
+    put(0, &piece).await.unwrap();
+    for (at, t) in [(5, "a\n"), (2 * SAID, "a\n"), (0, &*format!("{piece}a\n"))] {
+        let (k, _) = no(put(at, t).await);
+        assert_eq!(k, FaultKind::BadRequest, "{at}");
+    }
+    // Asked again, it is done once.
+    for _ in 0..2 {
+        put(SAID, &piece).await.unwrap();
+    }
+    let (k, _) = no(put(2 * SAID, &piece).await);
+    assert_eq!(k, FaultKind::BadRequest, "over 1 MB");
+    put(2 * SAID, "the end\n").await.unwrap();
+    let (mut all, mut asked) = (String::new(), 0);
+    loop {
+        let n: RunNotes = ada.ask(&read(o.run, all.len() as u64)).await.unwrap();
+        (all, asked) = (all + &n.text, asked + 1);
+        if all.len() as u64 >= n.total {
+            break;
+        }
+    }
+    assert!(asked == 3 && all == format!("{piece}{piece}the end\n"));
+    // Rewritten: what stood there is gone, and who was in the middle hears so.
+    put(0, "short\n").await.unwrap();
+    let (k, why) = no(ada.ask::<Value>(&read(o.run, SAID as u64)).await);
+    assert!(
+        k == FaultKind::Refused && why.contains("rewritten"),
+        "{why}"
+    );
+    let n: RunNotes = ada.ask(&read(o.run, 0)).await.unwrap();
+    assert_eq!((n.text.as_str(), n.total), ("short\n", 6));
+
+    // Each account has room for so many, and no other's is taken for it.
+    let of = |run: i64| {
+        w.h.db
+            .read("notes", |v| {
+                v.one(
+                    "SELECT count(*) FROM run_notes WHERE run = ?1",
+                    [run],
+                    |r| r.get::<_, i64>(0),
+                )
+            })
+            .unwrap()
+            .unwrap()
+    };
+    let old = |who: &'static str, id: i64, over: i64| {
+        w.h.db
+            .write("old", LONG, move |tx| {
+                tx.run(
+                    "INSERT INTO runs (id, repository, account, token, attempt, agent, branch, origin, minutes, wish, asked, line)
+                     VALUES (?1, 1, (SELECT id FROM accounts WHERE name = ?2), 1, ?1, 'claude', 'agent/x', 'main', 60, '{}', 1, 1)",
+                    (id, who),
+                )?;
+                tx.run("INSERT INTO run_notes (run, at, text, bytes) VALUES (?1, 0, 'x', 1)", [id])?;
+                tx.run("UPDATE runs SET over = ?2, wish = NULL WHERE id = ?1", (id, over))
+            })
+            .unwrap();
+    };
+    let now = sc_host::clock::now_ms();
+    old("bob", 100, now);
+    for i in 101..=150 {
+        old("ada", i, now);
+    }
+    assert_eq!(of(101), 1);
+    w.start("two").await;
+    assert_eq!((of(101), of(102), of(150), of(100)), (0, 1, 1, 1));
+    assert_eq!(of(o.run), 1, "one that goes on keeps its own");
+    // And none stays for ever. The host looks once an hour, first when it starts.
+    const DAY: i64 = 24 * 3600 * 1000;
+    old("bob", 201, now - 31 * DAY);
+    old("bob", 202, now - 29 * DAY);
+    let (tmp, _) = w.h.end().await;
+    let there = opened(&tmp);
+    let soon = |s: &mut Settings| s.reload = Duration::from_millis(50);
+    let h = serve(tmp, "localhost", there, soon).await.unwrap();
+    let left = || {
+        let all = |v: &sc_host::db::View<'_>| {
+            v.all("SELECT run FROM run_notes WHERE run > 200", (), |r| {
+                r.get::<_, i64>(0)
+            })
+        };
+        h.db.read("notes", all).unwrap()
+    };
+    let until = Instant::now() + LONG;
+    while left().contains(&201) {
+        assert!(Instant::now() < until, "it stays");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(left(), [202]);
+    h.end().await;
 }

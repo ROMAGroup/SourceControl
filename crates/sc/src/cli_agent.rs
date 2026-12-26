@@ -293,6 +293,10 @@ pub enum AgentCmd {
         /// The run is on a runner of this joined host (docs/runs.md).
         #[arg(long, value_name = "HOST")]
         on: Option<String>,
+        /// With --on: what its tools were asked and answered, until now.
+        /// (Of a run here, this shows where that is.)
+        #[arg(long, requires = "on")]
+        transcript: bool,
         #[arg(long)]
         json: bool,
     },
@@ -703,8 +707,14 @@ pub fn agent(cmd: AgentCmd, who: &Who) -> Res {
         AgentCmd::Show {
             run,
             on: Some(on),
+            transcript,
             json,
-        } => return cli_runs::show(&on, &run, json),
+        } => {
+            return match transcript {
+                true => cli_runs::transcript(&on, &run, json),
+                false => cli_runs::show(&on, &run, json),
+            };
+        }
         AgentCmd::Show { run, json, .. } => {
             let r = agent::read(&run)?;
             let reached = access::records(Some(&r.id), 1000)?;

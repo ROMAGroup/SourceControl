@@ -645,7 +645,8 @@ impl Host {
         }
     }
 
-    /// Removes sign-ins that are over for long, one account at a time.
+    /// Removes sign-ins that are over for long, one account at a time, and the
+    /// transcripts of runs.
     async fn tidy(self: &Arc<Host>) {
         let all = self.blocking(|h| h.db.read("untidy", accounts::untidy));
         for a in all.await.unwrap_or_default() {
@@ -656,6 +657,12 @@ impl Host {
                 (self.log)(&format!("cleaning up sign-ins failed: {e}"));
                 return;
             }
+        }
+        let done = self.blocking(|h| {
+            h.db.write("forget transcripts", WAIT, crate::runs::forget_notes)
+        });
+        if let Err(e) = done.await {
+            (self.log)(&format!("cleaning up transcripts failed: {e}"));
         }
     }
 
@@ -1348,9 +1355,11 @@ impl Conn {
             | Ask::Runs {}
             | Ask::RunStop { .. }
             | Ask::RunAsk { .. }
+            | Ask::RunRead { .. }
             | Ask::RunTake { .. }
             | Ask::RunBegan { .. }
             | Ask::RunWork { .. }
+            | Ask::RunNoted { .. }
             | Ask::RunOver { .. }) => self.runs(s, ask).await,
             Ask::Finish { .. } => {
                 let f = Fault::new(
@@ -1400,6 +1409,7 @@ impl Conn {
                     | Ask::RunTake { .. }
                     | Ask::RunBegan { .. }
                     | Ask::RunWork { .. }
+                    | Ask::RunNoted { .. }
                     | Ask::RunOver { .. }
             ),
             (None, false) => true,

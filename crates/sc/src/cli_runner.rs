@@ -153,6 +153,19 @@ fn step(f: fn(&Order) -> Result<(), sc::remote::RemoteError>) -> Res<()> {
     Ok(())
 }
 
+/// Says what is new in the transcript of the run `id`.
+fn note_down(notes: &mut runner::Notes, id: &str) -> Res<()> {
+    let all = match std::fs::read(agent::transcript(id)?) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
+        Err(e) => return Err(e.into()),
+    };
+    for (at, text) in notes.of(&all) {
+        say(&Told::Noted(at, text))?;
+    }
+    Ok(())
+}
+
 /// The run that the first line of the input names, in the copy beside its
 /// settings. The rest of the input are messages for its tools.
 fn one() -> Res<()> {
@@ -231,10 +244,12 @@ fn one() -> Res<()> {
     let agent::Opened { run: r, facts, .. } = agent::open(&repo, &ask, &person, None, &mut |_| {})?;
     let tools = crate::mcp::tools_of(&r.id)?;
     say(&Told::Began(facts))?;
+    let mut notes = runner::Notes::default();
     for t in rx {
         match t {
             Tell::Say(n, line) => {
                 let a = tools(&line).unwrap_or_default();
+                note_down(&mut notes, &r.id)?;
                 let now = agent::read(&r.id)?;
                 if now.outcome != Outcome::Running {
                     return say(&over(&now));
@@ -245,6 +260,7 @@ fn one() -> Res<()> {
                 ending.store(false, SeqCst);
                 let how = Ending::Unjudged(why);
                 let c = agent::close(&repo, &r.id, "", None, &how, &mut |_| {})?;
+                note_down(&mut notes, &r.id)?;
                 return match c {
                     Closed::Over(r) => say(&over(&r)),
                     Closed::NotYet(why) => Err(why.into()),

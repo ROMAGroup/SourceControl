@@ -38,6 +38,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 pub mod group;
+mod notes;
+pub use notes::Notes;
 
 type Result<T> = std::result::Result<T, RemoteError>;
 
@@ -456,6 +458,8 @@ pub enum Told {
     Began(String),
     /// The answer to a message.
     Answer(u64, String),
+    /// From this byte on, its transcript is this.
+    Noted(u64, String),
     /// It is over.
     Over(RunEnd),
 }
@@ -1447,7 +1451,7 @@ fn speak(
     let facts = match from.recv().map_err(|_| gone())? {
         Told::Began(b) => b,
         Told::Over(e) => return Ok(e),
-        Told::Answer(..) => return Err(gone()),
+        Told::Answer(..) | Told::Noted(..) => return Err(gone()),
     };
     let mut line = Line::to(name)?;
     let on = || locked(&live.killed).is_none();
@@ -1460,13 +1464,27 @@ fn speak(
         },
         on,
     )?;
+    // An older host keeps none, and the run goes on without.
+    let note = |line: &mut Line, at, text| {
+        let here = here.into();
+        let ask = Ask::RunNoted {
+            here,
+            run,
+            at,
+            text,
+        };
+        let _ = line.ask_on::<serde_json::Value>(&ask, on);
+    };
     let (mut done, mut text) = (0, String::new());
     loop {
         // Told to end, it says so by itself.
-        match from.try_recv() {
-            Ok(Told::Over(e)) => return home_with(name, o, live, e),
-            Err(mpsc::TryRecvError::Disconnected) => return Err(gone()),
-            _ => {}
+        loop {
+            match from.try_recv() {
+                Ok(Told::Noted(at, t)) => note(&mut line, at, t),
+                Ok(Told::Over(e)) => return home_with(name, o, live, e),
+                Err(mpsc::TryRecvError::Disconnected) => return Err(gone()),
+                _ => break,
+            }
         }
         let ask = Ask::RunWork {
             here: here.into(),
@@ -1493,11 +1511,17 @@ fn speak(
         if live.tell(&Tell::Say(n, said)).is_err() {
             return Err(gone());
         }
-        match from.recv().map_err(|_| gone())? {
-            Told::Answer(m, a) if m == n => (done, text) = (n, a),
-            // `finish`: the harness hears of it from the host.
-            Told::Over(e) => return home_with(name, o, live, e),
-            _ => return Err(gone()),
+        loop {
+            match from.recv().map_err(|_| gone())? {
+                Told::Noted(at, t) => note(&mut line, at, t),
+                Told::Answer(m, a) if m == n => {
+                    (done, text) = (n, a);
+                    break;
+                }
+                // `finish`: the harness hears of it from the host.
+                Told::Over(e) => return home_with(name, o, live, e),
+                _ => return Err(gone()),
+            }
         }
         if text.len() > SAID {
             text = too_long(&text);

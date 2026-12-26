@@ -11,6 +11,7 @@ sc agent open --on studio "Make the tests pass"    # answers with the run's numb
 sc agent mcp --on studio --run 7                   # what the agent's program starts for its tools
 sc agent list --on studio
 sc agent show --on studio 7
+sc agent show --on studio 7 --transcript           # what was asked of its tools and what they answered
 sc agent stop --on studio 7                        # its work so far goes to its branch; --discard: nowhere
 ```
 The run's work arrives on a branch of its own, `agent/<name>-r7`, as with
@@ -156,7 +157,16 @@ anew in the middle. It keeps messages in memory only; 400 KB is the longest.
 
 **On record** (`sc-host log show`): who asked for a run and from where, also
 when it was refused; which runner took it, when and why it ended; every change
-to who may. Not what a run was told or did.
+to who may. Not what a run was told or did: that is its transcript.
+
+**Its transcript** (`--transcript`, with `--json` a line for each) has each tool
+that was used, when, with what, and how the answer begins: 2,000 letters of a
+text, 1 MB in all. The runner sends it on after each tool, also of a run that is
+thrown away. Secrets are hidden as in all else; what the agent makes a secret
+with `env_set` was on the host until then. It is there for whoever may see the
+run, for 30 days after it ends, of each account's 50 newest runs. It lies in the
+host's database, so whoever runs the host can read it, and it is in the host's
+backups as long as those are kept.
 
 ## Set up a runner
 Linux with systemd, best on a computer or VM that holds nothing else. It needs
@@ -209,7 +219,6 @@ these places, so that no run can fill the host's disk.
 ## Not done yet
 - Secrets and private files for a run. A secret would need its owner to name it,
   the repository on that host, and the people.
-- Its transcript: it is on the runner while the run goes on, and goes with it.
 - Runners on macOS and Windows: there is no sandbox there.
 - Language servers ([language.md](language.md)): nobody is there to say yes to one.
 - The tool `debug` ([debug.md](debug.md)).

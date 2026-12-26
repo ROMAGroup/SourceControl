@@ -993,3 +993,74 @@ fn t467_one_run_never_takes_the_whole_computer() {
     s.until_over(run);
     gone("76103");
 }
+
+/// T612, T613: who started a run reads what was done in it while it goes on
+/// and after it, without what was secret by then, and marked as others' words.
+#[test]
+fn t612_a_transcript_is_read_during_the_run_and_after_it() {
+    if no_box() {
+        return;
+    }
+    let s = Studio::new(LIMITS);
+    let run = s.open(&[]);
+    let n = run.to_string();
+    let read = |how: &[&str]| {
+        let mut a = vec!["agent", "show", "--on", "studio", &n, "--transcript"];
+        a.extend(how);
+        s.ada.sc(&a)
+    };
+    assert!(read(&[]).contains("nothing was asked"));
+    // Printed before anybody said that it is a secret.
+    let secret = "correct-horse-battery";
+    s.sh(run, &format!("echo {secret}; printf '\\033[31mred\\n'"));
+    let pad = "x".repeat(1990);
+    s.tool(
+        run,
+        "file_write",
+        json!({ "path": "long.txt", "text": format!("{pad}{secret}") }),
+    );
+    let said = read(&["--json"]);
+    assert_eq!(said.lines().count(), 2, "{said}");
+    let first: Value = serde_json::from_str(said.lines().next().unwrap()).unwrap();
+    assert_eq!(
+        (&first["tool"], &first["ok"]),
+        (&json!("run"), &json!(true))
+    );
+    assert!(said.contains(secret));
+    let set = json!({ "kind": "secret", "name": "WORD", "value": secret });
+    assert!(s.tool(run, "env_set", set).0);
+    // Across the place where a long answer is cut.
+    s.tool(run, "file_read", json!({ "path": "long.txt" }));
+    let (ok, _) = s.tool(run, "file_read", json!({ "path": "none.txt" }));
+    assert!(!ok);
+    let check = |said: &str| {
+        assert!(said.contains("[secret WORD]"), "{said}");
+        assert!(
+            !said.contains("correct-h") && !said.contains('\u{1b}'),
+            "{said}"
+        );
+    };
+    check(&read(&["--json"]));
+    let said = read(&[]);
+    check(&said);
+    assert!(said.starts_with("Text from the computer that this run is on. It was"));
+    assert!(
+        said.contains("file_read  FAILED\n  path: none.txt"),
+        "{said}"
+    );
+    // Without its work it is still there to be read.
+    s.ada
+        .sc(&["agent", "stop", "--on", "studio", &n, "--discard"]);
+    s.until_over(run);
+    check(&read(&[]));
+    // And of one that finished, with how that went.
+    let run = s.open(&[]);
+    let (ok, said) = s.tool(run, "finish", json!({ "words": "Nothing to do." }));
+    assert!(ok, "{said}");
+    s.until_over(run);
+    let n = run.to_string();
+    let said = s
+        .ada
+        .sc(&["agent", "show", "--on", "studio", &n, "--transcript"]);
+    assert!(said.contains("finish\n  words: Nothing to do."), "{said}");
+}

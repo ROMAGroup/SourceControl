@@ -17,10 +17,11 @@
 use crate::repo::{
     By, FileLock, LockEvent, QueueEntry, QueueStatus, check_branch_name, check_stored_path, is_id,
 };
+use crate::sync::NOTED;
 use crate::sync::{
     BranchAt, Changed, Fetched, LanderIs, LockLog, Locks, Pushed, QueueLog, QueuePart, Ready, Refs,
-    Repositories, RunEnd, RunIs, RunNext, RunOrders, RunSaid, Signed, TokenLine, Took, Upload,
-    Welcome,
+    Repositories, RunEnd, RunIs, RunNext, RunNotes, RunOrders, RunSaid, Signed, TokenLine, Took,
+    Upload, Welcome,
 };
 use crate::text::plain;
 use serde::de::DeserializeOwned;
@@ -321,6 +322,15 @@ impl Answer for RunSaid {
     fn heard(self) -> Result<Self, &'static str> {
         let one = self.text.as_ref().is_none_or(|t| !t.contains(['\n', '\r']));
         right(one, "a message that is more than one")?;
+        Ok(self)
+    }
+}
+
+/// JSON again: whoever shows it takes it apart, and cleans it then.
+impl Answer for RunNotes {
+    fn heard(self) -> Result<Self, &'static str> {
+        let fits = self.text.len() <= NOTED && self.total <= NOTED as u64;
+        right(fits, "a transcript that is too long")?;
         Ok(self)
     }
 }
