@@ -84,7 +84,9 @@ files.
   with `sc merge --abort`. If the other side changed private files, `sc commit`
   asks for a new merge, because this one was worked out without them.
   Conflicts in public files are yours to settle all the same, if at most one side
-  changed private files.
+  changed private files. Once somebody with the key has looked, in that same
+  folder, at the side that changed them, the merge does not begin without the
+  key: it changes nothing, and nothing is lost.
   Where neither side changed any, they stay out of the merge, also after somebody
   with the key looked at some of them here.
 - Where you can open the private files of both sides, but not those of the

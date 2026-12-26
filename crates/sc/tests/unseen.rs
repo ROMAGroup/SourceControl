@@ -1689,3 +1689,50 @@ fn u37_made_private_there_is_not_called_deleted() {
         }
     }
 }
+
+/// Two files clash. That one of them is public on both sides says nothing about
+/// the other, which one side made private: each is asked about, whichever comes
+/// first. With both public the merge begins, and both are there to settle.
+#[test]
+fn u38_every_clash_is_asked_about_not_one_of_them() {
+    for case in 0..8u32 {
+        let on = |i: u32| case & (1 << i) != 0;
+        let (private, theirs, last) = (on(0), on(1), on(2));
+        // The other one comes before or after it by name.
+        let other = if last { "0.txt" } else { "z.txt" };
+        let how = format!("private {private} theirs {theirs}, beside {other}");
+        let (its, others) = if theirs {
+            ("side", "main")
+        } else {
+            ("main", "side")
+        };
+        let t = Two::new(&["x.bin"]);
+        t.ada_commits(&[(other, "base\n")]);
+        t.ada().create_branch("side", None, &by(false)).unwrap();
+        for branch in [others, its] {
+            t.ada_on(branch);
+            if private && branch == its {
+                t.ada_commits(&[(".sc-visibility", &format!("{RULES}private /a.txt\n"))]);
+            }
+            let said = format!("{branch}\n");
+            t.ada_commits(&[("a.txt", &said), (other, &said)]);
+        }
+        t.ada_on("main");
+        t.clone(None);
+        let (r, head) = (t.bob(), t.head());
+        let told = r.merge_preview("side", None).unwrap();
+        let did = r.merge("side", &by(false), None);
+        assert_eq!(t.head(), head, "{how}");
+        if private {
+            assert_eq!(told.outcome, "needs-vault", "{how}");
+            assert!(matches!(did, Err(RepoError::OnlyInVault)), "{how}: {did:?}");
+            assert!(r.merging().is_none(), "{how}");
+            assert!(r.status().unwrap().is_empty(), "{how}");
+        } else {
+            let did = did.unwrap();
+            assert_eq!((told.outcome, did.outcome), ("would-conflict", "conflicts"));
+            let clash: BTreeSet<_> = did.details.iter().map(|c| &*c.path).collect();
+            assert_eq!(clash, set(&["a.txt", other]), "{how}");
+        }
+    }
+}
