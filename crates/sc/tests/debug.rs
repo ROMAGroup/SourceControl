@@ -313,15 +313,19 @@ fn t471_the_project_chooses_no_debugger() {
     );
     let with = |c: &mut Command, d: &PathBuf| {
         let p = std::env::join_paths([d.clone(), PathBuf::from(".")]).unwrap();
+        c.env("PATH", p);
         // Nor one that this computer has: on Windows they are looked for
-        // there, too.
-        c.env("PATH", p).env("ProgramFiles", k.dir.path());
+        // there, too, and a new process has the first from the second.
+        for v in ["ProgramFiles", "ProgramW6432"] {
+            c.env(v, k.dir.path());
+        }
     };
     let mut c = k.sc(&["debug", "serve"]);
     with(&mut c, &own);
     let mut s = Serve::start(c);
     let a = s.ask("start", json!({ "command": "./prog" }));
-    assert!(a["error"].as_str().unwrap().contains("no debugger"), "{a}");
+    let why = a["error"].as_str().unwrap_or_default();
+    assert!(why.contains("no debugger"), "{a}\n{}", k.log());
     drop(s);
 
     fs::rename(own.join(&name), k.bin().join(&name)).unwrap();

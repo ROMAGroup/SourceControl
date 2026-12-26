@@ -53,6 +53,8 @@ fn main() {
                 "print" => match m.split_once("target.output-path ") {
                     Some((_, r)) => {
                         let to = r.split('"').next().unwrap().replace("\\\\", "\\");
+                        // LLDB looks whether it is there.
+                        _ = std::fs::metadata(&to);
                         let mut to = std::fs::OpenOptions::new().write(true).open(to).unwrap();
                         to.write_all(x.replace("\\n", "\n").as_bytes()).unwrap();
                     }
