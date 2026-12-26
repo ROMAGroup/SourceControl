@@ -2038,6 +2038,45 @@ mod tests {
         assert!(repo.same_rules(&a, &b, Some(&v)).unwrap());
     }
 
+    /// Private files that an import brings are in the folder only where its
+    /// branch is open. Of any other the list says that they never came.
+    #[test]
+    fn t177_the_list_of_an_import_says_whether_the_files_came() {
+        let d = tempfile::tempdir().unwrap();
+        let v = Vault::init(&d.path().join("v"), &crypto::Key::generate().unwrap()).unwrap();
+        let src = d.path().join("g");
+        fs::create_dir_all(&src).unwrap();
+        let g = |args: &[&str]| {
+            let mut c = git(&src);
+            c.args(["-c", "user.name=t", "-c", "user.email=t@studio.example"]);
+            assert!(c.args(args).output().unwrap().status.success(), "{args:?}");
+        };
+        g(&["init", "-q", "-b", "main"]);
+        for branch in ["main", "side"] {
+            if branch == "side" {
+                g(&["checkout", "-q", "-b", branch]);
+            }
+            fs::write(src.join(policy::POLICY_FILE), "public **\nprivate *.bin\n").unwrap();
+            fs::write(src.join("x.bin"), branch).unwrap();
+            g(&["add", "-A"]);
+            g(&["commit", "-qm", branch]);
+        }
+        g(&["checkout", "-q", "main"]);
+        let mut repo = Repo::init(&d.path().join("r")).unwrap();
+        repo.confirm_exposure();
+        let by = By {
+            person: Some("t".into()),
+            ..Default::default()
+        };
+        repo.import_git(&src, &ImportOpts::default(), &by, Some(&v))
+            .unwrap();
+        assert_eq!(fs::read(repo.root().join("x.bin")).unwrap(), b"main");
+        for (branch, came) in [("main", true), ("side", false)] {
+            let id = repo.resolve(branch).unwrap();
+            assert_eq!(repo.list_here(&id).unwrap().1, came, "{branch}");
+        }
+    }
+
     /// Git gives out what an object file holds without checking its id, so
     /// the source could swap one after it was judged (T45).
     #[test]

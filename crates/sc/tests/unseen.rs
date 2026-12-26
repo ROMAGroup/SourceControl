@@ -1837,3 +1837,47 @@ fn u38_every_clash_is_asked_about_not_one_of_them() {
         }
     }
 }
+
+/// What somebody with the key only looked at says no more than that under
+/// another commit with the same private files.
+#[test]
+fn u41_a_list_that_another_commit_takes_over_says_as_much() {
+    let t = Two::new(&["x.bin", "y.bin"]);
+    t.clone(None);
+    let (r, first) = (t.bob(), t.head());
+    put(&t.bob, "a.txt", "bob\n");
+    let second = commit(&t.bob, None, true).unwrap();
+    r.read_file(&second, "x.bin", Some(&t.full)).unwrap();
+    // The first has the same, and is asked for without the key.
+    r.read_file(&first, "x.bin", None).unwrap_err();
+    r.undo(&by(false), None).unwrap();
+    t.forget_the_note();
+    put(&t.bob, "b.txt", "next\n");
+    let id = commit(&t.bob, Some(&t.full), false).unwrap();
+    assert_eq!(t.truth(&id), Some(set(&["x.bin", "y.bin"])));
+}
+
+/// The same for theirs, looked at while a merge waits that was worked out
+/// without them.
+#[test]
+fn u42_a_merge_without_the_private_files_does_not_say_that_they_came() {
+    let t = Two::new(&["x.bin", "y.bin"]);
+    t.ada().create_branch("side", None, &by(false)).unwrap();
+    t.ada_commits(&[("a.txt", "main\n")]);
+    t.ada_on("side");
+    let theirs = t.ada_commits(&[("a.txt", "side\n"), ("x.bin", "\0changed\n")]);
+    t.ada_on("main");
+    t.clone(None);
+    let r = t.bob();
+    assert_eq!(
+        r.merge("side", &by(false), None).unwrap().outcome,
+        "conflicts"
+    );
+    r.read_file(&theirs, "x.bin", Some(&t.full)).unwrap();
+    r.resolve_conflict("a.txt", Take::Theirs, None).unwrap();
+    commit(&t.bob, None, true).unwrap();
+    t.forget_the_note();
+    put(&t.bob, "b.txt", "next\n");
+    let id = commit(&t.bob, Some(&t.full), false).unwrap();
+    assert_eq!(t.truth(&id), Some(set(&["x.bin", "y.bin"])));
+}

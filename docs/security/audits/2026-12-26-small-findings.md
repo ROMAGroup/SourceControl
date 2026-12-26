@@ -26,6 +26,14 @@ that built it. The red team is another session's.
 - **Names in tests:** `SC_TEST_NAMES` is read only by builds with
   `debug_assertions`. A release build does not have the word in it.
 
+- **After the red team:** two branches with the same rules file can have
+  different scripts, so the same text is no longer taken for the same rules
+  (landing and `sc evidence`). `env -Spython3`, `--split-string=python3` and
+  quotes in a first line are read as `env` reads them. Loading the rules reads
+  only the folders that lead to a script: `sc evidence` over 51 commits of 4,000
+  files took 1,700 ms before that and takes 220 ms (240 ms on `main`; debug
+  builds, same machine).
+
 ## Not covered
 - A test that is weakened in a source file is a warning, as before
   ([integrity.md](../../integrity.md)): blocking it only when its name changes

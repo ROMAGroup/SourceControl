@@ -42,13 +42,17 @@ audit  style    block=never timeout=60  python tools/style_audit.py
   protected, since Python looks there first for every `import` the script
   makes. So does a script with another language's ending whose first line on
   that branch names Python (`./tools/run.sh`), unless the script is private.
+  That is asked of each branch's own scripts, also where its rules are the same
+  as `main`'s, and a line that does not say (`env -S ${X}`) counts as Python's.
   `python tools/audit` runs a folder's `__main__.py`, and that folder is
-  protected in the same way. Of `python -c 'import tools.runner'` the modules
-  that the code names are, and the Python files beside the command. A launcher (`uv run`, `uvx`, `pipx run`, `poetry run`) is read
+  protected in the same way. A launcher (`uv run`, `uvx`, `pipx run`, `poetry run`) is read
   through, and its config and lock files are protected. Under `python -m`, only standard-library
-  names are protected beside the module, not the module's other imports, and
-  `python -c` leaves out what its modules import from folders below: run an
-  audit script by path to cover its helpers too.
+  names are protected beside the module, not the module's other imports.
+  Of `python -c 'import tools.runner'` the modules that the code imports are
+  protected, and the Python files beside the command. The code itself is only
+  searched for names, so not what those modules import from folders below, a
+  name that the code puts together while it runs, or a file that it opens and
+  runs some other way. Run an audit script by path to cover its helpers too.
   As a second guard, every audit runs with `PYTHONSAFEPATH=1` and without
   `PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP` or `PYTHONUSERBASE`, so
   Python 3.11 and later never looks in the script's own directory or the

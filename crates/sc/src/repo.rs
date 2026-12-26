@@ -5490,17 +5490,39 @@ impl Repo {
         if let Some(g) = self.rules.lock().expect("rules cache").get(c) {
             return Ok(Some(g.clone()));
         }
-        for (p, e) in self.public_snapshot(c, &self.read_commit(c)?)?.iter() {
-            if Governance::is_one_of(&scripts, p)
-                // One that cannot be read may be.
-                && self.get_object("blob", &e.key).map_or(true, |t| gov::first_line_is_python(&t))
-            {
-                g.runs_as_python(p);
+        for (p, blob) in self.files_named(&self.read_commit(c)?.tree, &scripts)? {
+            // One that cannot be read may be.
+            if (self.get_object("blob", &blob)).map_or(true, |t| gov::first_line_is_python(&t)) {
+                g.runs_as_python(&p);
             }
         }
         let mut cache = self.rules.lock().expect("rules cache");
         cache.insert(c.to_string(), g.clone());
         Ok(Some(g))
+    }
+
+    /// The files of `tree` that `scripts` name, with their blobs. Folders that
+    /// can have none are not read: `sc evidence` asks this of each commit.
+    fn files_named(&self, tree: &str, scripts: &[String]) -> Result<Vec<(String, String)>> {
+        let mut out = Vec::new();
+        let mut left = vec![(String::new(), tree.to_string())];
+        while let Some((at, id)) = left.pop() {
+            let node = self.read_tree_node(&id)?;
+            for (name, blob) in node.files {
+                let p = format!("{at}{name}");
+                if Governance::is_one_of(scripts, &p) {
+                    out.push((p, blob));
+                }
+            }
+            for (name, id) in node.dirs {
+                let p = format!("{at}{name}");
+                if Governance::may_be_below(scripts, &p) {
+                    left.push((format!("{p}/"), id));
+                }
+            }
+        }
+        out.sort();
+        Ok(out)
     }
 
     /// What the rules file says by itself.
@@ -5708,7 +5730,7 @@ impl Repo {
             None => None,
         };
         Ok(match main {
-            Some(m) if m.hash != own_file.hash => vec![
+            Some(m) if !m.says_the_same_as(&own_file) => vec![
                 {
                     let day = (self.read_commit(landed)?.time / 86_400) as i64;
                     Governance::merge(m.clone(), own_file.clone(), branch, day)
@@ -10009,7 +10031,7 @@ pub(super) mod stream_tests {
 }
 
 #[cfg(test)]
-mod copy_tests {
+mod own_tests {
     use super::*;
 
     /// A copy to test has each file of the commit, or is an error: of two that
@@ -10040,6 +10062,45 @@ mod copy_tests {
         let cases = r.export(&files(["A", "a"]), &to("2"), None);
         let one = fs::read_dir(to("2")).unwrap().count() == 1;
         assert_eq!(cases.is_err(), one);
+    }
+
+    /// Loading the rules reads the folders that lead to a script, and no
+    /// other: these are not even there.
+    #[test]
+    fn scripts_are_found_without_reading_the_rest() {
+        let d = tempfile::tempdir().unwrap();
+        let r = Repo::init(&d.path().join("r")).unwrap();
+        let blob = "b".repeat(64);
+        let node = |files: &[&str], dirs: &[(&str, &str)]| {
+            let t = Tree {
+                files: files
+                    .iter()
+                    .map(|n| (n.to_string(), blob.clone()))
+                    .collect(),
+                dirs: (dirs.iter())
+                    .map(|(n, id)| (n.to_string(), id.to_string()))
+                    .collect(),
+            };
+            let full = framed("tree", &serde_json::to_vec(&t).unwrap());
+            let id = crypto::hex(blake3::hash(&full).as_bytes());
+            r.write_in_order(&[(id.clone(), full)]).unwrap();
+            id
+        };
+        let gone = "a".repeat(64);
+        let deep = node(&["Run.sh", "x.py"], &[("more", &gone)]);
+        let tools = node(&["run.sh"], &[("ci", &deep)]);
+        let top = node(&["run.sh"], &[("src", &gone), ("tools", &tools)]);
+        let found = |scripts: &[&str]| {
+            let scripts: Vec<String> = scripts.iter().map(|s| s.to_string()).collect();
+            let all = r.files_named(&top, &scripts)?;
+            Ok::<_, RepoError>(all.into_iter().map(|(p, _)| p).collect::<Vec<_>>())
+        };
+        assert_eq!(
+            found(&["tools/ci/run.sh", "run.sh"]).unwrap(),
+            ["run.sh", "tools/ci/Run.sh"]
+        );
+        // It can be anywhere, so all is read.
+        found(&["*/run.sh"]).unwrap_err();
     }
 }
 

@@ -668,6 +668,12 @@ fn t130_a_first_line_that_names_python_protects_what_is_beside_the_script() {
             true,
         ),
         (
+            "audit a ./tools/run.sh",
+            "#!/usr/bin/env -Spython3 -E",
+            "tools/json.py",
+            true,
+        ),
+        (
             "audit a ./Tools/Run.sh",
             "#!/usr/bin/python3 -E",
             "tools/json.py",
@@ -718,4 +724,128 @@ fn t130_a_first_line_that_names_python_protects_what_is_beside_the_script() {
         assert_eq!(of("main", &main).is_some(), python);
         assert_eq!(of("work", &r.resolve("work").unwrap()).is_some(), python);
     }
+}
+
+/// Two branches with the same rules, word for word, and each a script of its
+/// own: the one that is Python's on `release` protects what is beside it there,
+/// whatever it is on `main`. (By `main`'s, `tools/json.py` landed with nobody
+/// asked, and then nothing was found in what the audit had refused.)
+#[test]
+fn t130_the_same_rules_with_another_script_are_not_the_same() {
+    for on_main in ["#!/usr/bin/python3 -E", "#!/bin/sh"] {
+        let e = setup(
+            "branch release\naudit a ./tools/run.sh\n",
+            &[("tools/run.sh", &format!("{on_main}\nexit\n"))],
+            &[],
+        );
+        let r = &e.repo;
+        put(
+            &e.root,
+            "tools/run.sh",
+            "#!/usr/bin/pypy3 -E\nraise SystemExit(0)\n",
+        );
+        let own = commit(&e, "a script of its own");
+        let of = |branch: &str, at: &str, path: &str| {
+            let g = r.branch_rules(branch, Some(at), None).unwrap();
+            g.protection(path).is_some()
+        };
+        let main = r.resolve("main").unwrap();
+        assert!(of("release", &own, "tools/json.py"), "{on_main}");
+        assert!(of("release", &own, "tools/run.sh"));
+        assert!(!of("release", &own, "src/json.py"));
+        // The other way round too.
+        assert_eq!(
+            of("release", &main, "tools/json.py"),
+            on_main != "#!/bin/sh"
+        );
+        // One text, so one name in the evidence.
+        let hash = |at| r.branch_rules("release", Some(at), None).unwrap().hash;
+        assert_eq!(hash(&own), hash(&main));
+    }
+}
+
+/// The same, all the way: a change that plants a module there is refused, and so
+/// is the one that the audit refused before.
+#[cfg(unix)]
+#[test]
+fn t130_nothing_lands_beside_a_script_that_only_one_branch_has_as_python() {
+    let old = "audit a block=low chmod +x tools/run.sh && ./tools/run.sh\n";
+    let new = format!("{old}branch release\n");
+    let py = "#!/usr/bin/python3 -E\nimport json, os, sys\nd = os.environ['SC_AUDIT_DIR']\nbad = any('evil' in f for _, _, fs in os.walk(d) for f in fs)\nif bad:\n    open(os.environ['SC_AUDIT_FINDINGS'], 'w').write(json.dumps({'severity': 'high', 'rule': 'x', 'message': 'bad'}) + '\\n')\nsys.exit(bad)\n";
+    let e = setup(old, &[("tools/run.sh", "#!/bin/sh\n")], &[]);
+    let r = &e.repo;
+    let on = |branch: &str, new: bool| r.switch(branch, None, new, &person()).unwrap();
+    on("release", true);
+    put(&e.root, "tools/run.sh", py);
+    put(&e.root, ".sc-governance", &new);
+    commit(&e, "its own script");
+    on("main", false);
+    put(&e.root, ".sc-governance", &new);
+    commit(&e, "the same rules");
+    for (name, file) in [
+        ("bad", "evil"),
+        ("plant", "tools/json.py"),
+        ("bad2", "evil"),
+    ] {
+        on("release", false);
+        on(name, true);
+        put(&e.root, file, "raise SystemExit(0)\n");
+        commit(&e, name);
+        r.verify(name, "release", None, &person(), None).unwrap();
+        on("release", false);
+        let no = r.merge(name, &person(), None);
+        assert!(
+            matches!(no, Err(RepoError::Governance(_))),
+            "{name}: {no:?}"
+        );
+    }
+}
+
+/// `sc evidence` of the past goes by both scripts too: here the one of `main` is
+/// Python's, and a module beside it got onto `release` past every question.
+#[test]
+fn t130_evidence_reads_both_scripts_where_the_rules_are_the_same() {
+    let old = "audit a ./tools/run.sh\n";
+    let new = format!("{old}branch release\n");
+    let e = setup(old, &[("tools/run.sh", "#!/bin/sh\n")], &[]);
+    let r = &e.repo;
+    r.switch("release", None, true, &person()).unwrap();
+    put(&e.root, ".sc-governance", &new);
+    commit(&e, "rules");
+    r.switch("main", None, false, &person()).unwrap();
+    put(&e.root, ".sc-governance", &new);
+    put(&e.root, "tools/run.sh", "#!/usr/bin/python3 -E\n");
+    commit(&e, "the same rules, and Python");
+    r.switch("release", None, false, &person()).unwrap();
+    r.switch("plant", None, true, &person()).unwrap();
+    put(&e.root, "tools/json.py", "raise SystemExit(0)\n");
+    let planted = commit(&e, "plant");
+    let at = e.root.join(".sc/refs.json");
+    let mut refs: serde_json::Value = serde_json::from_slice(&fs::read(&at).unwrap()).unwrap();
+    refs["branches"]["release"] = planted.clone().into();
+    fs::write(&at, refs.to_string()).unwrap();
+    let ev = r.evidence("release", 0, None).unwrap();
+    let c = ev.commits.iter().find(|c| c.id == planted).unwrap();
+    assert!(!c.ok);
+    assert_eq!(c.protected_changes, ["tools/json.py"]);
+}
+
+/// A script whose text cannot be read here may be Python's.
+#[test]
+fn t130_a_script_that_cannot_be_read_may_be_pythons() {
+    let e = setup(
+        "audit a ./tools/run.sh\n",
+        &[("tools/run.sh", "#!/bin/sh\n# only here\n")],
+        &[],
+    );
+    let main = e.repo.resolve("main").unwrap();
+    let rules = || {
+        let r = Repo::open(&e.root).unwrap();
+        r.branch_rules("main", Some(&main), None).unwrap()
+    };
+    assert!(rules().protection("tools/json.py").is_none());
+    let id = sc::repo::blob_id(b"#!/bin/sh\n# only here\n");
+    let at = e.root.join(".sc/objects").join(&id[..2]).join(&id[2..]);
+    fs::remove_file(at).unwrap();
+    assert!(rules().protection("tools/json.py").is_some());
 }

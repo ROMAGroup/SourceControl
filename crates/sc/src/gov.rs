@@ -376,7 +376,7 @@ impl Governance {
     /// `day` is the day the answer is for: a freeze of `main`'s guards only
     /// while it lasts, and its line stays in the file afterwards.
     pub fn merge(mut main: Governance, mut own: Governance, branch: &str, day: i64) -> Governance {
-        if main.hash == own.hash {
+        if main.says_the_same_as(&own) {
             return main;
         }
         // A freeze guards as `branch` does: the shared repository asks for
@@ -386,7 +386,11 @@ impl Governance {
             branches: [&main.branches[..], &own.branches[..]].concat(),
             min_approvals: main.min_approvals.max(own.min_approvals),
             hold: main.hold || own.hold,
-            hash: format!("{}+{}", main.hash, own.hash),
+            hash: if main.hash == own.hash {
+                main.hash.clone()
+            } else {
+                format!("{}+{}", main.hash, own.hash)
+            },
             integrity: main.integrity.min(own.integrity),
             main_steers: guards,
             ..Governance::default()
@@ -422,6 +426,13 @@ impl Governance {
         }
         g.files = vec![main, own];
         g
+    }
+
+    /// Whether the two protect the same. The same text is not enough: each
+    /// also has what Python loads for the scripts of its own commit
+    /// ([`Governance::runs_as_python`]).
+    pub(crate) fn says_the_same_as(&self, other: &Governance) -> bool {
+        self.hash == other.hash && self.beside_scripts == other.beside_scripts
     }
 
     /// The files these rules come from: `main`'s and the branch's own when
@@ -604,6 +615,21 @@ impl Governance {
     pub(crate) fn is_one_of(scripts: &[String], path: &str) -> bool {
         let p = normalize_script_path(path);
         scripts.iter().any(|s| script_matches(s, &p))
+    }
+
+    /// Whether one of `scripts` can be somewhere below the folder `dir`.
+    pub(crate) fn may_be_below(scripts: &[String], dir: &str) -> bool {
+        // A name that this reads as more than one part: look.
+        if dir.contains('\\') {
+            return true;
+        }
+        let dir = normalize_script_path(dir);
+        let depth = dir.split('/').count();
+        scripts.iter().any(|s| {
+            let mut parts = s.splitn(depth + 1, '/');
+            let start: Vec<&str> = parts.by_ref().take(depth).collect();
+            s.starts_with("*/") || parts.next().is_some() && tail_matches(&start.join("/"), &dir)
+        })
     }
 
     /// The script at `path` starts with a line that hands it to Python: then
@@ -1711,14 +1737,41 @@ fn python_script_dir(script: &str, r: &mut Reading) {
 }
 
 /// Whether a script's first line hands it to Python (`#!/usr/bin/python3 -E`,
-/// `#!/usr/bin/env -S uv run --script`).
+/// `#!/usr/bin/env -S uv run --script`). When it cannot be told, it does.
 pub(crate) fn first_line_is_python(script: &[u8]) -> bool {
     let line = script.split(|b| *b == b'\n').next().unwrap_or_default();
-    line.starts_with(b"#!")
-        && String::from_utf8_lossy(&line[2..])
-            .split_whitespace()
-            .map(program_name)
-            .any(|w| is_python(&w) || PYTHON_LAUNCHERS.contains(&w.as_str()))
+    let Some(line) = line.strip_prefix(b"#!") else {
+        return false;
+    };
+    let line = String::from_utf8_lossy(line);
+    // `env -S` puts variables in.
+    if line.contains("${") {
+        return true;
+    }
+    // It also takes quotes and backslashes out, and some of those stand for a
+    // space. In a path of Windows they are what they look like.
+    let mut read = String::new();
+    let mut chars = line.chars().filter(|c| !matches!(c, '"' | '\''));
+    while let Some(c) = chars.next() {
+        read.push(match c {
+            '\\' => match chars.next() {
+                Some('_' | 'f' | 'n' | 'r' | 't' | 'v') | None => ' ',
+                Some(c) => c,
+            },
+            c => c,
+        });
+    }
+    let starts_it = |w: &str| {
+        let w = program_name(w);
+        is_python(&w) || PYTHON_LAUNCHERS.contains(&w.as_str())
+    };
+    let plain = line.replace(['"', '\''], "");
+    let mut words = plain.split_whitespace().chain(read.split_whitespace());
+    words.any(|w| {
+        // `-Spython3`, `-vSpython3`, `--split-string=python3`.
+        let joined = w.starts_with('-');
+        starts_it(w) || joined && w.char_indices().any(|(i, _)| starts_it(&w[i..]))
+    })
 }
 
 /// Endings Python imports a module from (`.pyw` on Windows; `.so` and
@@ -2215,8 +2268,10 @@ fn is_python(tool: &str) -> bool {
         return true;
     }
     // PyPy (`pypy`, `pypy3`, `pypy3.10`) puts the script's directory first too.
+    // The letters are other builds of the same (`python3.13t`, `python3.13d`).
     tool.strip_prefix("python")
         .or_else(|| tool.strip_prefix("pypy"))
+        .map(|v| v.trim_end_matches(['t', 'd', 'm']))
         .is_some_and(|v| v.chars().all(|c| c.is_ascii_digit() || c == '.'))
 }
 
@@ -2487,6 +2542,64 @@ mod tests {
             for p in yes {
                 assert!(g.is_listed_test(p) && g.is_holdout(p), "{glob}: {p}");
             }
+        }
+    }
+
+    /// By what the kernel and `env -S` make of the line, quotes and joined
+    /// flags included.
+    #[test]
+    fn t130_a_first_line_names_python_however_it_is_written() {
+        for (line, python) in [
+            ("#!/usr/bin/python3 -E", true),
+            ("#! /usr/bin/env python3.9\r", true),
+            ("#!/usr/bin/env python3.13t", true),
+            ("#!/usr/bin/env -Spython3 -E", true),
+            ("#!/usr/bin/env -vSpython3 -E", true),
+            ("#!/usr/bin/env -S/opt/x/python3 -E", true),
+            ("#!/usr/bin/env --split-string=python3 -E", true),
+            ("#!/usr/bin/env -S 'python3' -E", true),
+            ("#!/usr/bin/env -S \"py\"thon3 -E", true),
+            ("#!/usr/bin/env -S pyth\\on3", true),
+            ("#!/usr/bin/env -S -i\\_python3\\_-E", true),
+            ("#!/usr/bin/env -S ${PY} -E", true),
+            ("#!/usr/bin/env -S A=1 uv run --script", true),
+            ("#!/usr/bin/env -Suv run --script", true),
+            ("#!C:\\Python313\\python.exe", true),
+            ("#!\"C:\\Program Files\\Python313\\python.exe\" -E", true),
+            ("#!/bin/sh", false),
+            ("#!/bin/bash -eu", false),
+            ("#!/usr/bin/env -S bash -eu", false),
+            ("#!/usr/bin/env node", false),
+            ("#!/usr/bin/perl -w", false),
+            ("# python3", false),
+            ("", false),
+        ] {
+            let script = format!("{line}\necho python3\n");
+            assert_eq!(first_line_is_python(script.as_bytes()), python, "{line}");
+        }
+    }
+
+    /// No folder is passed over that can have a script in it.
+    #[test]
+    fn t130_only_folders_without_a_script_are_passed_over() {
+        let below = |s: &str, dir| Governance::may_be_below(&[s.to_string()], dir);
+        for (script, dir, there) in [
+            ("tools/run.sh", "tools", true),
+            ("tools/run.sh", "Tools", true),
+            ("a/b/run.sh", "a", true),
+            ("a/b/run.sh", "a/B", true),
+            ("a/b/run.sh", "a/c", false),
+            ("a/b/run.sh", "b", false),
+            ("a/b/run.sh", "a/b/c", false),
+            ("run.sh", "run.sh", false),
+            ("tools/run.sh", "src", false),
+            ("*/run.sh", "src/deep", true),
+            ("a*/run.sh", "abc", true),
+            ("a*/run.sh", "bc", false),
+            // One folder, on Unix.
+            ("a/b/run.sh", "a\\b", true),
+        ] {
+            assert_eq!(below(script, dir), there, "{script} in {dir}");
         }
     }
 }
