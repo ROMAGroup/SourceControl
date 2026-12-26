@@ -213,6 +213,9 @@ fn all_tests(part: Option<Part>) -> Step {
     // One file has nearly all the unit tests: by itself, with every core.
     let (jobs, each) = match part {
         Some(Part::Unit) => (1, cores),
+        // Two files, whose tests mostly wait for what a run does. One by one
+        // they took 194 seconds (2026-12-26).
+        Some(Part::Runs) => (cores, cores),
         _ => (cores, 1),
     };
     let (failed, emptied) = run_binaries(bins, jobs, each);
