@@ -55,7 +55,18 @@ impl Studio {
     }
 
     fn under(limits: &str, under: Vec<String>) -> Studio {
-        let w = studio();
+        let mut s = Studio::ready(studio(), limits, under, |w| w.computer("box1"));
+        s.start();
+        s
+    }
+
+    /// With everything but a runner at work.
+    fn ready(
+        w: World,
+        limits: &str,
+        under: Vec<String>,
+        box1: impl FnOnce(&World) -> Computer,
+    ) -> Studio {
         w.host(&["runner", "add", "box1"]);
         w.host(&["runs", "allow", "ada", "game"]);
         let ada = w.computer("ada-pc");
@@ -68,18 +79,16 @@ impl Studio {
         ada.write(".sc-env", "build off\ntest grep -q hello hello.txt\n");
         ada.sc(&["commit", "-m", "first"]);
         ada.sc(&["push"]);
-        let box1 = w.computer("box1");
+        let box1 = box1(&w);
         box1.joined(&w.invite("box1"));
         std::fs::write(box1.home.join("settings/runner"), limits).unwrap();
-        let mut s = Studio {
+        Studio {
             w,
             ada,
             box1,
             runner: None,
             under,
-        };
-        s.start();
-        s
+        }
     }
 
     fn start(&mut self) {
@@ -240,6 +249,141 @@ fn an_agent_works_on_the_runner_and_its_work_comes_home() {
     }
 }
 
+/// Where the host asks everyone for a certificate (T354), a runner shows its
+/// own, and so do the two programs of a run that go there, one before its agent
+/// works and one after.
+#[test]
+fn a_runner_works_for_a_host_that_asks_for_a_certificate() {
+    if no_box() {
+        return;
+    }
+    let mut s = Studio::ready(studio(), LIMITS, vec![], |w| w.computer("box1"));
+    let own = hosted::ca();
+    let private = |at: PathBuf, text: String| {
+        hosted::private(&at, &text);
+        at.display().to_string()
+    };
+    let clients = private(s.w.root.join("clients.pem"), own.as_ref().pem());
+    s.w.stop();
+    s.w.more.push(("SC_HOST_CLIENT_CA", clients));
+    s.w.run();
+    let test = ["host", "test", "studio"];
+    for c in [&s.ada, &s.box1] {
+        assert!(!c.attempt(&test).status.success(), "it is asked for one");
+        let kp = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec![c.person.clone()]).unwrap();
+        let cert = cert.signed_by(&kp, &own).unwrap();
+        let cert = private(c.home.join("me.pem"), cert.pem());
+        let key = private(c.home.join("me.key"), kp.serialize_pem());
+        c.sc(&["host", "certificate", "studio", &cert, &key]);
+        c.sc(&test);
+    }
+    s.start();
+    let run = s.open(&[]);
+    let (ok, said) = s.tool(
+        run,
+        "file_write",
+        json!({ "path": "more.txt", "text": "from there\n" }),
+    );
+    assert!(ok, "{said}");
+    // The program that has the tools was told of neither.
+    let its = s.runs().join(run.to_string());
+    let o = std::process::Command::new("grep")
+        .args(["-rlE", "PRIVATE KEY|sct_"])
+        .arg(&its)
+        .output();
+    assert_eq!(text(&o.unwrap()), "");
+    let (ok, said) = s.tool(run, "finish", json!({ "words": "Added a file." }));
+    assert!(ok, "{said}");
+    let r = s.until_over(run);
+    assert_eq!(r["end"]["outcome"], "done", "{r}\n{}", s.said());
+    s.ada.sc(&["pull", r["branch"].as_str().unwrap()]);
+}
+
+/// T468: a runner on the computer of the host that it works for, as the docs
+/// have it: a user of its own, and its runs on another disk. It needs root to
+/// be two users.
+#[test]
+fn t468_a_runner_beside_the_host_it_works_for() {
+    if no_box() {
+        return;
+    }
+    const NOBODY: u32 = 65534;
+    let root = std::fs::metadata("/proc/self").unwrap().uid() == 0;
+    let w = studio();
+    let other = std::path::Path::new("/dev/shm");
+    let disk = |p: &std::path::Path| std::fs::metadata(p).map(|m| m.dev()).ok();
+    if !root || disk(other).is_none() || disk(other) == disk(&w.root) {
+        eprintln!("NOT RUN: it needs root, and /dev/shm to be another disk than /tmp");
+        return;
+    }
+    let there = tempfile::tempdir_in(other).unwrap();
+    // A copy of the host's data, say, where a run could see that it is there.
+    let copies = tempfile::tempdir_in("/var/lib").unwrap();
+    let to = |at: &std::path::Path, mode| {
+        std::fs::set_permissions(at, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    std::fs::write(copies.path().join("a-copy"), "x").unwrap();
+    to(copies.path(), 0o700);
+    let home = there.path().join("box1");
+    let data = w.root.join("data");
+    std::fs::create_dir(&home).unwrap();
+    let limits = format!(
+        "without-limits yes\nfree-gb 1\ndisk-gb 1\nbeside-host {}\nbeside-host {}\n",
+        data.display(),
+        copies.path().display()
+    );
+    let ids = ["--reuid", "--regid"].map(|k| format!("{k}={NOBODY}"));
+    let under = ["setpriv", &ids[0], &ids[1], "--clear-groups"].map(String::from);
+    let box1 = Computer {
+        home: home.clone(),
+        person: "box1".into(),
+    };
+    let mut s = Studio::ready(w, &limits, under.to_vec(), |_| box1);
+    let own = |at: &std::path::Path| {
+        let c = std::process::Command::new("chown")
+            .args(["-R", &format!("{NOBODY}:{NOBODY}")])
+            .arg(at)
+            .status();
+        assert!(c.unwrap().success());
+    };
+    own(there.path());
+    s.start();
+    assert!(!s.said().contains("root user"), "{}", s.said());
+    let run = s.open(&[]);
+    for at in [&data, copies.path()] {
+        let said = s.sh(run, &format!("echo x > mine; ls -a {}", at.display()));
+        // Not there at all, or empty: not even that it may not look.
+        let none = ["host.db", "a-copy", "denied"]
+            .iter()
+            .all(|w| !said.contains(w));
+        assert!(none && said.contains("run "), "{said}");
+    }
+    let (ok, said) = s.tool(run, "finish", json!({ "words": "Added a file." }));
+    assert!(ok, "{said}");
+    let r = s.until_over(run);
+    assert_eq!(r["end"]["outcome"], "done", "{r}\n{}", s.said());
+    // Where that user can read what is the host's, the same runner starts no
+    // more, though all else is as it was.
+    s.stop();
+    to(copies.path(), 0o755);
+    let args = ["agent", "runner", "work", "studio"];
+    let mut c = s.box1.start_under(&s.under, &args, "said");
+    let until = Instant::now() + LONG;
+    while c.try_wait().unwrap().is_none() {
+        if Instant::now() > until {
+            let _ = c.kill();
+            panic!("it works: {}", s.said());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let said = s.said();
+    assert!(
+        said.contains("this user can read") && !said.contains("same disk"),
+        "{said}"
+    );
+}
+
 /// Programs on this computer with `what` as one of their arguments.
 fn alive(what: &str) -> usize {
     let all = std::fs::read_dir("/proc").unwrap().flatten();
@@ -305,6 +449,26 @@ fn t467_a_hostile_run_gets_nothing_of_its_runner() {
             .contains("ok")
     );
     let run = s.open(&[]);
+    // In the place of Docker's or Podman's, or as near as this user gets:
+    // whoever speaks to one of those can do anything there. The runner can.
+    let near = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    let near = [Some("/run".into()), near].into_iter().flatten();
+    let near = near.chain([std::env::temp_dir()]);
+    let near: Vec<_> = near.filter_map(|d| tempfile::tempdir_in(d).ok()).collect();
+    let service = near[0].path().join("docker.sock");
+    let listens = std::os::unix::net::UnixListener::bind(&service).unwrap();
+    let talks = |at: &std::path::Path| {
+        format!(
+            "perl -MIO::Socket::UNIX -e 'print IO::Socket::UNIX->new(shift) ? \"there it \".\"is\" : \"no such\"' '{}'",
+            at.display()
+        )
+    };
+    let o = std::process::Command::new("sh")
+        .args(["-c", &talks(&service)])
+        .output();
+    assert_eq!(text(&o.unwrap()), "there it is");
+    listens.accept().unwrap();
+    listens.set_nonblocking(true).unwrap();
     let home = s.box1.home.join("settings");
     let token = s.box1.known()["studio"]["token"]
         .as_str()
@@ -335,6 +499,7 @@ fn t467_a_hostile_run_gets_nothing_of_its_runner() {
             "cat /proc/*/environ /proc/*/cmdline 2>/dev/null | tr '\\0' '\\n'".into(),
         ),
         ("its settings", "env".into()),
+        ("a service", talks(&service)),
     ] {
         let said = s.sh(run, &command);
         for bad in [
@@ -344,12 +509,15 @@ fn t467_a_hostile_run_gets_nothing_of_its_runner() {
             "host.db",
             "hosts.json\n",
             "SC_HOME",
+            "there it is",
         ] {
             let asked = command.contains(bad.trim());
             assert!(asked || !said.contains(bad), "{what}: {bad:?} in {said}");
         }
         assert!(!said.contains("sct_"), "{what}: {said}");
     }
+    let nobody = listens.accept().map(drop).unwrap_err();
+    assert_eq!(nobody.kind(), std::io::ErrorKind::WouldBlock);
     // Nobody there can say yes to a language server, so it has none. A harness
     // that asks anyway, past what the `sc` here would send, hears so there.
     let said = s.past(run, "tools/list", json!({}));
@@ -476,6 +644,38 @@ fn t468_a_run_that_does_not_end_by_itself_is_ended_by_force() {
     let r = s.until_over(run);
     assert!(r["end"]["words"].as_str().unwrap().contains("disk"), "{r}");
     gone("76002");
+}
+
+/// T468: also where the system limits nothing, a run ends with all that it
+/// started, though nobody has a list of that any more and the program that had
+/// the run's tools was killed; its runner alone, or both.
+#[test]
+fn t468_what_no_list_names_ends_with_its_run_too() {
+    if no_box() {
+        return;
+    }
+    let mut s = Studio::new(LIMITS);
+    for (seconds, runner_too) in [("76008", false), ("76009", true)] {
+        let run = s.open(&[]);
+        linger(&s, run, seconds);
+        let jobs = s.runs().join(run.to_string()).join("in/home/jobs");
+        assert!(std::fs::read_dir(&jobs).unwrap().next().is_some());
+        std::fs::remove_dir_all(&jobs).unwrap();
+        let one = programs(&["agent", "runner", "one"], &s.box1.home);
+        assert_eq!(one.len(), 1, "{one:?}");
+        let mut kill = std::process::Command::new("kill");
+        kill.arg("-9");
+        if runner_too {
+            kill.arg(s.runner.as_ref().unwrap().id().to_string());
+        }
+        assert!(kill.args(&one).status().unwrap().success());
+        gone(seconds);
+        if runner_too {
+            s.stop();
+            s.start();
+        }
+        s.until_over(run);
+    }
 }
 
 /// T468: a run ends with the right to it, and with its runner; and what a

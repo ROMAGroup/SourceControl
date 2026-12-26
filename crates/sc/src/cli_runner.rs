@@ -45,7 +45,7 @@ pub enum RunnerCmd {
     /// Its work goes home. `sc agent runner work` starts this itself.
     #[command(hide = true)]
     Bring,
-    /// Waits for its place, then becomes COMMAND
+    /// Waits for its place, then starts COMMAND and ends what is left of it
     #[command(hide = true)]
     Into {
         #[arg(last = true)]
@@ -100,9 +100,9 @@ pub fn runner(cmd: RunnerCmd, who: &Who) -> Res<ExitCode> {
         RunnerCmd::Bring => step(runner::bring)?,
         RunnerCmd::End => runner::tidy(false)?,
         RunnerCmd::Clear => runner::tidy(true)?,
-        #[cfg(unix)]
-        RunnerCmd::Into { command } => return Err(runner::into(&command).into()),
-        #[cfg(not(unix))]
+        #[cfg(target_os = "linux")]
+        RunnerCmd::Into { command } => return Ok(ExitCode::from(runner::into(&command)?)),
+        #[cfg(not(target_os = "linux"))]
         RunnerCmd::Into { .. } => return Err("there is no runner on this system".into()),
         RunnerCmd::One => one()?,
     }

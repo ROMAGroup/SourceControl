@@ -120,7 +120,7 @@ only ask for less time (`--minutes`).
 | `disk-gb` | 10 | its folder, looked at every 15 seconds; a file counts as 4 KB at least |
 | `free-gb` | 5 | what stays free on the disk; looked at every second |
 | `keep-days` | 7 | how long work stays that is on no branch (below) |
-| `without-limits yes` | | go on where memory and processes can't be limited |
+| `without-limits yes` | | go on where memory and processes can't be limited. What a run started still ends with it |
 | `as-root yes` | | go on as root, to try it in a container with nothing else in it: a program that gets out of its sandbox could then get at the runner's sign-in |
 | `sees-sign-in yes` | | go on where a sandbox can't be made in another one: then the programs that handle a repository could read the runner's sign-in |
 | `beside-host PLACE` | | a host is on this computer, with data, copies or keys in PLACE (a line each) |
