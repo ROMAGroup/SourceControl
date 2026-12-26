@@ -10,6 +10,8 @@
 //! web open              # off, listed or open
 //! host docs.rs          # opened by `web listed`; *.example.com for subdomains
 //! deny-host ads.example # never opened, whatever the rest says
+//! deny-ip 203.0.113.7   # nor any name that leads to this address
+//! deny-ip own           # nor to one that this computer has
 //! github public         # off, public or account (what you can see signed in)
 //! github-repo ROMAGroup/*  # with `account`: the only repositories your account is used for
 //! ```
@@ -18,11 +20,12 @@
 //! SourceControl gives an agent, and the commands it starts for one
 //! (`boxed`). A shell of the harness's own is the harness's to hold.
 
-use crate::net::{Client, NetError, Reply, Req, Step, Url};
+use crate::net::{Client, Closed, NetError, Reply, Req, Step, Url};
 use crate::repo::By;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, BufRead, Write};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 /// Overrides where a person's own SourceControl files live (`~/.sc`).
@@ -79,6 +82,12 @@ pub struct Access {
     /// Hosts never opened.
     #[serde(default)]
     pub deny_hosts: Vec<String>,
+    /// Addresses nothing is opened at, whatever its name.
+    #[serde(default)]
+    pub deny_ips: Vec<IpAddr>,
+    /// Nor at one that this computer has at that moment.
+    #[serde(default)]
+    pub deny_own: bool,
     /// GitHub.
     pub github: Github,
     /// `owner/name` patterns the sign-in may be used for (empty: all).
@@ -96,6 +105,8 @@ impl Default for Access {
             web: Web::Open,
             hosts: vec![],
             deny_hosts: vec![],
+            deny_ips: vec![],
+            deny_own: false,
             github: Github::Public,
             repos: vec![],
             within: None,
@@ -235,6 +246,16 @@ impl Access {
                 }
                 "host" => a.hosts.push(check_host_pattern(val).map_err(at)?),
                 "deny-host" => a.deny_hosts.push(check_host_pattern(val).map_err(at)?),
+                "deny-ip" if val == "own" => a.deny_own = true,
+                "deny-ip" => {
+                    let ip = val.parse();
+                    let ip = ip.map_err(|_| {
+                        at(format!(
+                            "{val:?} is neither an address like 203.0.113.7 nor `own`"
+                        ))
+                    })?;
+                    a.deny_ips.push(ip);
+                }
                 "github-repo" => a.repos.push(check_repo_pattern(val).map_err(at)?),
                 _ => return Err(at(format!("unknown rule {key:?}"))),
             }
@@ -298,6 +319,8 @@ impl Access {
                 .chain(&run.deny_hosts)
                 .cloned()
                 .collect(),
+            deny_ips: [&self.deny_ips[..], &run.deny_ips].concat(),
+            deny_own: self.deny_own || run.deny_own,
             github: self.github.min(run.github),
             repos: or(&run.repos, &self.repos),
             within: Some(Box::new(self.clone())),
@@ -576,8 +599,12 @@ impl Outside {
             (None, Some(_)) => Some(Access::load()?),
             (None, None) => None,
         };
+        let closed = access.as_ref().map(|a| Closed {
+            ips: a.deny_ips.clone(),
+            own: a.deny_own,
+        });
         Ok(Outside {
-            client: Client::new()?,
+            client: Client::without(closed.unwrap_or_default())?,
             access,
             by: by.clone(),
             run,
@@ -979,6 +1006,10 @@ mod tests {
         let n = p("web open").narrowed(&p("web listed\nhost docs.rs"));
         assert_eq!((n.web, n.hosts), (Web::Listed, vec!["docs.rs".to_string()]));
         assert_eq!(p("web off").narrowed(&p("web open")).web, Web::Off);
+        let n = p("deny-ip 1.1.1.1").narrowed(&p("deny-ip 8.8.4.4"));
+        assert_eq!(n.deny_ips, p("deny-ip 1.1.1.1\ndeny-ip 8.8.4.4").deny_ips);
+        assert!(!n.deny_own && p("deny-ip own").narrowed(&n).deny_own);
+        assert!(n.narrowed(&p("deny-ip own")).deny_own);
         let a = p("web off\ngithub account\ngithub-repo o/*");
         let n = a.narrowed(&p("web off\ngithub account\ngithub-repo other/r"));
         assert!(n.allows_repo("o", "r", true).is_err());

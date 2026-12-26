@@ -344,6 +344,12 @@ pub(crate) struct Reach {
     pub write: Vec<PathBuf>,
     pub hosts: Vec<String>,
     pub no_hosts: Vec<String>,
+    /// Addresses it does not, whatever leads there.
+    #[serde(default)]
+    pub no_ips: Vec<std::net::IpAddr>,
+    /// Nor those that this computer has.
+    #[serde(default)]
+    pub no_own: bool,
     /// Set for the commands.
     pub env: Vec<(String, String)>,
     /// Variables that sign the harness in: not for its commands.
@@ -521,7 +527,7 @@ impl Reach {
     }
 
     /// Opens the package registries and the hosts the person listed.
-    fn open_hosts(&mut self, access: &Access) {
+    pub(crate) fn open_hosts(&mut self, access: &Access) {
         if access.web == Web::Off {
             return;
         }
@@ -531,6 +537,7 @@ impl Reach {
         }
         self.hosts.extend(access.hosts.iter().cloned());
         self.no_hosts = access.denied();
+        (self.no_ips, self.no_own) = (access.deny_ips.clone(), access.deny_own);
     }
 
     /// For the checks of a queue, which have no harness: [`Reach::at`] says

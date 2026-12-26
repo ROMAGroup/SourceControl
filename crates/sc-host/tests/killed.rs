@@ -1,5 +1,7 @@
 //! The whole program, killed while people push.
 
+#[path = "hosted/exe.rs"]
+mod exe;
 mod hosted;
 
 use hosted::*;
@@ -16,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::Duration;
 
 fn run(root: &Path, port: u16) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_sc-host"))
+    Command::new(exe::host_exe())
         .arg("run")
         .env("SC_HOST_DATA", root.join("data"))
         .env("SC_HOST_LISTEN", format!("127.0.0.1:{port}"))

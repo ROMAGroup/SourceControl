@@ -19,6 +19,7 @@ mod log;
 pub mod places;
 pub mod quota;
 pub mod record;
+pub mod runs;
 mod schema;
 pub mod server;
 pub mod setup;

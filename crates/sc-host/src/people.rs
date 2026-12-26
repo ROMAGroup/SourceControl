@@ -7,7 +7,7 @@ use sc::hosts::Invite;
 use sc_host::accounts::{self, AccountError, Permission, Token};
 use sc_host::db::{Db, Settings, Tx};
 use sc_host::dir::DataDir;
-use sc_host::{DbError, clock, jobs, places, record, setup};
+use sc_host::{DbError, clock, jobs, places, record, runs as agent_runs, setup};
 use serde_json::json;
 use std::path::Path;
 use std::time::Duration;
@@ -104,6 +104,40 @@ pub enum TokenCommand {
         overlap_hours: u64,
     },
     /// Every token, without its secret
+    List,
+}
+
+#[derive(Subcommand)]
+pub enum RunnerCommand {
+    /// Add one, with an invite for that computer. It can take runs and do
+    /// nothing else. To remove it: `sc-host account off NAME`
+    Add {
+        name: String,
+        /// Until when the invite can be used
+        #[arg(long, default_value_t = 3)]
+        days: u64,
+        /// Runs of these repositories only (default: of every one)
+        #[arg(long, value_name = "REPOSITORY")]
+        only: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum RunsCommand {
+    /// Let someone who may push to a repository start agent runs for it. Their
+    /// agents may not, unless you name one too
+    Allow {
+        account: String,
+        repository: String,
+        /// So many at once
+        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u32).range(1..=100))]
+        at_once: u32,
+    },
+    /// Take that away again. Their runs there end now
+    Forbid { account: String, repository: String },
+    /// Take it away from everyone. Every run ends now
+    Off,
+    /// The runs that are not over
     List,
 }
 
@@ -342,6 +376,70 @@ pub fn invite(
         ),
         json!({ "id": id, "invite": text }),
     ))
+}
+
+pub fn runner(data: &Path, what: RunnerCommand) -> Result<Answer, AccountError> {
+    let RunnerCommand::Add { name, days, only } = what;
+    let who = name.clone();
+    write(data, "add runner", move |tx| {
+        agent_runs::add_runner(tx, &who, &only)
+    })?;
+    invite(data, name, "runner".into(), days, &[])
+}
+
+pub fn runs(data: &Path, what: RunsCommand) -> Result<Answer, AccountError> {
+    let allow = |who: String, repo: String, most| {
+        write(data, "allow runs", move |tx| {
+            agent_runs::set_starter(tx, &who, &repo, most)
+        })
+    };
+    match what {
+        RunsCommand::Allow {
+            account,
+            repository,
+            at_once,
+        } => {
+            let said =
+                format!("{account} may start {at_once} agent run(s) at once in {repository}");
+            allow(account, repository, at_once)?;
+            done(said)
+        }
+        RunsCommand::Forbid {
+            account,
+            repository,
+        } => {
+            let said = format!("{account} may start no agent runs in {repository}");
+            allow(account, repository, 0)?;
+            done(said)
+        }
+        RunsCommand::Off => {
+            write(data, "runs off", agent_runs::off)?;
+            done("nobody may start agent runs, and those that went on end now".into())
+        }
+        RunsCommand::List => {
+            let (_d, db) = open(data)?;
+            let all = db.read("list runs", agent_runs::open)?;
+            let one = |(who, r): &(String, sc::sync::RunIs)| {
+                let on = r
+                    .runner
+                    .as_ref()
+                    .map_or(String::new(), |n| format!(" on {n}"));
+                format!(
+                    "{:>5}  {who}  {}  {}{on}  {}",
+                    r.run, r.repository, r.state, r.branch
+                )
+            };
+            let text = match all.is_empty() {
+                true => "none".into(),
+                false => all.iter().map(one).collect::<Vec<_>>().join("\n"),
+            };
+            let all: Vec<_> = all
+                .iter()
+                .map(|(who, r)| json!({ "who": who, "run": r }))
+                .collect();
+            Ok(good(text, json!({ "runs": all })))
+        }
+    }
 }
 
 pub fn token(data: &Path, what: TokenCommand) -> Result<Answer, AccountError> {

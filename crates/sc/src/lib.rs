@@ -41,6 +41,7 @@ pub mod remote;
 pub mod repo;
 pub mod report;
 pub mod ring;
+pub mod runner;
 pub mod running;
 pub mod scan;
 pub(crate) mod speaker;

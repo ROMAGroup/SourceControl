@@ -13,6 +13,8 @@ mod cli_own;
 mod cli_private;
 mod cli_queue;
 mod cli_repo;
+mod cli_runner;
+mod cli_runs;
 mod mcp;
 
 use clap::{Parser, Subcommand};

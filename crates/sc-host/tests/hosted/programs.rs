@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::OnceLock;
 
+#[path = "exe.rs"]
+mod exe;
+
 /// The `sc` of this source, whatever this test was started with.
 pub fn sc() -> &'static Path {
     static SC: OnceLock<PathBuf> = OnceLock::new();
@@ -78,7 +81,7 @@ impl World {
     }
 
     pub fn host_command(&self) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_sc-host"));
+        let mut c = Command::new(exe::host_exe());
         for (k, _) in std::env::vars_os() {
             if k.to_string_lossy().starts_with("SC_") {
                 c.env_remove(k);
@@ -187,8 +190,25 @@ impl Computer {
     /// Starts one that goes on until it is told to end. What it prints goes to
     /// `into`, beside the working copy.
     pub fn start(&self, args: &[&str], into: &str) -> Child {
+        self.start_under(&[], args, into)
+    }
+
+    /// The same by way of the program `under`, which becomes it.
+    pub fn start_under(&self, under: &[String], args: &[&str], into: &str) -> Child {
         let file = std::fs::File::create(self.home.join(into)).unwrap();
         let mut c = self.command(args);
+        if let Some((first, more)) = under.split_first() {
+            let mut w = Command::new(first);
+            w.args(more).arg(c.get_program()).args(c.get_args());
+            w.current_dir(c.get_current_dir().unwrap());
+            for (k, v) in c.get_envs() {
+                match v {
+                    Some(v) => w.env(k, v),
+                    None => w.env_remove(k),
+                };
+            }
+            c = w;
+        }
         c.stdin(Stdio::null())
             .stderr(file.try_clone().unwrap())
             .stdout(file);

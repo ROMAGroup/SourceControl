@@ -112,6 +112,10 @@ An agent gets an account of its own under its person
 On a computer that is not the host, for a user of its own:
 [queue.md](queue.md#on-a-host).
 
+## 8. Agents from anywhere, if you want them
+Off until you set it up. A runner, best on a computer or virtual machine of its
+own, does the work: [runs.md](runs.md#set-up-a-runner).
+
 ## Checklist
 Do these once, the day it is set up. All of them should do what they say.
 

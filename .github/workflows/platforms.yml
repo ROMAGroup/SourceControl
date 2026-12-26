@@ -40,7 +40,7 @@ jobs:
         # 97 minutes (2026-12-25). Four jobs, because the organization has about
         # 20 machines for everything. The one with `unit` also does what isn't a
         # test of the workspace.
-        parts: [host, core outside-found, found queue, unit outside]
+        parts: [host, runs core outside-found, found queue, unit outside]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     env:

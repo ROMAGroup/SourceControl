@@ -19,7 +19,8 @@ use crate::repo::{
 };
 use crate::sync::{
     BranchAt, Changed, Fetched, LanderIs, LockLog, Locks, Pushed, QueueLog, QueuePart, Ready, Refs,
-    Repositories, Signed, TokenLine, Took, Upload, Welcome,
+    Repositories, RunEnd, RunIs, RunNext, RunOrders, RunSaid, Signed, TokenLine, Took, Upload,
+    Welcome,
 };
 use crate::text::plain;
 use serde::de::DeserializeOwned;
@@ -278,6 +279,76 @@ impl Answer for LanderIs {
 
 impl Answer for Took {
     fn heard(self) -> Result<Self, &'static str> {
+        Ok(self)
+    }
+}
+
+/// Several lines at most this long are shown of what an agent or a runner says.
+const WORDS: usize = 64 << 10;
+
+/// Like [`plain`], for text of several lines.
+fn lines(s: &str) -> String {
+    let one = |l: &str| plain(l, WORDS);
+    s.lines().map(one).collect::<Vec<_>>().join("\n")
+}
+
+impl Answer for RunEnd {
+    fn heard(mut self) -> Result<Self, &'static str> {
+        right(self.commit.as_ref().is_none_or(|c| is_id(c)), ID)?;
+        (self.outcome, self.words) = (plain(&self.outcome, NAME), lines(&self.words));
+        Ok(self)
+    }
+}
+
+impl Answer for RunIs {
+    fn heard(mut self) -> Result<Self, &'static str> {
+        branch(&self.branch)?;
+        self.repository = account(&self.repository);
+        self.state = account(&self.state);
+        self.runner = self.runner.map(|r| account(&r));
+        self.facts = self.facts.map(|b| lines(&b));
+        self.web = self.web.map(|w| account(&w));
+        self.github = self.github.map(|g| account(&g));
+        self.why = self.why.map(|w| plain(&w, NOTE));
+        self.end = self.end.map(Answer::heard).transpose()?;
+        Ok(self)
+    }
+}
+
+/// A line of JSON for the harness: whoever reads it there takes it apart. A
+/// line break would make two of it.
+impl Answer for RunSaid {
+    fn heard(self) -> Result<Self, &'static str> {
+        let one = self.text.as_ref().is_none_or(|t| !t.contains(['\n', '\r']));
+        right(one, "a message that is more than one")?;
+        Ok(self)
+    }
+}
+
+impl Answer for RunNext {
+    fn heard(self) -> Result<Self, &'static str> {
+        let one = self
+            .next
+            .as_ref()
+            .is_none_or(|(_, t)| !t.contains(['\n', '\r']));
+        right(one, "a message that is more than one")?;
+        Ok(self)
+    }
+}
+
+impl Answer for RunOrders {
+    fn heard(mut self) -> Result<Self, &'static str> {
+        if let Some(o) = &self.take {
+            branch(&o.from)?;
+            branch(&o.branch)?;
+            // They become names of folders, and go into commits.
+            let names = [&o.repository, &o.person, &o.wish.agent];
+            right(
+                names.into_iter().all(|n| crate::ring::is_name(n)),
+                "a name nobody can have",
+            )?;
+        }
+        self.end.iter_mut().for_each(|e| e.1 = plain(&e.1, NOTE));
         Ok(self)
     }
 }
