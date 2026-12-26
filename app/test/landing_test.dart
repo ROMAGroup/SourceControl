@@ -730,21 +730,9 @@ void main() {
       await m.resume();
       expect((m.error, m.queue!.pausedWhy), (null, null));
 
-      // With an agent at the app, `sc` refuses what is a person's, and the
-      // queue says that an agent did the rest.
-      final agents = CliLandingSource(sc, unnamedAgent: true);
-      await expectLater(agents.pause('demo'), throwsA(isA<ScError>()));
-      expect((await agents.queue()).pausedWhy, isNull);
-      final waits = m.queue!.waiting.single.id;
-      await expectLater(agents.remove(waits), throwsA(isA<ScError>()));
-      await CliLandingSource(sc).remove(waits);
-      await agents.add('mine');
-      await m.refresh();
-      expect(m.queue!.waiting.single.by, startsWith('app'));
-
       await run(['queue', 'run', '--once', '--bench', '${dir.path}/bench']);
       await m.refresh();
-      final e = m.queue!.recent.firstWhere((e) => e.id != waits);
+      final e = m.queue!.recent.single;
       expect(e.title, 'new');
       expect((e.state, m.queue!.health), ('landed', 'works'), reason: e.why);
       expect(m.queue!.tip, e.landedAs);

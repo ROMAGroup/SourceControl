@@ -246,15 +246,10 @@ abstract interface class LandingSource {
 }
 
 class CliLandingSource implements LandingSource {
-  /// [unnamedAgent]: an agent watches or drives this app, and `SC_AGENT` does
-  /// not name it. `sc` is told, so that it refuses what is a person's and the
-  /// queue's history does not say that a person did the rest.
-  CliLandingSource(this.sc, {this.unnamedAgent = false});
+  CliLandingSource(this.sc);
   final CliScSource sc;
-  final bool unnamedAgent;
 
-  Future<void> _do(List<String> args) =>
-      sc.run(['queue', ...args, if (unnamedAgent) '--agent=app'], (_) {});
+  Future<void> _do(List<String> args) => sc.run(['queue', ...args], (_) {});
 
   @override
   Future<Queue> queue() =>
