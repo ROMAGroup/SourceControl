@@ -259,9 +259,13 @@ fn stand_in_check_that_meets() {
         return fs::rename(mine("in"), mine("was")).unwrap();
     }
     fs::write(mine("in"), "").unwrap();
-    let until = Instant::now() + Duration::from_secs(120);
+    let until = Instant::now() + Duration::from_secs(60);
     while all("in") < lanes {
-        assert!(Instant::now() < until, "nobody else came");
+        if Instant::now() > until {
+            // Or the fourth of those that came one after another would find four.
+            fs::remove_file(mine("in")).unwrap();
+            panic!("nobody else came");
+        }
         std::thread::sleep(Duration::from_millis(10));
     }
 }
