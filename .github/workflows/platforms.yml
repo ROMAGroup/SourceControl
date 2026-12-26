@@ -19,3 +19,6 @@ jobs:
           rustc --edition 2024 -o exp.exe ../.github/exp.rs
           rustc -g -o prog.exe ../.github/prog.rs
           timeout 300 ./exp.exe "$(cygpath -w "$PWD/codelldb/extension/lldb/bin/lldb.exe")" "$(cygpath -m "$PWD/prog.exe")"
+          timeout 60 "/c/Program Files/LLVM/bin/lldb.exe" --version || echo "it ended with $?"
+          timeout 60 "/c/Program Files/LLVM/bin/lldb-dap.exe" --version || echo "dap ended with $?"
+          "/c/Program Files/LLVM/bin/llvm-readobj.exe" --coff-imports "/c/Program Files/LLVM/bin/liblldb.dll" | grep -i "name: .*dll" | sort -u || true

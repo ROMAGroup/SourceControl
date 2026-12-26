@@ -11,13 +11,9 @@ fn serve(name:&str,open:u32,mode:u32){ for i in 0..4 { let n=name.to_string();
   thread::spawn(move||{ let mut f=unsafe{std::fs::File::from_raw_handle(h as _)}; loop { let r=unsafe{ConnectNamedPipe(h as H,std::ptr::null_mut())}; let e=if r==0 {unsafe{GetLastError()}} else {0};
     let mut b=vec![]; let mut t=[0u8;4096]; while let Ok(k@1..)=f.read(&mut t){b.extend(&t[..k]);} println!("  [{n} #{i}] connect {r}/{e} got {:?}",String::from_utf8_lossy(&b)); unsafe{DisconnectNamedPipe(h as H);} } }); } }
 fn main(){ let a:Vec<String>=std::env::args().collect(); let (lldb,prog)=(&a[1],&a[2]);
- for (k,(open,mode)) in [("in",(1u32,0u32)),("inrej",(1,8)),("duplex",(3,0)),("over",(1|0x40000000,8))].iter().enumerate().map(|(i,x)|(i,(x.0,x.1))) .map(|(_,x)|x) {
-  if k=="over"{continue} let p=format!(r"\\.\pipe\t-{}-{k}",std::process::id()); serve(&p,open,mode); thread::sleep(std::time::Duration::from_millis(100));
-  for c in [2u32,3,4,5] { for fl in [0u32,0x80000000] { let h=unsafe{CreateFileW(w(&p).as_ptr(),0x40000000,7,std::ptr::null(),c,fl,std::ptr::null_mut())}; let e=unsafe{GetLastError()};
-    if h as isize==-1 {println!("{k} disposition {c} flags {fl:x}: error {e}")} else { println!("{k} disposition {c} flags {fl:x}: ok"); let mut f=unsafe{std::fs::File::from_raw_handle(h as _)}; let _=f.write_all(b"hi"); } thread::sleep(std::time::Duration::from_millis(50)); } } }
- let id=std::process::id(); let base=format!(r"\\.\pipe\t-{id}-l"); serve(&base,1,8); thread::sleep(std::time::Duration::from_millis(100));
+ let id=std::process::id(); let base=format!(r"\\.\pipe\t-{id}-l"); serve(&base,3,8); thread::sleep(std::time::Duration::from_millis(100));
  let file=std::env::temp_dir().join("o.txt").display().to_string();
- for path in [file.clone(), base.clone(), format!("//./pipe/t-{id}-l"), format!(r"\\?\pipe\t-{id}-l"), format!(r"\\localhost\pipe\t-{id}-l")] {
+ for path in [file.clone(), base.clone(), ] {
   println!("=== {path}"); let o=Command::new(lldb).args(["--batch","-o",&format!("settings set target.output-path {path}"),"-o",&format!("settings set target.error-path {path}"),"-o","settings set target.input-path NUL","-o","settings show target.output-path","-o","log enable lldb process target host platform","-o",&format!("target create {prog}"),"-o","run"]).output().unwrap();
   thread::sleep(std::time::Duration::from_millis(500));
   let t=String::from_utf8_lossy(&o.stdout).into_owned()+&String::from_utf8_lossy(&o.stderr); for l in t.lines(){ if ["output-path","one","two","std","file action","exited","launched","error","pty","PTY"].iter().any(|x|l.contains(x)) {println!("{}",&l[..l.len().min(300)]);} }
