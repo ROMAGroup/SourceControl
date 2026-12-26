@@ -212,6 +212,9 @@ pub enum Ask {
         onto: String,
         /// A word to everyone.
         note: String,
+        /// Signed by who may, where the branch's rules name them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vouch: Option<crate::gov::Vouch>,
     },
     /// Takes an entry out.
     QueueRemove {

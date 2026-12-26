@@ -369,7 +369,7 @@ fn t420_what_waits_to_land_stays() {
     assert!(e.kept("work", true, &ann).contains("landing queue"));
     e.hub.queue_remove(q.id, &ann).unwrap();
     e.hub.remove_branch("work", None, true, &ann, None).unwrap();
-    let r = e.hub.queue_put("work", &q.commit, "main", "", &ann);
+    let r = e.hub.queue_put("work", &q.commit, "main", "", &ann, None);
     assert!(r.unwrap_err().to_string().contains("push it first"));
 }
 

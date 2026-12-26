@@ -81,7 +81,7 @@ fn rules() -> &'static [Rule] {
                 Some(1),
                 ASSIGNED_ENTROPY,
             ),
-            r("sc-vault-key", Block, r"sc-(?:vault|recovery|approver|runner)-key-v1:[0-9a-fA-F]{64}", None, 0.0),
+            r("sc-vault-key", Block, r"sc-(?:vault|recovery|approver|runner|queuer)-key-v1:[0-9a-fA-F]{64}", None, 0.0),
             // A sign-in to the host (crates/sc-host, docs/host.md).
             r("sc-host-token", Block, r"\bsct_[0-9a-f]{64}\b", None, 0.0),
             // It has a code in it that works like one, once.
@@ -2799,8 +2799,10 @@ mod tests {
 
     #[test]
     fn approver_keys_are_blocked() {
-        let k = format!("{}{}", "sc-approver-key-v1:", "ab".repeat(32));
-        assert_eq!(kinds(&k), ["sc-vault-key"]);
+        for k in ["approver", "queuer"] {
+            let k = format!("sc-{k}-key-v1:{}", "ab".repeat(32));
+            assert_eq!(kinds(&k), ["sc-vault-key"]);
+        }
     }
 
     #[test]

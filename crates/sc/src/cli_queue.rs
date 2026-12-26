@@ -5,6 +5,7 @@
 use crate::cli_agent::folders;
 use crate::cli_repo::{Who, host_of, remote_vault, short, time, vault_opt};
 use clap::Subcommand;
+use sc::crypto::Key;
 use sc::remote::{Landing, Remote};
 use sc::repo::{
     By, Lander, LanderOpts, QueueEntry, QueueEvent, QueueState, QueueStatus, Repo, RepoError, Step,
@@ -54,7 +55,14 @@ impl Line {
         })
     }
 
-    fn add(&self, branch: Option<String>, onto: &str, note: &str, by: &By) -> Said<QueueEntry> {
+    fn add(
+        &self,
+        branch: Option<String>,
+        onto: &str,
+        note: &str,
+        by: &By,
+        key: Option<&Key>,
+    ) -> Said<QueueEntry> {
         let (Line::Here(r) | Line::There(_, r)) = self;
         let branch = match branch {
             Some(b) => b,
@@ -67,13 +75,13 @@ impl Line {
                     Some(p) => remote_vault(&p, true)?,
                     None => None,
                 };
-                r.queue_add(&branch, onto, note, by, v.as_ref(), rv.as_ref())?
+                r.queue_add_as(&branch, onto, note, by, key, v.as_ref(), rv.as_ref())?
             }
             Line::There(h, r) => {
                 if branch != onto {
                     h.push_with(r, &branch, by, v.as_ref())?;
                 }
-                h.queue_add(r, &branch, onto, note)?
+                h.queue_add_as(r, &branch, onto, note, key)?
             }
         })
     }
@@ -140,9 +148,22 @@ enum QueueCmd {
         /// A word to everyone who looks at the queue.
         #[arg(long, default_value = "")]
         note: String,
+        /// Your key from `sc queue keygen` (or SC_QUEUER_KEY_FILE), where the
+        /// rules name who may put a branch in line.
+        #[arg(long)]
+        key: Option<PathBuf>,
         /// Then wait until it has landed (exit 0) or was sent back (exit 1).
         #[arg(long)]
         wait: bool,
+    },
+    /// Make a key that puts branches in line, for a person or an agent, and
+    /// print the `queuer` line that names it in the rules.
+    Keygen {
+        /// Where to write the key file.
+        path: PathBuf,
+        /// Whose it is, as .sc-governance will say.
+        #[arg(long = "as")]
+        name: String,
     },
     /// Everything about one entry, with what the failing check printed.
     Show { id: u64 },
@@ -243,9 +264,16 @@ pub fn run(args: QueueArgs, who: &Who) -> Res {
                 print_status(&s);
             }
         }
-        Some(QueueCmd::Add { branch, note, wait }) => {
+        Some(QueueCmd::Add {
+            branch,
+            note,
+            key,
+            wait,
+        }) => {
             let l = Line::find()?;
-            let e = l.add(branch, &onto, &note, &by)?;
+            let key = key.or_else(|| std::env::var_os(config::QUEUER_KEY_FILE).map(PathBuf::from));
+            let key = key.map(|p| config::load_key_kind(&p, config::KeyKind::Queuer));
+            let e = l.add(branch, &onto, &note, &by, key.transpose()?.as_ref())?;
             if wait {
                 return wait_for(&l, e.id, None, json);
             }
@@ -266,6 +294,24 @@ pub fn run(args: QueueArgs, who: &Who) -> Res {
                 if !s.running {
                     println!("  no lander is at work: start one with `sc queue run`");
                 }
+            }
+        }
+        Some(QueueCmd::Keygen { path, name }) => {
+            if !sc::gov::check_person_name(&name) {
+                return Err(
+                    format!("bad name {name:?}: letters, digits, '.', '_', '-', '@'").into(),
+                );
+            }
+            let k = config::write_new_key_kind(&path, config::KeyKind::Queuer)?;
+            let line = format!("queuer {name} {}", sc::gov::public_key_hex(&k)?);
+            if json {
+                println!("{}", serde_json::json!({ "path": path, "line": line }));
+            } else {
+                println!(
+                    "wrote {name}'s key to {} (owner-only). Whoever has it can have the lander run what they put in line: never in a repository.",
+                    path.display()
+                );
+                println!("Add this line to .sc-governance (it is safe to publish):\n\n{line}");
             }
         }
         Some(QueueCmd::Show { id }) => show(&Line::find()?.entry(id)?, json)?,
@@ -599,6 +645,11 @@ fn show(e: &QueueEntry, json: bool) -> Result<(), serde_json::Error> {
         println!("  {}", e.title);
     }
     println!("  added {} by {}", time(e.added), e.by.display());
+    match (&e.signed_by, &e.vouch) {
+        (Some(who), _) => println!("  signed with the key of {who}"),
+        (None, Some(_)) => println!("  signed, but with no key that the rules name as `queuer`"),
+        _ => {}
+    }
     if !e.note.is_empty() {
         println!("  note: {}", e.note);
     }
@@ -674,7 +725,12 @@ fn print_status(s: &QueueStatus) {
         println!(
             "  waiting  {}  by {}  {}{}",
             e.name(),
-            e.by.display(),
+            // Where keys say who may, a name without one says nothing.
+            match (&e.signed_by, s.queuers_named) {
+                (Some(who), _) => format!("{who} (signed)"),
+                (None, true) => format!("{} (not signed)", e.by.display()),
+                _ => e.by.display(),
+            },
             stands(e),
             titled(e)
         );

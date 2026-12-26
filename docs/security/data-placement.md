@@ -27,6 +27,8 @@ client must notice (see [threat-model.md](threat-model.md)).
   vault of ciphertext beside it. It never holds `local/` data.
 - Runner keys (`sc-runner-key-v1:`): held by CI or one person, never by an
   agent. The scanner blocks them in public files.
+- Landing queue keys (`sc-queuer-key-v1:`): held by who may put a branch in
+  line, an agent too: one each. The scanner blocks them in public files.
 - `local/`: client only. It caches each commit's private path list and
   hashes so `sc status` works without the key. It is never synced, and a
   server must refuse it.

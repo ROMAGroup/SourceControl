@@ -230,7 +230,7 @@ const QUEUE: &str = "a landing queue that no repository can have";
 
 impl Answer for QueueEntry {
     fn heard(self) -> Result<Self, &'static str> {
-        let mut e = self.cleaned().map_err(|_| QUEUE)?;
+        let mut e = self.shown().map_err(|_| QUEUE)?;
         e.by = by(&e.by);
         Ok(e)
     }

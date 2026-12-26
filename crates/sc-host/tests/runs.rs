@@ -420,6 +420,7 @@ fn every_kind(branch: &str) -> Vec<Ask> {
             commit: tip(),
             onto: onto(),
             note: String::new(),
+            vouch: None,
         },
         Ask::QueueRemove {
             repository: repository(),

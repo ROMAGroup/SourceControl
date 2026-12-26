@@ -116,6 +116,10 @@ pub struct Governance {
     /// What Python loads first for scripts whose name says another language
     /// and whose first line says Python ([`Governance::runs_as_python`]).
     beside_scripts: Vec<String>,
+    /// Who may put a branch in the landing queue (docs/queue.md).
+    queuers: BTreeMap<String, [u8; 32]>,
+    /// `queuer *`: whoever can write to the shared repository.
+    anyone_queues: bool,
     tests: Vec<Pattern>,
     holdout: Vec<Pattern>,
     /// Two files merged ([`Governance::merge`]): `main`'s, then the
@@ -340,6 +344,23 @@ impl Governance {
                         return Err(err(format!("runner {name} listed twice")));
                     }
                 }
+                ["queuer", "*"] => g.anyone_queues = true,
+                ["queuer", name, key] => {
+                    if !check_person_name(name) {
+                        return Err(err(format!("bad queuer name {name:?}")));
+                    }
+                    let k: [u8; 32] = crypto::unhex(key)
+                        .and_then(|v| v.try_into().ok())
+                        .ok_or_else(|| {
+                            err(
+                                "queuer key must be 64 hex characters (from `sc queue keygen`)"
+                                    .into(),
+                            )
+                        })?;
+                    if g.queuers.insert((*name).to_string(), k).is_some() {
+                        return Err(err(format!("queuer {name} listed twice")));
+                    }
+                }
                 ["holdout", globs @ ..] if !globs.is_empty() => {
                     for p in globs {
                         g.holdout.push(path_glob(p).map_err(err)?);
@@ -352,7 +373,7 @@ impl Governance {
                 }
                 _ => {
                     return Err(err(format!(
-                        "unknown or incomplete rule {:?} (use branch, protect, owner, approver, approvals, agent-deny, freeze, hold, integrity, tests, holdout, check, audit, runner)",
+                        "unknown or incomplete rule {:?} (use branch, protect, owner, approver, approvals, agent-deny, freeze, hold, integrity, tests, holdout, check, audit, runner, queuer)",
                         parts.first().unwrap_or(&"")
                     )));
                 }
@@ -368,7 +389,8 @@ impl Governance {
     /// ones where simply joining the lists would loosen `main`'s rules:
     /// - approvals are counted per file, each against the approvers and
     ///   owners that file lists (`Repo::approval_problem`);
-    /// - a check record's signature must satisfy both runner lists;
+    /// - a check record's signature must satisfy both runner lists, and who
+    ///   puts a branch in the landing queue both `queuer` lists;
     /// - `tests` and `holdout` lines, and the scripts `check` and `audit`
     ///   lines name, can hide code from a replay or an audit, so on a branch
     ///   `main` protects or freezes only `main`'s do that.
@@ -483,6 +505,50 @@ impl Governance {
                         .then(|| format!("its rules do not list the runner {name} with this key"))
                 }
             })
+    }
+
+    /// Whether these rules say who may put a branch in the landing queue:
+    /// without a `queuer` line anyone who can write there may.
+    pub fn limits_queuers(&self) -> bool {
+        self.files().iter().any(Governance::has_queuers)
+    }
+
+    fn has_queuers(&self) -> bool {
+        self.anyone_queues || !self.queuers.is_empty()
+    }
+
+    /// Who signed for this, of those that `queuer` lines name. A name counts
+    /// for nothing without a signature.
+    pub fn queuer(&self, vouch: Option<&Vouch>, what: &Queueing) -> Option<&str> {
+        let v = vouch.filter(|v| v.holds(what))?;
+        self.files().iter().find_map(|g| g.queuer_with(&v.key))
+    }
+
+    fn queuer_with(&self, key: &str) -> Option<&str> {
+        let mut all = self.queuers.iter();
+        all.find_map(|(n, k)| (crypto::hex(k) == key).then_some(n.as_str()))
+    }
+
+    /// Why this may not be put in line, if so. Every file that has a
+    /// `queuer` line has to accept it.
+    pub fn refuses_queuer(&self, vouch: Option<&Vouch>, what: &Queueing) -> Option<String> {
+        let signed = vouch.filter(|v| v.holds(what));
+        let accepts = |g: &Governance| {
+            !g.has_queuers()
+                || g.anyone_queues
+                || signed.is_some_and(|v| g.queuer_with(&v.key).is_some())
+        };
+        if self.files().iter().all(accepts) {
+            return None;
+        }
+        let onto = what.onto;
+        Some(match (vouch, signed) {
+            (None, _) => format!(
+                "Only those that {GOV_FILE} on {onto} names as `queuer` put a branch in line, with their key: `sc queue add --key <file>` (or SC_QUEUER_KEY_FILE)."
+            ),
+            (_, None) => "Its signature is not for this commit, branch and target.".into(),
+            _ => format!("{GOV_FILE} on {onto} does not name this key as a `queuer`."),
+        })
     }
 
     /// Whether `branch` is protected.
@@ -1112,6 +1178,65 @@ impl CheckRecord {
         UnparsedPublicKey::new(&ED25519, runner)
             .verify(&self.signed_bytes(), &sig)
             .map_err(|_| "signature does not verify".to_string())
+    }
+}
+
+/// What someone puts in the landing queue: exactly this is signed for.
+#[derive(Debug, Clone, Copy)]
+pub struct Queueing<'a> {
+    /// The repository, as in a check record.
+    pub repository: &'a str,
+    /// The commit that is to land.
+    pub commit: &'a str,
+    /// The branch it comes from.
+    pub branch: &'a str,
+    /// The branch it is for.
+    pub onto: &'a str,
+}
+
+impl Queueing<'_> {
+    fn signed_bytes(&self) -> Vec<u8> {
+        serde_json::to_vec(&(
+            "sc-queue-v1",
+            self.repository,
+            self.commit,
+            self.branch,
+            self.onto,
+        ))
+        .expect("tuple serializes")
+    }
+}
+
+/// A signature by who put something in the landing queue. Names are what
+/// people say they are; this is not.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Vouch {
+    /// Public key, hex.
+    pub key: String,
+    /// Ed25519 signature, hex.
+    pub sig: String,
+}
+
+impl Vouch {
+    /// Signs for `what` with a queuer's key.
+    pub fn sign(seed: &crypto::Key, what: &Queueing) -> Result<Vouch, String> {
+        let kp = Ed25519KeyPair::from_seed_unchecked(seed.expose())
+            .map_err(|_| "bad queuer key".to_string())?;
+        Ok(Vouch {
+            key: crypto::hex(kp.public_key().as_ref()),
+            sig: crypto::hex(kp.sign(&what.signed_bytes()).as_ref()),
+        })
+    }
+
+    /// Whether it is as long as a key and a signature are.
+    pub(crate) fn is_whole(&self) -> bool {
+        let hex = |s: &str, n| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit());
+        hex(&self.key, 64) && hex(&self.sig, 128)
+    }
+
+    fn holds(&self, what: &Queueing) -> bool {
+        self.is_whole() && signed_by(&self.key, &self.sig, &what.signed_bytes()).is_ok()
     }
 }
 
@@ -2294,6 +2419,70 @@ fn normalize_script_path(p: &str) -> String {
 mod tests {
     use super::*;
 
+    /// A signature is for one commit of one branch onto another in one
+    /// repository, by a key that every file with `queuer` lines names.
+    #[test]
+    fn t600_a_queuers_signature_holds_for_nothing_else() {
+        let key = |n: u8| crypto::Key::from_slice(&[n; 32]).unwrap();
+        let line = |who: &str, n| format!("queuer {who} {}\n", public_key_hex(&key(n)).unwrap());
+        let g = |t: &str| Governance::parse(t).unwrap();
+        let what = Queueing {
+            repository: "r",
+            commit: "c",
+            branch: "b",
+            onto: "main",
+        };
+        let v = Vouch::sign(&key(1), &what).unwrap();
+        let ok = |g: &Governance, v: Option<&Vouch>| g.refuses_queuer(v, &what).is_none();
+        let ann = g(&line("ann", 1));
+        assert!(ok(&ann, Some(&v)) && !ok(&ann, None));
+        assert_eq!(ann.queuer(Some(&v), &what), Some("ann"));
+        for other in [
+            Queueing {
+                repository: "x",
+                ..what
+            },
+            Queueing {
+                commit: "x",
+                ..what
+            },
+            Queueing {
+                branch: "x",
+                ..what
+            },
+            Queueing { onto: "x", ..what },
+        ] {
+            assert!(ann.refuses_queuer(Some(&v), &other).is_some(), "{other:?}");
+            assert_eq!(ann.queuer(Some(&v), &other), None);
+        }
+        // Someone else's signature under her key, hers under another, and
+        // one that is right by a key nobody named.
+        let eve = Vouch::sign(&key(2), &what).unwrap();
+        for (k, s) in [(&v.key, &eve.sig), (&eve.key, &v.sig), (&eve.key, &eve.sig)] {
+            let made_up = Vouch {
+                key: k.clone(),
+                sig: s.clone(),
+            };
+            assert!(!ok(&ann, Some(&made_up)));
+            assert_eq!(ann.queuer(Some(&made_up), &what), None);
+        }
+        // No line, or `*`: anyone, and nobody is named who did not sign.
+        assert!(!g("").limits_queuers() && ok(&g(""), None) && ok(&g(""), Some(&eve)));
+        assert!(ok(&g("queuer *\n"), None));
+        assert_eq!(g("queuer *\n").queuer(Some(&eve), &what), None);
+        // `main`'s list and the branch's own: both have to accept it.
+        let both = |own: &str| Governance::merge(ann.clone(), g(own), "rel", 0);
+        assert!(both("queuer *\n").limits_queuers());
+        assert!(!ok(&both("queuer *\n"), None) && ok(&both("queuer *\n"), Some(&v)));
+        assert!(!ok(&both("hold\n"), None) && ok(&both("hold\n"), Some(&v)));
+        assert!(!ok(&both(&line("eve", 2)), Some(&v)));
+        assert!(!ok(&both(&line("eve", 2)), Some(&eve)));
+        assert!(Governance::parse(&(line("ann", 1) + &line("ann", 2))).is_err());
+        for bad in ["queuer ann nokey\n", "queuer ann\n", "queuer\n"] {
+            assert!(Governance::parse(bad).is_err(), "{bad}");
+        }
+    }
+
     /// Every kind of line in both files, with a freeze of `main`'s on the
     /// branch that is absent, over, to come or on (reviews of #97). Over and
     /// to come must answer like absent; on must guard as `branch` does.
@@ -2317,6 +2506,8 @@ mod tests {
             "audit a block=low sh q".into(),
             format!("runner ci {}", k(3)),
             format!("runner mine {}", k(4)),
+            format!("queuer ann {}", k(5)),
+            "queuer *".into(),
             "tests q".into(),
             "holdout q".into(),
         ];
@@ -2330,7 +2521,10 @@ mod tests {
                     (
                         f.protects_path("q"),
                         f.min_approvals,
-                        format!("{:?} {:?}", f.approvers, f.runners),
+                        format!(
+                            "{:?} {:?} {:?} {}",
+                            f.approvers, f.runners, f.queuers, f.anyone_queues
+                        ),
                     )
                 })
                 .collect();

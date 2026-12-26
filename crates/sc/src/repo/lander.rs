@@ -14,8 +14,8 @@ mod batch;
 
 use super::locks::same_holder;
 use super::queue::{
-    Blocked, Broken, Clash, Entry as Queued, KILLED_KIND, Live, QueueEvent, QueueState, Table,
-    Trying, Why, all_shown, clean_output, event, plain_event, some_names,
+    Blocked, Broken, Clash, Entry as Queued, KILLED_KIND, Live, NOT_ALLOWED, QueueEvent,
+    QueueState, Table, Trying, Why, all_shown, clean_output, event, plain_event, some_names,
 };
 use super::*;
 use std::sync::Arc;
@@ -397,7 +397,7 @@ impl Lander {
         }))?;
         let begun = may_start(&opts, &by, runner.is_some())
             .and_then(|()| far.refresh(&copy))
-            .and_then(|()| copy.queue_can_land(&opts.onto, v2.as_ref()))
+            .and_then(|()| copy.queue_can_land(&opts.onto, v2.as_ref()).map(drop))
             .and_then(|()| {
                 let far = Some(far.clone());
                 Lander::begin(copy, held, far, bench, opts, &by, runner, v, v2)
@@ -980,6 +980,19 @@ impl Lander {
     }
 
     fn send_back(&mut self, e: &Queued, mut why: Why) -> Result<Step> {
+        // (Nothing of one that may not be here is known, or in that reason.)
+        if why.kind != NOT_ALLOWED {
+            self.hide_in(e, &mut why);
+        }
+        let done = self.update(e, "sent-back", |e, _| e.send_back(why.clone()))?;
+        Ok(match done {
+            Some(_) => Step::SentBack { entry: e.id, why },
+            None => changed_meanwhile(e),
+        })
+    }
+
+    /// Takes out of a reason what not everyone may read.
+    fn hide_in(&self, e: &Queued, why: &mut Why) {
         let hidden = self.hidden_names(&e.commit);
         why.summary = if hidden.rules && why.quotes_rules {
             let (onto, branch) = (&self.opts.onto, &e.branch);
@@ -987,14 +1000,10 @@ impl Lander {
                 "refused over the rules in `.sc-visibility`. They are private, so the reason is not written where everyone can read it. On your side, `sc switch {onto}`, `sc pull` and then `sc merge {branch}` shows it (and `sc merge --abort` ends a merge that this leaves open)."
             )
         } else {
-            self.no_places(hidden.text(why.summary, &self.opts.onto))
+            let said = std::mem::take(&mut why.summary);
+            self.no_places(hidden.text(said, &self.opts.onto))
         };
-        why.files = hidden.names(why.files);
-        let done = self.update(e, "sent-back", |e, _| e.send_back(why.clone()))?;
-        Ok(match done {
-            Some(_) => Step::SentBack { entry: e.id, why },
-            None => changed_meanwhile(e),
-        })
+        why.files = hidden.names(std::mem::take(&mut why.files));
     }
 
     /// `e` failed: to the back of the line, or sent back when that was its
@@ -1045,8 +1054,24 @@ impl Lander {
         }
     }
 
+    /// Why nothing of `e` is taken in, merged or run, if so: the rules at
+    /// `tip` name who may put a branch in line, and none of them signed for
+    /// it. Asked before anything else is done with an entry.
+    fn not_allowed(&self, e: &Queued, tip: &str) -> Result<Option<Why>> {
+        let v = self.v.as_ref();
+        let gov = self.bench.branch_rules(&self.opts.onto, Some(tip), v)?;
+        Ok(e.not_allowed(&gov, &self.hub.id).map(|summary| Why {
+            kind: NOT_ALLOWED.into(),
+            summary,
+            ..Default::default()
+        }))
+    }
+
     /// What can be told about an entry before testing it.
     fn ready(&mut self, e: &Queued, tip: &str) -> Result<Ready> {
+        if let Some(why) = self.not_allowed(e, tip)? {
+            return Ok(Ready::Never(why));
+        }
         self.fetch(&e.commit, &[])?;
         let mut private = Vec::new();
         for c in self.bench.range(tip, &e.commit)? {
@@ -1937,6 +1962,23 @@ impl Repo {
     /// A lander's own copy, at `at`, of the repository `id` at `url` on a host.
     /// Nothing is in it until a [`Far`] fills it.
     pub fn lander_copy(at: &Path, id: &str, url: &str) -> Result<Repo> {
+        // Whoever makes one here holds this, so what others left is of no use
+        // to anybody.
+        if let Some(up) = at.parent() {
+            fs::create_dir_all(up)?;
+        }
+        let making = beside(at, ".making");
+        let _held = crate::lockfile::lock(&making, LOCK_WAIT)?.ok_or_else(|| {
+            RepoError::Usage("another lander is just being started here; try again".into())
+        })?;
+        clear_parts(at);
+        let r = Repo::make_lander_copy(at, id, url);
+        // (Whoever waits for it notices that it is gone.)
+        let _ = fs::remove_file(&making);
+        r
+    }
+
+    fn make_lander_copy(at: &Path, id: &str, url: &str) -> Result<Repo> {
         let there = || {
             Repo::open(at)
                 .ok()
@@ -1959,10 +2001,8 @@ impl Repo {
             )));
         }
         // Made beside it and then put there, so that one killed meanwhile
-        // leaves nothing in the way of the next.
-        let mut part = at.file_name().unwrap_or_default().to_os_string();
-        part.push(format!(".part-{}", random_hex(8)?));
-        let part = at.with_file_name(part);
+        // leaves nothing in the way of the next, which clears it.
+        let part = beside(at, &format!("{PART}{}", random_hex(8)?));
         fs::create_dir_all(&part)?;
         let made = Repo::init_bare(&part, Some(id))
             .and_then(|r| r.set_host_remote(url))
@@ -1974,7 +2014,7 @@ impl Repo {
         if made.is_err() {
             let _ = fs::remove_dir_all(&part);
         }
-        // Another one may have been quicker.
+        // (An `sc` from before this waited for nobody may have been quicker.)
         match (there(), made) {
             (Some(r), _) => Ok(r),
             (None, Err(e)) => Err(e),
@@ -2220,6 +2260,38 @@ fn refused_by(err: &RepoError) -> Why {
     Why {
         quotes_rules: err.quotes_rules(),
         ..refused(err.to_string())
+    }
+}
+
+/// `at` with `end` added to its name.
+fn beside(at: &Path, end: &str) -> PathBuf {
+    let mut name = at.file_name().unwrap_or_default().to_os_string();
+    name.push(end);
+    at.with_file_name(name)
+}
+
+/// What a lander's copy is called, after its own name, while it is made.
+const PART: &str = ".part-";
+
+/// Removes what landers that were killed left of the copy they made for `at`:
+/// under exactly such a name, and with nothing in it but what a repository
+/// without files has.
+fn clear_parts(at: &Path) {
+    let name = at.file_name().unwrap_or_default().to_string_lossy();
+    let all = at.parent().and_then(|up| fs::read_dir(up).ok());
+    for e in all.into_iter().flatten().flatten() {
+        let hex = |h: &str| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit());
+        let part = e.file_name().to_str().is_some_and(|n| {
+            let rest = n.strip_prefix(&*name).and_then(|n| n.strip_prefix(PART));
+            rest.is_some_and(hex)
+        });
+        let ours = || {
+            let mut all = fs::read_dir(e.path())?;
+            Ok::<_, io::Error>(all.all(|e| e.is_ok_and(|e| e.file_name() == DIR)))
+        };
+        if part && e.file_type().is_ok_and(|t| t.is_dir()) && ours().unwrap_or(false) {
+            let _ = fs::remove_dir_all(e.path());
+        }
     }
 }
 

@@ -111,6 +111,9 @@ pub enum KeyKind {
     /// A check runner's signing key (`sc-runner-key-v1:`): signs the
     /// results of `sc verify`. Held by CI or a person, never by an agent.
     Runner,
+    /// A key that puts branches in the landing queue
+    /// (`sc-queuer-key-v1:`). An agent can have one of its own.
+    Queuer,
 }
 
 impl KeyKind {
@@ -121,10 +124,15 @@ impl KeyKind {
             KeyKind::Recovery => RECOVERY_PREFIX,
             KeyKind::Approver => APPROVER_PREFIX,
             KeyKind::Runner => RUNNER_PREFIX,
+            KeyKind::Queuer => QUEUER_PREFIX,
         }
     }
 }
 
+/// Prefix of key files for the landing queue.
+pub const QUEUER_PREFIX: &str = "sc-queuer-key-v1:";
+/// The key file `sc queue add` signs with.
+pub const QUEUER_KEY_FILE: &str = "SC_QUEUER_KEY_FILE";
 /// Prefix of runner key files.
 pub const RUNNER_PREFIX: &str = "sc-runner-key-v1:";
 /// Prefix of approver key files.
@@ -556,7 +564,12 @@ mod tests {
     fn t456_keys_on_windows_are_for_one_person() {
         let d = tempfile::tempdir().unwrap();
         icacls(d.path(), &["/grant", "*S-1-5-32-545:(OI)(CI)R"]);
-        for kind in [KeyKind::Vault, KeyKind::Approver, KeyKind::Runner] {
+        for kind in [
+            KeyKind::Vault,
+            KeyKind::Approver,
+            KeyKind::Runner,
+            KeyKind::Queuer,
+        ] {
             let p = d.path().join(kind.prefix().replace(':', ""));
             let k = write_new_key_kind(&p, kind).unwrap();
             assert_eq!(load_key_kind(&p, kind).unwrap().expose(), k.expose());

@@ -457,6 +457,66 @@ fn a_landers_copy_is_there_whole_or_not_at_all() {
     assert_eq!(left, 31, "nothing beside them is left");
 }
 
+/// What a lander that was killed while it made that copy left is gone when the
+/// next one starts, and nothing else is; and one that cannot make it leaves
+/// nothing either.
+#[test]
+fn a_copy_that_was_not_finished_does_not_stay() {
+    let d = tempfile::tempdir().unwrap();
+    let (id, url) = ("0123456789abcdef".repeat(2), "sc://localhost/game");
+    let at = |n: &str| d.path().join(n);
+    let names = || {
+        let all = fs::read_dir(d.path()).unwrap();
+        let mut all: Vec<String> = all
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        all.sort();
+        all
+    };
+    // Killed at once, in the middle, and just before the end.
+    fs::create_dir(at("copy.part-0123456789abcde0")).unwrap();
+    fs::create_dir_all(at("copy.part-0123456789abcde1/.sc/objects")).unwrap();
+    Repo::init_bare(&at("copy.part-0123456789abcde2"), Some(&id)).unwrap();
+    // Somebody's: with a file of theirs in it, for another copy, or a file.
+    let theirs = [
+        "copy.part-0123456789abcde3",
+        "copy.part-mine",
+        "copy2.part-0123456789abcde0",
+    ];
+    for t in theirs {
+        fs::create_dir_all(at(t).join(".sc")).unwrap();
+    }
+    fs::write(at(theirs[0]).join("notes"), "mine").unwrap();
+    fs::write(at("copy.part-0123456789abcde4"), "mine").unwrap();
+    let mut stay = vec!["copy", "copy.part-0123456789abcde4"];
+    stay.extend(theirs);
+    stay.sort();
+    Repo::lander_copy(&at("copy"), &id, url).unwrap();
+    assert_eq!(names(), stay);
+    // Also when the copy is there already.
+    fs::create_dir(at("copy.part-0123456789abcde0")).unwrap();
+    Repo::lander_copy(&at("copy"), &id, url).unwrap();
+    assert_eq!(names(), stay);
+
+    // While another one makes its own, neither takes the other's away.
+    fs::create_dir(at("copy.part-0123456789abcde0")).unwrap();
+    let making = sc::lockfile::lock(&at("copy.making"), Duration::ZERO)
+        .unwrap()
+        .unwrap();
+    assert!(Repo::lander_copy(&at("copy"), &id, url).is_err());
+    assert!(at("copy.part-0123456789abcde0").exists());
+    drop(making);
+    Repo::lander_copy(&at("copy"), &id, url).unwrap();
+    assert_eq!(names(), stay);
+
+    // A file is in its place, so it cannot be put there.
+    fs::write(at("copy3"), "mine").unwrap();
+    assert!(Repo::lander_copy(&at("copy3"), &id, url).is_err());
+    stay.push("copy3");
+    stay.sort();
+    assert_eq!(names(), stay);
+}
+
 /// T205: private files take part in the test, and what a check printed
 /// beside them is not put where everyone reads it. Without the key the
 /// lander says so and blames nobody.

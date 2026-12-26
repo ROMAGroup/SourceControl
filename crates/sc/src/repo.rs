@@ -6326,9 +6326,10 @@ impl Repo {
     /// alone. [`Repo::verify`] on its end runs the tests as they were before
     /// all of them; the tests that one brings, and that a later one can
     /// switch off with a helper or a script of its own, are not among those.
-    /// So the end is tested again without what some of them changed among
-    /// the tests: of any two, the later one at least once while the earlier
-    /// one's are there. `chain` begins with the state before the first.
+    /// So the end is tested again with the tests as each of them left them,
+    /// but for the last: without what any behind it changed there, since two
+    /// can hide together what neither hides alone. `chain` begins with the
+    /// state before the first.
     fn keeps_new_tests(&self, chain: &[String], into: &str, v: Option<&Vault>) -> Result<bool> {
         let tip = self.branches()?.get(into).cloned();
         let gov = self.branch_rules(into, tip.as_deref(), v)?;
@@ -6348,19 +6349,13 @@ impl Repo {
             .into_iter()
             .filter(|(p, _)| gov.is_holdout(p))
             .collect();
-        // Two numbers that differ, differ first (from the top) in a bit the
-        // larger one has.
-        let bits = usize::BITS - (changed.len() - 1).leading_zeros();
-        for bit in 0..bits {
-            let mut snap = end.clone();
-            snap.retain(|p, _| !gov.is_holdout(p));
-            // The last one's first: a file that two changed goes back to
-            // where it was before both.
-            for (i, files) in changed.iter().enumerate().rev() {
-                if i >> bit & 1 == 1 {
-                    turn_back(&mut snap, files.clone());
-                }
-            }
+        let mut less = end.clone();
+        less.retain(|p, _| !gov.is_holdout(p));
+        // The last one's first: a file that two changed goes back to where it
+        // was before both.
+        for files in changed.into_iter().skip(1).rev() {
+            turn_back(&mut less, files);
+            let mut snap = less.clone();
             put_over(&mut snap, held.clone());
             let copy = self.scratch("verify")?;
             self.export(&snap, &copy.at, v)?;

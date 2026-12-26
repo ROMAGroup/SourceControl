@@ -245,6 +245,9 @@ class LandingModel extends ScreenModel {
       ('check-killed', _) =>
         'The computer ended the check "${e.check ?? ''}", as it does when '
             'memory runs out. Put it in line again as it is.',
+      ('not-allowed', _) =>
+        'Whoever put it in line is not named for that in the rules of $onto, '
+            'so nothing of it was run. Someone who is can put it in line.',
       ('conflict', _) =>
         'It changes the same places as something that landed first.',
       _ => null,
