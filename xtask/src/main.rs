@@ -153,7 +153,7 @@ fn filtered_to_nothing(line: &str) -> bool {
 /// all of them keep to the time of one job.
 fn all_tests(part: Option<Part>) -> Step {
     let name = "tests";
-    println!("\n==> {name}: cargo test --workspace (test binaries in parallel), then --doc");
+    println!("\n==> {name}: cargo test --workspace, each test in a process of its own, then --doc");
     let started = Instant::now();
     let mut build = vec!["test", "--no-run", "--message-format=json"];
     let some = part
@@ -210,20 +210,28 @@ fn all_tests(part: Option<Part>) -> Step {
             };
         }
     };
-    let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
-    // One file has nearly all the unit tests: by itself, with every core.
-    let (jobs, each) = match part {
-        Some(Part::Unit) => (1, cores),
-        // Two files, whose tests mostly wait for what a run does. One by one
-        // they took 194 seconds (2026-12-26).
-        Some(Part::Runs) => (cores, cores),
-        _ => (cores, 1),
-    };
-    let (failed, emptied) = run_binaries(bins, jobs, each);
-    let (mut outcome, note) = tests_outcome(failed, emptied);
-    if let Some(note) = note {
-        println!("\n{note}");
+    // The host's tests also use the program `sc`. With the same packages in the
+    // command cargo builds it from what is there; each of these tests by itself
+    // had it compiled anew, two minutes on Windows.
+    if bins.iter().any(|b| is_host(&b.dir)) {
+        let mut sc = Command::new("cargo");
+        sc.args(["build", "-q", "--bins"])
+            .args(Part::packages(part));
+        if part == Some(Part::Host) || part == Some(Part::Runs) {
+            sc.args(["--package", "sc"]);
+        }
+        if !sc.status().is_ok_and(|s| s.success()) {
+            return Step {
+                name,
+                outcome: Outcome::Fail,
+                secs: Some(started.elapsed().as_secs()),
+            };
+        }
     }
+    let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+    let ran = run_each(&bins, cores);
+    let mut outcome = ran.outcome();
+    println!("{}", ran.said(started.elapsed()));
     if part.is_none_or(Part::has_unit_tests) {
         let mut doc = Command::new("cargo");
         doc.args(["test", "--doc"]).args(Part::packages(part));
@@ -412,71 +420,227 @@ fn is_test_file(b: &TestBinary) -> bool {
     inside.is_some_and(|p| p.split(['/', '\\']).nth(1) == Some("tests"))
 }
 
-/// How one test binary is run. `--test-threads=1` because `jobs` binaries
-/// already run at once, one per core: left at its default, each binary
-/// would start a test thread per core too, so a 4-core runner ran about 16
-/// tests at once. Tests with a wall-clock limit then failed for want of a
-/// core, not for a bug: `rv59_15_...` (2 s) took 2.2 to 2.4 s and
-/// `rv_11_...` (1 s lock wait) lost its child, 3 of 6 local runs (seventh
-/// review of #72). No two binaries share a file, directory or variable;
-/// the shared thing was the CPU. One thread per binary keeps the total at
-/// the core count, as plain `cargo test` does. More threads only where fewer
-/// binaries run at once.
-fn binary_command(bin: &TestBinary, threads: usize) -> Command {
+/// One test of a binary, which runs it in a process of its own.
+struct Test<'a> {
+    bin: &'a TestBinary,
+    name: String,
+}
+
+impl Test<'_> {
+    /// `--test-threads=1`: libtest gives a test the main thread then.
+    fn command(&self) -> Command {
+        let mut c = command(self.bin);
+        c.args(["--test-threads=1", "--exact", &self.name]);
+        c
+    }
+}
+
+fn command(bin: &TestBinary) -> Command {
     let mut c = Command::new(&bin.exe);
-    c.env_remove(STARTED_FOR);
-    c.arg(format!("--test-threads={threads}"))
-        .current_dir(&bin.dir);
+    // `sc` is built (`all_tests`), so no test builds it.
+    c.env_remove(STARTED_FOR).env("SC_TEST_BUILT", "1");
+    c.current_dir(&bin.dir);
     c
 }
 
-/// Runs `bins`, `jobs` at a time with `each` test threads, printing each binary's output whole when
-/// it ends. Returns how many failed (or did not start) and how many ran no
-/// test because every test was filtered out.
-fn run_binaries(bins: Vec<TestBinary>, jobs: usize, each: usize) -> (usize, usize) {
-    let queue = std::sync::Mutex::new(bins.into_iter());
-    let failed = std::sync::atomic::AtomicUsize::new(0);
-    let emptied = std::sync::atomic::AtomicUsize::new(0);
-    let print = std::sync::Mutex::new(());
+/// How the tests went.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Tests {
+    passed: usize,
+    failed: usize,
+    ignored: usize,
+    /// Binaries that did not say which tests they have.
+    broken: usize,
+}
+
+impl Tests {
+    fn outcome(&self) -> Outcome {
+        match self {
+            Tests {
+                failed: 0,
+                broken: 0,
+                passed: 1..,
+                ..
+            } => Outcome::Pass,
+            Tests {
+                failed: 0,
+                broken: 0,
+                ..
+            } => Outcome::NotRun("not one test ran".into()),
+            _ => Outcome::Fail,
+        }
+    }
+
+    /// In the words of Rust's own test runner, which people and tools look for.
+    fn said(&self, took: Duration) -> String {
+        let how = if self.outcome() == Outcome::Pass {
+            "ok"
+        } else {
+            "FAILED"
+        };
+        let mut said = format!(
+            "\ntest result: {how}. {} passed; {} failed; {} ignored; 0 measured; 0 filtered out; finished in {:.2}s",
+            self.passed,
+            self.failed,
+            self.ignored,
+            took.as_secs_f32()
+        );
+        if self.broken > 0 {
+            let n = self.broken;
+            said.push_str(&format!(
+                "\n{n} test programs did not say which tests they have"
+            ));
+        }
+        said
+    }
+}
+
+/// The tests of `bin` that run, and how many it ignores.
+fn tests_of(bin: &TestBinary) -> Result<(Vec<String>, usize), String> {
+    let list = |more: &[&str]| {
+        let mut c = command(bin);
+        c.args(["--list", "--format", "terse"]).args(more);
+        let r = run_limited(&mut c, LIMIT, LEFT).map_err(|e| e.to_string())?;
+        if let Some(why) = r.wrong {
+            return Err(why);
+        }
+        let said = String::from_utf8_lossy(&r.out).into_owned();
+        let named = said.lines().filter_map(|l| l.strip_suffix(": test"));
+        Ok(named.map(str::to_owned).collect::<Vec<_>>())
+    };
+    let (mut all, ignored) = (list(&[])?, list(&["--ignored"])?);
+    all.retain(|t| !ignored.contains(t));
+    Ok((all, ignored.len()))
+}
+
+/// Runs every test of `bins`, each in a process of its own: a file whose tests
+/// run one after another took 15 minutes on Windows while other cores had
+/// nothing left to do. Not many more at a time than there are `cores`, because
+/// tests with a limit in seconds failed for want of one (seventh review of #72):
+/// half as many, as even the busy ones wait for a disk or a program a third of
+/// their time. Beside them run those that mostly wait ([`WAITING`]).
+fn run_each(bins: &[TestBinary], cores: usize) -> Tests {
+    use std::sync::Mutex;
+    let ran = Mutex::new(Tests::default());
+    let mut lanes: [Vec<Test>; 2] = Default::default();
+    for (bin, has) in bins.iter().zip(listed(bins, cores)) {
+        match has {
+            Ok((names, ignored)) => {
+                ran.lock().unwrap().ignored += ignored;
+                for name in names {
+                    let test = Test { bin, name };
+                    lanes[usize::from(waits(&test))].push(test);
+                }
+            }
+            Err(why) => {
+                println!("{}: {why}", bin.target);
+                ran.lock().unwrap().broken += 1;
+            }
+        }
+    }
+    let wide = [cores * 3 / 2, cores * 4];
     std::thread::scope(|s| {
-        for _ in 0..jobs.max(1) {
-            s.spawn(|| {
-                loop {
-                    let next = queue.lock().unwrap().next();
-                    let Some(bin) = next else { break };
-                    let ran = run_limited(&mut binary_command(&bin, each), LIMIT, LEFT);
-                    let _held = print.lock().unwrap();
-                    println!("     Running {} ({})", bin.target, bin.exe);
-                    match ran {
-                        Ok(r) => {
-                            for line in String::from_utf8_lossy(&r.out).lines() {
-                                println!("{line}");
-                                if filtered_to_nothing(line) {
-                                    emptied.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                }
-                            }
-                            eprint!("{}", String::from_utf8_lossy(&r.err));
-                            if r.left {
-                                println!(
-                                    "{}: note: a program that one of its tests started goes on",
-                                    bin.target
-                                );
-                            }
-                            if let Some(why) = r.wrong {
-                                println!("{}: {why}", bin.target);
-                                failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            }
-                        }
-                        Err(e) => {
-                            println!("could not start {}: {e}", bin.exe);
-                            failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        for (mut lane, wide) in lanes.into_iter().zip(wide) {
+            lane.sort_by_key(|t| start_order(&t.name));
+            let queue = std::sync::Arc::new(Mutex::new(lane.into_iter()));
+            for _ in 0..wide {
+                let (queue, ran) = (queue.clone(), &ran);
+                s.spawn(move || {
+                    loop {
+                        let next = queue.lock().unwrap().next();
+                        let Some(test) = next else { break };
+                        let began = Instant::now();
+                        let r = run_limited(&mut test.command(), LIMIT, LEFT);
+                        let mut ran = ran.lock().unwrap();
+                        match tell(&test, r, began.elapsed()) {
+                            true => ran.passed += 1,
+                            false => ran.failed += 1,
                         }
                     }
+                });
+            }
+        }
+    });
+    ran.into_inner().unwrap()
+}
+
+/// [`tests_of`] each of them, `jobs` at a time.
+fn listed(bins: &[TestBinary], jobs: usize) -> Vec<Result<(Vec<String>, usize), String>> {
+    let at = std::sync::atomic::AtomicUsize::new(0);
+    let all = std::sync::Mutex::new(vec![]);
+    std::thread::scope(|s| {
+        for _ in 0..jobs {
+            s.spawn(|| {
+                while let i = at.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    && let Some(b) = bins.get(i)
+                {
+                    let has = tests_of(b);
+                    all.lock().unwrap().push((i, has));
                 }
             });
         }
     });
-    (failed.into_inner(), emptied.into_inner())
+    let mut all = all.into_inner().unwrap();
+    all.sort_by_key(|(i, _)| *i);
+    all.into_iter().map(|(_, has)| has).collect()
+}
+
+/// Prints how a test went, one that failed with all it said. Whether it passed:
+/// its program has to say that this one test did, and end well.
+fn tell(test: &Test, ran: std::io::Result<Ran>, took: Duration) -> bool {
+    let at = format!("test {} {}", test.bin.target, test.name);
+    let secs = took.as_secs_f32();
+    let r = match ran {
+        Ok(r) => r,
+        Err(e) => {
+            println!("{at} ... FAILED: could not start {}: {e}", test.bin.exe);
+            return false;
+        }
+    };
+    let said = String::from_utf8_lossy(&r.out);
+    let passed = r.wrong.is_none() && said.lines().any(|l| l.starts_with(ONE_PASSED));
+    if passed {
+        println!("{at} ... ok ({secs:.1}s)");
+    } else {
+        let why = r.wrong.as_deref().unwrap_or("it did not run");
+        println!("{at} ... FAILED ({secs:.1}s): {why}");
+        println!("{said}{}", String::from_utf8_lossy(&r.err));
+    }
+    if r.left {
+        println!("{at}: note: a program that it started goes on");
+    }
+    passed
+}
+
+const ONE_PASSED: &str = "test result: ok. 1 passed; 0 failed; 0 ignored;";
+
+/// The test files, and tests of other files, that wait more than they compute:
+/// for a time limit, a run or another program. One missing here still runs, only
+/// later.
+const WAITING: [&str; 17] = [
+    "db.rs",
+    "jobs.rs",
+    "joining.rs",
+    "landing.rs",
+    "language.rs",
+    "queue.rs",
+    "queue_batch.rs",
+    "redteam_queue.rs",
+    "rt_env.rs",
+    "runner.rs",
+    "runs.rs",
+    "server.rs",
+    "t349_a_large_file_gets_through_a_line_that_keeps_breaking",
+    "t390_records_go_on_where_a_broken_connection_left_them",
+    "t398_who_is_switched_off_is_out_at_once_whatever_they_do",
+    "t416_whoever_sends_lists_without_a_pause_is_taken_out_all_the_same",
+    "tests::a_test_binary_that_hangs_is_ended_and_what_it_said_is_kept",
+];
+
+fn waits(test: &Test) -> bool {
+    let file = test.bin.target.rsplit(['/', '\\']).next();
+    let of_it = is_test_file(test.bin) && file.is_some_and(|f| WAITING.contains(&f));
+    of_it || WAITING.contains(&&*test.name)
 }
 
 /// A test binary that hangs would hold its whole part until CI cuts that off,
@@ -487,6 +651,8 @@ const LIMIT: Duration = Duration::from_secs(25 * 60);
 /// then; only what its tests left running can hold its output open for longer,
 /// for ever if that never ends.
 const LEFT: Duration = Duration::from_secs(5);
+
+const SHORT: Duration = Duration::from_millis(1);
 
 /// What a test binary did.
 struct Ran {
@@ -519,7 +685,8 @@ fn run_limited(c: &mut Command, limit: Duration, left: Duration) -> std::io::Res
     let (out, out_ends) = read(child.stdout.take().expect("piped"));
     let (err, err_ends) = read(child.stderr.take().expect("piped"));
     let began = Instant::now();
-    let nap = || std::thread::sleep(Duration::from_millis(20));
+    // A short test is not made longer by waiting for its end.
+    let nap = || std::thread::sleep((began.elapsed() / 8).clamp(SHORT, SHORT * 20));
     let wrong = loop {
         if let Some(status) = child.try_wait()? {
             break (!status.success()).then(|| status.to_string());
@@ -553,28 +720,6 @@ fn run_limited(c: &mut Command, limit: Duration, left: Duration) -> std::io::Res
     })
 }
 
-/// The tests step's result from the binaries' counts, and what to tell the
-/// reader when it fails.
-fn tests_outcome(failed: usize, emptied: usize) -> (Outcome, Option<String>) {
-    let plural = |n: usize| if n == 1 { "y" } else { "ies" };
-    if failed > 0 {
-        (
-            Outcome::Fail,
-            Some(format!("{failed} test binar{} failed", plural(failed))),
-        )
-    } else if emptied > 0 {
-        (
-            Outcome::Fail,
-            Some(format!(
-                "{emptied} test binar{} ran no test: every test was filtered out. A name meant as `--test <name>` is missing its `--test`?",
-                plural(emptied)
-            )),
-        )
-    } else {
-        (Outcome::Pass, None)
-    }
-}
-
 #[derive(Debug, PartialEq)]
 struct TestBinary {
     target: String,
@@ -597,36 +742,57 @@ fn test_binaries(json_lines: &str) -> Vec<TestBinary> {
         .collect();
     out.sort_by(|a, b| a.exe.cmp(&b.exe));
     out.dedup_by(|a, b| a.exe == b.exe);
-    out.sort_by_key(|b| start_order(&b.target));
     out
 }
 
-/// The test files that take longest, longest first. They start first: one
-/// that starts last keeps every other core waiting for it. A file missing
-/// here still runs, after these.
-const LONGEST: [&str; 17] = [
-    "rv_follow2.rs",
-    "rv_follow.rs",
-    "github.rs",
-    "redteam_queue.rs",
-    "queue.rs",
-    "large_files.rs",
-    "lib.rs",
-    "records.rs",
-    "private.rs",
-    "redteam_rules_index.rs",
-    "busy.rs",
-    "agents.rs",
-    "rules_add_to_main.rs",
-    "locks.rs",
-    "push.rs",
-    "review4_pr43.rs",
-    "rv_fix.rs",
+/// The tests that take longest, longest first. They start first: one that
+/// starts last keeps every other core waiting for it. A test missing here still
+/// runs, after these.
+const LONGEST: [&str; 40] = [
+    "t416_whoever_sends_lists_without_a_pause_is_taken_out_all_the_same",
+    "t468_a_run_that_does_not_end_by_itself_is_ended_by_force",
+    "t468_a_run_ends_with_all_that_it_started",
+    "t462_a_runner_follows_no_link_in_the_folder_of_a_run",
+    "t413_a_stranger_keeps_no_place_by_asking_again_and_again",
+    "t463_a_run_ends_with_the_right_to_it",
+    "rx_1_a_folder_swapped_for_a_link_leads_the_tools_out",
+    "g3_a_damaged_entry_has_a_way_out",
+    "p_perf_many_paths_many_branches",
+    "t461_a_runner_works_only_where_it_is_let",
+    "t461_a_copy_of_a_runners_sign_in_shows_itself",
+    "t343_messages_of_all_connections_share_one_memory",
+    "f20_an_agent_gains_nothing_from_a_rewrite",
+    "g17_a_pull_stopped_between_the_files_and_the_branch_goes_on",
+    "f14_a_tampered_kept_copy_is_not_believed",
+    "every_way_in_gives_the_same_answer",
+    "rv96_26_a_bad_ref_in_the_kept_copy_ends_every_pull",
+    "g8_a_rewrite_pull_killed_anywhere",
+    "rv96_33_files_never_stored_become_public_with_a_pull",
+    "t365_a_lander_outlasts_its_host",
+    "t441_a_server_works_in_the_sandbox",
+    "each_file_needs_its_own_approver_owner_and_number",
+    "s2_stopped_at_any_moment",
+    "t349_a_large_file_gets_through_a_line_that_keeps_breaking",
+    "t399_branches_have_an_end_before_nobody_can_be_told_of_them",
+    "rv96_28_every_way_to_start_keeps_private_files_private",
+    "rb_h_17_a_line_that_never_stands_still",
+    "g18_a_rewrite_does_not_take_a_locked_file",
+    "g4_the_ways_out_with_work_of_mine",
+    "t465_what_is_left_alone_ends",
+    "g6_our_rules_hold_for_a_landing",
+    "t390_records_go_on_where_a_broken_connection_left_them",
+    "t90_a_fast_forward_landing_does_not_walk_the_whole_history",
+    "rp_10_a_long_journal_does_not_stall_branch_creation",
+    "t380_a_member_who_filled_the_ring_is_taken_out_for_everybody",
+    "repo::sealed::tests::t356_a_changed_pack_opens_for_nobody_and_stops_nothing_else",
+    "repo::graph::tests::one_wrong_generation_never_changes_an_answer",
+    "rr_12_unique_rules_per_branch_defeat_the_index",
+    "t392_no_step_grows_faster_than_the_repository",
+    "limited::a_log_of_addresses_is_scanned_in_flat_memory",
 ];
 
-fn start_order(target: &str) -> usize {
-    let file = target.rsplit(['/', '\\']).next();
-    let at = LONGEST.iter().position(|l| Some(*l) == file);
+fn start_order(test: &str) -> usize {
+    let at = LONGEST.iter().position(|l| *l == test);
     at.unwrap_or(LONGEST.len())
 }
 
@@ -1152,7 +1318,7 @@ mod tests {
     }
 
     #[test]
-    fn the_longest_binaries_start_first_and_none_is_lost() {
+    fn no_binary_is_lost() {
         let line = |exe: &str, src: &str| {
             format!(
                 r#"{{"reason":"compiler-artifact","manifest_path":"/w/Cargo.toml","target":{{"src_path":"{src}"}},"profile":{{"test":true}},"executable":"{exe}"}}"#
@@ -1166,10 +1332,36 @@ mod tests {
         ];
         let bins = super::test_binaries(&json.join("\n"));
         let order: Vec<&str> = bins.iter().map(|b| b.exe.as_str()).collect();
-        assert_eq!(order, ["/t/z", "/t/lib", "/t/a", "/t/not"]);
+        assert_eq!(order, ["/t/a", "/t/lib", "/t/not", "/t/z"]);
     }
 
-    use super::{Outcome, TestBinary, binary_command, run_binaries, tests_outcome};
+    /// A name that no test has any more would start nothing first, unseen.
+    #[test]
+    fn every_test_and_file_named_here_exists() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let (mut names, mut text) = (vec![], String::new());
+        let mut left = vec![root.join("crates"), root.join("xtask")];
+        while let Some(at) = left.pop() {
+            for f in std::fs::read_dir(at).unwrap() {
+                let f = f.unwrap().path();
+                if f.is_dir() {
+                    left.push(f);
+                } else if f.extension().is_some_and(|e| e == "rs") {
+                    text.push_str(&std::fs::read_to_string(&f).unwrap());
+                    names.push(f.file_name().unwrap().to_string_lossy().into_owned());
+                }
+            }
+        }
+        for one in super::LONGEST.iter().chain(&super::WAITING) {
+            let test = format!("fn {}(", one.rsplit("::").next().unwrap());
+            assert!(
+                names.iter().any(|n| n == one) || text.contains(&test),
+                "{one}"
+            );
+        }
+    }
+
+    use super::{Outcome, Test, TestBinary, Tests, run_each};
 
     #[test]
     fn a_test_file_is_in_one_part_of_the_check() {
@@ -1394,53 +1586,107 @@ mod tests {
     }
 
     #[test]
-    fn each_binary_runs_one_test_at_a_time() {
+    fn only_a_run_without_failures_passes() {
+        let ran = |passed, failed, ignored, broken| Tests {
+            passed,
+            failed,
+            ignored,
+            broken,
+        };
+        assert_eq!(ran(2, 0, 1, 0).outcome(), Outcome::Pass);
+        for wrong in [ran(2, 1, 0, 0), ran(2, 0, 0, 1), ran(0, 1, 0, 1)] {
+            assert_eq!(wrong.outcome(), Outcome::Fail, "{wrong:?}");
+            let said = wrong.said(std::time::Duration::ZERO);
+            assert!(said.contains("test result: FAILED. "), "{said}");
+        }
+        for none in [ran(0, 0, 0, 0), ran(0, 0, 3, 0)] {
+            assert!(matches!(none.outcome(), Outcome::NotRun(_)), "{none:?}");
+        }
+        let said = ran(2, 0, 1, 0).said(std::time::Duration::from_millis(1500));
+        assert!(said.contains("test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.50s"), "{said}");
+    }
+
+    /// This very program, whose tests are many and pass.
+    #[test]
+    fn a_test_runs_by_itself_and_has_to_say_that_it_passed() {
         let bin = TestBinary {
-            target: "t".into(),
-            exe: "x".into(),
+            target: "/w/xtask/src/main.rs".into(),
+            exe: std::env::current_exe().unwrap().display().to_string(),
             dir: ".".into(),
         };
-        let c = binary_command(&bin, 1);
-        let args: Vec<_> = c.get_args().collect();
-        assert_eq!(args, ["--test-threads=1"]);
+        let (names, _) = super::tests_of(&bin).unwrap();
+        let me = "tests::a_test_runs_by_itself_and_has_to_say_that_it_passed";
+        assert!(
+            names.len() > 15 && names.iter().any(|n| n == me),
+            "{names:?}"
+        );
+        let told = |name: &str, change: fn(&mut super::Ran)| {
+            let test = Test {
+                bin: &bin,
+                name: name.into(),
+            };
+            let ran = super::run_limited(&mut test.command(), super::LIMIT, super::LEFT);
+            let ran = ran.map(|mut r| {
+                change(&mut r);
+                r
+            });
+            super::tell(&test, ran, std::time::Duration::ZERO)
+        };
+        let good = "tests::only_a_run_without_failures_passes";
+        assert!(told(good, |_| {}));
+        assert!(!told(good, |r| r.wrong = Some("killed".into())));
+        assert!(!told(good, |r| r.out.clear()));
+        // Rust's own runner says "ok" to a name that it doesn't find.
+        assert!(!told("tests::no_such_test", |_| {}));
+        assert!(!told("only_a_run", |_| {}));
     }
 
-    #[test]
-    fn the_outcome_counts_failures_and_empty_binaries() {
-        assert_eq!(tests_outcome(0, 0), (Outcome::Pass, None));
-        for (failed, emptied, says) in [
-            (1, 0, "1 test binary failed"),
-            (2, 3, "2 test binaries failed"),
-            (0, 1, "1 test binary ran no test"),
-            (0, 2, "2 test binaries ran no test"),
-        ] {
-            let (o, note) = tests_outcome(failed, emptied);
-            assert_eq!(o, Outcome::Fail, "{failed} {emptied}");
-            assert!(note.unwrap().starts_with(says), "{failed} {emptied}");
-        }
-    }
-
+    /// Programs that say what Rust's own runner says, or something else.
     #[cfg(unix)]
     #[test]
-    fn the_runner_counts_failing_and_missing_binaries() {
-        let bin = |exe: &str| TestBinary {
-            target: exe.into(),
-            exe: exe.into(),
-            dir: ".".into(),
+    fn each_test_counts_once_as_what_it_is() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("xtask-each-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let bin = |name: &str, script: &str| {
+            let exe = d.join(name);
+            std::fs::write(&exe, format!("#!/bin/sh\n{script}")).unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            TestBinary {
+                target: name.into(),
+                exe: exe.display().to_string(),
+                dir: d.clone(),
+            }
         };
-        let (failed, emptied) = run_binaries(
-            vec![
-                bin("true"),
-                bin("false"),
-                bin("true"),
-                bin("/no/such/test-binary"),
-                bin("false"),
-            ],
-            2,
-            1,
-        );
-        assert_eq!((failed, emptied), (3, 0));
-        assert_eq!(run_binaries(vec![bin("true"), bin("true")], 3, 1), (0, 0));
+        // `one` and `two` pass, `three` fails, `four` is ignored, `five` lies.
+        let has = r#"
+            case "$*" in
+            *--ignored) echo "four: test" ;;
+            *--list*) printf 'one: test\ntwo: test\nthree: test\nfour: test\nfive: test\n' ;;
+            "--test-threads=1 --exact "*)
+                echo "$3" >> ran
+                [ "$3" = three ] && exit 101
+                [ "$3" = five ] && exit 0
+                echo "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out" ;;
+            *) exit 7 ;;
+            esac"#;
+        let bins = [
+            bin("many", has),
+            bin("none", "exit 0"),
+            bin("bad", "echo 'one: test'; exit 1"),
+        ];
+        let expected = Tests {
+            passed: 2,
+            failed: 2,
+            ignored: 1,
+            broken: 1,
+        };
+        assert_eq!(run_each(&bins, 2), expected);
+        let ran = std::fs::read_to_string(d.join("ran")).unwrap();
+        let mut ran: Vec<_> = ran.lines().collect();
+        ran.sort_unstable();
+        assert_eq!(ran, ["five", "one", "three", "two"]);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     /// What Git ignores is left out, unless Git has it all the same; what

@@ -68,6 +68,16 @@ jobs:
           icacls $own /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "${env:USERNAME}:(OI)(CI)F"
           if ($LASTEXITCODE) { exit 1 }
           "TEMP=$own", "TMP=$own" >> $env:GITHUB_ENV
+      # `localhost` is ::1 first and then 127.0.0.1, where the tests' hosts
+      # listen. Windows takes two seconds to say that nobody listens at an
+      # address, and the tests connect hundreds of times: IPv4 goes first here.
+      - name: localhost is 127.0.0.1 first
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          netsh interface ipv6 set prefixpolicy ::ffff:0:0/96 60 4
+          $a = [Net.Dns]::GetHostAddresses('localhost') | ForEach-Object ToString
+          if ($a[0] -ne '127.0.0.1') { throw "localhost is $a" }
       # A disk without permissions, as most USB sticks are (threat T456).
       - name: A FAT disk
         if: matrix.os == 'windows-latest'
@@ -100,11 +110,13 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $made = @{}
           foreach ($t in @(@('sc', '--test=queue_writes_only'), @('sc-host', '--test=landing'))) {
-            cargo test --locked -p $t[0] $t[1] --no-run --message-format=json | ConvertFrom-Json |
+            # With the whole workspace, as in `outside`: with one package alone
+            # cargo picks other features and compiles everything anew.
+            cargo test --locked --workspace $t[1] --no-run --message-format=json | ConvertFrom-Json |
               Where-Object { $_.profile.test -and $_.executable } | ForEach-Object { $made[$t[1]] = $_.executable }
             if ($LASTEXITCODE) { exit 1 }
           }
-          cargo build --locked -p sc --bin sc
+          cargo build --locked --workspace --bins
           if ($LASTEXITCODE) { exit 1 }
           $word = [guid]::NewGuid().ToString() + 'aA1!'
           echo "::add-mask::$word"
@@ -141,7 +153,7 @@ jobs:
           $said = @(Get-Content "$own\said.txt")
           $said
           if ($said[-1] -ne 'all well') { exit 1 }
-      - run: cargo build --locked -p sc
+      - run: cargo build --locked --workspace --bins
         if: ${{ !cancelled() && startsWith(matrix.parts, 'unit') }}
       # The whole way to GitHub and back, on ROMA's own public repositories
       # (the tests use a stand-in for GitHub). Reads only.
@@ -181,7 +193,7 @@ jobs:
           echo "debugpy==1.8.23 --hash=sha256:3de923cdca73124a59f380cef34fbfd7c04d1b9640128247551959f85a9c9813" > debugpy.txt
           python -m pip install --disable-pip-version-check --require-hashes -r debugpy.txt
           cd "$GITHUB_WORKSPACE"
-          cargo test -p sc --test debug -- --ignored
+          cargo test --workspace --test debug -- --ignored
       # The UI engine's own workspace (docs/ui/engine.md); builds the window
       # shell with both backends on Windows (and macOS once it is back on).
       # Runs even when the step above failed: a failure there hid a broken UI
