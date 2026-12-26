@@ -658,7 +658,12 @@ fn t468_what_no_list_names_ends_with_its_run_too() {
     for (seconds, runner_too) in [("76008", false), ("76009", true)] {
         let run = s.open(&[]);
         linger(&s, run, seconds);
-        let jobs = s.runs().join(run.to_string()).join("in/home/jobs");
+        let jobs = s
+            .runs()
+            .join(run.to_string())
+            .join("in")
+            .join("home")
+            .join("jobs");
         assert!(std::fs::read_dir(&jobs).unwrap().next().is_some());
         std::fs::remove_dir_all(&jobs).unwrap();
         let one = programs(&["agent", "runner", "one"], &s.box1.home);
