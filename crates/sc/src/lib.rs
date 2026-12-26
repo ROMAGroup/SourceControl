@@ -25,6 +25,7 @@ pub mod host;
 pub mod hosts;
 pub mod integrity;
 pub mod jobs;
+pub mod language;
 pub(crate) mod licence;
 pub mod lockfile;
 pub mod merge;
