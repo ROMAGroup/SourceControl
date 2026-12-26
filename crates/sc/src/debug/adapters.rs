@@ -724,6 +724,91 @@ pub fn start(a: &Adapter, found: &Path, look: &Look, p: &Program) -> Result<Star
     Ok(to)
 }
 
+/// The line on which the first word in `main` of a Dart program stands: its
+/// debugger has no stop at the beginning. Comments and texts are passed over.
+pub fn main_of_dart(text: &str) -> Option<u64> {
+    let c: Vec<char> = text.chars().collect();
+    let starts = |i: usize, w: &str| w.chars().enumerate().all(|(n, x)| c.get(i + n) == Some(&x));
+    // Past what is not code at `i`, or `i` itself.
+    let past = |mut i: usize| -> usize {
+        if starts(i, "//") {
+            while i < c.len() && c[i] != '\n' {
+                i += 1;
+            }
+        } else if starts(i, "/*") {
+            // They can stand in one another.
+            let mut deep = 0;
+            while i < c.len() {
+                let (n, d) = match () {
+                    () if starts(i, "/*") => (2, 1),
+                    () if starts(i, "*/") => (2, -1),
+                    () => (1, 0),
+                };
+                (i, deep) = (i + n, deep + d);
+                if deep == 0 {
+                    break;
+                }
+            }
+        } else if let Some(q @ ('"' | '\'')) = c.get(i) {
+            let raw = i > 0 && c[i - 1] == 'r';
+            let three = q.to_string().repeat(3);
+            let end = if starts(i, &three) {
+                three
+            } else {
+                q.to_string()
+            };
+            i += end.len();
+            while i < c.len() && !starts(i, &end) {
+                i += if c[i] == '\\' && !raw { 2 } else { 1 };
+            }
+            i += end.len();
+        }
+        i.min(c.len())
+    };
+    let word = |x: char| x.is_alphanumeric() || x == '_' || x == '$';
+    let (mut i, mut deep, mut found, mut before) = (0, 0i64, false, ' ');
+    while i < c.len() {
+        let on = past(i);
+        if on > i {
+            before = ' ';
+            i = on;
+            continue;
+        }
+        let x = c[i];
+        if found && deep == 0 && (x == '{' || starts(i, "=>")) {
+            i += if x == '{' { 1 } else { 2 };
+            loop {
+                let on = past(i);
+                // A text is a word of the program, a comment is not.
+                if on > i && c[i] == '/' {
+                    i = on;
+                } else if c.get(i)?.is_whitespace() {
+                    i += 1;
+                } else {
+                    return Some(1 + c[..i].iter().filter(|x| **x == '\n').count() as u64);
+                }
+            }
+        }
+        if deep == 0
+            && !word(before)
+            && starts(i, "main")
+            && !c.get(i + 4).is_some_and(|x| word(*x))
+        {
+            let next = c[i + 4..].iter().find(|x| !x.is_whitespace());
+            found = next == Some(&'(');
+        }
+        match x {
+            '{' | '(' | '[' => deep += 1,
+            '}' | ')' | ']' => deep -= 1,
+            ';' if deep == 0 => found = false,
+            _ => {}
+        }
+        before = x;
+        i += 1;
+    }
+    None
+}
+
 /// What could be debugged in the project at `work`, worked out from its
 /// files.
 pub fn guess(work: &Path) -> Vec<String> {
@@ -770,6 +855,34 @@ mod tests {
 
     fn of(s: &str) -> Plan {
         plan(Path::new("/nowhere"), &split(s).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn where_main_of_a_dart_program_begins() {
+        for (text, line) in [
+            ("void main() {\n  print(1);\n}\n", Some(2)),
+            ("main() => print(1);", Some(1)),
+            (
+                "Future<void> main(List<String> a) async {\n\n  // a {\n  /* b /* c */\n */ x();\n}",
+                Some(5),
+            ),
+            ("void main() {\n}\n", Some(2)),
+            (
+                "// void main() {\nvar s = 'main() {';\nvar t = r'\\';\nvar u = \"\"\"\nmain() {\n\"\"\";\nvoid main({int a = 1}) {\n  'x';\n}",
+                Some(8),
+            ),
+            (
+                "class A {\n  main() {\n    a();\n  }\n}\nvoid domain() {\n}\nvoid main2() {}\n",
+                None,
+            ),
+            ("export 'src/a.dart' show main;", None),
+            ("external void main();\nvoid other() {\n  a();\n}", None),
+            ("main() {", None),
+            ("'", None),
+            ("main() { /*", None),
+        ] {
+            assert_eq!(main_of_dart(text), line, "{text}");
+        }
     }
 
     #[test]

@@ -780,7 +780,8 @@ fn what_gdb_says_of_a_line_is_not_the_programs() {
 }
 
 /// Before GDB has started the program, what comes is GDB's own, also when it
-/// comes after the answer that it belongs to.
+/// comes after the answer that it belongs to, or after the program began. And
+/// what the program printed may come after the word that it is over.
 #[test]
 fn what_gdb_says_before_the_program_starts_is_its_own() {
     let k = Desk::new(
@@ -798,8 +799,10 @@ say {"type":"event","event":"output","body":{"category":"stdout","output":"Break
 say {"type":"response","request_seq":$id,"success":true}
 when "command":"configurationDone"
 say {"type":"response","request_seq":$id,"success":true}
+say {"type":"event","event":"output","body":{"category":"stdout","output":"Breakpoint 2 (-function x) pending.\n"}}
 say {"type":"event","event":"exited","body":{"exitCode":0}}
 say {"type":"event","event":"terminated"}
+say {"type":"event","event":"output","body":{"category":"stdout","output":"last words\n"}}
 "#,
     );
     let name = |n: &str| format!("{n}{}", std::env::consts::EXE_SUFFIX);
@@ -816,8 +819,45 @@ say {"type":"event","event":"terminated"}
         let of = s.seen.iter().filter(|v| v["kind"] == kind);
         of.map(|v| v["text"].as_str().unwrap()).collect()
     };
-    assert_eq!(said("debugger"), "No symbol table is loaded.\n");
-    assert_eq!(said("stdout"), "Breakpoint 1 at 0x99: mine\n");
+    let own = "No symbol table is loaded.\nBreakpoint 2 (-function x) pending.\n";
+    assert_eq!(said("debugger"), own);
+    assert_eq!(said("stdout"), "Breakpoint 1 at 0x99: mine\nlast words\n");
+}
+
+/// Dart's debugger has no stop at the beginning: `main` is looked for, and its
+/// first line is one to stop at, once. Lines of one's own keep their answers.
+#[test]
+fn a_dart_program_stops_at_its_beginning() {
+    for entry in [true, false] {
+        let k = Desk::new(
+            &format!("{RUNS}{STOPS}")
+                .replace("lib.c", "x")
+                .replace("$ROOT/a.c", "$ROOT/a.dart"),
+        );
+        let name = format!("dart{}", std::env::consts::EXE_SUFFIX);
+        fs::copy(stand_in(), k.bin().join(name)).unwrap();
+        k.write("a.dart", "void main() {\n  a();\n  b();\n}\n");
+        let mut s = k.serve();
+        let a = json!({ "path": "a.dart", "lines": [{ "line": 3 }] });
+        s.ask("breakpoints", a);
+        let a = json!({ "command": "dart run a.dart", "entry": entry });
+        let a = s.ask("start", a);
+        assert!(a["error"].is_null(), "{a}");
+        let reason = s.state("stopped")["reason"].clone();
+        assert_eq!(reason, if entry { "entry" } else { "breakpoint" });
+        s.ask("go", json!({}));
+        s.state("ended");
+        let log = k.log();
+        let told: Vec<&str> = log
+            .lines()
+            .filter(|l| l.contains("\"setBreakpoints\""))
+            .map(|l| &l[l.find("\"breakpoints\":").unwrap()..])
+            .map(|l| &l[..=l.find(']').unwrap()])
+            .collect();
+        let own = r#""breakpoints":[{"line":3}]"#;
+        let both = r#""breakpoints":[{"line":3},{"line":2}]"#;
+        assert_eq!(told, if entry { vec![both, own] } else { vec![own] });
+    }
 }
 
 /// One that cannot start may say nothing at all, as LLVM's on Windows
@@ -930,6 +970,39 @@ fn forged() -> i32 {
     let name = std::env::var("SC_DEBUGGER").unwrap_or("auto".into());
     k.ok(&["settings", "set", "debugger", &name]);
     debugs(&k, "cargo run", "src/main.rs");
+}
+
+#[test]
+#[ignore = "needs Dart"]
+fn real_a_dart_program_from_its_beginning() {
+    let k = Desk::bare();
+    k.write(
+        "sums.dart",
+        "int add(int a, int b) => a + b;\n\nvoid main() {\n  // First.\n  var sum = add(1, 2);\n  print(sum);\n}\n",
+    );
+    let mut s = k.serve();
+    s.patience = Duration::from_secs(20);
+    let a = s.ask(
+        "breakpoints",
+        json!({ "path": "sums.dart", "lines": [{ "line": 6 }] }),
+    );
+    assert!(a["error"].is_null(), "{a}");
+    let a = s.ask(
+        "start",
+        json!({ "command": "dart run sums.dart", "entry": true }),
+    );
+    assert!(a["error"].is_null(), "{a}");
+    for (reason, line) in [("entry", 5), ("breakpoint", 6)] {
+        let v = s.state("stopped");
+        let f = &v["frames"][v["frame"].as_u64().unwrap() as usize];
+        assert_eq!(
+            (&v["reason"], &f["line"]),
+            (&json!(reason), &json!(line)),
+            "{v}"
+        );
+        s.ask("go", json!({}));
+    }
+    s.state("ended");
 }
 
 #[test]

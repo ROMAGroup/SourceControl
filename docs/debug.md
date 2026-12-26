@@ -102,7 +102,9 @@ a question about an older one is refused.
   not tried there yet.
 - gdb takes a line that is changed while the program runs when it stops next.
 - Processes that the program starts run on without the debugger.
-- Dart has no stop at the beginning.
+- Dart's debugger has no stop at the beginning, so `--entry` looks for `main` in
+  the file that is started and stops on its first line. A `main` that the file
+  takes from another one is not found: then the program runs.
 - The app keeps the lines to stop at for each repository, on this computer. It
   knows them by their number: a file that another program changes while it is not
   open in the app may have them at other lines then.
