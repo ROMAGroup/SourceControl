@@ -135,14 +135,15 @@ there by itself. A person can start one with `sc queue run --writes-only`.
 
 | A branch's tests | With `--writes-only` |
 |---|---|
-| change files | only their copy, a temporary folder and caches of their own, new for every test and gone after it. (And what other programs left open to all such programs, `AppData\LocalLow`) |
-| change the registry, tasks, services | no |
+| change files | only their copy, a temporary folder and caches of their own, new for every test and gone after it. (And what is open to all such programs: `AppData\LocalLow`) |
+| **change files on a drive without Windows' rights (FAT, exFAT) or on another computer** | **yes, where your account can** |
+| change the registry, tasks, services | no, but for `HKCU\Software\AppDataLow` |
 | **read files** | **all that your account can: your keys, your sign-ins, the vault's key, the shared repository** |
 | **use the network** | **all of it, so they can send away what they read** |
 | variables | yours, but for `SC_...` and what looks like a credential |
 
 So it keeps a careless test, or one that goes wrong, from doing harm, and no
-test changes a shared repository on this computer's disk by itself. It does
+test changes the shared repository by itself. It does
 not keep a secret from a branch that wants it, nor what that secret opens: with
 your sign-in to a host, or a key, it can do there what you can. Start a lander
 like this only where everyone who can put a branch in line may see what your
@@ -156,8 +157,13 @@ lander like this on that computer at the same time.
 
 It is Windows' own integrity levels (`crates/sc/src/boxed/low.rs`): each
 command is started as "low", which writes only to what is marked so. At the
-start, and when a check fails, the lander tries whether that holds here, also
-through this computer's own file shares, and does not start where it does not.
+start, and when a check fails, the lander tries whether that holds: where the
+tests run, in the shared repository, in the clone it was started in, and
+through this computer's own file shares. Where it does not, it does not start.
+So all of these have to be on a drive that has Windows' rights (NTFS), not on a
+USB stick with FAT or exFAT and not in another computer's folder. What else you
+have in such places is not held: unplug it, or start the lander from an account
+that cannot write there.
 
 ## What happens to an entry
 1. **Can it land at all?** Locks, freezes, `agent-deny` and approvals are

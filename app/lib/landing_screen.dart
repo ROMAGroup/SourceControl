@@ -181,9 +181,10 @@ class _Branch extends StatelessWidget {
                   ),
                 if (q.running && q.writesOnly)
                   const Text(
-                    'Its sandbox stops writes, not reads: whoever can put a '
-                    'branch in line can read all on that computer that its '
-                    'owner can, keys too, and send it anywhere.',
+                    'Its sandbox stops writes, but not on drives without '
+                    'Windows’ rights or on other computers. It does not stop '
+                    'reads: whoever can put a branch in line can read all '
+                    'that its owner can, keys too, and send it anywhere.',
                     style: TextStyle(fontWeight: FontWeight.w600),
                   ),
                 for (final x in q.trying)

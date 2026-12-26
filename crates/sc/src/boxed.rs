@@ -282,7 +282,16 @@ pub struct Walls {
     by: By,
     me: PathBuf,
     /// They hold only what is written.
-    half: bool,
+    half: Option<Half>,
+}
+
+/// For [`Walls::writes_only`]: where the copies are, and the folders that
+/// nothing may be written to.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone)]
+struct Half {
+    bench: PathBuf,
+    keep: Vec<PathBuf>,
 }
 
 /// Why commands cannot be held to writing in their copy, if they cannot: that
@@ -301,22 +310,35 @@ impl Walls {
             to,
             by,
             me,
-            half: false,
+            half: None,
         }
     }
 
-    /// The commands can write only where they may; what they read and reach
-    /// is not held.
-    pub fn writes_only(mut self) -> Walls {
-        self.half = true;
+    /// The commands, which work in `bench`, can write only where they may;
+    /// what they read and reach is not held. `keep`: folders, or files, that
+    /// they must not change ([`Walls::no_longer`] says whether that holds).
+    pub fn writes_only(mut self, bench: &Path, keep: &[PathBuf]) -> Walls {
+        // Beside a file is as good as in it.
+        let mut keep: Vec<PathBuf> = (keep.iter())
+            .filter_map(|p| match p.is_dir() {
+                true => Some(p.clone()),
+                false => p.parent().filter(|d| d.is_dir()).map(Path::to_path_buf),
+            })
+            .collect();
+        keep.sort();
+        keep.dedup();
+        self.half = Some(Half {
+            bench: bench.into(),
+            keep,
+        });
         self
     }
 
     /// Why no box can be made any more, though one could before.
     pub fn no_longer(&self) -> Option<String> {
         #[cfg(windows)]
-        if self.half {
-            return low::look();
+        if let Some(h) = &self.half {
+            return low::holds_not(&h.bench, &h.keep);
         }
         look().err()
     }
@@ -326,7 +348,7 @@ impl Walls {
     pub fn around(&self, dir: &Path, work: &Path, write: &[PathBuf]) -> io::Result<Cell> {
         let to = self.to.at(dir, work, write)?;
         #[cfg(windows)]
-        if self.half {
+        if self.half.is_some() {
             for d in to.write.iter().chain([&to.work, &dir.join(LOW_TMP)]) {
                 std::fs::create_dir_all(d)?;
                 low::open(d)?;
@@ -339,7 +361,7 @@ impl Walls {
                 me: self.me.clone(),
             },
             by: self.by.clone(),
-            half: self.half,
+            half: self.half.is_some(),
         })
     }
 }

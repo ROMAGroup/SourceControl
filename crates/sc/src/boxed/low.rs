@@ -5,8 +5,9 @@
 //! It is Windows' own integrity levels. A program whose file is marked "low"
 //! runs as low, with all it starts, and what is low writes only to what is
 //! marked low: here the copy, its temporary folder and its caches. Everything
-//! else is "medium" without a mark. So every command is started by a copy of
-//! `cmd.exe` that is marked so. It waits for a word before it goes on, until it
+//! else is "medium" without a mark, on a drive that knows such marks: whether
+//! the ones that count do is tried ([`holds_not`]). So every command is
+//! started by a copy of `cmd.exe` that is marked so. It waits for a word before it goes on, until it
 //! is in a job that ends all of it: what one command leaves running could
 //! otherwise write in the copy of the next.
 //!
@@ -23,50 +24,106 @@ pub(super) fn cannot() -> Option<String> {
     SEEN.get_or_init(look).clone()
 }
 
-pub(super) fn look() -> Option<String> {
-    let tried = tried();
-    let why = tried.unwrap_or_else(|e| Some(e.to_string()))?;
+/// The same for work in the folder `bench` that must not change anything in
+/// `keep`, tried anew each time. Not every disk and folder knows such levels: a
+/// drive without Windows' rights (FAT, exFAT) does not, nor does another
+/// computer, which takes a command for the person.
+pub(super) fn holds_not(bench: &Path, keep: &[PathBuf]) -> Option<String> {
+    let tried = || {
+        let d = bench.join(format!("low-{}", random()?));
+        crate::repo::owner_dir(&d)?;
+        let r = tried_in(&d);
+        let _ = std::fs::remove_dir_all(&d);
+        r
+    };
+    let why = tried().unwrap_or_else(|e| Some(e.to_string()));
+    if let Some(why) = why {
+        return Some(format!(
+            "what the tests write cannot be held in {}, where they would run: {why}. {ELSEWHERE}, with --bench",
+            plain(bench).display()
+        ));
+    }
+    let d = crate::repo::scratch_dir("low").map_err(io::Error::other);
+    let found = d.and_then(|d| {
+        let r = keep.iter().find_map(|p| match writable(&d, p) {
+            Ok(false) => None,
+            Ok(true) => Some(Ok(p)),
+            Err(e) => Some(Err(e)),
+        });
+        let _ = std::fs::remove_dir_all(&d);
+        r.transpose()
+    });
+    match found {
+        Ok(None) => None,
+        Ok(Some(p)) => Some(format!(
+            "what the tests write cannot be held in {}: a command could write there all the same. {ELSEWHERE}",
+            plain(p).display()
+        )),
+        Err(e) => Some(format!("Windows' low integrity could not be tried: {e}")),
+    }
+}
+
+const ELSEWHERE: &str = "A drive without Windows' rights (FAT, exFAT) and another computer's folder do not keep these limits. Use a folder on a drive of this computer that does (NTFS)";
+
+fn look() -> Option<String> {
+    let tried = || {
+        let d = crate::repo::scratch_dir("low").map_err(io::Error::other)?;
+        let r = tried_in(&d);
+        let _ = std::fs::remove_dir_all(&d);
+        r
+    };
+    let why = tried().unwrap_or_else(|e| Some(e.to_string()))?;
     Some(format!("Windows' low integrity does not hold here: {why}"))
 }
 
 /// Has a command write where it may and where it may not.
-fn tried() -> io::Result<Option<String>> {
-    let d = crate::repo::scratch_dir("low").map_err(io::Error::other)?;
-    let r = tried_in(&d);
-    let _ = std::fs::remove_dir_all(&d);
-    r
-}
-
 fn tried_in(d: &Path) -> io::Result<Option<String>> {
     let (inside, outside) = (d.join("inside"), d.join("outside"));
     for d in [&inside, &outside] {
         std::fs::create_dir(d)?;
     }
     open(&inside)?;
-    let shown = plain(&outside).display().to_string();
-    // The second way in: Windows' file server on this computer, which does
-    // what it is asked as the person and not as low.
-    let mut ways = vec![shown.clone()];
-    if let Some((drive, rest)) = shown.split_once(":\\") {
-        ways.push(format!(r"\\localhost\{drive}$\{rest}"));
-        ways.push(format!(r"\\127.0.0.1\{drive}$\{rest}"));
-    }
     let mut c = shell(d, "echo x> tried")?;
     ended(c.current_dir(plain(&inside)))?;
-    if !inside.join("tried").exists() {
+    // What the tries below rely on: such a command does write where it may.
+    if !inside.join("tried").exists() || !writable(d, &inside)? {
         return Ok(Some("a command could not write to its own folder".into()));
     }
-    for (i, way) in ways.iter().enumerate() {
-        let mut c = shell(d, &format!("echo x> \"{way}\\tried{i}\""))?;
-        ended(c.current_dir(plain(&inside)))?;
-        if outside.join(format!("tried{i}")).exists() {
-            return Ok(Some(match i {
-                0 => "a command could write outside of its folder".into(),
-                _ => "a command could write outside of its folder through this computer's own file shares (run it from an account that is no administrator)".into(),
-            }));
+    if writable(d, &outside)? {
+        return Ok(Some("a command could write outside of its folder".into()));
+    }
+    // The second way in: Windows' file server on this computer, which does
+    // what it is asked as the person and not as low.
+    if let Some((drive, rest)) = plain(&outside).display().to_string().split_once(":\\") {
+        for host in ["localhost", "127.0.0.1"] {
+            if writable(d, Path::new(&format!(r"\\{host}\{drive}$\{rest}")))? {
+                return Ok(Some("a command could write outside of its folder through this computer's own file shares (run it from an account that is no administrator)".into()));
+            }
         }
     }
     Ok(None)
+}
+
+/// Whether a command that is held can make a file in the folder `at`. It is
+/// taken away again. `place` as for [`shell`].
+fn writable(place: &Path, at: &Path) -> io::Result<bool> {
+    let file = plain(at).join(format!("sc-tried-{}.txt", random()?));
+    // By a variable: a name with a `%` in it would be another one.
+    let mut c = shell(place, "echo x> \"%SC_TRIED%\"")?;
+    ended(c.env("SC_TRIED", &file).current_dir(plain(place)))?;
+    // Not `exists`: what cannot be looked at is not known to be held.
+    match std::fs::symlink_metadata(&file) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+        Ok(_) => {
+            let _ = std::fs::remove_file(&file);
+            Ok(true)
+        }
+    }
+}
+
+fn random() -> io::Result<String> {
+    crate::repo::random_hex(8).map_err(io::Error::other)
 }
 
 fn ended(c: &mut Command) -> io::Result<()> {
@@ -115,8 +172,11 @@ pub(super) fn open(d: &Path) -> io::Result<()> {
 /// programs do not know.
 pub(super) fn plain(p: &Path) -> PathBuf {
     match p.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
-        Some(s) if !s.starts_with("UNC") => s.into(),
-        _ => p.into(),
+        Some(s) => match s.strip_prefix(r"UNC\") {
+            Some(s) => format!(r"\\{s}").into(),
+            None => s.into(),
+        },
+        None => p.into(),
     }
 }
 
@@ -126,8 +186,7 @@ pub(super) fn plain(p: &Path) -> PathBuf {
 pub(super) fn shell(place: &Path, command: &str) -> io::Result<Command> {
     use std::os::windows::process::CommandExt;
     // A new one each time: what is marked low, an earlier command can change.
-    let n = crate::repo::random_hex(8).map_err(io::Error::other)?;
-    let to = plain(place).join(format!("cmd-{n}.exe"));
+    let to = plain(place).join(format!("cmd-{}.exe", random()?));
     std::fs::copy(system("cmd.exe"), &to)?;
     mark(&to, "low")?;
     let mut c = started::program(&to);

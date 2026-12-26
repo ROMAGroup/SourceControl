@@ -432,6 +432,12 @@ impl Lander {
             true => None,
             false => Some(walls(&hub, &bench_at, &opts, by)?),
         };
+        // Not every drive holds what is written, so it is tried on these.
+        if opts.writes_only
+            && let Some(why) = walls.as_ref().and_then(|w| w.no_longer())
+        {
+            return Err(RepoError::Usage(format!("--writes-only: {why}")));
+        }
         // A lander that was killed left the copies it was testing.
         let scratch = bench_at.join("copies");
         if scratch.exists() {
@@ -2096,7 +2102,7 @@ fn walls(hub: &Repo, bench: &Path, opts: &LanderOpts, by: &By) -> Result<crate::
         .map_or_else(std::env::current_exe, Ok)?;
     let walls = crate::boxed::Walls::new(to, by.clone(), me);
     Ok(match opts.writes_only {
-        true => walls.writes_only(),
+        true => walls.writes_only(bench, &closed),
         false => walls,
     })
 }

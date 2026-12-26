@@ -1219,7 +1219,7 @@ fn mutants(ctx: &AuditContext, timeout_secs: u64) -> (bool, Vec<AuditFinding>) {
         return (true, out);
     }
     let log = ctx.meta.beside("mutants-output.txt");
-    let home = ctx.meta.at.join("home");
+    let home = ctx.meta.beside("home");
     // A new copy for every run, removed after it.
     let run_in_copy =
         |broken: Option<(&str, &MutationSite)>, limit: Duration| -> Result<ChecksOutcome, String> {

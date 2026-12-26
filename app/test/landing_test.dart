@@ -134,7 +134,7 @@ void main() {
   ) async {
     final source = queued()..queueValue = parse((j) => j['writes_only'] = true);
     final app = await open(tester, source);
-    expect(find.textContaining('stops writes, not reads'), findsOneWidget);
+    expect(find.textContaining('It does not stop reads'), findsOneWidget);
     expect(find.textContaining('without a sandbox'), findsNothing);
     expect(app.dumpState()['writes_only'], isTrue);
   });
@@ -499,6 +499,20 @@ void main() {
       expect(dumped(app), isNot(contains(id)));
     }
     expect(at('remove'), findsOneWidget);
+    leave(
+      parse(
+        (j) => j['paused'] = {
+          'why': 'demo day',
+          'by': {'person': 'ann'},
+        },
+      ),
+      source,
+    );
+    await app.refresh();
+    await tester.pumpAndSettle();
+    expect(find.textContaining('demo day'), findsWidgets);
+    expect(at('resume'), findsNothing);
+    expect(dumped(app), isNot(contains('resume')));
   });
 
   testWidgets('stopping needs a reason and a line that moves', (tester) async {
@@ -730,7 +744,12 @@ void main() {
       await m.resume();
       expect((m.error, m.queue!.pausedWhy), (null, null));
 
-      await run(['queue', 'run', '--once', '--bench', '${dir.path}/bench']);
+      // Its check is the word above: it needs no sandbox, which not every
+      // computer has.
+      await run([
+        ...['queue', 'run', '--once', '--whole-computer'],
+        ...['--bench', '${dir.path}/bench'],
+      ]);
       await m.refresh();
       final e = m.queue!.recent.single;
       expect(e.title, 'new');
@@ -741,6 +760,16 @@ void main() {
       m.select(e.id);
       await m.remove();
       expect(m.error, isNull, reason: 'done ones cannot be taken out here');
+
+      // Bringing `main` to a branch brings the newest one, which is not here.
+      await run(['switch', 'main']);
+      await run(['switch', '-c', 'two']);
+      write('two.txt', 'two\n');
+      await run(['commit', '-m', 'two', '--person', 'tester']);
+      final landed = File('${repo.path}/new.txt');
+      expect(landed.existsSync(), isFalse);
+      expect(await CliLandingSource(sc).bring('main', 'two'), isTrue);
+      expect(landed.existsSync(), isTrue);
     },
     skip: Platform.environment['SC_BIN'] == null
         ? 'set SC_BIN to run against a real sc'

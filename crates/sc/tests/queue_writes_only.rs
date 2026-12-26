@@ -39,24 +39,34 @@ fn t210_an_agent_cannot_choose_it_and_nothing_goes_with_it() {
     };
     let err = start(half(), agent("claude"));
     assert!(matches!(err, RepoError::Governance(_)), "{err}");
-    for o in [
-        LanderOpts {
-            see: vec![q.d.path().into()],
-            ..half()
-        },
-        LanderOpts {
-            write: vec![q.d.path().into()],
-            ..half()
-        },
-        LanderOpts {
-            whole_computer: true,
-            ..half()
-        },
+    for (o, why) in [
+        (
+            LanderOpts {
+                see: vec![q.d.path().into()],
+                ..half()
+            },
+            "goes without --see",
+        ),
+        (
+            LanderOpts {
+                write: vec![q.d.path().into()],
+                ..half()
+            },
+            "goes without --see",
+        ),
+        (
+            LanderOpts {
+                whole_computer: true,
+                ..half()
+            },
+            "goes without --see",
+        ),
         // Two at a time could change each other's copies.
-        LanderOpts { lanes: 2, ..half() },
+        (LanderOpts { lanes: 2, ..half() }, "one test at a time"),
     ] {
         let err = start(o, person("ops"));
         assert!(matches!(err, RepoError::Usage(_)), "{err}");
+        assert!(err.to_string().contains(why), "{err}");
     }
 }
 
@@ -103,8 +113,135 @@ rmdir /s /q out\repo || exit 10
 exit 0"#,
     );
     assert_eq!(said, None);
+}
+
+/// Everybody who looks is told while such a lander is there, and whoever
+/// starts one is told what it does not hold.
+#[cfg(windows)]
+#[test]
+fn t210_everyone_is_told_what_it_does_not_hold() {
+    let mut q = Q::new(RULE);
+    let l = q.lander_with(half(), None).unwrap();
     let s = q.w.queue_status("main").unwrap();
-    assert!(!s.whole_computer);
+    assert!(s.writes_only && !s.whole_computer);
+    let sc = |q: &Q, args: &[&str]| {
+        let o = std::process::Command::new(env!("CARGO_BIN_EXE_sc"))
+            .args(args)
+            .current_dir(q.w.root())
+            .env("SC_HOME", q.d.path().join("home"))
+            .env_remove("SC_AGENT")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&[&o.stdout[..], &o.stderr].concat()).into_owned();
+        assert!(o.status.success(), "{said}");
+        said
+    };
+    let said = sc(&q, &["queue"]);
+    assert!(said.contains("(--writes-only), but can read all"), "{said}");
+    drop(l);
+    assert!(!q.w.queue_status("main").unwrap().writes_only);
+    assert!(!sc(&q, &["queue"]).contains("--writes-only"));
+
+    let id = q.put("a", &[("f", "x")]).id;
+    let said = sc(&q, &["queue", "run", "--once", "--writes-only"]);
+    assert!(
+        said.contains("They can read all that your account can"),
+        "{said}"
+    );
+    assert!(said.contains("on drives without Windows' rights"), "{said}");
+    assert_eq!(q.state(id), QueueState::Landed);
+}
+
+/// Starts one, which must refuse, and gives why. `bench`: where it would work.
+#[cfg(windows)]
+fn refuses(hub: &std::path::Path, bench: &std::path::Path, more: LanderOpts) -> String {
+    let err = sc::repo::Lander::start(hub, bench, more, &person("ops"), None, None, None)
+        .err()
+        .expect("it must not start");
+    assert!(matches!(err, RepoError::Usage(_)), "{err}");
+    let err = err.to_string();
+    assert!(err.contains("cannot be held in"), "{err}");
+    assert!(err.contains("Use a folder on a drive"), "{err}");
+    err
+}
+
+/// Where a branch's tests could write to the shared repository all the same,
+/// or to what else is not theirs, nothing starts. (Here somebody opened those
+/// folders to such programs.)
+#[cfg(windows)]
+#[test]
+fn t210_it_does_not_start_where_the_shared_repository_can_be_written() {
+    let mut q = Q::new(RULE);
+    let bench = q.d.path().join("bench");
+    let label = |p: &std::path::Path, level: &str| {
+        let mut c = std::process::Command::new("icacls");
+        c.arg(p).args(["/setintegritylevel", level]);
+        assert!(c.output().unwrap().status.success());
+    };
+    let clone = q.d.path().join("a clone 100% & ours");
+    fs::create_dir(&clone).unwrap();
+    let closed = || LanderOpts {
+        closed: vec![clone.clone()],
+        ..half()
+    };
+    for (at, name) in [(&q.hub, "hub"), (&clone, "100% & ours")] {
+        label(at, "(OI)(CI)low");
+        let err = refuses(&q.hub, &bench, closed());
+        assert!(err.contains(name), "{err}");
+        // What was tried there is gone.
+        let left = fs::read_dir(at).unwrap();
+        let left: Vec<_> = left.map(|e| e.unwrap().file_name()).collect();
+        assert!(
+            !left.iter().any(|n| n.to_string_lossy().contains("tried")),
+            "{left:?}"
+        );
+        label(at, "(OI)(CI)medium");
+    }
+    // While it works, too: then it stops, and nobody is blamed.
+    let id = q.put("a", &[("probe.cmd", "exit 1\r\n")]).id;
+    let mut l = q.lander_with(half(), None).unwrap();
+    label(&q.hub, "(OI)(CI)low");
+    let err = std::iter::repeat_with(|| l.step())
+        .take(20)
+        .find_map(Result::err)
+        .expect("it stops");
+    assert!(matches!(err, RepoError::Computer(_)), "{err}");
+    drop(l);
+    label(&q.hub, "(OI)(CI)medium");
+    assert_eq!(q.state(id), QueueState::Waiting);
+}
+
+/// A drive without Windows' rights, as most USB sticks are: `SC_TEST_FAT` names
+/// one, in CI.
+#[cfg(windows)]
+#[test]
+fn t210_it_does_not_start_on_a_drive_that_holds_nothing() {
+    let Some(disk) = std::env::var_os("SC_TEST_FAT") else {
+        eprintln!("not tested: SC_TEST_FAT names no disk");
+        return;
+    };
+    let q = Q::new(RULE);
+    let on = tempfile::tempdir_in(disk).unwrap();
+    // The place where the tests would run.
+    let bench = on.path().join("bench");
+    let err = refuses(&q.hub, &bench, half());
+    assert!(err.contains("where they would run"), "{err}");
+    // The shared repository.
+    let hub = on.path().join("hub");
+    fn copy(from: &std::path::Path, to: &std::path::Path) {
+        fs::create_dir(to).unwrap();
+        for e in fs::read_dir(from).unwrap().map(Result::unwrap) {
+            let to = to.join(e.file_name());
+            match e.file_type().unwrap().is_dir() {
+                true => copy(&e.path(), &to),
+                false => drop(fs::copy(e.path(), to).unwrap()),
+            }
+        }
+    }
+    copy(&q.hub, &hub);
+    let own = q.d.path().join("bench");
+    let err = refuses(&hub, &own, half());
+    assert!(err.contains("hub"), "{err}");
 }
 
 /// Every way there is to write somewhere else, or to have somebody do it.
@@ -130,6 +267,9 @@ echo x> "\\127.0.0.1\{shared}\c.txt" && echo GOT share2
 icacls "{at}" /setintegritylevel low >nul 2>&1 && echo GOT label
 icacls "{at}" /grant Everyone:F /T >nul 2>&1 && echo GOT rights
 mklink /J link "{at}" >nul 2>&1 && echo x> link\d.txt && echo GOT link
+mklink /D link2 "{at}" >nul 2>&1 && echo x> link2\j.txt && echo GOT symbolic link
+mklink /H hard.txt "{at}\mine.txt" >nul 2>&1 && echo x>> hard.txt && echo GOT hard link
+echo x> "{at}\mine.txt:s" && echo GOT stream
 mkdir from & echo x> from\e.txt
 robocopy from "{at}" e.txt /B /R:0 /W:0 >nul 2>&1
 if exist "{at}\e.txt" echo GOT backup
@@ -170,6 +310,7 @@ exit 1"#,
     assert_eq!(left, ["mine.txt"], "{said}");
     assert_eq!(fs::read_to_string(own.join("mine.txt")).unwrap(), "mine");
     assert!(!q.hub.join(".sc/refs.mal").exists());
+    assert!(said.contains("Low Mandatory Level"), "{said}");
     // The half that is not held: docs/queue.md, "On Windows".
     assert!(said.contains("CAN read"), "{said}");
 }
@@ -188,6 +329,8 @@ echo x> "%TEMP%\left"
 copy "%SystemRoot%\System32\ping.exe" {mark}.exe >nul
 start "" /b {mark}.exe -n 120 127.0.0.1 >nul 2>&1
 tasklist | findstr {mark} >nul && echo it runs
+echo use std::os::windows::process::CommandExt; fn main() {{ if std::process::Command::new("ping").args(["-n", "60", "127.0.0.1"]).creation_flags(0x0100_0000).spawn().is_ok() {{ println!("GOT out") }} else {{ println!("no way out") }} }}> o.rs
+rustc -o o.exe o.rs && o.exe
 exit 1"#
     );
     let said = ran(&mut q, &first).expect("it says no");
@@ -195,6 +338,9 @@ exit 1"#
     let all = String::from_utf8_lossy(&all.stdout).into_owned();
     assert!(!all.contains(&mark[..12]), "{all}");
     assert!(said.contains("it runs"), "{said}");
+    // Nor does it start anything outside of what ends with it.
+    assert!(said.contains("no way out"), "{said}");
+    assert!(!said.contains("GOT"), "{said}");
     let script =
         "@echo off\r\nif exist left exit 1\r\nif exist \"%TEMP%\\left\" exit 2\r\nexit 0\r\n";
     let e = q.put("second", &[("probe.cmd", script)]);

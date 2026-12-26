@@ -95,6 +95,7 @@ void main() {
           (agent, {'SC_AGENT': 'app'}),
         ]) {
           expect(scOf(m).environment, told);
+          expect(m.landing.agent, m == agent);
           for (final sc in [
             m.changes.source,
             m.agents.repo,

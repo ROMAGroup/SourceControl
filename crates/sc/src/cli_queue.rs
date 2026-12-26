@@ -438,7 +438,7 @@ fn lanes_here() -> usize {
 }
 
 /// Said at every start of one that holds only what is written.
-const HALF: &str = "note: the checks of every branch in line can change only their own copy, but they can read all that your account can, your keys and sign-ins too, and send it anywhere. Start a lander like this only where everyone who can put a branch in line may see that (docs/queue.md, \"On Windows\")";
+const HALF: &str = "note: the checks of every branch in line can change only their own copy and what is on other computers and on drives without Windows' rights (FAT, exFAT). They can read all that your account can, your keys and sign-ins too, and send it anywhere. Start a lander like this only where everyone who can put a branch in line may see that (docs/queue.md, \"On Windows\")";
 
 /// Works through the line until it is empty (`once`) or until stopped.
 fn work(mut lander: Lander, once: bool, json: bool, poll: Duration) -> Res {
@@ -656,7 +656,7 @@ fn print_status(s: &QueueStatus) {
     }
     if s.writes_only {
         println!(
-            "tests can change only their own copy (--writes-only), but can read all that whoever started the lander can, and send it anywhere"
+            "tests can change only their own copy, other computers and drives without Windows' rights (--writes-only), but can read all that whoever started the lander can, and send it anywhere"
         );
     }
     for t in &s.trying {
