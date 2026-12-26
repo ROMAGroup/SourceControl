@@ -29,7 +29,8 @@ mod details;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
-use std::time::Instant;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, PartialEq)]
 enum Outcome {
@@ -443,20 +444,20 @@ fn run_binaries(bins: Vec<TestBinary>, jobs: usize, each: usize) -> (usize, usiz
                 loop {
                     let next = queue.lock().unwrap().next();
                     let Some(bin) = next else { break };
-                    let out = binary_command(&bin, each).output();
+                    let ran = run_limited(&mut binary_command(&bin, each), LIMIT, LEFT);
                     let _held = print.lock().unwrap();
                     println!("     Running {} ({})", bin.target, bin.exe);
-                    match out {
-                        Ok(o) => {
-                            let text = String::from_utf8_lossy(&o.stdout);
-                            for line in text.lines() {
+                    match ran {
+                        Ok(r) => {
+                            for line in String::from_utf8_lossy(&r.out).lines() {
                                 println!("{line}");
                                 if filtered_to_nothing(line) {
                                     emptied.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 }
                             }
-                            eprint!("{}", String::from_utf8_lossy(&o.stderr));
-                            if !o.status.success() {
+                            eprint!("{}", String::from_utf8_lossy(&r.err));
+                            if let Some(why) = r.wrong {
+                                println!("{}: {why}", bin.target);
                                 failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             }
                         }
@@ -470,6 +471,73 @@ fn run_binaries(bins: Vec<TestBinary>, jobs: usize, each: usize) -> (usize, usiz
         }
     });
     (failed.into_inner(), emptied.into_inner())
+}
+
+/// A test binary that hangs would hold its whole part until CI cuts that off,
+/// and nothing it said would be seen. The slowest takes 15 minutes, on Windows.
+const LIMIT: Duration = Duration::from_secs(25 * 60);
+
+/// How long what it said may still come after it ended.
+const LEFT: Duration = Duration::from_secs(30);
+
+/// What a test binary did.
+struct Ran {
+    out: Vec<u8>,
+    err: Vec<u8>,
+    /// Why it counts as failed, if it does.
+    wrong: Option<String>,
+}
+
+/// Runs `c` for `limit` at most. What it said until then is kept: Rust's own
+/// test runner names each test that takes over a minute.
+fn run_limited(c: &mut Command, limit: Duration, left: Duration) -> std::io::Result<Ran> {
+    use std::sync::{Arc, Mutex};
+    type Said = Arc<Mutex<Vec<u8>>>;
+    fn read(mut from: impl std::io::Read + Send + 'static) -> (Said, JoinHandle<()>) {
+        let said = Said::default();
+        let to = said.clone();
+        let reads = std::thread::spawn(move || {
+            let mut part = [0; 8192];
+            while let Ok(n @ 1..) = from.read(&mut part) {
+                to.lock().unwrap().extend_from_slice(&part[..n]);
+            }
+        });
+        (said, reads)
+    }
+    c.stdin(Stdio::null());
+    let mut child = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let (out, out_ends) = read(child.stdout.take().expect("piped"));
+    let (err, err_ends) = read(child.stderr.take().expect("piped"));
+    let began = Instant::now();
+    let nap = || std::thread::sleep(Duration::from_millis(20));
+    let mut wrong = loop {
+        if let Some(status) = child.try_wait()? {
+            break (!status.success()).then(|| status.to_string());
+        }
+        if began.elapsed() >= limit {
+            child.kill()?;
+            child.wait()?;
+            break Some(format!(
+                "stopped after {} seconds. A test above that ran for over 60 seconds and has no result is the one that hangs",
+                limit.as_secs()
+            ));
+        }
+        nap();
+    };
+    // What a test started and left behind can hold these open for ever.
+    let ended = Instant::now();
+    while !(out_ends.is_finished() && err_ends.is_finished()) {
+        if ended.elapsed() >= left {
+            wrong.get_or_insert_with(|| {
+                "it ended, but a program that one of its tests started did not".into()
+            });
+            break;
+        }
+        nap();
+    }
+    let take = |s: &Said| std::mem::take(&mut *s.lock().unwrap());
+    let (out, err) = (take(&out), take(&err));
+    Ok(Ran { out, err, wrong })
 }
 
 /// The tests step's result from the binaries' counts, and what to tell the
@@ -1004,6 +1072,49 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    /// This test program, to do what `what` says.
+    fn myself(what: &str) -> super::Command {
+        let mut c = super::Command::new(std::env::current_exe().unwrap());
+        c.args(["--exact", "tests::is_started_by_others", "--nocapture"]);
+        c.env("XTASK_TEST_DOES", what);
+        c
+    }
+
+    #[test]
+    fn is_started_by_others() {
+        let wait = || std::thread::sleep(std::time::Duration::from_secs(40));
+        match std::env::var("XTASK_TEST_DOES").as_deref() {
+            Ok("hang") => {
+                println!("this one hangs");
+                wait();
+            }
+            Ok("fail") => panic!("this one fails"),
+            Ok("leave") => drop(myself("hang").spawn().unwrap()),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn a_test_binary_that_hangs_is_ended_and_what_it_said_is_kept() {
+        let limit = std::time::Duration::from_secs(5);
+        let run = |what| super::run_limited(&mut myself(what), limit, limit).unwrap();
+        let began = std::time::Instant::now();
+        let r = run("hang");
+        assert!(began.elapsed().as_secs() < 30);
+        assert!(String::from_utf8_lossy(&r.out).contains("this one hangs"));
+        assert!(r.wrong.unwrap().starts_with("stopped after 5 seconds"));
+        let r = run("fail");
+        assert!(String::from_utf8_lossy(&r.err).contains("this one fails"));
+        assert!(!r.wrong.unwrap().contains("stopped"));
+        let r = run("nothing");
+        assert!(r.wrong.is_none());
+        assert!(String::from_utf8_lossy(&r.out).contains("1 passed"));
+        // It ends itself, but what it started holds its output open.
+        let r = run("leave");
+        assert!(began.elapsed().as_secs() < 50);
+        assert!(r.wrong.unwrap().contains("one of its tests started"));
+    }
+
     #[test]
     fn test_binaries_reads_cargo_json() {
         let json = concat!(
