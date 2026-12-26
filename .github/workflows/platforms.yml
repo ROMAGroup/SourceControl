@@ -13,10 +13,24 @@ on:
   schedule:
     - cron: "17 7 * * *"
   workflow_dispatch:
+    inputs:
+      only:
+        description: Everything, or only the installers
+        type: choice
+        options: [everything, installers]
+        default: everything
+      give_to:
+        description: >-
+          To get the installers: your public certificate (packaging/README.md).
+          They are encrypted for it, because anyone with a GitHub account can
+          download what a run of a public repository keeps.
+        type: string
+        default: ""
 permissions:
   contents: read
 jobs:
   test:
+    if: inputs.only != 'installers'
     strategy:
       fail-fast: false
       matrix:
@@ -95,6 +109,7 @@ jobs:
   app:
     # The desktop program itself: build it, start it on a real repository and
     # read what it shows. Its tests run on every PR (ci.yml).
+    if: inputs.only != 'installers'
     strategy:
       fail-fast: false
       matrix:
@@ -198,3 +213,82 @@ jobs:
           echo "idle memory: $mb MB"
           # No Flutter window is that small: under 50 it is not the app's.
           [ "$mb" -gt 50 ] && [ "$mb" -lt 280 ]
+  installer:
+    # What people install (packaging/README.md): built, then installed, updated,
+    # broken and removed by a person without admin rights on a clean system.
+    # Nothing is published or kept, except encrypted for who asked for it.
+    name: installer (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            file: windows/flutter_windows_3.50.3-stable.zip
+            sha256: 83e0f5179acbef95a2f01db609753820296834fb7b4e15907a425726fb9963b3
+          - os: ubuntu-latest
+            file: linux/flutter_linux_3.50.3-stable.tar.xz
+            sha256: 2e33e549e2dc61593bad95296ca55da2bae072c2d84e9c010d80a982037364ce
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # the version counts commits
+      - name: Flutter SDK
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL -o sdk "https://storage.googleapis.com/flutter_infra_release/releases/stable/${{ matrix.file }}"
+          echo "${{ matrix.sha256 }}  sdk" | sha256sum -c -
+          case "${{ matrix.file }}" in
+            *.zip) /c/Windows/System32/tar.exe -xf sdk ;;
+            *) tar -xf sdk ;;
+          esac
+          echo "$PWD/flutter/bin" >> "$GITHUB_PATH"
+      - run: rustup toolchain install --no-self-update # the version in rust-toolchain.toml
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ hashFiles('Cargo.toml') }}
+          workspaces: |
+            .
+            . -> target/box
+      - run: flutter config --no-analytics
+      - name: Lint the scripts
+        if: runner.os == 'Linux'
+        run: shellcheck -S warning packaging/*.sh packaging/*/*.sh
+      - name: Build it
+        run: bash packaging/${{ runner.os == 'Linux' && 'linux/box.sh' || 'build.sh' }}
+      - name: Install, update, break and remove it (Windows)
+        if: runner.os == 'Windows'
+        run: bash packaging/test/windows.sh target/installer/*.msi target/installer/files
+      - name: Install, update, break and remove it (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          failed=0
+          for image in ubuntu:22.04 debian:13 fedora:43 bare:debian:13; do
+            echo "::group::$image"
+            bash packaging/test/linux-clean.sh "$image" target/installer/*.run target/installer/files || failed=1
+            echo "::endgroup::"
+          done
+          exit $failed
+      - name: Encrypt it for who asked
+        if: inputs.give_to != ''
+        env:
+          GIVE_TO: ${{ inputs.give_to }}
+        run: |
+          mkdir give
+          cd target/installer
+          echo "$GIVE_TO" | base64 -d > ../give-to.crt
+          for f in *.msi *.run; do
+            [ -f "$f" ] || continue
+            openssl cms -encrypt -binary -stream -aes-256-cbc -outform DER -in "$f" -out "../../give/$f.enc" ../give-to.crt
+          done
+      - uses: actions/upload-artifact@v7
+        if: inputs.give_to != ''
+        with:
+          name: installer-${{ runner.os }}
+          path: give/*.enc
+          if-no-files-found: error
+          retention-days: 1

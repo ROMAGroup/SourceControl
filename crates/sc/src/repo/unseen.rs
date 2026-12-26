@@ -84,6 +84,65 @@ impl Repo {
         Ok(())
     }
 
+    /// Whether nobody changed a private file on either side of a merge, and
+    /// they never came to this folder, nor can `v` bring them all: then nothing
+    /// in it is about them, however many of their lists somebody with the key
+    /// left here.
+    pub(super) fn alike_and_away(
+        &self,
+        ours: &str,
+        theirs: &str,
+        base: Option<&str>,
+        v: Option<&Vault>,
+    ) -> Result<bool> {
+        let token = self.read_commit(ours)?.private;
+        for id in base.into_iter().chain([theirs]) {
+            if self.read_commit(id)?.private != token {
+                return Ok(false);
+            }
+        }
+        if !self.lacks_private()? {
+            return Ok(false);
+        }
+        Ok(match self.lists(&[ours, theirs], v)?.swap_remove(0) {
+            Some(files) => !self.beyond(files.values(), v)?.is_empty(),
+            None => true,
+        })
+    }
+
+    /// Whether these `conflicts` of a merge are all about public files, and
+    /// whoever settles them can end the merge without the key. `o`, `t`: the
+    /// files of ours and theirs, as far as they are known.
+    ///
+    /// A side that lacks such a file, and changed private ones, may have made
+    /// it private: that is not told from deleted. And of two sides that both
+    /// changed private files, no commit without the key keeps both.
+    pub(super) fn told_in_public(
+        &self,
+        ours: &str,
+        theirs: &str,
+        base: Option<&str>,
+        conflicts: &[Conflict],
+        [o, t]: [&Snapshot; 2],
+    ) -> Result<bool> {
+        let had = match base {
+            Some(base) => self.read_commit(base)?.private,
+            None => None,
+        };
+        let ours = self.read_commit(ours)?.private;
+        let theirs = self.read_commit(theirs)?.private;
+        if ours != had && theirs != had && ours != theirs {
+            return Ok(false);
+        }
+        let public = |side: &Snapshot, same: bool, path: &str| match side.get(path) {
+            Some(e) => e.class == Class::Public,
+            None => same,
+        };
+        Ok(conflicts
+            .iter()
+            .all(|c| public(o, ours == had, &c.path) && public(t, theirs == had, &c.path)))
+    }
+
     /// In a merge where the private files of both `sides` are known, and those
     /// of `base`, where the two parted, are not: the files of which nothing
     /// tells whether one side deleted them or the other added them.
@@ -399,7 +458,8 @@ impl Repo {
         self.dir.join("local").join("private-missing")
     }
 
-    /// `None`: a note as `sc` made it before, of the current commit only.
+    /// `None`: a note as `sc` made it before, of the current commit only, or
+    /// one that is damaged.
     fn never_came(&self) -> Option<BTreeSet<String>> {
         let raw = match read_capped(&self.lacking_path(), MAX_META) {
             Ok(raw) if raw.is_empty() => return None,
@@ -408,8 +468,12 @@ impl Repo {
             // Taken for all of them: then nothing is.
             Err(_) => return None,
         };
-        let lines = String::from_utf8_lossy(&raw);
-        Some(lines.lines().map(String::from).collect())
+        // One that is not whole says nothing of what it lacks.
+        let text = String::from_utf8(raw).ok()?;
+        let lines = text.strip_suffix('\n')?.split('\n');
+        lines
+            .map(|t| sealed::is_token(t).then(|| t.to_string()))
+            .collect()
     }
 
     fn head_token(&self) -> Result<Option<String>> {
@@ -528,22 +592,64 @@ mod tests {
     use super::*;
     use crate::crypto::Key;
 
+    /// The files at `at`, and in the folders below it, that make a commit:
+    /// once for each place in them.
+    fn makers(at: &Path) -> Vec<String> {
+        if at.is_dir() {
+            let all = fs::read_dir(at).unwrap();
+            return all.flat_map(|e| makers(&e.unwrap().path())).collect();
+        }
+        // (Git on Windows gives a checkout CRLF.)
+        let text = fs::read_to_string(at).unwrap().replace("\r\n", "\n");
+        let text = text.split("\n#[cfg(test)]\n").next().unwrap();
+        let name = at.file_name().unwrap().to_str().unwrap();
+        vec![name.to_owned(); text.matches(" framed(\"commit\"").count()]
+    }
+
     /// Every commit is made by [`Repo::new_commit`], or nothing asks.
     #[test]
     fn a_commit_is_made_in_one_place() {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut made = Vec::new();
-        let all = fs::read_dir(src.join("repo")).unwrap();
-        let all = all.map(|e| e.unwrap().path()).chain([src.join("repo.rs")]);
-        for file in all {
-            // (Git on Windows gives a checkout CRLF.)
-            let text = fs::read_to_string(&file).unwrap().replace("\r\n", "\n");
-            let text = text.split("\n#[cfg(test)]\n").next().unwrap();
-            for _ in 0..text.matches(" framed(\"commit\"").count() {
-                made.push(file.file_name().unwrap().to_owned());
-            }
-        }
+        let made = [src.join("repo"), src.join("repo.rs")];
+        let made: Vec<_> = made.iter().flat_map(|p| makers(p)).collect();
         assert_eq!(made, ["unseen.rs"]);
+
+        // A second one is seen, also in a folder of its own.
+        let d = tempfile::tempdir().unwrap();
+        let below = d.path().join("lander/deeper");
+        fs::create_dir_all(&below).unwrap();
+        let made = "let c = framed(\"commit\", &raw);\n";
+        fs::write(d.path().join("one.rs"), made).unwrap();
+        fs::write(below.join("two.rs"), made).unwrap();
+        fs::write(below.join("no.rs"), format!("\n#[cfg(test)]\n{made}")).unwrap();
+        let mut made = makers(d.path());
+        made.sort();
+        assert_eq!(made, ["one.rs", "two.rs"]);
+    }
+
+    /// Of two notes, cut off anywhere or written over, only what is whole says
+    /// something. (Cut off between two of them it looks whole.)
+    #[test]
+    fn a_note_that_is_not_whole_says_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let r = Repo::init(d.path()).unwrap();
+        let [a, b] = ["a", "b"].map(|t| t.repeat(32));
+        let whole = format!("{a}\n{b}\n");
+        r.write_never_came(&[a.clone(), b.clone()].into()).unwrap();
+        let read = |text: &[u8]| {
+            fs::write(r.lacking_path(), text).unwrap();
+            r.never_came()
+        };
+        assert_eq!(fs::read(r.lacking_path()).unwrap(), whole.as_bytes());
+        for n in 0..whole.len() {
+            let has = (n == 33).then(|| BTreeSet::from([a.clone()]));
+            assert_eq!(read(&whole.as_bytes()[..n]), has, "{n}");
+        }
+        assert_eq!(read(&vec![0; whole.len()]), None);
+        assert_eq!(read(format!("{a}\n\0\0\n").as_bytes()), None);
+        assert_eq!(read(whole.as_bytes()), Some(BTreeSet::from([a, b])));
+        fs::remove_file(r.lacking_path()).unwrap();
+        assert_eq!(r.never_came(), Some(BTreeSet::new()));
     }
 
     /// base, ours and theirs, each with these private files, and what a merge

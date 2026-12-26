@@ -74,6 +74,12 @@ Working offline version control with business controls; no server yet.
 
 Not built yet: sync over the network, and the rest of [BUILD.md](BUILD.md).
 
+## Install
+An installer for Windows and one for Linux put the app and `sc` on a computer,
+without admin rights: [packaging/README.md](packaging/README.md). On Windows the
+command is `sctl`, because plain `sc` is a program of Windows. Nothing is
+published yet, so build them or have CI do it.
+
 ## Try it
 ```sh
 cargo install --path crates/sc                   # puts `sc` on your PATH
