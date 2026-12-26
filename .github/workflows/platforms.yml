@@ -68,6 +68,17 @@ jobs:
           icacls $own /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "${env:USERNAME}:(OI)(CI)F"
           if ($LASTEXITCODE) { exit 1 }
           "TEMP=$own", "TMP=$own" >> $env:GITHUB_ENV
+      # `localhost` is ::1 first and then 127.0.0.1, where the tests' hosts
+      # listen. Windows takes two seconds to say that nobody listens at an
+      # address, and the tests connect hundreds of times.
+      - name: localhost is 127.0.0.1
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          Add-Content "$env:SystemRoot\System32\drivers\etc\hosts" "`n127.0.0.1 localhost"
+          Clear-DnsClientCache
+          $a = [Net.Dns]::GetHostAddresses('localhost') | ForEach-Object ToString
+          if ("$a" -ne '127.0.0.1') { throw "localhost is $a" }
       # A disk without permissions, as most USB sticks are (threat T456).
       - name: A FAT disk
         if: matrix.os == 'windows-latest'
