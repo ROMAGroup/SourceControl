@@ -4,19 +4,26 @@ import 'dart:async';
 
 import 'code_source.dart';
 import 'editors.dart';
+import 'language_model.dart';
 import 'model.dart';
 import 'sc_source.dart';
 
 /// A file that is open, with what was typed into it.
 class Doc {
-  Doc(this.path, this.hash, String text, {this.windows = false})
-    : text = text,
-      saved = text;
+  Doc(
+    this.path,
+    this.hash,
+    String text, {
+    this.windows = false,
+    this.outside = false,
+  }) : text = text,
+       saved = text;
 
   /// One that was not saved when the app ended. What is on disk is not known
   /// before it is read.
   Doc.back(this.path, this.hash, this.text, {this.windows = false})
-    : saved = null;
+    : saved = null,
+      outside = false;
   final String path;
 
   /// The state of the file this started from; `new`: there is none yet.
@@ -28,6 +35,10 @@ class Doc {
 
   /// Its lines end the way Windows ends them, and will again when saved.
   bool windows;
+
+  /// Not a file of the project, such as one of the language's own library:
+  /// only to be read.
+  final bool outside;
 
   /// The file changed on disk since; saving would run over that.
   bool moved = false;
@@ -116,6 +127,15 @@ class CodeModel extends ScreenModel {
   /// Cursors, and finding in the file on screen.
   late final editors = Editors(this, emit: emit);
 
+  /// Errors, and what names in the code are.
+  late final language = Languages(this, source.language, emit: emit);
+
+  @override
+  void changed() {
+    super.changed();
+    language.follow();
+  }
+
   static String fileId(String p) => 'file:$p';
   static String folderId(String p) => 'folder:$p';
   static String openId(String p) => 'open:$p';
@@ -151,6 +171,7 @@ class CodeModel extends ScreenModel {
   @override
   void dispose() {
     _gone = true;
+    language.dispose();
     editors.dispose();
     super.dispose();
   }
@@ -175,6 +196,7 @@ class CodeModel extends ScreenModel {
     for (final d in docs.values.toList()) {
       await _look(d);
     }
+    language.disk();
     if (job case final now?) {
       final newer = j.where((x) => x.id == now.id).firstOrNull;
       // One we follow tells by itself.
@@ -187,7 +209,7 @@ class CodeModel extends ScreenModel {
   /// Takes over what happened to an open file on disk, unless something was
   /// typed into it.
   Future<void> _look(Doc d) async {
-    if (d.hash == 'new' && d.saved != null || d.writes > 0) return;
+    if (d.outside || d.hash == 'new' && d.saved != null || d.writes > 0) return;
     final at = d.at;
     final FileText? now;
     try {
@@ -337,6 +359,18 @@ class CodeModel extends ScreenModel {
     });
   }
 
+  /// Shows a file that is not the project's, to be read.
+  void showOutside(String path, String text) {
+    docs.putIfAbsent(
+      path,
+      () => Doc(path, '', text.replaceAll('\r\n', '\n'), outside: true),
+    );
+    current = path;
+    line = null;
+    sureDelete = false;
+    changed();
+  }
+
   void create() {
     final p = find.trim();
     if (!canCreate) return;
@@ -358,7 +392,7 @@ class CodeModel extends ScreenModel {
 
   void type(String text) {
     final d = doc;
-    if (d == null || d.text == text) return;
+    if (d == null || d.outside || d.text == text) return;
     d.text = text;
     d.at++;
     sureDelete = false;
@@ -414,6 +448,7 @@ class CodeModel extends ScreenModel {
       ..saved = text
       ..at += 1
       ..moved = false;
+    language.saved(d.path);
     if (!files.any((f) => f.path == d.path)) {
       _made++;
       files = await source.files();
@@ -465,7 +500,7 @@ class CodeModel extends ScreenModel {
 
   Future<void> delete() async {
     final d = doc;
-    if (d == null || d.hash == 'new') return;
+    if (d == null || d.hash == 'new' || d.outside) return;
     emit('action', {'id': 'delete', 'path': d.path, 'sure': sureDelete});
     if (!sureDelete) {
       sureDelete = true;
@@ -661,18 +696,22 @@ class CodeModel extends ScreenModel {
           x.dirty ? '${x.path}, not saved' : x.path,
         ),
       if (d != null) ...[
-        Control('save', 'button', 'Save', enabled: d.dirty && !d.moved),
-        Control('revert', 'button', 'Undo all', enabled: d.dirty || d.moved),
+        if (!d.outside) ...[
+          Control('save', 'button', 'Save', enabled: d.dirty && !d.moved),
+          Control('revert', 'button', 'Undo all', enabled: d.dirty || d.moved),
+        ],
         if (d.moved) const Control('overwrite', 'button', 'Save anyway'),
         Control('close', 'button', 'Close', enabled: !d.dirty),
-        Control(
-          'delete',
-          'button',
-          sureDelete ? 'Press again to delete' : 'Delete',
-          enabled: d.hash != 'new',
-        ),
+        if (!d.outside)
+          Control(
+            'delete',
+            'button',
+            sureDelete ? 'Press again to delete' : 'Delete',
+            enabled: d.hash != 'new',
+          ),
         Control('editor', 'textfield', 'Text of ${d.path}'),
         ...editors.controls(),
+        ...language.controls(),
       ],
       for (final t in buttons) Control(taskId(t), 'button', t),
       const Control('command', 'textfield', 'Command'),
@@ -706,6 +745,7 @@ class CodeModel extends ScreenModel {
     'current': current,
     'line': line?.$1,
     'editor': editors.dump(),
+    'language': language.dump(),
     'jobs': [
       for (final j in jobs)
         {
