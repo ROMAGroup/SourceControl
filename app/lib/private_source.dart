@@ -52,6 +52,7 @@ class PrivateStatus {
     required this.vault,
     this.forAgent = false,
     this.why,
+    this.keyIsLink = false,
     this.named = false,
     this.folder,
     this.keyFile,
@@ -76,6 +77,7 @@ class PrivateStatus {
       forAgent: j['for_agent']! as bool,
       vault: VaultState.of(v['state']! as String),
       why: v['why'] as String?,
+      keyIsLink: v['key_is_link'] as bool? ?? false,
       named: v['named_by_environment'] as bool? ?? false,
       folder: v['folder'] as String?,
       keyFile: v['key_file'] as String?,
@@ -97,6 +99,10 @@ class PrivateStatus {
 
   /// Why the vault does not open.
   final String? why;
+
+  /// That is because the key file is only a link: nothing is lost, and [why]
+  /// says what to do.
+  final bool keyIsLink;
 
   /// The environment names a vault of its own, which is not changed here.
   final bool named;

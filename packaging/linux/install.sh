@@ -209,7 +209,8 @@ install_it() {
     echo 'Comment=Version control for people and AI agents'
     # What the format asks for: quoted, with a backslash before these.
     printf 'Exec="%s"\n' "$(printf %s "$app/sourcecontrol" | sed -e 's/["`$\\]/\\\\&/g' -e 's/%/%%/g')"
-    echo 'Icon=applications-development'
+    # The one its window has, from the program's own folder: nothing more to remove.
+    printf 'Icon=%s\n' "$(printf %s "$app/data/icon.png" | sed 's/\\/\\\\/g')"
     echo 'Categories=Development;RevisionControl;'
     echo 'Terminal=false'
     echo 'StartupWMClass=roma.sourcecontrol'

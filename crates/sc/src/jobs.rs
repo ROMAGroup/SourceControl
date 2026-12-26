@@ -9,6 +9,7 @@
 //! |---|---|
 //! | `job.json` | What was run, for whom, and how it ended |
 //! | `output.log` | All it printed, with the values of secrets hidden |
+//! | `made.json` | What Cargo printed for the debugger, which the log leaves out |
 //! | `lock` | Held for as long as someone watches over it |
 //! | `stop` | Asks whoever watches over it to end it |
 //!
@@ -180,6 +181,9 @@ pub struct Spec {
     /// It may read this program's own input ([`run`] only). Never for a
     /// server that is spoken to over that.
     pub typed: bool,
+    /// What Cargo prints for a program (`--message-format=json...`) goes to
+    /// [`made_path`], and not among what people read.
+    pub cargo: bool,
 }
 
 /// What only the program that watches over a job needs to know. Deleted
@@ -191,6 +195,7 @@ struct Extra {
     env: BTreeMap<String, String>,
     base: Option<PathBuf>,
     limits: Option<PathBuf>,
+    cargo: bool,
 }
 
 fn now_ms() -> u64 {
@@ -400,7 +405,11 @@ fn new(s: &Spec) -> Result<Job> {
         env: s.env.clone(),
         base: s.base.clone(),
         limits: s.limits.clone(),
+        cargo: s.cargo,
     };
+    if s.cargo {
+        env::write_private(&d.join("made.json"), b"")?;
+    }
     let raw = serde_json::to_vec(&extra).map_err(io::Error::other)?;
     env::write_private(&d.join("extra.json"), &raw)?;
     Ok(j)
@@ -677,7 +686,7 @@ fn go(
             }
         }
     });
-    let mut log = Log::open(&d.join("output.log"))?;
+    let mut log = Logs::open(d, extra.cargo)?;
     let mut text = Stream::new(&hide);
     let begun = Instant::now();
     let limit = j.limit.map(Duration::from_secs_f64);
@@ -816,6 +825,61 @@ impl Log {
     }
 }
 
+/// How each line begins that Cargo prints for a program.
+const FOR_PROGRAMS: &[u8] = b"{\"reason\"";
+
+/// The log of a job, and beside it what Cargo printed for a program.
+struct Logs {
+    log: Log,
+    made: Option<Log>,
+    /// The beginning of a line, until it is known whose it is.
+    held: Vec<u8>,
+    /// In the middle of a line, and whether that is one for a program.
+    within: Option<bool>,
+}
+
+impl Logs {
+    fn open(d: &Path, cargo: bool) -> io::Result<Logs> {
+        let made = cargo.then(|| Log::open(&d.join("made.json"))).transpose()?;
+        Ok(Logs {
+            log: Log::open(&d.join("output.log"))?,
+            made,
+            held: vec![],
+            within: None,
+        })
+    }
+    fn add(&mut self, mut b: &[u8]) -> io::Result<()> {
+        let Some(made) = &mut self.made else {
+            return self.log.add(b);
+        };
+        while !b.is_empty() {
+            let end = b
+                .iter()
+                .position(|x| *x == b'\n')
+                .map_or(b.len(), |i| i + 1);
+            let (now, later) = b.split_at(end);
+            b = later;
+            self.held.extend(now);
+            let whole = now.ends_with(b"\n");
+            let made_for = match self.within {
+                Some(w) => w,
+                None if self.held.starts_with(FOR_PROGRAMS) => true,
+                None if !whole && FOR_PROGRAMS.starts_with(&self.held) => continue,
+                None => false,
+            };
+            let to = if made_for { &mut *made } else { &mut self.log };
+            to.add(&std::mem::take(&mut self.held))?;
+            self.within = (!whole).then_some(made_for);
+        }
+        Ok(())
+    }
+    fn end(&mut self) -> io::Result<()> {
+        self.log.add(&std::mem::take(&mut self.held))?;
+        self.made.as_mut().map_or(Ok(()), Log::end)?;
+        self.log.end()
+    }
+}
+
 /// What the `sc` inside a sandbox does (`boxed`).
 pub fn inside() -> io::Result<std::process::ExitCode> {
     boxed::inside()
@@ -943,6 +1007,11 @@ pub fn log(id: &str, from: Option<u64>, max: usize) -> Result<Piece> {
     })
 }
 
+/// Where a job of [`Spec::cargo`] has what Cargo printed for a program.
+pub fn made_path(id: &str) -> Result<PathBuf> {
+    Ok(dir_of(id)?.join("made.json"))
+}
+
 /// What a failed job printed, for whoever has to mend it: its end, and
 /// before that the lines above it that speak of errors.
 pub fn failure_text(id: &str, max: usize) -> Result<String> {
@@ -1028,6 +1097,31 @@ mod tests {
             &t[..60]
         );
         assert!(t.ends_with("the end"));
+    }
+
+    #[test]
+    fn what_cargo_says_for_a_program_is_kept_apart() {
+        let all = "a\n{\"reason\":\"x\",\"é\":1}\n {\"reason\"}\n{\"rea\n{\"reason\":2}\nb {\"reason\"\n{\"rea";
+        for size in 1..all.len() {
+            let d = tempfile::tempdir().unwrap();
+            for n in ["output.log", "made.json"] {
+                fs::write(d.path().join(n), "").unwrap();
+            }
+            let mut l = Logs::open(d.path(), true).unwrap();
+            for b in all.as_bytes().chunks(size) {
+                l.add(b).unwrap();
+            }
+            l.end().unwrap();
+            let of = |n| fs::read_to_string(d.path().join(n)).unwrap();
+            assert_eq!(
+                of("made.json"),
+                "{\"reason\":\"x\",\"é\":1}\n{\"reason\":2}\n"
+            );
+            assert_eq!(
+                of("output.log"),
+                "a\n {\"reason\"}\n{\"rea\nb {\"reason\"\n{\"rea"
+            );
+        }
     }
 
     #[test]

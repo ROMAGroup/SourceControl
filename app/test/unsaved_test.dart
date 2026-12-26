@@ -71,6 +71,13 @@ class _Kept implements Keeper {
     return await held?.future ?? true;
   }
 
+  final stopped = <String, String>{};
+  @override
+  Future<String> stops(String folder) async => stopped[folder] ?? '';
+  @override
+  Future<void> keepStops(String folder, String stops) async =>
+      stopped[folder] = stops;
+
   /// Of windows that are gone.
   List<Left> others = [];
   bool forgets = true;
@@ -332,6 +339,56 @@ void main() {
       expect(again.code.notice, isNot(contains('is back')));
       await tester.pump(const Duration(seconds: 2));
     });
+  });
+
+  testWidgets('the lines to stop at are kept for each repository', (
+    tester,
+  ) async {
+    List<(String, int, String)> of(AppModel m) => [
+      for (final (p, s) in m.code.debug.all) (p, s.line, s.when),
+    ];
+    var m = await start(tester);
+    await m.code.open('a.txt');
+    m.code.debug.toggle(('a.txt', 1));
+    m.code.debug.when('n > 2');
+    await tester.pump(const Duration(milliseconds: 1100));
+    // They go along with what is typed above them.
+    m.code.type('new\none\n');
+    await tester.pump(const Duration(milliseconds: 1100));
+    const two = ('a.txt', 2, 'n > 2');
+    expect(of(m), [two]);
+
+    // Another one has its own; the first ones are there on the way back,
+    // also those that were set a moment before.
+    m.code.debug.toggle(('b.txt', 1));
+    await m.goTo('/games/two');
+    await tester.pumpAndSettle();
+    expect(of(m), isEmpty);
+    await m.goTo('/games/one');
+    await tester.pumpAndSettle();
+    expect(of(m), [two, ('b.txt', 1, '')]);
+    m.code.debug.drop('b.txt', 1);
+    await m.goTo('/games/one');
+    await tester.pumpAndSettle();
+    expect(of(m), [two]);
+
+    // The app is closed at once, and starts again.
+    m.code.debug.toggle(('b.txt', 1));
+    unawaited(m.mayClose());
+    await tester.pumpAndSettle();
+    m = await start(tester);
+    expect(of(m), [two, ('b.txt', 1, '')]);
+    expect(m.code.debug.state, isNull, reason: 'nothing starts by itself');
+    // Nothing else is new now.
+    await tester.pump(const Duration(milliseconds: 1100));
+    for (final (p, s) in m.code.debug.all) {
+      m.code.debug.drop(p, s.line);
+    }
+    await tester.pump(const Duration(milliseconds: 1100));
+    expect(kept.stopped['/games/one'], '');
+    kept.stopped['/games/one'] = '{"a.txt": [{"line": "x"}]}';
+    expect(of(await start(tester)), isEmpty, reason: 'damaged');
+    await tester.pump(const Duration(milliseconds: 1100));
   });
 
   testWidgets('kept at once when another repository is opened', (tester) async {
@@ -916,6 +973,25 @@ void main() {
       expect(kept.last['/games/one']!.message, 'first second third');
     });
 
+    testWidgets('and what is typed during the last write of all', (
+      tester,
+    ) async {
+      final m = await start(tester);
+      final held = kept.held = Completer<bool>();
+      m.changes.typeMessage('first');
+      await tester.pump(const Duration(milliseconds: 1100));
+      bool? may;
+      unawaited(m.mayClose().then((x) => may = x));
+      // It has nothing new to give, and only waits.
+      await tester.pump(const Duration(milliseconds: 50));
+      m.changes.typeMessage('first second');
+      kept.held = null;
+      held.complete(true);
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(may, isTrue);
+      expect(kept.last['/games/one']!.message, 'first second');
+    });
+
     for (final later in [true, false]) {
       testWidgets('saves nothing away that another could not keep: $later', (
         tester,
@@ -1419,6 +1495,69 @@ void main() {
       await b.close();
     }, testOn: '!windows');
 
+    test(
+      'the lines to stop at are beside it, and no text that waits',
+      () async {
+        final a = DiskKeeper.of(home.path)!;
+        final dir = Directory('${home.path}/app-unsaved');
+        List<File> files() => [
+          for (final f in dir.listSync())
+            if (f.path.endsWith('.stops')) f as File,
+        ];
+        expect(await a.stops('/one'), '');
+        await a.keepStops('/one', 'x');
+        expect(dir.existsSync(), isFalse, reason: 'nobody closed it yet');
+        await a.claim('/one');
+        await a.keepStops('/one', 'x');
+        await a.keepStops('/one', 'xy');
+        expect((await a.stops('/one'), await a.stops('/two')), ('xy', ''));
+        await a.close();
+        final b = DiskKeeper.of(home.path)!;
+        expect(await b.left(), isEmpty);
+        expect(await b.claim('/one'), isNull);
+        expect(await b.stops('/one'), 'xy');
+        final f = files().single;
+        final had = f.readAsStringSync();
+        for (final bad in ['{', had.replaceFirst('/one', '/two')]) {
+          f.writeAsStringSync(bad);
+          expect(await b.stops('/one'), '');
+        }
+        // An app that was killed while it wrote left another.
+        files().single.copySync('${files().single.path}.new');
+        await b.keepStops('/one', '');
+        expect(dir.listSync().where((f) => f.path.contains('.stops')), isEmpty);
+        // Those of a repository that is gone go with time.
+        final here = home.path;
+        for (final of in ['/one', here]) {
+          await b.claim(of);
+          await b.keepStops(of, 'x');
+        }
+        await b.left();
+        expect(files(), hasLength(2));
+        for (final f in files()) {
+          f.setLastModifiedSync(
+            DateTime.now().subtract(const Duration(days: 31)),
+          );
+        }
+        await b.left();
+        expect(files(), hasLength(1));
+        expect(await b.stops(here), 'x');
+        // It was seen now, which the next time counts from. One that is
+        // being written in another window stays.
+        final half = File('${files().single.path}.new')..writeAsStringSync('{');
+        files().single.setLastModifiedSync(
+          DateTime.now().subtract(const Duration(days: 29)),
+        );
+        await b.left();
+        expect(half.existsSync(), isTrue);
+        final age = DateTime.now().difference(
+          files().single.lastModifiedSync(),
+        );
+        expect(age.inHours, 0);
+        await b.close();
+      },
+    );
+
     test('`sc` closes it to others before anything is in it', () async {
       final dir = Directory('${home.path}/app-unsaved');
       var asked = 0;
@@ -1441,9 +1580,55 @@ void main() {
       )!;
       expect(await b.claim('/two'), isNull);
       expect(await b.keep('/two', draft({'b': 'y'})), isFalse);
+      await b.keepStops('/two', 'x');
+      expect(await b.stops('/two'), '');
       expect((await b.left()).single.files, ['a']);
       await b.close();
     });
+
+    test(
+      'what an older version left open is closed when it is listed',
+      () async {
+        final dir = Directory('${home.path}/app-unsaved');
+        var asked = 0;
+        Future<void> shut() async => asked++;
+        final k = DiskKeeper.of(home.path, shut: shut)!;
+        // Where there is nothing, nothing is made.
+        expect(await k.left(), isEmpty);
+        expect((asked, dir.existsSync()), (0, false));
+        dir.createSync();
+        await k.left();
+        expect(asked, 1);
+        // With a repository open that was done.
+        await k.claim('/one');
+        await k.left();
+        expect(asked, 2);
+        await k.close();
+        if (Platform.isWindows) return;
+        Process.runSync('chmod', ['755', dir.path]);
+        await DiskKeeper.of(home.path)!.left();
+        expect(dir.statSync().mode & 0x3f, 0);
+      },
+    );
+
+    test(
+      'on Windows a file in it that is open keeps it in its place',
+      () async {
+        // On other systems the app looks before it writes (below).
+        final dir = Directory('${home.path}/app-unsaved');
+        final a = DiskKeeper.of(home.path, shut: () async {})!;
+        await a.claim('/one');
+        void swap() => dir.renameSync('${home.path}/away');
+        expect(swap, throwsA(isA<FileSystemException>()));
+        expect(await a.keep('/one', draft({'a': 'x'})), isTrue);
+        expect(swap, throwsA(isA<FileSystemException>()));
+        expect(kept(), hasLength(1));
+        await a.close();
+        // It was the open file.
+        swap();
+      },
+      testOn: 'windows',
+    );
 
     test('`sc` itself closes it, for one person', () async {
       final sc = CliScSource(

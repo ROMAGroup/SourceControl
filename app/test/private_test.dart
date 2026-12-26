@@ -465,6 +465,29 @@ void main() {
     expect(copied, [mine]);
   });
 
+  testWidgets('a key file that is only a link is not said to be lost', (
+    tester,
+  ) async {
+    for (final link in [true, false]) {
+      final m = await show(
+        tester,
+        FakePrivateSource(
+          PrivateStatus(
+            vault: VaultState.closed,
+            why: 'Put the key file here instead of the link',
+            keyIsLink: link,
+          ),
+        ),
+      );
+      expect(find.textContaining('instead of the link.'), findsOneWidget);
+      final lost = link ? findsNothing : findsWidgets;
+      expect(find.textContaining('recovery key'), lost);
+      expect(find.textContaining('start again'), lost);
+      expect(id('recover'), lost);
+      expect(m.dumpState()['key_is_link'], link);
+    }
+  });
+
   for (final (name, status) in [
     ('none', const PrivateStatus(vault: VaultState.none)),
     ('ready', ready()),
@@ -472,6 +495,14 @@ void main() {
     ('no recovery', ready(recovery: false)),
     ('key gone', const PrivateStatus(vault: VaultState.keyGone, host: true)),
     ('closed', const PrivateStatus(vault: VaultState.closed, why: 'wrong')),
+    (
+      'a link',
+      const PrivateStatus(
+        vault: VaultState.closed,
+        why: 'this is a link',
+        keyIsLink: true,
+      ),
+    ),
     ('key open', const PrivateStatus(vault: VaultState.keyOpen, host: true)),
     (
       'named',

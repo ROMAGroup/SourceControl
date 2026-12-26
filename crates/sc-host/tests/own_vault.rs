@@ -307,3 +307,47 @@ fn a_vault_that_the_environment_names_is_shown_and_not_changed() {
     );
     assert!(!o.status.success() && text(&o).contains("SC_VAULT_DIR"));
 }
+
+/// Nothing is lost then, so nothing is said of a recovery key or of beginning
+/// anew: the reason says what to do.
+#[cfg(unix)]
+#[test]
+fn a_key_file_that_is_only_a_link_is_not_said_to_be_lost() {
+    let w = studio();
+    let ada = w.computer("ada-desk");
+    let mut h = Heard::default();
+    h.json(&ada, &["setup", "--no-recovery"]);
+    let (v, k) = vault_of(&ada);
+    let real = ada.home.join("real.key");
+    std::fs::rename(&k, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &k).unwrap();
+    let env = [
+        ("SC_VAULT_DIR", v.to_str().unwrap()),
+        ("SC_VAULT_KEY_FILE", k.to_str().unwrap()),
+    ];
+    for env in [&[][..], &env[..]] {
+        let o = ada.try_with(env, "", &["private", "status", "--json"]);
+        let s: Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(s["vault"]["state"], "closed");
+        assert_eq!(s["vault"]["key_is_link"], true);
+        let said = text(&ada.try_with(env, "", &["private", "status"]));
+        assert!(
+            said.contains("Put the key file here instead of the link"),
+            "{said}"
+        );
+        assert!(!said.contains("recover"), "{said}");
+        assert!(!said.contains("put-aside"), "{said}");
+    }
+    // Another key is another matter.
+    std::fs::remove_file(&k).unwrap();
+    std::fs::copy(&real, &k).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&k)
+        .unwrap()
+        .set_len(3)
+        .unwrap();
+    assert_eq!(h.json(&ada, &["status"])["vault"]["key_is_link"], false);
+    let said = text(&ada.attempt(&["private", "status"]));
+    assert!(said.contains("private recover"), "{said}");
+}

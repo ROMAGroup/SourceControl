@@ -184,7 +184,9 @@ beside the number of a line to stop there: a red disc. Write the command under
 the editor and press Debug instead of Run. At a stop the line has an arrow, and
 the panel below shows the variables, the calls and what was printed. A press
 on a value opens it, one on a call goes to it. A diamond stops only when what
-you wrote holds; a ring is a line where the program has nothing to stop at.
+you wrote holds; a ring is a line where the program has nothing to stop at. They
+are there when the app opens the repository again (kept in `app-unsaved/`, as
+what you wrote there can be of a private file). Nothing starts by that.
 
 | Keys | |
 |---|---|
@@ -202,7 +204,8 @@ dart format --output=none --set-exit-if-changed lib test
 flutter analyze
 SC_BIN="$PWD/../target/debug/sc" flutter test   # headless, no GPU
 ```
-Without `SC_BIN` the tests against a real `sc` are skipped; CI sets it. With
+Without `SC_BIN` the tests against a real `sc` are skipped, and say so. CI sets it:
+where `CI` is set and it names no `sc`, a test fails. With
 `sc-host` built beside it (`cargo build -p sc-host`), one also lets somebody in
 and takes them out on a real host.
 
@@ -234,7 +237,7 @@ one. `--screen branches` opens on another screen (it starts on Code).
 ## For agents
 | Need | How |
 |---|---|
-| Read a control | `Semantics.identifier`. Everywhere: `open-folder`, `branch`, `screen:<name>`, `refresh`, `error`, `notice`, `dismiss`, `back`, `file:<path>`, `diff`. Code: `find`, `search`, `clear-find`, `create`, `folder:<path>`, `hit:<path>:<line>`, `open:<path>`, `editor`, `find-here`, `find-text`, `find-previous`, `find-next`, `find-cursors`, `find-case`, `find-words`, `find-pattern`, `find-replace`, `replace-text`, `replace`, `replace-all`, `find-close`, `problems`, `next-problem`, `about`, `definition`, `complete`, `go-back`, `language-on`, `language-ask`, `language-later`, `language-again`, `language-off`, `problem:<n>`, `completion:<n>`, `definition:<n>`, `about-text`, `debug`, `debugger`, `debug-this:<n>`, `debug-go`, `debug-over`, `debug-into`, `debug-out`, `debug-pause`, `debug-stop`, `stop-here`, `stop-if`, `stop:<path>:<line>`, `drop-stop:<path>:<line>`, `frame:<n>`, `thread:<id>`, `value:<n>[.<n>...]` (more of a list ends in `.+`), `watch`, `add-watch`, `drop-watch:<n>`, `save`, `revert`, `overwrite`, `close`, `delete`, `task:<name>`, `command`, `run`, `stop`, `job:<id>`, `place:<path>:<line>`. Changes: `change:<path>`, `message`, `commit`, `commit-public`, `filter`, `undo`, `commit:<first 12 of id>`, `older`, `take-ours`, `take-theirs`, `take-both`, `take-asks`, `take-yes`, `take-no`, `merge`, `abort-merge`, `abort-merge-yes`, `keep-merging`. Branches: `on:<branch>`, `new-branch`, `create-branch`, `switch`, `merge`. Agents: `task`, `harness:<name>`, `start`, `run:<id>`, `stop-run`, `merge`. Landing: `add`, `queue:<number>`, `bring`, `first`, `remove`, `remove-now`, `remove-cancel`, `stop`, `reason`, `stop-now`, `stop-cancel`, `resume`. Environment: `line:<line>`, `part:<word of .sc-env>`, `line-name`, `line-value` (which of the two there are goes by the part), `put-line`, `drop-line` (takes out the chosen line), `var-name`, `var-value`, `set-var`, `use-var:<name>`, `remove-var:<name>`, `secret:<name>`, `secret-name`, `secret-value`, `set-secret`, `remove-secret:<name>`, `setting:<name>[:<value>]`, `save-setting:<name>`, `reset-setting:<name>`, `undo:<id>`. Imports: `look`, `import:<record>`, `update:<record>`. Private files: `copy-key`, `recovery-file`, `make-vault`, `close-key`, `recover-file`, `recover-from`, `recover`, `start-again`, `backup-folder`, `back-up`, `check-file`, `check-recovery`, `new-recovery`, `ask-host`, `remove:<name>`, `keep:<name>`, `share-name`, `share-key`, `let-in`, `accept-name`, `accept-key`, `accept`, `begin-list`, `yes`, `no`. Folders: `kept:<path>`, `read:<id>`, `copy:<n>` and `read-close` (while something is read, only these), `forget:<id>`, `forget-yes`, `forget-no`, `recent:<path>`, `typed`, `go`, `up`, `folder:<path>`, `open-here`, `make-here`, `keep-folder`. While the app asks before closing, only `save-and-close`, `close-anyway` and `stay`; `leaving` in the dump says which files are not saved, and whether they are kept (`kept`). |
+| Read a control | `Semantics.identifier`: [the list](#controls) |
 | Parse the screen | `AppModel.dumpState()` (the screen showing; `--screen NAME` for another), schema `roma.ui-state/1`; in a running app the `ext.roma.state` service extension (with `--agent`), or `--dump-state` to print it once and exit. Each open file has `read`: the `sc` command that prints its lines. |
 | Find a row far down | Only rows near the screen exist as controls; the state dump lists all of them. Scroll to one before acting: `tester.scrollUntilVisible(row, 400, scrollable: find.descendant(of: find.byType(CustomScrollView).first, matching: find.byType(Scrollable)).first, maxScrolls: 10000)`; for a row above, make 400 negative. |
 | Act | Tap by identifier (`find.bySemanticsIdentifier`), or Tab and Enter. The same reads work without the app: `sc status --json`, `sc diff --json --patch --path=FILE`, `sc log --json`, `sc overlap --json`, `sc agent list --json`, `sc agent show RUN --json`, `sc origins list --json`, `sc files list --json`, `sc env show --json`, `sc jobs list --json`, `sc queue --json`. |
@@ -247,6 +250,25 @@ one. `--screen branches` opens on another screen (it starts on Code).
 | Update an import | Tap `look`, read `newer`, `newer_conflicts` and `newer_warnings` of the import, then tap `update:<record>`. |
 | Know what is a person's | Controls with `"person_only": true` in the dump: every change on Private files. They are off when an agent watches or drives the app (`--agent`), or `sc` works for one (`person_can_act` is false). With `--agent` every `sc` the app starts is told so (`SC_AGENT`, `app` unless it is set already): it refuses what is a person's on every screen, puts the agent's name in the history, and opens private files only with a vault that was set for the agent. Who can read, what is missing and what waits is in the dump all the same. |
 | Simulate | `FakeScSource`, `FakeAgentsSource`, `FakeCodeSource`, `FakeLandingSource`, `FakePrivateSource`, a `Disk` of made-up folders and an injected clock (see `test/`). |
+
+### Controls
+| Where | Identifiers |
+|---|---|
+| Everywhere | `open-folder`, `branch`, `screen:<name>`, `refresh`, `error`, `notice`, `dismiss`, `back`, `file:<path>`, `diff` |
+| Code: files and editor | `find`, `search`, `clear-find`, `create`, `folder:<path>`, `hit:<path>:<line>`, `open:<path>`, `editor`, `save`, `revert`, `overwrite`, `close`, `delete` |
+| Code: Find and Replace | `find-here`, `find-text`, `find-previous`, `find-next`, `find-cursors`, `find-case`, `find-words`, `find-pattern`, `find-replace`, `replace-text`, `replace`, `replace-all`, `find-close` |
+| Code: language help | `problems`, `next-problem`, `about`, `definition`, `complete`, `go-back`, `language-on`, `language-ask`, `language-later`, `language-again`, `language-off`, `problem:<n>`, `completion:<n>`, `definition:<n>`, `about-text` |
+| Code: debugging | `debug`, `debugger`, `debug-this:<n>`, `debug-go`, `debug-over`, `debug-into`, `debug-out`, `debug-pause`, `debug-stop`, `stop-here`, `stop-if`, `stop:<path>:<line>`, `drop-stop:<path>:<line>`, `frame:<n>`, `thread:<id>`, `value:<n>[.<n>...]` (more of a list ends in `.+`), `watch`, `add-watch`, `drop-watch:<n>` |
+| Code: commands | `task:<name>`, `command`, `run`, `stop`, `job:<id>`, `place:<path>:<line>` |
+| Changes | `change:<path>`, `message`, `commit`, `commit-public`, `filter`, `undo`, `commit:<first 12 of id>`, `older`, `take-ours`, `take-theirs`, `take-both`, `take-asks`, `take-yes`, `take-no`, `merge`, `abort-merge`, `abort-merge-yes`, `keep-merging` |
+| Branches | `on:<branch>`, `new-branch`, `create-branch`, `switch`, `merge` |
+| Agents | `task`, `harness:<name>`, `start`, `run:<id>`, `stop-run`, `merge` |
+| Landing | `add`, `queue:<number>`, `bring`, `first`, `remove`, `remove-now`, `remove-cancel`, `stop`, `reason`, `stop-now`, `stop-cancel`, `resume` |
+| Environment | `line:<line>`, `part:<word of .sc-env>`, `line-name`, `line-value` (which of the two there are goes by the part), `put-line`, `drop-line` (takes out the chosen line), `var-name`, `var-value`, `set-var`, `use-var:<name>`, `remove-var:<name>`, `secret:<name>`, `secret-name`, `secret-value`, `set-secret`, `remove-secret:<name>`, `setting:<name>[:<value>]`, `save-setting:<name>`, `reset-setting:<name>`, `undo:<id>` |
+| Imports | `look`, `import:<record>`, `update:<record>` |
+| Private files | `copy-key`, `recovery-file`, `make-vault`, `close-key`, `recover-file`, `recover-from`, `recover`, `start-again`, `backup-folder`, `back-up`, `check-file`, `check-recovery`, `new-recovery`, `ask-host`, `remove:<name>`, `keep:<name>`, `share-name`, `share-key`, `let-in`, `accept-name`, `accept-key`, `accept`, `begin-list`, `yes`, `no` |
+| Folders | `kept:<path>`, `read:<id>`, `copy:<n>` and `read-close` (while something is read, only these), `forget:<id>`, `forget-yes`, `forget-no`, `recent:<path>`, `typed`, `go`, `up`, `folder:<path>`, `open-here`, `make-here`, `keep-folder` |
+| Closing the app | while it asks, only `save-and-close`, `close-anyway` and `stay`; `leaving` in the dump says which files are not saved, and whether they are kept (`kept`) |
 
 Rules: every tappable widget has an identifier that is also in the state
 dump (a test fails otherwise); the dump holds paths, messages, tasks,

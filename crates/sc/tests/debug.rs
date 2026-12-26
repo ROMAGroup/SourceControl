@@ -699,6 +699,182 @@ fn a_build_comes_first() {
     s.state("stopped");
 }
 
+/// The log of a build is for people: what Cargo says for `sc` is not in it.
+#[test]
+fn the_log_of_a_build_can_be_read() {
+    let k = Desk::new(&format!("{RUNS}{STOPS}"));
+    fs::create_dir_all(k.root().join("src")).unwrap();
+    let toml = "[package]\nname = \"sums\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+    k.write("Cargo.toml", toml);
+    let mut s = k.serve();
+    s.patience = Duration::from_secs(180);
+    for (code, says, ends) in [
+        ("fn main() {}\n", "Finished", "stopped"),
+        ("fn main() { no }\n", "cannot find", "ended"),
+    ] {
+        k.write("src/main.rs", code);
+        s.seen.clear();
+        let a = s.ask("start", json!({ "command": "cargo run" }));
+        assert!(a["error"].is_null(), "{a}");
+        let job = s.state("building")["job"].as_str().unwrap().to_string();
+        s.state(ends);
+        let log = k.home().join("jobs").join(&job).join("output.log");
+        let log = fs::read_to_string(log).unwrap();
+        assert!(log.contains(says), "{log}");
+        assert!(!log.contains("\"reason\""), "{log}");
+        // It never was: whoever reads on in it does so from a place in it.
+        let made = k.home().join("jobs").join(&job).join("made.json");
+        let made = fs::read_to_string(made).unwrap();
+        assert!(made.contains("\"build-finished\""), "{made}");
+        if ends == "stopped" {
+            s.ask("stop", json!({}));
+            s.state("ended");
+        }
+    }
+}
+
+/// GDB says a word on a new line to stop at, where the program's output
+/// comes: before or after its answer, or when the program has gone on. The
+/// program can print the same.
+#[test]
+fn what_gdb_says_of_a_line_is_not_the_programs() {
+    let prints = |t: &str| {
+        let b = json!({ "category": "stdout", "output": t });
+        format!(
+            "say {}\n",
+            json!({ "type": "event", "event": "output", "body": b })
+        )
+    };
+    let line = "Breakpoint 5 at 0x12: file a.c, line 3.\n";
+    let word = prints(line);
+    let answer = r#"say {"type":"response","request_seq":$id,"success":true,"body":{"breakpoints":[{"id":5,"verified":true,"line":3}]}}"#;
+    let runs = RUNS.replace(r#""command":"setBreakpoints""#, "never");
+    for (when, before, after, late) in [
+        ("before its answer", word.as_str(), "", ""),
+        ("after its answer", "", word.as_str(), ""),
+        ("after going on", "", "", word.as_str()),
+    ] {
+        // Then the program prints one, too.
+        let same = "Breakpoint 5 at 0x99: mine\n";
+        let done = prints(same);
+        let last = STOPS.replace(
+            r#"say {"type":"event","event":"output","body":{"category":"stdout","output":"done\n"}}"#,
+            &format!("{late}{done}"),
+        );
+        assert_ne!(last, STOPS);
+        let k = Desk::new(&format!(
+            "{runs}when \"line\":3\n{before}{answer}\n{after}{last}"
+        ));
+        let mut s = k.serve();
+        s.stops();
+        s.ask(
+            "breakpoints",
+            json!({ "path": "a.c", "lines": [{ "line": 3 }] }),
+        );
+        s.ask("go", json!({}));
+        s.state("ended");
+        let said = |kind: &str| -> String {
+            let of = s.seen.iter().filter(|v| v["kind"] == kind);
+            of.map(|v| v["text"].as_str().unwrap()).collect()
+        };
+        assert_eq!(said("debugger"), line, "{when}");
+        assert_eq!(said("stdout"), same, "{when}");
+    }
+}
+
+/// Before GDB has started the program, what comes is GDB's own, also when it
+/// comes after the answer that it belongs to, or after the program began. And
+/// what the program printed may come after the word that it is over.
+#[test]
+fn what_gdb_says_before_the_program_starts_is_its_own() {
+    let k = Desk::new(
+        r#"when "command":"initialize"
+say {"type":"response","request_seq":$id,"success":true,"body":{"supportsConfigurationDoneRequest":true}}
+say {"type":"event","event":"initialized"}
+when "command":"setBreakpoints"
+say {"type":"response","request_seq":$id,"success":true,"body":{"breakpoints":[{"id":1,"verified":false}]}}
+when "command":"setExceptionBreakpoints"
+say {"type":"response","request_seq":$id,"success":true}
+say {"type":"event","event":"output","body":{"category":"stdout","output":"No symbol table is loaded.\n"}}
+when "command":"launch"
+say {"type":"event","event":"process","body":{"name":"prog"}}
+say {"type":"event","event":"output","body":{"category":"stdout","output":"Breakpoint 1 at 0x99: mine\n"}}
+say {"type":"response","request_seq":$id,"success":true}
+when "command":"configurationDone"
+say {"type":"response","request_seq":$id,"success":true}
+say {"type":"event","event":"output","body":{"category":"stdout","output":"Breakpoint 2 (-function x) pending.\n"}}
+say {"type":"event","event":"exited","body":{"exitCode":0}}
+say {"type":"event","event":"terminated"}
+say {"type":"event","event":"output","body":{"category":"stdout","output":"last words\n"}}
+"#,
+    );
+    let name = |n: &str| format!("{n}{}", std::env::consts::EXE_SUFFIX);
+    fs::copy(stand_in(), k.bin().join(name("gdb"))).unwrap();
+    k.ok(&["settings", "set", "debugger", "gdb"]);
+    let mut s = k.serve();
+    s.ask(
+        "breakpoints",
+        json!({ "path": "a.c", "lines": [{ "line": 3 }] }),
+    );
+    s.starts();
+    assert_eq!(s.state("ended")["code"], 0);
+    let said = |kind: &str| -> String {
+        let of = s.seen.iter().filter(|v| v["kind"] == kind);
+        of.map(|v| v["text"].as_str().unwrap()).collect()
+    };
+    let own = "No symbol table is loaded.\nBreakpoint 2 (-function x) pending.\n";
+    assert_eq!(said("debugger"), own);
+    assert_eq!(said("stdout"), "Breakpoint 1 at 0x99: mine\nlast words\n");
+}
+
+/// Dart's debugger has no stop at the beginning: `main` is looked for, and its
+/// line is one to stop at, once. Lines of one's own keep their answers.
+#[test]
+fn a_dart_program_stops_at_its_beginning() {
+    for entry in [true, false] {
+        let k = Desk::new(
+            &format!("{RUNS}{STOPS}")
+                .replace("lib.c", "x")
+                .replace("$ROOT/a.c", "$ROOT/a.dart"),
+        );
+        let name = format!("dart{}", std::env::consts::EXE_SUFFIX);
+        fs::copy(stand_in(), k.bin().join(name)).unwrap();
+        k.write("a.dart", "void main() {\n  a();\n  b();\n}\n");
+        let mut s = k.serve();
+        let a = json!({ "path": "a.dart", "lines": [{ "line": 3 }] });
+        s.ask("breakpoints", a);
+        let a = json!({ "command": "dart run a.dart", "entry": entry });
+        let a = s.ask("start", a);
+        assert!(a["error"].is_null(), "{a}");
+        let reason = s.state("stopped")["reason"].clone();
+        assert_eq!(reason, if entry { "entry" } else { "breakpoint" });
+        s.ask("go", json!({}));
+        s.state("ended");
+        let log = k.log();
+        let told: Vec<&str> = log
+            .lines()
+            .filter(|l| l.contains("\"setBreakpoints\""))
+            .map(|l| &l[l.find("\"breakpoints\":").unwrap()..])
+            .map(|l| &l[..=l.find(']').unwrap()])
+            .collect();
+        let own = r#""breakpoints":[{"line":3}]"#;
+        let both = r#""breakpoints":[{"line":3},{"line":1}]"#;
+        assert_eq!(told, if entry { vec![both, own] } else { vec![own] });
+    }
+}
+
+/// One that cannot start may say nothing at all, as LLVM's on Windows
+/// without the Python that it needs.
+#[test]
+fn a_debugger_that_ends_without_a_word_is_told_by_how_it_ended() {
+    let k = Desk::new("start\nend\n");
+    let mut s = k.serve();
+    s.starts();
+    let why = s.state("ended")["why"].to_string();
+    assert!(why.contains("said nothing"), "{why}");
+    assert!(why.contains(": 3)"), "{why}");
+}
+
 /// A program under a real debugger: it stops at line 4 of a loop, does a
 /// step, stops where a condition holds, and ends. `sum` and `n` are as they
 /// are in the program by then.
@@ -755,7 +931,8 @@ fn debugs(k: &Desk, command: &str, file: &str) {
         .map(|v| v["text"].as_str().unwrap())
         .collect();
     let said = said.replace('\r', "");
-    // GDB says a word of its own before it.
+    // (GDB's word on the second line to stop at is not among it.)
+    assert!(!said.contains("Breakpoint "), "{said}");
     assert!(said.ends_with("sum 3\nsum 7\n"), "{said}");
     assert!(said.contains(&FORGED.replace('\r', "")), "{said}");
 }
@@ -799,6 +976,45 @@ fn forged() -> i32 {
 }
 
 #[test]
+#[ignore = "needs Dart"]
+fn real_a_dart_program_from_its_beginning() {
+    let there = Command::new("dart").arg("--version").output();
+    if !there.is_ok_and(|o| o.status.success()) {
+        eprintln!("NOT RUN: there is no Dart here");
+        return;
+    }
+    let k = Desk::bare();
+    k.write(
+        "sums.dart",
+        "int add(int a, int b) => a + b;\n\nvoid main() {\n  // First.\n  var sum = add(1, 2);\n  print(sum);\n}\n",
+    );
+    let mut s = k.serve();
+    // Its first start on a computer can take long.
+    s.patience = Duration::from_secs(180);
+    let a = s.ask(
+        "breakpoints",
+        json!({ "path": "sums.dart", "lines": [{ "line": 6 }] }),
+    );
+    assert!(a["error"].is_null(), "{a}");
+    let a = s.ask(
+        "start",
+        json!({ "command": "dart run sums.dart", "entry": true }),
+    );
+    assert!(a["error"].is_null(), "{a}");
+    for (reason, line) in [("entry", 3), ("breakpoint", 6)] {
+        let v = s.state("stopped");
+        let f = &v["frames"][v["frame"].as_u64().unwrap() as usize];
+        assert_eq!(
+            (&v["reason"], &f["line"]),
+            (&json!(reason), &json!(line)),
+            "{v}"
+        );
+        s.ask("go", json!({}));
+    }
+    s.state("ended");
+}
+
+#[test]
 #[ignore = "needs Python with debugpy: .github/workflows/platforms.yml has them"]
 fn real_a_python_program() {
     let k = Desk::bare();
@@ -809,4 +1025,129 @@ fn real_a_python_program() {
             .replace("FORGED", &format!("{FORGED:?}")),
     );
     debugs(&k, "python sums.py", "sums.py");
+}
+
+/// GDB as the rules have it, with no more than it needs.
+const GDB: &str = r#"when "command":"initialize"
+say {"type":"response","request_seq":$id,"success":true,"body":{"supportsConfigurationDoneRequest":true}}
+say {"type":"event","event":"initialized"}
+when "command":"setExceptionBreakpoints"
+say {"type":"response","request_seq":$id,"success":true}
+when "command":"launch"
+say {"type":"event","event":"process","body":{"name":"prog"}}
+say {"type":"response","request_seq":$id,"success":true}
+"#;
+
+fn gdb(rules: &str) -> Desk {
+    let k = Desk::new(rules);
+    let name = format!("gdb{}", std::env::consts::EXE_SUFFIX);
+    fs::copy(stand_in(), k.bin().join(name)).unwrap();
+    k.ok(&["settings", "set", "debugger", "gdb"]);
+    k
+}
+
+/// A stop is told once the lines that changed meanwhile were answered for: a
+/// program that goes on before that runs past them.
+#[test]
+fn a_stop_waits_for_its_lines() {
+    // The lines are the fifth thing that it is asked.
+    let k = gdb(&format!(
+        "{GDB}{}",
+        r#"when "command":"configurationDone"
+say {"type":"response","request_seq":$id,"success":true}
+when "command":"setBreakpoints"
+say {"type":"event","event":"stopped","body":{"reason":"breakpoint","threadId":1}}
+when "command":"threads"
+say {"type":"response","request_seq":$id,"success":true,"body":{"threads":[{"id":1,"name":"main"}]}}
+when "command":"stackTrace"
+say {"type":"response","request_seq":$id,"success":true,"body":{"stackFrames":[]}}
+say {"type":"response","request_seq":5,"success":true,"body":{"breakpoints":[{"id":1,"verified":true,"line":3}]}}
+"#
+    ));
+    let mut s = k.serve();
+    s.starts();
+    s.state("running");
+    s.ask(
+        "breakpoints",
+        json!({ "path": "a.c", "lines": [{ "line": 3 }] }),
+    );
+    s.state("stopped");
+    let known = |v: &Value| v["event"] == "breakpoints" && v["lines"][0]["ok"] == true;
+    assert!(s.seen.iter().any(known), "{:#?}", s.seen);
+}
+
+/// With no line of one's own, the beginning is told all the same.
+#[test]
+fn a_dart_program_without_lines_stops_at_its_beginning() {
+    let k = Desk::new(&format!("{RUNS}{STOPS}").replace("$ROOT/a.c", "$ROOT/a.dart"));
+    let name = format!("dart{}", std::env::consts::EXE_SUFFIX);
+    fs::copy(stand_in(), k.bin().join(name)).unwrap();
+    k.write("a.dart", "void main() {\n  a();\n}\n");
+    let mut s = k.serve();
+    let a = s.ask(
+        "start",
+        json!({ "command": "dart run a.dart", "entry": true }),
+    );
+    assert!(a["error"].is_null(), "{a}");
+    assert_eq!(s.state("stopped")["reason"], "entry");
+    let told = &k.asked("setBreakpoints")[0]["arguments"]["breakpoints"];
+    assert_eq!(*told, json!([{ "line": 1 }]));
+}
+
+/// GDB says a word too on a file that the program does not have, and on a line
+/// whose condition it then refuses: its answer names no number, and comes
+/// before or after.
+#[test]
+fn what_gdb_says_of_a_line_that_it_refuses_is_its_own() {
+    let answer = r#"say {"type":"response","request_seq":$id,"success":true,"body":{"breakpoints":[{"verified":false,"message":"no"}]}}"#;
+    let prints = |t: &str| {
+        let b = json!({ "category": "stdout", "output": t });
+        let e = json!({ "type": "event", "event": "output", "body": b });
+        format!("say {e}")
+    };
+    let word = "Breakpoint 2 at 0x12: file a.c, line 3.\n";
+    let mine = "No source file named mine.\nBreakpoint 3 at 0x12: file a.c, line 3.\n";
+    // Of two lines, the word on the one that it takes may come first.
+    let taken = r#"{"id":1,"verified":true,"line":2},{"verified":false"#;
+    let both = answer.replace(r#"{"verified":false"#, taken);
+    let one = "Breakpoint 1 at 0x9: file a.c, line 2.\n";
+    for (before, first, second) in [
+        ("", answer, prints(word)),
+        ("", &prints(word), answer.into()),
+        (one, &format!("{}\n{both}", prints(one)), prints(word)),
+    ] {
+        let k = gdb("");
+        let file = k.real().join("p").join("a.c");
+        let file = format!("No source file named {}.\n", file.display());
+        let mut rules = format!(
+            r#"{GDB}when "command":"configurationDone"
+say {{"type":"response","request_seq":$id,"success":true}}
+when "command":"setBreakpoints"
+{first}
+{second}
+{}
+"#,
+            prints(&file)
+        );
+        for l in mine.split_inclusive('\n') {
+            rules += &prints(l);
+            rules += "\n";
+        }
+        rules += r#"say {"type":"event","event":"exited","body":{"exitCode":0}}
+say {"type":"event","event":"terminated"}
+"#;
+        k.rules(&rules);
+        let mut s = k.serve();
+        s.starts();
+        s.state("running");
+        let a = json!({ "path": "a.c", "lines": [{ "line": 3 }] });
+        s.ask("breakpoints", a);
+        s.state("ended");
+        let of = |kind: &str| -> String {
+            let of = s.seen.iter().filter(|v| v["kind"] == kind);
+            of.map(|v| v["text"].as_str().unwrap()).collect()
+        };
+        assert_eq!(of("debugger"), format!("{before}{word}{file}"));
+        assert_eq!(of("stdout"), mine);
+    }
 }

@@ -50,6 +50,9 @@ const MIXED: &str =
 /// may take.
 const PIECES: usize = 64;
 const REST: Duration = Duration::from_secs(1);
+/// How long GDB has to be quiet after it said that the program is over: what
+/// the program printed comes another way and may be later.
+const QUIET: Duration = Duration::from_millis(300);
 /// Of a build's log, read at a time.
 const LOG_PIECE: usize = 64 << 10;
 
@@ -129,6 +132,8 @@ struct Session {
     next: i64,
     launch: Option<Value>,
     launch_last: bool,
+    /// It said something of the program that it started.
+    begun: bool,
     functions: Vec<&'static str>,
     /// What the debugger can do.
     can: Value,
@@ -142,14 +147,29 @@ struct Session {
     /// Someone wants it to stop where it is.
     pausing: bool,
     stop: Option<Stop>,
+    /// GDB said that the program is over: when, and when it last sent some of
+    /// what the program printed.
+    over: Option<(Instant, Instant)>,
     /// A stop that nobody asked for: Dart makes some at the beginning and
     /// the end of a thread, and goes on by itself.
     passing: Option<(Instant, Value)>,
+    /// The numbers of the lines it knows, and whether GDB said its word on
+    /// each or will not: it says another on those from before the program.
+    words: BTreeMap<i64, bool>,
+    /// How many lines GDB refused after it made a number for them, which its
+    /// answer does not say; and the files it was told of.
+    refused: usize,
+    /// The numbers that came with a word before the answer.
+    early: Vec<i64>,
+    told_of: BTreeSet<String>,
     /// Files whose lines it is to hear of again when it stands still.
     again: BTreeSet<String>,
     entry: bool,
     /// It looks for the program's own beginning.
     seeks: bool,
+    /// Where `main` begins, for a debugger that has no stop there: a file and
+    /// a line. Until the program stood there.
+    begins: Option<(String, u64)>,
     threads: Vec<i64>,
     /// Frames and values of this stop that may be asked about; how many
     /// elements a value has.
@@ -174,10 +194,8 @@ struct Building {
     folder: PathBuf,
     entry: bool,
     read: u64,
-    /// The end of the log that is no whole line yet, and Cargo's own words
-    /// for this program.
+    /// The end of the log that is no whole line yet.
     rest: String,
-    made: String,
 }
 
 /// The debugger of one project: one program at a time.
@@ -210,6 +228,39 @@ fn same(a: &OsString, b: &OsString) -> bool {
         a.eq_ignore_ascii_case(b)
     } else {
         a == b
+    }
+}
+
+/// The number of the line to stop at that `text` is GDB's word on. GDB says it
+/// where the program's output comes.
+fn word_of_gdb(text: &str) -> Option<i64> {
+    let (n, at) = text.strip_prefix("Breakpoint ")?.split_once(' ')?;
+    let one = at.starts_with("at 0x") && at.trim_end().lines().count() == 1;
+    n.parse().ok().filter(|_| one)
+}
+
+/// Whether `text` is only what GDB says of lines before there is a program:
+/// that comes where the program's output comes, and may be late.
+fn words_before(text: &str) -> bool {
+    let word = |l: &str| {
+        let pending = |l: &str| {
+            let (n, rest) = l.split_once(" (")?;
+            Some(n.parse::<u32>().is_ok() && rest.ends_with(") pending."))
+        };
+        l == "No symbol table is loaded.  Use the \"file\" command."
+            || l.strip_prefix("Breakpoint ").and_then(pending) == Some(true)
+    };
+    !text.is_empty() && text.lines().all(word)
+}
+
+/// Why a debugger may have ended without a word.
+fn cause(code: Option<i32>) -> &'static str {
+    match code {
+        // STATUS_DLL_NOT_FOUND
+        Some(c) if c as u32 == 0xC000_0135 => {
+            ". A library (DLL) that it needs is not on this computer. LLVM's lldb-dap usually needs the Python that its LLVM was made with"
+        }
+        _ => ". Start it yourself in a terminal to see whether it works",
     }
 }
 
@@ -263,10 +314,9 @@ impl<'a> Debug<'a> {
     /// Takes in what comes within `wait`. False: whoever asks is gone.
     fn step(&mut self, wait: Duration) -> bool {
         let busy = self.building.is_some()
-            || self
-                .session
-                .as_ref()
-                .is_some_and(|s| !s.said.is_empty() || s.prints.is_some() && s.running);
+            || self.session.as_ref().is_some_and(|s| {
+                !s.said.is_empty() || s.over.is_some() || s.prints.is_some() && s.running
+            });
         let wait = if busy { wait.min(GATHER) } else { wait };
         match self.rx.recv_timeout(wait) {
             Ok(Heard::Asked(v)) => self.asked(&v),
@@ -535,20 +585,39 @@ impl<'a> Debug<'a> {
         }
         let at = path.split('/').fold(self.real.clone(), |p, x| p.join(x));
         let lines = self.lines.get(path).map(Vec::as_slice).unwrap_or_default();
-        let to: Vec<Value> = lines
+        let mut to: Vec<Value> = lines
             .iter()
             .map(|b| match &b.when {
                 Some(w) => json!({ "line": b.line, "condition": w }),
                 None => json!({ "line": b.line }),
             })
             .collect();
+        // Last, so that the answers for the others keep their places.
+        let begins = self.session.as_ref().and_then(|s| s.begins.as_ref());
+        if let Some((_, line)) = begins.filter(|(p, _)| p == path) {
+            to.push(json!({ "line": line }));
+        }
         let name = path.rsplit('/').next();
+        let at = at.display().to_string();
+        if let Some(s) = &mut self.session {
+            s.told_of.insert(at.clone());
+        }
         let a = json!({
-            "source": { "path": at.display().to_string(), "name": name },
-            "breakpoints": to,
-            "lines": lines.iter().map(|b| b.line).collect::<Vec<_>>(),
+            "source": { "path": at, "name": name },
+            "breakpoints": &to,
+            "lines": to.iter().map(|b| b["line"].clone()).collect::<Vec<_>>(),
         });
         self.send("setBreakpoints", a, Ask::Lines(path.into()));
+    }
+
+    /// Where `main` begins in a Dart program of this project.
+    fn begins(&self, program: &Path) -> Option<(String, u64)> {
+        let at = program.canonicalize().ok()?;
+        let path = place_in(&self.real, &repo::for_git(&at))?.ok()?;
+        // Larger than any program that a person wrote.
+        let small = std::fs::metadata(&at).ok()?.len() <= 4 << 20;
+        let text = std::fs::read_to_string(&at).ok().filter(|_| small)?;
+        Some((path, adapters::main_of_dart(&text)?))
     }
 
     /// Says how it stands with the lines of `path`.
@@ -610,6 +679,7 @@ impl<'a> Debug<'a> {
             },
             command: command.clone(),
             typed: false,
+            cargo: plan.build.is_some(),
             ..self.spec.clone()
         })?;
         self.state("building", json!({ "command": command, "job": j.id }));
@@ -620,7 +690,6 @@ impl<'a> Debug<'a> {
             entry,
             read: 0,
             rest: String::new(),
-            made: String::new(),
         });
         Ok(())
     }
@@ -638,16 +707,8 @@ impl<'a> Debug<'a> {
             }
             b.read = p.next;
             b.rest += &p.text;
-            while let Some(i) = b.rest.find('\n') {
-                let l: String = b.rest.drain(..=i).collect();
-                // Cargo's messages for programs; people get what it renders.
-                if b.plan.build.is_some() && l.starts_with("{\"reason\"") {
-                    if l.contains("\"executable\":\"") {
-                        b.made += &l;
-                    }
-                } else {
-                    said += &l;
-                }
+            if let Some(i) = b.rest.rfind('\n') {
+                said.extend(b.rest.drain(..=i));
             }
         }
         if !said.is_empty() {
@@ -659,7 +720,10 @@ impl<'a> Debug<'a> {
                 return;
             }
             Ok(Some(j)) if j.state == JobState::Passed => match &b.plan.build {
-                Some(_) => adapters::built(&b.made).map(Some),
+                Some(_) => jobs::made_path(&b.job)
+                    .and_then(|p| Ok(String::from_utf8_lossy(&std::fs::read(p)?).into_owned()))
+                    .map_err(DebugError::from)
+                    .and_then(|made| adapters::built(&made).map(Some)),
                 None => Ok(None),
             }
             .and_then(|made| self.launch(&b.plan, &b.folder, made, b.entry)),
@@ -786,6 +850,9 @@ impl<'a> Debug<'a> {
             Kind::Native if adapter.name != "gdb" => prints::open()?,
             _ => None,
         };
+        let begins = (entry && plan.kind == Kind::Dart)
+            .then(|| self.begins(&path))
+            .flatten();
         let program = Program {
             plan,
             path: &path,
@@ -859,7 +926,8 @@ impl<'a> Debug<'a> {
         s.functions = functions;
         s.prints = prints;
         s.entry = entry;
-        s.seeks = entry && matches!(plan.kind, Kind::Native | Kind::Go);
+        s.seeks = entry && matches!(plan.kind, Kind::Native | Kind::Go) || begins.is_some();
+        s.begins = begins;
         if let Some(l) = limits {
             s.sees = Box::new(l.sees());
         }
@@ -954,10 +1022,21 @@ impl<'a> Debug<'a> {
             (Ask::Configured, _) => self.going(true, false),
             (Ask::Lines(path), Ok(b)) => {
                 let all: Vec<&Value> = list(&b["breakpoints"]).collect();
+                if let Some(s) = &mut self.session {
+                    // (Its word on one may have come before.)
+                    let known = |n: &i64| all.iter().any(|v| v["id"] == *n);
+                    let came = std::mem::take(&mut s.early);
+                    let came = came.iter().filter(|n| !known(n)).count();
+                    let none = all.iter().filter(|v| v["id"].is_null()).count();
+                    s.refused += none.saturating_sub(came);
+                }
                 for (i, l) in self.lines.get_mut(&path).into_iter().flatten().enumerate() {
                     l.forget();
                     if let Some(v) = all.get(i) {
                         learn(l, v);
+                    }
+                    if let (Some(id), Some(s)) = (l.id, &mut self.session) {
+                        s.words.entry(id).or_insert(!s.begun);
                     }
                 }
                 self.show_lines(&path);
@@ -1107,6 +1186,7 @@ impl<'a> Debug<'a> {
 
     fn event(&mut self, name: &str, b: &Value) {
         let Some(s) = &mut self.session else { return };
+        s.begun |= ["process", "thread", "stopped"].contains(&name);
         match name {
             // CodeLLDB knows panics only once it knows the language.
             "capabilities" => {
@@ -1126,7 +1206,9 @@ impl<'a> Debug<'a> {
                     .cloned()
                     .collect();
                 let can = s.can["supportsFunctionBreakpoints"] == true;
-                for p in self.lines.keys().cloned().collect::<Vec<_>>() {
+                let begins = s.begins.iter().map(|(p, _)| p);
+                let paths: BTreeSet<String> = self.lines.keys().chain(begins).cloned().collect();
+                for p in paths {
                     self.tell_lines(&p);
                 }
                 if can && !functions.is_empty() {
@@ -1210,13 +1292,20 @@ impl<'a> Debug<'a> {
                 s.code = b["exitCode"].as_i64();
                 s.ended.get_or_insert_with(Instant::now);
             }
+            "terminated" if s.launch_last => {
+                let now = Instant::now();
+                s.over.get_or_insert((now, now));
+            }
             "terminated" => self.over(None),
             "output" => {
+                if let Some((_, last)) = &mut s.over {
+                    *last = Instant::now();
+                }
                 let kind = match text_of(&b["category"]) {
                     "telemetry" => return,
                     // Before that there is no program that could have said it.
-                    "stdout" if s.launch.is_none() => 0,
-                    "stderr" if s.launch.is_none() => 1,
+                    "stdout" if s.has_begun() && !s.own_word(text_of(&b["output"])) => 0,
+                    "stderr" if s.has_begun() => 1,
                     _ => {
                         let t = s.hide.text(text_of(&b["output"]));
                         s.gather("debugger", &t);
@@ -1297,7 +1386,10 @@ impl<'a> Debug<'a> {
         let Some(p) = s.stop.as_mut().filter(|p| !p.told && !s.running) else {
             return;
         };
-        if p.waits != 0 && Instant::now() < p.until {
+        // One that goes on while its lines are being changed runs past them.
+        let changes = |a: &Ask| matches!(a, Ask::Lines(_));
+        let waits = p.waits != 0 || s.pending.values().any(|(a, _)| changes(a));
+        if waits && Instant::now() < p.until {
             return;
         }
         let first = p.frames.first();
@@ -1311,6 +1403,10 @@ impl<'a> Debug<'a> {
         }
         if seeks {
             p.reason = "entry".into();
+        }
+        // Where it began is no line to stop at from now on.
+        if let Some((path, _)) = s.begins.take() {
+            return self.tell_lines(&path);
         }
         p.told = true;
         let top = p.frames.first().map_or("", |f| text_of(&f["name"]));
@@ -1392,6 +1488,11 @@ impl<'a> Debug<'a> {
         if s.ended.is_some_and(|t| t.elapsed() > ENDS) {
             return self.over(None);
         }
+        if s.over
+            .is_some_and(|(t, last)| last.elapsed() > QUIET || t.elapsed() > REST)
+        {
+            return self.over(None);
+        }
         if let Some((t, b)) = s.passing.take() {
             if t.elapsed() > PASSES {
                 s.entry = true;
@@ -1455,12 +1556,19 @@ impl<'a> Debug<'a> {
         let well = s.code.is_some() || s.launched && why.is_none();
         let mut v = json!({ "code": s.code });
         if !well {
+            let ended = why.is_none().then(|| s.speaker.ended()).flatten();
             let last = s.speaker.last_words();
             let last = last.trim();
             let why = match (why, last) {
                 (Some(w), "") => w,
                 (Some(w), l) => format!("{w}\n{l}"),
-                (None, "") => "the debugger ended".into(),
+                (None, "") => match ended {
+                    Some(s) => format!(
+                        "the debugger ended and said nothing ({s}){}",
+                        cause(s.code())
+                    ),
+                    None => "the debugger ended".into(),
+                },
                 (None, l) => l.into(),
             };
             let why = if why.contains("No module named 'debugpy'") {
@@ -1509,6 +1617,44 @@ impl<'a> Debug<'a> {
 }
 
 impl Session {
+    /// Whether there is a program that could have printed something. GDB is
+    /// told to start it last, and says a word on each line before that; it
+    /// may come after its answers.
+    fn has_begun(&self) -> bool {
+        self.launch.is_none()
+            && (!self.launch_last || self.begun || self.launched || self.configured)
+    }
+
+    /// Whether `text` is not the program's but GDB's word on a line that it
+    /// was told. That comes once for each, before or after the answer that
+    /// has its number, and even after the program went on.
+    fn own_word(&mut self, text: &str) -> bool {
+        if self.launch_last {
+            let file = text.trim_end().strip_prefix("No source file named ");
+            let file = file.and_then(|f| f.strip_suffix('.'));
+            if words_before(text) || file.is_some_and(|f| self.told_of.contains(f)) {
+                return true;
+            }
+        }
+        let Some(n) = word_of_gdb(text) else {
+            return false;
+        };
+        let asked = |a: &Ask| matches!(a, Ask::Lines(_));
+        let asked = self.pending.values().any(|(a, _)| asked(a));
+        match self.words.get_mut(&n) {
+            Some(said) => !std::mem::replace(said, true),
+            None if asked => {
+                self.early.push(n);
+                self.words.insert(n, true).is_none()
+            }
+            None if self.refused > 0 => {
+                self.refused -= 1;
+                self.words.insert(n, true).is_none()
+            }
+            None => false,
+        }
+    }
+
     fn new(speaker: Speaker, hide: Arc<Hide>) -> Session {
         Session {
             speaker,
@@ -1516,6 +1662,7 @@ impl Session {
             next: 1,
             launch: None,
             launch_last: false,
+            begun: false,
             functions: vec![],
             can: Value::Null,
             open: false,
@@ -1525,10 +1672,16 @@ impl Session {
             running: false,
             pausing: false,
             stop: None,
+            over: None,
             passing: None,
+            words: BTreeMap::new(),
+            refused: 0,
+            early: vec![],
+            told_of: BTreeSet::new(),
             again: BTreeSet::new(),
             entry: false,
             seeks: false,
+            begins: None,
             threads: vec![],
             frames: BTreeSet::new(),
             refs: HashMap::new(),
@@ -1608,6 +1761,31 @@ fn value(s: &mut Session, x: &Value, key: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn why_a_debugger_is_silent() {
+        // As Windows' own number comes in Rust.
+        assert!(cause(Some(-1_073_741_515)).contains("DLL"));
+        for c in [Some(3), None] {
+            assert!(!cause(c).contains("DLL"));
+        }
+    }
+
+    #[test]
+    fn what_gdb_says_of_a_line() {
+        let word = "Breakpoint 5 at 0x12: file a.c, line 3.\n";
+        assert_eq!(word_of_gdb(word), Some(5));
+        for other in ["", "Breakpoint 5\n", "Breakpoint x at 0x12: a\n"] {
+            assert_eq!(word_of_gdb(other), None, "{other}");
+        }
+        assert_eq!(word_of_gdb(&format!("{word}mine\n")), None);
+        let late = "Breakpoint 2 (-function rust_panic) pending.\nNo symbol table is loaded.  Use the \"file\" command.\n";
+        assert!(words_before(late));
+        for other in ["", "Breakpoint 2 pending.\n", "Breakpoint x (a) pending.\n"] {
+            assert!(!words_before(other), "{other}");
+        }
+        assert!(!words_before(&format!("{late}mine\n")));
+    }
     use proptest::prelude::*;
     use std::cell::RefCell;
     use std::rc::Rc;
