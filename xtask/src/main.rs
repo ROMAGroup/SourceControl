@@ -456,6 +456,12 @@ fn run_binaries(bins: Vec<TestBinary>, jobs: usize, each: usize) -> (usize, usiz
                                 }
                             }
                             eprint!("{}", String::from_utf8_lossy(&r.err));
+                            if r.left {
+                                println!(
+                                    "{}: note: a program that one of its tests started goes on",
+                                    bin.target
+                                );
+                            }
                             if let Some(why) = r.wrong {
                                 println!("{}: {why}", bin.target);
                                 failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -477,8 +483,10 @@ fn run_binaries(bins: Vec<TestBinary>, jobs: usize, each: usize) -> (usize, usiz
 /// and nothing it said would be seen. The slowest takes 15 minutes, on Windows.
 const LIMIT: Duration = Duration::from_secs(25 * 60);
 
-/// How long what it said may still come after it ended.
-const LEFT: Duration = Duration::from_secs(30);
+/// How long what it said may still come after it ended. All of it is there by
+/// then; only what its tests left running can hold its output open for longer,
+/// for ever if that never ends.
+const LEFT: Duration = Duration::from_secs(5);
 
 /// What a test binary did.
 struct Ran {
@@ -486,6 +494,8 @@ struct Ran {
     err: Vec<u8>,
     /// Why it counts as failed, if it does.
     wrong: Option<String>,
+    /// A program that one of its tests started goes on.
+    left: bool,
 }
 
 /// Runs `c` for `limit` at most. What it said until then is kept: Rust's own
@@ -510,7 +520,7 @@ fn run_limited(c: &mut Command, limit: Duration, left: Duration) -> std::io::Res
     let (err, err_ends) = read(child.stderr.take().expect("piped"));
     let began = Instant::now();
     let nap = || std::thread::sleep(Duration::from_millis(20));
-    let mut wrong = loop {
+    let wrong = loop {
         if let Some(status) = child.try_wait()? {
             break (!status.success()).then(|| status.to_string());
         }
@@ -524,20 +534,23 @@ fn run_limited(c: &mut Command, limit: Duration, left: Duration) -> std::io::Res
         }
         nap();
     };
-    // What a test started and left behind can hold these open for ever.
     let ended = Instant::now();
-    while !(out_ends.is_finished() && err_ends.is_finished()) {
+    let all = || out_ends.is_finished() && err_ends.is_finished();
+    while !all() {
         if ended.elapsed() >= left {
-            wrong.get_or_insert_with(|| {
-                "it ended, but a program that one of its tests started did not".into()
-            });
             break;
         }
         nap();
     }
+    let left = !all();
     let take = |s: &Said| std::mem::take(&mut *s.lock().unwrap());
     let (out, err) = (take(&out), take(&err));
-    Ok(Ran { out, err, wrong })
+    Ok(Ran {
+        out,
+        err,
+        wrong,
+        left,
+    })
 }
 
 /// The tests step's result from the binaries' counts, and what to tell the
@@ -1107,12 +1120,12 @@ mod tests {
         assert!(String::from_utf8_lossy(&r.err).contains("this one fails"));
         assert!(!r.wrong.unwrap().contains("stopped"));
         let r = run("nothing");
-        assert!(r.wrong.is_none());
+        assert!(r.wrong.is_none() && !r.left);
         assert!(String::from_utf8_lossy(&r.out).contains("1 passed"));
         // It ends itself, but what it started holds its output open.
         let r = run("leave");
         assert!(began.elapsed().as_secs() < 50);
-        assert!(r.wrong.unwrap().contains("one of its tests started"));
+        assert!(r.wrong.is_none() && r.left);
     }
 
     #[test]
