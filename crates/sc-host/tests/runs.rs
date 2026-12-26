@@ -740,7 +740,7 @@ async fn t463_a_run_ends_with_the_right_to_it() {
         ("runner", |tx, _| accounts::set_active(tx, "box1", false)),
     ];
     for (what, change) in takes {
-        let w = World::new(|s| s.runs.runner = Duration::from_secs(3)).await;
+        let w = World::new(|_| {}).await;
         let o = w.working("one").await;
         let mut c = w.sign_in(&o.pass).await;
         let token = w.ada.0;
@@ -1117,14 +1117,18 @@ async fn t465_what_is_left_alone_ends() {
     assert_eq!(is.why.as_deref(), Some("no runner took it"));
     w.h.end().await;
 
+    // Only what is waited for is short here: a slow computer can need longer
+    // than that for a sign-in, and then something else would be over.
     let w = World::new(|s| s.runs.runner = short).await;
-    let o = w.working("one").await;
+    w.start("one").await;
+    let o = w.take(&[]).await.take.unwrap();
     let is = w.until(o.run, "over").await;
     assert_eq!(is.why.as_deref(), Some("its runner went silent"));
     w.h.end().await;
 
-    let w = World::new(|s| (s.runs.harness, s.runs.ending) = (short, short)).await;
-    let o = w.working("one").await;
+    let w = World::new(|s| s.runs.harness = short).await;
+    w.start("one").await;
+    let o = w.take(&[]).await.take.unwrap();
     let is = w.until(o.run, "ending").await;
     assert_eq!(
         is.why.as_deref(),
@@ -1136,6 +1140,23 @@ async fn t465_what_is_left_alone_ends() {
         w.h.sign_in(&o.pass).await.is_ok(),
         "its work may still come"
     );
+    // The host looked at all runs again, since it ended this one.
+    let two = w.start("two").await.run;
+    let old = runs::Waits::default().untaken.as_millis();
+    let sql = format!("UPDATE runs SET asked = asked - {old} WHERE id = {two}");
+    w.h.db
+        .write("old", LONG, move |tx| tx.run(&sql, ()))
+        .unwrap();
+    w.until(two, "over").await;
+    assert_eq!(w.look(o.run).await.state, "ending");
+    let late = runs::Waits::default().ending.as_millis();
+    let sql = format!(
+        "UPDATE runs SET closing = closing - {late} WHERE id = {}",
+        o.run
+    );
+    w.h.db
+        .write("late", LONG, move |tx| tx.run(&sql, ()))
+        .unwrap();
     w.until(o.run, "over").await;
     assert!(w.h.sign_in(&o.pass).await.is_err());
     w.h.end().await;

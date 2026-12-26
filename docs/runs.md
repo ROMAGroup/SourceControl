@@ -182,6 +182,15 @@ sudo ln -s /etc/apparmor.d/bwrap-userns-restrict /etc/apparmor.d/disable/
 sudo install -m 644 crates/sc/deploy/bwrap.apparmor /etc/apparmor.d/sc-bwrap
 sudo apparmor_parser -r /etc/apparmor.d/sc-bwrap
 ```
+To undo it:
+```sh
+sudo apparmor_parser -R /etc/apparmor.d/sc-bwrap
+sudo rm /etc/apparmor.d/sc-bwrap /etc/apparmor.d/disable/bwrap-userns-restrict
+sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
+```
+Not on a computer that also runs a host: there it would give every user more of
+the kernel to attack, beside everybody's data. Leave Ubuntu's profile on, and
+give the runner a computer or VM of its own.
 
 **Beside a host** only if there is no other computer, since whatever gets out of
 a sandbox is then beside everybody's data. The runner does not start there
