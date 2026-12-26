@@ -53,6 +53,9 @@ const ALONE: Duration = Duration::from_secs(40);
 /// each account's runs: as many as [`list`] shows.
 const NOTES_FOR: Duration = Duration::from_secs(30 * 24 * 3600);
 const NOTES_OF: i64 = 50;
+/// And one of a run has so many pieces, one for each time that a tool was used.
+/// Its runner sends all of it anew in a few when there is no room.
+const PIECES: i64 = 5000;
 
 /// After which time without a word something is given up.
 #[derive(Debug, Clone)]
@@ -719,15 +722,21 @@ fn noted(
     let from = i64::try_from(at).unwrap_or(i64::MAX);
     let fits = from.saturating_add(text.len() as i64) <= NOTED as i64;
     // Where a piece ended, or not at all: asked again, it is the same.
-    let ends = from == 0
+    let before = tx.one(
+        "SELECT at + bytes FROM run_notes WHERE run = ?1 AND at < ?2 ORDER BY at DESC LIMIT 1",
+        (run, from),
+        |r| r.get::<_, i64>(0),
+    )?;
+    let ends = before.unwrap_or(0) == from;
+    let room = from == 0
         || tx
             .one(
-                "SELECT 1 FROM run_notes WHERE run = ?1 AND at + bytes = ?2",
-                (run, from),
+                "SELECT 1 FROM run_notes WHERE run = ?1 AND at < ?2 LIMIT 1 OFFSET ?3",
+                (run, from, PIECES - 1),
                 |_| Ok(()),
             )?
-            .is_some();
-    if !fits || !ends {
+            .is_none();
+    if !fits || !ends || !room {
         return Ok(Some(false));
     }
     tx.run(
@@ -749,13 +758,13 @@ fn notes(v: &View<'_>, run: i64, from: u64) -> std::result::Result<Option<RunNot
     let from = i64::try_from(from).unwrap_or(i64::MAX);
     let total: i64 = v
         .one(
-            "SELECT coalesce(max(at + bytes), 0) FROM run_notes WHERE run = ?1",
+            "SELECT at + bytes FROM run_notes WHERE run = ?1 ORDER BY at DESC LIMIT 1",
             [run],
             |r| r.get(0),
         )?
         .unwrap_or(0);
     let all: Vec<(i64, String)> = v.all(
-        "SELECT at, text FROM run_notes WHERE run = ?1 AND at >= ?2 ORDER BY at",
+        "SELECT at, text FROM run_notes WHERE run = ?1 AND at >= ?2 ORDER BY at LIMIT 1000",
         (run, from),
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;

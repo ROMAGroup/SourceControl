@@ -1299,6 +1299,39 @@ fn t466_a_restore_brings_back_no_run() {
     assert_eq!(may, [1]);
 }
 
+/// T614: a runner says which tools a run has besides, by names.
+#[tokio::test(flavor = "multi_thread")]
+async fn t614_a_runner_says_names_of_tools_and_nothing_else() {
+    let w = World::new(|_| {}).await;
+    let o = w.working("one").await;
+    let mut runner = w.sign_in(&w.box1).await;
+    let mut say = async |more: Vec<String>| {
+        let ask = match began(o.run) {
+            Ask::RunBegan {
+                here, run, facts, ..
+            } => Ask::RunBegan {
+                here,
+                run,
+                facts,
+                more,
+            },
+            _ => unreachable!(),
+        };
+        runner.ask::<Value>(&ask).await
+    };
+    say(vec!["debug".into()]).await.unwrap();
+    for bad in [
+        vec!["\u{1b}[2J".to_string()],
+        vec!["a b".into()],
+        vec![String::new()],
+        vec!["x".into(); 11],
+    ] {
+        let (_, why) = no(say(bad).await);
+        assert!(why.contains("no names of tools"), "{why}");
+    }
+    assert_eq!(w.look(o.run).await.more, ["debug"]);
+}
+
 /// T610: the transcript of a run is for whoever may see the run, as long as
 /// they may, and only the runner that has it writes it, until it is over.
 #[tokio::test(flavor = "multi_thread")]
@@ -1393,6 +1426,34 @@ async fn t611_transcripts_have_a_size_and_an_end() {
     let n: RunNotes = ada.ask(&read(o.run, 0)).await.unwrap();
     assert_eq!((n.text.as_str(), n.total), ("short\n", 6));
 
+    // Many small ones: what is there stays, and all of it sent in one fits.
+    let run = o.run;
+    w.h.db
+        .write("many", LONG, move |tx| {
+            tx.run(
+                "WITH RECURSIVE n (at) AS (SELECT 6 UNION ALL SELECT at + 1 FROM n WHERE at < 5003)
+                 INSERT INTO run_notes (run, at, text, bytes) SELECT ?1, at, char(10), 1 FROM n",
+                [run],
+            )
+        })
+        .unwrap();
+    put(5004, "\n").await.unwrap();
+    let (k, _) = no(put(5005, "\n").await);
+    assert_eq!(k, FaultKind::BadRequest, "over 5000 pieces");
+    let (mut all, mut asked) = (String::new(), 0);
+    loop {
+        let n: RunNotes = ada.ask(&read(o.run, all.len() as u64)).await.unwrap();
+        assert_eq!(n.total, 5005);
+        (all, asked) = (all + &n.text, asked + 1);
+        if all.len() as u64 >= n.total {
+            break;
+        }
+    }
+    assert!(asked < 10 && all.len() == 5005, "{asked}");
+    all.push('\n');
+    put(0, &all).await.unwrap();
+    put(5006, "\n").await.unwrap();
+
     // Each account has room for so many, and no other's is taken for it.
     let of = |run: i64| {
         w.h.db
@@ -1427,7 +1488,7 @@ async fn t611_transcripts_have_a_size_and_an_end() {
     assert_eq!(of(101), 1);
     w.start("two").await;
     assert_eq!((of(101), of(102), of(150), of(100)), (0, 1, 1, 1));
-    assert_eq!(of(o.run), 1, "one that goes on keeps its own");
+    assert_eq!(of(o.run), 2, "one that goes on keeps its own");
     // And none stays for ever. The host looks once an hour, first when it starts.
     const DAY: i64 = 24 * 3600 * 1000;
     old("bob", 201, now - 31 * DAY);

@@ -387,6 +387,14 @@ mod tests {
         }
     }
 
+    /// T614: which tools a run has besides is a host's word too.
+    #[test]
+    fn t614_what_a_run_has_besides_are_names() {
+        let v = json!({ "run": 1, "repository": "g", "branch": "agent/x", "state": "working",
+            "asked": 1, "more": ["language", "\u{1b}[2J", "a\nb", "", "debug"] });
+        assert_eq!(heard::<RunIs>(v).unwrap().more, ["language", "debug"]);
+    }
+
     /// T410: words lose what does harm and nothing else; data is refused, never
     /// turned into something else.
     #[test]

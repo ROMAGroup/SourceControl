@@ -1269,6 +1269,31 @@ fn t615_a_run_debugs_in_its_sandbox_where_its_runners_owner_says_so() {
     });
 }
 
+/// T615: a runner whose sign-in may be seen gives no run a debugger, also when
+/// that was written after it began.
+#[test]
+fn t615_debugging_turned_on_later_does_not_go_with_a_sign_in_that_is_seen() {
+    if no_box() {
+        return;
+    }
+    let s = Studio::with(
+        &format!("{LIMITS}sees-sign-in yes\n"),
+        &[("lldb-dap", DEBUGGER)],
+    );
+    let file = s.box1.home.join("settings/runner");
+    for now in ["sees-sign-in yes\ndebug yes\n", "debug yes\n"] {
+        std::fs::write(&file, format!("{LIMITS}{now}")).unwrap();
+        let a = ["agent", "open", "--on", "studio", "--name", "claude", "go"];
+        let o = s.ada.attempt(&a);
+        assert!(
+            !o.status.success() && text(&o).contains("do not go together"),
+            "{}\n{}",
+            text(&o),
+            s.said()
+        );
+    }
+}
+
 /// T615: the same with a debugger that people have, where there is one.
 #[test]
 fn t615_a_real_debugger_works_in_a_run() {

@@ -39,6 +39,7 @@ use std::time::{Duration, Instant};
 
 pub mod group;
 mod notes;
+use notes::Held;
 pub use notes::Notes;
 
 type Result<T> = std::result::Result<T, RemoteError>;
@@ -174,6 +175,9 @@ impl Settings {
                 }
                 "debug" => s.given.debug = yes()?,
                 "language" => {
+                    if value.is_empty() {
+                        return Err(format!("line {}: {name} takes names", i + 1));
+                    }
                     let known = crate::language::servers::known();
                     for n in value.split_whitespace() {
                         if !known.iter().any(|s| s.name == n) {
@@ -1256,7 +1260,7 @@ fn one(
     };
     locked(&all.runs).insert(o.run, Some(live.clone()));
     let mut opened = false;
-    let r = begin(name, o, &live).and_then(|(from, more)| {
+    let r = begin(name, s, o, &live).and_then(|(from, more)| {
         opened = true;
         speak((name, here), o, &live, &from, more)
     });
@@ -1417,14 +1421,33 @@ fn step(what: &str, name: &str, o: &RunOrder, live: &Live) -> Result<()> {
     }
 }
 
+/// What a run gets, as it is written `now`: what its owner takes back is gone
+/// from the next run on. The rest goes on as when this runner began, so neither
+/// may see the sign-in where a run debugs.
+fn given_now(began: &Settings, now: Settings) -> Result<Given> {
+    let as_it_is = Settings {
+        given: now.given.clone(),
+        ..began.clone()
+    };
+    match not_seen(&now).or_else(|| not_seen(&as_it_is)) {
+        Some(why) => Err(bad(format!(
+            "{why}. Start this runner again after a change"
+        ))),
+        None => Ok(now.given),
+    }
+}
+
 /// Brings the repository, and starts the program that has the run's tools.
 /// Both in its group: what is in a repository is somebody else's as well.
-fn begin(name: &str, o: &RunOrder, live: &Live) -> Result<(mpsc::Receiver<Told>, Vec<String>)> {
-    step("copy", name, o, live)?;
+fn begin(
+    name: &str,
+    s: &Settings,
+    o: &RunOrder,
+    live: &Live,
+) -> Result<(mpsc::Receiver<Told>, Vec<String>)> {
     let mut first = told_first(name, o, false)?;
-    // As it is written now: what its owner takes back is gone from the next
-    // run on.
-    first.given = Settings::load()?.given;
+    first.given = given_now(s, Settings::load()?)?;
+    step("copy", name, o, live)?;
     let more = first.given.tools();
     let mut from = live.start("one", &first)?;
     // Told before it was there.
@@ -1524,7 +1547,7 @@ fn speak(
         },
         on,
     )?;
-    // An older host keeps none, and the run goes on without.
+    // The run goes on also where the host keeps none.
     let note = |line: &mut Line, at, text| {
         let here = here.into();
         let ask = Ask::RunNoted {
@@ -1533,15 +1556,19 @@ fn speak(
             at,
             text,
         };
-        let _ = line.ask_on::<serde_json::Value>(&ask, on);
+        line.ask_on::<serde_json::Value>(&ask, on).is_ok()
     };
+    let mut held = Held::default();
     let (mut done, mut text) = (0, String::new());
     loop {
         // Told to end, it says so by itself.
         loop {
             match from.try_recv() {
-                Ok(Told::Noted(at, t)) => note(&mut line, at, t),
-                Ok(Told::Over(e)) => return home_with(name, o, live, e),
+                Ok(Told::Noted(at, t)) => held.put(at, &t, |at, t| note(&mut line, at, t)),
+                Ok(Told::Over(e)) => {
+                    held.end(|at, t| note(&mut line, at, t));
+                    return home_with(name, o, live, e);
+                }
                 Err(mpsc::TryRecvError::Disconnected) => return Err(gone()),
                 _ => break,
             }
@@ -1573,13 +1600,16 @@ fn speak(
         }
         loop {
             match from.recv().map_err(|_| gone())? {
-                Told::Noted(at, t) => note(&mut line, at, t),
+                Told::Noted(at, t) => held.put(at, &t, |at, t| note(&mut line, at, t)),
                 Told::Answer(m, a) if m == n => {
                     (done, text) = (n, a);
                     break;
                 }
                 // `finish`: the harness hears of it from the host.
-                Told::Over(e) => return home_with(name, o, live, e),
+                Told::Over(e) => {
+                    held.end(|at, t| note(&mut line, at, t));
+                    return home_with(name, o, live, e);
+                }
                 _ => return Err(gone()),
             }
         }
@@ -1641,6 +1671,13 @@ mod tests {
         assert!(not_seen(&s("debug yes\nsees-sign-in yes")).is_some());
         assert!(not_seen(&s("debug yes")).is_none());
         assert!(not_seen(&s("sees-sign-in yes")).is_none());
+        // The runner goes on as it began, and the file was changed since.
+        let now = |began: &str, now: &str| given_now(&s(began), s(now)).map(|g| g.debug).ok();
+        assert_eq!(now("", "debug yes"), Some(true));
+        assert_eq!(now("debug yes", ""), Some(false));
+        assert_eq!(now("sees-sign-in yes", "debug yes"), None);
+        assert_eq!(now("", "sees-sign-in yes\ndebug yes"), None);
+        assert_eq!(now("sees-sign-in yes", "language gopls"), Some(false));
     }
 
     /// T614: only servers that `sc` knows, each by its name, and none at first.
@@ -1651,6 +1688,8 @@ mod tests {
         let two = of("language gopls\nlanguage rust-analyzer clangd").unwrap();
         assert_eq!(two, ["gopls", "rust-analyzer", "clangd"]);
         for bad in [
+            "language",
+            "language   # gopls",
             "language all",
             "language *",
             "language gopls zls",
