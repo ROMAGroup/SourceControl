@@ -345,26 +345,34 @@ class _Editor extends StatelessWidget {
                     ),
                   ),
                 ),
-                Btn(
-                  'Save',
-                  id: 'save',
-                  main: true,
-                  onPressed: d.dirty && !d.moved ? m.save : null,
-                ),
-                Btn(
-                  'Undo all',
-                  id: 'revert',
-                  onPressed: d.dirty || d.moved ? m.revert : null,
-                ),
+                if (d.outside)
+                  Text(
+                    'Not a file of this project: only to read.',
+                    style: TextStyle(color: t.muted, fontSize: 13),
+                  ),
+                if (!d.outside)
+                  Btn(
+                    'Save',
+                    id: 'save',
+                    main: true,
+                    onPressed: d.dirty && !d.moved ? m.save : null,
+                  ),
+                if (!d.outside)
+                  Btn(
+                    'Undo all',
+                    id: 'revert',
+                    onPressed: d.dirty || d.moved ? m.revert : null,
+                  ),
                 if (d.moved)
                   Btn('Save anyway', id: 'overwrite', onPressed: m.overwrite),
                 Btn('Find', id: 'find-here', onPressed: m.editors.open),
                 Btn('Close', id: 'close', onPressed: d.dirty ? null : m.close),
-                Btn(
-                  m.sureDelete ? 'Press again to delete' : 'Delete',
-                  id: 'delete',
-                  onPressed: d.hash == 'new' ? null : m.delete,
-                ),
+                if (!d.outside)
+                  Btn(
+                    m.sureDelete ? 'Press again to delete' : 'Delete',
+                    id: 'delete',
+                    onPressed: d.hash == 'new' ? null : m.delete,
+                  ),
               ],
             ),
           ),

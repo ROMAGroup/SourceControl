@@ -72,6 +72,15 @@ static void my_application_activate(GApplication* application) {
   // gtk_window_set_titlebar(window, GTK_WIDGET(header_bar));
 
   gtk_window_set_title(window, "SourceControl");
+  // For desktops that ask the window. The others take the picture that the
+  // installed menu entry names. Without the file the desktop shows its own.
+  g_autofree gchar* program = g_file_read_link("/proc/self/exe", nullptr);
+  if (program != nullptr) {
+    g_autofree gchar* folder = g_path_get_dirname(program);
+    g_autofree gchar* icon =
+        g_build_filename(folder, "data", "icon.png", nullptr);
+    gtk_window_set_icon_from_file(window, icon, nullptr);
+  }
 
   g_autoptr(FlDartProject) project = fl_dart_project_new();
   fl_dart_project_set_dart_entrypoint_arguments(

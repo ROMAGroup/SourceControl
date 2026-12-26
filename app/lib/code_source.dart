@@ -3,9 +3,10 @@
 // Every rule (what a path may be, what a secret is) is `sc`'s.
 import 'dart:async';
 
+import 'language_source.dart';
 import 'sc_source.dart';
 
-typedef Json = Map<String, Object?>;
+export 'language_source.dart' show Json;
 
 /// A file of the project.
 class ProjectFile {
@@ -135,6 +136,7 @@ class Env {
   const Env({
     this.setup = const [],
     this.tasks = const {},
+    this.off = const [],
     this.guessed = const {},
     this.paths = const [],
     this.cache = const [],
@@ -159,6 +161,7 @@ class Env {
         for (final e in (j['tasks']! as Json).entries)
           e.key: e.value! as String,
       },
+      off: j['off'] == null ? const [] : words('off'),
       guessed: words('guessed').toSet(),
       paths: words('paths'),
       cache: words('cache'),
@@ -178,6 +181,9 @@ class Env {
 
   /// `build`, `test` and others, and their commands.
   final Map<String, String> tasks;
+
+  /// Those that `.sc-env` switches off.
+  final List<String> off;
 
   /// Which of them `sc` worked out from the files, not `.sc-env`.
   final Set<String> guessed;
@@ -263,6 +269,9 @@ abstract interface class CodeSource {
   Future<void> setSecret(String name, String? value);
   Future<void> setSetting(String name, String? value);
   Future<void> undo(int change);
+
+  /// What knows about the code itself; null: nothing does.
+  LanguageLink? language();
 }
 
 class CliCodeSource implements CodeSource {
@@ -373,6 +382,8 @@ class CliCodeSource implements CodeSource {
 
   @override
   Future<void> undo(int change) => sc.say(['env', 'undo', '$change']);
+  @override
+  LanguageLink? language() => CliLanguageLink(sc);
 }
 
 /// A project in memory, for tests and demos. Set [error] to make every call
@@ -538,4 +549,8 @@ class FakeCodeSource implements CodeSource {
       _ask('setting $name=$value');
   @override
   Future<void> undo(int change) => _ask('undo $change');
+
+  LanguageLink? link;
+  @override
+  LanguageLink? language() => link;
 }

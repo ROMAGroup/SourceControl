@@ -5,6 +5,7 @@ import 'package:flutter/widgets.dart' show FocusScopeNode, primaryFocus;
 import 'code_model.dart';
 import 'editing.dart';
 import 'finder.dart';
+import 'language_model.dart';
 import 'model.dart';
 
 class Editors {
@@ -27,6 +28,8 @@ class Editors {
     }
   }
 
+  Languages get language => _of.language;
+
   /// What is written in the file on screen; null when none is.
   Buffer? get buffer {
     final d = _of.doc;
@@ -41,7 +44,7 @@ class Editors {
     });
     if (d == null) return null;
     final b = _buffers.putIfAbsent(d, () {
-      final b = Buffer(d.path, d.text);
+      final b = Buffer(d.path, d.text, locked: d.outside);
       b.addListener(() {
         if (!identical(_of.doc, d)) return;
         // Someone else's text came in, and this was written in the one from

@@ -8,6 +8,7 @@ import 'frame.dart';
 import 'model.dart';
 import 'parts.dart';
 import 'theme.dart';
+import 'unsaved.dart';
 
 class FoldersScreen extends StatelessWidget {
   const FoldersScreen({super.key, required this.model});
@@ -19,6 +20,7 @@ class FoldersScreen extends StatelessWidget {
     final m = model;
     final known = m.known;
     final folders = m.folders ?? const <Folder>[];
+    const opened = 'Opened before';
     final gap = MediaQuery.sizeOf(context).width < 640 ? 12.0 : 16.0;
     final find = Box(
       tokens: t,
@@ -100,27 +102,38 @@ class FoldersScreen extends StatelessWidget {
     return Padding(
       padding: EdgeInsets.all(gap),
       child: Tall(
-        child: known.isEmpty
+        child: known.isEmpty && m.kept.isEmpty
             ? find
             : Stacked(
                 first: Box(
                   tokens: t,
                   fill: false,
-                  title: 'Opened before',
+                  title: m.kept.isEmpty ? opened : 'Typed and not saved',
                   children: [
                     Flexible(
-                      child: ListView.builder(
+                      child: ListView(
                         shrinkWrap: true,
                         padding: const EdgeInsets.only(bottom: 6),
-                        itemCount: known.length,
-                        itemBuilder: (context, i) => _row(
-                          FoldersModel.recentId(known[i]),
-                          nameOf(known[i]),
-                          known[i],
-                          false,
-                          () => m.openRecent(known[i]),
-                          t,
-                        ),
+                        children: [
+                          for (final k in m.kept) _kept(k, t),
+                          if (m.kept.isNotEmpty && known.isNotEmpty)
+                            const Padding(
+                              padding: EdgeInsets.fromLTRB(16, 10, 16, 6),
+                              child: Text(
+                                opened,
+                                style: TextStyle(fontWeight: FontWeight.w700),
+                              ),
+                            ),
+                          for (final r in known)
+                            _row(
+                              FoldersModel.recentId(r),
+                              nameOf(r),
+                              r,
+                              false,
+                              () => m.openRecent(r),
+                              t,
+                            ),
+                        ],
                       ),
                     ),
                   ],
@@ -128,6 +141,71 @@ class FoldersScreen extends StatelessWidget {
                 second: find,
               ),
       ),
+    );
+  }
+
+  /// Something typed that waits for a repository, to open or delete.
+  Widget _kept(({Left what, bool? there}) k, Tokens t) {
+    final m = model, l = k.what;
+    final sure = m.sureForget == l.id;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (k.there ?? true)
+          _row(
+            FoldersModel.keptId(l),
+            nameOf(l.folder!),
+            l.folder,
+            false,
+            () => m.openKept(l),
+            t,
+          )
+        else
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 5),
+            child: Text(
+              l.folder == null
+                  ? 'Something that was typed'
+                  : '${plain(l.folder!)}, which is not there any more',
+            ),
+          ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(14, 0, 12, 8),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'Not saved: ${plain(FoldersModel.waits(l))}',
+                style: TextStyle(color: t.muted, fontSize: 13),
+              ),
+              Wrap(
+                spacing: 4,
+                children: [
+                  if (!sure)
+                    Btn(
+                      'Delete this text',
+                      id: FoldersModel.forgetId(l),
+                      label: 'Delete what waits for ${l.folder ?? 'nobody'}',
+                      onPressed: m.held ? null : () => m.askForget(l),
+                    )
+                  else ...[
+                    Btn(
+                      'Delete for good',
+                      id: FoldersModel.forgetYes,
+                      onPressed: m.held ? null : m.forget,
+                    ),
+                    Btn(
+                      'Keep it',
+                      id: FoldersModel.forgetNo,
+                      onPressed: m.leaveForget,
+                    ),
+                  ],
+                ],
+              ),
+            ],
+          ),
+        ),
+      ],
     );
   }
 

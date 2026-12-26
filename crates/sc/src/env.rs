@@ -74,6 +74,8 @@ pub struct Project {
     pub setup: Vec<String>,
     /// Named commands; `build` and `test` are the ones others look for.
     pub tasks: BTreeMap<String, String>,
+    /// Those that `.sc-env` switches off (`test off`).
+    pub off: Vec<String>,
     /// Folders of build output kept between agents' runs.
     pub cache: Vec<String>,
     /// Which of these were worked out from the files, not written down:
@@ -285,6 +287,10 @@ impl Project {
             }
         }
         // `test off` says there is none; no guess takes its place.
+        p.off = (p.tasks.iter())
+            .filter(|(_, c)| *c == "off")
+            .map(|(n, _)| n.clone())
+            .collect();
         p.tasks.retain(|_, c| c != "off");
         Ok(p)
     }
@@ -418,6 +424,10 @@ pub fn edit_file(root: &Path, word: &str, name: &str, value: Option<&str>) -> Re
             "an entry of {ENV_FILE} is one line; put more in a script and name that"
         ));
     }
+    let (word, name) = match (word, name) {
+        ("task", "build" | "test") => (name, ""),
+        _ => (word, name),
+    };
     let path = root.join(ENV_FILE);
     let _held = crate::files::hold(root)?;
     let old = read_text(&path, FILE_MAX)?.unwrap_or_default();
@@ -430,11 +440,15 @@ pub fn edit_file(root: &Path, word: &str, name: &str, value: Option<&str>) -> Re
     };
     // Entries for one system only are left alone.
     let same = |l: &str| {
-        let (w, rest) = l
-            .trim()
-            .split_once(char::is_whitespace)
-            .unwrap_or((l.trim(), ""));
-        let rest = rest.trim();
+        let cut = |l: &str| {
+            let (a, b) = l.split_once(char::is_whitespace).unwrap_or((l, ""));
+            (a.to_string(), b.trim().to_string())
+        };
+        let (mut w, mut rest) = cut(l.trim());
+        // `task build X` is another way to write `build X`.
+        if w == "task" && ["build", "test"].contains(&cut(&rest).0.as_str()) {
+            (w, rest) = cut(&rest);
+        }
         w == word
             && match word {
                 "var" => rest.split('=').next().map(str::trim) == Some(name),
@@ -510,6 +524,9 @@ pub enum Kind {
     Secret,
     /// A setting.
     Setting,
+    /// A program that may work in this project, such as a language server:
+    /// where it is. Only a person says so.
+    Program,
 }
 
 impl Kind {
@@ -519,6 +536,7 @@ impl Kind {
             Kind::Var => "var",
             Kind::Secret => "secret",
             Kind::Setting => "setting",
+            Kind::Program => "program",
         }
     }
 }
@@ -589,6 +607,9 @@ pub struct Local {
     /// Settings that are not as they come.
     #[serde(default)]
     pub settings: BTreeMap<String, String>,
+    /// Programs that a person lets work in this project, each with its path.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub programs: BTreeMap<String, String>,
     /// Every change, oldest first.
     #[serde(default)]
     pub changes: Vec<Change>,
@@ -866,6 +887,7 @@ impl Local {
             Kind::Var => &mut self.vars,
             Kind::Secret => &mut self.secrets,
             Kind::Setting => &mut self.settings,
+            Kind::Program => &mut self.programs,
         }
     }
 }
@@ -875,6 +897,7 @@ fn m_value<'a>(l: &'a Local, k: Kind, name: &str) -> Option<&'a str> {
         Kind::Var => &l.vars,
         Kind::Secret => &l.secrets,
         Kind::Setting => &l.settings,
+        Kind::Program => &l.programs,
     };
     m.get(name).map(String::as_str)
 }
@@ -983,6 +1006,16 @@ fn put(
     if kind == Kind::Setting {
         for_a_person(l, who, name, value.as_deref())?;
     }
+    // Whatever the program: it runs this project's code as the person (T440).
+    if kind == Kind::Program
+        && value.is_some()
+        && value != l.programs.get(name).cloned()
+        && (who.by.agent.is_some() || who.run.is_some())
+    {
+        return usage(format!(
+            "only a person lets a program work in this project: `sc language on {name}`"
+        ));
+    }
     let m = l.map(kind);
     let before = match &value {
         Some(v) => m.insert(name.into(), v.clone()),
@@ -1034,6 +1067,7 @@ pub fn set(
             None if SETTINGS.iter().any(|s| s.name == name) => {}
             None => check_setting(name, "")?,
         },
+        Kind::Program => {}
         _ => var_name(name).map_err(EnvError::Usage)?,
     }
     if let Some(v) = value {
