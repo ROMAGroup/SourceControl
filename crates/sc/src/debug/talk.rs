@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::io;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
@@ -168,8 +169,8 @@ struct Session {
     /// It looks for the program's own beginning.
     seeks: bool,
     /// Where `main` begins, for a debugger that has no stop there: a file and
-    /// a line. Until the program stood there.
-    begins: Option<(String, u64)>,
+    /// lines. Until the program stood at one.
+    begins: Option<(String, RangeInclusive<u64>)>,
     threads: Vec<i64>,
     /// Frames and values of this stop that may be asked about; how many
     /// elements a value has.
@@ -594,8 +595,8 @@ impl<'a> Debug<'a> {
             .collect();
         // Last, so that the answers for the others keep their places.
         let begins = self.session.as_ref().and_then(|s| s.begins.as_ref());
-        if let Some((_, line)) = begins.filter(|(p, _)| p == path) {
-            to.push(json!({ "line": line }));
+        if let Some((_, all)) = begins.filter(|(p, _)| p == path) {
+            to.extend(all.clone().map(|line| json!({ "line": line })));
         }
         let name = path.rsplit('/').next();
         let at = at.display().to_string();
@@ -611,7 +612,7 @@ impl<'a> Debug<'a> {
     }
 
     /// Where `main` begins in a Dart program of this project.
-    fn begins(&self, program: &Path) -> Option<(String, u64)> {
+    fn begins(&self, program: &Path) -> Option<(String, RangeInclusive<u64>)> {
         let at = program.canonicalize().ok()?;
         let path = place_in(&self.real, &repo::for_git(&at))?.ok()?;
         // Larger than any program that a person wrote.

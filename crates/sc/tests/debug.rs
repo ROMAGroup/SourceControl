@@ -983,35 +983,40 @@ fn real_a_dart_program_from_its_beginning() {
         eprintln!("NOT RUN: there is no Dart here");
         return;
     }
-    let k = Desk::bare();
-    k.write(
-        "sums.dart",
-        "int add(int a, int b) => a + b;\n\nvoid main() {\n  // First.\n  var sum = add(1, 2);\n  print(sum);\n}\n",
-    );
-    let mut s = k.serve();
-    // Its first start on a computer can take long.
-    s.patience = Duration::from_secs(180);
-    let a = s.ask(
-        "breakpoints",
-        json!({ "path": "sums.dart", "lines": [{ "line": 6 }] }),
-    );
-    assert!(a["error"].is_null(), "{a}");
-    let a = s.ask(
-        "start",
-        json!({ "command": "dart run sums.dart", "entry": true }),
-    );
-    assert!(a["error"].is_null(), "{a}");
-    for (reason, line) in [("entry", 3), ("breakpoint", 6)] {
-        let v = s.state("stopped");
-        let f = &v["frames"][v["frame"].as_u64().unwrap() as usize];
-        assert_eq!(
-            (&v["reason"], &f["line"]),
-            (&json!(reason), &json!(line)),
-            "{v}"
+    // Dart knows only one line of the second `main` before its body.
+    let long = "void main(\n  List<String> a, {\n  Map<String, int> b = const <String, int>{\n    'a': 1,\n  },\n}) {";
+    for (main, first, at) in [
+        ("void main() {", "", 3),
+        (long, "", 5),
+        ("void main() {", "Timer.run(() => 1);", 3),
+    ] {
+        let k = Desk::bare();
+        let code = format!(
+            "import 'dart:async';\n\n{main}\n  {first}\n  var sum = 1 + 2;\n  print(sum);\n}}\n"
         );
-        s.ask("go", json!({}));
+        k.write("sums.dart", &code);
+        let own = 1 + code.lines().position(|l| l.contains("print")).unwrap();
+        let mut s = k.serve();
+        // Its first start on a computer can take long.
+        s.patience = Duration::from_secs(180);
+        let a = json!({ "path": "sums.dart", "lines": [{ "line": own }] });
+        let a = s.ask("breakpoints", a);
+        assert!(a["error"].is_null(), "{a}");
+        let a = json!({ "command": "dart run sums.dart", "entry": true });
+        let a = s.ask("start", a);
+        assert!(a["error"].is_null(), "{a}");
+        for (reason, line) in [("entry", at), ("breakpoint", own)] {
+            let v = s.state("stopped");
+            let f = &v["frames"][v["frame"].as_u64().unwrap() as usize];
+            assert_eq!(
+                (&v["reason"], &f["line"]),
+                (&json!(reason), &json!(line)),
+                "{v}"
+            );
+            s.ask("go", json!({}));
+        }
+        s.state("ended");
     }
-    s.state("ended");
 }
 
 #[test]

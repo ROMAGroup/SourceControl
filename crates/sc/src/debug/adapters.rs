@@ -8,6 +8,7 @@ use crate::access::clean_line;
 use crate::language::servers;
 use serde_json::{Value, json};
 use std::ffi::OsString;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 /// Of what debuggers offer to stop at by themselves, what is always asked
@@ -793,15 +794,14 @@ fn past_no_code(c: &[char], mut i: usize) -> usize {
     i.min(c.len())
 }
 
-/// Where a Dart program can be stopped before all of its `main`, as its
-/// debugger has no stop at the beginning: on the line of the last parameter, or
-/// of the name when it has none. A line in `main` can hold a function that runs
-/// later.
-pub fn main_of_dart(text: &str) -> Option<u64> {
+/// The lines from the name `main` in a Dart program to where its body begins:
+/// its debugger has no stop at the beginning. On one of them, the name's or a
+/// parameter's, it stops before all of `main`; the others are none to it. A
+/// line in `main` can hold a function that runs later.
+pub fn main_of_dart(text: &str) -> Option<RangeInclusive<u64>> {
     let c: Vec<char> = text.chars().collect();
     let word = |x: char| x.is_alphanumeric() || x == '_' || x == '$';
     let (mut i, mut deep, mut found, mut before) = (0, 0i64, None, ' ');
-    let mut given = None;
     while i < c.len() {
         let on = past_no_code(&c, i);
         if on > i {
@@ -813,7 +813,8 @@ pub fn main_of_dart(text: &str) -> Option<u64> {
         if deep == 0 {
             if x == '{' || x == '=' && c.get(i + 1) == Some(&'>') {
                 if let Some(at) = found {
-                    return Some(1 + c[..at].iter().filter(|x| **x == '\n').count() as u64);
+                    let line = |i: usize| 1 + c[..i].iter().filter(|x| **x == '\n').count() as u64;
+                    return Some(line(at)..=line(i));
                 }
             } else if x == ';' {
                 found = None;
@@ -821,17 +822,6 @@ pub fn main_of_dart(text: &str) -> Option<u64> {
                 let next = c[i + 4..].iter().find(|x| !x.is_whitespace());
                 let whole = c.get(i + 4).is_none_or(|x| !word(*x));
                 found = (whole && next == Some(&'(')).then_some(i);
-            }
-        }
-        if deep > 0 && found.is_some() {
-            // What a parameter is when it is not given names none.
-            match given {
-                None if x == '=' => given = Some(deep),
-                Some(at) if deep < at || deep == at && x == ',' => given = None,
-                _ => {}
-            }
-            if given.is_none() && word(x) {
-                found = Some(i);
             }
         }
         match x {
@@ -896,32 +886,28 @@ mod tests {
     #[test]
     fn where_main_of_a_dart_program_begins() {
         for (text, line) in [
-            ("void main() {\n  print(1);\n}\n", Some(1)),
-            ("\nmain() => print(1);", Some(2)),
+            ("void main() {\n  print(1);\n}\n", Some((1, 1))),
+            ("\nmain() => print(1);", Some((2, 2))),
             (
                 "// main() {\nFuture<void>\nmain(List<String> a) async {\n}",
-                Some(3),
+                Some((3, 3)),
             ),
-            ("/* a /* main() { */\n */ main() {}", Some(2)),
+            ("/* a /* main() { */\n */ main() {}", Some((2, 2))),
             (
                 "var s = 'main() {';\nvar t = r'\\';\nvar u = \"\"\"\nmain() {\n\"\"\";\nvoid main({int a = 1}) {}",
-                Some(6),
+                Some((6, 6)),
             ),
             (
                 "var s = '${b ? '{' : \"${c['}']}\"}';\nvoid main() {}",
-                Some(2),
+                Some((2, 2)),
             ),
-            ("var s = '${b ? '{' : '-'}';\nvoid main() {}", Some(2)),
+            ("var s = '${b ? '{' : '-'}';\nvoid main() {}", Some((2, 2))),
             (
                 "void main(\n  List<String> a, [\n  int? b =\n  five,\n]) {}",
-                Some(3),
+                Some((1, 5)),
             ),
-            ("void main(\n) {}", Some(1)),
-            (
-                "main([\n  List<Object> a = const [\n    1,\n    f(2, 3),\n  ],\n]) {}",
-                Some(2),
-            ),
-            ("main({\n  int a = 1,\n  int b = 2\n}) {}", Some(3)),
+            ("void main(\n) {}", Some((1, 2))),
+            ("main({\n  int a = 1,\n}) => 1;", Some((1, 3))),
             (
                 "class A {\n  main() {\n    a();\n  }\n}\nvoid domain() {\n}\nvoid main2() {}\n",
                 None,
@@ -934,7 +920,8 @@ mod tests {
             ("'${'", None),
             ("main() /*", None),
         ] {
-            assert_eq!(main_of_dart(text), line, "{text}");
+            let lines = main_of_dart(text).map(|l| (*l.start(), *l.end()));
+            assert_eq!(lines, line, "{text}");
         }
     }
 
