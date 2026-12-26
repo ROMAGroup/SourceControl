@@ -15,9 +15,17 @@ import 'package:sc_app/editor.dart';
 import 'package:sc_app/env_model.dart';
 import 'package:sc_app/main.dart';
 import 'package:sc_app/model.dart';
+import 'package:sc_app/private_model.dart';
+import 'package:sc_app/private_source.dart';
 import 'package:sc_app/sc_source.dart';
 
 DateTime fixedClock() => DateTime.utc(2026, 12, 22, 6);
+
+/// A second passes each time it is looked at: nobody presses twice.
+DateTime Function() steps() {
+  var t = fixedClock();
+  return () => t = t.add(const Duration(seconds: 1));
+}
 
 FakeScSource noChanges() => FakeScSource(
   statusValue: const Status(
@@ -32,6 +40,8 @@ AppModel appOf({
   AgentsSource? agents,
   CodeSource? code,
   ScSource? changes,
+  PrivateSource? private,
+  bool forAgent = false,
   Screen screen = Screen.agents,
   void Function(String)? onEvent,
 }) {
@@ -45,6 +55,12 @@ AppModel appOf({
     agents: AgentsModel(a, s, clock: fixedClock, onEvent: onEvent),
     environment: EnvModel(c, clock: fixedClock, onEvent: onEvent),
     imports: ImportsModel(a, clock: fixedClock, onEvent: onEvent),
+    private: PrivateModel(
+      private ?? FakePrivateSource(),
+      forAgent: forAgent,
+      clock: steps(),
+      onEvent: onEvent,
+    ),
   ), screen: screen);
 }
 

@@ -15,6 +15,7 @@ import 'package:sc_app/diff.dart';
 import 'package:sc_app/folders_model.dart';
 import 'package:sc_app/main.dart';
 import 'package:sc_app/parts.dart';
+import 'package:sc_app/private_source.dart';
 import 'package:sc_app/sc_source.dart';
 import 'package:sc_app/code_source.dart';
 import 'package:sc_app/theme.dart';
@@ -247,7 +248,12 @@ void main() {
   testWidgets('without an sc to run, every screen says what to do', (t) async {
     final none = NoScSource(repo: '.');
     final m = AppModel(
-      modelsOf(none, agents: CliAgentsSource(none), code: CliCodeSource(none)),
+      modelsOf(
+        none,
+        agents: CliAgentsSource(none),
+        code: CliCodeSource(none),
+        private: CliPrivateSource(none),
+      ),
     );
     await t.pumpWidget(ScApp.all(app: m));
     for (final s in Screen.values) {

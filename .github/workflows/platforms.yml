@@ -41,6 +41,17 @@ jobs:
           workspaces: |
             .
             ui
+      # A disk without permissions, as most USB sticks are (threat T456).
+      - name: A FAT disk
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $file = "$env:RUNNER_TEMP\fat.vhd"
+          "create vdisk file=`"$file`" maximum=64 type=expandable","select vdisk file=`"$file`"","attach vdisk","create partition primary","format fs=fat32 quick label=STICK","assign letter=V" | Set-Content "$env:RUNNER_TEMP\fat.txt"
+          diskpart /s "$env:RUNNER_TEMP\fat.txt"
+          if ((Get-Volume V).FileSystem -ne 'FAT32') { throw 'no FAT disk' }
+          "SC_TEST_FAT=V:\" >> $env:GITHUB_ENV
       # Every test, red-team suites included; format and lint are the same
       # on every OS and already run on Linux before merge.
       # One failing test file doesn't hide the others. The tests write and flush

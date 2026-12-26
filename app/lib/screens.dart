@@ -12,6 +12,7 @@ import 'folders_screen.dart';
 import 'frame.dart';
 import 'model.dart';
 import 'parts.dart';
+import 'private_screen.dart';
 import 'sc_source.dart';
 import 'theme.dart';
 
@@ -73,6 +74,7 @@ class AppScreens extends StatelessWidget {
                     Screen.agents => AgentsScreen(model: model.agents),
                     Screen.environment => EnvScreen(model: model.environment),
                     Screen.imports => ImportsScreen(model: model.imports),
+                    Screen.private => PrivateScreen(model: model.private),
                   },
           ),
         ),
@@ -87,6 +89,7 @@ class AppScreens extends StatelessWidget {
     LogicalKeyboardKey.digit4,
     LogicalKeyboardKey.digit5,
     LogicalKeyboardKey.digit6,
+    LogicalKeyboardKey.digit7,
   ];
 }
 
@@ -169,7 +172,9 @@ class _Leave extends StatelessWidget {
                           header: true,
                           child: Text(
                             all.isEmpty
-                                ? 'Something you typed is not kept'
+                                ? model.safe
+                                      ? 'What you typed is kept now'
+                                      : 'Something you typed is not kept'
                                 : all.length == 1
                                 ? 'A file is not saved'
                                 : '${all.length} files are not saved',
