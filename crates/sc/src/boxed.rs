@@ -1319,10 +1319,14 @@ mod tests {
         ] {
             assert_eq!(covered(said, &hide, &keep), ok, "{said:?}");
         }
-        if cannot().is_some() {
+        // Some systems allow no box, or none in another one; CI's does.
+        let why = cannot().or_else(|| not_apart(&hide, &keep));
+        let must = std::env::var_os("SC_TEST_BOX").is_some_and(|v| v == "must");
+        if let Some(why) = why {
+            assert!(!must && !why.contains("taken off"), "{why}");
+            eprintln!("NOT RUN: {why}");
             return;
         }
-        assert_eq!(not_apart(&hide, &keep), None);
         // It can write there and nowhere else, where others would find it:
         // not even another `bwrap` for the next one.
         let v = apart(&hide, &keep).unwrap();

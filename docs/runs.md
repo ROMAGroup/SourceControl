@@ -173,7 +173,15 @@ sudo systemctl enable --now sc-runner@studio   # the name of the host
 journalctl -u sc-runner@studio -f
 ```
 It has to make a sandbox in a sandbox, to hide its sign-in. Where the system
-forbids that (AppArmor's `bwrap-userns-restrict` does), `runner check` says so.
+forbids that, `runner check` says so. Ubuntu does, with its AppArmor profile
+`bwrap-userns-restrict`. On a runner's own computer, put ours in its place; then
+every user there may make user namespaces through `bwrap`:
+```sh
+sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict
+sudo ln -s /etc/apparmor.d/bwrap-userns-restrict /etc/apparmor.d/disable/
+sudo install -m 644 crates/sc/deploy/bwrap.apparmor /etc/apparmor.d/sc-bwrap
+sudo apparmor_parser -r /etc/apparmor.d/sc-bwrap
+```
 
 **Beside a host** only if there is no other computer, since whatever gets out of
 a sandbox is then beside everybody's data. The runner does not start there

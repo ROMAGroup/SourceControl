@@ -59,7 +59,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ hashFiles('Cargo.toml') }}
+      - name: a sandbox in a sandbox works
+        run: |
+          command -v bwrap || (sudo apt-get update && sudo apt-get install -y bubblewrap)
+          # As docs/runs.md has it: Ubuntu's own profile allows no sandbox in a
+          # sandbox.
+          sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict || true
+          sudo ln -s /etc/apparmor.d/bwrap-userns-restrict /etc/apparmor.d/disable/
+          sudo install -m 644 crates/sc/deploy/bwrap.apparmor /etc/apparmor.d/sc-bwrap
+          sudo apparmor_parser -r /etc/apparmor.d/sc-bwrap
+          bwrap --unshare-user --dev-bind / / bwrap --unshare-user --unshare-net --ro-bind / / true
       - run: cargo xtask check unit
+        env:
+          SC_TEST_BOX: must
   host:
     # Another part of `cargo xtask check`: the tests of the host's package.
     # With them `check` took 414 of its 300 seconds (2026-12-25).
@@ -90,8 +102,13 @@ jobs:
       - name: bubblewrap and control groups work
         run: |
           command -v bwrap || (sudo apt-get update && sudo apt-get install -y bubblewrap)
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-          bwrap --unshare-user --unshare-net --ro-bind / / true
+          # As docs/runs.md has it: Ubuntu's own profile allows no sandbox in a
+          # sandbox.
+          sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict || true
+          sudo ln -s /etc/apparmor.d/bwrap-userns-restrict /etc/apparmor.d/disable/
+          sudo install -m 644 crates/sc/deploy/bwrap.apparmor /etc/apparmor.d/sc-bwrap
+          sudo apparmor_parser -r /etc/apparmor.d/sc-bwrap
+          bwrap --unshare-user --dev-bind / / bwrap --unshare-user --unshare-net --ro-bind / / true
           sudo loginctl enable-linger "$USER"
           echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
