@@ -1489,6 +1489,23 @@ mod tests {
         assert!(!is_program(d.path()) && !is_program(&d.path().join("none")));
     }
 
+    /// Where the service puts it, where Ubuntu's setting expects it, and where
+    /// it is looked for are one place.
+    #[test]
+    fn the_runners_own_program_has_one_place() {
+        for (what, text) in [
+            ("service", include_str!("../deploy/sc-runner@.service")),
+            ("runner's", include_str!("../deploy/sc-runner.apparmor")),
+            ("both", include_str!("../deploy/bwrap.apparmor")),
+        ] {
+            let mut lines = text.lines().filter(|l| !l.trim_start().starts_with('#'));
+            let its = lines.find(|l| l.contains("sc-runner/bwrap")).unwrap();
+            let at = format!("{RUNNERS}/bwrap");
+            let place = its.split([' ', ':']).any(|w| w == at);
+            assert!(place, "{what}: {its}");
+        }
+    }
+
     /// A name in `/etc/hosts` needs no looking up, so the words are others.
     /// T467: what is closed to a run is closed to its commands as well.
     #[test]

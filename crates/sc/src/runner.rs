@@ -624,12 +624,8 @@ fn below(pid: u32) -> Vec<i32> {
         let Some(id) = p.file_name().to_str().and_then(|n| n.parse().ok()) else {
             continue;
         };
-        // `ID (NAME) STATE PARENT ...`, and a name may have anything in it.
         let stat = fs::read_to_string(p.path().join("stat")).unwrap_or_default();
-        let after = stat.rsplit_once(')').map_or("", |(_, after)| after);
-        let mut words = after.split_whitespace();
-        let over = matches!(words.next(), Some("Z" | "X"));
-        if let Some(up) = words.next().and_then(|n| n.parse().ok()) {
+        if let Some((up, over)) = parent_of(&stat) {
             by_parent.entry(up).or_default().push((id, over));
         }
     }
@@ -644,6 +640,17 @@ fn below(pid: u32) -> Vec<i32> {
 }
 #[cfg(not(target_os = "linux"))]
 fn kill_below(_pid: u32) {}
+
+/// Who started a program, and whether it is over, by its `/proc/ID/stat`:
+/// `ID (NAME) STATE PARENT ...`, and a name may have anything in it.
+#[cfg(target_os = "linux")]
+fn parent_of(stat: &str) -> Option<(i32, bool)> {
+    let words: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+    // One whose first thread has ended says `Z` as well, while others go on.
+    let threads = words.get(17).and_then(|n| n.parse().ok()).unwrap_or(0);
+    let over = matches!(words.first(), Some(&("Z" | "X"))) && threads < 2;
+    Some((words.get(1)?.parse().ok()?, over))
+}
 
 /// How this program starts another one for a run.
 #[derive(Clone)]
@@ -1646,7 +1653,10 @@ mod tests {
         fs::create_dir(t.path().join(IN)).unwrap();
         let (me, ids) = (t.path().join("hangs"), t.path().join("ids"));
         let script = format!(
-            "#!/bin/sh\nsetsid sleep 600 &\necho $$ $! $1 $2 $3 > '{}'\nsleep 600\n",
+            // One that it started, and one that this one started.
+            "#!/bin/sh\nsetsid sh -c 'sleep 600 & echo $! > \"$0\"; wait' '{0}.below' &\n\
+             while ! [ -s '{0}.below' ]; do sleep 0.01; done\n\
+             echo $$ $! $(cat '{0}.below') $1 $2 $3 > '{0}'\nsleep 600\n",
             ids.display()
         );
         fs::write(&me, script).unwrap();
@@ -1660,12 +1670,39 @@ mod tests {
         assert!(took < Duration::from_secs(50), "{took:?}");
         let said = fs::read_to_string(ids).unwrap();
         let (ids, step) = said.trim().split_once(" agent ").unwrap();
-        assert_eq!(step, "runner clear");
+        assert_eq!((step, ids.split(' ').count()), ("runner clear", 3));
         for id in ids.split(' ') {
             let state = || fs::read_to_string(format!("/proc/{id}/stat")).unwrap_or_default();
             let over = |s: String| s.is_empty() || s.contains(") Z ");
             assert!(over(state()), "{}", state());
         }
+    }
+
+    /// T468: a program goes on until its last thread has ended.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn t468_a_program_without_its_first_thread_goes_on() {
+        let stat = |state: &str, threads: u32| {
+            format!("7 (a) Z 1 (b)) {state} 5 7 7 0 -1 4 0 0 0 0 0 0 0 0 20 0 {threads} 0 9 0")
+        };
+        assert_eq!(parent_of(&stat("S", 1)), Some((5, false)));
+        assert_eq!(parent_of(&stat("Z", 1)), Some((5, true)));
+        assert_eq!(parent_of(&stat("X", 0)), Some((5, true)));
+        assert_eq!(parent_of(&stat("Z", 2)), Some((5, false)));
+        assert_eq!(parent_of(""), None);
+        // Where the system says how many: this test has a thread of its own.
+        let me = fs::read_to_string("/proc/self/stat").unwrap();
+        let n: u32 = me
+            .rsplit_once(')')
+            .unwrap()
+            .1
+            .split_whitespace()
+            .nth(17)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let all = fs::read_dir("/proc/self/task").unwrap().count();
+        assert!(n > 1 && n.abs_diff(all as u32) < 8, "{n} {all}");
     }
 
     /// What is kept goes after its days, and the oldest when there are many.
