@@ -35,8 +35,8 @@ fn copy(mut from: impl Read, mut to: impl Write) -> io::Result<()> {
 /// `LOOKS`.
 ///
 /// Windows does not always wake one who is reading when the other side closes
-/// such a socket: of 10,000 that waited in `read`, about one waited for ever,
-/// while a new look saw the end. So nobody waits in `read` here.
+/// such a socket: of 63,000 that waited in `read`, 12 waited for ever, while
+/// a new look saw the end. So nobody waits in `read` here.
 #[cfg(windows)]
 fn ready(line: &Socket) -> io::Result<bool> {
     use std::os::windows::io::AsRawSocket;
