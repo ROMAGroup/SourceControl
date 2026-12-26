@@ -1993,7 +1993,9 @@ impl Repo {
                 "the host sent a bad repository id".into(),
             ));
         }
-        let taken = fs::read_dir(at).is_ok_and(|mut d| d.next().is_some());
+        // (Windows' rename puts a folder over a file, which is then gone.)
+        let taken = fs::symlink_metadata(at).is_ok_and(|m| !m.is_dir())
+            || fs::read_dir(at).is_ok_and(|mut d| d.next().is_some());
         if taken {
             return Err(RepoError::Usage(format!(
                 "{} is not this lander's copy of {url}; remove it, or name another with --bench",

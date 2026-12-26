@@ -509,9 +509,11 @@ fn a_copy_that_was_not_finished_does_not_stay() {
     Repo::lander_copy(&at("copy"), &id, url).unwrap();
     assert_eq!(names(), stay);
 
-    // A file is in its place, so it cannot be put there.
+    // Somebody's file is in its place, and stays: a rename on Windows would
+    // put a folder over it.
     fs::write(at("copy3"), "mine").unwrap();
     assert!(Repo::lander_copy(&at("copy3"), &id, url).is_err());
+    assert_eq!(fs::read(at("copy3")).unwrap(), b"mine");
     stay.push("copy3");
     stay.sort();
     assert_eq!(names(), stay);
