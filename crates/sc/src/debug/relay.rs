@@ -8,11 +8,15 @@ use socket2::{Domain, SockAddr, Socket, Type};
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
 /// Longest it may take to call back.
 const CALLS: Duration = Duration::from_secs(30);
+/// How often to look again whether something came.
+const LOOKS: Duration = Duration::from_millis(100);
+/// How long its line may stay open and silent once it has ended.
+const STAYS: Duration = Duration::from_secs(2);
 
 fn copy(mut from: impl Read, mut to: impl Write) -> io::Result<()> {
     let mut buf = vec![0u8; 64 << 10];
@@ -25,6 +29,62 @@ fn copy(mut from: impl Read, mut to: impl Write) -> io::Result<()> {
             }
         }
     }
+}
+
+/// Whether there is something to read, or the other side closed it, within
+/// `LOOKS`.
+///
+/// Windows does not always wake one who is reading when the other side closes
+/// such a socket: of 10,000 that waited in `read`, about one waited for ever,
+/// while a new look saw the end. So nobody waits in `read` here.
+#[cfg(windows)]
+fn ready(line: &Socket) -> io::Result<bool> {
+    use std::os::windows::io::AsRawSocket;
+    let mut one = [filedescriptor::pollfd {
+        fd: line.as_raw_socket() as _,
+        events: filedescriptor::POLLIN,
+        revents: 0,
+    }];
+    let n = filedescriptor::poll(&mut one, Some(LOOKS)).map_err(io::Error::other)?;
+    Ok(n > 0)
+}
+
+/// Whether there is something to read, or the other side closed it, within
+/// `LOOKS`.
+#[cfg(unix)]
+fn ready(line: &Socket) -> io::Result<bool> {
+    line.set_read_timeout(Some(LOOKS))?;
+    match line.peek(&mut [std::mem::MaybeUninit::uninit()]) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Passes on what `child` says until it closes its line, or has ended and
+/// the line stays open for no reason.
+fn hear(line: &Socket, child: &mut Child, mut out: impl Write) -> Result<()> {
+    let mut buf = vec![0u8; 64 << 10];
+    let mut ended: Option<Instant> = None;
+    // A line that breaks has ended, too.
+    while let Ok(some) = ready(line) {
+        if some {
+            let Ok(n @ 1..) = (&mut &*line).read(&mut buf) else {
+                break;
+            };
+            if out.write_all(&buf[..n]).and_then(|()| out.flush()).is_err() {
+                break;
+            }
+        } else if let Some(s) = child.try_wait()?
+            && ended.get_or_insert_with(Instant::now).elapsed() > STAYS
+        {
+            return usage(format!(
+                "the debugger ended ({s}), and something kept its connection open"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Starts `argv` with one more argument, the address of a socket in `dir`,
@@ -90,14 +150,14 @@ fn through(
         // It ends when nobody speaks to it any more.
         let _ = to.shutdown(Shutdown::Both);
     });
-    let _ = copy(&line, out);
+    let heard = hear(&line, &mut child, out);
     let until = Instant::now() + Duration::from_secs(2);
     while child.try_wait()?.is_none() && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(10));
     }
     let _ = child.kill();
     let _ = child.wait();
-    Ok(())
+    heard
 }
 
 #[cfg(test)]
@@ -135,6 +195,32 @@ mod tests {
         through(&door, &at, &me, &args, from, &mut out).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "hello yourself");
         assert!(!at.exists());
+    }
+
+    #[test]
+    fn t473_a_line_that_stays_open_ends_with_its_debugger() {
+        let d = tempfile::tempdir().unwrap();
+        let at = d.path().join("s");
+        let door = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+        door.bind(&SockAddr::unix(&at).unwrap()).unwrap();
+        door.listen(1).unwrap();
+        let other = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+        other.connect(&SockAddr::unix(&at).unwrap()).unwrap();
+        let line = door.accept().unwrap().0;
+        (&other).write_all(b"last words").unwrap();
+        // One that has ended, while `other` is open all the time.
+        let mut c = started::program(std::env::current_exe().unwrap());
+        c.args(["--exact", "no test has this name"]);
+        let mut child = c.stdout(Stdio::null()).spawn().unwrap();
+        let mut out = vec![];
+        let t = Instant::now();
+        let e = hear(&line, &mut child, &mut out).unwrap_err();
+        assert!(e.to_string().contains("kept its connection open"), "{e}");
+        assert!(t.elapsed() >= STAYS);
+        assert_eq!(out, b"last words");
+        // And closed, it is no error.
+        drop(other);
+        hear(&line, &mut child, &mut out).unwrap();
     }
 
     #[test]
