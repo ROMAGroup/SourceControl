@@ -3,6 +3,7 @@
 import 'package:flutter/widgets.dart' show FocusScopeNode, primaryFocus;
 
 import 'code_model.dart';
+import 'debug_model.dart';
 import 'editing.dart';
 import 'finder.dart';
 import 'language_model.dart';
@@ -29,6 +30,7 @@ class Editors {
   }
 
   Languages get language => _of.language;
+  Debugging get debug => _of.debug;
 
   /// What is written in the file on screen; null when none is.
   Buffer? get buffer {

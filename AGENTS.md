@@ -57,7 +57,7 @@ tested (paused)".
 | `xtask/` | Repo tooling for every platform. |
 | `packaging/` | The installers for Windows and Linux ([README](packaging/README.md)). They delete only files they put there; no change may weaken that. |
 | `docs/security/` | Threat model, crypto choices, audits, red-team reports. Long: search them for the threat or module you touch. |
-| `docs/<part>.md` | How each part works and what it doesn't cover: `governance`, `integrity`, `merge`, `locks`, `queue`, `outside` (web, GitHub, agent runs), `environment` (builds, tests, the sandbox), `language` (language servers), `audits`, `git-bridge`. |
+| `docs/<part>.md` | How each part works and what it doesn't cover: `governance`, `integrity`, `merge`, `locks`, `queue`, `outside` (web, GitHub, agent runs), `environment` (builds, tests, the sandbox), `language` (language servers), `debug`, `audits`, `git-bridge`. |
 
 ## Repo-specific rules
 - **Security work follows [docs/agents/workflow.md](docs/agents/workflow.md)**,

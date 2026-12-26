@@ -64,6 +64,11 @@ What a language server finds is marked below the letters: a red wave for an
 error, amber strokes for a warning, grey dots for a note, and the same in words
 in the list. What it says of a name stands in a small panel beside it, never
 over the line it is about.
+
+Where a program is to stop is told apart by shape, beside the number of the
+line: a red disc, a diamond when it stops only under a condition, a ring when
+there is no place for it. Where it stands is a blue arrow and a light band over
+the line; a hollow arrow for a call further out.
 ### Badges (app)
 Longer than 200px, or a third of a narrow window, is cut with an ellipsis, so
 the path beside it stays. What it said is then whole in the text below it.

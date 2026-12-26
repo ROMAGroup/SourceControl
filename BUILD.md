@@ -125,9 +125,9 @@ this size that runs by itself.
 agents with every permission that work until everything passes, in the
 harness you choose or from another computer; an editor, output and
 environment in the app ([docs/environment.md](docs/environment.md)), and
-help from language servers in it ([docs/language.md](docs/language.md)).
-Missing: the sandbox for its commands on Windows and macOS, many machines at once, a debugger in
-the editor.
+help from language servers and a debugger in it
+([docs/language.md](docs/language.md), [docs/debug.md](docs/debug.md)).
+Missing: the sandbox for its commands on Windows and macOS, many machines at once.
 - **Need:** a development environment that is part of SourceControl, not an
   add-on: people can write and test code in it, and agents can run massive
   parallel operations (builds, tests, edits across many workspaces) quickly.

@@ -3,15 +3,15 @@
 //! docs/security/threat-model.md.
 
 mod common;
+mod stand_in;
 use common::robot::Tools;
 use common::{boxed, clean};
 use serde_json::{Value, json};
+use stand_in::{Serve, gone, noted, stand_in, text};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Output, Stdio};
-use std::sync::OnceLock;
-use std::sync::mpsc::{Receiver, channel};
+use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 /// Says hello and nothing else.
@@ -19,26 +19,8 @@ const HELLO: &str = r#"when "method":"initialize"
 say {"jsonrpc":"2.0","id":$id,"result":{"capabilities":{"completionProvider":{"resolveProvider":true}}}}
 "#;
 
-fn stand_in() -> &'static Path {
-    static MADE: OnceLock<PathBuf> = OnceLock::new();
-    MADE.get_or_init(|| {
-        let to = Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("stand-in{}", std::env::consts::EXE_SUFFIX));
-        let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/stand_in/server.rs");
-        let rustc = std::env::var_os("RUSTC").unwrap_or("rustc".into());
-        let mut c = Command::new(rustc);
-        c.args(["--edition=2021", "-o"]).arg(&to).arg(from);
-        assert!(c.status().unwrap().success());
-        to
-    })
-}
-
 struct Desk {
     dir: tempfile::TempDir,
-}
-
-fn text(b: &[u8]) -> String {
-    String::from_utf8_lossy(b).replace('\r', "")
 }
 
 impl Desk {
@@ -128,63 +110,19 @@ impl Desk {
     }
 }
 
-struct Serve {
-    child: Child,
-    to: Option<ChildStdin>,
-    from: Receiver<Value>,
-    seen: Vec<Value>,
-    n: u64,
+trait Toy {
+    fn state(&mut self, state: &str) -> Value;
+    fn errors(&mut self) -> Value;
+    fn open(&mut self) -> Value;
+    fn at(&mut self, what: &str, line: u64, column: u64) -> Value;
 }
 
-impl Serve {
-    fn start(mut c: Command) -> Serve {
-        let mut child = c
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let (tx, from) = channel();
-        let out = BufReader::new(child.stdout.take().unwrap());
-        std::thread::spawn(move || {
-            for l in out.lines().map_while(Result::ok) {
-                let _ = tx.send(serde_json::from_str(&l).unwrap());
-            }
-        });
-        Serve {
-            to: child.stdin.take(),
-            child,
-            from,
-            seen: vec![],
-            n: 0,
-        }
-    }
-    /// Waits for what `is` right, from what was not looked at yet.
-    fn wait(&mut self, is: impl Fn(&Value) -> bool) -> Value {
-        let until = Instant::now() + Duration::from_secs(30);
-        loop {
-            if let Some(i) = self.seen.iter().position(&is) {
-                return self.seen.remove(i);
-            }
-            let left = until.saturating_duration_since(Instant::now());
-            match self.from.recv_timeout(left) {
-                Ok(v) => self.seen.push(v),
-                Err(_) => panic!("it did not come; there was {:#?}", self.seen),
-            }
-        }
-    }
+impl Toy for Serve {
     fn state(&mut self, state: &str) -> Value {
         self.wait(|v| v["event"] == "server" && v["state"] == state)
     }
     fn errors(&mut self) -> Value {
         self.wait(|v| v["event"] == "errors")["errors"].take()
-    }
-    fn ask(&mut self, what: &str, mut v: Value) -> Value {
-        self.n += 1;
-        let n = self.n;
-        v["id"] = json!(n);
-        v["do"] = what.into();
-        writeln!(self.to.as_mut().unwrap(), "{v}").unwrap();
-        self.wait(|v| v["id"] == n)
     }
     fn open(&mut self) -> Value {
         self.ask(
@@ -198,45 +136,6 @@ impl Serve {
             json!({ "path": "a.toy", "line": line, "column": column }),
         )
     }
-}
-
-impl Drop for Serve {
-    fn drop(&mut self) {
-        self.to.take();
-        let _ = self.child.wait();
-    }
-}
-
-/// Whether a program with this number runs.
-fn runs(id: &str) -> bool {
-    if cfg!(windows) {
-        let mut c = Command::new("tasklist");
-        c.args(["/FI", &format!("PID eq {id}"), "/NH"]);
-        text(&c.output().unwrap().stdout).contains(id)
-    } else {
-        let mut c = Command::new("ps");
-        let o = c.args(["-o", "stat=", "-p", id]).output().unwrap();
-        let s = text(&o.stdout);
-        !s.trim().is_empty() && !s.contains('Z')
-    }
-}
-
-fn gone(id: &str) -> bool {
-    let until = Instant::now() + Duration::from_secs(20);
-    while runs(id) {
-        if Instant::now() > until {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    true
-}
-
-fn noted(log: &str, what: &str) -> String {
-    let l = log.lines().rev().find_map(|l| l.strip_prefix(what));
-    l.unwrap_or_else(|| panic!("no {what:?} in {log}"))
-        .trim()
-        .into()
 }
 
 /// T440: opening a file starts nothing before a person's yes to this program

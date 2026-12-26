@@ -42,6 +42,16 @@ pub fn agent() -> Option<String> {
     })
 }
 
+/// Has this program stand in its own folder. An editor has it running all
+/// day, and on Windows nobody can rename or delete the folder that a program
+/// stands in. For one that knows its project by its whole path by now.
+pub fn stand_aside() -> std::io::Result<()> {
+    match std::env::current_exe()?.parent() {
+        Some(d) => std::env::set_current_dir(d),
+        None => Ok(()),
+    }
+}
+
 /// A program to start. The only way to one in this crate.
 pub fn program(name: impl AsRef<OsStr>) -> Command {
     let mut c = Command::new(name);

@@ -68,8 +68,8 @@ Working offline version control with business controls; no server yet.
 - **A coding environment.** One description of how a project is set up,
   built and tested, with variables, secrets and settings; agents have every
   permission and work until the tests pass, also from another computer. The
-  desktop app edits, with [language help](docs/language.md), builds, tests
-  and runs. See
+  desktop app edits, with [language help](docs/language.md), builds, tests,
+  runs and [debugs](docs/debug.md). See
   [docs/environment.md](docs/environment.md).
 
 Not built yet: sync over the network, and the rest of [BUILD.md](BUILD.md).
@@ -138,6 +138,7 @@ sc env && sc build && sc test                             # worked out from the 
 sc env put task lint cargo clippy && sc task lint
 sc jobs                                                   # what ran, and what it printed
 sc language on rust-analyzer && sc language errors src/main.rs   # docs/language.md
+sc debug run --break src/main.rs:12 cargo run   # docs/debug.md
 
 # Agents: docs/outside.md
 sc agent run "Fix the failing test in src/arena.rs" --harness claude   # builds and tests by itself
@@ -178,6 +179,7 @@ forgets.
 - [docs/locks.md](docs/locks.md): file locks for files that cannot be merged
 - [docs/environment.md](docs/environment.md): the coding environment: build, test, settings, secrets, agents' permissions
 - [docs/language.md](docs/language.md): errors, types, definitions and completions from language servers
+- [docs/debug.md](docs/debug.md): stopping a program, stepping, and what its variables hold
 - [docs/outside.md](docs/outside.md): the web, GitHub and agent harnesses
 - [docs/security/](docs/security/): threat model, crypto, what lives where
 - [docs/agents/workflow.md](docs/agents/workflow.md): research, test, audit and red-team workflow
