@@ -1,20 +1,31 @@
 //! `sc private ...`: who can read a repository's private files on a host that
 //! cannot (docs/private-files.md).
 
+use crate::cli_own::{self, print};
 use crate::cli_repo::{or_notes, vault_opt};
 use clap::Subcommand;
 use sc::access::clean_line;
-use sc::config;
-use sc::remote::Remote;
+use sc::remote::{Done, Remote};
 use sc::repo::{Absorbed, By, Repo};
-use sc::ring::{Choice, Kept, Me, Person, Ring};
+use sc::ring::{Choice, Holder, Kept, Me, Person, Ring};
 use sc::vault::Vault;
+use serde_json::json;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 /// What to do about private files.
 #[derive(Subcommand)]
 pub enum PrivateCmd {
+    /// How your vault and key stand, and who can read this repository's private
+    /// files. Changes nothing
+    Status {
+        /// Ask the host first who can read now. Touches no branch
+        #[arg(long)]
+        fetch: bool,
+        /// Print JSON instead of text
+        #[arg(long)]
+        json: bool,
+    },
     /// Make a vault for yourself in ~/.sc, used wherever none is set
     Setup {
         /// Write the recovery key here. Store it apart from this computer,
@@ -25,6 +36,55 @@ pub enum PrivateCmd {
         /// files with you again, and what only you had is gone
         #[arg(long, conflicts_with = "recovery_out")]
         no_recovery: bool,
+        /// Begin anew although a vault or key is there: for when nothing opens
+        /// it any more. The old ones are renamed, never deleted
+        #[arg(long)]
+        put_aside: bool,
+        /// Print JSON instead of text
+        #[arg(long)]
+        json: bool,
+    },
+    /// Give your vault another recovery key, or see whether one opens it
+    Recovery {
+        /// Write a new one here. The one before stops working
+        #[arg(long, value_name = "FILE", required_unless_present = "check")]
+        out: Option<PathBuf>,
+        /// Only see whether the recovery key in FILE opens your vault
+        #[arg(long, value_name = "FILE", conflicts_with = "out")]
+        check: Option<PathBuf>,
+        /// Print JSON instead of text
+        #[arg(long)]
+        json: bool,
+    },
+    /// Copy your vault, encrypted as it is, to another disk. The copy opens
+    /// with the recovery key: keep the two apart
+    Backup {
+        /// The folder to put the copy in
+        #[arg(long, value_name = "FOLDER")]
+        to: PathBuf,
+        /// Print JSON instead of text
+        #[arg(long)]
+        json: bool,
+    },
+    /// Lost your everyday key, or this computer's vault? Get in again with the
+    /// recovery key
+    Recover {
+        /// The recovery key
+        #[arg(long, value_name = "FILE")]
+        recovery_key: PathBuf,
+        /// Take the vault from this copy, which `sc private backup` made
+        #[arg(long, value_name = "FOLDER")]
+        from: Option<PathBuf>,
+        /// Print JSON instead of text
+        #[arg(long)]
+        json: bool,
+    },
+    /// Let only you read your everyday key: for when others who use this computer
+    /// can, and `sc` refuses it
+    CloseKey {
+        /// Print JSON instead of text
+        #[arg(long)]
+        json: bool,
     },
     /// Show your key, for others to share private files with you. It is no
     /// secret
@@ -53,6 +113,9 @@ pub enum PrivateCmd {
         /// Take their word again although someone took them out since
         #[arg(long)]
         again: bool,
+        /// Print JSON instead of text
+        #[arg(long)]
+        json: bool,
     },
     /// Who can read this repository's private files
     Members {
@@ -87,27 +150,38 @@ pub struct Rest {
     /// Take out all others who are there on their word
     #[arg(long)]
     with_theirs: bool,
+    /// Only if NAME has this key now, or `nobody` has that name: otherwise the
+    /// list is another one than you looked at, and nothing is changed
+    #[arg(long, value_name = "KEY")]
+    instead_of: Option<Holder>,
+    /// Say what would happen, and do nothing
+    #[arg(long)]
+    look: bool,
+    /// Print JSON instead of text
+    #[arg(long)]
+    json: bool,
 }
 
-impl From<Rest> for Choice {
-    fn from(r: Rest) -> Choice {
+impl From<&Rest> for Choice {
+    fn from(r: &Rest) -> Choice {
         Choice {
-            keep: r.keep,
+            keep: r.keep.clone(),
             with_theirs: r.with_theirs,
+            instead_of: r.instead_of,
         }
     }
 }
 
-type Res<T> = Result<T, Box<dyn std::error::Error>>;
+pub type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-fn vault() -> Res<Vault> {
+pub fn vault() -> Res<Vault> {
     vault_opt()?.ok_or_else(|| {
         "private files need a vault: `sc private setup` makes one for you (or set SC_VAULT_DIR and SC_VAULT_KEY_FILE)".into()
     })
 }
 
 /// This repository and its host.
-fn here() -> Res<(Repo, Remote)> {
+pub fn here() -> Res<(Repo, Remote)> {
     let r = Repo::discover(&std::env::current_dir()?)?;
     let url = r.host_remote().ok_or(
         "this repository has no host as its remote (`sc remote sc://...`); between folders, private files go from vault to vault",
@@ -116,49 +190,82 @@ fn here() -> Res<(Repo, Remote)> {
     Ok((r, remote))
 }
 
-fn setup(recovery_out: Option<PathBuf>) -> Res<()> {
-    let (dir, key_at) = config::home_vault_paths().ok_or("no home directory: set SC_HOME")?;
-    if dir.exists() || key_at.exists() {
-        return Err(format!(
-            "there is a vault or key already: {} and {}",
-            dir.display(),
-            key_at.display()
-        )
-        .into());
+/// What sharing with `who`, or taking `name` out, would do now.
+fn look(
+    r: &Repo,
+    remote: &Remote,
+    name: &str,
+    who: Option<Person>,
+    rest: &Rest,
+    by: &By,
+    v: &Vault,
+) -> Res<()> {
+    let (found, notes) = or_notes(remote, remote.look_private(r, by, v))?;
+    let me = Me::in_vault(v)?;
+    let kept = Kept::find(v, r.id())?;
+    let begins = kept.is_none();
+    if begins && r.someones_ring()? {
+        return Err(
+            "you cannot read this repository's private files yet, so you cannot say who can".into(),
+        );
     }
-    std::fs::create_dir_all(dir.parent().ok_or("no home directory")?)?;
-    let key = config::write_new_key(&key_at)?;
-    let made = match &recovery_out {
-        None => Vault::init(&dir, &key).map(drop).map_err(Into::into),
-        Some(out) => config::write_new_key_kind(out, config::KeyKind::Recovery)
-            .map_err(Into::into)
-            .and_then(|rk| {
-                Vault::init_with_recovery(&dir, &key, &rk)
-                    .map(drop)
-                    .map_err(|e| {
-                        let _ = std::fs::remove_file(out);
-                        e.into()
-                    })
-            }),
+    let kept = match kept {
+        Some(k) => k,
+        None => Kept::begin(
+            Ring::first(r.id(), by.person.as_deref().unwrap_or("me"), &me)?,
+            &me,
+        ),
     };
-    if let Err(e) = made {
-        // Nothing was sealed with it yet.
-        let _ = std::fs::remove_file(&key_at);
-        return Err(e);
+    let f = kept.foresee(&me, name, who, &rest.into())?;
+    if rest.json {
+        let along: Vec<_> = f
+            .along
+            .iter()
+            .map(|(n, (k, word))| json!({ "name": n, "key": k, "word": word }))
+            .collect();
+        return print(&json!({
+            "name": name,
+            "key": who,
+            "had": f.had,
+            "same": f.same,
+            "begins": begins,
+            "along": along,
+            "notes": notes,
+            "another_list": found.other.is_some(),
+        }));
     }
-    println!(
-        "your vault is {}, its key {}",
-        dir.display(),
-        key_at.display()
-    );
-    if let Some(out) = recovery_out {
+    say(&notes);
+    match (who, f.had) {
+        _ if f.same => println!("{name} can read already"),
+        (Some(_), None) => {
+            println!("{name} would come in, and could read all private files there are")
+        }
+        (Some(_), Some(k)) => {
+            println!("{name} would have the new key, and the old one, {k}, would read nothing new")
+        }
+        (None, _) => println!("{name} would go out"),
+    }
+    for (n, (k, word)) in &f.along {
         println!(
-            "recovery key: {}. {}",
-            out.display(),
-            crate::RECOVERY_ADVICE
+            "  {n} would go as well, there on the word of {}: {k}",
+            word.join(", ")
         );
     }
     Ok(())
+}
+
+/// What came of a change, for a program.
+fn after(r: &Repo, v: &Vault, done: &Done, more: serde_json::Value) -> Res<()> {
+    let kept = Kept::find(v, r.id())?;
+    let members: Vec<_> = kept.iter().flat_map(|k| k.ring.members.keys()).collect();
+    print(&json!({
+        "notes": done.notes,
+        "doubts": cli_own::doubts(done.doubts.clone()),
+        "members": members,
+        "me": own_name(r, v)?,
+        "key": Me::in_vault(v)?.public,
+        "did": more,
+    }))
 }
 
 /// The members, for a sentence.
@@ -189,6 +296,15 @@ fn say_doubts(doubts: &[(String, String)], me: &str, mine: Option<Person>) {
     );
 }
 
+/// A name that gets another key is how somebody would get in as someone else.
+fn say_other_key(name: &str, had: Option<Person>, who: Person) {
+    if let Some(had) = had.filter(|h| *h != who) {
+        eprintln!(
+            "sc: {name} had another key until now, {had}. Only {name} can say whether the new one is right: ask them yourself, on a call or in person"
+        );
+    }
+}
+
 pub fn run(cmd: PrivateCmd, by: &By) -> ExitCode {
     match run_inner(cmd, by) {
         Ok(code) => code,
@@ -205,13 +321,31 @@ pub fn run(cmd: PrivateCmd, by: &By) -> ExitCode {
 
 fn run_inner(cmd: PrivateCmd, by: &By) -> Res<ExitCode> {
     // Who can read what is a person's decision, as approvals are.
-    if by.agent.is_some() && !matches!(cmd, PrivateCmd::Members { .. } | PrivateCmd::Key) {
+    let reads = matches!(
+        cmd,
+        PrivateCmd::Members { .. } | PrivateCmd::Key | PrivateCmd::Status { .. }
+    );
+    if by.agent.is_some() && !reads {
         return Err(
             "a person decides who can read private files, and which count, not an agent".into(),
         );
     }
     match cmd {
-        PrivateCmd::Setup { recovery_out, .. } => setup(recovery_out)?,
+        PrivateCmd::Status { fetch, json } => cli_own::status(fetch, json, by)?,
+        PrivateCmd::Setup {
+            recovery_out,
+            put_aside,
+            json,
+            ..
+        } => cli_own::setup(recovery_out, put_aside, json)?,
+        PrivateCmd::Recovery { out, check, json } => cli_own::recovery(out, check, json)?,
+        PrivateCmd::CloseKey { json } => cli_own::close_key(json)?,
+        PrivateCmd::Backup { to, json } => cli_own::backup(to, json)?,
+        PrivateCmd::Recover {
+            recovery_key,
+            from,
+            json,
+        } => cli_own::recover(recovery_key, from, json)?,
         PrivateCmd::Key => {
             println!("{}", Me::in_vault(&vault()?)?.public);
             eprintln!(
@@ -222,7 +356,18 @@ fn run_inner(cmd: PrivateCmd, by: &By) -> Res<ExitCode> {
             let who = Person::read(&key)?;
             let (r, remote) = here()?;
             let v = vault()?;
-            let done = or_notes(&remote, remote.share(&r, &name, who, &rest.into(), by, &v))?;
+            if rest.look {
+                look(&r, &remote, &name, Some(who), &rest, by, &v)?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            let done = or_notes(
+                &remote,
+                remote.share(&r, &name, who, &(&rest).into(), by, &v),
+            )?;
+            if rest.json {
+                after(&r, &v, &done, json!({ "in": name }))?;
+                return Ok(ExitCode::SUCCESS);
+            }
             say(&done.notes);
             let me = own_name(&r, &v)?;
             println!(
@@ -231,11 +376,36 @@ fn run_inner(cmd: PrivateCmd, by: &By) -> Res<ExitCode> {
             );
             say_doubts(&done.doubts, &me, done.mine);
         }
-        PrivateCmd::Accept { key, name, again } => {
+        PrivateCmd::Accept {
+            key,
+            name,
+            again,
+            json,
+        } => {
             let who = Person::read(&key)?;
             let (r, remote) = here()?;
             let v = vault()?;
+            say_other_key(&name, sc::ring::known(&v, r.id())?.get(&name).copied(), who);
             let (found, done) = or_notes(&remote, remote.accept(&r, &name, who, again, by, &v))?;
+            if json {
+                let kept = Kept::find(&v, r.id())?;
+                let own = Me::in_vault(&v)?.public == who;
+                let came = match (&kept, &found.taken_out_by) {
+                    (None, _) => "nothing-yet",
+                    (_, Some(_)) => "taken-out",
+                    (Some(_), _) if own => "sent",
+                    (Some(k), _) if k.ring.has(who) => "accepted",
+                    _ => "not-on-the-list",
+                };
+                let more = json!({
+                    "came": came,
+                    "taken_out_by": found.taken_out_by,
+                    "opened": found.opened,
+                    "closed": found.locked + found.broken,
+                });
+                after(&r, &v, &done, more)?;
+                return Ok(ExitCode::from(u8::from(came == "taken-out")));
+            }
             say(&done.notes);
             accepted(&r, &v, &name, who, &found)?;
             say_doubts(&done.doubts, &own_name(&r, &v)?, done.mine);
@@ -272,14 +442,24 @@ fn run_inner(cmd: PrivateCmd, by: &By) -> Res<ExitCode> {
         PrivateCmd::Remove { name, rest } => {
             let (r, remote) = here()?;
             let v = vault()?;
+            if rest.look {
+                look(&r, &remote, &name, None, &rest, by, &v)?;
+                return Ok(ExitCode::SUCCESS);
+            }
             let had = Kept::find(&v, r.id())?.map(|k| k.ring);
-            let done = or_notes(&remote, remote.unshare(&r, &name, &rest.into(), by, &v))?;
-            say(&done.notes);
+            let done = or_notes(&remote, remote.unshare(&r, &name, &(&rest).into(), by, &v))?;
+            if !rest.json {
+                say(&done.notes);
+            }
             let ring = Kept::find(&v, r.id())?.ok_or("the list was not kept")?.ring;
             let also = had.iter().flat_map(|h| &h.members);
             let also = also.filter(|(n, m)| **n != name && !ring.has(m.key));
             let mut out = vec![name.clone()];
             out.extend(also.map(|(n, _)| n.clone()));
+            if rest.json {
+                after(&r, &v, &done, json!({ "out": out }))?;
+                return Ok(ExitCode::from(u8::from(!done.doubts.is_empty())));
+            }
             let out = out.join(", ");
             println!(
                 "out: {out}. What is made private from now on is for {} alone. What was there before, whoever could read it may have kept: change secrets among it. To keep someone off the host as well: `sc-host account off`",

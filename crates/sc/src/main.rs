@@ -8,6 +8,7 @@ mod cli_github;
 mod cli_host;
 mod cli_language;
 mod cli_outside;
+mod cli_own;
 mod cli_private;
 mod cli_queue;
 mod cli_repo;
@@ -322,38 +323,6 @@ const RECOVERY_ADVICE: &str = "Store the recovery key somewhere other than the e
 (printed and locked away, or a separate password-manager account), then delete the file. \
 If both keys are lost, the vault cannot be opened by anyone.";
 
-/// Refuses a key output path inside the vault directory, or inside a
-/// `<vault>.*` sibling (the rotation copy or a retired vault): the file would
-/// be moved or deleted with that directory, and synced to the server with it.
-fn refuse_key_inside_vault(vault_dir: &Path, out: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let vdir = std::fs::canonicalize(vault_dir)?;
-    let name = vdir
-        .file_name()
-        .map(|n| format!("{}.", n.to_string_lossy()));
-    let parent = out
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let out_parent = std::fs::canonicalize(parent)?;
-    for a in out_parent.ancestors() {
-        let sibling = a.parent() == vdir.parent()
-            && name.as_deref().is_some_and(|n| {
-                a.file_name()
-                    .is_some_and(|f| f.to_string_lossy().starts_with(n))
-            });
-        if a == vdir || sibling {
-            return Err(format!(
-                "refusing to write a key to {}: it is inside the vault directory (or a copy of it), \
-which is moved during rotation and synced to the server. Choose a path outside {}.",
-                out.display(),
-                vault_dir.display()
-            )
-            .into());
-        }
-    }
-    Ok(())
-}
-
 fn vault_cmd(cmd: VaultCmd) -> Res {
     match cmd {
         VaultCmd::Init {
@@ -385,7 +354,7 @@ fn vault_cmd(cmd: VaultCmd) -> Res {
             if v.opened_with() != vault::Slot::Recovery {
                 return Err("that key is not this vault's recovery key".into());
             }
-            refuse_key_inside_vault(&dir, &new_key_out)?;
+            sc::own::outside(&dir, &new_key_out)?;
             let nk = config::write_new_key_kind(&new_key_out, config::KeyKind::Vault)?;
             let retired = match v.set_key(vault::Slot::Primary, &nk) {
                 Ok(r) => r,
@@ -421,8 +390,8 @@ new key is stored. Copies already made elsewhere (server, backups) stay readable
                 None => config::vault_key_from_env()?,
             };
             let v = config::remember(vault::Vault::open(&dir, &key)?)?;
-            refuse_key_inside_vault(&dir, &new_key_out)?;
-            refuse_key_inside_vault(&dir, &recovery_out)?;
+            sc::own::outside(&dir, &new_key_out)?;
+            sc::own::outside(&dir, &recovery_out)?;
             let nk = config::write_new_key_kind(&new_key_out, config::KeyKind::Vault)?;
             let nr = match config::write_new_key_kind(&recovery_out, config::KeyKind::Recovery) {
                 Ok(k) => k,

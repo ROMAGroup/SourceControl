@@ -96,6 +96,7 @@ void main() {
       LogicalKeyboardKey.digit4,
       LogicalKeyboardKey.digit5,
       LogicalKeyboardKey.digit6,
+      LogicalKeyboardKey.digit7,
     ];
     for (final (i, s) in Screen.values.indexed) {
       await tester.sendKeyDownEvent(LogicalKeyboardKey.control);

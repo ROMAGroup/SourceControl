@@ -10,6 +10,8 @@ import 'package:sc_app/code_model.dart';
 import 'package:sc_app/code_source.dart';
 import 'package:sc_app/env_model.dart';
 import 'package:sc_app/model.dart';
+import 'package:sc_app/private_model.dart';
+import 'package:sc_app/private_source.dart';
 import 'package:sc_app/sc_source.dart';
 
 DateTime fixedClock() => DateTime.utc(2026, 12, 22, 6);
@@ -78,6 +80,7 @@ Models modelsOf(
   void Function(String)? onEvent,
   DateTime Function()? clock,
   CodeSource? code,
+  PrivateSource? private,
 }) {
   final a = agents ?? FakeAgentsSource(), c = code ?? FakeCodeSource();
   final time = clock ?? slowly();
@@ -88,6 +91,11 @@ Models modelsOf(
     agents: AgentsModel(a, repo, clock: clock ?? slowly(), onEvent: onEvent),
     environment: EnvModel(c, clock: time, onEvent: onEvent),
     imports: ImportsModel(a, clock: clock ?? slowly(), onEvent: onEvent),
+    private: PrivateModel(
+      private ?? FakePrivateSource(),
+      clock: time,
+      onEvent: onEvent,
+    ),
   );
 }
 

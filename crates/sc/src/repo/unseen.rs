@@ -439,7 +439,7 @@ impl Repo {
 
     /// True when the current commit has private files that are not in the
     /// folder: nobody here could read them when the folder came to it.
-    pub(super) fn lacks_private(&self) -> Result<bool> {
+    pub fn lacks_private(&self) -> Result<bool> {
         let (Some(head), Some(token)) = (self.head()?, self.head_token()?) else {
             return Ok(false);
         };
