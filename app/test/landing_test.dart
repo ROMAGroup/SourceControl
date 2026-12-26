@@ -129,16 +129,6 @@ void main() {
     expect(find.textContaining('without a sandbox'), findsNothing);
   });
 
-  testWidgets('one whose sandbox stops only writes is said to be one', (
-    tester,
-  ) async {
-    final source = queued()..queueValue = parse((j) => j['writes_only'] = true);
-    final app = await open(tester, source);
-    expect(find.textContaining('It does not stop reads'), findsOneWidget);
-    expect(find.textContaining('without a sandbox'), findsNothing);
-    expect(app.dumpState()['writes_only'], isTrue);
-  });
-
   testWidgets('what a host left out is said', (tester) async {
     await open(tester, queued()..queueValue = parse((j) => j['more'] = 12));
     expect(find.text('12 others are not listed here.'), findsOneWidget);

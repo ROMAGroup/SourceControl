@@ -562,7 +562,6 @@ class LandingModel extends ScreenModel {
     'lander_running': queue?.running,
     'lander_ended': queue?.ended,
     'whole_computer': queue?.wholeComputer,
-    'writes_only': queue?.writesOnly,
     'stopped_by': queue?.pausedBy,
     'stopped_why': queue?.pausedWhy,
     'stopping': stopping,

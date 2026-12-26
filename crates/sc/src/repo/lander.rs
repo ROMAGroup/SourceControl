@@ -52,9 +52,6 @@ pub struct LanderOpts {
     /// Has the tests run with all that this program may do, not in a
     /// sandbox. Only a person may say so.
     pub whole_computer: bool,
-    /// On Windows: holds the tests to writing in their copy, and to nothing
-    /// else. Only a person may say so.
-    pub writes_only: bool,
     /// Folders of the person's that the tests may read. A person's word too.
     pub see: Vec<PathBuf>,
     /// Folders that they may change. What one branch's tests leave there,
@@ -78,7 +75,6 @@ impl Default for LanderOpts {
             lanes: 1,
             recheck: Duration::from_secs(10 * 60),
             whole_computer: false,
-            writes_only: false,
             see: vec![],
             write: vec![],
             closed: vec![],
@@ -392,7 +388,6 @@ impl Lander {
         let by = far.beat(Some(&Live {
             onto: opts.onto.clone(),
             whole_computer: opts.whole_computer,
-            writes_only: opts.writes_only,
             ..Default::default()
         }))?;
         let begun = may_start(&opts, &by, runner.is_some())
@@ -423,7 +418,6 @@ impl Lander {
         let live = Arc::new(std::sync::Mutex::new(Live {
             onto: opts.onto.clone(),
             whole_computer: opts.whole_computer,
-            writes_only: opts.writes_only,
             ..Default::default()
         }));
         let bench_at = bench.to_path_buf();
@@ -432,12 +426,6 @@ impl Lander {
             true => None,
             false => Some(walls(&hub, &bench_at, &opts, by)?),
         };
-        // Not every drive holds what is written, so it is tried on these.
-        if opts.writes_only
-            && let Some(why) = walls.as_ref().and_then(|w| w.no_longer())
-        {
-            return Err(RepoError::Usage(format!("--writes-only: {why}")));
-        }
         // A lander that was killed left the copies it was testing.
         let scratch = bench_at.join("copies");
         if scratch.exists() {
@@ -2064,44 +2052,15 @@ fn may_start(opts: &LanderOpts, by: &By, signs: bool) -> Result<()> {
             "an agent cannot sign check results; the runner key belongs to CI or a person".into(),
         ));
     }
-    let opened =
-        opts.whole_computer || opts.writes_only || !opts.see.is_empty() || !opts.write.is_empty();
+    let opened = opts.whole_computer || !opts.see.is_empty() || !opts.write.is_empty();
     if opened && by.agent.is_some() {
         return Err(RepoError::Governance(
             "what the tests in the queue may reach on this computer is a person's to say, not an agent's"
                 .into(),
         ));
     }
-    if opts.writes_only {
-        // A folder of the person's would stay open to all such programs.
-        let folders = !opts.see.is_empty() || !opts.write.is_empty();
-        if folders || opts.whole_computer {
-            return Err(RepoError::Usage(
-                "--writes-only goes without --see, --write and --whole-computer".into(),
-            ));
-        }
-        // What one such test may write, every other one at work may too.
-        if opts.lanes > 1 {
-            return Err(RepoError::Usage(
-                "--writes-only runs one test at a time, or they could change each other's copies: leave out --lanes"
-                    .into(),
-            ));
-        }
-        return match crate::boxed::cannot_hold_writes() {
-            Some(why) => Err(RepoError::Usage(format!("--writes-only: {why}"))),
-            None => Ok(()),
-        };
-    }
     match crate::boxed::cannot().filter(|_| !opts.whole_computer) {
-        Some(why) => Err(RepoError::NoSandbox(
-            why,
-            match cfg!(windows) {
-                true => {
-                    ", or with --writes-only to hold what they write, but not what they read and send (\"On Windows\" there)"
-                }
-                false => "",
-            },
-        )),
+        Some(why) => Err(RepoError::NoSandbox(why)),
         None => Ok(()),
     }
 }
@@ -2120,11 +2079,7 @@ fn walls(hub: &Repo, bench: &Path, opts: &LanderOpts, by: &By) -> Result<crate::
         .program
         .clone()
         .map_or_else(std::env::current_exe, Ok)?;
-    let walls = crate::boxed::Walls::new(to, by.clone(), me);
-    Ok(match opts.writes_only {
-        true => walls.writes_only(bench, &closed),
-        false => walls,
-    })
+    Ok(crate::boxed::Walls::new(to, by.clone(), me))
 }
 
 /// [`Lander::test`] in a given copy of the bench.

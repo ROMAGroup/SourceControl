@@ -15,15 +15,9 @@
 //! The tests of what waits in the landing queue run in it too ([`Walls`],
 //! T210): nobody may have read them.
 //!
-//! For Windows there is half of one, which holds only what is written
-//! ([`Walls::writes_only`]) and which only a person can choose.
-//!
 //! Elsewhere there is none yet ([`cannot`]). `jobs` then starts no command
 //! that has limits, and the queue does not start: nothing is run without
 //! them instead.
-
-#[cfg(windows)]
-mod low;
 
 use crate::access::Access;
 use crate::access::clean_line;
@@ -233,11 +227,6 @@ pub struct Boxed {
     closed: Vec<PathBuf>,
     kept: Vec<PathBuf>,
     open: Vec<PathBuf>,
-    /// Only what it writes is held.
-    half: bool,
-    /// Ends all it started, when that is closed.
-    #[cfg(windows)]
-    job: Option<win32job::Job>,
 }
 
 /// Who a boxed command is for, for the record of what it reached.
@@ -282,87 +271,24 @@ pub struct Walls {
     to: Reach,
     by: By,
     me: PathBuf,
-    /// They hold only what is written.
-    half: Option<Half>,
-}
-
-/// For [`Walls::writes_only`]: where the copies are, and the folders that
-/// nothing may be written to.
-#[cfg_attr(not(windows), allow(dead_code))]
-#[derive(Clone)]
-struct Half {
-    bench: PathBuf,
-    keep: Vec<PathBuf>,
-}
-
-/// Why commands cannot be held to writing in their copy, if they cannot: that
-/// is for Windows, where nothing better is there yet.
-pub fn cannot_hold_writes() -> Option<String> {
-    #[cfg(windows)]
-    return low::cannot();
-    #[cfg(not(windows))]
-    Some("that is for Windows only".into())
 }
 
 impl Walls {
     /// `by` runs the queue; `me` is the `sc` to start in the box.
     pub fn new(to: Reach, by: By, me: PathBuf) -> Walls {
-        Walls {
-            to,
-            by,
-            me,
-            half: None,
-        }
-    }
-
-    /// The commands, which work in `bench`, can write only where they may;
-    /// what they read and reach is not held. `keep`: folders, or files, that
-    /// they must not change ([`Walls::no_longer`] says whether that holds).
-    pub fn writes_only(mut self, bench: &Path, keep: &[PathBuf]) -> Walls {
-        // Beside a file is as good as in it.
-        let mut keep: Vec<PathBuf> = (keep.iter())
-            .filter_map(|p| match p.is_dir() {
-                true => Some(p.clone()),
-                false => p.parent().filter(|d| d.is_dir()).map(Path::to_path_buf),
-            })
-            .collect();
-        keep.sort();
-        keep.dedup();
-        self.half = Some(Half {
-            bench: bench.into(),
-            keep,
-        });
-        self
-    }
-
-    /// Why no box can be made any more, though one could before.
-    pub fn no_longer(&self) -> Option<String> {
-        #[cfg(windows)]
-        if let Some(h) = &self.half {
-            return low::holds_not(&h.bench, &h.keep);
-        }
-        look().err()
+        Walls { to, by, me }
     }
 
     /// Around the copy `work` in `dir`, a folder that nothing else uses. The
     /// folders `write` are open to be changed too.
     pub fn around(&self, dir: &Path, work: &Path, write: &[PathBuf]) -> io::Result<Cell> {
-        let to = self.to.at(dir, work, write)?;
-        #[cfg(windows)]
-        if self.half.is_some() {
-            for d in to.write.iter().chain([&to.work, &dir.join(LOW_TMP)]) {
-                std::fs::create_dir_all(d)?;
-                low::open(d)?;
-            }
-        }
         Ok(Cell {
             limits: Limits {
-                to,
+                to: self.to.at(dir, work, write)?,
                 dir: dir.to_path_buf(),
                 me: self.me.clone(),
             },
             by: self.by.clone(),
-            half: self.half.is_some(),
         })
     }
 }
@@ -371,12 +297,7 @@ impl Walls {
 pub struct Cell {
     limits: Limits,
     by: By,
-    half: bool,
 }
-
-/// Its temporary folder, where only writing is held.
-#[cfg(windows)]
-const LOW_TMP: &str = "tmp";
 
 impl Cell {
     /// `command` in the copy, with `env` and with `own`: variables that `sc`
@@ -389,11 +310,6 @@ impl Cell {
     ) -> io::Result<Boxed> {
         let mut l = self.limits.clone();
         l.to.env.extend(own);
-        #[cfg(windows)]
-        if self.half {
-            return l.low(command, env);
-        }
-        debug_assert!(!self.half, "only on Windows");
         let whose = For {
             by: self.by.clone(),
             run: None,
@@ -502,6 +418,11 @@ pub(crate) fn not_apart(hide: &Path, keep: &Path) -> Option<String> {
     (!stays).then(|| "what hides it can be taken off from inside".into())
 }
 
+/// Why no box can be made any more, though one could before.
+pub fn no_longer() -> Option<String> {
+    look().err()
+}
+
 /// One place in the box.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Is {
@@ -551,34 +472,6 @@ impl Limits {
             let near = at.iter().rev().find(|(a, _)| p.starts_with(a));
             near.is_none_or(|(_, is)| *is != Is::Closed)
         }
-    }
-
-    /// `command` in the copy, able to write only there.
-    #[cfg(windows)]
-    fn low(&self, command: &str, env: Vec<(String, String)>) -> io::Result<Boxed> {
-        let mut c = low::shell(&self.dir, command)?;
-        c.current_dir(low::plain(&self.to.work));
-        c.env_clear();
-        // (Windows takes `Path` and `PATH` for one: the last one counts.)
-        let env = env
-            .into_iter()
-            .filter(|(k, _)| !gone(k) && !crate::env::own_variable(k));
-        c.envs(env).envs(self.to.env.iter().cloned());
-        let tmp = low::plain(&self.dir).join(LOW_TMP);
-        for k in ["TMP", "TEMP", "TMPDIR"] {
-            c.env(k, &tmp);
-        }
-        started::tell(&mut c, None);
-        Ok(Boxed {
-            command: c,
-            order: vec![],
-            net: None,
-            closed: vec![],
-            kept: vec![],
-            open: vec![],
-            half: true,
-            job: None,
-        })
     }
 
     /// `command` in `folder` of the copy `work`, with `env`.
@@ -677,9 +570,6 @@ impl Limits {
                 std::slice::from_ref(&self.to.work),
             ]
             .concat(),
-            half: false,
-            #[cfg(windows)]
-            job: None,
         })
     }
 
@@ -816,19 +706,6 @@ pub fn no_box(why: &str) -> String {
 }
 
 impl Boxed {
-    /// [`Boxed::tell`] for one that was started as `child`, also where only
-    /// what it writes is held.
-    pub fn go(&mut self, child: &mut std::process::Child) -> io::Result<()> {
-        #[cfg(windows)]
-        if self.half {
-            self.job = Some(low::go(child)?);
-            return Ok(());
-        }
-        #[cfg(not(windows))]
-        let _ = child;
-        self.tell()
-    }
-
     /// Tells the started box what to run. On a thread: a socket holds little,
     /// and a box that does not start reads nothing.
     pub fn tell(&mut self) -> io::Result<()> {
@@ -852,13 +729,6 @@ impl Boxed {
     pub fn talk(&mut self) -> io::Result<(Vec<u8>, Box<dyn Write + Send>)> {
         let to = self.line.try_clone()?;
         Ok((std::mem::take(&mut self.order), Box::new(to)))
-    }
-
-    /// The command ended: so does what it left running, where the box did not
-    /// see to that.
-    pub fn end(&mut self) {
-        #[cfg(windows)]
-        drop(self.job.take());
     }
 
     /// Why the command itself did not start, once the box has ended: no
@@ -890,14 +760,6 @@ impl Boxed {
     /// What the command, which failed, asked for in vain, each with what a
     /// person can do about it. `said`: the end of what it printed.
     pub fn missing(&self, said: &str) -> Vec<String> {
-        if self.half {
-            let said = said.to_ascii_lowercase();
-            let no = ["access is denied", "os error 5)", "permission denied"];
-            return match no.iter().any(|w| said.contains(w)) {
-                true => vec!["(It can change only its copy, its temporary folder and its caches here. When it needs more, a person starts the lander with `--whole-computer`.)".into()],
-                false => vec![],
-            };
-        }
         let refused = self.net.as_ref().map(Net::refused).unwrap_or_default();
         let mut v = missing(&refused, self.net.is_some(), said);
         v.extend(self.unwritten(said));

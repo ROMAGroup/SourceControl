@@ -1219,7 +1219,7 @@ fn mutants(ctx: &AuditContext, timeout_secs: u64) -> (bool, Vec<AuditFinding>) {
         return (true, out);
     }
     let log = ctx.meta.beside("mutants-output.txt");
-    let home = ctx.meta.beside("home");
+    let home = ctx.meta.at.join("home");
     // A new copy for every run, removed after it.
     let run_in_copy =
         |broken: Option<(&str, &MutationSite)>, limit: Duration| -> Result<ChecksOutcome, String> {
@@ -1666,12 +1666,8 @@ fn run_shell(
     // Its ends of the pipe.
     drop(c);
     let mut child = child?;
-    if let Some(b) = &mut held
-        && let Err(e) = b.go(&mut child)
-    {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(e);
+    if let Some(b) = &mut held {
+        b.tell()?;
     }
     let group = child.id();
     // A limit too long to represent is none.
@@ -1697,9 +1693,6 @@ fn run_shell(
         }
     };
     stop_group(group);
-    if let Some(b) = &mut held {
-        b.end();
-    }
     let over = kept.map_or(Ok(false), Kept::end)?;
     let status = status.filter(|_| !over);
     let missing = match held {
