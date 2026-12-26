@@ -248,8 +248,9 @@ pub(super) fn shell(place: &Path, command: &str) -> io::Result<Command> {
     std::fs::copy(system("cmd.exe"), &to)?;
     mark(&to, "low")?;
     let mut c = started::program(&to);
-    // Without the word it ends: nothing runs that is not held.
-    c.raw_arg(format!("/S /C \"set /p _=||exit 1&{command}\""));
+    // Without the word it ends: nothing runs that is not held. (The word is no
+    // variable of the command's.)
+    c.raw_arg(format!("/S /C \"set /p _=||exit 1&set \"_=\"&{command}\""));
     c.stdin(Stdio::piped());
     Ok(c)
 }

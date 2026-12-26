@@ -154,6 +154,7 @@ fn craft_commit(root: &Path, base: &str, f: impl FnOnce(&mut serde_json::Value))
 
 /// A Git commit on `main` whose tree names a blob the repository does not
 /// have, in a repository configured as a partial clone of `url`.
+#[cfg(unix)]
 fn partial_clone_with_missing_blob(src: &Path, url: &str) {
     put(src, "ok.txt", b"ok\n");
     commit_all(src, "first");

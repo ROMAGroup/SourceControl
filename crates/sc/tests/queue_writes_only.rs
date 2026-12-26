@@ -138,6 +138,7 @@ rustc -o out\m.exe out\m.rs || exit 7
 out\m.exe || exit 8
 if not exist out\ran.txt exit 9
 rmdir /s /q out\repo || exit 10
+if defined _ exit 11
 exit 0"#,
     );
     assert_eq!(said, None);

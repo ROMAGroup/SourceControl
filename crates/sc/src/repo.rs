@@ -1421,7 +1421,7 @@ pub(crate) struct Scratch {
 
 impl Scratch {
     /// An empty copy in `top`, without a sandbox.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn new(top: PathBuf) -> Scratch {
         let at = top.join("copy");
         fs::create_dir_all(&at).unwrap();

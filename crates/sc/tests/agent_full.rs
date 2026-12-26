@@ -11,7 +11,9 @@ use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+#[cfg(unix)]
+use std::process::Command;
+use std::process::Stdio;
 
 /// The stand-in harness. Not a test: it does something only when `sc`
 /// starts this program with a plan.
