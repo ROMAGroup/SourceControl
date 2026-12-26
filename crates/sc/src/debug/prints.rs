@@ -5,17 +5,12 @@
 //! this account can write to. Elsewhere it reads a terminal of its own.
 
 use std::io;
-use std::sync::mpsc::Receiver;
-use std::time::Duration;
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::Instant;
 
 /// Pieces that wait to be read here; the program waits then.
 #[cfg(windows)]
 const UNREAD: usize = 8;
-
-/// How often one of them can be opened at the same time: once for the program,
-/// and as LLDB looks in quick succession, before each is ready again.
-#[cfg(windows)]
-const AT_ONCE: usize = 16;
 
 /// The two pipes.
 pub struct Prints {
@@ -30,10 +25,19 @@ pub struct Prints {
 }
 
 impl Prints {
-    /// What came since, or comes within `wait`: which of the two it was on,
-    /// and whole letters.
-    pub fn next(&mut self, wait: Duration) -> Option<(usize, Vec<u8>)> {
-        let (kind, new) = self.from.recv_timeout(wait).ok()?;
+    /// What came since, without waiting, or until `wait`: which of the two
+    /// it was on, and whole letters. `None`: nothing now, or no more.
+    pub fn next(&mut self, wait: Option<Instant>) -> Option<(usize, Vec<u8>)> {
+        let (kind, new) = match wait {
+            None => match self.from.try_recv() {
+                Ok(v) => v,
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => return None,
+            },
+            Some(t) => {
+                let left = t.saturating_duration_since(Instant::now());
+                self.from.recv_timeout(left).ok()?
+            }
+        };
         let mut all = std::mem::take(&mut self.part[kind]);
         all.extend(new);
         self.part[kind] = all.split_off(whole(&all));
@@ -68,20 +72,17 @@ pub fn open() -> io::Result<Option<Prints>> {
 pub fn open() -> io::Result<Option<Prints>> {
     use std::sync::Arc;
     use std::sync::mpsc::{SyncSender, sync_channel};
+    use std::time::Duration;
     use tokio::io::AsyncReadExt;
     use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 
     async fn read(mut pipe: NamedPipeServer, kind: usize, to: SyncSender<(usize, Vec<u8>)>) {
+        if pipe.connect().await.is_err() {
+            return;
+        }
         let mut buf = vec![0u8; 16 << 10];
-        // LLDB opens and closes it to see whether it is there, more than
-        // once, before the program gets it.
-        while pipe.connect().await.is_ok() {
-            while let Ok(n @ 1..) = pipe.read(&mut buf).await {
-                if to.send((kind, buf[..n].to_vec())).is_err() {
-                    return;
-                }
-            }
-            if pipe.disconnect().is_err() {
+        while let Ok(n @ 1..) = pipe.read(&mut buf).await {
+            if to.send((kind, buf[..n].to_vec())).is_err() {
                 return;
             }
         }
@@ -94,32 +95,32 @@ pub fn open() -> io::Result<Option<Prints>> {
     getrandom::fill(&mut salt).map_err(|e| io::Error::other(e.to_string()))?;
     let name = |what: &str| format!(r"\\.\pipe\sc-{}-{what}", crate::crypto::hex(&salt));
     let paths = [name("out"), name("err")];
-    // To be written to only, and from this computer. The name is new with the
-    // first of them; the others are there while one is being closed.
-    let mut all = vec![];
-    for (kind, path) in paths.iter().enumerate() {
-        for n in 0..AT_ONCE {
-            let _in = rt.enter();
-            let pipe = ServerOptions::new()
-                .access_outbound(false)
-                .first_pipe_instance(n == 0)
-                .reject_remote_clients(true)
-                .max_instances(AT_ONCE)
-                .create(path)?;
-            all.push((kind, pipe));
-        }
-    }
+    // Opened once, from this computer. To be read as well, though nothing is
+    // written to it: CodeLLDB's LLDB asks for both, and gives the program its
+    // own output without a word when it does not get them.
+    let make = |path: &str| {
+        let _in = rt.enter();
+        ServerOptions::new()
+            .first_pipe_instance(true)
+            .reject_remote_clients(true)
+            .max_instances(1)
+            .create(path)
+    };
+    let (out, err) = (make(&paths[0])?, make(&paths[1])?);
     let (to, from) = sync_channel(UNREAD);
     let here = Arc::new(());
     let there = Arc::downgrade(&here);
     std::thread::spawn(move || {
         rt.block_on(async move {
-            for (kind, pipe) in all {
-                tokio::spawn(read(pipe, kind, to.clone()));
-            }
-            while there.strong_count() > 0 {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
+            let both = async {
+                tokio::join!(read(out, 0, to.clone()), read(err, 1, to));
+            };
+            let gone = async {
+                while there.strong_count() > 0 {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            };
+            tokio::select! { () = both => {}, () = gone => {} }
         });
     });
     Ok(Some(Prints {
@@ -137,39 +138,30 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn what_is_written_comes_whole() {
-        use std::os::windows::fs::OpenOptionsExt;
+        use std::time::Duration;
         fn write(to: &str, what: &[u8]) -> io::Result<()> {
-            let mut f = std::fs::OpenOptions::new().write(true).open(to)?;
+            let mut f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(to)?;
             io::Write::write_all(&mut f, what)
         }
         let mut p = open().unwrap().unwrap();
-        // As LLDB does before it starts a program.
-        let mut looks = std::fs::OpenOptions::new();
-        looks.access_mode(0x80);
-        for _ in 0..AT_ONCE - 1 {
-            for to in &p.paths {
-                looks.open(to).unwrap();
-            }
-        }
-        let much = "long\n".repeat(200_000);
         // One that is gone before anybody read, and one that writes a lot.
         write(&p.paths[1], b"short\n").unwrap();
-        let (to, what) = (p.paths[0].clone(), much.clone());
-        let writes = std::thread::spawn(move || write(&to, what.as_bytes()));
+        let to = p.paths[0].clone();
+        let much = std::thread::spawn(move || write(&to, "long\n".repeat(200_000).as_bytes()));
         let mut got = [vec![], vec![]];
-        while got[0].len() < much.len() || got[1].len() < 6 {
-            let (kind, b) = p.next(Duration::from_secs(30)).unwrap();
+        let end = Instant::now() + Duration::from_secs(30);
+        while let Some((kind, b)) = p.next(Some(end)) {
             got[kind].extend(b);
         }
-        writes.join().unwrap().unwrap();
+        assert!(Instant::now() < end);
+        much.join().unwrap().unwrap();
         assert_eq!(got[1], b"short\n");
-        assert!(got[0] == much.as_bytes());
-        assert!(p.next(Duration::from_millis(50)).is_none());
-        // Nobody waits there once it is dropped.
-        let to = p.paths[0].clone();
-        drop(p);
-        std::thread::sleep(Duration::from_secs(1));
-        assert!(write(&to, b"x").is_err());
+        assert_eq!(got[0], "long\n".repeat(200_000).as_bytes());
+        // Nobody else gets in.
+        assert!(write(&p.paths[0], b"x").is_err());
     }
 
     #[test]

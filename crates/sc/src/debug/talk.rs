@@ -43,10 +43,10 @@ const WHY_MAX: usize = 4000;
 /// Output that is told at once, and longest that it waits for more.
 const PIECE: usize = 32 << 10;
 const GATHER: Duration = Duration::from_millis(50);
-/// Pieces of what a program printed, at a time, and how long after its end
-/// there may be nothing before that was all.
+/// Pieces of what a program printed, at a time, and how long the last of it
+/// may take.
 const PIECES: usize = 64;
-const REST: Duration = Duration::from_millis(250);
+const REST: Duration = Duration::from_secs(1);
 /// Of a build's log, read at a time.
 const LOG_PIECE: usize = 64 << 10;
 
@@ -1138,7 +1138,7 @@ impl<'a> Debug<'a> {
                 s.passing = Some((Instant::now(), b.clone()));
             }
             "stopped" => {
-                self.printed(Duration::ZERO);
+                self.printed(None);
                 let Some(s) = &mut self.session else { return };
                 s.passing = None;
                 self.stops += 1;
@@ -1376,7 +1376,7 @@ impl<'a> Debug<'a> {
 
     fn tick(&mut self) {
         self.build();
-        self.printed(Duration::ZERO);
+        self.printed(None);
         self.flush(false);
         self.tell_stop();
         let Some(s) = &mut self.session else { return };
@@ -1414,8 +1414,8 @@ impl<'a> Debug<'a> {
     }
 
     /// Takes in what the program printed on lines of its own: what is there,
-    /// until nothing more comes within `wait`.
-    fn printed(&mut self, wait: Duration) {
+    /// or all until `wait`.
+    fn printed(&mut self, wait: Option<Instant>) {
         // Not for ever: one that never stops printing is asked to stop, too.
         for _ in 0..PIECES {
             let Some(s) = &mut self.session else { return };
@@ -1467,7 +1467,7 @@ impl<'a> Debug<'a> {
     fn close(&mut self, v: Value) {
         // One that ended has printed all it will.
         let ended = self.session.as_ref().is_some_and(|s| s.code.is_some());
-        self.printed(if ended { REST } else { Duration::ZERO });
+        self.printed(ended.then(|| Instant::now() + REST));
         if let Some(s) = &mut self.session {
             for i in 0..2 {
                 let raw = s.out[i].end();
