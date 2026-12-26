@@ -26,9 +26,7 @@ use crate::agent::Reach;
 use crate::repo::By;
 use crate::started;
 use serde::{Deserialize, Serialize};
-#[cfg(unix)]
-use std::io::Write;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
@@ -39,7 +37,14 @@ use std::process::{Command, ExitCode, Stdio};
 /// it.
 #[derive(Serialize, Deserialize)]
 struct Order {
+    /// For the shell, unless `program` says what to start.
     command: String,
+    /// A program and its arguments.
+    #[serde(default)]
+    program: Vec<String>,
+    /// What comes after this order is the program's input.
+    #[serde(default)]
+    talks: bool,
     folder: PathBuf,
     env: Vec<(String, String)>,
     /// There is a socket to the network.
@@ -327,10 +332,69 @@ enum Is {
 }
 
 impl Limits {
+    /// Limits that nothing else uses, for what works in the folder `dir`.
+    pub fn new(to: Reach, dir: &Path) -> io::Result<Limits> {
+        Ok(Limits {
+            to,
+            dir: dir.to_path_buf(),
+            me: std::env::current_exe()?,
+        })
+    }
+
+    /// The same without a network, for `program`, which is shown to it.
+    pub fn offline(mut self, program: &Path) -> Limits {
+        self.to.hosts.clear();
+        self.to.show(program);
+        self
+    }
+
+    /// Which of the person's own files a program in it can see, for who has
+    /// to judge what it says of one: the nearest place around `p` decides.
+    pub fn sees(&self) -> impl Fn(&Path) -> bool + use<> {
+        let mut at: Vec<(PathBuf, Is)> = vec![];
+        let mut add = |p: &Path, is| at.extend(p.canonicalize().ok().map(|p| (p, is)));
+        self.to.closed().for_each(|p| add(p, Is::Closed));
+        self.to.read.iter().for_each(|p| add(p, Is::Read));
+        self.to.write.iter().for_each(|p| add(p, Is::Write));
+        add(&self.to.work, Is::Write);
+        at.sort_by_key(|(p, is)| (p.components().count(), *is));
+        move |p| {
+            let Ok(p) = p.canonicalize() else {
+                return false;
+            };
+            let near = at.iter().rev().find(|(a, _)| p.starts_with(a));
+            near.is_none_or(|(_, is)| *is != Is::Closed)
+        }
+    }
+
     /// `command` in `folder` of the copy `work`, with `env`.
     pub fn command(
         &self,
         command: &str,
+        work: &Path,
+        folder: &Path,
+        env: Vec<(String, String)>,
+        whose: For,
+    ) -> io::Result<Boxed> {
+        self.start((command, vec![]), work, folder, env, whose)
+    }
+
+    /// `program`, with its arguments, which hears what is written after
+    /// [`Boxed::talk`].
+    pub fn program(
+        &self,
+        program: Vec<String>,
+        work: &Path,
+        folder: &Path,
+        env: Vec<(String, String)>,
+        whose: For,
+    ) -> io::Result<Boxed> {
+        self.start(("", program), work, folder, env, whose)
+    }
+
+    fn start(
+        &self,
+        (command, program): (&str, Vec<String>),
         work: &Path,
         folder: &Path,
         env: Vec<(String, String)>,
@@ -378,13 +442,16 @@ impl Limits {
         env.push((started::STARTED_FOR.into(), agent));
         let order = Order {
             command: command.into(),
+            talks: !program.is_empty(),
+            program,
             folder: folder.into(),
             env,
             net: net.is_some(),
         };
+        let json = serde_json::to_vec(&order).map_err(io::Error::other)?;
         Ok(Boxed {
             command: c,
-            order: serde_json::to_vec(&order).map_err(io::Error::other)?,
+            order: [format!("{}\n", json.len()).as_bytes(), &json].concat(),
             #[cfg(unix)]
             line,
             net,
@@ -470,6 +537,12 @@ impl Limits {
                     // A folder nobody but this program can swap for a link.
                     let on_disk = own.join("tmp");
                     std::fs::create_dir_all(&on_disk)?;
+                    if on_disk.symlink_metadata()?.is_symlink() {
+                        return Err(io::Error::other(format!(
+                            "{} is a link, and nothing here makes one: look where it leads, and delete it",
+                            on_disk.display()
+                        )));
+                    }
                     v.extend(["--bind".into(), on_disk.into(), p.into()]);
                 }
                 Is::Closed if p.is_dir() => v.extend(["--tmpfs".into(), p.into()]),
@@ -541,6 +614,14 @@ impl Boxed {
         #[cfg(not(unix))]
         drop(order);
         Ok(())
+    }
+
+    /// For a [`Limits::program`]: what to write first, and where. What is
+    /// written after it is the program's input.
+    #[cfg(unix)]
+    pub fn talk(&mut self) -> io::Result<(Vec<u8>, Box<dyn Write + Send>)> {
+        let to = self.line.try_clone()?;
+        Ok((std::mem::take(&mut self.order), Box::new(to)))
     }
 
     /// Why the command itself did not start, once the box has ended: no
@@ -961,10 +1042,28 @@ pub fn inside() -> io::Result<ExitCode> {
     // here and say that it did not start.
     #[cfg(target_os = "linux")]
     rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)?;
+    // Not through a buffer: what follows is for the program.
+    let mut input = own_input()?;
+    let mut length = vec![];
+    while length.last() != Some(&b'\n') && length.len() < 20 {
+        let mut b = [0u8];
+        input.read_exact(&mut b)?;
+        length.push(b[0]);
+    }
+    let length = String::from_utf8_lossy(&length).trim().parse::<u64>();
     let mut raw = vec![];
-    io::stdin().read_to_end(&mut raw)?;
+    (&mut input)
+        .take(length.map_err(io::Error::other)?)
+        .read_to_end(&mut raw)?;
     let o: Order = serde_json::from_slice(&raw).map_err(io::Error::other)?;
-    let mut c = started::shell(&o.command);
+    let mut c = match o.program.split_first() {
+        None => started::shell(&o.command),
+        Some((p, args)) => {
+            let mut c = started::program(p);
+            c.args(args);
+            c
+        }
+    };
     #[cfg(unix)]
     let options = {
         let was = o.env.iter().find(|(k, _)| k == "JAVA_TOOL_OPTIONS");
@@ -973,7 +1072,11 @@ pub fn inside() -> io::Result<ExitCode> {
     c.current_dir(&o.folder)
         .env_clear()
         .envs(o.env)
-        .stdin(Stdio::null());
+        .stdin(if o.talks {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
     #[cfg(unix)]
     if o.net {
         let l = std::net::TcpListener::bind("127.0.0.1:0")?;
@@ -1009,18 +1112,48 @@ pub fn inside() -> io::Result<ExitCode> {
             c
         }
         Err(e) => {
-            let why = format!("the command does not start in {}: {e}", o.folder.display());
+            let why = match o.program.first() {
+                None => format!("the command does not start in {}: {e}", o.folder.display()),
+                Some(p) => format!(
+                    "{p} does not start in the sandbox, which shows it the project, the system and usual places for tools: {e}"
+                ),
+            };
             #[cfg(unix)]
             line.write_all(why.as_bytes())?;
             return Err(io::Error::new(e.kind(), why));
         }
     };
+    if let Some(mut to) = child.stdin.take() {
+        // Its own pipe, not the socket: over that it could say that it was
+        // never started.
+        std::thread::spawn(move || {
+            // As it comes: `io::copy` waits for more before it hands on.
+            let mut b = vec![0u8; 64 << 10];
+            while let Ok(n @ 1..) = input.read(&mut b) {
+                if to.write_all(&b[..n]).is_err() {
+                    break;
+                }
+            }
+        });
+    }
     let s = child.wait()?;
     #[cfg(unix)]
     if let Some(n) = std::os::unix::process::ExitStatusExt::signal(&s) {
         return Ok(ExitCode::from(128u8.saturating_add(n as u8)));
     }
     Ok(ExitCode::from(s.code().map_or(1, |c| c as u8)))
+}
+
+/// This program's input, read as it comes.
+#[cfg(unix)]
+fn own_input() -> io::Result<std::fs::File> {
+    use std::os::fd::AsFd;
+    Ok(io::stdin().as_fd().try_clone_to_owned()?.into())
+}
+
+#[cfg(not(unix))]
+fn own_input() -> io::Result<io::Stdin> {
+    Ok(io::stdin())
 }
 
 /// Joins a connection in the box with one of the socket's.

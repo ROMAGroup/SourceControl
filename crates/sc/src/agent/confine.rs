@@ -497,6 +497,13 @@ impl Reach {
         Ok(to)
     }
 
+    /// Lets `program` itself be read, and where its link leads.
+    pub fn show(&mut self, program: &Path) {
+        let own = program.canonicalize().map(|p| crate::repo::for_git(&p));
+        self.read.push(program.to_path_buf());
+        self.read.extend(own);
+    }
+
     /// Has the package managers keep what they download in `dir`.
     fn cache_in(&mut self, dir: &Path) -> std::io::Result<()> {
         let cache = dir.join("cache");
