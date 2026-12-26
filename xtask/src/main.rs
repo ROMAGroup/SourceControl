@@ -835,7 +835,16 @@ fn fuzz() -> Step {
     run(
         "parsers under random input",
         "cargo",
-        &["test", "-p", "sc", "--lib", "--release", "packet::"],
+        &[
+            "test",
+            "-p",
+            "sc",
+            "--lib",
+            "--release",
+            "--",
+            "packet::",
+            "language::",
+        ],
         &[("PROPTEST_CASES", "20000")],
     )
 }

@@ -5,6 +5,7 @@
 
 use crate::cli_env::{Place, change_text, ended_text, entry, env_text, task_command};
 use crate::cli_github as gh;
+use crate::cli_language::{self, Asker};
 use crate::cli_outside::private_here;
 use crate::cli_repo::{Who, patches, vault_opt};
 use sc::access::{Access, Github, Outside, Web, clean_line};
@@ -62,6 +63,8 @@ struct Server {
     closed: Option<String>,
     /// The state each file was in when the agent last saw or wrote it.
     seen: RefCell<BTreeMap<String, String>>,
+    /// The language servers it asked something, once it did.
+    language: RefCell<Option<Asker>>,
 }
 
 fn args_schema(props: &[(&str, &str, &str)], required: &[&str]) -> Value {
@@ -318,6 +321,22 @@ impl Server {
                         ("stop", "boolean", "End it"),
                     ],
                     &[],
+                ),
+            );
+        }
+        if full && self.no_commands().is_none() {
+            add(
+                "language",
+                true,
+                "What the language server of a file knows, without a build: the errors in it, what a name in it is, or where that is defined. The first question takes longer.",
+                args_schema(
+                    &[
+                        ("path", "string", "The file, from the project's top"),
+                        ("ask", "errors|about|definition", "Default: errors"),
+                        ("line", "integer", "The line that the name is in"),
+                        ("name", "string", "The name, as it stands in that line"),
+                    ],
+                    &["path"],
                 ),
             );
         }
@@ -776,6 +795,52 @@ impl Server {
                 }
                 let c = task_command(self.root()?, n, &list("args"))?;
                 self.start(n, c, "", BTreeMap::new(), num("wait"))?
+            }
+            "language" => {
+                let mut all = self.language.borrow_mut();
+                let l = match &mut *all {
+                    Some(l) => l,
+                    none => {
+                        let mut at = cli_language::at(&self.place()?, self.whose())?;
+                        if self.run.is_none() {
+                            at.run = Some(self.limits.clone());
+                        }
+                        none.insert(Asker::new(at)?)
+                    }
+                };
+                let root = self.root()?;
+                let (t, v) = l.look(root, text("path")?, 120)?;
+                let s = match opt("ask").unwrap_or("errors") {
+                    "errors" => {
+                        let mut v2 = cli_language::error_lines(&t.path, &v["errors"]);
+                        if v["complete"] != true {
+                            v2.push("[it was still working, so there may be more]".into());
+                        } else if v2.is_empty() {
+                            v2.push(format!("no errors in {}", clean_line(&t.path)));
+                        }
+                        v2.join("\n")
+                    }
+                    what @ ("about" | "definition") => {
+                        let line = num("line").ok_or("`line` is missing")?;
+                        let column = cli_language::column_of(&t.text, line, text("name")?, false)?;
+                        let what = if what == "about" { "hover" } else { what };
+                        let q = json!({ "path": t.path, "line": line, "column": column });
+                        let s = cli_language::answer_text(&l.ask(what, q)?);
+                        if s.is_empty() {
+                            "nothing is known about it".into()
+                        } else {
+                            s
+                        }
+                    }
+                    k => {
+                        return Err(format!(
+                            "{:?} is not errors, about or definition",
+                            clean_line(k)
+                        )
+                        .into());
+                    }
+                };
+                part(&s, 0, "the rest is not shown")
             }
             "job" => match opt("id") {
                 None => {
@@ -1313,6 +1378,7 @@ fn server(run: Option<&str>, files: bool, commands: Option<bool>, who: &Who) -> 
                 limits: None,
                 closed: None,
                 seen: RefCell::default(),
+                language: RefCell::default(),
                 run: Some(r),
             }
         }
@@ -1337,6 +1403,7 @@ fn server(run: Option<&str>, files: bool, commands: Option<bool>, who: &Who) -> 
                 limits,
                 closed,
                 seen: RefCell::default(),
+                language: RefCell::default(),
                 run: None,
                 root,
             }
@@ -1419,6 +1486,7 @@ mod tests {
             closed: None,
             files: false,
             seen: RefCell::default(),
+            language: RefCell::default(),
         };
         for bad in ["..", "../x", "a/../../x", "/etc", "\\x", "C:\\x", "a:b"] {
             assert!(s.dest(bad).is_err(), "{bad}");

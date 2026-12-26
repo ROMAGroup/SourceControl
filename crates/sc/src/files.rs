@@ -12,9 +12,11 @@ use crate::policy::{self, Class, Policy};
 use crate::within::{Folder, Kind};
 use regex::{Regex, RegexBuilder};
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// Largest file that is opened as text.
 pub const TEXT_MAX: u64 = 4 << 20;
@@ -284,6 +286,20 @@ pub fn list(root: &Path, with: &str, max: usize) -> Result<(Vec<Item>, bool)> {
         Ok(true)
     })?;
     Ok((out, more))
+}
+
+/// Every file of the project as [`list`] has them, with its size and when it
+/// was last written: two looks tell what changed on the disk in between.
+pub fn stamps(root: &Path) -> Result<BTreeMap<String, (u64, Option<SystemTime>)>> {
+    let mut all = BTreeMap::new();
+    walk(root, &mut |p, at, _| {
+        // One that goes while this looks is gone.
+        if let Ok(m) = at.metadata() {
+            all.insert(p.into(), (m.len(), m.modified().ok()));
+        }
+        Ok(all.len() < FILES_MAX)
+    })?;
+    Ok(all)
 }
 
 /// Hears of every plain file and the folder it is in, folder by folder in
