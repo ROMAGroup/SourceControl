@@ -890,6 +890,7 @@ fn fuzz() -> Step {
             "--",
             "packet::",
             "language::",
+            "debug::",
         ],
         &[("PROPTEST_CASES", "20000")],
     )

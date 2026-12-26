@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SourceControl's installer for Windows (packaging/README.md). It installs for
+  one person, below their own folder, and never asks for admin rights.
+
+  There is no code of ours in it. Windows Installer itself copies, updates,
+  undoes what fails halfway, and removes the files it put there and no others,
+  so repositories, keys and vaults stay wherever they are.
+
+  $(Files): the folder with the program. $(Version): 0.1.<commits>.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <!-- Never change UpgradeCode: by it an update finds the version before. -->
+  <Package Name="SourceControl" Manufacturer="ROMA" Version="$(Version)" Language="1033"
+           UpgradeCode="5574b71b-0234-4283-bdec-c2bedcbdb0da" Scope="perUser">
+    <SummaryInformation Description="SourceControl $(Version)" />
+
+    <!-- The new version comes, and then what only the old one had goes, in one
+         step that is undone if any of it fails. Not with the old one going
+         first: without admin rights Windows then brings back its files and
+         forgets that they are installed (seen in CI, Windows Server 2025). -->
+    <MajorUpgrade Schedule="afterInstallExecute" AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer SourceControl is installed. This older one may not read what the newer one wrote. To go back all the same, remove the newer one first; your repositories, keys and vaults stay." />
+    <!-- All files are the new version's, also when one has a lower number. -->
+    <Property Id="REINSTALLMODE" Value="amus" />
+    <!-- Never close the app by itself: it may hold work that is not saved. The
+         person is asked to close it. -->
+    <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="app.ico" SourceFile="$(Icon)" />
+    <Property Id="ARPPRODUCTICON" Value="app.ico" />
+    <Property Id="ARPCOMMENTS" Value="Commit $(Commit)" />
+
+    <!-- Always here: in a folder that a person picks there may be files of
+         theirs with the same names, a LICENSE for one, which Windows would
+         replace and later remove. Not in capitals, so that no option changes it. -->
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="Programs" Name="Programs">
+        <Directory Id="ProgramFolder" Name="SourceControl">
+          <Directory Id="BIN" Name="bin" />
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="All">
+      <ComponentGroupRef Id="Program" />
+      <ComponentRef Id="Path" />
+      <ComponentRef Id="Menu" />
+    </Feature>
+    <ComponentGroup Id="Program" Directory="ProgramFolder">
+      <Files Include="$(Files)\**" />
+    </ComponentGroup>
+
+    <!-- Only `bin` is on the PATH. It holds `sctl`: plain `sc` is a program of
+         Windows itself, which is found first. -->
+    <Component Id="Path" Directory="ProgramFolder" Guid="5eec5394-a113-4b68-93c6-e3717c0a33dc">
+      <RegistryValue Root="HKCU" Key="Software\ROMA\SourceControl" Name="Path" Value="1" Type="integer" KeyPath="yes" />
+      <Environment Id="PATH" Name="PATH" Value="[ProgramFolder]bin" Part="last" Action="set" System="no" Permanent="no" />
+    </Component>
+    <Component Id="Menu" Directory="ProgramMenuFolder" Guid="108faf1c-feda-4459-9e38-796230dbe033">
+      <RegistryValue Root="HKCU" Key="Software\ROMA\SourceControl" Name="Menu" Value="1" Type="integer" KeyPath="yes" />
+      <Shortcut Id="App" Name="SourceControl" Description="Version control for people and AI agents"
+                Target="[ProgramFolder]sourcecontrol.exe" WorkingDirectory="ProgramFolder" />
+      <Shortcut Id="Terminal" Name="SourceControl terminal" Description="A terminal in which sc is SourceControl"
+                Target="[%ComSpec]" Arguments="/k &quot;&quot;[ProgramFolder]terminal.cmd&quot;&quot;"
+                WorkingDirectory="ProgramFolder" Icon="app.ico" />
+    </Component>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <!-- Welcome, then go. The licence is among the files; nobody is asked to
+         agree to anything. -->
+    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="ProgramFolder" />
+    <UI>
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Order="2" Condition="NOT Installed" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="4" Condition="NOT Installed" />
+    </UI>
+    <Property Id="WIXUI_EXITDIALOGOPTIONALTEXT"
+              Value="Open SourceControl from the Start menu. In a new terminal its command is sctl, because sc is a program of Windows; in the SourceControl terminal, also in the Start menu, it is sc." />
+  </Package>
+</Wix>

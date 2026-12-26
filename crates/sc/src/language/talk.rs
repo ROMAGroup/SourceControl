@@ -1,21 +1,19 @@
 //! The servers of one project, and what is asked of them.
 
 use super::servers::{self, Start};
-use super::{At, LanguageError, Result, Way, usage, wire};
+use super::{At, LanguageError, Result, Way, usage};
 use crate::access::{clean_line, secret_in};
-use crate::boxed::{self, Boxed};
+use crate::boxed;
 use crate::env::{self, Local};
 use crate::hide::Hide;
-use crate::running::{Guard, Running};
-use crate::{agent, files, jobs, repo, started};
+use crate::speaker::{How, Speaker};
+use crate::{agent, files, repo};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 /// Marks the programs of a server.
@@ -24,8 +22,6 @@ pub const MARK: &str = "SC_LANGUAGE";
 const TEXT_MAX: usize = 1 << 20;
 /// Messages of a server that wait to be read here; it waits then.
 const UNREAD: usize = 8;
-/// Messages that wait for a server to read them.
-const UNSENT: usize = 256;
 const START_LIMIT: Duration = Duration::from_secs(60);
 const ASK_LIMIT: Duration = Duration::from_secs(20);
 /// Ended after this long without a question or a change.
@@ -88,13 +84,9 @@ struct Pending {
 
 struct Session {
     start: u64,
-    to: SyncSender<Value>,
-    /// Dropped before the box: it ends the programs.
-    running: Running,
-    held: Option<Boxed>,
+    speaker: Speaker,
     /// Which files it can see: all without a sandbox.
     sees: Box<dyn Fn(&Path) -> bool>,
-    stderr: Arc<Mutex<Vec<u8>>>,
     settings: Value,
     pending: HashMap<i64, Pending>,
     next: i64,
@@ -163,7 +155,7 @@ fn text_of(v: &Value) -> &str {
 
 /// Text of a server's, line by line without what cannot be seen, and not
 /// longer than `max` letters.
-fn words(s: &str, max: usize) -> String {
+pub(crate) fn words(s: &str, max: usize) -> String {
     let mut out = String::new();
     let mut n = 0;
     for l in s.lines() {
@@ -569,20 +561,7 @@ impl<'a> Help<'a> {
         if !self.led.contains(p) {
             return usage("no definition led to that file");
         }
-        let mut raw = vec![];
-        let m = std::fs::metadata(p)?;
-        if !m.is_file() || m.len() > files::TEXT_MAX {
-            return usage("that is not a text file, or a very large one");
-        }
-        std::fs::File::open(p)?
-            .take(files::TEXT_MAX + 1)
-            .read_to_end(&mut raw)?;
-        match String::from_utf8(raw) {
-            Ok(t) if t.len() as u64 <= files::TEXT_MAX && !t.contains('\0') => {
-                Ok((p.display().to_string(), t))
-            }
-            _ => usage("that is not a text file"),
-        }
+        text_outside(p)
     }
 
     /// Tells the servers which files others changed on the disk. Not every
@@ -631,16 +610,7 @@ impl<'a> Help<'a> {
     /// The place of a server's `uri`: a path in the project, or one outside
     /// it. `None`: neither is a file on this computer.
     fn place(&self, uri: &str) -> Option<std::result::Result<String, PathBuf>> {
-        let p = path_of(uri)?;
-        let real = |p: &Path| p.canonicalize().map(|p| repo::for_git(&p)).ok();
-        for (root, at) in [(&self.real, Some(p.clone())), (&self.real, real(&p))] {
-            let Some(at) = at else { continue };
-            if let Some(rel) = below(root, &at) {
-                // Links are followed, and version control's own is none.
-                return files::clean(&rel).ok().map(Ok);
-            }
-        }
-        Some(Err(real(&p)?))
+        place_in(&self.real, &path_of(uri)?)
     }
 
     // ---- servers ----
@@ -723,7 +693,7 @@ impl<'a> Help<'a> {
             },
         );
         let m = json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": hello });
-        let _ = s.to.try_send(m);
+        let _ = s.speaker.to.try_send(m);
     }
 
     /// The program itself, in its box when it is to have one.
@@ -751,104 +721,38 @@ impl<'a> Help<'a> {
         }
         let mut argv = vec![how.program.clone().into_os_string()];
         argv.extend(how.args.iter().map(OsString::from));
-        let mut held = None;
-        let mut sees: Box<dyn Fn(&Path) -> bool> = Box::new(|_| true);
-        let mut c = match way {
-            Way::Boxed(limits) => {
-                let plain = |s: OsString| {
-                    s.into_string().map_err(|s| {
-                        LanguageError::Usage(format!("{s:?} is not text, so it cannot be told on"))
-                    })
-                };
-                let argv = argv.into_iter().map(plain).collect::<Result<Vec<_>>>()?;
-                let vars = vars
-                    .into_iter()
-                    .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-                    .collect();
-                let whose = boxed::For {
-                    by: self.at.whose.by.clone(),
-                    run: self.at.whose.run.clone(),
-                    dir: &dir,
-                };
-                sees = Box::new(limits.sees());
-                let mut b = limits.program(argv, &self.at.work, &folder, vars, whose)?;
-                let c = std::mem::replace(&mut b.command, started::program(""));
-                held = Some(b);
-                c
-            }
-            Way::Open => {
-                let mut c = started::program(&argv[0]);
-                c.args(&argv[1..])
-                    .current_dir(&folder)
-                    .env_clear()
-                    .envs(vars)
-                    .stdin(Stdio::piped());
-                started::tell(&mut c, self.at.whose.by.agent.as_deref());
-                c
-            }
+        let limits = match way {
+            Way::Boxed(l) => Some(l),
+            Way::Open => None,
         };
-        c.stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut salt = [0u8; 12];
-        getrandom::fill(&mut salt).map_err(|e| io::Error::other(e.to_string()))?;
-        let mark = crate::crypto::hex(&salt);
-        let mut g = started::program(std::env::current_exe()?);
-        g.args(["language", "guard", &mark]).current_dir(&dir);
-        let guard = Some(Guard::start(&mut g)?);
-        let mut running = Running::marked(&mut c, MARK, &mark, guard).map_err(|e| {
-            LanguageError::Usage(format!("{} does not start: {e}", how.program.display()))
-        })?;
-        drop(c);
-
-        let (order, mut to): (Vec<u8>, Box<dyn Write + Send>) = match &mut held {
-            #[cfg(unix)]
-            Some(b) => b.talk()?,
-            _ => (
-                vec![],
-                Box::new(running.child.stdin.take().expect("its input")),
-            ),
+        let sees: Box<dyn Fn(&Path) -> bool> = match &limits {
+            Some(l) => Box::new(l.sees()),
+            None => Box::new(|_| true),
         };
-        let (send, from_us) = sync_channel::<Value>(UNSENT);
-        std::thread::spawn(move || {
-            if to.write_all(&order).is_err() {
-                return;
-            }
-            while let Ok(m) = from_us.recv() {
-                if wire::write(&mut to, &m).is_err() {
-                    return;
-                }
-            }
-        });
-        let mut from = BufReader::new(running.child.stdout.take().expect("its output"));
+        let how_to = How {
+            argv,
+            vars,
+            folder: &folder,
+            work: &self.at.work,
+            limits: limits.as_deref(),
+            whose: boxed::For {
+                by: self.at.whose.by.clone(),
+                run: self.at.whose.run.clone(),
+                dir: &dir,
+            },
+            mark: MARK,
+            guard: ["language", "guard"],
+            longest: super::wire::BODY_MAX,
+        };
         let (tx, who) = (self.tx.clone(), name.to_string());
-        std::thread::spawn(move || {
-            loop {
-                let m = wire::read(&mut from);
-                let go_on = matches!(m, Ok(Some(_)));
-                if tx.send(Heard::Said(who.clone(), start, m)).is_err() || !go_on {
-                    return;
-                }
-            }
-        });
-        let stderr = Arc::new(Mutex::new(vec![]));
-        let mut err = running.child.stderr.take().expect("its errors");
-        let kept = stderr.clone();
-        std::thread::spawn(move || {
-            let mut buf = [0u8; 4096];
-            while let Ok(n @ 1..) = err.read(&mut buf) {
-                let Ok(mut k) = kept.lock() else { return };
-                k.extend_from_slice(&buf[..n]);
-                let more = k.len().saturating_sub(4096);
-                k.drain(..more);
-            }
-        });
+        let speaker = Speaker::start(how_to, move |m| {
+            tx.send(Heard::Said(who.clone(), start, m)).is_ok()
+        })?;
         let now = Instant::now();
         Ok(Session {
             start,
-            to: send,
-            running,
-            held,
+            speaker,
             sees,
-            stderr,
             settings: how.settings,
             pending: HashMap::new(),
             next: 1,
@@ -919,7 +823,7 @@ impl<'a> Help<'a> {
             }
             return;
         }
-        if s.to.try_send(m).is_err() {
+        if s.speaker.to.try_send(m).is_err() {
             self.over(name, Some("it does not read what it is asked".into()));
         }
     }
@@ -956,21 +860,7 @@ impl<'a> Help<'a> {
         let Some(mut s) = self.sessions.remove(name) else {
             return;
         };
-        let well = s
-            .running
-            .child
-            .try_wait()
-            .ok()
-            .flatten()
-            .is_some_and(|x| x.success());
-        s.running.end();
-        let mut last =
-            String::from_utf8_lossy(&s.stderr.lock().map(|k| k.clone()).unwrap_or_default())
-                .into_owned();
-        if let Some(w) = s.held.as_mut().and_then(|b| b.not_started(well)) {
-            last = w;
-        }
-        let last = words(&jobs::plain(&last), 1000);
+        let last = words(&s.speaker.last_words(), 1000);
         let mut said = why.unwrap_or_else(|| "it stopped".into());
         said = format!("{name} does not work: {said}.");
         if !last.is_empty() {
@@ -1042,7 +932,7 @@ impl<'a> Help<'a> {
                 }
                 let m =
                     json!({ "jsonrpc": "2.0", "method": "$/cancelRequest", "params": { "id": n } });
-                let _ = s.to.try_send(m);
+                let _ = s.speaker.to.try_send(m);
                 if matches!(p.ask, Ask::Errors(..)) {
                     continue;
                 }
@@ -1141,7 +1031,7 @@ impl<'a> Help<'a> {
                     }
                 }
                 if let Some(s) = self.sessions.get_mut(name)
-                    && s.to.try_send(r).is_err()
+                    && s.speaker.to.try_send(r).is_err()
                 {
                     self.over(name, Some("it does not read what it asked for".into()));
                 }
@@ -1568,20 +1458,11 @@ impl Session {
     }
 
     /// Asks it to stop, and ends it.
-    fn end(mut self) {
+    fn end(self) {
         let bye = |m: &str| json!({ "jsonrpc": "2.0", "method": m });
         let mut last = bye("shutdown");
         last["id"] = json!(self.next);
-        let _ = self.to.try_send(last);
-        let _ = self.to.try_send(bye("exit"));
-        let until = Instant::now() + Duration::from_millis(500);
-        while Instant::now() < until {
-            if !matches!(self.running.child.try_wait(), Ok(None)) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        self.running.end();
+        self.speaker.end(vec![last, bye("exit")]);
     }
 }
 
@@ -1905,6 +1786,37 @@ fn uri_of(p: &Path) -> String {
     out
 }
 
+/// Where `p` is: a path in the project `root`, or a file outside it. `None`:
+/// it is none of either.
+pub(crate) fn place_in(root: &Path, p: &Path) -> Option<std::result::Result<String, PathBuf>> {
+    let real = p.canonicalize().map(|p| repo::for_git(&p)).ok();
+    for at in [Some(p), real.as_deref()].into_iter().flatten() {
+        if let Some(rel) = below(root, at) {
+            // Links are followed, and version control's own is none.
+            return files::clean(&rel).ok().map(Ok);
+        }
+    }
+    Some(Err(real?))
+}
+
+/// The text of a file outside the project that a program led to.
+pub(crate) fn text_outside(p: &Path) -> Result<(String, String)> {
+    let mut raw = vec![];
+    let m = std::fs::metadata(p)?;
+    if !m.is_file() || m.len() > files::TEXT_MAX {
+        return usage("that is not a text file, or a very large one");
+    }
+    std::fs::File::open(p)?
+        .take(files::TEXT_MAX + 1)
+        .read_to_end(&mut raw)?;
+    match String::from_utf8(raw) {
+        Ok(t) if t.len() as u64 <= files::TEXT_MAX && !t.contains('\0') => {
+            Ok((p.display().to_string(), t))
+        }
+        _ => usage("that is not a text file"),
+    }
+}
+
 /// The path of an address: only a file on this computer has one. With a host
 /// in it, Windows would sign in to that host to look (T445).
 fn path_of(uri: &str) -> Option<PathBuf> {
@@ -1929,14 +1841,25 @@ fn path_of(uri: &str) -> Option<PathBuf> {
         }
     }
     let s = String::from_utf8(raw).ok()?;
-    if s.contains('\0') || s.split(['/', '\\']).any(|x| x == "..") {
+    // `/C:/x`
+    plain_path(if cfg!(windows) {
+        s.trim_start_matches('/')
+    } else {
+        &s
+    })
+}
+
+/// A whole path as a program writes it, if it is one of a file on this
+/// computer.
+pub(crate) fn plain_path(s: &str) -> Option<PathBuf> {
+    if s.len() > 8192 || s.contains('\0') || s.split(['/', '\\']).any(|x| x == "..") {
         return None;
     }
     if !cfg!(windows) {
-        return (!s.starts_with("//")).then(|| s.into());
+        return (s.starts_with('/') && !s.starts_with("//")).then(|| s.into());
     }
-    // `/C:/x`: a drive and nothing else, so no share and no device.
-    let s = s.trim_start_matches('/').replace('/', "\\");
+    // A drive and nothing else, so no share and no device.
+    let s = s.replace('/', "\\");
     let d = s.as_bytes();
     let drive = d.len() > 2 && d[0].is_ascii_alphabetic() && d[1] == b':' && d[2] == b'\\';
     (drive && !s[2..].contains(':')).then(|| s.into())

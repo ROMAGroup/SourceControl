@@ -51,6 +51,32 @@ abstract interface class EditorHelp {
 
 enum Bad { error, warning, note }
 
+/// How a line looks where a program is to stop.
+enum Dot { stop, only, never }
+
+/// What is beside the numbers of the lines, which count from 1 here.
+class Beside {
+  const Beside({
+    this.dots = const {},
+    this.at,
+    this.top = true,
+    required this.press,
+  });
+  final Map<int, Dot> dots;
+
+  /// The line that the program is at, or [top] is false: that called what it
+  /// is in now.
+  final int? at;
+  final bool top;
+  final void Function(int line) press;
+
+  bool same(Beside o) =>
+      at == o.at &&
+      top == o.top &&
+      dots.length == o.dots.length &&
+      dots.entries.every((e) => o.dots[e.key] == e.value);
+}
+
 class CodeEditor extends StatefulWidget {
   const CodeEditor({
     super.key,
@@ -59,13 +85,15 @@ class CodeEditor extends StatefulWidget {
     this.found = const [],
     this.focus,
     this.help,
+    this.beside,
   });
   final Buffer buffer;
   final EditorHelp? help;
+  final Beside? beside;
 
   /// Go to this line (counted from 1); the number tells one wish from the
   /// next.
-  final (int line, int wish)? line;
+  final Wish? line;
 
   /// What a search found, in order.
   final Marks found;
@@ -590,6 +618,10 @@ class CodeEditorState extends State<CodeEditor> implements TextInputClient {
     });
     final at = r.offsetAt(e.localPosition);
     final keys = HardwareKeyboard.instance;
+    if (_besideAt(r, e.localPosition)) {
+      _presses = 0;
+      return;
+    }
     if ((keys.isControlPressed || keys.isMetaPressed) &&
         _presses == 1 &&
         widget.help != null) {
@@ -608,6 +640,14 @@ class CodeEditorState extends State<CodeEditor> implements TextInputClient {
     }
     _anchored = buffer.version;
     _drag(at);
+  }
+
+  /// A press beside the lines is no press in the text.
+  bool _besideAt(_CodeBox r, Offset at) {
+    final b = widget.beside;
+    if (b == null || !r.isBeside(at)) return false;
+    b.press(buffer.lineAt(r.offsetAt(at)) + 1);
+    return true;
   }
 
   /// What one, two or three presses at [at] choose.
@@ -672,8 +712,10 @@ class CodeEditorState extends State<CodeEditor> implements TextInputClient {
     if (e is PointerUpEvent &&
         e.kind != PointerDeviceKind.mouse &&
         (e.localPosition - _where).distance < kTouchSlop) {
+      final r = _render;
+      if (r == null || _besideAt(r, e.localPosition)) return;
       focus.requestFocus();
-      buffer.placeAt(_render!.offsetAt(e.localPosition));
+      buffer.placeAt(r.offsetAt(e.localPosition));
     }
   }
 
@@ -774,6 +816,7 @@ class CodeEditorState extends State<CodeEditor> implements TextInputClient {
                                 main: buffer.main,
                                 found: widget.found,
                                 wrong: widget.help?.wrong ?? const [],
+                                beside: widget.beside,
                                 down: down,
                                 across: across,
                                 style: style,
@@ -811,6 +854,7 @@ class LinesOfCode extends LeafRenderObjectWidget {
     required this.main,
     required this.found,
     required this.wrong,
+    required this.beside,
     required this.down,
     required this.across,
     required this.style,
@@ -828,6 +872,7 @@ class LinesOfCode extends LeafRenderObjectWidget {
   final Cursor main;
   final Marks found;
   final List<(int, int, Bad)> wrong;
+  final Beside? beside;
   final ViewportOffset down, across;
   final TextStyle style;
   final double high;
@@ -855,7 +900,17 @@ class _CodeBox extends RenderBox {
   bool _even = true;
 
   /// The room for the numbers of the lines.
-  double get _gutter => _letter * math.max(3, '${_b.lines}'.length) + 20;
+  double get _gutter =>
+      _letter * math.max(3, '${_b.lines}'.length) + 20 + _side;
+
+  /// The room for what is beside the numbers.
+  double get _side => _w.beside == null ? 0 : 16;
+
+  /// Whether a press at [at] is for what is beside the numbers.
+  bool isBeside(Offset at) =>
+      _w.beside != null &&
+      at.dx < _gutter - 6 &&
+      at.dy + _w.down.pixels < _b.lines * high;
   double get textWidth => size.width - _gutter;
   int get linesInSight => (size.height / high).floor();
 
@@ -1247,6 +1302,17 @@ class _CodeBox extends RenderBox {
       }
     }
 
+    if (_w.beside?.at case final at? when at > first && at <= last) {
+      canvas.drawRect(
+        Rect.fromLTWH(
+          o.dx + _gutter,
+          o.dy + (at - 1) * high - top,
+          textWidth,
+          high,
+        ),
+        Paint()..color = t.focus.withValues(alpha: 0.14),
+      );
+    }
     if (first < last) {
       final from = _b.startOf(first), to = _b.endOf(last - 1);
       final edge = Paint()
@@ -1303,6 +1369,7 @@ class _CodeBox extends RenderBox {
     }
     canvas.restore();
 
+    if (_w.beside case final b?) _beside(b, canvas, o, first, last, top);
     for (var n = first; n < last; n++) {
       final p = _number(n + 1, here: n == here);
       p.paint(
@@ -1324,6 +1391,65 @@ class _CodeBox extends RenderBox {
       });
     }
     _tidy();
+  }
+
+  /// Where the program is to stop, and where it is. Told apart by shape: a
+  /// disc stops always, a diamond only when something holds, a ring never.
+  void _beside(
+    Beside b,
+    Canvas canvas,
+    Offset o,
+    int first,
+    int last,
+    double top,
+  ) {
+    final t = _w.tokens;
+    if (b.at case final at? when at - 1 >= first && at - 1 < last) {
+      final r = high * 0.26;
+      final y = o.dy + (at - 0.5) * high - top, x = o.dx + 3;
+      final path = Path()
+        ..addPolygon([
+          Offset(x, y - r * 0.6),
+          Offset(x + 7, y - r * 0.6),
+          Offset(x + 7, y - r * 1.4),
+          Offset(x + 15, y),
+          Offset(x + 7, y + r * 1.4),
+          Offset(x + 7, y + r * 0.6),
+          Offset(x, y + r * 0.6),
+        ], true);
+      canvas
+        ..drawPath(path, Paint()..color = b.top ? t.focus : t.panel)
+        ..drawPath(
+          path,
+          Paint()
+            ..color = b.top ? t.panel : t.focus
+            ..style = PaintingStyle.stroke,
+        );
+    }
+    for (final MapEntry(key: line, value: dot) in b.dots.entries) {
+      final n = line - 1;
+      if (n < first || n >= last) continue;
+      final c = Offset(o.dx + 4 + 7, o.dy + (n + 0.5) * high - top);
+      // Beside the arrow it is smaller, and still there.
+      final r = high * (line == b.at ? 0.14 : 0.26);
+      final p = Paint()
+        ..color = t.error
+        ..strokeWidth = 1.5
+        ..style = dot == Dot.never ? PaintingStyle.stroke : PaintingStyle.fill;
+      if (dot == Dot.only) {
+        canvas.drawPath(
+          Path()..addPolygon([
+            c.translate(0, -r * 1.25),
+            c.translate(r * 1.25, 0),
+            c.translate(0, r * 1.25),
+            c.translate(-r * 1.25, 0),
+          ], true),
+          p,
+        );
+      } else {
+        canvas.drawCircle(c, r, p);
+      }
+    }
   }
 
   /// Lines under what is wrong, told apart without colour too: a wave for an

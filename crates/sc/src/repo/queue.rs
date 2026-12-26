@@ -101,10 +101,27 @@ pub struct Why {
     /// The files that conflict.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
+    /// What it does not work together with, once that was looked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clash: Option<Clash>,
+    /// The branch's commit it failed on, until it was looked for what of
+    /// that it clashes with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_on: Option<String>,
     /// The summary can quote `.sc-visibility`: not for everyone where that
     /// is private. Never written.
     #[serde(skip)]
     pub(super) quotes_rules: bool,
+}
+
+/// What a change that was sent back clashes with.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Clash {
+    /// The commit that brought it onto the branch. `None`: nothing, the
+    /// change fails by itself.
+    pub landed_as: Option<String>,
+    /// The entries that commit landed.
+    pub entries: Vec<u64>,
 }
 
 /// One branch in line, or done.
@@ -137,6 +154,16 @@ pub struct Entry {
     /// Times it was tested.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub tries: u32,
+    /// A newer commit took its place after it was tried.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub moves: bool,
+    /// One is under way, or the lander ended without a word during it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub begun: bool,
+    /// Times the lander ended while it was tested, other than by being told
+    /// to. That may have been its doing or not.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub interrupted: u32,
     /// Where it is.
     pub state: QueueState,
     /// Why it waits without being tried.
@@ -181,8 +208,25 @@ impl Entry {
         (!self.first, self.turn)
     }
 
+    /// The lander ended while this was tested. The first time that can be
+    /// chance; after that the others go first, or it would stop them all.
+    pub(super) fn interrupt(&mut self, last: u64) {
+        (self.begun, self.interrupted) = (false, self.interrupted.saturating_add(1));
+        if self.interrupted > 1 {
+            (self.turn, self.first) = (last, false);
+        }
+    }
+
+    /// The test under way came to an end. Counted then and not at its start:
+    /// a lander that is stopped has tried nothing.
+    pub(super) fn tested_once(&mut self) {
+        self.tries = self.tries.saturating_add(u32::from(self.begun));
+        self.begun = false;
+    }
+
     pub(super) fn finish(&mut self, state: QueueState) {
         self.state = state;
+        self.tested_once();
         self.finished = Some(now());
         self.blocked = None;
     }
@@ -201,6 +245,10 @@ impl Entry {
             return Err(bad("bad branch name"));
         }
         if !is_id(&self.commit) || !self.landed_as.as_deref().is_none_or(is_id) {
+            return Err(bad("bad commit id"));
+        }
+        let clash = self.why.as_ref().and_then(|w| w.clash.as_ref());
+        if !clash.is_none_or(|c| c.landed_as.as_deref().is_none_or(is_id)) {
             return Err(bad("bad commit id"));
         }
         self.by = clean_by(&self.by);
@@ -316,8 +364,9 @@ pub struct QueueEvent {
     /// Seconds since the Unix epoch.
     pub time: u64,
     /// `added`, `updated`, `first`, `removed`, `blocked`, `unblocked`,
-    /// `trying`, `failed` (tried again), `flaky`, `landed`, `sent-back`, `paused`,
-    /// `resumed`, `broken` or `works`.
+    /// `trying`, `tried`, `not-tested`, `interrupted`, `failed` (tried
+    /// again), `flaky`, `landed`, `sent-back`, `paused`, `resumed`,
+    /// `explaining`, `explained`, `not-explained`, `broken` or `works`.
     pub action: String,
     /// Who did it.
     pub by: By,
@@ -378,6 +427,7 @@ impl QueueStatus {
         }
         (self.schema, self.health) = (clean(&self.schema, 40), clean(&self.health, 40));
         self.stopped = self.stopped.map(|w| clean(&w, MAX_NOTE));
+        self.cannot = self.cannot.map(|w| clean(&w, MAX_WHY));
         self.paused = self.paused.map(Pause::cleaned);
         self.broken = self.broken.map(Broken::cleaned);
         for t in &mut self.trying {
@@ -504,6 +554,22 @@ impl Table {
         self.broken.get(onto)
     }
 
+    /// The first that was sent back and not looked into yet, with the commit
+    /// it failed on.
+    pub(super) fn unexplained(&self, onto: &str, not: &HashSet<u64>) -> Option<(u64, String)> {
+        let mut back = (self.done.iter().rev())
+            .filter(|e| e.onto == onto && e.state == QueueState::SentBack && !not.contains(&e.id));
+        back.find_map(|e| Some((e.id, e.why.as_ref()?.failed_on.clone()?)))
+    }
+
+    /// The entries that landed with one of `commits`.
+    pub(super) fn landed_by(&self, commits: &HashSet<String>) -> Vec<u64> {
+        let by = |e: &&Entry| e.state == QueueState::Landed && commits.contains(&e.commit);
+        let mut ids: Vec<u64> = self.done.iter().filter(by).map(|e| e.id).collect();
+        ids.sort();
+        ids
+    }
+
     fn find(&self, id: u64) -> Result<Entry> {
         self.entry(id)
             .cloned()
@@ -576,6 +642,9 @@ pub struct QueueStatus {
     pub onto: String,
     /// Its commit.
     pub tip: Option<String>,
+    /// Why nothing can land here at all, and what to do about it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cannot: Option<String>,
     /// `works` (tested exactly as it is), `broken` or `not-tested`.
     pub health: String,
     /// What is known when it is broken.
@@ -616,6 +685,13 @@ impl Repo {
     /// locks. `None` is this one.
     fn queue_store(&self) -> Result<Option<Repo>> {
         self.store_in_reach("queue")
+            .map_err(|e| match (e, self.remote()) {
+                (RepoError::Io(e), Some(at)) => RepoError::Usage(format!(
+                    "the shared repository in {} cannot be opened ({e}). Is its folder or drive there?",
+                    at.display()
+                )),
+                (e, _) => e,
+            })
     }
 
     /// The line as it is. The table counts only when it names the log's
@@ -755,9 +831,9 @@ impl Repo {
                 (e.entry, e.broken) = (None, None);
                 return Ok(());
             }
-            "blocked" | "unblocked" | "trying" | "not-tested" | "failed" | "flaky" => {
-                QueueState::Waiting
-            }
+            "blocked" | "unblocked" | "trying" | "tried" | "not-tested" | "interrupted"
+            | "failed" | "flaky" => QueueState::Waiting,
+            "explaining" | "explained" | "not-explained" => return self.may_explain(t, onto, e),
             "landed" => QueueState::Landed,
             "sent-back" => QueueState::SentBack,
             _ => return no("it is not a lander's to decide"),
@@ -799,6 +875,29 @@ impl Repo {
             }
         } else if old.state != QueueState::Waiting {
             return no("the entry is not in line any more");
+        }
+        Ok(())
+    }
+
+    /// Why one was sent back is a lander's to say, also when it finds out
+    /// more later. Nothing else of the entry changes.
+    fn may_explain(&self, t: &Table, onto: &str, e: &mut QueueEvent) -> Result<()> {
+        let no = |why: &str| Err(RepoError::Usage(format!("a lander cannot say that: {why}")));
+        e.broken = None;
+        let Some(new) = &mut e.entry else {
+            return no("which entry?");
+        };
+        let mut old = t.find(new.id)?;
+        if old.onto != onto {
+            return no("the entry is for another branch");
+        }
+        if old.state != QueueState::SentBack || new.commit != old.commit || new.why.is_none() {
+            return no("it was not sent back");
+        }
+        old.why = new.why.take();
+        *new = old.cleaned()?;
+        if serde_json::to_vec(new).map_or(true, |v| v.len() > MAX_SAID) {
+            return no("it is too long");
         }
         Ok(())
     }
@@ -949,6 +1048,9 @@ impl Repo {
                 first: false,
                 turn: t.last_turn(),
                 tries: 0,
+                moves: false,
+                begun: false,
+                interrupted: 0,
                 state: QueueState::Waiting,
                 blocked: None,
                 needs: vec![],
@@ -972,7 +1074,11 @@ impl Repo {
                     (e.id, e.added) = (old.id, old.added);
                     // Its place too, unless it had its turn already: or
                     // whoever keeps pushing would keep everyone waiting.
-                    if old.tries == 0 {
+                    // What is known of the branch stays known.
+                    e.interrupted = old.interrupted;
+                    let had_its_turn = old.tries > 0 || old.begun || old.interrupted > 0;
+                    e.moves = old.moves || had_its_turn;
+                    if !had_its_turn {
                         (e.first, e.turn) = (old.first, old.turn);
                     }
                     if e.note.is_empty() {
@@ -1112,7 +1218,17 @@ impl Repo {
     /// One entry, waiting or done.
     pub fn queue_entry(&self, id: u64) -> Result<Entry> {
         let store = self.queue_store()?;
-        store.as_ref().unwrap_or(self).read_queue()?.find(id)
+        let s = store.as_ref().unwrap_or(self);
+        let table = s.read_queue()?;
+        // The table forgets old ones; the record does not. (All of that is
+        // read then: too much for a host to do for anyone who asks.)
+        if table.entry(id).is_none() && id < table.next && !s.served {
+            let last = |e: QueueEvent| e.entry.filter(|e| e.id == id);
+            if let Some(e) = s.queue_events()?.into_iter().rev().find_map(last) {
+                return Ok(e);
+            }
+        }
+        table.find(id)
     }
 
     /// Every change to the queue, oldest first, with the chain checked.
@@ -1182,6 +1298,11 @@ impl Repo {
             }
             .into(),
             tip,
+            // (What only a vault can tell is told when something is added.)
+            cannot: match s.queue_can_land(onto, None) {
+                Err(RepoError::Usage(why)) => Some(why),
+                _ => None,
+            },
             broken: broken.cloned(),
             paused: t.pause(onto).cloned(),
             running,

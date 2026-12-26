@@ -66,7 +66,7 @@ pub use locks::{FileLock, LockEvent};
 use moves::{Cleared, Pretend, Refs, Way};
 pub use parcel::{Incoming, Outgoing};
 pub use queue::{
-    Blocked, Entry as QueueEntry, Live, QueueEvent, QueueState, QueueStatus, Trying, Why,
+    Blocked, Clash, Entry as QueueEntry, Live, QueueEvent, QueueState, QueueStatus, Trying, Why,
 };
 pub use records::{Named, Outbound, Records};
 pub use removed::{Ended, Removed};
@@ -214,6 +214,16 @@ pub enum RepoError {
         "refused: this would take away private files of commit {}, and nothing says that somebody who can read them deleted them. No branch was changed. Leave them as they are with `sc commit --skip-private`; or, to delete them: {OPEN_VAULT}. Then run it again", &.0[..12]
     )]
     WouldLose(String),
+    /// The same for the commit of a merge, where a person can look first.
+    #[error(
+        "the files are merged, but not committed: what came out has fewer private files than commit {}, and nobody deleted those. Perhaps one side moved a file that the other made private. `sc status` names them. `sc commit` goes on with what is in the folder, `sc merge --abort` goes back", &.0[..12]
+    )]
+    MergeDrops(String),
+    /// The same in an import, for a commit of Git's.
+    #[error(
+        "refused: the commit {} of Git would take away private files here. It deleted them, or they were left out for want of the vault. No branch was changed. To go on: {OPEN_VAULT}. Then import again", &.0[..12]
+    )]
+    ImportWouldLose(String),
     /// What this has to read or write is only in the vault.
     #[error("this needs private files that are only in the vault: {OPEN_VAULT}. Then run it again")]
     OnlyInVault,
@@ -792,6 +802,27 @@ pub struct Conflict {
     pub theirs_by: Vec<Intent>,
     /// What was left in the working tree, and how to settle it.
     pub hint: String,
+}
+
+/// Whether [`Repo::touched`] goes on where it cannot read which private files
+/// a commit has.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Blind {
+    No,
+    /// Where this vault was not let in.
+    Unshared,
+    /// Always: it is asked about public files only.
+    Public,
+}
+
+impl Blind {
+    fn may(self, e: &RepoError) -> bool {
+        match e {
+            RepoError::NotShared(..) => self != Blind::No,
+            RepoError::OnlyInVault => self == Blind::Public,
+            _ => false,
+        }
+    }
 }
 
 /// A conflict of the merge in progress, and how its file stands now.
@@ -4447,10 +4478,15 @@ impl Repo {
                 side(z)
             )));
         }
-        let unseen = (
+        let mut unseen = (
             self.lacks_private()? || self.private_seen(&ours, v)?.is_none(),
             self.private_seen(&theirs, v)?.is_none(),
         );
+        let alike = self.alike_and_away(&ours, &theirs, base.as_deref(), v)?;
+        if alike {
+            // As if nobody had looked.
+            unseen = (true, true);
+        }
         // Write the merged tree.
         self.checkout(&found, &plan.result, &plan.contents, &work, v)?;
         let state = LocalMerge {
@@ -4473,7 +4509,7 @@ impl Repo {
         };
         self.save_merge_state(&state)?;
         // (Those of this branch that could be read came with it.)
-        if self.private_seen(&ours, v)?.is_some() {
+        if !alike && self.private_seen(&ours, v)?.is_some() {
             self.they_came(&ours, v)?;
         }
         self.landed(&plan.result)?;
@@ -4502,8 +4538,8 @@ impl Repo {
             RepoError::NeedVault(_)
             | RepoError::OnlyInVault
             | RepoError::NotShared(..)
-            | RepoError::CommitLocked(..)
-            | RepoError::WouldLose(_) => RepoError::MergeNeedsVault,
+            | RepoError::CommitLocked(..) => RepoError::MergeNeedsVault,
+            RepoError::WouldLose(c) => RepoError::MergeDrops(c),
             e => e,
         })?;
         Ok(MergeResult {
@@ -4540,6 +4576,11 @@ impl Repo {
                 (p.clone(), Entry { class, key })
             };
             s.extend(files.iter().flatten().map(private));
+        }
+        if self.alike_and_away(ours, theirs, base, v)? {
+            for s in [&mut o, &mut t, &mut b] {
+                s.retain(|_, e| e.class != Class::Private);
+            }
         }
         let unsure = match (&known[..], base) {
             ([Some(o), Some(t), None], Some(base)) => {
@@ -4792,9 +4833,15 @@ impl Repo {
         }
         // Say who touched each conflicting file on each side, and why.
         if !conflicts.is_empty() {
-            let some = !unsure.is_empty();
-            let ours_by = self.touched(theirs, ours, some, v)?;
-            let theirs_by = self.touched(ours, theirs, some, v)?;
+            let blind = if self.told_in_public(ours, theirs, base, &conflicts, [&o, &t])? {
+                Blind::Public
+            } else if !unsure.is_empty() {
+                Blind::Unshared
+            } else {
+                Blind::No
+            };
+            let ours_by = self.touched(theirs, ours, blind, v)?;
+            let theirs_by = self.touched(ours, theirs, blind, v)?;
             for c in &mut conflicts {
                 c.ours_by = ours_by.get(&c.path).cloned().unwrap_or_default();
                 c.theirs_by = theirs_by.get(&c.path).cloned().unwrap_or_default();
@@ -4811,13 +4858,13 @@ impl Repo {
     }
 
     /// For each path, the commits `tip` has that `other` lacks which
-    /// changed it, newest first (at most five per path). `unsure`: as far as
-    /// this person can see it ([`Repo::base_private`]).
+    /// changed it, newest first (at most five per path). `blind`: what may
+    /// stay unsaid of private files.
     fn touched(
         &self,
         other: &str,
         tip: &str,
-        unsure: bool,
+        blind: Blind,
         v: Option<&Vault>,
     ) -> Result<BTreeMap<String, Vec<Intent>>> {
         let mut commits: Vec<(String, Commit)> = Vec::new();
@@ -4835,7 +4882,7 @@ impl Repo {
             let changes = match before.and_then(|b| Ok(diff_snapshots(&b, &self.snapshot(&id, v)?)))
             {
                 // Not for this person to know what it did to private files.
-                Err(RepoError::NotShared(..)) if unsure => match c.parents.first() {
+                Err(e) if blind.may(&e) => match c.parents.first() {
                     Some(p) => self.diff_public(p, &id)?,
                     None => vec![],
                 },
@@ -6064,36 +6111,13 @@ impl Repo {
             Some(b) => self.snapshot(b, v)?,
             None => Snapshot::new(),
         };
-        // The replay runs the checks as they were before the change:
-        // - existing tests, test data, runner and CI settings, and any
-        //   script a check command names, go back to their old contents;
-        // - files the change added among the tests are taken out, because
-        //   a new helper there can switch the old tests off (RT2-C05).
-        let test_side = |p: &str| {
-            integrity::is_test_path(p)
-                || gov.is_listed_test(p)
-                || integrity::is_check_config(p)
-                || gov.is_check_script(p)
-        };
-        let mut restore: Vec<(String, Option<Entry>)> = Vec::new();
-        for (p, old) in &base_snap {
-            if test_side(p) && snap.get(p) != Some(old) {
-                restore.push((p.clone(), Some(old.clone())));
-            }
-        }
-        for p in snap.keys() {
-            if !base_snap.contains_key(p) && (integrity::is_test_path(p) || gov.is_listed_test(p)) {
-                restore.push((p.clone(), None));
-            }
-        }
-        restore.sort_by(|a, b| a.0.cmp(&b.0));
+        let restore = originals(&gov, &base_snap, &snap);
         // Held-out tests always come from the branch the change is going
         // into: whatever the change did to them (or could not see of them)
         // does not count.
         let mut snap = snap;
         let into_snap = self.snapshot(&into_tip, v)?;
         snap.retain(|p, _| !gov.is_holdout(p));
-        restore.retain(|(p, _)| !gov.is_holdout(p));
         let held: Vec<_> = (into_snap.into_iter())
             .filter(|(p, _)| gov.is_holdout(p))
             .collect();
@@ -6109,17 +6133,9 @@ impl Repo {
         let mut checks = run(&snap)?;
         let mut replay_checks = Vec::new();
         let mut replay = "not-needed".to_string();
-        let (mut originals, mut added) = (Vec::new(), HashSet::new());
-        for (p, old) in &restore {
-            match old {
-                Some(old) => originals.push((p.clone(), old.clone())),
-                None => drop(added.insert(p.clone())),
-            }
-        }
         // Only worth replaying if the change passes as it is.
         if !restore.is_empty() && !checks.is_empty() && checks.iter().all(|c| c.ok) {
-            snap.retain(|p, _| !added.contains(p));
-            put_over(&mut snap, originals);
+            turn_back(&mut snap, restore.clone());
             put_over(&mut snap, held);
             replay_checks = run(&snap)?;
             replay = if replay_checks.iter().all(|c| c.ok) {
@@ -6215,6 +6231,55 @@ impl Repo {
             output,
             audits,
         })
+    }
+
+    /// Whether the changes in a chain of merges leave each other's tests
+    /// alone. [`Repo::verify`] on its end runs the tests as they were before
+    /// all of them; the tests that one brings, and that a later one can
+    /// switch off with a helper or a script of its own, are not among those.
+    /// So the end is tested again without what some of them changed among
+    /// the tests: of any two, the later one at least once while the earlier
+    /// one's are there. `chain` begins with the state before the first.
+    fn keeps_new_tests(&self, chain: &[String], into: &str, v: Option<&Vault>) -> Result<bool> {
+        let tip = self.branches()?.get(into).cloned();
+        let gov = self.branch_rules(into, tip.as_deref(), v)?;
+        let states: Vec<Snapshot> = (chain.iter())
+            .map(|c| self.snapshot(c, v))
+            .collect::<Result<_>>()?;
+        let changed: Vec<_> = (states.windows(2))
+            .map(|w| originals(&gov, &w[0], &w[1]))
+            .filter(|c| !c.is_empty())
+            .collect();
+        let (Some(end), true) = (states.last(), changed.len() > 1 && !gov.checks.is_empty()) else {
+            return Ok(true);
+        };
+        // As in `verify`: what a change did to them does not count.
+        let held: Vec<_> = (tip.map(|t| self.snapshot(&t, v)).transpose()?)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(p, _)| gov.is_holdout(p))
+            .collect();
+        // Two numbers that differ, differ first (from the top) in a bit the
+        // larger one has.
+        let bits = usize::BITS - (changed.len() - 1).leading_zeros();
+        for bit in 0..bits {
+            let mut snap = end.clone();
+            snap.retain(|p, _| !gov.is_holdout(p));
+            // The last one's first: a file that two changed goes back to
+            // where it was before both.
+            for (i, files) in changed.iter().enumerate().rev() {
+                if i >> bit & 1 == 1 {
+                    turn_back(&mut snap, files.clone());
+                }
+            }
+            put_over(&mut snap, held.clone());
+            let copy = self.scratch("verify")?;
+            self.export(&snap, &copy.at, v)?;
+            if self.run_checks(&copy, &gov.checks)?.iter().any(|c| !c.ok) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Runs the audits and red teams that `into`'s rules name on a clean
@@ -7682,6 +7747,32 @@ fn test_side(gov: &Governance, p: &str) -> bool {
         || gov.is_holdout(p)
 }
 
+/// What to put back to run the checks as they were before a change from
+/// `old` to `new`:
+/// - existing tests, test data, runner and CI settings, and any script a
+///   check command names, go back to their old contents;
+/// - files the change added among the tests are taken out, because a new
+///   helper there can switch the old tests off (RT2-C05).
+///
+/// Held-out tests are not among them: they come from elsewhere.
+fn originals(gov: &Governance, old: &Snapshot, new: &Snapshot) -> Vec<(String, Option<Entry>)> {
+    let among_tests = |p: &str| integrity::is_test_path(p) || gov.is_listed_test(p);
+    let test_side =
+        |p: &str| among_tests(p) || integrity::is_check_config(p) || gov.is_check_script(p);
+    let was = old
+        .iter()
+        .filter(|(p, e)| test_side(p) && new.get(*p) != Some(e))
+        .map(|(p, e)| (p.clone(), Some(e.clone())));
+    let added = new
+        .keys()
+        .filter(|p| !old.contains_key(*p) && among_tests(p))
+        .map(|p| (p.clone(), None));
+    let mut all: Vec<_> = was.chain(added).collect();
+    all.retain(|(p, _)| !gov.is_holdout(p));
+    all.sort_by(|a, b| a.0.cmp(&b.0));
+    all
+}
+
 /// Both sides' contents of a path, one after the other, as the "before"
 /// of a merge's conflict resolution: only lines neither side had count
 /// as the resolution's own.
@@ -7789,6 +7880,19 @@ fn sweep<T>(all: &Path, drop: impl Fn(&Path) -> T) {
     }
 }
 
+/// Puts the files of [`originals`] in `snap` again, and takes out those that
+/// were not there.
+fn turn_back(snap: &mut Snapshot, files: Vec<(String, Option<Entry>)>) {
+    let mut was = Vec::new();
+    for (p, old) in files {
+        match old {
+            Some(old) => was.push((p, old)),
+            None => drop(snap.remove(&p)),
+        }
+    }
+    put_over(snap, was);
+}
+
 /// Puts `files` in a snapshot, in place of all that is in their way: a file
 /// where one of their folders was, what is in a folder where one of them was,
 /// and the same name in another case, which on Windows and macOS is the same
@@ -7878,6 +7982,11 @@ fn out_of(e: &io::Error) -> Option<&'static str> {
     let files = matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE));
     #[cfg(not(unix))]
     let files = windows(&[4]);
+    // A disk that fails, or one on the network that is away.
+    #[cfg(unix)]
+    let broken = matches!(e.raw_os_error(), Some(libc::EIO));
+    #[cfg(not(unix))]
+    let broken = windows(&[21, 23, 53, 55, 59, 64, 121, 1117]);
     Some(match e.kind() {
         StorageFull | QuotaExceeded => "the disk is full",
         // (Windows: not enough storage for this, and no page file left.)
@@ -7886,6 +7995,8 @@ fn out_of(e: &io::Error) -> Option<&'static str> {
         // What starting a program says when there are too many.
         WouldBlock => "no more programs can be started",
         ReadOnlyFilesystem => "the disk can only be read",
+        StaleNetworkFileHandle | TimedOut => "a disk does not answer",
+        _ if broken => "a disk does not answer",
         _ if files => "too many files are open",
         _ => return None,
     })
@@ -7917,6 +8028,26 @@ fn room_left(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// How many programs Linux ended since it started because memory ran out.
+fn out_of_memory_kills() -> u64 {
+    #[cfg(test)]
+    if let Some(at) = OOM_KILLS.with_borrow(Clone::clone) {
+        return fs::read_to_string(at).unwrap().trim().parse().unwrap();
+    }
+    if !cfg!(target_os = "linux") {
+        return 0;
+    }
+    let all = fs::read_to_string("/proc/vmstat").unwrap_or_default();
+    let n = all.lines().find_map(|l| l.strip_prefix("oom_kill "));
+    n.and_then(|n| n.trim().parse().ok()).unwrap_or(0)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: a file with the number of programs ended for want of memory.
+    static OOM_KILLS: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
 /// [`run_checks`] with a time limit on each check, and an end to all of them
 /// when `limits.stop` is set (then an error: checks cut short say nothing
 /// about the commit). A check over its time limit has failed.
@@ -7934,6 +8065,7 @@ fn run_checks_within(
         (limits.started)(name);
         reopen(&copy.at);
         let t = std::time::Instant::now();
+        let before = out_of_memory_kills();
         let ended = audit::run_check(command, copy, limits.each, &limits.stop, &out);
         let ms = t.elapsed().as_millis() as u64;
         if limits.stop.load(Relaxed) {
@@ -7970,10 +8102,13 @@ fn run_checks_within(
             limits.still_fit(&out_dir)?;
         }
         let (output_hash, mut tail) = output_end(&out)?;
-        let killed = status.is_some_and(|s| match s.code() {
+        // The check itself, or something it started: a compiler, whose end
+        // the check only reports as a failure.
+        let was = status.is_some_and(|s| match s.code() {
             Some(c) => cfg!(unix) && c == 128 + 9,
             None => true,
         });
+        let killed = was || !passed && out_of_memory_kills() > before;
         if let Some(said) = said.or(killed.then(|| KILLED.to_string())) {
             tail = format!("{tail}\n{said}").trim_start().to_string();
         }

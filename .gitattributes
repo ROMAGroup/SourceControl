@@ -1,3 +1,6 @@
 # The benchmark tool writes these with LF on every OS and a test reads them
 # byte for byte; Git on Windows would check them out with CRLF.
 /ui/bench/results/*.json text eol=lf
+# They run on Linux and are packed on Windows too, where Git would otherwise
+# check them out with CRLF.
+/packaging/**/*.sh text eol=lf

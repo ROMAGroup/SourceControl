@@ -47,6 +47,12 @@ as they are.
 All of this is on the **Private files** screen of the app too
 ([app/README.md](../app/README.md)).
 
+One limit: that private files never came to a folder is noted in
+`.sc/local/private-missing`. If someone deletes that note, or a damaged disk
+cuts it off between two lines, and somebody with the key has looked at the
+current commit there, their next commit deletes the files. `sc status` lists them
+as deleted before it, and `sc undo` brings them back.
+
 An agent uses the vault that `SC_VAULT_DIR` and the key named with it give it,
 never the one in your home directory, and it cannot share, accept or remove,
 nor make, replace or copy a key or vault (`status`, `members` and `key` are open

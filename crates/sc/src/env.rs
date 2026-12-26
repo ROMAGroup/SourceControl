@@ -642,6 +642,12 @@ pub const SETTINGS: &[Setting] = &[
         choices: &["most", "all", "basic"],
     },
     Setting {
+        name: "debugger",
+        default: "auto",
+        about: "The debugger for Rust, C and C++: auto (the first that is installed), lldb-dap, codelldb or gdb",
+        choices: &["auto", "lldb-dap", "codelldb", "gdb"],
+    },
+    Setting {
         name: "agent.permissions",
         default: "full",
         about: "What an agent may do: full (run anything, change settings), or confined (edit files only)",

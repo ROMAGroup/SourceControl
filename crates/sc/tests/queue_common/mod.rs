@@ -135,7 +135,12 @@ pub fn rules_here(rules: &str, at: &Path) -> String {
         fs::write(&script, format!("PATH=/usr/bin:$PATH\n{cmd}\n")).unwrap();
         let run = format!("@\"{}\" \"{}\"\r\n", sh.display(), script.display());
         fs::write(&start, run).unwrap();
-        format!("{kind} {name} {}", start.display())
+        // The rules protect the scripts that a line names, so it names them
+        // still. (Nothing reads these words.)
+        let named = |w: &&str| w.ends_with(".sh") && !w.contains(['"', '\'', '%', '&', ';']);
+        let named: Vec<&str> = cmd.split_whitespace().filter(named).collect();
+        let line = format!("{kind} {name} {} {}", start.display(), named.join(" "));
+        line.trim_end().to_string()
     };
     rules.lines().map(|l| line(l) + "\n").collect()
 }
@@ -213,6 +218,12 @@ impl Q {
         self.add(name, &agent("claude"))
     }
 
+    /// One that tests each change by itself, for tests that go step by step.
+    pub fn one_by_one(&self) -> Lander {
+        let opts = LanderOpts { batch: 1, ..opts() };
+        self.lander_with(opts, None).unwrap()
+    }
+
     pub fn lander(&self) -> Lander {
         self.lander_with(opts(), None).unwrap()
     }
@@ -250,6 +261,14 @@ impl Q {
     /// `main` was moved to, the check passes, and nothing it had before is
     /// missing from the history after.
     pub fn main_always_worked(&self) {
+        self.main_always_worked_on(|hub, at| {
+            let has = |p: &str| hub.read_file(at, p, None).is_ok();
+            !has("bad") && !(has("left") && has("right"))
+        });
+    }
+
+    /// [`Q::main_always_worked`] for another check.
+    pub fn main_always_worked_on(&self, works: impl Fn(&Repo, &str) -> bool) {
         let hub = self.hub();
         let moves: Vec<_> = hub
             .journal_entries()
@@ -259,11 +278,7 @@ impl Q {
             .collect();
         for m in &moves {
             let new = m.new.as_deref().unwrap();
-            let at = |p: &str| hub.read_file(new, p, None).is_ok();
-            assert!(
-                !at("bad") && !(at("left") && at("right")),
-                "broken at {new}"
-            );
+            assert!(works(&hub, new), "broken at {new}");
             if let Some(old) = &m.old {
                 let all = hub.log(new, usize::MAX).unwrap();
                 assert!(

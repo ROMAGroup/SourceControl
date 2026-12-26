@@ -1116,17 +1116,29 @@ fn parted(rules: Option<&str>, theirs: &str, ours: &str) -> Env {
 }
 
 /// The hidden branch that private files travel in is no branch to merge, and
-/// one that cannot be told leaves what is known of the others.
+/// one that cannot be told (it and this one both changed private files) leaves
+/// what is known of the others.
 #[test]
 fn m24_somebody_not_let_in_yet_gets_a_forecast_of_every_branch() {
     let e = parted(None, "a.txt", "a.txt");
+    e.repo.create_branch("line", Some("side"), &p()).unwrap();
+    for b in ["side", "main"] {
+        sw(&e, b);
+        w(&e, "x.bin", &format!("\0changed on {b}\n"));
+        commit(&e, p()).unwrap();
+    }
     e.repo.create_branch("old", Some("main"), &p()).unwrap();
     let own = not_let_in(&e, false);
     for v in [None, Some(&own)] {
         let r = Repo::open(&e.root).unwrap();
         let f = r.overlap(v).unwrap();
         let said: Vec<_> = f.iter().map(|f| (f.branch.as_str(), f.outcome)).collect();
-        assert_eq!(said, [("old", "up-to-date"), ("side", "needs-vault")]);
+        let expected = [
+            ("line", "would-conflict"),
+            ("old", "up-to-date"),
+            ("side", "needs-vault"),
+        ];
+        assert_eq!(said, expected);
         assert!(r.overlap_of(Some(sc::repo::SEALED), v).is_err());
     }
 }

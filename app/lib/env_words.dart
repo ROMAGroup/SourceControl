@@ -120,6 +120,16 @@ const settingWords = <String, SettingWords>{
         'need to start.',
     choices: {'most': 'Most', 'all': 'All', 'basic': 'Only the basics'},
   ),
+  'debugger': (
+    title: 'Debugger for Rust, C and C++',
+    about: 'The first one takes the first that is installed.',
+    choices: {
+      'auto': 'The first one',
+      'lldb-dap': 'LLDB',
+      'codelldb': 'CodeLLDB',
+      'gdb': 'GDB',
+    },
+  ),
   'agent.permissions': (
     title: 'What agents may do',
     about: 'Everything means running any command and changing settings too.',

@@ -4,7 +4,7 @@
 
 use sc::crypto::Key;
 use sc::merge::Take;
-use sc::repo::{By, CommitOpts, Repo, RepoError, SEALED};
+use sc::repo::{By, CommitOpts, ImportOpts, Repo, RepoError, SEALED};
 use sc::vault::Vault;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1377,4 +1377,362 @@ fn u30_a_note_of_before_does_not_take_what_is_made_here_for_missing() {
     r.merge(&t.ada().head().unwrap().unwrap(), &by(false), v)
         .unwrap();
     assert_eq!(t.truth(&t.head()), Some(set(&["x.bin", "y.bin"])));
+}
+
+/// Where nobody changed a private file, somebody without the key can merge
+/// public work, also in a clone where somebody with the key once looked: with
+/// `--skip-private` at the latest, as before they looked. That does not say
+/// that the files came: the next commit with the key deletes none.
+#[test]
+fn u31_a_look_with_the_key_does_not_stop_public_merges_for_good() {
+    for looks in 0..8u32 {
+        for (old_copy, key) in [(false, false), (true, false), (false, true), (true, true)] {
+            let how = format!("looked {looks:03b} (ours, base, theirs), {old_copy}, {key}");
+            let t = Two::new(&["x.bin", "y.bin"]);
+            t.ada().create_branch("side", None, &by(false)).unwrap();
+            t.ada_commits(&[("b.txt", "main\n")]);
+            t.ada_on("side");
+            t.ada_commits(&[("a.txt", "side\n")]);
+            t.ada_on("main");
+            t.clone(None);
+            if old_copy {
+                t.forget_the_note();
+            }
+            let r = t.bob();
+            let side = r.log(&r.resolve("side").unwrap(), 2).unwrap();
+            for (i, id) in [&side[0].0, &side[1].0, &t.head()].iter().enumerate() {
+                if looks & (1 << i) != 0 {
+                    r.read_file(id, "x.bin", Some(&t.full)).unwrap();
+                }
+            }
+            let did = r.merge("side", &by(true), None).map(|m| m.outcome);
+            assert!(matches!(did, Err(RepoError::MergeNeedsVault)), "{how}");
+            // Left out, or somebody with the key goes on from there.
+            let v = key.then_some(&t.full);
+            let id = commit(&t.bob, v, !key).unwrap();
+            assert_eq!(r.log(&id, 1).unwrap()[0].1.parents.len(), 2, "{how}");
+            put(&t.bob, "a.txt", "next\n");
+            let id = commit(&t.bob, Some(&t.full), false).unwrap();
+            assert_eq!(t.truth(&id), Some(set(&["x.bin", "y.bin"])), "{how}");
+        }
+    }
+}
+
+/// A note that is damaged (all zeros, or half of it) says nothing either, as
+/// one that is empty or cannot be read: what never came is not deleted by the
+/// commit of somebody with the key, after a look at the current commit.
+#[test]
+fn u32_a_damaged_note_deletes_nothing() {
+    let mut lost = vec![];
+    for how in ["zeros", "half", "empty"] {
+        let t = Two::new(&["x.bin", "y.bin"]);
+        t.clone(None);
+        t.bob()
+            .read_file(&t.head(), "x.bin", Some(&t.full))
+            .unwrap();
+        let note = t.bob.join(".sc/local/private-missing");
+        let text = fs::read(&note).unwrap();
+        let new = match how {
+            "zeros" => vec![0; text.len()],
+            "half" => text[..text.len() / 2].to_vec(),
+            _ => vec![],
+        };
+        fs::write(&note, new).unwrap();
+        put(&t.bob, "a.txt", "bob\n");
+        let id = commit(&t.bob, Some(&t.full), false).unwrap();
+        if t.truth(&id) != Some(set(&["x.bin", "y.bin"])) {
+            lost.push(how);
+        }
+    }
+    assert!(lost.is_empty(), "{lost:?}");
+}
+
+/// Where they parted cannot be read, and is not on ours' own way there: it came
+/// in with a merge. So nothing tells whether theirs deleted a file or ours
+/// added it, and a person is asked.
+#[test]
+fn u33_a_base_that_came_in_with_a_merge_is_asked_about() {
+    let t = Two::new(&["x.bin", "y.bin", "z.bin"]);
+    t.ada().create_branch("mid", None, &by(false)).unwrap();
+    t.ada_commits(&[("z.bin", "\0main\n")]);
+    t.ada_on("mid");
+    put(&t.ada, "y.bin", "\0mid\n");
+    commit(&t.ada, Some(&t.hers), false).unwrap();
+    t.hand_over(false);
+    t.ada().create_branch("side", None, &by(false)).unwrap();
+    t.ada_on("main");
+    let did = t.ada().merge("mid", &by(false), Some(&t.hers)).unwrap();
+    assert_eq!(did.outcome, "merged");
+    t.ada_on("side");
+    fs::remove_file(t.ada.join("x.bin")).unwrap();
+    t.ada_commits(&[("a.txt", "side\n")]);
+    t.ada_on("main");
+    t.clone(None);
+    let (r, v) = (t.bob(), Some(&t.full));
+    r.fill_private(&t.full).unwrap();
+    let did = r.merge("side", &by(false), v).unwrap();
+    let asked: Vec<String> = r.conflicts().into_iter().map(|c| c.path).collect();
+    // (Both changed z.bin, as far as can be seen.)
+    let both = ["x.bin", "z.bin"].map(String::from).to_vec();
+    assert_eq!((did.outcome, asked), ("conflicts", both));
+}
+
+/// One side moved a file, the other made it private where it was: what comes
+/// out has it, and not as private. Somebody with the key is told that much,
+/// and not that they need one, and can go on or back.
+#[test]
+fn u34_a_merge_says_what_would_be_private_no_more() {
+    for on in [false, true] {
+        let t = Two::new(&["x.bin"]);
+        let long = "a line of this file, for all to read\n".repeat(4);
+        t.ada_commits(&[("a.txt", &long)]);
+        t.ada().create_branch("side", None, &by(false)).unwrap();
+        fs::rename(t.ada.join("a.txt"), t.ada.join("moved.txt")).unwrap();
+        t.ada_commits(&[]);
+        t.ada_on("side");
+        let was = t.ada_commits(&[(".sc-visibility", &format!("{RULES}private /a.txt\n"))]);
+        let (r, v) = (t.ada(), Some(&t.hers));
+        let no = r.merge("main", &by(true), v).unwrap_err();
+        assert!(matches!(&no, RepoError::MergeDrops(c) if *c == was), "{no}");
+        let said = no.to_string();
+        assert!(said.contains("sc status") && !said.contains("SC_VAULT_DIR"));
+        if on {
+            commit(&t.ada, v, false).unwrap();
+            assert!(t.ada.join("moved.txt").exists());
+        } else {
+            r.merge_abort(v).unwrap();
+            assert_eq!(r.head().unwrap(), Some(was));
+            assert_eq!(fs::read_to_string(t.ada.join("a.txt")).unwrap(), long);
+        }
+        assert!(r.merging().is_none());
+    }
+}
+
+/// Git deleted a private file, and it is imported without the key: refused, in
+/// words that help there.
+#[test]
+fn u35_an_import_without_the_key_deletes_no_private_file() {
+    let t = Two::new(&[]);
+    let (from, to) = (t._d.path().join("git"), t._d.path().join("to"));
+    let git = |args: &[&str]| {
+        let mut c = std::process::Command::new("git");
+        c.current_dir(&from)
+            .args(["-c", "user.name=ann", "-c", "user.email=ann@studio.example"]);
+        let did = c.args(args).output().unwrap();
+        assert!(did.status.success(), "{args:?}: {did:?}");
+        String::from_utf8(did.stdout).unwrap().trim().to_string()
+    };
+    fs::create_dir(&from).unwrap();
+    git(&["init", "-q", "-b", "side"]);
+    for (name, text) in [
+        (".sc-visibility", RULES),
+        ("a.txt", "one\n"),
+        ("x.bin", "x\n"),
+    ] {
+        put(&from, name, text);
+    }
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "one"]);
+    fs::create_dir(&to).unwrap();
+    let mut r = Repo::init(&to).unwrap();
+    r.confirm_exposure();
+    // (A branch of its own is open here, not the one that comes.)
+    put(&to, "b.txt", "own\n");
+    put(&to, ".sc-visibility", RULES);
+    commit(&to, None, false).unwrap();
+    let import = |v| r.import_git(&from, &ImportOpts::default(), &by(false), v);
+    import(Some(&t.full)).unwrap();
+    let was = r.resolve("side").unwrap();
+    fs::remove_file(from.join("x.bin")).unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "two"]);
+    let no = import(None).unwrap_err();
+    let sha = git(&["rev-parse", "HEAD"]);
+    assert!(
+        matches!(&no, RepoError::ImportWouldLose(c) if *c == sha),
+        "{no}"
+    );
+    assert!(!no.to_string().contains("--skip-private"), "{no}");
+    assert_eq!(r.resolve("side").unwrap(), was);
+    import(Some(&t.full)).unwrap();
+    assert_ne!(r.resolve("side").unwrap(), was);
+}
+
+/// Both sides changed a line of a public file. Somebody without the key can
+/// begin that merge, settle the line and end it, or go back, also where nobody
+/// with the key ever looked: the private files are those of the side that
+/// changed any. Where both did, only the key ends it, so it does not begin.
+#[test]
+fn u36_a_public_clash_is_settled_without_the_key() {
+    for case in 0..32u32 {
+        let on = |i: u32| case & (1 << i) != 0;
+        let (looked, changes, own) = (on(0), [on(1), on(2)], on(3));
+        let how = format!("looked {looked}, ours and theirs changed {changes:?}, own vault {own}");
+        let t = Two::new(&["x.bin", "y.bin"]);
+        t.ada().create_branch("side", None, &by(false)).unwrap();
+        for (side, (branch, gone)) in [("main", "x.bin"), ("side", "y.bin")].iter().enumerate() {
+            t.ada_on(branch);
+            if changes[side] {
+                fs::remove_file(t.ada.join(gone)).unwrap();
+            }
+            t.ada_commits(&[("a.txt", &format!("{branch}\n"))]);
+        }
+        t.ada_on("main");
+        t.clone(None);
+        let r = t.bob();
+        if looked {
+            for b in ["main", "side"] {
+                let id = r.resolve(b).unwrap();
+                for id in r.log(&id, 2).unwrap().into_iter().map(|c| c.0) {
+                    let _ = r.read_file(&id, "x.bin", Some(&t.full));
+                }
+            }
+        }
+        let (head, v) = (t.head(), own.then_some(&t.own));
+        let told = r.merge_preview("side", v).unwrap().outcome;
+        let did = r.merge("side", &by(on(4)), v);
+        let blocked = changes == [true, true] || (looked && changes != [false, false]);
+        match did {
+            Ok(m) => {
+                assert_eq!((m.outcome, told), ("conflicts", "would-conflict"), "{how}");
+                if changes == [true, true] {
+                    // (All lists are here, so nothing is out of sight.)
+                    assert!(looked, "{how}");
+                    r.merge_abort(v).unwrap();
+                    assert_eq!(t.head(), head, "{how}");
+                    continue;
+                }
+                let c = &m.details[0];
+                assert_eq!(
+                    (&*c.path, c.ours_by.len(), c.theirs_by.len()),
+                    ("a.txt", 1, 1)
+                );
+            }
+            Err(e) => {
+                assert!(blocked, "{how}: {e}");
+                assert!(r.merging().is_none(), "{how}");
+                assert_eq!(t.head(), head, "{how}");
+                continue;
+            }
+        }
+        r.merge_abort(v).unwrap();
+        assert!(r.status().unwrap().is_empty(), "{how}");
+        r.merge("side", &by(on(4)), v).unwrap();
+        r.resolve_conflict("a.txt", Take::Theirs, v).unwrap();
+        let id = commit(&t.bob, v, true).unwrap();
+        let mut left = set(&["x.bin", "y.bin"]);
+        for (side, gone) in ["x.bin", "y.bin"].iter().enumerate() {
+            if changes[side] {
+                left.remove(gone);
+            }
+        }
+        assert_eq!(t.truth(&id), Some(left.clone()), "{how}");
+        // Nor does the next commit with the key delete any.
+        put(&t.bob, "b.txt", "next\n");
+        let id = commit(&t.bob, Some(&t.full), false).unwrap();
+        assert_eq!(t.truth(&id), Some(left), "{how}");
+    }
+}
+
+/// One side made a file private that the other changed or deleted. Without the
+/// key that looks like deleted there, so nothing is said about it, and no merge
+/// begins. Nor does one where that is known, but not who did it.
+#[test]
+fn u37_made_private_there_is_not_called_deleted() {
+    for case in 0..16u32 {
+        let on = |i: u32| case & (1 << i) != 0;
+        let (private, looked, theirs, gone) = (on(0), on(1), on(2), on(3));
+        if gone && !(private && looked) {
+            continue; // Deleted on both sides, as far as is known here.
+        }
+        let how = format!("private {private} looked {looked} theirs {theirs} gone {gone}");
+        let (its, others) = if theirs {
+            ("side", "main")
+        } else {
+            ("main", "side")
+        };
+        let t = Two::new(&["x.bin"]);
+        t.ada().create_branch("side", None, &by(false)).unwrap();
+        t.ada_on(others);
+        if gone {
+            fs::remove_file(t.ada.join("a.txt")).unwrap();
+            t.ada_commits(&[]);
+        } else {
+            t.ada_commits(&[("a.txt", "others\n")]);
+        }
+        t.ada_on(its);
+        if private {
+            t.ada_commits(&[(".sc-visibility", &format!("{RULES}private /a.txt\n"))]);
+            t.ada_commits(&[("a.txt", "its\n")]);
+        } else {
+            fs::remove_file(t.ada.join("a.txt")).unwrap();
+            t.ada_commits(&[]);
+        }
+        t.ada_on("main");
+        t.clone(None);
+        let r = t.bob();
+        if looked {
+            for b in ["main", "side"] {
+                let id = r.resolve(b).unwrap();
+                r.read_file(&id, "x.bin", Some(&t.full)).unwrap();
+            }
+        }
+        let told = r.merge_preview("side", None).unwrap().outcome;
+        let did = r.merge("side", &by(false), None);
+        if private {
+            assert_eq!(told, "needs-vault", "{how}: {did:?}");
+            assert!(matches!(did, Err(RepoError::OnlyInVault)), "{how}: {did:?}");
+            assert!(r.merging().is_none(), "{how}");
+        } else {
+            let did = did.unwrap().outcome;
+            assert_eq!((told, did), ("would-conflict", "conflicts"), "{how}");
+        }
+    }
+}
+
+/// Two files clash. That one of them is public on both sides says nothing about
+/// the other, which one side made private: each is asked about, whichever comes
+/// first. With both public the merge begins, and both are there to settle.
+#[test]
+fn u38_every_clash_is_asked_about_not_one_of_them() {
+    for case in 0..8u32 {
+        let on = |i: u32| case & (1 << i) != 0;
+        let (private, theirs, last) = (on(0), on(1), on(2));
+        // The other one comes before or after it by name.
+        let other = if last { "0.txt" } else { "z.txt" };
+        let how = format!("private {private} theirs {theirs}, beside {other}");
+        let (its, others) = if theirs {
+            ("side", "main")
+        } else {
+            ("main", "side")
+        };
+        let t = Two::new(&["x.bin"]);
+        t.ada_commits(&[(other, "base\n")]);
+        t.ada().create_branch("side", None, &by(false)).unwrap();
+        for branch in [others, its] {
+            t.ada_on(branch);
+            if private && branch == its {
+                t.ada_commits(&[(".sc-visibility", &format!("{RULES}private /a.txt\n"))]);
+            }
+            let said = format!("{branch}\n");
+            t.ada_commits(&[("a.txt", &said), (other, &said)]);
+        }
+        t.ada_on("main");
+        t.clone(None);
+        let (r, head) = (t.bob(), t.head());
+        let told = r.merge_preview("side", None).unwrap();
+        let did = r.merge("side", &by(false), None);
+        assert_eq!(t.head(), head, "{how}");
+        if private {
+            assert_eq!(told.outcome, "needs-vault", "{how}");
+            assert!(matches!(did, Err(RepoError::OnlyInVault)), "{how}: {did:?}");
+            assert!(r.merging().is_none(), "{how}");
+            assert!(r.status().unwrap().is_empty(), "{how}");
+        } else {
+            let did = did.unwrap();
+            assert_eq!((told.outcome, did.outcome), ("would-conflict", "conflicts"));
+            let clash: BTreeSet<_> = did.details.iter().map(|c| &*c.path).collect();
+            assert_eq!(clash, set(&["a.txt", other]), "{how}");
+        }
+    }
 }

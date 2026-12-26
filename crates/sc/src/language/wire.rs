@@ -5,9 +5,9 @@
 use serde_json::Value;
 use std::io::{self, BufRead, Read, Write};
 
-/// Longest header, and longest message.
+/// Longest header.
 const HEAD_MAX: usize = 8 << 10;
-/// Longest message.
+/// Longest message of a language server.
 pub const BODY_MAX: usize = 16 << 20;
 
 /// Writes one message.
@@ -21,9 +21,9 @@ fn bad(why: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, why)
 }
 
-/// Reads one message; `None` at the end. An error is one of the other side:
+/// Reads one message of at most `longest` bytes; `None` at the end. An error is one of the other side:
 /// nothing after it can be trusted to start where a message starts.
-pub fn read(from: &mut impl BufRead) -> io::Result<Option<Value>> {
+pub fn read(from: &mut impl BufRead, longest: usize) -> io::Result<Option<Value>> {
     let mut head = 0;
     let mut length = None;
     loop {
@@ -67,7 +67,7 @@ pub fn read(from: &mut impl BufRead) -> io::Result<Option<Value>> {
         }
     }
     let length = length.ok_or_else(|| bad("a message without a length"))?;
-    if length > BODY_MAX {
+    if length > longest {
         return Err(bad("a message that is too large"));
     }
     // Room as it comes: a length alone costs nothing.
@@ -92,7 +92,7 @@ mod tests {
         let mut from = raw;
         let mut v = vec![];
         loop {
-            match read(&mut from) {
+            match read(&mut from, BODY_MAX) {
                 Ok(Some(m)) => v.push(m),
                 Ok(None) => return (v, None),
                 Err(e) => return (v, Some(e.to_string())),
