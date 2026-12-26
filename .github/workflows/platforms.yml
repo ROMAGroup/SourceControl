@@ -22,9 +22,11 @@ jobs:
       matrix:
         os: [windows-latest] # macos-latest paused, see the note at the top
         # The parts that ci.yml runs on Linux (xtask), which together are every
-        # test, and `real`: what isn't a test of the workspace. In one job, one
-        # test program after the other, they took 55 to 97 minutes (2026-12-25).
-        part: [core, found, unit, host, outside, outside-found, queue, real]
+        # test. In one job, one test program after the other, they took 55 to
+        # 97 minutes (2026-12-25). Four jobs, because the organization has about
+        # 20 machines for everything. The one with `unit` also does what isn't a
+        # test of the workspace.
+        parts: [host, core outside-found, found queue, unit outside]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     env:
@@ -35,21 +37,29 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           # Its own key leaves out the profiles, so a changed one was never saved.
-          key: ${{ hashFiles('Cargo.toml') }}-${{ matrix.part }}
+          key: ${{ hashFiles('Cargo.toml') }}-${{ matrix.parts }}
           workspaces: |
             .
             ui
       # Every test, red-team suites included; format and lint are the same
       # on every OS and already run on Linux before merge.
-      # One failing test file doesn't hide the others.
-      - run: cargo xtask check ${{ matrix.part }}
-        if: matrix.part != 'real'
+      # One failing test file doesn't hide the others. The tests write and flush
+      # many small files, and the runner's own disk for that, D:, is faster.
+      - name: cargo xtask check ${{ matrix.parts }}
+        shell: bash
+        run: |
+          export TEMP="$RUNNER_TEMP" TMP="$RUNNER_TEMP"
+          failed=0
+          for part in ${{ matrix.parts }}; do
+            cargo xtask check "$part" || failed=1
+          done
+          exit $failed
       - run: cargo build --locked -p sc
-        if: matrix.part == 'real'
+        if: ${{ !cancelled() && startsWith(matrix.parts, 'unit') }}
       # The whole way to GitHub and back, on ROMA's own public repositories
       # (the tests use a stand-in for GitHub). Reads only.
       - name: Bring in GitHub for real
-        if: ${{ !cancelled() && matrix.part == 'real' }}
+        if: ${{ !cancelled() && startsWith(matrix.parts, 'unit') }}
         shell: bash
         run: |
           sc="$PWD/target/debug/sc"
@@ -71,7 +81,7 @@ jobs:
       # Runs even when the step above failed: a failure there hid a broken UI
       # test on 2026-12-22.
       - run: cargo test --manifest-path ui/Cargo.toml --no-fail-fast
-        if: ${{ !cancelled() && matrix.part == 'real' }}
+        if: ${{ !cancelled() && startsWith(matrix.parts, 'unit') }}
   app:
     # The desktop program itself: build it, start it on a real repository and
     # read what it shows. Its tests run on every PR (ci.yml).
