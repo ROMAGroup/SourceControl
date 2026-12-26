@@ -65,9 +65,26 @@ struct Step {
     secs: Option<u64>,
 }
 
+/// Cargo without what `cargo run`, which started this program, set for it. Some
+/// packages are built anew when that changes (`ring`, and all that needs it), so
+/// `cargo test` by itself and here built everything over again, by turns.
+fn cargo() -> Command {
+    let mut c = Command::new("cargo");
+    for (name, _) in std::env::vars_os() {
+        let n = name.to_string_lossy();
+        if n.starts_with("CARGO_PKG_") || n.starts_with("CARGO_MANIFEST_") {
+            c.env_remove(&name);
+        }
+    }
+    c
+}
+
 fn run(name: &'static str, prog: &str, args: &[&str], env: &[(&str, &str)]) -> Step {
     println!("\n==> {name}: {prog} {}", args.join(" "));
-    let mut c = Command::new(prog);
+    let mut c = match prog {
+        "cargo" => cargo(),
+        _ => Command::new(prog),
+    };
     c.args(args);
     for (k, v) in env {
         c.env(k, v);
@@ -144,10 +161,8 @@ fn filtered_to_nothing(line: &str) -> bool {
 
 /// Every test in the workspace, with the test binaries run side by side.
 /// `cargo test` runs one binary at a time, so on a 4-core runner most cores
-/// sat idle and the step neared the CI budget (handbook speed.md). One
-/// binary runs per core, each with one test thread (see `binary_command`).
-/// The same tests run, each binary's output is printed whole when it ends, and the
-/// "every test filtered out" check still applies. Doc tests run after.
+/// sat idle and the step neared the CI budget (handbook speed.md). Here every
+/// test runs, each in a process of its own ([`run_each`]). Doc tests run after.
 ///
 /// `part`: only those tests. CI gives each part a job of its own, so that
 /// all of them keep to the time of one job.
@@ -171,10 +186,7 @@ fn all_tests(part: Option<Part>) -> Step {
     };
     build.extend(Part::packages(part));
     build.extend(some.iter().map(String::as_str));
-    let built = Command::new("cargo")
-        .args(build)
-        .stderr(Stdio::inherit())
-        .output();
+    let built = cargo().args(build).stderr(Stdio::inherit()).output();
     let built = match built {
         Ok(o) => o,
         Err(e) => {
@@ -210,16 +222,20 @@ fn all_tests(part: Option<Part>) -> Step {
             };
         }
     };
-    // The host's tests also use the program `sc`. With the same packages in the
-    // command cargo builds it from what is there; each of these tests by itself
-    // had it compiled anew, two minutes on Windows.
-    if bins.iter().any(|b| is_host(&b.dir)) {
-        let mut sc = Command::new("cargo");
-        sc.args(["build", "-q", "--bins"])
-            .args(Part::packages(part));
-        if part == Some(Part::Host) || part == Some(Part::Runs) {
-            sc.args(["--package", "sc"]);
-        }
+    // The host's tests also use the program `sc`, which cargo builds for `sc`'s
+    // own tests only. From the library that is there it takes seconds; each of
+    // these tests by itself had it compiled anew, two minutes on Windows.
+    if matches!(part, Some(Part::Host | Part::Runs)) {
+        let mut sc = cargo();
+        sc.args([
+            "build",
+            "-q",
+            "--bins",
+            "--package",
+            "sc",
+            "--package",
+            HOST,
+        ]);
         if !sc.status().is_ok_and(|s| s.success()) {
             return Step {
                 name,
@@ -233,7 +249,7 @@ fn all_tests(part: Option<Part>) -> Step {
     let mut outcome = ran.outcome();
     println!("{}", ran.said(started.elapsed()));
     if part.is_none_or(Part::has_unit_tests) {
-        let mut doc = Command::new("cargo");
+        let mut doc = cargo();
         doc.args(["test", "--doc"]).args(Part::packages(part));
         let doc = run_tests(doc, "cargo");
         if outcome == Outcome::Pass && doc != Outcome::Pass {
@@ -427,7 +443,6 @@ struct Test<'a> {
 }
 
 impl Test<'_> {
-    /// `--test-threads=1`: libtest gives a test the main thread then.
     fn command(&self) -> Command {
         let mut c = command(self.bin);
         c.args(["--test-threads=1", "--exact", &self.name]);
@@ -515,10 +530,10 @@ fn tests_of(bin: &TestBinary) -> Result<(Vec<String>, usize), String> {
 
 /// Runs every test of `bins`, each in a process of its own: a file whose tests
 /// run one after another took 15 minutes on Windows while other cores had
-/// nothing left to do. Not many more at a time than there are `cores`, because
-/// tests with a limit in seconds failed for want of one (seventh review of #72):
-/// half as many, as even the busy ones wait for a disk or a program a third of
-/// their time. Beside them run those that mostly wait ([`WAITING`]).
+/// nothing left to do. As many at a time as there are `cores`, because tests
+/// with a limit in seconds failed for want of one (seventh review of #72), and
+/// on Windows again with three for each core (#175). Beside them, two for each,
+/// those of the files that mostly wait ([`WAITING`]).
 fn run_each(bins: &[TestBinary], cores: usize) -> Tests {
     use std::sync::Mutex;
     let ran = Mutex::new(Tests::default());
@@ -538,7 +553,7 @@ fn run_each(bins: &[TestBinary], cores: usize) -> Tests {
             }
         }
     }
-    let wide = [cores * 3 / 2, cores * 4];
+    let wide = [cores, cores * 2];
     std::thread::scope(|s| {
         for (mut lane, wide) in lanes.into_iter().zip(wide) {
             lane.sort_by_key(|t| start_order(&t.name));
@@ -617,8 +632,7 @@ const ONE_PASSED: &str = "test result: ok. 1 passed; 0 failed; 0 ignored;";
 /// The test files, and tests of other files, that wait more than they compute:
 /// for a time limit, a run or another program. One missing here still runs, only
 /// later.
-const WAITING: [&str; 17] = [
-    "db.rs",
+const WAITING: [&str; 16] = [
     "jobs.rs",
     "joining.rs",
     "landing.rs",
@@ -831,7 +845,7 @@ fn json_str(line: &str, key: &str) -> Option<String> {
 }
 
 fn cargo_subcommand_installed(sub: &str) -> bool {
-    Command::new("cargo")
+    cargo()
         .args([sub, "--version"])
         .output()
         .map(|o| o.status.success())
@@ -911,7 +925,7 @@ fn secret_scan() -> Step {
             let check = ["run", "-q", "-p", "sc", "--", "check", &at];
             let mut step = run(NAME, "cargo", &check, &[]);
             if matches!(step.outcome, Outcome::Pass) {
-                let said = Command::new("cargo").args(check).arg("--json").output();
+                let said = cargo().args(check).arg("--json").output();
                 let said = said.map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
                 step.outcome = scanned(&said.unwrap_or_default(), &files);
             }
@@ -1469,6 +1483,46 @@ mod tests {
         assert_eq!(every, all);
     }
 
+    /// One job on Windows tests several parts. Where cargo picks other features for the same
+    /// package, because the host's needs more, it builds `sc` once for each.
+    #[test]
+    fn every_part_builds_the_same_packages() {
+        let picked = |packages: &[&str]| {
+            let out = super::cargo()
+                .args([
+                    "tree",
+                    "--offline",
+                    "-e",
+                    "normal,build,dev",
+                    "-f",
+                    "{p} {f}",
+                ])
+                .args(["--prefix", "none"])
+                .args(packages)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let said = String::from_utf8(out.stdout).unwrap();
+            let lines = said.lines().map(|l| l.trim_end_matches(" (*)"));
+            let named = lines.filter_map(|l| {
+                let mut words = l.splitn(3, ' ');
+                Some((format!("{} {}", words.next()?, words.next()?), l.to_owned()))
+            });
+            named.collect::<std::collections::BTreeSet<_>>()
+        };
+        let all = picked(super::Part::packages(None));
+        assert!(all.len() > 50, "{all:?}");
+        for (name, part) in super::Part::ALL {
+            // Those two are a job of their own.
+            if [super::Part::Host, super::Part::Runs].contains(&part) {
+                continue;
+            }
+            let of = picked(super::Part::packages(Some(part)));
+            let other: Vec<_> = of.difference(&all).collect();
+            assert!(other.is_empty(), "{name}: {other:?}");
+        }
+    }
+
     /// A part that no job runs, or a job that `budget` does not wait for, could
     /// fail without stopping a merge: of these jobs GitHub asks for `budget`.
     #[test]
@@ -1639,6 +1693,12 @@ mod tests {
         // Rust's own runner says "ok" to a name that it doesn't find.
         assert!(!told("tests::no_such_test", |_| {}));
         assert!(!told("only_a_run", |_| {}));
+        let test = Test {
+            bin: &bin,
+            name: good.into(),
+        };
+        let e = std::io::ErrorKind::NotFound.into();
+        assert!(!super::tell(&test, Err(e), std::time::Duration::ZERO));
     }
 
     /// Programs that say what Rust's own runner says, or something else.
@@ -1658,11 +1718,14 @@ mod tests {
                 dir: d.clone(),
             }
         };
-        // `one` and `two` pass, `three` fails, `four` is ignored, `five` lies.
+        // `one` and `WAITS` pass, `three` fails, `four` is ignored, `five` lies.
+        // `WAITS` is one that runs beside the others.
+        let waits = "t390_records_go_on_where_a_broken_connection_left_them";
+        assert!(super::WAITING.contains(&waits));
         let has = r#"
             case "$*" in
             *--ignored) echo "four: test" ;;
-            *--list*) printf 'one: test\ntwo: test\nthree: test\nfour: test\nfive: test\n' ;;
+            *--list*) printf 'one: test\nWAITS: test\nthree: test\nfour: test\nfive: test\n' ;;
             "--test-threads=1 --exact "*)
                 echo "$3" >> ran
                 [ "$3" = three ] && exit 101
@@ -1671,21 +1734,26 @@ mod tests {
             *) exit 7 ;;
             esac"#;
         let bins = [
-            bin("many", has),
+            bin("many", &has.replace("WAITS", waits)),
             bin("none", "exit 0"),
             bin("bad", "echo 'one: test'; exit 1"),
+            TestBinary {
+                target: "gone".into(),
+                exe: "/no/such/test-binary".into(),
+                dir: d.clone(),
+            },
         ];
         let expected = Tests {
             passed: 2,
             failed: 2,
             ignored: 1,
-            broken: 1,
+            broken: 2,
         };
         assert_eq!(run_each(&bins, 2), expected);
         let ran = std::fs::read_to_string(d.join("ran")).unwrap();
         let mut ran: Vec<_> = ran.lines().collect();
         ran.sort_unstable();
-        assert_eq!(ran, ["five", "one", "three", "two"]);
+        assert_eq!(ran, ["five", "one", waits, "three"]);
         std::fs::remove_dir_all(&d).unwrap();
     }
 

@@ -39,8 +39,9 @@ jobs:
         # test. In one job, one test program after the other, they took 55 to
         # 97 minutes (2026-12-25). Four jobs, because the organization has about
         # 20 machines for everything. The one with `unit` also does what isn't a
-        # test of the workspace.
-        parts: [host, runs core outside-found, found queue, unit outside]
+        # test of the workspace. `host` and `runs` go together: cargo builds `sc`
+        # for them as it does for no other part.
+        parts: [host runs, core outside-found, found queue, unit outside]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     env:
@@ -111,13 +112,12 @@ jobs:
           $made = @{}
           foreach ($t in @(@('sc', '--test=queue_writes_only'), @('sc-host', '--test=landing'))) {
             # With the whole workspace, as in `outside`: with one package alone
-            # cargo picks other features and compiles everything anew.
+            # cargo picks other features and compiles everything anew. For a test
+            # of `sc` it builds the program too.
             cargo test --locked --workspace $t[1] --no-run --message-format=json | ConvertFrom-Json |
               Where-Object { $_.profile.test -and $_.executable } | ForEach-Object { $made[$t[1]] = $_.executable }
             if ($LASTEXITCODE) { exit 1 }
           }
-          cargo build --locked --workspace --bins
-          if ($LASTEXITCODE) { exit 1 }
           $word = [guid]::NewGuid().ToString() + 'aA1!'
           echo "::add-mask::$word"
           $word = ConvertTo-SecureString $word -AsPlainText -Force
@@ -153,7 +153,9 @@ jobs:
           $said = @(Get-Content "$own\said.txt")
           $said
           if ($said[-1] -ne 'all well') { exit 1 }
-      - run: cargo build --locked --workspace --bins
+      # Not `cargo build`, which would compile it once more: for a test of `sc`
+      # cargo puts the program in target/debug.
+      - run: cargo test --locked --workspace --test debug --no-run
         if: ${{ !cancelled() && startsWith(matrix.parts, 'unit') }}
       # The whole way to GitHub and back, on ROMA's own public repositories
       # (the tests use a stand-in for GitHub). Reads only.
