@@ -311,7 +311,8 @@ fn close(path: &Path, f: &fs::File) -> Result<bool, ConfigError> {
 /// Makes the folder where the app keeps text that is not saved yet
 /// (`app-unsaved` in the person's own SourceControl folder), if it is not
 /// there, and lets only this person open it and the files in it: the text can
-/// be of a private file. An error where others can still. Gives the folder.
+/// be of a private file. An error where others can still, or where a link is in
+/// it, which would take the text elsewhere. Gives the folder.
 pub fn close_unsaved() -> std::io::Result<PathBuf> {
     let home = crate::access::home().map_err(std::io::Error::other)?;
     let dir = home.join("app-unsaved");
@@ -336,6 +337,14 @@ fn close_folder(dir: &Path) -> std::io::Result<()> {
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
         if fs::symlink_metadata(dir)?.permissions().mode() & 0o077 != 0 {
             return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        // From here on nobody else puts one there.
+        for e in fs::read_dir(dir)? {
+            let e = e?;
+            if e.file_type()?.is_symlink() {
+                let what = format!("{} is a link", e.path().display());
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, what));
+            }
         }
     }
     Ok(())
@@ -592,6 +601,18 @@ mod tests {
                 fs::metadata(&there).unwrap().permissions().mode() & 0o777,
                 0o755
             );
+            // Nor is it closed with a link in it, wherever that leads. A
+            // folder is no link.
+            fs::create_dir(dir.join("folder")).unwrap();
+            close_folder(&dir).unwrap();
+            for to in ["there", "none"] {
+                let link = dir.join("c.json.new");
+                std::os::unix::fs::symlink(d.path().join(to), &link).unwrap();
+                let e = close_folder(&dir).unwrap_err().to_string();
+                assert!(e.contains("c.json.new is a link"), "{e}");
+                fs::remove_file(link).unwrap();
+            }
+            close_folder(&dir).unwrap();
         }
     }
 

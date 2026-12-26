@@ -257,8 +257,9 @@ fn set(f: &File, sd: &Local) -> io::Result<()> {
 }
 
 /// Lets only this person open the folder that is there, the files in it, and
-/// what is made in it from now on. A link in its place is refused. An error
-/// where others can open one of them still, as on a disk without access lists.
+/// what is made in it from now on. A link in its place or in it is refused:
+/// what is written to one ends up elsewhere. An error where others can open one
+/// of them still, as on a disk without access lists. Folders in it are left.
 pub fn close_folder(path: &Path) -> io::Result<()> {
     let f = OpenOptions::new()
         .access_mode(TO_CLOSE)
@@ -272,9 +273,10 @@ pub fn close_folder(path: &Path) -> io::Result<()> {
     // A file has a list of its own, from the time when it was made.
     for e in std::fs::read_dir(path)? {
         let e = e?;
-        if !e.file_type()?.is_file() {
+        if e.file_type()?.is_dir() {
             continue;
         }
+        // (An error for a link, also one to a folder.)
         let closed = itself(&e.path(), TO_CLOSE).and_then(|f| {
             set(&f, &only_me("")?)?;
             alone(&f)
@@ -416,6 +418,19 @@ mod tests {
             .unwrap();
         assert!(o.status.success(), "{o:?}");
         assert!(close_folder(&link).is_err());
+        // Nor is one with a link in it taken for closed. A folder is no link.
+        std::fs::create_dir(own.join("folder")).unwrap();
+        close_folder(&own).unwrap();
+        std::fs::rename(&link, own.join("link")).unwrap();
+        assert!(close_folder(&own).is_err());
+        std::fs::remove_dir(own.join("link")).unwrap();
+        close_folder(&own).unwrap();
+        // One to a file, where this person may make such.
+        if std::os::windows::fs::symlink_file(there.join("f"), own.join("f")).is_ok() {
+            assert!(close_folder(&own).is_err());
+        } else {
+            assert!(std::env::var_os("CI").is_none(), "no link was made");
+        }
         assert_eq!(open_to(&there.join("f")).len(), 3);
     }
 

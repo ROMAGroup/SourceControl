@@ -8,6 +8,8 @@ use common::{Answer, fails, ok, text};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
 
 const MIT: &str = "MIT License\n\nCopyright (c) 2026 Ann\n\nPermission is hereby granted, free of charge, to any person obtaining a copy.\nThe above copyright notice and this permission notice shall be included.\nTHE SOFTWARE IS PROVIDED \"AS IS\".\n";
 
@@ -1941,4 +1943,60 @@ fn a_person_decides_about_commits_github_dropped() {
         ok(hub.net.sc(&top.join(d)).args(["github", "pull"]));
         assert_eq!(read(&top.join(d), "next.txt"), "next\n");
     }
+}
+
+/// GitHub answers without end, and the pull that listens is killed. Its git
+/// ends with it on Windows; elsewhere the next pull does without the copy that
+/// git still writes in.
+#[test]
+fn g8_the_git_of_a_killed_pull_is_in_nobodys_way() {
+    let hub = Hub::start();
+    let w = engine(&hub);
+    let d = hub.net.dir.path().join("mine");
+    let top = hub.net.dir.path();
+    ok(hub
+        .net
+        .sc(top)
+        .args(["github", "clone", "ann/engine", "mine"]));
+    ok(hub.net.sc(&d).args(["github", "pull"]));
+    put(&w, &[("new.txt", b"new\n")]);
+    hub.commit("ann/engine", "new");
+    // A packet that never gets whole: git waits for the rest of it.
+    let mut busy = Answer::new(200, "application/x-git-upload-pack-result", "fff0");
+    busy.drip = Some((b"x".to_vec(), Duration::from_millis(10)));
+    hub.extra.lock().unwrap().fetch = Some(busy);
+    let mut c = hub.net.sc(&d);
+    c.args(["github", "pull"]);
+    c.stdout(Stdio::null()).stderr(Stdio::null());
+    let mut killed = c.spawn().unwrap();
+    let fetching = || {
+        let asked = hub.net.asked();
+        let last = asked.last().unwrap();
+        last.body.windows(13).any(|b| b == b"command=fetch")
+    };
+    let until = Instant::now() + Duration::from_secs(60);
+    while !fetching() {
+        assert!(killed.try_wait().unwrap().is_none(), "no fetch");
+        assert!(Instant::now() < until, "no fetch");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(hub.net.left(), 0);
+    killed.kill().unwrap();
+    killed.wait().unwrap();
+    if cfg!(windows) {
+        // (Git itself gives up on so slow an answer after a minute.)
+        let until = Instant::now() + Duration::from_secs(20);
+        while hub.net.left() == 0 {
+            assert!(Instant::now() < until, "its git goes on");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    hub.extra.lock().unwrap().fetch = None;
+    ok(hub
+        .net
+        .sc(&d)
+        .args(["github", "pull"])
+        .env("SC_LOCK_WAIT", "0"));
+    assert_eq!(read(&d, "new.txt"), "new\n");
 }

@@ -159,6 +159,7 @@ AppModel appFor(
   required String started,
   required Disk disk,
   required Recent recent,
+  bool? windows,
 }) {
   final onEvent = o.agent ? stderr.writeln : null;
   Models open(String repo) {
@@ -189,7 +190,7 @@ AppModel appFor(
       ? null
       : DiskKeeper.of(
           home,
-          shut: Platform.isWindows
+          shut: windows ?? Platform.isWindows
               ? () => sourceFor(o.sc, home).say(['private', 'close-unsaved'])
               : null,
         );

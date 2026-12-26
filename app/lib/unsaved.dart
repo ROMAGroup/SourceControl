@@ -214,8 +214,12 @@ class DiskKeeper implements Keeper {
       final size = draft.docs.values.fold(0, (n, d) => n + d.text.length);
       if (size > mostText) return false;
       final j = _toJson(folder, draft);
+      if (shut == null && !Platform.isWindows && !await _closed()) return false;
       // Whole or not at all. Long text does not hold up the screen.
       final next = _next(file);
+      // Never into one that is there: it can be open, or be, elsewhere too.
+      if (await next.exists()) await next.delete();
+      await next.create(exclusive: true);
       await next.writeAsString(
         size < 1 << 18 ? jsonEncode(j) : await _encoded(j),
         flush: true,
@@ -398,17 +402,29 @@ class DiskKeeper implements Keeper {
 
   Future<void> _makeDir() async {
     await dir.create(recursive: true);
+    await _noLink(dir.path);
     if (shut case final shut?) {
       try {
-        return await shut();
+        await shut();
       } on ScError catch (e) {
         throw FileSystemException(e.message, dir.path);
       }
+    } else if (!Platform.isWindows && !await _closed()) {
+      await Process.run('/bin/chmod', ['700', dir.path]);
+      if (!await _closed()) {
+        throw FileSystemException('cannot be closed to others', dir.path);
+      }
     }
-    if (Platform.isWindows || await _closed()) return;
-    await Process.run('/bin/chmod', ['700', dir.path]);
-    if (!await _closed()) {
-      throw FileSystemException('cannot be closed to others', dir.path);
+    // From here on nobody else puts one there.
+    await for (final e in dir.list(followLinks: false)) {
+      await _noLink(e.path);
+    }
+  }
+
+  /// What is written to a link ends up elsewhere, where others may read it.
+  static Future<void> _noLink(String path) async {
+    if (await FileSystemEntity.isLink(path)) {
+      throw FileSystemException('is a link', path);
     }
   }
 
@@ -427,7 +443,9 @@ class DiskKeeper implements Keeper {
     }
   }
 
-  Future<bool> _closed() async => (await dir.stat()).mode & 0x3f == 0;
+  Future<bool> _closed() async =>
+      !await FileSystemEntity.isLink(dir.path) &&
+      (await dir.stat()).mode & 0x3f == 0;
 
   static Future<RandomAccessFile?> _lock(File f) async {
     final open = await f.open(mode: FileMode.append);
