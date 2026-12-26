@@ -43,7 +43,11 @@ client must notice (see [threat-model.md](threat-model.md)).
   can read it like the file itself. The text goes away when it is saved or
   when the person deletes it in the app's list of repositories. The folder has
   a `CACHEDIR.TAG`, so that a backup can leave it out; whoever backs up or syncs
-  `~/.sc` without that has the text in the clear in there.
+  `~/.sc` without that has the text in the clear in there
+  ([how to leave it out](../private-files.md#keys-and-backups)). On Windows an
+  older app did not close the folder itself: only the person's own folder around
+  it kept others out, which an `SC_HOME` elsewhere may not. The app closes what
+  such a one left when it lists what is kept or opens a repository.
 - Approver keys (`sc-approver-key-v1:`): client only, kept by one person.
   The scanner blocks them in public files.
 

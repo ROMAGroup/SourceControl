@@ -106,6 +106,10 @@ reads nothing; the recovery key alone opens nothing.
   whoever runs the host.
 - `sc` deletes no vault or key: it renames what was there and says where it is.
   A step that was cut off is finished by the next one.
+- **Do you back up or sync `~/.sc` yourself?** Then leave out `app-unsaved` in it:
+  what you typed in the app and did not save lies there in the clear, also of
+  private files. restic, Borg and tar do that with `--exclude-caches`; any other
+  program has to be told the folder's name.
 - A recovery key or copy goes neither beside the vault nor into a repository. On
   the same disk it may, and `sc` says so: one broken disk takes both.
 - USB sticks often have no permissions, so whoever uses the computer can read a

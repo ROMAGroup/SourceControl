@@ -916,6 +916,25 @@ void main() {
       expect(kept.last['/games/one']!.message, 'first second third');
     });
 
+    testWidgets('and what is typed during the last write of all', (
+      tester,
+    ) async {
+      final m = await start(tester);
+      final held = kept.held = Completer<bool>();
+      m.changes.typeMessage('first');
+      await tester.pump(const Duration(milliseconds: 1100));
+      bool? may;
+      unawaited(m.mayClose().then((x) => may = x));
+      // It has nothing new to give, and only waits.
+      await tester.pump(const Duration(milliseconds: 50));
+      m.changes.typeMessage('first second');
+      kept.held = null;
+      held.complete(true);
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(may, isTrue);
+      expect(kept.last['/games/one']!.message, 'first second');
+    });
+
     for (final later in [true, false]) {
       testWidgets('saves nothing away that another could not keep: $later', (
         tester,
@@ -1444,6 +1463,50 @@ void main() {
       expect((await b.left()).single.files, ['a']);
       await b.close();
     });
+
+    test(
+      'what an older version left open is closed when it is listed',
+      () async {
+        final dir = Directory('${home.path}/app-unsaved');
+        var asked = 0;
+        Future<void> shut() async => asked++;
+        final k = DiskKeeper.of(home.path, shut: shut)!;
+        // Where there is nothing, nothing is made.
+        expect(await k.left(), isEmpty);
+        expect((asked, dir.existsSync()), (0, false));
+        dir.createSync();
+        await k.left();
+        expect(asked, 1);
+        // With a repository open that was done.
+        await k.claim('/one');
+        await k.left();
+        expect(asked, 2);
+        await k.close();
+        if (Platform.isWindows) return;
+        Process.runSync('chmod', ['755', dir.path]);
+        await DiskKeeper.of(home.path)!.left();
+        expect(dir.statSync().mode & 0x3f, 0);
+      },
+    );
+
+    test(
+      'on Windows a file in it that is open keeps it in its place',
+      () async {
+        // On other systems the app looks before it writes (below).
+        final dir = Directory('${home.path}/app-unsaved');
+        final a = DiskKeeper.of(home.path, shut: () async {})!;
+        await a.claim('/one');
+        void swap() => dir.renameSync('${home.path}/away');
+        expect(swap, throwsA(isA<FileSystemException>()));
+        expect(await a.keep('/one', draft({'a': 'x'})), isTrue);
+        expect(swap, throwsA(isA<FileSystemException>()));
+        expect(kept(), hasLength(1));
+        await a.close();
+        // It was the open file.
+        swap();
+      },
+      testOn: 'windows',
+    );
 
     test('`sc` itself closes it, for one person', () async {
       final sc = CliScSource(

@@ -236,6 +236,15 @@ class DiskKeeper implements Keeper {
     final all = <Left>[];
     try {
       if (!await dir.exists()) return all;
+      // An older version may have left it open to others. (With a repository
+      // open here, that closed it.)
+      if (_mine.isEmpty) {
+        try {
+          await _makeDir();
+        } on FileSystemException {
+          // It is listed all the same.
+        }
+      }
       final files = [
         await for (final f in dir.list())
           if (f is File) f,
