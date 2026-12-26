@@ -6,6 +6,7 @@ mod cli_env;
 mod cli_files;
 mod cli_github;
 mod cli_host;
+mod cli_language;
 mod cli_outside;
 mod cli_own;
 mod cli_private;
@@ -131,6 +132,10 @@ enum Cmd {
     /// Read, write and search this project's files, for an editor.
     #[command(subcommand)]
     Files(cli_files::FilesCmd),
+    /// Errors, types, definitions and completions, from the language servers
+    /// on this computer.
+    #[command(subcommand)]
+    Language(cli_language::LanguageCmd),
     /// What agents may reach outside this repository, and what they did reach.
     Reach {
         #[command(subcommand)]
@@ -272,6 +277,7 @@ fn run() -> ExitCode {
         Cmd::Exec { how, command } => cli_env::exec(&command, &how, &cli.who),
         Cmd::Jobs { cmd } => cli_env::jobs_cmd(cmd),
         Cmd::Files(cmd) => cli_files::files_cmd(cmd),
+        Cmd::Language(cmd) => cli_language::run(cmd, &cli.who),
         Cmd::Reach { cmd } => return cli_outside::finish(cli_outside::reach(cmd), &cli.who),
         Cmd::Agent(cmd) => return cli_outside::finish(cli_agent::agent(cmd, &cli.who), &cli.who),
         Cmd::Key {

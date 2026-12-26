@@ -60,6 +60,10 @@ Shift+Tab leaves, so the keyboard is never stuck. "(not saved)" in words.
 What was found has a tint and an edge, so that it is told from what is chosen,
 which has only a tint. The Find bar stands over the text, never on it. A
 button that stays on has a tick.
+What a language server finds is marked below the letters: a red wave for an
+error, amber strokes for a warning, grey dots for a note, and the same in words
+in the list. What it says of a name stands in a small panel beside it, never
+over the line it is about.
 ### Badges (app)
 Longer than 200px, or a third of a narrow window, is cut with an ellipsis, so
 the path beside it stays. What it said is then whole in the text below it.

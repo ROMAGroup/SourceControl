@@ -5,16 +5,22 @@ import 'package:flutter/widgets.dart';
 import 'editor.dart';
 import 'editors.dart';
 import 'fields.dart';
+import 'language_model.dart';
+import 'language_view.dart';
 import 'parts.dart';
 import 'theme.dart';
 
 /// Ctrl+F finds and Ctrl+H replaces; F3 goes on, with Shift back.
-Map<ShortcutActivator, VoidCallback> _keys(Editors of) => {
+Map<ShortcutActivator, VoidCallback> _keys(
+  Editors of, {
+  required bool inText,
+}) => {
   for (final mac in [false, true]) ...{
     SingleActivator(LogicalKeyboardKey.keyF, control: !mac, meta: mac): of.open,
     SingleActivator(LogicalKeyboardKey.keyH, control: !mac, meta: mac): () =>
         of.open(replace: true),
   },
+  ...languageKeys(of.language, inText: inText),
   const SingleActivator(LogicalKeyboardKey.f3): of.next,
   const SingleActivator(LogicalKeyboardKey.f3, shift: true): () =>
       of.next(back: true),
@@ -32,6 +38,8 @@ class EditorBox extends StatefulWidget {
 
 class _EditorBoxState extends State<EditorBox> {
   final _editor = FocusNode();
+  final _over = OverlayPortalController();
+  LanguageHelp? _help;
 
   /// Wishes to write in the Find bar from before this was on the screen were
   /// for another time.
@@ -43,13 +51,35 @@ class _EditorBoxState extends State<EditorBox> {
   void initState() {
     super.initState();
     HardwareKeyboard.instance.addHandler(_key);
+    widget.of.language.addListener(_popup);
+    _editor.addListener(_left);
+  }
+
+  /// What is shown at a letter goes when the keyboard leaves the text.
+  void _left() {
+    if (!_editor.hasFocus && widget.of.language.popup is! About) {
+      widget.of.language.close();
+    }
+  }
+
+  /// What is shown at a letter needs a place over everything while there is
+  /// something.
+  void _popup() {
+    final some = widget.of.language.popup != null;
+    if (some != _over.isShowing) some ? _over.show() : _over.hide();
   }
 
   /// The keys above work wherever the keyboard is while a file is shown, and
   /// also when it is nowhere, as after a file was opened with the mouse.
   bool _key(KeyEvent e) {
     if (e is KeyUpEvent) return false;
-    for (final MapEntry(key: k, value: act) in _keys(widget.of).entries) {
+    for (final MapEntry(key: k, value: act) in _keys(
+      widget.of,
+      inText:
+          primaryFocus?.context
+              ?.findAncestorWidgetOfExactType<EditableText>() ==
+          null,
+    ).entries) {
       if (k.accepts(e, HardwareKeyboard.instance)) {
         act();
         return true;
@@ -61,6 +91,10 @@ class _EditorBoxState extends State<EditorBox> {
   @override
   void dispose() {
     HardwareKeyboard.instance.removeHandler(_key);
+    // It would be there, unseen, when this is on the screen again.
+    widget.of.language
+      ..removeListener(_popup)
+      ..drop();
     if (widget.of.writing == _writing) {
       widget.of.writing = () => false;
       widget.of.write = () {};
@@ -82,8 +116,12 @@ class _EditorBoxState extends State<EditorBox> {
     final old = _old;
     final b = of.buffer;
     if (b == null) return const SizedBox();
+    final help = _help?.buffer == b
+        ? _help!
+        : _help = LanguageHelp(of.language, b);
+    final text = GlobalObjectKey<CodeEditorState>(b);
     return ListenableBuilder(
-      listenable: of.finder,
+      listenable: Listenable.merge([of.finder, of.language]),
       builder: (context, _) => LayoutBuilder(
         builder: (context, box) => Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -100,6 +138,10 @@ class _EditorBoxState extends State<EditorBox> {
                   ),
                 ),
               ),
+            ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: box.maxHeight / 2),
+              child: SingleChildScrollView(child: LanguageBar(of: of.language)),
+            ),
             Expanded(
               child: CallbackShortcuts(
                 bindings: {
@@ -107,12 +149,21 @@ class _EditorBoxState extends State<EditorBox> {
                   if (of.finder.isOpen)
                     const SingleActivator(LogicalKeyboardKey.escape): _close,
                 },
-                child: CodeEditor(
-                  key: ObjectKey(b),
-                  buffer: b,
-                  line: widget.line,
-                  found: of.finder.found,
-                  focus: _editor,
+                child: OverlayPortal(
+                  controller: _over,
+                  overlayChildBuilder: (context) => LanguagePopup(
+                    of: of.language,
+                    help: help,
+                    placeOf: (at) => text.currentState?.placeOf(at),
+                  ),
+                  child: CodeEditor(
+                    key: text,
+                    buffer: b,
+                    line: widget.line,
+                    found: of.finder.found,
+                    focus: _editor,
+                    help: help,
+                  ),
                 ),
               ),
             ),

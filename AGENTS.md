@@ -56,7 +56,7 @@ tested (paused)".
 | `crates/sc-rights/` | Who else can open a key file on Windows. |
 | `xtask/` | Repo tooling for every platform. |
 | `docs/security/` | Threat model, crypto choices, audits, red-team reports. Long: search them for the threat or module you touch. |
-| `docs/<part>.md` | How each part works and what it doesn't cover: `governance`, `integrity`, `merge`, `locks`, `queue`, `outside` (web, GitHub, agent runs), `environment` (builds, tests, the sandbox), `audits`, `git-bridge`. |
+| `docs/<part>.md` | How each part works and what it doesn't cover: `governance`, `integrity`, `merge`, `locks`, `queue`, `outside` (web, GitHub, agent runs), `environment` (builds, tests, the sandbox), `language` (language servers), `audits`, `git-bridge`. |
 
 ## Repo-specific rules
 - **Security work follows [docs/agents/workflow.md](docs/agents/workflow.md)**,
