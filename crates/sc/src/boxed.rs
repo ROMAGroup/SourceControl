@@ -265,6 +265,7 @@ pub struct Limits {
 
 /// What the checks and audits of a landing queue may reach, wherever each
 /// works.
+#[derive(Clone)]
 pub struct Walls {
     to: Reach,
     by: By,

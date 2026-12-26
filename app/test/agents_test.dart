@@ -16,6 +16,7 @@ import 'package:sc_app/folders_model.dart';
 import 'package:sc_app/landing_source.dart';
 import 'package:sc_app/main.dart';
 import 'package:sc_app/parts.dart';
+import 'package:sc_app/private_source.dart';
 import 'package:sc_app/sc_source.dart';
 import 'package:sc_app/code_source.dart';
 import 'package:sc_app/theme.dart';
@@ -253,6 +254,7 @@ void main() {
         agents: CliAgentsSource(none),
         code: CliCodeSource(none),
         landing: CliLandingSource(none),
+        private: CliPrivateSource(none),
       ),
     );
     await t.pumpWidget(ScApp.all(app: m));

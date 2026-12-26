@@ -7,7 +7,7 @@
 //   --agent        log events as JSON lines to stderr and register the
 //                  read-only `ext.roma.state` service extension
 //   --screen <s>   code (default), changes, branches, agents, landing,
-//                  environment or imports
+//                  environment, imports or private
 //   --dump-state   read the repository once, print the state dump, exit
 import 'dart:async';
 import 'dart:convert';
@@ -28,6 +28,8 @@ import 'folders_model.dart';
 import 'landing_model.dart';
 import 'landing_source.dart';
 import 'model.dart';
+import 'private_model.dart';
+import 'private_source.dart';
 import 'sc_source.dart';
 import 'screens.dart';
 import 'theme.dart';
@@ -84,6 +86,28 @@ class Options {
     );
   }
 
+  /// The same, with ways to files that hold wherever the app is later: as they
+  /// were typed, they count from where it is now. A bare name of `sc` is still
+  /// looked up on PATH.
+  Options fromHere() => Options(
+    repo: repo == null ? null : _whole(repo!),
+    sc: sc != null && (sc!.contains('/') || sc!.contains(r'\'))
+        ? _whole(sc!)
+        : sc,
+    agent: agent,
+    dumpState: dumpState,
+    screen: screen,
+  );
+
+  static String _whole(String way) {
+    try {
+      return File(way).absolute.path;
+    } on FileSystemException {
+      // The folder that it counts from is gone.
+      return way;
+    }
+  }
+
   /// Null when none was asked for.
   final String? repo;
 
@@ -129,61 +153,50 @@ void listenForBreaks(ScreenModel model) {
   };
 }
 
-Future<void> main(List<String> args) async {
-  final Options o;
-  try {
-    o = Options.parse(
-      args,
-      Platform.environment,
-      windows: Platform.isWindows,
-      beside: scBeside(
-        Platform.resolvedExecutable,
-        windows: Platform.isWindows,
-      ),
-    );
-  } on FormatException catch (e) {
-    stderr.writeln(e.message);
-    exit(2);
-  }
+/// The app with all its screens, for the repository in [repo], if any.
+AppModel appFor(
+  Options o, {
+  String? repo,
+  String? asked,
+  required String started,
+  required Disk disk,
+  required Recent recent,
+}) {
   final onEvent = o.agent ? stderr.writeln : null;
   Models open(String repo) {
     final sc = sourceFor(o.sc, repo);
     final runs = CliAgentsSource(sc), code = CliCodeSource(sc);
+    final named = (Platform.environment['SC_AGENT'] ?? '').isNotEmpty;
     return (
       code: CodeModel(code, sc, onEvent: onEvent),
       changes: ChangesModel(sc, onEvent: onEvent),
       branches: BranchesModel(sc, onEvent: onEvent),
       agents: AgentsModel(runs, sc, onEvent: onEvent),
       landing: LandingModel(
-        CliLandingSource(sc),
-        agent: (Platform.environment['SC_AGENT'] ?? '').isNotEmpty,
+        CliLandingSource(sc, unnamedAgent: o.agent && !named),
+        agent: o.agent || named,
         onEvent: onEvent,
       ),
       environment: EnvModel(code, onEvent: onEvent),
       imports: ImportsModel(runs, onEvent: onEvent),
+      private: PrivateModel(
+        CliPrivateSource(
+          sc,
+          forAgent: o.agent,
+          home: RealDisk.homeIn(Platform.environment),
+        ),
+        forAgent: o.agent,
+        onEvent: onEvent,
+      ),
     );
   }
 
-  const disk = RealDisk();
-  final recent = Recent.of(
-    Platform.environment,
-    RealDisk.homeIn(Platform.environment),
-  );
-  final repo =
-      o.repo ??
-      await startIn(
-        Directory.current.path,
-        disk,
-        o.dumpState ? const [] : recent.all,
-      );
   // A single read leaves no trace.
   final keeper = o.dumpState ? null : DiskKeeper.of(recent.file?.parent.path);
-  final model = AppModel(
-    open(repo ?? Directory.current.path),
+  return AppModel(
+    open(repo ?? started),
     screen: o.screen,
-    asked: repo == null
-        ? null
-        : await repositoryOf(await disk.real(repo), disk),
+    asked: asked,
     open: open,
     keeper: keeper,
     folders: o.dumpState
@@ -195,6 +208,53 @@ Future<void> main(List<String> args) async {
             make: (folder) => sourceFor(o.sc, folder).init(),
             onEvent: onEvent,
           ),
+  );
+}
+
+Future<void> main(List<String> args) async {
+  final own = File(Platform.resolvedExecutable).parent;
+  var started = own.path;
+  try {
+    started = Directory.current.path;
+  } on FileSystemException {
+    // That folder is gone already.
+  }
+  final Options o;
+  try {
+    o = Options.parse(
+      args,
+      Platform.environment,
+      windows: Platform.isWindows,
+      beside: scBeside(
+        Platform.resolvedExecutable,
+        windows: Platform.isWindows,
+      ),
+    ).fromHere();
+  } on FormatException catch (e) {
+    stderr.writeln(e.message);
+    exit(2);
+  }
+  // Not where it was started: that can be a repository that is deleted while
+  // the app is open. Nothing apart from the screen could be worked out then
+  // (Isolate.spawn needs the folder), and Windows would not let it go at all.
+  Directory.current = own;
+  const disk = RealDisk();
+  final recent = Recent.of(
+    Platform.environment,
+    RealDisk.homeIn(Platform.environment),
+  );
+  final repo =
+      o.repo ??
+      await startIn(started, disk, o.dumpState ? const [] : recent.all);
+  final model = appFor(
+    o,
+    repo: repo,
+    asked: repo == null
+        ? null
+        : await repositoryOf(await disk.real(repo), disk),
+    started: started,
+    disk: disk,
+    recent: recent,
   );
 
   if (o.dumpState) {

@@ -1718,6 +1718,7 @@ mod tests {
             let choice = Choice {
                 keep: Vec::new(),
                 with_theirs: true,
+                instead_of: None,
             };
             self.change(host, |k, me| k.without(me, &who.name(), &choice));
         }
@@ -2237,6 +2238,7 @@ mod tests {
                 let choice = Choice {
                     keep: keep.collect(),
                     with_theirs: false,
+                    instead_of: None,
                 };
                 k.without(me, &gone, &choice)
             });
@@ -2605,6 +2607,7 @@ mod tests {
         Choice {
             keep: names.iter().map(|n| n.to_string()).collect(),
             with_theirs: false,
+            instead_of: None,
         }
     }
 
