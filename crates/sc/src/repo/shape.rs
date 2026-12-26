@@ -40,6 +40,11 @@ impl<T> Kept<T> {
     }
 
     #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.all.is_empty()
+    }
+
+    #[cfg(test)]
     pub fn remove(&mut self, id: &str) {
         self.all.remove(id);
     }

@@ -218,6 +218,14 @@ exit 1`, a `.cmd` file or a program of your own.
 A test can have Windows ask you for an administrator's rights, in a window of
 its own. Say no: with a yes it can do all.
 
+**Why there is no whole one yet.** Windows' own containers (AppContainer) do
+stop reading and the network, and an ordinary account can make one. But in one,
+with or without `LPAC`, nothing may open `NUL` (tried on Windows Server 2025,
+2026-12-26: even `echo x> nul` is refused). Cargo, Git and Rust's own
+`Command::output` open it, so none of them starts a program there, and a check
+could build nothing. What is left needs an administrator: an account of its own
+for the tests, with a firewall rule.
+
 ## What happens to an entry
 1. **Can it land at all?** Locks, freezes, `agent-deny` and approvals are
    looked at first, before any time is spent on tests. One that waits for a

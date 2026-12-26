@@ -698,6 +698,23 @@ impl Governance {
         })
     }
 
+    /// As much of the folder `at` ("" or ending in `/`) as says which files
+    /// below it `scripts` can name: two folders with the same files and the
+    /// same answer have the same scripts.
+    pub(crate) fn place_for(scripts: &[String], at: &str) -> String {
+        let dir = normalize_script_path(at);
+        let (anywhere, here): (Vec<_>, Vec<_>) = scripts.iter().partition(|s| s.starts_with("*/"));
+        let here: Vec<String> = here.into_iter().cloned().collect();
+        if dir.is_empty() || Governance::may_be_below(&here, &dir) {
+            return format!("/{dir}");
+        }
+        // Of those that can be anywhere, the longest looks this far up.
+        let up = anywhere.iter().map(|s| s.matches('/').count() - 1).max();
+        let parts: Vec<&str> = dir.split('/').collect();
+        let from = parts.len().saturating_sub(up.unwrap_or(0));
+        parts[from..].join("/")
+    }
+
     /// The script at `path` starts with a line that hands it to Python: then
     /// what Python loads first for it, from its own folder, is protected like
     /// the script (issue #71). `PYTHONSAFEPATH` does not see to that before
@@ -2754,6 +2771,7 @@ mod tests {
             ("#!/usr/bin/env -S 'python3' -E", true),
             ("#!/usr/bin/env -S \"py\"thon3 -E", true),
             ("#!/usr/bin/env -S pyth\\on3", true),
+            ("#!/usr/bin/env -S pyt\"h\\on\"3", true),
             ("#!/usr/bin/env -S -i\\_python3\\_-E", true),
             ("#!/usr/bin/env -S ${PY} -E", true),
             ("#!/usr/bin/env -S A=1 uv run --script", true),
@@ -2792,6 +2810,8 @@ mod tests {
             ("a*/run.sh", "bc", false),
             // One folder, on Unix.
             ("a/b/run.sh", "a\\b", true),
+            // One folder whose name leads out of it again, for this reader.
+            ("run.sh", "a\\..", true),
         ] {
             assert_eq!(below(script, dir), there, "{script} in {dir}");
         }

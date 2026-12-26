@@ -1293,10 +1293,29 @@ impl Drop for Net {
     }
 }
 
+/// Has the system end this program, and what it starts, before the programs of
+/// `sc` around the box when memory runs out. It ends the largest first, and of
+/// many small ones that is `sc`, with all else that it does. Done in here,
+/// before anything starts: from outside, what the box had started by then would
+/// keep its place. (And before nobody may look at this program any more, or
+/// the file is not ours.)
+#[cfg(target_os = "linux")]
+fn first_to_go() {
+    let at = "/proc/self/oom_score_adj";
+    let now = std::fs::read_to_string(at)
+        .ok()
+        .and_then(|t| t.trim().parse().ok());
+    if now.is_some_and(|n: i32| n < 500) {
+        let _ = std::fs::write(at, "500");
+    }
+}
+
 /// What the `sc` in the box does: starts the command that comes over its
 /// input, passes its connections on to the socket, and ends as it ends.
 /// What is left running then ends with the box.
 pub fn inside() -> io::Result<ExitCode> {
+    #[cfg(target_os = "linux")]
+    first_to_go();
     // The command, which is of the same user, must not reach the socket in
     // here and say that it did not start.
     #[cfg(target_os = "linux")]

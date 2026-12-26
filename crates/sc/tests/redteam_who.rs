@@ -296,6 +296,48 @@ fn t600_the_clash_search_runs_nothing_of_eves() {
     }
 }
 
+/// The rules drop a key between two tests of the search for what its entry
+/// clashes with: nothing more of it is run.
+#[test]
+fn t600_a_key_taken_out_ends_the_clash_search() {
+    let runs = signals();
+    let note = runs.path().join("runs");
+    let check = format!(
+        "check tests ! test -e a || {{ echo x >> '{}'; ! test -e with4; }}\n",
+        note.display()
+    );
+    let mut q = Q::new(&check);
+    let ((ann, line), (bobs, bob)) = (key(&q, "ann"), key(&q, "bob"));
+    set_rules(&mut q, &format!("{check}{line}{bob}"));
+    let me = agent("claude");
+    q.branch("a", &[("a", "x")], &me);
+    let mut l = step_by_step(&q, 1);
+    for i in 0..6 {
+        let name = format!("with{i}");
+        q.branch(&name, &[(&name, "x")], &me);
+        (q.w)
+            .queue_add_as(&name, "main", "", &me, Some(&bobs), None, None)
+            .unwrap();
+        drain(&mut l);
+    }
+    let e = (q.w).queue_add_as("a", "main", "", &me, Some(&ann), None, None);
+    let e = e.unwrap();
+    let ran = || fs::read_to_string(&note).map_or(0, |t| t.lines().count());
+    // Until the search is under way, with more to test.
+    loop {
+        let did = l.step().unwrap();
+        if format!("{did:?}").contains("looking for what") {
+            break;
+        }
+    }
+    assert_eq!(kind(&q.entry(e.id)), "check-failed");
+    set_rules(&mut q, &format!("{check}{bob}"));
+    let before = ran();
+    drain(&mut l);
+    assert_eq!(ran(), before);
+    assert_eq!(q.entry(e.id).why.unwrap().clash, None);
+}
+
 /// `failed_on` names a commit, like the fields beside it.
 #[test]
 fn t600_what_a_change_failed_on_is_a_commit() {

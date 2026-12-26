@@ -30,6 +30,10 @@ session that built it. The red team is another session's.
 - **When memory runs out,** Linux ends a run's commands before the program that
   watches them. One that ended the watcher left the run without its reason.
 
+- **Scripts that can be anywhere** (`cd $X && ./run.sh`): what was found in a
+  folder is remembered by its content, so `sc evidence` over 51 commits of 4,000
+  files takes 300 ms where it took 940 (debug builds, one machine).
+
 ## Not covered
 - Who can change the shared folder's files past `sc` can change the rules too
   (T55).
