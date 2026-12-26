@@ -1447,6 +1447,75 @@ fn u32_a_damaged_note_deletes_nothing() {
     assert!(lost.is_empty(), "{lost:?}");
 }
 
+/// A note that is gone, or cut off between two lines so that it looks whole,
+/// deletes nothing either, whoever looked at the commit before, and however the
+/// folder came to it. Files that did come can be deleted as ever.
+#[test]
+fn u39_a_note_that_is_gone_deletes_nothing() {
+    for case in 0..64u32 {
+        let on = |i: u32| case & (1 << i) != 0;
+        let (cut, late, public, undone) = (on(0), on(1), on(2), on(3));
+        let (came, blind) = (on(4), on(5));
+        if late && !came || undone && !public || blind && !(came && public) {
+            continue; // Refused by the switch, or the same as another.
+        }
+        let how = format!(
+            "cut {cut} looked before it was current {late} public commit {public} undone {undone} came {came} blind {blind}"
+        );
+        let t = Two::new(&["x.bin", "y.bin"]);
+        t.ada().create_branch("side", None, &by(false)).unwrap();
+        t.ada_on("side");
+        let side = t.ada_commits(&[("x.bin", "\0side\n")]);
+        t.ada_on("main");
+        let key = Some(&t.full);
+        let v = came.then_some(&t.full);
+        t.clone(v);
+        let r = t.bob();
+        if late {
+            r.read_file(&side, "x.bin", key).unwrap();
+        }
+        r.switch("side", v, false, &by(false)).unwrap();
+        r.read_file(&side, "x.bin", key).unwrap();
+        if public {
+            put(&t.bob, "a.txt", "bob\n");
+            commit(&t.bob, v.filter(|_| !blind), blind || !came).unwrap();
+            if undone {
+                r.undo(&by(false), v).unwrap();
+            }
+        }
+        r.read_file(&t.head(), "x.bin", key).unwrap();
+        let note = t.bob.join(".sc/local/private-missing");
+        if let Ok(text) = fs::read(&note) {
+            // The line about this commit is the one that is lost.
+            let token = r.log(&t.head(), 1).unwrap()[0].1.private.clone().unwrap();
+            let text = String::from_utf8(text).unwrap();
+            let left = text.replace(&format!("{token}\n"), "");
+            match cut {
+                true => fs::write(&note, left).unwrap(),
+                false => fs::remove_file(&note).unwrap(),
+            }
+        } else {
+            assert!(came, "{how}");
+        }
+        assert_eq!(r.lacks_private().unwrap(), !came, "{how}");
+        if came {
+            fs::remove_file(t.bob.join("y.bin")).unwrap();
+        } else {
+            put(&t.bob, "b.txt", "next\n");
+            commit(&t.bob, None, false).unwrap_err();
+            commit(&t.bob, Some(&t.own), false).unwrap_err();
+        }
+        put(&t.bob, "b.txt", "next\n");
+        let id = commit(&t.bob, key, false).unwrap();
+        let all: &[_] = if came {
+            &["x.bin"]
+        } else {
+            &["x.bin", "y.bin"]
+        };
+        assert_eq!(t.truth(&id), Some(set(all)), "{how}");
+    }
+}
+
 /// Where they parted cannot be read, and is not on ours' own way there: it came
 /// in with a merge. So nothing tells whether theirs deleted a file or ours
 /// added it, and a person is asked.
@@ -1632,6 +1701,38 @@ fn u36_a_public_clash_is_settled_without_the_key() {
         let id = commit(&t.bob, Some(&t.full), false).unwrap();
         assert_eq!(t.truth(&id), Some(left), "{how}");
     }
+}
+
+/// Both sides have the same new private files: theirs took those of a commit of
+/// ours over. Then no one's are lost, so a public clash is settled without the
+/// key here too.
+#[test]
+fn u40_the_same_private_files_on_both_sides_are_no_clash() {
+    let t = Two::new(&["x.bin", "y.bin"]);
+    t.ada().create_branch("side", None, &by(false)).unwrap();
+    fs::remove_file(t.ada.join("x.bin")).unwrap();
+    let ours = t.ada_commits(&[("a.txt", "main\n")]);
+    t.ada_on("side");
+    t.ada_commits(&[("a.txt", "side\n")]);
+    t.ada()
+        .restore_private(Some(&ours), &by(false), &t.hers)
+        .unwrap();
+    t.hand_over(true);
+    t.ada_on("main");
+    t.clone(None);
+    let r = t.bob();
+    let token = |b: &str| {
+        r.log(&r.resolve(b).unwrap(), 1).unwrap()[0]
+            .1
+            .private
+            .clone()
+    };
+    assert_eq!(token("main"), token("side"));
+    let m = r.merge("side", &by(false), None).unwrap();
+    assert_eq!(m.outcome, "conflicts");
+    r.resolve_conflict("a.txt", Take::Theirs, None).unwrap();
+    let id = commit(&t.bob, None, true).unwrap();
+    assert_eq!(t.truth(&id), Some(set(&["y.bin"])));
 }
 
 /// One side made a file private that the other changed or deleted. Without the

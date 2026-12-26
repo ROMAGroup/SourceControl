@@ -150,7 +150,7 @@ impl Repo {
             self.clean_or_going_on(&mut before, &next)?
         };
         self.checkout(&before, &next, &BTreeMap::new(), &work, v)?;
-        self.save_local_private(&id, &files)?;
+        self.save_local_private(&id, &files, true)?;
         self.note_next(&id, &next)?;
         self.move_branch(&mut refs, to, by)?;
         self.landed(&next)?;

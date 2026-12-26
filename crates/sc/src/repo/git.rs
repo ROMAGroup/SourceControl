@@ -1005,7 +1005,7 @@ impl Repo {
             self.write_in_order(pending)?;
             pending.clear();
             for (id, m) in local.drain(..) {
-                self.save_local_private(&id, &m)?;
+                self.save_local_private(&id, &m, false)?;
             }
             Ok(())
         };

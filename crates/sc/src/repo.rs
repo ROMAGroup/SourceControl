@@ -2314,18 +2314,43 @@ impl Repo {
         self.dir.join("local").join("private").join(commit)
     }
 
-    fn save_local_private(&self, commit: &str, m: &PrivateManifest) -> Result<()> {
+    /// The list of a commit that somebody with the key only looked at here. It
+    /// says nothing of whether its files came (`repo/unseen.rs`).
+    fn looked_at_path(&self, commit: &str) -> PathBuf {
+        self.local_private_path(&format!("{commit}.looked"))
+    }
+
+    /// The private files of `commit` as far as this folder knows them, and
+    /// whether they came to it.
+    fn list_here(&self, commit: &str) -> Option<(PrivateManifest, bool)> {
+        let read = |p: PathBuf| serde_json::from_slice(&read_capped(&p, MAX_META).ok()?).ok();
+        let came = read(self.local_private_path(commit)).map(|m| (m, true));
+        came.or_else(|| read(self.looked_at_path(commit)).map(|m| (m, false)))
+    }
+
+    /// Keeps the list of `commit` here. `came`: its files are, or were, in the
+    /// folder.
+    fn save_local_private(&self, commit: &str, m: &PrivateManifest, came: bool) -> Result<()> {
         // A bare repository is the shared side: it never holds private
         // names or hashes in plaintext, not even as a cache. Nor does one
         // that only judges what may be refused.
         if self.bare || self.brought.is_some() {
             return Ok(());
         }
-        let p = self.local_private_path(commit);
+        let looked = self.looked_at_path(commit);
+        let p = match came {
+            true => self.local_private_path(commit),
+            false => looked.clone(),
+        };
         let data = serde_json::to_vec(m).map_err(|e| RepoError::Corrupt(e.to_string()))?;
         // A cache of what the vault holds: written whole then renamed, but
         // not flushed (after a crash it is read from the vault again).
-        Ok(self.inner()?.put_as(self.below(&p), &data, false, false)?)
+        self.inner()?.put_as(self.below(&p), &data, false, false)?;
+        if came && looked.exists() {
+            let dir = self.inner()?.at("local/private")?;
+            let _ = dir.remove_file(&format!("{commit}.looked"));
+        }
+        Ok(())
     }
 
     fn read_private(
@@ -2337,9 +2362,7 @@ impl Repo {
         let Some(token) = &c.private else {
             return Ok(PrivateManifest::default());
         };
-        if let Ok(raw) = read_capped(&self.local_private_path(commit_id), MAX_META)
-            && let Ok(m) = serde_json::from_slice::<PrivateManifest>(&raw)
-        {
+        if let Some((m, _)) = self.list_here(commit_id) {
             return Ok(m);
         }
         // The same token names the same private files: a commit made without
@@ -2348,10 +2371,9 @@ impl Repo {
         if let Some(h) = self.head()?
             && h != commit_id
             && self.read_commit(&h)?.private.as_ref() == Some(token)
-            && let Ok(raw) = read_capped(&self.local_private_path(&h), MAX_META)
-            && let Ok(m) = serde_json::from_slice::<PrivateManifest>(&raw)
+            && let Some((m, came)) = self.list_here(&h)
         {
-            self.save_local_private(commit_id, &m)?;
+            self.save_local_private(commit_id, &m, came)?;
             return Ok(m);
         }
         let v = v.ok_or(RepoError::OnlyInVault)?;
@@ -2382,7 +2404,7 @@ impl Repo {
         // (That it is not kept here can be all that says that the files never
         // came.)
         if !self.never_seen(commit_id)? {
-            self.save_local_private(commit_id, &m)?;
+            self.save_local_private(commit_id, &m, false)?;
         }
         Ok(m)
     }
@@ -3712,27 +3734,30 @@ impl Repo {
             self.append_lines(&path, &line)?;
         }
         if !manifest.files.is_empty() {
-            self.save_local_private(&id, &manifest)?;
+            self.save_local_private(&id, &manifest, true)?;
             // They are from this folder. (An `sc` of before may have left a
             // note there that takes any for missing.)
             if let Some(token) = &commit.private {
                 self.note_came(token, true)?;
             }
         } else if blind && let Some(token) = &commit.private {
+            // The other side's were out of sight when it was merged, or this
+            // side's, so that the merge took theirs for deleted here.
+            let away = merge.as_ref().is_some_and(|m| m.unseen.1) || self.merged_without()?;
             // It carries the private files of a parent, and which those are
             // must stay known here.
             for p in &commit.parents {
                 let c = self.read_commit(p)?;
                 if c.private.as_ref() == Some(token)
-                    && let Ok(m) = self.read_private(&c, p, None)
+                    && let Some((m, _)) = self.list_here(p)
                 {
-                    self.save_local_private(&id, &m)?;
+                    let ours = parent.as_ref() == Some(p);
+                    let came = !away && !(ours && self.lacks_private()?);
+                    self.save_local_private(&id, &m, came)?;
                     break;
                 }
             }
-            // The other side's were out of sight when it was merged, or this
-            // side's, so that the merge took theirs for deleted here.
-            if merge.as_ref().is_some_and(|m| m.unseen.1) || self.merged_without()? {
+            if away {
                 self.note_came(token, false)?;
             }
         }
@@ -5428,6 +5453,9 @@ impl Repo {
         };
         if let Some((token, came)) = stays {
             self.note_came(&token, came)?;
+            if came && let Some(old) = &last.old {
+                self.list_came(old)?;
+            }
         }
         self.move_branch(&mut refs, cleared, by)?;
         if let Some(old) = last.old.as_ref().filter(|_| !self.bare) {
