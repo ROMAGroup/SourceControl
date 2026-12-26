@@ -20,7 +20,7 @@ pub fn stand_in() -> &'static Path {
         let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/stand_in/server.rs");
         let rustc = std::env::var_os("RUSTC").unwrap_or("rustc".into());
         let mut c = Command::new(rustc);
-        c.args(["--edition=2021", "-o"]).arg(&own).arg(from);
+        c.args(["--edition=2024", "-o"]).arg(&own).arg(from);
         assert!(c.status().unwrap().success());
         // One that is there already may be running: it is the same.
         if std::fs::rename(&own, &to).is_err() {

@@ -502,6 +502,15 @@ fn t479_a_program_cannot_speak_for_its_debugger() {
     let first = k.asked("launch")[0]["arguments"]["initCommands"].to_string();
     assert_eq!(first.contains("target.output-path"), cfg!(windows));
     assert_eq!(first.contains("target.error-path"), cfg!(windows));
+
+    // One that does not keep the two apart does not go on.
+    if cfg!(windows) {
+        k.rules(&format!("shut\n{RUNS}{STOPS}"));
+        let mut s = k.serve();
+        s.starts();
+        let end = s.state("ended");
+        assert!(end["why"].as_str().unwrap().contains("apart"), "{end}");
+    }
 }
 
 /// T476: one that talks rubbish, ends at once or sends too much is no more

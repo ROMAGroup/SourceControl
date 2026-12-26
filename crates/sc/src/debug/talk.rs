@@ -43,6 +43,9 @@ const WHY_MAX: usize = 4000;
 /// Output that is told at once, and longest that it waits for more.
 const PIECE: usize = 32 << 10;
 const GATHER: Duration = Duration::from_millis(50);
+/// Why one does not go on whose program could speak for it (T479).
+const MIXED: &str =
+    "this debugger does not keep what the program prints apart from its own messages";
 /// Pieces of what a program printed, at a time, and how long the last of it
 /// may take.
 const PIECES: usize = 64;
@@ -940,7 +943,13 @@ impl<'a> Debug<'a> {
             (Ask::Hello | Ask::Launch, Err(e)) => {
                 self.over(Some(format!("the debugger did not start the program: {e}")));
             }
-            (Ask::Launch, Ok(_)) => self.going(false, true),
+            (Ask::Launch, Ok(_)) => {
+                let prints = self.session.as_ref().and_then(|s| s.prints.as_ref());
+                if prints.is_some_and(|p| !p.taken()) {
+                    return self.over(Some(MIXED.into()));
+                }
+                self.going(false, true);
+            }
             // GDB refuses it for a program that did not stop, and goes on.
             (Ask::Configured, _) => self.going(true, false),
             (Ask::Lines(path), Ok(b)) => {

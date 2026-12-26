@@ -5,8 +5,10 @@
 //! this account can write to. Elsewhere it reads a terminal of its own.
 
 use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Pieces that wait to be read here; the program waits then.
 #[cfg(windows)]
@@ -21,10 +23,25 @@ pub struct Prints {
     part: [Vec<u8>; 2],
     /// Dropped with it: nobody reads the pipes any more.
     #[cfg(windows)]
-    _here: std::sync::Arc<()>,
+    _here: Arc<()>,
+    /// How many of the two were opened.
+    open: Arc<AtomicUsize>,
 }
 
 impl Prints {
+    /// Whether LLDB opened both, which it has when the program is there. If
+    /// it could not, the program has LLDB's own output.
+    pub fn taken(&self) -> bool {
+        let end = Instant::now() + Duration::from_secs(2);
+        while self.open.load(Ordering::SeqCst) < 2 {
+            if Instant::now() > end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+
     /// What came since, without waiting, or until `wait`: which of the two
     /// it was on, and whole letters. `None`: nothing now, or no more.
     pub fn next(&mut self, wait: Option<Instant>) -> Option<(usize, Vec<u8>)> {
@@ -70,16 +87,20 @@ pub fn open() -> io::Result<Option<Prints>> {
 /// Opens two, for one program.
 #[cfg(windows)]
 pub fn open() -> io::Result<Option<Prints>> {
-    use std::sync::Arc;
     use std::sync::mpsc::{SyncSender, sync_channel};
-    use std::time::Duration;
     use tokio::io::AsyncReadExt;
     use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 
-    async fn read(mut pipe: NamedPipeServer, kind: usize, to: SyncSender<(usize, Vec<u8>)>) {
+    async fn read(
+        mut pipe: NamedPipeServer,
+        kind: usize,
+        to: SyncSender<(usize, Vec<u8>)>,
+        open: &AtomicUsize,
+    ) {
         if pipe.connect().await.is_err() {
             return;
         }
+        open.fetch_add(1, Ordering::SeqCst);
         let mut buf = vec![0u8; 16 << 10];
         while let Ok(n @ 1..) = pipe.read(&mut buf).await {
             if to.send((kind, buf[..n].to_vec())).is_err() {
@@ -110,10 +131,12 @@ pub fn open() -> io::Result<Option<Prints>> {
     let (to, from) = sync_channel(UNREAD);
     let here = Arc::new(());
     let there = Arc::downgrade(&here);
+    let open = Arc::new(AtomicUsize::new(0));
+    let opened = open.clone();
     std::thread::spawn(move || {
         rt.block_on(async move {
             let both = async {
-                tokio::join!(read(out, 0, to.clone()), read(err, 1, to));
+                tokio::join!(read(out, 0, to.clone(), &opened), read(err, 1, to, &opened));
             };
             let gone = async {
                 while there.strong_count() > 0 {
@@ -128,6 +151,7 @@ pub fn open() -> io::Result<Option<Prints>> {
         from,
         part: [vec![], vec![]],
         _here: here,
+        open,
     }))
 }
 
@@ -138,7 +162,6 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn what_is_written_comes_whole() {
-        use std::time::Duration;
         fn write(to: &str, what: &[u8]) -> io::Result<()> {
             let mut f = std::fs::OpenOptions::new()
                 .read(true)
@@ -147,6 +170,7 @@ mod tests {
             io::Write::write_all(&mut f, what)
         }
         let mut p = open().unwrap().unwrap();
+        assert!(!p.taken());
         // One that is gone before anybody read, and one that writes a lot.
         write(&p.paths[1], b"short\n").unwrap();
         let to = p.paths[0].clone();
@@ -160,6 +184,7 @@ mod tests {
         much.join().unwrap().unwrap();
         assert_eq!(got[1], b"short\n");
         assert_eq!(got[0], "long\n".repeat(200_000).as_bytes());
+        assert!(p.taken());
         // Nobody else gets in.
         assert!(write(&p.paths[0], b"x").is_err());
     }
