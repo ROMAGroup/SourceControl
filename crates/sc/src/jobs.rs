@@ -511,6 +511,35 @@ impl Base {
     }
 }
 
+/// What the variables of a command are made from, and what they come to: for
+/// one in `work`, of the project `root`, in the agent's `run`, which starts
+/// from the file `base` and is held to `limits` or not.
+pub(crate) fn variables(
+    root: &Path,
+    work: &Path,
+    run: Option<&str>,
+    base: Option<&Path>,
+    limits: bool,
+) -> Result<(Vec<(OsString, OsString)>, Vars)> {
+    let p = Project::load(work)?;
+    let l = Local::load(root)?;
+    let (base, handed) = match base {
+        Some(b) => {
+            let b = Base::read(b)?;
+            (b.all(), b.secret())
+        }
+        // A person in an agent's copy: what the agent wrote does not get the
+        // person's own.
+        None if limits => (env::inherited("basic", std::env::vars_os()).0, vec![]),
+        None => (std::env::vars_os().collect(), vec![]),
+    };
+    let used = l.for_run(run, limits);
+    let mut v = env::vars(&p, &used, work, base.clone());
+    v.secrets.extend(handed);
+    v.secrets.extend(env::hidden(&l, &[]));
+    Ok((base, v))
+}
+
 type Show<'a> = (bool, &'a mut dyn FnMut(&[u8]));
 
 fn watch(j: &mut Job, mut show: Option<Show>, typed: bool) -> Result<()> {
@@ -524,24 +553,14 @@ fn watch(j: &mut Job, mut show: Option<Show>, typed: bool) -> Result<()> {
         serde_json::from_slice(&fs::read(d.join("extra.json"))?).map_err(io::Error::other)?;
     fs::remove_file(d.join("extra.json"))?;
     let r = (|| -> Result<()> {
-        let p = Project::load(&j.work)?;
-        let l = Local::load(&j.root)?;
-        let (base, handed) = match &extra.base {
-            Some(b) => {
-                let b = Base::read(b)?;
-                (b.all(), b.secret())
-            }
-            // A person in an agent's copy: what the agent wrote does not get
-            // the person's own.
-            None if extra.limits.is_some() => {
-                (env::inherited("basic", std::env::vars_os()).0, vec![])
-            }
-            None => (std::env::vars_os().collect(), vec![]),
-        };
-        let used = l.for_run(j.run.as_deref(), extra.limits.is_some());
-        let mut v = env::vars(&p, &used, &j.work, base);
-        v.secrets.extend(handed);
-        v.secrets.extend(env::hidden(&l, &[]));
+        let limits = extra.limits.is_some();
+        let (_, v) = variables(
+            &j.root,
+            &j.work,
+            j.run.as_deref(),
+            extra.base.as_deref(),
+            limits,
+        )?;
         go(j, &d, &v, &extra, (&mut show, typed))
     })();
     if let Err(e) = &r {
@@ -980,7 +999,8 @@ pub fn plain(s: &str) -> String {
     }
     let mut lines = vec![];
     for l in out.split('\n') {
-        let l = l.strip_suffix('\r').unwrap_or(l);
+        // More than one: a terminal writes its own before each line's end.
+        let l = l.trim_end_matches('\r');
         lines.push(l.rsplit('\r').next().unwrap_or(l));
     }
     lines.join("\n")
@@ -1014,7 +1034,7 @@ mod tests {
     fn codes_for_a_terminal_are_left_out() {
         assert_eq!(
             plain(
-                "\u{1b}[1m\u{1b}[31merror\u{1b}[0m: x\r\n 1%\r 50%\r100%\ny\u{1b}]8;;http://a\u{1b}\\z\u{7}"
+                "\u{1b}[1m\u{1b}[31merror\u{1b}[0m: x\r\r\n 1%\r 50%\r100%\ny\u{1b}]8;;http://a\u{1b}\\z\u{7}"
             ),
             "error: x\n100%\nyz"
         );

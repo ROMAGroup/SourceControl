@@ -3,6 +3,7 @@
 //! that speaks MCP. Whoever is on the other end is an agent, always: every
 //! call is held to its limits and recorded (docs/outside.md, T171, T175).
 
+use crate::cli_debug::Hand;
 use crate::cli_env::{Place, change_text, ended_text, entry, env_text, task_command};
 use crate::cli_github as gh;
 use crate::cli_language::{self, Asker};
@@ -67,6 +68,8 @@ struct Server {
     language: RefCell<Option<Asker>>,
     /// Its harness is on another computer (docs/runs.md).
     away: bool,
+    /// The program it debugs, or did.
+    debug: RefCell<Option<Hand>>,
 }
 
 fn args_schema(props: &[(&str, &str, &str)], required: &[&str]) -> Value {
@@ -99,7 +102,7 @@ pub struct Shape {
     full: bool,
     /// Commands are started here.
     commands: bool,
-    /// Language servers are asked here.
+    /// Language servers are asked here, and programs debugged.
     language: bool,
     files: bool,
     web: bool,
@@ -258,6 +261,48 @@ fn tools_for(t: &Shape) -> Vec<Value> {
                     ("name", "string", "The name, as it stands in that line"),
                 ],
                 &["path"],
+            ),
+        );
+        add(
+            "debug",
+            false,
+            "Run a program under a debugger: it stops where you say, and at a panic or an error that nobody catches, and tells you the stack, the variables there and what the program printed. `start` it, look, then `go` on or step `over`, `into`, `out`. Quicker than printing and building again.",
+            args_schema(
+                &[
+                    (
+                        "do",
+                        "start|go|over|into|out|pause|look|stop",
+                        "`look`: the stop as it stands, or another `frame` of it",
+                    ),
+                    (
+                        "command",
+                        "string",
+                        "To start: `cargo run -- ARGS`, `cargo test NAME`, `python FILE`, `go run ./DIR`, `dart run FILE`, or a program with its arguments. No shell",
+                    ),
+                    ("folder", "string", "Where it starts. Default: the top"),
+                    (
+                        "stop_at",
+                        "list",
+                        "FILE:LINE, or `FILE:LINE if CONDITION`; replaces those from before. Leave it out to keep them",
+                    ),
+                    (
+                        "show",
+                        "list",
+                        "Expressions to work out where it stops, in its language",
+                    ),
+                    (
+                        "frame",
+                        "integer",
+                        "For `look`: which place in the stack, by its number",
+                    ),
+                    ("entry", "boolean", "To start: stop at its beginning too"),
+                    (
+                        "wait",
+                        "integer",
+                        "Longest to wait for a stop, in seconds. Default 60",
+                    ),
+                ],
+                &["do"],
             ),
         );
     }
@@ -687,7 +732,8 @@ impl Server {
             open: self.run.as_ref().is_some_and(|r| r.open),
             full: self.full()?,
             commands: self.no_commands().is_none(),
-            // No person is there who could say yes to one (docs/language.md).
+            // No person is there who could say yes to one (docs/language.md),
+            // and debugging on another computer is not built (docs/debug.md).
             language: !self.away,
             files: self.files,
             web: a.web != Web::Off,
@@ -848,6 +894,34 @@ impl Server {
                 }
                 let c = task_command(self.root()?, n, &list("args"))?;
                 self.start(n, c, "", BTreeMap::new(), num("wait"))?
+            }
+            "debug" => {
+                let mut all = self.debug.borrow_mut();
+                let h = match &mut *all {
+                    Some(h) => h,
+                    none => {
+                        let mut s =
+                            self.place()?
+                                .spec_by(&self.by, "debug", String::new(), None)?;
+                        s.typed = false;
+                        if self.run.is_none() {
+                            s.limits = self.limits.clone();
+                        }
+                        none.insert(Hand::new(s)?)
+                    }
+                };
+                if a.get("stop_at").is_some() {
+                    h.places(&list("stop_at"))?;
+                }
+                let start = json!({
+                    "command": opt("command"),
+                    "folder": opt("folder"),
+                    "entry": a.get("entry"),
+                });
+                let wait = Duration::from_secs(num("wait").unwrap_or(WAIT).min(WAIT_MAX));
+                let frame = num("frame").map(|n| n as usize);
+                let s = h.told(text("do")?, start, wait, frame, &list("show"), self.root()?)?;
+                part(&s, 0, "the rest is not shown")
             }
             "language" => {
                 let mut all = self.language.borrow_mut();
@@ -1586,6 +1660,7 @@ fn server(run: Option<&str>, files: bool, commands: Option<bool>, who: &Who) -> 
                 seen: RefCell::default(),
                 language: RefCell::default(),
                 away: false,
+                debug: RefCell::default(),
                 run: Some(r),
             }
         }
@@ -1612,6 +1687,7 @@ fn server(run: Option<&str>, files: bool, commands: Option<bool>, who: &Who) -> 
                 seen: RefCell::default(),
                 language: RefCell::default(),
                 away: false,
+                debug: RefCell::default(),
                 run: None,
                 root,
             }
@@ -1826,6 +1902,7 @@ mod tests {
             seen: RefCell::default(),
             language: RefCell::default(),
             away: false,
+            debug: RefCell::default(),
         };
         for bad in ["..", "../x", "a/../../x", "/etc", "\\x", "C:\\x", "a:b"] {
             assert!(s.dest(bad).is_err(), "{bad}");

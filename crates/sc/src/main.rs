@@ -2,6 +2,7 @@
 //! for agents. Exit codes: 0 ok, 1 check failed, 2 usage or setup error.
 
 mod cli_agent;
+mod cli_debug;
 mod cli_env;
 mod cli_files;
 mod cli_github;
@@ -138,6 +139,10 @@ enum Cmd {
     /// on this computer.
     #[command(subcommand)]
     Language(cli_language::LanguageCmd),
+    /// Stop a program where you want, go on step by step and see what its
+    /// variables hold, with a debugger on this computer (docs/debug.md)
+    #[command(subcommand)]
+    Debug(cli_debug::DebugCmd),
     /// What agents may reach outside this repository, and what they did reach.
     Reach {
         #[command(subcommand)]
@@ -280,6 +285,7 @@ fn run() -> ExitCode {
         Cmd::Jobs { cmd } => cli_env::jobs_cmd(cmd),
         Cmd::Files(cmd) => cli_files::files_cmd(cmd),
         Cmd::Language(cmd) => cli_language::run(cmd, &cli.who),
+        Cmd::Debug(cmd) => cli_debug::run(cmd, &cli.who),
         Cmd::Reach { cmd } => return cli_outside::finish(cli_outside::reach(cmd), &cli.who),
         Cmd::Agent(cmd) => return cli_outside::finish(cli_agent::agent(cmd, &cli.who), &cli.who),
         Cmd::Key {

@@ -354,10 +354,15 @@ fn t467_a_hostile_run_gets_nothing_of_its_runner() {
     // that asks anyway, past what the `sc` here would send, hears so there.
     let said = s.past(run, "tools/list", json!({}));
     let has = |name: &str| said.contains(&format!("\"name\":\"{name}\""));
-    assert!(has("run") && !has("language"), "{said}");
-    let it = json!({ "name": "language", "arguments": { "path": "hello.txt" } });
-    let said = s.past(run, "tools/call", it);
-    assert!(said.contains("there is no tool called"), "{said}");
+    assert!(has("run") && !has("language") && !has("debug"), "{said}");
+    for (name, arguments) in [
+        ("language", json!({ "path": "hello.txt" })),
+        ("debug", json!({ "do": "look" })),
+    ] {
+        let it = json!({ "name": name, "arguments": arguments });
+        let said = s.past(run, "tools/call", it);
+        assert!(said.contains("there is no tool called"), "{name}: {said}");
+    }
     // Nor do the programs that handle its files for it, outside the sandbox:
     // should one of them be talked into something, there is nothing to find.
     let its = programs(&["agent", "runner", "one"], &home);

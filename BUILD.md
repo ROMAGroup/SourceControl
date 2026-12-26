@@ -48,8 +48,8 @@ the shared repository merges under an OS lock that crashed commands cannot
 leave held. 100 agents land at once with nothing lost (`agents::hundred_*`,
 numbers in docs/design.md "Speed"). Work for a branch with checks goes
 through the landing queue (`sc queue`, docs/queue.md), whose tests run in a
-sandbox on Linux. Left: that sandbox on Windows and macOS; the queue tests
-one change at a time; workspaces that share one object store instead of full
+sandbox on Linux, several at once. Left: that sandbox on Windows and macOS;
+workspaces that share one object store instead of full
 clones; landing time grows with history (threat T92: needs a commit-graph
 index). The vault's lock waits and survives crashes like the repository's.
 - **Need:** dozens to hundreds of agents (and people) working on their own
@@ -125,9 +125,9 @@ this size that runs by itself.
 agents with every permission that work until everything passes, in the
 harness you choose or from another computer; an editor, output and
 environment in the app ([docs/environment.md](docs/environment.md)), and
-help from language servers in it ([docs/language.md](docs/language.md)).
-Missing: the sandbox for its commands on Windows and macOS, many machines at once, a debugger in
-the editor.
+help from language servers and a debugger in it
+([docs/language.md](docs/language.md), [docs/debug.md](docs/debug.md)).
+Missing: the sandbox for its commands on Windows and macOS, many machines at once.
 - **Need:** a development environment that is part of SourceControl, not an
   add-on: people can write and test code in it, and agents can run massive
   parallel operations (builds, tests, edits across many workspaces) quickly.

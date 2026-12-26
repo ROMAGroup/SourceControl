@@ -19,7 +19,7 @@
 //! for the commands that ask once (agents, scripts).
 
 pub mod servers;
-mod talk;
+pub(crate) mod talk;
 pub mod wire;
 
 pub use talk::{Heard, Help, MARK};
@@ -93,15 +93,7 @@ pub struct Found {
 impl At {
     /// PATH without the project's folders.
     fn dirs(&self) -> Vec<PathBuf> {
-        let path = std::env::var_os("PATH");
-        servers::path_apart(&self.work, path.as_deref())
-            .into_iter()
-            .filter(|d| {
-                let one = std::slice::from_ref(d);
-                servers::path_apart(&self.root, std::env::join_paths(one).ok().as_deref()).len()
-                    == 1
-            })
-            .collect()
+        servers::dirs_apart(&self.root, &self.work)
     }
 
     /// Where `s` is. Starts nothing.

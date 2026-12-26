@@ -212,4 +212,5 @@ these places, so that no run can fill the host's disk.
 - Its transcript: it is on the runner while the run goes on, and goes with it.
 - Runners on macOS and Windows: there is no sandbox there.
 - Language servers ([language.md](language.md)): nobody is there to say yes to one.
+- The tool `debug` ([debug.md](debug.md)).
 - Build output kept between runs: each starts cold.
