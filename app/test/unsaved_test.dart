@@ -71,6 +71,13 @@ class _Kept implements Keeper {
     return await held?.future ?? true;
   }
 
+  final stopped = <String, String>{};
+  @override
+  Future<String> stops(String folder) async => stopped[folder] ?? '';
+  @override
+  Future<void> keepStops(String folder, String stops) async =>
+      stopped[folder] = stops;
+
   /// Of windows that are gone.
   List<Left> others = [];
   bool forgets = true;
@@ -332,6 +339,56 @@ void main() {
       expect(again.code.notice, isNot(contains('is back')));
       await tester.pump(const Duration(seconds: 2));
     });
+  });
+
+  testWidgets('the lines to stop at are kept for each repository', (
+    tester,
+  ) async {
+    List<(String, int, String)> of(AppModel m) => [
+      for (final (p, s) in m.code.debug.all) (p, s.line, s.when),
+    ];
+    var m = await start(tester);
+    await m.code.open('a.txt');
+    m.code.debug.toggle(('a.txt', 1));
+    m.code.debug.when('n > 2');
+    await tester.pump(const Duration(milliseconds: 1100));
+    // They go along with what is typed above them.
+    m.code.type('new\none\n');
+    await tester.pump(const Duration(milliseconds: 1100));
+    const two = ('a.txt', 2, 'n > 2');
+    expect(of(m), [two]);
+
+    // Another one has its own; the first ones are there on the way back,
+    // also those that were set a moment before.
+    m.code.debug.toggle(('b.txt', 1));
+    await m.goTo('/games/two');
+    await tester.pumpAndSettle();
+    expect(of(m), isEmpty);
+    await m.goTo('/games/one');
+    await tester.pumpAndSettle();
+    expect(of(m), [two, ('b.txt', 1, '')]);
+    m.code.debug.drop('b.txt', 1);
+    await m.goTo('/games/one');
+    await tester.pumpAndSettle();
+    expect(of(m), [two]);
+
+    // The app is closed at once, and starts again.
+    m.code.debug.toggle(('b.txt', 1));
+    unawaited(m.mayClose());
+    await tester.pumpAndSettle();
+    m = await start(tester);
+    expect(of(m), [two, ('b.txt', 1, '')]);
+    expect(m.code.debug.state, isNull, reason: 'nothing starts by itself');
+    // Nothing else is new now.
+    await tester.pump(const Duration(milliseconds: 1100));
+    for (final (p, s) in m.code.debug.all) {
+      m.code.debug.drop(p, s.line);
+    }
+    await tester.pump(const Duration(milliseconds: 1100));
+    expect(kept.stopped['/games/one'], '');
+    kept.stopped['/games/one'] = '{"a.txt": [{"line": "x"}]}';
+    expect(of(await start(tester)), isEmpty, reason: 'damaged');
+    await tester.pump(const Duration(milliseconds: 1100));
   });
 
   testWidgets('kept at once when another repository is opened', (tester) async {
@@ -1438,6 +1495,39 @@ void main() {
       await b.close();
     }, testOn: '!windows');
 
+    test(
+      'the lines to stop at are beside it, and no text that waits',
+      () async {
+        final a = DiskKeeper.of(home.path)!;
+        final dir = Directory('${home.path}/app-unsaved');
+        List<File> files() => [
+          for (final f in dir.listSync())
+            if (f.path.endsWith('.stops')) f as File,
+        ];
+        expect(await a.stops('/one'), '');
+        await a.keepStops('/one', 'x');
+        expect(dir.existsSync(), isFalse, reason: 'nobody closed it yet');
+        await a.claim('/one');
+        await a.keepStops('/one', 'x');
+        await a.keepStops('/one', 'xy');
+        expect((await a.stops('/one'), await a.stops('/two')), ('xy', ''));
+        await a.close();
+        final b = DiskKeeper.of(home.path)!;
+        expect(await b.left(), isEmpty);
+        expect(await b.claim('/one'), isNull);
+        expect(await b.stops('/one'), 'xy');
+        final f = files().single;
+        final had = f.readAsStringSync();
+        for (final bad in ['{', had.replaceFirst('/one', '/two')]) {
+          f.writeAsStringSync(bad);
+          expect(await b.stops('/one'), '');
+        }
+        await b.keepStops('/one', '');
+        expect(files(), isEmpty);
+        await b.close();
+      },
+    );
+
     test('`sc` closes it to others before anything is in it', () async {
       final dir = Directory('${home.path}/app-unsaved');
       var asked = 0;
@@ -1460,6 +1550,8 @@ void main() {
       )!;
       expect(await b.claim('/two'), isNull);
       expect(await b.keep('/two', draft({'b': 'y'})), isFalse);
+      await b.keepStops('/two', 'x');
+      expect(await b.stops('/two'), '');
       expect((await b.left()).single.files, ['a']);
       await b.close();
     });

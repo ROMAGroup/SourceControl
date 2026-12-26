@@ -103,8 +103,9 @@ a question about an older one is refused.
 - gdb takes a line that is changed while the program runs when it stops next.
 - Processes that the program starts run on without the debugger.
 - Dart has no stop at the beginning.
-- The app keeps the lines to stop at while the project is open in it, not
-  longer.
+- The app keeps the lines to stop at for each repository, on this computer. It
+  knows them by their number: a file that another program changes while it is not
+  open in the app may have them at other lines then.
 - Not built: changing a variable by hand, stopping when a value changes,
   JavaScript and TypeScript, a program on another computer.
 - macOS: not tested.

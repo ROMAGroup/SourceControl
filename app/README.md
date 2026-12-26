@@ -184,7 +184,9 @@ beside the number of a line to stop there: a red disc. Write the command under
 the editor and press Debug instead of Run. At a stop the line has an arrow, and
 the panel below shows the variables, the calls and what was printed. A press
 on a value opens it, one on a call goes to it. A diamond stops only when what
-you wrote holds; a ring is a line where the program has nothing to stop at.
+you wrote holds; a ring is a line where the program has nothing to stop at. They
+are there when the app opens the repository again (kept in `app-unsaved/`, as
+what you wrote there can be of a private file). Nothing starts by that.
 
 | Keys | |
 |---|---|

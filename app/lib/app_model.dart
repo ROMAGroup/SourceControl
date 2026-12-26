@@ -126,7 +126,7 @@ class AppModel extends ChangeNotifier {
         changes.moved();
         show(Screen.changes);
       };
-    for (final m in [code, changes, agents]) {
+    for (final m in [code, code.debug, changes, agents]) {
       m.addListener(_typed);
     }
     _seen();
@@ -217,6 +217,11 @@ class AppModel extends ChangeNotifier {
   String _given = '';
   final _unkept = <String>{};
 
+  /// The lines to stop at that it has of the repository showing, and those it
+  /// had of one that is about to be opened.
+  String _stops = '';
+  final _stopsOf = <String, String>{};
+
   static String _mark(Draft d) => [
     d.message,
     d.task.task,
@@ -229,9 +234,11 @@ class AppModel extends ChangeNotifier {
   /// Something changed, maybe what is typed. Only what came in the last
   /// [_pause] is not kept yet.
   void _typed() {
-    if (_kept == null || _soon != null || _mark(_draft) == _given) return;
+    if (_kept == null || _soon != null || !_isNew) return;
     _soon = Timer(_pause, _keepNow);
   }
+
+  bool get _isNew => _mark(_draft) != _given || code.debug.kept != _stops;
 
   /// A second, or ten times what the last one took, up to ten seconds: very
   /// long text is written less often, so that typing in it stays quick.
@@ -253,8 +260,7 @@ class AppModel extends ChangeNotifier {
       await _keepNow();
       last = _written;
       await last;
-    } while (!identical(last, _written) ||
-        _kept != null && _mark(_draft) != _given);
+    } while (!identical(last, _written) || _kept != null && _isNew);
   }
 
   /// No longer than a person waits for an app to close.
@@ -283,6 +289,10 @@ class AppModel extends ChangeNotifier {
     _soon = null;
     final d = _draft, to = _kept;
     if (to == null) return d.isEmpty;
+    if (code.debug.kept case final s when s != _stops) {
+      _stops = s;
+      _written = Future.wait([_written, keeper!.keepStops(to, s)]);
+    }
     final mark = _mark(d);
     if (mark == _given && !_unkept.contains(to)) return true;
     _given = mark;
@@ -332,6 +342,7 @@ class AppModel extends ChangeNotifier {
   /// when the app ended.
   Future<void> _claim(String folder) async {
     final d = await keeper?.claim(folder);
+    _stopsOf[folder] = await keeper?.stops(folder) ?? '';
     if (d == null) return;
     if (folder == _kept) {
       _came = _came == null ? d : both(_came!, d);
@@ -353,6 +364,8 @@ class AppModel extends ChangeNotifier {
     if (keeper != null) _kept = folder;
     _given = '';
     _came = null;
+    code.debug.takeBack(_stopsOf.remove(folder) ?? '');
+    _stops = code.debug.kept;
     final d = _drafts.remove(folder);
     if (d == null) return;
     changes.message = d.message;
@@ -556,6 +569,7 @@ class AppModel extends ChangeNotifier {
     final old = _all;
     if (_atWork) return;
     unawaited(_keepNow());
+    if (folder == _kept) _stopsOf[folder] = _stops;
     final left = unsavedHere, from = this.folder;
     if (from case final f?) {
       _drafts[f] = _draft;

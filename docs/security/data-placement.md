@@ -36,7 +36,9 @@ client must notice (see [threat-model.md](threat-model.md)).
   pulled from) and `tmp/` (passing copies, private files among them, removed
   when a command ends and, after a crash, a week later). The app keeps text there
   that is typed and not saved yet (`app-unsaved/`), in the clear, as the file
-  itself will be: it can be of a private file. Only the person can open that
+  itself will be: it can be of a private file. So can the conditions of the lines
+  where a debugged program stops, which are there too, one file for each
+  repository, until the person takes them away. Only the person can open that
   folder, as with the keys beside it; where it cannot be closed to others,
   nothing is kept there, and the app says so. The sandbox of agents closes it to them;
   one that was given the whole computer, or that the person runs without `sc`,
