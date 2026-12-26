@@ -221,6 +221,46 @@ class AppModel extends ChangeNotifier {
   /// long text is written less often, so that typing in it stays quick.
   Duration _pause = const Duration(seconds: 1);
 
+  /// Keeps all that is typed, also what comes while that is written, and tries
+  /// again what could not be kept. [safe] says how it went.
+  Future<void> _keepAll() async {
+    Future<void> last;
+    do {
+      await _keepNow();
+      for (final f in [..._drafts.keys]) {
+        // As it is by now: it may have been opened meanwhile.
+        final to = _keptAs[f], d = _drafts[f];
+        if (d == null || !_unkept.contains(to)) continue;
+        await _keep(to!, d);
+      }
+      // Again: another repository may be showing by now.
+      await _keepNow();
+      last = _written;
+      await last;
+    } while (!identical(last, _written) ||
+        _kept != null && _mark(_draft) != _given);
+  }
+
+  /// No longer than a person waits for an app to close.
+  static const _patience = Duration(seconds: 5);
+
+  /// The disk did not answer in that time, and has not since.
+  bool _stuck = false;
+
+  Future<void> _tryKeep() {
+    final all = _keepAll();
+    return all.timeout(
+      _patience,
+      onTimeout: () {
+        _stuck = true;
+        all.whenComplete(() {
+          _stuck = false;
+          notifyListeners();
+        });
+      },
+    );
+  }
+
   /// False when what is typed is nowhere but here.
   Future<bool> _keepNow() async {
     _soon?.cancel();
@@ -259,6 +299,7 @@ class AppModel extends ChangeNotifier {
 
   /// Says at once that it is not kept, and takes that back when it is.
   void _sayKept(bool did) {
+    if (leaving && !did) changes.moved();
     // (Another screen may be showing by then.)
     final m = did ? _saidIn : now;
     _saidIn = did ? null : m;
@@ -283,6 +324,7 @@ class AppModel extends ChangeNotifier {
     } else {
       final had = _drafts[folder];
       final all = _drafts[folder] = had == null ? d : both(had, d);
+      _keptAs[folder] = folder;
       if (had != null) unawaited(_keep(folder, all));
     }
     if (d.docs.isNotEmpty) _back[folder] = d.docs.length;
@@ -323,14 +365,19 @@ class AppModel extends ChangeNotifier {
   };
 
   /// All of it is kept until the app opens again.
-  bool get safe => _unkept.isEmpty && (_kept != null || _draft.isEmpty);
+  bool get safe =>
+      !_stuck &&
+      _unkept.isEmpty &&
+      (_kept != null || _draft.isEmpty) &&
+      _drafts.entries.every((e) => _keptAs[e.key] != null || e.value.isEmpty);
 
   /// Whether the app may close now. Asks when something is not saved.
   Future<bool> mayClose() async {
-    // A save under way ends first.
-    await Future.wait([for (final d in code.docs.values) d.writing]);
-    await _keepNow();
-    await _written;
+    if (_leaving case final asked?) return asked.future;
+    // A save under way ends first, if it does.
+    await Future.wait([for (final d in code.docs.values) d.writing])
+        .timeout(_patience, onTimeout: () => const []);
+    await _tryKeep();
     if (_leaving case final asked?) return asked.future;
     if (safe && unsavedHere.isEmpty && unsavedElsewhere.isEmpty) return true;
     final asked = _leaving = Completer<bool>();
@@ -350,7 +397,22 @@ class AppModel extends ChangeNotifier {
 
   /// Closes the app. What is not saved is there when it opens again, if it is
   /// [safe].
-  void leaveAnyway() => _leave(go: true);
+  Future<void> leaveAnyway() async {
+    // The second press of a double click was on other words.
+    if (changes.tooSoon(leaveAnywayId)) return;
+    if (safe) {
+      await _tryKeep();
+      if (_leaving == null) return;
+      if (!safe) return _askOn();
+    }
+    _leave(go: true);
+  }
+
+  /// The question stays, in other words: something is not kept.
+  void _askOn() {
+    changes.moved();
+    notifyListeners();
+  }
 
   /// A file here was changed by someone else too: that is settled first.
   bool get canSaveAll =>
@@ -361,8 +423,12 @@ class AppModel extends ChangeNotifier {
     if (!canSaveAll || code.saving) return;
     final did = await code.saveAll(again: 'close it again');
     if (_leaving == null) return;
-    if (did && code.unsaved.isEmpty && await _keepNow())
-      return _leave(go: true);
+    if (did && code.unsaved.isEmpty) {
+      await _tryKeep();
+      if (_leaving == null) return;
+      if (safe) return _leave(go: true);
+      if (code.unsaved.isEmpty) return _askOn();
+    }
     choosing = false;
     screen = Screen.code;
     _seen();

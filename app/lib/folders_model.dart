@@ -3,10 +3,27 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
+
+import 'package:flutter/services.dart';
 
 import 'model.dart';
 import 'sc_source.dart';
 import 'unsaved.dart';
+
+/// [way] as it is when it says all of the way, else counted from [folder]. On
+/// Windows it can say all but the drive.
+String wayFrom(String folder, String way, {bool? windows}) {
+  if (!(windows ?? Platform.isWindows)) {
+    if (way.startsWith('/')) return way;
+    return folder.endsWith('/') ? '$folder$way' : '$folder/$way';
+  }
+  if (way.startsWith(RegExp(r'[A-Za-z]:|[/\\]{2}'))) return way;
+  if (way.startsWith(RegExp(r'[/\\]'))) {
+    return '${RegExp('^[A-Za-z]:').stringMatch(folder) ?? ''}$way';
+  }
+  return folder.endsWith(r'\') ? '$folder$way' : '$folder\\$way';
+}
 
 /// A folder to go into or open.
 class Folder {
@@ -174,10 +191,13 @@ class Recent {
   }
 
   /// In `$SC_HOME`, else `~/.sc`, as `sc` has it. With neither, nowhere:
-  /// the folder it runs in may be a repository.
+  /// the folder it runs in may be a repository. (`sc` takes no part of a way
+  /// there either.)
   factory Recent.of(Map<String, String> env, String? home) {
     final own = env['SC_HOME'] ?? '';
-    if (own.isEmpty && home == null) return Recent(null);
+    if (own.isEmpty ? home == null : !File(own).isAbsolute) {
+      return Recent(null);
+    }
     final dir = own.isEmpty ? '$home${Platform.pathSeparator}.sc' : own;
     return Recent(File('$dir${Platform.pathSeparator}app-recent.json'));
   }
@@ -238,16 +258,95 @@ class FoldersModel extends ScreenModel {
   static String keptId(Left l) => 'kept:${l.folder}';
   static String forgetId(Left l) => 'forget:${l.id}';
   static const forgetYes = 'forget-yes', forgetNo = 'forget-no';
+  static String readId(Left l) => 'read:${l.id}';
+  static String copyId(int part) => 'copy:$part';
+  static const readClose = 'read-close';
 
-  /// What waits, in words.
-  static String waits(Left l) => switch (l.files) {
-    _ when l.folder == null => 'It cannot be read any more',
-    [] => 'A message or a task',
-    [final one] => one,
-    final f when f.length > 3 =>
-      '${f.take(3).join(', ')} and ${f.length - 3} more',
-    final f => f.join(', '),
-  };
+  /// What waits, in words: all that [forget] would delete.
+  static String waits(Left l) {
+    if (l.folder == null) return 'it is damaged, so what it was is not known';
+    final f = l.files;
+    final all = [
+      ...f.take(3),
+      if (f.length > 3) '${f.length - 3} more files',
+      if (l.message) 'a message',
+      if (l.tasks > 0) l.tasks == 1 ? 'a task' : '${l.tasks} tasks',
+    ];
+    if (all.isEmpty) return 'only spaces';
+    final last = all.removeLast();
+    return all.isEmpty ? last : '${all.join(', ')} and $last';
+  }
+
+  /// What is being read of what waits, here: its repository may be gone.
+  /// `starts`: as much of each part as is shown; copying gives all of it.
+  /// `rows`: the lines of that, each with its part; null stands for its name,
+  /// and for what is said at its end when it goes on.
+  ({
+    Left what,
+    List<Part> parts,
+    List<String> starts,
+    List<({int part, String? line})> rows,
+  })?
+  reading;
+
+  void _show(Left what, List<Part> parts) {
+    // (Going to the end lays out every line.)
+    var left = 60000;
+    final starts = <String>[], rows = <({int part, String? line})>[];
+    for (final (i, p) in parts.indexed) {
+      final some = startOf(p.text, math.min(left, 20000));
+      left -= some.length;
+      starts.add(some);
+      rows.add((part: i, line: null));
+      if (some.isNotEmpty) {
+        rows.addAll([for (final l in some.split('\n')) (part: i, line: l)]);
+      }
+      if (some.length < p.text.length) rows.add((part: i, line: null));
+    }
+    reading = (what: what, parts: parts, starts: starts, rows: rows);
+  }
+
+  static String startOf(String text, int most) {
+    if (text.length <= most) return text;
+    if (most == 0) return '';
+    // (Not half of a letter that takes two.)
+    final half = text.codeUnitAt(most - 1) & 0xfc00 == 0xd800;
+    return text.substring(0, half ? most - 1 : most);
+  }
+
+  Future<void> readLeft(Left l) async {
+    if (held || tooSoon(readId(l))) return;
+    await perform(readId(l), () async {
+      final parts = await keeper!.read(l);
+      if (parts == null) {
+        throw const ScError(
+          'read',
+          0,
+          'It cannot be read: another window has it open or changed it, or '
+              'its file is gone.',
+        );
+      }
+      _show(l, parts);
+    });
+    moved();
+  }
+
+  Future<void> copyPart(int i) async {
+    final p = reading!.parts[i];
+    emit('action', {'id': copyId(i)});
+    await Clipboard.setData(ClipboardData(text: p.text));
+    notice = 'Copied: ${p.name}.';
+    look = false;
+    changed();
+  }
+
+  void closeReading() {
+    if (tooSoon(readClose)) return;
+    emit('action', {'id': readClose});
+    reading = null;
+    moved();
+    changed();
+  }
 
   Future<void> _readKept() async {
     final all = await keeper?.left() ?? const <Left>[];
@@ -257,6 +356,8 @@ class FoldersModel extends ScreenModel {
     ]);
     kept = [for (final (i, l) in all.indexed) (what: l, there: there[i])];
     if (!all.any((l) => l.id == sureForget)) sureForget = null;
+    final r = reading?.what;
+    if (!all.any((l) => l.id == r?.id && l.seen == r?.seen)) reading = null;
     changed();
   }
 
@@ -433,6 +534,7 @@ class FoldersModel extends ScreenModel {
     }
     if (named.isEmpty) return;
     emit('action', {'id': 'go'});
+    if (at.isNotEmpty) named = wayFrom(at, named);
     final still = wish();
     final there = await disk.exists(named);
     if (!still()) return;
@@ -461,6 +563,7 @@ class FoldersModel extends ScreenModel {
   /// From now on it is about [path]; what is in it is not read yet.
   void begin(String path) {
     wish();
+    reading = null;
     at = path;
     folders = holder = null;
     isHere = isHome = _known = false;
@@ -541,8 +644,23 @@ class FoldersModel extends ScreenModel {
   @override
   List<Control> controls() => [
     ...frameControls(),
+    if (reading case final r?) ...[
+      const Control(readClose, 'button', 'Close this text'),
+      for (final (i, p) in r.parts.indexed)
+        Control(copyId(i), 'button', 'Copy ${p.name}'),
+    ] else
+      ..._choices(),
+  ];
+
+  List<Control> _choices() => [
     for (final (:what, :there) in kept) ...[
       if (there ?? true) Control(keptId(what), 'row', 'Open ${what.folder}'),
+      Control(
+        readId(what),
+        'button',
+        'Read what waits for ${what.folder ?? 'nobody'}',
+        enabled: !held,
+      ),
       if (what.id != sureForget)
         Control(
           forgetId(what),
@@ -585,9 +703,19 @@ class FoldersModel extends ScreenModel {
           'id': what.id,
           'repository': what.folder,
           'files': what.files,
+          'message': what.message,
+          'tasks': what.tasks,
           'there': there,
         },
     ],
+    if (reading case final r?)
+      'reading': {
+        'id': r.what.id,
+        'parts': [
+          for (final (i, p) in r.parts.indexed)
+            {'name': p.name, 'text': r.starts[i], 'letters': p.text.length},
+        ],
+      },
     'folders': [
       for (final f in folders ?? const <Folder>[])
         {'id': folderId(f.path), 'path': f.path, 'is_repository': f.isRepo},

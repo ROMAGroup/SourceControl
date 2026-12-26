@@ -10,6 +10,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:sc_app/app_model.dart' show Screen;
 import 'package:sc_app/main.dart';
 import 'package:sc_app/model.dart';
 import 'package:sc_app/parts.dart';
@@ -639,6 +640,19 @@ void main() {
       expect((o.sc, o.repo, o.agent, o.dumpState), ('s', 'r', true, true));
       expect(parse([], env: {'SC_BIN': 'e'}).sc, 'e');
       expect(parse(['--sc', 's'], env: {'SC_BIN': 'e'}).sc, 's');
+    });
+    test('ways count from where the app was started, wherever it is then', () {
+      final here = Directory.current.path, temp = Directory.systemTemp.path;
+      Options o(List<String> a) => parse(a).fromHere();
+      expect(o(['--sc', './sc']).sc, startsWith(here));
+      expect(o(['--sc', r'bin\sc.exe']).sc, startsWith(here));
+      expect(o(['--repo', 'r']).repo, allOf(startsWith(here), endsWith('r')));
+      expect(o(['--repo', temp, '--sc', '$temp/sc']).repo, temp);
+      expect(o(['--sc', '$temp/sc']).sc, '$temp/sc');
+      final d = o(['--agent', '--screen', 'agents']);
+      expect((d.sc, d.repo, d.agent), ('sc', null, true));
+      expect((d.dumpState, d.screen), (false, Screen.agents));
+      expect(o(['--dump-state']).dumpState, isTrue);
     });
     test('a missing value or an unknown option is refused', () {
       expect(() => parse(['--repo']), refused);

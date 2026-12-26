@@ -651,11 +651,7 @@ fn secret_scan() -> Step {
             if matches!(step.outcome, Outcome::Pass) {
                 let said = Command::new("cargo").args(check).arg("--json").output();
                 let said = said.map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-                let missed = not_scanned(&said.unwrap_or_default(), &files);
-                if !missed.is_empty() {
-                    println!("not looked at, so Git must not have them: {missed:?}");
-                    step.outcome = Outcome::Fail;
-                }
+                step.outcome = scanned(&said.unwrap_or_default(), &files);
             }
             step
         }
@@ -667,6 +663,16 @@ fn secret_scan() -> Step {
     };
     let _ = std::fs::remove_dir_all(&to);
     step
+}
+
+/// Fails when a file was passed over.
+fn scanned(said: &str, files: &[String]) -> Outcome {
+    let missed = not_scanned(said, files);
+    if missed.is_empty() {
+        return Outcome::Pass;
+    }
+    println!("not looked at, so Git must not have them: {missed:?}");
+    Outcome::Fail
 }
 
 /// Those of `files` that `sc check --json` said nothing of (it passes over a
@@ -685,7 +691,8 @@ fn not_scanned<'a>(said: &str, files: &'a [String]) -> Vec<&'a str> {
 }
 
 /// Which. All of them count as public there, whatever this repository's
-/// own rules leave out: on GitHub they are.
+/// own rules leave out: on GitHub they are. Of a link that is where it leads,
+/// as Git has it, and not what lies there.
 fn copy_to_scan(root: &Path, to: &Path) -> std::io::Result<Vec<String>> {
     let had = Command::new("git")
         .current_dir(root)
@@ -705,13 +712,39 @@ fn copy_to_scan(root: &Path, to: &Path) -> std::io::Result<Vec<String>> {
     std::fs::create_dir(to)?;
     let mut copied = Vec::new();
     for p in files.split('\0') {
-        // One that is deleted here has nothing to scan.
-        if p.is_empty() || !root.join(p).is_file() {
+        let (from, at) = (root.join(p), to.join(p));
+        // What lies where a link leads is not what Git has under that name.
+        let above = Path::new(p).ancestors().skip(1);
+        if above
+            .map(|a| root.join(a))
+            .any(|a| a != root && a.is_symlink())
+        {
             continue;
         }
-        let at = to.join(p);
+        let kind = match std::fs::symlink_metadata(&from) {
+            _ if p.is_empty() => continue,
+            // One that is deleted here has nothing to scan.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                continue;
+            }
+            found => found?.file_type(),
+        };
+        if kind.is_dir() {
+            println!("{p}: another repository, of which Git has only the commit's id");
+            continue;
+        }
         std::fs::create_dir_all(at.parent().unwrap_or(to))?;
-        std::fs::copy(root.join(p), at)?;
+        if kind.is_symlink() {
+            let leads = std::fs::read_link(&from)?;
+            std::fs::write(at, leads.as_os_str().as_encoded_bytes())?;
+        } else {
+            std::fs::copy(from, at)?;
+        }
         copied.push(p.to_string());
     }
     let rules = to.join(".sc-visibility");
@@ -1257,11 +1290,57 @@ mod tests {
         git(&["add", "a", "gone", ".gitignore", ".sc-visibility"]);
         git(&["add", "-f", "build/kept"]);
         std::fs::remove_file(root.join("gone")).unwrap();
-        assert_eq!(super::copy_to_scan(&root, &to).unwrap().len(), 5);
+        // A folder that a file took the place of; another repository.
+        std::fs::create_dir(root.join("was")).unwrap();
+        std::fs::write(root.join("was/in"), "").unwrap();
+        git(&["add", "was"]);
+        std::fs::remove_dir_all(root.join("was")).unwrap();
+        std::fs::write(root.join("was"), "").unwrap();
+        std::fs::create_dir(root.join("other")).unwrap();
+        git(&["init", "-q", "other"]);
+        std::fs::write(root.join("other/b"), "").unwrap();
+        assert_eq!(super::copy_to_scan(&root, &to).unwrap().len(), 6);
         assert!(to.join("a").is_file() && to.join("new").is_file());
         assert!(to.join("build/kept").is_file() && !to.join("build/made").exists());
         let rules = std::fs::read_to_string(to.join(".sc-visibility")).unwrap();
         assert_eq!(rules, "never build/**\npublic **\n");
+        std::fs::remove_dir_all(&at).unwrap();
+    }
+
+    /// Git has where a link leads, also when that is a folder or nothing.
+    #[cfg(unix)]
+    #[test]
+    fn of_a_link_it_is_where_it_leads_that_is_scanned() {
+        let at = std::env::temp_dir().join(format!("sc-scan-link-{}", std::process::id()));
+        let (root, to) = (at.join("root"), at.join("copy"));
+        std::fs::create_dir_all(root.join("dir")).unwrap();
+        let git = |a: &[&str]| {
+            let c = std::process::Command::new("git")
+                .current_dir(&root)
+                .args(a)
+                .status();
+            assert!(c.unwrap().success(), "{a:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(root.join("dir/a"), "in it").unwrap();
+        for (name, leads) in [("file", "dir/a"), ("folder", "dir"), ("none", "gone/x")] {
+            std::os::unix::fs::symlink(leads, root.join(name)).unwrap();
+        }
+        let mut files = super::copy_to_scan(&root, &to).unwrap();
+        files.sort();
+        assert_eq!(files, ["dir/a", "file", "folder", "none"]);
+        for (name, leads) in [("file", "dir/a"), ("folder", "dir"), ("none", "gone/x")] {
+            assert!(!to.join(name).is_symlink());
+            assert_eq!(std::fs::read_to_string(to.join(name)).unwrap(), leads);
+        }
+        // A folder that Git has, and a link in its place.
+        git(&["add", "."]);
+        std::fs::rename(root.join("dir"), root.join("moved")).unwrap();
+        std::os::unix::fs::symlink("moved", root.join("dir")).unwrap();
+        std::fs::remove_dir_all(&to).unwrap();
+        let mut files = super::copy_to_scan(&root, &to).unwrap();
+        files.sort();
+        assert_eq!(files, ["dir", "file", "folder", "moved/a", "none"]);
         std::fs::remove_dir_all(&at).unwrap();
     }
 
@@ -1271,6 +1350,12 @@ mod tests {
         let files = ["a", "b.env", "target/c"].map(String::from);
         assert_eq!(super::not_scanned(said, &files), ["b.env", "target/c"]);
         assert_eq!(super::not_scanned("", &files).len(), 3);
+        // And the audit fails.
+        assert!(matches!(super::scanned(said, &files), super::Outcome::Fail));
+        assert!(matches!(
+            super::scanned(said, &files[..1]),
+            super::Outcome::Pass
+        ));
     }
 
     use super::filtered_to_nothing;

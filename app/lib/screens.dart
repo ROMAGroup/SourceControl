@@ -172,7 +172,9 @@ class _Leave extends StatelessWidget {
                           header: true,
                           child: Text(
                             all.isEmpty
-                                ? 'Something you typed is not kept'
+                                ? model.safe
+                                      ? 'What you typed is kept now'
+                                      : 'Something you typed is not kept'
                                 : all.length == 1
                                 ? 'A file is not saved'
                                 : '${all.length} files are not saved',

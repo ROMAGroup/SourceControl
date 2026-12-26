@@ -179,6 +179,30 @@ void main() {
     expect(m.dumpState()['folder'], '/games/new');
   });
 
+  test('a part of a way counts from the folder that is shown', () {
+    for (final (from, way, to) in [
+      ('/games', 'one', '/games/one'),
+      ('/', 'one', '/one'),
+      ('/games', '/one', '/one'),
+      ('/games', r'\one', r'/games/\one'),
+    ]) {
+      expect(wayFrom(from, way, windows: false), to);
+    }
+    for (final (from, way, to) in [
+      (r'D:\games', 'one', r'D:\games\one'),
+      (r'D:\', 'one', r'D:\one'),
+      (r'D:\games', r'\one', r'D:\one'),
+      (r'D:\games', '/one', 'D:/one'),
+      ('/games', '/one', '/one'),
+      (r'D:\games', r'C:\one', r'C:\one'),
+      (r'D:\games', 'C:', 'C:'),
+      (r'D:\games', r'\\pc\one', r'\\pc\one'),
+      (r'D:\games', '//pc/one', '//pc/one'),
+    ]) {
+      expect(wayFrom(from, way, windows: true), to);
+    }
+  });
+
   testWidgets('a typed folder: opened, looked into, or not there', (
     tester,
   ) async {
@@ -195,6 +219,12 @@ void main() {
     expect((m.folders!.at, m.error), ('/games/new', null));
     await tap(tester, 'up');
     expect(m.folders!.at, '/games');
+    // Part of a way counts from the folder that is shown.
+    await tester.enterText(find.byType(EditableText), 'nope');
+    await tester.pump();
+    await tap(tester, 'go');
+    final sep = Platform.pathSeparator;
+    expect(m.error, 'There is no folder /games${sep}nope.');
     await tester.enterText(find.byType(EditableText), '/games/two');
     await tester.testTextInput.receiveAction(TextInputAction.done);
     await tester.pumpAndSettle();
@@ -965,6 +995,7 @@ void main() {
     test('without a home folder nothing is written', () {
       expect(RealDisk.homeIn(const {}), isNull);
       expect(Recent.of(const {}, null).file, isNull);
+      expect(Recent.of(const {'SC_HOME': 'own'}, p('home')).file, isNull);
       expect(
         Recent.of({'SC_HOME': p('own')}, null).file!.path,
         startsWith(p('own')),
