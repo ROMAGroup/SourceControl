@@ -243,21 +243,14 @@ abstract interface class PrivateSource {
 
 /// Asks the real `sc`.
 class CliPrivateSource implements PrivateSource {
-  /// [forAgent]: an agent watches or drives this app, so `sc` is told that it
-  /// works for one and refuses what is a person's.
-  const CliPrivateSource(this.sc, {this.forAgent = false, this.home});
+  const CliPrivateSource(this.sc, {this.home});
   final CliScSource sc;
-  final bool forAgent;
 
   /// What `~` stands for in a typed path.
   final String? home;
 
   Future<_Json> _run(List<String> args, {Set<int> okCodes = const {0}}) =>
-      sc.run(
-        ['private', if (forAgent) '--agent=app', ...args],
-        (j) => j! as _Json,
-        okCodes: okCodes,
-      );
+      sc.run(['private', ...args], (j) => j! as _Json, okCodes: okCodes);
 
   String _path(String typed) {
     final p = typed.trim();
