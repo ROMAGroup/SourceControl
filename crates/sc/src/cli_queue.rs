@@ -185,6 +185,14 @@ enum QueueCmd {
         /// How often a failing change is tried again before it is sent back.
         #[arg(long, default_value_t = 1)]
         retries: u32,
+        /// Most changes tested as one. When that fails, the one that breaks
+        /// it is looked for. 1: each by itself.
+        #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u8).range(1..=64))]
+        batch: u8,
+        /// Tests running at the same time, each on a copy of its own
+        /// (default: one for every 8 processors).
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=32))]
+        lanes: Option<u8>,
         /// Sign results as this runner (needs --runner-key).
         #[arg(long = "as")]
         name: Option<String>,
@@ -299,6 +307,8 @@ pub fn run(args: QueueArgs, who: &Who) -> Res {
             once,
             minutes,
             retries,
+            batch,
+            lanes,
             name,
             runner_key,
             bench,
@@ -344,6 +354,8 @@ pub fn run(args: QueueArgs, who: &Who) -> Res {
                 see: folders(&see)?,
                 write: folders(&write)?,
                 closed,
+                batch: batch.into(),
+                lanes: lanes.map_or_else(lanes_here, usize::from),
                 ..Default::default()
             };
             let place = |of: &Repo, onto: &str| {
@@ -402,6 +414,12 @@ pub fn run(args: QueueArgs, who: &Who) -> Res {
 
 /// The same where the shared repository is on a host.
 const TRUST_FAR: &str = "note: the checks of every branch in line run with your rights on this computer, and could use its sign-in to the host. Give a lander an account of its own, on the computer and on the host, and start it only where you trust everyone who can put a branch in line (docs/queue.md, \"On a host\")";
+
+/// A project's checks usually keep several processors busy by themselves.
+fn lanes_here() -> usize {
+    let n = std::thread::available_parallelism().map_or(1, |n| n.get());
+    (n / 8).clamp(1, 8)
+}
 
 /// Works through the line until it is empty (`once`) or until stopped.
 fn work(mut lander: Lander, once: bool, json: bool, poll: Duration) -> Res {
@@ -587,6 +605,10 @@ fn show(e: &QueueEntry, json: bool) -> Result<(), serde_json::Error> {
 }
 
 fn print_status(s: &QueueStatus) {
+    if let Some(why) = &s.cannot {
+        println!("nothing can land here: {why}");
+        return;
+    }
     let health = match s.health.as_str() {
         "works" => "works: these exact files passed every check".to_string(),
         "broken" => format!(
