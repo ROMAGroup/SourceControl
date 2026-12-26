@@ -122,13 +122,30 @@ fn java(was: &str, port: u16) -> String {
 fn program() -> Option<PathBuf> {
     let own = crate::access::home().ok();
     let path = std::env::var_os("PATH").unwrap_or_default();
-    ["/usr/bin", "/bin", "/usr/local/bin"]
+    [RUNNERS, "/usr/bin", "/bin", "/usr/local/bin"]
         .iter()
         .map(PathBuf::from)
         .chain(std::env::split_paths(&path))
         .filter(|d| d.is_absolute() && own.as_ref().is_none_or(|o| !d.starts_with(o)))
         .map(|d| d.join("bwrap"))
-        .find(|p| p.is_file())
+        .find(|p| is_program(p))
+}
+
+/// Where the runner's service has it under a name of its own, which Ubuntu can
+/// be told to let do more (docs/runs.md). The service puts it there for itself:
+/// everybody else finds an empty file there, or none.
+const RUNNERS: &str = "/usr/local/libexec/sc-runner";
+
+fn is_program(p: &Path) -> bool {
+    #[cfg(unix)]
+    let may_start = |m: &std::fs::Metadata| {
+        use std::os::unix::fs::PermissionsExt;
+        m.permissions().mode() & 0o111 != 0
+    };
+    #[cfg(not(unix))]
+    let may_start = |_: &std::fs::Metadata| true;
+    p.metadata()
+        .is_ok_and(|m| m.is_file() && m.len() > 0 && may_start(&m))
 }
 
 /// Arguments that every box has, before those about files.
@@ -1454,6 +1471,23 @@ fn pass(a: std::net::TcpStream) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the runner's service leaves where it has `bwrap` for itself is no
+    /// `bwrap` for others.
+    #[cfg(unix)]
+    #[test]
+    fn an_empty_place_is_no_program() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("bwrap");
+        for (text, mode, is) in [("", 0o755, false), ("x", 0o444, false), ("x", 0o555, true)] {
+            let _ = std::fs::remove_file(&p);
+            std::fs::write(&p, text).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(is_program(&p), is, "{text:?} {mode:o}");
+        }
+        assert!(!is_program(d.path()) && !is_program(&d.path().join("none")));
+    }
 
     /// A name in `/etc/hosts` needs no looking up, so the words are others.
     /// T467: what is closed to a run is closed to its commands as well.

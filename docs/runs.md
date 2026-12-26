@@ -173,24 +173,24 @@ sudo systemctl enable --now sc-runner@studio   # the name of the host
 journalctl -u sc-runner@studio -f
 ```
 It has to make a sandbox in a sandbox, to hide its sign-in. Where the system
-forbids that, `runner check` says so. Ubuntu does, with its AppArmor profile
-`bwrap-userns-restrict`. On a runner's own computer, put ours in its place; then
-every user there may make user namespaces through `bwrap`:
+forbids that, `runner check` says so. Ubuntu does, with AppArmor. This allows it
+to the runner's service and to nobody else on that computer:
 ```sh
-sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict
-sudo ln -s /etc/apparmor.d/bwrap-userns-restrict /etc/apparmor.d/disable/
-sudo install -m 644 crates/sc/deploy/bwrap.apparmor /etc/apparmor.d/sc-bwrap
-sudo apparmor_parser -r /etc/apparmor.d/sc-bwrap
+sudo install -m 644 crates/sc/deploy/sc-runner.apparmor /etc/apparmor.d/sc-runner
+sudo apparmor_parser -r /etc/apparmor.d/sc-runner
+sudo systemctl restart sc-runner@studio
 ```
-To undo it:
+Only the service can tell whether it helped, so look at its log. (`runner check`
+from a shell is one of the others, and still says no.) To undo it:
 ```sh
-sudo apparmor_parser -R /etc/apparmor.d/sc-bwrap
-sudo rm /etc/apparmor.d/sc-bwrap /etc/apparmor.d/disable/bwrap-userns-restrict
-sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
+sudo apparmor_parser -R /etc/apparmor.d/sc-runner
+sudo rm /etc/apparmor.d/sc-runner
 ```
-Not on a computer that also runs a host: there it would give every user more of
-the kernel to attack, beside everybody's data. Leave Ubuntu's profile on, and
-give the runner a computer or VM of its own.
+How: the service has `bubblewrap` under a name of its own, which is there for no
+one else, and the profile is for that name. Ubuntu's own profile stays on. Tried
+on Ubuntu 24.04 and 26.04 (2026-12-26), with whole runs. On a computer that also
+runs a host it is still more of the kernel to attack for whatever gets out of a
+run, beside everybody's data: give the runner a computer or VM of its own.
 
 **Beside a host** only if there is no other computer, since whatever gets out of
 a sandbox is then beside everybody's data. The runner does not start there

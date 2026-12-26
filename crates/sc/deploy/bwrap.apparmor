@@ -1,10 +1,14 @@
-# For a runner's computer with AppArmor (Ubuntu): bubblewrap may make a sandbox
-# in a sandbox, which hides the runner's sign-in from its runs. In the place of
-# `bwrap-userns-restrict`, which forbids that. Setup: docs/runs.md.
-# With it every user of that computer may make user namespaces through bwrap.
+# For a computer with AppArmor (Ubuntu) on which `sc` is developed, and for CI:
+# every user there may make a sandbox in a sandbox with bubblewrap, as the
+# tests of runners do. In the place of Ubuntu's `bwrap-userns-restrict`, which
+# forbids that. A runner's own computer needs only sc-runner.apparmor.
 abi <abi/4.0>,
 include <tunables/global>
 
 profile sc-bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+}
+
+profile sc-runner-bwrap /usr/local/libexec/sc-runner/bwrap flags=(unconfined) {
   userns,
 }

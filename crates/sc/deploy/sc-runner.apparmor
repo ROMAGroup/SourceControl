@@ -1,0 +1,11 @@
+# For a runner's computer with AppArmor (Ubuntu): the runner's service may make a
+# sandbox in a sandbox, which hides its sign-in from its runs. Ubuntu's own
+# profile for bubblewrap forbids that, and stays as it is for everybody else:
+# at this path there is a bubblewrap only for the service (sc-runner@.service).
+# Setup: docs/runs.md.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile sc-runner-bwrap /usr/local/libexec/sc-runner/bwrap flags=(unconfined) {
+  userns,
+}
