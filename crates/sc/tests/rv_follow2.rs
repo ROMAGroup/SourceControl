@@ -400,6 +400,82 @@ fn g8_a_rewrite_pull_killed_anywhere() {
     assert!(bad.is_empty(), "{cut} cut\n{}", bad.join("\n"));
 }
 
+/// The git that a killed pull started goes on for a moment. The next pull waits
+/// for it, or does without the copy that it writes in: both at once and git
+/// failed with "cannot lock ref".
+#[test]
+fn g8_a_pull_does_not_meet_the_git_of_a_killed_one() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = World::new(&[("a.rs", b"a\n")]);
+    let d = w.following("mine", false);
+    w.theirs(&[("b.rs", b"b\n")], "two");
+    // A git that takes its time to fetch, and says which copy is written in.
+    let bin = w.top.join("slow");
+    fs::create_dir(&bin).unwrap();
+    let script = r#"#!/bin/sh
+PATH="$REAL"
+case " $* " in *" fetch "*) ;; *) exec git "$@";; esac
+if mkdir "$NOTES/first" 2>/dev/null; then
+    echo "$3" > "$NOTES/where" # git --no-replace-objects -C WHERE
+    until [ -e "$NOTES/go" ]; do sleep 0.02; done
+    git "$@"
+    touch "$NOTES/done"
+    exit
+fi
+[ -e "$NOTES/done" ] || [ "$3" != "$(cat "$NOTES/where")" ] || touch "$NOTES/met"
+exec git "$@"
+"#;
+    fs::write(bin.join("git"), script).unwrap();
+    fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+    let real = std::env::var("PATH").unwrap();
+    let pull = |notes: &Path, wait: &str| {
+        let mut c = w.hub.net.sc(&d);
+        c.args(["github", "pull"])
+            .env("PATH", format!("{}:{real}", bin.display()))
+            .env("REAL", &real)
+            .env("NOTES", notes)
+            .env("SC_LOCK_WAIT", wait)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        c
+    };
+    for (n, wait) in ["60", "0"].into_iter().enumerate() {
+        let notes = w.top.join(format!("notes{n}"));
+        fs::create_dir(&notes).unwrap();
+        w.theirs(&[("c.rs", wait.as_bytes())], "more");
+        let mut killed = pull(&notes, wait).spawn().unwrap();
+        while !notes.join("where").exists() {
+            assert!(killed.try_wait().unwrap().is_none(), "no fetch");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        killed.kill().unwrap();
+        killed.wait().unwrap();
+        let at = fs::read_to_string(notes.join("where")).unwrap();
+        assert!(at.contains("kept"), "{at}");
+        let next = pull(&notes, wait).spawn().unwrap();
+        if wait == "0" {
+            // It is done while that git still has the copy.
+            let o = next.wait_with_output().unwrap();
+            assert!(o.status.success(), "{:?}", text(&o));
+            fs::write(notes.join("go"), "").unwrap();
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            fs::write(notes.join("go"), "").unwrap();
+            let o = next.wait_with_output().unwrap();
+            assert!(o.status.success(), "{:?}", text(&o));
+        }
+        assert!(!notes.join("met").exists(), "both wrote in one copy");
+        assert_eq!(w.at(&d, &["cat", "main", "c.rs"]), wait);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !notes.join("done").exists() && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    // And the copy is there for the next one.
+    assert!(w.hub.kept().is_some());
+    w.at(&d, &["github", "pull"]);
+}
+
 /// Connected again to the same repository, spelled otherwise.
 #[test]
 fn g9_connect_again_then_a_rewrite() {
