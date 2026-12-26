@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 const CALLS: Duration = Duration::from_secs(30);
 /// How often to look again whether something came.
 const LOOKS: Duration = Duration::from_millis(100);
-/// How long its line may stay open and silent once it has ended.
+/// How long its line may stay open once it has ended. After that the first
+/// moment in which nothing comes is the end.
 const STAYS: Duration = Duration::from_secs(2);
 
 fn copy(mut from: impl Read, mut to: impl Write) -> io::Result<()> {
@@ -53,7 +54,9 @@ fn ready(line: &Socket) -> io::Result<bool> {
 /// `LOOKS`.
 #[cfg(unix)]
 fn ready(line: &Socket) -> io::Result<bool> {
-    line.set_read_timeout(Some(LOOKS))?;
+    // macOS refuses this once the other side has closed. Then nothing waits,
+    // and what it said last is still there to read.
+    let _ = line.set_read_timeout(Some(LOOKS));
     match line.peek(&mut [std::mem::MaybeUninit::uninit()]) {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(false),
@@ -221,6 +224,82 @@ mod tests {
         // And closed, it is no error.
         drop(other);
         hear(&line, &mut child, &mut out).unwrap();
+    }
+
+    /// Not tests of their own, as `calls_back`.
+    #[test]
+    fn calls_back_late() {
+        let to = std::env::args().next_back().unwrap_or_default();
+        let Some(at) = to.strip_prefix("unix:") else {
+            return;
+        };
+        let line = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+        line.connect(&SockAddr::unix(at).unwrap()).unwrap();
+        std::thread::sleep(STAYS + Duration::from_secs(1));
+        (&line).write_all(b"still here").unwrap();
+    }
+
+    #[test]
+    fn stays_a_moment() {
+        if std::env::args()
+            .next_back()
+            .unwrap_or_default()
+            .starts_with("unix:")
+        {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+
+    #[test]
+    fn t473_a_silent_debugger_that_runs_is_waited_for() {
+        let d = tempfile::tempdir().unwrap();
+        let at = d.path().join("s");
+        let door = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+        door.bind(&SockAddr::unix(&at).unwrap()).unwrap();
+        let me = std::env::current_exe().unwrap().display().to_string();
+        let args = ["--exact", "debug::relay::tests::calls_back_late"].map(String::from);
+        let (from, _to) = io::pipe().unwrap();
+        let mut out = vec![];
+        through(&door, &at, &me, &args, from, &mut out).unwrap();
+        assert_eq!(out, b"still here");
+    }
+
+    #[test]
+    fn t473_a_session_says_that_its_line_stayed_open() {
+        let d = tempfile::tempdir().unwrap();
+        let at = d.path().join("s");
+        let door = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+        door.bind(&SockAddr::unix(&at).unwrap()).unwrap();
+        door.listen(1).unwrap();
+        // Another than the debugger has the line, and keeps it.
+        let other = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+        other.connect(&SockAddr::unix(&at).unwrap()).unwrap();
+        let me = std::env::current_exe().unwrap().display().to_string();
+        let args = ["--exact", "debug::relay::tests::stays_a_moment"].map(String::from);
+        let (from, _to) = io::pipe().unwrap();
+        let e = through(&door, &at, &me, &args, from, vec![]).unwrap_err();
+        assert!(e.to_string().contains("kept its connection open"), "{e}");
+    }
+
+    #[test]
+    fn t473_what_was_said_before_it_closed_is_heard() {
+        let d = tempfile::tempdir().unwrap();
+        let at = d.path().join("s");
+        let door = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+        door.bind(&SockAddr::unix(&at).unwrap()).unwrap();
+        door.listen(1).unwrap();
+        let other = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+        other.connect(&SockAddr::unix(&at).unwrap()).unwrap();
+        let line = door.accept().unwrap().0;
+        (&other).write_all(b"last words").unwrap();
+        drop(other);
+        let mut c = started::program(std::env::current_exe().unwrap());
+        c.args(["--exact", "no test has this name"]);
+        let mut child = c.stdout(Stdio::null()).spawn().unwrap();
+        let mut out = vec![];
+        hear(&line, &mut child, &mut out).unwrap();
+        child.wait().unwrap();
+        assert_eq!(out, b"last words");
     }
 
     #[test]
